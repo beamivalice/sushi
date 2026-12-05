@@ -603,8 +603,8 @@ pub const LORA_PAIR_SWIGLU_SOURCE =
     \\  const size_t idx = size_t(r0 + m) * size_t(N) + size_t(n);
     \\  const float bg = sushi_loop_ld(base_g, idx, TG_DT);
     \\  const float bu = sushi_loop_ld(base_u, idx, TU_DT);
-    \\  float g = sushi_loop_add_round(bg, scale_g == 0.0f ? 0.0f : (scale_g * acc_g[m]), TG_DT, OT_DT, sushi_g);
-    \\  float u = sushi_loop_add_round(bu, scale_u == 0.0f ? 0.0f : (scale_u * acc_u[m]), TU_DT, OT_DT, sushi_u);
+    \\  float g = (scale_g == 0.0f) ? sushi_loop_round(bg, OT_DT) : sushi_loop_add_round(bg, scale_g * acc_g[m], TG_DT, OT_DT, sushi_g);
+    \\  float u = (scale_u == 0.0f) ? sushi_loop_round(bu, OT_DT) : sushi_loop_add_round(bu, scale_u * acc_u[m], TU_DT, OT_DT, sushi_u);
     \\  if (limit > 0.0f) {
     \\    g = metal::isnan(g) ? g : (g < limit ? g : limit);
     \\    u = metal::isnan(u) ? u : (u > -limit ? u : -limit);
@@ -618,7 +618,6 @@ pub const LORA_PAIR_SWIGLU_SOURCE =
 /// Header for Kernel 4 (`sushi_loop_lora_up_rmsnorm`): register-cached single-pass LoRA up-add + RMSNorm
 /// specialized by `CAP` (`8`/`16`/`32` floats/thread for `N <= 2048`/`4096`/`8192`).
 pub const LORA_UP_RMSNORM_HEADER = LOOP_HEADER ++ "\n" ++
-    \\#pragma clang fp contract(off)
     \\template <int CAP>
     \\inline void sushi_loop_lora_rmsnorm_body(
     \\    const device uint8_t* base,
@@ -641,6 +640,7 @@ pub const LORA_UP_RMSNORM_HEADER = LOOP_HEADER ++ "\n" ++
     \\    int WT_DT,
     \\    int NW_DT,
     \\    int OT_DT) {
+    \\  #pragma clang fp contract(off)
     \\  const size_t row_base = size_t(r) * size_t(N);
     \\  const size_t mid_row = size_t(r) * size_t(R);
     \\  float reg[CAP];
@@ -669,8 +669,7 @@ pub const LORA_UP_RMSNORM_HEADER = LOOP_HEADER ++ "\n" ++
     \\    const int n = int(tid) + c * 256;
     \\    if (n < N) {
     \\      const float bv = sushi_loop_ld(base, row_base + size_t(n), T_DT);
-    \\      const float dv = (scale == 0.0f) ? 0.0f : (scale * reg[c]);
-    \\      const float yv = sushi_loop_add_round(bv, dv, T_DT, OT_DT, is_sushi);
+    \\      const float yv = (scale == 0.0f) ? sushi_loop_round(bv, OT_DT) : sushi_loop_add_round(bv, scale * reg[c], T_DT, OT_DT, is_sushi);
     \\      reg[c] = yv;
     \\      ss += yv * yv;
     \\    }
@@ -747,8 +746,7 @@ pub const LORA_UP_EXPAND_SOURCE =
     \\  const int r = r0 + m;
     \\  const size_t base_idx = size_t(r) * size_t(N) + size_t(n);
     \\  const float base_v = sushi_loop_ld(base, base_idx, T_DT);
-    \\  const float dv = (scale == 0.0f) ? 0.0f : (scale * acc[m]);
-    \\  const float yv = sushi_loop_add_round(base_v, dv, T_DT, XT_DT, is_sushi);
+    \\  const float yv = (scale == 0.0f) ? sushi_loop_round(base_v, XT_DT) : sushi_loop_add_round(base_v, scale * acc[m], T_DT, XT_DT, is_sushi);
     \\  const size_t row = size_t(r) * size_t(HC);
     \\  float sv[8];
     \\  #pragma clang loop unroll(full)
@@ -773,7 +771,6 @@ pub const LORA_UP_EXPAND_SOURCE =
 /// Header for Kernel 6 (`sushi_loop_up_mix_rms`): register-cached single-pass `v4` `delta_rms_match`
 /// for both `entryUpMix` (`MODE == 0`) and `crossUpMix`/`crossUpMixInto` (`MODE == 1`) with `D <= 8192`.
 pub const UP_MIX_RMS_HEADER = LOOP_HEADER ++ "\n" ++
-    \\#pragma clang fp contract(off)
     \\template <int CAP>
     \\inline void sushi_loop_up_mix_rms_body(
     \\    const device uint8_t* base,
@@ -803,6 +800,7 @@ pub const UP_MIX_RMS_HEADER = LOOP_HEADER ++ "\n" ++
     \\    int T_DT,
     \\    int WT_DT,
     \\    int OT_DT) {
+    \\  #pragma clang fp contract(off)
     \\  const size_t ri = size_t(r) * size_t(hc) + size_t(g);
     \\  const size_t row_base = ri * size_t(D);
     \\  const size_t mid_row = ri * size_t(R);
@@ -1912,8 +1910,6 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
     if (gm_hc) flags |= 8;
     flags |= (norm_mode & 3) << 4;
 
-    const sc_t = try makeScalarF32(s, 0.0);
-    defer _ = mlx.mlx_array_free(sc_t);
     const fl_t = try makeScalarI32(s, @bitCast(flags));
     defer _ = mlx.mlx_array_free(fl_t);
 
@@ -1940,6 +1936,8 @@ pub fn entryUpMix(s: S, anchor: A, prev: A, stats: A, mid: A, e: EntryBuffers) !
             &outs,
         );
     } else {
+        const sc_t = try makeScalarF32(s, 0.0);
+        defer _ = mlx.mlx_array_free(sc_t);
         try metal_def.launch(
             s,
             &loop_proj_def,
@@ -2073,8 +2071,6 @@ fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_pla
     };
     const h3: A = h3_owned orelse h_cur;
 
-    const sc_t = try makeScalarF32(s, 0.0);
-    defer _ = mlx.mlx_array_free(sc_t);
     const fl_t = try makeScalarI32(s, @bitCast(dk_mode | (gm_mode << 2)));
     defer _ = mlx.mlx_array_free(fl_t);
 
@@ -2100,6 +2096,8 @@ fn crossUpMixImpl(s: S, h_cur: A, mid: A, b: A, one_plus_dk: A, gamma: A, in_pla
             &outs,
         );
     } else {
+        const sc_t = try makeScalarF32(s, 0.0);
+        defer _ = mlx.mlx_array_free(sc_t);
         try metal_def.launch(
             s,
             &loop_proj_def,

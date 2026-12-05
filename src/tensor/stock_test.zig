@@ -6991,6 +6991,7 @@ test "stock loop_ops loraUpPairSwiglu: bit-exact parity vs 2x loraUpAdd + clampe
         .{ .l = 32, .n = 300, .rg = 140, .ru = 20, .base_g_dt = .float32, .base_u_dt = .bfloat16, .w_dt = .float32, .out_dt = .bfloat16, .rg_round = .trainer, .ru_round = .sushi, .sg = 0.4, .su = 0.6, .limit = 7.0 },
         .{ .l = 40, .n = 192, .rg = 12, .ru = 12, .base_g_dt = .float16, .base_u_dt = .float16, .w_dt = .float16, .out_dt = .float16, .rg_round = .sushi, .ru_round = .sushi, .sg = 0.5, .su = 0.5, .limit = 5.0 },
         .{ .l = 7, .n = 131, .rg = 8, .ru = 8, .base_g_dt = .float32, .base_u_dt = .float32, .w_dt = .float32, .out_dt = .float32, .rg_round = .trainer, .ru_round = .trainer, .sg = 0.5, .su = 0.0, .limit = 0.0 },
+        .{ .l = 4, .n = 64, .rg = 8, .ru = 8, .base_g_dt = .float32, .base_u_dt = .float32, .w_dt = .float32, .out_dt = .bfloat16, .rg_round = .trainer, .ru_round = .sushi, .sg = 0.0, .su = 0.0, .limit = 7.0 },
     };
 
     for (Cases, 0..) |c, ci_idx| {
@@ -7011,6 +7012,8 @@ test "stock loop_ops loraUpPairSwiglu: bit-exact parity vs 2x loraUpAdd + clampe
 
         loopFillDeterministic(bg_h, 0x7100 + ci_idx * 17, 10.0);
         loopFillDeterministic(bu_h, 0x7101 + ci_idx * 17, 10.0);
+        bg_h[0] = -0.0;
+        bu_h[0] = -0.0;
         loopFillDeterministic(mid_h, 0x7102 + ci_idx * 17, 1.5);
         loopFillDeterministic(wg_h, 0x7103 + ci_idx * 17, 0.2);
         loopFillDeterministic(wu_h, 0x7104 + ci_idx * 17, 0.2);
@@ -7103,10 +7106,12 @@ test "stock loop_ops loraUpAddRmsNorm: parity vs loraUpAdd + mlx_fast_rms_norm a
         .{ .l = 1, .n = 1536, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .trainer, .scale = 0.5, .tol = 2e-2 },
         .{ .l = 4, .n = 1536, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
         .{ .l = 8, .n = 1536, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .float32, .out_dt = .bfloat16, .round = .trainer, .scale = 0.5, .tol = 2e-2 },
-        // CAP=16 (N=2560), CAP=32 (N=5120), odd N=131, float16, float32, and wide N=8448 fallback (>8192).
+        // CAP=16 (N=2560), CAP=32 (N=5120), odd N=131, R>128 multi-tile, scale=0 with base_dt!=out_dt (-0.0), and N=8448 fallback (>8192).
         .{ .l = 2, .n = 2560, .r = 12, .base_dt = .bfloat16, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
         .{ .l = 2, .n = 5120, .r = 8, .base_dt = .float32, .w_dt = .float32, .nw_dt = .float32, .out_dt = .float32, .round = .trainer, .scale = 0.5, .tol = 2e-5 },
         .{ .l = 33, .n = 131, .r = 16, .base_dt = .float16, .w_dt = .float16, .nw_dt = .float16, .out_dt = .float16, .round = .sushi, .scale = 0.5, .tol = 5e-3 },
+        .{ .l = 4, .n = 512, .r = 140, .base_dt = .bfloat16, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 2, .n = 128, .r = 8, .base_dt = .float32, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .trainer, .scale = 0.0, .tol = 2e-2 },
         .{ .l = 2, .n = 8448, .r = 4, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 0.0 },
     };
 
@@ -7120,6 +7125,7 @@ test "stock loop_ops loraUpAddRmsNorm: parity vs loraUpAdd + mlx_fast_rms_norm a
         const nw_h = try alloc.alloc(f32, c.n);
         defer alloc.free(nw_h);
         loopFillDeterministic(base_h, 0x7200 + ci_idx * 13, 2.0);
+        base_h[0] = -0.0;
         loopFillDeterministic(mid_h, 0x7201 + ci_idx * 13, 1.0);
         loopFillDeterministic(b_h, 0x7202 + ci_idx * 13, 0.2);
         loopFillDeterministic(nw_h, 0x7203 + ci_idx * 13, 1.5);
@@ -7290,19 +7296,19 @@ test "stock loop_ops loraAddExpand: bit-exact parity vs loraAdd + hcExpand FMA f
 
     const in_dim: usize = 192;
     const out_dim: usize = 256;
-    const rank: usize = 16;
 
-    const Cases = [_]struct { l: usize, hc: usize, base_dt: core.Dtype, x_dt: core.Dtype, w_dt: core.Dtype, round: loop_ops.Round, scale: f32, zero: bool }{
-        .{ .l = 1, .hc = 4, .base_dt = .float32, .x_dt = .bfloat16, .w_dt = .float32, .round = .trainer, .scale = 0.5, .zero = false },
-        .{ .l = 2, .hc = 4, .base_dt = .bfloat16, .x_dt = .bfloat16, .w_dt = .bfloat16, .round = .sushi, .scale = 0.5, .zero = false },
-        .{ .l = 4, .hc = 2, .base_dt = .float32, .x_dt = .bfloat16, .w_dt = .float32, .round = .trainer, .scale = 0.5, .zero = false },
-        .{ .l = 16, .hc = 4, .base_dt = .bfloat16, .x_dt = .bfloat16, .w_dt = .float32, .round = .sushi, .scale = 0.5, .zero = false },
-        .{ .l = 40, .hc = 4, .base_dt = .float16, .x_dt = .float16, .w_dt = .float16, .round = .sushi, .scale = 0.25, .zero = false },
-        .{ .l = 4, .hc = 4, .base_dt = .float32, .x_dt = .float32, .w_dt = .float32, .round = .trainer, .scale = 0.5, .zero = false },
-        .{ .l = 4, .hc = 4, .base_dt = .bfloat16, .x_dt = .bfloat16, .w_dt = .float32, .round = .sushi, .scale = 0.0, .zero = true },
+    const Cases = [_]struct { l: usize, hc: usize, rank: usize, base_dt: core.Dtype, x_dt: core.Dtype, w_dt: core.Dtype, round: loop_ops.Round, scale: f32, zero: bool }{
+        .{ .l = 1, .hc = 4, .rank = 16, .base_dt = .float32, .x_dt = .bfloat16, .w_dt = .float32, .round = .trainer, .scale = 0.5, .zero = false },
+        .{ .l = 2, .hc = 4, .rank = 16, .base_dt = .bfloat16, .x_dt = .bfloat16, .w_dt = .bfloat16, .round = .sushi, .scale = 0.5, .zero = false },
+        .{ .l = 4, .hc = 2, .rank = 140, .base_dt = .float32, .x_dt = .bfloat16, .w_dt = .float32, .round = .trainer, .scale = 0.5, .zero = false },
+        .{ .l = 16, .hc = 4, .rank = 16, .base_dt = .bfloat16, .x_dt = .bfloat16, .w_dt = .float32, .round = .sushi, .scale = 0.5, .zero = false },
+        .{ .l = 40, .hc = 4, .rank = 16, .base_dt = .float16, .x_dt = .float16, .w_dt = .float16, .round = .sushi, .scale = 0.25, .zero = false },
+        .{ .l = 4, .hc = 4, .rank = 16, .base_dt = .float32, .x_dt = .float32, .w_dt = .float32, .round = .trainer, .scale = 0.5, .zero = false },
+        .{ .l = 4, .hc = 4, .rank = 16, .base_dt = .float32, .x_dt = .bfloat16, .w_dt = .float32, .round = .trainer, .scale = 0.0, .zero = true },
     };
 
     for (Cases, 0..) |c, ci_idx| {
+        const rank = c.rank;
         const xin_h = try alloc.alloc(f32, c.l * in_dim);
         defer alloc.free(xin_h);
         const base_h = try alloc.alloc(f32, c.l * out_dim);
@@ -7320,21 +7326,28 @@ test "stock loop_ops loraAddExpand: bit-exact parity vs loraAdd + hcExpand FMA f
 
         loopFillDeterministic(xin_h, 0x7400 + ci_idx * 23, 1.5);
         loopFillDeterministic(base_h, 0x7401 + ci_idx * 23, 1.5);
+        base_h[0] = -0.0;
+        if (c.scale == 0.0) {
+            @memset(ex_x_h, 0.0);
+            @memset(comb_h, 0.0);
+            @memset(post_h, 1.0);
+        } else {
+            loopFillDeterministic(ex_x_h, 0x7404 + ci_idx * 23, 2.0);
+            loopFillDeterministic(post_h, 0x7405 + ci_idx * 23, 1.5);
+            loopFillDeterministic(comb_h, 0x7406 + ci_idx * 23, 0.8);
+        }
         loopFillDeterministic(a_h, 0x7402 + ci_idx * 23, 0.15);
         loopFillDeterministic(b_h, 0x7403 + ci_idx * 23, 0.15);
-        loopFillDeterministic(ex_x_h, 0x7404 + ci_idx * 23, 2.0);
-        loopFillDeterministic(post_h, 0x7405 + ci_idx * 23, 1.5);
-        loopFillDeterministic(comb_h, 0x7406 + ci_idx * 23, 0.8);
 
         const xin_t = try loopMakeTensor(s, xin_h, &.{ @intCast(c.l), in_dim }, c.x_dt);
         defer _ = mlx.mlx_array_free(xin_t);
         const base_t = try loopMakeTensor(s, base_h, &.{ @intCast(c.l), out_dim }, c.base_dt);
         defer _ = mlx.mlx_array_free(base_t);
-        const a_raw = try loopMakeTensor(s, a_h, &.{ in_dim, rank }, c.w_dt);
+        const a_raw = try loopMakeTensor(s, a_h, &.{ in_dim, @intCast(rank) }, c.w_dt);
         defer _ = mlx.mlx_array_free(a_raw);
         const a_t = try loop_ops.prepareLoraAT(s, a_raw);
         defer _ = mlx.mlx_array_free(a_t);
-        const b_t = try loopMakeTensor(s, b_h, &.{ rank, out_dim }, c.w_dt);
+        const b_t = try loopMakeTensor(s, b_h, &.{ @intCast(rank), out_dim }, c.w_dt);
         defer _ = mlx.mlx_array_free(b_t);
         const ex_x_t = try loopMakeTensor(s, ex_x_h, &.{ @intCast(c.l), @intCast(c.hc), out_dim }, c.x_dt);
         defer _ = mlx.mlx_array_free(ex_x_t);
@@ -7416,11 +7429,12 @@ test "stock loop_ops v4 delta_rms_match: entryUpMix and crossUpMixInto parity vs
     defer mlx.engine.unhold();
     const s = mlx.engine.stream();
 
-    // Test Qwen4-35B-A3B shape (D=2048, hc=4, R=128 -> CAP=8), CAP=16 (D=2560), and zero-acc guard.
+    // Test Qwen4-35B-A3B shape (D=2048, hc=4, R=128 -> CAP=8), CAP=16 (D=2560), R>128 multi-tile, and zero-acc guard.
     const Cases = [_]struct { l: usize, hc: usize, d: usize, r: usize, dt: core.Dtype, wdt: core.Dtype, grouped: bool, zero_b: bool, tol: f64 }{
         .{ .l = 4, .hc = 4, .d = 2048, .r = 128, .dt = .bfloat16, .wdt = .bfloat16, .grouped = true, .zero_b = false, .tol = 2.5e-2 },
         .{ .l = 4, .hc = 4, .d = 2048, .r = 128, .dt = .float32, .wdt = .float32, .grouped = true, .zero_b = false, .tol = 2e-5 },
         .{ .l = 2, .hc = 2, .d = 2560, .r = 16, .dt = .bfloat16, .wdt = .float32, .grouped = false, .zero_b = false, .tol = 2.5e-2 },
+        .{ .l = 2, .hc = 2, .d = 256, .r = 140, .dt = .bfloat16, .wdt = .float32, .grouped = true, .zero_b = false, .tol = 2.5e-2 },
         .{ .l = 4, .hc = 4, .d = 256, .r = 16, .dt = .bfloat16, .wdt = .float32, .grouped = true, .zero_b = true, .tol = 0.0 },
     };
 
@@ -7637,5 +7651,27 @@ test "stock loop_ops v4 delta_rms_match: entryUpMix and crossUpMixInto parity vs
                 try testing.expectEqualSlices(u8, co1_raw, c_raw[r * row_bytes .. (r + 1) * row_bytes]);
             }
         }
+    }
+
+    // D > 8192 refusal for delta_rms_match on both entryUpMix and crossUpMixWith (0 leaked handles).
+    {
+        const wide_d: c_int = 8448;
+        var ws = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&ws, &[_]c_int{ 1, 1, wide_d }, 3, .bfloat16, s));
+        defer _ = mlx.mlx_array_free(ws);
+        var wm = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&wm, &[_]c_int{ 1, 1, 4 }, 3, .float32, s));
+        defer _ = mlx.mlx_array_free(wm);
+        var wb = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&wb, &[_]c_int{ 4, wide_d }, 2, .float32, s));
+        defer _ = mlx.mlx_array_free(wb);
+        var wg = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&wg, &[_]c_int{wide_d}, 1, .float32, s));
+        defer _ = mlx.mlx_array_free(wg);
+        var wst = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&wst, &[_]c_int{ 1, 1, 3 }, 3, .float32, s));
+        defer _ = mlx.mlx_array_free(wst);
+        try testing.expectError(error.TensorShape, loop_ops.entryUpMix(s, ws, ws, wst, wm, .{ .gs = wg, .gm = wg, .a_t = wb, .b = wb, .delta_rms_match = true }));
+        try testing.expectError(error.TensorShape, loop_ops.crossUpMixWith(s, ws, wm, wb, wg, wg, .{ .delta_rms_match = true }));
     }
 }
