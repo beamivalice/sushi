@@ -2815,3 +2815,328 @@ test "dsv41 loop early-exit: D97 sealed plans warm with 0 late pipelines, 0 Plan
     try testing.expectEqual(pipelines_sealed, core.pipelines);
     try testing.expect(m.loop.?.earlyExitSummary().exited >= 2);
 }
+
+fn expectPassFixedSole(pf: *const dsv41_store.PassFixed) !void {
+    for (pf.x) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+    for (pf.cpre) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+    if (pf.anchor_x) |a| try testing.expect(try mlx.engine.sole(a));
+    if (pf.anchor_pre) |a| try testing.expect(try mlx.engine.sole(a));
+    if (pf.cd_ref) |a| try testing.expect(try mlx.engine.sole(a));
+    for (pf.topk) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+    for (pf.sel_topk) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+    for (pf.cand_i32) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+    for (pf.sel_cand_i32) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+    for (pf.cand_bool) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+    for (pf.sel_cand_bool) |b| if (b) |a| try testing.expect(try mlx.engine.sole(a));
+}
+
+test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selection match non-fixed bit-for-bit across L=1/L=4, cd_omega=0.15 first/prev, live & folded LoRA, and rollback (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    defer _ = unsetenv("SUSHI_LOOP_LIVE");
+
+    var tiny_cfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const exp_live = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_zc_live", &tiny_cfg, .{
+        .core = .{ 6, 7 },
+        .coda_layers = &.{7},
+        .passes = 3,
+        .lora_rank = 4,
+        .round = .trainer,
+        .seed = 0x3C01,
+    });
+    defer gpa.free(exp_live);
+
+    const exp_fold = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_zc_fold", &tiny_cfg, .{
+        .core = .{ 6, 7 },
+        .coda_layers = &.{7},
+        .passes = 3,
+        .lora_rank = 4,
+        .round = .trainer,
+        .seed = 0x3C02,
+    });
+    defer gpa.free(exp_fold);
+
+    const calib_w = [_]u32{ 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45, 49, 53, 57, 61 };
+    const calib_wins = [_][]const u32{&calib_w};
+    _ = try loop_fold.run(gpa, io, .{
+        .pack_dir = dir,
+        .loop_dir = exp_fold,
+        .calib_windows = &calib_wins,
+        .rate = .{ .n = 80 },
+        .min_rows = 8,
+        .expert_cache_bytes = 64 << 20,
+    }, null);
+
+    const prompt = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31 };
+    const step_tok = [_]u32{13};
+    const verify_ids = [_]u32{ 5, 9, 17, 25 };
+    const next_tok = [_]u32{29};
+    const cache_bytes = 3 * tiny_cfg.layers * try @import("dsv41_stream.zig").expertBytes(&tiny_cfg);
+
+    // Exercise live LoRA + folded trunk, cd_ref .prev + .first with cd_omega=0.15, L=1 solo + L=4 joined + rollback.
+    const cases = [_]struct { exp: []const u8, folded: bool, cd_ref: @import("../loop_spec.zig").CdRef }{
+        .{ .exp = exp_live, .folded = false, .cd_ref = .prev },
+        .{ .exp = exp_live, .folded = false, .cd_ref = .first },
+        .{ .exp = exp_fold, .folded = true, .cd_ref = .prev },
+        .{ .exp = exp_fold, .folded = true, .cd_ref = .first },
+    };
+
+    for (cases) |tc| {
+        var srv = try TinyServed.openWithCache(
+            gpa,
+            .{ .enabled = true, .dir = tc.exp, .depth = 3, .cd_omega = 0.15, .cd_ref = tc.cd_ref },
+            true,
+            true,
+            cache_bytes,
+        );
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expectEqual(tc.folded, m.loop.?.folded_active);
+        const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+        // Install PassFixed during warm so PassFixed's pre-existing `storeFixed` dtypes warm before sealing;
+        // then temporarily clear `m.pass_fixed` for the non-fixed reference run before testing sealed `use_fixed`.
+        try m.makePassFixed(reach);
+        defer m.freePassFixed();
+        const pf = m.pass_fixed.?;
+
+        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+        try dsv41_warm.warmKernelsFor(m, .all);
+        m.serves_rows = true;
+        m.route_spec_rebuilds = std.math.maxInt(u32);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+
+        // Verify Selection.take / put / deinit perform 0 host heap allocations on narrow spans == 1 (both fixed & non-fixed).
+        for ([_]?*dsv41_store.PassFixed{ null, pf }) |pf_case| {
+            m.pass_fixed = pf_case;
+            var sh = try dsv41_weights.Shared.init(gpa, 1);
+            defer sh.deinit(gpa);
+            sh.topk_ratio[0] = 2;
+            const saved_gpa = m.gpa;
+            m.gpa = testing.failing_allocator;
+            defer m.gpa = saved_gpa;
+            var sl = try dsv41_model.Selection.take(m, &sh);
+            defer sl.deinit(m.gpa);
+            try sl.put(m, &sh);
+            try testing.expectEqual(@as(u8, 2), sh.topk_ratio[0]);
+        }
+
+        // 1. Reference outputs with pass_fixed == null (non-fixed path): solo L=1 (think & direct) and joined L=4.
+        m.pass_fixed = null;
+        defer m.pass_fixed = pf;
+        try testing.expect(m.pass_fixed == null);
+        const ref_l1_think = blk: {
+            var req: dsv41_model.Request = .{ .thinking = true };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = true;
+            const ap = m.arm(.prefill);
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            ap.end();
+            _ = mlx.mlx_array_free(p);
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(lg);
+            break :blk try gpa.dupe(f32, try evalSlice(lg));
+        };
+        defer gpa.free(ref_l1_think);
+
+        const ref_l1_direct = blk: {
+            var req: dsv41_model.Request = .{ .thinking = false };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = false;
+            const ap = m.arm(.prefill);
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            ap.end();
+            _ = mlx.mlx_array_free(p);
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(lg);
+            break :blk try gpa.dupe(f32, try evalSlice(lg));
+        };
+        defer gpa.free(ref_l1_direct);
+
+        const ref_l4_joined = blk: {
+            var reqs: [4]dsv41_model.Request = .{
+                .{ .thinking = true },
+                .{ .thinking = false },
+                .{ .thinking = true },
+                .{ .thinking = false },
+            };
+            defer for (&reqs) |*r| r.deinit();
+            for (&reqs) |*r| {
+                const sc = try dsv41_model.enterForward(m, r);
+                defer sc.endForward();
+                m.loop.?.cd_on = r.thinking;
+                const ap = m.arm(.prefill);
+                defer ap.end();
+                const p = try dsv41_model.extend(m, &prompt, .last);
+                _ = mlx.mlx_array_free(p);
+            }
+            const ar = m.arm(.rows);
+            defer ar.end();
+            const segs = [_]dsv41_forward.Seg{
+                .{ .request = &reqs[0], .ids = &step_tok, .loop_cd = true },
+                .{ .request = &reqs[1], .ids = &step_tok, .loop_cd = false },
+                .{ .request = &reqs[2], .ids = &step_tok, .loop_cd = true },
+                .{ .request = &reqs[3], .ids = &step_tok, .loop_cd = false },
+            };
+            const j = try dsv41_forward.extendRows(m, &segs);
+            defer _ = mlx.mlx_array_free(j);
+            break :blk try gpa.dupe(f32, try evalSlice(j));
+        };
+        defer gpa.free(ref_l4_joined);
+
+        const ref_abort = blk: {
+            var req: dsv41_model.Request = .{ .thinking = true };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = true;
+            const ap = m.arm(.prefill);
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            ap.end();
+            _ = mlx.mlx_array_free(p);
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extend(m, &next_tok, .last);
+            defer _ = mlx.mlx_array_free(lg);
+            break :blk try gpa.dupe(f32, try evalSlice(lg));
+        };
+        defer gpa.free(ref_abort);
+
+        // 2. Enable PassFixed (`use_fixed = true`): verify 0.000000 bit-exact parity, sole owners, and 0 late PSOs.
+        m.pass_fixed = pf;
+
+        const was_sealed = core.sealed;
+        core.sealed = true;
+        defer core.sealed = was_sealed;
+        const p_before = core.pipelines;
+
+        // 2a. Solo L=1 thinking & non-thinking under use_fixed.
+        {
+            var req: dsv41_model.Request = .{ .thinking = true };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = true;
+            const ap = m.arm(.prefill);
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            ap.end();
+            _ = mlx.mlx_array_free(p);
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expectEqualSlices(f32, ref_l1_think, try evalSlice(lg));
+        }
+        try expectPassFixedSole(pf);
+
+        {
+            var req: dsv41_model.Request = .{ .thinking = false };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = false;
+            const ap = m.arm(.prefill);
+            const p = try dsv41_model.extend(m, &prompt, .last);
+            ap.end();
+            _ = mlx.mlx_array_free(p);
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expectEqualSlices(f32, ref_l1_direct, try evalSlice(lg));
+        }
+        try expectPassFixedSole(pf);
+
+        // 2b. Joined L=4 mixed thinking_mask under use_fixed (with consecutive 2-step check to exercise slot reuse).
+        {
+            var reqs: [4]dsv41_model.Request = .{
+                .{ .thinking = true },
+                .{ .thinking = false },
+                .{ .thinking = true },
+                .{ .thinking = false },
+            };
+            defer for (&reqs) |*r| r.deinit();
+            for (&reqs) |*r| {
+                const sc = try dsv41_model.enterForward(m, r);
+                defer sc.endForward();
+                m.loop.?.cd_on = r.thinking;
+                const ap = m.arm(.prefill);
+                defer ap.end();
+                const p = try dsv41_model.extend(m, &prompt, .last);
+                _ = mlx.mlx_array_free(p);
+            }
+            const ar = m.arm(.rows);
+            defer ar.end();
+            const segs = [_]dsv41_forward.Seg{
+                .{ .request = &reqs[0], .ids = &step_tok, .loop_cd = true },
+                .{ .request = &reqs[1], .ids = &step_tok, .loop_cd = false },
+                .{ .request = &reqs[2], .ids = &step_tok, .loop_cd = true },
+                .{ .request = &reqs[3], .ids = &step_tok, .loop_cd = false },
+            };
+            const j = try dsv41_forward.extendRows(m, &segs);
+            defer _ = mlx.mlx_array_free(j);
+            const jvals = try evalSlice(j);
+            try testing.expectEqualSlices(f32, ref_l4_joined, jvals);
+            const V = m.cfg.vocab;
+            try testing.expectEqualSlices(f32, ref_l1_think, jvals[0..V]);
+            try testing.expectEqualSlices(f32, ref_l1_direct, jvals[V .. 2 * V]);
+            try testing.expectEqualSlices(f32, ref_l1_think, jvals[2 * V .. 3 * V]);
+            try testing.expectEqualSlices(f32, ref_l1_direct, jvals[3 * V .. 4 * V]);
+        }
+        try expectPassFixedSole(pf);
+
+        // 2c. Grouped verify + abortVerifyReq rollback under use_fixed -> bit-exact ref_abort!
+        {
+            var req: dsv41_model.Request = .{ .thinking = true };
+            defer req.deinit();
+            {
+                const sc = try dsv41_model.enterForward(m, &req);
+                defer sc.endForward();
+                m.loop.?.cd_on = true;
+                const ap = m.arm(.prefill);
+                defer ap.end();
+                const p = try dsv41_model.extend(m, &prompt, .last);
+                _ = mlx.mlx_array_free(p);
+            }
+            try dsv41_forward.beginVerifyReq(m, &req, verify_ids.len);
+            {
+                const ar = m.arm(.rows);
+                defer ar.end();
+                const j = try dsv41_forward.extendRows(m, &.{.{ .request = &req, .ids = &verify_ids, .loop_cd = true }});
+                _ = mlx.mlx_array_free(j);
+            }
+            try expectPassFixedSole(pf);
+            dsv41_forward.abortVerifyReq(m, &req);
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = true;
+            const as = m.arm(.step);
+            defer as.end();
+            const lg = try dsv41_model.extend(m, &next_tok, .last);
+            defer _ = mlx.mlx_array_free(lg);
+            try testing.expectEqualSlices(f32, ref_abort, try evalSlice(lg));
+        }
+        try expectPassFixedSole(pf);
+
+        // Zero late Metal pipeline compilations across all use_fixed zero-copy forwards!
+        try testing.expectEqual(p_before, core.pipelines);
+    }
+}

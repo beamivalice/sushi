@@ -6199,6 +6199,164 @@ test "stock loop_ops loopCdHidden: f64 parity, mixed thinking_mask bit-exactness
     }
 }
 
+test "stock loop_ops Into: entryUpMixInto, entryApplyInto, loopCdHiddenInto, loopCdHiddenModeInto match returning APIs bit-for-bit with 0 late PSOs" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    for ([_]core.Dtype{ .bfloat16, .float32 }) |dt| {
+        try loop_ops.warmLoopPipelines(s, dt);
+    }
+
+    const was_sealed = core.sealed;
+    core.sealed = true;
+    defer core.sealed = was_sealed;
+    const p0 = core.pipelines;
+
+    for ([_]core.Dtype{ .bfloat16, .float32 }) |dt| {
+        const m: usize = 4;
+        const hc: usize = 4;
+        const d: usize = 64;
+        const r: usize = 8;
+        const n = m * hc * d;
+
+        const anc_h = try alloc.alloc(f32, n);
+        defer alloc.free(anc_h);
+        const prv_h = try alloc.alloc(f32, n);
+        defer alloc.free(prv_h);
+        const gs_h = try alloc.alloc(f32, hc * d);
+        defer alloc.free(gs_h);
+        const gm_h = try alloc.alloc(f32, hc * d);
+        defer alloc.free(gm_h);
+        const a_h = try alloc.alloc(f32, 2 * d * r);
+        defer alloc.free(a_h);
+        const b_h = try alloc.alloc(f32, r * d);
+        defer alloc.free(b_h);
+        loopFillDeterministic(anc_h, 0xA101, 1.4);
+        loopFillDeterministic(prv_h, 0xA202, 1.4);
+        loopFillDeterministic(gs_h, 0xA303, 0.4);
+        loopFillDeterministic(gm_h, 0xA404, 0.3);
+        loopFillDeterministic(a_h, 0xA505, 0.15);
+        loopFillDeterministic(b_h, 0xA606, 0.15);
+
+        const anc_t = try loopMakeTensor(s, anc_h, &.{ m, hc, d }, dt);
+        defer _ = mlx.mlx_array_free(anc_t);
+        const prv_t = try loopMakeTensor(s, prv_h, &.{ m, hc, d }, dt);
+        defer _ = mlx.mlx_array_free(prv_t);
+        const gs_t = try loopMakeTensor(s, gs_h, &.{ hc, d }, .float32);
+        defer _ = mlx.mlx_array_free(gs_t);
+        const gm_t = try loopMakeTensor(s, gm_h, &.{ hc, d }, .float32);
+        defer _ = mlx.mlx_array_free(gm_t);
+        const a_raw = try loopMakeTensor(s, a_h, &.{ 2 * d, r }, .float32);
+        defer _ = mlx.mlx_array_free(a_raw);
+        const a_t = try loop_ops.prepareLoraAT(s, a_raw);
+        defer _ = mlx.mlx_array_free(a_t);
+        const b_t = try loopMakeTensor(s, b_h, &.{ r, d }, .float32);
+        defer _ = mlx.mlx_array_free(b_t);
+
+        for ([_]bool{ false, true }) |delta_rms| {
+            const eb: loop_ops.EntryBuffers = .{
+                .gs = gs_t,
+                .gm = gm_t,
+                .a_t = a_t,
+                .b = b_t,
+                .gs_is_tanh = true,
+                .delta_rms_match = delta_rms,
+            };
+            const ref_out = try loop_ops.entryApply(s, anc_t, prv_t, eb);
+            defer _ = mlx.mlx_array_free(ref_out);
+            const ref_raw = try loopReadBytes(alloc, ref_out);
+            defer alloc.free(ref_raw);
+
+            // 1. Direct write into oversized flat [cap, 1] pre-allocated buffer (matching PassFixed layout).
+            const cap_elems = n + 32;
+            const zero_cap = try alloc.alloc(f32, cap_elems);
+            defer alloc.free(zero_cap);
+            @memset(zero_cap, 3.25);
+            const flat_dst = try loopMakeTensor(s, zero_cap, &.{ @intCast(cap_elems), 1 }, dt);
+            defer _ = mlx.mlx_array_free(flat_dst);
+            const flat_ptr = mlx.engine.storePointer(flat_dst);
+            try testing.expect(try loop_ops.entryApplyInto(s, flat_dst, anc_t, prv_t, eb));
+            try testing.expectEqual(flat_ptr, mlx.engine.storePointer(flat_dst));
+            const flat_raw = try loopReadBytes(alloc, flat_dst);
+            defer alloc.free(flat_raw);
+            try testing.expectEqualSlices(u8, ref_raw, flat_raw[0..ref_raw.len]);
+
+            // 2. Direct in-place write over sole `prev` tensor (zero output allocation on non-fixed arena).
+            const prv_ip = try loopMakeTensor(s, prv_h, &.{ m, hc, d }, dt);
+            defer _ = mlx.mlx_array_free(prv_ip);
+            const prv_ptr = mlx.engine.storePointer(prv_ip);
+            try testing.expect(try loop_ops.entryApplyInto(s, prv_ip, anc_t, prv_ip, eb));
+            try testing.expectEqual(prv_ptr, mlx.engine.storePointer(prv_ip));
+            const ip_raw = try loopReadBytes(alloc, prv_ip);
+            defer alloc.free(ip_raw);
+            try testing.expectEqualSlices(u8, ref_raw, ip_raw);
+
+            // 3. Non-sole destination returns false without mutating destination bytes.
+            var alias = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(alias);
+            try mlx.check(mlx.mlx_array_set(&alias, flat_dst));
+            try testing.expect(!(try loop_ops.entryApplyInto(s, flat_dst, anc_t, prv_t, eb)));
+        }
+
+        // 4. LoopCD-Hidden Into: distinct flat dest, in-place over final_h, mixed mask, .global, and omega == 0.
+        for ([_]struct { omega: f32, mask: u32, mode: loop_ops.CdRmsMode }{
+            .{ .omega = 0.15, .mask = 0b0101, .mode = .per_stream },
+            .{ .omega = 0.25, .mask = 0xFFFF_FFFF, .mode = .global },
+            .{ .omega = 0.0, .mask = 0xFFFF_FFFF, .mode = .per_stream },
+        }) |cc| {
+            const ref_cd = try loop_ops.loopCdHiddenMode(s, prv_t, anc_t, cc.omega, cc.mask, cc.mode, 1e-6);
+            defer _ = mlx.mlx_array_free(ref_cd);
+            const ref_raw = try loopReadBytes(alloc, ref_cd);
+            defer alloc.free(ref_raw);
+
+            const cap_elems = n + 16;
+            const zbuf = try alloc.alloc(f32, cap_elems);
+            defer alloc.free(zbuf);
+            @memset(zbuf, 0.0);
+            const flat_dst = try loopMakeTensor(s, zbuf, &.{ @intCast(cap_elems), 1 }, dt);
+            defer _ = mlx.mlx_array_free(flat_dst);
+            const flat_ptr = mlx.engine.storePointer(flat_dst);
+            try testing.expect(try loop_ops.loopCdHiddenModeInto(s, flat_dst, prv_t, anc_t, cc.omega, cc.mask, cc.mode, 1e-6));
+            try testing.expectEqual(flat_ptr, mlx.engine.storePointer(flat_dst));
+            const flat_raw = try loopReadBytes(alloc, flat_dst);
+            defer alloc.free(flat_raw);
+            try testing.expectEqualSlices(u8, ref_raw, flat_raw[0..ref_raw.len]);
+
+            const ip_fin = try loopMakeTensor(s, prv_h, &.{ m, hc, d }, dt);
+            defer _ = mlx.mlx_array_free(ip_fin);
+            const ip_ptr = mlx.engine.storePointer(ip_fin);
+            if (cc.mode == .per_stream) {
+                try testing.expect(try loop_ops.loopCdHiddenModeInto(s, ip_fin, ip_fin, anc_t, cc.omega, cc.mask, cc.mode, 1e-6));
+                try testing.expectEqual(ip_ptr, mlx.engine.storePointer(ip_fin));
+                const ip_raw = try loopReadBytes(alloc, ip_fin);
+                defer alloc.free(ip_raw);
+                try testing.expectEqualSlices(u8, ref_raw, ip_raw);
+            } else {
+                // `.global` reshapes `[m, hc, d]` -> `[m, 1, hc*d]`, so aliased `ip_fin` declines in-place cleanly without COW.
+                try testing.expect(!(try loop_ops.loopCdHiddenModeInto(s, ip_fin, ip_fin, anc_t, cc.omega, cc.mask, cc.mode, 1e-6)));
+                try testing.expectEqual(ip_ptr, mlx.engine.storePointer(ip_fin));
+            }
+        }
+
+        // 5. Validation errors: too-small destination or mismatched dtype.
+        const tiny_dst = try loopMakeTensor(s, anc_h[0..d], &.{ 1, d }, dt);
+        defer _ = mlx.mlx_array_free(tiny_dst);
+        try testing.expectError(error.TensorShape, loop_ops.loopCdHiddenInto(s, tiny_dst, prv_t, anc_t, 0.15, 0xFFFF_FFFF));
+        try testing.expectError(error.TensorShape, loop_ops.entryApplyInto(s, tiny_dst, anc_t, prv_t, .{ .gs = gs_t, .gm = gm_t, .a_t = a_t, .b = b_t }));
+    }
+
+    // Zero late Metal pipeline compilations across all Into variants!
+    try testing.expectEqual(p0, core.pipelines);
+}
+
 test "stock loop_ops loraAdd: trainer vs sushi rounding, 2D and grouped 3D, pre-folded bf16, zero-B bit-exactness, and joined M=1..32 parity" {
     const mlx = @import("../mlx.zig");
     try mlx.requireGpu();

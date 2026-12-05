@@ -1295,6 +1295,72 @@ pub fn adoptFixedStream(pf: *store_mod.PassFixed, x_turn: *u1, cpre_turn: *u1, x
     cpre_turn.* = nc_slot;
 }
 
+/// Applies workspace entry `e` transitioning `x.*` for core pass `q > 0`:
+/// - `e.zero`: re-aliases `anchor_x` with 0 GPU copies.
+/// - `pf_opt != null`: writes `entryApplyInto` directly into the next sole `pf.x[x_turn ^ 1]` fixed slot
+///   with 0 intermediate output allocation and 0 `storeFixed` copy (falling back cleanly if ineligible).
+/// - `pf_opt == null`: writes `entryApplyInto` in-place over sole `x.*` when eligible, else fresh `entryApply`.
+pub fn applyEntryStream(pf_opt: ?*store_mod.PassFixed, x_turn: *u1, x: *A, anchor_x: A, e: EntryW, s: S, s_state: S) !void {
+    if (e.zero) {
+        freeHandle(x);
+        x.* = handle(anchor_x);
+        return;
+    }
+    if (pf_opt) |pf| {
+        const nxt = x_turn.* ^ 1;
+        if (pf.x[nxt]) |dst| {
+            if (try loop_ops.entryApplyInto(s, dst, anchor_x, x.*, e.bufs)) {
+                const fx = try store_mod.viewFixed(dst, mlx.getShape(anchor_x), s_state);
+                freeHandle(x);
+                x.* = fx;
+                x_turn.* = nxt;
+                return;
+            }
+        }
+        const next_x = try loop_ops.entryApply(s, anchor_x, x.*, e.bufs);
+        defer _ = mlx.mlx_array_free(next_x);
+        const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
+        freeHandle(x);
+        x.* = fx;
+        x_turn.* = nxt;
+        return;
+    }
+    if (try loop_ops.entryApplyInto(s, x.*, anchor_x, x.*, e.bufs)) return;
+    const next_x = try loop_ops.entryApply(s, anchor_x, x.*, e.bufs);
+    freeHandle(x);
+    x.* = next_x;
+}
+
+/// Applies LoopCD-Hidden to `x.*` against `cd_ref`:
+/// - `pf_opt != null`: writes `loopCdHiddenInto` directly into the next sole `pf.x[x_turn ^ 1]` fixed slot
+///   with 0 intermediate output allocation and 0 `storeFixed` copy (falling back cleanly if ineligible).
+/// - `pf_opt == null`: writes `loopCdHiddenInto` in-place over sole `x.*` when eligible, else fresh `loopCdHidden`.
+pub fn applyLoopCdStream(pf_opt: ?*store_mod.PassFixed, x_turn: *u1, x: *A, cd_ref: A, omega: f32, thinking_mask: u32, s: S, s_state: S) !void {
+    if (pf_opt) |pf| {
+        const nxt = x_turn.* ^ 1;
+        if (pf.x[nxt]) |dst| {
+            if (try loop_ops.loopCdHiddenInto(s, dst, x.*, cd_ref, omega, thinking_mask)) {
+                const fx = try store_mod.viewFixed(dst, mlx.getShape(x.*), s_state);
+                freeHandle(x);
+                x.* = fx;
+                x_turn.* = nxt;
+                return;
+            }
+        }
+        const next_x = try loop_ops.loopCdHidden(s, x.*, cd_ref, omega, thinking_mask);
+        defer _ = mlx.mlx_array_free(next_x);
+        const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
+        freeHandle(x);
+        x.* = fx;
+        x_turn.* = nxt;
+        return;
+    }
+    if (try loop_ops.loopCdHiddenInto(s, x.*, x.*, cd_ref, omega, thinking_mask)) return;
+    const next_x = try loop_ops.loopCdHidden(s, x.*, cd_ref, omega, thinking_mask);
+    freeHandle(x);
+    x.* = next_x;
+}
+
 pub fn adoptFixedUnresolved(pass_fixed: ?*store_mod.PassFixed, turn: *u1, u: *Unresolved, s: S) !void {
     const pf = pass_fixed orelse return;
     const slot = &pf.unres[turn.*];

@@ -2511,13 +2511,61 @@ pub fn visitOf(m: *const Model, q: usize, li: usize) usize {
 
 /// The selection the index sources hand down (`Shared.topk` / `Shared.cand`), saved at the core anchor
 /// so every core pass re-reads the exact anchor selection (and clears unpacked KV caches on restore).
+/// Uses inline `[1]A`/`[1]u8` storage for the narrow `spans <= 1` hot path (zero host heap allocations)
+/// and swaps `PassFixed` backing slots in `take` so both `take` and `put` perform zero GPU copies even
+/// when core layers include `index_sources` that overwrite `sh.topk[0]`.
 pub const Selection = struct {
-    topk: []A,
-    ratio: []u8,
-    cand: []A,
-    fixed: bool = false,
+    topk_inline: [1]A = .{none},
+    cand_inline: [1]A = .{none},
+    ratio_inline: [1]u8 = .{0},
+    topk_heap: []A = &.{},
+    cand_heap: []A = &.{},
+    ratio_heap: []u8 = &.{},
+    len: usize = 0,
+
+    fn topkSlice(self: *const Selection) []const A {
+        return if (self.len <= 1) self.topk_inline[0..self.len] else self.topk_heap;
+    }
+
+    fn candSlice(self: *const Selection) []const A {
+        return if (self.len <= 1) self.cand_inline[0..self.len] else self.cand_heap;
+    }
+
+    fn ratioSlice(self: *const Selection) []const u8 {
+        return if (self.len <= 1) self.ratio_inline[0..self.len] else self.ratio_heap;
+    }
 
     pub fn take(m: *const Model, sh: *const Shared) !Selection {
+        if (sh.topk.len <= 1 and sh.cand.len == sh.topk.len and sh.topk_ratio.len == sh.topk.len) {
+            var sel: Selection = .{ .len = sh.topk.len };
+            if (sh.topk.len == 0) return sel;
+            errdefer sel.deinit(m.gpa);
+            sel.ratio_inline[0] = sh.topk_ratio[0];
+            if (m.activePassFixed()) |pf| if (sh.slot < store_mod.max_joined_slots) {
+                const s = stateStream(m);
+                const slot = sh.slot;
+                if (sh.topk[0].ctx != null) {
+                    sel.topk_inline[0] = if (pf.sel_topk[slot] != null)
+                        try store_mod.pinFixedSlot(&pf.topk[slot], &pf.sel_topk[slot], sh.topk[0], pf.topk_cap, s)
+                    else
+                        w_mod.handle(sh.topk[0]);
+                }
+                if (sh.cand[0].ctx != null) {
+                    const cdt = mlx.mlx_array_dtype(sh.cand[0]);
+                    if (cdt == .int32 and pf.sel_cand_i32[slot] != null) {
+                        sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_i32[slot], &pf.sel_cand_i32[slot], sh.cand[0], pf.cand_i32_cap, s);
+                    } else if (cdt == .bool_ and pf.sel_cand_bool[slot] != null) {
+                        sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_bool[slot], &pf.sel_cand_bool[slot], sh.cand[0], pf.cand_bool_cap, s);
+                    } else {
+                        sel.cand_inline[0] = w_mod.handle(sh.cand[0]);
+                    }
+                }
+                return sel;
+            };
+            sel.topk_inline[0] = w_mod.handle(sh.topk[0]);
+            sel.cand_inline[0] = w_mod.handle(sh.cand[0]);
+            return sel;
+        }
         const gpa = m.gpa;
         const t = try gpa.alloc(A, sh.topk.len);
         errdefer gpa.free(t);
@@ -2525,85 +2573,51 @@ pub const Selection = struct {
         errdefer gpa.free(r);
         const cd = try gpa.alloc(A, sh.cand.len);
         errdefer gpa.free(cd);
-        @memset(t, none);
-        @memset(cd, none);
-        if (m.activePassFixed()) |pf| if (sh.topk.len == 1 and sh.slot < store_mod.max_joined_slots) {
-            const s = stateStream(m);
-            const slot = sh.slot;
-            if (sh.topk[0].ctx != null and pf.sel_topk[slot] != null) {
-                t[0] = try store_mod.storeFixed(&pf.sel_topk[slot], sh.topk[0], pf.topk_cap, s);
-            } else {
-                t[0] = w_mod.handle(sh.topk[0]);
-            }
-            if (sh.cand[0].ctx != null) {
-                if (mlx.mlx_array_dtype(sh.cand[0]) == .int32 and pf.sel_cand_i32[slot] != null) {
-                    cd[0] = try store_mod.storeFixed(&pf.sel_cand_i32[slot], sh.cand[0], pf.cand_i32_cap, s);
-                } else if (mlx.mlx_array_dtype(sh.cand[0]) == .bool_ and pf.sel_cand_bool[slot] != null) {
-                    cd[0] = try store_mod.storeFixed(&pf.sel_cand_bool[slot], sh.cand[0], pf.cand_bool_cap, s);
-                } else {
-                    cd[0] = w_mod.handle(sh.cand[0]);
-                }
-            }
-            return .{ .topk = t, .ratio = r, .cand = cd, .fixed = true };
-        };
         for (sh.topk, t) |x, *o| o.* = w_mod.handle(x);
         for (sh.cand, cd) |x, *o| o.* = w_mod.handle(x);
-        return .{ .topk = t, .ratio = r, .cand = cd, .fixed = false };
+        return .{ .topk_heap = t, .ratio_heap = r, .cand_heap = cd, .len = sh.topk.len };
     }
 
     pub fn put(self: *const Selection, m: *const Model, sh: *Shared) !void {
-        if (self.fixed) if (m.activePassFixed()) |pf| if (sh.topk.len == 1 and sh.slot < store_mod.max_joined_slots) {
-            const s = stateStream(m);
-            const slot = sh.slot;
-            if (sh.topk[0].ctx != null) {
-                _ = mlx.mlx_array_free(sh.topk[0]);
-                sh.topk[0] = none;
-            }
-            if (self.topk[0].ctx != null) {
-                sh.topk[0] = if (pf.topk[slot] != null)
-                    try store_mod.storeFixed(&pf.topk[slot], self.topk[0], pf.topk_cap, s)
-                else
-                    w_mod.handle(self.topk[0]);
-            }
-            if (sh.cand[0].ctx != null) {
-                _ = mlx.mlx_array_free(sh.cand[0]);
-                sh.cand[0] = none;
-            }
-            if (self.cand[0].ctx != null) {
-                if (mlx.mlx_array_dtype(self.cand[0]) == .int32 and pf.cand_i32[slot] != null) {
-                    sh.cand[0] = try store_mod.storeFixed(&pf.cand_i32[slot], self.cand[0], pf.cand_i32_cap, s);
-                } else if (mlx.mlx_array_dtype(self.cand[0]) == .bool_ and pf.cand_bool[slot] != null) {
-                    sh.cand[0] = try store_mod.storeFixed(&pf.cand_bool[slot], self.cand[0], pf.cand_bool_cap, s);
-                } else {
-                    sh.cand[0] = w_mod.handle(self.cand[0]);
-                }
-            }
-            @memcpy(sh.topk_ratio, self.ratio);
-            sh.clearUnpackedAll();
-            return;
-        };
-        for (sh.topk, self.topk) |*x, a| {
+        _ = m;
+        // On the narrow `PassFixed` path, `take` already pinned the anchor selection into `pf.sel_*` (swapping
+        // a fresh sole owner into `pf.topk[slot]`/`pf.cand_*[slot]`). Re-aliasing `sh` to the immutable pinned
+        // view frees any prior pass's view of `pf.topk[slot]` (leaving it sole for core `index_source` writes)
+        // with zero GPU copies.
+        for (sh.topk, self.topkSlice()) |*x, a| {
             if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
             x.* = w_mod.handle(a);
         }
-        for (sh.cand, self.cand) |*x, a| {
+        for (sh.cand, self.candSlice()) |*x, a| {
             if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
             x.* = w_mod.handle(a);
         }
-        @memcpy(sh.topk_ratio, self.ratio);
+        @memcpy(sh.topk_ratio, self.ratioSlice());
         sh.clearUnpackedAll();
     }
 
     pub fn deinit(self: *Selection, gpa: std.mem.Allocator) void {
-        for (self.topk) |a| if (a.ctx != null) {
+        if (self.len <= 1) {
+            if (self.len == 1) {
+                w_mod.freeHandle(&self.topk_inline[0]);
+                w_mod.freeHandle(&self.cand_inline[0]);
+            }
+            self.len = 0;
+            return;
+        }
+        for (self.topk_heap) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
-        for (self.cand) |a| if (a.ctx != null) {
+        for (self.cand_heap) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
-        gpa.free(self.topk);
-        gpa.free(self.ratio);
-        gpa.free(self.cand);
+        gpa.free(self.topk_heap);
+        gpa.free(self.ratio_heap);
+        gpa.free(self.cand_heap);
+        self.topk_heap = &.{};
+        self.ratio_heap = &.{};
+        self.cand_heap = &.{};
+        self.len = 0;
     }
 };
 
@@ -2642,6 +2656,7 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     defer if (sel) |*sl| sl.deinit(m.gpa);
 
     const use_fixed = m.activePassFixed() != null and p.ids.len <= NARROW_ROWS;
+    const pf_opt: ?*store_mod.PassFixed = if (use_fixed) m.pass_fixed else null;
     const s_state = stateStream(m);
     const cd_at = lp.cdPass();
     const early_exit_eligible = lp.earlyExitActive() and !tp.on() and p.ids.len >= 1 and p.ids.len <= loop_mod.early_exit_max_rows;
@@ -2649,10 +2664,9 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     for (0..lp.depth) |q| {
         if (q == 0 and lp.depth > 1) {
             _ = try settleLast(m, p);
-            if (use_fixed) {
-                const pf = m.pass_fixed.?;
-                anchor_x = try store_mod.storeFixed(&pf.anchor_x, p.x, pf.x_cap, s_state);
-                anchor_pre = try store_mod.storeFixed(&pf.anchor_pre, p.cpre, pf.cpre_cap, s_state);
+            if (pf_opt) |pf| {
+                anchor_x = try store_mod.pinFixedSlot(&pf.x[p.x_turn], &pf.anchor_x, p.x, pf.x_cap, s_state);
+                anchor_pre = try store_mod.pinFixedSlot(&pf.cpre[p.cpre_turn], &pf.anchor_pre, p.cpre, pf.cpre_cap, s_state);
             } else {
                 anchor_x = w_mod.handle(p.x);
                 anchor_pre = w_mod.handle(p.cpre);
@@ -2660,15 +2674,11 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             sel = try Selection.take(m, &p.sh);
         } else if (q > 0) {
             const e = lp.entries[lp.meta.entryOf(q) - 1];
-            const next_x = if (e.zero) w_mod.handle(anchor_x) else try loop_ops.entryApply(m.s, anchor_x, p.x, e.bufs);
-            if (use_fixed) {
-                try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, next_x, w_mod.handle(anchor_pre), s_state);
-            } else {
-                w_mod.freeHandle(&p.x);
-                p.x = next_x;
-                w_mod.freeHandle(&p.cpre);
-                p.cpre = w_mod.handle(anchor_pre);
-            }
+            try w_mod.applyEntryStream(pf_opt, &p.x_turn, &p.x, anchor_x, e, m.s, s_state);
+            // `anchor_pre` is immutable across core passes (`pf.anchor_pre` on `use_fixed`); re-aliasing avoids
+            // copying `cpre` on every pass while leaving both `pf.cpre[0..1]` sole for layer `cs`.
+            w_mod.freeHandle(&p.cpre);
+            p.cpre = w_mod.handle(anchor_pre);
             try sel.?.put(m, &p.sh);
         }
         p.loop_q = q;
@@ -2699,8 +2709,8 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         }
         if (cd_at) |at| if (at == q) {
             w_mod.freeHandle(&cd_ref);
-            cd_ref = if (use_fixed)
-                try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, p.x, m.pass_fixed.?.x_cap, s_state)
+            cd_ref = if (pf_opt) |pf|
+                try store_mod.pinFixedSlot(&pf.x[p.x_turn], &pf.cd_ref, p.x, pf.x_cap, s_state)
             else
                 w_mod.handle(p.x);
         };
@@ -2717,19 +2727,17 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     if (early_exit_eligible) recordEarlyExitStep(lp, early_exited);
 
     if (cd_ref.ctx != null) {
-        const next_x = try loop_ops.loopCdHidden(m.s, p.x, cd_ref, lp.cd_omega, 0xFFFF_FFFF);
-        if (use_fixed) {
-            defer _ = mlx.mlx_array_free(next_x);
-            const pf = m.pass_fixed.?;
-            const nxt = p.x_turn ^ 1;
-            const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
-            w_mod.freeHandle(&p.x);
-            p.x = fx;
-            p.x_turn = nxt;
-        } else {
-            w_mod.freeHandle(&p.x);
-            p.x = next_x;
-        }
+        try w_mod.applyLoopCdStream(pf_opt, &p.x_turn, &p.x, cd_ref, lp.cd_omega, 0xFFFF_FFFF, m.s, s_state);
+    }
+
+    // Release loop anchor/CD/selection/early-exit pins before coda so all fixed loop slots return to sole immediately.
+    w_mod.freeHandle(&anchor_x);
+    w_mod.freeHandle(&anchor_pre);
+    w_mod.freeHandle(&cd_ref);
+    w_mod.freeHandle(&prev_pass_x);
+    if (sel) |*sl| {
+        sl.deinit(m.gpa);
+        sel = null;
     }
 
     p.loop_q = 0;

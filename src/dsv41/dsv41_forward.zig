@@ -15,7 +15,6 @@ const exl3 = @import("sushi_exl3");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
 const loop_mod = @import("dsv41_loop.zig");
-const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
 const w_mod = @import("dsv41_weights.zig");
@@ -406,6 +405,7 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     defer for (sels[0..sels_n]) |*sl| sl.deinit(m.gpa);
 
     const use_fixed = total_rows <= JOINED_NARROW_ROWS and m.activePassFixed() != null;
+    const pf_opt: ?*store_mod.PassFixed = if (use_fixed) m.pass_fixed else null;
     const s_state = dsv41_model.stateStream(m);
     const early_exit_eligible = lp.earlyExitActive() and !tp.on() and total_rows >= 1 and total_rows <= loop_mod.early_exit_max_rows;
     var early_exited = false;
@@ -413,10 +413,9 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     for (0..lp.depth) |q| {
         if (q == 0 and lp.depth > 1) {
             _ = try settleLastRows(m, rows);
-            if (use_fixed) {
-                const pf = m.pass_fixed.?;
-                anchor_x = try store_mod.storeFixed(&pf.anchor_x, rows.x, pf.x_cap, s_state);
-                anchor_pre = try store_mod.storeFixed(&pf.anchor_pre, rows.pre, pf.cpre_cap, s_state);
+            if (pf_opt) |pf| {
+                anchor_x = try store_mod.pinFixedSlot(&pf.x[rows.x_turn], &pf.anchor_x, rows.x, pf.x_cap, s_state);
+                anchor_pre = try store_mod.pinFixedSlot(&pf.cpre[rows.cpre_turn], &pf.anchor_pre, rows.pre, pf.cpre_cap, s_state);
             } else {
                 anchor_x = w_mod.handle(rows.x);
                 anchor_pre = w_mod.handle(rows.pre);
@@ -427,15 +426,11 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
             }
         } else if (q > 0) {
             const e = lp.entries[lp.meta.entryOf(q) - 1];
-            const next_x = if (e.zero) w_mod.handle(anchor_x) else try loop_ops.entryApply(m.s, anchor_x, rows.x, e.bufs);
-            if (use_fixed) {
-                try w_mod.adoptFixedStream(m.pass_fixed.?, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, next_x, w_mod.handle(anchor_pre), s_state);
-            } else {
-                w_mod.freeHandle(&rows.x);
-                rows.x = next_x;
-                w_mod.freeHandle(&rows.pre);
-                rows.pre = w_mod.handle(anchor_pre);
-            }
+            try w_mod.applyEntryStream(pf_opt, &rows.x_turn, &rows.x, anchor_x, e, m.s, s_state);
+            // `anchor_pre` is immutable across core passes (`pf.anchor_pre` on `use_fixed`); re-aliasing avoids
+            // copying `cpre` on every pass while leaving both `pf.cpre[0..1]` sole for layer `cs`.
+            w_mod.freeHandle(&rows.pre);
+            rows.pre = w_mod.handle(anchor_pre);
             for (ps, sels[0..sels_n]) |*p, *sl| try sl.put(m, &p.sh);
         }
         rows.loop_q = q;
@@ -466,8 +461,8 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
         }
         if (cd_at) |at| if (at == q) {
             w_mod.freeHandle(&cd_ref);
-            cd_ref = if (use_fixed)
-                try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, rows.x, m.pass_fixed.?.x_cap, s_state)
+            cd_ref = if (pf_opt) |pf|
+                try store_mod.pinFixedSlot(&pf.x[rows.x_turn], &pf.cd_ref, rows.x, pf.x_cap, s_state)
             else
                 w_mod.handle(rows.x);
         };
@@ -484,20 +479,16 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     if (early_exit_eligible) dsv41_model.recordEarlyExitStep(lp, early_exited);
 
     if (cd_ref.ctx != null) {
-        const next_x = try loop_ops.loopCdHidden(m.s, rows.x, cd_ref, lp.cd_omega, thinking_mask);
-        if (use_fixed) {
-            defer _ = mlx.mlx_array_free(next_x);
-            const pf = m.pass_fixed.?;
-            const nxt = rows.x_turn ^ 1;
-            const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
-            w_mod.freeHandle(&rows.x);
-            rows.x = fx;
-            rows.x_turn = nxt;
-        } else {
-            w_mod.freeHandle(&rows.x);
-            rows.x = next_x;
-        }
+        try w_mod.applyLoopCdStream(pf_opt, &rows.x_turn, &rows.x, cd_ref, lp.cd_omega, thinking_mask, m.s, s_state);
     }
+
+    // Release loop anchor/CD/selection/early-exit pins before coda so all fixed loop slots return to sole immediately.
+    w_mod.freeHandle(&anchor_x);
+    w_mod.freeHandle(&anchor_pre);
+    w_mod.freeHandle(&cd_ref);
+    w_mod.freeHandle(&prev_pass_x);
+    for (sels[0..sels_n]) |*sl| sl.deinit(m.gpa);
+    sels_n = 0;
 
     rows.loop_q = 0;
     m.loop_pass = 0;
