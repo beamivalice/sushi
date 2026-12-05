@@ -492,11 +492,24 @@ test "mixed joined ablation projects only the selected row and preserves comb tr
     const rows = try proj.write(&sc, emb, null);
     for (expected, try scopes.hostF32(rows)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
     const x = [8]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
-    const y = [8]f32{ 3, 0, 0, 2, -1, 2, 4, 5 };
+    const y = [4]f32{ 3, -1, 4, 5 };
+    const post = [4]f32{ 0.5, 1.5, 0.75, 1.25 };
     const comb = [8]f32{ 1, 0, 0, 1, 0.25, 0.75, 0.5, 0.5 };
-    var expanded = y;
-    abl.projectExpanded(expanded[4..], x[4..], comb[4..], 1, 2, 2, a.direction, a.strength);
-    const shape = &[_]c_int{ 2, 2, 2 };
-    const out = try proj.expanded(&sc, try sc.floats(&x, shape), try sc.floats(&y, shape), try sc.floats(&comb, shape), null);
-    for (expanded, try scopes.hostF32(out)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
+    var y_ablated = y;
+    abl.project(y_ablated[2..], a.direction, a.strength);
+    const yp = try proj.write(&sc, try sc.floats(&y, &.{ 2, 2 }), null);
+    const x_arr = try sc.floats(&x, &.{ 2, 2, 2 });
+    const post_arr = try sc.floats(&post, &.{ 2, 2 });
+    const comb_arr = try sc.floats(&comb, &.{ 2, 2, 2 });
+    const out = try W.hcExpand(&sc, false, x_arr, yp, post_arr, comb_arr);
+    const want_out = try W.hcExpand(&sc, false, x_arr, try sc.floats(&y_ablated, &.{ 2, 2 }), post_arr, comb_arr);
+    for (try scopes.hostF32(want_out), try scopes.hostF32(out)) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
+    // Defensive bounds checks on projection shape & span invariants.
+    const bad_dir: abl.Active = .{ .direction = &.{ 1, 0, 0 }, .strength = 0.5, .hash = 8, .profile_idx = 0 };
+    try std.testing.expectError(error.Dsv41ProjectionShape, proj.project(&sc, emb, bad_dir));
+    proj.spans = &.{.{ .active = a, .rows = 1 }};
+    try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
+    var too_many: [@import("dsv41_store.zig").max_joined_slots + 1]proj.Span = @splat(.{ .active = null, .rows = 0 });
+    proj.spans = &too_many;
+    try std.testing.expectError(error.Dsv41ProjectionShape, proj.write(&sc, emb, null));
 }

@@ -226,14 +226,18 @@ pub fn serve(
     // Uninstalled AFTER `stopServing` and `scheduler.deinit` finish so active connections and the
     // inference thread never observe zeroed arch hooks (and skipped when `!drained`, like `deinit`).
     defer if (drained and arch_hooks_installed) arch_serve.uninstall();
+    const adaptive_cfg = @import("adaptive_config.zig");
     const adaptive_rt = try allocator.create(adaptive.Runtime);
+    adaptive_rt.config = adaptive_cfg.Config.load(allocator, io, adaptive_cfg.paths, server_state.g_api_key);
+    adaptive_cfg.active_profiles.store(if (adaptive_rt.config.profiles) |*p| p else null, .release);
     var adaptive_started = false;
     defer if (drained) {
+        adaptive_cfg.active_profiles.store(null, .release);
         if (adaptive_started) {
             adaptive.current = null;
             adaptive_rt.manager.deinit(io);
-            adaptive_rt.config.deinit();
         }
+        adaptive_rt.config.deinit();
         allocator.destroy(adaptive_rt);
     };
     var scheduler = scheduler_mod.Scheduler.init(
@@ -250,8 +254,7 @@ pub fn serve(
     defer server_state.global_scheduler = null;
     server_state.global_registry = scheduler.registry;
     defer server_state.global_registry = null;
-    const adaptive_cfg = @import("adaptive_config.zig");
-    adaptive_rt.init(scheduler, adaptive_cfg.Config.load(allocator, io, adaptive_cfg.paths, server_state.g_api_key));
+    adaptive_rt.initServices(scheduler);
     adaptive.current = adaptive_rt;
     adaptive_started = true;
     scheduler.test_on_cooler = cfg.test_on_cooler;
@@ -777,8 +780,11 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
     const rt = adaptive.current orelse return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
     const svc = adaptive.service(rt);
     if (svc.key == null) return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
+    var auth_fields = http_head.fields(head.head(), "Authorization");
+    const auth = auth_fields.next();
+    if (auth_fields.next() != null or !svc.authorizedHeader(auth))
+        return sendTransfer(a, stream, try transfer.failure(a, error.Unauthorized));
     var req = transfer.Request.fromHead(head.head(), "") catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
-    if (!svc.authorized(req)) return sendTransfer(a, stream, try transfer.failure(a, error.Unauthorized));
     const importing = std.mem.eql(u8, path, "/v1/cache/import");
     const exporting = std.mem.eql(u8, path, "/v1/cache/export");
     if (!importing and !exporting and !std.mem.startsWith(u8, path, rdma.prefix))
@@ -801,6 +807,7 @@ fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn
         };
         svc.admit(@max(req.import_peak orelse 0, limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
         lease = svc.reserve(@max(head.total_read, head.header_end +| limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
+        req.reserved_bytes = lease.bytes;
     }
     const raw = switch (try http_conn.readBodyWithinLimit(a, stream, head, http_conn.REQUEST_READ_LIMIT_MS, head.header_end +| limit)) {
         .request => |r| r,
@@ -854,7 +861,7 @@ pub fn handleConnection(
     const path = if (std.mem.indexOf(u8, raw_path, "?")) |qpos| raw_path[0..qpos] else raw_path;
 
     const route = http_routes.find(path);
-    stream.cors_restricted = if (route) |r| r.restrictsCors() else false;
+    stream.cors_restricted = http_routes.restrictsCorsPath(path);
     const is_options = std.mem.eql(u8, method, "OPTIONS");
     const is_get = std.mem.eql(u8, method, "GET");
     const is_post = std.mem.eql(u8, method, "POST");

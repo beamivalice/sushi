@@ -44,7 +44,7 @@ const Cache = struct {
     fn check(ctx: *anyopaque, peak: u64) anyerror!void {
         const self = from(ctx);
         self.observed_peak = peak;
-        if (peak > self.capacity) return error.NoHeadroom;
+        if (peak > self.capacity -| self.reserved) return error.NoHeadroom;
     }
 
     fn acquire(ctx: *anyopaque, bytes: u64) anyerror!void {
@@ -101,10 +101,14 @@ const export_req: transfer.Request = .{
 
 test "cache transfer key rejects credentials reused across serving and internal roles" {
     const digest = hash("same-key");
-    for ([_]?[]const u8{ "same-key", null }, [_]?[32]u8{ null, digest }) |serving_key, internal_key| {
+    for ([_]?[]const u8{ "same-key", "  same-key\r\n", null }, [_]?[32]u8{ null, null, digest }) |serving_key, internal_key| {
         if (transfer.TransferKey.init(digest, serving_key, internal_key)) |_| return error.ReusedCredentialAccepted else |_| {}
     }
     _ = try transfer.TransferKey.init(digest, "different-serving-key", hash("different-internal-key"));
+    var cache: Cache = .{};
+    const svc = cache.service();
+    try t.expect(svc.authorizedHeader("bearer   transfer-test-key \t"));
+    try t.expect(!svc.authorizedHeader("Bearer   "));
 }
 
 fn importReq(body: []const u8) transfer.Request {
@@ -711,4 +715,58 @@ test "uncertain transfer quarantines its offer until expiry and quiesce clears s
     try t.expectEqual(@as(usize, 1), stats.value.offers_cleared);
     try t.expectEqual(@as(u64, 0), cache.reserved);
     try t.expectEqual(@as(usize, 0), mgr.activeOfferCount(t.io));
+}
+
+test "HTTP import does not double-subtract pre-reserved body bytes from headroom" {
+    const blob = try transfer.encode(a, identity, &ids, payload);
+    defer a.free(blob);
+    var dst: Cache = .{ .capacity = 4096 };
+    const svc = dst.service();
+    // Simulate server.zig reserving the body before handleHttpImport when total headroom == import_peak.
+    const lease = try svc.reserve(blob.len);
+    defer lease.release();
+    var req = importReq(blob);
+    req.reserved_bytes = lease.bytes;
+    const reply = try svc.handleHttpImport(a, req);
+    defer reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), reply.status);
+    try t.expectEqual(@as(usize, 1), dst.imported);
+}
+
+test "RDMA handleAccept reset reopen failure releases pinned offer instead of orphaning it" {
+    var fabric = rdma.LoopbackFabric.init(a);
+    defer fabric.deinit();
+    var transport = fabric.transport();
+    const FailOpen = struct {
+        var fail_dev_open: bool = false;
+        var orig_dev_open: @TypeOf(transport.dev_open) = undefined;
+        fn devOpen(ctx: *anyopaque, dev: []const u8, err: []u8) ?*anyopaque {
+            if (fail_dev_open) return null;
+            return orig_dev_open(ctx, dev, err);
+        }
+    };
+    FailOpen.fail_dev_open = false;
+    FailOpen.orig_dev_open = transport.dev_open;
+    transport.dev_open = FailOpen.devOpen;
+
+    var mgr = rdma.Manager.init(a, transport);
+    defer mgr.deinit(t.io);
+    var cache: Cache = .{};
+    const svc = cache.service();
+    const offer_reply = try api(&mgr, &svc, "POST", "/v1/cache/rdma/offer", offer_request);
+    defer offer_reply.deinit(a);
+    try t.expectEqual(@as(u16, 200), offer_reply.status);
+    try t.expectEqual(@as(usize, 1), mgr.activeOfferCount(t.io));
+    try t.expect(cache.reserved > 0);
+
+    FailOpen.fail_dev_open = true;
+    const reset_reply = try api(&mgr, &svc, "POST", "/v1/cache/rdma/accept", .{
+        .peer_id = "destination",
+        .rdma_dev = "rdma_en2",
+        .reset = true,
+    });
+    defer reset_reply.deinit(a);
+    try t.expectEqual(@as(u16, 503), reset_reply.status);
+    try t.expectEqual(@as(usize, 0), mgr.activeOfferCount(t.io));
+    try t.expectEqual(@as(u64, 0), cache.reserved);
 }

@@ -275,9 +275,9 @@ fn readDirection(a: std.mem.Allocator, scratch: std.mem.Allocator, bytes: []cons
         norm += @as(f64, v) * v;
     }
     if (norm < 1e-12) return error.ZeroDirection;
-    const inv: f32 = @floatCast(1.0 / @sqrt(norm));
+    const inv: f64 = 1.0 / @sqrt(norm);
     const out = try a.alloc(f32, hidden);
-    for (out, 0..) |*o, i| o.* = element(raw, i, f32_dtype, bf16) * inv;
+    for (out, 0..) |*o, i| o.* = @floatCast(@as(f64, element(raw, i, f32_dtype, bf16)) * inv);
     return out;
 }
 

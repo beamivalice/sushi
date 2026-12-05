@@ -47,9 +47,9 @@ static pthread_once_t g_ibv_once = PTHREAD_ONCE_INIT;
     do {                                                          \
         void* p = dlsym(g_ibv.handle, #sym);                      \
         if (!p) {                                                 \
-            dlclose(g_ibv.handle);                                \
-            g_ibv.handle = NULL;                                  \
-            g_ibv.available = 0;                                  \
+            void* h = g_ibv.handle;                               \
+            memset(&g_ibv, 0, sizeof(g_ibv));                     \
+            dlclose(h);                                           \
             return;                                               \
         }                                                         \
         memcpy(&g_ibv.field, &p, sizeof(p));                      \
@@ -324,6 +324,7 @@ int ibv_shim_qp_in_error(ibv_shim_qp* qp) {
 }
 
 int ibv_shim_post_send(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t length, uint32_t lkey) {
+    if (!qp || !g_ibv.available) return -1;
     struct ibv_sge sge;
     sge.addr = addr;
     sge.length = length;
@@ -340,12 +341,13 @@ int ibv_shim_post_send(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t 
     if (rc != 0) {
         int err = errno;
         fprintf(stderr, "[jaccl-ibv] post_send failed rc=%d errno=%d (%s) qpn=%u wr_id=0x%llx len=%u lkey=0x%x\n",
-                rc, err, strerror(err), qp ? qp->qp_num : 0, (unsigned long long)wr_id, length, lkey);
+                rc, err, strerror(err), qp->qp_num, (unsigned long long)wr_id, length, lkey);
     }
     return rc;
 }
 
 int ibv_shim_post_recv(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t length, uint32_t lkey) {
+    if (!qp || !g_ibv.available) return -1;
     struct ibv_sge sge;
     sge.addr = addr;
     sge.length = length;
@@ -363,15 +365,15 @@ int ibv_shim_post_recv(ibv_shim_qp* qp, uint64_t wr_id, uint64_t addr, uint32_t 
         struct ibv_qp_init_attr qinit;
         memset(&qattr, 0, sizeof(qattr));
         memset(&qinit, 0, sizeof(qinit));
-        int qrc = (qp && g_ibv.query_qp) ? g_ibv.query_qp(qp, &qattr, IBV_QP_STATE, &qinit) : -1;
+        int qrc = g_ibv.query_qp ? g_ibv.query_qp(qp, &qattr, IBV_QP_STATE, &qinit) : -1;
         fprintf(stderr, "[jaccl-ibv] post_recv failed rc=%d errno=%d (%s) qpn=%u state=%d(qrc=%d) wr_id=0x%llx len=%u lkey=0x%x\n",
-                rc, err, strerror(err), qp ? qp->qp_num : 0, (int)qattr.qp_state, qrc, (unsigned long long)wr_id, length, lkey);
+                rc, err, strerror(err), qp->qp_num, (int)qattr.qp_state, qrc, (unsigned long long)wr_id, length, lkey);
     }
     return rc;
 }
 
 int ibv_shim_poll_cq(ibv_shim_cq* cq, int num_entries, ibv_shim_wc* out_wcs) {
-    if (!cq || !out_wcs || num_entries <= 0) return -1;
+    if (!cq || !out_wcs || num_entries <= 0 || !g_ibv.available) return -1;
     struct ibv_wc wcs[64];
     int capped = num_entries > 64 ? 64 : num_entries;
     int n = ibv_poll_cq(cq, capped, wcs);
@@ -785,13 +787,42 @@ MsvRdmaDev *msv_rdma_dev_open(const char *dev_name, char *err_buf, size_t err_ca
 
 void msv_rdma_dev_close(MsvRdmaDev *dev) {
     if (!dev) return;
-    if (dev->pd) g_ibv.dealloc_pd(dev->pd);
-    if (dev->ctx) g_ibv.close_device(dev->ctx);
+    if (g_ibv.available) {
+        if (dev->pd && g_ibv.dealloc_pd) {
+            int rc = g_ibv.dealloc_pd(dev->pd);
+            if (rc != 0) {
+                fprintf(stderr, "[msv-rdma] ibv_dealloc_pd failed rc=%d\n", rc);
+            }
+        }
+        if (dev->ctx && g_ibv.close_device) {
+            int rc = g_ibv.close_device(dev->ctx);
+            if (rc != 0) {
+                fprintf(stderr, "[msv-rdma] ibv_close_device failed rc=%d\n", rc);
+            }
+        }
+    }
     free(dev);
 }
 
 size_t msv_rdma_ring_bytes(void) {
     return (size_t)MSV_DATA_SLOTS * (size_t)MSV_CHUNK_BYTES + 16384U;
+}
+
+static void msv_rdma_release_ring(struct ibv_mr *ring_mr, void *ring_mem) {
+    if (!ring_mr) {
+        free(ring_mem);
+        return;
+    }
+    if (!g_ibv.available || !g_ibv.dereg_mr) {
+        fprintf(stderr, "[msv-rdma] rdma unavailable during ring teardown; retaining staging ring to avoid DMA UAF\n");
+        return;
+    }
+    int rc = g_ibv.dereg_mr(ring_mr);
+    if (rc == 0) {
+        free(ring_mem);
+    } else {
+        fprintf(stderr, "[msv-rdma] ibv_dereg_mr failed rc=%d; retaining staging ring to avoid DMA UAF\n", rc);
+    }
 }
 
 MsvRdmaQp *msv_rdma_qp_create(
@@ -831,8 +862,7 @@ MsvRdmaQp *msv_rdma_qp_create(
     struct ibv_cq *cq = g_ibv.create_cq(dev->ctx, 256, NULL, NULL, 0);
     if (!cq) {
         int e = errno;
-        g_ibv.dereg_mr(ring_mr);
-        free(ring_mem);
+        msv_rdma_release_ring(ring_mr, ring_mem);
         set_err(err_buf, err_cap, "ibv_create_cq failed (errno=%d)", e);
         return NULL;
     }
@@ -840,9 +870,9 @@ MsvRdmaQp *msv_rdma_qp_create(
     struct ibv_qp *qp = ibv_shim_create_qp(dev->ctx, dev->pd, cq, MSV_WINDOW, MSV_WINDOW);
     if (!qp) {
         int e = errno;
-        g_ibv.destroy_cq(cq);
-        g_ibv.dereg_mr(ring_mr);
-        free(ring_mem);
+        int cq_rc = g_ibv.destroy_cq(cq);
+        if (cq_rc != 0) fprintf(stderr, "[msv-rdma] ibv_destroy_cq failed rc=%d\n", cq_rc);
+        msv_rdma_release_ring(ring_mr, ring_mem);
         set_err(err_buf, err_cap, "ibv_create_qp(UC) failed (errno=%d)", e);
         return NULL;
     }
@@ -856,20 +886,22 @@ MsvRdmaQp *msv_rdma_qp_create(
     int mask = IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS;
     int rc = g_ibv.modify_qp(qp, &attr, mask);
     if (rc != 0) {
-        g_ibv.destroy_qp(qp);
-        g_ibv.destroy_cq(cq);
-        g_ibv.dereg_mr(ring_mr);
-        free(ring_mem);
+        int qp_rc = g_ibv.destroy_qp(qp);
+        if (qp_rc != 0) fprintf(stderr, "[msv-rdma] ibv_destroy_qp failed rc=%d\n", qp_rc);
+        int cq_rc = g_ibv.destroy_cq(cq);
+        if (cq_rc != 0) fprintf(stderr, "[msv-rdma] ibv_destroy_cq failed rc=%d\n", cq_rc);
+        msv_rdma_release_ring(ring_mr, ring_mem);
         set_err(err_buf, err_cap, "ibv_modify_qp(INIT) failed (rc=%d)", rc);
         return NULL;
     }
 
     MsvRdmaQp *wrap = (MsvRdmaQp *)calloc(1, sizeof(MsvRdmaQp));
     if (!wrap) {
-        g_ibv.destroy_qp(qp);
-        g_ibv.destroy_cq(cq);
-        g_ibv.dereg_mr(ring_mr);
-        free(ring_mem);
+        int qp_rc = g_ibv.destroy_qp(qp);
+        if (qp_rc != 0) fprintf(stderr, "[msv-rdma] ibv_destroy_qp failed rc=%d\n", qp_rc);
+        int cq_rc = g_ibv.destroy_cq(cq);
+        if (cq_rc != 0) fprintf(stderr, "[msv-rdma] ibv_destroy_cq failed rc=%d\n", cq_rc);
+        msv_rdma_release_ring(ring_mr, ring_mem);
         set_err(err_buf, err_cap, "out of memory allocating qp wrapper");
         return NULL;
     }
@@ -950,10 +982,21 @@ int msv_rdma_qp_connect(
 
 void msv_rdma_qp_destroy(MsvRdmaQp *qp) {
     if (!qp) return;
-    if (qp->qp) g_ibv.destroy_qp(qp->qp);
-    if (qp->cq) g_ibv.destroy_cq(qp->cq);
-    if (qp->ring_mr) g_ibv.dereg_mr(qp->ring_mr);
-    free(qp->ring_buf);
+    if (g_ibv.available) {
+        if (qp->qp && g_ibv.destroy_qp) {
+            int rc = g_ibv.destroy_qp(qp->qp);
+            if (rc != 0) {
+                fprintf(stderr, "[msv-rdma] ibv_destroy_qp failed rc=%d\n", rc);
+            }
+        }
+        if (qp->cq && g_ibv.destroy_cq) {
+            int rc = g_ibv.destroy_cq(qp->cq);
+            if (rc != 0) {
+                fprintf(stderr, "[msv-rdma] ibv_destroy_cq failed rc=%d\n", rc);
+            }
+        }
+    }
+    msv_rdma_release_ring(qp->ring_mr, qp->ring_buf);
     free(qp);
 }
 

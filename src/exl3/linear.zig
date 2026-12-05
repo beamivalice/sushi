@@ -464,12 +464,13 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const tsh = mlx.getShape(p.trellis);
     if (tsh.len != 4 or tsh[0] != groups) return error.BadExl3Shape;
     kernels.setDecodeParams(dec);
+    const use_rows = (force_arm orelse if (rows <= project_rows.rowsMax(opts.rows)) Arm.rows else Arm.gemm) == .rows;
     if (p.columns) |tiles| {
         if (groups != 1 or !tiles.fits(tsh[1], tsh[2]) or tiles.it != tsh[1] or tiles.it_lo != 0)
             return error.BadExl3Shape;
-        if (rows <= project_rows.rowsMax(opts.rows))
+        if (use_rows)
             return project_rows.projectColumns(s, x, p.trellis, p.suh, p.svh, tiles, opts.rows);
-    } else if ((force_arm orelse if (rows <= project_rows.rowsMax(opts.rows)) Arm.rows else Arm.gemm) == .rows)
+    } else if (use_rows)
         return project_rows.projectRows(s, x, p.trellis, p.suh, p.svh, opts.rows);
     // Past the rows arm a launch through bf16 is the casts around the bf16 launch, which it stands for.
     if (opts.rows.thru_bf16) {

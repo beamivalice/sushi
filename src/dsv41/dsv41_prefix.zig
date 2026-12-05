@@ -90,11 +90,16 @@ pub fn checkLent(m: State) !void {
     return dsv41_model.checkLent(m);
 }
 
+/// When set during `releaseSeatsForVariant`, `seatMatch` spares only ablated seats
+/// (an incoming ablated request whose exact profile is not carried in `ParkedAsk`).
+threadlocal var release_ablated_only: bool = false;
+
 pub fn liveVariant(m: State) bool {
     return m.lookup_ablation != null;
 }
 
 fn variantMatches(live: *const Live, m: *const model.Model) bool {
+    if (release_ablated_only and m.lookup_ablation == null) return live.ablation != null;
     const key = @import("../ablation.zig").ablationCacheKey;
     return std.mem.eql(u8, &key(live.ablation), &key(m.lookup_ablation));
 }
@@ -1183,6 +1188,49 @@ pub fn dropOrphanRecord(self: *pc.HotPrefixCache, i: usize, state: ?*const store
 /// recently used first and the one `prompt` continues last, until `want` bytes went or none is parked. The bytes
 /// released.
 pub fn releaseSeats(self: *pc.HotPrefixCache, m: *dsv41_model.Model, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits) u64 {
+    return releaseSeatsFor(self, m, want, prompt, has_tools, media_limits, null);
+}
+
+/// Like `releaseSeats`, matching the incoming request's explicit ablation (null = plain) instead of any
+/// lingering `m.lookup_ablation` from a prior request.
+pub fn releaseSeatsFor(
+    self: *pc.HotPrefixCache,
+    m: *dsv41_model.Model,
+    want: u64,
+    prompt: []const u32,
+    has_tools: bool,
+    media_limits: kv_disk_cache.MediaLimits,
+    incoming_ablation: ?@import("../ablation.zig").Active,
+) u64 {
+    const prev = m.lookup_ablation;
+    const prev_only = release_ablated_only;
+    m.lookup_ablation = incoming_ablation;
+    release_ablated_only = false;
+    defer {
+        m.lookup_ablation = prev;
+        release_ablated_only = prev_only;
+    }
+    return Ctrl.releaseSeats(self, m, want, prompt, has_tools, media_limits, null);
+}
+
+/// Like `releaseSeats` for an incoming ablated request whose exact profile is not passed in `ParkedAsk`:
+/// avoids mis-matching plain seats as the incoming request's own conversation.
+pub fn releaseSeatsForVariant(
+    self: *pc.HotPrefixCache,
+    m: *dsv41_model.Model,
+    want: u64,
+    prompt: []const u32,
+    has_tools: bool,
+    media_limits: kv_disk_cache.MediaLimits,
+) u64 {
+    const prev = m.lookup_ablation;
+    const prev_only = release_ablated_only;
+    m.lookup_ablation = null;
+    release_ablated_only = true;
+    defer {
+        m.lookup_ablation = prev;
+        release_ablated_only = prev_only;
+    }
     return Ctrl.releaseSeats(self, m, want, prompt, has_tools, media_limits, null);
 }
 
@@ -1264,6 +1312,7 @@ const Adapter = struct {
     pub const takeSeat = dsv41_model.takeSeat;
     pub const dropSeat = dsv41_model.dropSeat;
     pub const seatBytes = @import("dsv41_prefix.zig").seatBytes;
+    pub const liveVariant = @import("dsv41_prefix.zig").liveVariant;
     pub const stateStream = dsv41_model.stateStream;
     pub const keepLiveCheckpoints = keepLive;
     pub const restoreFromCheckpoint = restore;

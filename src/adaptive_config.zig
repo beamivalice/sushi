@@ -11,6 +11,9 @@ pub const Paths = struct {
 };
 
 pub var paths: Paths = .{};
+/// Active ablation profile registry for the running server process, published before
+/// `Scheduler.init` so static TP followers and on-demand model loads attach it on init.
+pub var active_profiles: std.atomic.Value(?*const ablation.Registry) = .init(null);
 
 pub const Config = struct {
     internal: ?[32]u8 = null,
@@ -25,7 +28,8 @@ pub const Config = struct {
                 c.internal = d;
             } else |_| log.warn("[internal-mode] disabled: serving key reused\n", .{});
         }
-        if (key(path(opts.cache_transfer_key_file, "SUSHI_CACHE_TRANSFER_KEY_FILE"), "cache-transfer")) |d| {
+        const transfer_raw = key(path(opts.cache_transfer_key_file, "SUSHI_CACHE_TRANSFER_KEY_FILE"), "cache-transfer");
+        if (transfer_raw) |d| {
             c.transfer_key = transfer.TransferKey.init(d, serving, internal) catch null;
             if (c.transfer_key == null) log.warn("[cache-transfer] disabled: credential reused\n", .{});
         }
@@ -33,7 +37,13 @@ pub const Config = struct {
         const secret = path(opts.ablation_key_file, "SUSHI_ABLATION_KEY_FILE");
         if (profiles != null or secret != null) {
             if (key(secret, "ABLATION-OFF")) |d| {
-                if (profiles) |dir| c.profiles = ablation.Registry.load(a, io, dir, d) catch null;
+                const reuses_other = (if (transfer.TransferKey.init(d, serving, internal)) |_| false else |_| true) or
+                    (if (transfer_raw) |td| std.crypto.timing_safe.eql([32]u8, d, td) else false);
+                if (reuses_other) {
+                    log.warn("[ABLATION-OFF] disabled: credential reused\n", .{});
+                } else if (profiles) |dir| {
+                    c.profiles = ablation.Registry.load(a, io, dir, d) catch null;
+                }
             }
             if (c.profiles == null) log.warn("[ABLATION-OFF] profile directory or key unavailable\n", .{});
         }
@@ -100,4 +110,16 @@ test "startup rejects shared serving and internal credentials at the file bounda
     var independent = Config.load(t.allocator, t.io, separate, "third-secret");
     defer independent.deinit();
     try t.expect(independent.internal != null and independent.transfer_key != null);
+
+    // Ablation key must not reuse serving, internal, or cache-transfer credentials.
+    const ablation_reuse_cases = [_]struct { opts: Paths, serving: ?[]const u8 }{
+        .{ .opts = .{ .internal_key_file = filename, .ablation_key_file = filename, .ablation_profiles_dir = root }, .serving = null },
+        .{ .opts = .{ .cache_transfer_key_file = cache_path, .ablation_key_file = cache_path, .ablation_profiles_dir = root }, .serving = null },
+        .{ .opts = .{ .ablation_key_file = filename, .ablation_profiles_dir = root }, .serving = secret },
+    };
+    for (ablation_reuse_cases) |case| {
+        var loaded = Config.load(t.allocator, t.io, case.opts, case.serving);
+        defer loaded.deinit();
+        try t.expectEqual(@as(?ablation.Registry, null), loaded.profiles);
+    }
 }

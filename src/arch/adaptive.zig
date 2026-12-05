@@ -38,7 +38,8 @@ pub fn stampIdentity(c: *Config, t: *Trunk, quant: @import("../kv_quant_config.z
 }
 
 pub fn served(c: *const Config) ablation.Served {
-    const supports = if (registry.ofModelType(c.model_type)) |tag| switch (tag) {
+    const loop_on = c.loop.active or c.loop.planned_active or (!c.loop.probed and c.loop.spec.isRequested());
+    const supports = !loop_on and if (registry.ofModelType(c.model_type)) |tag| switch (tag) {
         inline else => |k| @hasDecl(registry.Mod(k), "adaptive"),
     } else false;
     return .{ .hidden = c.hidden_size, .config_sha256 = if (supports and c.config_sha256 != null) std.fmt.bytesToHex(c.config_sha256.?, .lower) else null };

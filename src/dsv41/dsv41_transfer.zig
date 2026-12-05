@@ -73,8 +73,13 @@ pub fn attach(lm: *Loaded, session: []const u8, view: transfer.Decoded, budget: 
     var idx: ?usize = null;
     var oldest: u64 = std.math.maxInt(u64);
     for (prefix.records(hc), 0..) |*live, i| {
-        const at = parked(m, i) orelse continue;
         if (live.ready and std.mem.eql(u8, &session_tag, &live.session_tag)) return error.Duplicate;
+        if (m.serves_rows and i < m.seats.len) {
+            if (m.seats[i].holder) |h| if (std.mem.eql(u8, &session_tag, &h.session_tag)) return error.Duplicate;
+        } else if (!m.serves_rows and i == 0) {
+            if (m.bound) |b| if (std.mem.eql(u8, &session_tag, &b.session_tag)) return error.Duplicate;
+        }
+        const at = parked(m, i) orelse continue;
         const age = if (at.* != null and m.serves_rows) m.seats[i].used else 0;
         if (idx == null or age < oldest) {
             idx = i;
@@ -92,23 +97,34 @@ pub fn attach(lm: *Loaded, session: []const u8, view: transfer.Decoded, budget: 
     defer req.deinit();
     const was = model.ownBegin(m);
     defer model.ownEnd(m, was);
-    const lent = model.lend(m, &req);
-    defer lent.end();
-    snapshot.unpackRestoredState(m, n, n, ids, descriptor.rows) catch |err| return switch (err) {
-        error.Dsv41CheckpointMismatch => error.InvalidEnvelope,
-        else => err,
-    };
-    if (m.hash != null) for (req.state.?.hist.items, ids) |*h, t| {
-        h.* = m.compressedId(t);
-    };
-    req.state.?.tp_sync_needed = true;
     var record: prefix.Live = .{};
     errdefer record.deinit(hc.allocator);
-    try record.keepRestoredFromState(hc.allocator, m, n, null);
-    try record.publish(hc.allocator, m, ids, descriptor.has_tools, 0, null);
-    if (!record.ready) return error.OutOfMemory;
+    {
+        const lent = model.lend(m, &req);
+        defer lent.end();
+        snapshot.unpackRestoredState(m, n, n, ids, descriptor.rows) catch |err| return switch (err) {
+            error.Dsv41CheckpointMismatch => error.InvalidEnvelope,
+            else => err,
+        };
+        if (m.hash != null) for (req.state.?.hist.items, ids) |*h, t| {
+            h.* = m.compressedId(t);
+        };
+        req.state.?.tp_sync_needed = true;
+        try record.keepRestoredFromState(hc.allocator, m, n, null);
+        try record.publish(hc.allocator, m, ids, descriptor.has_tools, 0, null);
+        if (!record.ready) return error.OutOfMemory;
+    }
     const target = if (m.serves_rows) &m.seats[dest].req.state else &m.dec_state;
     const previous = &prefix.records(hc)[dest];
+    if (previous.ready and previous.ablation == null and target.* != null) {
+        if (m.serves_rows) {
+            const seat_lent = model.lend(m, &m.seats[dest].req);
+            defer seat_lent.end();
+            prefix.flushLiveDsv41(hc, m, "transfer");
+        } else {
+            prefix.flushLiveDsv41(hc, m, "transfer");
+        }
+    }
     previous.deinit(hc.allocator);
     if (target.*) |*old| old.deinit();
     target.* = req.state;

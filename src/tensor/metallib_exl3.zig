@@ -372,6 +372,7 @@ fn resolveFusedFz(
     }
     if (std.mem.startsWith(u8, rest, "mid_lora_") or std.mem.startsWith(u8, rest, "mid_")) {
         const is_lora = std.mem.startsWith(u8, rest, "mid_lora_");
+        if (is_lora and resident) return false;
         const limit: i32 = if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| blk: {
             var lim_end = cidx + 7;
             while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
@@ -389,11 +390,11 @@ fn resolveFusedFz(
         const is_snax = std.mem.indexOf(u8, rest, "_snax") != null;
         const spec_name = if (is_lora)
             (if (is_snax) "sushi_exl3_fz_mid_lora_snax" else "sushi_exl3_fz_mid_lora")
+        else if (resident)
+            (if (is_snax) "sushi_exl3_fz_mid_snax_resident" else "sushi_exl3_fz_mid_resident")
         else
             (if (is_snax) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid");
-        var full_name: [128]u8 = undefined;
-        const resolved_name = if (resident) std.fmt.bufPrint(&full_name, "{s}_resident", .{spec_name}) catch return false else spec_name;
-        if (!custom.resolveSpecs(&rg.fz_simd_specs, resolved_name, inputs, out_dtypes, targs, out)) return false;
+        if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
     }
@@ -1556,15 +1557,14 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
 }
 
 test "adaptive dispatch keeps kernel handles distinct for every resident program" {
-    inline for (.{ exl3_mod.project_rows.columnVariant, exl3_mod.kernels.residentGemmVariant }) |variant| {
-        var slots: [4]usize = undefined;
-        inline for (.{ false, true }, 0..) |a, i| inline for (.{ false, true }, 0..) |b, j| {
-            const v = variant(a, b);
-            const pos = i * 2 + j;
-            slots[pos] = @intFromPtr(v.slots);
-            try std.testing.expect(std.mem.indexOfScalar(usize, slots[0..pos], slots[pos]) == null);
-        };
-    }
+    try std.testing.expect(@intFromPtr(exl3_mod.project_rows.columnVariant(false).slots) != @intFromPtr(exl3_mod.project_rows.columnVariant(true).slots));
+    var slots: [4]usize = undefined;
+    inline for (.{ false, true }, 0..) |a, i| inline for (.{ false, true }, 0..) |b, j| {
+        const v = exl3_mod.kernels.residentGemmVariant(a, b);
+        const pos = i * 2 + j;
+        slots[pos] = @intFromPtr(v.slots);
+        try std.testing.expect(std.mem.indexOfScalar(usize, slots[0..pos], slots[pos]) == null);
+    };
 }
 
 /// Resolve the runtime spelling against every IO/compile-time tuple emitted for
@@ -1631,10 +1631,10 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
     inline for (.{ "", "_spec1_w15_t37f72431", "_pair1" }) |codec| {
         const pair1 = comptime std.mem.eql(u8, codec, "_pair1");
         const tag = if (pair1) "_pair1" else "_scalar";
-        inline for (.{ false, true }) |nax| inline for (.{ false, true }) |thru| {
-            const base = comptime exl3_mod.project_rows.columnVariant(nax, thru).name;
+        inline for (.{ false, true }) |nax| {
+            const base = comptime exl3_mod.project_rows.columnVariant(nax).name;
             try check(base ++ tag, base ++ codec);
-        };
+        }
         inline for (.{ false, true }) |i8_act| inline for (.{ false, true }) |pm| {
             const base = comptime exl3_mod.kernels.residentGemmVariant(i8_act, pm).name;
             try check(base ++ tag, base ++ codec);

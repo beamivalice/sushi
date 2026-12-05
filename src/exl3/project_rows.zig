@@ -208,37 +208,83 @@ pub const ROWS_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(ROWS_BODY, "PREP
 
 pub const COLUMN_ADDRESS = "const uint OT = uint(OT_STRIDE);\ntrellis += size_t(OT_LO) * N;";
 
-var column_kernel_slots: [2][2]kernel_src.KernelSlots = @splat(@splat(kernel_src.no_kernels));
+var column_kernel_slots: [2]kernel_src.KernelSlots = @splat(kernel_src.no_kernels);
 
-pub fn columnVariant(comptime nax: bool, comptime thru: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
-    const name = "sushi_exl3_rows" ++ (if (nax) "_nax" else "") ++ (if (thru) "_thru" else "") ++ "_columns";
-    return .{ .slots = &column_kernel_slots[@intFromBool(nax)][@intFromBool(thru)], .name = name };
+pub fn columnVariant(comptime nax: bool) struct { slots: *kernel_src.KernelSlots, name: [:0]const u8 } {
+    const name = "sushi_exl3_rows" ++ (if (nax) "_nax" else "") ++ "_columns";
+    return .{ .slots = &column_kernel_slots[@intFromBool(nax)], .name = name };
 }
 
-fn columnKernel(comptime nax: bool, comptime thru: bool) !mlx.mlx_fast_metal_kernel {
-    const body = if (nax) (if (thru) ROWS_NAX_THRU_SOURCE else ROWS_NAX_SOURCE) else (if (thru) ROWS_THRU_SOURCE else ROWS_SOURCE);
-    const variant = columnVariant(nax, thru);
+fn columnKernel(comptime nax: bool) !mlx.mlx_fast_metal_kernel {
+    const body = if (nax) ROWS_NAX_SOURCE else ROWS_SOURCE;
+    const variant = columnVariant(nax);
     return kernel_src.codebookKernelWith(variant.slots, variant.name, &ROWS_INS, &.{"y"}, src_f16.metalReplaceFound(body, "constexpr uint OT = uint(ODIM) / TILE;", COLUMN_ADDRESS), if (nax) ROWS_NAX_FRAGS else ROWS_HELPERS);
+}
+
+fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, mode: Mode) RowsGeom {
+    return policy.rowsGeometry(in_dim, out_dim, rows, 1, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = false });
+}
+
+fn projectColumnsI8Serves(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) bool {
+    if (!mode.i8_row32 or mode.thru_bf16 or dyn_rows or nax_geom_force != null) return false;
+    if (nax_force) |f| if (!f) return false;
+    const xs = mlx.getShape(x);
+    const ts = mlx.getShape(trellis);
+    if (xs.len != 2 or ts.len != 4 or ts[0] != 1) return false;
+    if (mlx.mlx_array_dtype(trellis) != .uint16) return false;
+    switch (mlx.mlx_array_dtype(x)) {
+        .float16, .bfloat16, .float32 => {},
+        else => return false,
+    }
+    const rows = xs[0];
+    const in_dim = xs[1];
+    if (rows <= ROWS_NAX_BF16_MAX or rows > ROW32_I8_MAX or in_dim <= 0 or @rem(in_dim, 128) != 0 or ts[1] * 16 != in_dim or tiles.ot <= 0 or @rem(tiles.ot, 8) != 0) return false;
+    const out_dim = tiles.ot * 16;
+    if (mlx.mlx_array_dtype(suh) != .float16 or mlx.mlx_array_size(suh) != @as(usize, @intCast(in_dim))) return false;
+    if (mlx.mlx_array_dtype(svh) != .float16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(out_dim))) return false;
+    const rate = kernels.packedRate(ts[3]) catch return false;
+    return kernels.int8NaxServes(kernels.activeDecode(), rate, out_dim);
 }
 
 pub fn projectColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) !mlx.mlx_array {
     const ts = mlx.getShape(trellis);
     const sh = mlx.getShape(x);
     if (ts.len != 4 or sh.len != 2 or ts[0] != 1 or !tiles.fits(ts[1], ts[2]) or tiles.it_lo != 0 or tiles.it != ts[1] or
-        sh[1] != tiles.it * 16 or mlx.mlx_array_size(svh) != @as(usize, @intCast(tiles.ot)) * 16) return error.BadExl3Shape;
-    const out = tiles.ot * 16;
-    const g = rowsGeometry(sh[1], out, sh[0], 1, ts[3], mode);
+        sh[1] != tiles.it * 16 or @rem(sh[1], 128) != 0 or @rem(tiles.ot, 8) != 0 or
+        mlx.mlx_array_dtype(trellis) != .uint16 or
+        mlx.mlx_array_size(svh) != @as(usize, @intCast(tiles.ot)) * 16) return error.BadExl3Shape;
+    switch (mlx.mlx_array_dtype(x)) {
+        .float16, .bfloat16, .float32 => {},
+        else => return error.BadExl3Shape,
+    }
     if (sh[0] <= 0 or sh[0] > rowsMax(mode)) return error.BadExl3Shape;
-    const cap: c_int = if (g.nax) ROWS_NAX_BF16_MAX else PROJECT_ROWS_MAX;
-    if (sh[0] > ROWS_NAX_BF16_MAX and mode.i8_row32 and !mode.thru_bf16 and !dyn_rows and nax_geom_force == null and (nax_force orelse true) and kernels.int8NaxServes(kernels.activeDecode(), try kernels.packedRate(ts[3]), out)) {
+    if (mode.thru_bf16) {
+        var inner_mode = mode;
+        inner_mode.thru_bf16 = false;
+        inner_mode.out_f32 = false;
+        var xb = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xb);
+        try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
+        const y = try projectColumns(s, xb, trellis, suh, svh, tiles, inner_mode);
+        defer _ = mlx.mlx_array_free(y);
+        var y_f32 = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y_f32);
+        try mlx.check(mlx.mlx_astype(&y_f32, y, .float32, s));
+        return y_f32;
+    }
+    const out = tiles.ot * 16;
+    if (sh[0] > ROWS_NAX_BF16_MAX and projectColumnsI8Serves(x, trellis, suh, svh, tiles, mode)) {
         const slots = try getRow32Slots(s, 1, sh[0]);
         defer if (slots.owned) {
             _ = mlx.mlx_array_free(slots.arr);
         };
         var prepared = try kernels.prepareIndexedI8(s, x, suh, slots.arr);
         defer prepared.deinit();
-        return projectRowsI8PreparedView(s, prepared, trellis, svh, mlx.mlx_array_dtype(x), null, tiles);
+        const out_dt: mlx.mlx_dtype = if (mode.out_f32) .float32 else mlx.mlx_array_dtype(x);
+        return projectRowsI8PreparedView(s, prepared, trellis, svh, out_dt, null, tiles);
     }
+    const g = columnRowsGeometry(sh[1], out, sh[0], ts[3], mode);
+    const cap = geomRowsMax(g);
     if (sh[0] > cap) return projectRowsChunked(s, x, trellis, suh, svh, 1, sh[0], sh[1], out, ts[3], cap, mode, tiles);
     return launchColumns(s, x, trellis, suh, svh, tiles, mode, g);
 }
@@ -247,8 +293,21 @@ fn launchColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, su
     const ts = mlx.getShape(trellis);
     const sh = mlx.getShape(x);
     const out = tiles.ot * 16;
-    const l: RowsLaunch = .{ .in_dim = sh[1], .out_dim = out, .rows = sh[0], .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = if (mode.thru_bf16) .float32 else mlx.mlx_array_dtype(x), .thru = mode.thru_bf16, .ot_stride = ts[2], .ot_lo = tiles.ot_lo };
-    const kernel = if (g.nax) (if (l.thru) try columnKernel(true, true) else try columnKernel(true, false)) else (if (l.thru) try columnKernel(false, true) else try columnKernel(false, false));
+    const x_dt = mlx.mlx_array_dtype(x);
+    const out_dt: mlx.mlx_dtype = if (mode.out_f32) .float32 else x_dt;
+    std.debug.assert(!g.smat);
+    const l: RowsLaunch = .{
+        .in_dim = sh[1],
+        .out_dim = out,
+        .rows = sh[0],
+        .groups = 1,
+        .n = (try kernels.packedRate(ts[3])).n,
+        .out_dt = out_dt,
+        .in_dt = if (out_dt == x_dt) null else x_dt,
+        .ot_stride = ts[2],
+        .ot_lo = tiles.ot_lo,
+    };
+    const kernel = if (g.nax) try columnKernel(true) else try columnKernel(false);
     return launchRows(s, x, trellis, suh, svh, l, g, kernel, null, null);
 }
 
@@ -1778,7 +1837,7 @@ fn projectRowsChunked(
             try mlx.check(mlx.mlx_slice(&x_sl, x3, &[_]c_int{ 0, start, 0 }, 3, &[_]c_int{ groups, stop, in_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_reshape(&xp, x_sl, &[_]c_int{ groups * len, in_dim }, 2, s));
         }
-        const gp = rowsGeometry(in_dim, out_dim, len, groups, rate_w, mode);
+        const gp = if (columns != null) columnRowsGeometry(in_dim, out_dim, len, rate_w, mode) else rowsGeometry(in_dim, out_dim, len, groups, rate_w, mode);
         const yp = if (columns) |tiles| try launchColumns(s, xp, trellis, suh, svh, tiles, mode, gp) else try projectRowsThru(s, xp, trellis, suh, svh, gp, null, mode.thru_bf16, mode.out_f32);
         if (groups == 1) {
             parts[ci] = yp;

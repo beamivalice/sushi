@@ -1144,8 +1144,8 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     if (project) {
         var sub = sc.child();
         defer sub.deinit();
-        const x2 = try w_mod.hcExpand(&sub, m.fused, x1, y, sf.post, sf.comb);
-        return .{ .x = sub.out(try projection.expanded(&sub, x1, x2, sf.comb, active)), .pre = sc.out(sf.pre) };
+        const yp = try projection.write(&sub, y, active);
+        return .{ .x = sub.out(try w_mod.hcExpand(&sub, m.fused, x1, yp, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
     }
     if (defer_expand and !folded) {
         return .{
@@ -1405,6 +1405,7 @@ pub fn lendOwn(m: *Model) Lent {
 /// A forward's scope over the request its context carries (`bind`); with none, the state lent around it, else the model's
 /// own. With joined rows it ends with the forward (`Lent.endForward`); at one row the bound request stays bound.
 pub fn enterForward(m: *Model, r: ?*Request) !Lent {
+    if (m.loop != null) if (r) |req| if (req.ablation != null) return error.Dsv41AblationUnsupportedLoop;
     const was = Lent.capture(&m.bound, &m.own_lent, &m.serves_rows);
     if (r) |req| try bind(m, req) else if (m.serves_rows and m.bound == null) m.own_lent = true;
     return was;
@@ -1516,7 +1517,11 @@ pub fn ownedBy(m: *const Model, cache: *const anyopaque) !bool {
 pub fn ensureState(m: *Model) !*State {
     const at = try liveSlot(m);
     if (at.* == null) at.* = try newState(m);
-    if (m.bound) |r| at.*.?.ablation = r.ablation;
+    if (m.bound) |r| {
+        if (m.loop != null and r.ablation != null) return error.Dsv41AblationUnsupportedLoop;
+        at.*.?.ablation = r.ablation;
+    }
+    if (m.loop != null and at.*.?.ablation != null) return error.Dsv41AblationUnsupportedLoop;
     return &at.*.?;
 }
 
@@ -1737,6 +1742,7 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
         const picked = try sc.astype(try sc.take(try sc.reshape(vr.rows, &.{ -1, ci(c.dim) }), try sc.ints(take, &.{ci(L)}), 0), m.act);
         emb = try sc.where(try sc.expand(is_img, -1), picked, emb);
     }
+    if (m.loop != null and st.ablation != null) return error.Dsv41AblationUnsupportedLoop;
     const x, const cpre = try startStreams(&sc, m, emb, L, st.ablation);
     errdefer _ = mlx.mlx_array_free(x);
     errdefer _ = mlx.mlx_array_free(cpre);

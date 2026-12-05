@@ -357,13 +357,43 @@ pub fn parseDevicesJson(allocator: std.mem.Allocator, raw: []const u8) !DeviceMa
     return .{ .allocator = allocator, .size = n, .cells = cells };
 }
 
+fn readRegularDevicesFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= path_buf.len) return error.JacclDevicesFileError;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.JacclDevicesFileError;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.JacclDevicesFileError;
+    if ((@as(u32, @intCast(st.mode)) & std.posix.S.IFMT) != std.posix.S.IFREG) return error.JacclDevicesFileError;
+    const limit: usize = 1 << 20;
+    if (st.size < 0 or @as(u64, @intCast(st.size)) > limit) return error.JacclDevicesFileError;
+    const buf = try allocator.alloc(u8, @intCast(st.size));
+    errdefer allocator.free(buf);
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.JacclDevicesFileError;
+        }
+        if (n == 0) break;
+        len += @intCast(n);
+    }
+    if (len == buf.len) return buf;
+    const shrunk = try allocator.realloc(buf, len);
+    return shrunk;
+}
+
 pub fn loadDevicesJson(allocator: std.mem.Allocator, spec: []const u8) !DeviceMatrix {
     const trimmed = std.mem.trim(u8, spec, " \t\r\n");
     if (trimmed.len > 0 and trimmed[0] == '[') {
         return parseDevicesJson(allocator, trimmed);
     }
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, trimmed, allocator, .limited(1 << 20)) catch return error.JacclDevicesFileError;
+    const raw = try readRegularDevicesFile(allocator, trimmed);
     defer allocator.free(raw);
     return parseDevicesJson(allocator, raw);
 }

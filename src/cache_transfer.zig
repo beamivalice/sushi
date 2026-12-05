@@ -88,6 +88,9 @@ pub const Request = struct {
     session_key: ?[]const u8 = null,
     import_peak: ?u64 = null,
     deadline_ms: ?u64 = null,
+    /// Bytes already reserved in `Service.budget` for `body` by the transport layer (HTTP/RDMA),
+    /// so `handleHttpImport` does not double-subtract them from headroom.
+    reserved_bytes: u64 = 0,
     body: []const u8 = "",
 
     /// Borrow the head already validated by the server's request reader.
@@ -198,7 +201,8 @@ pub const TransferKey = struct {
 
     pub fn init(key_digest: [32]u8, serving_key: ?[]const u8, internal_digest: ?[32]u8) !TransferKey {
         if (serving_key) |key| {
-            if (std.crypto.timing_safe.eql([32]u8, key_digest, digest(key))) return error.KeyReused;
+            const trimmed = std.mem.trim(u8, key, " \t\r\n");
+            if (trimmed.len > 0 and std.crypto.timing_safe.eql([32]u8, key_digest, digest(trimmed))) return error.KeyReused;
         }
         if (internal_digest) |hash| {
             if (std.crypto.timing_safe.eql([32]u8, key_digest, hash)) return error.KeyReused;
@@ -221,12 +225,18 @@ pub const Service = struct {
     /// validate the architecture payload before publishing any cache entry.
     import_session: *const fn (*anyopaque, []const u8, Decoded, ?u64) anyerror!void,
 
-    pub fn authorized(self: *const Service, req: Request) bool {
-        const header = req.authorization orelse return false;
+    pub fn authorizedHeader(self: *const Service, authorization: ?[]const u8) bool {
+        const header = authorization orelse return false;
         const key = self.key orelse return false;
         const prefix = "Bearer ";
         if (header.len <= prefix.len or !std.ascii.eqlIgnoreCase(header[0..prefix.len], prefix)) return false;
-        return std.crypto.timing_safe.eql([32]u8, key.sha256, digest(header[prefix.len..]));
+        const token = std.mem.trim(u8, header[prefix.len..], " \t\r\n");
+        if (token.len == 0) return false;
+        return std.crypto.timing_safe.eql([32]u8, key.sha256, digest(token));
+    }
+
+    pub fn authorized(self: *const Service, req: Request) bool {
+        return self.authorizedHeader(req.authorization);
     }
 
     pub fn ready(self: *const Service) !void {
@@ -292,7 +302,9 @@ pub const Service = struct {
         const session = req.session_key orelse return failure(a, error.BadRequest);
         if (session.len == 0 or req.deadline_ms == 0) return failure(a, error.BadRequest);
         const view = decodeWithVariant(req.body, id, self.session_variants) catch |err| return failure(a, err);
-        self.admit(@max(req.body.len, req.import_peak orelse 0)) catch |err| return failure(a, err);
+        const total_peak = @max(req.body.len, req.import_peak orelse 0);
+        const extra_peak = total_peak -| req.reserved_bytes;
+        if (extra_peak > 0) self.admit(extra_peak) catch |err| return failure(a, err);
         // Prepare the reply before committing an import, so an allocation
         // failure after attach cannot turn a successful import into a retry.
         const result = try json(a, 200, .{ .status = "imported", .bytes = req.body.len, .tokens = view.token_bytes.len / 4 });

@@ -7,6 +7,10 @@
 #include <string.h>
 #include <unistd.h>
 
+extern void fake_fail_next_dereg_mr(void);
+extern void *fake_retained_mr_addr(size_t *len_out);
+extern void fake_release_retained_mr(void);
+
 enum { chunk = 512 * 1024 };
 typedef struct {
     MsvRdmaQp *sender, *receiver;
@@ -115,6 +119,29 @@ int main(void) {
     pair = connect_pair(source, destination);
     transfer(pair, 2 * chunk + 17, data_loss);
     disconnect(pair);
+
+    /* Fault-injection: failed ibv_dereg_mr must retain ring_buf to prevent DMA UAF. */
+    MsvRdmaEndpoint ep;
+    MsvRdmaQp *dereg_fail_qp = msv_rdma_qp_create(source, 0x333333, 1, &ep, err, sizeof err);
+    assert(dereg_fail_qp != NULL);
+    fake_fail_next_dereg_mr();
+    msv_rdma_qp_destroy(dereg_fail_qp);
+    assert(stats->mrs == 1);
+    size_t retained_len = 0;
+    void *retained = fake_retained_mr_addr(&retained_len);
+    assert(retained != NULL && retained_len >= 16);
+    /* Allocate and poison matching-size buffers; if ring_buf had been freed, it would be reused or double-freed. */
+    void *churn[4] = {0};
+    for (int i = 0; i < 4; ++i) {
+        assert(posix_memalign(&churn[i], 16384, retained_len) == 0 && churn[i] != NULL);
+        assert(churn[i] != retained);
+        memset(churn[i], 0xEE, retained_len);
+    }
+    assert(memcmp(retained, "DMA_PINNED_ALIVE", 16) == 0);
+    for (int i = 0; i < 4; ++i)
+        free(churn[i]);
+    fake_release_retained_mr();
+
     msv_rdma_dev_close(destination);
     msv_rdma_dev_close(source);
     assert(!stats->contexts && !stats->pds && !stats->cqs && !stats->qps && !stats->mrs);

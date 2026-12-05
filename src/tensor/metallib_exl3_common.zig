@@ -1292,7 +1292,10 @@ pub fn residentFusedSpecs(comptime list: []const KernelSpec, comptime prefill: b
     @setEvalBranchQuota(1000000);
     comptime var specs: []const KernelSpec = &.{};
     inline for (list) |base| {
-        const is_mid = std.mem.startsWith(u8, base.name, if (prefill) "sushi_exl3_fz_prefill_mid" else "sushi_exl3_fz_mid");
+        const is_mid = if (prefill)
+            std.mem.startsWith(u8, base.name, "sushi_exl3_fz_prefill_mid")
+        else
+            std.mem.eql(u8, base.name, "sushi_exl3_fz_mid") or std.mem.eql(u8, base.name, "sushi_exl3_fz_mid_snax");
         const is_pair = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_pair");
         const is_down = !prefill and std.mem.startsWith(u8, base.name, "sushi_exl3_fz_down");
         if (is_mid or is_pair or is_down) {

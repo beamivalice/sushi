@@ -506,11 +506,12 @@ test "form and join carry group, size, rank, coordinator and devices to the back
     var j: Rig = .{};
     j.wire();
     try j.reach(.draining, .none);
-    try t.expectEqual(@as(u16, 200), j.post("join", "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":2,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}").status);
+    const t4_devs = "[[null,\\\"rdma_en2\\\"],[\\\"rdma_en2\\\",null]]";
+    try t.expectEqual(@as(u16, 200), j.post("join", "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":2,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"" ++ t4_devs ++ "\"}").status);
     const js = j.spec.?;
     try t.expectEqual(im.Group.T4, js.group.?);
     try t.expectEqual(@as(?u8, 2), js.rank);
-    try t.expectEqualStrings("/tmp/t4.json", js.ibv_devices.?);
+    try t.expectEqualStrings("[[null,\"rdma_en2\"],[\"rdma_en2\",null]]", js.ibv_devices.?);
     try t.expectEqualStrings("J", j.trace());
 }
 
@@ -1141,7 +1142,7 @@ test "F15: a formation whose own rollback failed quarantines the box instead of 
 
 test "a repeated form or join is answered again without a second start, and another shape is a conflict" {
     const lead = "{\"n\":5,\"group\":\"P34\",\"size\":2,\"rank\":0,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}";
-    const follow = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":2,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}";
+    const follow = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":2,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"[[null,\\\"rdma_en2\\\"],[\\\"rdma_en2\\\",null]]\"}";
     const Again = struct { verb: []const u8, body: []const u8, same: bool = false };
     const sides = [_]struct { verb: []const u8, body: []const u8, tag: []const u8, again: []const Again }{
         .{ .verb = "form", .body = lead, .tag = "F", .again = &.{
@@ -1160,9 +1161,9 @@ test "a repeated form or join is answered again without a second start, and anot
         } },
         .{ .verb = "join", .body = follow, .tag = "J", .again = &.{
             .{ .verb = "join", .body = follow, .same = true },
-            .{ .verb = "join", .body = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":3,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}" },
-            .{ .verb = "join", .body = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}" },
-            .{ .verb = "tp4", .body = "{\"n\":5,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}" },
+            .{ .verb = "join", .body = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"rank\":3,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"[[null,\\\"rdma_en2\\\"],[\\\"rdma_en2\\\",null]]\"}" },
+            .{ .verb = "join", .body = "{\"n\":5,\"group\":\"T4\",\"size\":4,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"[[null,\\\"rdma_en2\\\"],[\\\"rdma_en2\\\",null]]\"}" },
+            .{ .verb = "tp4", .body = "{\"n\":5,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"[[null,\\\"rdma_en2\\\"],[\\\"rdma_en2\\\",null]]\"}" },
         } },
     };
     for (sides) |side| for ([_]bool{ false, true }) |formed| {
@@ -1304,7 +1305,7 @@ test "F19: one box alternates pair leader and four-box follower through TP1, eac
     var r: Rig = .{};
     r.wire();
     const p34 = "{\"n\":1,\"group\":\"P34\",\"size\":2,\"rank\":0,\"coordinator\":\"10.254.34.3:11444\",\"ibv_devices\":[[null,\"rdma_en5\"],[\"rdma_en5\",null]]}";
-    const t4 = "{\"n\":2,\"group\":\"T4\",\"size\":4,\"rank\":2,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"/tmp/t4.json\"}";
+    const t4 = "{\"n\":2,\"group\":\"T4\",\"size\":4,\"rank\":2,\"coordinator\":\"10.254.13.1:11440\",\"ibv_devices\":\"[[null,\\\"rdma_en2\\\"],[\\\"rdma_en2\\\",null]]\"}";
     for (0..3) |round| {
         const base: u64 = @intCast(round * 2);
         var buf: [256]u8 = undefined;
@@ -1333,7 +1334,7 @@ test "F19: one box alternates pair leader and four-box follower through TP1, eac
         try t.expectEqual(@as(?u8, 2), r.spec.?.rank);
         try t.expectEqual(@as(u8, 4), r.spec.?.size);
         try t.expectEqualStrings("10.254.13.1:11440", r.spec.?.coordinator.?);
-        try t.expectEqualStrings("/tmp/t4.json", r.spec.?.ibv_devices.?);
+        try t.expectEqualStrings("[[null,\"rdma_en2\"],[\"rdma_en2\",null]]", r.spec.?.ibv_devices.?);
         try t.expect(r.ctl.formed(n_four, 3));
         try expectField(r.mode().body, "mode", "tp4");
         try expectField(r.mode().body, "group", "T4");
@@ -1469,4 +1470,72 @@ test "queued formation owns its listener and device strings and charges queue ti
     try std.testing.expectEqual(Mode.Group.P34, copy.group.?);
     try std.testing.expectEqual(@as(i64, 20), try copy.remainingMs(1030));
     try std.testing.expectError(error.JacclCoordinatorTimeout, copy.remainingMs(1050));
+}
+
+test "tp1 during active leader inference is refused 409 busy without tearing down the group" {
+    var r: Rig = .{};
+    r.wire();
+    try r.reach(.formed, .leader);
+    try t.expect(r.ctl.enter());
+
+    const busy_admitted = r.post("tp1", "{\"n\":5}");
+    try t.expectEqual(@as(u16, 409), busy_admitted.status);
+    try expectField(busy_admitted.body, "reason", "busy");
+    try expectField(busy_admitted.body, "state", "formed");
+    try expectField(busy_admitted.body, "mode", "tp4");
+    try expectField(busy_admitted.body, "quarantined", "false");
+    try t.expectEqualStrings("F", r.trace());
+
+    r.ctl.leave();
+    r.external_in_flight.store(1, .release);
+    const busy_detached = r.post("tp1", "{\"n\":5}");
+    try t.expectEqual(@as(u16, 409), busy_detached.status);
+    try expectField(busy_detached.body, "reason", "busy");
+    try expectField(busy_detached.body, "state", "formed");
+    try t.expectEqualStrings("F", r.trace());
+
+    r.external_in_flight.store(0, .release);
+    const ok = r.post("tp1", "{\"n\":5}");
+    try t.expectEqual(@as(u16, 200), ok.status);
+    try expectField(ok.body, "state", "released");
+    try expectField(ok.body, "mode", "tp1");
+    try t.expectEqualStrings("F1", r.trace());
+}
+
+test "HTTP form/join reject ibv_devices filesystem paths and non-private coordinator addresses" {
+    var r: Rig = .{};
+    r.wire();
+    try r.reach(.draining, .none);
+    const bad_bodies = [_][]const u8{
+        "{\"n\":5,\"size\":2,\"ibv_devices\":\"/tmp/t4.json\"}",
+        "{\"n\":5,\"size\":2,\"ibv_devices\":\"/etc/passwd\"}",
+        "{\"n\":5,\"size\":2,\"ibv_devices\":\"/dev/stdin\"}",
+        "{\"n\":5,\"size\":2,\"ibv_devices\":\"\"}",
+        "{\"n\":5,\"size\":2,\"ibv_devices\":\"{}\"}",
+        "{\"n\":5,\"size\":2,\"ibv_devices\":\"[not-json\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"0.0.0.0:11444\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"255.255.255.255:11444\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"224.0.0.1:11444\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"8.8.8.8:11444\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"1.1.1.1:443\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"172.15.0.1:11444\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"172.32.0.1:11444\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"127.0.0.1:0\"}",
+        "{\"n\":5,\"size\":2,\"coordinator\":\"localhost:11444\"}",
+    };
+    for (bad_bodies) |body| {
+        try t.expectEqual(@as(u16, 400), r.post("form", body).status);
+        try t.expectEqual(@as(u16, 400), r.post("join", body).status);
+    }
+    try t.expectEqualStrings("", r.trace());
+
+    for ([_][]const u8{
+        "127.0.0.1:11444",
+        "10.254.34.3:11444",
+        "172.16.0.1:11444",
+        "192.168.1.5:11444",
+        "169.254.1.2:11444",
+    }) |coord| {
+        try t.expect(im.validCoordinator(coord));
+    }
 }

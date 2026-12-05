@@ -24,24 +24,32 @@ pub const Runtime = struct {
     serving_group: std.atomic.Value(?*Loaded) = .init(null),
 
     pub fn init(self: *Runtime, sch: *Scheduler, config: cfg.Config) void {
-        self.* = .{
-            .scheduler = sch,
-            .config = config,
-            .manager = .init(sch.allocator, rdma.nativeTransport()),
-            .controller = .init(sch.io, .{
-                .ctx = self,
-                .onForm = onForm,
-                .onJoin = onJoin,
-                .onTp1 = onTp1,
-                .onAbort = onAbort,
-                .inFlight = detachedWork,
-                .roomMib = roomMib,
-                .buildId = buildId,
-            }),
-        };
+        self.config = config;
+        self.initServices(sch);
+    }
+
+    /// Initializes the runtime around an already-populated `self.config` in place, so pointers to
+    /// `self.config.profiles` published ahead of `Scheduler.init` remain stable.
+    pub fn initServices(self: *Runtime, sch: *Scheduler) void {
+        self.scheduler = sch;
+        self.manager = .init(sch.allocator, rdma.nativeTransport());
+        self.controller = .init(sch.io, .{
+            .ctx = self,
+            .onForm = onForm,
+            .onJoin = onJoin,
+            .onTp1 = onTp1,
+            .onAbort = onAbort,
+            .inFlight = detachedWork,
+            .roomMib = roomMib,
+            .buildId = buildId,
+        });
+        self.distributed = .init(false);
+        self.budget_lock = .init;
+        self.group_model = null;
+        self.serving_group = .init(null);
         self.manager.distributed_active = distributedActive;
-        self.controller.key = config.internal;
-        self.controller.cache_rdma = config.transfer_key != null and self.manager.isAvailable();
+        self.controller.key = self.config.internal;
+        self.controller.cache_rdma = self.config.transfer_key != null and self.manager.isAvailable();
     }
 
     pub fn servesModel(self: *Runtime, id: []const u8) bool {
@@ -64,14 +72,13 @@ pub const Runtime = struct {
     }
 
     fn teardown(self: *Runtime) !void {
-        const link = tp.release();
         if (self.group_model) |lm| {
             try arch.rebind(handle.trunk(lm.handle.?), 0, 1);
             self.serving_group.store(null, .release);
             self.scheduler.registry.releaseStatus(lm);
             self.group_model = null;
         }
-        try link;
+        try tp.release();
         self.distributed.store(false, .release);
     }
 };
@@ -142,10 +149,32 @@ const Work = struct {
         w.signal(error.Shutdown);
     }
 
+    fn deferIfActive(w: *Work) bool {
+        const sch = w.runtime.scheduler;
+        sch.queue_mu.lockUncancelable(sch.io);
+        const ticking = sch.decoding.items.len > 0 or sch.prefilling.items.len > 0 or (!sch.draining and sch.pending.items.len > 0);
+        const draining_slots = sch.in_flight > 0 or !sch.cleanupSettledLocked();
+        if ((!ticking and !draining_slots) or sch.shutdown.load(.acquire)) {
+            sch.queue_mu.unlock(sch.io);
+            return false;
+        }
+        _ = w.refs.fetchAdd(1, .acq_rel);
+        sch.admin.items.append(sch.allocator, .{ .inference_work = .{ .ctx = w, .run = Work.run, .cancel = Work.cancelled } }) catch {
+            _ = w.refs.fetchSub(1, .acq_rel);
+            sch.queue_mu.unlock(sch.io);
+            return false;
+        };
+        sch.queue_cond.broadcast(sch.io);
+        sch.queue_mu.unlock(sch.io);
+        if (!ticking) std.Io.sleep(sch.io, .fromMilliseconds(1), .awake) catch {};
+        return true;
+    }
+
     fn run(ctx: *anyopaque) void {
         const w = of(ctx);
         defer w.drop();
         if (w.action == .release) {
+            if (w.deferIfActive()) return;
             w.runtime.teardown() catch |err| {
                 w.signal(err);
                 return;
@@ -182,6 +211,13 @@ const Work = struct {
         const rank: u32 = w.spec.rank orelse if (w.action == .form) @as(u32, 0) else (defaults.rank orelse (try tp.slice_plan.resolveRankSize(null, w.spec.size, w.spec.ibv_devices)).rank);
         if ((rank == 0) != (w.action == .form) or rank >= w.spec.size) return error.InvalidArgs;
         const fingerprint: [32]u8 = if (rt.config.profiles) |*reg| reg.fingerprint() else @splat(0);
+        if (w.spec.coordinator) |c| {
+            if (!mode.validCoordinator(c)) return error.InvalidArgs;
+        }
+        if (w.spec.ibv_devices) |d| {
+            const trimmed = std.mem.trim(u8, d, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '[') return error.InvalidArgs;
+        }
         const coord = w.spec.coordinator orelse defaults.coord orelse env("MLX_JACCL_COORDINATOR") orelse env("JACCL_COORDINATOR") orelse return error.InvalidArgs;
         const devices = w.spec.ibv_devices orelse defaults.ibv_devices orelse env("MLX_IBV_DEVICES") orelse env("JACCL_IBV_DEVICES") orelse return error.InvalidArgs;
         const remaining = try w.spec.remainingMs(std.Io.Timestamp.now(sch.io, .real).toMilliseconds());

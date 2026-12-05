@@ -258,28 +258,28 @@ pub fn releaseModes(m: *model.Model) void {
     m.adaptive_modes = null;
 }
 
-fn warmTrunk(m: *model.Model, q: weights.Stq, grouped: bool) !void {
+fn warmTrunk(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_dtype) !void {
     const shape = mlx.getShape(q.p.trellis);
-    try warmTrunkRows(m, q, grouped, 1, .step);
+    try warmTrunkRows(m, q, grouped, in_dt, 1, .step);
     for (1..m.servedJoinedRows() + 1) |rows|
-        try warmTrunkRows(m, q, grouped, @intCast(rows), .rows);
+        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .rows);
     for (1..m.exactVerifyRows() + 1) |rows|
-        try warmTrunkRows(m, q, grouped, @intCast(rows), .verify);
-    try warmTrunkRows(m, q, grouped, 64, .prefill);
+        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .verify);
+    try warmTrunkRows(m, q, grouped, in_dt, 64, .prefill);
     const gemm = exl3.trunk_gemm;
     if (gemm.decodedServesWith(true, gemm.DECODED_MIN_ROWS, shape[1] * 16, @intCast(q.outDim()), @intCast(shape[0]), gemm.DECODED_MIN_ROWS, 1 << 26))
-        try warmTrunkRows(m, q, grouped, gemm.DECODED_MIN_ROWS, .prefill);
+        try warmTrunkRows(m, q, grouped, in_dt, gemm.DECODED_MIN_ROWS, .prefill);
 }
 
-fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, rows: c_int, kind: model.Model.Forward) !void {
+fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_dtype, rows: c_int, kind: model.Model.Forward) !void {
     const shape = mlx.getShape(q.p.trellis);
     var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
     defer sc.deinit();
     sc.rows = m.rowsOf(kind);
     const input = if (grouped)
-        try sc.zeros(&.{ shape[0], rows, shape[1] * 16 }, m.act)
+        try sc.zeros(&.{ shape[0], rows, shape[1] * 16 }, in_dt)
     else
-        try sc.zeros(&.{ rows, shape[1] * 16 }, m.act);
+        try sc.zeros(&.{ rows, shape[1] * 16 }, in_dt);
     const output = if (grouped) try q.applyGrouped(&sc, input) else try q.apply(&sc, input);
     try mlx.check(mlx.mlx_array_eval(output));
 }
@@ -298,15 +298,16 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
     for (0..modes.views.len) |slot| {
         try switchTo(m, modes, slot);
         try h.resident_views.?.warm(h.ctx, m);
-        var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool }, void) = .empty;
+        var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool, in_dt: mlx.mlx_dtype }, void) = .empty;
         defer seen.deinit(m.gpa);
         for (m.layers[0..m.cfg.layers]) |ly| {
             for ([_]weights.Lin{ ly.wq_b, ly.wo_a, ly.wo_b, ly.shared[0], ly.shared[1], ly.shared[2], m.head }, 0..) |lin, i| {
                 const q = lin.stq orelse return error.Dsv41AdaptiveRequiresResidentStq;
                 const dims = mlx.getShape(q.p.trellis);
                 if (dims.len != 4) return error.Dsv41WeightLayout;
-                const entry = try seen.getOrPut(m.gpa, .{ .dec = q.dec, .dims = dims[0..4].*, .ot = q.outDim(), .lo = if (q.p.columns) |col| col.ot_lo else 0, .grouped = i == 1 });
-                if (!entry.found_existing) try warmTrunk(m, q, i == 1);
+                const in_dt: mlx.mlx_dtype = if (i == 6) .float32 else m.act;
+                const entry = try seen.getOrPut(m.gpa, .{ .dec = q.dec, .dims = dims[0..4].*, .ot = q.outDim(), .lo = if (q.p.columns) |col| col.ot_lo else 0, .grouped = i == 1, .in_dt = in_dt });
+                if (!entry.found_existing) try warmTrunk(m, q, i == 1, in_dt);
             }
         }
     }

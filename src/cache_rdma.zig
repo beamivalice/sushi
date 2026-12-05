@@ -555,7 +555,10 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
             offer = m.pinned(old);
             m.close(old);
         }
-        const l = try m.open(svc, io, p.peer_id, p.rdma_dev, .sender);
+        const l = m.open(svc, io, p.peer_id, p.rdma_dev, .sender) catch |err| {
+            if (offer) |o| m.release(o, false);
+            return err;
+        };
         if (offer) |o| o.link = l;
         return endpointReply(a, l);
     }
@@ -576,14 +579,17 @@ fn handleAccept(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req:
         }
         break :blk try m.open(svc, io, p.peer_id, p.rdma_dev, .receiver);
     };
+    const pinned_offer = if (sender) m.pinned(l) else null;
     var detail: [256]u8 = @splat(0);
     if (!m.transport.qp_connect(m.transport.ctx, l.qp, ep.gid, ep.qpn, ep.psn, ep.lid, &detail)) {
         m.close(l);
+        if (pinned_offer) |o| m.release(o, false);
         return error.Unavailable;
     }
     l.remote = ep;
-    if (sender) m.pinned(l).?.start(m, io) catch |err| {
+    if (pinned_offer) |o| o.start(m, io) catch |err| {
         m.close(l);
+        m.release(o, false);
         return err;
     };
     return endpointReply(a, l);
@@ -671,6 +677,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
     };
     var broken = false;
     var committed = false;
+    var held_peak: u64 = peak;
     defer {
         m.mu.lockUncancelable(io);
         l.pulling_id = null;
@@ -678,13 +685,22 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
             m.consumed[m.consumed_next] = .{ .id = id, .session = session };
             m.consumed_next +%= 1;
         }
-        m.receiving_peak -= peak;
+        m.receiving_peak -= held_peak;
         if (broken) m.close(l);
         m.changed.broadcast(io);
         m.mu.unlock(io);
     }
     const lease = svc.reserve(offer.byte_len) catch return bad(a, 400, "import_no_room");
     defer lease.release();
+    {
+        // `lease` now accounts for `offer.byte_len` inside `Service.budget`; drop the same bytes
+        // from `receiving_peak` so concurrent pulls do not double-count them against headroom.
+        m.mu.lockUncancelable(io);
+        const leased_part = @min(held_peak, lease.bytes);
+        m.receiving_peak -= leased_part;
+        held_peak -= leased_part;
+        m.mu.unlock(io);
+    }
     const bytes = m.allocator.alloc(u8, offer.byte_len) catch return bad(a, 400, "import_no_room");
     defer m.allocator.free(bytes);
     var detail: [256]u8 = @splat(0);
@@ -709,6 +725,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
     import_req.session_key = p.session_key;
     import_req.body = bytes;
     import_req.import_peak = peak;
+    import_req.reserved_bytes = lease.bytes;
     import_req.deadline_ms = @intCast(deadline - received);
     var res = try svc.handleHttpImport(a, import_req);
     if (res.status != 200) return res;

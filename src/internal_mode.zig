@@ -78,7 +78,7 @@ pub const Refusal = enum {
     state,
     quarantined,
     /// Retry later: `form` or `join` while a request is still in flight or while the same one's start callback
-    /// still runs, or `drain` while a start callback still runs.
+    /// still runs, `tp1` while a request is still in flight, or `drain` while a start callback still runs.
     busy,
     /// `form` or `join` for the attempt already accepted, naming another group, role or rank.
     conflict,
@@ -616,7 +616,9 @@ pub const InternalModeController = struct {
         const deadline = wall_ms + ahead_ms;
         self.lock();
         self.m.tick(now_ms);
-        const busy = starts and !self.m.quarantined and self.m.state == .draining and p.n == self.m.n and self.inFlightLocked() != 0;
+        const busy_start = starts and !self.m.quarantined and self.m.state == .draining and p.n == self.m.n and self.inFlightLocked() != 0;
+        const busy_release = cmd == .tp1 and !self.m.quarantined and self.m.state == .formed and p.n == self.m.n and self.inFlightLocked() != 0;
+        const busy = busy_start or busy_release;
         const out: Outcome = if (busy) .{ .refused = .busy } else self.m.command(cmd, p.n, .{
             .size = p.size,
             .group = p.group,
@@ -827,9 +829,38 @@ pub fn digestKey(secret: []const u8) ?[32]u8 {
 pub fn authorized(key: [32]u8, authorization: ?[]const u8) bool {
     const header = authorization orelse return false;
     const bearer = "Bearer ";
-    if (!std.mem.startsWith(u8, header, bearer)) return false;
+    if (header.len <= bearer.len or !std.ascii.eqlIgnoreCase(header[0..bearer.len], bearer)) return false;
     const presented = digestKey(header[bearer.len..]) orelse return false;
     return std.crypto.timing_safe.eql([32]u8, presented, key);
+}
+
+/// Validates a `host:port` coordinator supplied over HTTP: must be a numeric IPv4
+/// loopback (`127/8`), RFC 1918 private (`10/8`, `172.16/12`, `192.168/16`), or
+/// link-local (`169.254/16`) address with a non-zero port. Rejects `0.0.0.0`,
+/// broadcast, multicast, and public routable IPs.
+pub fn validCoordinator(addr: []const u8) bool {
+    const colon = std.mem.lastIndexOfScalar(u8, addr, ':') orelse return false;
+    const host = addr[0..colon];
+    const port_str = addr[colon + 1 ..];
+    if (port_str.len == 0 or port_str.len > 5) return false;
+    for (port_str) |ch| if (ch < '0' or ch > '9') return false;
+    const port = std.fmt.parseInt(u16, port_str, 10) catch return false;
+    if (port == 0) return false;
+    var octets: [4]u8 = undefined;
+    var it = std.mem.splitScalar(u8, host, '.');
+    for (&octets) |*o| {
+        const part = it.next() orelse return false;
+        if (part.len == 0 or part.len > 3) return false;
+        for (part) |ch| if (ch < '0' or ch > '9') return false;
+        o.* = std.fmt.parseInt(u8, part, 10) catch return false;
+    }
+    if (it.next() != null) return false;
+    const is_loopback = octets[0] == 127;
+    const is_private = octets[0] == 10 or
+        (octets[0] == 172 and octets[1] >= 16 and octets[1] <= 31) or
+        (octets[0] == 192 and octets[1] == 168);
+    const is_link_local = octets[0] == 169 and octets[1] == 254;
+    return is_loopback or is_private or is_link_local;
 }
 
 fn plain(buf: []u8, status: u16, msg: []const u8) Response {
@@ -902,13 +933,19 @@ fn parseShape(verb: Verb, obj: std.json.ObjectMap, arena: std.mem.Allocator, p: 
         p.rank = std.math.cast(u8, r.integer) orelse return "rank is outside the group";
     }
     if (obj.get("coordinator")) |c| {
-        if (c != .string or c.string.len == 0) return "coordinator must be host:port";
+        if (c != .string or !validCoordinator(c.string)) return "coordinator must be a private, loopback, or link-local ip:port";
         p.coordinator = c.string;
     }
     if (obj.get("ibv_devices")) |d| switch (d) {
-        .string => |text| p.ibv_devices = text,
+        .string => |text| {
+            const trimmed = std.mem.trim(u8, text, " \t\r\n");
+            if (trimmed.len == 0 or trimmed[0] != '[') return "ibv_devices must be an inline JSON device matrix";
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch return "ibv_devices must be valid JSON";
+            if (parsed != .array) return "ibv_devices must be an inline JSON device matrix";
+            p.ibv_devices = trimmed;
+        },
         .array => p.ibv_devices = std.json.Stringify.valueAlloc(arena, d, .{}) catch return "ibv_devices is too large",
-        else => return "ibv_devices must be a device matrix or a path to one",
+        else => return "ibv_devices must be an inline JSON device matrix",
     };
     return null;
 }

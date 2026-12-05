@@ -38,16 +38,44 @@ pub fn countDevicesJson(allocator: std.mem.Allocator, raw_or_path: []const u8) !
     return countDevicesJsonWithTopology(allocator, raw_or_path, forceRingEnv());
 }
 
+fn readRegularDevicesFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= path_buf.len) return error.SushiTpDevicesFileError;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.SushiTpDevicesFileError;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.SushiTpDevicesFileError;
+    if ((@as(u32, @intCast(st.mode)) & std.posix.S.IFMT) != std.posix.S.IFREG) return error.SushiTpDevicesFileError;
+    const limit: usize = 1 << 20;
+    if (st.size < 0 or @as(u64, @intCast(st.size)) > limit) return error.SushiTpDevicesFileError;
+    const buf = try allocator.alloc(u8, @intCast(st.size));
+    errdefer allocator.free(buf);
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.SushiTpDevicesFileError;
+        }
+        if (n == 0) break;
+        len += @intCast(n);
+    }
+    if (len == buf.len) return buf;
+    return try allocator.realloc(buf, len);
+}
+
 fn countDevicesJsonWithTopology(allocator: std.mem.Allocator, raw_or_path: []const u8, force_ring: bool) !u32 {
     const trimmed = std.mem.trim(u8, raw_or_path, " \t\r\n");
     if (trimmed.len == 0) return error.SushiTpInvalidDevices;
     const is_inline = std.mem.startsWith(u8, trimmed, "[");
     const json_text: []const u8 = if (is_inline)
         trimmed
-    else blk: {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        break :blk std.Io.Dir.cwd().readFileAlloc(io, trimmed, allocator, .limited(1 << 20)) catch return error.SushiTpDevicesFileError;
-    };
+    else
+        try readRegularDevicesFile(allocator, trimmed);
     defer if (!is_inline) allocator.free(json_text);
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, json_text, .{}) catch return error.SushiTpInvalidDevices;
     defer parsed.deinit();

@@ -1686,7 +1686,8 @@ test "DeepSeek ablation bills the unfused Engram and expanded stream" {
     try std.testing.expectEqual(plain, cap(&c, true, rows, rows, false));
     const active = cap(&c, true, rows, rows, true);
     const stream = rows * c.hc_mult * c.dim * 4;
-    try std.testing.expect(active >= 16 * stream);
+    try std.testing.expect(active > plain);
+    try std.testing.expect(active >= 8 * stream);
     const seqs = [_]u64{ rows, rows + 1 };
     const counts = [_]u64{ 1, 16 };
     try std.testing.expectEqual(c.joinedCapOn(true, &seqs), dsv41_bill.joinedCapOnWith(&c, true, &seqs, false));
@@ -1702,8 +1703,9 @@ test "DeepSeek ablation bills the unfused Engram and expanded stream" {
     c.top_k = 1;
     c.wide_arms.?.expand_fused = false;
     const unfused = c.forwardCapOn(true, rows, rows);
-    // expandedOne keeps its two f32 casts, product, subtraction and activation output at once.
-    try std.testing.expect(cap(&c, true, rows, rows, true) >= unfused + 4 * stream + stream / 2);
+    const row_f32 = rows * c.dim * 4;
+    // FFN ablation projects the unexpanded `[L, dim]` output before `hcExpand` (`projectWrite`: 3 f32 + 1 act).
+    try std.testing.expect(cap(&c, true, rows, rows, true) >= unfused + 3 * row_f32 + row_f32 / 2);
 }
 
 test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {

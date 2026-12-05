@@ -730,10 +730,10 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
         cors,
     }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
-    if (stream.ablation_selected) |sel| {
+    if (status.len > 0 and status[0] == '2') if (stream.ablation_selected) |sel| {
         var buf: [160]u8 = undefined;
         try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
-    }
+    };
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");

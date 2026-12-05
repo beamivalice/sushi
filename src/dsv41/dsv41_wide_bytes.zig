@@ -127,11 +127,8 @@ fn layerPeak(c: *const Config, li: usize, rows: u64, p0: u64, pools: u64, ablate
     var last: Tally = .{};
     last.t(1, L * c.dim * act);
     last.t(1, L * c.hc_mult * c.dim * act);
-    if (ablated) {
-        // Without folded expand the whole op chain may serve, followed by expandedOne.
-        expandOps(&last, c, L);
-        projectExpanded(&last, c, L);
-    } else expandChain(&last, c, L);
+    if (ablated) projectWrite(&last, c, L, false);
+    expandChain(&last, c, L);
     return base.bytes + @max(attn, ffn.bytes + @max(routed(c, L, pools), last.bytes));
 }
 
@@ -262,21 +259,11 @@ fn projectWrite(t: *Tally, c: *const Config, L: u64, input_f32: bool) void {
     if (!input_f32) t.t(1, L * c.dim * act);
 }
 
-// expandedOne: x and y in f32, the two dots, mixed dot, difference, share, broadcast product and difference.
-fn projectExpanded(t: *Tally, c: *const Config, L: u64) void {
-    const copies = L * c.hc_mult;
-    t.t(1, @as(u64, c.dim) * f32b);
-    t.t(1, f32b);
-    t.t(5, copies * f32b);
-    t.t(4, copies * c.dim * f32b);
-    t.t(1, copies * c.dim * act);
-}
-
 /// A joined projection allocates per span, then concatenates the outputs. Price each span at its own size class.
 pub fn joinedProjectionBytes(c: *const Config, rows: u64) u64 {
     var t: Tally = .{};
     projectWrite(&t, c, rows, false);
-    projectExpanded(&t, c, rows);
+    t.t(1, rows * c.dim * act);
     return t.bytes;
 }
 

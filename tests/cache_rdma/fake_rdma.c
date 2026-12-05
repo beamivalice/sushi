@@ -46,9 +46,28 @@ static uint32_t sender;
 static uint8_t transfer_id[16];
 static uint64_t transfer_bytes;
 static int drop_data;
+static int fail_next_dereg_mr;
+static struct ibv_mr *retained_mr;
 static uint64_t recvs_posted, credits_granted;
 
 const FakeStats *fake_stats(void) { return &stats; }
+
+void fake_fail_next_dereg_mr(void) { fail_next_dereg_mr = 1; }
+
+void *fake_retained_mr_addr(size_t *len_out) {
+    if (!retained_mr) return NULL;
+    if (len_out) *len_out = retained_mr->length;
+    return retained_mr->addr;
+}
+
+void fake_release_retained_mr(void) {
+    if (!retained_mr) return;
+    struct ibv_mr *mr = retained_mr;
+    void *addr = mr->addr;
+    retained_mr = NULL;
+    assert(ibv_dereg_mr(mr) == 0);
+    free(addr);
+}
 
 void fake_expect_transfer(uint32_t sender_qpn, const uint8_t tid[16], uint64_t bytes) {
     recvs_posted = credits_granted = 0;
@@ -336,6 +355,14 @@ struct ibv_mr *ibv_reg_mr(struct ibv_pd *pd, void *addr, size_t len, int access)
 }
 
 int ibv_dereg_mr(struct ibv_mr *mr) {
+    if (fail_next_dereg_mr) {
+        fail_next_dereg_mr = 0;
+        retained_mr = mr;
+        if (mr->addr && mr->length >= 16) {
+            memcpy(mr->addr, "DMA_PINNED_ALIVE", 16);
+        }
+        return EBUSY;
+    }
     Region **r = &regions;
     while (*r && &(*r)->mr != mr)
         r = &(*r)->next;

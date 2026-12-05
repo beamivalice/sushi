@@ -897,7 +897,11 @@ pub fn Controller(comptime B: type, comptime A: type) type {
             const cap = media_limits.ceilingFor(live.vision_key, live.media_start);
             const match = A.matchLive(live, m, target_cache, prompt_ids, has_tools, cap) orelse return null;
             const pos = match.pos;
-            const stored = B.bestStoredMatchPos(hc, target_cache, prompt_ids, has_tools, media_limits, ram_match);
+            const variant_live = if (comptime @hasDecl(A, "liveVariant")) A.liveVariant(m) else false;
+            const stored = if (variant_live)
+                0
+            else
+                B.bestStoredMatchPos(hc, target_cache, prompt_ids, has_tools, media_limits, ram_match);
             if (stored > pos) return null;
             if (comptime @hasDecl(A, "beforeRollbackFlush")) {
                 A.beforeRollbackFlush(live, m, prompt_ids);
@@ -1250,6 +1254,7 @@ const TestSeat = struct {
 const TestModel = struct {
     serves_seats: bool = true,
     direct_disk: bool = true,
+    live_variant: bool = false,
     seats: []TestSeat = &.{},
     own: TestRequest = .{},
     bound: ?*TestRequest = null,
@@ -1695,6 +1700,10 @@ fn TestAdapter(comptime cfg: struct {
 
         pub fn rollbackCoveredPos(m: *TestModel) usize {
             return m.activeReqConst().pos;
+        }
+
+        pub fn liveVariant(m: *TestModel) bool {
+            return m.live_variant;
         }
 
         pub fn applyRollback(_: *TestCache, live: *TestLive, m: *TestModel, match: LiveMatch, _: []const u32) !void {
@@ -2458,4 +2467,43 @@ test "prefix controller shouldFlushPoint: grown-grid filtering drops stale off-g
     // 8. Disk == null with `grid = 0` keeps points (matches `unflushed(null)` contract).
     const short = [_]P{.{ .pos = 40 }};
     try testing.expectEqualSlices(usize, &.{40}, pick(&short, 0, 0, std.math.maxInt(usize), 0, flush_off_grid_cap, null, &out));
+}
+
+test "prefix controller rollbackLive preserves ablated live state when a longer plain SSD entry exists" {
+    const a = testing.allocator;
+    const Adapter = TestAdapter(.{ .require_ssd_first = true, .always_release_wt = false, .support_trim = false, .support_in_place = false, .support_clean = false });
+    const Ctrl = Controller(TestBridge, Adapter);
+    var disk: TestDisk = .{ .best_match = .{ .idx = 0, .cp = 180 } };
+    defer disk.deinit(a);
+    var hc: TestCache = .{ .allocator = a, .disk = &disk, .ssd_first = true };
+    defer hc.deinit();
+    TestBridge.active_cache = &hc;
+    defer TestBridge.active_cache = null;
+
+    var prompt: [200]u32 = undefined;
+    for (&prompt, 0..) |*tok, k| tok.* = @intCast(k + 1);
+
+    // Ablated live state with a 100-token point alongside a 180-token plain SSD entry:
+    // rollbackLive must treat stored = 0 for variant lookups so the ablated live state is preserved.
+    var m: TestModel = .{ .serves_seats = false, .live_variant = true, .own = .{ .pos = 120, .epoch = 1 } };
+    const live = Ctrl.liveOf(&hc);
+    for (0..120) |k| try live.tokens.append(a, @intCast(k + 1));
+    try live.points.append(a, .{ .pos = 100 });
+    live.ready = true;
+    live.epoch = 1;
+
+    var target: TestKVCache = .{};
+    var moe_off: usize = 0;
+    const ablated_hit = Ctrl.rollbackLive(&hc, &m, &target, &moe_off, {}, &prompt, false, .{}, null) orelse return error.TestExpectedRollback;
+    try testing.expectEqual(@as(usize, 100), ablated_hit.matched);
+    try testing.expect(live.ready);
+    try testing.expectEqual(@as(usize, 100), target.step);
+    try testing.expectEqual(@as(usize, 100), moe_off);
+
+    // Plain lookup (live_variant = false) still yields to the longer 180-token SSD entry.
+    m.live_variant = false;
+    m.own.pos = 120;
+    const plain_res = Ctrl.rollbackLive(&hc, &m, &target, &moe_off, {}, &prompt, false, .{}, null);
+    try testing.expectEqual(@as(?TestLookupResult, null), plain_res);
+    try testing.expect(!live.ready);
 }
