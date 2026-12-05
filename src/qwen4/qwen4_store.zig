@@ -65,8 +65,11 @@ pub fn ensureQsaLayerFixed(
                     src_view = tail;
                 }
                 var updated = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(updated);
+                errdefer if (updated.ctx != null) {
+                    _ = mlx.mlx_array_free(updated);
+                };
                 const next = try new_ring.write(&updated, src_view, &.{ 0, 0, 0 }, &.{ batch, keep, idx_hd }, s);
+                updated = .{ .ctx = null };
                 new_ring.deinit();
                 new_ring = next;
                 new_view = mlx.mlx_array_new();
@@ -122,20 +125,10 @@ pub fn ensureQsaLayerFixed(
     } else 0;
     var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and (!mlx.engine.isOurs(entry.qsa_pooled) or qa.pooled_blocks != ci(nb_cur)));
     // Detach externally-shared `pooled_buf` (e.g. from a RAM prefix-cache snapshot) upfront under `widePhase()`,
-    // so in-place appends always own a sole buffer without pre-allocating a second full-reach `pooled_alt`.
+    // so in-place appends always own a sole buffer without pre-allocating a second full-reach `pooled_alt`,
+    // and without freeing live `entry.qsa_pooled` or zeroing `qa.pooled_blocks` before a replacement succeeds.
     if (!need_pooled_sync and qa.pooled_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.pooled_buf.array)) {
-        if (entry.qsa_pooled.ctx != null and nb_cur > 0) {
-            _ = mlx.mlx_array_free(entry.qsa_pooled);
-            entry.qsa_pooled = .{ .ctx = null };
-            qa.pooled_blocks = 0;
-            const is_sole = try mlx.engine.sole(qa.pooled_buf.array);
-            var restored = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(restored);
-            try mlx.check(mlx.mlx_slice(&restored, qa.pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, ci(nb_cur), idx_hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            entry.qsa_pooled = restored;
-            qa.pooled_blocks = ci(nb_cur);
-            if (!is_sole) need_pooled_sync = true;
-        } else if (!(try mlx.engine.sole(qa.pooled_buf.array))) {
+        if (!(try mlx.engine.soleWithView(qa.pooled_buf.array, entry.qsa_pooled))) {
             need_pooled_sync = true;
         }
     }
@@ -155,8 +148,11 @@ pub fn ensureQsaLayerFixed(
         var keep_blocks: c_int = 0;
         if (entry.qsa_pooled.ctx != null and nb_cur > 0) {
             var updated = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(updated);
+            errdefer if (updated.ctx != null) {
+                _ = mlx.mlx_array_free(updated);
+            };
             const next = try new_pooled.write(&updated, entry.qsa_pooled, &.{ 0, 0, 0 }, &.{ batch, ci(nb_cur), idx_hd }, s);
+            updated = .{ .ctx = null };
             new_pooled.deinit();
             new_pooled = next;
             new_view = mlx.mlx_array_new();

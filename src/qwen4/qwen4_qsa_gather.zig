@@ -1150,6 +1150,14 @@ pub fn gatherQsa256Packed(s: mlx.mlx_stream, q: mlx.mlx_array, view: *const Dens
     return gatherQsa256Impl(s, q, view.*, scale, blocks, ratio);
 }
 
+fn qsaBase4Aligned(a: mlx.mlx_array) bool {
+    if (mlx.engine.byteOffset(a)) |off| return off % 4 == 0;
+    var avail = false;
+    if (mlx._mlx_array_is_available(&avail, a) != 0 or !avail) return true;
+    const p = mlx.mlx_array_data_uint8(a) orelse return true;
+    return @intFromPtr(p) % 4 == 0;
+}
+
 fn gatherQsa256Impl(
     s: mlx.mlx_stream,
     q: mlx.mlx_array,
@@ -1191,26 +1199,34 @@ fn gatherQsa256Impl(
     if (ratio <= 0) return null;
     if (mlx.mlx_array_dtype(q) != .bfloat16) return null;
 
-    try qsaNaxArm(s);
     const qst = mlx.mlx_array_strides(q);
     const kst = mlx.mlx_array_strides(k);
     const vst = mlx.mlx_array_strides(v);
     const bst = mlx.mlx_array_strides(blocks);
-    const nax_aligned = qst[3] == 1 and kst[3] == 1 and vst[3] == 1 and bst[2] == 1 and
-        qst[1] % 8 == 0 and qst[2] % 8 == 0 and
-        kst[1] % 8 == 0 and kst[2] % 8 == 0 and
-        vst[1] % 8 == 0 and vst[2] % 8 == 0;
-    const nax_geometry = is_packed or (nax_aligned and ratio == 4 and qs[0] == 1 and ks[1] >= 1);
+    // Every gather kernel indexes `blk[b]` assuming unit block stride and loads Q as 4B `vec<T,2>` (or wider).
+    if (qst[3] != 1 or bst[2] != 1) return null;
+    if (!qsaBase4Aligned(q) or qst[1] % 2 != 0 or qst[2] % 2 != 0 or (qs[0] > 1 and qst[0] % 2 != 0)) return null;
+    // Dense K/V kernels (NAX, tiled, and untiled) all read rows with 16B `uint4` loads.
+    if (!is_packed) {
+        if (kst[3] != 1 or vst[3] != 1 or
+            kst[1] % 8 != 0 or kst[2] % 8 != 0 or
+            vst[1] % 8 != 0 or vst[2] % 8 != 0 or
+            (qs[0] > 1 and (kst[0] % 8 != 0 or vst[0] % 8 != 0)))
+            return null;
+    }
+    try qsaNaxArm(s);
+    const q_nax_aligned = qst[1] % 8 == 0 and qst[2] % 8 == 0 and attn256Base16Aligned(q);
+    const nax_geometry = q_nax_aligned and ratio == 4 and qs[0] == 1 and ks[1] >= 1;
     var use_nax = nax_geometry and qsaNaxEnabled() and qsaNaxEligible(.bfloat16, .bfloat16, .bfloat16, qs[3], gqa, qs[2]);
     var use_tiled = !use_nax and qsaTiledGatherEnabled() and qs[2] >= 4 and gqa >= 1 and gqa <= 16 and
-        @rem(QSA_GATHER_BK, ratio) == 0 and qst[3] == 1 and bst[2] == 1;
+        @rem(QSA_GATHER_BK, ratio) == 0;
     const kernel = blk: {
         if (use_nax) {
             break :blk (if (is_packed) getQsaGatherPackedKernel(true) else getQsaNaxKernel()) catch {
                 qsa_nax_trial.set(arm_trial.sideOf(s), false);
                 use_nax = false;
                 use_tiled = qsaTiledGatherEnabled() and qs[2] >= 4 and gqa >= 1 and gqa <= 16 and
-                    @rem(QSA_GATHER_BK, ratio) == 0 and qst[3] == 1 and bst[2] == 1;
+                    @rem(QSA_GATHER_BK, ratio) == 0;
                 if (use_tiled) {
                     if (getAttnQsa256TiledKernel(is_packed)) |tk| break :blk tk else |_| {
                         use_tiled = false;
@@ -2724,4 +2740,172 @@ test "gatherQsa256 tiled 4q: dense and packed KV parity across gqa 4/8/12/16, bu
     try mlx.check(mlx.mlx_array_eval(out_late_d));
     try mlx.check(mlx.mlx_array_eval(out_late_p));
     try std.testing.expectEqual(late_before, mlx.engine.latePipelines());
+}
+
+test "gatherQsa256Packed declines strided blocks and non-unit q strides and gates packed NAX geometry" {
+    try mlx.requireGpu();
+    const saved_g = qsa_gather_override;
+    const saved_nax = qsa_nax_override;
+    qsa_gather_override = true;
+    qsa_nax_override = true;
+    defer {
+        qsa_gather_override = saved_g;
+        qsa_nax_override = saved_nax;
+    }
+
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0x57B1_DE01);
+    const rnd = prng.random();
+    const qL: c_int = 16;
+    const kL: c_int = 71;
+    const kb: c_int = 10;
+    const ratio: c_int = 4;
+    const scale: f32 = 1.0 / 16.0;
+
+    const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, qL, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 256 }, s);
+    defer _ = mlx.mlx_array_free(v);
+    var kp = try kv_quant.quantizeAffine(s, k, 64, 8);
+    defer kp.deinit();
+    var vp = try kv_quant.quantizeAffine(s, v, 64, 8);
+    defer vp.deinit();
+    const kd = try kv_quant.dequantizeAffine(s, kp.q, kp.scales, kp.biases, 64, 8);
+    defer _ = mlx.mlx_array_free(kd);
+    const vd = try kv_quant.dequantizeAffine(s, vp.q, vp.scales, vp.biases, 64, 8);
+    defer _ = mlx.mlx_array_free(vd);
+    var fx = try QsaBlockFixture.build(rnd, qL, kL, kb, ratio);
+    defer fx.deinit();
+    inline for (.{ q, k, v, kp.q, kp.scales, kp.biases, vp.q, vp.scales, vp.biases, kd, vd, fx.blocks }) |arr|
+        try mlx.check(mlx.mlx_array_eval(arr));
+
+    const view: DenseKVView = .{
+        .k = kd,
+        .v = vd,
+        .owned = false,
+        .has_quant_triple = true,
+        .k_triple_q = kp.q,
+        .k_triple_scales = kp.scales,
+        .k_triple_biases = kp.biases,
+        .v_triple_q = vp.q,
+        .v_triple_scales = vp.scales,
+        .v_triple_biases = vp.biases,
+        .bits = 8,
+        .group_size = 64,
+    };
+
+    // 1. Strided `blocks` (`bst[2] == 2`) must decline cleanly for both packed and dense gather.
+    const bp = mlx.mlx_array_data_int32(fx.blocks).?;
+    const a = std.testing.allocator;
+    const nq: usize = @intCast(qL);
+    const nkb: usize = @intCast(kb);
+    const wide = try a.alloc(i32, nq * nkb * 2);
+    defer a.free(wide);
+    for (0..nq * nkb) |i| {
+        wide[i * 2] = bp[i];
+        wide[i * 2 + 1] = 0;
+    }
+    const wide_arr = try mlx.newData(wide.ptr, &[_]c_int{ 1, qL, kb * 2 }, .int32);
+    defer _ = mlx.mlx_array_free(wide_arr);
+    var blocks_strided = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blocks_strided);
+    try mlx.check(mlx.mlx_slice(&blocks_strided, wide_arr, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, qL, kb * 2 }, 3, &[_]c_int{ 1, 1, 2 }, 3, s));
+    try mlx.check(mlx.mlx_array_eval(blocks_strided));
+    try std.testing.expectEqual(@as(usize, 2), mlx.mlx_array_strides(blocks_strided)[2]);
+
+    try std.testing.expect((try gatherQsa256Packed(s, q, &view, scale, blocks_strided, ratio)) == null);
+    try std.testing.expect((try gatherQsa256(s, q, kd, vd, scale, blocks_strided, ratio)) == null);
+
+    // 2. Non-unit innermost `q` stride (`qst[3] == 2`) must also decline cleanly.
+    const q_wide = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, qL, 512 }, s);
+    defer _ = mlx.mlx_array_free(q_wide);
+    try mlx.check(mlx.mlx_array_eval(q_wide));
+    var q_strided = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_strided);
+    try mlx.check(mlx.mlx_slice(&q_strided, q_wide, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 24, qL, 512 }, 4, &[_]c_int{ 1, 1, 1, 2 }, 4, s));
+    try mlx.check(mlx.mlx_array_eval(q_strided));
+    try std.testing.expectEqual(@as(usize, 2), mlx.mlx_array_strides(q_strided)[3]);
+    try std.testing.expect((try gatherQsa256Packed(s, q_strided, &view, scale, fx.blocks, ratio)) == null);
+
+    // 3. Unaligned `qst[2] % 8 != 0` on packed KV must decline NAX and still produce accurate fallback output.
+    const q_pad = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, qL, 260 }, s);
+    defer _ = mlx.mlx_array_free(q_pad);
+    try mlx.check(mlx.mlx_array_eval(q_pad));
+    var q_unaligned = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(q_unaligned);
+    try mlx.check(mlx.mlx_slice(&q_unaligned, q_pad, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 24, qL, 256 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+    try mlx.check(mlx.mlx_array_eval(q_unaligned));
+    try std.testing.expect(mlx.mlx_array_strides(q_unaligned)[2] % 8 != 0);
+    const ref_unaligned = try qsaGatherF32Reference(q_unaligned, kd, vd, scale, fx.blocks, ratio, s);
+    defer _ = mlx.mlx_array_free(ref_unaligned);
+    if (try gatherQsa256Packed(s, q_unaligned, &view, scale, fx.blocks, ratio)) |got| {
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expect(!qsa_gather_used_nax);
+        try std.testing.expect(try attn256MaxDiff(got, ref_unaligned, s) < 0.01);
+    }
+
+    // 4. Dense K with non-unit stride (`kst[3] == 2`) or unaligned row stride (`kst[2] % 8 != 0`) must decline
+    //    all dense `uint4` kernels cleanly instead of falling through to tiled/untiled kernels.
+    {
+        const k_wide = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 512 }, s);
+        defer _ = mlx.mlx_array_free(k_wide);
+        try mlx.check(mlx.mlx_array_eval(k_wide));
+        var k_strided = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_strided);
+        try mlx.check(mlx.mlx_slice(&k_strided, k_wide, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 2, kL, 512 }, 4, &[_]c_int{ 1, 1, 1, 2 }, 4, s));
+        try mlx.check(mlx.mlx_array_eval(k_strided));
+        try std.testing.expectEqual(@as(usize, 2), mlx.mlx_array_strides(k_strided)[3]);
+        try std.testing.expect((try gatherQsa256(s, q, k_strided, vd, scale, fx.blocks, ratio)) == null);
+
+        const k_pad = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kL, 260 }, s);
+        defer _ = mlx.mlx_array_free(k_pad);
+        try mlx.check(mlx.mlx_array_eval(k_pad));
+        var k_unaligned = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_unaligned);
+        try mlx.check(mlx.mlx_slice(&k_unaligned, k_pad, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 2, kL, 256 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_array_eval(k_unaligned));
+        try std.testing.expect(mlx.mlx_array_strides(k_unaligned)[2] % 8 != 0);
+        try std.testing.expect((try gatherQsa256(s, q, k_unaligned, vd, scale, fx.blocks, ratio)) == null);
+    }
+
+    // 5. Q with odd row stride (`qst[2] % 2 != 0`) or 2B-aligned base must decline all 4B `vec<T,2>` kernels;
+    //    4B-aligned (non-16B-aligned) base must decline NAX and match reference via fallback.
+    {
+        const q_odd_pad = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, qL, 257 }, s);
+        defer _ = mlx.mlx_array_free(q_odd_pad);
+        try mlx.check(mlx.mlx_array_eval(q_odd_pad));
+        var q_odd_stride = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_odd_stride);
+        try mlx.check(mlx.mlx_slice(&q_odd_stride, q_odd_pad, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 24, qL, 256 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_array_eval(q_odd_stride));
+        try std.testing.expect(mlx.mlx_array_strides(q_odd_stride)[2] % 2 != 0);
+        try std.testing.expect((try gatherQsa256Packed(s, q_odd_stride, &view, scale, fx.blocks, ratio)) == null);
+        try std.testing.expect((try gatherQsa256(s, q_odd_stride, kd, vd, scale, fx.blocks, ratio)) == null);
+
+        const q_off_pad = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, qL, 264 }, s);
+        defer _ = mlx.mlx_array_free(q_off_pad);
+        try mlx.check(mlx.mlx_array_eval(q_off_pad));
+        var q_2b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_2b);
+        try mlx.check(mlx.mlx_slice(&q_2b, q_off_pad, &[_]c_int{ 0, 0, 0, 1 }, 4, &[_]c_int{ 1, 24, qL, 257 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_array_eval(q_2b));
+        try std.testing.expect(!qsaBase4Aligned(q_2b));
+        try std.testing.expect((try gatherQsa256Packed(s, q_2b, &view, scale, fx.blocks, ratio)) == null);
+        try std.testing.expect((try gatherQsa256(s, q_2b, kd, vd, scale, fx.blocks, ratio)) == null);
+
+        var q_4b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_4b);
+        try mlx.check(mlx.mlx_slice(&q_4b, q_off_pad, &[_]c_int{ 0, 0, 0, 2 }, 4, &[_]c_int{ 1, 24, qL, 258 }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+        try mlx.check(mlx.mlx_array_eval(q_4b));
+        try std.testing.expect(qsaBase4Aligned(q_4b) and !attn256Base16Aligned(q_4b));
+        const ref_4b = try qsaGatherF32Reference(q_4b, kd, vd, scale, fx.blocks, ratio, s);
+        defer _ = mlx.mlx_array_free(ref_4b);
+        if (try gatherQsa256(s, q_4b, kd, vd, scale, fx.blocks, ratio)) |got_4b| {
+            defer _ = mlx.mlx_array_free(got_4b);
+            try std.testing.expect(!qsa_gather_used_nax);
+            try std.testing.expect(try attn256MaxDiff(got_4b, ref_4b, s) < 0.01);
+        }
+    }
 }

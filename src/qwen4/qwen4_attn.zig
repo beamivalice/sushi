@@ -713,8 +713,9 @@ fn gatedFullAttnImpl(
         const qsa_ok = ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and !qwen4Standin().attn_sdpa;
         if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
             // One fused dispatch per layer: each row indexes its own selection + tail.
-            // Keep `nsplit` width-invariant when MTP is loaded so verify blocks stay bit-identical to serial ticks.
-            gathered = try qsaAlignedSparseAttnWith(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget), self.arch_state.qwen4.mtp == null);
+            // Keep `nsplit` width-invariant when speculative verification (MTP, DFlash2, or
+            // active verify/capture) is in play so verify blocks stay bit-identical to serial ticks.
+            gathered = try qsaAlignedSparseAttnWith(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget), qwen4_qsa.qsaAdaptiveNsplit(self, ctx));
             if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 1;
         }
         if (gathered == null and qsa_ok and seq_len == 1) {

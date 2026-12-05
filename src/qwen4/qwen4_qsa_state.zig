@@ -975,49 +975,55 @@ fn restoreQsaAux(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) void {
 }
 
 fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
-    const hist = qsaHistoryRows(entry);
-    const keep: c_int = hist - @as(c_int, @intCast(verify_len)) + @as(c_int, @intCast(1 + accepted));
-    if (!try qsaResliceToKeep(entry, keep, s)) {
-        if (entry.aux_state.ctx == null) {
-            entry.qsa_hist_rows = keep;
-            try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
-        } else {
-            const ks = mlx.getShape(entry.aux_state);
-            const drop_tail = hist - keep;
-            // A slice past the ring's own start clamps to empty instead of failing, so
-            // the unservable rollback is named here.
-            if (drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
-            const new_held = ks[1] - drop_tail;
-            const start = [_]c_int{ 0, 0, 0 };
-            const stop = [_]c_int{ ks[0], new_held, ks[2] };
-            const strides = [_]c_int{ 1, 1, 1 };
-            var view = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
-            const owned = try materializedOwnedCopy(s, view);
-            const pooled = entry.qsa_pooled;
-            entry.qsa_pooled = .{ .ctx = null };
-            // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
-            const saved_loop = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
-                const le = acc.loop_extra;
-                acc.loop_extra = null;
-                break :blk le;
-            } else null;
-            ssmFreeQsaState(entry);
-            if (saved_loop) |le| qsaAccel(entry).loop_extra = le;
-            entry.qsa_pooled = pooled;
-            entry.aux_state = owned;
-            qsaAccel(entry).key_rows = new_held;
-            entry.qsa_hist_rows = keep;
-            try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+    const has_qsa = entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null;
+    var qsa_keep: ?c_int = null;
+    if (has_qsa) {
+        const hist = qsaHistoryRows(entry);
+        const keep: c_int = hist - @as(c_int, @intCast(verify_len)) + @as(c_int, @intCast(1 + accepted));
+        qsa_keep = keep;
+        if (!try qsaResliceToKeep(entry, keep, s)) {
+            if (entry.aux_state.ctx == null) {
+                entry.qsa_hist_rows = keep;
+                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+            } else {
+                const ks = mlx.getShape(entry.aux_state);
+                const drop_tail = hist - keep;
+                // A slice past the ring's own start clamps to empty instead of failing, so
+                // the unservable rollback is named here.
+                if (drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
+                const new_held = ks[1] - drop_tail;
+                const start = [_]c_int{ 0, 0, 0 };
+                const stop = [_]c_int{ ks[0], new_held, ks[2] };
+                const strides = [_]c_int{ 1, 1, 1 };
+                var view = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(view);
+                try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
+                const owned = try materializedOwnedCopy(s, view);
+                const pooled = entry.qsa_pooled;
+                entry.qsa_pooled = .{ .ctx = null };
+                // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
+                const saved_loop = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
+                    const le = acc.loop_extra;
+                    acc.loop_extra = null;
+                    break :blk le;
+                } else null;
+                ssmFreeQsaState(entry);
+                if (saved_loop) |le| qsaAccel(entry).loop_extra = le;
+                entry.qsa_pooled = pooled;
+                entry.aux_state = owned;
+                qsaAccel(entry).key_rows = new_held;
+                entry.qsa_hist_rows = keep;
+                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+            }
         }
     }
     // Roll back extra-pass QSA KV/history on this layer and any linked core GDN peers.
     if (loopExtraOf(entry)) |le| {
         if (le.extra_kv) |*kv| {
-            const keep_pos: usize = @intCast(@max(keep, 0));
             var max_off: usize = kv.step;
             for (kv.entries) |ke| max_off = @max(max_off, ke.offset);
+            const drop_tokens: usize = @as(usize, verify_len) -| (@as(usize, 1) + accepted);
+            const keep_pos: usize = if (qsa_keep) |k| @intCast(@max(k, 0)) else max_off -| drop_tokens;
             if (max_off > keep_pos) {
                 kv.step = max_off;
                 try kv.truncate(keep_pos, s);

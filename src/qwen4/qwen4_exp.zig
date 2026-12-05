@@ -869,14 +869,17 @@ pub const NgramTable = struct {
     /// pooled and mapped reads produce identical bytes.
     pub fn gatherChecked(self: *const NgramTable, row_ids: []const i64, out: []f32, kv_len: u64) !void {
         if (self.bf16) |*store| {
+            const need: usize = @as(usize, store.dim) * 2;
             if (self.pool) |pool| {
-                var start: usize = 0;
-                while (start < row_ids.len) : (start += PrefetchPool.MAX_ROWS) {
-                    const end = @min(start + PrefetchPool.MAX_ROWS, row_ids.len);
-                    if (!pool.run(self, row_ids[start..end])) return error.NgramReadFailed;
-                    for (start..end) |i| try store.decodeRowBytes(pool.bufs[i - start][0 .. store.dim * 2], out[i * store.dim ..][0..store.dim]);
+                if (need <= PrefetchPool.ROW_BUF) {
+                    var start: usize = 0;
+                    while (start < row_ids.len) : (start += PrefetchPool.MAX_ROWS) {
+                        const end = @min(start + PrefetchPool.MAX_ROWS, row_ids.len);
+                        if (!pool.run(self, row_ids[start..end])) return error.NgramReadFailed;
+                        for (start..end) |i| try store.decodeRowBytes(pool.bufs[i - start][0..need], out[i * store.dim ..][0..store.dim]);
+                    }
+                    return;
                 }
-                return;
             }
             return store.gather(row_ids, out) catch return error.NgramReadFailed;
         }
@@ -969,17 +972,19 @@ pub const NgramTable = struct {
     /// One (row, region) pread into the pool's row buffer. False on a short read.
     fn preadSite(self: *const NgramTable, r: u64, region: usize, buf: []u8) bool {
         if (self.bf16) |*store| {
-            if (region != 0) return false;
-            store.readRowBytes(@intCast(r), buf[0 .. store.dim * 2]) catch return false;
+            const len = @as(usize, store.dim) * 2;
+            if (region != 0 or len > buf.len) return false;
+            store.readRowBytes(@intCast(r), buf[0..len]) catch return false;
             return true;
         }
         if (self.bits == 16) {
-            if (region != 0) return false;
-            const len = self.dim * 2;
+            const len = @as(usize, self.dim) * 2;
+            if (region != 0 or len > buf.len) return false;
             return std.c.pread(self.fd, buf.ptr, len, @intCast(self.w_off + r * len)) == @as(isize, @intCast(len));
         }
-        const wl: usize = self.wcols * 4;
-        const sl: usize = self.scols * 2;
+        const wl: usize = @as(usize, self.wcols) * 4;
+        const sl: usize = @as(usize, self.scols) * 2;
+        if (wl + 2 * sl > buf.len) return false;
         const off: usize, const dst: []u8 = switch (region) {
             0 => .{ self.w_off + r * wl, buf[0..wl] },
             1 => .{ self.s_off + r * sl, buf[wl .. wl + sl] },
@@ -2506,4 +2511,45 @@ test "EXL3 streaming CPU oversized quantized PLE is not warmed or claimed" {
     f.table.startWarm();
     try testing.expectEqual(before, page_cache_claim.load(.acquire));
     try testing.expect(f.table.warm_thread == null);
+}
+
+test "ngram gatherChecked handles bf16 safetensors shard with dim > 256 without ROW_BUF overflow" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Valid BF16 safetensors n-gram shard with dim = 320 (row_bytes = 640 > PrefetchPool.ROW_BUF = 512).
+    const dim: usize = 320;
+    const rows: usize = 4;
+    const key0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const data_bytes = rows * dim * 2;
+    const header = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ key0, rows, dim, data_bytes });
+    defer a.free(header);
+    const file_bytes = try a.alloc(u8, 8 + header.len + data_bytes);
+    defer a.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], header.len, .little);
+    @memcpy(file_bytes[8 .. 8 + header.len], header);
+    @memset(file_bytes[8 + header.len ..], 0);
+    // Write bf16 1.0 (0x3f80) to row 2, col 319.
+    std.mem.writeInt(u16, file_bytes[8 + header.len + (2 * dim + 319) * 2 ..][0..2], 0x3f80, .little);
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard0.safetensors", .data = file_bytes });
+    const index = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"{s}\":\"shard0.safetensors\"}}}}", .{key0});
+    defer a.free(index);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    var table = try NgramTable.openBf16(a, path_buf[0..path_len]);
+    defer table.close();
+
+    const out_u16 = try a.alloc(u16, 2 * dim);
+    defer a.free(out_u16);
+    try table.gatherBf16Checked(a, &.{ 0, 2 }, out_u16, 0);
+    try testing.expectEqual(@as(u16, 0x3f80), out_u16[dim + 319]);
+
+    const out_f32 = try a.alloc(f32, 2 * dim);
+    defer a.free(out_f32);
+    try table.gatherChecked(&.{ 0, 2 }, out_f32, 0);
+    try testing.expectEqual(@as(f32, 1.0), out_f32[dim + 319]);
 }
