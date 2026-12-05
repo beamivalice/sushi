@@ -1442,13 +1442,14 @@ fn constTimeEql(a: []const u8, b: []const u8) bool {
 }
 
 /// Extract a query-string parameter from the RAW (un-stripped) request path,
-/// e.g. `queryParamValue("/metrics?api_key=abc", "api_key") == "abc"`.
+/// decoding percent-escapes (`%XX`) and `+` in parameter names,
+/// e.g. `queryParamValue("/metrics?api%5Fkey=abc", "api_key") == "abc"`.
 fn queryParamValue(raw_path: []const u8, name: []const u8) ?[]const u8 {
     const qpos = std.mem.indexOfScalar(u8, raw_path, '?') orelse return null;
     var it = std.mem.splitScalar(u8, raw_path[qpos + 1 ..], '&');
     while (it.next()) |pair| {
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        if (std.mem.eql(u8, pair[0..eq], name)) return pair[eq + 1 ..];
+        if (http.queryNameEql(pair[0..eq], name)) return pair[eq + 1 ..];
     }
     return null;
 }
@@ -1514,9 +1515,14 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     try std.testing.expect(apiKeyAuthorized("X-Goog-Api-Key: s3cret\r\n", "/v1beta/models/m:streamGenerateContent?alt=sse"));
     // Basic — base64("user:s3cret") = "dXNlcjpzM2NyZXQ="
     try std.testing.expect(apiKeyAuthorized("Authorization: Basic dXNlcjpzM2NyZXQ=\r\n", "/"));
-    // Query param (browser fallback)
+    // Query param (browser fallback), including percent-encoded parameter names
     try std.testing.expect(apiKeyAuthorized("", "/metrics.json?api_key=s3cret"));
     try std.testing.expect(apiKeyAuthorized("", "/metrics?key=s3cret"));
+    try std.testing.expectEqualStrings("s3cret", queryParamValue("/metrics?api%5Fkey=s3cret", "api_key").?);
+    try std.testing.expectEqualStrings("s3cret", queryParamValue("/metrics?%6bey=s3cret", "key").?);
+    try std.testing.expect(apiKeyAuthorized("", "/metrics.json?api%5Fkey=s3cret"));
+    try std.testing.expect(apiKeyAuthorized("", "/metrics?%6bey=s3cret"));
+    try std.testing.expect(!apiKeyAuthorized("", "/metrics.json?api%5Fkey=wrong"));
 
     // Wrong / missing key is rejected
     try std.testing.expect(!apiKeyAuthorized("Authorization: Bearer wrong\r\n", "/"));

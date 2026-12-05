@@ -206,26 +206,40 @@ fn dsmlParamEndsAt(text: []const u8, p: usize) bool {
     return closed and dsmlAt(text, i, DSML_PARAM_CLOSE) == null;
 }
 
+fn isAttrNameBoundaryBefore(seg: []const u8, at: usize) bool {
+    if (at == 0) return true;
+    const before = seg[at - 1];
+    return !(std.ascii.isAlphanumeric(before) or before == '_' or before == '-');
+}
+
 /// Tolerant quoted-attribute extraction from a tag-attribute segment:
 /// `name="X"` / `name='X'` / mangled unquoted `name=X` (to whitespace/`>`).
+/// Walks left-to-right outside quoted values so `key=` inside another attribute's
+/// quoted value cannot spoof a real attribute.
 pub fn dsmlAttr(seg: []const u8, comptime key: []const u8) ?[]const u8 {
     const pat = key ++ "=";
-    var start: usize = 0;
-    while (std.mem.indexOfPos(u8, seg, start, pat)) |at| {
-        if (at > 0 and (std.ascii.isAlphanumeric(seg[at - 1]) or seg[at - 1] == '_')) {
-            start = at + pat.len;
+    var i: usize = 0;
+    while (i < seg.len) {
+        const c = seg[i];
+        if (c == '"' or c == '\'') {
+            const close = std.mem.indexOfScalarPos(u8, seg, i + 1, c) orelse return null;
+            i = close + 1;
             continue;
         }
-        var v = at + pat.len;
-        if (v >= seg.len) return null;
-        const q = seg[v];
-        if (q == '"' or q == '\'') {
-            v += 1;
-            const end = std.mem.indexOfScalarPos(u8, seg, v, q) orelse seg.len;
+        if (c == '>') return null;
+        if (std.mem.startsWith(u8, seg[i..], pat) and isAttrNameBoundaryBefore(seg, i)) {
+            var v = i + pat.len;
+            if (v >= seg.len) return null;
+            const q = seg[v];
+            if (q == '"' or q == '\'') {
+                v += 1;
+                const end = std.mem.indexOfScalarPos(u8, seg, v, q) orelse seg.len;
+                return seg[v..end];
+            }
+            const end = std.mem.indexOfAnyPos(u8, seg, v, " \t\n>") orelse seg.len;
             return seg[v..end];
         }
-        const end = std.mem.indexOfAnyPos(u8, seg, v, " \t\n>") orelse seg.len;
-        return seg[v..end];
+        i += 1;
     }
     return null;
 }
@@ -375,32 +389,37 @@ pub fn hermesParamSpanEnclosing(body: []const u8, at: usize) ?usize {
 
 /// Extract `key="value"` or `key='value'` from an opening tag's attribute
 /// span (the text strictly between the tag name and its closing `>`).
-/// Requires a word boundary before `key` so `data-name=` can't match `name=`.
+/// Walks left-to-right outside quoted values and requires a word boundary
+/// before `key` so neither `data-name=` nor `other="name='evil'"` can match.
 /// An unquoted `key=value` yields null, same as a missing key.
 pub fn quotedAttrValue(tag_attrs: []const u8, key: []const u8) ?[]const u8 {
-    var buf: [40]u8 = undefined;
-    if (key.len + 1 > buf.len) return null;
-    const needle = std.fmt.bufPrint(&buf, "{s}=", .{key}) catch return null;
-    var search_from: usize = 0;
-    while (std.mem.indexOf(u8, tag_attrs[search_from..], needle)) |rel| {
-        const at = search_from + rel;
-        if (at > 0) {
-            const before = tag_attrs[at - 1];
-            if (std.ascii.isAlphanumeric(before) or before == '_' or before == '-') {
-                search_from = at + needle.len;
-                continue;
-            }
-        }
-        const q_pos = at + needle.len;
-        if (q_pos >= tag_attrs.len) return null;
-        const quote = tag_attrs[q_pos];
-        if (quote != '"' and quote != '\'') {
-            search_from = q_pos;
+    if (key.len == 0) return null;
+    var i: usize = 0;
+    while (i < tag_attrs.len) {
+        const c = tag_attrs[i];
+        if (c == '"' or c == '\'') {
+            const close = std.mem.indexOfScalarPos(u8, tag_attrs, i + 1, c) orelse return null;
+            i = close + 1;
             continue;
         }
-        const val_start = q_pos + 1;
-        const val_end_rel = std.mem.indexOfScalar(u8, tag_attrs[val_start..], quote) orelse return null;
-        return tag_attrs[val_start .. val_start + val_end_rel];
+        if (c == '>') return null;
+        if (i + key.len < tag_attrs.len and
+            std.mem.startsWith(u8, tag_attrs[i..], key) and
+            tag_attrs[i + key.len] == '=' and
+            isAttrNameBoundaryBefore(tag_attrs, i))
+        {
+            const q_pos = i + key.len + 1;
+            if (q_pos >= tag_attrs.len) return null;
+            const quote = tag_attrs[q_pos];
+            if (quote != '"' and quote != '\'') {
+                i = q_pos;
+                continue;
+            }
+            const val_start = q_pos + 1;
+            const val_end_rel = std.mem.indexOfScalar(u8, tag_attrs[val_start..], quote) orelse return null;
+            return tag_attrs[val_start .. val_start + val_end_rel];
+        }
+        i += 1;
     }
     return null;
 }
@@ -578,4 +597,24 @@ test "closerValueEnd returns never without overflow for an unclosed JSON string 
     const raw = "<tool_call>{\"k\":\"unterminated </tool_call> tail";
     const at = std.mem.indexOf(u8, raw, "</tool_call>").?;
     try testing.expectEqual(@as(?usize, never), closerValueEnd(.text, .wrapper, raw, 0, at));
+}
+
+test "dsmlAttr and quotedAttrValue skip keys spelled inside another attribute's quoted value" {
+    try testing.expectEqualStrings("city", dsmlAttr("<parameter description=\"name=evil\" name=\"city\">", "name").?);
+    try testing.expectEqualStrings("city", dsmlAttr("<parameter description='name=\"evil\"' name='city'>", "name").?);
+    try testing.expectEqualStrings("city", dsmlAttr("<parameter description=\"a>b name=evil\" name=city>", "name").?);
+    try testing.expectEqualStrings("city", dsmlAttr("<parameter data-name=\"evil\" name=\"city\">", "name").?);
+    try testing.expectEqual(@as(?[]const u8, null), dsmlAttr("<parameter description=\"name=evil\">", "name"));
+    try testing.expectEqual(@as(?[]const u8, null), dsmlAttr("<invoke description=\"x\"><parameter name=\"city\">", "name"));
+
+    try testing.expectEqualStrings("city", quotedAttrValue(" description=\"name='evil'\" name=\"city\"", "name").?);
+    try testing.expectEqualStrings("city", quotedAttrValue(" description='name=\"evil\"' name='city'", "name").?);
+    try testing.expectEqualStrings("city", quotedAttrValue(" data-name=\"evil\" name=unquoted name=\"city\"", "name").?);
+    try testing.expectEqual(@as(?[]const u8, null), quotedAttrValue(" description=\"name='evil'\"", "name"));
+
+    const body = "<invoke description=\"name=evil\" name=\"get_weather\"><parameter description=\"name=bad\" name=\"city\">Oslo</parameter></invoke>";
+    try testing.expectEqualStrings("get_weather", dsmlAttr(body["<invoke".len..], "name").?);
+    const p = nextInvokeParam(body, 0, BARE_INVOKE).?;
+    try testing.expectEqualStrings("city", p.name);
+    try testing.expectEqualStrings("Oslo", body[p.vstart..p.vend.?]);
 }

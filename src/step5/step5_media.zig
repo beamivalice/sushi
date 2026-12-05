@@ -205,8 +205,8 @@ pub fn maxImageRows(vp: chat.VisionPreproc) usize {
     if (side == 0 or cs == 0 or vp.patch == 0) return 0;
     const base_g: u32 = side / vp.patch;
     const crop_g: u32 = cs / vp.patch;
-    const plan = planPatches(max_image_size, max_image_size, side, cs);
-    return @as(usize, plan.numPatches()) * step5_vision.Tower.rowsOf(crop_g, crop_g) + step5_vision.Tower.rowsOf(base_g, base_g);
+    const max_patches = maxPatchesFor(side, cs);
+    return @as(usize, @intCast(max_patches)) * step5_vision.Tower.rowsOf(crop_g, crop_g) + step5_vision.Tower.rowsOf(base_g, base_g);
 }
 
 pub fn plannedImageRows(vp: chat.VisionPreproc, im: chat.ImageData) usize {
@@ -220,9 +220,9 @@ pub fn plannedImageRows(vp: chat.VisionPreproc, im: chat.ImageData) usize {
 }
 
 fn maxPatchesFor(image_size: u32, crop_side: u32) u64 {
-    if (image_size == 0 or crop_side == 0 or max_image_size <= image_size) return 0;
+    if (image_size == 0 or crop_side == 0) return 0;
     const cs: u64 = crop_side;
-    const axis = @as(u64, max_image_size) / cs + @intFromBool(5 * (@as(u64, max_image_size) % cs) > cs);
+    const axis = @max(@as(u64, 1), @as(u64, max_image_size) / cs + @intFromBool(5 * (@as(u64, max_image_size) % cs) > cs));
     return axis * axis;
 }
 
@@ -1411,4 +1411,37 @@ test "R2L-06: step5 squarePadRgb downscales oversized skinny images before paddi
     defer freeTilesRgb(capped, tiles);
     try testing.expectEqual(@as(usize, 1), tiles.len);
     try testing.expect(cap_state.largest_requested <= @as(usize, max_image_size) * max_image_size * 3);
+}
+
+test "step5 media: maxPatchesFor preserves local crops when max_image_size <= image_size and matches tile rows" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    // When image_size >= max_image_size, wide/tall images still retain local crops bounded by maxPatchesFor.
+    try testing.expectEqual(@as(u64, 36), maxPatchesFor(max_image_size, 504));
+    try testing.expectEqual(@as(u64, 36), maxPatchesFor(max_image_size + 512, 504));
+    try testing.expectEqual(@as(u64, 1), maxPatchesFor(max_image_size, max_image_size * 6));
+    const wide = planPatchesWithDetail(3024, 1000, max_image_size, 504, .auto);
+    try testing.expect(wide.numPatches() > 0);
+    try testing.expect(wide.numPatches() <= maxPatchesFor(max_image_size, 504));
+    const skinny = planPatchesWithDetail(3024, 32, max_image_size + 512, 504, .auto);
+    try testing.expect(skinny.numPatches() > 0);
+    try testing.expect(skinny.numPatches() <= maxPatchesFor(max_image_size + 512, 504));
+
+    // Built tile rows match plannedImageRows and stay within maxImageRows across aspects and detail modes.
+    const cfg = testConfig();
+    const vp = preproc(&cfg);
+    const cases = [_][2]u32{ .{ 100, 80 }, .{ 728, 728 }, .{ 1500, 1500 }, .{ 900, 300 }, .{ 200, 20 } };
+    for (cases) |c| for ([_]chat.ImageDetail{ .auto, .high, .low }) |detail| {
+        const rgb = try a.alloc(u8, @as(usize, c[0]) * c[1] * 3);
+        defer a.free(rgb);
+        @memset(rgb, 0x80);
+        const tiles = try buildTilesRgbWithDetail(a, rgb, c[1], c[0], vp, detail);
+        defer freeTilesRgb(a, tiles);
+        var rows: usize = 0;
+        for (tiles) |t| rows += step5_vision.Tower.rowsOf(t.grid_h, t.grid_w);
+        const im = chat.ImageData{ .pixels = &.{}, .width = c[0], .height = c[1], .detail = detail };
+        try testing.expectEqual(plannedImageRows(vp, im), rows);
+        try testing.expect(rows <= maxImageRows(vp));
+    };
 }
