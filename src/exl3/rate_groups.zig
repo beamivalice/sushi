@@ -748,6 +748,24 @@ pub const StreamExpand = struct { x: mlx.mlx_array, post: mlx.mlx_array, comb: m
 
 var fused_reduce_redo_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+var fused_reduce_lora_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+var fused_reduce_expand_lora_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+const MidLoraKey = struct {
+    nslots: c_int,
+    rows: c_int,
+    inter: c_int,
+    nsplit: c_int,
+    limit: c_int,
+    b_first: bool,
+    shared_nax: bool,
+    shared_nsplit: c_int,
+    write_sact: bool,
+};
+
+var mid_lora_stages: std.AutoHashMapUnmanaged(MidLoraKey, FusedStage) = .empty;
+
 /// Test and bench arm: overrides which part's threadgroups the fused grid lists first (null = default per chain).
 pub var fused_shared_first: ?bool = null;
 
@@ -1026,10 +1044,72 @@ fn stageFor(k_in: FuseKey) !*const FusedStage {
 }
 
 fn applyStage(s: mlx.mlx_stream, f: *const FusedStage, a: []const mlx.mlx_array, b: []const mlx.mlx_array, n_out: usize) !mlx.mlx_vector_array {
-    var all: [16]mlx.mlx_array = undefined;
+    var all: [32]mlx.mlx_array = undefined;
     @memcpy(all[0..a.len], a);
     @memcpy(all[a.len..][0..b.len], b);
     return kernels.applyOuts(s, f.kernel, all[0 .. a.len + b.len], f.cfg, n_out);
+}
+
+fn scalarF32(s: mlx.mlx_stream, v: f32) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    return host_side.made(mlx.mlx_array_new_float(v));
+}
+
+fn scalarI32(s: mlx.mlx_stream, v: c_int) !mlx.mlx_array {
+    const scope = host_side.enter(s);
+    defer scope.end();
+    return host_side.made(mlx.mlx_array_new_int(v));
+}
+
+fn buildMidLoraStage(gpa: std.mem.Allocator, k: MidLoraKey) !FusedStage {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const a_body = if (k.limit != 0) try rg_kernels.clampSwiglu(alloc, src_fused.DECODE_MID_SOURCE, k.limit) else try alloc.dupe(u8, src_fused.DECODE_MID_SOURCE);
+    const a: fuse.Part = .{
+        .launch = .{ .tgs = .{ @divExact(k.inter, 128), k.nslots, 1 }, .threads = 32, .ints = try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "NSPLIT", k.nsplit } }), .outs = try outs1(alloc, try halfOut(alloc, k.nslots, k.inter)) },
+        .body = a_body,
+        .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd", "slots" },
+        .outs = &.{"prepared"},
+    };
+    const clamp_enc = kernels.encodeClampLimit(k.limit);
+    const sact_rows: c_int = if (k.write_sact) k.rows else 1;
+    const sact_cols: c_int = if (k.write_sact) k.inter else 1;
+    const b: fuse.Part = .{
+        .launch = .{
+            .tgs = .{ @divExact(k.inter, 128), k.rows, 1 },
+            .threads = 32,
+            .ints = if (k.shared_nax)
+                try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "NSPLIT", k.shared_nsplit }, .{ "CLAMP_LIMIT", clamp_enc } })
+            else
+                try intArgs(alloc, .{ .{ "IDIM", k.inter }, .{ "CLAMP_LIMIT", clamp_enc } }),
+            .outs = try outs2(alloc, try halfOut(alloc, k.rows, k.inter), try typedOut(alloc, sact_rows, sact_cols, .bfloat16)),
+        },
+        .body = if (k.shared_nax) rg_kernels.SHARED_MID_LORA_SNAX_SOURCE else rg_kernels.SHARED_MID_LORA_SOURCE,
+        .ins = &.{ "ig", "iu", "svhg", "svhu", "suhd", "mid_g", "mid_u", "b_g", "b_u", "scale_g", "scale_u", "flags", "mg_pack", "mu_pack", "r_pack" },
+        .outs = &.{ "prepared", "sact" },
+    };
+    const src = try fuse.source(alloc, a, b);
+    var name: std.ArrayList(u8) = .empty;
+    try name.appendSlice(alloc, if (k.shared_nax) "sushi_exl3_fz_mid_lora_snax" else "sushi_exl3_fz_mid_lora");
+    if (k.limit < 0) try name.print(alloc, "_pclamp{d}", .{@abs(k.limit)}) else try name.print(alloc, "_clamp{d}", .{k.limit});
+    try name.append(alloc, 0);
+    var slot: ?mlx.mlx_fast_metal_kernel = null;
+    const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOf(alloc, a, b), try fuse.outsOf(alloc, a, b), src, "");
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    return .{ .kernel = kernel, .cfg = try fuse.config(alloc, a.launch, b.launch, k.b_first) };
+}
+
+fn midLoraStageFor(k: MidLoraKey) !*const FusedStage {
+    if (mid_lora_stages.getPtr(k)) |f| return f;
+    const built = try buildMidLoraStage(std.heap.page_allocator, k);
+    errdefer {
+        _ = mlx.mlx_fast_metal_kernel_free(built.kernel);
+        _ = mlx.mlx_fast_metal_kernel_config_free(built.cfg);
+    }
+    try mid_lora_stages.put(std.heap.page_allocator, k, built);
+    return mid_lora_stages.getPtr(k).?;
 }
 
 /// One for MLX's streams and one for the engine's: an array belongs to the side that made it.
@@ -1101,6 +1181,83 @@ pub fn reduceFused(s: mlx.mlx_stream, down: mlx.mlx_array, rb: *const Ragged, sl
     return getOut(ov, 0);
 }
 
+fn reduceFusedLora(
+    s: mlx.mlx_stream,
+    down: mlx.mlx_array,
+    rb: *const Ragged,
+    slots: mlx.mlx_array,
+    scores: mlx.mlx_array,
+    sdown: mlx.mlx_array,
+    se: SharedExpert,
+    rows: c_int,
+    topk: c_int,
+    out_dtype: mlx.mlx_dtype,
+    expand: ?StreamExpand,
+    shared_nsplit: c_int,
+    mid_d: mlx.mlx_array,
+    b_d: mlx.mlx_array,
+    scale_d: f32,
+    sushi_d: bool,
+    rd: c_int,
+) !mlx.mlx_array {
+    if (topk < 1 or topk > kernels.REDUCE_MAX_TOPK - 1) return error.BadExl3Shape;
+    const xdt = if (expand) |e| mlx.mlx_array_dtype(e.x) else out_dtype;
+    const acc_dt: mlx.mlx_dtype = if (expand == null and out_dtype == .bfloat16) .float32 else out_dtype;
+    const key: ReduceKey = .{ .hidden = rb.hidden, .rows = rows, .topk = topk, .out_dtype = out_dtype, .shared_nsplit = shared_nsplit, .expand_dt = if (expand != null) xdt else null };
+    const cfg = fused_reduce_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const sh = if (expand != null) [_]c_int{ rows, 4 * rb.hidden } else if (rows == 1) [_]c_int{ rb.hidden, 0 } else [_]c_int{ rows, rb.hidden };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, if (expand == null and rows == 1) 1 else 2, xdt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * (topk + 1), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", acc_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ST", .bfloat16));
+        if (expand != null) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", xdt));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dtype));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", rb.hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S_DOWN_NSPLIT", shared_nsplit));
+        fused_reduce_cfgs.put(key, c);
+        break :blk c;
+    };
+    const sc_d = try scalarF32(s, scale_d);
+    defer _ = mlx.mlx_array_free(sc_d);
+    const fl_d = try scalarI32(s, if (sushi_d) 1 else 0);
+    defer _ = mlx.mlx_array_free(fl_d);
+    const rd_a = try scalarI32(s, rd);
+    defer _ = mlx.mlx_array_free(rd_a);
+    const ins = [_]mlx.mlx_array{ down, rb.svh[2], slots, scores, sdown, se.bank.down.svh, try unitScore(s) };
+    const lora_ins = [_]mlx.mlx_array{ mid_d, b_d, sc_d, fl_d, rd_a };
+    if (expand) |e| {
+        const kernel = try kernels.getNamedKernel(
+            &fused_reduce_expand_lora_kernel,
+            "sushi_exl3_down_reduce_fused_expand_lora",
+            &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "x1", "post", "comb", "mid_d", "b_d", "scale_d", "lora_flags", "rd" },
+            &.{"y"},
+            rg_kernels.REDUCE_EXPAND_LORA_SOURCE,
+            "",
+        );
+        const ov = try kernels.applyOuts(s, kernel, &(ins ++ [_]mlx.mlx_array{ e.x, e.post, e.comb } ++ lora_ins), cfg, 1);
+        defer _ = mlx.mlx_vector_array_free(ov);
+        return getOut(ov, 0);
+    }
+    const kernel = try kernels.getNamedKernel(
+        &fused_reduce_lora_kernel,
+        "sushi_exl3_down_reduce_fused_shared_lora",
+        &.{ "inner", "svh", "slots", "sc", "s_inner", "s_svh", "unit", "mid_d", "b_d", "scale_d", "lora_flags", "rd" },
+        &.{"y"},
+        rg_kernels.REDUCE_FUSED_LORA_SOURCE,
+        "",
+    );
+    const ov = try kernels.applyOuts(s, kernel, &(ins ++ lora_ins), cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    return getOut(ov, 0);
+}
+
 /// The shared expert's lane-arm shapes at this bank, or null where its own chain would run another arm.
 pub fn sharedRate(se: SharedExpert, rb: *const Ragged, rows: usize) ?struct { n: u32, coop_pair: bool, coop_down: bool } {
     if (!se.dec.codebook.servesLaneFastPaths() or rows < 1 or rows > kernels.DECODE_ROWS_MAX) return null;
@@ -1138,6 +1295,98 @@ pub const Kept = struct {
     }
 };
 
+/// Host-supplied low-rank down-projection `x @ a_t^T` (`[rows, K] @ [K, r] -> [rows, r]` f32).
+pub const LoraDownFn = *const fn (s: mlx.mlx_stream, x: mlx.mlx_array, a_t: mlx.mlx_array) anyerror!mlx.mlx_array;
+
+/// Optional active LoRA adapters on the shared expert's gate, up, and down projections.
+/// Passing `mid_g == mid_u` with `mg_off = 0, mu_off = r0` handles stacked gate+up down-projections with zero slices.
+pub const SharedLora = struct {
+    mid_g: ?mlx.mlx_array = null,
+    mid_u: ?mlx.mlx_array = null,
+    b_g: ?mlx.mlx_array = null,
+    b_u: ?mlx.mlx_array = null,
+    scale_g: f32 = 0,
+    scale_u: f32 = 0,
+    sushi_g: bool = false,
+    sushi_u: bool = false,
+    mg_off: c_int = 0,
+    mu_off: c_int = 0,
+    a_t_down: ?mlx.mlx_array = null,
+    b_down: ?mlx.mlx_array = null,
+    scale_down: f32 = 0,
+    sushi_down: bool = false,
+    down_fn: ?LoraDownFn = null,
+};
+
+const ValidSharedLora = struct {
+    has_g: bool,
+    has_u: bool,
+    has_d: bool,
+    mg_stride: c_int,
+    mu_stride: c_int,
+    rg: c_int,
+    ru: c_int,
+    rd: c_int,
+};
+
+fn isLoraWeightDtype(dt: mlx.mlx_dtype) bool {
+    return dt == .bfloat16 or dt == .float32;
+}
+
+fn validateSharedLora(sl: SharedLora, rb: *const Ragged, rows: c_int, out_dtype: mlx.mlx_dtype, expand: ?StreamExpand) ?ValidSharedLora {
+    const has_g = sl.mid_g != null and sl.b_g != null and sl.scale_g != 0.0;
+    const has_u = sl.mid_u != null and sl.b_u != null and sl.scale_u != 0.0;
+    const has_d = sl.a_t_down != null and sl.b_down != null and sl.scale_down != 0.0;
+    if (!has_g and !has_u and !has_d) return .{ .has_g = false, .has_u = false, .has_d = false, .mg_stride = 0, .mu_stride = 0, .rg = 0, .ru = 0, .rd = 0 };
+    var mg_stride: c_int = 0;
+    var mu_stride: c_int = 0;
+    var rg: c_int = 0;
+    var ru: c_int = 0;
+    var rd: c_int = 0;
+    if (has_g) {
+        const mg = sl.mid_g.?;
+        const bg = sl.b_g.?;
+        if (mlx.mlx_array_dtype(mg) != .float32 or !isLoraWeightDtype(mlx.mlx_array_dtype(bg))) return null;
+        const msh = mlx.getShape(mg);
+        const bsh = mlx.getShape(bg);
+        if (msh.len != 2 or bsh.len != 2 or msh[0] != rows or bsh[1] != rb.inter) return null;
+        if (msh[1] <= 0 or msh[1] > 65535 or bsh[0] <= 0 or bsh[0] > 65535) return null;
+        if (sl.mg_off < 0 or sl.mg_off > 65535 or sl.mg_off + bsh[0] > msh[1]) return null;
+        mg_stride = msh[1];
+        rg = bsh[0];
+    }
+    if (has_u) {
+        const mu = sl.mid_u.?;
+        const bu = sl.b_u.?;
+        if (mlx.mlx_array_dtype(mu) != .float32 or !isLoraWeightDtype(mlx.mlx_array_dtype(bu))) return null;
+        const msh = mlx.getShape(mu);
+        const bsh = mlx.getShape(bu);
+        if (msh.len != 2 or bsh.len != 2 or msh[0] != rows or bsh[1] != rb.inter) return null;
+        if (msh[1] <= 0 or msh[1] > 65535 or bsh[0] <= 0 or bsh[0] > 65535) return null;
+        if (sl.mu_off < 0 or sl.mu_off > 65535 or sl.mu_off + bsh[0] > msh[1]) return null;
+        mu_stride = msh[1];
+        ru = bsh[0];
+    }
+    if (has_g and has_u and mlx.mlx_array_dtype(sl.b_g.?) != mlx.mlx_array_dtype(sl.b_u.?)) return null;
+    if (has_d) {
+        if (sl.down_fn == null) return null;
+        const at = sl.a_t_down.?;
+        const bd = sl.b_down.?;
+        if (!isLoraWeightDtype(mlx.mlx_array_dtype(bd))) return null;
+        const ash = mlx.getShape(at);
+        const bsh = mlx.getShape(bd);
+        if (ash.len != 2 or bsh.len != 2 or ash[1] != rb.inter or bsh[1] != rb.hidden or ash[0] <= 0 or ash[0] != bsh[0]) return null;
+        if (expand) |e| {
+            const xdt = mlx.mlx_array_dtype(e.x);
+            if (!isLoraWeightDtype(xdt) or out_dtype != .float32) return null;
+        } else {
+            if (!isLoraWeightDtype(out_dtype)) return null;
+        }
+        rd = bsh[0];
+    }
+    return .{ .has_g = has_g, .has_u = has_u, .has_d = has_d, .mg_stride = mg_stride, .mu_stride = mu_stride, .rg = rg, .ru = ru, .rd = rd };
+}
+
 /// Per-call options for `moeDecodeClampedSharedFusedWith`.
 pub const SharedFusedOpts = struct {
     expand: ?StreamExpand = null,
@@ -1146,6 +1395,8 @@ pub const SharedFusedOpts = struct {
     shared_nax_off: bool = false,
     /// Disables `9..16`-row sorted BF16 NAX routing for this call only.
     routed_nax_off: bool = false,
+    /// Optional LoRA adapters on the shared expert's gate, up, and down projections.
+    shared_lora: ?SharedLora = null,
 };
 
 /// `moeDecodeClampedSharedFused`, its sum written through `expand` into the new stream `[rows, 4, hidden]` (the sum rounded
@@ -1171,7 +1422,11 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
     const dp = policy.decodePolicy(.ungated_fused, geo, rows, nslots, device.current(), sharedHasScales(se), ov);
     if (!dp.eligible) return null;
-    if (dp.routed_nax_prefill and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
+    const valid_lora: ?ValidSharedLora = if (opts.shared_lora) |sl| blk: {
+        const vl = validateSharedLora(sl, rb, rows, out_dtype, opts.expand) orelse return null;
+        break :blk if (vl.has_g or vl.has_u or vl.has_d) vl else null;
+    } else null;
+    if (dp.routed_nax_prefill and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
         if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, true)) |y| {
             routed_nax_calls += 1;
             if (out_dtype == .float32) return y;
@@ -1243,20 +1498,83 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const siu = try getOut(pair_ov, 3);
     defer _ = mlx.mlx_array_free(siu);
 
-    key.stage = .mid;
-    key.group = 0;
-    key.tiles = 0;
-    key.funnel = layout.funnel;
-    key.classes = std.mem.zeroes([max_groups]rg_kernels.RateClass);
-    key.class_count = 0;
-    key.limit = limit;
-    key.coop = false;
-    const mid_ov = try applyStage(s, try stageFor(key), &.{ ig, iu, rb.svh[0], rb.svh[1], rb.suh[2], slots }, &.{ sig, siu, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh, zeros }, 2);
-    defer _ = mlx.mlx_vector_array_free(mid_ov);
-    const middle = try getOut(mid_ov, 0);
-    defer _ = mlx.mlx_array_free(middle);
-    const smid = try getOut(mid_ov, 1);
-    defer _ = mlx.mlx_array_free(smid);
+    var middle: mlx.mlx_array = .{ .ctx = null };
+    defer if (middle.ctx != null) {
+        _ = mlx.mlx_array_free(middle);
+    };
+    var smid: mlx.mlx_array = .{ .ctx = null };
+    defer if (smid.ctx != null) {
+        _ = mlx.mlx_array_free(smid);
+    };
+    var mid_d: mlx.mlx_array = .{ .ctx = null };
+    defer if (mid_d.ctx != null) {
+        _ = mlx.mlx_array_free(mid_d);
+    };
+
+    if (valid_lora) |vl| {
+        const sl = opts.shared_lora.?;
+        const routed_nsplit: c_int = @intCast(kernels.pairSplitCountFor(rb.hidden));
+        const mid_stage = try midLoraStageFor(.{
+            .nslots = nslots,
+            .rows = rows,
+            .inter = rb.inter,
+            .nsplit = routed_nsplit,
+            .limit = limit,
+            .b_first = dp.shared_first,
+            .shared_nax = shared_nax,
+            .shared_nsplit = shared_pair_nsplit,
+            .write_sact = vl.has_d,
+        });
+        const dummy_mid = if (vl.has_g) sl.mid_g.? else if (vl.has_u) sl.mid_u.? else try unitScore(s);
+        const mid_g_in = if (vl.has_g) sl.mid_g.? else dummy_mid;
+        const mid_u_in = if (vl.has_u) sl.mid_u.? else dummy_mid;
+        const b_g_in = if (vl.has_g) sl.b_g.? else if (vl.has_u) sl.b_u.? else sl.b_down.?;
+        const b_u_in = if (vl.has_u) sl.b_u.? else if (vl.has_g) sl.b_g.? else sl.b_down.?;
+        const sc_g = try scalarF32(s, if (vl.has_g) sl.scale_g else 0.0);
+        defer _ = mlx.mlx_array_free(sc_g);
+        const sc_u = try scalarF32(s, if (vl.has_u) sl.scale_u else 0.0);
+        defer _ = mlx.mlx_array_free(sc_u);
+        const flags_val: c_int =
+            (if (vl.has_g and sl.sushi_g) @as(c_int, 1) else 0) |
+            (if (vl.has_u and sl.sushi_u) @as(c_int, 2) else 0) |
+            (if (vl.has_d) @as(c_int, 4) else 0);
+        const fl_a = try scalarI32(s, flags_val);
+        defer _ = mlx.mlx_array_free(fl_a);
+        const mg_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.mg_stride)) | (@as(u32, @intCast(sl.mg_off)) << 16)));
+        defer _ = mlx.mlx_array_free(mg_pack);
+        const mu_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.mu_stride)) | (@as(u32, @intCast(sl.mu_off)) << 16)));
+        defer _ = mlx.mlx_array_free(mu_pack);
+        const r_pack = try scalarI32(s, @bitCast(@as(u32, @intCast(vl.rg)) | (@as(u32, @intCast(vl.ru)) << 16)));
+        defer _ = mlx.mlx_array_free(r_pack);
+        const mid_ov = try applyStage(
+            s,
+            mid_stage,
+            &.{ ig, iu, rb.svh[0], rb.svh[1], rb.suh[2], slots },
+            &.{ sig, siu, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh, mid_g_in, mid_u_in, b_g_in, b_u_in, sc_g, sc_u, fl_a, mg_pack, mu_pack, r_pack },
+            3,
+        );
+        defer _ = mlx.mlx_vector_array_free(mid_ov);
+        middle = try getOut(mid_ov, 0);
+        smid = try getOut(mid_ov, 1);
+        const sact = try getOut(mid_ov, 2);
+        defer _ = mlx.mlx_array_free(sact);
+        if (vl.has_d) {
+            mid_d = try sl.down_fn.?(s, sact, sl.a_t_down.?);
+        }
+    } else {
+        key.stage = .mid;
+        key.group = 0;
+        key.tiles = 0;
+        key.funnel = layout.funnel;
+        key.classes = std.mem.zeroes([max_groups]rg_kernels.RateClass);
+        key.class_count = 0;
+        key.limit = limit;
+        key.coop = false;
+        const mid_ov = try applyStage(s, try stageFor(key), &.{ ig, iu, rb.svh[0], rb.svh[1], rb.suh[2], slots }, &.{ sig, siu, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh, zeros }, 2);
+        defer _ = mlx.mlx_vector_array_free(mid_ov);
+        middle = try getOut(mid_ov, 0);
+        smid = try getOut(mid_ov, 1);
+    }
 
     const dn_layout = dp.down_layout;
     key.stage = .down;
@@ -1279,6 +1597,10 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     const sdown = try getOut(down_ov, 1);
     defer _ = mlx.mlx_array_free(sdown);
     if (opts.keep) |k| k.hold(down, sdown, shared_down_nsplit);
+    if (valid_lora) |vl| if (vl.has_d) {
+        const sl = opts.shared_lora.?;
+        return try reduceFusedLora(s, down, rb, slots, scores, sdown, se, rows, topk, out_dtype, opts.expand, shared_down_nsplit, mid_d, sl.b_down.?, sl.scale_down, sl.sushi_down, vl.rd);
+    };
     return try reduceFused(s, down, rb, slots, scores, sdown, se, rows, topk, out_dtype, opts.expand, null, shared_down_nsplit);
 }
 

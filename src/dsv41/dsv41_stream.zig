@@ -347,6 +347,89 @@ pub const StqStream = struct {
                 try sc_mod.evalAll(&.{out});
             }
         }
+        // Pre-warm shared-folded LoRA pipelines (`fz_mid_lora[_snax]` + `reduce_fused_{shared,expand}_lora`)
+        // when `--loop` is active so Cooler sees 0 late PSOs on adapted decode after `core.seal()`.
+        if (m.loop) |lp| {
+            const LoraWarmKey = struct {
+                dec: exl3.format.Decode,
+                sn: [3]c_int,
+                routed_mask: u128,
+                w_dt: mlx.mlx_dtype,
+                has_down: bool,
+            };
+            var lseen: [64]LoraWarmKey = undefined;
+            var lseen_n: usize = 0;
+            const spans = [_]struct { first: usize, set: []const w_mod.LayerLora }{
+                .{ .first = lp.meta.core_start, .set = lp.core },
+                .{ .first = lp.meta.core_end, .set = lp.coda },
+            };
+            for (spans) |sp| {
+                for (sp.set, 0..) |*ll, off| {
+                    if (!ll.shared()) continue;
+                    const li = sp.first + off;
+                    if (li >= engine.layers.len or li >= m.layers.len) continue;
+                    const layer = &engine.layers[li];
+                    if (!layer.active or layer.grouped == null) continue;
+                    const rb = &layer.grouped.?.cache_ragged;
+                    if (rb.experts == 0) continue;
+                    const q0 = m.layers[li].shared[0].stq orelse continue;
+                    const q1 = m.layers[li].shared[1].stq orelse continue;
+                    const q2 = m.layers[li].shared[2].stq orelse continue;
+                    const w_dt: mlx.mlx_dtype = if (ll.sh[0]) |p| mlx.mlx_array_dtype(p.b) else if (ll.sh[1]) |p| mlx.mlx_array_dtype(p.b) else if (ll.sh[2]) |p| mlx.mlx_array_dtype(p.b) else continue;
+                    const has_down = if (ll.sh[2]) |p| (!p.zero and p.scale != 0.0) else false;
+                    var rmask: u128 = 0;
+                    for (0..rb.count) |g| {
+                        for (rb.rates[g]) |n| if (n < 128) {
+                            rmask |= @as(u128, 1) << @intCast(n);
+                        };
+                    }
+                    const lkey: LoraWarmKey = .{
+                        .dec = q0.dec,
+                        .sn = .{ mlx.getShape(q0.p.trellis)[3], mlx.getShape(q1.p.trellis)[3], mlx.getShape(q2.p.trellis)[3] },
+                        .routed_mask = rmask,
+                        .w_dt = w_dt,
+                        .has_down = has_down,
+                    };
+                    var ldup = false;
+                    for (lseen[0..lseen_n]) |prev| if (std.meta.eql(prev, lkey)) {
+                        ldup = true;
+                        break;
+                    };
+                    if (ldup) continue;
+                    if (lseen_n < lseen.len) {
+                        lseen[lseen_n] = lkey;
+                        lseen_n += 1;
+                    }
+                    var tmp_ly = m.layers[li];
+                    tmp_ly.lora = ll;
+                    var sc = Scope.plain(engine.allocator, mlx.engine.stream());
+                    defer sc.deinit();
+                    const host = mlx.engine.enter(sc.s);
+                    defer host.end();
+                    for ([_]usize{ 1, 3 }) |rows| {
+                        if (rows > exl3.kernels.DECODE_ROWS_MAX) continue;
+                        const ids = try engine.allocator.alloc(i32, rows * k);
+                        defer engine.allocator.free(ids);
+                        for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
+                        const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, .bfloat16);
+                        const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(k) });
+                        const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
+                        var sl = m.sharedLayer(li, null);
+                        sl.ly = &tmp_ly;
+                        const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl });
+                        try sc_mod.evalAll(&.{out});
+                        if (self.cfg.hc_mult == 4) {
+                            const x1 = try sc.zeros(&.{ @intCast(rows), 4, @intCast(self.cfg.dim) }, .bfloat16);
+                            const post = try sc.zeros(&.{ @intCast(rows), 4 }, .float32);
+                            const comb = try sc.zeros(&.{ @intCast(rows), 4, 4 }, .float32);
+                            sl.expand = .{ .x = x1, .post = post, .comb = comb };
+                            const out_e = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl });
+                            try sc_mod.evalAll(&.{out_e});
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {
@@ -494,7 +577,7 @@ pub const StqStream = struct {
             }
         }
         if (!dry) moe_mod.spec_redo_picks += host.len;
-        const out = try moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
+        const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
         if (!dry) self.engine.noteExpertCompute(@intCast(layer), clock.lap());
         return out;
     }

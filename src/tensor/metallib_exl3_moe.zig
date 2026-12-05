@@ -315,6 +315,31 @@ pub const static_simd_specs = [_]KernelSpec{
         .fc_filter = common.capTopkFused,
     },
     .{
+        .name = "sushi_exl3_down_reduce_fused_shared_lora",
+        .source_fn = common.srcClean(rg_kernels.REDUCE_FUSED_LORA_SOURCE),
+        .inputs = &.{
+            common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)),                         common.inSlot("slots", common.fix(.uint32)),                         common.inSlot("sc", common.fix(.float32)),
+            common.inSlot("s_inner", common.par("SI")),   common.inSlot("s_svh", common.fix(.float16)),                       common.inSlot("unit", common.fix(.float32)),                         common.inSlot("mid_d", common.fix(.float32)),
+            common.inSlot("b_d", common.par("WT")),       .{ .name = "scale_d", .ty = common.fix(.float32), .scalar = true }, .{ .name = "lora_flags", .ty = common.fix(.int32), .scalar = true }, .{ .name = "rd", .ty = common.fix(.int32), .scalar = true },
+        },
+        .outputs = &.{common.outSlot("y", common.par("OutT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = common.capTopkFused,
+    },
+    .{
+        .name = "sushi_exl3_down_reduce_fused_expand_lora",
+        .source_fn = common.srcClean(rg_kernels.REDUCE_EXPAND_LORA_SOURCE),
+        .inputs = &.{
+            common.inSlot("inner", common.fix(.float16)),                       common.inSlot("svh", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),                 common.inSlot("sc", common.fix(.float32)),
+            common.inSlot("s_inner", common.par("SI")),                         common.inSlot("s_svh", common.fix(.float16)),                        common.inSlot("unit", common.fix(.float32)),                 common.inSlot("x1", common.par("XT")),
+            common.inSlot("post", common.fix(.float32)),                        common.inSlot("comb", common.fix(.float32)),                         common.inSlot("mid_d", common.fix(.float32)),                common.inSlot("b_d", common.par("WT")),
+            .{ .name = "scale_d", .ty = common.fix(.float32), .scalar = true }, .{ .name = "lora_flags", .ty = common.fix(.int32), .scalar = true }, .{ .name = "rd", .ty = common.fix(.int32), .scalar = true },
+        },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = common.capTopkFused,
+    },
+    .{
         .name = "sushi_exl3_prefill_reduce_fused_shared_planes",
         .source_fn = common.srcClean(rg_kernels.PREFILL_REDUCE_PLANES_SOURCE),
         .inputs = &prefill_reduce_ins,

@@ -366,7 +366,8 @@ fn resolveFusedFz(
         const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_prep_snax" else "sushi_exl3_fz_prep";
         return custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out);
     }
-    if (std.mem.startsWith(u8, rest, "mid_")) {
+    if (std.mem.startsWith(u8, rest, "mid_lora_") or std.mem.startsWith(u8, rest, "mid_")) {
+        const is_lora = std.mem.startsWith(u8, rest, "mid_lora_");
         const limit: i32 = if (std.mem.lastIndexOf(u8, rest, "_pclamp")) |cidx| blk: {
             var lim_end = cidx + 7;
             while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
@@ -381,7 +382,11 @@ fn resolveFusedFz(
             if (val < 0) return false;
             break :blk val;
         };
-        const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid";
+        const is_snax = std.mem.indexOf(u8, rest, "_snax") != null;
+        const spec_name = if (is_lora)
+            (if (is_snax) "sushi_exl3_fz_mid_lora_snax" else "sushi_exl3_fz_mid_lora")
+        else
+            (if (is_snax) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid");
         if (!custom.resolveSpecs(&rg.fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, common.fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);

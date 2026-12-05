@@ -17,6 +17,7 @@ const tp = @import("../tp.zig");
 const prefetch_mod = @import("../expert_stream/prefetch.zig");
 const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const loop_mod = @import("dsv41_loop.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
 
 const A = sc_mod.A;
@@ -388,14 +389,74 @@ fn routedTapped(sc: *Scope, ctx: MoeCtx, t: TapSink, li: usize, h: A, r: kernels
     return out;
 }
 
-fn routedWithShared(sc: *Scope, ly: *const Layer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept) !?A {
-    const se = w_mod.sharedBank(ly) orelse return null;
+/// Raw trellis shared-expert bank without `dsv41_weights.sharedBank`'s `sharedLora` exclusion.
+fn sharedBankRaw(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
+    const q = [3]w_mod.Stq{
+        ly.shared[0].stq orelse return null,
+        ly.shared[1].stq orelse return null,
+        ly.shared[2].stq orelse return null,
+    };
+    return .{
+        .bank = .{ .gate = q[0].p, .up = q[1].p, .down = q[2].p },
+        .dec = q[0].dec,
+        .lane = if (ly.shared_lane) |*l| l else null,
+    };
+}
+
+fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !?A {
+    const ly = sl.ly;
+    const has_lora = w_mod.sharedLora(ly);
+    if (has_lora and (!allow_shared_lora or keep != null or sl.act != .bfloat16 or mlx.mlx_array_dtype(x) != .bfloat16 or sl.tap != null)) return null;
+    const se = (if (has_lora) sharedBankRaw(ly) else w_mod.sharedBank(ly)) orelse return null;
     const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb } else null;
+    var shared_lora: ?exl3.rate_groups.SharedLora = null;
+    var msc = sc.child();
+    defer msc.deinit();
+    if (has_lora) {
+        const l = ly.lora.?;
+        var cfg: exl3.rate_groups.SharedLora = .{ .down_fn = loop_ops.loraDown };
+        if (l.ffn_in_stack) |stk| {
+            const p0 = l.sh[0].?;
+            const p1 = l.sh[1].?;
+            const mid = try msc.keep(try loop_ops.loraDown(sc.s, x, stk.a_t));
+            cfg.mid_g = mid;
+            cfg.mid_u = mid;
+            cfg.b_g = p0.b;
+            cfg.b_u = p1.b;
+            cfg.scale_g = p0.scale;
+            cfg.scale_u = p1.scale;
+            cfg.sushi_g = p0.round == .sushi;
+            cfg.sushi_u = p1.round == .sushi;
+            cfg.mg_off = 0;
+            cfg.mu_off = @intCast(stk.r0);
+        } else {
+            if (l.sh[0]) |p0| if (!p0.zero and p0.scale != 0.0) {
+                cfg.mid_g = try msc.keep(try loop_ops.loraDown(sc.s, x, p0.a_t));
+                cfg.b_g = p0.b;
+                cfg.scale_g = p0.scale;
+                cfg.sushi_g = p0.round == .sushi;
+            };
+            if (l.sh[1]) |p1| if (!p1.zero and p1.scale != 0.0) {
+                cfg.mid_u = try msc.keep(try loop_ops.loraDown(sc.s, x, p1.a_t));
+                cfg.b_u = p1.b;
+                cfg.scale_u = p1.scale;
+                cfg.sushi_u = p1.round == .sushi;
+            };
+        }
+        if (l.sh[2]) |p2| if (!p2.zero and p2.scale != 0.0) {
+            cfg.a_t_down = p2.a_t;
+            cfg.b_down = p2.b;
+            cfg.scale_down = p2.scale;
+            cfg.sushi_down = p2.round == .sushi;
+        };
+        shared_lora = cfg;
+    }
     // The multi-row shared NAX reduction has a different sum order from the one-row chain.
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
         .shared_nax_off = sc.rows.exact,
+        .shared_lora = shared_lora,
     }) orelse return null;
     shared_rides += 1;
     return try sc.keep(y);
@@ -436,8 +497,18 @@ pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
     return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });
 }
 
+/// `stqRouted` with shared-folded LoRA disabled (used by speculative settle on streamed layers so
+/// `route_spec=true` matches `route_spec=false` bit-for-bit on adapted non-resident layers).
+pub fn stqRoutedNoLora(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp) !A {
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, false);
+}
+
 /// `stqRouted`, a wide chunk keeping each pool's gate and up planes in `early` (`rate_groups.EarlyPlanes`).
 pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept) !A {
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true);
+}
+
+fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !A {
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
     const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{ci(L) * k});
@@ -451,7 +522,7 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         if (shared == .layer) {
             const sl = shared.layer;
             const out_dt: mlx.mlx_dtype = if (tp.on()) sl.act else .float32;
-            if (try routedWithShared(sc, sl.ly, out_dt, limit, rb, x, flat, scores, k, expand, keep)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
+            if (try routedWithShared(sc, sl, out_dt, limit, rb, x, flat, scores, k, expand, keep, allow_shared_lora)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
         }
         const sy = try shared.value(sc, x);
         // The shared chain left its own codec active.
@@ -618,7 +689,8 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
         const wide = !w_mod.sharedLora(ly) and ctx.tap == null and ctx.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
-        const rides = !w_mod.sharedLora(ly) and !wide and ctx.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(ctx, li);
+        const lora_rides = w_mod.sharedLora(ly) and dim(h, 0) <= exl3.kernels.DECODE_ROWS_MAX and ctx.act == .bfloat16 and mlx.mlx_array_dtype(h) == .bfloat16;
+        const rides = (!w_mod.sharedLora(ly) or lora_rides) and !wide and ctx.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(ctx, li);
         const sy: SharedOp = if (wide)
             .{ .layer = ctx.sharedLayer(li, null) }
         else if (rides)
