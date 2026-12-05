@@ -1934,7 +1934,9 @@ pub fn fuseSharedNonDestructive(
     const L = exl3.linear;
     if (lins.len < 2 or lins.len > L.SHARED_MAX) return null;
     const q0 = lins[0].stq orelse return null;
-    const t0: [4]c_int = mlx.getShape(q0.p.trellis)[0..4].*;
+    const t0_sh = mlx.getShape(q0.p.trellis);
+    if (t0_sh.len != 4) return null;
+    const t0: [4]c_int = t0_sh[0..4].*;
     var cols: [L.SHARED_MAX + 1]c_int = @splat(0);
     for (lins, 0..) |l, i| {
         const q = l.stq orelse return null;
