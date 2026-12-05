@@ -1215,6 +1215,10 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
         .{ .in_dim = 256, .out_dim = 256, .groups = 1, .n = 64 },
         .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .n = 96 },
         .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .n = 96 },
+        // Grouped direct-BF16 counted banks (`[G, rows, in] -> [G, rows, out]`, e.g. a grouped output-LoRA `wo_a`).
+        .{ .in_dim = 4096, .out_dim = 1024, .groups = 4, .n = 80 },
+        .{ .in_dim = 4096, .out_dim = 1024, .groups = 2, .n = 80 },
+        .{ .in_dim = 256, .out_dim = 256, .groups = 4, .n = 64 },
     }) |sh| {
         shape_buf[n_shapes] = sh;
         n_shapes += 1;
@@ -1241,6 +1245,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
     var name_buf: [128]u8 = undefined;
     var args_buf: [24]RuntimeTarg = undefined;
     var res: Resolved = .{};
+    var grouped_counted: usize = 0;
 
     for (profiles) |prof| {
         for (shape_buf[0..n_shapes]) |sh| {
@@ -1351,8 +1356,9 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                     }
 
                     // 5. Counted launches (`countedKernelFits` -> `_thru_counted`, `_rms`, `_pair`): every admitted case resolves,
-                    //    while SMAT thru/normed/pair, direct BF16 rows 5..8, NAX UNR=1, and `.pair1` are rejected.
-                    if (sh.groups == 1) {
+                    //    while SMAT thru/normed/pair, direct BF16 rows 5..8, NAX UNR=1, and `.pair1` are rejected; a grouped
+                    //    bank (`groups > 1`) is admitted for direct BF16 `.stored` / `.f32_out` only and resolves at its `GROUPS`.
+                    {
                         const CountedCase = struct { kind: pr.CountedKind, thru: bool, in_dt: Dtype, out_dt: Dtype };
                         const c_cases = [_]CountedCase{
                             .{ .kind = .thru, .thru = true, .in_dt = .float32, .out_dt = .float32 },
@@ -1368,7 +1374,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                                     .in_dim = sh.in_dim,
                                     .out_dim = sh.out_dim,
                                     .rows = rows,
-                                    .groups = 1,
+                                    .groups = sh.groups,
                                     .n = @intCast(sh.n),
                                     .in_dt = if (cc.in_dt == cc.out_dt) null else toMlxDt(cc.in_dt),
                                     .out_dt = toMlxDt(cc.out_dt),
@@ -1377,6 +1383,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                                 const fits = pr.countedKernelFits(l, g, cc.kind, cd.cb);
                                 if (cd.cb == .pair1) try testing.expect(!fits);
                                 if (g.smat and cc.thru) try testing.expect(!fits);
+                                if (sh.groups != 1 and cc.thru) try testing.expect(!fits);
                                 if (!cc.thru and rows > pr.COUNTED_BF16_ROWS_MAX) try testing.expect(!fits);
                                 if (g.nax) {
                                     var g_u1 = g;
@@ -1384,6 +1391,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                                     try testing.expect(!pr.countedKernelFits(l, g_u1, cc.kind, cd.cb));
                                 }
                                 if (fits) {
+                                    if (sh.groups != 1) grouped_counted += 1;
                                     const out_t: Dtype = if (cc.thru) .bfloat16 else cc.out_dt;
                                     const fin_dt: Dtype = if (cc.kind == .stored) .bfloat16 else .float32;
                                     const outs = [_]Dtype{ .float32, fin_dt, .uint32 };
@@ -1396,7 +1404,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
                                                 .{ .name = "suh", .dtype = .float16 },
                                                 .{ .name = "svh", .dtype = .float16 },
                                             };
-                                            const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, 1, sh.n, g, out_t, false);
+                                            const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, sh.groups, sh.n, g, out_t, false);
                                             try testing.expect(resolve(kname, &ins, &outs, targs, &res));
                                         },
                                         .normed => {
@@ -1482,6 +1490,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
     }
 
     // Synthetic invalid-shape edge guards for `countedKernelFits` (`out_dim <= 0`, non-32-aligned `chunk`).
+    try testing.expect(grouped_counted > 0);
     const g_smat_ok: pol.RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 5, .chunk = 512, .smat = true };
     const l_bf_ok: pr.RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = 2, .groups = 1, .n = 80, .out_dt = .bfloat16 };
     try testing.expect(pr.countedKernelFits(l_bf_ok, g_smat_ok, .stored, .spec1));
@@ -1491,4 +1500,21 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
     var g_bad_chunk = g_smat_ok;
     g_bad_chunk.chunk = 16;
     try testing.expect(!pr.countedKernelFits(l_bf_ok, g_bad_chunk, .stored, .spec1));
+    // Grouped banks: direct BF16 `.stored` / `.f32_out` admitted at `groups = 4`; F32 through and `groups < 1` rejected.
+    var l_grp = l_bf_ok;
+    l_grp.groups = 4;
+    try testing.expect(pr.countedKernelFits(l_grp, g_smat_ok, .stored, .spec1));
+    var l_grp_f32 = l_grp;
+    l_grp_f32.in_dt = .bfloat16;
+    l_grp_f32.out_dt = .float32;
+    try testing.expect(pr.countedKernelFits(l_grp_f32, g_smat_ok, .f32_out, .spec1));
+    const g_simd_ok: pol.RowsGeom = .{ .tgrp = 2, .kph = 4, .nsplit = 5, .chunk = 512 };
+    const l_grp_thru: pr.RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = 2, .groups = 4, .n = 80, .out_dt = .float32, .thru = true };
+    try testing.expect(!pr.countedKernelFits(l_grp_thru, g_simd_ok, .thru, .spec1));
+    var l_grp_thru1 = l_grp_thru;
+    l_grp_thru1.groups = 1;
+    try testing.expect(pr.countedKernelFits(l_grp_thru1, g_simd_ok, .thru, .spec1));
+    var l_grp0 = l_grp;
+    l_grp0.groups = 0;
+    try testing.expect(!pr.countedKernelFits(l_grp0, g_smat_ok, .stored, .spec1));
 }
