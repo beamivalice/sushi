@@ -181,3 +181,19 @@ pub const registered_model_types: []const []const u8 = blk: {
 pub fn lineModelTypes(comptime tag: Tag) []const []const u8 {
     return &@field(archs, @tagName(tag)).model_types;
 }
+
+const loop_spec = @import("../loop_spec.zig");
+
+const qwen4_moe_loop_files = [_]loop_spec.CatalogFile{ .{ .remote_path = "loop/loop_adapter_mlx.json", .local_path = "loop_adapter_mlx.json" }, .{ .remote_path = "loop/loop_adapter_mlx.safetensors", .local_path = "loop_adapter_mlx.safetensors" } }; // arch:qwen4
+const qwen4_exp_loop_files = [_]loop_spec.CatalogFile{ .{ .remote_path = "mlx/default_t3/loop_adapter_mlx.json", .local_path = "loop_adapter_mlx.json" }, .{ .remote_path = "mlx/default_t3/loop_adapter_mlx.safetensors", .local_path = "loop_adapter_mlx.safetensors" } }; // arch:qwen4
+const dsv41_loop_files = [_]loop_spec.CatalogFile{ .{ .remote_path = "loop.json", .local_path = "loop.json" }, .{ .remote_path = "entry.safetensors", .local_path = "entry.safetensors" }, .{ .remote_path = "core/adapter.safetensors", .local_path = "core/adapter.safetensors" }, .{ .remote_path = "core/adapter_config.json", .local_path = "core/adapter_config.json" }, .{ .remote_path = "coda/adapter.safetensors", .local_path = "coda/adapter.safetensors" }, .{ .remote_path = "coda/adapter_config.json", .local_path = "coda/adapter_config.json" } }; // arch:dsv41
+
+/// Official `sliderforthewin` Hugging Face loop adapters for every enabled loop-capable architecture.
+/// Each arch entry carries its `// arch:<name>` tag so dropping an arch drops its catalog rows cleanly.
+pub const loop_catalog: []const loop_spec.CatalogEntry = blk: {
+    var out: []const loop_spec.CatalogEntry = &.{};
+    if (selected(opts.archs, "qwen4")) out = out ++ &[_]loop_spec.CatalogEntry{.{ .model_types = &.{ "qwen4_moe", "qwen4_moe_text" }, .num_hidden_layers = 40, .hidden_size = 2048, .repo = "sliderforthewin/Looped-Qwen4-35B-A3B", .approx_bytes = 23_924_759, .format = .single_bundle, .manifest_format = "mlx_serve_looped_qwen4_exp_v1", .manifest_remote_path = "loop/loop_adapter_mlx.json", .version = "v1.0-t3", .fingerprint = "c589e2b94a15703f52f79410dc7d0029502c104d46b4e9c2e6e691ca350ac8fc".*, .files = &qwen4_moe_loop_files }}; // arch:qwen4
+    if (selected(opts.archs, "qwen4")) out = out ++ &[_]loop_spec.CatalogEntry{.{ .model_types = &.{ "qwen4_exp", "qwen4_exp_text" }, .num_hidden_layers = 48, .hidden_size = 2560, .repo = "sliderforthewin/Looped-Qwen3.8-Flash-Next", .approx_bytes = 157_095_622, .format = .single_bundle, .manifest_format = "mlx_serve_looped_qwen4_exp_v1", .manifest_remote_path = "mlx/default_t3/loop_adapter_mlx.json", .version = "v3-t3", .fingerprint = "532f0c43fb2f36fd46c438f1177ed5375b68ac37bd04c2e826973ebc03b5f445".*, .files = &qwen4_exp_loop_files }}; // arch:qwen4
+    if (selected(opts.archs, "dsv41")) out = out ++ &[_]loop_spec.CatalogEntry{.{ .model_types = &.{"deepseek_v41"}, .num_hidden_layers = 40, .hidden_size = 5120, .repo = "sliderforthewin/Looped-DeepSeek-V4.1-Flash", .approx_bytes = 125_976_976, .format = .split_bundle, .manifest_format = "sushi-dsv41-loop-v1", .manifest_remote_path = "loop.json", .version = "v41-000060", .fingerprint = "11c3b8b53a8fe9d2ae7c76bb38d1c21a2b07aa53710dc59c7fee615603646bca".*, .files = &dsv41_loop_files }}; // arch:dsv41
+    break :blk out;
+};

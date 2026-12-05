@@ -25,6 +25,8 @@ pub const RouteId = enum {
     models,
     models_load_preview,
     models_rescan,
+    models_loop_download,
+    models_loop_check,
     models_item,
     load_model,
     unload_model,
@@ -109,6 +111,8 @@ pub const table = [_]Spec{
     .{ .id = .models, .pattern = "/v1/models", .allow = "GET, HEAD" },
     .{ .id = .models_load_preview, .pattern = "/v1/models/load-preview", .allow = "GET, HEAD" },
     .{ .id = .models_rescan, .pattern = "/v1/models/rescan", .allow = "POST", .cross_origin = .always },
+    .{ .id = .models_loop_download, .pattern = "/v1/models/loop/download", .allow = "POST", .cross_origin = .always },
+    .{ .id = .models_loop_check, .pattern = "/v1/models/loop/check", .allow = "POST", .cross_origin = .always },
     .{ .id = .load_model, .pattern = "/v1/load-model", .allow = "POST", .cross_origin = .always },
     .{ .id = .unload_model, .pattern = "/v1/unload-model", .allow = "POST", .cross_origin = .always },
     .{ .id = .settings, .pattern = "/v1/settings", .allow = "GET, HEAD, POST", .cross_origin = .always },
@@ -205,6 +209,10 @@ test "http_routes: table covers every RouteId, has unique patterns, and orders e
 test "http_routes: exact sub-routes win over prefix routes and unknown paths return null" {
     try testing.expectEqual(RouteId.models_load_preview, find("/v1/models/load-preview").?.id);
     try testing.expectEqual(RouteId.models_rescan, find("/v1/models/rescan").?.id);
+    try testing.expectEqual(RouteId.models_loop_download, find("/v1/models/loop/download").?.id);
+    try testing.expectEqual(RouteId.models_loop_check, find("/v1/models/loop/check").?.id);
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/models/loop/download"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/models/loop/check"));
     try testing.expectEqual(RouteId.models_item, find("/v1/models/some-model").?.id);
     try testing.expectEqual(RouteId.responses_compact, find("/v1/responses/compact").?.id);
     try testing.expectEqual(RouteId.responses_item, find("/v1/responses/resp_1").?.id);

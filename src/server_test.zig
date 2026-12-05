@@ -5970,6 +5970,28 @@ test "server: /props, /v1/models, and /v1/settings expose loop status and valida
                 try testing.expect(std.mem.startsWith(u8, save_resp, "HTTP/1.1 400"));
             }
 
+            // 5. `POST /v1/models/loop/download` rejects unknown/traversal models (404), malformed JSON (400),
+            //    and non-catalog tiny fixtures (400), while `GET` returns 405 Method Not Allowed.
+            const dl_unknown = try request("POST", "/v1/models/loop/download", "{\"model\":\"../../etc/passwd\"}");
+            defer gpa.free(dl_unknown);
+            try testing.expect(std.mem.startsWith(u8, dl_unknown, "HTTP/1.1 404"));
+
+            const dl_bad = try request("POST", "/v1/models/loop/download", "{\"model\":\"tiny\",\"path\":\"/tmp\"}");
+            defer gpa.free(dl_bad);
+            try testing.expect(std.mem.startsWith(u8, dl_bad, "HTTP/1.1 400"));
+
+            const dl_tiny = try request("POST", "/v1/models/loop/download", "{\"model\":\"tiny\"}");
+            defer gpa.free(dl_tiny);
+            try testing.expect(std.mem.startsWith(u8, dl_tiny, "HTTP/1.1 400"));
+
+            const dl_get = try request("GET", "/v1/models/loop/download", "");
+            defer gpa.free(dl_get);
+            try testing.expect(std.mem.startsWith(u8, dl_get, "HTTP/1.1 405"));
+
+            const chk_unknown = try request("POST", "/v1/models/loop/check", "{\"model\":\"no-such-model\"}");
+            defer gpa.free(chk_unknown);
+            try testing.expect(std.mem.startsWith(u8, chk_unknown, "HTTP/1.1 404"));
+
             checked += 1;
         }
     };

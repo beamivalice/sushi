@@ -68,6 +68,9 @@ detached-global-read src/downloads.zig:loadedModelAtLocked runs on a connection 
 detached-global-read src/downloads.zig:claimDest runs on a connection thread (handleStart), which the shutdown drain waits for
 detached-global-read src/downloads.zig:handleStart runs on a connection thread, which the shutdown drain waits for
 detached-global-read src/downloads.zig:render runs on a connection thread (GET /v1/downloads), which the shutdown drain waits for
+detached-global-read src/loop_download.zig:begin RegistryUse is the gate: loop adapter download threads read the registry only through it, and stopServing waits on registryBusy
+detached-global-read src/loop_download.zig:handleDownload runs on a connection thread (POST /v1/models/loop/download), which the shutdown drain waits for
+detached-global-read src/loop_download.zig:handleCheck runs on a connection thread (POST /v1/models/loop/check), which the shutdown drain waits for
 in-place-write src/ssm_cache.zig:ssmSliceUpdateRow rewrites one row of a batch's stacked state at a fixed shape: a row patch, never an appended buffer, so it has no page grid
 engine-lifecycle src/hy4flash/ubench.zig:runAttnCore a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would
 engine-lifecycle src/step5/ubench.zig:runAttnCore a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would

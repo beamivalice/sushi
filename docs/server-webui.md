@@ -192,16 +192,16 @@ and the page tooltip share them.
   toast, never refuses (`adminContextWithinBudget`); the API refuses the same save by name. A `ctx_size` a launch flag
   locks is never written: a budget below `--ctx-size` is refused on the `max_kv_tokens` row before the POST, in the
   server's words.
-- **Looped reasoning (experimental)** (Models tab, per-model settings): rendered as its own **Looped reasoning (experimental)** group ONLY when
-  `props.settings.loop.supported && (props.settings.loop.baked_available || props.settings.loop.active)` (falling back to
-  `/v1/settings` `models[].loop` and `/v1/models` `meta.loop` for unloaded models), and hidden completely in both Compact
-  and Advanced views for unsupported architectures, legacy MLX packs/loads (e.g. affine-EXL3 Qwen3.8 packs or `--*-mlx-engine` / `*_cooler: false`), or models without a baked `<model-dir>/loop/` adapter. Controls:
-  **Enable looped reasoning** (`loop`, Default (Off) / On / Off), **Pass depth** (`loop_depth`, `1..8`, showing the
+- **Looped reasoning (experimental)** (Models tab, per-model settings): rendered as its own **Looped reasoning (experimental)** group whenever
+  `loop.supported` is true (from `props.settings.loop`, `/v1/settings` `models[].loop`, and `/v1/models` `meta.loop`), and hidden completely in both Compact
+  and Advanced views for unsupported architectures or legacy MLX packs/loads (e.g. affine-EXL3 Qwen3.8 packs or `--*-mlx-engine` / `*_cooler: false`).
+  - **Missing `/loop` adapter** (`supported && !baked_available && !active`): shows an inline download panel naming the official adapter repo, size, and latest version with a **Download loop adapter** button (`POST /v1/models/loop/download`), live download/SHA-256 verification progress, error/retry handling, and automatic reveal of the loop controls once installed (without reloading the page). Models living in the read-only Hugging Face Hub cache (`download_blocked_reason: "hf_cache"`) disable the button with an inline explanation.
+  - **Installed `/loop` adapter or active `--loop` load** (`baked_available || active`): renders **Enable looped reasoning** (`loop`, Default (Off) / On / Off), **Pass depth** (`loop_depth`, `1..8`, showing the
   `Trained for N passes` hint and `Default (N trained)` placeholder when `trained_passes > 1`), **LoopCD ω**
   (`loop_cd_omega`, `0..4`, step `0.05`), and **Reference pass** (`loop_cd_ref`, `prev` / `first`). Unlocked controls
   display the **Next load** badge (and offer **Reload now** when the loaded model's settings differ); launch flags
   (`--loop`, `--no-loop`, `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`) lock the corresponding controls with the
-  **Set at launch** badge and flag note. Guards: `tests/test_webui_admin.cjs` and `tests/test_webui_admin_ui.cjs`.
+  **Set at launch** badge and flag note. When `baked_available` is true, an inline status row reports the installed version (`Adapter installed in /loop · <version>`) with a **Check for update** action (`POST /v1/models/loop/check`), or transitions to an **Update loop adapter** banner (`<installed> → <latest>`) whenever a newer upstream adapter fingerprint is detected (with rollback-safe atomic swap on update). Guards: `tests/test_webui_admin.cjs` and `tests/test_webui_admin_ui.cjs`.
 
 ## Dashboard charts
 

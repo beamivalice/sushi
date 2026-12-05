@@ -52,6 +52,7 @@ const request_policy = @import("request_policy.zig");
 const models_api = @import("models_api.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const downloads = @import("downloads.zig");
+const loop_download = @import("loop_download.zig");
 const metrics_history = @import("metrics_history.zig");
 const gpu_clock_live = @import("gpu_clock_live.zig");
 const settings_api = @import("settings_api.zig");
@@ -98,7 +99,6 @@ pub fn requestShutdown() void {
     server_state.wakeShutdown();
     if (server_state.global_registry) |r| r.beginShutdown();
 }
-
 
 /// The browser chat page: assembled at comptime from `src/webui/` into one self-contained HTML document.
 const chat_page_html = webui.index_html;
@@ -207,6 +207,7 @@ pub fn serve(
 
     // `stopServing` closes the downloads; a process that serves again (the test binary does) opens them here.
     downloads.start();
+    loop_download.start();
     const boots_model = !load_params.no_initial_load;
     if (boots_model) boot_gate.process.begin();
     defer if (!boot_gate.process.opened.isSet()) boot_gate.process.fail(io);
@@ -660,6 +661,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     if (!boot_gate.process.opened.isSet()) boot_gate.process.fail(io);
     requestShutdown();
     downloads.stop();
+    loop_download.stop();
     if (accept_thread.*) |t| {
         t.join();
         accept_thread.* = null;
@@ -677,14 +679,14 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     const drain_start_ms = io_util.nowMsMonotonic(io);
     conn_drain_mu.lockUncancelable(io);
     var remaining = active_conn_threads.load(.acquire);
-    var downloads_busy = downloads.registryBusy();
+    var downloads_busy = downloads.registryBusy() or loop_download.registryBusy();
     while (remaining > 0 or downloads_busy) {
         const elapsed = io_util.nowMsMonotonic(io) - drain_start_ms;
         if (elapsed >= CONN_DRAIN_MS) break;
         const step_ms: i64 = @min(@as(i64, @intCast(CONN_DRAIN_MS)) - elapsed, 20);
         conn_drain_cond.waitTimeout(io, &conn_drain_mu, .{ .duration = .{ .raw = .fromMilliseconds(step_ms), .clock = .awake } }) catch {};
         remaining = active_conn_threads.load(.acquire);
-        downloads_busy = downloads.registryBusy();
+        downloads_busy = downloads.registryBusy() or loop_download.registryBusy();
     }
     conn_drain_mu.unlock(io);
     if (comptime @import("builtin").is_test) if (after_drain_loop_for_test) |f| f();
@@ -990,6 +992,14 @@ pub fn handleConnection(
             try models_api.handleModelsRescan(allocator, stream);
             return;
         },
+        .models_loop_download => {
+            try loop_download.handleDownload(allocator, stream, request_body);
+            return;
+        },
+        .models_loop_check => {
+            try loop_download.handleCheck(allocator, stream, request_body);
+            return;
+        },
         .responses => {
             // `GET /v1/responses` serves WebSocket upgrades only; validate Upgrade before model
             // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
@@ -1147,7 +1157,6 @@ fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Se
     }
     return buf[0..n];
 }
-
 
 /// A request's `model` routed (`routeRequestModel`): a registered id, "" for the default; null once the 404 is sent.
 fn routeModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, registry: *ModelRegistry, requested: []const u8) !?[]const u8 {
@@ -1547,7 +1556,6 @@ fn handleMetricsEnable(allocator: std.mem.Allocator, stream: *http_conn.Conn) !v
     try http_conn.sendResponse(stream, "200 OK", "application/json", if (changed) "{\"metrics\":true,\"already_enabled\":false}" else "{\"metrics\":true,\"already_enabled\":true}");
 }
 
-
 fn handleSlotCancel(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const target_id = request_parse.parseCancelRequestId(allocator, request_body) orelse {
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Send {\"id\": <request_id>}", 400);
@@ -1895,23 +1903,9 @@ fn gaugeSamplerLoop(ctx: GaugeSamplerCtx, gate: *server_state.GaugeSampler) void
 
 // ── API-key auth helpers (used only when --api-key / g_api_key is set) ──
 
-
-
-
-
-
 // ── Tests ──
 
 const testing = std.testing;
-
-
-
-
-
-
-
-
-
 
 test "detokenizeResponseJson escapes arbitrary token bytes (control-byte class)" {
     const allocator = testing.allocator;
