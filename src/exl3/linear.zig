@@ -60,7 +60,7 @@ pub fn linearGroupedWith(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
 /// past one multi-row launch, an `a` whose launch has no finish, a forced arm. With `expand` the result is `b`'s rows
 /// expanded into it (`linearExpanded`), or null where `b`'s finish cannot.
 pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Proj, dec_a: exl3.Decode, dec_b: exl3.Decode, opts: Opts, expand: ?project_rows.Expand) !?mlx.mlx_array {
-    if (force_arm != null) return null;
+    if (force_arm != null or dec_b.codebook == .pair1) return null;
     const xs = mlx.getShape(x);
     const ta = mlx.getShape(a.trellis);
     const tb = mlx.getShape(b.trellis);
@@ -84,6 +84,7 @@ pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Pro
         if (gpu.has(.matrix_g17) and (gpu.class == .s or gpu.class == .d)) gb.tgrp = 4;
     }
     for ([_]project_rows.RowsGeom{ ga, gb }) |g| if (rows > project_rows.geomRowsMax(g)) return null;
+    if (gb.smat and dt != .bfloat16) return null;
     if (!project_rows.hasFinish(ga)) return null;
     const lb: project_rows.RowsLaunch = .{ .in_dim = groups * mid, .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(tb[3])).n, .out_dt = dt };
     const fitted = if (expand) |e| project_rows.fitExpand(lb, gb, e) orelse return null else null;
@@ -107,7 +108,7 @@ pub const Parts = struct { part: mlx.mlx_array, nsplit: c_int, out: c_int };
 /// rounding. The caller frees `part`. Null, with nothing made, where the launch folds its finish or does not serve the
 /// rows (a forced arm, rows past one multi-row launch, a bank of another shape).
 pub fn linearParts(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts) !?Parts {
-    if (force_arm != null or !opts.rows.thru_bf16) return null;
+    if (force_arm != null or !opts.rows.thru_bf16 or dec.codebook == .pair1) return null;
     const xs = mlx.getShape(x);
     const t = mlx.getShape(p.trellis);
     if (xs.len != 2 or t.len != 4 or t[0] != 1 or t[1] * 16 != xs[1] or mlx.mlx_array_dtype(x) != .float32) return null;
@@ -141,10 +142,11 @@ fn countedLaunch(x: mlx.mlx_array, p: root.Proj, opts: Opts) !?struct { l: proje
 /// the rows `[rows, out]` that `linearWith` through bf16 gives (f32; bf16 when `c` is `stored`; rms-normed when
 /// `normed`), one dispatch. Null, with nothing launched, where `linearParts` is null or the stream has no page.
 pub fn linearCounted(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, opts: Opts, c: project_rows.Counted) !?mlx.mlx_array {
+    if (dec.codebook == .pair1) return null;
     const k = (try countedLaunch(x, p, opts)) orelse return null;
-    if (!project_rows.countedFits(s, k.l, k.g, c)) return null;
     try dec.requireTable();
     kernels.setDecodeParams(dec);
+    if (!project_rows.countedFits(s, k.l, k.g, c)) return null;
     return project_rows.launchRowsCounted(s, x, p.trellis, p.suh, p.svh, k.l, k.g, c);
 }
 
@@ -152,10 +154,12 @@ pub fn linearCounted(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl
 /// one counted launch (`project_rows.launchRowsPair`): `[rows, out]` f32, the bytes of the two launches, their finishes
 /// and an f32 SwiGLU as MLX's Sigmoid and Multiply give it. Null, with nothing launched, where no counted launch serves.
 pub fn linearPairCounted(s: mlx.mlx_stream, x: mlx.mlx_array, gate: root.Proj, up: root.Proj, dec: exl3.Decode, opts: Opts) !?mlx.mlx_array {
+    if (dec.codebook == .pair1) return null;
     const k = (try countedLaunch(x, gate, opts)) orelse return null;
-    if (!std.mem.eql(c_int, mlx.getShape(gate.trellis), mlx.getShape(up.trellis)) or !project_rows.pairFits(s, k.l, k.g)) return null;
+    if (!std.mem.eql(c_int, mlx.getShape(gate.trellis), mlx.getShape(up.trellis))) return null;
     try dec.requireTable();
     kernels.setDecodeParams(dec);
+    if (!project_rows.pairFits(s, k.l, k.g)) return null;
     return project_rows.launchRowsPair(s, x, .{ gate.trellis, gate.suh, gate.svh }, .{ up.trellis, up.suh, up.svh }, k.l, k.g);
 }
 
@@ -362,6 +366,7 @@ pub fn linearSharedNormed(s: mlx.mlx_stream, x: mlx.mlx_array, sh: Shared, dec: 
     var bounds: [3]c_int = @splat(sh.cols[sh.count]);
     for (1..sh.count) |i| bounds[i - 1] = sh.cols[i];
     const thru = opts.rows.thru_bf16;
+    if (thru and dec.codebook == .pair1) return false;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = if (thru) .float32 else mlx.mlx_array_dtype(x), .thru = thru };
     if (!project_rows.normedFits(l, g, bounds, norm)) return false;
     try dec.requireTable();
@@ -425,9 +430,10 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
     const g = project_rows.rowsGeometry(xs[1], out, rows, 1, ts[3], opts.rows);
     if (rows > project_rows.geomRowsMax(g)) return null;
     const l: project_rows.RowsLaunch = .{ .in_dim = xs[1], .out_dim = out, .rows = rows, .groups = 1, .n = (try kernels.packedRate(ts[3])).n, .out_dt = dt };
-    if (!project_rows.ropeFits(l, g, rp)) return null;
+    if (!project_rows.ropeKernelFits(l, g, dec.codebook)) return null;
     try dec.requireTable();
     kernels.setDecodeParams(dec);
+    if (!project_rows.ropeFits(l, g, rp)) return null;
     return try project_rows.launchRowsRope(s, x, p.trellis, p.suh, p.svh, l, g, rp);
 }
 

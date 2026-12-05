@@ -1049,6 +1049,16 @@ fn dynTemplates(in_dim: c_int, out_dim: c_int, groups: c_int, n: u32, mode: Mode
     return count;
 }
 
+/// Whether `launchRowsDyn` serves `l` under `g` on codebook `cb` (`sushi_exl3_rows_{nax,smat}_dyn_scalar`).
+pub fn dynRowsFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
+    if (l.thru or cb == .pair1 or l.rows < 1 or l.rows > ROWS_NAX_BF16_MAX) return false;
+    const fold = rowsFolds(g);
+    if (l.xDt() == .float32 or (fold and l.out_dt == .float32)) return false;
+    if (g.nax) return g.tgrp == 4 and g.unr == 2 and (g.kph == 1 or g.kph == 2 or g.kph == 4);
+    if (g.smat) return g.tgrp == 4 and g.kph == 1;
+    return false;
+}
+
 fn launchRowsDyn(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, l: RowsLaunch, g: RowsGeom, bounds: [3]c_int) !mlx.mlx_array {
     const d = dynGeom(l, g);
     const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .in_dt = l.xDt(), .out_dt = l.out_dt, .bounds = bounds, .geom = d };
@@ -1443,25 +1453,52 @@ pub const Counted = union(enum) {
     normed: Norm,
 };
 
-const CountedKind = enum { thru, stored, f32_out, normed, pair };
+/// Maximum rows served by direct-BF16 counted kernels (`X = .bfloat16`, `ROW_CAP = 4` in `sushi.metallib`).
+pub const COUNTED_BF16_ROWS_MAX: c_int = 4;
+
+pub const CountedKind = enum { thru, stored, f32_out, normed, pair };
 const CountedKey = struct { rows: RowsKey, kind: CountedKind };
 
 var rows_counted_cfgs: kernel_src.CfgCache(CountedKey, 128) = .{};
 
 const ROWS_COUNTED_OUTS = [_][*:0]const u8{ "y", "fin", "ctr" };
 
+/// Pure geometry, dtype, arm, and codebook contract matching `sushi.metallib`'s precompiled counted kernels
+/// (excludes stream counter-page capacity and `Norm` array checks, which `countedFits` enforces on top).
+pub fn countedKernelFits(l: RowsLaunch, g: RowsGeom, kind: CountedKind, cb: exl3.Codebook) bool {
+    if (l.rows < 1 or l.rows > PROJECT_ROWS_MAX) return false;
+    if (cb == .pair1 or l.groups != 1 or rowsFolds(g) or l.out_dim <= 0 or @rem(l.out_dim, 128) != 0) return false;
+    if (g.nsplit <= 0 or l.in_dim <= 0 or @rem(l.in_dim, g.nsplit * 128) != 0) return false;
+    if (g.chunk <= 0 or @rem(g.chunk, 32) != 0 or @as(i64, l.rows) * @as(i64, g.chunk) > policy.ROWS_TG_BYTES / 2) return false;
+    if (g.nax) {
+        if (g.tgrp != 4 or g.unr != 2 or (g.kph != 1 and g.kph != 2 and g.kph != 4)) return false;
+    } else if (g.smat) {
+        if (g.tgrp != 4 or g.kph != 1) return false;
+    } else {
+        if (g.kph != 4 or !((g.tgrp == 1 and l.rows == 1) or g.tgrp == 2)) return false;
+    }
+    const thru_ok = l.thru and l.xDt() == .float32 and !g.smat and kind != .f32_out;
+    const direct_bf16_ok = !l.thru and l.xDt() == .bfloat16 and l.rows <= COUNTED_BF16_ROWS_MAX and
+        ((kind == .stored and l.out_dt == .bfloat16) or (kind == .f32_out and l.out_dt == .float32));
+    if (!thru_ok and !direct_bf16_ok) return false;
+    if (kind == .normed and l.out_dim > 4096) return false;
+    return true;
+}
+
 /// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch
 /// (or a direct BF16 `.stored` / `.f32_out` launch) that leaves partials, on a stream whose counter page holds a counter
 /// for each 128-wide output block (and, normed, one more).
 pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bool {
-    if (l.rows < 1 or l.rows > PROJECT_ROWS_MAX) return false;
-    if (g.tgrp > 4 or kernels.activeDecode().codebook == .pair1) return false;
-    const dtype_ok = l.thru or
-        (c == .stored and l.xDt() == .bfloat16 and l.out_dt == .bfloat16) or
-        (c == .f32_out and l.xDt() == .bfloat16 and l.out_dt == .float32);
+    const kind: CountedKind = switch (c) {
+        .thru => .thru,
+        .stored => .stored,
+        .f32_out => .f32_out,
+        .normed => .normed,
+    };
+    if (!countedKernelFits(l, g, kind, kernels.activeDecode().codebook)) return false;
     const blocks = @divFloor(l.out_dim, 128) + @intFromBool(c == .normed);
-    const fits = dtype_ok and l.groups == 1 and !rowsFolds(g) and @rem(l.out_dim, 128) == 0 and host_side.counters(s) >= blocks;
-    return fits and switch (c) {
+    if (host_side.counters(s) < blocks) return false;
+    return switch (c) {
         .normed => |n| normedFits(l, g, @splat(l.out_dim), n),
         else => true,
     };
@@ -1727,6 +1764,20 @@ pub fn projectRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, 
     if (groups < 1 or @rem(xs[0], groups) != 0) return error.BadExl3Shape;
     const rows = @divExact(xs[0], groups);
     const out = ts[ts.len - 2] * 16;
+    if (mode.thru_bf16 and (kernels.activeDecode().codebook == .pair1 or mlx.mlx_array_dtype(x) == .float16)) {
+        var inner_mode = mode;
+        inner_mode.thru_bf16 = false;
+        inner_mode.out_f32 = false;
+        var xb = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(xb);
+        try mlx.check(mlx.mlx_astype(&xb, x, .bfloat16, s));
+        const y = try projectRows(s, xb, trellis, suh, svh, inner_mode);
+        defer _ = mlx.mlx_array_free(y);
+        var y_f32 = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y_f32);
+        try mlx.check(mlx.mlx_astype(&y_f32, y, .float32, s));
+        return y_f32;
+    }
     if (rows > ROWS_NAX_BF16_MAX and rows <= rowsMax(mode) and projectRowsI8Serves(x, trellis, suh, svh, mode)) {
         return projectRowsI8As(s, x, trellis, suh, svh, null, if (mode.out_f32) .float32 else null);
     }
@@ -1960,7 +2011,7 @@ pub fn launchRows(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, s
         x_in = x_cast;
         la.in_dt = null;
     }
-    if (dyn_rows and (g.nax or g.smat) and !la.thru) return launchRowsDyn(s, x_in, trellis, suh, svh, la, g, bounds);
+    if (dyn_rows and dynRowsFits(la, g, kernels.activeDecode().codebook)) return launchRowsDyn(s, x_in, trellis, suh, svh, la, g, bounds);
     const key = RowsKey{ .in_dim = la.in_dim, .out_dim = la.out_dim, .rows = la.rows, .groups = la.groups, .n = la.n, .in_dt = la.xDt(), .out_dt = la.out_dt, .bounds = bounds, .geom = g, .thru = la.thru };
     const cfg = if (pin) |p| p.cfg else rows_cfgs.get(key) orelse blk: {
         const c = try buildRowsCfg(la, g, bounds, .{}, null, false);
@@ -2131,12 +2182,21 @@ pub fn launchRowsNormedRing(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.ml
     return .{ .q = qout, .ring = rout, .in_place = false };
 }
 
+/// Pure geometry, dtype, and codebook contract for `launchRowsRope` (`sushi_exl3_rows_nax_rope_{scalar,pair1}` when folded).
+pub fn ropeKernelFits(l: RowsLaunch, g: RowsGeom, cb: exl3.Codebook) bool {
+    if (l.groups != 1 or l.thru or l.rows < 1 or l.rows > geomRowsMax(g)) return false;
+    if (rowsFolds(g)) return g.nax and g.tgrp == 4 and (g.kph == 1 or g.kph == 2 or g.kph == 4) and
+        (g.unr == 2 or (g.unr == 1 and g.kph == 1 and cb != .pair1)) and
+        l.xDt() == l.out_dt;
+    return true;
+}
+
 pub fn ropeFits(l: RowsLaunch, g: RowsGeom, rp: Rope) bool {
-    if (l.groups != 1 or l.thru or dyn_rows) return false;
+    if (dyn_rows or !ropeKernelFits(l, g, kernels.activeDecode().codebook)) return false;
     if (rp.hd < 128 or @rem(rp.hd, 128) != 0 or @rem(l.out_dim, rp.hd) != 0) return false;
     if (rp.rd <= 0 or @rem(rp.rd, 32) != 0 or rp.rd > rp.hd) return false;
     if (mlx.mlx_array_dtype(rp.freqs) != .float32 or mlx.mlx_array_dtype(rp.pos) != .int32) return false;
-    return if (rowsFolds(g)) g.nax else true;
+    return true;
 }
 
 /// `launchRows` with tail RoPE folded into the output store (in `ROWS_NAX_ROPE_SOURCE` when folded, or in
@@ -4103,9 +4163,12 @@ test "exl3 project_rows: countedFits and normedRingFits enforce SRAM caps and pi
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was;
 
-    const g: RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 4, .chunk = 256, .nax = true, .unr = 1, .r32 = true, .sw = true };
-    const base_l: RowsLaunch = .{ .in_dim = 1024, .out_dim = 1024, .rows = 8, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = true };
+    const g: RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 4, .chunk = 256, .nax = true, .unr = 2, .r32 = true, .sw = true };
+    const base_l: RowsLaunch = .{ .in_dim = 1024, .out_dim = 1024, .rows = 8, .groups = 1, .n = 64, .out_dt = .float32, .thru = true };
     try t.expect(countedFits(s, base_l, g, .thru));
+    var bad_g = g;
+    bad_g.unr = 1;
+    try t.expect(!countedFits(s, base_l, bad_g, .thru));
     var bad_l = base_l;
     bad_l.rows = 0;
     try t.expect(!countedFits(s, bad_l, g, .thru));
@@ -4964,6 +5027,513 @@ test "exl3 project_rows: ROWS_SMAT rows=1..16 holds <1e-2 F32 parity and 1-vs-N 
                 if (d > max_diff) max_diff = d;
             }
             try t.expect(max_diff < 1e-2);
+        }
+    }
+}
+
+test "exl3 project_rows: off-NAX SMAT thru/pend/counted, rows 5..8 counted, dyn_rows f32/pair1, and pair1 NAX_TUNED metallib contract" {
+    const t = std.testing;
+    try mlx.requireGpu();
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const prev_dec = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev_dec);
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    kernels.setDecodeParams(dec);
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Shared-expert shape 640 -> 2560 where off-NAX policy.rowsGeometry auto-enables g.smat = true for rows 1..16.
+    const rig = try RowsRig.init(a, 0x9901, 640, 2560, 1, 80);
+    const up = try RowsRig.Uploaded.init(rig);
+    defer up.deinit();
+
+    // 1. Off-NAX auto-SMAT: thru & pend across rows 1..16 (ROW_CAP=16 parity), plus counted predicate tightening.
+    {
+        const simd_scope = device.forceMatrix(false);
+        defer simd_scope.end();
+
+        const g1 = rowsGeometry(640, 2560, 1, 1, 80, .{ .exact = true, .wide = true });
+        try t.expect(g1.smat and !g1.nax);
+
+        // 1A: SMAT thru_bf16 across rows 1, 4, 8, 9, 16 matches cast_f32(projectRows(cast_bf16(xf))) bit-for-bit on ALL rows.
+        for ([_]c_int{ 1, 4, 8, 9, 16 }) |rows| {
+            const x16 = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &.{ rows, 640 }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16);
+            var xf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xf);
+            try mlx.check(mlx.mlx_astype(&xf, x16, .float32, es));
+            var xbf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xbf);
+            try mlx.check(mlx.mlx_astype(&xbf, xf, .bfloat16, es));
+
+            const y_smat = try projectRows(es, xf, up.tr, up.suh, up.svh, .{ .exact = true, .wide = true, .thru_bf16 = true });
+            defer _ = mlx.mlx_array_free(y_smat);
+            const y_bf = try projectRows(es, xbf, up.tr, up.suh, up.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(y_bf);
+            var y_ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y_ref);
+            try mlx.check(mlx.mlx_astype(&y_ref, y_bf, .float32, es));
+
+            const ev = mlx.mlx_vector_array_new_data(&.{ y_smat, y_ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const n_elem: usize = @intCast(rows * 2560);
+            const got = (mlx.mlx_array_data_float32(y_smat) orelse return error.Unreadable)[0..n_elem];
+            const ref = (mlx.mlx_array_data_float32(y_ref) orelse return error.Unreadable)[0..n_elem];
+            var any_nz = false;
+            for (got) |v| {
+                try t.expect(std.math.isFinite(v));
+                if (v != 0) any_nz = true;
+            }
+            try t.expect(any_nz);
+            try t.expectEqualSlices(f32, ref, got);
+        }
+
+        // 1B/1C/1D: SMAT countedFits rejects .thru, .stored (thru=true), .normed, and pairFits.
+        {
+            const l_thru: RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = 1, .groups = 1, .n = 80, .out_dt = .float32, .thru = true };
+            try t.expect(!countedFits(es, l_thru, g1, .thru));
+            try t.expect(!countedFits(es, l_thru, g1, .stored));
+            try t.expect(!pairFits(es, l_thru, g1));
+
+            var nw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(nw);
+            try mlx.check(mlx.mlx_ones(&nw, &.{2560}, 1, .bfloat16, es));
+            var eps_v = [_]f32{1e-6};
+            const eps = try host_side.made(mlx.mlx_array_new_data(&eps_v, &.{1}, 1, .float32));
+            defer _ = mlx.mlx_array_free(eps);
+            const norm: Norm = .{ .w = nw, .eps = eps, .cols = 2560 };
+            try t.expect(!countedFits(es, l_thru, g1, .{ .normed = norm }));
+
+            // Direct BF16 .stored and .f32_out still fit at rows=1..4 on SMAT and match launchRows bit-for-bit.
+            for ([_]c_int{ 1, 4 }) |rows| {
+                const gr = rowsGeometry(640, 2560, rows, 1, 80, .{ .exact = true, .wide = true });
+                try t.expect(gr.smat and !gr.nax);
+                const x16 = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &.{ rows, 640 }, 2, .float16));
+                defer _ = mlx.mlx_array_free(x16);
+                var xbf = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xbf);
+                try mlx.check(mlx.mlx_astype(&xbf, x16, .bfloat16, es));
+
+                const l_st: RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = rows, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+                try t.expect(countedFits(es, l_st, gr, .stored));
+                const y_st = (try launchRowsCounted(es, xbf, up.tr, up.suh, up.svh, l_st, gr, .stored)).?;
+                defer _ = mlx.mlx_array_free(y_st);
+                const r_st = try launchRows(es, xbf, up.tr, up.suh, up.svh, l_st, gr, try rowsKernel(gr), null, null);
+                defer _ = mlx.mlx_array_free(r_st);
+
+                const l_f32: RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = rows, .groups = 1, .n = 80, .in_dt = .bfloat16, .out_dt = .float32 };
+                try t.expect(countedFits(es, l_f32, gr, .f32_out));
+                const y_f32 = (try launchRowsCounted(es, xbf, up.tr, up.suh, up.svh, l_f32, gr, .f32_out)).?;
+                defer _ = mlx.mlx_array_free(y_f32);
+                const r_f32 = try launchRows(es, xbf, up.tr, up.suh, up.svh, l_f32, gr, try rowsKernel(gr), null, null);
+                defer _ = mlx.mlx_array_free(r_f32);
+
+                const ev = mlx.mlx_vector_array_new_data(&.{ y_st, r_st, y_f32, r_f32 }, 4);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+                const n_elem: usize = @intCast(rows * 2560);
+                try t.expectEqualSlices(u16, (mlx.mlx_array_data_bfloat16(r_st) orelse return error.Unreadable)[0..n_elem], (mlx.mlx_array_data_bfloat16(y_st) orelse return error.Unreadable)[0..n_elem]);
+                try t.expectEqualSlices(f32, (mlx.mlx_array_data_float32(r_f32) orelse return error.Unreadable)[0..n_elem], (mlx.mlx_array_data_float32(y_f32) orelse return error.Unreadable)[0..n_elem]);
+            }
+        }
+
+        // 1E: SMAT pending (`launchRowsFrom`) across rows 1, 4, 8, 9, 16 matches finish + launchRows bit-for-bit.
+        {
+            const rig_b = try RowsRig.init(a, 0x9902, 2560, 1280, 1, 80);
+            const up_b = try RowsRig.Uploaded.init(rig_b);
+            defer up_b.deinit();
+            for ([_]c_int{ 1, 4, 8, 9, 16 }) |rows| {
+                const ga = rowsGeometry(640, 2560, rows, 1, 80, .{ .exact = true, .wide = true });
+                const gb = rowsGeometry(2560, 1280, rows, 1, 80, .{ .exact = true, .wide = true });
+                try t.expect(ga.smat and gb.smat and !gb.nax);
+
+                const x16 = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &.{ rows, 640 }, 2, .float16));
+                defer _ = mlx.mlx_array_free(x16);
+                var xbf = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xbf);
+                try mlx.check(mlx.mlx_astype(&xbf, x16, .bfloat16, es));
+
+                const la: RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = rows, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+                const lb: RowsLaunch = .{ .in_dim = 2560, .out_dim = 1280, .rows = rows, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+                const part = try launchRowsParts(es, xbf, up.tr, up.suh, up.svh, la, ga);
+                defer _ = mlx.mlx_array_free(part);
+
+                const pend: Pending = .{ .xsplit = ga.nsplit, .xodim = 2560, .xdt = .bfloat16 };
+                const got = try launchRowsFrom(es, part, up.svh, pend, up_b.tr, up_b.suh, up_b.svh, lb, gb, null);
+                defer _ = mlx.mlx_array_free(got);
+
+                const mid = try launchRows(es, xbf, up.tr, up.suh, up.svh, la, ga, try rowsKernel(ga), null, null);
+                defer _ = mlx.mlx_array_free(mid);
+                const ref = try launchRows(es, mid, up_b.tr, up_b.suh, up_b.svh, lb, gb, try rowsKernel(gb), null, null);
+                defer _ = mlx.mlx_array_free(ref);
+
+                const ev = mlx.mlx_vector_array_new_data(&.{ got, ref }, 2);
+                defer _ = mlx.mlx_vector_array_free(ev);
+                try mlx.check(mlx.mlx_eval(ev));
+                const n_elem: usize = @intCast(rows * 1280);
+                try t.expectEqualSlices(u16, (mlx.mlx_array_data_bfloat16(ref) orelse return error.Unreadable)[0..n_elem], (mlx.mlx_array_data_bfloat16(got) orelse return error.Unreadable)[0..n_elem]);
+            }
+        }
+    }
+
+    // 2. Direct BF16 countedFits rejects rows = 5..8 on all 3 arms (NAX, SIMD-scalar, SIMD-smat) and NAX unr=1.
+    for ([_]struct { nax: bool, smat: ?bool }{
+        .{ .nax = true, .smat = null },
+        .{ .nax = false, .smat = false },
+        .{ .nax = false, .smat = true },
+    }) |arm| {
+        if (arm.nax and !kernels.gemmNaxOn()) continue;
+        const ds = device.forceMatrix(arm.nax);
+        defer ds.end();
+        smat_force = arm.smat;
+        defer smat_force = null;
+
+        for ([_]c_int{ 5, 8 }) |rows| {
+            const gr = rowsGeometry(640, 2560, rows, 1, 80, .{ .exact = true, .wide = true });
+            const l_st: RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = rows, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+            const l_f32: RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = rows, .groups = 1, .n = 80, .in_dt = .bfloat16, .out_dt = .float32 };
+            try t.expect(!countedFits(es, l_st, gr, .stored));
+            try t.expect(!countedFits(es, l_f32, gr, .f32_out));
+        }
+        if (arm.nax) {
+            var g1 = rowsGeometry(640, 2560, 1, 1, 80, .{ .exact = true, .wide = true });
+            g1.unr = 1;
+            const l_st: RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = 1, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+            try t.expect(!countedFits(es, l_st, g1, .stored));
+        }
+    }
+
+    // 3. dyn_rows=true cleanly falls back for F32 input, folded BF16->F32, and .pair1 on both NAX and SMAT.
+    {
+        const rig_fold = try RowsRig.init(a, 0x9903, 128, 128, 1, 64);
+        const up_fold = try RowsRig.Uploaded.init(rig_fold);
+        defer up_fold.deinit();
+
+        for ([_]bool{ true, false }) |want_nax| {
+            if (want_nax and !kernels.gemmNaxOn()) continue;
+            const ds = device.forceMatrix(want_nax);
+            defer ds.end();
+            smat_force = if (want_nax) null else true;
+            defer smat_force = null;
+
+            const x16 = try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &.{ 2, 640 }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16);
+            var xf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xf);
+            try mlx.check(mlx.mlx_astype(&xf, x16, .float32, es));
+
+            dyn_rows = false;
+            const ref_f32 = try projectRows(es, xf, up.tr, up.suh, up.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(ref_f32);
+            dyn_rows = true;
+            defer dyn_rows = false;
+            const got_f32 = try projectRows(es, xf, up.tr, up.suh, up.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(got_f32);
+
+            // Folded (nsplit=1) BF16->F32 under dyn_rows=true.
+            const x16_f = try host_side.made(mlx.mlx_array_new_data(rig_fold.xh.ptr, &.{ 2, 128 }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16_f);
+            var xbf_f = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xbf_f);
+            try mlx.check(mlx.mlx_astype(&xbf_f, x16_f, .bfloat16, es));
+            dyn_rows = false;
+            const ref_fold = try projectRows(es, xbf_f, up_fold.tr, up_fold.suh, up_fold.svh, .{ .exact = true, .wide = true, .out_f32 = true });
+            defer _ = mlx.mlx_array_free(ref_fold);
+            dyn_rows = true;
+            const got_fold = try projectRows(es, xbf_f, up_fold.tr, up_fold.suh, up_fold.svh, .{ .exact = true, .wide = true, .out_f32 = true });
+            defer _ = mlx.mlx_array_free(got_fold);
+
+            // .pair1 BF16 under dyn_rows=true.
+            kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+            defer kernels.setDecodeParams(dec);
+            dyn_rows = false;
+            const ref_p1 = try projectRows(es, xbf_f, up_fold.tr, up_fold.suh, up_fold.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(ref_p1);
+            dyn_rows = true;
+            const got_p1 = try projectRows(es, xbf_f, up_fold.tr, up_fold.suh, up_fold.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(got_p1);
+
+            const ev = mlx.mlx_vector_array_new_data(&.{ ref_f32, got_f32, ref_fold, got_fold, ref_p1, got_p1 }, 6);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            try t.expectEqualSlices(f32, (mlx.mlx_array_data_float32(ref_f32) orelse return error.Unreadable)[0 .. 2 * 2560], (mlx.mlx_array_data_float32(got_f32) orelse return error.Unreadable)[0 .. 2 * 2560]);
+            try t.expectEqualSlices(f32, (mlx.mlx_array_data_float32(ref_fold) orelse return error.Unreadable)[0 .. 2 * 128], (mlx.mlx_array_data_float32(got_fold) orelse return error.Unreadable)[0 .. 2 * 128]);
+            try t.expectEqualSlices(u16, (mlx.mlx_array_data_bfloat16(ref_p1) orelse return error.Unreadable)[0 .. 2 * 128], (mlx.mlx_array_data_bfloat16(got_p1) orelse return error.Unreadable)[0 .. 2 * 128]);
+        }
+    }
+
+    // 4. .pair1 NAX_TUNED (kph=4, ROW_CAP=8 and ROW_CAP=16) parity vs off-NAX SIMD + row-0 bit identity.
+    if (kernels.gemmNaxOn()) {
+        const rig_p1 = try RowsRig.init(a, 0x9904, 5120, 1792, 1, 64);
+        const up_p1 = try RowsRig.Uploaded.init(rig_p1);
+        defer up_p1.deinit();
+        kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+        defer kernels.setDecodeParams(dec);
+
+        var row0_ref: [1792]u16 = undefined;
+        for ([_]c_int{ 1, 2, 9 }) |rows| {
+            const gp1 = rowsGeometry(5120, 1792, rows, 1, 64, .{ .exact = true, .wide = true });
+            try t.expect(gp1.nax and gp1.kph == 4 and gp1.nsplit == 5);
+            const x16 = try host_side.made(mlx.mlx_array_new_data(rig_p1.xh.ptr, &.{ rows, 5120 }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16);
+            var xbf = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xbf);
+            try mlx.check(mlx.mlx_astype(&xbf, x16, .bfloat16, es));
+            const y = try projectRows(es, xbf, up_p1.tr, up_p1.suh, up_p1.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(y);
+            var y_f = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y_f);
+            try mlx.check(mlx.mlx_astype(&y_f, y, .float32, es));
+
+            const simd_y_f = blk: {
+                const simd_s = device.forceMatrix(false);
+                defer simd_s.end();
+                const sy = try projectRows(es, xbf, up_p1.tr, up_p1.suh, up_p1.svh, .{ .exact = true, .wide = true });
+                defer _ = mlx.mlx_array_free(sy);
+                var sy_f = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(sy_f);
+                try mlx.check(mlx.mlx_astype(&sy_f, sy, .float32, es));
+                break :blk sy_f;
+            };
+            defer _ = mlx.mlx_array_free(simd_y_f);
+
+            const ev = mlx.mlx_vector_array_new_data(&.{ y, y_f, simd_y_f }, 3);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            const n_elem: usize = @intCast(rows * 1792);
+            const got_u16 = (mlx.mlx_array_data_bfloat16(y) orelse return error.Unreadable)[0..n_elem];
+            const got_f = (mlx.mlx_array_data_float32(y_f) orelse return error.Unreadable)[0..n_elem];
+            const ref_f = (mlx.mlx_array_data_float32(simd_y_f) orelse return error.Unreadable)[0..n_elem];
+            var max_diff: f32 = 0;
+            var max_abs: f32 = 0;
+            for (got_f, ref_f) |g, r| {
+                try t.expect(std.math.isFinite(g));
+                max_abs = @max(max_abs, @abs(g));
+                max_diff = @max(max_diff, @abs(g - r));
+            }
+            try t.expect(max_abs > 1e-2);
+            try t.expect(max_diff < 2e-2 * @max(@as(f32, 1.0), max_abs));
+            if (rows == 1) @memcpy(&row0_ref, got_u16[0..1792]) else try t.expectEqualSlices(u16, &row0_ref, got_u16[0..1792]);
+        }
+    }
+
+    // 4B: .pair1 k-split (256->256) and folded (128->128) BF16->F32 and F32->F32 cross-arm parity (NAX & SMAT vs SIMD-scalar).
+    {
+        const rig_ks = try RowsRig.init(a, 0x9905, 256, 256, 1, 64);
+        const up_ks = try RowsRig.Uploaded.init(rig_ks);
+        defer up_ks.deinit();
+        const rig_fl = try RowsRig.init(a, 0x9906, 128, 128, 1, 64);
+        const up_fl = try RowsRig.Uploaded.init(rig_fl);
+        defer up_fl.deinit();
+        kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+        defer kernels.setDecodeParams(dec);
+
+        var ref_ks_bf: [2 * 256]f32 = undefined;
+        var ref_ks_f32: [2 * 256]f32 = undefined;
+        var ref_fl_bf: [2 * 128]f32 = undefined;
+        var ref_fl_f32: [2 * 128]f32 = undefined;
+
+        for ([_]struct { nax: bool, smat: ?bool, is_ref: bool }{
+            .{ .nax = false, .smat = false, .is_ref = true },
+            .{ .nax = false, .smat = true, .is_ref = false },
+            .{ .nax = true, .smat = null, .is_ref = false },
+        }) |arm| {
+            if (arm.nax and !kernels.gemmNaxOn()) continue;
+            const ds = device.forceMatrix(arm.nax);
+            defer ds.end();
+            smat_force = arm.smat;
+            defer smat_force = null;
+
+            const x16_ks = try host_side.made(mlx.mlx_array_new_data(rig_ks.xh.ptr, &.{ 2, 256 }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16_ks);
+            var xbf_ks = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xbf_ks);
+            try mlx.check(mlx.mlx_astype(&xbf_ks, x16_ks, .bfloat16, es));
+            var xf_ks = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xf_ks);
+            try mlx.check(mlx.mlx_astype(&xf_ks, x16_ks, .float32, es));
+
+            const y_ks_bf = try projectRows(es, xbf_ks, up_ks.tr, up_ks.suh, up_ks.svh, .{ .exact = true, .wide = true, .out_f32 = true });
+            defer _ = mlx.mlx_array_free(y_ks_bf);
+            const y_ks_f32 = try projectRows(es, xf_ks, up_ks.tr, up_ks.suh, up_ks.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(y_ks_f32);
+
+            const x16_fl = try host_side.made(mlx.mlx_array_new_data(rig_fl.xh.ptr, &.{ 2, 128 }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16_fl);
+            var xbf_fl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xbf_fl);
+            try mlx.check(mlx.mlx_astype(&xbf_fl, x16_fl, .bfloat16, es));
+            var xf_fl = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xf_fl);
+            try mlx.check(mlx.mlx_astype(&xf_fl, x16_fl, .float32, es));
+
+            const y_fl_bf = try projectRows(es, xbf_fl, up_fl.tr, up_fl.suh, up_fl.svh, .{ .exact = true, .wide = true, .out_f32 = true });
+            defer _ = mlx.mlx_array_free(y_fl_bf);
+            const y_fl_f32 = try projectRows(es, xf_fl, up_fl.tr, up_fl.suh, up_fl.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(y_fl_f32);
+
+            // 4C: .pair1 thru_bf16=true cleanly falls back to cast_f32(projectRows(cast_bf16(x))) bit-for-bit.
+            const y_thru = try projectRows(es, xf_ks, up_ks.tr, up_ks.suh, up_ks.svh, .{ .exact = true, .wide = true, .thru_bf16 = true });
+            defer _ = mlx.mlx_array_free(y_thru);
+            const y_thru_bf = try projectRows(es, xbf_ks, up_ks.tr, up_ks.suh, up_ks.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(y_thru_bf);
+            var y_thru_ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y_thru_ref);
+            try mlx.check(mlx.mlx_astype(&y_thru_ref, y_thru_bf, .float32, es));
+
+            const ev = mlx.mlx_vector_array_new_data(&.{ y_ks_bf, y_ks_f32, y_fl_bf, y_fl_f32, y_thru, y_thru_ref }, 6);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+
+            const g_ks_bf = (mlx.mlx_array_data_float32(y_ks_bf) orelse return error.Unreadable)[0 .. 2 * 256];
+            const g_ks_f32 = (mlx.mlx_array_data_float32(y_ks_f32) orelse return error.Unreadable)[0 .. 2 * 256];
+            const g_fl_bf = (mlx.mlx_array_data_float32(y_fl_bf) orelse return error.Unreadable)[0 .. 2 * 128];
+            const g_fl_f32 = (mlx.mlx_array_data_float32(y_fl_f32) orelse return error.Unreadable)[0 .. 2 * 128];
+            const g_thru = (mlx.mlx_array_data_float32(y_thru) orelse return error.Unreadable)[0 .. 2 * 256];
+            const r_thru = (mlx.mlx_array_data_float32(y_thru_ref) orelse return error.Unreadable)[0 .. 2 * 256];
+            try t.expectEqualSlices(f32, r_thru, g_thru);
+
+            if (arm.is_ref) {
+                @memcpy(&ref_ks_bf, g_ks_bf);
+                @memcpy(&ref_ks_f32, g_ks_f32);
+                @memcpy(&ref_fl_bf, g_fl_bf);
+                @memcpy(&ref_fl_f32, g_fl_f32);
+                var max_abs: f32 = 0;
+                for (g_ks_bf) |v| max_abs = @max(max_abs, @abs(v));
+                try t.expect(max_abs > 1e-2);
+            } else {
+                for ([_]struct { got: []const f32, ref: []const f32 }{
+                    .{ .got = g_ks_bf, .ref = &ref_ks_bf },
+                    .{ .got = g_ks_f32, .ref = &ref_ks_f32 },
+                    .{ .got = g_fl_bf, .ref = &ref_fl_bf },
+                    .{ .got = g_fl_f32, .ref = &ref_fl_f32 },
+                }) |pair| {
+                    var max_diff: f32 = 0;
+                    var max_abs: f32 = 0;
+                    for (pair.got, pair.ref) |gv, rv| {
+                        try t.expect(std.math.isFinite(gv));
+                        max_abs = @max(max_abs, @abs(rv));
+                        max_diff = @max(max_diff, @abs(gv - rv));
+                    }
+                    try t.expect(max_abs > 1e-2);
+                    try t.expect(max_diff < 2e-2 * @max(@as(f32, 1.0), max_abs));
+                }
+            }
+        }
+
+        // 4C-f16: float16 input with thru_bf16=true on spec1 also cleanly falls back bit-identically.
+        kernels.setDecodeParams(dec);
+        {
+            const x16_ks = try host_side.made(mlx.mlx_array_new_data(rig_ks.xh.ptr, &.{ 2, 256 }, 2, .float16));
+            defer _ = mlx.mlx_array_free(x16_ks);
+            var xbf_ks = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(xbf_ks);
+            try mlx.check(mlx.mlx_astype(&xbf_ks, x16_ks, .bfloat16, es));
+            const y_got = try projectRows(es, x16_ks, up_ks.tr, up_ks.suh, up_ks.svh, .{ .exact = true, .wide = true, .thru_bf16 = true });
+            defer _ = mlx.mlx_array_free(y_got);
+            const y_bf = try projectRows(es, xbf_ks, up_ks.tr, up_ks.suh, up_ks.svh, .{ .exact = true, .wide = true });
+            defer _ = mlx.mlx_array_free(y_bf);
+            var y_ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(y_ref);
+            try mlx.check(mlx.mlx_astype(&y_ref, y_bf, .float32, es));
+            const ev = mlx.mlx_vector_array_new_data(&.{ y_got, y_ref }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+            try t.expectEqualSlices(f32, (mlx.mlx_array_data_float32(y_ref) orelse return error.Unreadable)[0 .. 2 * 256], (mlx.mlx_array_data_float32(y_got) orelse return error.Unreadable)[0 .. 2 * 256]);
+        }
+
+        // 4D: Folded NAX tail-RoPE on .pair1 (`sushi_exl3_rows_nax_rope_pair1`, KPH=1 & KPH=4, ROW_CAP=8 & 16, bf16 & f32).
+        if (kernels.gemmNaxOn()) {
+            kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+            defer kernels.setDecodeParams(dec);
+            var freqs_h: [32]f32 = undefined;
+            for (&freqs_h, 0..) |*f, i| f.* = 0.01 * @as(f32, @floatFromInt(i + 1));
+            const freqs = try host_side.made(mlx.mlx_array_new_data(&freqs_h, &.{32}, 1, .float32));
+            defer _ = mlx.mlx_array_free(freqs);
+
+            for ([_]c_int{ 1, 4 }) |kph| {
+                nax_geom_force = .{ .kph = kph, .nsplit = 1 };
+                defer nax_geom_force = null;
+                for ([_]c_int{ 2, 9 }) |rows| {
+                    var pos_h: [9]i32 = undefined;
+                    for (pos_h[0..@intCast(rows)], 0..) |*p, i| p.* = @intCast(i + 3);
+                    const pos = try host_side.made(mlx.mlx_array_new_data(&pos_h, &.{rows}, 1, .int32));
+                    defer _ = mlx.mlx_array_free(pos);
+                    const rp: Rope = .{ .freqs = freqs, .pos = pos, .hd = 128, .rd = 64 };
+                    const g_rp = rowsGeometry(128, 128, rows, 1, 64, .{ .exact = true, .wide = true });
+                    try t.expect(g_rp.nax and rowsFolds(g_rp) and g_rp.kph == kph and g_rp.unr == 2);
+
+                    const x16_rp = try host_side.made(mlx.mlx_array_new_data(rig_fl.xh.ptr, &.{ rows, 128 }, 2, .float16));
+                    defer _ = mlx.mlx_array_free(x16_rp);
+
+                    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+                        var x_rp = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(x_rp);
+                        try mlx.check(mlx.mlx_astype(&x_rp, x16_rp, dt, es));
+                        const l_rp: RowsLaunch = .{ .in_dim = 128, .out_dim = 128, .rows = rows, .groups = 1, .n = 64, .out_dt = dt };
+                        try t.expect(ropeFits(l_rp, g_rp, rp));
+
+                        const got_rp = try launchRowsRope(es, x_rp, up_fl.tr, up_fl.suh, up_fl.svh, l_rp, g_rp, rp);
+                        defer _ = mlx.mlx_array_free(got_rp);
+                        const base_rp = try launchRows(es, x_rp, up_fl.tr, up_fl.suh, up_fl.svh, l_rp, g_rp, try rowsKernel(g_rp), null, null);
+                        defer _ = mlx.mlx_array_free(base_rp);
+
+                        var got_f = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(got_f);
+                        var base_f = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(base_f);
+                        try mlx.check(mlx.mlx_astype(&got_f, got_rp, .float32, es));
+                        try mlx.check(mlx.mlx_astype(&base_f, base_rp, .float32, es));
+
+                        const ev = mlx.mlx_vector_array_new_data(&.{ got_f, base_f }, 2);
+                        defer _ = mlx.mlx_vector_array_free(ev);
+                        try mlx.check(mlx.mlx_eval(ev));
+                        const n_elem: usize = @intCast(rows * 128);
+                        const gf = (mlx.mlx_array_data_float32(got_f) orelse return error.Unreadable)[0..n_elem];
+                        const bf = (mlx.mlx_array_data_float32(base_f) orelse return error.Unreadable)[0..n_elem];
+
+                        var max_diff: f32 = 0;
+                        var max_abs: f32 = 0;
+                        for (0..@intCast(rows)) |r| {
+                            const pf: f32 = @floatFromInt(pos_h[r]);
+                            const row_off = r * 128;
+                            // Unrotated head [0..64) matches base exactly.
+                            for (0..64) |c| {
+                                max_abs = @max(max_abs, @abs(bf[row_off + c]));
+                                max_diff = @max(max_diff, @abs(gf[row_off + c] - bf[row_off + c]));
+                            }
+                            // Rotated tail [64..128) matches host cos/sin rotation of base.
+                            var c: usize = 64;
+                            while (c < 128) : (c += 2) {
+                                const theta = pf * freqs_h[(c - 64) / 2];
+                                const cs = @cos(theta);
+                                const sn = @sin(theta);
+                                const x1 = bf[row_off + c];
+                                const x2 = bf[row_off + c + 1];
+                                const e0 = x1 * cs - x2 * sn;
+                                const e1 = x1 * sn + x2 * cs;
+                                max_abs = @max(max_abs, @max(@abs(e0), @abs(e1)));
+                                max_diff = @max(max_diff, @abs(gf[row_off + c] - e0));
+                                max_diff = @max(max_diff, @abs(gf[row_off + c + 1] - e1));
+                            }
+                        }
+                        try t.expect(max_abs > 1e-2);
+                        const rel_tol: f32 = if (dt == .float32) 1e-5 else 2e-2;
+                        try t.expect(max_diff < rel_tol * @max(@as(f32, 1.0), max_abs));
+                    }
+                }
+            }
         }
     }
 }

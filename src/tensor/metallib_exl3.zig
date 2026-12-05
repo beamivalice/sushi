@@ -761,11 +761,11 @@ fn resolveSingleRate(
             const nsplit = common.findIntTarg(targs, "NSPLIT") orelse return false;
             if (idim <= 0 or nsplit <= 0 or @rem(@as(i64, idim), @as(i64, nsplit) * 32) != 0 or @rem(chunk, 32) != 0) return false;
             if (std.mem.indexOf(u8, parsed.base, "_counted") != null) {
-                if (rows < 1 or rows > 8) return false;
-                if (rows == 1 and std.mem.indexOf(u8, parsed.base, "_rms") != null) break :blk 1;
-                break :blk if (rows <= 4) 4 else 8;
+                if (rows < 1 or rows > 4) return false;
+                break :blk 4;
             }
             if (rows < 1 or rows > 16) return false;
+            if (std.mem.indexOf(u8, parsed.base, "_pend") != null or std.mem.indexOf(u8, parsed.base, "_thru") != null) break :blk 16;
             break :blk if (rows <= 8) 8 else 16;
         } else blk: {
             const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
@@ -1118,4 +1118,377 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     try testing.expect(resolve("sushi_gated_fold_pair_mcg_w15_tr_spec1_w15_n80_80_t37f72431", &tr_ins, &tr_outs, &tr_args, &r_tr_nax));
     try testing.expect(!std.mem.eql(u8, r_tr_simd.fnName(), r_tr_nax.fnName()));
     try testing.expect(std.mem.indexOf(u8, r_tr_simd.fnName(), "_tr_simd_") != null);
+}
+
+test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and ropeFits resolve across profiles and codebooks" {
+    const testing = std.testing;
+    const pol = exl3_mod.policy;
+    const dev = exl3_mod.device;
+    const pr = exl3_mod.project_rows;
+    const MlxDt = @TypeOf(@as(pr.RowsLaunch, undefined).out_dt);
+
+    const toMlxDt = struct {
+        fn f(dt: Dtype) MlxDt {
+            return switch (dt) {
+                .float16 => .float16,
+                .bfloat16 => .bfloat16,
+                .float32 => .float32,
+                else => unreachable,
+            };
+        }
+    }.f;
+
+    const buildArgs = struct {
+        fn f(
+            buf: *[24]RuntimeTarg,
+            in_dim: c_int,
+            out_dim: c_int,
+            rows: c_int,
+            groups: c_int,
+            n: c_int,
+            g: pol.RowsGeom,
+            out_t: Dtype,
+            fold: bool,
+        ) []const RuntimeTarg {
+            var k: usize = 0;
+            buf[k] = .{ .name = "OutT", .value = .{ .dtype = out_t } };
+            k += 1;
+            buf[k] = .{ .name = "IDIM", .value = .{ .int = in_dim } };
+            k += 1;
+            buf[k] = .{ .name = "ODIM", .value = .{ .int = out_dim } };
+            k += 1;
+            buf[k] = .{ .name = "ROWS", .value = .{ .int = rows } };
+            k += 1;
+            buf[k] = .{ .name = "GROUPS", .value = .{ .int = groups } };
+            k += 1;
+            buf[k] = .{ .name = "TGRP", .value = .{ .int = g.tgrp } };
+            k += 1;
+            buf[k] = .{ .name = "KPH", .value = .{ .int = g.kph } };
+            k += 1;
+            buf[k] = .{ .name = "NSPLIT", .value = .{ .int = g.nsplit } };
+            k += 1;
+            buf[k] = .{ .name = "CHUNK", .value = .{ .int = g.chunk } };
+            k += 1;
+            buf[k] = .{ .name = "FOLD", .value = .{ .int = @intFromBool(fold) } };
+            k += 1;
+            buf[k] = .{ .name = "NHW", .value = .{ .int = n } };
+            k += 1;
+            if (g.nax) {
+                buf[k] = .{ .name = "UNR", .value = .{ .int = g.unr } };
+                k += 1;
+                buf[k] = .{ .name = "R32", .value = .{ .int = @intFromBool(g.r32) } };
+                k += 1;
+                buf[k] = .{ .name = "SW", .value = .{ .int = @intFromBool(g.sw) } };
+                k += 1;
+            }
+            buf[k] = .{ .name = "SB1", .value = .{ .int = out_dim } };
+            k += 1;
+            buf[k] = .{ .name = "SB2", .value = .{ .int = out_dim } };
+            k += 1;
+            buf[k] = .{ .name = "SB3", .value = .{ .int = out_dim } };
+            k += 1;
+            return buf[0..k];
+        }
+    }.f;
+
+    const Shape = struct { in_dim: c_int, out_dim: c_int, groups: c_int, n: c_int };
+    var shape_buf: [64]Shape = undefined;
+    var n_shapes: usize = 0;
+    for (pol.NAX_TUNED) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
+        n_shapes += 1;
+    }
+    for (pol.NAX_ULTRA_K6) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 96 };
+        n_shapes += 1;
+    }
+    for (pol.SIMD_TUNED) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
+        n_shapes += 1;
+    }
+    for ([_]Shape{
+        .{ .in_dim = 2560, .out_dim = 1280, .groups = 1, .n = 80 },
+        .{ .in_dim = 640, .out_dim = 2560, .groups = 1, .n = 80 },
+        .{ .in_dim = 2048, .out_dim = 1024, .groups = 1, .n = 80 },
+        .{ .in_dim = 512, .out_dim = 2048, .groups = 1, .n = 80 },
+        .{ .in_dim = 128, .out_dim = 128, .groups = 1, .n = 64 },
+        .{ .in_dim = 256, .out_dim = 256, .groups = 1, .n = 64 },
+        .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .n = 96 },
+        .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .n = 96 },
+    }) |sh| {
+        shape_buf[n_shapes] = sh;
+        n_shapes += 1;
+    }
+
+    const ok_os: dev.Os = .{ .major = 26, .minor = 4 };
+    const profiles = [_]dev.Profile{
+        dev.Profile.from("applegpu_g17s", ok_os, false),
+        dev.Profile.from("applegpu_g17d", ok_os, false),
+        dev.Profile.from("applegpu_g16s", ok_os, false),
+        dev.Profile.from("applegpu_g13c", ok_os, false),
+    };
+    const codecs = [_]struct { cb: format.Codebook, suffix: []const u8 }{
+        .{ .cb = .spec1, .suffix = "spec1_w15_t37f72431" },
+        .{ .cb = .pair1, .suffix = "pair1" },
+    };
+    const dt_pairs = [_]struct { in_dt: Dtype, out_dt: Dtype }{
+        .{ .in_dt = .bfloat16, .out_dt = .bfloat16 },
+        .{ .in_dt = .float16, .out_dt = .float16 },
+        .{ .in_dt = .float32, .out_dt = .float32 },
+        .{ .in_dt = .bfloat16, .out_dt = .float32 },
+    };
+
+    var name_buf: [128]u8 = undefined;
+    var args_buf: [24]RuntimeTarg = undefined;
+    var res: Resolved = .{};
+
+    for (profiles) |prof| {
+        for (shape_buf[0..n_shapes]) |sh| {
+            for ([_]?bool{ null, false, true }) |smat_force| {
+                for ([_]c_int{ 1, 2, 4, 5, 8, 9, 16 }) |rows| {
+                    const mode: pol.RowsMode = .{ .exact = true, .wide = true, .lm_head_nax = rows > pol.PROJECT_ROWS_MAX };
+                    const g = pol.rowsGeometry(sh.in_dim, sh.out_dim, rows, sh.groups, sh.n, mode, prof, null, null, .{ .smat_force = smat_force });
+                    if (rows > pol.geomRowsMax(g)) continue;
+                    const fold = pol.rowsFolds(g);
+                    const arm_prefix: []const u8 = if (g.nax) "sushi_exl3_rows_nax" else if (g.smat) "sushi_exl3_rows_smat" else "sushi_exl3_rows";
+
+                    // 1. Plain dense rows (scalar + pair1) across all (in_dt, out_dt) pairs, including folded out_f32 cast.
+                    //    PAIR1 rates span 24..64 (`format.pair1Pair`), so resolve PAIR1 at `n = 64` using its own geometry.
+                    for (codecs) |cd| {
+                        const n_cd: c_int = if (cd.cb == .pair1 and format.pair1Pair(.{ .n = @intCast(sh.n) }) == null) 64 else sh.n;
+                        const g_cd = if (n_cd == sh.n) g else pol.rowsGeometry(sh.in_dim, sh.out_dim, rows, sh.groups, n_cd, mode, prof, null, null, .{ .smat_force = smat_force });
+                        if (rows > pol.geomRowsMax(g_cd)) continue;
+                        const fold_cd = pol.rowsFolds(g_cd);
+                        const pfx_cd: []const u8 = if (g_cd.nax) "sushi_exl3_rows_nax" else if (g_cd.smat) "sushi_exl3_rows_smat" else "sushi_exl3_rows";
+                        const kname = try std.fmt.bufPrint(&name_buf, "{s}_{s}", .{ pfx_cd, cd.suffix });
+                        for (dt_pairs) |dp| {
+                            const x_dt = if (fold_cd and dp.in_dt != dp.out_dt) dp.out_dt else dp.in_dt;
+                            const out_t = if (fold_cd) dp.out_dt else x_dt;
+                            const y_dt: Dtype = if (fold_cd) dp.out_dt else .float32;
+                            const ins = [_]RuntimeInput{
+                                .{ .name = "x", .dtype = x_dt },
+                                .{ .name = "trellis", .dtype = .uint16 },
+                                .{ .name = "suh", .dtype = .float16 },
+                                .{ .name = "svh", .dtype = .float16 },
+                            };
+                            const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, sh.groups, n_cd, g_cd, out_t, fold_cd);
+                            try testing.expect(resolve(kname, &ins, &.{y_dt}, targs, &res));
+                        }
+                    }
+
+                    // 2. Through-bf16 launch (scalar) across rows=1..16 (including off-NAX SMAT rows 1..8).
+                    {
+                        const kname = try std.fmt.bufPrint(&name_buf, "{s}_thru_spec1_w15_t37f72431", .{arm_prefix});
+                        const ins = [_]RuntimeInput{
+                            .{ .name = "x", .dtype = .float32 },
+                            .{ .name = "trellis", .dtype = .uint16 },
+                            .{ .name = "suh", .dtype = .float16 },
+                            .{ .name = "svh", .dtype = .float16 },
+                        };
+                        const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, sh.groups, sh.n, g, .bfloat16, fold);
+                        try testing.expect(resolve(kname, &ins, &.{.float32}, targs, &res));
+                    }
+
+                    // 3. Pending launch (scalar, groups==1) across rows=1..16 (including off-NAX SMAT rows 1..8).
+                    if (sh.groups == 1) {
+                        const kname = try std.fmt.bufPrint(&name_buf, "{s}_pend_spec1_w15_t37f72431", .{arm_prefix});
+                        const pend_dts: []const Dtype = if (g.smat) &.{.bfloat16} else &.{ .bfloat16, .float16, .float32 };
+                        for (pend_dts) |dt| {
+                            const ins = [_]RuntimeInput{
+                                .{ .name = "x", .dtype = .float32 },
+                                .{ .name = "trellis", .dtype = .uint16 },
+                                .{ .name = "suh", .dtype = .float16 },
+                                .{ .name = "svh", .dtype = .float16 },
+                                .{ .name = "xsvh", .dtype = .float16 },
+                            };
+                            const base_args = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, 1, sh.n, g, dt, fold);
+                            var k = base_args.len;
+                            args_buf[k] = .{ .name = "XSPLIT", .value = .{ .int = 4 } };
+                            k += 1;
+                            args_buf[k] = .{ .name = "XODIM", .value = .{ .int = sh.in_dim } };
+                            k += 1;
+                            args_buf[k] = .{ .name = "XT", .value = .{ .dtype = dt } };
+                            k += 1;
+                            const y_dt: Dtype = if (fold) dt else .float32;
+                            try testing.expect(resolve(kname, &ins, &.{y_dt}, args_buf[0..k], &res));
+                        }
+                    }
+
+                    // 4. Dynamic rows (`dynRowsFits` -> `rows_{nax,smat}_dyn_scalar`): every admitted case resolves,
+                    //    while F32 input, folded BF16->F32, and `.pair1` are rejected.
+                    for (codecs) |cd| {
+                        for (dt_pairs) |dp| {
+                            const l: pr.RowsLaunch = .{
+                                .in_dim = sh.in_dim,
+                                .out_dim = sh.out_dim,
+                                .rows = rows,
+                                .groups = sh.groups,
+                                .n = @intCast(sh.n),
+                                .in_dt = if (dp.in_dt == dp.out_dt) null else toMlxDt(dp.in_dt),
+                                .out_dt = toMlxDt(dp.out_dt),
+                            };
+                            const fits = pr.dynRowsFits(l, g, cd.cb);
+                            if (cd.cb == .pair1 or dp.in_dt == .float32 or (fold and dp.out_dt == .float32)) {
+                                try testing.expect(!fits);
+                            }
+                            if (fits) {
+                                const dcap: c_int = if (rows <= 8) 8 else pol.ROWS_NAX_BF16_MAX;
+                                var dg = g;
+                                dg.chunk = pol.rowsChunk(sh.in_dim, dcap, g.nsplit);
+                                const kname = try std.fmt.bufPrint(&name_buf, "{s}_dyn_{s}", .{ arm_prefix, cd.suffix });
+                                const ins = [_]RuntimeInput{
+                                    .{ .name = "x", .dtype = dp.in_dt },
+                                    .{ .name = "trellis", .dtype = .uint16 },
+                                    .{ .name = "suh", .dtype = .float16 },
+                                    .{ .name = "svh", .dtype = .float16 },
+                                };
+                                const out_t = if (fold) dp.out_dt else dp.in_dt;
+                                const y_dt: Dtype = if (fold) dp.out_dt else .float32;
+                                const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, dcap, sh.groups, sh.n, dg, out_t, fold);
+                                try testing.expect(resolve(kname, &ins, &.{y_dt}, targs, &res));
+                            }
+                        }
+                    }
+
+                    // 5. Counted launches (`countedKernelFits` -> `_thru_counted`, `_rms`, `_pair`): every admitted case resolves,
+                    //    while SMAT thru/normed/pair, direct BF16 rows 5..8, NAX UNR=1, and `.pair1` are rejected.
+                    if (sh.groups == 1) {
+                        const CountedCase = struct { kind: pr.CountedKind, thru: bool, in_dt: Dtype, out_dt: Dtype };
+                        const c_cases = [_]CountedCase{
+                            .{ .kind = .thru, .thru = true, .in_dt = .float32, .out_dt = .float32 },
+                            .{ .kind = .stored, .thru = true, .in_dt = .float32, .out_dt = .float32 },
+                            .{ .kind = .normed, .thru = true, .in_dt = .float32, .out_dt = .float32 },
+                            .{ .kind = .pair, .thru = true, .in_dt = .float32, .out_dt = .float32 },
+                            .{ .kind = .stored, .thru = false, .in_dt = .bfloat16, .out_dt = .bfloat16 },
+                            .{ .kind = .f32_out, .thru = false, .in_dt = .bfloat16, .out_dt = .float32 },
+                        };
+                        for (codecs) |cd| {
+                            for (c_cases) |cc| {
+                                const l: pr.RowsLaunch = .{
+                                    .in_dim = sh.in_dim,
+                                    .out_dim = sh.out_dim,
+                                    .rows = rows,
+                                    .groups = 1,
+                                    .n = @intCast(sh.n),
+                                    .in_dt = if (cc.in_dt == cc.out_dt) null else toMlxDt(cc.in_dt),
+                                    .out_dt = toMlxDt(cc.out_dt),
+                                    .thru = cc.thru,
+                                };
+                                const fits = pr.countedKernelFits(l, g, cc.kind, cd.cb);
+                                if (cd.cb == .pair1) try testing.expect(!fits);
+                                if (g.smat and cc.thru) try testing.expect(!fits);
+                                if (!cc.thru and rows > pr.COUNTED_BF16_ROWS_MAX) try testing.expect(!fits);
+                                if (g.nax) {
+                                    var g_u1 = g;
+                                    g_u1.unr = 1;
+                                    try testing.expect(!pr.countedKernelFits(l, g_u1, cc.kind, cd.cb));
+                                }
+                                if (fits) {
+                                    const out_t: Dtype = if (cc.thru) .bfloat16 else cc.out_dt;
+                                    const fin_dt: Dtype = if (cc.kind == .stored) .bfloat16 else .float32;
+                                    const outs = [_]Dtype{ .float32, fin_dt, .uint32 };
+                                    switch (cc.kind) {
+                                        .thru, .stored, .f32_out => {
+                                            const kname = try std.fmt.bufPrint(&name_buf, "{s}_thru_counted_{s}", .{ arm_prefix, cd.suffix });
+                                            const ins = [_]RuntimeInput{
+                                                .{ .name = "x", .dtype = cc.in_dt },
+                                                .{ .name = "trellis", .dtype = .uint16 },
+                                                .{ .name = "suh", .dtype = .float16 },
+                                                .{ .name = "svh", .dtype = .float16 },
+                                            };
+                                            const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, 1, sh.n, g, out_t, false);
+                                            try testing.expect(resolve(kname, &ins, &outs, targs, &res));
+                                        },
+                                        .normed => {
+                                            const kname = try std.fmt.bufPrint(&name_buf, "{s}_thru_counted_rms_{s}", .{ arm_prefix, cd.suffix });
+                                            const ins = [_]RuntimeInput{
+                                                .{ .name = "x", .dtype = .float32 },
+                                                .{ .name = "trellis", .dtype = .uint16 },
+                                                .{ .name = "suh", .dtype = .float16 },
+                                                .{ .name = "svh", .dtype = .float16 },
+                                                .{ .name = "w", .dtype = .bfloat16 },
+                                                .{ .name = "eps", .dtype = .float32 },
+                                            };
+                                            const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, 1, sh.n, g, out_t, false);
+                                            try testing.expect(resolve(kname, &ins, &outs, targs, &res));
+                                        },
+                                        .pair => {
+                                            const kname = try std.fmt.bufPrint(&name_buf, "{s}_thru_counted_pair_{s}", .{ arm_prefix, cd.suffix });
+                                            const ins = [_]RuntimeInput{
+                                                .{ .name = "x", .dtype = .float32 },
+                                                .{ .name = "trellis", .dtype = .uint16 },
+                                                .{ .name = "suh", .dtype = .float16 },
+                                                .{ .name = "svh", .dtype = .float16 },
+                                                .{ .name = "trellis2", .dtype = .uint16 },
+                                                .{ .name = "suh2", .dtype = .float16 },
+                                                .{ .name = "svh2", .dtype = .float16 },
+                                            };
+                                            const targs = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, 2, sh.n, g, out_t, false);
+                                            try testing.expect(resolve(kname, &ins, &outs, targs, &res));
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 6. Folded NAX tail-RoPE (`ropeKernelFits` -> `rows_nax_rope_{scalar,pair1}`) across all dtypes.
+                    if (fold and g.nax and sh.groups == 1) {
+                        for (codecs) |cd| {
+                            const n_cd: c_int = if (cd.cb == .pair1 and format.pair1Pair(.{ .n = @intCast(sh.n) }) == null) 64 else sh.n;
+                            const g_cd = if (n_cd == sh.n) g else pol.rowsGeometry(sh.in_dim, sh.out_dim, rows, 1, n_cd, mode, prof, null, null, .{ .smat_force = smat_force });
+                            if (!pol.rowsFolds(g_cd) or !g_cd.nax) continue;
+                            const kname = try std.fmt.bufPrint(&name_buf, "sushi_exl3_rows_nax_rope_{s}", .{cd.suffix});
+                            for ([_]Dtype{ .bfloat16, .float16, .float32 }) |dt| {
+                                const l_rp: pr.RowsLaunch = .{
+                                    .in_dim = sh.in_dim,
+                                    .out_dim = sh.out_dim,
+                                    .rows = rows,
+                                    .groups = 1,
+                                    .n = @intCast(n_cd),
+                                    .out_dt = toMlxDt(dt),
+                                };
+                                try testing.expect(pr.ropeKernelFits(l_rp, g_cd, cd.cb));
+                                // Folded RoPE rejects mismatched input/output dtype and (pair1 + unr=1).
+                                var l_mismatch = l_rp;
+                                l_mismatch.in_dt = if (dt == .bfloat16) .float32 else .bfloat16;
+                                try testing.expect(!pr.ropeKernelFits(l_mismatch, g_cd, cd.cb));
+                                if (cd.cb == .pair1) {
+                                    var g_u1 = g_cd;
+                                    g_u1.unr = 1;
+                                    try testing.expect(!pr.ropeKernelFits(l_rp, g_u1, .pair1));
+                                }
+                                const ins = [_]RuntimeInput{
+                                    .{ .name = "x", .dtype = dt },
+                                    .{ .name = "trellis", .dtype = .uint16 },
+                                    .{ .name = "suh", .dtype = .float16 },
+                                    .{ .name = "svh", .dtype = .float16 },
+                                    .{ .name = "freqs", .dtype = .float32 },
+                                    .{ .name = "pos", .dtype = .int32 },
+                                };
+                                const base_args = buildArgs(&args_buf, sh.in_dim, sh.out_dim, rows, 1, n_cd, g_cd, dt, true);
+                                var k = base_args.len;
+                                args_buf[k] = .{ .name = "HD", .value = .{ .int = 128 } };
+                                k += 1;
+                                args_buf[k] = .{ .name = "RD", .value = .{ .int = 64 } };
+                                k += 1;
+                                try testing.expect(resolve(kname, &ins, &.{dt}, args_buf[0..k], &res));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Synthetic invalid-shape edge guards for `countedKernelFits` (`out_dim <= 0`, non-32-aligned `chunk`).
+    const g_smat_ok: pol.RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 5, .chunk = 512, .smat = true };
+    const l_bf_ok: pr.RowsLaunch = .{ .in_dim = 640, .out_dim = 2560, .rows = 2, .groups = 1, .n = 80, .out_dt = .bfloat16 };
+    try testing.expect(pr.countedKernelFits(l_bf_ok, g_smat_ok, .stored, .spec1));
+    var l_bad_odim = l_bf_ok;
+    l_bad_odim.out_dim = 0;
+    try testing.expect(!pr.countedKernelFits(l_bad_odim, g_smat_ok, .stored, .spec1));
+    var g_bad_chunk = g_smat_ok;
+    g_bad_chunk.chunk = 16;
+    try testing.expect(!pr.countedKernelFits(l_bf_ok, g_bad_chunk, .stored, .spec1));
 }
