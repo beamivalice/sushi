@@ -118,6 +118,33 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     ) catch null;
 }
 
+/// Probes planned Qwen4 loop adapter geometry, header-only resident weight bytes, and manifest identity
+/// before streaming budget solving, Stage-1 eviction, preflight, and pipeline scope computation.
+pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
+    if (config.loop.active or !enabled or !config.loop.spec.isRequested()) return;
+    const gpa = std.heap.c_allocator;
+    const dir_opt = qwen4_loop.resolveDirForSpec(gpa, io, model_dir, config.loop.spec) catch return;
+    const dir = dir_opt orelse return;
+    defer gpa.free(dir);
+    const mt = qwen4_loop.readMetaFromDir(gpa, io, dir) catch return;
+    const eff_depth: u32 = @intCast(config.loop.spec.effectiveDepth(mt.num_passes, false));
+    const planned = eff_depth >= 2;
+    const resident = if (planned) (qwen4_loop.estimateResidentBytesFromDir(gpa, io, dir) catch 0) else 0;
+    config.loop.planned_active = planned;
+    config.loop.probed = true;
+    config.loop.depth = eff_depth;
+    config.loop.trained_passes = mt.num_passes;
+    config.loop.core_start = mt.core_start;
+    config.loop.core_end = mt.core_end;
+    config.loop.resident_bytes = resident;
+    config.loop.digest = mt.runtimeDigest(config.loop.spec);
+    config.loop.delta_rms_match = mt.delta_rms_match;
+    config.loop.w_dtype_tag = switch (mt.dtype) {
+        .bfloat16 => 1,
+        .float16 => 2,
+    };
+}
+
 /// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler or with DFlash2).
 pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if (qwen4_loop.refusal(use.loop, null, config.num_hidden_layers)) |why| return why;

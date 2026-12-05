@@ -41,7 +41,9 @@ pub fn residentLoadBytes(
         if (!config.loop.spec.isRequested() and (err == error.InvalidSafetensorsIndex or err == error.NoWeightFiles or err == error.FileNotFound)) return null;
         return err;
     };
-    if (!config.loop.spec.isRequested()) return base;
+    // When loop is inactive (e.g. `--loop --loop-depth 1`) or `config.loop.resident_bytes` was already stamped
+    // (e.g. by `stampLoopAvailability`), `sushiResidentLoadBytes` already has the exact `residentExtra` — never double-count.
+    if (!config.loop.billedActive() or config.loop.resident_bytes > 0) return base;
     const dir_opt = qwen4_loop.resolveDirForSpec(allocator, io, model_dir, config.loop.spec) catch return base;
     const dir = dir_opt orelse return base;
     defer allocator.free(dir);

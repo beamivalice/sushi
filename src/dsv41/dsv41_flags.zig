@@ -92,6 +92,31 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     ) catch null;
 }
 
+/// Probes planned DeepSeek-V4.1 loop export geometry and header-only F32 resident bytes BEFORE
+/// streaming budget solving, Stage-1 eviction, preflight, and `memory-bill`.
+pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
+    if (config.loop.active) return;
+    if (config.dsv41) |*c| c.setLoopStats(0, 0);
+    if (!enabled or !config.loop.spec.isRequested()) return;
+    const gpa = std.heap.c_allocator;
+    const dir_opt = dsv41_loop.resolveDirForSpec(gpa, io, model_dir, config.loop.spec) catch return;
+    const dir = dir_opt orelse return;
+    defer gpa.free(dir);
+    const mt = dsv41_loop.readMetaFromDir(gpa, io, dir) catch return;
+    const eff_depth: u32 = @intCast(config.loop.spec.effectiveDepth(mt.passes, mt.control));
+    const planned = eff_depth >= 2 or mt.control;
+    const extra_layers: u32 = @intCast(dsv41_loop.extraLayers(mt, eff_depth));
+    const resident = if (planned) (dsv41_loop.estimateResidentBytesFromDir(gpa, io, dir, mt) catch 0) else 0;
+    config.loop.planned_active = planned;
+    config.loop.probed = true;
+    config.loop.depth = eff_depth;
+    config.loop.trained_passes = mt.passes;
+    config.loop.core_start = mt.core_start;
+    config.loop.core_end = mt.core_end;
+    config.loop.resident_bytes = resident;
+    if (config.dsv41) |*c| c.setLoopStats(extra_layers, resident);
+}
+
 /// A launch flag with nothing to act on here; null when every flag given applies.
 pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]const u8 {
     if (use.kv_quant) return "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag";

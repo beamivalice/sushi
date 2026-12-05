@@ -1652,7 +1652,6 @@ test "dsv41 Engram: the carried look-ahead is freed by a reset, by a failed pass
     try testing.expect(m.engram_ahead != null);
 }
 
-
 fn maxRelErr(got: []const f32, want: []const f32) f64 {
     var peak: f64 = 1e-30;
     for (want) |v| peak = @max(peak, @abs(v));
@@ -1721,7 +1720,6 @@ test "dsv41 fused attention: the one-pass kernel is no further from the f32 trut
         }
     }
 }
-
 
 test "dsv41 packed picks: the fused kernel reading the picked rows packed gives the heads of the unpacked and gathered rows, byte for byte (release span shapes)" {
     try mlx.requireGpu();
@@ -2207,7 +2205,6 @@ test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX dr
 }
 
 const StreamCase = struct { L: usize, nb: usize, r: usize, tile: usize, distinct: usize, masked: bool = false };
-
 
 fn expectSameInts(want: A, got: A) !void {
     const w = try sc_mod.hostI32(want);
@@ -3603,16 +3600,16 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
     }.run;
 
     for ([_][]const u8{
-        "mtp.0.attn.wo_a.weight",           "mtp.0.attn.wq_a.weight",
-        "mtp.0.attn.wq_b.weight",           "mtp.0.attn.wkv.weight",
-        "mtp.0.attn.wo_b.weight",           "mtp.0.ffn.gate.weight",
+        "mtp.0.attn.wo_a.weight",             "mtp.0.attn.wq_a.weight",
+        "mtp.0.attn.wq_b.weight",             "mtp.0.attn.wkv.weight",
+        "mtp.0.attn.wo_b.weight",             "mtp.0.ffn.gate.weight",
         "mtp.0.ffn.shared_experts.w1.weight", "mtp.0.ffn.shared_experts.w3.weight",
         "mtp.0.ffn.shared_experts.w2.weight", "mtp.0.main_proj.weight",
     }) |n| try putZeros(&w, n, &.{ 32, 32 }, .bfloat16, s);
     for ([_][]const u8{
-        "mtp.0.attn_norm.weight", "mtp.0.ffn_norm.weight",
+        "mtp.0.attn_norm.weight",   "mtp.0.ffn_norm.weight",
         "mtp.0.attn.q_norm.weight", "mtp.0.attn.kv_norm.weight",
-        "mtp.0.main_norm.weight", "mtp.0.norm.weight",
+        "mtp.0.main_norm.weight",   "mtp.0.norm.weight",
     }) |n| try putZeros(&w, n, &.{32}, .bfloat16, s);
     for ([_][]const u8{
         "mtp.0.hc_attn_fn", "mtp.0.hc_attn_scale", "mtp.0.hc_attn_base",
@@ -4128,4 +4125,59 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
         for (px0) |b| try testing.expectEqual(@as(u8, 0xA5), b);
         for (px1) |b| try testing.expectEqual(@as(u8, 0xA5), b);
     }
+}
+
+test "issue #483: dsv41 Request.reset frees logits_fixed and pick_fixed so idle slots hold zero off-ledger bytes" {
+    try mlx.requireGpu();
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_en);
+
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var m: Model = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 4, .hc_mult = 2, .vocab = 4096, .max_pos = 64, .eps = 1e-6 },
+        .on_engine = true,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .logits_rows = 16,
+    };
+
+    var req: Request = .{};
+    defer req.deinit();
+
+    const pool_before = mlx.engine.poolTotal();
+    try m.makeRequestLogits(&req);
+    try testing.expect(req.logits_fixed[0] != null);
+    try testing.expect(req.logits_fixed[1] != null);
+    try testing.expect(req.pick_fixed[0] != null);
+    try testing.expect(req.pick_fixed[1] != null);
+    req.logits_turn = 1;
+    req.pick_turn = 1;
+    try testing.expect(mlx.engine.poolTotal() > pool_before);
+
+    req.reset();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    try testing.expect(req.logits_fixed[0] == null);
+    try testing.expect(req.logits_fixed[1] == null);
+    try testing.expect(req.pick_fixed[0] == null);
+    try testing.expect(req.pick_fixed[1] == null);
+    try testing.expectEqual(@as(u1, 0), req.logits_turn);
+    try testing.expectEqual(@as(u1, 0), req.pick_turn);
+    try testing.expectEqual(pool_before, mlx.engine.poolTotal());
 }

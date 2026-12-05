@@ -127,19 +127,22 @@ pub fn onLedger(config: *const ModelConfig, warms: bool) bool {
 
 /// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
 /// overridden) less what the process held before this load: what MLX holds, its cache too, and the other resident
-/// models (the engine's free buffers among them, each load on the ledger at its whole budget), and the decoder pools
-/// lent out of it.
+/// models (only the pre-load engine free-pool bytes still sitting idle in `engineFree()`, since any byte trimmed back
+/// to Metal is gone and any byte reused by this load is already counted in `activeSince()`/`heldSince()`), and the
+/// decoder pools lent out of it.
 pub fn budgetFor(b: Before) u64 {
-    const mlx_cache = gpu_mem.cacheBytes() -| gpu_mem.engineFree();
-    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
+    const engine_free = gpu_mem.engineFree();
+    const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
     return bills_machine.ceilingNowStatic().planning() -| others;
 }
 
 /// Exact unsigned bytes donors must cede so `budgetFor(b) >= target`, preserving any saturation deficit
 /// when `others > ceilingNowStatic().planning()`.
 pub fn budgetShortfall(b: Before, target: u64) u64 {
-    const mlx_cache = gpu_mem.cacheBytes() -| gpu_mem.engineFree();
-    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
+    const engine_free = gpu_mem.engineFree();
+    const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
     return (others +| target) -| bills_machine.ceilingNowStatic().planning();
 }
 

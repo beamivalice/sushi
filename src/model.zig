@@ -159,16 +159,51 @@ pub const LoopConfig = struct {
     baked_available: bool = false,
     /// True when the model loaded an active loop adapter (populated by arch loaders).
     active: bool = false,
-    /// Active pass count (1 when inactive).
+    /// True when a requested loop adapter was probed before load (`stampLoopAvailability`) with effective
+    /// pass count `>= 2` (or a control export), so pre-load budget solvers, Stage-1 eviction gates, and
+    /// `memory-bill` bill loop weights and extra looped layers BEFORE `loadTrunk` activates the runtime.
+    planned_active: bool = false,
+    /// True once `probeLoop` or `loadForConfig` inspected a real adapter manifest, so `billedActive()` /
+    /// `billedDepth()` honor the probed `planned_active`/`depth` instead of falling back to `spec`.
+    probed: bool = false,
+    /// Active (or planned) pass count (1 when inactive).
     depth: u32 = 1,
-    /// Trained passes reported by the loaded export (1 when inactive).
+    /// Trained passes reported by the probed/loaded export (1 when inactive).
     trained_passes: u32 = 1,
+    /// Probed or loaded core layer span `[core_start, core_end)` (`0, 0` when unprobed/default).
+    core_start: u32 = 0,
+    core_end: u32 = 0,
+    /// Probed or loaded resident GPU weight bytes of the loop adapter (0 when off/unprobed).
+    resident_bytes: u64 = 0,
+    /// Manifest content digest of the probed/loaded loop adapter (0 when off/unprobed).
+    digest: u64 = 0,
+    /// True when the probed/loaded Qwen4 adapter uses v4 `delta_rms_match`.
+    delta_rms_match: bool = false,
+    /// Weight dtype tag of the probed/loaded adapter (0 = unset, 1 = bf16, 2 = f16).
+    w_dtype_tag: u8 = 0,
     /// Effective LoopCD-Hidden extrapolation weight (0 when off).
     cd_omega: f32 = 0,
     /// Effective LoopCD-Hidden reference pass (`prev` or `first`).
     cd_ref: loop_spec.CdRef = .prev,
     /// Provenance of the loop enablement decision (`.flag` > `.model` > `.default`).
     source: Source = .default,
+
+    /// True when loop weights and extra looped layers must be billed: either runtime-active,
+    /// pre-load probed (`planned_active`), or (when unprobed) explicitly requested with effective depth `>= 2`.
+    pub fn billedActive(self: LoopConfig) bool {
+        if (self.active or self.planned_active) return true;
+        if (self.probed) return false;
+        if (self.spec.isRequested()) return (self.spec.depth orelse 2) >= 2;
+        return false;
+    }
+
+    /// Pass count used for billing (1 when inactive).
+    pub fn billedDepth(self: LoopConfig) u32 {
+        if (self.active or self.planned_active) return self.depth;
+        if (self.probed) return self.depth;
+        if (self.spec.isRequested()) return self.spec.depth orelse 2;
+        return 1;
+    }
 };
 
 /// Sushi Cooler side policy and lifecycle state: launch opt-out flag, stray setting

@@ -323,8 +323,16 @@ pub fn resolveLoop(config: *model_mod.ModelConfig, supported: bool) void {
     config.loop.spec = r.spec;
     config.loop.source = r.source;
     if (!config.loop.active) {
+        config.loop.planned_active = false;
+        config.loop.probed = false;
         config.loop.depth = 1;
         config.loop.trained_passes = 1;
+        config.loop.core_start = 0;
+        config.loop.core_end = 0;
+        config.loop.resident_bytes = 0;
+        config.loop.digest = 0;
+        config.loop.delta_rms_match = false;
+        config.loop.w_dtype_tag = 0;
         config.loop.cd_omega = 0;
         config.loop.cd_ref = .prev;
     }
