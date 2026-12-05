@@ -2042,6 +2042,7 @@ pub const EnvelopeKeyInput = struct {
     loop_digest: u64 = 0,
     loop_folded: bool = false,
     loop_folded_rate_n: u32 = 0,
+    loop_early_exit: bool = false,
 };
 
 fn modelFlagsMask(m: *const Model) u32 {
@@ -2145,6 +2146,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
             d.addInt("loop folded", 1);
             d.addInt("loop folded rate n", in.loop_folded_rate_n);
         }
+        if (in.loop_early_exit) d.addInt("loop early exit", 1);
     }
     return d.final();
 }
@@ -2235,6 +2237,7 @@ pub fn envelopeKeyFor(
         .loop_digest = if (m.loop) |lp| lp.digest else 0,
         .loop_folded = if (m.loop) |lp| lp.folded_active else false,
         .loop_folded_rate_n = if (m.loop) |lp| lp.folded_rate_n else 0,
+        .loop_early_exit = if (m.loop) |lp| lp.earlyExitActive() else false,
     });
 }
 

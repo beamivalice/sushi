@@ -43,9 +43,25 @@ pub const WarmScope = enum { all, mlx };
 pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     dsv41_model.resetState(m);
     defer dsv41_model.resetState(m);
-    if (m.loop != null and (scope == .all or !m.onEngine())) {
-        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
-    }
+    defer if (m.loop) |lp| lp.resetEarlyExitStats();
+    if (m.loop) |lp| if (scope == .all or !m.onEngine()) {
+        const s = dsv41_model.stateStream(m);
+        try loop_ops.warmLoopPipelines(s, m.act);
+        if (lp.earlyExitActive()) {
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            for ([_]usize{ 1, 2 }) |rows| {
+                var a = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(a);
+                var b = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(b);
+                const sh = [_]c_int{ ci(rows), ci(m.cfg.hc_mult), ci(m.cfg.dim) };
+                try mlx.check(mlx.mlx_ones(&a, &sh, 3, m.act, s));
+                try mlx.check(mlx.mlx_ones(&b, &sh, 3, m.act, s));
+                _ = try dsv41_model.convergedRows(a, b, lp.early_exit_cos, s);
+            }
+        }
+    };
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
     // With decode on the engine, MLX runs no forward, so only the engine's decode widths are warmed.

@@ -394,10 +394,12 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     var anchor_x = none;
     var anchor_pre = none;
     var cd_ref = none;
+    var prev_pass_x = none;
     defer {
         w_mod.freeHandle(&anchor_x);
         w_mod.freeHandle(&anchor_pre);
         w_mod.freeHandle(&cd_ref);
+        w_mod.freeHandle(&prev_pass_x);
     }
     var sels: [store_mod.max_joined_slots]dsv41_model.Selection = undefined;
     var sels_n: usize = 0;
@@ -405,6 +407,8 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
 
     const use_fixed = total_rows <= JOINED_NARROW_ROWS and m.activePassFixed() != null;
     const s_state = dsv41_model.stateStream(m);
+    const early_exit_eligible = lp.earlyExitActive() and !tp.on() and total_rows >= 1 and total_rows <= loop_mod.early_exit_max_rows;
+    var early_exited = false;
 
     for (0..lp.depth) |q| {
         if (q == 0 and lp.depth > 1) {
@@ -443,6 +447,23 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
         // Settle core's last layer before `entryApply` / `cd_ref` capture / `loopCdHidden`; skip on the final pass
         // transitioning directly into coda with no LoopCD so coda layer `ce` overlaps route speculation cleanly.
         if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= m.cfg.layers) _ = try settleLastRows(m, rows);
+        if (early_exit_eligible and q >= 1 and q + 1 < lp.depth and prev_pass_x.ctx != null) {
+            if (try dsv41_model.convergedRows(rows.x, prev_pass_x, lp.early_exit_cos, m.s)) {
+                for (ps) |*p| try dsv41_model.syncSkippedPassRings(p.st, lp, q, p.p0, p.ids.len, s_state);
+                if (cd_at != null and lp.cd_ref == .prev) {
+                    w_mod.freeHandle(&cd_ref);
+                    if (use_fixed) {
+                        cd_ref = try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, prev_pass_x, m.pass_fixed.?.x_cap, s_state);
+                        w_mod.freeHandle(&prev_pass_x);
+                    } else {
+                        cd_ref = prev_pass_x;
+                        prev_pass_x = none;
+                    }
+                }
+                early_exited = true;
+                break;
+            }
+        }
         if (cd_at) |at| if (at == q) {
             w_mod.freeHandle(&cd_ref);
             cd_ref = if (use_fixed)
@@ -450,7 +471,17 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
             else
                 w_mod.handle(rows.x);
         };
+        if (early_exit_eligible) {
+            w_mod.freeHandle(&prev_pass_x);
+            if (q + 2 < lp.depth) {
+                prev_pass_x = if (use_fixed)
+                    try dsv41_model.storeEarlyExitPrev(lp, rows.x, m.pass_fixed.?.x_cap, s_state)
+                else
+                    w_mod.handle(rows.x);
+            }
+        }
     }
+    if (early_exit_eligible) dsv41_model.recordEarlyExitStep(lp, early_exited);
 
     if (cd_ref.ctx != null) {
         const next_x = try loop_ops.loopCdHidden(m.s, rows.x, cd_ref, lp.cd_omega, thinking_mask);

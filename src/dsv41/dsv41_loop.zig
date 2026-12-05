@@ -31,6 +31,35 @@ pub const folded_matrix_tails = [8][]const u8{
 pub const max_depth = loop_spec.max_depth;
 pub const max_cd_omega = loop_spec.max_cd_omega;
 pub const baked_subdir = loop_spec.baked_subdir;
+/// Internal opt-in env var for token-level adaptive early exit (`(0.0, 1.0]`, unset/0 = disabled).
+pub const early_exit_cos_env = "SUSHI_LOOP_EXIT_COS";
+/// Maximum row count eligible for unanimous token-level early exit (matches `loop_ops.joined_rows_cap`).
+pub const early_exit_max_rows: usize = 32;
+
+pub const EarlyExitCosParse = union(enum) {
+    off,
+    active: f32,
+    invalid,
+};
+
+/// Parses `SUSHI_LOOP_EXIT_COS`: empty or `0` is `.off`, finite `(0.0, 1.0]` is `.active`,
+/// and negative, `> 1.0`, non-finite, or non-numeric values are `.invalid` (caller keeps disabled).
+pub fn parseEarlyExitCos(raw: []const u8) EarlyExitCosParse {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return .off;
+    const v = std.fmt.parseFloat(f64, trimmed) catch return .invalid;
+    if (!std.math.isFinite(v)) return .invalid;
+    if (v == 0.0) return .off;
+    if (v < 0.0 or v > 1.0) return .invalid;
+    const f: f32 = @floatCast(v);
+    return if (f > 0.0 and f <= 1.0) .{ .active = f } else .off;
+}
+
+/// Reads and parses `SUSHI_LOOP_EXIT_COS` from the process environment (`.off` when unset).
+pub fn readEarlyExitCosEnv() EarlyExitCosParse {
+    const raw = std.c.getenv(early_exit_cos_env) orelse return .off;
+    return parseEarlyExitCos(std.mem.span(raw));
+}
 pub const CdRef = loop_spec.CdRef;
 pub const LoopSpec = loop_spec.LoopSpec;
 pub const cdRefPass = loop_spec.cdRefPass;
@@ -1833,4 +1862,32 @@ test "dsv41 loop: computeBaseTrunkSha256 and inspectFoldedTrunk verify hashes, r
     try tmp.dir.writeFile(io, .{ .sub_path = "pack_idx/model-00002-of-00002.safetensors", .data = s_ffn2 });
     const idx_sha2 = try computeBaseTrunkSha256(a, io, pack_idx_dir, &.{6});
     try testing.expect(!std.mem.eql(u8, &idx_sha1, &idx_sha2));
+}
+
+test "dsv41 loop: parseEarlyExitCos validates default-off, (0, 1] active range, and invalid inputs" {
+    try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos(""));
+    try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("   \t\n"));
+    try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("0"));
+    try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("0.0"));
+    try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("-0.0"));
+
+    switch (parseEarlyExitCos("0.985")) {
+        .active => |v| try testing.expectApproxEqAbs(@as(f32, 0.985), v, 1e-6),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseEarlyExitCos(" 1.0 ")) {
+        .active => |v| try testing.expectEqual(@as(f32, 1.0), v),
+        else => return error.TestUnexpectedResult,
+    }
+    switch (parseEarlyExitCos("0.01")) {
+        .active => |v| try testing.expectApproxEqAbs(@as(f32, 0.01), v, 1e-6),
+        else => return error.TestUnexpectedResult,
+    }
+
+    try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("-0.1"));
+    try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("1.01"));
+    try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("nan"));
+    try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("inf"));
+    try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("-inf"));
+    try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("fast"));
 }

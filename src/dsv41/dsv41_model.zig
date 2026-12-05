@@ -169,6 +169,35 @@ pub const Loop = struct {
     cd_ref: loop_mod.CdRef = .prev,
     /// Single-request forwards apply LoopCD-Hidden iff `cd_on` is true (stamped from request thinking state).
     cd_on: bool = true,
+    /// Opt-in internal token-level adaptive early exit (`SUSHI_LOOP_EXIT_COS` in `(0.0, 1.0]`, 0 = off).
+    early_exit_cos: f32 = 0,
+    /// Fixed Cooler owner for previous pass hidden state when `use_fixed` is true and early exit is active.
+    early_exit_prev_x: ?A = null,
+    /// Telemetry counters for eligible decode steps and early-exited steps.
+    early_exit_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    early_exit_eligible_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    pub const EarlyExitSummary = struct {
+        exited: u64,
+        eligible: u64,
+        rate_pct: f64,
+    };
+
+    pub fn earlyExitActive(self: *const Loop) bool {
+        return self.depth >= 3 and std.math.isFinite(self.early_exit_cos) and self.early_exit_cos > 0.0;
+    }
+
+    pub fn earlyExitSummary(self: *const Loop) EarlyExitSummary {
+        const exited = self.early_exit_steps.load(.monotonic);
+        const eligible = self.early_exit_eligible_steps.load(.monotonic);
+        const rate = if (eligible > 0) (@as(f64, @floatFromInt(exited)) * 100.0) / @as(f64, @floatFromInt(eligible)) else 0.0;
+        return .{ .exited = exited, .eligible = eligible, .rate_pct = rate };
+    }
+
+    pub fn resetEarlyExitStats(self: *Loop) void {
+        self.early_exit_steps.store(0, .monotonic);
+        self.early_exit_eligible_steps.store(0, .monotonic);
+    }
 
     pub fn cdPass(self: *const Loop) ?usize {
         return if (self.cd_on) loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) else null;
@@ -790,6 +819,11 @@ pub const Model = struct {
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
         pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
         self.pass_fixed = pf;
+        if (self.loop) |lp| if (lp.earlyExitActive()) {
+            const wide = mlx.engine.widePhase();
+            defer wide.end();
+            try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, stateStream(self));
+        };
     }
 
     pub fn freePassFixed(self: *Model) void {
@@ -802,6 +836,15 @@ pub const Model = struct {
 
     pub fn freeLoop(self: *Model) void {
         const lp = self.loop orelse return;
+        if (lp.early_exit_cos > 0.0) {
+            const st = lp.earlyExitSummary();
+            if (st.eligible > 0) {
+                log.info("[dsv41] loop early-exit summary: {d}/{d} steps ({d:.1}%, cos>={d:.4})\n", .{
+                    st.exited, st.eligible, st.rate_pct, lp.early_exit_cos,
+                });
+            }
+        }
+        fixed_ring.freeOne(&lp.early_exit_prev_x);
         restoreLoopStock(self, lp);
         self.gpa.free(lp.entries);
         self.gpa.free(lp.core);
@@ -2157,6 +2200,28 @@ pub fn attachLoopWithFolded(
         if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, upload_live, &resident_bytes);
     }
 
+    const early_exit_cos: f32 = switch (loop_mod.readEarlyExitCosEnv()) {
+        .off => 0,
+        .active => |thr| blk: {
+            if (depth >= 3) {
+                log.info("[dsv41] loop: early exit active ({s}={d:.4}, depth={d}, max_rows={d})\n", .{
+                    loop_mod.early_exit_cos_env, thr, depth, loop_mod.early_exit_max_rows,
+                });
+            } else {
+                log.info("[dsv41] loop: {s}={d:.4} ignored at depth={d} (requires depth >= 3)\n", .{
+                    loop_mod.early_exit_cos_env, thr, depth,
+                });
+            }
+            break :blk thr;
+        },
+        .invalid => blk: {
+            log.warn("[dsv41] loop: invalid {s} (expected float in (0.0, 1.0] or 0); early exit disabled\n", .{
+                loop_mod.early_exit_cos_env,
+            });
+            break :blk 0;
+        },
+    };
+
     lp.* = .{
         .meta = mt,
         .depth = depth,
@@ -2170,6 +2235,7 @@ pub fn attachLoopWithFolded(
         .folded_rate_n = folded_rate_n,
         .digest = ex.digestWithFolded(depth, if (folded_active) folded_digest else null),
         .resident_bytes = resident_bytes,
+        .early_exit_cos = early_exit_cos,
     };
     c.setLoopStats(@intCast(lp.extraLayers()), resident_bytes);
     m.loop = lp;
@@ -2301,6 +2367,127 @@ pub fn swapPassRings(st: *State, lp: *const Loop, q: usize) void {
     for (0..core_len) |j| st.swapPassRing(cs + j, base_extra + j);
 }
 
+/// Copies the `n` newly written KV rows at positions `[p0, p0 + n)` from active core pass `exited_q`
+/// (currently swapped into `st.layers[core_start..core_end]`) into every skipped pass `q2 > exited_q`
+/// (`st.extra_rings[(q2 - 1) * core_len .. q2 * core_len]`), keeping all pass rings 100% position-aligned.
+pub fn syncSkippedPassRings(st: *State, lp: *const Loop, exited_q: usize, p0: usize, n: usize, s: S) !void {
+    if (n == 0 or exited_q + 1 >= lp.depth) return;
+    const cs: usize = lp.meta.core_start;
+    const core_len: usize = lp.meta.coreLen();
+    var q2: usize = exited_q + 1;
+    while (q2 < lp.depth) : (q2 += 1) {
+        const base_extra = (q2 - 1) * core_len;
+        for (0..core_len) |j| {
+            try st.extra_rings[base_extra + j].win.copyRowsFrom(&st.layers[cs + j].win, p0, n, s);
+        }
+    }
+}
+
+/// Stores `x` into `lp.early_exit_prev_x` (fixed Cooler owner, lazily allocated in `widePhase` if null)
+/// and returns a zero-copy view reshaped to `x`'s exact shape.
+pub fn storeEarlyExitPrev(lp: *Loop, x: A, x_cap: c_int, s: S) !A {
+    if (lp.early_exit_prev_x == null and mlx.engine.isStream(s)) {
+        const wide = mlx.engine.widePhase();
+        defer wide.end();
+        return store_mod.storeFixed(&lp.early_exit_prev_x, x, x_cap, s);
+    }
+    return store_mod.storeFixed(&lp.early_exit_prev_x, x, x_cap, s);
+}
+
+/// Returns true iff every row `r in 0..L` of `cur` and `prev` (`[L, hc, dim]`) has finite f32 cosine
+/// similarity `>= threshold`. Zero-norm or non-finite rows return `false`. Under D97 `.dry` probes,
+/// evaluates the GPU reduction so arena sizing accounts for it, then defers branching to `plan_api.choose`.
+pub fn convergedRows(cur: A, prev: A, threshold: f32, s: S) !bool {
+    if (!std.math.isFinite(threshold) or threshold <= 0.0) return false;
+    const L = dim(cur, 0);
+    if (L == 0 or L > loop_mod.early_exit_max_rows) return false;
+    const total = mlx.mlx_array_size(cur);
+    if (total == 0 or mlx.mlx_array_size(prev) != total) return false;
+    const W = total / L;
+
+    var cur_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cur_2d);
+    var prev_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(prev_2d);
+    const sh2 = [2]c_int{ ci(L), ci(W) };
+    try mlx.check(mlx.mlx_reshape(&cur_2d, cur, &sh2, 2, s));
+    try mlx.check(mlx.mlx_reshape(&prev_2d, prev, &sh2, 2, s));
+
+    var u_cast = none;
+    defer w_mod.freeHandle(&u_cast);
+    var v_cast = none;
+    defer w_mod.freeHandle(&v_cast);
+    const uf: A = if (mlx.mlx_array_dtype(cur_2d) == .float32) cur_2d else blk: {
+        u_cast = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&u_cast, cur_2d, .float32, s));
+        break :blk u_cast;
+    };
+    const vf: A = if (mlx.mlx_array_dtype(prev_2d) == .float32) prev_2d else blk: {
+        v_cast = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&v_cast, prev_2d, .float32, s));
+        break :blk v_cast;
+    };
+
+    var dot_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dot_s);
+    {
+        var prod = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(prod);
+        try mlx.check(mlx.mlx_multiply(&prod, uf, vf, s));
+        try mlx.check(mlx.mlx_sum_axis(&dot_s, prod, 1, false, s));
+    }
+
+    var nu_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(nu_s);
+    {
+        var sq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sq);
+        try mlx.check(mlx.mlx_multiply(&sq, uf, uf, s));
+        try mlx.check(mlx.mlx_sum_axis(&nu_s, sq, 1, false, s));
+    }
+
+    var nv_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(nv_s);
+    {
+        var sq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sq);
+        try mlx.check(mlx.mlx_multiply(&sq, vf, vf, s));
+        try mlx.check(mlx.mlx_sum_axis(&nv_s, sq, 1, false, s));
+    }
+
+    try evalAll(&.{ dot_s, nu_s, nv_s });
+    if (plan_api.session.mode == .dry) return plan_api.choose(@src(), bool, false);
+
+    const dots = (mlx.mlx_array_data_float32(dot_s) orelse return error.HostRead)[0..L];
+    const nus = (mlx.mlx_array_data_float32(nu_s) orelse return error.HostRead)[0..L];
+    const nvs = (mlx.mlx_array_data_float32(nv_s) orelse return error.HostRead)[0..L];
+    const thr: f64 = @floatCast(threshold);
+    for (0..L) |r| {
+        const d = dots[r];
+        const nu = nus[r];
+        const nv = nvs[r];
+        if (!std.math.isFinite(d) or !std.math.isFinite(nu) or !std.math.isFinite(nv)) return false;
+        if (nu <= 0.0 or nv <= 0.0) return false;
+        const denom = @sqrt(@as(f64, nu) * @as(f64, nv));
+        if (!std.math.isFinite(denom) or denom <= 0.0) return false;
+        const cos = @as(f64, d) / denom;
+        if (!std.math.isFinite(cos) or cos < thr) return false;
+    }
+    return true;
+}
+
+/// Records one eligible decode step for early-exit telemetry and logs periodic summaries.
+/// Skipped during D97 plan recording so dry/real probe passes do not skew live counters.
+pub fn recordEarlyExitStep(lp: *Loop, exited: bool) void {
+    if (plan_api.recording()) return;
+    const elig = lp.early_exit_eligible_steps.fetchAdd(1, .monotonic) + 1;
+    const ex = if (exited) lp.early_exit_steps.fetchAdd(1, .monotonic) + 1 else lp.early_exit_steps.load(.monotonic);
+    if (elig % 256 == 0) {
+        const rate = (@as(f64, @floatFromInt(ex)) * 100.0) / @as(f64, @floatFromInt(elig));
+        log.info("[dsv41] loop early-exit: {d}/{d} steps ({d:.1}%, cos>={d:.4})\n", .{ ex, elig, rate, lp.early_exit_cos });
+    }
+}
+
 /// Logical visit index of physical layer `li` in core pass `q` (`li` when loop is off or `depth <= 1`).
 pub fn visitOf(m: *const Model, q: usize, li: usize) usize {
     const lp = m.loop orelse return li;
@@ -2429,10 +2616,12 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     var anchor_x = none;
     var anchor_pre = none;
     var cd_ref = none;
+    var prev_pass_x = none;
     defer {
         w_mod.freeHandle(&anchor_x);
         w_mod.freeHandle(&anchor_pre);
         w_mod.freeHandle(&cd_ref);
+        w_mod.freeHandle(&prev_pass_x);
     }
     var sel: ?Selection = null;
     defer if (sel) |*sl| sl.deinit(m.gpa);
@@ -2440,6 +2629,8 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     const use_fixed = m.activePassFixed() != null and p.ids.len <= NARROW_ROWS;
     const s_state = stateStream(m);
     const cd_at = lp.cdPass();
+    const early_exit_eligible = lp.earlyExitActive() and !tp.on() and p.ids.len >= 1 and p.ids.len <= loop_mod.early_exit_max_rows;
+    var early_exited = false;
     for (0..lp.depth) |q| {
         if (q == 0 and lp.depth > 1) {
             _ = try settleLast(m, p);
@@ -2474,6 +2665,23 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         // Settle core's last layer before `entryApply` / `cd_ref` capture / `loopCdHidden`; skip on the final pass
         // transitioning directly into coda with no LoopCD so coda layer `ce` overlaps route speculation cleanly.
         if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= to) _ = try settleLast(m, p);
+        if (early_exit_eligible and q >= 1 and q + 1 < lp.depth and prev_pass_x.ctx != null) {
+            if (try convergedRows(p.x, prev_pass_x, lp.early_exit_cos, m.s)) {
+                try syncSkippedPassRings(p.st, lp, q, p.p0, p.ids.len, s_state);
+                if (cd_at != null and lp.cd_ref == .prev) {
+                    w_mod.freeHandle(&cd_ref);
+                    if (use_fixed) {
+                        cd_ref = try store_mod.storeFixed(&m.pass_fixed.?.cd_ref, prev_pass_x, m.pass_fixed.?.x_cap, s_state);
+                        w_mod.freeHandle(&prev_pass_x);
+                    } else {
+                        cd_ref = prev_pass_x;
+                        prev_pass_x = none;
+                    }
+                }
+                early_exited = true;
+                break;
+            }
+        }
         if (cd_at) |at| if (at == q) {
             w_mod.freeHandle(&cd_ref);
             cd_ref = if (use_fixed)
@@ -2481,7 +2689,17 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             else
                 w_mod.handle(p.x);
         };
+        if (early_exit_eligible) {
+            w_mod.freeHandle(&prev_pass_x);
+            if (q + 2 < lp.depth) {
+                prev_pass_x = if (use_fixed)
+                    try storeEarlyExitPrev(lp, p.x, m.pass_fixed.?.x_cap, s_state)
+                else
+                    w_mod.handle(p.x);
+            }
+        }
     }
+    if (early_exit_eligible) recordEarlyExitStep(lp, early_exited);
 
     if (cd_ref.ctx != null) {
         const next_x = try loop_ops.loopCdHidden(m.s, p.x, cd_ref, lp.cd_omega, 0xFFFF_FFFF);
