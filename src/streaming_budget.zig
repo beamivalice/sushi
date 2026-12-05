@@ -26,7 +26,7 @@ const fixtures = @import("bills_fixtures_test.zig");
 const testing = std.testing;
 
 pub fn parseSsdBudgetGb(raw: []const u8) error{InvalidSsdBudgetGb}!u64 {
-    const gb = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidSsdBudgetGb;
+    const gb = @import("flag_value.zig").parseDigits(u64, raw) orelse return error.InvalidSsdBudgetGb;
     if (gb == 0 or gb > 512) return error.InvalidSsdBudgetGb;
     return std.math.mul(u64, gb, 1 << 30) catch return error.InvalidSsdBudgetGb;
 }

@@ -692,9 +692,10 @@ fn appendExtras(out: *std.ArrayList(u8), allocator: std.mem.Allocator, extras: [
     }
 }
 
-/// The script body run through `/bin/zsh -l -c` (login shell = the user's
-/// real PATH). Configs are written by `writeConfigs` BEFORE this runs; the
-/// script only exports env and execs the agent.
+/// The script body run through `/bin/zsh -l <private-script>` (login shell =
+/// the user's real PATH, via a self-unlinking 0600 file so API keys stay out of `ps`).
+/// Configs are written by `writeConfigs` BEFORE this runs; the script only
+/// exports env and execs the agent.
 /// Below this the agent's own fixed prompt leaves every turn compacting or
 /// truncated: Claude Code sends 40-70k before the first word (tool + MCP
 /// schemas, skills catalogue), opencode ~8k, pi ~2k.
@@ -999,13 +1000,27 @@ fn writePrivateLaunchScript(allocator: std.mem.Allocator, io: std.Io, kind: Agen
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
     const pid = std.c.getpid();
-    const name = try std.fmt.allocPrint(allocator, ".launch-{d}.sh", .{pid});
+    var rand_bytes: [8]u8 = undefined;
+    io.random(&rand_bytes);
+    const suffix = std.fmt.bytesToHex(rand_bytes, .lower);
+    const name = try std.fmt.allocPrint(allocator, ".launch-{d}-{s}.sh", .{ pid, suffix });
     defer allocator.free(name);
-    const f = try dir.createFile(io, name, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    const full_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
+    errdefer allocator.free(full_path);
+    const f = try dir.createFile(io, name, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer dir.deleteFile(io, name) catch {};
     defer f.close(io);
     try f.setPermissions(io, .fromMode(0o600));
+    // Self-unlink immediately so zsh keeps its open fd while the secret file disappears before the agent runs
+    // (even on Ctrl-C / SIGINT or terminal close).
+    var rm_buf: std.ArrayList(u8) = .empty;
+    defer rm_buf.deinit(allocator);
+    try rm_buf.appendSlice(allocator, "rm -f -- ");
+    try appendQuoted(&rm_buf, allocator, full_path);
+    try rm_buf.append(allocator, '\n');
+    try f.writeStreamingAll(io, rm_buf.items);
     try f.writeStreamingAll(io, script);
-    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
+    return full_path;
 }
 
 /// Write the agent's config files. opencode
@@ -1305,6 +1320,7 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         .stdout = .inherit,
         .stderr = .inherit,
     }) catch {
+        std.Io.Dir.deleteFileAbsolute(io, script_path) catch {};
         log.err("could not start /bin/zsh\n", .{});
         std.process.exit(1);
     };

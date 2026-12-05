@@ -66,7 +66,7 @@ pub fn wiredMarginRefusal(buf: *[WIRED_MARGIN_REFUSAL_MAX]u8, c: Ceiling) ?[]con
 }
 
 pub fn parseWiredMarginGib(raw: []const u8) error{InvalidWiredMargin}!u64 {
-    const n = std.fmt.parseInt(u32, raw, 10) catch return error.InvalidWiredMargin;
+    const n = @import("flag_value.zig").parseDigits(u32, raw) orelse return error.InvalidWiredMargin;
     if (n < model_settings.wired_margin_gib_min or n > model_settings.wired_margin_gib_max) return error.InvalidWiredMargin;
     return @as(u64, n) << 30;
 }

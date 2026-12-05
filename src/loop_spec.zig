@@ -366,7 +366,7 @@ pub fn findManifest(io: std.Io, dir_path: []const u8) ?[]const u8 {
 }
 
 /// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`)
-/// that is non-empty and parses as a JSON object. Zero heap allocations.
+/// that is non-empty (<= 1 MiB) and parses as a valid JSON object (zero heap allocations for <= 16 KiB shallow manifests).
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     if (model_dir.len == 0) return false;
     var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
@@ -1600,6 +1600,20 @@ test "loop spec: an empty, unparseable or adapter-less loop folder never wedges 
     try tmp.dir.createDirPath(io, baked_subdir);
     try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = big_valid });
     try testing.expect(hasBakedAdapter(io, root));
+
+    const over_cap = try a.alloc(u8, max_manifest_bytes + 16);
+    defer a.free(over_cap);
+    @memset(over_cap, ' ');
+    over_cap[0] = '{';
+    over_cap[over_cap.len - 1] = '}';
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = over_cap });
+    try testing.expect(!hasBakedAdapter(io, root));
+
+    // Deeply nested corrupt JSON (exhausting the 4 KiB stack validator scratch) is still rejected.
+    var deep: [5000]u8 = undefined;
+    @memset(&deep, '{');
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = &deep });
+    try testing.expect(!hasBakedAdapter(io, root));
 
     // Digit-only `--loop-depth` rejects `+N` and `N_N`.
     try testing.expectEqual(@as(?u32, 3), parseDepth("3"));
