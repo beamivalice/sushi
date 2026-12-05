@@ -1008,6 +1008,7 @@ pub const Scheduler = struct {
     /// environment variable (`=1` to enable).
     force_batched: bool,
 
+    adaptive_exit: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     queue_mu: std.Io.Mutex,
     queue_cond: std.Io.Condition,
     pending: std.ArrayList(*Slot),
@@ -1430,7 +1431,7 @@ pub const Scheduler = struct {
     }
 
     /// Hands `cmd` to the inference thread through `admin`, refused once a shutdown was asked.
-    fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
+    pub fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
         return self.admin.post(self.allocator, self.io, &self.queue_mu, &self.queue_cond, cmd, self.shutdownGate());
     }
 

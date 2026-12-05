@@ -113,6 +113,8 @@ test "key file: mode, owner, length, symlink and trim rules" {
     try testing.expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
     _ = std.c.chmod(path, 0o640);
     try testing.expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
+    _ = std.c.chmod(path, 0o700);
+    try testing.expectError(error.GroupOrOtherAccess, abl.loadKeyFile(path));
     _ = std.c.chmod(path, 0o600);
     var want: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(key, &want, .{});

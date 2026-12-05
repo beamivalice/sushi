@@ -113,6 +113,7 @@ pub fn handleCompletions(
     const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/completions", false)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
+    if (!try request_ingress.resolveAblation(allocator, stream, root.get("ablation"), config)) return;
     const cache_key = request_parse.requestCacheKey(root);
     const kv_quant_override = request_parse.parseKvQuantOverride(root);
 
@@ -653,6 +654,8 @@ fn handleStreamingCompletion(
         .mtp = if (stream_mode == .mtp) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .return_progress = return_progress,
+        .session_tag = stream.session_tag,
+        .ablation = stream.ablation,
         .cache_key = cache_key,
         .kv_quant_config = kv_quant_override,
         .top_logprobs = top_logprobs,

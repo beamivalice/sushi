@@ -559,3 +559,5 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m_act.act = .float16;
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_act, null, null, 2048)));
 }
+
+pub const adaptive = @import("dsv41_adaptive.zig");

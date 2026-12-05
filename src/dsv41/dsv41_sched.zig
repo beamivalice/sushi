@@ -712,7 +712,7 @@ pub fn commitOwn(
     _: usize,
 ) bool {
     const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
-    if (!skipLoopCdPrefix(dsv, slot)) return false;
+    if (!skipLoopCdPrefix(dsv, slot) and (if (slotRequest(slot)) |r| r.ablation == null else true)) return false;
     _ = hc.takeCommitMeta();
     if (cps) |all| {
         const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
@@ -732,6 +732,7 @@ pub fn cancelledNeedsCheckpoints() bool {
 /// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
+    dsv.lookup_ablation = if (slotRequest(slot)) |r| r.ablation else null;
     if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
     if (skipLoopCdPrefix(dsv, slot)) {
         if (!dsv.serves_rows) if (slot.model.prefix_cache) |*hc| dsv41_prefix.handover(hc, dsv, xfm.s);

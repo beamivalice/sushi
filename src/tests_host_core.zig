@@ -73,6 +73,8 @@ test {
     _ = @import("sushibar/sushibar_logic.zig");
     _ = @import("sushibar/sushibar_proc.zig");
     _ = @import("sushibar/http_local.zig");
+    _ = @import("adaptive_host_test.zig");
+    _ = @import("adaptive_config.zig");
     _ = @import("internal_mode_test.zig");
     _ = @import("cache_transfer_test.zig");
     _ = @import("tp/jaccl.zig");

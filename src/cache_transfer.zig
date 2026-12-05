@@ -59,6 +59,10 @@ pub const Decoded = struct {
 };
 
 pub fn decode(buf: []const u8, expected: Identity) !Decoded {
+    return decodeWithVariant(buf, expected, false);
+}
+
+fn decodeWithVariant(buf: []const u8, expected: Identity, session_variants: bool) !Decoded {
     if (buf.len < ids_offset + digest_len or !std.mem.startsWith(u8, buf, magic) or
         std.mem.readInt(u32, buf[version_offset..][0..4], .little) != 1) return error.InvalidEnvelope;
     const end = buf.len - digest_len;
@@ -68,7 +72,9 @@ pub fn decode(buf: []const u8, expected: Identity) !Decoded {
         .settings_key = buf[settings_offset..][0..32].*,
         .ablation_key = buf[ablation_offset..][0..32].*,
     };
-    if (!std.meta.eql(expected, actual)) return error.IdentityMismatch;
+    var want = expected;
+    if (session_variants) want.ablation_key = actual.ablation_key;
+    if (!std.meta.eql(want, actual)) return error.IdentityMismatch;
     const count = std.mem.readInt(u32, buf[count_offset..][0..4], .little);
     if (count > (end - ids_offset) / 4) return error.InvalidEnvelope;
     const payload_offset = ids_offset + @as(usize, count) * 4;
@@ -204,6 +210,8 @@ pub const TransferKey = struct {
 pub const Service = struct {
     ctx: *anyopaque,
     version: []const u8,
+    /// Attach validates the embedded profile descriptor against the local registry.
+    session_variants: bool = false,
     key: ?TransferKey,
     budget: ?Budget = null,
     identity: *const fn (*anyopaque) anyerror!Identity,
@@ -234,7 +242,10 @@ pub const Service = struct {
     }
 
     pub fn renderPropsFragment(self: *const Service, a: Allocator, rdma: bool) ![]u8 {
-        const id: ?Identity = self.identity(self.ctx) catch null;
+        return self.renderPropsFor(a, rdma, self.identity(self.ctx) catch null);
+    }
+
+    pub fn renderPropsFor(self: *const Service, a: Allocator, rdma: bool, id: ?Identity) ![]u8 {
         const enabled = self.key != null;
         const pack = if (id) |i| std.fmt.bytesToHex(i.pack_identity, .lower) else null;
         const settings = if (id) |i| std.fmt.bytesToHex(i.settings_key, .lower) else null;
@@ -254,7 +265,7 @@ pub const Service = struct {
     }
 
     pub fn handleHttpExport(self: *const Service, a: Allocator, req: Request) !Response {
-        const id = self.preflight(req) catch |err| return failure(a, err);
+        var id = self.preflight(req) catch |err| return failure(a, err);
         const Args = struct { session_key: []const u8, deadline_ms: ?u64 = null };
         const parsed = std.json.parseFromSlice(Args, a, req.body, .{ .ignore_unknown_fields = true }) catch |err|
             return failure(a, if (err == error.OutOfMemory) err else error.BadRequest);
@@ -265,6 +276,7 @@ pub const Service = struct {
         defer snap.lease.release();
         defer a.free(snap.ids);
         defer a.free(snap.payload);
+        if (self.session_variants) id.ablation_key = snap.identity.ablation_key;
         if (!std.meta.eql(id, snap.identity)) return failure(a, error.IdentityMismatch);
         const size = envelopeSize(snap.ids.len, snap.payload.len) catch |err| return failure(a, err);
         const lease = self.reserve(size) catch |err| return failure(a, err);
@@ -279,7 +291,7 @@ pub const Service = struct {
         const id = self.preflight(req) catch |err| return failure(a, err);
         const session = req.session_key orelse return failure(a, error.BadRequest);
         if (session.len == 0 or req.deadline_ms == 0) return failure(a, error.BadRequest);
-        const view = decode(req.body, id) catch |err| return failure(a, err);
+        const view = decodeWithVariant(req.body, id, self.session_variants) catch |err| return failure(a, err);
         self.admit(@max(req.body.len, req.import_peak orelse 0)) catch |err| return failure(a, err);
         // Prepare the reply before committing an import, so an allocation
         // failure after attach cannot turn a successful import into a retry.

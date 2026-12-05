@@ -1453,3 +1453,20 @@ test "a formation error maps to the failure tag the router reads" {
     try t.expectEqual(im.Failure.teardown, im.Failure.ofFormError(error.TpTeardownFailed));
     try t.expectEqual(im.Failure.other, im.Failure.ofFormError(error.SushiTpConfigMismatch));
 }
+
+test "queued formation owns its listener and device strings and charges queue time to the deadline" {
+    const Mode = @import("internal_mode.zig");
+    var dir = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer dir.deinit();
+    var coord = "localhost:3000".*;
+    var devs = "rdma0".*;
+    const req: Mode.FormSpec = .{ .n = 2, .group = .P34, .coordinator = &coord, .ibv_devices = &devs, .deadline_epoch_ms = 1050 };
+    const copy = try req.clone(dir.allocator());
+    @memset(&coord, 0);
+    @memset(&devs, 0);
+    try std.testing.expectEqualStrings("localhost:3000", copy.coordinator.?);
+    try std.testing.expectEqualStrings("rdma0", copy.ibv_devices.?);
+    try std.testing.expectEqual(Mode.Group.P34, copy.group.?);
+    try std.testing.expectEqual(@as(i64, 20), try copy.remainingMs(1030));
+    try std.testing.expectError(error.JacclCoordinatorTimeout, copy.remainingMs(1050));
+}

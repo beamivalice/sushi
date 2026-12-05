@@ -341,6 +341,19 @@ pub const FormSpec = struct {
     ibv_devices: ?[]const u8 = null,
     /// Wall-clock deadline shared by every rank of the group.
     deadline_epoch_ms: i64 = 0,
+
+    pub fn clone(self: FormSpec, arena: std.mem.Allocator) !FormSpec {
+        var owned = self;
+        if (self.coordinator) |v| owned.coordinator = try arena.dupe(u8, v);
+        if (self.ibv_devices) |v| owned.ibv_devices = try arena.dupe(u8, v);
+        return owned;
+    }
+
+    pub fn remainingMs(self: FormSpec, now_epoch_ms: i64) !i64 {
+        const left = self.deadline_epoch_ms -| now_epoch_ms;
+        if (left <= 0) return error.JacclCoordinatorTimeout;
+        return left;
+    }
 };
 
 /// The backend. Every callback runs with the controller unlocked, on the thread that called `handle`, so the mode
@@ -510,6 +523,12 @@ pub const InternalModeController = struct {
     }
 
     /// `/health` is 503 for anything but `ok`.
+    pub fn quarantine(self: *InternalModeController, why: Failure) void {
+        self.lock();
+        defer self.unlock();
+        self.m.quarantine(why);
+    }
+
     pub fn health(self: *InternalModeController) Health {
         const s = self.snapshot();
         if (s.quarantined) return .quarantined;
@@ -785,7 +804,12 @@ pub fn statusLine(status: u16) []const u8 {
         404 => "404 Not Found",
         405 => "405 Method Not Allowed",
         409 => "409 Conflict",
+        408 => "408 Request Timeout",
+        413 => "413 Payload Too Large",
+        422 => "422 Unprocessable Entity",
         502 => "502 Bad Gateway",
+        503 => "503 Service Unavailable",
+        507 => "507 Insufficient Storage",
         else => "500 Internal Server Error",
     };
 }
@@ -800,7 +824,7 @@ pub fn digestKey(secret: []const u8) ?[32]u8 {
     return d;
 }
 
-fn authorized(key: [32]u8, authorization: ?[]const u8) bool {
+pub fn authorized(key: [32]u8, authorization: ?[]const u8) bool {
     const header = authorization orelse return false;
     const bearer = "Bearer ";
     if (!std.mem.startsWith(u8, header, bearer)) return false;

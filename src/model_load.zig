@@ -739,6 +739,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     const entry = params.entry;
+    @import("arch/adaptive.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
     txn.commit(.{
         .entry = entry,
         .tok = params.tok,

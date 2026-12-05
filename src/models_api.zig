@@ -1557,6 +1557,15 @@ fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVol
     return std.fmt.allocPrint(allocator, ",\"volume\":{{\"name\":{s},\"path\":{f},{s}}}", .{ name_json, js(volume.path), space_json });
 }
 
+fn transferProps(a: std.mem.Allocator, identity: ?@import("cache_transfer.zig").Identity) ![]u8 {
+    const adaptive = @import("adaptive_serving.zig");
+    const rt = adaptive.current orelse return a.dupe(u8, "");
+    const svc = adaptive.service(rt);
+    const obj = try svc.renderPropsFor(a, rt.controller.cache_rdma, identity);
+    defer a.free(obj);
+    return std.fmt.allocPrint(a, ",{s}", .{obj[1 .. obj.len - 1]});
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = bills_mlx.getEffectiveContextLength(config);
@@ -1603,7 +1612,9 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(fallbacks_json);
     const revision_json = try packRevisionJson(allocator, config);
     defer allocator.free(revision_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ ngram_json, batching_json, settings_json, update_json, fallbacks_json, revision_json });
+    const transfer_json = try transferProps(allocator, config.cache_identity);
+    defer allocator.free(transfer_json);
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ transfer_json, ngram_json, batching_json, settings_json, update_json, fallbacks_json, revision_json });
     defer allocator.free(extra_json);
 
     const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
@@ -1698,9 +1709,11 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     defer allocator.free(memory);
     const update_json = try update_mod.propsJson(allocator);
     defer allocator.free(update_json);
+    const transfer_json = try transferProps(allocator, null);
+    defer allocator.free(transfer_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}}}
-    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json });
+        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}}}
+    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json, transfer_json });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }

@@ -1099,6 +1099,13 @@ fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *cons
     try tp.bcastBytes(bytes);
 }
 
+const ablation = @import("dsv41_ablation.zig");
+
+fn activeFromStep(m: *const dsv41_model.Model, flags: u32, bits: u32, idx: u32) !?ablation.Active {
+    if (flags & @import("../tp/rpc.zig").Header.flag_ablate == 0) return null;
+    return ablation.tpStepActive(m.profile_registry orelse return error.AblationProfileUnknown, flags, bits, idx);
+}
+
 fn leadForward(
     gpa: std.mem.Allocator,
     req: ?*dsv41_model.Request,
@@ -1135,7 +1142,8 @@ fn leadForward(
             vis_words = (n_bytes + 3) / 4;
         }
     }
-    const meta_words: usize = 7;
+    const step = ablation.tpStepPayload(if (req) |r| r.ablation else null);
+    const meta_words: usize = if (step.flags == 0) 7 else 8;
     const total = meta_words + ids.len + ahead.len + vis_words;
     var stack_buf: [64]u32 = undefined;
     var heap_buf: ?[]u32 = null;
@@ -1152,6 +1160,7 @@ fn leadForward(
     body[4] = @intCast(ids.len);
     body[5] = @intCast(ahead.len);
     body[6] = (@as(u32, @intFromBool(reset_needed)) << 0) | (@as(u32, @intFromBool(lazy_logits)) << 1) | (@as(u32, @intFromBool(holds_point)) << 2) | (@as(u32, @intFromBool(want_logprobs)) << 3) | (@as(u32, @intFromBool(greedy_head)) << 4) | (@as(u32, @intFromBool(use_suppress)) << 5);
+    if (step.flags != 0) body[7] = step.profile_idx;
     @memcpy(body[meta_words..][0..ids.len], ids);
     @memcpy(body[meta_words + ids.len ..][0..ahead.len], ahead);
     if (vis_words > 0) {
@@ -1160,6 +1169,8 @@ fn leadForward(
         @memcpy(dst_b[0..vis_bytes.len], vis_bytes);
     }
     try tp.lead(.prefill, .{
+        .flags = step.flags,
+        .strength_bits = step.strength_bits,
         .rows = @intCast(ids.len),
         .media_ndim = vis_ndim,
         .media_shape = vis_shape,
@@ -1170,7 +1181,7 @@ fn leadForward(
 
 fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy_head: bool, views_mode: bool) !void {
     var total_words: usize = 3;
-    for (segs) |sg| total_words += 3 + sg.ids.len;
+    for (segs) |sg| total_words += 6 + sg.ids.len;
     const body = try gpa.alloc(u32, total_words);
     defer gpa.free(body);
     body[0] = @intCast(segs.len);
@@ -1183,8 +1194,12 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_forward.Seg, lazy
         body[at] = @truncate(rid);
         body[at + 1] = @truncate(rid >> 32);
         body[at + 2] = @intCast(sg.ids.len);
-        @memcpy(body[at + 3 ..][0..sg.ids.len], sg.ids);
-        at += 3 + sg.ids.len;
+        const step = ablation.tpStepPayload(sg.request.ablation);
+        body[at + 3] = step.flags;
+        body[at + 4] = step.strength_bits;
+        body[at + 5] = step.profile_idx;
+        @memcpy(body[at + 6 ..][0..sg.ids.len], sg.ids);
+        at += 6 + sg.ids.len;
     }
     try tp.lead(.forward_rows, .{ .rows = @intCast(segs.len) }, body);
 }
@@ -1290,22 +1305,23 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 try self.resetTrunk();
             },
             .prefill => {
-                if (payload.len < 7) return error.Dsv41InvalidTpPayload;
+                const meta_words: usize = if (hdr.hasAblate()) 8 else 7;
+                if (payload.len < meta_words) return error.Dsv41InvalidTpPayload;
                 const rid: u64 = @as(u64, payload[0]) | (@as(u64, payload[1]) << 32);
                 const goal: usize = payload[2];
                 const ahead_min_rows: usize = payload[3];
                 const n_ids: usize = payload[4];
                 const n_ahead: usize = payload[5];
                 const flags = payload[6];
-                if (payload.len - 7 < n_ids or payload.len - 7 - n_ids < n_ahead) return error.Dsv41InvalidTpPayload;
+                if (payload.len - meta_words < n_ids or payload.len - meta_words - n_ids < n_ahead) return error.Dsv41InvalidTpPayload;
                 const reset_needed = (flags & 1) != 0;
                 const lazy_logits = (flags & 2) != 0;
                 const holds_point = (flags & 4) != 0;
                 const want_logprobs = (flags & 8) != 0;
                 const greedy_head = (flags & 16) != 0;
                 const use_suppress = (flags & 32) != 0;
-                const ids = payload[7..][0..n_ids];
-                const ahead_u32 = payload[7 + n_ids ..][0..n_ahead];
+                const ids = payload[meta_words..][0..n_ids];
+                const ahead_u32 = payload[meta_words + n_ids ..][0..n_ahead];
                 const ahead_i32 = try gpa.alloc(i32, n_ahead);
                 defer gpa.free(ahead_i32);
                 for (ahead_u32, ahead_i32) |v, *d| d.* = std.math.cast(i32, v) orelse return error.Dsv41InvalidTpPayload;
@@ -1316,7 +1332,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 };
                 if (hdr.media_ndim > 0) {
                     if (hdr.media_ndim > 3) return error.Dsv41InvalidTpPayload;
-                    const vis_bytes = std.mem.sliceAsBytes(payload[7 + n_ids + n_ahead ..]);
+                    const vis_bytes = std.mem.sliceAsBytes(payload[meta_words + n_ids + n_ahead ..]);
                     const decoded_dt = try decodeMediaDtype(hdr.media_dtype);
                     const dt = decoded_dt.dt;
                     const dt_bytes = decoded_dt.elem_bytes;
@@ -1334,6 +1350,8 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 }
 
                 const req = try resolveFollowerReq(gpa, m, &req_map, rid);
+                const active = try activeFromStep(m, hdr.flags, hdr.strength_bits, if (hdr.hasAblate()) payload[7] else 0);
+                if (req) |r| r.ablation = active else if (active != null) return error.Dsv41InvalidTpPayload;
                 const scope = try dsv41_model.enterForward(m, req);
                 defer scope.endForward();
                 if (reset_needed) dsv41_model.resetState(m);
@@ -1451,13 +1469,14 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 var segs_buf: [16]dsv41_forward.Seg = undefined;
                 var at: usize = 3;
                 for (0..count) |i| {
-                    if (payload.len - at < 3) return error.Dsv41InvalidTpPayload;
+                    if (payload.len - at < 6) return error.Dsv41InvalidTpPayload;
                     const rid: u64 = @as(u64, payload[at]) | (@as(u64, payload[at + 1]) << 32);
                     const n_ids: usize = payload[at + 2];
-                    if (payload.len - at - 3 < n_ids) return error.Dsv41InvalidTpPayload;
+                    if (payload.len - at - 6 < n_ids) return error.Dsv41InvalidTpPayload;
                     const req = (try resolveFollowerReq(gpa, m, &req_map, rid)) orelse return error.Dsv41NoRequest;
-                    segs_buf[i] = .{ .request = req, .ids = payload[at + 3 ..][0..n_ids] };
-                    at += 3 + n_ids;
+                    req.ablation = try activeFromStep(m, payload[at + 3], payload[at + 4], payload[at + 5]);
+                    segs_buf[i] = .{ .request = req, .ids = payload[at + 6 ..][0..n_ids] };
+                    at += 6 + n_ids;
                 }
                 if (views_mode) {
                     var views: [16]mlx.mlx_array = undefined;

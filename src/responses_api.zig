@@ -4784,6 +4784,10 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         };
         defer parsed.deinit();
         const root = parsed.object;
+        if (root.contains("ablation")) {
+            try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", request_ingress.unsupported_ablation);
+            continue;
+        }
         const type_val = root.get("type");
         if (type_val == null or type_val.? != .string or !std.mem.eql(u8, type_val.?.string, "response.create")) {
             try wsSendErrorTurn(allocator, ws_conn, 400, "invalid_request_error", "Expected type=response.create");

@@ -316,6 +316,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 worked = loopUnit(sch, &loop);
             }
             endPrefilling(sch);
+            if (sch.adaptive_exit) |cb| cb.run(cb.ctx);
             Deps.flushLiveStates(sch, "shutdown");
             Deps.flushImatrixCaptures(sch);
         }

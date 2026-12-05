@@ -421,6 +421,7 @@ pub const SpecUndo = struct {
 };
 
 pub const State = struct {
+    ablation: ?@import("../ablation.zig").Active = null,
     gpa: std.mem.Allocator,
     /// Which state this is, for a record of it (`dsv41_prefix.Live`): a made state takes a new one, and the state keeps
     /// it as it rolls back or moves between its model and a request.

@@ -242,7 +242,14 @@ pub const SocketWriter = struct {
 /// Connection wrapper bundling a TCP stream with its `Io` and per-connection
 /// reader/writer buffers. Replaces `std.net.Stream` in 0.16 — methods that took
 /// a bare stream now take `*Conn` so the IO interface and buffers travel together.
+const ablation_mod = @import("ablation.zig");
+
 pub const Conn = struct {
+    ablation_key: ?[]const u8 = null,
+    ablation_profiles: ?*const ablation_mod.Registry = null,
+    ablation: ?ablation_mod.Active = null,
+    ablation_selected: ?ablation_mod.Selected = null,
+    session_tag: [32]u8 = @splat(0),
     stream: std.Io.net.Stream,
     io: std.Io,
     write_buf: [16 * 1024]u8,
@@ -309,6 +316,11 @@ pub const Conn = struct {
         c.ws_mode = null;
         c.early = &.{};
         c.api = .openai;
+        c.ablation_key = null;
+        c.ablation_profiles = null;
+        c.ablation = null;
+        c.ablation_selected = null;
+        c.session_tag = @splat(0);
         c.sse_headers_sent = false;
         c.chunked_json_stream = false;
         c.chunked_json_has_items = false;
@@ -718,6 +730,10 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
         cors,
     }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
+    if (stream.ablation_selected) |sel| {
+        var buf: [160]u8 = undefined;
+        try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
+    }
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
@@ -1260,11 +1276,13 @@ pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MA
 /// from a validated `req_head`, enforces `max_request_bytes`, answers `Expect: 100-continue`, and
 /// reads the complete request body within `limit_ms`.
 pub fn readBodyWithin(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64) !ReadOutcome {
+    return readBodyWithinLimit(allocator, stream, req_head, limit_ms, server_state.max_request_bytes.load(.monotonic));
+}
+
+pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64, max_request_bytes: usize) !ReadOutcome {
     const head = req_head.head();
     const header_end_pos = req_head.header_end;
     const total_read = req_head.total_read;
-    const max_request_bytes = server_state.max_request_bytes.load(.monotonic);
-
     const length = switch (http_head.framing(head) catch |err| switch (err) {
         error.BadFraming => {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The request body's framing is ambiguous: a Content-Length that is not one number, or Transfer-Encoding twice or beside Content-Length", 400);
@@ -1352,6 +1370,10 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
         try stream.writeAllNoFlush(allow_headers);
         try stream.writeAllNoFlush("\r\n");
     }
+    if (stream.ablation_selected) |sel| {
+        var buf: [160]u8 = undefined;
+        try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
+    }
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
@@ -1373,6 +1395,10 @@ pub fn sendChunkedJsonHeaders(stream: *Conn, kind: []const u8, allow_headers: []
             "Access-Control-Allow-Headers: ");
         try stream.writeAllNoFlush(allow_headers);
         try stream.writeAllNoFlush("\r\n");
+    }
+    if (stream.ablation_selected) |sel| {
+        var buf: [160]u8 = undefined;
+        try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
     }
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);

@@ -279,6 +279,18 @@ pub fn parseLaunchArgs(
             }
             // Borrowed from argv (lives for the process).
             server_state.g_api_key = args[i];
+        } else if (std.mem.eql(u8, args[i], "--internal-key-file") and flag_value.follows(args, i)) {
+            i += 1;
+            @import("adaptive_config.zig").paths.internal_key_file = args[i];
+        } else if (std.mem.eql(u8, args[i], "--cache-transfer-key-file") and flag_value.follows(args, i)) {
+            i += 1;
+            @import("adaptive_config.zig").paths.cache_transfer_key_file = args[i];
+        } else if (std.mem.eql(u8, args[i], "--ablation-profiles-dir") and flag_value.follows(args, i)) {
+            i += 1;
+            @import("adaptive_config.zig").paths.ablation_profiles_dir = args[i];
+        } else if (std.mem.eql(u8, args[i], "--ablation-key-file") and flag_value.follows(args, i)) {
+            i += 1;
+            @import("adaptive_config.zig").paths.ablation_key_file = args[i];
         } else if (std.mem.eql(u8, args[i], "--adaptive-tp")) {
             server_state.adaptive_tp = true;
         } else if (std.mem.eql(u8, args[i], "--api-key-strict")) {

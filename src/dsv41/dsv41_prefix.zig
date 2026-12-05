@@ -66,6 +66,10 @@ pub fn liveRecord(cs: *const Lives, i: usize) ?prefix_arch.LiveRecord {
 }
 
 /// A one-row load's record (seat 0's on a load that joins rows).
+pub fn records(hc: *pc.HotPrefixCache) []Live {
+    return &Adapter.livesOf(hc).recs;
+}
+
 pub fn liveOf(hc: *pc.HotPrefixCache) *Live {
     return Ctrl.liveOf(hc);
 }
@@ -84,6 +88,15 @@ pub fn liveBytes(hc: *pc.HotPrefixCache) u64 {
 /// With joined rows a lookup restores into the request `dsv41_sched.restoreTarget` lent; with none lent it refuses.
 pub fn checkLent(m: State) !void {
     return dsv41_model.checkLent(m);
+}
+
+pub fn liveVariant(m: State) bool {
+    return m.lookup_ablation != null;
+}
+
+fn variantMatches(live: *const Live, m: *const model.Model) bool {
+    const key = @import("dsv41_ablation.zig").ablationCacheKey;
+    return std.mem.eql(u8, &key(live.ablation), &key(m.lookup_ablation));
 }
 
 pub fn reset(m: State) void {
@@ -503,6 +516,8 @@ pub const LivePoint = struct { pos: usize, slots: []store.Slot, disk_id: ?u64 = 
 /// state covers. The rows are the live state's own, append-only, so a point costs its fixed arrays alone. Held only
 /// while the model runs the state it was recorded for (`store.State.id`).
 pub const Live = struct {
+    session_tag: [32]u8 = @splat(0),
+    ablation: ?@import("dsv41_ablation.zig").Active = null,
     points: std.ArrayList(LivePoint) = .empty,
     tokens: []u32 = &.{},
     has_tools: bool = false,
@@ -655,6 +670,8 @@ pub const Live = struct {
         self.vision_key = stamped.key;
         self.media_start = stamped.start;
         self.state_id = st.id;
+        self.session_tag = if (m.bound) |r| r.session_tag else @splat(0);
+        self.ablation = if (m.bound) |r| r.ablation else null;
         self.ready = true;
         self.open = false;
     }
@@ -1062,6 +1079,11 @@ pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_ca
 /// and are kept live, so the next turn rolls back to them as above it.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {
     const meta = self.takeCommitMeta();
+    if (m.bound) |r| if (r.ablation != null) {
+        if (liveFor(self, m)) |live| keepLive(self, live, m, cps);
+        for (cps) |*cp| cp.release();
+        return;
+    };
     Ctrl.writeThroughChain(self, m, cache, prompt, has_tools, media, meta.media_chain, meta.restored, cps, stage, dsv41_model.stateStream(m));
 }
 
@@ -1082,6 +1104,7 @@ fn keepLive(self: *pc.HotPrefixCache, live: *Live, m: *model.Model, cps: []SSMCh
 /// SSD tier: shared rows, staged and released before the next forward appends.
 pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) !void {
     const meta = self.takeCommitMeta();
+    if (m.bound) |r| if (r.ablation != null) return;
     var cps = [1]SSMCheckpoint{try captureShared(self.allocator, m, tokens.len)};
     defer cps[0].deinit(self.allocator);
     Ctrl.writeThroughChain(self, m, cache, tokens, has_tools, media, meta.media_chain, meta.restored, &cps, .decode, dsv41_model.stateStream(m));
@@ -1227,6 +1250,7 @@ const Adapter = struct {
     }
 
     pub fn seatMatch(live: *const Live, m: ConstModel, i: usize, _: ?kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, cap: usize) ?usize {
+        if (!variantMatches(live, m)) return null;
         const state = &(m.seats[i].req.state orelse return null);
         const idx = live.pickIn(state, prompt, has_tools, cap) orelse return null;
         return live.points.items[idx].pos;
@@ -1249,7 +1273,7 @@ const Adapter = struct {
             log.err("[dsv41-prefix] live record not flushed: {s}\n", .{@errorName(e)});
             return null;
         }) orelse return null;
-        if (!live.ready or live.state_id != st.id) return null;
+        if (live.ablation != null or !live.ready or live.state_id != st.id) return null;
         return st.n;
     }
 
@@ -1284,6 +1308,7 @@ const Adapter = struct {
     }
 
     pub fn matchLive(live: *Live, m: State, _: *KVCache, prompt: []const u32, has_tools: bool, cap: usize) ?prefix_controller.LiveMatch {
+        if (!variantMatches(live, m)) return null;
         const idx = (live.pick(m, prompt, has_tools, cap) catch |e| {
             log.err("[dsv41-prefix] no rollback: {s}\n", .{@errorName(e)});
             return null;

@@ -1,0 +1,332 @@
+const std = @import("std");
+const cfg = @import("adaptive_config.zig");
+const mode = @import("internal_mode.zig");
+const transfer = @import("cache_transfer.zig");
+const policy = @import("bills_policy.zig");
+const clock = @import("io_util.zig").nowMsMonotonic;
+const rdma = @import("cache_rdma.zig");
+const tp = @import("tp.zig");
+const arch = @import("arch/adaptive.zig");
+const Loaded = @import("model_registry.zig").LoadedModel;
+const Scheduler = @import("scheduler.zig").Scheduler;
+const handle = @import("arch/handle.zig");
+
+pub var current: ?*Runtime = null;
+
+pub const Runtime = struct {
+    scheduler: *Scheduler,
+    config: cfg.Config,
+    controller: mode.InternalModeController,
+    manager: rdma.Manager,
+    distributed: std.atomic.Value(bool) = .init(false),
+    budget_lock: std.Io.Mutex = .init,
+    group_model: ?*Loaded = null,
+
+    pub fn init(self: *Runtime, sch: *Scheduler, config: cfg.Config) void {
+        self.* = .{
+            .scheduler = sch,
+            .config = config,
+            .manager = .init(sch.allocator, rdma.nativeTransport()),
+            .controller = .init(sch.io, .{
+                .ctx = self,
+                .onForm = onForm,
+                .onJoin = onJoin,
+                .onTp1 = onTp1,
+                .onAbort = onAbort,
+                .roomMib = roomMib,
+                .buildId = buildId,
+            }),
+        };
+        self.manager.distributed_active = distributedActive;
+        self.controller.key = config.internal;
+        self.controller.cache_rdma = config.transfer_key != null and self.manager.isAvailable();
+    }
+
+    pub fn holdDefault(self: *Runtime) !*Loaded {
+        const reg = self.scheduler.registry;
+        reg.mutex.lockUncancelable(self.scheduler.io);
+        defer reg.mutex.unlock(self.scheduler.io);
+        const lm = reg.peekLocked(reg.default_id) orelse return error.IdentityPending;
+        if (lm.state != .ready or lm.handle == null) return error.IdentityPending;
+        _ = lm.refcount.fetchAdd(1, .acq_rel);
+        return lm;
+    }
+
+    fn shutdown(ctx: *anyopaque) void {
+        cast(ctx).teardown() catch cast(ctx).controller.quarantine(.teardown);
+    }
+
+    fn teardown(self: *Runtime) !void {
+        const link = tp.release();
+        if (self.group_model) |lm| {
+            try arch.rebind(handle.trunk(lm.handle.?), 0, 1);
+            self.scheduler.registry.releaseStatus(lm);
+            self.group_model = null;
+        }
+        try link;
+        self.distributed.store(false, .release);
+    }
+};
+
+fn cast(ctx: *anyopaque) *Runtime {
+    return @ptrCast(@alignCast(ctx));
+}
+
+pub fn distributedActive(ctx: *anyopaque) bool {
+    return cast(ctx).distributed.load(.acquire);
+}
+
+fn buildId(_: *anyopaque) []const u8 {
+    return @import("round_cost.zig").engineBuildId();
+}
+
+fn roomMib(_: *anyopaque) ?u64 {
+    const bytes = @import("bills_machine.zig").preflightAvailableNow() orelse return null;
+    return bytes >> 20;
+}
+
+const Work = struct {
+    runtime: *Runtime,
+    spec: mode.FormSpec,
+    action: enum { form, join, release },
+    refs: std.atomic.Value(u8) = .init(2),
+    event: std.Io.Event = .unset,
+    signaled: bool = false,
+    failure: ?anyerror = null,
+    arena: std.heap.ArenaAllocator,
+
+    fn of(ctx: *anyopaque) *Work {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn drop(w: *Work) void {
+        if (w.refs.fetchSub(1, .acq_rel) != 1) return;
+        const a = w.runtime.scheduler.allocator;
+        w.arena.deinit();
+        a.destroy(w);
+    }
+
+    fn signal(w: *Work, failure: ?anyerror) void {
+        if (w.signaled) return;
+        w.failure = failure;
+        w.signaled = true;
+        w.event.set(w.runtime.scheduler.io);
+    }
+
+    fn listening(ctx: *anyopaque) void {
+        of(ctx).signal(null);
+    }
+
+    fn cancelled(ctx: *anyopaque) void {
+        const w = of(ctx);
+        defer w.drop();
+        if (w.action != .release) _ = w.runtime.controller.formationFailed(w.spec.n, .cancelled, null);
+        w.signal(error.Shutdown);
+    }
+
+    fn run(ctx: *anyopaque) void {
+        const w = of(ctx);
+        defer w.drop();
+        if (w.action == .release) {
+            w.runtime.teardown() catch |err| {
+                w.signal(err);
+                return;
+            };
+        } else w.form() catch |err| {
+            const why = mode.Failure.ofFormError(err);
+            w.runtime.teardown() catch {
+                w.runtime.controller.quarantine(.teardown);
+                w.signal(error.TeardownFailed);
+                return;
+            };
+            _ = w.runtime.controller.formationFailed(w.spec.n, why, null);
+            w.signal(err);
+            return;
+        };
+        w.signal(null);
+    }
+
+    fn form(w: *Work) !void {
+        const rt = w.runtime;
+        const sch = rt.scheduler;
+        if (rt.group_model == null) {
+            const lm = try rt.holdDefault();
+            errdefer sch.registry.releaseStatus(lm);
+            if (!arch.enabled(handle.trunk(lm.handle.?))) return error.UnsupportedModel;
+            rt.group_model = lm;
+            sch.adaptive_exit = .{ .ctx = rt, .run = Runtime.shutdown };
+        }
+        const lm = rt.group_model.?;
+        const trunk = handle.trunk(lm.handle.?);
+        if (!arch.enabled(trunk)) return error.UnsupportedModel;
+        arch.attachProfiles(trunk, if (rt.config.profiles) |*reg| reg else null);
+        const defaults = lm.config.?.tp;
+        const rank: u32 = w.spec.rank orelse if (w.action == .form) @as(u32, 0) else (defaults.rank orelse (try tp.slice_plan.resolveRankSize(null, w.spec.size, w.spec.ibv_devices)).rank);
+        if ((rank == 0) != (w.action == .form) or rank >= w.spec.size) return error.InvalidArgs;
+        const fingerprint: [32]u8 = if (rt.config.profiles) |*reg| reg.fingerprint() else @splat(0);
+        const coord = w.spec.coordinator orelse defaults.coord orelse env("MLX_JACCL_COORDINATOR") orelse env("JACCL_COORDINATOR") orelse return error.InvalidArgs;
+        const devices = w.spec.ibv_devices orelse defaults.ibv_devices orelse env("MLX_IBV_DEVICES") orelse env("JACCL_IBV_DEVICES") orelse return error.InvalidArgs;
+        const remaining = try w.spec.remainingMs(std.Io.Timestamp.now(sch.io, .real).toMilliseconds());
+        try tp.form(sch.allocator, .{ .rank = rank, .world_size = w.spec.size, .coordinator = coord, .ibv_devices = devices, .config_digest = lm.config.?.tpConfigDigest(), .deadline_ms = remaining, .listening = if (w.action == .form) .{ .ctx = w, .ready = listening } else null });
+        var leader_fp = fingerprint;
+        try tp.bcastBytes(&leader_fp);
+        if (try tp.minU32(@intFromBool(std.mem.eql(u8, &leader_fp, &fingerprint))) == 0) return error.SushiTpConfigMismatch;
+        const rebound = if (arch.rebind(trunk, rank, w.spec.size)) |_| true else |_| false;
+        if (try tp.minU32(@intFromBool(rebound)) == 0) return error.RebindFailed;
+        rt.distributed.store(true, .release);
+        if (!rt.controller.formed(w.spec.n, w.spec.size - 1)) return error.JacclCancelled;
+        w.signal(null);
+        if (rank != 0) {
+            arch.follow(trunk) catch |err| {
+                if (err != error.TpLost or !tp.leaving()) rt.controller.quarantine(.other);
+            };
+            rt.teardown() catch {
+                rt.controller.quarantine(.teardown);
+                return;
+            };
+            _ = rt.controller.released(w.spec.n);
+        }
+    }
+};
+
+fn env(comptime name: [:0]const u8) ?[]const u8 {
+    return if (std.c.getenv(name.ptr)) |s| std.mem.span(s) else null;
+}
+
+fn submit(rt: *Runtime, spec: mode.FormSpec, action: @FieldType(Work, "action")) !void {
+    const sch = rt.scheduler;
+    const w = try sch.allocator.create(Work);
+    w.* = .{ .runtime = rt, .spec = spec, .action = action, .arena = .init(sch.allocator) };
+    defer w.drop();
+    {
+        errdefer w.drop();
+        w.spec = try spec.clone(w.arena.allocator());
+        try sch.postAdmin(.{ .inference_work = .{ .ctx = w, .run = Work.run, .cancel = Work.cancelled } });
+    }
+    if (action == .join) return;
+    w.event.waitUncancelable(sch.io);
+    if (w.failure) |err| return err;
+}
+
+fn start(ctx: *anyopaque, spec: mode.FormSpec, leader: bool) mode.StartError!void {
+    const rt = cast(ctx);
+    _ = rt.manager.quiesce(rt.scheduler.io);
+    submit(rt, spec, if (leader) .form else .join) catch |err| return switch (err) {
+        error.JacclTcpBindFailed, error.JacclTcpListenFailed => error.Listener,
+        error.InvalidArgs => error.InvalidArgs,
+        else => error.Unavailable,
+    };
+}
+
+fn onForm(ctx: *anyopaque, spec: mode.FormSpec) mode.StartError!void {
+    return start(ctx, spec, true);
+}
+
+fn onJoin(ctx: *anyopaque, spec: mode.FormSpec) mode.StartError!void {
+    return start(ctx, spec, false);
+}
+
+fn onTp1(ctx: *anyopaque, n: u64) mode.TeardownError!void {
+    const rt = cast(ctx);
+    _ = rt.manager.quiesce(rt.scheduler.io);
+    if (rt.controller.snapshot().role == .follower) tp.cancelLink();
+    submit(rt, .{ .n = n }, .release) catch return error.TeardownFailed;
+}
+
+fn onAbort(ctx: *anyopaque, n: u64) mode.TeardownError!void {
+    tp.cancelLink();
+    return onTp1(ctx, n);
+}
+
+pub fn service(rt: *Runtime) transfer.Service {
+    return .{ .ctx = rt, .version = buildId(rt), .session_variants = true, .budget = budget(rt), .key = rt.config.transfer_key, .identity = identity, .headroom = headroom, .export_session = exportSession, .import_session = importSession };
+}
+
+fn budget(rt: *Runtime) transfer.Budget {
+    return .{ .ctx = rt, .acquire = reserve, .relinquish = relinquish };
+}
+
+fn identity(ctx: *anyopaque) !transfer.Identity {
+    const rt = cast(ctx);
+    const lm = try rt.holdDefault();
+    defer rt.scheduler.registry.releaseStatus(lm);
+    return lm.config.?.cache_identity orelse error.UnsupportedModel;
+}
+
+fn headroom(ctx: *anyopaque, bytes: u64) !void {
+    const rt = cast(ctx);
+    const lm = try rt.holdDefault();
+    defer rt.scheduler.registry.releaseStatus(lm);
+    if (bytes > policy.headroomNow(lm.config.?, 0).live) return error.NoHeadroom;
+}
+
+fn reserve(ctx: *anyopaque, bytes: u64) !void {
+    const rt = cast(ctx);
+    rt.budget_lock.lockUncancelable(rt.scheduler.io);
+    defer rt.budget_lock.unlock(rt.scheduler.io);
+    try headroom(ctx, bytes);
+    _ = policy.transfer_bytes.fetchAdd(bytes, .acq_rel);
+}
+
+fn relinquish(_: *anyopaque, bytes: u64) void {
+    _ = policy.transfer_bytes.fetchSub(bytes, .acq_rel);
+}
+
+const SnapshotWork = struct {
+    rt: *Runtime,
+    allocator: std.mem.Allocator,
+    session: []const u8,
+    deadline: i64,
+    input: ?transfer.Decoded = null,
+    output: ?transfer.Snapshot = null,
+    failure: ?anyerror = null,
+    done: std.Io.Event = .unset,
+
+    fn execute(w: *SnapshotWork) !void {
+        if (clock(w.rt.scheduler.io) >= w.deadline) return error.Timeout;
+        if (w.rt.distributed.load(.acquire)) return error.Unavailable;
+        const lm = try w.rt.holdDefault();
+        defer w.rt.scheduler.registry.releaseStatus(lm);
+        if (w.input) |view| {
+            try arch.attach(lm, w.session, view, budget(w.rt), if (w.rt.config.profiles) |*reg| reg else null);
+            @import("scheduler.zig").publishHotCacheResidency(w.rt.scheduler);
+        } else w.output = try arch.capture(lm, w.allocator, w.session, budget(w.rt));
+    }
+
+    fn run(ctx: *anyopaque) void {
+        const w: *SnapshotWork = @ptrCast(@alignCast(ctx));
+        w.execute() catch |err| {
+            w.failure = err;
+        };
+        w.done.set(w.rt.scheduler.io);
+    }
+
+    fn cancel(ctx: *anyopaque) void {
+        const w: *SnapshotWork = @ptrCast(@alignCast(ctx));
+        w.failure = error.Unavailable;
+        w.done.set(w.rt.scheduler.io);
+    }
+
+    fn dispatch(w: *SnapshotWork) !void {
+        try w.rt.scheduler.postAdmin(.{ .inference_work = .{ .ctx = w, .run = run, .cancel = cancel } });
+        w.done.waitUncancelable(w.rt.scheduler.io);
+        if (w.failure) |err| return err;
+    }
+};
+
+fn work(rt: *Runtime, a: std.mem.Allocator, session: []const u8, ms: ?u64) SnapshotWork {
+    return .{ .rt = rt, .allocator = a, .session = session, .deadline = clock(rt.scheduler.io) +| (std.math.cast(i64, ms orelse 30000) orelse std.math.maxInt(i64)) };
+}
+
+fn exportSession(ctx: *anyopaque, a: std.mem.Allocator, session: []const u8, ms: ?u64) !transfer.Snapshot {
+    var w = work(cast(ctx), a, session, ms);
+    try w.dispatch();
+    return w.output.?;
+}
+
+fn importSession(ctx: *anyopaque, session: []const u8, view: transfer.Decoded, ms: ?u64) !void {
+    const rt = cast(ctx);
+    var w = work(rt, rt.scheduler.allocator, session, ms);
+    w.input = view;
+    try w.dispatch();
+}

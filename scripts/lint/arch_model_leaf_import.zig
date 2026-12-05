@@ -134,6 +134,7 @@ const allowed_dsv_mla = [_][]const u8{
 };
 
 const allowed_dsv_moe = [_][]const u8{
+    "src/dsv41/dsv41_projection.zig",
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_kernels.zig",
     "src/dsv41/dsv41_loop.zig",
@@ -144,6 +145,7 @@ const allowed_dsv_moe = [_][]const u8{
 };
 
 const allowed_dsv_model = [_][]const u8{
+    "src/dsv41/dsv41_projection.zig",
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_engram.zig",
     "src/dsv41/dsv41_kernels.zig",
@@ -159,6 +161,7 @@ const allowed_dsv_model = [_][]const u8{
 };
 
 const allowed_dsv_forward = [_][]const u8{
+    "src/dsv41/dsv41_projection.zig",
     "src/dsv41/dsv41_config.zig",
     "src/dsv41/dsv41_engram.zig",
     "src/dsv41/dsv41_kernels.zig",

@@ -56,6 +56,27 @@ fn sendMediaFault(allocator: std.mem.Allocator, stream: *Conn, is_anthropic: boo
 /// Parse a JSON request body object and reject duplicate top-level `"model"` keys,
 /// invalid JSON, or non-object payloads in the surface's own 400 error envelope.
 /// Returns `null` once a 400 response has been sent.
+pub const unsupported_ablation = "ablation is served on /v1/chat/completions and /v1/completions only";
+
+pub fn resolveAblation(a: std.mem.Allocator, conn: *Conn, field: ?std.json.Value, config: *const @import("model.zig").ModelConfig) !bool {
+    if (field == null) return true;
+    const ablation = @import("arch/adaptive.zig").ablation;
+    var buf: [384]u8 = undefined;
+    const served = @import("arch/adaptive.zig").served(config);
+    switch (ablation.resolve(conn.ablation_profiles, field, conn.ablation_key, served, &buf)) {
+        .plain => {},
+        .selected => |sel| {
+            conn.ablation_selected = sel;
+            conn.ablation = sel.active();
+        },
+        .refused => |r| {
+            try http_conn.sendErrorResponse(a, conn, if (r.code == 401) "401 Unauthorized" else "400 Bad Request", if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
+            return false;
+        },
+    }
+    return true;
+}
+
 pub fn parseBodyObject(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -64,7 +85,14 @@ pub fn parseBodyObject(
     is_anthropic: bool,
 ) !?request_model.ParsedObject {
     return switch (try request_model.parseBodyObject(allocator, body)) {
-        .ok => |doc| doc,
+        .ok => |doc| blk: {
+            if (doc.object.contains("ablation") and !std.mem.eql(u8, route, "/v1/chat/completions") and !std.mem.eql(u8, route, "/v1/completions")) {
+                defer doc.deinit();
+                try sendInvalidRequest(allocator, stream, is_anthropic, unsupported_ablation);
+                return null;
+            }
+            break :blk doc;
+        },
         .duplicate_model => {
             log.warn("POST {s} -> 400 (duplicate top-level model key)\n", .{route});
             try sendInvalidRequest(allocator, stream, is_anthropic, request_model.duplicate_model_message);
