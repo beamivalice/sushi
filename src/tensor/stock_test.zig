@@ -8094,7 +8094,7 @@ test "stock loop_ops loraUpAddRope: bit-exact parity across L=1..32, R=16..140, 
     }
 }
 
-test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..64, G=1..8, layouts 0/1/2, stacked vs unstacked 0-ULP, ctr reset, seal, and fault sweep" {
+test "stock loop_ops loraDown split-K: parity across L=1..33, K=1024..8192, R=1..256, G=1..8, layouts 0/1/2, stacked vs unstacked 0-ULP, ctr reset, seal, and fault sweep" {
     const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
     const alloc = testing.allocator;
@@ -8114,7 +8114,6 @@ test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..
     const late_before = core.pipelines_late;
     const mlx_before = mlx.engine.mlxCalls();
     const was_sealed = core.sealed;
-    core.sealed = true;
     defer core.sealed = was_sealed;
 
     const Case = struct {
@@ -8144,9 +8143,12 @@ test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..
         .{ .layout = 3, .l = 1, .g = 8, .k = 4096, .r = 16, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 1.5e-1 },
         .{ .layout = 3, .l = 4, .g = 8, .k = 4096, .r = 16, .x_dt = .bfloat16, .w_dt = .float32, .tol = 1.5e-1 },
         .{ .layout = 3, .l = 2, .g = 4, .k = 1024, .r = 32, .x_dt = .float32, .w_dt = .float32, .tol = 2e-4 },
-        // Joined L=32 (split-K cap, bit-exact vs solo L=1) and fallback paths: L=33 (>32) and K=1022 ((K & 3) != 0).
+        // Joined L=32 (split-K cap), large-R/large-L (G=8 R=32 L=20 and G=1 R=256 L=20 exercising rk_i+=128),
+        // and fallback paths: L=33 (>32) and K=1022 ((K & 3) != 0).
         .{ .layout = 0, .l = 32, .g = 1, .k = 1024, .r = 16, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 5e-2 },
-        .{ .layout = 0, .l = 33, .g = 1, .k = 1024, .r = 16, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 5e-2 },
+        .{ .layout = 3, .l = 20, .g = 8, .k = 1024, .r = 32, .x_dt = .bfloat16, .w_dt = .bfloat16, .tol = 5e-2 },
+        .{ .layout = 0, .l = 20, .g = 1, .k = 1024, .r = 256, .x_dt = .bfloat16, .w_dt = .float32, .tol = 5e-2 },
+        .{ .layout = 0, .l = 33, .g = 1, .k = 1024, .r = 16, .x_dt = .bfloat16, .w_dt = .float32, .tol = 5e-2 },
         .{ .layout = 0, .l = 2, .g = 1, .k = 1022, .r = 16, .x_dt = .float32, .w_dt = .float32, .tol = 2e-4 },
     };
 
@@ -8174,10 +8176,14 @@ test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..
             try loopMakeTensor(s, a_h, &.{ @intCast(c.r), @intCast(c.k) }, c.w_dt);
         defer _ = mlx.mlx_array_free(a_t);
 
-        const out_t = if (c.layout == 1 or c.layout == 2)
-            try loop_ops.loraDownStream(s, x_t, a_t)
-        else
-            try loop_ops.loraDown(s, x_t, a_t);
+        const out_t = blk_down: {
+            core.sealed = true;
+            defer core.sealed = false;
+            break :blk_down if (c.layout == 1 or c.layout == 2)
+                try loop_ops.loraDownStream(s, x_t, a_t)
+            else
+                try loop_ops.loraDown(s, x_t, a_t);
+        };
         defer _ = mlx.mlx_array_free(out_t);
 
         const got_raw = try loopReadBytes(alloc, out_t);
@@ -8205,14 +8211,21 @@ test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..
         }
         try testing.expect(max_err <= c.tol);
 
-        // Joined L=4 / L=32 vs solo L=1 bit-exact parity (identical split-K S and chunk_k).
-        if ((c.l == 4 or c.l == 32) and (c.layout == 0 or c.layout == 3)) {
+        // Joined L=4 / L=20 / L=32 vs solo L=1 bit-exact parity (identical split-K S and chunk_k).
+        if ((c.l == 4 or c.l == 20 or c.l == 32) and (c.layout == 0 or c.layout == 3)) {
             const slice_axis: usize = if (c.layout == 0) 0 else 1;
             const row_bytes = c.r * @sizeOf(f32);
             for ([_]usize{ 0, c.l - 1 }) |r_chk| {
-                const x1 = try loopSliceRow(s, x_t, slice_axis, r_chk);
+                const x1_view = try loopSliceRow(s, x_t, slice_axis, r_chk);
+                defer _ = mlx.mlx_array_free(x1_view);
+                var x1 = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(x1);
-                const o1 = try loop_ops.loraDown(s, x1, a_t);
+                try mlx.check(mlx.mlx_contiguous(&x1, x1_view, false, s));
+                const o1 = blk_o1: {
+                    core.sealed = true;
+                    defer core.sealed = false;
+                    break :blk_o1 try loop_ops.loraDown(s, x1, a_t);
+                };
                 defer _ = mlx.mlx_array_free(o1);
                 const solo_raw = try loopReadBytes(alloc, o1);
                 defer alloc.free(solo_raw);
@@ -8224,9 +8237,9 @@ test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..
         }
     }
 
-    // Stacked (R=32) vs unstacked (R=16 + R=16) 0-ULP bit-exact parity for K=5120 G=1 and K=4096 G=8 (L=1..4)!
+    // Stacked (R=32) vs unstacked (R=16 + R=16) 0-ULP bit-exact parity for K=5120 G=1 and K=4096 G=8 (L=1, 4, 20)!
     for ([_]struct { g: usize, k: usize }{ .{ .g = 1, .k = 5120 }, .{ .g = 8, .k = 4096 } }) |sc_case| {
-        for ([_]usize{ 1, 4 }) |l| {
+        for ([_]usize{ 1, 4, 20 }) |l| {
             const r_stk: usize = 32;
             const r_half: usize = 16;
             const x_h = try alloc.alloc(f32, sc_case.g * l * sc_case.k);
@@ -8266,11 +8279,18 @@ test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..
                 try loopMakeTensor(s, a1_h, &.{ @intCast(sc_case.g), r_half, @intCast(sc_case.k) }, .bfloat16);
             defer _ = mlx.mlx_array_free(a1_t);
 
-            const o_stk = try loop_ops.loraDown(s, x_t, a_stk_t);
+            const o_stk, const o0, const o1 = blk_stk: {
+                core.sealed = true;
+                defer core.sealed = false;
+                const a_o = try loop_ops.loraDown(s, x_t, a_stk_t);
+                errdefer _ = mlx.mlx_array_free(a_o);
+                const b_o = try loop_ops.loraDown(s, x_t, a0_t);
+                errdefer _ = mlx.mlx_array_free(b_o);
+                const c_o = try loop_ops.loraDown(s, x_t, a1_t);
+                break :blk_stk .{ a_o, b_o, c_o };
+            };
             defer _ = mlx.mlx_array_free(o_stk);
-            const o0 = try loop_ops.loraDown(s, x_t, a0_t);
             defer _ = mlx.mlx_array_free(o0);
-            const o1 = try loop_ops.loraDown(s, x_t, a1_t);
             defer _ = mlx.mlx_array_free(o1);
 
             const stk_raw = try loopReadBytes(alloc, o_stk);
@@ -8302,6 +8322,8 @@ test "stock loop_ops loraDown split-K: parity across L=1..5, K=1024..8192, R=1..
         const a_t = try loopMakeTensor(s, a_h, &.{ 32, 5120 }, .bfloat16);
         defer _ = mlx.mlx_array_free(a_t);
 
+        core.sealed = true;
+        defer core.sealed = false;
         const ref = try loop_ops.loraDown(s, x_t, a_t);
         defer _ = mlx.mlx_array_free(ref);
         const ref_raw = try loopReadBytes(alloc, ref);
@@ -8362,7 +8384,6 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
     const late_before = core.pipelines_late;
     const mlx_before = mlx.engine.mlxCalls();
     const was_sealed = core.sealed;
-    core.sealed = true;
     defer core.sealed = was_sealed;
 
     const Case = struct {
@@ -8389,8 +8410,9 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
         .{ .l = 2, .n = 1280, .r = 16, .base_dt = .float16, .w_dt = .float16, .nw_dt = .float16, .out_dt = .float16, .round = .sushi, .scale = 0.5, .tol = 5e-3 },
         .{ .l = 3, .n = 1536, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.0, .tol = 2e-2 },
         .{ .l = 2, .n = 1536, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .trainer, .scale = -0.0, .tol = 2e-2 },
-        // Joined L=32 (multi-TG cap) and L=33 (1-TG fallback).
+        // Joined L=32 (multi-TG cap, including max scratch N=8192 -> 32*64=2048 words) and L=33 (1-TG fallback).
         .{ .l = 32, .n = 1536, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
+        .{ .l = 32, .n = 8192, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
         .{ .l = 33, .n = 2064, .r = 16, .base_dt = .bfloat16, .w_dt = .bfloat16, .nw_dt = .bfloat16, .out_dt = .bfloat16, .round = .sushi, .scale = 0.5, .tol = 2e-2 },
         .{ .l = 33, .n = 4112, .r = 16, .base_dt = .float32, .w_dt = .float32, .nw_dt = .float32, .out_dt = .bfloat16, .round = .trainer, .scale = 0.5, .tol = 2e-2 },
     };
@@ -8419,7 +8441,11 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
         const nw_t = try loopMakeTensor(s, nw_h, &.{@intCast(c.n)}, c.nw_dt);
         defer _ = mlx.mlx_array_free(nw_t);
 
-        const ref_y = try loop_ops.loraUpAdd(s, base_t, mid_t, b_t, c.scale, c.round, c.out_dt);
+        const ref_y = blk_ry: {
+            core.sealed = true;
+            defer core.sealed = false;
+            break :blk_ry try loop_ops.loraUpAdd(s, base_t, mid_t, b_t, c.scale, c.round, c.out_dt);
+        };
         defer _ = mlx.mlx_array_free(ref_y);
         var ref_rn = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ref_rn);
@@ -8428,7 +8454,11 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
         defer _ = mlx.mlx_array_free(ref_out);
         try mlx.check(mlx.mlx_astype(&ref_out, ref_rn, c.out_dt, s));
 
-        const got_out = try loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, c.scale, c.round, nw_t, 1e-6, c.out_dt);
+        const got_out = blk_got: {
+            core.sealed = true;
+            defer core.sealed = false;
+            break :blk_got try loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, c.scale, c.round, nw_t, 1e-6, c.out_dt);
+        };
         defer _ = mlx.mlx_array_free(got_out);
 
         const ref_raw = try loopReadBytes(alloc, ref_out);
@@ -8458,7 +8488,11 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
                 defer _ = mlx.mlx_array_free(b1);
                 const m1 = try loopSliceRow(s, mid_t, 0, r_chk);
                 defer _ = mlx.mlx_array_free(m1);
-                const o1 = try loop_ops.loraUpAddRmsNorm(s, b1, m1, b_t, c.scale, c.round, nw_t, 1e-6, c.out_dt);
+                const o1 = blk_o1r: {
+                    core.sealed = true;
+                    defer core.sealed = false;
+                    break :blk_o1r try loop_ops.loraUpAddRmsNorm(s, b1, m1, b_t, c.scale, c.round, nw_t, 1e-6, c.out_dt);
+                };
                 defer _ = mlx.mlx_array_free(o1);
                 const solo_raw = try loopReadBytes(alloc, o1);
                 defer alloc.free(solo_raw);
@@ -8492,6 +8526,8 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
         const nw_t = try loopMakeTensor(s, nw_h, &.{n}, .bfloat16);
         defer _ = mlx.mlx_array_free(nw_t);
 
+        core.sealed = true;
+        defer core.sealed = false;
         const ref = try loop_ops.loraUpAddRmsNorm(s, base_t, mid_t, b_t, 0.5, .sushi, nw_t, 1e-6, .bfloat16);
         defer _ = mlx.mlx_array_free(ref);
         const ref_raw = try loopReadBytes(alloc, ref);

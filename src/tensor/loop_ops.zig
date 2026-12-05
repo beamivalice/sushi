@@ -213,7 +213,7 @@ pub const LOOP_HEADER =
     \\  if (dt == SUSHI_DT_F16) return float(((const device coherent(device) float16_t*)p)[idx]);
     \\  return ((const device coherent(device) float*)p)[idx];
     \\#else
-    \\  return sushi_loop_ld(p, idx, dt);
+    \\#error "sushi_loop_ld_coh requires Metal 3.2+ coherent(device)"
     \\#endif
     \\}
     \\inline void sushi_loop_st_coh(device uint8_t* p, size_t idx, float v, int dt) {
@@ -222,7 +222,7 @@ pub const LOOP_HEADER =
     \\  else if (dt == SUSHI_DT_F16) ((device coherent(device) float16_t*)p)[idx] = float16_t(v);
     \\  else ((device coherent(device) float*)p)[idx] = v;
     \\#else
-    \\  sushi_loop_st(p, idx, v, dt);
+    \\#error "sushi_loop_st_coh requires Metal 3.2+ coherent(device)"
     \\#endif
     \\}
 ;
@@ -1098,10 +1098,10 @@ pub const LORA_UP_ROPE_SOURCE =
 
 /// Kernel 9 (`sushi_loop_lora_down_splitk`): 1-dispatch counted split-K LoRA down-projection for
 /// decode, narrow verify, and joined batch (`L <= joined_rows_cap`, `K >= 1024`, `(K & 3) == 0`,
-/// Cooler stream). Tiles up to 4 rows per TG (`m_act = min(4, L - r0)`) to reuse `a_t` across
-/// rows and fit `m_blks * G * ((R + 3) / 4) <= counter_words` for all `L = 1..32`. Split factor
-/// `S` depends strictly on `(K, G)` — never `R` — keeping both stacked vs unstacked AND joined
-/// `L = 1..32` vs solo `L = 1` 0-ULP bit-exact.
+/// Cooler stream). Tiles up to 4 rows per TG (`m_act = min(4, L - r0)`) and counts per `(m_blk, g)`
+/// (`blk = uint(gm)`, `arrivals = uint(r_blks * s_k)`), so `n_counters = G * m_blks <= 128 <= 256`
+/// unconditionally for every `R` and `L <= 32`. Split factor `S` depends strictly on `(K, G)` —
+/// never `R` — keeping both stacked vs unstacked AND joined `L = 1..32` vs solo `L = 1` 0-ULP bit-exact.
 pub const LORA_DOWN_SPLITK_SOURCE =
     \\#pragma clang fp contract(off)
     \\const uint tid = thread_index_in_threadgroup;
@@ -1150,26 +1150,27 @@ pub const LORA_DOWN_SPLITK_SOURCE =
     \\  }
     \\}
     \\threadgroup bool t_last[1];
-    \\const uint blk = uint(gm * r_blks + rk_blk);
+    \\const uint blk = uint(gm);
+    \\const uint arrivals = uint(r_blks) * uint(s_k);
     \\metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\threadgroup_barrier(metal::mem_flags::mem_device);
     \\if (tid == 0u) {
     \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\  t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint*)ctr + blk, 1u, metal::memory_order_relaxed) == uint(s_k - 1);
+    \\  t_last[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint*)ctr + blk, 1u, metal::memory_order_relaxed) == (arrivals - 1u);
     \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\if (!t_last[0]) return;
     \\metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\if (rk < R && lane == 0u) {
+    \\for (int rk_i = int(tid); rk_i < R; rk_i += 128) {
     \\  for (int m = 0; m < m_act; ++m) {
     \\    const size_t gl_m = size_t(r0 + m) * size_t(G) + size_t(g);
-    \\    const size_t p_base = gl_m * size_t(s_k) * size_t(R) + size_t(rk);
+    \\    const size_t p_base = gl_m * size_t(s_k) * size_t(R) + size_t(rk_i);
     \\    float sum = 0.0f;
     \\    for (int s = 0; s < s_k; ++s) {
     \\      sum += metal::atomic_load_explicit((device metal::atomic_float*)part + p_base + size_t(s) * size_t(R), metal::memory_order_relaxed);
     \\    }
-    \\    out[ri[m] * size_t(R) + size_t(rk)] = sum;
+    \\    out[ri[m] * size_t(R) + size_t(rk_i)] = sum;
     \\  }
     \\}
     \\if (tid == 0u) {
@@ -1220,10 +1221,9 @@ pub const LORA_UP_RMSNORM_MT_SOURCE =
     \\threadgroup float tg4[4];
     \\const float sg_ss = metal::simd_sum(yv * yv);
     \\if (lane == 0u) tg4[sg] = sg_ss;
-    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\threadgroup bool t_last[1];
     \\metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\threadgroup_barrier(metal::mem_flags::mem_device);
+    \\threadgroup_barrier(metal::mem_flags::mem_device | metal::mem_flags::mem_threadgroup);
     \\if (tid == 0u) {
     \\  const float ss_tb = (tg4[0] + tg4[1]) + (tg4[2] + tg4[3]);
     \\  device metal::atomic_float* ss_part = (device metal::atomic_float*)(ctr + CTR_OFF);
@@ -1563,15 +1563,16 @@ fn loraDownDispatch(s: S, x: A, a_t: A, layout: c_int, grouped_a: bool, l: usize
     };
 
     // 1-dispatch counted split-K for decode, narrow verify, and joined batch (`L <= joined_rows_cap`,
-    // `K >= 1024`, `(K & 3) == 0`). Tiles 4 rows/TG (`m_blks = (L + 3) / 4`) so `a_t` is read once
-    // across verify/joined rows and `s_k` depends strictly on `(K, G)` — never `R` — keeping both
-    // stacked vs unstacked AND joined `L = 1..32` vs solo `L = 1` 0-ULP bit-exact.
+    // `K >= 1024`, `(K & 3) == 0`). Tiles 4 rows/TG (`m_blks = (L + 3) / 4`) and counts per `(m_blk, g)`
+    // (`n_counters = g * m_blks <= 128 <= 256` unconditionally when `s_k >= 2`, since `g <= 16` and
+    // `m_blks <= 8`). Neither admission nor `s_k` depends on `R`, keeping both stacked vs unstacked
+    // AND joined `L = 1..32` vs solo `L = 1` 0-ULP bit-exact across every `R`.
     if (mlx.engine.enabled and core.isStream(s) and core.isOurs(x) and core.isOurs(a_t) and l <= joined_rows_cap and k >= 1024 and (k & 3) == 0) {
         const max_s: usize = @min(@as(usize, 16), @divTrunc(@as(usize, 32), @max(@as(usize, 1), g)));
         const s_k: usize = @min(max_s, @divTrunc(k, 256));
         const r_blks: usize = (r + 3) / 4;
         const m_blks: usize = (l + 3) / 4;
-        const n_counters: usize = r_blks * g * m_blks;
+        const n_counters: usize = g * m_blks;
         if (s_k >= 2 and n_counters <= core.counter_words) {
             const chunk_k: usize = (((k + s_k - 1) / s_k) + 3) & ~@as(usize, 3);
             const s_k_t = try makeScalarI32(s, @intCast(s_k));
@@ -3040,8 +3041,8 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
                 const rp_tr = try loraUpAddRope(s, x2_f32, mid2, eb2, 0.5, .trainer, freqs_w, pos_w, d, 8, dtype);
                 _ = mlx.mlx_array_free(rp_tr);
             }
-            // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= 4) across
-            // all 4 valid (LAYOUT, GROUPED_W) pairs for both f32 and native-dtype weights.
+            // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= joined_rows_cap)
+            // across all 4 valid (LAYOUT, GROUPED_W) pairs for both f32 and native-dtype weights.
             if (mlx.engine.enabled and core.isStream(s)) {
                 const x2_1k = try opZeros(s, &.{ 1, 1024 }, dtype);
                 defer _ = mlx.mlx_array_free(x2_1k);
