@@ -309,19 +309,44 @@ fn dirHasReadableFile(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     return st.kind == .file;
 }
 
+/// The largest manifest `hasBakedAdapter` reads on the stack to judge it; a larger one is judged by its loader.
+const max_probe_manifest_bytes = 16 * 1024;
+
+/// True iff `name` in `dir` is a non-empty regular file holding a JSON object. A 0-byte or unparseable manifest is no
+/// adapter, so Download can repair it instead of reporting it installed. Zero heap allocations.
+fn dirHasManifest(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+    const f = dir.openFile(io, name, .{}) catch return false;
+    defer f.close(io);
+    const st = f.stat(io) catch return false;
+    if (st.kind != .file or st.size == 0) return false;
+    if (st.size > max_probe_manifest_bytes) return true;
+    var buf: [max_probe_manifest_bytes]u8 = undefined;
+    const n = f.readPositionalAll(io, buf[0..@intCast(st.size)], 0) catch return false;
+    return manifestParses(buf[0..n]);
+}
+
+fn manifestParses(raw: []const u8) bool {
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len < 2 or text[0] != '{') return false;
+    var scratch: [4096]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    // Out of scratch only on nesting no manifest has; leave that one to the loader.
+    return std.json.validate(fba.allocator(), text) catch true;
+}
+
 /// Returns the manifest filename (`loop.json` or `loop_adapter_mlx.json`) found in `dir_path`, or null.
 pub fn findManifest(io: std.Io, dir_path: []const u8) ?[]const u8 {
     if (dir_path.len == 0) return null;
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return null;
     defer dir.close(io);
     for (baked_manifests) |name| {
-        if (dirHasReadableFile(io, dir, name)) return name;
+        if (dirHasManifest(io, dir, name)) return name;
     }
     return null;
 }
 
-/// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`).
-/// Zero heap allocations.
+/// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`)
+/// that is non-empty and parses as a JSON object. Zero heap allocations.
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     if (model_dir.len == 0) return false;
     var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
@@ -329,7 +354,7 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     var sub = root.openDir(io, baked_subdir, .{}) catch return false;
     defer sub.close(io);
     for (baked_manifests) |name| {
-        if (dirHasReadableFile(io, sub, name)) return true;
+        if (dirHasManifest(io, sub, name)) return true;
     }
     return false;
 }
@@ -792,19 +817,27 @@ pub fn readInstalledInfo(
     var sub = root.openDir(io, baked_subdir, .{}) catch return null;
     defer sub.close(io);
 
+    // The catalog's own format first, so a stray manifest of the other format never shadows the installed one.
+    const order: [2]AdapterFormat = if (catalog_hint) |cat| switch (cat.format) {
+        .single_bundle => .{ .single_bundle, .split_bundle },
+        .split_bundle => .{ .split_bundle, .single_bundle },
+    } else .{ .split_bundle, .single_bundle };
     var id: ManifestIdentity = blk: {
-        if (sub.readFileAlloc(io, "loop.json", allocator, .limited(max_verify_json_bytes))) |raw| {
-            defer allocator.free(raw);
-            var core_buf: [64]u8 = undefined;
-            var coda_buf: [64]u8 = undefined;
-            const core_fb = readAdapterConfigSha(allocator, io, sub, "core", &core_buf);
-            const coda_fb = readAdapterConfigSha(allocator, io, sub, "coda", &coda_buf);
-            break :blk manifestIdentityFromJson(allocator, .split_bundle, raw, core_fb, coda_fb, catalog_hint) orelse return null;
-        } else |_| {}
-        if (sub.readFileAlloc(io, "loop_adapter_mlx.json", allocator, .limited(max_verify_json_bytes))) |raw| {
-            defer allocator.free(raw);
-            break :blk manifestIdentityFromJson(allocator, .single_bundle, raw, null, null, catalog_hint) orelse return null;
-        } else |_| {}
+        for (order) |fmt| {
+            const name = switch (fmt) {
+                .split_bundle => "loop.json",
+                .single_bundle => "loop_adapter_mlx.json",
+            };
+            if (sub.readFileAlloc(io, name, allocator, .limited(max_verify_json_bytes))) |raw| {
+                defer allocator.free(raw);
+                var core_buf: [64]u8 = undefined;
+                var coda_buf: [64]u8 = undefined;
+                const core_fb = if (fmt == .split_bundle) readAdapterConfigSha(allocator, io, sub, "core", &core_buf) else null;
+                const coda_fb = if (fmt == .split_bundle) readAdapterConfigSha(allocator, io, sub, "coda", &coda_buf) else null;
+                // An unreadable manifest of one format leaves the other to answer.
+                if (manifestIdentityFromJson(allocator, fmt, raw, core_fb, coda_fb, catalog_hint)) |found| break :blk found;
+            } else |_| {}
+        }
         return null;
     };
 
@@ -894,9 +927,33 @@ pub fn parseRepoCommitHeader(headers: []const u8) ?[]const u8 {
     return null;
 }
 
+/// Whether every entry of `<root>/loop/` is macOS metadata (`.DS_Store`, `._*`) or a name an official adapter installs
+/// (its files' top-level names, a manifest, the meta sidecar): what a fresh install may replace.
+fn holdsOnlyAdapterFiles(io: std.Io, root: std.Io.Dir) bool {
+    var dir = root.openDir(io, baked_subdir, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch return false) |e| {
+        if (!isAdapterFileName(e.name)) return false;
+    }
+    return true;
+}
+
+fn isAdapterFileName(name: []const u8) bool {
+    if (std.mem.eql(u8, name, ".DS_Store") or std.mem.startsWith(u8, name, "._")) return true;
+    if (std.mem.eql(u8, name, meta_filename)) return true;
+    for (baked_manifests) |m| if (std.mem.eql(u8, name, m)) return true;
+    for (official_catalog) |*entry| for (entry.files) |f| {
+        const top = if (std.mem.indexOfScalar(u8, f.local_path, '/')) |i| f.local_path[0..i] else f.local_path;
+        if (std.mem.eql(u8, name, top)) return true;
+    };
+    return false;
+}
+
 /// Atomically installs a verified `<model_dir>/.loop-download-tmp` into `<model_dir>/loop`.
 /// - When `allow_replace == false` (fresh install): renames `.loop-download-tmp` -> `loop`,
 ///   cleaning up `.loop-download-tmp` on any failure (and succeeding idempotently if `loop` appeared concurrently).
+///   A `loop` that holds no valid adapter and only adapter files or macOS metadata is replaced as an update is.
 /// - When `allow_replace == true` (update): performs a rollback-safe swap:
 ///   `loop` -> `.loop-prev`, `.loop-download-tmp` -> `loop`, then removes `.loop-prev`.
 ///   If installing `.loop-download-tmp` -> `loop` fails, `.loop-prev` is restored back to `loop`.
@@ -907,14 +964,15 @@ pub fn installStagedDir(io: std.Io, model_dir: []const u8, allow_replace: bool) 
     errdefer root.deleteTree(io, staged_subdir) catch {};
 
     if (!allow_replace) {
-        root.rename(staged_subdir, root, baked_subdir, io) catch |err| {
+        if (root.rename(staged_subdir, root, baked_subdir, io)) |_| return else |err| {
             if (hasBakedAdapter(io, model_dir)) {
                 root.deleteTree(io, staged_subdir) catch {};
                 return;
             }
-            return err;
-        };
-        return;
+            // A `loop/` with no adapter in it (only `.DS_Store`, or a corrupt manifest beside adapter files) is replaced
+            // below; one holding anything else is the person's, and is left alone.
+            if (err != error.DirNotEmpty or !holdsOnlyAdapterFiles(io, root)) return err;
+        }
     }
 
     // Rollback-safe replacement of an existing `<model_dir>/loop`.
@@ -1428,4 +1486,73 @@ test "loop spec: fingerprint and version extraction detect older manual /loop in
     const hdrs = "HTTP/1.1 302 Found\r\nX-Repo-Commit: aaaaaaa\r\n\r\nHTTP/2 200\r\ncontent-type: application/json\r\nx-repo-commit: d5e365f06811171207f852a415678db3db4d2b28\r\n\r\n";
     try testing.expectEqualStrings("d5e365f06811171207f852a415678db3db4d2b28", parseRepoCommitHeader(hdrs).?);
     try testing.expect(parseRepoCommitHeader("HTTP/2 200\r\nx-repo-commit: not-hex!\r\n") == null);
+}
+
+test "loop spec: an empty, unparseable or adapter-less loop folder never wedges install, and the catalog's format is read first" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const loop_dir = try std.fs.path.join(a, &.{ root, baked_subdir });
+    defer a.free(loop_dir);
+    const sha = "abababababababababababababababababababababababababababababababab";
+    const valid = "{\"sha256\":\"" ++ sha ++ "\"}";
+
+    // (a) A 0-byte, unparseable or non-object manifest is no adapter.
+    try tmp.dir.createDirPath(io, baked_subdir);
+    for ([_][]const u8{ "", "  \n", "not json{", "{\"sha256\":", "[1]" }) |body| {
+        try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.json", .data = body });
+        try testing.expect(!hasBakedAdapter(io, root));
+        try testing.expect(findManifest(io, loop_dir) == null);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.json", .data = "{}" });
+    try testing.expect(hasBakedAdapter(io, root));
+
+    // (b) A fresh install replaces a `loop/` holding no adapter (only macOS metadata) instead of failing DirNotEmpty;
+    // one holding a file no adapter installs is left alone.
+    try tmp.dir.deleteTree(io, baked_subdir);
+    try tmp.dir.createDirPath(io, baked_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/.DS_Store", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/notes.txt", .data = "mine" });
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
+    try testing.expectError(error.DirNotEmpty, installStagedDir(io, root, false));
+    _ = try tmp.dir.statFile(io, baked_subdir ++ "/notes.txt", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try tmp.dir.deleteFile(io, baked_subdir ++ "/notes.txt");
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
+    try installStagedDir(io, root, false);
+    try testing.expect(hasBakedAdapter(io, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, baked_subdir ++ "/.DS_Store", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, prev_subdir, .{}));
+    // A fresh install over an installed adapter keeps it and drops the staged copy.
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" ++ "\"}" });
+    try installStagedDir(io, root, false);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+
+    // (c) A stray `loop.json` beside the single-bundle manifest does not shadow it for a single-bundle catalog entry.
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = "{}" });
+    const entry: CatalogEntry = .{
+        .model_types = &.{"single_arch"},
+        .num_hidden_layers = 4,
+        .hidden_size = 64,
+        .repo = "org/adapter",
+        .approx_bytes = 1,
+        .format = .single_bundle,
+        .manifest_format = "single_v1",
+        .manifest_remote_path = "loop_adapter_mlx.json",
+        .version = "v1",
+        .fingerprint = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef".*,
+        .files = &.{},
+    };
+    const info = readInstalledInfo(a, io, root, &entry) orelse return error.TestExpectedInstalledInfo;
+    try testing.expectEqualStrings(sha, &info.fingerprint);
+    // With no catalog hint, the unreadable stray `loop.json` leaves the single-bundle manifest to answer.
+    const unhinted = readInstalledInfo(a, io, root, null) orelse return error.TestExpectedInstalledInfo;
+    try testing.expectEqualStrings(sha, &unhinted.fingerprint);
 }

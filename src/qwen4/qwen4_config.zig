@@ -1173,3 +1173,31 @@ test "qwen4 resident BF16 loader remaps keys, splits trunk+MTP experts, folds no
     try mlx.check(mlx.mlx_array_eval(conv_qnorm));
     try t.expectEqual(@as(u16, 0x3f80), std.mem.readInt(u16, mlx.mlx_array_data_uint8(conv_qnorm).?[0..2], .little));
 }
+
+test "parseConfigFromJsonFor: a yarn_factor over a pack with a pinned mscale recomputes it for the new factor" {
+    const a = testing.allocator;
+    const pinned = try std.mem.replaceOwned(u8, a, QWEN4_YARN, "\"factor\": 4.0,", "\"factor\": 4.0, \"attention_factor\": 1.138629, \"attn_factor\": 0.5,");
+    defer a.free(pinned);
+    // The pack's own factor keeps its pinned value.
+    const own = try model_parse.parseConfigFromJsonFor(a, pinned, null);
+    try testing.expectApproxEqAbs(@as(f32, 1.138629), own.yarn_attention_factor, 1e-6);
+    // yarn_factor 2 computes 0.1·ln(2)+1, not the stale x4 value.
+    const two = try model_parse.parseConfigFromJsonFor(a, pinned, 2);
+    try testing.expect(two.rope_yarn);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), two.yarn_factor, 1e-9);
+    try testing.expectApproxEqAbs(@as(f32, 1.0693147), two.yarn_attention_factor, 1e-6);
+    try testing.expectEqual(@as(u32, 524_288), two.max_position_embeddings);
+    // Back at x4 through the setting, the mscale is HF's computed one for x4.
+    const four = try model_parse.parseConfigFromJsonFor(a, pinned, 4);
+    try testing.expectApproxEqAbs(@as(f32, 1.138629436111989), four.yarn_attention_factor, 1e-6);
+}
+
+test "qwen4 text-only config types resolve to qwen4 for stub facts, Cooler and loop support" {
+    const flags = @import("../arch/flags.zig");
+    for ([_][]const u8{ "qwen4_moe_text", "qwen4_exp_text" }) |t| {
+        try testing.expect(arch_config.factsOfType(t) != null);
+        try testing.expect(flags.archDeclaresLoop(t));
+        const cfg: ModelConfig = .{ .model_type = t };
+        try testing.expect(arch_config.isOf(&cfg, "qwen4"));
+    }
+}

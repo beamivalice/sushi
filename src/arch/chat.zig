@@ -13,9 +13,19 @@ fn faceOf(comptime tag: registry.Tag) type {
     return registry.Chat(tag);
 }
 
+/// The arch that serves `model_type`, or whose chat face lists it among its `config_types` (a text-only twin the
+/// config parse reads as that arch, as a stub's config.json may declare it).
+fn tagOfType(model_type: []const u8) ?registry.Tag {
+    if (registry.ofModelType(model_type)) |t| return t;
+    inline for (comptime std.meta.tags(registry.Tag)) |t| {
+        if (@hasDecl(faceOf(t), "config_types")) for (faceOf(t).config_types) |c| if (std.mem.eql(u8, c, model_type)) return t;
+    }
+    return null;
+}
+
 /// The effort offer of the arch that claims `model_type`; null for an arch with none.
 pub fn effortOffer(model_type: []const u8) ?*const effort.Offer {
-    const tag = registry.ofModelType(model_type) orelse return null;
+    const tag = tagOfType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| {
             if (@hasDecl(faceOf(t), "model_efforts")) {
@@ -74,7 +84,7 @@ pub fn Fixtures(comptime name: []const u8) type {
 
 /// The 400 body for thinking off on an arch whose template has no off switch; null where the arch can think off.
 pub fn thinkOffRefusal(model_type: []const u8) ?[]const u8 {
-    const tag = registry.ofModelType(model_type) orelse return null;
+    const tag = tagOfType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(faceOf(t), "think_off_refusal")) faceOf(t).think_off_refusal else null,
     }
@@ -83,7 +93,7 @@ pub fn thinkOffRefusal(model_type: []const u8) ?[]const u8 {
 /// The role `model_type`'s template renders a standing reminder under, when its chat face declares one
 /// (`reminder_role`); null where the arch has no such turn, and the render refuses the role by name.
 pub fn reminderRole(model_type: []const u8) ?[]const u8 {
-    const tag = registry.ofModelType(model_type) orelse return null;
+    const tag = tagOfType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(faceOf(t), "reminder_role")) faceOf(t).reminder_role else null,
     }
@@ -97,7 +107,7 @@ pub const task_names = [_][]const u8{ "action", "query", "authority", "domain", 
 /// The `task` names `model_type`'s template renders, when its chat face declares them (`tasks`); null where the arch
 /// has no such field, and the render refuses it by name.
 pub fn taskNames(model_type: []const u8) ?[]const []const u8 {
-    const tag = registry.ofModelType(model_type) orelse return null;
+    const tag = tagOfType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(faceOf(t), "tasks")) &faceOf(t).tasks else null,
     }
@@ -108,7 +118,7 @@ pub fn taskNames(model_type: []const u8) ?[]const []const u8 {
 /// The caller frees it.
 pub fn lateSystemTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
     if (!editsLateSystem(model_type)) return null;
-    const tag = registry.ofModelType(model_type) orelse return null;
+    const tag = tagOfType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(faceOf(t), "lateSystemTemplate")) faceOf(t).lateSystemTemplate(allocator, tpl) else null,
     }
@@ -117,7 +127,7 @@ pub fn lateSystemTemplate(model_type: []const u8, allocator: std.mem.Allocator, 
 /// The template with video content parts emitting the arch's visual placeholder, when `model_type`'s chat face
 /// declares `videoTemplate`; null leaves the template unmodified. Caller frees.
 pub fn videoTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
-    const tag = registry.ofModelType(model_type) orelse return null;
+    const tag = tagOfType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(faceOf(t), "videoTemplate")) faceOf(t).videoTemplate(allocator, tpl) else null,
     }
@@ -125,7 +135,7 @@ pub fn videoTemplate(model_type: []const u8, allocator: std.mem.Allocator, tpl: 
 
 /// Whether `model_type`'s chat face edits its template so a late system turn renders in place.
 pub fn editsLateSystem(model_type: []const u8) bool {
-    const tag = registry.ofModelType(model_type) orelse return false;
+    const tag = tagOfType(model_type) orelse return false;
     switch (tag) {
         inline else => |t| {
             if (@hasDecl(faceOf(t), "editsLateSystemFor")) return faceOf(t).editsLateSystemFor(model_type);
@@ -138,7 +148,7 @@ pub fn editsLateSystem(model_type: []const u8) bool {
 /// (`orderMessages`), in place; no other arch's messages move. A request is ordered once, before its render and
 /// before its media are collected, so both read one order.
 pub fn orderMessages(model_type: []const u8, messages: anytype) void {
-    const tag = registry.ofModelType(model_type) orelse return;
+    const tag = tagOfType(model_type) orelse return;
     switch (tag) {
         inline else => |t| if (@hasDecl(faceOf(t), "orderMessages")) faceOf(t).orderMessages(messages),
     }
@@ -151,7 +161,7 @@ pub fn modelTypeOf(comptime name: []const u8) ?[]const u8 {
 }
 
 pub fn pinOf(model_type: []const u8) ?Pin {
-    const tag = registry.ofModelType(model_type) orelse return null;
+    const tag = tagOfType(model_type) orelse return null;
     switch (tag) {
         inline else => |t| return if (@hasDecl(faceOf(t), "pin")) faceOf(t).pin else null,
     }

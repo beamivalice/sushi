@@ -2533,13 +2533,13 @@ test "yarn_factor: an arch whose RoPE does not read YaRN parses as if unset; --c
 test "yarnOverrideDoc: the overlay nests under text_config only where the config does, resets to default for 1, and refuses unknown windows or 0" {
     const nested = try yarnOverrideDoc(testing.allocator, "{\"text_config\":{\"max_position_embeddings\":1000}}", 4);
     defer testing.allocator.free(nested);
-    try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":4000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":1000}}}", nested);
+    try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":4000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":1000,\"attention_factor\":null,\"attn_factor\":null}}}", nested);
     const nested_native = try yarnOverrideDoc(testing.allocator, "{\"text_config\":{\"max_position_embeddings\":1048576,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":262144}}}", 1);
     defer testing.allocator.free(nested_native);
     try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":262144,\"rope_parameters\":{\"rope_type\":\"default\"}}}", nested_native);
     const flat = try yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 2);
     defer testing.allocator.free(flat);
-    try testing.expectEqualStrings("{\"max_position_embeddings\":2000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0,\"original_max_position_embeddings\":1000}}", flat);
+    try testing.expectEqualStrings("{\"max_position_embeddings\":2000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0,\"original_max_position_embeddings\":1000,\"attention_factor\":null,\"attn_factor\":null}}", flat);
     const flat_native = try yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 1);
     defer testing.allocator.free(flat_native);
     try testing.expectEqualStrings("{\"max_position_embeddings\":1000,\"rope_parameters\":{\"rope_type\":\"default\"}}", flat_native);

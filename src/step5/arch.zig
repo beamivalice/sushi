@@ -62,7 +62,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
 pub const cooler: arch_config.Cooler = .{ .opt_out = null };
 pub const cooler_contract = @import("step5_contract.zig");
 
-pub const config_types = [_][]const u8{ "step5_vl", "step5" };
+pub const config_types = chat.config_types;
 pub const discovery_types = config_types;
 /// Step-5 checkpoints declare per-layer `rope_theta` as a JSON array (`step5_config.zig`).
 pub const per_layer_rope_theta: bool = true;

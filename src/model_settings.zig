@@ -873,10 +873,10 @@ pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: s
     if (ctx == 0 or window == 0 or ctx <= window) return null;
     const key = if (source == .flag) "--ctx-size" else "ctx_size";
     const prefix = if (source == .flag) "" else "[model-settings] ";
-    return (if (yarn) |n|
-        std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has with yarn_factor {d}; lower {s} or yarn_factor", .{ prefix, key, ctx, window, n, key })
-    else
-        std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has without yarn_factor; lower {s} or set yarn_factor", .{ prefix, key, ctx, window, key })) catch null;
+    const n = yarn orelse return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has without yarn_factor; lower {s} or set yarn_factor", .{ prefix, key, ctx, window, key }) catch null;
+    // yarn_factor 1 is the native window already: only a higher factor widens it.
+    const fix = if (n <= 1) "raise yarn_factor" else "yarn_factor";
+    return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has with yarn_factor {d}; lower {s} or {s}", .{ prefix, key, ctx, window, n, key, fix }) catch null;
 }
 
 fn isLoopKey(key: []const u8) bool {
@@ -990,17 +990,15 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         const v = e.value orelse continue;
         const lim = limit(e.key, fit);
         if (lim.disabled) return .{ .key = e.key, .why = lim.why };
-        if (isLoopKey(e.key)) if (fit.cooler_setting) |cs| {
-            if (stateOf(existing, edits, cs)) |cv| if (cv == .bool and !cv.bool) {
-                return .{ .key = e.key, .why = "Looped reasoning requires Sushi Cooler." };
-            };
-        };
         if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = "This model's cache cannot store that width." };
         if (isChunkBound(e.key) and v == .integer and !setting_source.isStaticChunkRung(@intCast(@max(v.integer, 0))))
             return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ setting_source.static_chunk_rungs_text ++ "." };
-        if (lim.max > 0 and v == .integer and v.integer > lim.max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, lim.max) };
+        // `max_tokens` is bounded by the window the save leaves (its `yarn_factor` applied), as `ctx_size` is.
+        const max = if (std.mem.eql(u8, e.key, "max_tokens")) windowUnder(fit, yarnOf(stateOf(existing, edits, "yarn_factor"))) else lim.max;
+        if (max > 0 and v == .integer and v.integer > max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, max) };
         for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
     }
+    if (loopWithoutCooler(fit, existing, edits)) |r| return r;
     if (bothBudgetsSet(existing, edits)) |r| return r;
     if (chunkMinAboveMax(existing, edits, buf)) |r| return r;
     if (chunkMinAboveCeiling(fit, existing, edits, buf)) |r| return r;
@@ -1009,6 +1007,27 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
     if (flagAboveWindow(fit, existing, edits, buf)) |r| return r;
     if (ctxAboveKvTokens(existing, edits, buf)) |r| return r;
     return ctxAboveWindow(fit, existing, edits, buf);
+}
+
+/// A save that leaves looped reasoning on with this arch's Sushi Cooler off, judged on the merged post-edit state: `loop:
+/// true` with the Cooler setting false, or a loop knob the save sets while `loop` is not false. Turning both off, or both
+/// on, is allowed; a save that touches neither the Cooler setting nor a loop key judges nothing.
+fn loopWithoutCooler(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit) ?Refusal {
+    const cs = fit.cooler_setting orelse return null;
+    var touches_cooler = false;
+    var loop_edit: ?[]const u8 = null;
+    for (edits) |e| {
+        if (std.mem.eql(u8, e.key, cs)) touches_cooler = true;
+        if (loop_edit == null and isLoopKey(e.key) and e.value != null) loop_edit = e.key;
+    }
+    if (!touches_cooler and loop_edit == null) return null;
+    const cv = stateOf(existing, edits, cs) orelse return null;
+    if (cv != .bool or cv.bool) return null;
+    const lv = stateOf(existing, edits, "loop");
+    const loop_on = if (lv) |l| l == .bool and l.bool else false;
+    const loop_off = if (lv) |l| l == .bool and !l.bool else false;
+    if (loop_off or (!loop_on and loop_edit == null)) return null;
+    return .{ .key = loop_edit orelse cs, .why = "Looped reasoning requires Sushi Cooler." };
 }
 
 /// A save that leaves both `memory_budget_gb` and `ssd_budget_gb` set on the same model.
@@ -2088,7 +2107,7 @@ test "model_settings: a save that leaves ctx_size above the window the model wou
     yarn_pack_flag.ctx_flag = 524288;
     const flag_native = refuseEdits(yarn_pack_flag, bare, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf).?;
     try t.expectEqualStrings("yarn_factor", flag_native.key);
-    try t.expectEqualStrings("--ctx-size 524288 is above the 262144-token window this model has with yarn_factor 1; lower --ctx-size or yarn_factor", flag_native.why);
+    try t.expectEqualStrings("--ctx-size 524288 is above the 262144-token window this model has with yarn_factor 1; lower --ctx-size or raise yarn_factor", flag_native.why);
 }
 
 test "a hand-edited value the loader ignores gets one warning naming the model, the key, the value and what it takes" {
@@ -2538,4 +2557,75 @@ test "M-09: model_settings load and writeSectionsLocked handle empty or relative
     var tmp_name_buf: [64]u8 = undefined;
     const cwd_tmp = try std.fmt.bufPrint(&tmp_name_buf, ".tmp{d}", .{std.c.getpid()});
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(t.io, cwd_tmp, .{}));
+}
+
+test "model_settings: Cooler and loop edits are judged on the merged post-edit state, symmetrically" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const obj = struct {
+        fn of(a: std.mem.Allocator, body: []const u8) std.json.ObjectMap {
+            return (std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch unreachable).object;
+        }
+    }.of;
+    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true, .cooler_setting = "qwen_cooler" };
+    var buf: [192]u8 = undefined;
+
+    // Turning both off at once is allowed, over a file that has both on or loop on.
+    const both_off = [_]Edit{ .{ .key = "qwen_cooler", .value = .{ .bool = false } }, .{ .key = "loop", .value = .{ .bool = false } } };
+    try t.expect(refuseEdits(ready, null, &both_off, &buf) == null);
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":true}"), &both_off, &buf) == null);
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":true,\"loop_depth\":3}"), &both_off, &buf) == null);
+
+    // Turning both on at once over a file with the Cooler off is allowed.
+    const both_on = [_]Edit{ .{ .key = "qwen_cooler", .value = .{ .bool = true } }, .{ .key = "loop", .value = .{ .bool = true } } };
+    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false}"), &both_on, &buf) == null);
+
+    // Turning the Cooler off while the file keeps loop on is refused, naming the Cooler setting.
+    const cooler_off = [_]Edit{.{ .key = "qwen_cooler", .value = .{ .bool = false } }};
+    const kept = refuseEdits(ready, obj(arena, "{\"loop\":true}"), &cooler_off, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("qwen_cooler", kept.key);
+    try t.expectEqualStrings("Looped reasoning requires Sushi Cooler.", kept.why);
+    // ... but allowed with loop off or unset in the file.
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":false,\"loop_depth\":3}"), &cooler_off, &buf) == null);
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop_depth\":3}"), &cooler_off, &buf) == null);
+
+    // A loop knob set while loop is off stays allowed with the Cooler off; loop on is refused.
+    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false,\"loop\":false}"), &.{.{ .key = "loop_depth", .value = .{ .integer = 2 } }}, &buf) == null);
+    const loop_on = refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false}"), &.{.{ .key = "loop", .value = .{ .bool = true } }}, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("loop", loop_on.key);
+    // An unrelated edit does not judge a contradictory file it does not touch.
+    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false,\"loop\":true}"), &.{.{ .key = "max_tokens", .value = .{ .integer = 8 } }}, &buf) == null);
+}
+
+test "model_settings: max_tokens is bounded by the window the saved yarn_factor leaves" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const obj = struct {
+        fn of(a: std.mem.Allocator, body: []const u8) std.json.ObjectMap {
+            return (std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch unreachable).object;
+        }
+    }.of;
+    // A pack that ships YaRN x4: native 262144, default 1048576.
+    const pack: Fit = .{ .arch = "yarn_arch", .streams_experts = false, .has_vision = false, .reads_yarn = true, .context_cap = 1048576, .window_native = 262144, .window_default = 1048576 };
+    var buf: [192]u8 = undefined;
+    const big = Edit{ .key = "max_tokens", .value = .{ .integer = 500000 } };
+    const native = obj(arena, "{\"yarn_factor\":\"1\"}");
+    const r = refuseEdits(pack, native, &.{big}, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("max_tokens", r.key);
+    try t.expectEqualStrings("This model's context window is 262144 tokens.", r.why);
+    try t.expect(refuseEdits(pack, null, &.{ .{ .key = "yarn_factor", .value = .{ .string = "1" } }, big }, &buf) != null);
+    // Clearing yarn_factor back to the pack's x4 window admits it.
+    try t.expect(refuseEdits(pack, native, &.{ .{ .key = "yarn_factor", .value = null }, big }, &buf) == null);
+    try t.expect(refuseEdits(pack, null, &.{big}, &buf) == null);
+    try t.expect(refuseEdits(pack, native, &.{.{ .key = "max_tokens", .value = .{ .integer = 262144 } }}, &buf) == null);
+
+    // yarn_factor 1 is already native: the window line never says to lower it.
+    var line_buf: [256]u8 = undefined;
+    const line = ctxAboveWindowLine(&line_buf, 300000, 262144, 1, .model_settings).?;
+    try t.expect(std.mem.indexOf(u8, line, "or yarn_factor") == null);
+    try t.expect(std.mem.endsWith(u8, line, "lower ctx_size or raise yarn_factor"));
 }

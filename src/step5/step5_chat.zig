@@ -4,6 +4,8 @@ const eff = @import("../effort.zig");
 const arch_chat = @import("../arch/chat.zig");
 
 pub const model_types = [_][]const u8{"step5_vl"};
+/// The served type and the text-only spelling the config parse reads as the same arch.
+pub const config_types = [_][]const u8{ "step5_vl", "step5" };
 
 pub const fixtures = @import("step5_fixtures.zig");
 

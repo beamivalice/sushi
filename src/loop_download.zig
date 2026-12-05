@@ -985,6 +985,8 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
         }
     }
 
+    // `/v1/settings` saves under the registry's own path; a symlinked folder canonicalizes to another key.
+    const raw_path = model_path;
     var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
     const canon_path = canonicalizeDirInto(io, model_path, &canon_buf);
     if (!std.mem.eql(u8, canon_path, model_path)) {
@@ -1002,7 +1004,7 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
         const spath = registry.settings_path orelse model_settings.defaultPath(&spath_buf);
         var sfile = model_settings.load(arena, io, spath);
         defer sfile.deinit();
-        const probe = models_api.stubProbeConfig(effective_arch, &sm, sfile.lookup(model_path));
+        const probe = models_api.stubProbeConfig(effective_arch, &sm, savedOverride(&sfile, raw_path, model_path));
         supported = arch_flags.supportsLoop(&probe);
         num_layers = sm.num_hidden_layers;
         hidden_size = sm.hidden_size;
@@ -1015,6 +1017,14 @@ fn resolveModelForLoop(arena: Allocator, io: std.Io, registry: *ModelRegistry, m
         .num_layers = num_layers,
         .hidden_size = hidden_size,
     };
+}
+
+/// A model's saved settings: under the path the registry knows it by (the key `/v1/settings` saves under), else under
+/// its canonical path, so a symlinked model folder keeps its `*_cooler: false` opt-out.
+fn savedOverride(sfile: *const model_settings.Settings, raw_path: []const u8, canon_path: []const u8) model_settings.Override {
+    const o = sfile.lookup(raw_path);
+    if (!o.isEmpty() or std.mem.eql(u8, raw_path, canon_path)) return o;
+    return sfile.lookup(canon_path);
 }
 
 /// `POST /v1/models/loop/download {"model":"<id>"[, "update":true]}`: starts an atomic, SHA-256-verified
@@ -1529,4 +1539,68 @@ test "loop_download: end-to-end loopback download, SHA-256 failure cleanup, .sus
     stop();
     try testing.expectError(error.ShuttingDown, checkOneUpstreamSync(io, idx));
     start();
+}
+
+test "loop_download: a Cooler opt-out saved under a symlinked model folder path is still read" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.symLink(io, "real", "link", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const link_path = try std.fmt.allocPrint(a, "{s}/link", .{root});
+    var canon_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canon = canonicalizeDirInto(io, link_path, &canon_buf);
+    try testing.expect(!std.mem.eql(u8, canon, link_path));
+
+    // Saved under the symlink path, as `/v1/settings` keys it by the registry's path.
+    const by_link = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"qwen_cooler\":false}}}}", .{link_path});
+    var sfile = try model_settings.parse(testing.allocator, by_link);
+    defer sfile.deinit();
+    try testing.expect(sfile.lookup(canon).qwen_cooler == null);
+    try testing.expectEqual(@as(?bool, false), savedOverride(&sfile, link_path, canon).qwen_cooler);
+
+    // Saved under the canonical path, it is found as well.
+    const by_canon = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"ds41_cooler\":false}}}}", .{canon});
+    var cfile = try model_settings.parse(testing.allocator, by_canon);
+    defer cfile.deinit();
+    try testing.expectEqual(@as(?bool, false), savedOverride(&cfile, link_path, canon).ds41_cooler);
+}
+
+test "loop_download: an empty /loop manifest reads as not installed, and a stray manifest of the other format does not shadow the installed one" {
+    const entry = loop_spec.catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+    if (entry.format != .single_bundle) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    // A 0-byte manifest is no install: Download is offered again rather than answering already_installed.
+    try tmp.dir.createDirPath(io, "loop");
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "" });
+    try testing.expect(!loop_spec.hasBakedAdapter(io, dir));
+    var empty: models_api.LoopProps = .{ .supported = true, .baked_available = loop_spec.hasBakedAdapter(io, dir) };
+    populateLoopProps(a, io, &empty, "qwen4_moe", 40, 2048, dir, false);
+    try testing.expect(empty.installed_fingerprint.slice() == null);
+    try testing.expectEqual(loop_spec.DownloadState.idle, empty.download_state);
+
+    // A stray `loop.json` beside the catalog's own manifest leaves the installed fingerprint readable.
+    const sha = "abababababababababababababababababababababababababababababababab";
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ sha ++ "\",\"num_passes\":3}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{}" });
+    try testing.expect(loop_spec.hasBakedAdapter(io, dir));
+    var shadowed: models_api.LoopProps = .{ .supported = true, .baked_available = true };
+    populateLoopProps(a, io, &shadowed, "qwen4_moe", 40, 2048, dir, false);
+    try testing.expectEqualStrings(sha, shadowed.installed_fingerprint.slice().?);
+    try testing.expect(shadowed.update_available);
 }
