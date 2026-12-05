@@ -1283,6 +1283,17 @@ fn attnIn(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
     return .{ try ly.wq_a.apply(sc, h), try ly.wkv.apply(sc, h), none };
 }
 
+/// The attention input's projections in exact `.float32` (for `.trainer` LoRA): stacked `in_shared` in one
+/// BF16-in -> FP32-out launch at decode widths, or individual `applyF32Out` launches past `max_rows` / non-STQ.
+fn attnInF32(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
+    if (ly.in_shared) |sh| if (dim(h, 0) <= max_rows) {
+        var outs: [3]A = .{ none, none, none };
+        try w_mod.sharedApplyF32Out(sc, sh, ly.wq_a.stq.?.dec, h, outs[0..sh.count]);
+        return outs;
+    };
+    return .{ try ly.wq_a.applyF32Out(sc, h), try ly.wkv.applyF32Out(sc, h), none };
+}
+
 /// The q-normed `qr` through wq_b, with the layer's delta.
 fn qProj(sc: *Scope, ly: *const Layer, qr: A) !A {
     return w_mod.linLora(sc, &ly.wq_b, qr, if (ly.lora) |ll| ll.qb else null);
@@ -1310,21 +1321,72 @@ pub fn attnQuery(sc: *Scope, ctx: AttnCtx, ly: *const Layer, h: A, max_rows: usi
                 in[0] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base_in[0], mid_q, pq.b, pq.scale, pq.round, dt));
                 in[1] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base_in[1], mid_kv, pkv.b, pkv.scale, pkv.round, dt));
                 if (base_in[2].ctx != null) in[2] = try sc.share(base_in[2]);
+            } else if (ly.in_shared != null and dim(h, 0) <= max_rows) {
+                var bsc = sc.child();
+                defer bsc.deinit();
+                const base_in = try attnInF32(&bsc, ly, h, max_rows);
+                const b0 = if (pq.round == .trainer) base_in[0] else try bsc.astype(base_in[0], dt);
+                const b1 = if (pkv.round == .trainer) base_in[1] else try bsc.astype(base_in[1], dt);
+                in[0] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b0, mid_q, pq.b, pq.scale, pq.round, dt));
+                in[1] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b1, mid_kv, pkv.b, pkv.scale, pkv.round, dt));
+                if (base_in[2].ctx != null) in[2] = try sc.astype(base_in[2], dt);
             } else {
-                const hf = try msc.astype(h, .float32);
+                const need_hf = (pq.round == .trainer and ly.wq_a.stq == null) or (pkv.round == .trainer and ly.wkv.stq == null);
+                const hf = if (need_hf) try msc.astype(h, .float32) else none;
                 {
                     var bsc = sc.child();
                     defer bsc.deinit();
-                    const b0 = try ly.wq_a.apply(&bsc, if (pq.round == .trainer) hf else h);
+                    const b0 = if (pq.round == .trainer)
+                        (if (ly.wq_a.stq) |q| try q.applyF32Out(&bsc, h) else try ly.wq_a.apply(&bsc, hf))
+                    else
+                        try ly.wq_a.apply(&bsc, h);
                     in[0] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b0, mid_q, pq.b, pq.scale, pq.round, dt));
                 }
                 {
                     var bsc = sc.child();
                     defer bsc.deinit();
-                    const b1 = try ly.wkv.apply(&bsc, if (pkv.round == .trainer) hf else h);
+                    const b1 = if (pkv.round == .trainer)
+                        (if (ly.wkv.stq) |q| try q.applyF32Out(&bsc, h) else try ly.wkv.apply(&bsc, hf))
+                    else
+                        try ly.wkv.apply(&bsc, h);
                     in[1] = try sc.keep(try loop_ops.loraUpAddInto(sc.s, b1, mid_kv, pkv.b, pkv.scale, pkv.round, dt));
                 }
             }
+            in[0] = try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
+            return in;
+        }
+        const q_tr = if (ll.q) |p| (!p.zero and p.scale != 0.0 and p.round == .trainer) else false;
+        const kv_tr = if (ll.kv) |p| (!p.zero and p.scale != 0.0 and p.round == .trainer) else false;
+        if ((q_tr or kv_tr) and ly.in_shared != null and dim(h, 0) <= max_rows) {
+            const dt = mlx.mlx_array_dtype(h);
+            var bsc = sc.child();
+            defer bsc.deinit();
+            const base_in = try attnInF32(&bsc, ly, h, max_rows);
+            var in: [3]A = .{ none, none, none };
+            if (q_tr) {
+                var lp = ll.q.?;
+                lp.out_dtype = dt;
+                in[0] = try sc.keep(try loop_ops.loraAddInto(sc.s, base_in[0], h, lp));
+            } else {
+                in[0] = try w_mod.loraSite(sc, &ly.wq_a, h, try sc.astype(base_in[0], dt), ll.q);
+            }
+            if (kv_tr) {
+                var lp = ll.kv.?;
+                lp.out_dtype = dt;
+                in[1] = try sc.keep(try loop_ops.loraAddInto(sc.s, base_in[1], h, lp));
+            } else {
+                in[1] = try w_mod.loraSite(sc, &ly.wkv, h, try sc.astype(base_in[1], dt), ll.kv);
+            }
+            if (base_in[2].ctx != null) in[2] = try sc.astype(base_in[2], dt);
+            in[0] = try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
+            return in;
+        }
+        if (q_tr or kv_tr) {
+            var in: [3]A = .{
+                try w_mod.linLora(sc, &ly.wq_a, h, ll.q),
+                try w_mod.linLora(sc, &ly.wkv, h, ll.kv),
+                none,
+            };
             in[0] = try sc.rms(in[0], ly.q_norm, ctx.cfg.eps);
             return in;
         }
@@ -1475,6 +1537,11 @@ fn woaApply(sc: *Scope, ly: *const Layer, obg: A) !A {
     return sc.res(mlx.mlx_quantized_matmul(&ro, obg, ly.wo_a.w, ly.wo_a.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &ro);
 }
 
+fn woaApplyF32Out(sc: *Scope, ly: *const Layer, obg: A) !A {
+    if (ly.wo_a.stq) |q| return q.applyGroupedF32Out(sc, obg);
+    return woaApply(sc, ly, try sc.astype(obg, .float32));
+}
+
 /// `attnOut` from the heads as `[og, L, in]`, rotated and rounded. With `expand`, the last projection's finish may
 /// expand its rows into the request's streams (`done`), which then come back in place of the output.
 fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A, expand: ?*ExpandReq) !A {
@@ -1485,7 +1552,7 @@ fn attnOutGrouped(sc: *Scope, ctx: AttnCtx, li: usize, ly: *const Layer, obg: A,
             const dt = mlx.mlx_array_dtype(obg);
             var bsc = sc.child();
             defer bsc.deinit();
-            const base = try woaApply(&bsc, ly, if (p.round == .trainer) try bsc.astype(obg, .float32) else obg);
+            const base = if (p.round == .trainer) try woaApplyF32Out(&bsc, ly, obg) else try woaApply(&bsc, ly, obg);
             var lp = p;
             lp.out_dtype = dt;
             break :blk try sc.keep(try loop_ops.loraAddInto(sc.s, base, obg, lp));

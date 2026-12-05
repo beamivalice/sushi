@@ -1752,6 +1752,10 @@ pub fn settleLast(m: *Model, p: *Pass) !bool {
     var u = p.unresolved orelse return false;
     p.unresolved = null;
     defer u.deinit();
+    const bound_coda = bindTrailingCodaLora(m, u.li);
+    defer if (bound_coda) {
+        m.layers[u.li].lora = null;
+    };
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
     const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
@@ -1938,6 +1942,15 @@ pub fn setLora(m: *Model, first: usize, set: ?[]const w_mod.LayerLora, n: usize)
     for (first..first + n) |li| m.layers[li].lora = if (set) |s| &s[li - first] else null;
 }
 
+/// Temporarily restores coda LoRA on `li` when settling a trailing coda layer after `runLayers`/`runLayersRows`
+/// has returned and cleared layer LoRAs, so a cache miss on the last layer recomputes the adapted shared expert.
+pub fn bindTrailingCodaLora(m: *Model, li: usize) bool {
+    const lp = m.loop orelse return false;
+    if (li < lp.meta.core_end or !(lp.depth > 1 or lp.meta.control) or m.layers[li].lora != null) return false;
+    m.layers[li].lora = &lp.coda[li - lp.meta.core_end];
+    return true;
+}
+
 /// Swaps the core layers' window rings with pass `q`'s `extra_rings` slots (`q >= 1`); pair with `defer` swap-back.
 pub fn swapPassRings(st: *State, lp: *const Loop, q: usize) void {
     const cs: usize = lp.meta.core_start;
@@ -2113,8 +2126,9 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         if (q > 0) swapPassRings(p.st, lp, q);
         defer if (q > 0) swapPassRings(p.st, lp, q);
         for (cs..ce) |li| try passLayer(m, p, li);
-        // Settle the core's last layer before swapping pass `q`'s rings back so a miss rebuilds on pass `q`'s rings.
-        _ = try settleLast(m, p);
+        // Settle core's last layer before `entryApply` / `cd_ref` capture / `loopCdHidden`; skip on the final pass
+        // transitioning directly into coda with no LoopCD so coda layer `ce` overlaps route speculation cleanly.
+        if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= to) _ = try settleLast(m, p);
         if (cd_at) |at| if (at == q) {
             w_mod.freeHandle(&cd_ref);
             cd_ref = if (use_fixed)

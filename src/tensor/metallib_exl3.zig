@@ -1042,6 +1042,29 @@ test "exl3 PR 3A resolvers: rows_smat, BF16 counted (SB1..SB3), and pure-SIMD sh
     try testing.expect(resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
     try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
 
+    // 2b. Direct BF16-in -> unrounded F32-out counted (`OutT = .float32, X = .bfloat16, FIN = .float32, ROWS <= 4`)
+    //     resolves across all 3 arms (SMAT, NAX, SIMD) and rejects F32 X, BF16 FIN, or ROWS > 4.
+    const rows_ins_f32 = [_]RuntimeInput{
+        .{ .name = "x", .dtype = .float32 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "suh", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+    };
+    smat_args[1].value.dtype = .float32;
+    try testing.expect(resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &smat_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &smat_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_smat_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &smat_args, &r_cnt));
+    nax_cnt_args[1].value.dtype = .float32;
+    try testing.expect(resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &nax_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    nax_cnt_args[7].value.int = 5;
+    try testing.expect(!resolve("sushi_exl3_rows_nax_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &nax_cnt_args, &r_cnt));
+    simd_cnt_args[1].value.dtype = .float32;
+    try testing.expect(resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins, &cnt_outs_bf, &simd_cnt_args, &r_cnt));
+    try testing.expect(!resolve("sushi_exl3_rows_thru_counted_spec1_w15_t37f72431", &rows_ins_f32, &cnt_outs_f32, &simd_cnt_args, &r_cnt));
+
     // 3. Pure-SIMD shared_trellis Part-B (`_tr_simd_`) resolves distinct non-NAX specs from NAX `_tr_`.
     const tr_ins = [_]RuntimeInput{
         .{ .name = "x", .dtype = .bfloat16 },
