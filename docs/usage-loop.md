@@ -1,6 +1,6 @@
 # Looped Reasoning on Apple Silicon (Qwen4-35B-A3B, DeepSeek-V4.1 & Qwen3.8)
 
-[Back to the README](../README.md) · [Qwen4-35B-A3B Looped Reasoning Benchmark Report](../blog/qwen4-35b-loop.md)
+[Back to the README](../README.md) · [Qwen4-35B-A3B Loop Report](../blog/qwen4-35b-loop.md) · [DeepSeek-V4.1 8-World Voxel Report](../blog/dsv41-8-world-voxel.md)
 
 Sushi adds **Cooler-native looped reasoning** and **LoopCD-Hidden** for **Qwen4-35B-A3B**, **DeepSeek-V4.1-Flash**, and **Qwen3.8-Flash-Next**. Instead of running every transformer layer once per token, a looped model re-runs a trained middle block of recurrent **core** layers for `T` passes (`T = 2`, `T = 3`, or up to `8`) using compact entry/cross-pass mixers and LoRA adapters — trading extra compute per token for deeper iterative reasoning without changing the base pack or touching stock `T = 1` behavior.
 
@@ -153,6 +153,6 @@ Input tokens
 
 ### Further reading
 
-- Benchmark deep dive: [Looped Reasoning on Qwen4-35B-A3B (128k LiveCodeBench v6, M1 Max & M5 Max)](../blog/qwen4-35b-loop.md)
+- Benchmark deep dives: [Looped Reasoning on Qwen4-35B-A3B (128k LiveCodeBench v6, M1 Max & M5 Max)](../blog/qwen4-35b-loop.md) · [DeepSeek-V4.1-Flash 2.7bpw on the 8-World Voxel Benchmark (Stock vs Loop `T = 3`, `ω = 0.15`)](../blog/dsv41-8-world-voxel.md)
 - Architecture internals: [DeepSeek-V4.1 arch](dsv41-arch.md) · [Qwen3.8 / Qwen4 looped reasoning](qwen4-arch.md#looped-reasoning)
 - Flag & Web UI specs: [CLI flags](flags.md#looped-reasoning) · [Web UI settings](server-webui.md)
