@@ -253,7 +253,7 @@ fn upToLastNewline(bytes: []u8) []u8 {
 }
 
 pub fn tokenizeText(allocator: std.mem.Allocator, tokenizer: *const tok.Tokenizer, text: []const u8) ![]u32 {
-    return tokenizer.encode(allocator, text);
+    return tokenizer.encodeRequest(allocator, text);
 }
 
 pub fn defaultWindows(

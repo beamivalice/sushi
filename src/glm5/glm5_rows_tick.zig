@@ -120,7 +120,7 @@ pub fn glmRowsUbench(alloc: std.mem.Allocator, target: *@import("glm5_forward.zi
     if (std.c.getenv("SUSHI_GLM_ROWS_UBENCH_TEXT")) |path| blk: {
         const text = std.Io.Dir.cwd().readFileAlloc(tio, std.mem.sliceTo(path, 0), alloc, .limited(64 << 20)) catch break :blk;
         defer alloc.free(text);
-        ids = tok.encode(alloc, text) catch break :blk;
+        ids = tok.encodeRequest(alloc, text) catch break :blk;
     }
     var it = std.mem.tokenizeScalar(u8, ctxs, ',');
     while (it.next()) |field| {
@@ -141,7 +141,7 @@ pub fn glmRoundUbench(alloc: std.mem.Allocator, target: *@import("glm5_forward.z
     if (std.c.getenv("SUSHI_GLM_ROUND_UBENCH_TEXT")) |path| blk: {
         const text = std.Io.Dir.cwd().readFileAlloc(tio, std.mem.sliceTo(path, 0), alloc, .limited(64 << 20)) catch break :blk;
         defer alloc.free(text);
-        ids = tok.encode(alloc, text) catch break :blk;
+        ids = tok.encodeRequest(alloc, text) catch break :blk;
     }
     var it = std.mem.tokenizeScalar(u8, ctxs, ',');
     while (it.next()) |field| {

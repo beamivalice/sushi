@@ -229,7 +229,7 @@ pub fn runPrefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, tok: ?*Tokenizer,
     if (opts.text_path) |path| if (tok) |tk| blk: {
         const text = std.Io.Dir.cwd().readFileAlloc(tio, path, alloc, .limited(64 << 20)) catch break :blk;
         defer alloc.free(text);
-        const enc = tk.encode(alloc, text) catch break :blk;
+        const enc = tk.encodeRequest(alloc, text) catch break :blk;
         defer alloc.free(enc);
         if (enc.len == 0) break :blk;
         for (ids, 0..) |*v, i| v.* = @intCast(enc[i % enc.len]);

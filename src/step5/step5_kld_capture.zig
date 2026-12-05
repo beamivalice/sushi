@@ -124,7 +124,7 @@ fn longestWindow(a: std.mem.Allocator, io: std.Io, opts: kld.Options, tok: ?*con
                 owned_tok = try tokenizer_mod.loadTokenizer(io, a, abs);
                 break :load &owned_tok.?;
             };
-            const ids = try tk.encode(a, p.text);
+            const ids = try tk.encodeRequest(a, p.text);
             defer a.free(ids);
             break :blk ids.len;
         };

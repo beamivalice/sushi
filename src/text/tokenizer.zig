@@ -256,9 +256,16 @@ pub const Tokenizer = struct {
         self.unicode_to_byte.deinit();
     }
 
-    /// Encode text to token IDs (no BOS/EOS added).
+    /// Encode engine/template text to token IDs (no BOS/EOS added). Recognises special-token spellings and
+    /// preserves raw bytes without NFC normalization; use `encodeRequest` for client/request text.
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
         return self.encodeSpans(allocator, .{ .bytes = text });
+    }
+
+    /// Encode client/request text to token IDs (no BOS/EOS added). Applies the tokenizer's declared NFC
+    /// normalizer (`nfc_input`) and treats special-token spellings in user text as literal text.
+    pub fn encodeRequest(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        return self.encodeSpans(allocator, .{ .bytes = text, .origin = .input });
     }
 
     fn freeLoadIndexes(self: *Tokenizer) void {
@@ -2920,4 +2927,38 @@ test "loadTokenizer falls back to tokenizer-compat/tokenizer.json when root toke
     const root_ids = try tok_root.encode(a, "ab");
     defer a.free(root_ids);
     try testing.expectEqualSlices(u32, &.{ 0, 1 }, root_ids);
+}
+
+test "Tokenizer.encodeRequest applies NFC normalization matching encodeSpans(.input) while encode keeps template specials" {
+    const a = testing.allocator;
+    const json =
+        \\{"normalizer":{"type":"NFC"},
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"e":0,"\u00c3":1,"\u00a9":2,"\u00c3\u00a9":3,"<|im_end|>":4},"merges":["\u00c3 \u00a9"]}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    try testing.expect(tok.nfc_input);
+
+    // Byte-level UTF-8 of NFD "e\u{0301}" (0x65, 0xCC, 0x81) normalizes under NFC to UTF-8 "é" (0xC3, 0xA9 -> token 3).
+    const nfd = "e\u{0301}";
+    const nfc_s = "\u{00e9}";
+    const req_nfd = try tok.encodeRequest(a, nfd);
+    defer a.free(req_nfd);
+    const req_nfc = try tok.encodeRequest(a, nfc_s);
+    defer a.free(req_nfc);
+    const span_nfd = try tok.encodeSpans(a, .{ .bytes = nfd, .origin = .input });
+    defer a.free(span_nfd);
+    try testing.expectEqualSlices(u32, &.{3}, req_nfc);
+    try testing.expectEqualSlices(u32, req_nfc, req_nfd);
+    try testing.expectEqualSlices(u32, span_nfd, req_nfd);
+
+    // Engine/template `encode` keeps special tokens intact while `encodeRequest` treats them as literal text.
+    const sp = try tok.encode(a, "<|im_end|>");
+    defer a.free(sp);
+    try testing.expectEqualSlices(u32, &.{4}, sp);
+    const req_sp = try tok.encodeRequest(a, "<|im_end|>");
+    defer a.free(req_sp);
+    try testing.expect(!std.mem.eql(u32, &.{4}, req_sp));
 }

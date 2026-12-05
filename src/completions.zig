@@ -179,7 +179,7 @@ pub fn handleCompletions(
     // Tokenize prompt directly (no chat template); token ids are taken as sent.
     var prompt_ids = switch (prompt) {
         .text => |s| blk: {
-            const piece = try tok.encode(allocator, s);
+            const piece = try tok.encodeRequest(allocator, s);
             defer allocator.free(piece);
             break :blk try withTextPromptBos(allocator, config, piece);
         },
