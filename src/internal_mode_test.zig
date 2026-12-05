@@ -356,6 +356,17 @@ test "the key file's trailing newline does not change the key" {
     try t.expectEqual(@as(u16, 200), r.mode().status);
 }
 
+test "internal health requires its own credential and reports quarantine" {
+    var r: Rig = .{};
+    r.wire();
+    const path = "/v1/internal/health";
+    try t.expectEqual(@as(u16, 401), r.call("GET", path, null, "").status);
+    try t.expectEqual(@as(u16, 200), r.call("GET", path, BEARER, "").status);
+    try t.expectEqual(@as(u16, 405), r.call("POST", path, BEARER, "").status);
+    r.ctl.m.quarantine(.teardown);
+    try t.expectEqual(@as(u16, 503), r.call("GET", path, BEARER, "").status);
+}
+
 test "routes: wrong method is 405, unknown path is 404" {
     var r: Rig = .{};
     r.wire();

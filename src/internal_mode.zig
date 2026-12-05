@@ -693,6 +693,12 @@ pub const InternalModeController = struct {
         if (!authorized(key, req.authorization)) return plain(buf, 401, "unauthorized");
         if (!isInternalPath(req.path)) return plain(buf, 404, "not found");
         const route = req.path[prefix.len..];
+        if (std.mem.eql(u8, route, "health")) {
+            if (!std.mem.eql(u8, req.method, "GET")) return plain(buf, 405, "method not allowed");
+            const h = self.health();
+            if (h == .ok) return .{ .status = 200, .body = "{\"ok\":true}" };
+            return plain(buf, 503, @tagName(h));
+        }
         if (std.mem.eql(u8, route, "mode")) {
             if (!std.mem.eql(u8, req.method, "GET")) return plain(buf, 405, "method not allowed");
             return self.render(buf, 200, "", null, self.snapshot());
