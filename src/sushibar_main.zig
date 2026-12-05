@@ -165,6 +165,7 @@ fn setPort(p: u16) void {
     poller.shared.pack_current.set("");
     poller.shared.pack_latest.set("");
     poller.shared.pack_repo.set("");
+    poller.shared.loop = null;
     poller.unlock();
     poller.storePort(p);
     invalidateOwnCache();
@@ -727,6 +728,7 @@ fn refresh() void {
         .latest = take(&pack_new_b, &sh.pack_latest),
         .repo = pack_repo,
     } else null;
+    const loop_info: ?logic.LoopInfo = if (fresh) sh.loop else null;
     var ln: usize = 0;
     for (sh.listings[0..sh.listing_n]) |l| {
         var known = l.known;
@@ -892,6 +894,7 @@ fn refresh() void {
         .sushi_found = g_sushi_found,
         .last_model = g_last_model.get(),
         .model = if (model.len > 0) model else if (loading_name.len > 0) loading_name else null,
+        .loop = loop_info,
         .pack_update = pack_update,
         .mem_mb = mem_mb,
         .bar_version = bar_version,
@@ -971,7 +974,7 @@ fn refresh() void {
             const piece = std.fmt.bufPrint(removable_buf[rn..], "{d},", .{e.port}) catch break;
             rn += piece.len;
         };
-        std.debug.print("sushibar: poll {d} readout=\"{s} status=\"{s}\" start={d} stop={d} server_pid={d} icon={s} ports=\"{s}\" version=\"{s}\" note=\"{s}\" problem={d} pill=\"{s}\" line1=\"{s}\" line2=\"{s}\" toggle=\"{s}\" field_invalid={d} pack=\"{s}\" packcopy=\"{s}\" button=\"{s}\" tip=\"{s}\" removable=\"{s}\" badge={d} models_link={d} last_model=\"{s}\" load=\"{s}\" load_on={d} why=\"{s}\" stats=\"{s}|{s}|{s}\" a11y=\"{s}\" lan={d}\n", .{
+        std.debug.print("sushibar: poll {d} readout=\"{s} status=\"{s}\" start={d} stop={d} server_pid={d} icon={s} ports=\"{s}\" version=\"{s}\" note=\"{s}\" problem={d} pill=\"{s}\" line1=\"{s}\" line2=\"{s}\" toggle=\"{s}\" field_invalid={d} pack=\"{s}\" packcopy=\"{s}\" button=\"{s}\" tip=\"{s}\" removable=\"{s}\" badge={d} models_link={d} last_model=\"{s}\" load=\"{s}\" load_on={d} why=\"{s}\" stats=\"{s}|{s}|{s}\" a11y=\"{s}\" lan={d}", .{
             tick_count,            readout_text,                          status,                                            @intFromBool(on.start),
             @intFromBool(on.stop), if (own) |e| e.pid else 0,             @tagName(bar_button.shownIcon().?),                ports_buf[0..pn],
             header.version,        note_shown,                            @intFromBool(note_problem and note_shown.len > 0), header.pill.label,
@@ -981,6 +984,7 @@ fn refresh() void {
             mb.label,              @intFromBool(mb.enabled),              mb.why,                                            header.stats[0].label,
             header.stats[1].label, header.stats[2].label,                 header.a11y,                                       @intFromBool(g_lan),
         });
+        std.debug.print(" loop=\"{s}\"\n", .{header.loop_line});
         if (tick_count >= test_polls) quit();
     }
 }
