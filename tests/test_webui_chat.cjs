@@ -1555,6 +1555,89 @@ test('R3W-08a/c: folderSentence("") does not throw and drawRead clamps barFill w
   await context.close(); await stub.close();
 });
 
+test('W1/W2: scrolled-up reader stays put during streaming (~50px above bottom) and when the reply finishes', async ({ browser }) => {
+  let stream;
+  let opened = new Promise((resolve) => { stream = resolve; });
+  const stub = await startStub({ chat: (req, res) => { head(res); stream(res); } });
+  const { page, context, errors } = await open(browser, stub);
+  const geometry = () => page.evaluate(() => {
+    const s = document.getElementById('chatScroll');
+    return { top: s.scrollTop, gap: s.scrollHeight - s.scrollTop - s.clientHeight, height: s.scrollHeight, client: s.clientHeight };
+  });
+  const pushLines = async (res, prefix, from, to) => {
+    for (let i = from; i < to; i++) delta(res, `${prefix} line ${i} with enough words to fill a full wrapped paragraph in the transcript.\n\n`);
+    const marker = `${prefix} line ${to - 1}`;
+    await page.waitForFunction((m) => document.getElementById('chatMessages')?.textContent.includes(m), marker);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+
+  // Turn 1: stream a tall reply while reader is scrolled ~50px above bottom (W2), then finish (W1).
+  await send(page, 'write a long essay');
+  const res1 = await opened;
+  await pushLines(res1, 'partA', 0, 28);
+  assert.ok((await geometry()).height > (await geometry()).client + 400, 'streaming reply overflows the scroller');
+  // Scroll up ~50 px above bottom (inside the old 120 px threshold, outside the 24 px pin).
+  const scrolledTop = await page.evaluate(() => {
+    const s = document.getElementById('chatScroll');
+    s.scrollTop = s.scrollHeight - s.clientHeight - 50;
+    return s.scrollTop;
+  });
+  assert.ok(scrolledTop > 100, `reader scrolled inside the streaming reply (top=${scrolledTop})`);
+  await pushLines(res1, 'partB', 0, 8);
+  const mid = await geometry();
+  assert.equal(mid.top, scrolledTop, 'W2: streaming chunks must not drag a reader ~50px above bottom back down');
+  assert.ok(mid.gap >= 50, `W2: gap grew instead of snapping to bottom (gap=${mid.gap})`);
+
+  // Finish the reply: finalize removes the streaming node before renderTranscript rebuilds it.
+  // Because the chat had only 1 short user message before this reply, removing the streaming node collapses
+  // scrollHeight below scrolledTop — W1 must capture the scroll state beforehand and keep scrolledTop.
+  finish(res1);
+  await idle(page);
+  const afterFinish = await geometry();
+  assert.equal(afterFinish.top, scrolledTop, 'W1: finishing a reply must not jump a scrolled-up reader to the bottom');
+  assert.ok(afterFinish.gap >= 50, `W1: reader stays scrolled up after rebuild (gap=${afterFinish.gap})`);
+
+  // Turn 2: a reader pinned at the bottom follows large chunks and stays at the bottom after finish.
+  opened = new Promise((resolve) => { stream = resolve; });
+  await page.evaluate(() => { const s = document.getElementById('chatScroll'); s.scrollTop = s.scrollHeight; });
+  await send(page, 'another long reply');
+  const res2 = await opened;
+  await pushLines(res2, 'partC', 0, 12);
+  assert.ok((await geometry()).gap < 24, 'W2: pinned reader follows a large multi-line chunk');
+  finish(res2);
+  await idle(page);
+  assert.ok((await geometry()).gap < 24, 'W1: pinned reader stays at bottom when reply finishes');
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('W5: mid-stream socket cut shows a page-owned sentence instead of raw browser network error', async ({ browser }) => {
+  const stub = await startStub({
+    chat: async (req, res) => {
+      head(res);
+      delta(res, 'Partial reply before drop.');
+      await sleep(120);
+      res.socket.destroy();
+    },
+  });
+  const { page, context, errors } = await open(browser, stub);
+  await send(page, 'hello');
+  await page.waitForSelector('.chat-error span');
+  await idle(page);
+  const state = await page.evaluate(() => ({
+    err: document.querySelector('.chat-error span')?.textContent ?? '',
+    content: document.querySelector('.msg.assistant .content')?.textContent ?? '',
+    retry: Boolean(document.querySelector('.chat-error .btn')),
+  }));
+  assert.match(state.err, /Lost connection to the sushi server.*Retry\./);
+  assert.doesNotMatch(state.err, /^network error$/i);
+  assert.doesNotMatch(state.err, /Failed to fetch|Load failed/i);
+  assert.match(state.content, /Partial reply before drop\./);
+  assert.equal(state.retry, true);
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) { console.log('Web UI chat: skipped (Playwright is not installed)'); return; }
