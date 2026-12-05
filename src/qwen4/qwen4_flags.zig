@@ -101,7 +101,7 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     const eff_ref = mt.effectiveCdRef(use.loop);
     return std.fmt.bufPrint(
         buf,
-        "[qwen4] loop: layers {d}..{d} run {d} pass(es) ({d} trained, mixers={d} {s}, s_hat={s}, cd={d:.3}/{s}/{s})",
+        "[qwen4] loop: layers {d}..{d} run {d} pass(es) ({d} trained, mixers={d} {s}, s_hat={s}{s}, cd={d:.3}/{s}/{s})",
         .{
             mt.core_start,
             mt.core_end - 1,
@@ -110,6 +110,7 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
             mt.mixer_layers_len,
             @tagName(mt.mixer_source),
             @tagName(mt.s_hat_mode),
+            if (mt.delta_rms_match) ", delta_rms_match" else "",
             eff_omega,
             @tagName(eff_ref),
             @tagName(mt.loop_cd_rms_mode),
