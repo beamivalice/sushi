@@ -2060,7 +2060,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "CTR", .kind = .fc_int },
         },
     },
-    // ── src/tensor/loop_ops.zig (6 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
+    // ── src/tensor/loop_ops.zig (7 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
     .{
         .name = "sushi_loop_proj",
         .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
@@ -2187,14 +2187,33 @@ const static_specs = [_]KernelSpec{
         },
     },
     .{
+        .name = "sushi_loop_up_proj_ss",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.UP_PROJ_SS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "hc_s", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "acc_out", .ty = fix(.float32) },
+            .{ .name = "part_ss", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "GROUPED_W", .kind = .fc_bool },
+            .{ .name = "TILE_M", .kind = .fc_int, .ints = &.{ 1, 4 } },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
         .name = "sushi_loop_up_mix_rms",
-        .header = if (custom.is_codegen) loop_ops.UP_MIX_RMS_HEADER else "",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
         .source = if (custom.is_codegen) loop_ops.UP_MIX_RMS_SOURCE else "",
         .inputs = &.{
             .{ .name = "base", .ty = par("T") },
             .{ .name = "aux", .ty = par("T") },
-            .{ .name = "mid", .ty = fix(.float32) },
-            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "acc", .ty = fix(.float32) },
+            .{ .name = "part_ss", .ty = fix(.float32) },
             .{ .name = "p0", .ty = fix(.float32) },
             .{ .name = "p1", .ty = fix(.float32) },
             .{ .name = "p2", .ty = fix(.float32) },
@@ -2205,10 +2224,7 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{.{ .name = "out", .ty = par("OT") }},
         .params = &.{
             .{ .name = "MODE", .kind = .fc_int, .ints = &.{ 0, 1 } },
-            .{ .name = "GROUPED_W", .kind = .fc_bool },
-            .{ .name = "CAP", .kind = .fc_int, .ints = &.{ 8, 16, 32 } },
             .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
-            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
         },
     },
