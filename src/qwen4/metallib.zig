@@ -658,6 +658,8 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NSGVAL", .kind = .fc_int, .ints = &.{ 4, 8 } },
             .{ .name = "USEH4VAL", .kind = .fc_int, .ints = &.{ 0, 1 } },
             .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
+            .{ .name = "SLABVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_SLAB_BLOCKS} },
+            .{ .name = "TSTRIDEVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_TILE_STRIDE} },
         },
         .fc_filter = qsaScoreFcFilter,
     },
