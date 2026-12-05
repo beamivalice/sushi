@@ -420,6 +420,9 @@ pub fn refreshUpstreamAll(io: std.Io) void {
     }
 }
 
+/// Retry failed automatic upstream checks after 5 minutes instead of suppressing them for 24 hours.
+const upstream_fail_ttl_ms: i64 = 5 * 60 * 1000;
+
 /// Resolves the latest known version/fingerprint for `entry` using Tier 1 (built-in catalog floor)
 /// overlaid by any cached Tier 2 live HF result. When `allow_auto_refresh` is true AND
 /// `pack_update.autoChecksOn()` is enabled (neither `--no-update-check` nor `pack_update_check: false`),
@@ -433,7 +436,8 @@ pub fn latestFor(io: std.Io, entry: *const loop_spec.CatalogEntry, allow_auto_re
     defer unlock();
     const c = &upstream_cache[idx];
     if (auto_on and !c.checking) {
-        const stale = c.checked_at_ms == 0 or (now - c.checked_at_ms) >= upstream_ttl_ms;
+        const ttl = if (c.last_ok) upstream_ttl_ms else upstream_fail_ttl_ms;
+        const stale = c.checked_at_ms == 0 or (now - c.checked_at_ms) >= ttl;
         if (stale) spawnUpstreamCheckLocked(io, idx);
     }
     if (c.has_remote) return LatestInfo.init(c.fingerprint, c.version(), true);

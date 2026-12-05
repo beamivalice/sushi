@@ -23,6 +23,7 @@ pub const launch_value_flags = [_][]const u8{
     "--expert-cache-bias", "--prefill-decode-share", "--max-concurrent",     "--model-dir",         "--max-resident-models",
     "--max-resident-mem",  "--gpu-warm-secs",        "--idle-evict-secs",    "--kv-quant",          "--memory-budget-gb",
     "--ssd-budget-gb",     "--ssd-prefetch",         "--loop-depth",         "--loopcd-omega",      "--loopcd-ref",
+    "--think",
 };
 
 pub fn isLaunchValueFlag(arg: []const u8) bool {
@@ -120,4 +121,11 @@ test "flag value: temperature is in [0, 2], top-p is in (0, 1], and top-k is in 
     try t.expectEqual(@as(?u32, null), parseTopK("1001"));
     try t.expectEqual(@as(?u32, null), parseTopK("2000"));
     try t.expectEqual(@as(?u32, null), parseTopK("-1"));
+}
+
+test "flag value: --think is listed in launch_value_flags" {
+    const t = std.testing;
+    try t.expect(isLaunchValueFlag("--think"));
+    try t.expect(isLaunchValueFlag("--loop-depth"));
+    try t.expect(!isLaunchValueFlag("--no-such-flag"));
 }

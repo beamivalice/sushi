@@ -985,7 +985,27 @@ fn writeAgentFile(allocator: std.mem.Allocator, io: std.Io, subdir: []const u8, 
     try io_util.makeDirPath(io, dir_path);
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
     defer dir.close(io);
-    try dir.writeFile(io, .{ .sub_path = name, .data = content });
+    const f = try dir.createFile(io, name, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    defer f.close(io);
+    try f.setPermissions(io, .fromMode(0o600));
+    try f.writeStreamingAll(io, content);
+}
+
+fn writePrivateLaunchScript(allocator: std.mem.Allocator, io: std.Io, kind: AgentKind, script: []const u8) ![]u8 {
+    const home = try io_util.requireHomeDir();
+    const dir_path = try std.fmt.allocPrint(allocator, "{s}/.sushi/{s}", .{ home, @tagName(kind) });
+    defer allocator.free(dir_path);
+    try io_util.makeDirPath(io, dir_path);
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+    defer dir.close(io);
+    const pid = std.c.getpid();
+    const name = try std.fmt.allocPrint(allocator, ".launch-{d}.sh", .{pid});
+    defer allocator.free(name);
+    const f = try dir.createFile(io, name, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    defer f.close(io);
+    try f.setPermissions(io, .fromMode(0o600));
+    try f.writeStreamingAll(io, script);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, name });
 }
 
 /// Write the agent's config files. opencode
@@ -1272,8 +1292,15 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     log.info("launching {s} with {s} ({d}K context) via {s}\n", .{
         @tagName(parsed.kind), chosen.id, chosen.budget.context / 1024, base_url,
     });
+    // Pass the launch script via a 0600 file rather than `-c <script>` argv so exported API keys never appear in `ps`,
+    // while keeping `stdin = .inherit` so interactive agents retain the controlling TTY.
+    const script_path = try writePrivateLaunchScript(allocator, io, parsed.kind, script);
+    defer {
+        std.Io.Dir.deleteFileAbsolute(io, script_path) catch {};
+        allocator.free(script_path);
+    }
     var child = std.process.spawn(io, .{
-        .argv = &.{ "/bin/zsh", "-l", "-c", script },
+        .argv = &.{ "/bin/zsh", "-l", script_path },
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
@@ -1281,7 +1308,11 @@ pub fn cmdLaunch(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         log.err("could not start /bin/zsh\n", .{});
         std.process.exit(1);
     };
-    const term = child.wait(io) catch std.process.exit(1);
+    const term = child.wait(io) catch {
+        std.Io.Dir.deleteFileAbsolute(io, script_path) catch {};
+        std.process.exit(1);
+    };
+    std.Io.Dir.deleteFileAbsolute(io, script_path) catch {};
     switch (term) {
         .exited => |code| std.process.exit(code),
         else => std.process.exit(1),
@@ -2259,4 +2290,69 @@ test "launch: fetchChatEntries sends Authorization Bearer key and surfaces 401 a
 
     // Wrong key returns error.Unauthorized so cmdLaunch tells the user to export SUSHI_API_KEY.
     try t.expectError(error.Unauthorized, fetchChatEntries(a, io, base_url, placeholder_key));
+}
+
+test "launch: agent configs and private launch scripts are written with 0600 permissions" {
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const home = home_buf[0..try tmp.dir.realPath(io, &home_buf)];
+
+    const c_env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const home_z = try a.dupeSentinel(u8, home, 0);
+    defer a.free(home_z);
+    const prev_home = std.c.getenv("HOME");
+    const prev_copy = if (prev_home) |p| try a.dupeSentinel(u8, std.mem.span(p), 0) else null;
+    defer {
+        if (prev_copy) |p| {
+            _ = c_env.setenv("HOME", p.ptr, 1);
+            a.free(p);
+        } else {
+            _ = c_env.unsetenv("HOME");
+        }
+    }
+    _ = c_env.setenv("HOME", home_z.ptr, 1);
+
+    const entries = [_]Entry{
+        .{ .id = "m1", .budget = .{ .context = 8192, .output = 4096 }, .vision = false, .loaded = true },
+    };
+    // Pre-create a world-readable grok config to ensure overwriting tightens permissions back to 0600.
+    try tmp.dir.createDirPath(io, ".sushi/grok");
+    {
+        const pre = try tmp.dir.createFile(io, ".sushi/grok/config.toml", .{ .truncate = true, .permissions = .fromMode(0o644) });
+        defer pre.close(io);
+        try pre.setPermissions(io, .fromMode(0o644));
+        try pre.writeStreamingAll(io, "stale");
+    }
+
+    try writeConfigs(a, io, .grok, "http://127.0.0.1:12345", "secret-key", "m1", entries[0].budget, &entries);
+    try writeConfigs(a, io, .hermes, "http://127.0.0.1:12345", "secret-key", "m1", entries[0].budget, &entries);
+    try writeConfigs(a, io, .pi, "http://127.0.0.1:12345", "secret-key", "m1", entries[0].budget, &entries);
+    try writeConfigs(a, io, .dsh, "http://127.0.0.1:12345", "secret-key", "m1", entries[0].budget, &entries);
+
+    for ([_][]const u8{
+        ".sushi/grok/config.toml",
+        ".sushi/hermes/.env",
+        ".sushi/hermes/config.yaml",
+        ".sushi/pi/models.json",
+        ".sushi/dsh/patch.yml",
+    }) |rel| {
+        const st = try tmp.dir.statFile(io, rel, .{});
+        try t.expectEqual(@as(u32, 0o600), st.permissions.toMode() & 0o777);
+    }
+
+    const script_path = try writePrivateLaunchScript(a, io, .claude, "export ANTHROPIC_AUTH_TOKEN='secret-key'\n");
+    defer {
+        std.Io.Dir.deleteFileAbsolute(io, script_path) catch {};
+        a.free(script_path);
+    }
+    const f = try std.Io.Dir.openFileAbsolute(io, script_path, .{});
+    defer f.close(io);
+    const st = try f.stat(io);
+    try t.expectEqual(@as(u32, 0o600), st.permissions.toMode() & 0o777);
 }
