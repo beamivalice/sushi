@@ -146,6 +146,20 @@ function makeServer(opts = {}) {
         if (!(root in state.folders)) return route.fulfill(json({ error: { message: 'no such folder' } }, 404));
         return route.fulfill(json({ root, parent: root.replace(/\/[^/]+$/, '') || '/', directories: state.folders[root], truncated: false }));
       }
+      case '/v1/models/loop/download': {
+        if (method !== 'POST') return route.fulfill(json({}, 405));
+        const m = state.models.find((x) => x.id === body?.model);
+        if (!m) return route.fulfill(json({ error: { message: 'Unknown model id' } }, 404));
+        if (state.onLoopDownload) return route.fulfill(json(state.onLoopDownload(m, body), 202));
+        if (m.loop) { m.loop.download_state = 'downloading'; m.loop.download_bytes_done = 0; m.loop.download_error = null; }
+        return route.fulfill(json({ ok: true, started: true, update: !!body?.update, state: 'downloading', repo: m.loop?.download_repo ?? null, bytes: m.loop?.download_bytes ?? 0 }, 202));
+      }
+      case '/v1/models/loop/check': {
+        if (method !== 'POST') return route.fulfill(json({}, 405));
+        const m = body?.model ? state.models.find((x) => x.id === body.model) : null;
+        if (state.onLoopCheck) return route.fulfill(json(state.onLoopCheck(m, body), 200));
+        return route.fulfill(json({ ok: true, checked: true, update_available: !!m?.loop?.update_available, latest_version: m?.loop?.latest_version ?? null }, 200));
+      }
       case '/metrics.json': case '/metrics': return route.fulfill(json({ error: { message: 'metrics off' } }, 503));
       default: return route.fulfill(json({}, 404));
     }
@@ -2331,18 +2345,23 @@ async function main() {
       assert.equal(await page.isDisabled(`${row('prefix_cache_mem_gb')} input`), true);
       assert.equal(await page.inputValue(`${row('prefix_cache_mem_gb')} input`), '4 GB');
     });
-    await scenario('Looped reasoning section stays hidden for unsupported arches and models without a baked adapter (compact and advanced)', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
+    await scenario('Looped reasoning section stays hidden for unsupported arches and shows inline download panel when supported without /loop', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
       s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
       s.state.models[0].limits = { loop: { disabled: true, why: 'This model does not support looped reasoning.' } };
-      s.state.models[2].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
     } }, async ({ page }) => {
       await page.waitForSelector(`${row('ctx_size')} input`);
       assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on unsupported arch even in advanced mode');
       assert.equal(await page.locator(row('loop')).count(), 0);
       await page.goto(`${ORIGIN}/models#Deep-C`);
-      await page.waitForSelector(`${row('ctx_size')} input`);
-      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on supported arch with no baked adapter and inactive');
-      assert.equal(await page.locator(row('loop')).count(), 0);
+      await page.waitForSelector('.grp[data-group="loop"] .loop-dl');
+      assert.equal(await page.locator(row('loop')).count(), 0, 'loop controls stay hidden until /loop is installed or active');
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /Looped-DeepSeek-V4\.1-Flash/);
+      assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
     });
     await scenario('Looped reasoning section appears when supported + baked/active, shows trained passes hint, and round-trips save and clear', { path: '/models#Qwen-A', setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
@@ -2407,25 +2426,152 @@ async function main() {
       assert.equal(await page.isDisabled(`${row('loop_cd_ref')} select`), true);
       assert.match(await page.textContent(`${row('loop')} .help`), /--loop at launch/);
     });
-    await scenario('unloading an active-only loop model hides Looped reasoning immediately and reloading refreshes props.settings.loop', { path: '/models#Qwen-A', setup: (s) => {
+    await scenario('unloading an active-only loop model replaces loop controls with the inline panel immediately and reloading refreshes props.settings.loop', { path: '/models#Qwen-A', setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
-      s.state.models[0].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default', download_repo: 'sliderforthewin/Looped-Qwen4-35B-A3B', download_bytes: 23_924_759, download_state: 'idle' };
       s.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 4, trained_passes: 4, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
     } }, async ({ page, server }) => {
       await page.waitForSelector('.grp[data-group="loop"]');
       assert.match(await page.textContent(`${row('loop_depth')} .hint`), /Trained for 4 passes/);
 
-      // Unload: stale A.props must be cleared so Looped reasoning disappears on the unloaded adapterless model.
+      // Unload: stale A.props must be cleared so loop controls disappear and the download panel renders.
       await page.click('.d-actions button:text-is("Unload")');
-      await page.waitForFunction(() => !document.querySelector('.grp[data-group="loop"]'));
-      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0);
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="loop"]'));
+      assert.equal(await page.locator(row('loop')).count(), 0);
+      assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
 
       // Update /props to report a different trained pass count on reload, then Load and confirm fresh /props renders.
       server.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 6, trained_passes: 6, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
       await page.click('.d-actions button:text-is("Load")');
-      await page.waitForSelector('.grp[data-group="loop"]');
+      await page.waitForSelector(`${row('loop_depth')} input`);
       await page.waitForFunction(() => document.querySelector('.set[data-key="loop_depth"] .hint')?.textContent.includes('Trained for 6 passes'));
       assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (6 trained)');
+    });
+    await scenario('Looped reasoning download button handles HF cache block, live progress, auto-reveal of controls, failed retry, and update transition', { path: '/models#Deep-C', setup: (s) => {
+      s.state.models[1].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-Qwen4-35B-A3B', download_bytes: 23_924_759, download_blocked_reason: 'hf_cache',
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v1.0-t3', update_available: false,
+      };
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
+    } }, async ({ page, server }) => {
+      // 1. Missing /loop shows Download button; clicking starts download and polls live progress.
+      const dlBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await dlBtn.waitFor();
+      await dlBtn.click();
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/models/loop/download').map((c) => c.body).at(-1),
+        { model: 'Deep-C' },
+      );
+
+      // 2. Progress updates to Verifying SHA-256… then finishes and reveals loop controls without page reload!
+      server.state.models[2].loop.download_state = 'verifying';
+      server.state.models[2].loop.download_bytes_done = 125_976_981;
+      await settle(page, 900);
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Verifying SHA-256'));
+
+      server.state.models[2].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      Object.assign(server.state.models[2].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, download_error: null,
+        installed_version: 'v41-000060', latest_version: 'v41-000060', update_available: false,
+      });
+      await settle(page, 900);
+      await page.waitForSelector(`${row('loop')} button:text-is("On")`);
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /Adapter installed in \/loop · v41-000060/);
+
+      // 3. Clicking "Check for update" calls POST /v1/models/loop/check; if an update is found, shows "Update loop adapter" button while keeping controls usable!
+      server.state.onLoopCheck = (m) => {
+        m.loop.latest_version = 'v41-000120';
+        m.loop.update_available = true;
+        return { ok: true, checked: true, update_available: true, latest_version: 'v41-000120' };
+      };
+      await page.click('.grp[data-group="loop"] .loop-dl button:text-is("Check for update")');
+      await page.waitForSelector('.grp[data-group="loop"] .loop-dl.loop-dl-update button:text-is("Update loop adapter")');
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /v41-000060 → v41-000120/);
+      assert.equal(await page.locator(row('loop')).count(), 1, 'loop controls stay usable while update is offered');
+
+      // Clicking "Update loop adapter" sends { model, update: true } and clears banner when finished.
+      await page.click('.grp[data-group="loop"] .loop-dl button:text-is("Update loop adapter")');
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Updating'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/models/loop/download').map((c) => c.body).at(-1),
+        { model: 'Deep-C', update: true },
+      );
+      Object.assign(server.state.models[2].loop, {
+        download_state: 'idle', download_bytes_done: 0, installed_version: 'v41-000120', latest_version: 'v41-000120', update_available: false,
+      });
+      await settle(page, 900);
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl')?.textContent.includes('Adapter installed in /loop · v41-000120'));
+
+      // 4. Read-only HF cache model disables the Download button with an explanation.
+      await page.goto(`${ORIGIN}/models#GLM-B`);
+      const blockedBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await blockedBtn.waitFor();
+      assert.equal(await blockedBtn.isDisabled(), true);
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl-hint'), /read-only Hugging Face Hub cache/);
+
+      // 5. Failed download shows error alert and Retry download button.
+      server.state.models[1].loop.download_blocked_reason = null;
+      server.state.models[1].loop.download_state = 'failed';
+      server.state.models[1].loop.download_error = 'SHA-256 verification failed';
+      await settle(page, 15100);
+      await page.waitForSelector('.grp[data-group="loop"] .loop-dl .why.err');
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl .why.err'), /SHA-256 verification failed/);
+      assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:text-is("Retry download")').count(), 1);
+    });
+    await scenario('switching away from a loaded model during loop download stops 800ms polling on completion and prunes vanished watched models', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-Qwen4-35B-A3B', download_bytes: 23_924_759, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v1.0-t3', update_available: false,
+      };
+      // Stale /props snapshot reports downloading even after /v1/settings finishes.
+      s.state.models[0].propsLoop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_state: 'downloading', download_bytes_done: 1024,
+      };
+    } }, async ({ page, server }) => {
+      const dlBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await dlBtn.waitFor();
+      await dlBtn.click();
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'));
+
+      // Switch to GLM-B while Qwen-A is downloading; complete Qwen-A in /v1/settings while Qwen-A's cached /props stays stale.
+      await page.click('.list [data-id="GLM-B"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'GLM-B');
+      Object.assign(server.state.models[0].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, installed_version: 'v1.0-t3', latest_version: 'v1.0-t3', update_available: false,
+      });
+      await settle(page, 900);
+      await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Loop adapter installed for Qwen-A'));
+
+      // After completion, 800ms loop polling must stop (no extra /v1/settings calls over the next 3.5s, well below the 15s base timer).
+      const before = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      await settle(page, 3500);
+      const after = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      assert.equal(after, before, '800ms loop poll must stop once /v1/settings reports idle even if cached /props is stale');
+
+      // Disappeared watched model must also be pruned and stop 800ms polling.
+      server.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
+      await page.click('.list [data-id="Deep-C"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Deep-C');
+      await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').click();
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'));
+      server.state.models = server.state.models.filter((m) => m.id !== 'Deep-C');
+      await settle(page, 16_000);
+      const beforeGone = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      await settle(page, 3500);
+      const afterGone = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      assert.equal(afterGone, beforeGone, '800ms loop poll must stop when watched model vanishes');
     });
     await scenario('dynamic limit update refreshes reused row spec.max, DOM bounds, and re-validates edited values', { path: '/models#Qwen-A', serverOpts: { limits: true }, open: { clock: false }, setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];

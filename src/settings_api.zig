@@ -31,6 +31,7 @@ const bills_machine = @import("bills_machine.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const loop_spec = @import("loop_spec.zig");
+const loop_download = @import("loop_download.zig");
 const status_mod = @import("status.zig");
 
 const Edit = model_settings.Edit;
@@ -54,6 +55,11 @@ pub const ModelRow = struct {
     tier: ?TierView = null,
     /// The RoPE the pack's own config.json declares; `native` 0 = not read.
     rope: model_discovery.RopeFacts = .{},
+    /// True when discovered from the opt-in Hugging Face Hub cache (read-only for adapter installs).
+    from_hf_cache: bool = false,
+    /// Backbone geometry for official loop adapter catalog matching (0 = unknown).
+    num_hidden_layers: u32 = 0,
+    hidden_size: u32 = 0,
     /// Arch-neutral looped-decoder status for this model (loaded or stub).
     loop: models_api.LoopProps = .{},
 };
@@ -734,17 +740,30 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     const arch: []const u8 = if (row.loaded == null) blk: {
         sm_buf = model_discovery.readStubMeta(io, allocator, row.path);
         row.fit = stubFitFrom(row, &sm_buf, override);
+        row.num_hidden_layers = sm_buf.num_hidden_layers;
+        row.hidden_size = sm_buf.hidden_size;
         break :blk if (row.fit.arch.len > 0) row.fit.arch else sm_buf.modelType();
     } else row.fit.arch;
     row.fit.mtp_head = model_load.packShipsMtpHead(io, allocator, arch, row.path);
     if (row.fit.supports_loop) {
+        const baked = loop_spec.hasBakedAdapter(io, row.path);
         if (row.loaded == null) {
-            const baked = loop_spec.hasBakedAdapter(io, row.path);
-            row.fit.loop_available = baked;
             row.loop = .{ .supported = true, .baked_available = baked };
         } else {
-            row.fit.loop_available = row.loop.baked_available or row.loop.active;
+            row.loop.supported = true;
+            row.loop.baked_available = row.loop.baked_available or baked;
         }
+        row.fit.loop_available = row.loop.baked_available or row.loop.active;
+        loop_download.populateLoopProps(
+            allocator,
+            io,
+            &row.loop,
+            arch,
+            row.num_hidden_layers,
+            row.hidden_size,
+            row.path,
+            row.from_hf_cache,
+        );
     }
     row.rope = model_discovery.readRopeFacts(io, allocator, row.path);
     row.fit.window_native = row.rope.native;
@@ -757,13 +776,15 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
 
 /// An entry's row from what the registry holds; the caller holds its lock.
 fn heldRow(e: *model_registry_mod.LoadedModel) ModelRow {
-    var row: ModelRow = .{ .id = e.id, .path = e.path, .state = stateName(e.state), .bytes = e.bytes_on_disk, .index_complete = e.streaming_index_complete };
+    var row: ModelRow = .{ .id = e.id, .path = e.path, .state = stateName(e.state), .bytes = e.bytes_on_disk, .index_complete = e.streaming_index_complete, .from_hf_cache = e.from_hf_cache };
     row.fit.arch = e.archHint();
     if (e.state == .ready and e.config != null) {
         const c = e.config.?;
         row.fit = arch_flags.settingsFit(c);
         row.loaded = loadedWith(c);
         row.defaults = resolvedDefaults(c);
+        row.num_hidden_layers = std.math.cast(u32, c.num_hidden_layers) orelse 0;
+        row.hidden_size = std.math.cast(u32, c.hidden_size) orelse 0;
         row.loop = models_api.loopPropsFor(c);
         if (e.chat_config) |cc| {
             row.fit.template_preserves_thinking = chat.templateTakesPreserveThinking(cc);
@@ -3488,4 +3509,54 @@ test "settings api: unloaded and loaded BF16 cache-bias packs expose and save ex
         const hy_plan = parseRequest(arena, "{\"model\":\"Hy4-BF16\",\"set\":{\"expert_cache_bias\":0.25}}").ok;
         try testing.expect((try save(&host, arena, io, spath, hy_plan, hy_path, hy_stub.fit)) == .refused);
     }
+}
+
+test "settings api: loop download metadata and version fields serialize only when supported is true" {
+    const a = testing.allocator;
+    var file = try model_settings.parse(a, "{}");
+    defer file.deinit();
+    const locks: model_settings.LaunchLocks = .{};
+    var dl_loop: models_api.LoopProps = .{
+        .supported = true,
+        .baked_available = true,
+        .download_repo = "sliderforthewin/Looped-DeepSeek-V4.1-Flash",
+        .download_bytes = 125_976_981,
+        .download_blocked_reason = "hf_cache",
+        .download_state = .downloading,
+        .download_bytes_done = 42_000_000,
+        .update_available = true,
+    };
+    dl_loop.installed_version.set("r5a-000300");
+    dl_loop.installed_fingerprint.set("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    dl_loop.latest_version.set("v41-000060");
+    dl_loop.latest_fingerprint.set("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    dl_loop.download_error.set("network timeout");
+
+    const rows = [_]ModelRow{
+        .{ .id = "supported-model", .path = "/m/sup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "deepseek_v41", .streams_experts = true, .has_vision = false, .supports_loop = true, .loop_available = true }, .loop = dl_loop },
+        .{ .id = "unsupported-model", .path = "/m/unsup", .state = "unloaded", .bytes = 10, .fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false }, .loop = .{} },
+    };
+    const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const models = parsed.value.object.get("models").?.array.items;
+
+    const sup_loop = models[0].object.get("loop").?.object;
+    try testing.expect(sup_loop.get("supported").?.bool);
+    try testing.expectEqualStrings("sliderforthewin/Looped-DeepSeek-V4.1-Flash", sup_loop.get("download_repo").?.string);
+    try testing.expectEqual(@as(i64, 125_976_981), sup_loop.get("download_bytes").?.integer);
+    try testing.expectEqualStrings("hf_cache", sup_loop.get("download_blocked_reason").?.string);
+    try testing.expectEqualStrings("downloading", sup_loop.get("download_state").?.string);
+    try testing.expectEqual(@as(i64, 42_000_000), sup_loop.get("download_bytes_done").?.integer);
+    try testing.expectEqualStrings("network timeout", sup_loop.get("download_error").?.string);
+    try testing.expectEqualStrings("r5a-000300", sup_loop.get("installed_version").?.string);
+    try testing.expectEqualStrings("v41-000060", sup_loop.get("latest_version").?.string);
+    try testing.expect(sup_loop.get("update_available").?.bool);
+
+    const unsup_loop = models[1].object.get("loop").?.object;
+    try testing.expect(!unsup_loop.get("supported").?.bool);
+    try testing.expect(unsup_loop.get("download_repo") == null);
+    try testing.expect(unsup_loop.get("download_state") == null);
+    try testing.expect(unsup_loop.get("update_available") == null);
 }

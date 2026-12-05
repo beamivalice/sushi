@@ -455,6 +455,17 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .grp > h4 { margin: 0; padding: var(--s3) 0 var(--s1) var(--s3); border-top: 1px solid var(--border); font-size: var(--fs-sm); font-weight: 700; color: var(--text-2); }
 .grp:first-child > h4 { border-top: 0; padding-top: var(--s1); }
 .grp > .set:first-of-type { border-top: 0; }
+.loop-dl { margin: var(--s2) 0 var(--s1) var(--s3); padding: var(--s2) var(--s3); border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--border); display: grid; gap: var(--s2); font-size: var(--fs-sm); }
+.loop-dl.loop-dl-update { background: var(--info-soft); border-color: var(--border-strong); }
+.loop-dl.loop-dl-ok { background: transparent; border: 0; padding: var(--s1) 0 0 var(--s3); margin: 0; }
+.loop-dl-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); }
+.loop-dl-body { flex: 1 1 220px; min-width: 0; display: grid; gap: 2px; }
+.loop-dl-text { color: var(--text); }
+.loop-dl-meta { color: var(--text-2); font-size: var(--fs-xs); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.loop-dl-hint { color: var(--text-3); font-size: var(--fs-xs); }
+.loop-dl-act { display: flex; align-items: center; gap: var(--s2); }
+.loop-dl-prog { display: grid; gap: var(--s1); }
+.loop-dl .why.err { color: var(--err); font-size: var(--fs-xs); }
 @media (max-width: 640px) {
   .page-head .in, .page-body { padding-left: var(--s4); padding-right: var(--s4); }
   .set { grid-template-columns: 1fr; }

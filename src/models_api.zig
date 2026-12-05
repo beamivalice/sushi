@@ -29,6 +29,7 @@ const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
 const loop_spec = @import("loop_spec.zig");
+const loop_download = @import("loop_download.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
 const arch_config = @import("arch/config.zig");
@@ -438,6 +439,7 @@ const ModelRowSnapshot = union(enum) {
         gen_top_k_str: []const u8,
         defaults_str: []const u8,
         pack_revision_str: []const u8,
+        from_hf_cache: bool = false,
         loop_props: LoopProps = .{},
     };
 
@@ -451,6 +453,7 @@ const ModelRowSnapshot = union(enum) {
         bytes_total: ?u64,
         bytes_linked: u64,
         streaming_index_complete: bool,
+        from_hf_cache: bool = false,
     };
 
     /// Captures everything needed to render `entry` using memory only (`arena` owns every copy).
@@ -547,6 +550,7 @@ const ModelRowSnapshot = union(enum) {
                 .gen_top_k_str = gen_top_k_str,
                 .defaults_str = defaults_str,
                 .pack_revision_str = pack_revision_str,
+                .from_hf_cache = entry.from_hf_cache,
                 .loop_props = loopPropsFor(config),
             } };
         }
@@ -560,6 +564,7 @@ const ModelRowSnapshot = union(enum) {
             .bytes_total = entry.bytes_total,
             .bytes_linked = entry.bytes_linked,
             .streaming_index_complete = entry.streaming_index_complete,
+            .from_hf_cache = entry.from_hf_cache,
         } };
     }
 };
@@ -576,7 +581,21 @@ fn renderModelSnapshot(
         .ready => |s| {
             const pack_update_part = try pack_update.rowFragment(io, allocator, s.path);
             defer allocator.free(pack_update_part);
-            const loop_json = try loopPropsJson(allocator, s.loop_props);
+            var ready_loop = s.loop_props;
+            if (ready_loop.supported) {
+                if (!ready_loop.baked_available) ready_loop.baked_available = loop_spec.hasBakedAdapter(io, s.path);
+                loop_download.populateLoopProps(
+                    allocator,
+                    io,
+                    &ready_loop,
+                    s.model_type,
+                    std.math.cast(u32, s.num_hidden_layers) orelse 0,
+                    std.math.cast(u32, s.hidden_size) orelse 0,
+                    s.path,
+                    s.from_hf_cache,
+                );
+            }
+            const loop_json = try loopPropsJson(allocator, ready_loop);
             defer allocator.free(loop_json);
             const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
@@ -747,7 +766,20 @@ fn renderModelSnapshot(
             } else &[_]u8{};
             defer if (dims_part.len > 0) allocator.free(dims_part);
 
-            const stub_loop_json = try loopPropsJson(allocator, stubLoopPropsFor(io, effective_arch, &sm, stub_override, s.path));
+            var stub_loop = stubLoopPropsFor(io, effective_arch, &sm, stub_override, s.path);
+            if (stub_loop.supported) {
+                loop_download.populateLoopProps(
+                    allocator,
+                    io,
+                    &stub_loop,
+                    effective_arch,
+                    sm.num_hidden_layers,
+                    sm.hidden_size,
+                    s.path,
+                    s.from_hf_cache,
+                );
+            }
+            const stub_loop_json = try loopPropsJson(allocator, stub_loop);
             defer allocator.free(stub_loop_json);
 
             return std.fmt.allocPrint(allocator,
@@ -1348,6 +1380,17 @@ pub const LoopProps = struct {
     cd_omega: f32 = 0,
     cd_ref: loop_spec.CdRef = .prev,
     source: model_mod.LoopConfig.Source = .default,
+    download_repo: ?[]const u8 = null,
+    download_bytes: u64 = 0,
+    download_blocked_reason: ?[]const u8 = null,
+    download_state: loop_spec.DownloadState = .idle,
+    download_bytes_done: u64 = 0,
+    download_error: loop_spec.SmallText(256) = .{},
+    installed_version: loop_spec.SmallText(64) = .{},
+    installed_fingerprint: loop_spec.SmallText(64) = .{},
+    latest_version: loop_spec.SmallText(64) = .{},
+    latest_fingerprint: loop_spec.SmallText(64) = .{},
+    update_available: bool = false,
 };
 
 /// Builds a lightweight `ModelConfig` probe from `StubMeta` and per-model settings for unloaded-stub
@@ -1413,9 +1456,30 @@ pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopPr
 
 pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
     try w.print(
-        "{{\"supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"source\":\"{s}\"}}",
+        "{{\"supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"source\":\"{s}\"",
         .{ lp.supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), @tagName(lp.source) },
     );
+    if (lp.supported) {
+        try w.writeAll(",\"download_repo\":");
+        try std.json.Stringify.value(lp.download_repo, .{}, w);
+        try w.print(",\"download_bytes\":{d},\"download_blocked_reason\":", .{lp.download_bytes});
+        try std.json.Stringify.value(lp.download_blocked_reason, .{}, w);
+        try w.print(",\"download_state\":\"{s}\",\"download_bytes_done\":{d},\"download_error\":", .{
+            @tagName(lp.download_state),
+            lp.download_bytes_done,
+        });
+        try std.json.Stringify.value(lp.download_error.slice(), .{}, w);
+        try w.writeAll(",\"installed_version\":");
+        try std.json.Stringify.value(lp.installed_version.slice(), .{}, w);
+        try w.writeAll(",\"installed_fingerprint\":");
+        try std.json.Stringify.value(lp.installed_fingerprint.slice(), .{}, w);
+        try w.writeAll(",\"latest_version\":");
+        try std.json.Stringify.value(lp.latest_version.slice(), .{}, w);
+        try w.writeAll(",\"latest_fingerprint\":");
+        try std.json.Stringify.value(lp.latest_fingerprint.slice(), .{}, w);
+        try w.print(",\"update_available\":{}", .{lp.update_available});
+    }
+    try w.writeByte('}');
 }
 
 pub fn loopPropsJson(allocator: std.mem.Allocator, lp: LoopProps) ![]u8 {
@@ -1621,6 +1685,19 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const volume_json = try volumePropsJson(allocator, volume);
     defer allocator.free(volume_json);
     var settings = propsSettingsFor(lm);
+    if (settings.loop.supported) {
+        if (!settings.loop.baked_available) settings.loop.baked_available = loop_spec.hasBakedAdapter(stream.io, lm.path);
+        loop_download.populateLoopProps(
+            allocator,
+            stream.io,
+            &settings.loop,
+            config.model_type,
+            std.math.cast(u32, config.num_hidden_layers) orelse 0,
+            std.math.cast(u32, config.hidden_size) orelse 0,
+            lm.path,
+            lm.from_hf_cache,
+        );
+    }
     settings.prefix_cache_volume_json = volume_json;
     const settings_json = try settingsPropsJson(allocator, settings);
     defer allocator.free(settings_json);

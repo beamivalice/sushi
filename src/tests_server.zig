@@ -45,6 +45,7 @@ test {
     _ = @import("http_conn.zig");
     _ = @import("http_head.zig");
     _ = @import("launch.zig");
+    _ = @import("loop_download.zig");
     _ = @import("main.zig");
     _ = @import("metrics.zig");
     _ = @import("model_settings.zig");

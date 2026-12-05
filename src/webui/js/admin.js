@@ -406,11 +406,36 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
-  const loopMeta = (m) => (m ? (m.state === "ready" ? A.props.get(m.id)?.settings?.loop : null) ?? m.loop ?? m.meta?.loop ?? null : null);
-  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
+  // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
+  const LOOP_LIVE_KEYS = [
+    "download_repo", "download_bytes", "download_blocked_reason",
+    "download_state", "download_bytes_done", "download_error",
+    "installed_version", "installed_sha", "installed_commit",
+    "latest_version", "latest_sha", "latest_commit",
+    "update_available", "update_checked_at", "update_check_error",
+  ];
+  const loopMeta = (m) => {
+    if (!m) return null;
+    const p = m.state === "ready" ? A.props.get(m.id)?.settings?.loop : null;
+    const s = m.loop ?? null;
+    const r = m.meta?.loop ?? null;
+    if (!p && !s && !r) return null;
+    const out = { ...(r ?? {}), ...(s ?? {}), ...(p ?? {}) };
+    if (s) {
+      for (const k of LOOP_LIVE_KEYS) {
+        if (k in s) out[k] = s[k];
+        else delete out[k];
+      }
+    }
+    out.baked_available = !!(r?.baked_available || s?.baked_available || p?.baked_available);
+    return out;
+  };
+  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported); };
+  const loopControlsVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
+  const loopDlActive = (l) => !!l && (l.download_state === "downloading" || l.download_state === "verifying");
   function pruneModelProps(rows) {
     const readyIds = new Set(rows.filter((x) => x.state === "ready").map((x) => x.id));
     for (const id of [...A.props.keys()]) if (!readyIds.has(id)) { A.props.delete(id); A.propsSig.delete(id); }
@@ -509,7 +534,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // limits[key]: { choices, max, unset: [keys], disabled, why }, present only for a constrained key.
   const specsOf = (m) => (A.settings?.model_keys ?? []).filter((spec) => {
-    if (LOOP_KEYS.includes(spec.name)) return loopVisible(m);
+    if (LOOP_KEYS.includes(spec.name)) return loopControlsVisible(m);
     const s = m.settings[spec.name];
     return s?.file != null || s?.flag != null || (m.keys ?? []).includes(spec.name) || (modeNow() === "advanced" && !!m.limits?.[spec.name]?.disabled);
   }).map((spec) => { const max = m.limits?.[spec.name]?.max, min = Math.max(spec.min, CONTEXT_FLOOR[spec.name] ?? 0); return max < spec.max || min > spec.min ? { ...spec, min, max: Math.min(max ?? Infinity, spec.max) } : spec; });
@@ -692,6 +717,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!A.settings && !modelStore.list.length) return;
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
     pruneModelProps(rows);
+    syncLoopWatch(rows);
     if (sel !== A.sel) { A.sel = sel; A.form = null; }
     const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
@@ -914,12 +940,167 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.moreList = specs.filter((s) => !CONTEXT_KEYS.includes(s.name) && !COMMON.includes(s.name) && !GROUP_OF[s.name]);
     F.more = F.moreList.length ? h("details", { class: "more-set" }, F.moreSum = h("summary"), ...F.moreList.map((s) => F.sets.get(s.name).row)) : null;
     F.more?.addEventListener("toggle", () => { if (!F.moreProg) P.moreOpen = F.more.open; });
-    const groups = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))].map((name) =>
-      h("div", { class: "grp", "data-group": name === "Looped reasoning (experimental)" ? "loop" : null }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
+    const groupsList = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))];
+    if (loopVisible(m) && !groupsList.includes("Looped reasoning (experimental)")) groupsList.push("Looped reasoning (experimental)");
+    F.loopStatus = F.loopStatus ?? h("div", { class: "loop-dl" });
+    const groups = groupsList.map((name) => {
+      const isLoop = name === "Looped reasoning (experimental)";
+      return h("div", { class: "grp", "data-group": isLoop ? "loop" : null }, h("h4", { text: name }), ...(isLoop ? [F.loopStatus] : []), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row));
+    });
     F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
     for (const S of F.sets.values()) if (S.spec.name in P.texts) {
       if (!(S.control.focused() && S.control.badInput?.())) S.control.set(P.texts[S.spec.name]);
       validateSet(F, S, m);
+    }
+  }
+  const loopBlockedHint = (reason) => reason === "hf_cache"
+    ? "This model is in the read-only Hugging Face Hub cache. Copy or pull it into your models folder to install a loop adapter."
+    : "Loop adapter downloads are disabled for this model folder.";
+  async function startLoopDownload(id, isUpdate, btn) {
+    let watch = null;
+    await withBusy(btn, isUpdate ? "Starting update…" : "Starting…", async () => {
+      try {
+        const r = await postJson("/v1/models/loop/download", isUpdate ? { model: id, update: true } : { model: id });
+        if (r?.already_installed) {
+          toast("Loop adapter is already up to date.");
+        } else {
+          watch = { update: !!isUpdate, pending: true };
+          A.loopWatching.set(id, watch);
+        }
+      } catch (e) {
+        failToast(isUpdate ? "Update loop adapter" : "Download loop adapter", e);
+      }
+    });
+    try {
+      await refresh();
+    } finally {
+      if (watch && watch.pending) {
+        watch.pending = false;
+        renderAll();
+      }
+    }
+  }
+  async function checkLoopUpdate(id, btn) {
+    await withBusy(btn, "Checking…", async () => {
+      try {
+        const r = await postJson("/v1/models/loop/check", { model: id });
+        if (r?.update_available) toast(`Loop adapter update available${r.latest_version ? ` (${r.latest_version})` : ""}.`);
+        else toast("Loop adapter is up to date.");
+      } catch (e) {
+        failToast("Check for update", e);
+      }
+    });
+    await refresh();
+  }
+  function patchLoopPanel(F, m) {
+    if (!F.loopStatus || !loopVisible(m)) return;
+    const l = loopMeta(m);
+    const activeDl = loopDlActive(l), failedDl = l.download_state === "failed";
+    const blocked = !!l.download_blocked_reason, blockedText = blocked ? loopBlockedHint(l.download_blocked_reason) : "";
+    const sizeText = l.download_bytes > 0 ? adminBytes(l.download_bytes) : "";
+    const mode = !l.baked_available && !l.active ? "missing" : l.baked_available && l.update_available ? "update" : l.baked_available ? "installed" : "explicit";
+    const cls = `loop-dl${mode === "update" ? " loop-dl-update" : mode === "installed" || mode === "explicit" ? " loop-dl-ok" : ""}`;
+    if (F.loopStatus.className !== cls) F.loopStatus.className = cls;
+    const sig = JSON.stringify([mode, l.download_repo ?? null, l.download_bytes ?? 0, l.download_blocked_reason ?? null, l.download_state ?? "idle", l.download_error ?? null, l.installed_version ?? null, l.latest_version ?? null, m.state === "ready" && !!l.active]);
+    fill(F.loopStatus, sig, () => {
+      const prog = activeDl ? h("div", { class: "loop-dl-prog" },
+        h("div", { class: "meter", role: "progressbar", "aria-label": `${m.id} loop adapter download`, "aria-valuemin": "0", "aria-valuemax": "100" }, h("span")),
+        h("div", { class: "meter-text" }, h("span", { class: "a" }), h("span", { class: "b" }))) : null;
+      const errEl = failedDl ? h("div", { class: "why err", role: "alert", text: l.download_error || "Loop adapter download failed." }) : null;
+      if (mode === "missing") {
+        if (!l.download_repo) {
+          return [h("div", { class: "loop-dl-body" },
+            h("div", { class: "loop-dl-text", text: "This model supports looped reasoning, but no /loop folder was detected and no official adapter is cataloged for this geometry. Place a compatible adapter in <model-dir>/loop/ or pass --loop <dir>." }))];
+        }
+        const meta = [l.download_repo, sizeText, l.latest_version].filter(Boolean).join(" · ");
+        const btnText = l.download_state === "verifying" ? "Verifying…" : l.download_state === "downloading" ? "Downloading…" : failedDl ? "Retry download" : sizeText ? `Download loop adapter (${sizeText})` : "Download loop adapter";
+        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked, title: blocked ? blockedText : null });
+        btn.addEventListener("click", () => startLoopDownload(m.id, false, btn));
+        return [
+          h("div", { class: "loop-dl-row" },
+            h("div", { class: "loop-dl-body" },
+              h("div", { class: "loop-dl-text", text: "This model supports looped reasoning, but no /loop folder was detected in the pack." }),
+              h("div", { class: "loop-dl-meta", text: meta }),
+              blocked ? h("div", { class: "loop-dl-hint", text: blockedText }) : null),
+            h("div", { class: "loop-dl-act" }, btn)),
+          prog, errEl,
+        ];
+      }
+      if (mode === "update") {
+        const verSpan = l.installed_version && l.latest_version ? `${l.installed_version} → ${l.latest_version}` : l.latest_version || "";
+        const reloadHint = m.state === "ready" && l.active ? " Reload the model after updating to use the new adapter." : "";
+        const btnText = l.download_state === "verifying" ? "Verifying…" : l.download_state === "downloading" ? "Updating…" : failedDl ? "Retry update" : "Update loop adapter";
+        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked, title: blocked ? blockedText : null });
+        btn.addEventListener("click", () => startLoopDownload(m.id, true, btn));
+        return [
+          h("div", { class: "loop-dl-row" },
+            h("div", { class: "loop-dl-body" },
+              h("div", { class: "loop-dl-text", text: `Loop adapter update available${verSpan ? ` (${verSpan})` : ""}.${reloadHint}` }),
+              h("div", { class: "loop-dl-meta", text: [l.download_repo, sizeText].filter(Boolean).join(" · ") }),
+              blocked ? h("div", { class: "loop-dl-hint", text: blockedText }) : null),
+            h("div", { class: "loop-dl-act" }, btn)),
+          prog, errEl,
+        ];
+      }
+      if (mode === "installed") {
+        const status = `Adapter installed in /loop${l.installed_version ? ` · ${l.installed_version}` : ""}`;
+        const checkBtn = l.download_repo && !activeDl ? (() => {
+          const b = h("button", { class: "btn sm ghost", type: "button", text: "Check for update" });
+          b.addEventListener("click", () => checkLoopUpdate(m.id, b));
+          return b;
+        })() : null;
+        return [
+          h("div", { class: "loop-dl-row" },
+            h("div", { class: "loop-dl-body" }, h("div", { class: "loop-dl-meta", text: status })),
+            checkBtn ? h("div", { class: "loop-dl-act" }, checkBtn) : null),
+          prog, errEl,
+        ];
+      }
+      return [h("div", { class: "loop-dl-row" }, h("div", { class: "loop-dl-body" }, h("div", { class: "loop-dl-meta", text: "Running with an explicit --loop adapter directory." })))];
+    });
+    if (activeDl) {
+      const progEl = F.loopStatus.querySelector(".loop-dl-prog");
+      if (progEl) {
+        const total = l.download_bytes || 0, done = l.download_bytes_done || 0;
+        const pct = l.download_state === "verifying" ? 100 : total > 0 ? Math.min(100, (100 * done) / total) : 0;
+        const bar = progEl.querySelector(".meter"), fillEl = bar.firstChild, w = `${+pct.toFixed(1)}%`;
+        if (fillEl.style.width !== w) fillEl.style.width = w;
+        if (bar.getAttribute("aria-valuenow") !== String(Math.round(pct))) bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+        const verb = mode === "update" ? "Updating" : "Downloading";
+        const step = l.download_state === "verifying" ? "Verifying SHA-256…" : total > 0 ? `${verb}… ${adminBytes(done)} / ${adminBytes(total)}` : `${verb}…`;
+        setText(progEl.querySelector(".a"), step);
+        setText(progEl.querySelector(".b"), total > 0 && l.download_state === "downloading" ? `${Math.round(pct)}%` : "");
+      }
+    }
+  }
+  function syncLoopWatch(rows) {
+    const rowIds = new Set(rows.map((m) => m.id));
+    for (const id of [...A.loopWatching.keys()]) {
+      if (!rowIds.has(id)) A.loopWatching.delete(id);
+    }
+    let anyActive = false;
+    for (const m of rows) {
+      const l = loopMeta(m);
+      const active = loopDlActive(l);
+      if (active) anyActive = true;
+      const w = A.loopWatching.get(m.id);
+      if (w && active) w.pending = false;
+      if (w && !active && !w.pending) {
+        A.loopWatching.delete(m.id);
+        if (l && l.download_state !== "failed") {
+          const finished = w.update ? (l.baked_available && !l.update_available) : !!l.baked_available;
+          if (finished) {
+            toast(w.update ? `Loop adapter updated for ${m.id}.` : `Loop adapter installed for ${m.id}.`);
+            invalidate({ models: true, settings: true });
+            if (m.state === "ready") refreshModelProps(m.id);
+          }
+        }
+      }
+    }
+    clearTimeout(A.loopTimer);
+    A.loopTimer = null;
+    if (A.view === "models" && (anyActive || A.loopWatching.size > 0)) {
+      A.loopTimer = setTimeout(() => { if (!document.hidden && A.view === "models") refresh(); }, 800);
     }
   }
   function patchDetail(m) {
@@ -951,8 +1132,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.pick = up?.repo;
     setHidden(F.update, !up);
     if (up) setText(F.updateText, `A newer version of this model (${up.latest}) is available; you have ${up.current}.`);
-    const sig = specsOf(m).map((s) => `${s.name}:${s.min}:${s.max}`).join();
+    const sig = `${specsOf(m).map((s) => `${s.name}:${s.min}:${s.max}`).join()}|loop:${loopVisible(m) ? 1 : 0}`;
     if (F.sig !== sig) { F.sig = sig; buildRows(F, m); }
+    patchLoopPanel(F, m);
     for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file)) delete P.texts[k]; }
     for (const S of F.sets.values()) patchSet(F, S, m);
     const keys = dirtyKeys(F.id), n = keys.length;
@@ -1782,7 +1964,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       else if (view === "models" && D.data?.jobs.some(isActive)) refreshDownloads();
       clearInterval(A.timer);
       clearTimeout(A.retry);
+      clearTimeout(A.loopTimer);
       A.timer = null;
+      A.loopTimer = null;
       A.wsample = null;
       A.rates = new Map();
       if (view === "downloads") { refresh(); return; }
