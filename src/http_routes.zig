@@ -62,6 +62,10 @@ pub const Spec = struct {
         return false;
     }
 
+    pub fn admitsGenerationOnRequest(self: Spec, method: []const u8) bool {
+        return self.isTextGen(method) and !(self.id == .responses and std.mem.eql(u8, method, "GET"));
+    }
+
     pub fn isStatus(self: Spec, method: []const u8) bool {
         return self.status_get and std.mem.eql(u8, method, "GET");
     }
@@ -162,6 +166,13 @@ pub fn routeExists(path: []const u8) bool {
 /// Cross-origin policy for `path` (`.none` for unknown paths).
 pub fn crossOriginGuard(path: []const u8) CrossOriginGuard {
     return if (find(path)) |r| r.cross_origin else .none;
+}
+
+/// True for routes or prefixes that must not advertise wildcard CORS
+/// (`Access-Control-Allow-Origin: *`), including `/v1/internal/*` and `/v1/cache/*`.
+pub fn restrictsCorsPath(path: []const u8) bool {
+    if (find(path)) |r| return r.restrictsCors();
+    return std.mem.startsWith(u8, path, "/v1/internal/") or std.mem.startsWith(u8, path, "/v1/cache/");
 }
 
 /// True for a read-only route that reports on a model without stamping it as used (`GET /props`).
@@ -271,4 +282,22 @@ test "http_routes: Gemini /v1beta/models prefix route matches POST text-gen and 
         try testing.expectEqual(CrossOriginGuard.none, crossOriginGuard(path));
         try testing.expect(!matched.restrictsCors());
     }
+}
+
+test "Responses admission belongs to the POST request and to each turn of a GET upgrade" {
+    const route = find("/v1/responses").?;
+    try testing.expect(!route.admitsGenerationOnRequest("GET"));
+    try testing.expect(route.admitsGenerationOnRequest("POST"));
+    try testing.expect(find("/v1/chat/completions").?.admitsGenerationOnRequest("POST"));
+}
+
+test "http_routes: /v1/internal/* and /v1/cache/* restrict wildcard CORS" {
+    try testing.expect(restrictsCorsPath("/v1/internal/mode"));
+    try testing.expect(restrictsCorsPath("/v1/internal/form"));
+    try testing.expect(restrictsCorsPath("/v1/internal/tp1"));
+    try testing.expect(restrictsCorsPath("/v1/cache/import"));
+    try testing.expect(restrictsCorsPath("/v1/cache/export"));
+    try testing.expect(restrictsCorsPath("/v1/cache/rdma/offer"));
+    try testing.expect(restrictsCorsPath("/v1/load-model"));
+    try testing.expect(!restrictsCorsPath("/v1/chat/completions"));
 }

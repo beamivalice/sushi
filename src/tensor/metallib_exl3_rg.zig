@@ -703,13 +703,38 @@ fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
 
 // Live serving (`rate_groups.groupFor`) only dispatches g0 and g2; wider g4/g8/g16 buckets
 // remain available on legacy MLX ubench paths without shipping 4.74 MiB of unused AIR bitcode.
+fn residentSpec(comptime kind: common.RgKind, comptime group: u32, comptime pair1: bool) KernelSpec {
+    var spec = switch (kind) {
+        .pair => rgPairSpec(pair1),
+        .down => rgDownSpec(pair1),
+        .pair_prepared => rgPrepPairSpec(group, pair1),
+        .down_prepared => rgPrepDownSpec(group, pair1),
+        .pair_split => unreachable,
+    };
+    spec.name = spec.name ++ "_resident";
+    spec.params = spec.params ++ &[_]ParamSpec{ common.fcInt("OT_STRIDE"), common.fcInt("OT_LO") };
+    spec.source_fn = custom.codegenFn(struct {
+        fn emit(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const full = try buildMixedRateBody(a, kind, group, pair1);
+            return rg_kernels.residentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
+        }
+    }.emit);
+    return spec;
+}
+
 pub const rg_simd_specs = [_]KernelSpec{
-    rgPairSpec(false),        rgPairSpec(true),
-    rgDownSpec(false),        rgDownSpec(true),
-    rgPrepPairSpec(0, false), rgPrepPairSpec(0, true),
-    rgPrepPairSpec(2, false), rgPrepPairSpec(2, true),
-    rgPrepDownSpec(0, false), rgPrepDownSpec(0, true),
-    rgPrepDownSpec(2, false), rgPrepDownSpec(2, true),
+    residentSpec(.pair, 0, false),          residentSpec(.pair, 0, true),
+    residentSpec(.down, 0, false),          residentSpec(.down, 0, true),
+    residentSpec(.pair_prepared, 0, false), residentSpec(.pair_prepared, 0, true),
+    residentSpec(.pair_prepared, 2, false), residentSpec(.pair_prepared, 2, true),
+    residentSpec(.down_prepared, 0, false), residentSpec(.down_prepared, 0, true),
+    residentSpec(.down_prepared, 2, false), residentSpec(.down_prepared, 2, true),
+    rgPairSpec(false),                      rgPairSpec(true),
+    rgDownSpec(false),                      rgDownSpec(true),
+    rgPrepPairSpec(0, false),               rgPrepPairSpec(0, true),
+    rgPrepPairSpec(2, false),               rgPrepPairSpec(2, true),
+    rgPrepDownSpec(0, false),               rgPrepDownSpec(0, true),
+    rgPrepDownSpec(2, false),               rgPrepDownSpec(2, true),
 };
 
 const fz_grid_params = [_]ParamSpec{
@@ -815,7 +840,7 @@ fn foldAffineSpec(comptime mixed: bool, comptime kind: common.RgKind, comptime w
     };
 }
 
-pub const fz_simd_specs = blk: {
+const fz_simd_specs_base = blk: {
     @setEvalBranchQuota(100000);
     break :blk [_]KernelSpec{
         // 1. DSv41 fused prep & mid
@@ -1117,7 +1142,7 @@ fn fzDownSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
     };
 }
 
-pub const fz_nax_specs = blk: {
+const fz_nax_specs_base = blk: {
     @setEvalBranchQuota(100000);
     break :blk [_]KernelSpec{
         // DSv41 fused pair & down with multi-row NAX shared expert (group 0 & 2, A={scalar,pair1}; B scalar/pair1 via FC_B15)
@@ -1140,3 +1165,7 @@ pub const fz_nax_specs = blk: {
         foldTrellisSpec(false, .down, false, false),         foldTrellisSpec(false, .down, false, true),
     };
 };
+
+pub const fz_simd_specs = (fz_simd_specs_base ++ common.residentFusedSpecs(&fz_simd_specs_base, false)).*;
+
+pub const fz_nax_specs = (fz_nax_specs_base ++ common.residentFusedSpecs(&fz_nax_specs_base, false)).*;

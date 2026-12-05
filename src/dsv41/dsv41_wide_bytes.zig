@@ -77,23 +77,43 @@ pub fn bytes(c: *const Config, rows: u64, seq: u64) u64 {
 
 /// `bytes` with the routed chain of STQ experts over `pools` pools.
 pub fn bytesAt(c: *const Config, rows: u64, seq: u64, pools: u64) u64 {
+    return bytesFor(c, rows, seq, pools, false);
+}
+
+pub fn ablatedBytes(c: *const Config, rows: u64, seq: u64) u64 {
+    const pools: u64 = if (c.spill_pools) 2 else 1;
+    return bytesFor(c, rows, seq, pools * c.rate_groups, true);
+}
+
+fn bytesFor(c: *const Config, rows: u64, seq: u64, pools: u64, ablated: bool) u64 {
     const p0 = seq -| rows;
-    var most: u64 = 0;
-    for (0..c.layers) |li| most = @max(most, layerPeak(c, li, rows, p0, pools));
+    // beginPassWith releases its embedding scope after startStreams broadcasts the projected rows.
+    var start: Tally = .{};
+    if (ablated) {
+        start.t(1, rows * i32b);
+        start.t(1, rows * c.dim * act);
+        projectWrite(&start, c, rows, false);
+        start.t(1, rows * c.hc_mult * c.dim * act);
+        start.t(1, rows * c.hc_mult * f32b);
+    }
+    var most = start.bytes;
+    for (0..c.layers) |li| most = @max(most, layerPeak(c, li, rows, p0, pools, ablated));
     if (c.cedSplit()) |split| most = @max(most, cedCompressPeak(c, split, rows, p0));
     return most;
 }
 
 /// Layer `li`'s fullest point: its attention's end or its routed chain's, over what the pass and the layer hold.
-fn layerPeak(c: *const Config, li: usize, rows: u64, p0: u64, pools: u64) u64 {
+fn layerPeak(c: *const Config, li: usize, rows: u64, p0: u64, pools: u64, ablated: bool) u64 {
     // CED: a chunk wider than the window runs the decoder over its last `window` rows.
     const split = c.cedSplit();
     const L = if (split != null and li >= split.? and rows > c.window) c.window else rows;
     var base: Tally = .{};
     passHeld(&base, c, li, rows, p0);
-    if (c.engram.layerAt(li) != null) engramWrite(&base, c, L);
+    if (c.engram.layerAt(li) != null) engramWrite(&base, c, L, ablated);
     hcPre(&base, c, L, false);
-    const attn = attention(c, li, L, if (L == rows) p0 else p0 + rows - L);
+    var attn_proj: Tally = .{};
+    if (ablated) projectWrite(&attn_proj, c, L, false);
+    const attn = attn_proj.bytes + attention(c, li, L, if (L == rows) p0 else p0 + rows - L);
     // The attention's output, the stream it expands into, the next mixes and the router stay to the layer's end.
     var ffn: Tally = .{};
     openGroup(&ffn, c, li);
@@ -107,6 +127,7 @@ fn layerPeak(c: *const Config, li: usize, rows: u64, p0: u64, pools: u64) u64 {
     var last: Tally = .{};
     last.t(1, L * c.dim * act);
     last.t(1, L * c.hc_mult * c.dim * act);
+    if (ablated) projectWrite(&last, c, L, false);
     expandChain(&last, c, L);
     return base.bytes + @max(attn, ffn.bytes + @max(routed(c, L, pools), last.bytes));
 }
@@ -200,14 +221,15 @@ fn packedRows(t: *Tally, n: u64, w: u64, group: u64) void {
 /// The gated write of the n-gram rows (`engramApply`): `wkv`'s keys and value (over the bf16 rows `passHeld`
 /// already dequantized) and the new stream; the gate kernel's three constants, or the op chain's eight f32 copies
 /// of the stream, the f32 value, sixteen per-copy f32 scalars, the sign mask and four constants.
-fn engramWrite(t: *Tally, c: *const Config, L: u64) void {
+fn engramWrite(t: *Tally, c: *const Config, L: u64, ablated: bool) void {
     const hc: u64 = c.hc_mult;
     t.t(1, L * (hc + 1) * c.dim * act);
-    if (armsOf(c).engram_fused) {
+    if (!ablated and armsOf(c).engram_fused) {
         t.t(1, L * hc * c.dim * act);
         t.t(1, 3 * f32b);
         return;
     }
+    if (ablated) projectWrite(t, c, L, true);
     t.t(8, L * hc * c.dim * f32b);
     t.t(1, L * c.dim * f32b);
     t.t(1, L * hc * c.dim * act);
@@ -220,8 +242,29 @@ fn engramWrite(t: *Tally, c: *const Config, L: u64) void {
 /// the stream's f32 copy, the product, the matmul and their sum `[L,hc,D]`, and the output's f32 row `[L,D]`.
 fn expandChain(t: *Tally, c: *const Config, L: u64) void {
     if (armsOf(c).expand_fused) return;
+    expandOps(t, c, L);
+}
+
+fn expandOps(t: *Tally, c: *const Config, L: u64) void {
     t.t(4, L * c.hc_mult * c.dim * f32b);
     t.t(1, L * c.dim * f32b);
+}
+
+// project: cast, dot, scaled dot, delta, subtraction and cast back. The Engram value is already f32.
+fn projectWrite(t: *Tally, c: *const Config, L: u64, input_f32: bool) void {
+    t.t(1, c.dim * @as(u64, f32b));
+    t.t(1, f32b);
+    t.t(2, L * f32b);
+    t.t(if (input_f32) 2 else 3, L * c.dim * f32b);
+    if (!input_f32) t.t(1, L * c.dim * act);
+}
+
+/// A joined projection allocates per span, then concatenates the outputs. Price each span at its own size class.
+pub fn joinedProjectionBytes(c: *const Config, rows: u64) u64 {
+    var t: Tally = .{};
+    projectWrite(&t, c, rows, false);
+    t.t(1, rows * c.dim * act);
+    return t.bytes;
 }
 
 /// A stage's hyper-connection mixes on a wide block: `[L, (2 + hc) hc]` mixes, the split, the normed input, its eps; with

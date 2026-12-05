@@ -666,7 +666,11 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     const m = xfm.arch_state.dsv41.model orelse return;
     if (m.serves_rows) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits) > 0) {
+        const freed = if (@import("../bills_policy.zig").pricing_ablation)
+            dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
+        else
+            dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);
+        if (freed > 0) {
             if (m.onEngine()) group_sched.syncAndTrim();
         }
         return;
@@ -716,7 +720,7 @@ pub fn commitOwn(
     _: usize,
 ) bool {
     const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
-    if (!skipLoopCdPrefix(dsv, slot)) return false;
+    if (!skipLoopCdPrefix(dsv, slot) and (if (slotRequest(slot)) |r| r.ablation == null else true)) return false;
     _ = hc.takeCommitMeta();
     if (cps) |all| {
         const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
@@ -736,8 +740,10 @@ pub fn cancelledNeedsCheckpoints() bool {
 /// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
+    dsv.lookup_ablation = if (slotRequest(slot)) |r| r.ablation else null;
     if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
     if (skipLoopCdPrefix(dsv, slot)) {
+        dsv.lookup_ablation = null;
         if (!dsv.serves_rows) if (slot.model.prefix_cache) |*hc| dsv41_prefix.handover(hc, dsv, xfm.s);
         if (slot.exec_phase == .prefilling) slot.exec_phase.prefilling.skip_prefix_cache = true;
         return null;
@@ -872,6 +878,9 @@ const RestoreHooks = struct {
 /// `syncParked` lets `.parked` drop it; on a hit (`slot.cache.step > 0`) on Cooler, shrinks or resizes the stores to the
 /// incoming request's own bill, or drops an unshrinkable oversized state back to cold prefill.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
+    defer if (xfm.arch_state.dsv41.model) |dsv| {
+        dsv.lookup_ablation = null;
+    };
     group_sched.restoreEnd(RestoreHooks, slot, xfm);
 }
 

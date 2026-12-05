@@ -38,19 +38,34 @@ pub const DENSE_SOURCE: [:0]const u8 =
     \\*(device half4 *)(y + bank_y + (n0 + 24u) * IDIM + k) = half4(w1[4], w1[5], w1[6], w1[7]);
 ;
 
+pub const DENSE_COLUMNS_SOURCE = src_f16.metalReplaceFound(
+    src_f16.metalReplaceFound(DENSE_SOURCE, "* (size_t)OT * PACKED_W", "* (size_t)OT_STRIDE * PACKED_W"),
+    "(size_t)tk * (size_t)OT + pair * 2u",
+    "(size_t)tk * (size_t)OT_STRIDE + uint(OT_LO) + pair * 2u",
+);
+
 var dense_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
-const DenseKey = struct { groups: c_int, in_dim: c_int, out_dim: c_int, n: c_int };
+var dense_columns_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
+const DenseKey = struct { groups: c_int, in_dim: c_int, out_dim: c_int, n: c_int, ot_stride: c_int, ot_lo: c_int };
 var dense_cfgs: kernel_src.CfgCache(DenseKey, 32) = .{};
 
 /// The bank's weight as f16 `[out, in]` (or `[G, out, in]` for G > 1) under the active decode parameters.
 pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) !mlx.mlx_array {
     const tsh = mlx.getShape(trellis);
-    if (tsh.len != 4 or tsh[0] < 1 or @rem(tsh[2], 2) != 0) return error.BadExl3Shape;
+    if (tsh.len != 4) return error.BadExl3Shape;
+    return decodeDenseColumns(s, trellis, 0, tsh[2]);
+}
+
+pub fn decodeDenseColumns(s: mlx.mlx_stream, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int) !mlx.mlx_array {
+    const tsh = mlx.getShape(trellis);
+    if (tsh.len != 4 or tsh[0] < 1 or ot < 2 or @rem(ot, 2) != 0 or ot_lo < 0 or ot > tsh[2] or ot_lo > tsh[2] - ot)
+        return error.BadExl3Shape;
+    const strided = ot != tsh[2];
     const groups = tsh[0];
     const in_dim = tsh[1] * 16;
-    const out_dim = tsh[2] * 16;
+    const out_dim = ot * 16;
     const rate = try kernels.packedRate(tsh[3]);
-    const key = DenseKey{ .groups = groups, .in_dim = in_dim, .out_dim = out_dim, .n = @intCast(rate.n) };
+    const key = DenseKey{ .groups = groups, .in_dim = in_dim, .out_dim = out_dim, .n = @intCast(rate.n), .ot_lo = ot_lo, .ot_stride = tsh[2] };
     const cfg = dense_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -60,14 +75,22 @@ pub fn decodeDense(s: mlx.mlx_stream, trellis: mlx.mlx_array) !mlx.mlx_array {
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ groups, out_dim, in_dim }, 3, .float16));
         }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divFloor(@divExact(tsh[2], 2) + 3, 4) * 128, tsh[1], groups));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, @divFloor(@divExact(ot, 2) + 3, 4) * 128, tsh[1], groups));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NHW", @intCast(rate.n)));
+        if (strided) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_STRIDE", tsh[2]));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "OT_LO", ot_lo));
+        }
         dense_cfgs.put(key, c);
         break :blk c;
     };
-    const k = try kernel_src.codebookKernelWith(&dense_slots, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS);
+    const header = src_f16.GEMM_NAX_INCLUDES ++ src_f16.GEMM_NAX_FRAGS;
+    const k = if (strided)
+        try kernel_src.codebookKernelWith(&dense_columns_slots, "sushi_exl3_trunk_columns_nax", &.{"trellis"}, &.{"y"}, DENSE_COLUMNS_SOURCE, header)
+    else
+        try kernel_src.codebookKernelWith(&dense_slots, "sushi_exl3_trunk_dense_nax", &.{"trellis"}, &.{"y"}, DENSE_SOURCE, header);
     const ov = try kernels.applyOuts(s, k, &.{trellis}, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var out = mlx.mlx_array_new();
@@ -114,8 +137,14 @@ pub fn denseOrderMatches(rows: c_int, in: c_int, out: c_int) bool {
 
 /// `inner`'s bytes by another road: the bank decoded to f16 once, then MLX's GEMM. Only where `denseOrderMatches`.
 pub fn innerDense(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array) !mlx.mlx_array {
+    const ts = mlx.getShape(trellis);
+    if (ts.len != 4) return error.BadExl3Shape;
+    return innerDenseColumns(s, x, trellis, 0, ts[2]);
+}
+
+pub fn innerDenseColumns(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_array, ot_lo: c_int, ot: c_int) !mlx.mlx_array {
     decoded_calls += 1;
-    const w = try decodeDense(s, trellis);
+    const w = try decodeDenseColumns(s, trellis, ot_lo, ot);
     defer _ = mlx.mlx_array_free(w);
     var wt = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wt);
@@ -177,6 +206,18 @@ test "trunk gemm: the dense decode is the host tile decode, and MLX's GEMM over 
         defer _ = mlx.mlx_array_free(dense);
         try mlx.check(mlx.mlx_array_eval(dense));
         const dp: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(dense) orelse return error.Unreadable);
+        if (c.out == 640) {
+            for ([_]c_int{ 0, 8, 24 }) |lo| {
+                const shard = try decodeDenseColumns(s, tr, lo, 8);
+                defer _ = mlx.mlx_array_free(shard);
+                try mlx.check(mlx.mlx_array_eval(shard));
+                const sp: [*]const u16 = @ptrCast(mlx.mlx_array_data_float16(shard) orelse return error.Unreadable);
+                const start = @as(usize, @intCast(lo)) * 16 * c.in;
+                const len = 128 * c.in;
+                try t.expectEqual(len, mlx.mlx_array_size(shard));
+                try t.expectEqualSlices(u16, dp[start..][0..len], sp[0..len]);
+            }
+        }
         var tile: [fmt.TILE_VALUES]u16 = undefined;
         for (0..c.in / 16) |tk| for (0..c.out / 16) |tn| {
             fmt.decodeTile(words[(tk * (c.out / 16) + tn) * c.n ..][0..c.n], .{ .n = c.n }, c.dec, &tile);

@@ -923,12 +923,23 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return bytes;
 }
 
+pub threadlocal var pricing_ablation: bool = false;
+
+/// Admission hooks run synchronously for one slot. Restore the previous selection
+/// after sibling pricing or a nested inference tick.
+pub fn priceAblation(active: bool) bool {
+    const previous = pricing_ablation;
+    pricing_ablation = active;
+    return previous;
+}
+
 /// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
 /// buffers without allocating another copy, so `available` is already net of them and
 /// billing them again refused a 786k warm turn whose own entry was resident. KV only: the
 /// QSA history is privatised on restore. Credited only while the prefix fits the destination
 /// capacity (a grow allocates a fresh buffer beside the protected entry).
 pub const WarmPrefix = struct {
+    ablated: bool = false,
     /// Prompt rows the hot cache restored. 0 = cold.
     matched_tokens: u64 = 0,
     /// Tokens of capacity the restored buffers hold (`KVCache.residentCapacityTokens`). The
@@ -1337,9 +1348,11 @@ pub fn headroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: 
 }
 
 /// `headroomFrom` over the live readings, the lent decoder pools held off (`promisedActive`).
+pub var transfer_bytes: std.atomic.Value(u64) = .init(0);
+
 pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host, gpu_mem.engineFree());
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host +| transfer_bytes.load(.acquire), gpu_mem.engineFree());
 }
 
 /// The one reading that counts lent decoder pools free: their lessee's (DeepSeek's borrow, for its prefill's releases
@@ -1348,7 +1361,7 @@ pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headr
 pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
     const own = @atomicLoad(u64, &config.expert_lent_bytes, .monotonic);
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, 0, gpu_mem.engineFree());
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, transfer_bytes.load(.acquire), gpu_mem.engineFree());
 }
 
 /// What admission compares a request's bill against: the live headroom, plus the parked bytes the bill holds itself
@@ -1357,7 +1370,7 @@ pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
 pub fn admissionAvailableFor(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, engine_free: u64) u64 {
     const billed = archHook("billedParkedBytes", u64, config, .{}) orelse 0;
     const reusable = archHook("reusableUnderCap", u64, config, .{engine_free}) orelse 0;
-    return admissionAvailable(ceiling, active) -| (parkedBytes(config, engine_free) -| billed -| reusable);
+    return admissionAvailable(ceiling, active) -| transfer_bytes.load(.acquire) -| (parkedBytes(config, engine_free) -| billed -| reusable);
 }
 
 /// What a context is priced against at a reading (`memoryContextAtChunk`, an arch's `requestBillContextUpper`): admission's

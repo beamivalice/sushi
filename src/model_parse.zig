@@ -16,7 +16,11 @@ const QuantMode = model.QuantMode;
 /// The config.json bytes of `model_dir` parsed under the per-model settings: the YaRN factor saved for it shapes the
 /// parse here, so a load and the discovery stub (the advertised context) cannot read different RoPEs.
 pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, content: []const u8) !ModelConfig {
-    return parseConfigFromJsonFor(allocator, content, model_settings_mod.yarnFactorOf(allocator, io, model_dir));
+    var config = try parseConfigFromJsonFor(allocator, content, model_settings_mod.yarnFactorOf(allocator, io, model_dir));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
+    config.config_sha256 = digest;
+    return config;
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ModelConfig {

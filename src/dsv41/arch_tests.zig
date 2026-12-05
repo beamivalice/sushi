@@ -11,6 +11,7 @@ pub const tests = .{
     @import("dsv41_engram.zig"),
     @import("dsv41_source.zig"),
     @import("dsv41_model_test.zig"),
+    @import("dsv41_mode_test.zig"),
     @import("dsv41_loop_wire_test.zig"),
     @import("dsv41_plan.zig"),
     @import("dsv41_plan_test.zig"),
@@ -41,6 +42,9 @@ pub const tests = .{
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.
 pub const host_tests = .{
+    @import("dsv41_ablation_test.zig"),
+    @import("dsv41_transfer_meta.zig"),
+    @import("dsv41_tp_row.zig"),
     @import("dsv41_bills_test.zig"),
     @import("dsv41_flags_test.zig"),
     @import("dsv41_loop.zig"),

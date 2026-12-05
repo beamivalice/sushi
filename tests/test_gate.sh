@@ -405,16 +405,19 @@ has "  naming PyYAML" "$OUT" "PyYAML"
 ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
 ok "  writing no record" "$(ls "$GATE_DIR"/*.json 2> /dev/null | wc -l | tr -d ' ')" "0"
 
-PM="$(printf '%s\n' $FIXTURE_ENVS | sed -n 's/^DSV41_STQ_TINY_PM=//p')"
-rm -rf "$PM"
-gate -- HEAD
-ok "a missing fixture dir refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
-has "  naming its env" "$OUT" "DSV41_STQ_TINY_PM"
-has "  and its path" "$OUT" "$PM"
-ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
-ok "  writing no record" "$(ls "$GATE_DIR"/*.json 2> /dev/null | wc -l | tr -d ' ')" "0"
-ok "  and removing its worktree" "$(worktrees)" "1"
-mkdir -p "$PM"
+for fixture_env in DSV41_STQ_TINY_PM DSV41_STQ_TINY_ADAPTIVE; do
+  fixture_dir="$(printf '%s\n' $FIXTURE_ENVS | sed -n "s/^${fixture_env}=//p")"
+  [ -n "$fixture_dir" ] || { echo "missing fixture registration for $fixture_env"; exit 1; }
+  rm -rf "$fixture_dir"
+  gate -- HEAD
+  ok "a missing fixture dir refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
+  has "  naming its env" "$OUT" "$fixture_env"
+  has "  and its path" "$OUT" "$fixture_dir"
+  ok "  before any step" "$(grep -c -E '^(zig|guards) ' "$CALLS")" "0"
+  ok "  writing no record" "$(ls "$GATE_DIR"/*.json 2> /dev/null | wc -l | tr -d ' ')" "0"
+  ok "  and removing its worktree" "$(worktrees)" "1"
+  mkdir -p "$fixture_dir"
+done
 
 mv "$TMP/models/tiny-models" "$TMP/models/test-fixtures"
 gate -- HEAD

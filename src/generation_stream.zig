@@ -713,6 +713,8 @@ pub fn nonStreamingViaScheduler(
         .deferred_media = deferred_media,
         .vision_key = prefix_cache_mod.chainKey(media_chain),
         .media_chain = media_chain,
+        .session_tag = if (conn) |c| c.session_tag else @splat(0),
+        .ablation = if (conn) |c| c.ablation else null,
         .cache_key = cache_key,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,

@@ -1633,3 +1633,11 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
   against 1,179-1,313 (six boots, mean 1,243), chunk 1 2,026 ms against 2,081-3,382, the 31-row pass 188 ms against
   646-664; the same greedy tokens and top-5 logprobs on all four requests. The warm adds 0.2-0.5 s on a cached boot
   (10.9 s against 10.4-10.8 s, one cached boot) and the same on an uncached one (38.9 against 37.6-38.1 s).
+
+### Adaptive TP and session migration
+
+A loaded adaptive trunk can rebind its resident projections between TP1, TP2 and TP4. DSpark drafts on rank zero using its full-width local views. The leader sends each request's ablation selection to followers during target execution. Directional projection applies to the embedding after image substitution, attention outputs, the added FFN contribution and the Engram value.
+
+An adaptive load sizes one shared arena to the largest scratch and host requirements measured across TP1, TP2 and TP4, and caches it under a separate envelope digest. It measures DSpark drafts at full width. Sharded views route experts synchronously. A vision-capable follower holds one billed input block for the image rows in the current prefill chunk.
+
+Sushi-to-Sushi transfer serializes the committed token IDs and compressed KV state of a parked text session. Import validates the pack, KV settings and ablation profile, stages the state, then publishes it as a live prefix for the next request. Media and Loop extra-ring snapshots are unsupported.

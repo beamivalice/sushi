@@ -183,6 +183,10 @@ pub const Model = struct {
     s: S,
     cfg: Config,
     on_engine: bool,
+    lookup_ablation: ?@import("../ablation.zig").Active = null,
+    profile_registry: ?*const @import("../ablation.zig").Registry = null,
+    adaptive_tp: bool = false,
+    adaptive_modes: ?struct { ctx: *anyopaque, full_inter: u32, release: *const fn (*Model) void } = null,
     act: mlx.mlx_dtype,
     qat_on: bool,
     embed: Embed,
@@ -638,6 +642,7 @@ pub const Model = struct {
 
     pub fn deinit(self: *Model) void {
         moe_mod.drainQuietly(self.pipeCtx(), null);
+        if (self.adaptive_modes) |modes| modes.release(self);
         if (self.profile) |pf| self.gpa.destroy(pf);
         if (self.dec_state) |*st| st.deinit();
         if (self.bound) |r| {
@@ -771,7 +776,9 @@ pub const Model = struct {
         const engram_cols = if (self.hash) |*hs| hs.cols() else 0;
         const pf = try self.gpa.create(store_mod.PassFixed);
         errdefer self.gpa.destroy(pf);
-        pf.* = try store_mod.PassFixed.init(&self.cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
+        var scratch_cfg = self.cfg;
+        if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
+        pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
         self.pass_fixed = pf;
     }
 
@@ -862,12 +869,14 @@ pub const Model = struct {
 /// Builds the model from `weights` (the resident tensors, `source.loadResident`); `dir_path` holds the
 /// Engram tables. The weight map is emptied of every tensor the model takes.
 pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights, dir_path: []const u8, s: S, opts: Opts) !*Model {
+    if (opts.adaptive_tp and (!opts.on_engine or opts.tp_plan != null)) return error.Dsv41AdaptiveRequiresResidentStq;
     const m = try gpa.create(Model);
     m.* = .{
         .gpa = gpa,
         .s = s,
         .cfg = cfg,
         .on_engine = opts.on_engine,
+        .adaptive_tp = opts.adaptive_tp,
         .act = opts.act,
         .qat_on = opts.qat,
         .embed = .{ .w = none },
@@ -1035,8 +1044,12 @@ pub fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, 
     return .{ .x = out.x, .pre = out.pre };
 }
 
+const projection = @import("dsv41_projection.zig");
+
 pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool) !BlockOut {
     const c = &m.cfg;
+    const active = st.ablation;
+    const project = active != null or projection.any();
     const ly = &m.layers[li];
     var pa = try w_mod.hcPre(sc, c, m.fused, m.hc_mix_nax, x, in_ex, cpre, &ly.hc_attn, ly.attn_norm);
     const x_attn = pa.x1;
@@ -1063,7 +1076,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         const actx = m.attnCtx();
         // The attention's rotation splits this stage's mixes beside itself, so the FFN stage reads the split.
         var rode: ?qat_mod.Split = null;
-        const ride: ?RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
+        const ride: ?RideSplit = if (!project and pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
         const o = if (ds) |d|
             try mla.dsparkAttention(&asc, actx, li, h, d, p0, ride)
         else if (segs.len > 0)
@@ -1072,7 +1085,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
             try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
         const o_sum = try tp.sum(&asc, o);
         if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
-        break :blk try sc.keep(asc.out(o_sum));
+        break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
     };
     if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
     if (w_mod.width_probe) |t| try t.put("attn_{d}", .{li}, a);
@@ -1101,7 +1114,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         try tapInput(m, li, .ffn_in, h2_p);
         if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
         if (w_mod.width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
-        if (sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
+        if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
         const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, &mix, sh.spec_on);
         const sf_p = try mix.splitOnce(sc, c);
         break :blk .{ .x1 = x1_p, .h2 = h2_p, .r = r_p, .sf = sf_p };
@@ -1110,14 +1123,15 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     const h2 = ffn_in.h2;
     const r = ffn_in.r;
     const sf = ffn_in.sf;
-    const folded = moe_mod.foldsExpand(mctx, sh, li, x1);
+    const folded = !project and moe_mod.foldsExpand(mctx, sh, li, x1);
     moe_mod.expands_folded += @intFromBool(folded);
     const y = blk: {
         var fsc = sc.child();
         defer fsc.deinit();
         const expand: ?Expand = if (folded) .{ .x = x1, .post = sf.post, .comb = sf.comb } else null;
         const y_raw = try moe_mod.moe(&fsc, mctx, li, h2, sh, r, &.{ sf.pre, sf.post, sf.comb }, expand);
-        break :blk try sc.keep(fsc.out(try tp.sum(&fsc, y_raw)));
+        const sum = try tp.sum(&fsc, y_raw);
+        break :blk try sc.keep(fsc.out(sum));
     };
     if (sh.spec) |*u| {
         u.x1 = sc.out(x1);
@@ -1127,6 +1141,12 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     }
     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
     if (w_mod.width_probe) |t| try t.put("ffn_{d}", .{li}, y);
+    if (project) {
+        var sub = sc.child();
+        defer sub.deinit();
+        const yp = try projection.write(&sub, y, active);
+        return .{ .x = sub.out(try w_mod.hcExpand(&sub, m.fused, x1, yp, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
+    }
     if (defer_expand and !folded) {
         return .{
             .x = sc.out(x1),
@@ -1143,6 +1163,8 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
 /// takes the model's parked one at its first forward and parks it again at its end, so the next turn rolls back onto it.
 /// With joined rows it runs a seat's conversation (`takeSeat`) and parks the state on that seat at its end.
 pub const Request = struct {
+    session_tag: [32]u8 = @splat(0),
+    ablation: ?@import("../ablation.zig").Active = null,
     state: ?State = null,
     /// The model the request is bound to while it holds the state.
     model: ?*Model = null,
@@ -1383,6 +1405,7 @@ pub fn lendOwn(m: *Model) Lent {
 /// A forward's scope over the request its context carries (`bind`); with none, the state lent around it, else the model's
 /// own. With joined rows it ends with the forward (`Lent.endForward`); at one row the bound request stays bound.
 pub fn enterForward(m: *Model, r: ?*Request) !Lent {
+    if (m.loop != null) if (r) |req| if (req.ablation != null) return error.Dsv41AblationUnsupportedLoop;
     const was = Lent.capture(&m.bound, &m.own_lent, &m.serves_rows);
     if (r) |req| try bind(m, req) else if (m.serves_rows and m.bound == null) m.own_lent = true;
     return was;
@@ -1494,6 +1517,11 @@ pub fn ownedBy(m: *const Model, cache: *const anyopaque) !bool {
 pub fn ensureState(m: *Model) !*State {
     const at = try liveSlot(m);
     if (at.* == null) at.* = try newState(m);
+    if (m.bound) |r| {
+        if (m.loop != null and r.ablation != null) return error.Dsv41AblationUnsupportedLoop;
+        at.*.?.ablation = r.ablation;
+    }
+    if (m.loop != null and at.*.?.ablation != null) return error.Dsv41AblationUnsupportedLoop;
     return &at.*.?;
 }
 
@@ -1644,9 +1672,10 @@ pub const Pass = struct {
 pub const VisionRows = struct { rows: A, offset: usize };
 
 /// The residual streams before layer 0 (the embedding in every hyper-connection copy) and the first pre-mix weights.
-pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize) !struct { A, A } {
+pub fn startStreams(sc: *Scope, m: *const Model, emb: A, L: usize, active: ?@import("../ablation.zig").Active) !struct { A, A } {
     const c = &m.cfg;
-    const x = sc.out(try sc.contiguous(try sc.broadcast(try sc.expand(emb, 1), &.{ ci(L), ci(c.hc_mult), ci(c.dim) })));
+    const token_rows = if (active) |a| try projection.project(sc, emb, a) else emb;
+    const x = sc.out(try sc.contiguous(try sc.broadcast(try sc.expand(token_rows, 1), &.{ ci(L), ci(c.hc_mult), ci(c.dim) })));
     errdefer _ = mlx.mlx_array_free(x);
     const first = try sc.op2(mlx.mlx_equal, try sc.arange(0, c.hc_mult), try sc.i(0));
     return .{ x, sc.out(try sc.broadcast(try sc.astype(first, .float32), &.{ ci(L), ci(c.hc_mult) })) };
@@ -1713,7 +1742,8 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
         const picked = try sc.astype(try sc.take(try sc.reshape(vr.rows, &.{ -1, ci(c.dim) }), try sc.ints(take, &.{ci(L)}), 0), m.act);
         emb = try sc.where(try sc.expand(is_img, -1), picked, emb);
     }
-    const x, const cpre = try startStreams(&sc, m, emb, L);
+    if (m.loop != null and st.ablation != null) return error.Dsv41AblationUnsupportedLoop;
+    const x, const cpre = try startStreams(&sc, m, emb, L, st.ablation);
     errdefer _ = mlx.mlx_array_free(x);
     errdefer _ = mlx.mlx_array_free(cpre);
     // A decode-width pass builds layer 0 on these lazily: the embedding is a few microseconds of GPU work.
@@ -1726,7 +1756,7 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
 
 /// Whether layer `li` of the pass queues its routed chain from the stream's cache map.
 fn specOn(m: *const Model, p: *const Pass, li: usize) bool {
-    if (!m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows or moe_mod.specCapReached(p.rollbacks, m.route_spec_rebuilds, li)) return false;
+    if (p.st.ablation != null or !m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows or moe_mod.specCapReached(p.rollbacks, m.route_spec_rebuilds, li)) return false;
     if (m.trace != null or m.profile != null or p.tail != null or p.img.ctx != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -2263,7 +2293,9 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
             }
         }
         const table_rows = p.engram_rows[ei];
-        const nx = try moe_mod.engramWrite(sc, m.moeCtx(), e, p.x, table_rows, p.img);
+        var ectx = m.moeCtx();
+        ectx.ablation = p.st.ablation;
+        const nx = try moe_mod.engramWrite(sc, ectx, e, p.x, table_rows, p.img);
         if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS and p.targets_fixed) {
             const nxt = p.x_turn ^ 1;
             const fx = try store_mod.storeFixed(&pf.x[nxt], nx, pf.x_cap, sc.s);
@@ -2461,6 +2493,8 @@ pub fn waitHead(m: *Model, logits: A, rows: usize) !void {
     w_mod.reportReads(rows);
 }
 
+pub var dry_greedy_heads_for_test: usize = 0;
+
 fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const L = p.ids.len;
     var sc = m.scope();
@@ -2468,7 +2502,11 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const xs = if (want == .last) try sc.slice(p.x, 0, L - 1, L) else p.x;
     const ps = if (want == .last) try sc.slice(p.cpre, 0, L - 1, L) else p.cpre;
     const local = try projectHead(&sc, m, xs, ps);
-    if (m.vocabSharded() and m.greedy_head and !m.want_logprobs and plan_api.session.mode != .dry and (want == .last or L == 1)) {
+    const greedy = m.greedy_head and !m.want_logprobs;
+    if (m.vocabSharded() and (want == .last or L == 1) and
+        (if (m.adaptive_tp) plan_api.choose(@src(), bool, greedy) else greedy and plan_api.session.mode != .dry))
+    {
+        if (@import("builtin").is_test and plan_api.session.mode == .dry) dry_greedy_heads_for_test += 1;
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);

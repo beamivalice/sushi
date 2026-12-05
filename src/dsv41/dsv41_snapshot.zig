@@ -249,9 +249,20 @@ fn copyHostBytes(dst_arr: A, src: []const u8, at: *usize, nbytes: usize) !void {
     at.* += nbytes;
 }
 
+fn appendRing(gpa: std.mem.Allocator, out: *std.ArrayList(u8), ring: store_mod.Ring, pos: usize, scrub: bool) !void {
+    const size = store_mod.arrayBytes(ring.buf.array);
+    const used = if (scrub and pos < ring.cap) store_mod.rowBytes(ring.buf.array, pos) else size;
+    try appendHostBytes(gpa, out, ring.buf.array, used);
+    try out.appendNTimes(gpa, 0, size - used);
+}
+
 /// Packs Rank 0's restored/rolled-back Cooler `State` into a flat host byte buffer for TP broadcast.
 /// Caller frees the returned slice with `gpa`.
 pub fn packRestoredState(gpa: std.mem.Allocator, m: *Model, st: *const State) ![]u8 {
+    return packState(gpa, m, st, false);
+}
+
+pub fn packState(gpa: std.mem.Allocator, m: *Model, st: *const State, scrub: bool) ![]u8 {
     if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
     try moe_mod.pipeDrain(m.pipeCtx());
     try mlx.engine.submit();
@@ -262,7 +273,7 @@ pub fn packRestoredState(gpa: std.mem.Allocator, m: *Model, st: *const State) ![
         const r = m.cfg.ratios[li];
         const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
         const used_rows: usize = if (r > 0) pos / r else 0;
-        try appendHostBytes(gpa, &out, ls.win.buf.array, @intCast(store_mod.arrayBytes(ls.win.buf.array)));
+        try appendRing(gpa, &out, ls.win, pos, scrub);
         if (open_want > 0) {
             const kv_src = ls.pend_kv_buf orelse ls.pend_kv;
             const gate_src = ls.pend_gate_buf orelse ls.pend_gate;
@@ -279,7 +290,7 @@ pub fn packRestoredState(gpa: std.mem.Allocator, m: *Model, st: *const State) ![
         };
     }
     for (st.ds) |ring| {
-        try appendHostBytes(gpa, &out, ring.buf.array, @intCast(store_mod.arrayBytes(ring.buf.array)));
+        try appendRing(gpa, &out, ring, pos, scrub);
     }
     return out.toOwnedSlice(gpa);
 }

@@ -290,6 +290,9 @@ pub const AffinePrefillProfile = struct {
 };
 
 pub const ModelConfig = struct {
+    adaptive_tp: bool = false,
+    config_sha256: ?[32]u8 = null,
+    cache_identity: ?@import("cache_transfer.zig").Identity = null,
     // Architecture identity
     model_type: []const u8 = "",
     /// Set by the parse; a config built by hand resolves its arch from `model_type`.

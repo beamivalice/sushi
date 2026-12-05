@@ -8,6 +8,8 @@ const model_mod = @import("model.zig");
 const model_parse = @import("model_parse.zig");
 const log = @import("log.zig");
 const server_state = @import("server_state.zig");
+const adaptive = @import("adaptive_serving.zig");
+const internal = @import("internal_mode.zig");
 const http = @import("http.zig");
 const json_text = @import("text/json_text.zig");
 const request_model = @import("request_model.zig");
@@ -224,6 +226,20 @@ pub fn serve(
     // Uninstalled AFTER `stopServing` and `scheduler.deinit` finish so active connections and the
     // inference thread never observe zeroed arch hooks (and skipped when `!drained`, like `deinit`).
     defer if (drained and arch_hooks_installed) arch_serve.uninstall();
+    const adaptive_cfg = @import("adaptive_config.zig");
+    const adaptive_rt = try allocator.create(adaptive.Runtime);
+    adaptive_rt.config = adaptive_cfg.Config.load(allocator, io, adaptive_cfg.paths, server_state.g_api_key);
+    adaptive_cfg.active_profiles.store(if (adaptive_rt.config.profiles) |*p| p else null, .release);
+    var adaptive_started = false;
+    defer if (drained) {
+        adaptive_cfg.active_profiles.store(null, .release);
+        if (adaptive_started) {
+            adaptive.current = null;
+            adaptive_rt.manager.deinit(io);
+        }
+        adaptive_rt.config.deinit();
+        allocator.destroy(adaptive_rt);
+    };
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,
@@ -238,6 +254,9 @@ pub fn serve(
     defer server_state.global_scheduler = null;
     server_state.global_registry = scheduler.registry;
     defer server_state.global_registry = null;
+    adaptive_rt.initServices(scheduler);
+    adaptive.current = adaptive_rt;
+    adaptive_started = true;
     scheduler.test_on_cooler = cfg.test_on_cooler;
     scheduler.test_skip_warm = cfg.test_skip_warm;
     responses_api.initGlobalResponseStore(io, allocator);
@@ -487,7 +506,8 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
     // loop pauses between tries.
     var fd_quota_logged = false;
 
-    const poll_timeout: i32 = if (wake_fd >= 0) -1 else 1000;
+    const sweep_rdma = if (adaptive.current) |rt| rt.controller.cache_rdma else false;
+    const poll_timeout: i32 = if (wake_fd >= 0 and !sweep_rdma) -1 else 1000;
     while (!server_state.shutdown_requested.load(.acquire)) {
         if (comptime @import("builtin").is_test) accept_entered_for_test.store(true, .release);
         // Block indefinitely when the shutdown self-pipe is active; fall back to 1 s poll only without it.
@@ -496,6 +516,7 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
             log.err("poll error: {}\n", .{err});
             continue;
         };
+        if (sweep_rdma) _ = adaptive.current.?.manager.sweepExpired(io);
         if (poll_result == 0) continue; // timeout, re-check shutdown flag
         if (server_state.shutdown_requested.load(.acquire)) break;
         if (nfds == 2 and poll_fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
@@ -666,6 +687,10 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
         t.join();
         accept_thread.* = null;
     }
+    if (adaptive.current) |rt| {
+        const snap = rt.controller.snapshot();
+        if (snap.state == .forming or snap.role == .follower) @import("tp.zig").cancelLink();
+    }
     if (server_state.global_scheduler) |sch| sch.beginShutdown();
     // The embedded client may still send after the shutdown: it ends before the drain counts the connections.
     if (listener.*) |*l| {
@@ -742,6 +767,74 @@ fn handleConnectionThread(args: *http_conn.ConnThreadArgs) void {
     args.allocator.destroy(args);
 }
 
+const transfer = @import("cache_transfer.zig");
+const rdma = @import("cache_rdma.zig");
+
+fn sendTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, res: transfer.Response) !void {
+    defer res.deinit(a);
+    var headers: [160]u8 = undefined;
+    try http_conn.sendResponseQuietWithHeaders(stream, internal.statusLine(res.status), res.content_type, res.body, try res.extraHeaders(&headers));
+}
+
+fn handleTransfer(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, path: []const u8) !void {
+    const rt = adaptive.current orelse return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
+    const svc = adaptive.service(rt);
+    if (svc.key == null) return sendTransfer(a, stream, try transfer.failure(a, error.TransferDisabled));
+    var auth_fields = http_head.fields(head.head(), "Authorization");
+    const auth = auth_fields.next();
+    if (auth_fields.next() != null or !svc.authorizedHeader(auth))
+        return sendTransfer(a, stream, try transfer.failure(a, error.Unauthorized));
+    var req = transfer.Request.fromHead(head.head(), "") catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+    const importing = std.mem.eql(u8, path, "/v1/cache/import");
+    const exporting = std.mem.eql(u8, path, "/v1/cache/export");
+    if (!importing and !exporting and !std.mem.startsWith(u8, path, rdma.prefix))
+        return sendTransfer(a, stream, try transfer.failure(a, error.NotFound));
+    const moving = importing or exporting or std.mem.eql(u8, path, rdma.prefix ++ "offer") or std.mem.eql(u8, path, rdma.prefix ++ "accept") or std.mem.eql(u8, path, rdma.prefix ++ "pull");
+    if (moving and !rt.controller.enter()) return sendTransfer(a, stream, try transfer.failure(a, error.Draining));
+    defer if (moving) rt.controller.leave();
+    if (moving and rt.distributed.load(.acquire)) return sendTransfer(a, stream, try transfer.failure(a, error.Unavailable));
+    var limit: usize = 64 * 1024;
+    var lease: transfer.Lease = .{};
+    defer lease.release();
+    if (importing) {
+        if (!std.mem.eql(u8, req.method, "POST")) return sendTransfer(a, stream, try transfer.failure(a, error.MethodNotAllowed));
+        const session = req.session_key orelse return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+        if (session.len == 0 or req.deadline_ms == 0) return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+        const frame = http_head.framing(head.head()) catch return sendTransfer(a, stream, try transfer.failure(a, error.BadRequest));
+        limit = switch (frame) {
+            .length => |n| n,
+            .chunked => return http_conn.sendResponse(stream, "411 Length Required", "application/json", "{}"),
+        };
+        svc.admit(@max(req.import_peak orelse 0, limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
+        lease = svc.reserve(@max(head.total_read, head.header_end +| limit)) catch |err| return sendTransfer(a, stream, try transfer.failure(a, err));
+        req.reserved_bytes = lease.bytes;
+    }
+    const raw = switch (try http_conn.readBodyWithinLimit(a, stream, head, http_conn.REQUEST_READ_LIMIT_MS, head.header_end +| limit)) {
+        .request => |r| r,
+        else => return,
+    };
+    defer a.free(raw.buf);
+    req.body = raw.buf[raw.header_end..raw.end];
+    const res = if (importing) try svc.handleHttpImport(a, req) else if (exporting) try svc.handleHttpExport(a, req) else try rdma.handleRequest(&rt.manager, &svc, rt.scheduler.io, a, req);
+    try sendTransfer(a, stream, res);
+}
+
+fn handleInternal(a: std.mem.Allocator, stream: *http_conn.Conn, head: http_conn.RequestHead, method: []const u8, path: []const u8) !void {
+    const rt = adaptive.current orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
+    const key = rt.controller.key orelse return http_conn.sendResponse(stream, "404 Not Found", "application/json", "{}");
+    var fields = http_head.fields(head.head(), "Authorization");
+    const auth = fields.next();
+    if (fields.next() != null or !internal.authorized(key, auth)) return http_conn.sendUnauthorized(a, stream);
+    const raw = switch (try http_conn.readBodyWithinLimit(a, stream, head, http_conn.REQUEST_READ_LIMIT_MS, head.header_end + internal.max_body)) {
+        .request => |r| r,
+        else => return,
+    };
+    defer a.free(raw.buf);
+    var buf: [internal.response_bytes]u8 = undefined;
+    const res = rt.controller.handle(.{ .method = method, .path = path, .authorization = auth, .body = raw.buf[raw.header_end..raw.end] }, &buf);
+    try http_conn.sendResponse(stream, internal.statusLine(res.status), "application/json", res.body);
+}
+
 pub fn handleConnection(
     allocator: std.mem.Allocator,
     stream: *http_conn.Conn,
@@ -768,7 +861,7 @@ pub fn handleConnection(
     const path = if (std.mem.indexOf(u8, raw_path, "?")) |qpos| raw_path[0..qpos] else raw_path;
 
     const route = http_routes.find(path);
-    stream.cors_restricted = if (route) |r| r.restrictsCors() else false;
+    stream.cors_restricted = http_routes.restrictsCorsPath(path);
     const is_options = std.mem.eql(u8, method, "OPTIONS");
     const is_get = std.mem.eql(u8, method, "GET");
     const is_post = std.mem.eql(u8, method, "POST");
@@ -793,6 +886,11 @@ pub fn handleConnection(
     //    unauthenticated caller cannot smuggle a multi-MB/chunked body past the gate.
     //    On failure, return 401 and let the connection close immediately without
     //    allocating or draining any declared body.
+    if (std.mem.startsWith(u8, path, "/v1/cache/")) return handleTransfer(allocator, stream, req_head, path);
+    if (internal.isInternalPath(path)) {
+        try handleInternal(allocator, stream, req_head, wire_method, path);
+        return;
+    }
     const exempt_get_no_body = is_get and route != null and route.?.auth_exempt_get and switch (http_head.framing(head) catch .chunked) {
         .length => |n| n == 0,
         .chunked => false,
@@ -810,6 +908,30 @@ pub fn handleConnection(
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
         return;
     };
+
+    const model_admin = if (route) |r| is_post and (r.id == .load_model or r.id == .unload_model) else false;
+    const needs_model = model_admin or (route != null and route.?.admitsGenerationOnRequest(wire_method)) or
+        (route != null and (route.?.id == .tokenize or route.?.id == .detokenize));
+    const ctl = if (adaptive.current) |rt| if (rt.controller.key != null and needs_model) &rt.controller else null else null;
+    if (ctl) |c| if (!c.enter()) {
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Generation admission is closed", 503);
+        return;
+    };
+    defer if (ctl) |c| c.leave();
+    if (model_admin and adaptive.current != null and adaptive.current.?.distributed.load(.acquire))
+        return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "Release the tensor parallel group before changing models", 503);
+
+    var keys = http_head.fields(head, "X-Ablation-Key");
+    stream.ablation_key = keys.next();
+    if (adaptive.current) |rt| if (rt.config.profiles) |*p| {
+        stream.ablation_profiles = p;
+    };
+    if (keys.next() != null) stream.ablation_key = null;
+    var session_fields = http_head.fields(head, "X-Session-Key");
+    if (session_fields.next()) |session| {
+        if (session.len == 0 or session_fields.next() != null) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Expected one nonempty X-Session-Key", 400);
+        std.crypto.hash.sha2.Sha256.hash(session, &stream.session_tag, .{});
+    }
 
     // Phase 2: caller is authorized (or peer/route is exempt) — read the full request body.
     const raw = switch (try http_conn.readBodyWithin(allocator, stream, req_head, http_conn.REQUEST_READ_LIMIT_MS)) {
@@ -1005,7 +1127,7 @@ pub fn handleConnection(
             // routing/loading so a plain GET can never trigger `ensureLoaded` or evict models.
             if (is_get) {
                 if (ws_mod.isUpgrade(headers)) {
-                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel });
+                    try responses_api.handleResponsesWebSocket(allocator, stream, headers, .{ .hold = &holdTurnModel, .release = &releaseTurnModel, .controller = if (adaptive.current) |rt| if (rt.controller.key != null) &rt.controller else null else null });
                     return;
                 }
                 log.debug("GET  /v1/responses -> 426 (missing Upgrade: websocket)\n", .{});
@@ -1026,6 +1148,10 @@ pub fn handleConnection(
     // so. Placed above model extraction and every load: a typo like
     // `POST /v1/load` must never parse/route or cold-load a checkpoint.
     const matched = route orelse {
+        if (is_post and (std.mem.eql(u8, path, "/api/chat") or std.mem.eql(u8, path, "/api/generate"))) {
+            const parsed = (try @import("request_ingress.zig").parseBodyObject(allocator, stream, request_body, path, false)) orelse return;
+            parsed.deinit();
+        }
         try http_conn.sendErrorResponse(allocator, stream, "404 Not Found", "not_found", "Unknown endpoint", 404);
         return;
     };
@@ -1083,6 +1209,8 @@ pub fn handleConnection(
     } else null;
     const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse query_model_id orelse "");
     const requested_model_id = (try routeModel(allocator, stream, registry, target_model_id)) orelse return;
+    if (needs_model) if (adaptive.current) |rt| if (!rt.servesModel(requested_model_id))
+        return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
     // A text-gen route aimed at a KNOWN non-text model is refused before the load it would cost; the post-load
     // `text_gen_reject` below stays the authoritative crash barrier.
     if (is_text_gen and try refuseNonTextModel(allocator, stream, registry, requested_model_id)) return;
@@ -1244,6 +1372,10 @@ fn holdTurnModel(allocator: std.mem.Allocator, stream: *http_conn.Conn, model_id
     const registry = server_state.global_registry orelse return error.ServerNotReady;
     const scheduler = server_state.global_scheduler orelse return error.ServerNotReady;
     const id = (try routeModel(allocator, stream, registry, model_id)) orelse return null;
+    if (adaptive.current) |rt| if (!rt.servesModel(id)) {
+        try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
+        return null;
+    };
     if (try refuseNonTextModel(allocator, stream, registry, id)) return null;
     const lm = (try holdModel(allocator, stream, scheduler, id, false)) orelse return null;
     if (textGenRejectReason(textGenTargetOf(lm))) |reason| {
@@ -2262,4 +2394,34 @@ test "M-17: spawnConnection caps concurrent connection threads and rejects exces
     try t.expect(std.mem.startsWith(u8, reply, "HTTP/1.1 503 Service Unavailable\r\n"));
     try t.expect(std.mem.indexOf(u8, reply, "Retry-After: 1\r\n") != null);
     try t.expect(std.mem.indexOf(u8, reply, "too many concurrent connections") != null);
+}
+
+test "cache import authenticates and admits the declared bytes before reading the body" {
+    const t = std.testing;
+    var sch = scheduler_mod.Scheduler.initForTest(t.io, t.allocator);
+    sch.registry = try ModelRegistry.init(t.allocator, t.io, null, 1, 0, null);
+    defer sch.registry.deinit();
+    sch.in_flight = 0;
+    sch.queue_mu = .init;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("transfer", &digest, .{});
+    var rt: adaptive.Runtime = undefined;
+    rt.init(&sch, .{ .transfer_key = try transfer.TransferKey.init(digest, null, null) });
+    defer rt.manager.deinit(t.io);
+    const saved = adaptive.current;
+    adaptive.current = &rt;
+    defer adaptive.current = saved;
+    for ([_]bool{ false, true }) |authenticated| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        _ = std.posix.system.shutdown(wire.peer, std.posix.SHUT.WR);
+        var buf: [http_conn.MAX_HEAD_BYTES]u8 = undefined;
+        const header = try std.fmt.bufPrint(&buf, "POST /v1/cache/import HTTP/1.1\r\nAuthorization: Bearer {s}\r\nX-Session-Key: test\r\nContent-Length: 67108864\r\n\r\n", .{if (authenticated) @as([]const u8, "transfer") else "invalid"});
+        try handleTransfer(t.allocator, &wire.conn, .{ .buf = &buf, .header_end = header.len, .total_read = header.len }, "/v1/cache/import");
+        var reply: [1024]u8 = undefined;
+        const response = wire.read(&reply);
+        try t.expect(std.mem.startsWith(u8, response, if (authenticated) @as([]const u8, "HTTP/1.1 409") else "HTTP/1.1 401"));
+        if (authenticated) try t.expect(std.mem.indexOf(u8, response, "identity_pending") != null);
+    }
 }

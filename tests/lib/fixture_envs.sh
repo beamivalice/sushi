@@ -14,6 +14,7 @@ fi
 export QWEN4_STQ_TINY="$SUSHI_FIXTURES/qwen4-stq-tiny-hd256"
 export QWEN4_BF16_TINY="$SUSHI_FIXTURES/qwen4-bf16-tiny-hd256"
 export DSV41_STQ_TINY="$SUSHI_FIXTURES/dsv41-stq-tiny"
+export DSV41_STQ_TINY_ADAPTIVE="$SUSHI_FIXTURES/dsv41-stq-tiny-adaptive"
 export DSV41_STQ_TINY_PM="$SUSHI_FIXTURES/dsv41-stq-tiny-pm"
 export DSV41_TINY="$SUSHI_FIXTURES/dsv41-dspark-tiny"
 export DSV41_EPI_TINY="$SUSHI_FIXTURES/dsv41-epi-tiny"
@@ -21,7 +22,7 @@ export HY4_BF16_TINY="$SUSHI_FIXTURES/hy4-bf16-tiny"
 export HY4_STQ_TINY="$SUSHI_FIXTURES/hy4-stq-tiny"
 export HY4_BF16_TINY_STQ="$SUSHI_FIXTURES/hy4-bf16-tiny-stq"
 export QWEN4_TEST_MODEL="$SUSHI_FIXTURES/qwen4-stq-cut"
-SUSHI_FIXTURE_ENVS="QWEN4_STQ_TINY QWEN4_BF16_TINY DSV41_STQ_TINY DSV41_STQ_TINY_PM DSV41_TINY DSV41_EPI_TINY HY4_BF16_TINY HY4_STQ_TINY HY4_BF16_TINY_STQ QWEN4_TEST_MODEL"
+SUSHI_FIXTURE_ENVS="QWEN4_STQ_TINY QWEN4_BF16_TINY DSV41_STQ_TINY DSV41_STQ_TINY_PM DSV41_STQ_TINY_ADAPTIVE DSV41_TINY DSV41_EPI_TINY HY4_BF16_TINY HY4_STQ_TINY HY4_BF16_TINY_STQ QWEN4_TEST_MODEL"
 
 # Experimental Step-5 tinies are optional: export and include each in SUSHI_FIXTURE_ENVS only when its folder exists
 # (unsetting any stale value when absent) so boxes without step5-*-tiny skip cleanly instead of failing with FileNotFound.

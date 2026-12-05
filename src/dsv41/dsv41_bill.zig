@@ -80,6 +80,10 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 
 pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) ?u64 {
+    return requestBillWith(config, seq, max_tokens, kv_bits, chunk, warm, warm.ablated);
+}
+
+pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix, ablated: bool) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
     // The row stores are made at the request's last row, so it holds them whole from its first chunk on.
@@ -90,13 +94,48 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     // last runs at the reply's end, its verify block past it. On MLX the decode pool is parked beside either. On a
     // Cooler load the engine's pool is the cap itself (its free buffers are inside it) and MLX holds nothing.
     const decode_end = seq +| max_tokens +| dsv41_borrow.verify_rows;
-    const capped = @max(c.forwardCap(dsv41_borrow.verify_rows, decode_end), c.forwardCapOn(engine, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq) -| bills_policy.lendableBytes(config));
+    const capped = @max(forwardCapOnWith(&c, true, dsv41_borrow.verify_rows, decode_end, ablated), forwardCapOnWith(&c, engine, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
     const forward = if (engine) capped -| bills_policy.BILL_MARGIN_BYTES else capped;
     const work = forward +| (if (engine) 0 else config.expertPoolBytes());
     const stored = held +| checkpointReserve(config, seq, chunk);
     // On Sushi Cooler the bill is exact (`bills_policy.billMargin` adds the one margin); MLX keeps its calibrated quarter.
     return (if (engine) stored else stored *| 5 / 4) +| work +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
+}
+
+/// An active request runs in the pool beside the static ledger's still-mounted plain arena.
+pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32) u64 {
+    const c = &(config.dsv41 orelse return std.math.maxInt(u64));
+    const chunk = bills_ledger.widestServedRung(config);
+    const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
+    const verify = dsv41_config.verify_rows;
+    const end = @as(u64, prompt_len) +| max_tokens +| verify;
+    const prefill = forwardCapOnWith(c, true, rows, prompt_len, true);
+    var peak = @max(prefill, forwardCapOnWith(c, true, verify, end, true));
+
+    const row_cap = coolerJoinedMax(config);
+    const slots = @min(config.max_concurrent, @import("dsv41_store.zig").max_joined_slots, row_cap);
+    if (slots < 2) return peak;
+    // Plain peers bring no extra pool reservation and may already be near the load's context limit.
+    const context = if (config.static_ledger) |l| l.served_context.load(.acquire) else 0;
+    const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
+    var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
+    seqs[0] = end;
+    const per_slot: u64 = @as(u64, c.dspark.block) + 1;
+    const max_rows = @min(slots * per_slot, row_cap);
+    // Check every reachable width: 17 joined rows already use the wide MoE bill, while scalar verify is narrow.
+    for (2..max_rows + 1) |total| {
+        const n = @min(slots, total);
+        var widths: [seqs.len]u64 = undefined;
+        @memset(widths[0..n], total / n);
+        @memset(widths[0 .. total % n], total / n + 1);
+        // Each slot is narrow, so its plain score term depends only on its position. Bound the independently
+        // rounded projections for any split, including a shorter batch with one long verify span.
+        const plain = c.joinedGroupsCapOn(true, widths[0..n], seqs[0..n]);
+        const spans = n * @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, @min(total - 1, per_slot));
+        peak = @max(peak, joinedAblatedCap(c, true, total, seqs[0..n], spans, plain));
+    }
+    return peak;
 }
 
 /// A fully resident load joins rows (`dsv41_sched.coolerRows`): a request's decode state is its own, made at its first
@@ -289,4 +328,40 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         .points = points,
         .copy_cap = copy_cap,
     };
+}
+
+pub fn forwardCapOnWith(c: *const dsv41_config.Config, engine: bool, rows: u64, seq: u64, ablated: bool) u64 {
+    const plain = c.forwardCapOn(engine, rows, seq);
+    if (!ablated or rows == 0) return plain;
+    const wide = @import("dsv41_wide_bytes.zig");
+    const active = wide.ablatedBytes(c, rows, @max(seq, 1));
+    if (engine and rows > dsv41_config.verify_rows) return active +| bills_policy.BILL_MARGIN_BYTES;
+    const extra = active -| wide.bytes(c, rows, @max(seq, 1));
+    return @max(plain +| extra, active +| bills_policy.BILL_MARGIN_BYTES);
+}
+
+pub fn joinedCapOnWith(c: *const dsv41_config.Config, engine: bool, seqs: []const u64, ablated: bool) u64 {
+    const plain = c.joinedCapOn(engine, seqs);
+    if (!ablated or seqs.len == 0) return plain;
+    const spans = @as(u64, seqs.len) *| @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, 1);
+    return joinedAblatedCap(c, engine, seqs.len, seqs, spans, plain);
+}
+
+pub fn joinedGroupsCapOnWith(c: *const dsv41_config.Config, engine: bool, rows: []const u64, seqs: []const u64, ablated: bool) u64 {
+    const plain = c.joinedGroupsCapOn(engine, rows, seqs);
+    if (!ablated or rows.len == 0) return plain;
+    var total: u64 = 0;
+    var spans: u64 = 0;
+    for (rows) |r| {
+        total += r;
+        spans +|= @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, r);
+    }
+    return joinedAblatedCap(c, engine, total, seqs, spans, plain);
+}
+
+fn joinedAblatedCap(c: *const dsv41_config.Config, engine: bool, rows: u64, seqs: []const u64, spans: u64, plain: u64) u64 {
+    const end = std.mem.max(u64, seqs);
+    const scalar = c.forwardCapOn(engine, rows, end);
+    const active = forwardCapOnWith(c, engine, rows, end, true);
+    return @max(active, plain +| (active -| scalar)) +| spans;
 }

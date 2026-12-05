@@ -249,7 +249,7 @@ pub const Pool = struct {
     ) Error!void {
         const b = byte orelse return;
         if (store.seq > sched.done and store.seq < sched.seq) try sched.waitFor(store.seq, env);
-        const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+        const rseq = store.rdma.get().last();
         if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
         if (store.seq <= sched.done) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
     }
@@ -285,7 +285,7 @@ pub const Pool = struct {
         while (at > 0) {
             at -= 1;
             const store = list.items[at];
-            const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+            const rseq = store.rdma.get().last();
             if (for_host and store.seq > sched.done) continue;
             if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
             // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
@@ -312,8 +312,7 @@ pub const Pool = struct {
             store.refs = 1;
             store.len = len;
             store.known_zero = false;
-            store.rdma_read_seq = 0;
-            store.rdma_write_seq = 0;
+            store.rdma = .{};
             env.stats.pool_asked += len;
             if (peaks.peakTraceOn(peak_trace_hook)) peaks.tracePoolAsk(store, env.stats.pool_bytes - env.stats.pool_free);
             peaks.publishPool(env.stats);
@@ -394,7 +393,7 @@ pub const Pool = struct {
                 at -= 1;
                 const store = list.items[at];
                 if (store.seq > sched.done) continue;
-                const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+                const rseq = store.rdma.get().last();
                 if (rseq > 0 and rseq > RdmaState.doneCached(rdma_cfg)) continue;
                 _ = list.swapRemove(at);
                 _ = sched.writers.remove(store);
@@ -431,7 +430,7 @@ pub const Pool = struct {
         } else |_| {
             // No room to keep it: it goes once the passes that bind it have run.
             if (store.seq > sched.done) sched.waitFor(store.seq, env) catch {};
-            const rseq = @max(store.rdma_read_seq, store.rdma_write_seq);
+            const rseq = store.rdma.get().last();
             if (rseq > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, rseq) catch {};
             _ = sched.writers.remove(store);
             store.buffer.release();

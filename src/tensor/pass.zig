@@ -91,11 +91,7 @@ pub const RdmaState = struct {
     rdma_pending_src_rdma_seq: u64 = 0,
 
     pub fn reset(self: *RdmaState) void {
-        self.gpu_waited_rdma = 0;
-        self.rdma_seq_submitted = 0;
-        self.pass_wait_rdma = 0;
-        self.rdma_pending_src_seq = 0;
-        self.rdma_pending_src_rdma_seq = 0;
+        self.* = .{};
     }
 
     pub fn doneCached(cfg: ?RdmaSync) u64 {
@@ -748,8 +744,9 @@ pub const Scheduler = struct {
     fn bindBuffer(self: *Scheduler, p: metal.Pass, t: *const Tensor, index: usize, arena_tail_range: ?Range) void {
         if (t.store.origin == .dry or t.store.dry_written) @panic("engine: a real dispatch binds a store a dry recording made or wrote: reset the state it ran on");
         if (t.store.escaped) @panic("engine: a dispatch binds an arena store its execution left alive: its bytes are another execution's");
-        if (t.store.rdma_write_seq > self.rdma.gpu_waited_rdma) {
-            self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, t.store.rdma_write_seq);
+        const written = t.store.rdma.get().write_seq;
+        if (written > self.rdma.gpu_waited_rdma) {
+            self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
         }
         t.store.seq = self.seq;
         self.pass_binds.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
@@ -1024,8 +1021,10 @@ pub const Scheduler = struct {
         } else {
             try self.commitPassWithSignal(open, env, src, rdma_seq);
         }
-        src.store.rdma_read_seq = @max(src.store.rdma_read_seq, rdma_seq);
-        dst.store.rdma_write_seq = @max(dst.store.rdma_write_seq, rdma_seq);
+        const src_marks = src.store.rdma.update();
+        const dst_marks = dst.store.rdma.update();
+        src_marks.read_seq = @max(src_marks.read_seq, rdma_seq);
+        dst_marks.write_seq = @max(dst_marks.write_seq, rdma_seq);
         self.rdma.rdma_seq_submitted = @max(self.rdma.rdma_seq_submitted, rdma_seq);
         self.rdma.rdma_pending_src_seq = @max(self.rdma.rdma_pending_src_seq, src_gpu_seq);
         self.rdma.rdma_pending_src_rdma_seq = @max(self.rdma.rdma_pending_src_rdma_seq, rdma_seq);
@@ -1097,7 +1096,8 @@ pub const Scheduler = struct {
                 env.retired.items[kept] = store;
                 kept += 1;
             } else {
-                if (store.rdma_read_seq > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, store.rdma_read_seq) catch {};
+                const pending = store.rdma.get().last();
+                if (pending > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, pending) catch {};
                 storage.MappedStorage.freeAlias(env.mapped_counters, env.stats, store, remover);
                 freed_any = true;
             }
@@ -1195,7 +1195,7 @@ pub const Scheduler = struct {
     }
 
     pub fn waitRdmaForStore(self: *Scheduler, store: *const Store, env: ExecEnv) Error!void {
-        const rseq = @max(store.rdma_write_seq, store.rdma_read_seq);
+        const rseq = store.rdma.get().last();
         if (rseq == 0) return;
         const rs = env.rdma_cfg orelse return;
         // When rdma_cb_stride > 1, flushPassForRdma may hold an uncommitted GPU->RDMA fence update in self.pass.
