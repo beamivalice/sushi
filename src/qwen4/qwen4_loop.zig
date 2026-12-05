@@ -499,6 +499,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.LoopShape => "a tensor in " ++ weights_filename ++ " has a mismatched dtype, zero/overflowing dimension, or wrong shape",
         error.LoopNonFinite => "a tensor in " ++ weights_filename ++ " holds a NaN or infinity",
         error.LoopAdapterLayers => "a LoRA tensor targets a layer outside core/coda or an incompatible attention layer type",
+        error.LoopRefused => "incompatible --loop / --loop-depth / --loopcd-* flag combination",
         error.OutOfMemory => "out of memory reading the Qwen4 loop adapter",
         else => @errorName(err),
     };

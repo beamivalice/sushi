@@ -45,7 +45,7 @@ The four controls map directly to `model-settings.json` and CLI flags:
 
 - **Enable looped reasoning (`loop`):** `Default (Off)`, `On`, or `Off`. Turning it on auto-discovers `<model-dir>/loop/` at the next load.
 - **Pass depth (`loop_depth`):** `1` to `8`. Leave blank to use the adapter's trained depth (`Trained for 3 passes`), or set `2` for the fastest daily-driver trade-off.
-- **LoopCD ω (`loop_cd_omega`):** `0` to `4` (step `0.05`, default `0` = off). Applies **LoopCD-Hidden** contrastive extrapolation on thinking tokens by amplifying the residual delta between the final pass and the reference pass at the final pass's RMS.
+- **LoopCD ω (`loop_cd_omega`):** `0` to `4` (step `0.05`, default `0` = off). Applies **LoopCD-Hidden** contrastive extrapolation on thinking-enabled requests (`enable_thinking`) by amplifying the residual delta between the final pass and the reference pass at the final pass's RMS.
 - **Reference pass (`loop_cd_ref`):** `Previous pass (prev)` (pass `T - 2`, default) or `First pass (first)` (pass `0`).
 
 Changes save to `~/.sushi/model-settings.json` and display a **Next load** badge (with a **Reload now** button if the model is currently loaded). If any `--loop*` flag was passed on the command line, the corresponding row locks with a **Set at launch** badge showing the active flag.
@@ -91,7 +91,7 @@ sushi serve --model <pack> --no-loop
 | `--loop [<dir\|off>]` | off | Enable looped decoding using baked `<model-dir>/loop/` (when bare) or explicit `<dir>`; `--loop off` disables looping and overrides `model-settings.json` |
 | `--no-loop` | off | Disable looped decoding and override any per-model `loop: true` in `model-settings.json` |
 | `--loop-depth <1..8>` | adapter's trained passes | Recurrent pass count (`>= 2` requests baked `loop/` even without bare `--loop`, unless `--no-loop` / `--loop off` is set) |
-| `--loopcd-omega <0..4>` | `0` (off) | LoopCD-Hidden extrapolation weight applied during thinking tokens only |
+| `--loopcd-omega <0..4>` | `0` (off) | LoopCD-Hidden extrapolation weight applied to thinking-enabled requests (`enable_thinking`) |
 | `--loopcd-ref <prev\|first>` | `prev` | Earlier pass used as the LoopCD-Hidden reference (`prev` = pass `T - 2`, `first` = pass `0`) |
 
 ### Persistent per-model config (`~/.sushi/model-settings.json`)
@@ -140,7 +140,7 @@ Measured on an **M5 Ultra (256 GB, quiet GPU, NAX on)** at **16k context** (`c=1
 Input tokens
   └─▶ Prelude layers (stock)
         └─▶ Core layers × T passes (pass 0 stock; passes 1..T-1 inject entry/cross-pass mixers + core LoRAs)
-              └─▶ LoopCD-Hidden (optional, ω > 0, thinking tokens only; single vectorized Metal dispatch)
+              └─▶ LoopCD-Hidden (optional, ω > 0, thinking-enabled requests; single vectorized Metal dispatch)
                     └─▶ Coda layers (coda LoRAs active when T > 1)
                           └─▶ Logits + DSpark / MTP speculative verify
 ```
@@ -148,7 +148,7 @@ Input tokens
 - **Bit-exact `T = 1` bypass:** When looping is off or `--loop-depth 1` is requested, Sushi skips all loop buffers and LoRA branches completely — `0 B` extra slot state and bit-exact stock outputs (verified on both DeepSeek-V4.1 and Qwen3.8).
 - **Per-pass KV and recurrent state:** Extra passes (`1..T-1`) maintain separate core KV rings (DeepSeek-V4.1) or GDN recurrent + QSA KV/history states (Qwen3.8). All extra state is accounted for in Sushi's memory bills (`sushi memory-bill`) and rolled back cleanly on partial DSpark/MTP speculative acceptance.
 - **Prefix-cache isolation:** Both SSD and RAM prompt caches salt their namespace keys with the adapter SHA-256 digest, pass depth `T`, and LoopCD parameters, so stock (`T = 1`), `T = 2`, `T = 3`, and different adapters never collide while preserving full multi-turn prefix reuse.
-- **Thinking-aware `LoopCD-Hidden`:** In joined multi-request decode, a per-row `thinking_mask` applies `LoopCD-Hidden` strictly to rows currently inside `<think>` reasoning and short-circuits with `0` dispatches when `ω == 0` or no row is thinking.
+- **Thinking-aware `LoopCD-Hidden`:** Armed per request via `enable_thinking` (rather than per-token `<think>` spans). In joined multi-request decode, a per-row `thinking_mask` applies `LoopCD-Hidden` strictly to rows belonging to thinking-enabled requests and short-circuits with `0` dispatches when `ω == 0` or no row has thinking enabled.
 - **Explicit refusals:** Looped reasoning is Cooler-only (STQ packs and BF16 checkpoints) and fails loudly at load if combined with legacy MLX (affine-EXL3 Qwen3.8 packs or `--ds41-mlx-engine` / `--qwen-mlx-engine`), tensor parallelism (`--tp`), an external `--drafter`, or an unsupported architecture.
 
 ### Further reading

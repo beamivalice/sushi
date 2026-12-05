@@ -8566,3 +8566,393 @@ test "stock loop_ops loraUpAddRmsNorm multi-TG counted: parity across L=1..33, N
     try testing.expectEqual(late_before, core.pipelines_late);
     try testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 }
+
+test "stock loop_ops: v3 zero-copy mid_hc==1 broadcast bit-exact vs tiled mid at edge L/R/D" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    const Cases = [_]struct { l: usize, hc: usize, d: usize, r: usize, grouped: bool }{
+        .{ .l = 1, .hc = 2, .d = 259, .r = 17, .grouped = true },
+        .{ .l = 3, .hc = 2, .d = 259, .r = 17, .grouped = false },
+        .{ .l = 5, .hc = 3, .d = 257, .r = 129, .grouped = true },
+        .{ .l = 17, .hc = 2, .d = 2048, .r = 64, .grouped = true },
+        .{ .l = 32, .hc = 2, .d = 259, .r = 17, .grouped = true },
+        .{ .l = 33, .hc = 2, .d = 259, .r = 17, .grouped = true },
+        .{ .l = 36, .hc = 4, .d = 128, .r = 33, .grouped = false },
+        .{ .l = 65, .hc = 2, .d = 128, .r = 1, .grouped = true },
+    };
+    for (Cases, 0..) |c, ci_idx| {
+        const anc_h = try alloc.alloc(f32, c.l * c.hc * c.d);
+        defer alloc.free(anc_h);
+        const prv_h = try alloc.alloc(f32, c.l * c.hc * c.d);
+        defer alloc.free(prv_h);
+        const mid_row = try alloc.alloc(f32, c.l * c.r);
+        defer alloc.free(mid_row);
+        const mid3_h = try alloc.alloc(f32, c.l * c.hc * c.r);
+        defer alloc.free(mid3_h);
+        const b_g: usize = if (c.grouped) c.hc else 1;
+        const b_h = try alloc.alloc(f32, b_g * c.r * c.d);
+        defer alloc.free(b_h);
+        const gs_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gs_h);
+        const gm_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gm_h);
+        const dk_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(dk_h);
+
+        loopFillDeterministic(anc_h, 0xA700 + ci_idx * 31, 1.1);
+        loopFillDeterministic(prv_h, 0xA701 + ci_idx * 31, 1.1);
+        loopFillDeterministic(mid_row, 0xA702 + ci_idx * 31, 0.6);
+        loopFillDeterministic(b_h, 0xA703 + ci_idx * 31, 0.1);
+        loopFillDeterministic(gs_h, 0xA704 + ci_idx * 31, 0.4);
+        loopFillDeterministic(gm_h, 0xA705 + ci_idx * 31, 0.3);
+        loopFillDeterministic(dk_h, 0xA706 + ci_idx * 31, 0.2);
+        for (dk_h) |*v| v.* += 1.0;
+        for (0..c.l) |r| for (0..c.hc) |h|
+            @memcpy(mid3_h[(r * c.hc + h) * c.r ..][0..c.r], mid_row[r * c.r ..][0..c.r]);
+
+        const anc_t = try loopMakeTensor(s, anc_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.d) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(anc_t);
+        const prv_t = try loopMakeTensor(s, prv_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.d) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(prv_t);
+        const mid1_t = try loopMakeTensor(s, mid_row, &.{ @intCast(c.l), 1, @intCast(c.r) }, .float32);
+        defer _ = mlx.mlx_array_free(mid1_t);
+        const mid3_t = try loopMakeTensor(s, mid3_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.r) }, .float32);
+        defer _ = mlx.mlx_array_free(mid3_t);
+        const b_t = if (c.grouped)
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.hc), @intCast(c.r), @intCast(c.d) }, .bfloat16)
+        else
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.r), @intCast(c.d) }, .bfloat16);
+        defer _ = mlx.mlx_array_free(b_t);
+        const gs_t = try loopMakeTensor(s, gs_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gs_t);
+        const gm_t = try loopMakeTensor(s, gm_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gm_t);
+        const dk_t = try loopMakeTensor(s, dk_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(dk_t);
+
+        const nc = try loop_ops.entryNormConcat(s, anc_t, prv_t, null, null, .bfloat16, .mul_ref_rms, 1e-6, gs_t);
+        defer nc.deinit();
+
+        const e_cfg: loop_ops.EntryBuffers = .{
+            .gs = gs_t,
+            .gm = gm_t,
+            .a_t = b_t,
+            .b = b_t,
+            .s_hat_mode = .mul_ref_rms,
+            .gs_is_tanh = true,
+        };
+        const e1 = try loop_ops.entryUpMix(s, anc_t, prv_t, nc.stats, mid1_t, e_cfg);
+        defer _ = mlx.mlx_array_free(e1);
+        const e3 = try loop_ops.entryUpMix(s, anc_t, prv_t, nc.stats, mid3_t, e_cfg);
+        defer _ = mlx.mlx_array_free(e3);
+        const e1_raw = try loopReadBytes(alloc, e1);
+        defer alloc.free(e1_raw);
+        const e3_raw = try loopReadBytes(alloc, e3);
+        defer alloc.free(e3_raw);
+        try testing.expectEqualSlices(u8, e3_raw, e1_raw);
+
+        const c1 = try loop_ops.crossUpMix(s, anc_t, mid1_t, b_t, dk_t, gm_t);
+        defer _ = mlx.mlx_array_free(c1);
+        const c3 = try loop_ops.crossUpMix(s, anc_t, mid3_t, b_t, dk_t, gm_t);
+        defer _ = mlx.mlx_array_free(c3);
+        const c1_raw = try loopReadBytes(alloc, c1);
+        defer alloc.free(c1_raw);
+        const c3_raw = try loopReadBytes(alloc, c3);
+        defer alloc.free(c3_raw);
+        try testing.expectEqualSlices(u8, c3_raw, c1_raw);
+    }
+}
+
+test "stock loop_ops: v4 delta_rms_match wide-prefill matmul and TILE_M=4 edge shapes vs f64 ref" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    const Cases = [_]struct { l: usize, hc: usize, d: usize, r: usize, dt: core.Dtype, wdt: core.Dtype, grouped: bool, mid_bcast: bool, tol: f64 }{
+        .{ .l = 36, .hc = 2, .d = 8193, .r = 17, .dt = .bfloat16, .wdt = .bfloat16, .grouped = true, .mid_bcast = true, .tol = 2.5e-2 },
+        .{ .l = 36, .hc = 2, .d = 259, .r = 257, .dt = .bfloat16, .wdt = .float16, .grouped = true, .mid_bcast = false, .tol = 2.5e-2 },
+        .{ .l = 33, .hc = 3, .d = 257, .r = 1, .dt = .float16, .wdt = .float16, .grouped = true, .mid_bcast = true, .tol = 2.5e-2 },
+        .{ .l = 36, .hc = 2, .d = 129, .r = 3, .dt = .float32, .wdt = .float32, .grouped = true, .mid_bcast = true, .tol = 2e-5 },
+        .{ .l = 65, .hc = 2, .d = 260, .r = 5, .dt = .bfloat16, .wdt = .bfloat16, .grouped = false, .mid_bcast = true, .tol = 2.5e-2 },
+    };
+    for (Cases, 0..) |c, ci_idx| {
+        const eps: f32 = 1e-6;
+        const m_hc: usize = if (c.mid_bcast) 1 else c.hc;
+        const anc_h = try alloc.alloc(f32, c.l * c.hc * c.d);
+        defer alloc.free(anc_h);
+        const prv_h = try alloc.alloc(f32, c.l * c.hc * c.d);
+        defer alloc.free(prv_h);
+        const mid_h = try alloc.alloc(f32, c.l * m_hc * c.r);
+        defer alloc.free(mid_h);
+        const b_g: usize = if (c.grouped) c.hc else 1;
+        const b_h = try alloc.alloc(f32, b_g * c.r * c.d);
+        defer alloc.free(b_h);
+        const gs_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gs_h);
+        const gm_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gm_h);
+        const dk_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(dk_h);
+
+        loopFillDeterministic(anc_h, 0xB800 + ci_idx * 37, 1.2);
+        loopFillDeterministic(prv_h, 0xB801 + ci_idx * 37, 1.2);
+        loopFillDeterministic(mid_h, 0xB802 + ci_idx * 37, 0.7);
+        loopFillDeterministic(b_h, 0xB803 + ci_idx * 37, 0.1);
+        loopFillDeterministic(gs_h, 0xB804 + ci_idx * 37, 0.35);
+        loopFillDeterministic(gm_h, 0xB805 + ci_idx * 37, 0.3);
+        loopFillDeterministic(dk_h, 0xB806 + ci_idx * 37, 0.2);
+        for (dk_h) |*v| v.* += 1.0;
+
+        const anc_t = try loopMakeTensor(s, anc_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(anc_t);
+        const prv_t = try loopMakeTensor(s, prv_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(prv_t);
+        const mid_t = try loopMakeTensor(s, mid_h, &.{ @intCast(c.l), @intCast(m_hc), @intCast(c.r) }, .float32);
+        defer _ = mlx.mlx_array_free(mid_t);
+        const b_t = if (c.grouped)
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.hc), @intCast(c.r), @intCast(c.d) }, c.wdt)
+        else
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.r), @intCast(c.d) }, c.wdt);
+        defer _ = mlx.mlx_array_free(b_t);
+        const gs_t = try loopMakeTensor(s, gs_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gs_t);
+        const gm_t = try loopMakeTensor(s, gm_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gm_t);
+        const dk_t = try loopMakeTensor(s, dk_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(dk_t);
+
+        const nc = try loop_ops.entryNormConcat(s, anc_t, prv_t, null, null, c.dt, .mul_ref_rms, eps, gs_t);
+        defer nc.deinit();
+
+        const e_cfg: loop_ops.EntryBuffers = .{
+            .gs = gs_t,
+            .gm = gm_t,
+            .a_t = b_t,
+            .b = b_t,
+            .s_hat_mode = .mul_ref_rms,
+            .gs_is_tanh = true,
+            .delta_rms_match = true,
+            .eps = eps,
+        };
+        const e_out = try loop_ops.entryUpMix(s, anc_t, prv_t, nc.stats, mid_t, e_cfg);
+        defer _ = mlx.mlx_array_free(e_out);
+        const h_sole = try loopMakeTensor(s, anc_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.d) }, c.dt);
+        defer _ = mlx.mlx_array_free(h_sole);
+        const c_out = try loop_ops.crossUpMixIntoWith(s, h_sole, mid_t, b_t, dk_t, gm_t, .{ .delta_rms_match = true, .eps = eps });
+        defer _ = mlx.mlx_array_free(c_out);
+
+        const e_raw = try loopReadBytes(alloc, e_out);
+        defer alloc.free(e_raw);
+        const e_got = try loopBytesToF32(alloc, e_raw, c.dt);
+        defer alloc.free(e_got);
+        const c_raw = try loopReadBytes(alloc, c_out);
+        defer alloc.free(c_raw);
+        const c_got = try loopBytesToF32(alloc, c_raw, c.dt);
+        defer alloc.free(c_got);
+
+        const anc_raw = try loopReadBytes(alloc, anc_t);
+        defer alloc.free(anc_raw);
+        const anc_q = try loopBytesToF32(alloc, anc_raw, c.dt);
+        defer alloc.free(anc_q);
+        const prv_raw = try loopReadBytes(alloc, prv_t);
+        defer alloc.free(prv_raw);
+        const prv_q = try loopBytesToF32(alloc, prv_raw, c.dt);
+        defer alloc.free(prv_q);
+        const b_raw = try loopReadBytes(alloc, b_t);
+        defer alloc.free(b_raw);
+        const b_q = try loopBytesToF32(alloc, b_raw, c.wdt);
+        defer alloc.free(b_q);
+        const stats_raw = try loopReadBytes(alloc, nc.stats);
+        defer alloc.free(stats_raw);
+        const stats_q = try loopBytesToF32(alloc, stats_raw, .float32);
+        defer alloc.free(stats_q);
+
+        const acc_buf = try alloc.alloc(f64, c.d);
+        defer alloc.free(acc_buf);
+        var max_e: f64 = 0;
+        var max_c: f64 = 0;
+        for (0..c.l) |r| {
+            for (0..c.hc) |g| {
+                const ri = r * c.hc + g;
+                const mi = if (c.mid_bcast) r else ri;
+                const b_off: usize = if (c.grouped) g * c.r * c.d else 0;
+                var ss_acc: f64 = 0;
+                var ss_x: f64 = 0;
+                for (0..c.d) |d| {
+                    var a_val: f64 = 0;
+                    for (0..c.r) |k| a_val += @as(f64, mid_h[mi * c.r + k]) * @as(f64, b_q[b_off + k * c.d + d]);
+                    acc_buf[d] = a_val;
+                    ss_acc += a_val * a_val;
+                    const xv = @as(f64, anc_q[ri * c.d + d]);
+                    ss_x += xv * xv;
+                }
+                const rms_s: f64 = stats_q[ri * 3 + 0];
+                const rms_a: f64 = stats_q[ri * 3 + 1];
+                const s_scale: f64 = stats_q[ri * 3 + 2];
+                const rms_x: f64 = @sqrt(ss_x / @as(f64, @floatFromInt(c.d)) + eps);
+                const d_e: f64 = if (ss_acc > 0.0) rms_a / @sqrt(ss_acc / @as(f64, @floatFromInt(c.d)) + eps) else 0.0;
+                const d_c: f64 = if (ss_acc > 0.0) rms_x / @sqrt(ss_acc / @as(f64, @floatFromInt(c.d)) + eps) else 0.0;
+                for (0..c.d) |d| {
+                    const idx = ri * c.d + d;
+                    const af: f64 = anc_q[idx];
+                    const pf: f64 = prv_q[idx];
+                    const gsv: f64 = gs_h[g * c.d + d];
+                    const gmv: f64 = gm_h[g * c.d + d];
+                    const s_hat = (pf / rms_s) * s_scale;
+                    const want_e = (af + gsv * (s_hat - af)) + gmv * (acc_buf[d] * d_e);
+                    const want_c = @as(f64, dk_h[g * c.d + d]) * af + gmv * (acc_buf[d] * d_c);
+                    const ee = @abs(@as(f64, e_got[idx]) - want_e);
+                    const ce = @abs(@as(f64, c_got[idx]) - want_c);
+                    if (ee > max_e) max_e = ee;
+                    if (ce > max_c) max_c = ce;
+                }
+            }
+        }
+        errdefer std.debug.print("delta_rms_match case {d}: max_e={e:.6} max_c={e:.6} tol={e:.6}\n", .{ ci_idx, max_e, max_c, c.tol });
+        try testing.expect(max_e <= c.tol);
+        try testing.expect(max_c <= c.tol);
+    }
+}
+
+test "stock loop_ops: v4 delta_rms_match wide-prefill keeps full f32 projection for bf16 weights" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const alloc = testing.allocator;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    const Cases = [_]struct { l: usize, hc: usize, d: usize, r: usize, wdt: core.Dtype, grouped: bool, mid_bcast: bool }{
+        .{ .l = 36, .hc = 2, .d = 257, .r = 17, .wdt = .bfloat16, .grouped = false, .mid_bcast = true },
+        .{ .l = 36, .hc = 2, .d = 257, .r = 17, .wdt = .bfloat16, .grouped = true, .mid_bcast = true },
+        .{ .l = 36, .hc = 2, .d = 257, .r = 17, .wdt = .bfloat16, .grouped = false, .mid_bcast = false },
+        .{ .l = 36, .hc = 2, .d = 257, .r = 17, .wdt = .bfloat16, .grouped = true, .mid_bcast = false },
+    };
+    for (Cases, 0..) |c, ci_idx| {
+        const eps: f32 = 1e-6;
+        const m_hc: usize = if (c.mid_bcast) 1 else c.hc;
+        const anc_h = try alloc.alloc(f32, c.l * c.hc * c.d);
+        defer alloc.free(anc_h);
+        const prv_h = try alloc.alloc(f32, c.l * c.hc * c.d);
+        defer alloc.free(prv_h);
+        const mid_h = try alloc.alloc(f32, c.l * m_hc * c.r);
+        defer alloc.free(mid_h);
+        const b_g: usize = if (c.grouped) c.hc else 1;
+        const b_h = try alloc.alloc(f32, b_g * c.r * c.d);
+        defer alloc.free(b_h);
+        const gs_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gs_h);
+        const gm_h = try alloc.alloc(f32, c.hc * c.d);
+        defer alloc.free(gm_h);
+        loopFillDeterministic(anc_h, 0xC900 + ci_idx * 41, 1.0);
+        loopFillDeterministic(prv_h, 0xC901 + ci_idx * 41, 1.0);
+        loopFillDeterministic(mid_h, 0xC902 + ci_idx * 41, 0.7);
+        loopFillDeterministic(b_h, 0xC903 + ci_idx * 41, 0.1);
+        loopFillDeterministic(gs_h, 0xC904 + ci_idx * 41, 0.3);
+        loopFillDeterministic(gm_h, 0xC905 + ci_idx * 41, 0.25);
+
+        const anc_t = try loopMakeTensor(s, anc_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(anc_t);
+        const prv_t = try loopMakeTensor(s, prv_h, &.{ @intCast(c.l), @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(prv_t);
+        const mid_t = try loopMakeTensor(s, mid_h, &.{ @intCast(c.l), @intCast(m_hc), @intCast(c.r) }, .float32);
+        defer _ = mlx.mlx_array_free(mid_t);
+        const b_t = if (c.grouped)
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.hc), @intCast(c.r), @intCast(c.d) }, c.wdt)
+        else
+            try loopMakeTensor(s, b_h, &.{ @intCast(c.r), @intCast(c.d) }, c.wdt);
+        defer _ = mlx.mlx_array_free(b_t);
+        const gs_t = try loopMakeTensor(s, gs_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gs_t);
+        const gm_t = try loopMakeTensor(s, gm_h, &.{ @intCast(c.hc), @intCast(c.d) }, .float32);
+        defer _ = mlx.mlx_array_free(gm_t);
+
+        const nc = try loop_ops.entryNormConcat(s, anc_t, prv_t, null, null, .float32, .mul_ref_rms, eps, gs_t);
+        defer nc.deinit();
+        const e_cfg: loop_ops.EntryBuffers = .{
+            .gs = gs_t,
+            .gm = gm_t,
+            .a_t = b_t,
+            .b = b_t,
+            .s_hat_mode = .mul_ref_rms,
+            .gs_is_tanh = true,
+            .delta_rms_match = true,
+            .eps = eps,
+        };
+        const e_out = try loop_ops.entryUpMix(s, anc_t, prv_t, nc.stats, mid_t, e_cfg);
+        defer _ = mlx.mlx_array_free(e_out);
+        const e_raw = try loopReadBytes(alloc, e_out);
+        defer alloc.free(e_raw);
+        const e_got = try loopBytesToF32(alloc, e_raw, .float32);
+        defer alloc.free(e_got);
+
+        const anc_raw = try loopReadBytes(alloc, anc_t);
+        defer alloc.free(anc_raw);
+        const anc_q = try loopBytesToF32(alloc, anc_raw, .float32);
+        defer alloc.free(anc_q);
+        const prv_raw = try loopReadBytes(alloc, prv_t);
+        defer alloc.free(prv_raw);
+        const prv_q = try loopBytesToF32(alloc, prv_raw, .float32);
+        defer alloc.free(prv_q);
+        const b_raw = try loopReadBytes(alloc, b_t);
+        defer alloc.free(b_raw);
+        const b_q = try loopBytesToF32(alloc, b_raw, c.wdt);
+        defer alloc.free(b_q);
+        const stats_raw = try loopReadBytes(alloc, nc.stats);
+        defer alloc.free(stats_raw);
+        const stats_q = try loopBytesToF32(alloc, stats_raw, .float32);
+        defer alloc.free(stats_q);
+
+        const acc_buf = try alloc.alloc(f64, c.d);
+        defer alloc.free(acc_buf);
+        var max_e: f64 = 0;
+        for (0..c.l) |r| {
+            for (0..c.hc) |g| {
+                const ri = r * c.hc + g;
+                const mi = if (c.mid_bcast) r else ri;
+                const b_off: usize = if (c.grouped) g * c.r * c.d else 0;
+                var ss_acc: f64 = 0;
+                for (0..c.d) |d| {
+                    var a_val: f64 = 0;
+                    for (0..c.r) |k| a_val += @as(f64, mid_h[mi * c.r + k]) * @as(f64, b_q[b_off + k * c.d + d]);
+                    acc_buf[d] = a_val;
+                    ss_acc += a_val * a_val;
+                }
+                const rms_s: f64 = stats_q[ri * 3 + 0];
+                const rms_a: f64 = stats_q[ri * 3 + 1];
+                const s_scale: f64 = stats_q[ri * 3 + 2];
+                const d_e: f64 = if (ss_acc > 0.0) rms_a / @sqrt(ss_acc / @as(f64, @floatFromInt(c.d)) + eps) else 0.0;
+                for (0..c.d) |d| {
+                    const idx = ri * c.d + d;
+                    const af: f64 = anc_q[idx];
+                    const pf: f64 = prv_q[idx];
+                    const s_hat = (pf / rms_s) * s_scale;
+                    const want = (af + gs_h[g * c.d + d] * (s_hat - af)) + gm_h[g * c.d + d] * (acc_buf[d] * d_e);
+                    const e = @abs(@as(f64, e_got[idx]) - want);
+                    if (e > max_e) max_e = e;
+                }
+            }
+        }
+        try testing.expect(max_e <= 2e-5);
+    }
+}

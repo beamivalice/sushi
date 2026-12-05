@@ -27,13 +27,15 @@ fn addGrid(
     out: *std.ArrayList(Grid),
     v: cfg_mod.Vision,
     max_patches: u64,
-    gh: u32,
-    gw: u32,
+    gh: u64,
+    gw: u64,
 ) !void {
-    if (!validGrid(v, max_patches, gh, gw)) return;
-    const k = (@as(u64, gh) << 32) | gw;
+    const gh32 = std.math.cast(u32, gh) orelse return;
+    const gw32 = std.math.cast(u32, gw) orelse return;
+    if (!validGrid(v, max_patches, gh32, gw32)) return;
+    const k = (@as(u64, gh32) << 32) | gw32;
     if ((try seen.getOrPut(gpa, k)).found_existing) return;
-    try out.append(gpa, .{ .h = gh, .w = gw });
+    try out.append(gpa, .{ .h = gh32, .w = gw32 });
 }
 
 fn addTargetCountGrids(
@@ -48,35 +50,38 @@ fn addTargetCountGrids(
     const r: u64 = @max(v.downsample, 1);
 
     // 1. Wide strip 1 x n and factor pairs around small widths and sqrt(n).
-    try addGrid(gpa, seen, out, v, max_patches, 1, @intCast(n));
-    try addGrid(gpa, seen, out, v, max_patches, @intCast(n), 1);
+    try addGrid(gpa, seen, out, v, max_patches, 1, n);
+    try addGrid(gpa, seen, out, v, max_patches, n, 1);
     if (n % 2 == 0) {
-        try addGrid(gpa, seen, out, v, max_patches, 2, @intCast(n / 2));
-        try addGrid(gpa, seen, out, v, max_patches, @intCast(n / 2), 2);
+        try addGrid(gpa, seen, out, v, max_patches, 2, n / 2);
+        try addGrid(gpa, seen, out, v, max_patches, n / 2, 2);
     }
     if (r > 1) {
         if (n / r > 0) {
-            try addGrid(gpa, seen, out, v, max_patches, @intCast(n / r), @intCast(r));
-            try addGrid(gpa, seen, out, v, max_patches, @intCast(r), @intCast(n / r));
+            try addGrid(gpa, seen, out, v, max_patches, n / r, r);
+            try addGrid(gpa, seen, out, v, max_patches, r, n / r);
         }
-        const cell = r * r;
+        const cell = r *| r;
         const cells = n / cell;
         if (cells > 0) {
             const side = @max(@as(u64, 1), std.math.sqrt(cells));
             const h_cells = @max(@as(u64, 1), cells / side);
-            try addGrid(gpa, seen, out, v, max_patches, @intCast(h_cells * r), @intCast(side * r));
-            if (h_cells * r > 1) try addGrid(gpa, seen, out, v, max_patches, @intCast(h_cells * r - 1), @intCast(side * r));
-            if (side * r > 1) try addGrid(gpa, seen, out, v, max_patches, @intCast(h_cells * r), @intCast(side * r - 1));
+            const h_grid = std.math.mul(u64, h_cells, r) catch return;
+            const w_grid = std.math.mul(u64, side, r) catch return;
+            try addGrid(gpa, seen, out, v, max_patches, h_grid, w_grid);
+            if (h_grid > 1) try addGrid(gpa, seen, out, v, max_patches, h_grid - 1, w_grid);
+            if (w_grid > 1) try addGrid(gpa, seen, out, v, max_patches, h_grid, w_grid - 1);
         }
     } else {
         const side = @max(@as(u64, 1), std.math.sqrt(n));
-        try addGrid(gpa, seen, out, v, max_patches, @intCast(n / side), @intCast(side));
+        try addGrid(gpa, seen, out, v, max_patches, n / side, side);
     }
 }
 
 /// Probe grids covering vector-row thresholds, attention query chunks, tiled GEMM row edges,
 /// padded/unpadded aligner paths, and max-token / max-patch boundaries.
 pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_patches: u64) ![]Grid {
+    if (max_patches > std.math.maxInt(c_int)) return error.InvalidPatchGrid;
     if (max_patches < 8) return gpa.alloc(Grid, 0);
     var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer seen.deinit(gpa);
@@ -93,7 +98,7 @@ pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_p
     }
 
     const r: u64 = @max(v.downsample, 1);
-    const cell = r * r;
+    const cell = r *| r;
     const d: u64 = v.hidden;
     const feat: u64 = 3 * @as(u64, v.patch) * v.patch;
     const patch_products = [_][2]u64{
@@ -107,11 +112,11 @@ pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_p
         if (rows >= 8 and rows <= max_patches) try counts.append(gpa, rows);
     };
     const cell_products = [_][2]u64{
-        .{ d * cell, out_dim },
+        .{ d *| cell, out_dim },
         .{ out_dim, out_dim },
     };
     for (cell_products) |pr| for (matmul.steelRowEdges(pr[0], pr[1])) |rows| {
-        const patches = rows * cell;
+        const patches = rows *| cell;
         if (patches >= 8 and patches <= max_patches) try counts.append(gpa, patches);
     };
 
@@ -133,30 +138,34 @@ pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_p
             var best_lh: u64 = 1;
             var best_lw: u64 = 1;
             var lw_try: u64 = 2;
-            while (lw_try * lw_try <= most_cells + 16 and lw_try <= tok_budget) : (lw_try += 1) {
+            while (lw_try *| lw_try <= most_cells +| 16 and lw_try <= tok_budget) : (lw_try += 1) {
                 const lh_cap = tok_budget / (lw_try + 1);
                 const lh_try = @min(lh_cap, most_cells / lw_try);
-                if (lh_try > 0 and lh_try * lw_try > best_cells) {
-                    best_cells = lh_try * lw_try;
+                if (lh_try > 0 and lh_try *| lw_try > best_cells) {
+                    best_cells = lh_try *| lw_try;
                     best_lh = lh_try;
                     best_lw = lw_try;
                 }
             }
             if (best_cells > 0) {
-                try addGrid(gpa, &seen, &out, v, max_patches, @intCast(best_lh * r), @intCast(best_lw * r));
-                if (best_lh * r > 1 and best_lw * r > 1) {
-                    try addGrid(gpa, &seen, &out, v, max_patches, @intCast(best_lh * r - 1), @intCast(best_lw * r - 1));
+                const bh = best_lh *| r;
+                const bw = best_lw *| r;
+                try addGrid(gpa, &seen, &out, v, max_patches, bh, bw);
+                if (bh > 1 and bw > 1) {
+                    try addGrid(gpa, &seen, &out, v, max_patches, bh - 1, bw - 1);
                 }
             }
             const tall_cells = @min(most_cells, tok_budget / 2);
             if (tall_cells >= 1) {
-                try addGrid(gpa, &seen, &out, v, max_patches, @intCast(tall_cells * r), @intCast(r));
-                if (tall_cells * r > 1) try addGrid(gpa, &seen, &out, v, max_patches, @intCast(tall_cells * r - 1), @intCast(r - 1));
+                const th = tall_cells *| r;
+                try addGrid(gpa, &seen, &out, v, max_patches, th, r);
+                if (th > 1) try addGrid(gpa, &seen, &out, v, max_patches, th - 1, r - 1);
             }
             const wide_cells = @min(most_cells, tok_budget -| 1);
             if (wide_cells >= 1) {
-                try addGrid(gpa, &seen, &out, v, max_patches, @intCast(r), @intCast(wide_cells * r));
-                if (wide_cells * r > 1) try addGrid(gpa, &seen, &out, v, max_patches, @intCast(r - 1), @intCast(wide_cells * r - 1));
+                const ww = wide_cells *| r;
+                try addGrid(gpa, &seen, &out, v, max_patches, r, ww);
+                if (ww > 1) try addGrid(gpa, &seen, &out, v, max_patches, r - 1, ww - 1);
             }
         }
     }

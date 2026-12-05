@@ -913,4 +913,22 @@ test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into m
     try t.expectEqual(@as(u64, 0), cfg_reprobe.loop.digest);
     try t.expectEqual(@as(u32, 0), cfg_reprobe.loop.core_start);
     try t.expectEqual(@as(u32, 0), cfg_reprobe.loop.core_end);
+
+    // Incompatible spec (--loopcd-omega != 0 with --loop-depth 1) must fail with LoopRefused BEFORE opening/hashing weights.
+    var cfg_bad_spec = xfm.config;
+    cfg_bad_spec.loop = .{ .spec = .{ .enabled = true, .dir = "/nonexistent/never/hashed", .depth = 1, .cd_omega = 0.25 } };
+    try t.expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_bad_spec, model_dir, s));
+
+    // Adapter whose core/coda exceeds model layers must fail with LoopRefused BEFORE hashing weights (even without weights file).
+    var bad_dir_tmp = t.tmpDir(.{});
+    defer bad_dir_tmp.cleanup();
+    const oob_manifest =
+        \\{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"0000000000000000000000000000000000000000000000000000000000000000","num_passes":3,"core_start":1,"core_end":99,"hc_count":1,"hidden_size":16,"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"mul_ref_rms","coda_lora_layers":0,"loop_cd_omega":0.0,"loop_cd_ref":"prev","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":1}
+    ;
+    try bad_dir_tmp.dir.writeFile(io, .{ .sub_path = "loop_adapter_mlx.json", .data = oob_manifest });
+    var oob_buf: [512]u8 = undefined;
+    const oob_dir = oob_buf[0..try bad_dir_tmp.dir.realPath(io, &oob_buf)];
+    var cfg_oob = xfm.config;
+    cfg_oob.loop = .{ .spec = .{ .enabled = true, .dir = oob_dir, .depth = 2 } };
+    try t.expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_oob, model_dir, s));
 }
