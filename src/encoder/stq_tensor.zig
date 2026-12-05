@@ -683,6 +683,8 @@ const StqShardWriter = struct {
         const tmp_name = try std.fmt.allocPrint(self.allocator, ".{s}.tmp", .{file_name});
         defer self.allocator.free(tmp_name);
         var file = try dir.createFile(io, tmp_name, .{});
+        // Armed before any write so a failed write/sync never leaves a partial `.tmp` behind.
+        errdefer dir.deleteFile(io, tmp_name) catch {};
         {
             defer file.close(io);
             try file.writeStreamingAll(io, &len_buf);
@@ -690,7 +692,6 @@ const StqShardWriter = struct {
             try pack.writeAllChunked(file, io, self.payload.items);
             try shard_mod.fullSync(file.handle);
         }
-        errdefer dir.deleteFile(io, tmp_name) catch {};
         try dir.rename(tmp_name, dir, file_name, io);
         try shard_mod.fullSyncDir(dir);
     }
@@ -1023,9 +1024,18 @@ fn collectSafetensorsInDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io
     }
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
         if (std.mem.startsWith(u8, entry.name, ".")) continue;
+        switch (entry.kind) {
+            .file => {},
+            // Hugging Face Hub snapshots link every shard into `blobs/`; accept links that
+            // resolve to a regular file and skip dangling or directory targets.
+            .sym_link => {
+                const st = dir.statFile(io, entry.name, .{}) catch continue;
+                if (st.kind != .file) continue;
+            },
+            else => continue,
+        }
         const dup = try allocator.dupe(u8, entry.name);
         errdefer allocator.free(dup);
         try files.append(allocator, dup);
@@ -1108,7 +1118,8 @@ fn quantizeOneFile(
         const n = spec.rate.n;
         const table_name: []const u8 = if (spec.dec.table) |tid| codebook_tables.tables[tid].name else "";
 
-        const elem_count = slices * orig_in * orig_out;
+        const slice_elems = std.math.mul(usize, orig_in, orig_out) catch return error.ShapeMismatch;
+        const elem_count = std.math.mul(usize, slices, slice_elems) catch return error.ShapeMismatch;
         const full_f32 = try allocator.alloc(f32, elem_count);
         defer allocator.free(full_f32);
         try decodeFloatToF32(en.dtype, raw, full_f32);
@@ -2344,4 +2355,52 @@ test "stq_tensor: readBytesReported names failing tensor and byte size through r
     try t.expect(std.mem.indexOf(u8, msg, "big.experts.weight") != null);
     try t.expect(std.mem.indexOf(u8, msg, "16 bytes") != null);
     try t.expect(std.mem.indexOf(u8, msg, "TruncatedSafetensors") != null);
+}
+
+test "stq_tensor: StqShardWriter.flush removes its .tmp file when publishing fails" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // A non-empty directory squatting on the destination name makes the final rename fail
+    // after the temp shard is fully written; the errdefer must still remove `.<name>.tmp`.
+    try tmp.dir.createDirPath(io, "out.safetensors/occupied");
+
+    var writer = StqShardWriter.init(t.allocator, "out.safetensors", false);
+    defer writer.deinit();
+    const bytes = [_]u8{ 1, 2, 3, 4 };
+    try writer.add("w", "U8", &.{4}, &bytes, false);
+    try t.expect(std.meta.isError(writer.flush(io, tmp.dir, "out.safetensors", &.{})));
+
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |entry| {
+        try t.expect(!std.mem.endsWith(u8, entry.name, ".tmp"));
+    }
+}
+
+test "stq_tensor: collectSafetensorsInDir accepts symlinked shards and skips dangling links" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "blobs");
+    try tmp.dir.createDirPath(io, "snap");
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/a", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "snap/model-2.safetensors", .data = "y" });
+    try tmp.dir.symLink(io, "../blobs/a", "snap/model-1.safetensors", .{});
+    try tmp.dir.symLink(io, "../blobs/missing", "snap/dangling.safetensors", .{});
+    try tmp.dir.symLink(io, "../blobs", "snap/dir.safetensors", .{});
+
+    var snap = try tmp.dir.openDir(io, "snap", .{ .iterate = true });
+    defer snap.close(io);
+    const files = try collectSafetensorsInDir(t.allocator, io, snap);
+    defer {
+        for (files) |f| t.allocator.free(f);
+        t.allocator.free(files);
+    }
+    try t.expectEqual(@as(usize, 2), files.len);
+    try t.expectEqualStrings("model-1.safetensors", files[0]);
+    try t.expectEqualStrings("model-2.safetensors", files[1]);
 }

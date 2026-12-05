@@ -218,7 +218,7 @@ const shared =
     \\                        8, 6 or 4 — affine group quant; default 8 on
     \\                          every model but DeepSeek-V4.1, which has no
     \\                          KV cache and refuses the flag (GLM refuses
-    \\                          4). 16 (or `off`)
+    \\                          4). 16 (or `off` / 0)
     \\                          keeps dense bf16 KV. It outranks a
     \\                          model's model-settings.json `kv_quant`.
     \\                          Per-request override via the `kv_quant`
@@ -278,7 +278,7 @@ const shared =
     \\  --wired-margin-gib <n>
     \\                      Extra headroom kept unplanned under iogpu.wired_limit_mb
     \\                        (default:
-    ++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
+++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
     \\  --expert-pick-tolerance <n>
     \\                      LOSSY, streamed packs only (default: 0 = off,
     \\                        exact routing). A routed expert missing from the
@@ -288,8 +288,9 @@ const shared =
     \\                        0.3 is a mild setting. A sigmoid router (MiMo)
     \\                        compares sigmoid probabilities.
     \\  --expert-cache-bias <level|n>
-    \\                      LOSSY, DeepSeek-V4.1, Qwen3.8, Hy4-Flash and Step-5
-    \\                        streamed packs only (default: off = exact routing).
+    \\                      LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
+    \\                        Hy4-Flash and Step-5 streamed packs only
+    \\                        (default: off = exact routing).
     \\                        Accepts a calibrated preset (off, low, medium, high,
     \\                        max) or a raw router penalty (0..2). At decode widths
     \\                        the router scores an uncached expert lower so a cached

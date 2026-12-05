@@ -34,6 +34,7 @@ const pack_update = @import("pack_update.zig");
 const download_progress = @import("download_progress.zig");
 const model_settings = @import("model_settings.zig");
 const packs = @import("arch/packs.zig");
+const flag_value = @import("flag_value.zig");
 
 // ── Unparsed-argument reporting ─────────────────────────────────────────
 
@@ -65,18 +66,20 @@ pub const ArgReject = enum {
 };
 
 /// Classify an argument the flag loop fell through on. `is_last` is true when
-/// no value follows it (the final argv slot, or another flag next) — the only
-/// way a known value-taking flag reaches the else branch.
-pub fn classifyUnparsedArg(arg: []const u8, is_last: bool) ArgReject {
+/// no value follows it (the final argv slot, or another flag next); `takes_value`
+/// is true when the parser knows it as a value-taking flag — together the only
+/// way a known flag reaches the else branch. An unknown flag in the last slot is
+/// `.unknown`, not a flag "missing its value".
+pub fn classifyUnparsedArg(arg: []const u8, is_last: bool, takes_value: bool) ArgReject {
     const is_flag = std.mem.startsWith(u8, arg, "-");
     if (is_flag and std.mem.indexOfScalar(u8, arg, '=') != null) return .equals_form;
-    if (is_flag and is_last) return .missing_value;
+    if (is_flag and is_last and takes_value) return .missing_value;
     return .unknown;
 }
 
 /// A launch flag's whole-number value at or above `min`; null when `text` is not one.
 pub fn parseFlagInt(comptime T: type, text: []const u8, min: T) ?T {
-    const n = std.fmt.parseInt(T, text, 10) catch return null;
+    const n = flag_value.parseDigits(T, text) orelse return null;
     return if (n < min) null else n;
 }
 
@@ -218,10 +221,11 @@ pub fn checkPullable(name: []const u8) error{ UnknownModel, NotBeamster }!Resolv
     return resolved;
 }
 
-/// `sushi pull <model>`: exactly one model and nothing else.
+/// `sushi pull <model>`: exactly one model and nothing else. A flag-shaped token is never a model name.
 pub fn parsePullArgs(rest: []const []const u8) error{ MissingModel, UnexpectedArgument }![]const u8 {
     if (rest.len == 0) return error.MissingModel;
     if (rest.len > 1) return error.UnexpectedArgument;
+    if (std.mem.startsWith(u8, rest[0], "-")) return error.UnexpectedArgument;
     return rest[0];
 }
 
@@ -383,7 +387,7 @@ fn waitExitedUnreaped(pid: std.posix.pid_t, stop: ?*const std.atomic.Value(bool)
         }
         info = std.mem.zeroes(std.c.siginfo_t);
         if (waitid(P_PID, @intCast(pid), &info, WEXITED | WNOWAIT | WNOHANG) != 0) {
-            if (std.c._errno().* != @intFromEnum(std.c.E.INTR)) return;
+            if (std.c._errno().* != @backingInt(std.c.E.INTR)) return;
         } else if (info.pid == pid) return;
         var ts = std.c.timespec{ .sec = 0, .nsec = 50_000_000 };
         _ = std.c.nanosleep(&ts, null);
@@ -1302,7 +1306,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
     if (hf_root) |hr| if (!std.mem.eql(u8, hr, root)) {
         // Quiet `[discovery] skip ...` info lines so non-MLX / partial repos in the HF cache don't spam stderr.
         const prev_level = log.getLevel();
-        if (@intFromEnum(prev_level) > @intFromEnum(log.Level.warn)) log.setLevel(.warn);
+        if (@backingInt(prev_level) > @backingInt(log.Level.warn)) log.setLevel(.warn);
         defer log.setLevel(prev_level);
         if (model_discovery.discoverModels(io, allocator, hr)) |found_val| {
             var found = found_val;
@@ -1491,7 +1495,7 @@ fn nonEmpty(s: ?[]const u8) ?[]const u8 {
     return if (v.len > 0) v else null;
 }
 
-fn resolveReplApiKeyWithEnv(explicit: ?[]const u8, global_key: ?[]const u8, env_key: ?[]const u8) ?[]const u8 {
+pub fn resolveReplApiKeyWithEnv(explicit: ?[]const u8, global_key: ?[]const u8, env_key: ?[]const u8) ?[]const u8 {
     return nonEmpty(explicit) orelse nonEmpty(global_key) orelse nonEmpty(env_key);
 }
 

@@ -466,7 +466,7 @@ pub fn parseLaunchArgs(
             }
         } else if (std.mem.eql(u8, args[i], "--gpu-warm-secs") and flag_value.follows(args, i)) {
             i += 1;
-            scheduler_mod.control_plane.gpu_warm_secs = std.fmt.parseInt(u32, args[i], 10) catch {
+            scheduler_mod.control_plane.gpu_warm_secs = flag_value.parseDigits(u32, args[i]) orelse {
                 log.err("--gpu-warm-secs: expected a whole number of seconds, got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -480,7 +480,7 @@ pub fn parseLaunchArgs(
         } else if (std.mem.eql(u8, args[i], "--kv-quant") and flag_value.follows(args, i)) {
             i += 1;
             out.kv_quant_flag = trunk.KVQuantConfig.fromJsonValue(.{ .string = args[i] }) orelse {
-                log.err("--kv-quant: expected one of {{16, 8, 6, 4}} (16 = BF16, also `off`); got '{s}'\n", .{args[i]});
+                log.err("--kv-quant: expected one of {{16, 8, 6, 4}} (16 = BF16, also `off` or 0); got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
         } else if (std.mem.eql(u8, args[i], "--memory-budget-gb") and flag_value.follows(args, i)) {
@@ -524,12 +524,28 @@ pub fn parseLaunchArgs(
             // booted a clean-looking headless server that then auto-picked
             // some other model. A launcher that ignores what it was asked for
             // is worse than one that refuses to start.
-            const reason = cli_mod.classifyUnparsedArg(args[i], !flag_value.follows(args, i));
+            const reason = cli_mod.classifyUnparsedArg(args[i], !flag_value.follows(args, i), takesValue(args[i]));
             log.err("unrecognized argument '{s}' — {s}\n", .{ args[i], reason.hint() });
             std.process.exit(1);
         }
     }
     return .{ .ok = out };
+}
+
+/// Whether the launch parser reads a value after `arg`: its own value flags, `loop_spec`'s, and every enabled arch's.
+pub fn takesValue(arg: []const u8) bool {
+    if (flag_value.isLaunchValueFlag(arg)) return true;
+    inline for (arch_flags.options) |o| {
+        if (o.takes_value and std.mem.eql(u8, arg, o.name)) return true;
+    }
+    return false;
+}
+
+/// `--api-key-strict` hardens key checks on a server that has a key; alone it would boot an open server that
+/// looks hardened, so it is refused. Null when the pair is coherent.
+pub fn apiKeyStrictRefusal(strict: bool, key: ?[]const u8) ?[]const u8 {
+    if (strict and key == null) return "--api-key-strict requires --api-key or --api-key-env; without a key the server would start open";
+    return null;
 }
 
 /// Validates cross-flag constraints, resolves host/port binding, pins settings-API launch locks,
@@ -544,6 +560,10 @@ pub fn validateAndFinalize(
         log.err("{s}\n", .{streaming_budget.budget_flags_conflict_msg});
         std.process.exit(1);
     };
+    if (apiKeyStrictRefusal(server_state.g_api_key_strict, server_state.g_api_key)) |why| {
+        log.err("{s}\n", .{why});
+        std.process.exit(1);
+    }
     parsed.mtp_flag = model_settings_mod.onOffFlagFrom(parsed.mtp_on, parsed.no_mtp) catch {
         log.err("--mtp and --no-mtp conflict; pass one\n", .{});
         std.process.exit(1);
@@ -559,6 +579,10 @@ pub fn validateAndFinalize(
 
     if (ctx.has_bench_run and (parsed.host_flag != null or parsed.port_flag != null or parsed.prompt != null)) {
         log.err("sushi bench --model: --host, --port and --prompt do not apply, it starts no server\n", .{});
+        std.process.exit(1);
+    }
+    if (ctx.has_run_model_dir and parsed.model_dir.len != 0) {
+        log.err("sushi run: --model names a second model; pass one (sushi run <model>, or sushi serve --model <path>)\n", .{});
         std.process.exit(1);
     }
     if (parsed.tool_flag_given and !ctx.has_run_model_dir) {
@@ -732,7 +756,7 @@ pub fn pinLaunchFlags(given: struct {
 pub const MAX_CONCURRENT_CAP: u32 = 4096;
 
 pub fn parseMaxConcurrent(text: []const u8) error{ Invalid, BelowMin, AboveMax }!u32 {
-    const n = std.fmt.parseInt(u32, text, 10) catch return error.Invalid;
+    const n = flag_value.parseDigits(u32, text) orelse return error.Invalid;
     if (n < 1) return error.BelowMin;
     if (n > MAX_CONCURRENT_CAP) return error.AboveMax;
     return n;
@@ -1023,6 +1047,37 @@ test "L-47: parseMaxConcurrent enforces 1..MAX_CONCURRENT_CAP so cap + 32 cannot
     try std.testing.expectError(error.AboveMax, parseMaxConcurrent("4294967295"));
     try std.testing.expectError(error.Invalid, parseMaxConcurrent("-1"));
     try std.testing.expectError(error.Invalid, parseMaxConcurrent("abc"));
+    try std.testing.expectError(error.Invalid, parseMaxConcurrent("+4"));
+    try std.testing.expectError(error.Invalid, parseMaxConcurrent("1_6"));
+}
+
+test "launch flags: a value flag in the last slot is missing its value, an unknown one is unknown" {
+    try std.testing.expect(takesValue("--model"));
+    try std.testing.expect(takesValue("--prefill-chunk-max"));
+    try std.testing.expect(takesValue("--loop-depth"));
+    try std.testing.expect(!takesValue("--bogus"));
+    try std.testing.expect(!takesValue("--serve"));
+    try std.testing.expectEqual(cli_mod.ArgReject.missing_value, cli_mod.classifyUnparsedArg("--model", true, takesValue("--model")));
+    try std.testing.expectEqual(cli_mod.ArgReject.unknown, cli_mod.classifyUnparsedArg("--bogus", true, takesValue("--bogus")));
+    // Every listed value flag is one --help documents.
+    for (flag_value.launch_value_flags) |f| try std.testing.expect(helpDocuments(f));
+}
+
+/// Whether `--help` names `flag` as a whole word (space before it, space or comma after).
+fn helpDocuments(flag: []const u8) bool {
+    var from: usize = 0;
+    while (std.mem.indexOfPos(u8, help.text, from, flag)) |at| : (from = at + 1) {
+        const end = at + flag.len;
+        if (at == 0 or help.text[at - 1] != ' ' or end >= help.text.len) continue;
+        if (help.text[end] == ' ' or help.text[end] == ',') return true;
+    }
+    return false;
+}
+
+test "launch flags: --api-key-strict without a key is refused by name" {
+    try std.testing.expectEqualStrings("--api-key-strict requires --api-key or --api-key-env; without a key the server would start open", apiKeyStrictRefusal(true, null).?);
+    try std.testing.expect(apiKeyStrictRefusal(true, "k") == null);
+    try std.testing.expect(apiKeyStrictRefusal(false, null) == null);
 }
 
 test "R3A-10: CLI --temp and --top-k bounds match request_fields" {

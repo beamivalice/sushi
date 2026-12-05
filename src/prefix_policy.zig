@@ -26,21 +26,36 @@ pub fn parseSizeArg(s: []const u8) error{InvalidSize}!u64 {
     if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return 0;
     var end: usize = s.len;
     var mult: u64 = 1;
-    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
+    // The suffix is case-insensitive in every mix (`1Gb`, `1gB`, `1GB`), as documented.
+    if (std.ascii.endsWithIgnoreCase(s, "GB")) {
         end -= 2;
         mult = 1024 * 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
+    } else if (std.ascii.endsWithIgnoreCase(s, "MB")) {
         end -= 2;
         mult = 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
+    } else if (std.ascii.endsWithIgnoreCase(s, "KB")) {
         end -= 2;
         mult = 1024;
-    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
+    } else if (std.ascii.endsWithIgnoreCase(s, "B")) {
         end -= 1;
     }
     if (end == 0) return error.InvalidSize;
+    // Plain digits only: `std.fmt.parseInt` would also take `+1GB` and `1_0GB`.
+    for (s[0..end]) |c| if (!std.ascii.isDigit(c)) return error.InvalidSize;
     const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
     return std.math.mul(u64, n, mult) catch error.InvalidSize;
+}
+
+test "prefix policy: parseSizeArg takes any case mix of its suffix and plain digits only" {
+    const t = std.testing;
+    const gib: u64 = 1024 * 1024 * 1024;
+    for ([_][]const u8{ "1GB", "1gb", "1Gb", "1gB" }) |s| try t.expectEqual(gib, try parseSizeArg(s));
+    for ([_][]const u8{ "2MB", "2mb", "2Mb", "2mB" }) |s| try t.expectEqual(@as(u64, 2 * 1024 * 1024), try parseSizeArg(s));
+    for ([_][]const u8{ "3KB", "3kb", "3Kb", "3kB" }) |s| try t.expectEqual(@as(u64, 3 * 1024), try parseSizeArg(s));
+    try t.expectEqual(@as(u64, 7), try parseSizeArg("7B"));
+    try t.expectEqual(@as(u64, 7), try parseSizeArg("7b"));
+    try t.expectEqual(@as(u64, 7), try parseSizeArg("7"));
+    for ([_][]const u8{ "GB", "+1GB", "1_0GB", "-1GB", "1.5GB", "1TB" }) |s| try t.expectError(error.InvalidSize, parseSizeArg(s));
 }
 
 /// Resolved SSD prefix-cache ask for one model (`--prefix-cache-disk` > `<model>.prefix_cache_disk_gb` >
@@ -851,7 +866,7 @@ test "best match: the effective length decides, the raw match breaks a tie, the 
 test "common prefix: capped at the shorter side" {
     try testing.expectEqual(@as(usize, 3), commonPrefixLen(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 9 }, 4));
     try testing.expectEqual(@as(usize, 2), commonPrefixLen(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 4 }, 2));
-    try testing.expectEqual(@as(usize, 0), commonPrefixLen(&.{ 5 }, &.{ 6 }, 1));
+    try testing.expectEqual(@as(usize, 0), commonPrefixLen(&.{5}, &.{6}, 1));
 }
 
 const EntryStub = struct { checkout: ?usize = null, cache_key: u64 = 0, last_used: u64 };
