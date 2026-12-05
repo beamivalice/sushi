@@ -1380,6 +1380,41 @@ pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.E
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
+fn requestAblated(req: *const dsv41_model.Request) bool {
+    return if (req.ablation) |a| a.strength != 0 else false;
+}
+
+/// The arena envelopes are probed with plain forwards.
+pub fn forwardPlans(m: *const Model) ?*Plans {
+    const p = m.plans orelse return null;
+    if (m.bound) |req| return if (requestAblated(req)) null else p;
+    if (m.dec_state) |*st| if (st.ablation) |a| if (a.strength != 0) return null;
+    return p;
+}
+
+pub fn groupForwardPlans(m: *const Model, reqs: []const *dsv41_model.Request) ?*Plans {
+    for (reqs) |req| if (requestAblated(req)) return null;
+    return m.plans;
+}
+
+const ForwardRegion = struct {
+    plans: ?*Plans,
+    pool: ?core.Wide = null,
+
+    fn begin(m: *const Model, selected: ?*Plans) !ForwardRegion {
+        if (selected != null or m.plans == null) return .{ .plans = selected };
+        // A planned load seals pool asks outside widePhase. Its last wide chunk may also hold the expert tail.
+        const pool = core.widePhase();
+        errdefer pool.end();
+        try m.plans.?.releaseAliasLease();
+        return .{ .plans = null, .pool = pool };
+    }
+
+    fn end(self: ForwardRegion) void {
+        if (self.pool) |pool| pool.end();
+    }
+};
+
 /// Executes a narrow `extendVision` (1..DECODE_ROWS_MAX rows) on the static arena (or delegates to `wide`).
 pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionRows) !mlx.mlx_array {
     const eff_want: Want = if (ids.len == 1) .last else want;
@@ -1391,7 +1426,9 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const armed = m.arm(.step);
     defer armed.end();
     m.defer_head = dh;
-    var narrow = try p.host.beginNarrow();
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    defer region.end();
+    var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
     defer narrow.deinit();
     const logits = blk: {
         const scope: ?GemmScope = if (ids.len > 1) try GemmScope.begin() else null;
@@ -1418,7 +1455,9 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     const spec_was = m.route_spec;
     defer m.route_spec = spec_was;
     m.route_spec = false;
-    const p = m.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
     var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
     defer wide_guard.deinit();
     const logits = blk: {
@@ -1461,7 +1500,9 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     const spec_was = m.route_spec;
     defer m.route_spec = spec_was;
     m.route_spec = false;
-    const p = m.plans orelse return dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead);
     var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
     defer wide_guard.deinit();
     {
@@ -1479,7 +1520,9 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
 
 pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
     if (ids.len == 1) return run(m, ids, .last, null);
-    const p = m.plans orelse return dsv41_forward.verify(m, ids);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.verify(m, ids);
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
     const kind = plan.dispatch.execKindFor(.{ .rows = ids.len, .max_narrow = v_max });
     var guard = try plan.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
@@ -1498,7 +1541,9 @@ pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
 }
 
 pub fn runFinishVerify(m: *Model, accepted: usize) !void {
-    const p = m.plans orelse return dsv41_forward.finishVerify(m, accepted);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.finishVerify(m, accepted);
     const st = (try dsv41_model.currentState(m)) orelse return dsv41_forward.finishVerify(m, accepted);
     const v = st.verify orelse return dsv41_forward.finishVerify(m, accepted);
     const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
@@ -1513,7 +1558,9 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
 }
 
 pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
-    const p = m.plans orelse return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
     var drafted = try dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
@@ -1546,7 +1593,9 @@ fn groupHeld(m: *const Model, p: *const Plans) bool {
 
 /// A grouped tick's batch draft (`dsv41_forward.draftBatch`) as one narrow execution.
 pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out: []dsv41_forward.Draft) !void {
-    const p = m.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
+    const region = try ForwardRegion.begin(m, groupForwardPlans(m, reqs));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
     var total_b: usize = 0;
     for (widths) |w| total_b += w;
     if (p.joined <= 1 or widths.len == 0 or widths.len > 16 or total_b == 0 or total_b > p.joined) return error.Dsv41RowsWidth;
@@ -1563,7 +1612,9 @@ pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const
 
 /// A grouped tick's joined finish (`dsv41_forward.finishVerifyJoined`) as one narrow execution.
 pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, accepteds: []const usize) !void {
-    const p = m.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
+    const region = try ForwardRegion.begin(m, groupForwardPlans(m, reqs));
+    defer region.end();
+    const p = region.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
     if (p.joined <= 1 or reqs.len == 0 or reqs.len > 16 or reqs.len > p.joined) return error.Dsv41RowsWidth;
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
@@ -1825,7 +1876,11 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     const armed = m.arm(.rows);
     defer armed.end();
     armed.lazyHead(lazy_head);
-    var narrow = try p.host.beginNarrow();
+    var active = false;
+    for (segs) |sg| active = active or requestAblated(sg.request);
+    const region = try ForwardRegion.begin(m, if (active) null else p);
+    defer region.end();
+    var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
     defer narrow.deinit();
     var wrote: usize = 0;
     errdefer {

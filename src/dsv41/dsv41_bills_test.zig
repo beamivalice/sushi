@@ -373,7 +373,6 @@ test "DeepSeek's request bill on a Cooler load is its exact state and one forwar
     }
 }
 
-
 test "DeepSeek: a request's decode state is billed as growth after admission only on a fully resident load, which joins rows" {
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.dsv41 = try dsv41_config.releaseStqForTest();
@@ -1668,4 +1667,55 @@ test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory
     const chosen = (try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{ .room = open_room, .arena = arena_iface })).chunk;
     try t.expectEqual(@as(u32, 512), chosen);
     try t.expect((try arena_iface.of(chosen)) +| 3 *| terms.at(1_048_576) <= open_room);
+}
+
+test "DeepSeek ablation bills the unfused Engram and expanded stream" {
+    var c = try dsv41_config.parseText(dsv41_config.release_config);
+    c.layers = 1;
+    c.engram.n = 1;
+    c.engram.layers[0] = 0;
+    c.wide_arms = .kernels;
+    const rows: u64 = 2048;
+    const plain = c.forwardCapOn(true, rows, rows);
+    const cap = dsv41_bill.forwardCapOnWith;
+    try std.testing.expectEqual(plain, cap(&c, true, rows, rows, false));
+    const active = cap(&c, true, rows, rows, true);
+    const stream = rows * c.hc_mult * c.dim * 4;
+    try std.testing.expect(active >= 16 * stream);
+    const seqs = [_]u64{ rows, rows + 1 };
+    const counts = [_]u64{ 1, 16 };
+    try std.testing.expectEqual(c.joinedCapOn(true, &seqs), dsv41_bill.joinedCapOnWith(&c, true, &seqs, false));
+    try std.testing.expect(dsv41_bill.joinedCapOnWith(&c, true, &seqs, true) > c.joinedCapOn(true, &seqs));
+    try std.testing.expectEqual(c.joinedGroupsCapOn(true, &counts, &seqs), dsv41_bill.joinedGroupsCapOnWith(&c, true, &counts, &seqs, false));
+    try std.testing.expect(dsv41_bill.joinedGroupsCapOnWith(&c, true, &counts, &seqs, true) > c.joinedGroupsCapOn(true, &counts, &seqs));
+    c.wide_arms.?.engram_fused = false;
+    try std.testing.expectEqual(active, cap(&c, true, rows, rows, true));
+
+    // Make the final expand the peak, independent of the Engram and routed chain.
+    c.engram.n = 0;
+    c.moe_inter = 128;
+    c.top_k = 1;
+    c.wide_arms.?.expand_fused = false;
+    const unfused = c.forwardCapOn(true, rows, rows);
+    // expandedOne keeps its two f32 casts, product, subtraction and activation output at once.
+    try std.testing.expect(cap(&c, true, rows, rows, true) >= unfused + 4 * stream + stream / 2);
+}
+
+test "DeepSeek ablation keeps active requests off plain arena probes" {
+    const plans = @import("dsv41_plan.zig");
+    const model = @import("dsv41_model.zig");
+    var req: model.Request = .{};
+    var recorded: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 128 };
+    var m: model.Model = undefined;
+    m.plans = &recorded;
+    m.bound = &req;
+    try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
+    req.ablation = .{ .direction = &.{1}, .strength = 0.5, .profile_idx = 0, .hash = 1 };
+    try std.testing.expectEqual(@as(?*plans.Plans, null), plans.forwardPlans(&m));
+    var plain: model.Request = .{};
+    const mixed = [_]*model.Request{ &plain, &req };
+    try std.testing.expectEqual(@as(?*plans.Plans, null), plans.groupForwardPlans(&m, &mixed));
+    req.ablation.?.strength = 0;
+    try std.testing.expectEqual(m.plans, plans.groupForwardPlans(&m, &mixed));
+    try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
 }
