@@ -380,7 +380,7 @@ pub const Capture = struct {
         var g = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(g);
         try mlx.check(mlx.mlx_matmul(&g, xt, xf, self.s));
-        const k = @intFromEnum(kind);
+        const k = @backingInt(kind);
         var total = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(total);
         if (self.acc[k].ctx != null)
@@ -492,7 +492,7 @@ pub const Capture = struct {
         }
         const head = self.layer == self.cfg.num_hidden_layers;
         for (std.enums.values(Kind)) |kind| {
-            const k = @intFromEnum(kind);
+            const k = @backingInt(kind);
             const x = self.acc[k];
             if (x.ctx == null) continue;
             try mlx.check(mlx.mlx_array_eval(x));
@@ -675,7 +675,7 @@ fn runInternal(
         ids.* = if (p.ids) |given|
             try a.dupe(u32, given)
         else if (tok) |tk|
-            try tk.encode(a, p.text)
+            try tk.encodeRequest(a, p.text)
         else
             return error.Step5CaptureNeedsPromptIds;
         encoded += 1;
@@ -1806,7 +1806,7 @@ const ShardSliceReader = struct {
             const chunk = @min(dst.len - done, @as(usize, 1 << 30));
             const got = std.c.pread(fd, dst[done..].ptr, chunk, @intCast(offset + done));
             if (got < 0) {
-                if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
                 return error.ReadFailed;
             }
             if (got == 0) return error.EndOfStream;

@@ -1767,7 +1767,7 @@ fn handleTokenize(
         return;
     }
 
-    const ids = try tok.encode(allocator, content.?);
+    const ids = try tok.encodeRequest(allocator, content.?);
     defer allocator.free(ids);
 
     var result = std.ArrayList(u8).empty;

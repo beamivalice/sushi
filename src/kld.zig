@@ -468,7 +468,7 @@ pub const Out = struct {
 fn promptIds(allocator: std.mem.Allocator, l: *Loaded, opts: Options, p: fixture_mod.Prompt) ![]u32 {
     if (p.ids) |ids| return allocator.dupe(u32, ids);
     const text = p.text;
-    if (opts.no_template) return l.tok.encode(allocator, text);
+    if (opts.no_template) return l.tok.encodeRequest(allocator, text);
     const messages = [_]chat_mod.Message{.{ .role = "user", .content = text }};
     return chat_mod.formatChat(allocator, &l.tok, &messages, &l.chat_config, null, null, false, null, false);
 }

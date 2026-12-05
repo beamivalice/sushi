@@ -264,7 +264,7 @@ fn dflyProbe(gpa: std.mem.Allocator, xfm: *@import("../trunk.zig").Trunk, kv: @i
     const slots: usize = m.config.dfly.draft;
     var all: dfly.Tally = .{};
     for (prompts, 1..) |p, i| {
-        const ids = try tok.encode(gpa, p);
+        const ids = try tok.encodeRequest(gpa, p);
         defer gpa.free(ids);
         var tally: dfly.Tally = .{};
         try dfly.probe(d, m, ids, tokens, every, &tally);
