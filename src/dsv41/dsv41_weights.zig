@@ -1597,6 +1597,10 @@ pub fn getW(w: *const model_weights.Weights, name: []const u8) !A {
     };
 }
 
+pub fn expectRank(a: A, want: usize) !void {
+    if (mlx.mlx_array_ndim(a) != want) return error.Dsv41WeightLayout;
+}
+
 /// `<base>.weight` as a `Lin`: the release's fp8 + 32x32 block scale becomes mxfp8, a dense one is
 /// cast to `dense` (null keeps its dtype).
 pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense: ?mlx.mlx_dtype) !Lin {
@@ -1611,10 +1615,12 @@ pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense:
         source.drop(w, sname);
     }
     if (w.get(sname)) |scales| {
-        if (mlx.mlx_array_dtype(wt) != .uint8 or mlx.mlx_array_ndim(wt) != 2 or mlx.mlx_array_dtype(scales) != .uint8) {
+        if (mlx.mlx_array_dtype(wt) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8) {
             log.err("deepseek_v41: {s} is not an fp8 weight with an e8m0 scale\n", .{base});
             return error.Dsv41WeightLayout;
         }
+        try expectRank(wt, 2);
+        try expectRank(scales, 2);
         const out = dim(wt, 0);
         const inp = dim(wt, 1);
         if (inp % 32 != 0 or dim(scales, 0) != (out + 31) / 32 or dim(scales, 1) != inp / 32) {
@@ -1638,6 +1644,7 @@ pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense:
         try lc.stageEval(rows);
         return .{ .w = codes, .s = rows };
     }
+    try expectRank(wt, 2);
     return .{ .w = if (dense) |dt| try lc.ownCast(wt, dt) else try lc.ownCast(wt, mlx.mlx_array_dtype(wt)) };
 }
 
@@ -1648,7 +1655,10 @@ pub fn loadStored(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8) !A 
 
 /// `embed.weight` dense, or MLX's affine triple with `embed.scales` and `embed.biases` (bits and group from the shapes).
 pub fn loadEmbed(lc: *LoadCtx, w: *model_weights.Weights) !Embed {
-    const scales = w.get("embed.scales") orelse return .{ .w = try loadDense(lc, w, "embed.weight", lc.act) };
+    const scales = w.get("embed.scales") orelse {
+        try expectRank(try getW(w, "embed.weight"), 2);
+        return .{ .w = try loadDense(lc, w, "embed.weight", lc.act) };
+    };
     defer for ([_][]const u8{ "embed.weight", "embed.scales", "embed.biases" }) |n| source.drop(w, n);
     const wt = try getW(w, "embed.weight");
     const biases = try getW(w, "embed.biases");
@@ -1735,6 +1745,9 @@ pub fn loadHc(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: usiz
     const fn_w = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_fn"), .float32);
     const scale = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_scale"), .float32);
     const base = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_base"), .float32);
+    try expectRank(fn_w, 2);
+    try expectRank(scale, 1);
+    try expectRank(base, 1);
     return .{ .fn_w = fn_w, .scale = scale, .base = base };
 }
 
@@ -1756,6 +1769,8 @@ pub fn loadBank(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: us
         const sname = try key(&b2, "{s}.{d}.ffn.experts.{d}." ++ proj ++ ".scale", .{ pfx, id, e });
         const wt = try getW(w, wname);
         const sc_ = try getW(w, sname);
+        try expectRank(wt, 2);
+        try expectRank(sc_, 2);
         if (mlx.mlx_array_dtype(wt) != .int8 or dim(wt, 0) != rows or dim(wt, 1) * 2 != cols or dim(sc_, 0) != rows or dim(sc_, 1) * 32 != cols) {
             log.err("deepseek_v41: {s} is not a {d}x{d} fp4 expert with an e8m0 scale per 32\n", .{ wname, rows, cols });
             return error.Dsv41WeightLayout;
@@ -1817,12 +1832,21 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
 
     var wo_a = try loadLin(lc, w, try lkey(&base, pfx, id, "attn.wo_a"), act);
     if (wo_a.stq) |q| {
+        try expectRank(q.p.trellis, 4);
         if (dim(q.p.trellis, 0) != og or q.outDim() != ol) return error.Dsv41WeightLayout;
     } else {
+        try expectRank(wo_a.w, 2);
+        if (dim(wo_a.w, 0) != @as(usize, @intCast(og)) * @as(usize, @intCast(ol))) return error.Dsv41WeightLayout;
         wo_a.w = try lc.ownReshape(wo_a.w, &.{ og, ol, ci(dim(wo_a.w, 1)) });
-        if (wo_a.s.ctx != null) wo_a.s = try lc.ownReshape(wo_a.s, &.{ og, ol, ci(dim(wo_a.s, 1)) });
+        if (wo_a.s.ctx != null) {
+            try expectRank(wo_a.s, 2);
+            if (dim(wo_a.s, 0) != @as(usize, @intCast(og)) * @as(usize, @intCast(ol))) return error.Dsv41WeightLayout;
+            wo_a.s = try lc.ownReshape(wo_a.s, &.{ og, ol, ci(dim(wo_a.s, 1)) });
+        }
     }
 
+    const gate_key = try lkey(&b, pfx, id, "ffn.gate.weight");
+    try expectRank(try getW(w, gate_key), 2);
     const sink = try loadDense(lc, w, try lkey(&b, pfx, id, "attn.attn_sink"), .float32);
     var ly: Layer = .{
         .attn_norm = try loadDense(lc, w, try lkey(&b, pfx, id, "attn_norm.weight"), act),
@@ -2205,6 +2229,10 @@ pub fn initDspark(lc: *LoadCtx, w: *model_weights.Weights) !void {
         .banks = banks,
         .stq = stq,
     };
+    try expectRank(ds.markov_embed, 2);
+    try expectRank(ds.markov_head, 2);
+    try expectRank(conf, 2);
+    if (ds.main_proj.stq == null) try expectRank(ds.main_proj.w, 2);
     if (dim(ds.markov_embed, 1) != rank or dim(ds.markov_head, 1) != rank or ds.main_proj.outDim() != c.dim or dim(conf, 1) != c.dim + rank) {
         log.err("deepseek_v41: the DSpark heads do not match rank {d} over dim {d}\n", .{ rank, c.dim });
         return error.Dsv41WeightLayout;

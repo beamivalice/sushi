@@ -6,6 +6,7 @@
 //!   operating directly on Qwen4's `[B, L, hc * D]` hyper-connection stream (v3 single-pass, v4 2-stage `delta_rms_match`).
 //! - Pipeline pre-warming (`warmPipelines`) for `0` late pipelines after `core.seal()`.
 const std = @import("std");
+const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const model_mod = @import("../model.zig");
@@ -446,13 +447,23 @@ fn warmF32BaseLoraUp(s: S, w_dt: mlx.mlx_dtype) !void {
     var buf_base: [2 * 16]f32 = @splat(0.1);
     var buf_mid: [2 * 4]f32 = @splat(0.1);
     var buf_b: [4 * 16]f32 = @splat(0.05);
-    const host = mlx.engine.enter(s);
-    const base = try mlx.newData(&buf_base, &.{ 2, 16 }, .float32);
-    const mid = try mlx.newData(&buf_mid, &.{ 2, 4 }, .float32);
-    const b_f32 = try mlx.newData(&buf_b, &.{ 4, 16 }, .float32);
-    host.end();
+    const base = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&buf_base, &.{ 2, 16 }, .float32);
+    };
     defer _ = mlx.mlx_array_free(base);
+    const mid = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&buf_mid, &.{ 2, 4 }, .float32);
+    };
     defer _ = mlx.mlx_array_free(mid);
+    const b_f32 = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&buf_b, &.{ 4, 16 }, .float32);
+    };
     defer _ = mlx.mlx_array_free(b_f32);
     var b = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b);
@@ -771,20 +782,43 @@ pub fn loadForConfig(
     s: S,
 ) !?*LoopRuntime {
     const spec = config.loop.spec;
+    if (qwen4_loop.refusal(spec, null, config.num_hidden_layers)) |why| {
+        log.err("[qwen4] {s}\n", .{why});
+        return error.LoopRefused;
+    }
     if (!spec.isRequested()) return null;
     if (!mlx.engine.isStream(s)) return error.Qwen4LoopRequiresCooler;
     if ((config.tp.size orelse 1) > 1) return error.Qwen4LoopTpUnsupported;
 
-    const dir_opt = try qwen4_loop.resolveDirForSpec(gpa, io, model_dir, spec);
-    const dir = dir_opt orelse return error.LoopMissing;
+    const dir_opt = qwen4_loop.resolveDirForSpec(gpa, io, model_dir, spec) catch |e| {
+        log.err("[qwen4] --loop: {s}\n", .{qwen4_loop.describe(e)});
+        return e;
+    };
+    const dir = dir_opt orelse {
+        log.err("[qwen4] --loop requested but no loop adapter found under {s}/{s}\n", .{ model_dir, qwen4_loop.baked_subdir });
+        return error.LoopMissing;
+    };
     defer gpa.free(dir);
 
+    const meta = qwen4_loop.readMetaFromDir(gpa, io, dir) catch |e| {
+        log.err("[qwen4] --loop ({s}): {s}\n", .{ dir, qwen4_loop.describe(e) });
+        return e;
+    };
+    if (qwen4_loop.refusal(spec, meta, config.num_hidden_layers)) |why| {
+        log.err("[qwen4] {s}\n", .{why});
+        return error.LoopRefused;
+    }
+
     const geom = geometryFromConfig(config);
-    var loaded = try qwen4_loop.load(gpa, io, dir, geom);
+    var loaded = qwen4_loop.load(gpa, io, dir, geom) catch |e| {
+        log.err("[qwen4] --loop ({s}): {s}\n", .{ dir, qwen4_loop.describe(e) });
+        return e;
+    };
     defer loaded.deinit();
 
-    if (qwen4_loop.refusal(spec, loaded.meta, config.num_hidden_layers) != null) {
-        return error.LoopMalformed;
+    if (qwen4_loop.refusal(spec, loaded.meta, config.num_hidden_layers)) |why| {
+        log.err("[qwen4] {s}\n", .{why});
+        return error.LoopRefused;
     }
 
     const eff_depth: u32 = @intCast(spec.effectiveDepth(loaded.meta.num_passes, false));
