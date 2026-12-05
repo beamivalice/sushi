@@ -285,6 +285,36 @@ pub const ModelState = struct {
     loop: ?LoopInfo = null,
 };
 
+fn loopOf(val: std.json.Value) ?LoopInfo {
+    const obj = switch (val) {
+        .object => |o| o,
+        else => return null,
+    };
+    const active = switch (obj.get("active") orelse return null) {
+        .bool => |b| b,
+        else => return null,
+    };
+    if (!active) return null;
+    const depth: u32 = switch (obj.get("depth") orelse return null) {
+        .integer => |n| blk: {
+            const d = std.math.cast(u32, n) orelse return null;
+            if (d == 0) return null;
+            break :blk d;
+        },
+        else => return null,
+    };
+    const cd_raw: f64 = if (obj.get("cd_omega")) |cv| switch (cv) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        else => 0,
+    } else 0;
+    return .{
+        .active = true,
+        .depth = depth,
+        .cd_omega = if (std.math.isFinite(cd_raw) and cd_raw > 0) cd_raw else 0,
+    };
+}
+
 /// Which model `/v1/models` lists as ready, and which as loading.
 pub fn parseModelState(arena: std.mem.Allocator, body: []const u8) !ModelState {
     const List = struct { data: []const struct {
@@ -292,7 +322,7 @@ pub fn parseModelState(arena: std.mem.Allocator, body: []const u8) !ModelState {
         state: []const u8 = "",
         meta: struct {
             pack_update: ?PackUpdate = null,
-            loop: ?LoopInfo = null,
+            loop: ?std.json.Value = null,
         } = .{},
     } = &.{} };
     const list = try std.json.parseFromSliceLeaky(List, arena, body, .{ .ignore_unknown_fields = true });
@@ -303,13 +333,7 @@ pub fn parseModelState(arena: std.mem.Allocator, body: []const u8) !ModelState {
             if (m.meta.pack_update) |u| if (u.latest.len > 0 and validPackRepo(u.repo)) {
                 out.pack_update = u;
             };
-            if (m.meta.loop) |lp| if (lp.active and lp.depth > 0) {
-                out.loop = .{
-                    .active = true,
-                    .depth = lp.depth,
-                    .cd_omega = if (std.math.isFinite(lp.cd_omega) and lp.cd_omega > 0) lp.cd_omega else 0,
-                };
-            };
+            if (m.meta.loop) |lv| out.loop = loopOf(lv);
         }
         if (out.loading == null and std.mem.eql(u8, m.state, "loading")) out.loading = m.id;
     }
@@ -2905,16 +2929,26 @@ test "loop indicator: ready model meta.loop is parsed and formatted under the mo
 
     // Zero CD omits the CD suffix; 2-decimal and integer CD values trim trailing zeros cleanly.
     try std.testing.expectEqualStrings("2 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 2, .cd_omega = 0 }));
+    try std.testing.expectEqualStrings("2 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 2, .cd_omega = 0.0004 }));
+    try std.testing.expectEqualStrings("2 Loops Reasoning, CD=0.001", formatLoopLine(a, .{ .active = true, .depth = 2, .cd_omega = 0.0005 }));
     try std.testing.expectEqualStrings("3 Loops Reasoning, CD=0.25", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 0.25 }));
     try std.testing.expectEqualStrings("3 Loops Reasoning, CD=1", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 1.0 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning, CD=100", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 100.0 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 101.0 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = -0.3 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = std.math.nan(f64) }));
     try std.testing.expectEqualStrings("1 Loop Reasoning", formatLoopLine(a, .{ .active = true, .depth = 1, .cd_omega = 0 }));
     try std.testing.expectEqualStrings("", formatLoopLine(a, .{ .active = false, .depth = 3, .cd_omega = 0.3 }));
 
-    // Inactive, depth-0, or unloaded-only loop metadata does not produce a loop line.
+    // Inactive, depth-0, null, malformed, or unloaded-only loop metadata does not fail parseModelState or produce a loop line.
     const off = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":{\"active\":false,\"depth\":3,\"cd_omega\":0.3}}}]}");
     try std.testing.expect(off.loop == null);
-    const other = try parseModelState(a, "{\"data\":[{\"id\":\"a\",\"state\":\"unloaded\",\"meta\":{\"loop\":{\"active\":true,\"depth\":3,\"cd_omega\":0.3}}},{\"id\":\"b\",\"state\":\"ready\"}]}");
+    const other = try parseModelState(a, "{\"data\":[{\"id\":\"a\",\"state\":\"unloaded\",\"meta\":{\"loop\":{\"active\":\"bad\",\"depth\":-1}}},{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":null}}]}");
+    try std.testing.expectEqualStrings("b", other.ready.?);
     try std.testing.expect(other.loop == null);
+    const malformed = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":{\"active\":true,\"depth\":-2,\"cd_omega\":\"bad\"}}}]}");
+    try std.testing.expectEqualStrings("b", malformed.ready.?);
+    try std.testing.expect(malformed.loop == null);
     const zero_depth = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":{\"active\":true,\"depth\":0,\"cd_omega\":0.3}}}]}");
     try std.testing.expect(zero_depth.loop == null);
 

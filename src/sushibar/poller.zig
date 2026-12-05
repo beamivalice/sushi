@@ -676,6 +676,7 @@ fn modelOpWorker(job: ModelOp) void {
         if (shared.port == job.port) {
             shared.model.set(if (job.unload) "" else job.model.get());
             shared.model_full_len = shared.model.len;
+            shared.loop = null;
         }
         if (logic.modelOpClearsNote(shared.note_kind, shared.note_port, job.port)) clearNote();
         unlock();
