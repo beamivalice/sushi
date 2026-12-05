@@ -541,8 +541,9 @@ fn verifySplitLoraDir(
     try verifySafetensorsSha256(allocator, io, sub, "adapter.safetensors", expected);
 }
 
-/// Validates safetensors header framing of `sub_path` inside `dir` (without hashing the body).
-fn verifySafetensorsFraming(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) VerifyError!void {
+/// Validates safetensors header framing, JSON structure, and tensor `data_offsets` bounds
+/// of `sub_path` inside `dir` (without hashing the body).
+fn verifySafetensorsFraming(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) VerifyError!void {
     if (!safeRelativePath(sub_path)) return error.InvalidManifest;
     const f = dir.openFile(io, sub_path, .{}) catch return error.MissingFile;
     defer f.close(io);
@@ -554,6 +555,41 @@ fn verifySafetensorsFraming(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) V
     if (n_hdr != 8) return error.InvalidSafetensors;
     const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
     if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return error.InvalidSafetensors;
+
+    const hdr = try allocator.alloc(u8, @intCast(hdr_len));
+    defer allocator.free(hdr);
+    if ((f.readPositionalAll(io, hdr, 8) catch return error.InvalidSafetensors) != hdr.len) return error.InvalidSafetensors;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, hdr, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidSafetensors,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSafetensors;
+
+    const data_len: u64 = st.size - 8 - hdr_len;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) {
+            if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
+            continue;
+        }
+        if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
+        const entry = kv.value_ptr.object;
+        const dt = entry.get("dtype") orelse return error.InvalidSafetensors;
+        if (dt != .string or dt.string.len == 0) return error.InvalidSafetensors;
+        const sh = entry.get("shape") orelse return error.InvalidSafetensors;
+        if (sh != .array) return error.InvalidSafetensors;
+        for (sh.array.items) |dim_v| {
+            if (dim_v != .integer or dim_v.integer < 0) return error.InvalidSafetensors;
+        }
+        const off = entry.get("data_offsets") orelse return error.InvalidSafetensors;
+        if (off != .array or off.array.items.len != 2) return error.InvalidSafetensors;
+        if (off.array.items[0] != .integer or off.array.items[1] != .integer) return error.InvalidSafetensors;
+        const lo = std.math.cast(u64, off.array.items[0].integer) orelse return error.InvalidSafetensors;
+        const hi = std.math.cast(u64, off.array.items[1].integer) orelse return error.InvalidSafetensors;
+        if (lo > hi or hi > data_len) return error.InvalidSafetensors;
+    }
 }
 
 /// Validates every downloaded file in `staged_dir` against `entry`'s expected format, model geometry,
@@ -572,7 +608,7 @@ pub fn verifyStagedDir(allocator: std.mem.Allocator, io: std.Io, staged_dir: []c
             return error.MissingFile;
         }
         if (f.optional and std.mem.endsWith(u8, f.local_path, ".safetensors")) {
-            try verifySafetensorsFraming(io, dir, f.local_path);
+            try verifySafetensorsFraming(allocator, io, dir, f.local_path);
         }
     }
 
@@ -1632,11 +1668,38 @@ test "loop spec: optional CatalogFile is skipped when absent, validated when pre
     // Absent optional file passes cleanly.
     try verifyStagedDir(a, io, staged, &entry);
 
-    // Valid optional safetensors file passes cleanly.
+    // Valid optional safetensors file (both empty and with tensor payload) passes cleanly.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &st_buf });
     try verifyStagedDir(a, io, staged, &entry);
 
-    // Truncated optional safetensors file is refused before atomic install.
+    const ten_hdr = "{\"w\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[0,4]}}";
+    var ten_ok: [8 + ten_hdr.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, ten_ok[0..8], ten_hdr.len, .little);
+    @memcpy(ten_ok[8 .. 8 + ten_hdr.len], ten_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &ten_ok });
+    try verifyStagedDir(a, io, staged, &entry);
+
+    // Body-truncated optional safetensors (valid header length, tensor data_offsets[1] past EOF) is refused.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = ten_ok[0 .. 8 + ten_hdr.len + 2] });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+
+    // Corrupt JSON header (valid 8-byte header length framing) is refused.
+    const bad_json = "{not-json";
+    var bad_json_buf: [8 + bad_json.len]u8 = undefined;
+    std.mem.writeInt(u64, bad_json_buf[0..8], bad_json.len, .little);
+    @memcpy(bad_json_buf[8..], bad_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &bad_json_buf });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+
+    // Inverted data_offsets is refused.
+    const inv_hdr = "{\"w\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[4,2]}}";
+    var inv_buf: [8 + inv_hdr.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, inv_buf[0..8], inv_hdr.len, .little);
+    @memcpy(inv_buf[8 .. 8 + inv_hdr.len], inv_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &inv_buf });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+
+    // Truncated header-length optional safetensors file is refused before atomic install.
     try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = "tiny" });
     try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 }

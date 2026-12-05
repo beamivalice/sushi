@@ -186,6 +186,7 @@ pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []cons
         config.loop.core_end = 0;
         config.loop.resident_bytes = 0;
         config.loop.digest = 0;
+        config.loop.folded_rate_n = 0;
         config.loop.delta_rms_match = false;
         config.loop.w_dtype_tag = 0;
         arch_flags.probeLoop(io, config, model_dir, supported and config.loop.spec.isRequested());

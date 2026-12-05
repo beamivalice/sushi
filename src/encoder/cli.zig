@@ -433,7 +433,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             };
-            if (!encode.searchable(dsv41.trunk_dec, .{ .n = rn })) {
+            if (!encode.runnableRate(.{ .n = rn }) or !encode.searchable(dsv41.trunk_dec, .{ .n = rn })) {
                 if (diag) |d| d.flag = a;
                 return error.BadFlagValue;
             }
@@ -1853,6 +1853,7 @@ test "convert cli: internal stq fold-loop parses pack, loop, base-model, calib, 
 
     try t.expectError(error.MissingModel, parseArgs(&.{ "stq", "fold-loop" }, null));
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--rate", "13" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--rate", "16" }, null));
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--max-tokens", "0" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--bogus", "1" }, null));
 }

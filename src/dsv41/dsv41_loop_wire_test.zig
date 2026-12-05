@@ -2011,6 +2011,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
         .loop_dir = exp_path,
         .calib_windows = &calib_wins,
         .rate = .{ .n = 80 },
+        .min_rows = 8,
         .expert_cache_bytes = 64 << 20,
     }, null);
     try testing.expectEqual(@as(usize, 1), summary.core_layers);
@@ -2052,9 +2053,20 @@ test "dsv41 loop wire: calibrated LDLQ fold-loop produces verified folded_trunk.
         defer gpa.free(fold_prefix_key);
         try testing.expect(!std.mem.eql(u8, live_prefix_key, fold_prefix_key));
 
-        // Billing helper accounts for folded_trunk.safetensors bytes cleanly.
-        const billed = try dsv41_loop.estimateResidentBytesForLoad(gpa, io, exp_path, lp.meta, m.cfg.dim, m.cfg.moe_inter, m.cfg.layers, true);
-        try testing.expect(billed >= summary.out_bytes);
+        // Billing helper accounts for folded_trunk.safetensors bytes cleanly & matches pre-load probeLoop scopeKey!
+        const billed = try dsv41_loop.estimateResidentBytesForLoad(gpa, io, exp_path, dir, lp.meta, dsv41_lora.Geometry.of(&m.cfg), true);
+        try testing.expectEqual(@as(u32, 80), billed.folded_rate_n);
+        try testing.expectEqual(lp.resident_bytes, billed.resident_bytes);
+
+        // Pre-load `probeLoop` stamps `folded_rate_n = 80` so `beginPipelinesAsync` and post-load `warmLoad` compute identical `scopeKey`s.
+        var pre_cfg = srv.config;
+        pre_cfg.loop = .{ .spec = .{ .enabled = true, .dir = exp_path, .depth = 3 } };
+        @import("dsv41_flags.zig").probeLoop(io, &pre_cfg, dir, true);
+        try testing.expectEqual(@as(u32, 80), pre_cfg.loop.folded_rate_n);
+        try testing.expectEqual(lp.resident_bytes, pre_cfg.loop.resident_bytes);
+        const pre_sk = dsv41_pipelines.scopeKey(&pre_cfg);
+        const post_sk = dsv41_pipelines.scopeKey(&srv.config);
+        try testing.expectEqualSlices(u8, &pre_sk, &post_sk);
 
         // Pass-swap binds folded weights with ly.lora == null & stock sharedBank != null on q >= 1 / coda,
         // and restores stock weights cleanly on q == 0 / restoreLoopStock.
@@ -2173,6 +2185,7 @@ test "dsv41 loop wire: calibrated LDLQ folded_trunk seals D97 plans with 0 late 
         .loop_dir = exp_dir,
         .calib_windows = &calib_wins,
         .rate = .{ .n = 80 },
+        .min_rows = 8,
         .expert_cache_bytes = 64 << 20,
     }, null);
 

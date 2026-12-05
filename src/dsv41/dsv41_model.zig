@@ -1957,9 +1957,16 @@ fn loadFoldedLayers(
         @memset(coda_folded, null);
     }
 
+    const s = stateStream(m);
+    const host_eng = mlx.engine.enter(s);
+    defer host_eng.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
     var batch: InitBatch = .{};
     defer batch.deinit(m.gpa);
     var lc = m.loadCtx();
+    lc.s = s;
     lc.init_batch = &batch;
 
     const folded_dec = exl3.format.Decode{
@@ -2000,7 +2007,7 @@ fn loadFoldedLayers(
             if (ly.comp == null) {
                 folded.in_shared = try w_mod.fuseShared(&lc, &.{ &folded.wq_a, &folded.wkv });
             } else if (ly.comp.?.wgate == null) {
-                folded.in_shared = try w_mod.fuseSharedNonDestructive(m.gpa, &m.owned, &m.built, m.s, &.{ &folded.wq_a, &folded.wkv, &ly.comp.?.wkv }, &added_bytes);
+                folded.in_shared = try w_mod.fuseSharedNonDestructive(m.gpa, &m.owned, &m.built, s, &.{ &folded.wq_a, &folded.wkv, &ly.comp.?.wkv }, &added_bytes);
             }
             const sb: exl3.Bank = .{
                 .gate = folded.shared[0].stq.?.p,

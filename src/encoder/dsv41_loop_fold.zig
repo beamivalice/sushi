@@ -52,6 +52,8 @@ pub const Options = struct {
     window_len: u32 = 512,
     /// Trellis search pin_pass width.
     pin_pass: u32 = encode.default_pin_pass,
+    /// Minimum captured activation rows before using the calibrated Gram instead of identity fallback (matches `dsv41.Options.min_rows`).
+    min_rows: u64 = 64,
     /// Expert cache budget for the calibration forward.
     expert_cache_bytes: u64 = 2 << 30,
     version: []const u8 = "sushi-encoder-1",
@@ -309,63 +311,64 @@ const PackTrunkReader = struct {
         return error.BaseTrunkTensorMissing;
     }
 
+    const BankViews = struct {
+        tv: st.TensorView,
+        uv: st.TensorView,
+        vv: st.TensorView,
+    };
+
+    fn resolveBank(self: *PackTrunkReader, layer: u32, tail: []const u8) !BankViews {
+        const prefixes = [_][]const u8{ "layers", "model.layers" };
+        for (prefixes) |pfx| {
+            var kb: [128]u8 = undefined;
+            const t_key = try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.trellis", .{ pfx, layer, tail });
+            const fname = self.resolveFileForLayer(layer, t_key) catch continue;
+            const sf = try self.getShard(fname);
+            const tv = sf.tensors.get(t_key) orelse continue;
+            var ub: [128]u8 = undefined;
+            const u_key = try std.fmt.bufPrint(&ub, "{s}.{d}.{s}.suh", .{ pfx, layer, tail });
+            var vb: [128]u8 = undefined;
+            const v_key = try std.fmt.bufPrint(&vb, "{s}.{d}.{s}.svh", .{ pfx, layer, tail });
+            const uv = sf.tensors.get(u_key) orelse return error.BaseTrunkTensorMissing;
+            const vv = sf.tensors.get(v_key) orelse return error.BaseTrunkTensorMissing;
+            return .{ .tv = tv, .uv = uv, .vv = vv };
+        }
+        return error.BaseTrunkTensorMissing;
+    }
+
     /// Decodes a non-grouped STQ trunk bank `<prefix>.<tail>` into f32 `[in, out]` public layout.
     fn decodeLinear(self: *PackTrunkReader, layer: u32, tail: []const u8, in: usize, out: usize, dst: []f32) !void {
-        var kb: [128]u8 = undefined;
-        const t_key = try std.fmt.bufPrint(&kb, "layers.{d}.{s}.trellis", .{ layer, tail });
-        const fname = try self.resolveFileForLayer(layer, t_key);
-        const sf = try self.getShard(fname);
-        const tv = sf.tensors.get(t_key) orelse return error.BaseTrunkTensorMissing;
-        var ub: [128]u8 = undefined;
-        const u_key = try std.fmt.bufPrint(&ub, "layers.{d}.{s}.suh", .{ layer, tail });
-        var vb: [128]u8 = undefined;
-        const v_key = try std.fmt.bufPrint(&vb, "layers.{d}.{s}.svh", .{ layer, tail });
-        const uv = sf.tensors.get(u_key) orelse return error.BaseTrunkTensorMissing;
-        const vv = sf.tensors.get(v_key) orelse return error.BaseTrunkTensorMissing;
-        if (tv.shape.len != 3 or tv.shape[0] != in / 16 or tv.shape[1] != out / 16) return error.BaseTrunkShapeMismatch;
-        const n: u32 = @intCast(tv.shape[2]);
-        const words = try copyU16Slice(self.a, tv.bytes);
+        const b = try self.resolveBank(layer, tail);
+        if (b.tv.shape.len != 3 or b.tv.shape[0] != in / 16 or b.tv.shape[1] != out / 16) return error.BaseTrunkShapeMismatch;
+        const n: u32 = @intCast(b.tv.shape[2]);
+        const words = try copyU16Slice(self.a, b.tv.bytes);
         defer self.a.free(words);
-        const suh = try copyU16Slice(self.a, uv.bytes);
+        const suh = try copyU16Slice(self.a, b.uv.bytes);
         defer self.a.free(suh);
-        const svh = try copyU16Slice(self.a, vv.bytes);
+        const svh = try copyU16Slice(self.a, b.vv.bytes);
         defer self.a.free(svh);
         try api.linear.decodeDense(self.a, words, suh, svh, in, out, n, self.trunk_dec, dst);
     }
 
-    /// Decodes group `g` of grouped STQ `layers.<L>.attn.wo_a` into f32 `[gin, o_lora]` public layout.
+    /// Decodes group `g` of grouped STQ `<prefix>.attn.wo_a` into f32 `[gin, o_lora]` public layout,
+    /// slicing only group `g`'s exact byte range before copying.
     fn decodeWoAGroup(self: *PackTrunkReader, layer: u32, g: usize, groups: usize, gin: usize, o_lora: usize, dst: []f32) !void {
-        var kb: [128]u8 = undefined;
-        const t_key = try std.fmt.bufPrint(&kb, "layers.{d}.attn.wo_a.trellis", .{layer});
-        const fname = try self.resolveFileForLayer(layer, t_key);
-        const sf = try self.getShard(fname);
-        const tv = sf.tensors.get(t_key) orelse return error.BaseTrunkTensorMissing;
-        var ub: [128]u8 = undefined;
-        const u_key = try std.fmt.bufPrint(&ub, "layers.{d}.attn.wo_a.suh", .{layer});
-        var vb: [128]u8 = undefined;
-        const v_key = try std.fmt.bufPrint(&vb, "layers.{d}.attn.wo_a.svh", .{layer});
-        const uv = sf.tensors.get(u_key) orelse return error.BaseTrunkTensorMissing;
-        const vv = sf.tensors.get(v_key) orelse return error.BaseTrunkTensorMissing;
-        if (tv.shape.len != 4 or tv.shape[0] != groups or tv.shape[1] != gin / 16 or tv.shape[2] != o_lora / 16) return error.BaseTrunkShapeMismatch;
-        const n: u32 = @intCast(tv.shape[3]);
+        const b = try self.resolveBank(layer, "attn.wo_a");
+        if (b.tv.shape.len != 4 or b.tv.shape[0] != groups or b.tv.shape[1] != gin / 16 or b.tv.shape[2] != o_lora / 16) return error.BaseTrunkShapeMismatch;
+        const n: u32 = @intCast(b.tv.shape[3]);
         const tile_words = (gin / 16) * (o_lora / 16) * @as(usize, n);
-        const words_all = try copyU16Slice(self.a, tv.bytes);
-        defer self.a.free(words_all);
-        const suh_all = try copyU16Slice(self.a, uv.bytes);
-        defer self.a.free(suh_all);
-        const svh_all = try copyU16Slice(self.a, vv.bytes);
-        defer self.a.free(svh_all);
-        try api.linear.decodeDense(
-            self.a,
-            words_all[g * tile_words ..][0..tile_words],
-            suh_all[g * gin ..][0..gin],
-            svh_all[g * o_lora ..][0..o_lora],
-            gin,
-            o_lora,
-            n,
-            self.trunk_dec,
-            dst,
-        );
+        const tw_bytes = tile_words * 2;
+        const u_bytes = gin * 2;
+        const v_bytes = o_lora * 2;
+        if (b.tv.bytes.len != groups * tw_bytes or b.uv.bytes.len != groups * u_bytes or b.vv.bytes.len != groups * v_bytes)
+            return error.BaseTrunkShapeMismatch;
+        const words = try copyU16Slice(self.a, b.tv.bytes[g * tw_bytes ..][0..tw_bytes]);
+        defer self.a.free(words);
+        const suh = try copyU16Slice(self.a, b.uv.bytes[g * u_bytes ..][0..u_bytes]);
+        defer self.a.free(suh);
+        const svh = try copyU16Slice(self.a, b.vv.bytes[g * v_bytes ..][0..v_bytes]);
+        defer self.a.free(svh);
+        try api.linear.decodeDense(self.a, words, suh, svh, gin, o_lora, n, self.trunk_dec, dst);
     }
 };
 
@@ -541,10 +544,26 @@ fn addStqBank(
     try builder.add(try std.fmt.bufPrint(&buf, "{s}.svh", .{base}), "F16", shape[0 .. k + 1], std.mem.sliceAsBytes(d.svh));
 }
 
+/// Normalizes an accumulated `f64` Gram sum `H = X^T X` by `rows` before casting to `f32`,
+/// returning `null` (identity fallback) when `rows == 0` or `rows < min_rows`, and rejecting
+/// any non-finite entry with `error.FoldGramNonFinite`.
+fn normalizeGramF64ToF32(a: std.mem.Allocator, acc: []const f64, rows: u64, min_rows: u64) !?[]f32 {
+    if (rows == 0 or rows < min_rows) return null;
+    const inv_rows: f64 = 1.0 / @as(f64, @floatFromInt(rows));
+    const hf = try a.alloc(f32, acc.len);
+    errdefer a.free(hf);
+    for (hf, acc) |*dst_v, src_v| {
+        const norm_v: f32 = @floatCast(src_v * inv_rows);
+        if (!std.math.isFinite(norm_v)) return error.FoldGramNonFinite;
+        dst_v.* = norm_v;
+    }
+    return hf;
+}
+
 /// Runs the full calibrated LDLQ fold pipeline and writes `<out_path>` (default `<loop_dir>/folded_trunk.safetensors`).
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
     if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
-    if (!encode.searchable(dsv41.trunk_dec, opts.rate)) return error.FoldRateUnsupported;
+    if (!encode.runnableRate(opts.rate) or !encode.searchable(dsv41.trunk_dec, opts.rate)) return error.FoldRateUnsupported;
 
     const loop_dir = if (opts.loop_dir) |d|
         try a.dupe(u8, d)
@@ -706,15 +725,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
             const g_rows = grams[slot_idx].rows[@backingInt(gs)];
             const g_acc = grams[slot_idx].acc[@backingInt(gs)];
 
-            var h_f32: ?[]f32 = null;
+            const h_f32 = try normalizeGramF64ToF32(a, g_acc, g_rows, opts.min_rows);
             defer if (h_f32) |hf| a.free(hf);
-            if (g_rows > 0) {
-                const hf = try a.alloc(f32, g_acc.len);
-                for (hf, g_acc) |*dst_v, src_v| dst_v.* = @floatCast(src_v);
-                h_f32 = hf;
-            } else {
-                identity_grams += 1;
-            }
+            if (h_f32 == null) identity_grams += 1;
 
             if (mi == 3) {
                 // Grouped attn.wo_a: [o_groups, gin, o_lora]
@@ -921,4 +934,24 @@ test "loop fold: addLoraDelta matches exact (x @ W_base) + scale * ((x @ A) @ B)
         for (0..in) |i| got += @as(f64, x[i]) * @as(f64, w_merged[i * out + j]);
         try testing.expectApproxEqAbs(@as(f32, @floatCast(y_ref[j])), @as(f32, @floatCast(got)), 1e-6);
     }
+}
+
+test "loop fold: normalizeGramF64ToF32 enforces min_rows, normalizes by rows, and rejects non-finite Grams" {
+    const a = testing.allocator;
+    const raw = [_]f64{ 128.0, -64.0, 256.0, 512.0 };
+
+    // Below min_rows -> identity fallback (null).
+    try testing.expect((try normalizeGramF64ToF32(a, &raw, 32, 64)) == null);
+    try testing.expect((try normalizeGramF64ToF32(a, &raw, 0, 0)) == null);
+
+    // At or above min_rows -> divides by rows before casting to f32.
+    const norm = (try normalizeGramF64ToF32(a, &raw, 64, 64)) orelse return error.TestUnexpectedResult;
+    defer a.free(norm);
+    try testing.expectEqualSlices(f32, &.{ 2.0, -1.0, 4.0, 8.0 }, norm);
+
+    // Non-finite entry -> FoldGramNonFinite.
+    const bad_nan = [_]f64{ 1.0, std.math.nan(f64), 2.0, 3.0 };
+    try testing.expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_nan, 64, 64));
+    const bad_inf = [_]f64{ 1.0, std.math.inf(f64), 2.0, 3.0 };
+    try testing.expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_inf, 64, 64));
 }
