@@ -1079,6 +1079,7 @@ pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_ca
 /// and are kept live, so the next turn rolls back to them as above it.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {
     const meta = self.takeCommitMeta();
+    if (cps.len == 0) return;
     if (m.bound) |r| if (r.ablation != null) {
         if (liveFor(self, m)) |live| keepLive(self, live, m, cps);
         for (cps) |*cp| cp.release();
@@ -1592,8 +1593,9 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
     hc.commit_media_chain = &chain;
     var dummy_model: model.Model = undefined;
     dummy_model.s = mlx.gpuStream();
+    dummy_model.bound = null;
     var dummy_cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
-    // hc.disk == null -> early return, yet commit_restored and commit_media_chain must both be cleared.
+    // Even an empty checkpoint batch consumes the one-shot commit metadata.
     writeThroughDsv41(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, &.{}, .chunk);
     try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
