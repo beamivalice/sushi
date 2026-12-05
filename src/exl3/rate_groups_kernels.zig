@@ -71,7 +71,7 @@ pub fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateCl
     else
         "(const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW)";
     const new_t = if (down) "((const device uint *)trellis + (size_t)meta[eid * 8u + 6u])" else "((const device uint *)trellis + (size_t)meta[eid * 8u + 4u + proj])";
-    const located_raw = try replaceOnce(alloc, base[if (down) a else a + PAIR_LOOP.len .. z], old_t, new_t);
+    const located_raw = try replaceOnce(alloc, base[if (down) a else a + PAIR_LOOP.len..z], old_t, new_t);
     defer alloc.free(located_raw);
     const located = if (kind == .pair_split) blk: {
         const l0 = try replaceOnce(alloc, located_raw, "const uint xb = proj * KSPAN;", "const uint xb = 0u;");
@@ -426,6 +426,343 @@ const REDUCE_EXPAND_STORE: [:0]const u8 =
 
 pub const REDUCE_EXPAND_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(src_f16.metalReplaceFound(REDUCE_FUSED_BASE, "const float scv = 0.08838834764831845f;", REDUCE_EXPAND_PREFETCH ++ "const float scv = 0.08838834764831845f;"), "y[yb + lane] = OutT(float(T(a0)) + float(ST(b0)));", REDUCE_EXPAND_STORE), "y[yb + lane + 32u] = OutT(float(T(a1)) + float(ST(b1)));", ""), "y[yb + lane + 64u] = OutT(float(T(a2)) + float(ST(b2)));", ""), "y[yb + lane + 96u] = OutT(float(T(a3)) + float(ST(b3)));", "");
 
+const REDUCE_LORA_MACROS: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define SH_LD_SI(p, idx) ((SI_DT == SUSHI_DT_F16) ? float(((const device half *)(p))[idx]) : ((const device float *)(p))[idx])
+    \\#define SH_LD_W(p, idx) ((WT_DT == SUSHI_DT_BF16) ? float(((const device bfloat16_t *)(p))[idx]) : ((const device float *)(p))[idx])
+    \\#else
+    \\#define SH_LD_SI(p, idx) float((p)[idx])
+    \\#define SH_LD_W(p, idx) float((p)[idx])
+    \\#endif
+    \\
+;
+
+const REDUCE_LORA_STRIPED: [:0]const u8 =
+    \\    if (scale_d != 0.0f) {
+    \\#pragma clang fp contract(off)
+    \\      float d = 0.0f;
+    \\      const size_t mr = (size_t)row * (size_t)uint(rd);
+    \\      for (uint k0 = 0u; k0 < uint(rd); k0 += 32u) {
+    \\        const float mv_lane = (k0 + lane < uint(rd)) ? mid_d[mr + k0 + lane] : 0.0f;
+    \\        const uint ck = min(32u, uint(rd) - k0);
+    \\        for (uint k = 0u; k < ck; k++) {
+    \\          const float mv = simd_shuffle(mv_lane, ushort(k));
+    \\          d += mv * SH_LD_W(b_d, (size_t)(k0 + k) * (size_t)(ODIM) + base + col);
+    \\        }
+    \\      }
+    \\      const float dv = scale_d * d;
+    \\      if ((lora_flags & 1) != 0) {
+    \\        shared = (dv == 0.0f) ? float(ST(shared)) : float(ST(float(ST(shared)) + float(ST(dv))));
+    \\      } else {
+    \\        shared = float(ST(shared + dv));
+    \\      }
+    \\    }
+    \\
+;
+
+const REDUCE_LORA_B4: [:0]const u8 =
+    \\  if (scale_d != 0.0f) {
+    \\#pragma clang fp contract(off)
+    \\    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    \\    const size_t mr = (size_t)row * (size_t)uint(rd);
+    \\    for (uint k0 = 0u; k0 < uint(rd); k0 += 32u) {
+    \\      const float mv_lane = (k0 + lane < uint(rd)) ? mid_d[mr + k0 + lane] : 0.0f;
+    \\      const uint ck = min(32u, uint(rd) - k0);
+    \\      for (uint k = 0u; k < ck; k++) {
+    \\        const float mv = simd_shuffle(mv_lane, ushort(k));
+    \\        const size_t br = (size_t)(k0 + k) * (size_t)(ODIM) + base;
+    \\        d0 += mv * SH_LD_W(b_d, br + lane);
+    \\        d1 += mv * SH_LD_W(b_d, br + lane + 32u);
+    \\        d2 += mv * SH_LD_W(b_d, br + lane + 64u);
+    \\        d3 += mv * SH_LD_W(b_d, br + lane + 96u);
+    \\      }
+    \\    }
+    \\    const float dv0 = scale_d * d0;
+    \\    const float dv1 = scale_d * d1;
+    \\    const float dv2 = scale_d * d2;
+    \\    const float dv3 = scale_d * d3;
+    \\    if ((lora_flags & 1) != 0) {
+    \\      b0 = (dv0 == 0.0f) ? float(ST(b0)) : float(ST(float(ST(b0)) + float(ST(dv0))));
+    \\      b1 = (dv1 == 0.0f) ? float(ST(b1)) : float(ST(float(ST(b1)) + float(ST(dv1))));
+    \\      b2 = (dv2 == 0.0f) ? float(ST(b2)) : float(ST(float(ST(b2)) + float(ST(dv2))));
+    \\      b3 = (dv3 == 0.0f) ? float(ST(b3)) : float(ST(float(ST(b3)) + float(ST(dv3))));
+    \\    } else {
+    \\      b0 = float(ST(b0 + dv0));
+    \\      b1 = float(ST(b1 + dv1));
+    \\      b2 = float(ST(b2 + dv2));
+    \\      b3 = float(ST(b3 + dv3));
+    \\    }
+    \\  }
+    \\
+;
+
+const REDUCE_SI_OLD = "v += float4(float(s_inner[xbs + lane]), float(s_inner[xbs + lane + 32u]), float(s_inner[xbs + lane + 64u]), float(s_inner[xbs + lane + 96u]));";
+const REDUCE_SI_NEW = "v += float4(SH_LD_SI(s_inner, xbs + lane), SH_LD_SI(s_inner, xbs + lane + 32u), SH_LD_SI(s_inner, xbs + lane + 64u), SH_LD_SI(s_inner, xbs + lane + 96u));";
+
+/// `REDUCE_FUSED_SOURCE` with shared down-projection LoRA delta (`mid_d @ b_d`, `.trainer`/`.sushi` rounding)
+/// applied in registers before rounding the shared output to `ST` and adding to the routed sum.
+pub const REDUCE_FUSED_LORA_SOURCE: [:0]const u8 = REDUCE_LORA_MACROS ++ src_f16.metalReplaceFound(
+    src_f16.metalReplaceFound(
+        src_f16.metalReplaceFound(REDUCE_FUSED_SOURCE, REDUCE_SI_OLD, REDUCE_SI_NEW),
+        "    shared += vals[uint(TOPK) * 128u + col] * unit[0];\n",
+        "    shared += vals[uint(TOPK) * 128u + col] * unit[0];\n" ++ REDUCE_LORA_STRIPED,
+    ),
+    "  b3 += vals[uint(TOPK) * 128u + lane + 96u] * w1;\n",
+    "  b3 += vals[uint(TOPK) * 128u + lane + 96u] * w1;\n" ++ REDUCE_LORA_B4,
+) ++ "\n#undef SH_LD_SI\n#undef SH_LD_W\n";
+
+/// `REDUCE_EXPAND_SOURCE` with shared down-projection LoRA delta applied in registers before HC expand.
+pub const REDUCE_EXPAND_LORA_SOURCE: [:0]const u8 = REDUCE_LORA_MACROS ++ src_f16.metalReplaceFound(
+    src_f16.metalReplaceFound(REDUCE_EXPAND_SOURCE, REDUCE_SI_OLD, REDUCE_SI_NEW),
+    "  b3 += vals[uint(TOPK) * 128u + lane + 96u] * w1;\n",
+    "  b3 += vals[uint(TOPK) * 128u + lane + 96u] * w1;\n" ++ REDUCE_LORA_B4,
+) ++ "\n#undef SH_LD_SI\n#undef SH_LD_W\n";
+
+/// Shared-expert mid stage (32 threads / 128 cols) with fused gate/up LoRA up-add (`.trainer`/`.sushi`
+/// 0-ULP matching `loop_ops.loraUpPairSwigluStacked`), clamped SwiGLU, optional bf16 `sact` write for down
+/// LoRA (`(flags & 4) != 0`), and `suhd` + H128 preparation for the down GEMV (`LANE_ORDER_SLOT` for SIMD,
+/// linear for NAX).
+pub fn sharedMidLoraSource(comptime shared_nax: bool) [:0]const u8 {
+    const load_g = if (shared_nax)
+        \\float4 v = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        \\for (uint sp = 0u; sp < uint(NSPLIT); sp++) {
+        \\  const size_t xb = ((size_t)row * uint(NSPLIT) + sp) * (size_t)(IDIM) + base;
+        \\  v += float4(float(ig[xb + lane]), float(ig[xb + lane + 32u]), float(ig[xb + lane + 64u]), float(ig[xb + lane + 96u]));
+        \\}
+        \\
+    else
+        \\const size_t xb = (size_t)row * (size_t)(IDIM) + base;
+        \\float4 v = float4(float(ig[xb + lane]), float(ig[xb + lane + 32u]), float(ig[xb + lane + 64u]), float(ig[xb + lane + 96u]));
+        \\
+    ;
+    const load_u = if (shared_nax)
+        \\v = float4(0.0f, 0.0f, 0.0f, 0.0f);
+        \\for (uint sp = 0u; sp < uint(NSPLIT); sp++) {
+        \\  const size_t xbu = ((size_t)row * uint(NSPLIT) + sp) * (size_t)(IDIM) + base;
+        \\  v += float4(float(iu[xbu + lane]), float(iu[xbu + lane + 32u]), float(iu[xbu + lane + 64u]), float(iu[xbu + lane + 96u]));
+        \\}
+        \\
+    else
+        \\v = float4(float(iu[xb + lane]), float(iu[xb + lane + 32u]), float(iu[xb + lane + 64u]), float(iu[xb + lane + 96u]));
+        \\
+    ;
+    const store_slot = if (shared_nax) "lane" else src_f16.LANE_ORDER_SLOT;
+    return
+    \\const uint block = uint(threadgroup_position_in_grid.x);
+    \\const uint row = uint(threadgroup_position_in_grid.y);
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const uint base = block * 128u;
+    \\const float sc = 0.08838834764831845f;
+    \\
+    ++ load_g ++
+        \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\  const float p0 = simd_shuffle_xor(v.x, bit);
+        \\  const float p1 = simd_shuffle_xor(v.y, bit);
+        \\  const float p2 = simd_shuffle_xor(v.z, bit);
+        \\  const float p3 = simd_shuffle_xor(v.w, bit);
+        \\  const bool lower = (lane & bit) == 0u;
+        \\  v.x = lower ? v.x + p0 : p0 - v.x;
+        \\  v.y = lower ? v.y + p1 : p1 - v.y;
+        \\  v.z = lower ? v.z + p2 : p2 - v.z;
+        \\  v.w = lower ? v.w + p3 : p3 - v.w;
+        \\}
+        \\float s0 = v.x + v.y;
+        \\float s1 = v.x - v.y;
+        \\float s2 = v.z + v.w;
+        \\float s3 = v.z - v.w;
+        \\const float bg0 = (s0 + s2) * sc * float(svhg[base + lane]);
+        \\const float bg1 = (s1 + s3) * sc * float(svhg[base + lane + 32u]);
+        \\const float bg2 = (s0 - s2) * sc * float(svhg[base + lane + 64u]);
+        \\const float bg3 = (s1 - s3) * sc * float(svhg[base + lane + 96u]);
+        \\
+    ++ load_u ++
+        \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\  const float p0 = simd_shuffle_xor(v.x, bit);
+        \\  const float p1 = simd_shuffle_xor(v.y, bit);
+        \\  const float p2 = simd_shuffle_xor(v.z, bit);
+        \\  const float p3 = simd_shuffle_xor(v.w, bit);
+        \\  const bool lower = (lane & bit) == 0u;
+        \\  v.x = lower ? v.x + p0 : p0 - v.x;
+        \\  v.y = lower ? v.y + p1 : p1 - v.y;
+        \\  v.z = lower ? v.z + p2 : p2 - v.z;
+        \\  v.w = lower ? v.w + p3 : p3 - v.w;
+        \\}
+        \\s0 = v.x + v.y;
+        \\s1 = v.x - v.y;
+        \\s2 = v.z + v.w;
+        \\s3 = v.z - v.w;
+        \\const float bu0 = (s0 + s2) * sc * float(svhu[base + lane]);
+        \\const float bu1 = (s1 + s3) * sc * float(svhu[base + lane + 32u]);
+        \\const float bu2 = (s0 - s2) * sc * float(svhu[base + lane + 64u]);
+        \\const float bu3 = (s1 - s3) * sc * float(svhu[base + lane + 96u]);
+        \\float h0, h1, h2, h3;
+        \\{
+        \\#pragma clang fp contract(off)
+        \\  const uint mg_stride = uint(mg_pack) & 0xFFFFu;
+        \\  const uint mg_off = uint(mg_pack) >> 16u;
+        \\  const uint mu_stride = uint(mu_pack) & 0xFFFFu;
+        \\  const uint mu_off = uint(mu_pack) >> 16u;
+        \\  const uint rg = uint(r_pack) & 0xFFFFu;
+        \\  const uint ru = uint(r_pack) >> 16u;
+        \\#ifdef SUSHI_METALLIB
+        \\#define SH_LD_W(p, idx) ((WT_DT == SUSHI_DT_BF16) ? float(((const device bfloat16_t *)(p))[idx]) : ((const device float *)(p))[idx])
+        \\#else
+        \\#define SH_LD_W(p, idx) float((p)[idx])
+        \\#endif
+        \\  float ag0 = 0.0f, ag1 = 0.0f, ag2 = 0.0f, ag3 = 0.0f;
+        \\  if (scale_g != 0.0f) {
+        \\    const size_t mr = (size_t)row * (size_t)mg_stride + (size_t)mg_off;
+        \\    for (uint k0 = 0u; k0 < rg; k0 += 32u) {
+        \\      const float mv_lane = (k0 + lane < rg) ? mid_g[mr + k0 + lane] : 0.0f;
+        \\      const uint ck = min(32u, rg - k0);
+        \\      for (uint k = 0u; k < ck; k++) {
+        \\        const float mv = simd_shuffle(mv_lane, ushort(k));
+        \\        const size_t br = (size_t)(k0 + k) * (size_t)(IDIM) + base;
+        \\        ag0 += mv * SH_LD_W(b_g, br + lane);
+        \\        ag1 += mv * SH_LD_W(b_g, br + lane + 32u);
+        \\        ag2 += mv * SH_LD_W(b_g, br + lane + 64u);
+        \\        ag3 += mv * SH_LD_W(b_g, br + lane + 96u);
+        \\      }
+        \\    }
+        \\  }
+        \\  float au0 = 0.0f, au1 = 0.0f, au2 = 0.0f, au3 = 0.0f;
+        \\  if (scale_u != 0.0f) {
+        \\    const size_t mr = (size_t)row * (size_t)mu_stride + (size_t)mu_off;
+        \\    for (uint k0 = 0u; k0 < ru; k0 += 32u) {
+        \\      const float mv_lane = (k0 + lane < ru) ? mid_u[mr + k0 + lane] : 0.0f;
+        \\      const uint ck = min(32u, ru - k0);
+        \\      for (uint k = 0u; k < ck; k++) {
+        \\        const float mv = simd_shuffle(mv_lane, ushort(k));
+        \\        const size_t br = (size_t)(k0 + k) * (size_t)(IDIM) + base;
+        \\        au0 += mv * SH_LD_W(b_u, br + lane);
+        \\        au1 += mv * SH_LD_W(b_u, br + lane + 32u);
+        \\        au2 += mv * SH_LD_W(b_u, br + lane + 64u);
+        \\        au3 += mv * SH_LD_W(b_u, br + lane + 96u);
+        \\      }
+        \\    }
+        \\  }
+        \\#undef SH_LD_W
+        \\  const bool sushi_g = (flags & 1) != 0;
+        \\  const bool sushi_u = (flags & 2) != 0;
+        \\  float g0, g1, g2, g3;
+        \\  if (scale_g == 0.0f) {
+        \\    g0 = float(bfloat16_t(bg0)); g1 = float(bfloat16_t(bg1));
+        \\    g2 = float(bfloat16_t(bg2)); g3 = float(bfloat16_t(bg3));
+        \\  } else if (sushi_g) {
+        \\    const float dg0 = scale_g * ag0, dg1 = scale_g * ag1, dg2 = scale_g * ag2, dg3 = scale_g * ag3;
+        \\    g0 = (dg0 == 0.0f) ? float(bfloat16_t(bg0)) : float(bfloat16_t(float(bfloat16_t(bg0)) + float(bfloat16_t(dg0))));
+        \\    g1 = (dg1 == 0.0f) ? float(bfloat16_t(bg1)) : float(bfloat16_t(float(bfloat16_t(bg1)) + float(bfloat16_t(dg1))));
+        \\    g2 = (dg2 == 0.0f) ? float(bfloat16_t(bg2)) : float(bfloat16_t(float(bfloat16_t(bg2)) + float(bfloat16_t(dg2))));
+        \\    g3 = (dg3 == 0.0f) ? float(bfloat16_t(bg3)) : float(bfloat16_t(float(bfloat16_t(bg3)) + float(bfloat16_t(dg3))));
+        \\  } else {
+        \\    g0 = float(bfloat16_t(bg0 + scale_g * ag0));
+        \\    g1 = float(bfloat16_t(bg1 + scale_g * ag1));
+        \\    g2 = float(bfloat16_t(bg2 + scale_g * ag2));
+        \\    g3 = float(bfloat16_t(bg3 + scale_g * ag3));
+        \\  }
+        \\  float u0, u1, u2, u3;
+        \\  if (scale_u == 0.0f) {
+        \\    u0 = float(bfloat16_t(bu0)); u1 = float(bfloat16_t(bu1));
+        \\    u2 = float(bfloat16_t(bu2)); u3 = float(bfloat16_t(bu3));
+        \\  } else if (sushi_u) {
+        \\    const float du0 = scale_u * au0, du1 = scale_u * au1, du2 = scale_u * au2, du3 = scale_u * au3;
+        \\    u0 = (du0 == 0.0f) ? float(bfloat16_t(bu0)) : float(bfloat16_t(float(bfloat16_t(bu0)) + float(bfloat16_t(du0))));
+        \\    u1 = (du1 == 0.0f) ? float(bfloat16_t(bu1)) : float(bfloat16_t(float(bfloat16_t(bu1)) + float(bfloat16_t(du1))));
+        \\    u2 = (du2 == 0.0f) ? float(bfloat16_t(bu2)) : float(bfloat16_t(float(bfloat16_t(bu2)) + float(bfloat16_t(du2))));
+        \\    u3 = (du3 == 0.0f) ? float(bfloat16_t(bu3)) : float(bfloat16_t(float(bfloat16_t(bu3)) + float(bfloat16_t(du3))));
+        \\  } else {
+        \\    u0 = float(bfloat16_t(bu0 + scale_u * au0));
+        \\    u1 = float(bfloat16_t(bu1 + scale_u * au1));
+        \\    u2 = float(bfloat16_t(bu2 + scale_u * au2));
+        \\    u3 = float(bfloat16_t(bu3 + scale_u * au3));
+        \\  }
+        \\  if (CLAMP_LIMIT > 0 && CLAMP_LIMIT <= 128) {
+        \\    const float lim = float(CLAMP_LIMIT);
+        \\    g0 = metal::isnan(g0) ? g0 : (g0 < lim ? g0 : lim);
+        \\    g1 = metal::isnan(g1) ? g1 : (g1 < lim ? g1 : lim);
+        \\    g2 = metal::isnan(g2) ? g2 : (g2 < lim ? g2 : lim);
+        \\    g3 = metal::isnan(g3) ? g3 : (g3 < lim ? g3 : lim);
+        \\    u0 = metal::isnan(u0) ? u0 : (u0 > -lim ? u0 : -lim);
+        \\    u0 = metal::isnan(u0) ? u0 : (u0 < lim ? u0 : lim);
+        \\    u1 = metal::isnan(u1) ? u1 : (u1 > -lim ? u1 : -lim);
+        \\    u1 = metal::isnan(u1) ? u1 : (u1 < lim ? u1 : lim);
+        \\    u2 = metal::isnan(u2) ? u2 : (u2 > -lim ? u2 : -lim);
+        \\    u2 = metal::isnan(u2) ? u2 : (u2 < lim ? u2 : lim);
+        \\    u3 = metal::isnan(u3) ? u3 : (u3 > -lim ? u3 : -lim);
+        \\    u3 = metal::isnan(u3) ? u3 : (u3 < lim ? u3 : lim);
+        \\  }
+        \\  const float ysig0 = 1.0f / (1.0f + metal::precise::exp(metal::abs(g0)));
+        \\  const float ysig1 = 1.0f / (1.0f + metal::precise::exp(metal::abs(g1)));
+        \\  const float ysig2 = 1.0f / (1.0f + metal::precise::exp(metal::abs(g2)));
+        \\  const float ysig3 = 1.0f / (1.0f + metal::precise::exp(metal::abs(g3)));
+        \\  const float sig0 = (g0 < 0.0f) ? ysig0 : (1.0f - ysig0);
+        \\  const float sig1 = (g1 < 0.0f) ? ysig1 : (1.0f - ysig1);
+        \\  const float sig2 = (g2 < 0.0f) ? ysig2 : (1.0f - ysig2);
+        \\  const float sig3 = (g3 < 0.0f) ? ysig3 : (1.0f - ysig3);
+        \\  float silu0 = g0 * sig0;
+        \\  float silu1 = g1 * sig1;
+        \\  float silu2 = g2 * sig2;
+        \\  float silu3 = g3 * sig3;
+        \\  if (CLAMP_LIMIT > 256) {
+        \\    const float plim = float(CLAMP_LIMIT - 256);
+        \\    silu0 = metal::isnan(silu0) ? silu0 : (silu0 < plim ? silu0 : plim);
+        \\    silu1 = metal::isnan(silu1) ? silu1 : (silu1 < plim ? silu1 : plim);
+        \\    silu2 = metal::isnan(silu2) ? silu2 : (silu2 < plim ? silu2 : plim);
+        \\    silu3 = metal::isnan(silu3) ? silu3 : (silu3 < plim ? silu3 : plim);
+        \\    u0 = metal::isnan(u0) ? u0 : (u0 > -plim ? u0 : -plim);
+        \\    u0 = metal::isnan(u0) ? u0 : (u0 < plim ? u0 : plim);
+        \\    u1 = metal::isnan(u1) ? u1 : (u1 > -plim ? u1 : -plim);
+        \\    u1 = metal::isnan(u1) ? u1 : (u1 < plim ? u1 : plim);
+        \\    u2 = metal::isnan(u2) ? u2 : (u2 > -plim ? u2 : -plim);
+        \\    u2 = metal::isnan(u2) ? u2 : (u2 < plim ? u2 : plim);
+        \\    u3 = metal::isnan(u3) ? u3 : (u3 > -plim ? u3 : -plim);
+        \\    u3 = metal::isnan(u3) ? u3 : (u3 < plim ? u3 : plim);
+        \\  }
+        \\  const bfloat16_t a0 = bfloat16_t(silu0 * u0);
+        \\  const bfloat16_t a1 = bfloat16_t(silu1 * u1);
+        \\  const bfloat16_t a2 = bfloat16_t(silu2 * u2);
+        \\  const bfloat16_t a3 = bfloat16_t(silu3 * u3);
+        \\  if ((flags & 4) != 0) {
+        \\    const size_t ab = (size_t)row * (size_t)(IDIM) + base;
+        \\    sact[ab + lane] = a0;
+        \\    sact[ab + lane + 32u] = a1;
+        \\    sact[ab + lane + 64u] = a2;
+        \\    sact[ab + lane + 96u] = a3;
+        \\  }
+        \\  h0 = float(a0);
+        \\  h1 = float(a1);
+        \\  h2 = float(a2);
+        \\  h3 = float(a3);
+        \\}
+        \\v = float4(h0 * float(suhd[base + lane]), h1 * float(suhd[base + lane + 32u]), h2 * float(suhd[base + lane + 64u]), h3 * float(suhd[base + lane + 96u]));
+        \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\  const float p0 = simd_shuffle_xor(v.x, bit);
+        \\  const float p1 = simd_shuffle_xor(v.y, bit);
+        \\  const float p2 = simd_shuffle_xor(v.z, bit);
+        \\  const float p3 = simd_shuffle_xor(v.w, bit);
+        \\  const bool lower = (lane & bit) == 0u;
+        \\  v.x = lower ? v.x + p0 : p0 - v.x;
+        \\  v.y = lower ? v.y + p1 : p1 - v.y;
+        \\  v.z = lower ? v.z + p2 : p2 - v.z;
+        \\  v.w = lower ? v.w + p3 : p3 - v.w;
+        \\}
+        \\s0 = v.x + v.y;
+        \\s1 = v.x - v.y;
+        \\s2 = v.z + v.w;
+        \\s3 = v.z - v.w;
+        \\const size_t pb = (size_t)row * (size_t)(IDIM) + base + 
+    ++ store_slot ++
+        \\;
+        \\prepared[pb] = half((s0 + s2) * sc);
+        \\prepared[pb + 32u] = half((s1 + s3) * sc);
+        \\prepared[pb + 64u] = half((s0 - s2) * sc);
+        \\prepared[pb + 96u] = half((s1 - s3) * sc);
+    ;
+}
+
+pub const SHARED_MID_LORA_SOURCE: [:0]const u8 = sharedMidLoraSource(false);
+pub const SHARED_MID_LORA_SNAX_SOURCE: [:0]const u8 = sharedMidLoraSource(true);
+
 /// One threadgroup (a thread per expert) builds the window table with one segment per group, group g
 /// at `g * C + base_g` with room for `C + E_g` windows (C windows of all rows, plus one partial window
 /// per expert), the inverse sort order, and each sorted row's expert index inside its group.
@@ -704,21 +1041,21 @@ pub const PREFILL_PAIR_PREP_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
             \\  const float x1 = float(x[xb + lane + 32u]);
             \\  const float x2 = float(x[xb + lane + 64u]);
             \\  const float x3 = float(x[xb + lane + 96u]);
-            ,
+        ,
             src_i8.i8Load4Block("x_pre"),
         ),
         \\  yg[yb + lane] = half((s0 + s2) * sc);
         \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
         \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
         \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
-        ,
+    ,
         src_i8.i8QuantBlock("yg", "yg_s", "g", "IDIM", "yb", "x_pre"),
     ),
     \\  yu[yb + lane] = half((s0 + s2) * sc);
     \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
     \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
     \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
-    ,
+,
     src_i8.i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
 );
 
