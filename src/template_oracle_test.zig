@@ -574,7 +574,7 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
             if (r.only) |only| if (!std.mem.eql(u8, only, s.id)) continue;
             iter_idx += 1;
             const use_gpa = iter_idx <= 4 or iter_idx % 64 == 0;
-            if (!use_gpa) _ = scratch_state.reset(.retain_capacity);
+            if (!use_gpa) _ = scratch_state.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
             const iter_a = if (use_gpa) a else scratch_state.allocator();
             capture.label = try std.fmt.allocPrint(arena, "{s} | {s} | thinking={} effort={s} preserve={?}{s}", .{
                 s.id, r.label, arm.thinking, arm.effort orelse "none", arm.preserve, if (r.continue_final) " continue" else "",
@@ -692,11 +692,16 @@ test "template oracle: the Zig engine renders the corpus as Python Jinja2 does, 
     try testing.expect(oracle.cases.len > 0);
 
     var failed: usize = 0;
-    for (oracle.cases) |c| {
-        var case_arena = std.heap.ArenaAllocator.init(a);
-        defer case_arena.deinit();
+    var fast_case_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer fast_case_arena.deinit();
+    for (oracle.cases, 0..) |c, ci| {
+        const use_gpa = ci < 16;
+        var gpa_case_arena = if (use_gpa) std.heap.ArenaAllocator.init(a) else undefined;
+        defer if (use_gpa) gpa_case_arena.deinit();
+        if (!use_gpa) _ = fast_case_arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const case_alloc = if (use_gpa) gpa_case_arena.allocator() else fast_case_arena.allocator();
         var diag = zig_template.Diagnostic{};
-        const got = zig_template.renderJson(case_arena.allocator(), .{
+        const got = zig_template.renderJson(case_alloc, .{
             .template = oracle.templates.map.get(c.template).?,
             .messages_json = c.messages,
             .tools_json = c.tools,
@@ -706,7 +711,7 @@ test "template oracle: the Zig engine renders the corpus as Python Jinja2 does, 
         const same = if (got) |text|
             c.python != null and std.mem.eql(u8, text, c.python.?)
         else |e| e == error.TemplateRaised and c.python_error != null and
-            std.mem.eql(u8, c.python_error.?, try std.fmt.allocPrint(case_arena.allocator(), "TemplateError: {s}", .{diag.message()}));
+            std.mem.eql(u8, c.python_error.?, try std.fmt.allocPrint(case_alloc, "TemplateError: {s}", .{diag.message()}));
         if (same) continue;
         failed += 1;
         if (failed > 5) continue;

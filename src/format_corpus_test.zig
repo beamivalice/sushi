@@ -5011,7 +5011,7 @@ fn fuzzStreamParity(reading: reply_tags.Reading, comptime tools: bool, seed: u64
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     for (0..iterations) |iter| {
-        if (iter >= 32) _ = scratch.reset(.retain_capacity);
+        if (iter >= 32) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
@@ -5142,7 +5142,7 @@ test "format corpus fuzz: .text reading plain and tools streams match whole repl
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     for (0..2000) |iter| {
-        if (iter >= 32) _ = scratch.reset(.retain_capacity);
+        if (iter >= 32) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
@@ -5352,11 +5352,16 @@ test "format corpus fuzz Issue #391: backticked tool/DSML mentions match across 
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
     for (readings) |reading| {
         const open_tok = reading.open();
         const close_tok = reading.close();
         const whole_toks = [_][]const u8{ open_tok, close_tok };
-        for (0..500) |_| {
+        for (0..500) |iter| {
+            const use_gpa = iter < 16;
+            if (!use_gpa) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+            const iter_alloc = if (use_gpa) allocator else scratch.allocator();
             raw.clearRetainingCapacity();
             // In `.text`, an unclosed call inside a literal `<think>...</think>` hits a pre-existing
             // `thoughtOpenAt` difference after `<think>` is stripped from `think_buf`, so fuzz closed thoughts
@@ -5373,10 +5378,10 @@ test "format corpus fuzz Issue #391: backticked tool/DSML mentions match across 
             const nc = 1 + rnd.uintLessThan(usize, 7);
             for (0..nc) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
             const steps = [_]usize{ 1, 2, 3, 7, 1000 };
-            const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
-            defer allocator.free(tokens);
-            try expectStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
-            try expectToolsStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            const tokens = try tokensOf(iter_alloc, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
+            defer if (use_gpa) allocator.free(tokens);
+            try expectStreamMatchesReply(reading, iter_alloc, raw.items, tokens, opened);
+            try expectToolsStreamMatchesReply(reading, iter_alloc, raw.items, tokens, opened);
         }
     }
 }

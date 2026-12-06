@@ -85,7 +85,7 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
     const table_arena = table_arena_state.allocator();
     var tools_by_id = std.StringHashMap([]const u8).init(table_arena);
 
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
@@ -93,8 +93,8 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
     while (line_it.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
 
-        _ = arena_state.reset(.retain_capacity);
-        _ = scratch.reset(.retain_capacity);
+        _ = arena_state.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const arena = arena_state.allocator();
 
         var rec = std.json.parseFromSlice(std.json.Value, arena, line, .{}) catch |e| {
@@ -240,13 +240,13 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
 }
 
 test "tool traffic replay: the incremental stream gates agree with the full rescan on captured replies" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena_state.deinit();
     var line_it = std.mem.splitScalar(u8, fixture, '\n');
     var idx: usize = 0;
     while (line_it.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
-        _ = arena_state.reset(.retain_capacity);
+        _ = arena_state.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
         const rec = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), line, .{});
         if (rec != .object) continue;
         const raw = rec.object.get("raw") orelse continue;
