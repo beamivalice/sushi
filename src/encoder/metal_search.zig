@@ -2452,11 +2452,35 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
     const s = mlx.gpuStream();
     const in = 2560;
     const out = 640;
-    var prng = std.Random.DefaultPrng.init(2560);
-    const r = prng.random();
     const w = try t.allocator.alloc(f32, in * out);
     defer t.allocator.free(w);
-    for (w) |*v| v.* = r.floatNorm(f32) * 0.02;
+    {
+        const n_chunks: usize = 8;
+        const total = in * out;
+        const chunk = (total + n_chunks - 1) / n_chunks;
+        const Fill = struct {
+            fn run(slice: []f32, seed: u64) void {
+                var p = std.Random.DefaultPrng.init(seed);
+                const rr = p.random();
+                for (slice) |*v| v.* = rr.floatNorm(f32) * 0.02;
+            }
+        };
+        var threads: [n_chunks - 1]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_chunks - 1) |tid| {
+            const lo = tid * chunk;
+            const hi = @min(lo + chunk, total);
+            if (lo >= hi) continue;
+            threads[spawned] = std.Thread.spawn(.{}, Fill.run, .{ w[lo..hi], 2560 + tid }) catch {
+                Fill.run(w[lo..hi], 2560 + tid);
+                continue;
+            };
+            spawned += 1;
+        }
+        const last_lo = (n_chunks - 1) * chunk;
+        if (last_lo < total) Fill.run(w[last_lo..total], 2560 + (n_chunks - 1));
+        for (threads[0..spawned]) |th| th.join();
+    }
     const h = try t.allocator.alloc(f32, in * in);
     defer t.allocator.free(h);
     @memset(h, 0);
@@ -2471,14 +2495,14 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
     defer prepared.deinit();
     const orig_inner = try t.allocator.dupe(f32, prepared.reg[0].inner);
     defer t.allocator.free(orig_inner);
+    const decoded = try t.allocator.alloc(u16, in * out);
+    defer t.allocator.free(decoded);
     for ([_]u32{ 24, 40 }, 0..) |n, idx| {
         if (idx > 0) @memcpy(prepared.reg[0].inner, orig_inner);
         var out_q: [1]quantize.Quantized = undefined;
         try finishBatch(t.allocator, s, pool, &prepared, .{ .n = n }, dec, encode.full_pin_pass, null, &out_q, null);
         var q = out_q[0];
         defer q.deinit(t.allocator);
-        const decoded = try t.allocator.alloc(u16, in * out);
-        defer t.allocator.free(decoded);
         try format.reconstructPublic(t.allocator, q.packed_out, q.suh, q.svh, in, out, .{ .n = n }, dec, decoded);
         var num: f64 = 0;
         var den: f64 = 0;

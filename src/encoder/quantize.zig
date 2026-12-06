@@ -388,23 +388,31 @@ pub fn retryBump(damped_mean: f64) f32 {
 /// Strictly block-lower factor L of the damped Hessian, H = (I + L) D (I + L)^T with 16x16 blocks:
 /// the Cholesky factor with each block column divided by its diagonal block, diagonal blocks zeroed.
 pub fn ldlFactor(allocator: std.mem.Allocator, h_inner: []const f32, n: usize) ![]f32 {
+    return ldlFactorOn(null, allocator, h_inner, n);
+}
+
+pub fn ldlFactorOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h_inner: []const f32, n: usize) ![]f32 {
     if (n == 0) return error.EmptyTensor;
     if (n % 16 != 0) return error.GeometryUnsupported;
     if (h_inner.len != n * n) return error.ShapeMismatch;
     const h = try allocator.dupe(f32, h_inner);
     defer allocator.free(h);
     const damped_mean = dampDiagonal(h, n);
-    return ldlFactorDamped(allocator, h, n, damped_mean);
+    return ldlFactorDampedOn(pool, allocator, h, n, damped_mean);
 }
 
 /// `ldlFactor` from a Hessian that `dampDiagonal` already treated; `h` takes the retry bumps.
 pub fn ldlFactorDamped(allocator: std.mem.Allocator, h: []f32, n: usize, damped_mean: f64) ![]f32 {
+    return ldlFactorDampedOn(null, allocator, h, n, damped_mean);
+}
+
+pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h: []f32, n: usize, damped_mean: f64) ![]f32 {
     const chol64 = try allocator.alloc(f64, n * n);
     defer allocator.free(chol64);
     var retries: usize = 0;
     while (true) {
         for (chol64, h) |*o, v| o.* = v;
-        if (choleskyLower(chol64, n) == 0) break;
+        if (choleskyLowerOn(pool, chol64, n) == 0) break;
         retries += 1;
         if (retries > max_cholesky_retries or damped_mean <= 0) return error.HessianNotPositiveDefinite;
         const bump = retryBump(damped_mean);

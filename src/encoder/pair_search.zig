@@ -148,33 +148,57 @@ fn gaussTile(prng: *std.Random.DefaultPrng, tile: *[tile_len]f32) void {
 }
 
 test "pair_search: every pair the search writes decodes, through the packer and the engine's tile decode, to the values it scored" {
-    const t = std.testing;
-    var prng = std.Random.DefaultPrng.init(7);
     var perm: [tile_len]usize = undefined;
     format.tensorCorePerm(&perm);
-    for ([_]u32{ 24, 26, 30, 32, 40, 46, 48, 56, 64 }) |n| {
-        const rate = format.Rate{ .n = n };
-        var s = try Search.init(t.allocator, rate);
-        defer s.deinit(t.allocator);
-        for (0..2) |_| {
-            var x: [tile_len]f32 = undefined;
-            gaussTile(&prng, &x);
-            var cws: [pairs]u16 = undefined;
-            s.run(&x, full_pin_pass, &cws);
-            var states: [tile_len]u16 = undefined;
-            var ks: [tile_len]u8 = undefined;
-            expandScalar(rate, &cws, &states, &ks);
-            const words = try t.allocator.alloc(u16, n);
-            defer t.allocator.free(words);
-            encode.Encoder.packStates(rate, &ks, &states, words);
-            var got: [tile_len]u16 = undefined;
-            format.decodeTile(words, rate, .{ .codebook = .pair1, .window = .w16 }, &got);
-            for (0..pairs) |j| {
-                try t.expectEqual(format.f32ToF16Bits(s.w0[cws[j]]), got[perm[2 * j]]);
-                try t.expectEqual(format.f32ToF16Bits(s.w1[cws[j]]), got[perm[2 * j + 1]]);
+    const perm_ptr: *const [tile_len]usize = &perm;
+    const rates = [_]u32{ 24, 26, 30, 32, 40, 46, 48, 56, 64 };
+    const n_rates = rates.len;
+    const Worker = struct {
+        fn runImpl(rate: format.Rate, perm_p: *const [tile_len]usize) !void {
+            const t = std.testing;
+            var prng = std.Random.DefaultPrng.init(0x50 + rate.n);
+            var s = try Search.init(std.heap.page_allocator, .{ .n = rate.n });
+            defer s.deinit(std.heap.page_allocator);
+            for (0..2) |_| {
+                var x: [tile_len]f32 = undefined;
+                gaussTile(&prng, &x);
+                var cws: [pairs]u16 = undefined;
+                s.run(&x, full_pin_pass, &cws);
+                var states: [tile_len]u16 = undefined;
+                var ks: [tile_len]u8 = undefined;
+                expandScalar(rate, &cws, &states, &ks);
+                const words = try std.heap.page_allocator.alloc(u16, rate.n);
+                defer std.heap.page_allocator.free(words);
+                encode.Encoder.packStates(rate, &ks, &states, words);
+                var got: [tile_len]u16 = undefined;
+                format.decodeTile(words, rate, .{ .codebook = .pair1, .window = .w16 }, &got);
+                for (0..pairs) |j| {
+                    try t.expectEqual(format.f32ToF16Bits(s.w0[cws[j]]), got[perm_p[2 * j]]);
+                    try t.expectEqual(format.f32ToF16Bits(s.w1[cws[j]]), got[perm_p[2 * j + 1]]);
+                }
             }
         }
+        fn run(rate: format.Rate, perm_p: *const [tile_len]usize, err_out: *?anyerror) void {
+            runImpl(rate, perm_p) catch |e| {
+                err_out.* = e;
+            };
+        }
+    };
+    var errs: [n_rates]?anyerror = @splat(null);
+    var threads: [n_rates]std.Thread = undefined;
+    var spawned: usize = 0;
+    const spawn_upto = n_rates - 1;
+    for (0..spawn_upto) |i| {
+        const rate = format.Rate{ .n = rates[i] };
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ rate, perm_ptr, &errs[i] }) catch {
+            Worker.run(rate, perm_ptr, &errs[i]);
+            continue;
+        };
+        spawned += 1;
     }
+    Worker.run(format.Rate{ .n = rates[n_rates - 1] }, perm_ptr, &errs[n_rates - 1]);
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |e| if (e) |err| return err;
 }
 
 // tests/dump_pair1_search_fixtures.py: sashimi's production pair search at pin 64 and 32 pairs, for every even n from
@@ -191,28 +215,67 @@ pub fn readF32(b: []const u8, i: usize) f32 {
 }
 
 test "pair_search: the host search writes sashimi's pair codewords and decoded tiles byte for byte" {
-    const t = std.testing;
-    const per_rate = fixture_tiles * (tile_len * 4 + pairs * 2 + tile_len * 4);
-    for (fixtures) |fx| {
-        try t.expectEqual(@as(usize, 21 * per_rate), fx.raw.len);
-        for ([_]u32{ 24, 28, 32, 40, 48, 64 }) |n| {
-            const base = fx.raw[(n - 24) / 2 * per_rate ..][0..per_rate];
-            const tiles_b = base[0 .. fixture_tiles * tile_len * 4];
-            const idx_b = base[tiles_b.len..][0 .. fixture_tiles * pairs * 2];
-            const q_b = base[tiles_b.len + idx_b.len ..];
-            var s = try Search.init(t.allocator, .{ .n = n });
-            defer s.deinit(t.allocator);
-            for (0..fixture_tiles) |ti| {
-                var x: [tile_len]f32 = undefined;
-                for (&x, 0..) |*v, i| v.* = readF32(tiles_b, ti * tile_len + i);
-                var cws: [pairs]u16 = undefined;
-                s.run(&x, fx.pin, &cws);
-                for (cws, 0..) |cw, j| {
-                    try t.expectEqual(std.mem.readInt(u16, idx_b[(ti * pairs + j) * 2 ..][0..2], .little), cw);
-                    try t.expectEqual(@as(u32, @bitCast(readF32(q_b, ti * tile_len + 2 * j))), @as(u32, @bitCast(s.w0[cw])));
-                    try t.expectEqual(@as(u32, @bitCast(readF32(q_b, ti * tile_len + 2 * j + 1))), @as(u32, @bitCast(s.w1[cw])));
+    const rates = [_]u32{ 24, 28, 32, 40, 48, 64 };
+    const n_rates = rates.len;
+    const n_jobs = fixtures.len * n_rates;
+    const n_threads = 8;
+    const Job = struct { fx: usize, ri: usize };
+    var jobs: [n_jobs]Job = undefined;
+    for (0..fixtures.len) |fi| {
+        for (0..n_rates) |ri| jobs[fi * n_rates + ri] = .{ .fx = fi, .ri = ri };
+    }
+    const Worker = struct {
+        fn runImpl(job_slice: []const Job) !void {
+            const t = std.testing;
+            const per_rate = fixture_tiles * (tile_len * 4 + pairs * 2 + tile_len * 4);
+            for (job_slice) |job| {
+                const fx = fixtures[job.fx];
+                try t.expectEqual(@as(usize, 21 * per_rate), fx.raw.len);
+                const n = rates[job.ri];
+                const base = fx.raw[(n - 24) / 2 * per_rate ..][0..per_rate];
+                const tiles_b = base[0 .. fixture_tiles * tile_len * 4];
+                const idx_b = base[tiles_b.len..][0 .. fixture_tiles * pairs * 2];
+                const q_b = base[tiles_b.len + idx_b.len ..];
+                var s = try Search.init(std.heap.page_allocator, .{ .n = n });
+                defer s.deinit(std.heap.page_allocator);
+                for (0..fixture_tiles) |ti| {
+                    var x: [tile_len]f32 = undefined;
+                    for (&x, 0..) |*v, i| v.* = readF32(tiles_b, ti * tile_len + i);
+                    var cws: [pairs]u16 = undefined;
+                    s.run(&x, fx.pin, &cws);
+                    for (cws, 0..) |cw, j| {
+                        try t.expectEqual(std.mem.readInt(u16, idx_b[(ti * pairs + j) * 2 ..][0..2], .little), cw);
+                        try t.expectEqual(@as(u32, @bitCast(readF32(q_b, ti * tile_len + 2 * j))), @as(u32, @bitCast(s.w0[cw])));
+                        try t.expectEqual(@as(u32, @bitCast(readF32(q_b, ti * tile_len + 2 * j + 1))), @as(u32, @bitCast(s.w1[cw])));
+                    }
                 }
             }
         }
+        fn run(job_slice: []const Job, err_out: *?anyerror) void {
+            runImpl(job_slice) catch |e| {
+                err_out.* = e;
+            };
+        }
+    };
+    var errs: [n_threads]?anyerror = @splat(null);
+    var threads: [n_threads]std.Thread = undefined;
+    var spawned: usize = 0;
+    const per_worker = (n_jobs + n_threads - 1) / n_threads;
+    for (0..n_threads - 1) |w| {
+        const lo = w * per_worker;
+        const hi = @min(lo + per_worker, n_jobs);
+        if (lo >= hi) continue;
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ jobs[lo..hi], &errs[w] }) catch {
+            Worker.run(jobs[lo..hi], &errs[w]);
+            continue;
+        };
+        spawned += 1;
     }
+    const lo_last = (n_threads - 1) * per_worker;
+    const hi_last = @min(lo_last + per_worker, n_jobs);
+    if (lo_last < hi_last) {
+        Worker.run(jobs[lo_last..hi_last], &errs[n_threads - 1]);
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |e| if (e) |err| return err;
 }
