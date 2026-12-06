@@ -1643,7 +1643,7 @@ test "packRevisionJson is the id, or null for a legacy pack" {
 
 /// `,"volume":{name,path,free_bytes,total_bytes}` for `/props settings.prefix_cache`; null fields when unavailable.
 fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVolume) ![]u8 {
-    var name_buf: [64]u8 = undefined;
+    var name_buf: [96]u8 = undefined;
     const name_json = if (volume.name) |name| try std.fmt.allocPrint(allocator, "{f}", .{js(name)}) else try allocator.dupe(u8, "null");
     defer allocator.free(name_json);
     const space_json = if (volume.space) |space|
@@ -1960,6 +1960,22 @@ test "settingsPropsJson: prefix_cache.volume names the cache volume, or nulls wh
             try testing.expect(v.get("free_bytes").? == .null and v.get("total_bytes").? == .null);
         }
     }
+}
+
+test "volumePropsJson formats maxInt(u64) free_bytes and total_bytes without overflowing" {
+    const a = testing.allocator;
+    var path = "/Volumes/Huge".*;
+    var name = "Huge".*;
+    const vol = try volumePropsJson(a, .{
+        .path = &path,
+        .name = &name,
+        .space = .{ .free = std.math.maxInt(u64), .total = std.math.maxInt(u64) },
+    });
+    defer a.free(vol);
+    try testing.expectEqualStrings(
+        ",\"volume\":{\"name\":\"Huge\",\"path\":\"/Volumes/Huge\",\"free_bytes\":18446744073709551615,\"total_bytes\":18446744073709551615}",
+        vol,
+    );
 }
 
 test "settingsPropsJson: /props names the effective serving settings a benchmark ran under" {

@@ -77,7 +77,7 @@ fn noteRequestLine(stream: *Conn, head: []const u8) void {
     const path = line.target[0 .. std.mem.indexOfScalar(u8, line.target, '?') orelse line.target.len];
     stream.api = http.apiOfPath(path);
     stream.head_only = std.mem.eql(u8, line.method, "HEAD");
-    stream.cors_restricted = if (http_routes.find(path)) |r| r.restrictsCors() else false;
+    stream.cors_restricted = http_routes.restrictsCorsPath(path);
 }
 
 /// Bridge that lets a Conn route OpenAI-Responses output through a WebSocket
@@ -482,23 +482,33 @@ pub const Conn = struct {
         }
         const fd = c.stream.socket.handle;
         _ = std.posix.system.shutdown(fd, std.posix.SHUT.WR);
-        const deadline = nowMsMonotonic(c.io) + if (c.length_framed) linger_ms else CLOSE_WAIT_MS;
-        const wake = server_state.shutdownWakeReadFd();
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
-        };
-        const nfds: usize = if (wake >= 0) 2 else 1;
-        const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
-        var sink: [256]u8 = undefined;
-        while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
-            const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
-            if (n == 0) continue;
-            if (server_state.shutdown_requested.load(.acquire)) break;
-            if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
-            if (fds[0].revents == 0) continue;
-            // EOF or reset ends the wait; discard any pipelined request bytes.
-            if (std.c.recv(fd, &sink, sink.len, std.posix.MSG.DONTWAIT) <= 0) break;
+        const wait_ms: i64 = if (c.write_state.err != null or c.peer_gone)
+            0
+        else if (c.sse_headers_sent and !c.length_framed)
+            CLOSE_WAIT_MS
+        else if (c.length_framed or c.ws_mode != null)
+            linger_ms
+        else
+            0;
+        if (wait_ms > 0) {
+            const deadline = nowMsMonotonic(c.io) + wait_ms;
+            const wake = server_state.shutdownWakeReadFd();
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const nfds: usize = if (wake >= 0) 2 else 1;
+            const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
+            var sink: [256]u8 = undefined;
+            while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
+                const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
+                if (n == 0) continue;
+                if (server_state.shutdown_requested.load(.acquire)) break;
+                if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
+                if (fds[0].revents == 0) continue;
+                // EOF or reset ends the wait; discard any pipelined request bytes.
+                if (std.c.recv(fd, &sink, sink.len, std.posix.MSG.DONTWAIT) <= 0) break;
+            }
         }
         c.stream.close(c.io);
     }
@@ -3301,4 +3311,142 @@ test "import reader enforces its reserved length independently of the general re
     try std.testing.expect(ok == .request);
     defer std.testing.allocator.free(ok.request.buf);
     try std.testing.expectEqualStrings("snap", ok.request.buf[ok.request.header_end..ok.request.end]);
+}
+
+test "Conn.close closes immediately for silent/stalled sockets and errored streams, and lingers briefly on WebSocket sessions" {
+    const t = std.testing;
+    const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    defer {
+        server_state.shutdown_requested.store(was_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
+
+    const Watch = struct {
+        io: std.Io,
+        peer: std.posix.fd_t,
+        timeout_ms: i64,
+        done: std.Io.Event = .unset,
+        fired: std.atomic.Value(bool) = .init(false),
+        fn run(w: *@This()) void {
+            w.done.waitTimeout(w.io, .{ .duration = .{ .raw = .fromMilliseconds(w.timeout_ms), .clock = .awake } }) catch {
+                w.fired.store(true, .release);
+                _ = std.c.shutdown(w.peer, std.posix.SHUT.RDWR);
+            };
+        }
+    };
+
+    // (a) Silent/stalled socket with no response started (`!length_framed and !sse_headers_sent and ws_mode == null`)
+    //     skips poll completely (does not even wait out `linger_ms`, let alone `CLOSE_WAIT_MS`).
+    {
+        const prev_linger = Conn.linger_ms;
+        Conn.linger_ms = 5_000;
+        defer Conn.linger_ms = prev_linger;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
+        const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+        conn.close();
+        watch.done.set(t.io);
+        wd.join();
+        try t.expect(!watch.fired.load(.acquire));
+    }
+
+    // (b) Active SSE stream (`sse_headers_sent == true, length_framed == false`) with a real write failure
+    //     (`write_state.err == error.SendTimedOut`) or `peer_gone == true` closes immediately while peer stays open.
+    for ([_]bool{ false, true }) |via_peer_gone| {
+        const prev_limit = send_limit_ms;
+        send_limit_ms = 50;
+        defer send_limit_ms = prev_limit;
+        const prev_linger = Conn.linger_ms;
+        Conn.linger_ms = 5_000;
+        defer Conn.linger_ms = prev_linger;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.sse_headers_sent = true;
+        if (via_peer_gone) {
+            conn.peer_gone = true;
+        } else {
+            const small: c_int = 2048;
+            _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+            _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+            fillSocketNonBlocking(sv[0]);
+            var chunk: [4096]u8 = @splat('y');
+            try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+            try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+        }
+        var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
+        const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+        conn.close();
+        watch.done.set(t.io);
+        wd.join();
+        try t.expect(!watch.fired.load(.acquire));
+    }
+
+    // (c) WebSocket session (`ws_mode != null`, `length_framed == false`) uses `linger_ms`, not `CLOSE_WAIT_MS`.
+    {
+        const prev_linger = Conn.linger_ms;
+        Conn.linger_ms = 20;
+        defer Conn.linger_ms = prev_linger;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        var dummy: u8 = 0;
+        var bridge: WsBridge = .{
+            .impl = &dummy,
+            .sendTextFn = struct {
+                fn send(_: *anyopaque, _: []const u8) anyerror!void {}
+            }.send,
+        };
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.ws_mode = &bridge;
+        var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
+        const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+        conn.close();
+        watch.done.set(t.io);
+        wd.join();
+        try t.expect(!watch.fired.load(.acquire));
+    }
+}
+
+test "noteRequestLine: early errors (431, 400, 503) on /v1/internal/* and /v1/cache/* omit wildcard CORS" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+    for ([_][]const u8{ "/v1/internal/foo", "/v1/internal/mode?x=1", "/v1/cache/bar", "/v1/cache/export?id=1" }) |target| {
+        const line_431 = try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\n", .{target});
+        defer a.free(line_431);
+        const big = try headOfSize(a, line_431, "", 17_000);
+        defer a.free(big);
+        const bad_head = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nBad Header : 1\r\n\r\n", .{target});
+        defer a.free(bad_head);
+        const shut_req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{target});
+        defer a.free(shut_req);
+
+        for ([_]struct { prefix: []const u8, o: ReadOpts }{
+            .{ .prefix = "HTTP/1.1 431 ", .o = .{ .sent = big, .limit_ms = 1000 } },
+            .{ .prefix = "HTTP/1.1 400 ", .o = .{ .sent = bad_head, .limit_ms = 1000 } },
+            .{ .prefix = "HTTP/1.1 503 ", .o = .{ .sent = shut_req, .limit_ms = 1000, .shutdown_first = true } },
+        }) |case| {
+            const r = try readAgainst(case.o);
+            defer freeRead(r);
+            try t.expect(std.mem.startsWith(u8, r.reply, case.prefix));
+            try t.expect(std.mem.indexOf(u8, r.reply, "Access-Control-Allow-Origin:") == null);
+        }
+    }
+
+    // Contrast: an open route still receives wildcard CORS on early errors.
+    const open_bad = try readAgainst(.{ .sent = "POST /v1/chat/completions HTTP/1.1\r\nBad Header : 1\r\n\r\n", .limit_ms = 1000 });
+    defer freeRead(open_bad);
+    try t.expect(std.mem.startsWith(u8, open_bad.reply, "HTTP/1.1 400 "));
+    try t.expect(std.mem.indexOf(u8, open_bad.reply, "Access-Control-Allow-Origin: *\r\n") != null);
 }
