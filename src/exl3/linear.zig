@@ -851,15 +851,74 @@ const Host = struct {
         var b: usize = 0;
         while (b < in) : (b += exl3.HAD_DIM) exl3.hadamard128(sc[b..][0..exl3.HAD_DIM]);
         @memset(dst, 0);
-        var tile: [exl3.TILE_VALUES]u16 = undefined;
         const ot = out / 16;
         const tr = self.words[g * (in / 16) * ot * n ..];
-        for (0..in / 16) |tk| for (0..ot) |tn| {
-            exl3.decodeTile(tr[(tk * ot + tn) * n ..][0..n], .{ .n = n }, dec, &tile);
-            for (0..16) |r| for (0..16) |c| {
-                dst[tn * 16 + c] += sc[tk * 16 + r] * exl3.f16BitsToF32(tile[r * 16 + c]);
-            };
+        const Ctx = struct {
+            tr: []const u16,
+            sc: []const f32,
+            dst: []f32,
+            n: u32,
+            dec: exl3.Decode,
+            ot: usize,
+            tk_lo: usize,
+            tk_hi: usize,
+            tn_lo: usize,
+            tn_hi: usize,
+
+            fn run(ctx: *const @This()) void {
+                var tile: [exl3.TILE_VALUES]u16 = undefined;
+                for (ctx.tk_lo..ctx.tk_hi) |tk| for (ctx.tn_lo..ctx.tn_hi) |tn| {
+                    exl3.decodeTile(ctx.tr[(tk * ctx.ot + tn) * ctx.n ..][0..ctx.n], .{ .n = ctx.n }, ctx.dec, &tile);
+                    for (0..16) |r| {
+                        const s = @as(@Vector(8, f32), @splat(ctx.sc[tk * 16 + r]));
+                        const lo: @Vector(8, f32) = .{
+                            exl3.f16BitsToF32(tile[r * 16 + 0]), exl3.f16BitsToF32(tile[r * 16 + 1]),
+                            exl3.f16BitsToF32(tile[r * 16 + 2]), exl3.f16BitsToF32(tile[r * 16 + 3]),
+                            exl3.f16BitsToF32(tile[r * 16 + 4]), exl3.f16BitsToF32(tile[r * 16 + 5]),
+                            exl3.f16BitsToF32(tile[r * 16 + 6]), exl3.f16BitsToF32(tile[r * 16 + 7]),
+                        };
+                        const hi: @Vector(8, f32) = .{
+                            exl3.f16BitsToF32(tile[r * 16 + 8]), exl3.f16BitsToF32(tile[r * 16 + 9]),
+                            exl3.f16BitsToF32(tile[r * 16 + 10]), exl3.f16BitsToF32(tile[r * 16 + 11]),
+                            exl3.f16BitsToF32(tile[r * 16 + 12]), exl3.f16BitsToF32(tile[r * 16 + 13]),
+                            exl3.f16BitsToF32(tile[r * 16 + 14]), exl3.f16BitsToF32(tile[r * 16 + 15]),
+                        };
+                        const dl: @Vector(8, f32) = ctx.dst[tn * 16 ..][0..8].*;
+                        const dh: @Vector(8, f32) = ctx.dst[tn * 16 + 8 ..][0..8].*;
+                        ctx.dst[tn * 16 ..][0..8].* = dl + s * lo;
+                        ctx.dst[tn * 16 + 8 ..][0..8].* = dh + s * hi;
+                    }
+                };
+            }
         };
+        const tk_total = in / 16;
+        const n_active: usize = if (ot >= 4 and tk_total * ot >= 256) @min(ot, 8) else 1;
+        var ctxs: [8]Ctx = undefined;
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_active) |i| {
+            ctxs[i] = .{
+                .tr = tr,
+                .sc = sc,
+                .dst = dst,
+                .n = n,
+                .dec = dec,
+                .ot = ot,
+                .tk_lo = 0,
+                .tk_hi = tk_total,
+                .tn_lo = (ot * i) / n_active,
+                .tn_hi = (ot * (i + 1)) / n_active,
+            };
+        }
+        for (0..n_active - 1) |i| {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                Ctx.run(&ctxs[i]);
+                continue;
+            };
+            spawned += 1;
+        }
+        Ctx.run(&ctxs[n_active - 1]);
+        for (threads[0..spawned]) |th| th.join();
         var o: usize = 0;
         while (o < out) : (o += exl3.HAD_DIM) exl3.hadamard128(dst[o..][0..exl3.HAD_DIM]);
         for (dst, self.svh[g * out ..][0..out]) |*v, sb| v.* *= exl3.f16BitsToF32(sb);
