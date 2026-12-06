@@ -113,6 +113,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         d.addInt("loop trained passes", config.loop.trained_passes);
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
+        if (config.loop.delta_rms_match) d.addInt("loop delta rms match", 1);
         const early_exit_active = if (config.loop.active)
             (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)
         else
@@ -504,4 +505,16 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     var loop_d2_exit = loop_d2;
     loop_d2_exit.loop.spec.exit_cos = 0.98;
     try testing.expectEqualSlices(u8, &scopeKey(&loop_d2), &scopeKey(&loop_d2_exit));
+
+    // `delta_rms_match` salting isolates `true` from `false`.
+    var loop_base = base;
+    loop_base.loop.spec = .{ .enabled = true, .depth = 3 };
+    loop_base.loop.probed = true;
+    loop_base.loop.depth = 3;
+    loop_base.loop.trained_passes = 3;
+    const s_loop_false = arch.coolerPipelineScope(&loop_base);
+    var loop_drm = loop_base;
+    loop_drm.loop.delta_rms_match = true;
+    const s_loop_true = arch.coolerPipelineScope(&loop_drm);
+    try testing.expect(!std.mem.eql(u8, &s_loop_false, &s_loop_true));
 }

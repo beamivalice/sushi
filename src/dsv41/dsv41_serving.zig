@@ -169,6 +169,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.resident_bytes = mdl.cfg.loopResidentBytes();
         shell.config.loop.digest = mdl.loop.?.digest;
         shell.config.loop.folded_rate_n = mdl.loop.?.folded_rate_n;
+        shell.config.loop.delta_rms_match = ex.meta.delta_rms_match;
         shell.config.loop.cd_omega = config.loop.spec.cd_omega;
         shell.config.loop.cd_ref = config.loop.spec.cd_ref;
         shell.config.loop.exit_cos = if (mdl.loop.?.earlyExitActive()) mdl.loop.?.early_exit_cos else @import("../loop_spec.zig").default_exit_cos;
@@ -187,6 +188,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     } else {
         shell.config.loop.active = false;
         shell.config.loop.depth = 1;
+        shell.config.loop.delta_rms_match = false;
         shell.config.loop.exit_cos = @import("../loop_spec.zig").default_exit_cos;
     }
     if (diagEnvOn("SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD")) mdl.decode_engram_ahead = false;

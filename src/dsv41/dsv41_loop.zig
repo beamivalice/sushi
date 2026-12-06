@@ -163,6 +163,7 @@ pub const Meta = struct {
     lora_scale: f32,
     round: Round,
     control: bool,
+    delta_rms_match: bool = false,
     entry_sha256: [32]u8,
     has_core: bool,
     has_coda: bool,
@@ -376,6 +377,7 @@ pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
     const scale_f32: f32 = @floatCast(scale);
     if (!std.math.isFinite(scale_f32) or scale_f32 <= 0) return error.LoopScale;
     const control = if (o.get("control")) |v| (if (v == .bool) v.bool else return error.LoopMalformed) else false;
+    const delta_rms_match = if (o.get("delta_rms_match")) |v| (if (v == .bool) v.bool else return error.LoopMalformed) else false;
     const sha_v = o.get("entry_sha256") orelse return error.LoopMalformed;
     if (sha_v != .string or sha_v.string.len != 64) return error.LoopMalformed;
     var sha: [32]u8 = undefined;
@@ -396,6 +398,7 @@ pub fn parseMeta(gpa: std.mem.Allocator, raw: []const u8) Error!Meta {
         .lora_scale = scale_f32,
         .round = round,
         .control = control,
+        .delta_rms_match = delta_rms_match,
         .entry_sha256 = sha,
         .has_core = ad.object.contains("core"),
         .has_coda = ad.object.contains("coda"),
@@ -448,6 +451,7 @@ pub const Loaded = struct {
         h.update(std.mem.asBytes(&self.meta.lora_scale));
         h.update(@tagName(self.meta.round));
         h.update(&[_]u8{@intFromBool(self.meta.control)});
+        if (self.meta.delta_rms_match) h.update("delta_rms_match\x00");
         var out: [32]u8 = undefined;
         h.final(&out);
         return std.mem.readInt(u64, out[0..8], .little) | 1;
@@ -2024,4 +2028,65 @@ test "dsv41 loop: parseEarlyExitCos validates default-off, (0, 1) active range, 
     try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("inf"));
     try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("-inf"));
     try testing.expectEqual(EarlyExitCosParse.invalid, parseEarlyExitCos("fast"));
+}
+
+test "dsv41 loop: delta_rms_match manifest parsing and backward-compatible digest isolation" {
+    const a = testing.allocator;
+    const f = try fakeLoop(a, .{ 6, 8 }, 3, 4, 8, 2, 0.5, "");
+    defer f.deinit(a);
+
+    // Absent delta_rms_match defaults to false (100% backward-compatible with r5a-000300 / v41-000060).
+    const mt_absent = try parseMeta(a, f.json);
+    try testing.expect(!mt_absent.delta_rms_match);
+
+    // Explicit false parses as false.
+    const j_false = try std.mem.replaceOwned(u8, a, f.json, "\"control\":false", "\"control\":false,\"delta_rms_match\":false");
+    defer a.free(j_false);
+    const mt_false = try parseMeta(a, j_false);
+    try testing.expect(!mt_false.delta_rms_match);
+
+    // Explicit true parses as true.
+    const j_true = try std.mem.replaceOwned(u8, a, f.json, "\"control\":false", "\"control\":false,\"delta_rms_match\":true");
+    defer a.free(j_true);
+    const mt_true = try parseMeta(a, j_true);
+    try testing.expect(mt_true.delta_rms_match);
+
+    // Non-bool values are rejected with error.LoopMalformed.
+    for ([_][]const u8{
+        "\"control\":false,\"delta_rms_match\":1",
+        "\"control\":false,\"delta_rms_match\":0",
+        "\"control\":false,\"delta_rms_match\":\"true\"",
+        "\"control\":false,\"delta_rms_match\":null",
+        "\"control\":false,\"delta_rms_match\":[]",
+    }) |bad| {
+        const j_bad = try std.mem.replaceOwned(u8, a, f.json, "\"control\":false", bad);
+        defer a.free(j_bad);
+        try testing.expectError(error.LoopMalformed, parseMeta(a, j_bad));
+    }
+
+    // Digest: absent and explicit false match the unsalted historical digest identically,
+    // while true produces a distinct digest across digest(), digestAt(), and digestWithFolded().
+    const loaded_absent: Loaded = .{ .gpa = a, .meta = mt_absent, .entries = &.{} };
+    const loaded_false: Loaded = .{ .gpa = a, .meta = mt_false, .entries = &.{} };
+    const loaded_true: Loaded = .{ .gpa = a, .meta = mt_true, .entries = &.{} };
+
+    var h_legacy = std.crypto.hash.sha2.Sha256.init(.{});
+    h_legacy.update(format ++ "\x00");
+    h_legacy.update(&mt_absent.entry_sha256);
+    h_legacy.update(&[_]u8{ 0, 0 });
+    h_legacy.update(std.mem.asBytes(&mt_absent.core_start));
+    h_legacy.update(std.mem.asBytes(&mt_absent.core_end));
+    h_legacy.update(std.mem.asBytes(&mt_absent.passes));
+    h_legacy.update(std.mem.asBytes(&mt_absent.lora_scale));
+    h_legacy.update(@tagName(mt_absent.round));
+    h_legacy.update(&[_]u8{@intFromBool(mt_absent.control)});
+    var legacy_out: [32]u8 = undefined;
+    h_legacy.final(&legacy_out);
+    const legacy_digest = std.mem.readInt(u64, legacy_out[0..8], .little) | 1;
+
+    try testing.expectEqual(legacy_digest, loaded_absent.digest());
+    try testing.expectEqual(legacy_digest, loaded_false.digest());
+    try testing.expect(loaded_true.digest() != legacy_digest);
+    try testing.expect(loaded_true.digestAt(3) != loaded_false.digestAt(3));
+    try testing.expect(loaded_true.digestWithFolded(3, 0x1234_5679) != loaded_false.digestWithFolded(3, 0x1234_5679));
 }

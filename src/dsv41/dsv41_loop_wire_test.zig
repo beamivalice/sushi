@@ -111,7 +111,9 @@ const SyntheticOpts = struct {
     lora_alpha: f32 = 2.0,
     round: dsv41_loop.Round = .trainer,
     control: bool = false,
+    delta_rms_match: ?bool = null,
     zero_entry: bool = false,
+    zero_entry_b: bool = false,
     zero_lora_b: bool = false,
     seed: u64 = 0x51A7,
 };
@@ -261,7 +263,7 @@ fn writeSyntheticLoopExport(
             .{ "gs", .{ hc, D }, if (opts.zero_entry) 0.0 else 0.35 },
             .{ "gm", .{ hc, D }, if (opts.zero_entry) 0.0 else 0.20 },
             .{ "a", .{ 2 * D, er }, 0.08 },
-            .{ "b", .{ er, D }, 0.08 },
+            .{ "b", .{ er, D }, if (opts.zero_entry_b) 0.0 else 0.08 },
         };
         for (entries) |en| {
             const nm = try std.fmt.allocPrint(gpa, "entry.p{d}.{s}", .{ q, en[0] });
@@ -298,10 +300,14 @@ fn writeSyntheticLoopExport(
 
     const scale = opts.lora_alpha / @as(f32, @floatFromInt(opts.lora_rank));
     const adapters_json: []const u8 = if (has_coda) "{\"core\":{},\"coda\":{}}" else "{\"core\":{}}";
+    const drm_json: []const u8 = if (opts.delta_rms_match) |drm|
+        (if (drm) ",\"delta_rms_match\":true" else ",\"delta_rms_match\":false")
+    else
+        "";
     const loop_json = try std.fmt.allocPrint(
         gpa,
         "{{\"format\":\"{s}\",\"core\":[{d},{d}],\"passes\":{d},\"entry_rank\":{d},\"hidden\":{d},\"hc_mult\":{d}," ++
-            "\"lora_scale\":{d},\"lora_round\":\"{s}\",\"control\":{s},\"entry_sha256\":\"{s}\",\"adapters\":{s}}}",
+            "\"lora_scale\":{d},\"lora_round\":\"{s}\",\"control\":{s}{s},\"entry_sha256\":\"{s}\",\"adapters\":{s}}}",
         .{
             dsv41_loop.format,
             opts.core[0],
@@ -313,6 +319,7 @@ fn writeSyntheticLoopExport(
             scale,
             @tagName(opts.round),
             if (opts.control) "true" else "false",
+            drm_json,
             entry_hex,
             adapters_json,
         },
@@ -3911,5 +3918,419 @@ test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps
             const got_c = (mlx.mlx_array_data_int32(sh.topk[0]) orelse return error.InvalidDsv41Input)[0..4];
             try testing.expectEqualSlices(i32, &c_vals, got_c);
         }
+    }
+}
+
+/// Independent host/FP64 reference matching upstream `vllm_loop/dsv41_loop/math_ops.py:68-73`:
+/// `ns = prev / rms(prev)`, `na = anchor / rms(anchor)`, `s_hat = ns * (rms(anchor) / rms(ns))`,
+/// `delta = [ns, na] @ a @ b`,
+/// `gm_term = tanh(gm) * (delta * (rms(anchor) / rms(delta)))` if `delta_rms_match` (0 when `delta == 0`),
+/// else `gm * delta`,
+/// `out = anchor + tanh(gs) * (s_hat - anchor) + gm_term`.
+fn refEntryHost(
+    gpa: std.mem.Allocator,
+    anchor: []const f32,
+    prev: []const f32,
+    e: dsv41_loop.Entry,
+    L: usize,
+    hc: usize,
+    D: usize,
+    r: usize,
+    delta_rms_match: bool,
+) ![]f32 {
+    const eps: f64 = 1e-6;
+    const out = try gpa.alloc(f32, L * hc * D);
+    errdefer gpa.free(out);
+    const ns_buf = try gpa.alloc(f64, D);
+    defer gpa.free(ns_buf);
+    const na_buf = try gpa.alloc(f64, D);
+    defer gpa.free(na_buf);
+    const mid = try gpa.alloc(f64, r);
+    defer gpa.free(mid);
+    const delta = try gpa.alloc(f64, D);
+    defer gpa.free(delta);
+
+    const d_f: f64 = @floatFromInt(D);
+    for (0..L) |row| {
+        for (0..hc) |h| {
+            const base = (row * hc + h) * D;
+            var ss_s: f64 = 0;
+            var ss_a: f64 = 0;
+            for (0..D) |d| {
+                const sv: f64 = prev[base + d];
+                const av: f64 = anchor[base + d];
+                ss_s += sv * sv;
+                ss_a += av * av;
+            }
+            const rms_s = @sqrt(ss_s / d_f + eps);
+            const rms_a = @sqrt(ss_a / d_f + eps);
+            var ss_ns: f64 = 0;
+            for (0..D) |d| {
+                const ns = @as(f64, prev[base + d]) / rms_s;
+                const na = @as(f64, anchor[base + d]) / rms_a;
+                ns_buf[d] = ns;
+                na_buf[d] = na;
+                ss_ns += ns * ns;
+            }
+            const s_scale = rms_a / @sqrt(ss_ns / d_f + eps);
+
+            for (0..r) |k| {
+                var acc: f64 = 0;
+                for (0..D) |d| acc += ns_buf[d] * @as(f64, e.a[d * r + k]);
+                for (0..D) |d| acc += na_buf[d] * @as(f64, e.a[(D + d) * r + k]);
+                mid[k] = acc;
+            }
+
+            var ss_d: f64 = 0;
+            for (0..D) |d| {
+                var acc: f64 = 0;
+                for (0..r) |k| acc += mid[k] * @as(f64, e.b[k * D + d]);
+                delta[d] = acc;
+                ss_d += acc * acc;
+            }
+            const d_scale: f64 = if (delta_rms_match)
+                (if (ss_d > 0.0) rms_a / @sqrt(ss_d / d_f + eps) else 0.0)
+            else
+                1.0;
+
+            for (0..D) |d| {
+                const af: f64 = anchor[base + d];
+                const s_hat = ns_buf[d] * s_scale;
+                const gs_t = std.math.tanh(@as(f64, e.gs[h * D + d]));
+                const gm_raw: f64 = e.gm[h * D + d];
+                const gm_eff = if (delta_rms_match) std.math.tanh(gm_raw) else gm_raw;
+                const val = af + gs_t * (s_hat - af) + gm_eff * (delta[d] * d_scale);
+                out[base + d] = @floatCast(val);
+            }
+        }
+    }
+    return out;
+}
+
+test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard, scopeKey/digest isolation, and sealed 0 late pipelines (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const model_dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dsv41_flags = @import("dsv41_flags.zig");
+
+    var base_cfg = try model_parse.parseConfig(io, gpa, model_dir);
+    defer base_cfg.deinit(gpa);
+    const c = &base_cfg.dsv41.?;
+    const D: usize = c.dim;
+    const hc: usize = c.hc_mult;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 4 exports sharing the exact same seed & weights:
+    //  - absent: `delta_rms_match` omitted from loop.json (legacy default false)
+    //  - explicit_false: `"delta_rms_match": false`
+    //  - drm_true: `"delta_rms_match": true`
+    //  - drm_zero_b: `"delta_rms_match": true` with entry `b == 0` (delta == 0 zero-guard, non-zero gs/gm)
+    const dir_absent = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_absent", c, .{
+        .passes = 3,
+        .delta_rms_match = null,
+        .seed = 0xD410,
+    });
+    defer gpa.free(dir_absent);
+    const dir_false = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_false", c, .{
+        .passes = 3,
+        .delta_rms_match = false,
+        .seed = 0xD410,
+    });
+    defer gpa.free(dir_false);
+    const dir_true = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_true", c, .{
+        .passes = 3,
+        .delta_rms_match = true,
+        .seed = 0xD410,
+    });
+    defer gpa.free(dir_true);
+    const dir_zero_b = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_zero_b", c, .{
+        .passes = 3,
+        .delta_rms_match = true,
+        .zero_entry_b = true,
+        .seed = 0xD410,
+    });
+    defer gpa.free(dir_zero_b);
+
+    // 1. Pre-load `probeLoop` stamps `delta_rms_match` and isolates `scopeKey` even for the same spec.dir.
+    var probe_false = try model_parse.parseConfig(io, gpa, model_dir);
+    defer probe_false.deinit(gpa);
+    probe_false.loop.spec = .{ .enabled = true, .dir = dir_false, .depth = 3 };
+    dsv41_flags.probeLoop(io, &probe_false, model_dir, true);
+    try testing.expect(probe_false.loop.probed);
+    try testing.expect(!probe_false.loop.delta_rms_match);
+
+    var probe_true = try model_parse.parseConfig(io, gpa, model_dir);
+    defer probe_true.deinit(gpa);
+    probe_true.loop.spec = .{ .enabled = true, .dir = dir_true, .depth = 3 };
+    dsv41_flags.probeLoop(io, &probe_true, model_dir, true);
+    try testing.expect(probe_true.loop.probed);
+    try testing.expect(probe_true.loop.delta_rms_match);
+
+    // Same spec.dir (baked-style swap): scopeKey MUST differ when only `delta_rms_match` flips.
+    var scope_cmp_false = probe_false;
+    scope_cmp_false.loop.spec.dir = null;
+    var scope_cmp_true = probe_true;
+    scope_cmp_true.loop.spec.dir = null;
+    try testing.expect(!std.mem.eql(u8, &dsv41_pipelines.scopeKey(&scope_cmp_false), &dsv41_pipelines.scopeKey(&scope_cmp_true)));
+
+    const prompt = [_]u32{ 3, 11, 27, 41 };
+    const step_tok = [_]u32{19};
+
+    // 2. Absent vs explicit `delta_rms_match: false` -> identical digest and 0-ULP bit-exact logits.
+    var digest_absent: u64 = 0;
+    const logits_absent = blk: {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_absent, .depth = 3 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expect(!srv.config.loop.delta_rms_match);
+        try testing.expect(!m.loop.?.meta.delta_rms_match);
+        try testing.expect(!m.loop.?.entries[0].bufs.delta_rms_match);
+        digest_absent = m.loop.?.digest;
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const l0 = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(l0);
+        const l1 = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(l1);
+        break :blk try gpa.dupe(f32, try evalSlice(l1));
+    };
+    defer gpa.free(logits_absent);
+
+    const logits_false = blk: {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_false, .depth = 3 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expect(!srv.config.loop.delta_rms_match);
+        try testing.expectEqual(digest_absent, m.loop.?.digest);
+        probe_false.expert_streaming = srv.config.expert_streaming;
+        probe_false.stream_mtp_head = srv.config.stream_mtp_head;
+        probe_false.expert_cache_bytes = srv.config.expert_cache_bytes;
+        try testing.expectEqualSlices(u8, &dsv41_pipelines.scopeKey(&probe_false), &dsv41_pipelines.scopeKey(&srv.config));
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const l0 = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(l0);
+        const l1 = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(l1);
+        break :blk try gpa.dupe(f32, try evalSlice(l1));
+    };
+    defer gpa.free(logits_false);
+    try testing.expectEqualSlices(f32, logits_absent, logits_false);
+
+    // 3. `delta_rms_match: true`:
+    //    - entry parity vs host FP64 reference across L = 1, 4, 36 (both entryApply & entryApplyInto),
+    //    - distinct digest & logits vs false on identical weights,
+    //    - pre-load vs post-load scopeKey identity,
+    //    - warmKernelsFor + dsv41_plan.record + sealed pool & pipelines => 0 late pipelines.
+    {
+        var ex_true = try dsv41_loop.load(gpa, io, dir_true, dsv41_lora.Geometry.of(c));
+        defer ex_true.deinit();
+        try testing.expect(ex_true.meta.delta_rms_match);
+
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_true, .depth = 3 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expect(srv.config.loop.delta_rms_match);
+        try testing.expect(m.loop.?.meta.delta_rms_match);
+        try testing.expect(m.loop.?.entries[0].bufs.delta_rms_match);
+        try testing.expect(m.loop.?.digest != digest_absent);
+        // Verify pre-load `probeLoop` and post-load `srv.config` share the exact same `scopeKey`
+        // (matching `expert_cache_bytes`/`stream_mtp_head` flags from TinyServed).
+        probe_true.expert_streaming = srv.config.expert_streaming;
+        probe_true.stream_mtp_head = srv.config.stream_mtp_head;
+        probe_true.expert_cache_bytes = srv.config.expert_cache_bytes;
+        try testing.expectEqualSlices(u8, &dsv41_pipelines.scopeKey(&probe_true), &dsv41_pipelines.scopeKey(&srv.config));
+
+        const s = dsv41_model.stateStream(m);
+        const act_tol: f32 = if (m.act == .float32) 1e-4 else 2e-2;
+        for ([_]usize{ 1, 4, 36 }) |L| {
+            const n_elems = L * hc * D;
+            const a_host = try gpa.alloc(f32, n_elems);
+            defer gpa.free(a_host);
+            const p_host = try gpa.alloc(f32, n_elems);
+            defer gpa.free(p_host);
+            fillDet(a_host, 0xA100 + L, 1.25);
+            fillDet(p_host, 0xB200 + L, 1.25);
+
+            const host_scope = mlx.engine.enter(s);
+            defer host_scope.end();
+            const a_f32 = try mlx.newData(a_host.ptr, &.{ @intCast(L), @intCast(hc), @intCast(D) }, .float32);
+            defer _ = mlx.mlx_array_free(a_f32);
+            const p_f32 = try mlx.newData(p_host.ptr, &.{ @intCast(L), @intCast(hc), @intCast(D) }, .float32);
+            defer _ = mlx.mlx_array_free(p_f32);
+            var a_act = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_act);
+            var p_act = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(p_act);
+            try mlx.check(mlx.mlx_astype(&a_act, a_f32, m.act, s));
+            try mlx.check(mlx.mlx_astype(&p_act, p_f32, m.act, s));
+
+            // Round inputs to `m.act` before passing into FP64 reference so reference sees exact kernel inputs.
+            var a_rt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(a_rt);
+            var p_rt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(p_rt);
+            try mlx.check(mlx.mlx_astype(&a_rt, a_act, .float32, s));
+            try mlx.check(mlx.mlx_astype(&p_rt, p_act, .float32, s));
+            const a_in = try evalSlice(a_rt);
+            const p_in = try evalSlice(p_rt);
+
+            const ref_out = try refEntryHost(gpa, a_in, p_in, ex_true.entries[0], L, hc, D, ex_true.meta.entry_rank, true);
+            defer gpa.free(ref_out);
+
+            const got_act = try loop_ops.entryApply(s, a_act, p_act, m.loop.?.entries[0].bufs);
+            defer _ = mlx.mlx_array_free(got_act);
+            var got_f32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(got_f32);
+            try mlx.check(mlx.mlx_astype(&got_f32, got_act, .float32, s));
+            const got_vals = try evalSlice(got_f32);
+            for (got_vals) |v| try testing.expect(std.math.isFinite(v));
+            try testing.expect(maxAbsDiff(ref_out, got_vals) <= act_tol);
+
+            // `entryApplyInto` (in-place over sole prev buffer) must be 0-ULP bit-exact to `entryApply`.
+            var p_inplace = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(p_inplace);
+            try mlx.check(mlx.mlx_astype(&p_inplace, p_f32, m.act, s));
+            try mlx.check(mlx.mlx_array_eval(p_inplace));
+            try testing.expect(try loop_ops.entryApplyInto(s, p_inplace, a_act, p_inplace, m.loop.?.entries[0].bufs));
+            var ip_f32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ip_f32);
+            try mlx.check(mlx.mlx_astype(&ip_f32, p_inplace, .float32, s));
+            try testing.expectEqualSlices(f32, got_vals, try evalSlice(ip_f32));
+        }
+
+        // End-to-end forward logits under `delta_rms_match = true` must be finite and distinct from `false`.
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+
+        const logits_true = blk: {
+            const l0 = try dsv41_model.extend(m, &prompt, .last);
+            _ = mlx.mlx_array_free(l0);
+            const l1 = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(l1);
+            break :blk try gpa.dupe(f32, try evalSlice(l1));
+        };
+        defer gpa.free(logits_true);
+        for (logits_true) |v| try testing.expect(std.math.isFinite(v));
+        try testing.expect(maxAbsDiff(logits_true, logits_false) > 1e-4);
+
+        // Sealed-pool + sealed-pipelines verification (L=36 wide prefill, L=1 decode, L=3 verify -> 0 late pipelines).
+        dsv41_model.resetState(m);
+        const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+        const wide_n: usize = @min(@as(usize, 36), reach -| 8);
+        const wide_ids = try gpa.alloc(u32, wide_n);
+        defer gpa.free(wide_ids);
+        for (wide_ids, 0..) |*t, i| t.* = @intCast((i * 5 + 3) % m.cfg.vocab);
+
+        const sealed_ref = blk: {
+            try dsv41_model.reserveNew(m, reach);
+            {
+                const a_p = m.arm(.prefill);
+                defer a_p.end();
+                const lw = try dsv41_model.extendVision(m, wide_ids, .last, dsv41_weights.SPAN, null);
+                _ = mlx.mlx_array_free(lw);
+            }
+            const a_s = m.arm(.step);
+            defer a_s.end();
+            const ls = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(ls);
+            break :blk try gpa.dupe(f32, try evalSlice(ls));
+        };
+        defer gpa.free(sealed_ref);
+        dsv41_model.resetState(m);
+
+        const plans = try dsv41_plan.record(m, gpa, reach, wide_n, 0);
+        m.plans = plans;
+        try dsv41_plan.makeArena(m, plans);
+        try dsv41_warm.warmKernelsFor(m, .all);
+        dsv41_model.resetState(m);
+
+        const pool_was = core.poolGate();
+        const late_before = mlx.engine.latePipelines();
+        const pipelines_before = core.pipelines;
+        mlx.engine.seal(true);
+        defer mlx.engine.seal(false);
+        try core.closePool(.refuse);
+        defer core.closePool(pool_was) catch {};
+
+        try dsv41_model.reserveNew(m, reach);
+        {
+            const lw = try dsv41_plan.wide(m, wide_ids, .last, null);
+            _ = mlx.mlx_array_free(lw);
+        }
+        {
+            const ls = try dsv41_plan.run(m, &step_tok, .last, null);
+            defer _ = mlx.mlx_array_free(ls);
+            try testing.expectEqualSlices(f32, sealed_ref, try evalSlice(ls));
+        }
+        {
+            const lv = try dsv41_plan.runVerify(m, &.{ 11, 13, 15 });
+            defer _ = mlx.mlx_array_free(lv);
+            const v_vals = try evalSlice(lv);
+            for (v_vals) |v| try testing.expect(std.math.isFinite(v));
+            try dsv41_plan.runFinishVerify(m, 1);
+        }
+        try testing.expectEqual(late_before, mlx.engine.latePipelines());
+        try testing.expectEqual(pipelines_before, core.pipelines);
+    }
+
+    // 4. Zero-delta guard (`delta == 0` via `b == 0` with non-zero `gs`/`gm` and `delta_rms_match = true`):
+    //    must yield zero NaNs/Infs and match `anchor + tanh(gs) * (s_hat - anchor)` cleanly.
+    {
+        var ex_zb = try dsv41_loop.load(gpa, io, dir_zero_b, dsv41_lora.Geometry.of(c));
+        defer ex_zb.deinit();
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = dir_zero_b, .depth = 3 }, false, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const s = dsv41_model.stateStream(m);
+        const L: usize = 2;
+        const a_host = try gpa.alloc(f32, L * hc * D);
+        defer gpa.free(a_host);
+        const p_host = try gpa.alloc(f32, L * hc * D);
+        defer gpa.free(p_host);
+        fillDet(a_host, 0xC300, 1.0);
+        fillDet(p_host, 0xD400, 1.0);
+
+        const host_scope = mlx.engine.enter(s);
+        defer host_scope.end();
+        const a_f32 = try mlx.newData(a_host.ptr, &.{ L, @intCast(hc), @intCast(D) }, .float32);
+        defer _ = mlx.mlx_array_free(a_f32);
+        const p_f32 = try mlx.newData(p_host.ptr, &.{ L, @intCast(hc), @intCast(D) }, .float32);
+        defer _ = mlx.mlx_array_free(p_f32);
+        var a_act = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_act);
+        var p_act = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p_act);
+        try mlx.check(mlx.mlx_astype(&a_act, a_f32, m.act, s));
+        try mlx.check(mlx.mlx_astype(&p_act, p_f32, m.act, s));
+
+        var a_rt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_rt);
+        var p_rt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(p_rt);
+        try mlx.check(mlx.mlx_astype(&a_rt, a_act, .float32, s));
+        try mlx.check(mlx.mlx_astype(&p_rt, p_act, .float32, s));
+        const ref_out = try refEntryHost(gpa, try evalSlice(a_rt), try evalSlice(p_rt), ex_zb.entries[0], L, hc, D, ex_zb.meta.entry_rank, true);
+        defer gpa.free(ref_out);
+
+        const got_act = try loop_ops.entryApply(s, a_act, p_act, m.loop.?.entries[0].bufs);
+        defer _ = mlx.mlx_array_free(got_act);
+        var got_f32 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(got_f32);
+        try mlx.check(mlx.mlx_astype(&got_f32, got_act, .float32, s));
+        const got_vals = try evalSlice(got_f32);
+        for (got_vals) |v| try testing.expect(std.math.isFinite(v));
+        const act_tol: f32 = if (m.act == .float32) 1e-4 else 2e-2;
+        try testing.expect(maxAbsDiff(ref_out, got_vals) <= act_tol);
     }
 }
