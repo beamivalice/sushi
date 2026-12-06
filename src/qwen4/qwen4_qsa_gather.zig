@@ -461,13 +461,14 @@ pub const QSA_TILE_UNION_KERNEL_SOURCE =
 /// sushi_attn_qsa256_tiled[_packed]: 4q x gqa exact QSA prefill gather over tile-union blocks.
 /// Each threadgroup owns 4 consecutive queries x gqa heads (NSG = ceil(4*gqa/8) simdgroups, 0%
 /// MMA row padding at gqa = 8/12/16). Unique K/V blocks are staged (and for packed caches,
-/// dequantized once) into a shared row-major 16.9 KiB TG tile and masked per query by `row_mask`
-/// and exact causal position `pos <= q_pos`.
+/// dequantized once) into a shared row-major 16.9 KiB TG tile with 4-way unrolled QK MMA
+/// (`dd` outer, 4 independent `Sfrag[0..3]` accumulators, `vec<T,2> Qfrag` to avoid register spill).
 pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\constexpr int BD = 256;
     \\constexpr int LDV = BD + 8;
     \\const int NT = 32 * NSG;
     \\constexpr int KT = BK / 8;
+    \\static_assert(KT == 4, "sushi_attn_qsa256_tiled assumes BK == 32 (KT == 4)");
     \\const int SB = BK / RATIO;
     \\
     \\const int qL = q_shape[2];
@@ -510,6 +511,7 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\const short sn = sc.x;
     \\const short sm = sc.y;
     \\const short tm = 8 * short(warp);
+    \\const int Vs_off = sm * LDV + sn;
     \\const int row = tm + sm;
     \\const int local_q = row / gqa;
     \\const int local_h = row - local_q * gqa;
@@ -573,28 +575,54 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\  }
     \\
     \\  float2 Sfrag[KT];
-    \\  if (kt_active != 0u) {
+    \\  if (kt_active == 0xFu) {
+    \\    Sfrag[0] = float2(0.0f);
+    \\    Sfrag[1] = float2(0.0f);
+    \\    Sfrag[2] = float2(0.0f);
+    \\    Sfrag[3] = float2(0.0f);
+    \\    const threadgroup T* k0 = KVs + sn * LDV + sm;
+    \\    const threadgroup T* k1 = KVs + (sn + 1) * LDV + sm;
+    \\    for (int dd = 0; dd < BD / 8; ++dd) {
+    \\      const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
+    \\      const int d8 = dd * 8;
+    \\      sushi_mma(Sfrag[0], qf, float2(float(k0[d8]),            float(k1[d8])));
+    \\      sushi_mma(Sfrag[1], qf, float2(float(k0[8 * LDV + d8]),  float(k1[8 * LDV + d8])));
+    \\      sushi_mma(Sfrag[2], qf, float2(float(k0[16 * LDV + d8]), float(k1[16 * LDV + d8])));
+    \\      sushi_mma(Sfrag[3], qf, float2(float(k0[24 * LDV + d8]), float(k1[24 * LDV + d8])));
+    \\    }
+    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\      const int col0 = kt * 8 + sn;
+    \\      const int col1 = col0 + 1;
+    \\      const int bi0 = col0 / RATIO;
+    \\      const int bi1 = col1 / RATIO;
+    \\      const bool ok0 = (col0 < rows_k) && ((tg_mask[bi0] & q_bit) != 0) && ((tg_blk[bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
+    \\      const bool ok1 = (col1 < rows_k) && ((tg_mask[bi1] & q_bit) != 0) && ((tg_blk[bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
+    \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
+    \\    }
+    \\  } else if (kt_active != 0u) {
+    \\    for (int kt = 0; kt < KT; ++kt) Sfrag[kt] = float2(0.0f);
+    \\    const threadgroup T* k0 = KVs + sn * LDV + sm;
+    \\    const threadgroup T* k1 = KVs + (sn + 1) * LDV + sm;
+    \\    for (int dd = 0; dd < BD / 8; ++dd) {
+    \\      const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
+    \\      const int d8 = dd * 8;
+    \\      if (kt_active & 1u) sushi_mma(Sfrag[0], qf, float2(float(k0[d8]),            float(k1[d8])));
+    \\      if (kt_active & 2u) sushi_mma(Sfrag[1], qf, float2(float(k0[8 * LDV + d8]),  float(k1[8 * LDV + d8])));
+    \\      if (kt_active & 4u) sushi_mma(Sfrag[2], qf, float2(float(k0[16 * LDV + d8]), float(k1[16 * LDV + d8])));
+    \\      if (kt_active & 8u) sushi_mma(Sfrag[3], qf, float2(float(k0[24 * LDV + d8]), float(k1[24 * LDV + d8])));
+    \\    }
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      if ((kt_active & (1u << kt)) == 0u) {
     \\        Sfrag[kt] = float2(-INFINITY);
     \\        continue;
     \\      }
-    \\      float2 acc = float2(0.0f);
-    \\      const int r0 = kt * 8 + sn;
-    \\      const threadgroup T* kr0 = KVs + r0 * LDV + sm;
-    \\      const threadgroup T* kr1 = KVs + (r0 + 1) * LDV + sm;
-    \\      for (int dd = 0; dd < BD / 8; ++dd) {
-    \\        const float2 qf = float2(float(Qfrag[dd].x), float(Qfrag[dd].y));
-    \\        const float2 kf = float2(float(kr0[dd * 8]), float(kr1[dd * 8]));
-    \\        sushi_mma(acc, qf, kf);
-    \\      }
-    \\      const int col0 = r0;
-    \\      const int col1 = r0 + 1;
+    \\      const int col0 = kt * 8 + sn;
+    \\      const int col1 = col0 + 1;
     \\      const int bi0 = col0 / RATIO;
     \\      const int bi1 = col1 / RATIO;
     \\      const bool ok0 = (col0 < rows_k) && ((tg_mask[bi0] & q_bit) != 0) && ((tg_blk[bi0] * RATIO + (col0 - bi0 * RATIO)) <= q_pos);
     \\      const bool ok1 = (col1 < rows_k) && ((tg_mask[bi1] & q_bit) != 0) && ((tg_blk[bi1] * RATIO + (col1 - bi1 * RATIO)) <= q_pos);
-    \\      Sfrag[kt] = float2(ok0 ? (acc.x * scale_log2e) : -INFINITY, ok1 ? (acc.y * scale_log2e) : -INFINITY);
+    \\      Sfrag[kt] = float2(ok0 ? (Sfrag[kt].x * scale_log2e) : -INFINITY, ok1 ? (Sfrag[kt].y * scale_log2e) : -INFINITY);
     \\    }
     \\  }
     \\
@@ -617,7 +645,22 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\    *((threadgroup uint4*)(KVs + r * LDV) + c8) = w;
     \\  }
     \\
-    \\  if (kt_active != 0u) {
+    \\  if (kt_active == 0xFu) {
+    \\    float new_max = metal::max(max_score, sushi_row_max(Sfrag[0]));
+    \\    new_max = metal::max(new_max, sushi_row_max(Sfrag[1]));
+    \\    new_max = metal::max(new_max, sushi_row_max(Sfrag[2]));
+    \\    new_max = metal::max(new_max, sushi_row_max(Sfrag[3]));
+    \\    Sfrag[0] = metal::exp2(Sfrag[0] - new_max);
+    \\    Sfrag[1] = metal::exp2(Sfrag[1] - new_max);
+    \\    Sfrag[2] = metal::exp2(Sfrag[2] - new_max);
+    \\    Sfrag[3] = metal::exp2(Sfrag[3] - new_max);
+    \\    const float factor = metal::exp2(max_score - new_max);
+    \\    max_score = new_max;
+    \\    const float rowsum = sushi_row_sum(Sfrag[0]) + sushi_row_sum(Sfrag[1])
+    \\        + sushi_row_sum(Sfrag[2]) + sushi_row_sum(Sfrag[3]);
+    \\    sum_score = sum_score * factor + rowsum;
+    \\    for (int i = 0; i < BD / 8; ++i) Ofrag[i] *= factor;
+    \\  } else if (kt_active != 0u) {
     \\    float new_max = max_score;
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      if ((kt_active & (1u << kt)) != 0u) new_max = metal::max(new_max, sushi_row_max(Sfrag[kt]));
@@ -636,11 +679,20 @@ pub const ATTN_QSA256_TILED_KERNEL_SOURCE =
     \\  }
     \\
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\  if (kt_active != 0u) {
+    \\  if (kt_active == 0xFu) {
+    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\      const float2 sf = Sfrag[kt];
+    \\      const threadgroup T* vr = KVs + kt * 8 * LDV + Vs_off;
+    \\      for (int id = 0; id < BD / 8; ++id) {
+    \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + id * 8));
+    \\        sushi_mma(Ofrag[id], sf, float2(float(vp.x), float(vp.y)));
+    \\      }
+    \\    }
+    \\  } else if (kt_active != 0u) {
     \\    for (int kt = 0; kt < KT; ++kt) {
     \\      if ((kt_active & (1u << kt)) == 0u) continue;
     \\      const float2 sf = Sfrag[kt];
-    \\      const threadgroup T* vr = KVs + (kt * 8 + sm) * LDV + sn;
+    \\      const threadgroup T* vr = KVs + kt * 8 * LDV + Vs_off;
     \\      for (int id = 0; id < BD / 8; ++id) {
     \\        const vec<T, 2> vp = *((const threadgroup vec<T, 2>*)(vr + id * 8));
     \\        sushi_mma(Ofrag[id], sf, float2(float(vp.x), float(vp.y)));
