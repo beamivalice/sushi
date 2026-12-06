@@ -1558,20 +1558,20 @@ test "engram: readPartsFor keeps decode/verify batches at <= 6 pread ops/thread 
     defer engram_store.par_threads_override = saved;
 
     engram_store.par_threads_override = DEFAULT_PAR_THREADS;
-    // Resident scales / BF16 (1 op/row): target <= 6 ops/thread up to maxParThreads (32).
-    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 4, 1 }, .{ 24, 4 }, .{ 32, 6 }, .{ 48, 8 }, .{ 64, 11 }, .{ 96, 16 }, .{ 144, 24 }, .{ 192, 32 }, .{ 512, 32 }, .{ 49152, 32 } }) |c|
+    // Resident scales / BF16 (1 op/row): target <= 6 ops/thread up to default maxParThreads (64).
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 4, 1 }, .{ 24, 4 }, .{ 32, 6 }, .{ 48, 8 }, .{ 64, 11 }, .{ 96, 16 }, .{ 144, 24 }, .{ 192, 32 }, .{ 384, 64 }, .{ 49152, 64 } }) |c|
         try testing.expectEqual(c[1], readPartsFor(c[0], false));
 
-    // Disk-backed scales (2 ops/row): n=48..144 decode/verify wakes 16..32 threads (<= 6 ops/thread at n=48..96)
-    // instead of 3..6 threads executing 32 serial random SSD preads.
-    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 2, 1 }, .{ 4, 2 }, .{ 8, 3 }, .{ 16, 6 }, .{ 24, 8 }, .{ 48, 16 }, .{ 64, 22 }, .{ 96, 32 }, .{ 144, 32 }, .{ 512, 32 } }) |c|
+    // Disk-backed scales (2 ops/row): n=48..192 wakes 16..64 threads (<= 6 ops/thread up to n=192)
+    // and keeps full QD=64 on wide 2048-row prefill batches.
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 2, 1 }, .{ 4, 2 }, .{ 8, 3 }, .{ 16, 6 }, .{ 24, 8 }, .{ 48, 16 }, .{ 64, 22 }, .{ 96, 32 }, .{ 144, 48 }, .{ 192, 64 }, .{ 2048, 64 } }) |c|
         try testing.expectEqual(c[1], readPartsFor(c[0], true));
 
-    engram_store.par_threads_override = 64;
-    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 4 }, .{ 192, 32 }, .{ 384, 64 }, .{ 49152, 64 } }) |c|
+    engram_store.par_threads_override = 32;
+    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 4 }, .{ 192, 32 }, .{ 512, 32 }, .{ 49152, 32 } }) |c|
         try testing.expectEqual(c[1], readParts(c[0]));
-    try testing.expectEqual(@as(usize, 48), readPartsFor(144, true));
-    try testing.expectEqual(@as(usize, 64), readPartsFor(192, true));
+    try testing.expectEqual(@as(usize, 32), readPartsFor(144, true));
+    try testing.expectEqual(@as(usize, 32), readPartsFor(192, true));
 
     engram_store.par_threads_override = 16;
     try testing.expectEqual(@as(usize, 16), readParts(1024));
@@ -1583,7 +1583,7 @@ test "engram: readPartsFor keeps decode/verify batches at <= 6 pread ops/thread 
     try testing.expectEqual(@as(?usize, null), parseParThreads("abc"));
 }
 
-test "engram: smart F_RDADVISE fires for narrow batches (<= 4 parts resident, <= 6 parts / < 96 rows disk) and skips wide parallel batches" {
+test "engram: smart F_RDADVISE fires for disk scales below 256 (any parts) and resident scales only on narrow batches (<= 4 parts, < 48)" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -1600,9 +1600,9 @@ test "engram: smart F_RDADVISE fires for narrow batches (<= 4 parts resident, <=
 
     // Pure predicate checks across disk vs resident scales and narrow vs wide part counts.
     try testing.expect(shouldAdvise(16, 6, true));
-    try testing.expect(shouldAdvise(64, 4, true));
-    try testing.expect(!shouldAdvise(64, 22, true));
-    try testing.expect(!shouldAdvise(96, 4, true));
+    try testing.expect(shouldAdvise(64, 22, true));
+    try testing.expect(shouldAdvise(ADVISE_BELOW_DISK - 1, 64, true));
+    try testing.expect(!shouldAdvise(ADVISE_BELOW_DISK, 4, true));
     try testing.expect(shouldAdvise(24, 4, false));
     try testing.expect(!shouldAdvise(32, 6, false));
     try testing.expect(!shouldAdvise(48, 4, false));
@@ -1611,12 +1611,12 @@ test "engram: smart F_RDADVISE fires for narrow batches (<= 4 parts resident, <=
     defer engram_store.par_threads_override = saved_par;
     engram_store.par_threads_override = DEFAULT_PAR_THREADS;
 
-    // Disk-backed scales at default 32 threads: n <= 16 (parts <= 6) fires 2 advises/row;
-    // n >= 24 (parts >= 8) already runs deep parallel preads -> 0 advises.
+    // Disk-backed scales: 2 advises/row (weight + scale) for all n < 256 regardless of parts; 0 at >= 256.
     for ([_]struct { n: usize, advises: u64 }{
         .{ .n = 16, .advises = 32 },
-        .{ .n = 24, .advises = 0 },
-        .{ .n = 64, .advises = 0 },
+        .{ .n = 64, .advises = 128 },
+        .{ .n = ADVISE_BELOW_DISK - 1, .advises = 2 * (ADVISE_BELOW_DISK - 1) },
+        .{ .n = ADVISE_BELOW_DISK, .advises = 0 },
         .{ .n = ids.len, .advises = 0 },
     }) |c| {
         const before = advised.load(.monotonic);
@@ -1626,26 +1626,12 @@ test "engram: smart F_RDADVISE fires for narrow batches (<= 4 parts resident, <=
         try expectPatternRows(raw, ids[0..c.n]);
     }
 
-    // Disk-backed scales when thread cap is narrow (<= 6): F_RDADVISE stays active up to n < 96, 0 at >= 96.
-    engram_store.par_threads_override = 4;
-    for ([_]struct { n: usize, advises: u64 }{
-        .{ .n = 64, .advises = 128 },
-        .{ .n = ADVISE_BELOW_DISK - 1, .advises = 2 * (ADVISE_BELOW_DISK - 1) },
-        .{ .n = ADVISE_BELOW_DISK, .advises = 0 },
-    }) |c| {
-        const before = advised.load(.monotonic);
-        const raw = try t.read(testing.allocator, ids[0..c.n]);
-        defer raw.deinit(testing.allocator);
-        try testing.expectEqual(c.advises, advised.load(.monotonic) - before);
-        try expectPatternRows(raw, ids[0..c.n]);
-    }
-
-    // RAM-resident scales at default 32 threads: 1 advise/row (weight only) for n <= 24 (parts <= 4); 0 at >= 48.
-    engram_store.par_threads_override = DEFAULT_PAR_THREADS;
+    // RAM-resident scales: 1 advise/row (weight only) for n <= 24 (parts <= 4); 0 for wide batches (>= 32 / >= 48).
     try t.loadResidentScales(testing.allocator);
     try testing.expect(t.hasResidentScales());
     for ([_]struct { n: usize, advises: u64 }{
         .{ .n = 24, .advises = 24 },
+        .{ .n = 32, .advises = 0 },
         .{ .n = ADVISE_BELOW, .advises = 0 },
         .{ .n = ids.len, .advises = 0 },
     }) |c| {

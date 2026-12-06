@@ -1284,20 +1284,22 @@ pub const WIDE_READ_ROWS = 4096;
 /// across 16–32 parallel workers instead of 3–6 threads doing 32 serial random SSD reads.
 pub const PAR_OPS_PER_THREAD = 6;
 pub const PAR_THREADS_MAX = 64;
-pub const DEFAULT_PAR_THREADS = 32;
+/// Default thread cap (`64`): keeps full QD=64 on 2048-row disk-scale prefill while `PoolCore`'s
+/// exact-count `wake_budget` + `signal` costs zero extra wakeups on narrow decode batches.
+pub const DEFAULT_PAR_THREADS = 64;
 var cached_par_threads: std.atomic.Value(u8) = .init(0);
 var cached_nocache: std.atomic.Value(u8) = .init(0);
 /// Tests only: override `maxParThreads()` without mutating process environment.
 pub var par_threads_override: ?usize = null;
 /// Tests only: override `noCacheEnabled()` without mutating process environment.
 pub var nocache_override: ?bool = null;
-/// Smart `F_RDADVISE` cutoffs: fire async page-cache read-ahead only when thread parallelism is narrow enough
-/// (`<= 4` parts and `< 48` rows for 1-pread/row resident/BF16 tables; `<= 6` parts and `< 96` rows for
-/// 2-pread/row disk-scale tables); wider parallel batches (`>= 8` parts) already saturate NVMe queue depth.
+/// Smart `F_RDADVISE` cutoffs:
+/// - Disk-backed scales (2 preads/row): fire async read-ahead whenever `n < 256` (no `parts` cap).
+/// - RAM-resident scales / BF16 (1 pread/row): fire only on narrow batches (`parts <= 4` and `n < 48`),
+///   skipping `__fcntl` overhead on wide parallel batches (`>= 8` parts) that saturate NVMe queue depth.
 pub const ADVISE_BELOW = 48;
-pub const ADVISE_BELOW_DISK = 96;
+pub const ADVISE_BELOW_DISK = 256;
 pub const ADVISE_MAX_PARTS = 4;
-pub const ADVISE_MAX_PARTS_DISK = 6;
 
 pub fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo: usize, hi: usize } {
     const total = end - start;
@@ -1314,7 +1316,7 @@ pub fn parseParThreads(raw: []const u8) ?usize {
     return std.math.clamp(n, 1, PAR_THREADS_MAX);
 }
 
-/// Active thread cap for multi-part Engram / PLE reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `32`).
+/// Active thread cap for multi-part Engram / PLE reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `64`).
 pub fn maxParThreads() usize {
     if (comptime builtin.is_test) {
         if (par_threads_override) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
@@ -1363,9 +1365,7 @@ pub fn readParts(n: usize) usize {
 
 /// Whether a read of `n` rows across `parts` threads should issue Darwin `F_RDADVISE` async read-ahead.
 pub fn shouldAdvise(n: usize, parts: usize, disk_scales: bool) bool {
-    if (disk_scales) {
-        return n < ADVISE_BELOW_DISK and parts <= ADVISE_MAX_PARTS_DISK;
-    }
+    if (disk_scales) return n < ADVISE_BELOW_DISK;
     return n < ADVISE_BELOW and parts <= ADVISE_MAX_PARTS;
 }
 
