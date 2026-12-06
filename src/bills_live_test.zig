@@ -526,14 +526,16 @@ test "a request's prefill phase and its decode phase less the decode transient n
             var prev_common: u64 = 0;
             var prev_regrow: u64 = 0;
             var pts_buf: [96]u64 = undefined;
+            const ring_floor = bills_policy.ringCompactionBytes(&probe, 8);
+            const prices_own = bills.archBillsRequest(&probe);
             for (billSweepPoints(&pts_buf, ctx, chunk, edge)) |p| {
                 const terms = bills.prefillRequestTerms(&probe, p, ctx - p, 8, chunk, warm);
                 // A ringed arch bills its rings' compaction at every prompt, which no prompt's capacity holds: that floor is not the regrow.
-                const regrow = (terms.decode_regrow_bytes -| bills_policy.ringCompactionBytes(&probe, 8)) * terms.uplift_16ths / 16;
+                const regrow = (terms.decode_regrow_bytes -| ring_floor) * terms.uplift_16ths / 16;
                 // An arch that prices its own request has one bill, and no regrow.
                 var prefill: u64 = undefined;
                 var common: u64 = undefined;
-                if (bills.archBillsRequest(&probe)) {
+                if (prices_own) {
                     prefill = bills_mlx.prefillNeededAtChunk(&probe, p, @intCast(ctx - p), 8, chunk, warm);
                     common = prefill;
                 } else {

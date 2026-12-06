@@ -1198,7 +1198,7 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
 
         for ([_]u32{ min_tenths, min_tenths + 25, min_tenths + 100, min_tenths + 300, 1200 }) |tenths| {
             const B = streaming_budget_mod.memoryBudgetTenthsToBytes(tenths);
-            const solved = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, B, false, 0, false);
+            const solved = if (tenths == min_tenths) at_min else try streaming_budget_mod.solveMemoryBudgetForPack(&pack, B, false, 0, false);
             const ev = switch (solved) {
                 .fits => |e| e,
                 .too_small => return error.TestExpectedFits,

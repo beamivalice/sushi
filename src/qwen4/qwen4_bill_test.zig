@@ -2540,8 +2540,8 @@ test "Flash-Next on Cooler: a refusal's max_tokens and maximum context are admit
             } else if (r.fitting_max_tokens == 0 and r.maximum > 0) {
                 // "Shorten the prompt so that it and its reply fit in N tokens": any prompt of N or less, the rest its reply.
                 const n = r.maximum;
-                var prompt: u64 = n;
-                while (prompt > 0) : (prompt = if (prompt == n) n - 1 else if (prompt > 40_000) @max(prompt -| n / 7, 40_000) else if (prompt > 251) prompt - 251 else if (prompt > 15) 15 else 0) {
+                var prompt: u64 = 1;
+                while (prompt <= n) : (prompt = nextSplitPrompt(prompt, n)) {
                     const b = connBillAt(&cfg, prompt, @intCast(n - prompt), 8, available, warm);
                     if (b.fits()) continue;
                     failures += 1;

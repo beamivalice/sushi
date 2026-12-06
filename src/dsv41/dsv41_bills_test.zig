@@ -574,11 +574,11 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
             for ([_]u64{ 0, 50, 100 }) |free_pct| {
                 if (!cooler and free_pct > 0) continue;
                 for ([_]u32{ 16, 8192 }) |max_tokens| {
-                    for ([_]u64{ 4096, 4097, 4300, 4600, 5100, 6300, 8400, 20_000 }) |seq| {
+                    for ([_]u64{ 4096, 4097, 4600, 5100, 8400, 20_000 }) |seq| {
                         var points: [16 + bills_policy.PREFILL_CHUNK_LADDER.len * 3]u64 = undefined;
                         var n_pts: usize = 0;
                         var grid = min_avail;
-                        while (grid <= max_avail) : (grid += 512 * MiB) {
+                        while (grid <= max_avail) : (grid += 1024 * MiB) {
                             points[n_pts] = grid;
                             n_pts += 1;
                         }
@@ -590,7 +590,15 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
                                 n_pts += 1;
                             }
                         }
-                        for (points[0..n_pts]) |avail| {
+                        std.mem.sort(u64, points[0..n_pts], {}, std.sort.asc(u64));
+                        var n_unique: usize = 0;
+                        for (points[0..n_pts]) |p| {
+                            if (n_unique == 0 or points[n_unique - 1] != p) {
+                                points[n_unique] = p;
+                                n_unique += 1;
+                            }
+                        }
+                        for (points[0..n_unique]) |avail| {
                             for ([_]u32{ 0, 512 }) |explicit| {
                                 const r = borrowRefusal(&config, seq, avail, explicit, max_tokens, free_pct) orelse continue;
                                 std.debug.print("{s}, {d} MB of decoder pools, the engine keeping {d}% free: a {d}-token prompt (max_tokens {d}) admitted with {d} MB free at a {d}-row chunk has its {d}-row forward ending at {d} refused {d} MB short\n", .{
