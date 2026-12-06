@@ -111,7 +111,7 @@ sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw \
   --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
 ```
 
-Pass `--no-vision` to free another ~576 MiB for extra expert cache or context, `--memory-budget-gb 9` if running other apps, or `--loop --loop-depth 2` for looped reasoning ([guide](usage-loop.md)).
+Image input is off by default while streaming (already saving ~576 MiB for extra expert cache/context; pass `--vision` to enable it at ~576 MiB cost). Use `--memory-budget-gb 9` if running other apps, or add `--loop --loop-depth 2` for looped reasoning ([guide](usage-loop.md)). On a 24 GB Mac this pack runs fully resident (pass `--no-vision` there to free ~576 MiB, fitting up to 425k context in 20 GiB).
 
 ### Historical 1.5.1 measurements
 

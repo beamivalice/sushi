@@ -138,7 +138,7 @@ sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw \
 ```
 
 * The pack's 38.15 GiB BF16 n-gram PLE table stays on SSD (`0 GiB` GPU RAM); only the 11.85 GiB weights are streamed/cached in memory.
-* Pass `--no-vision` to free another ~576 MiB for extra expert cache or longer context (on 24 GB Macs the pack runs fully resident, up to 425k context in 20 GiB without vision).
+* Image input is off by default while streaming (already saving ~576 MiB for extra expert cache/context; pass `--vision` to enable it at ~576 MiB cost). On a 24 GB Mac the pack runs fully resident (where vision defaults on; pass `--no-vision` to free ~576 MiB, fitting up to 425k context in 20 GiB).
 * Use `--memory-budget-gb 9` if you keep browsers or other apps open alongside the server.
 * Add `--loop --loop-depth 2` to enable looped reasoning ([guide](docs/usage-loop.md)).
 

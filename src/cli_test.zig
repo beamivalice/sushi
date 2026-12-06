@@ -1187,23 +1187,35 @@ test "cli: list skips tiny-models and test-fixtures by default and shows them wi
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const root = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    const root = try std.fmt.allocPrint(testing.allocator, "{s}/models", .{base});
     defer testing.allocator.free(root);
 
     for ([_][]const u8{
-        "tiny-models/qwen4-tiny",
-        "test-fixtures/legacy-tiny",
-        "org/tiny-models",
-        "org/test-fixtures",
-        "org/real-pack",
-        "flat-pack",
+        "models/tiny-models/qwen4-tiny",
+        "models/test-fixtures/legacy-tiny",
+        "models/org/tiny-models",
+        "models/org/test-fixtures",
+        "models/org/real-pack",
+        "models/flat-pack",
+        "external/ext-tiny-target/linked-tiny",
+        "external/ext-fixture-target",
     }) |rel| {
         try model_discovery.writePackStub(io, tmp.dir, rel);
         var sb: [256]u8 = undefined;
         try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sb, "{s}/model.safetensors", .{rel}), .data = "0123" });
     }
+    // Also pin symlinked fixture directories at depth 1 and depth 2 (separate root so both real and symlinked dirs are tested).
+    const sym_root = try std.fmt.allocPrint(testing.allocator, "{s}/sym-models", .{base});
+    defer testing.allocator.free(sym_root);
+    try tmp.dir.createDirPath(io, "sym-models/org");
+    try model_discovery.writePackStub(io, tmp.dir, "sym-models/org/real-pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sym-models/org/real-pack/model.safetensors", .data = "0123" });
+    try tmp.dir.symLink(io, "../external/ext-tiny-target", "sym-models/tiny-models", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../external/ext-fixture-target", "sym-models/org/test-fixtures", .{ .is_directory = true });
 
-    // Default (`include_fixtures = false`): skips depth-1 and depth-2 fixture directories.
+    // Default (`include_fixtures = false`): skips depth-1 and depth-2 fixture directories (real and symlinked).
     {
         var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer seen_arena.deinit();
@@ -1219,8 +1231,22 @@ test "cli: list skips tiny-models and test-fixtures by default and shows them wi
         try testing.expect(std.mem.indexOf(u8, text, "tiny-models") == null);
         try testing.expect(std.mem.indexOf(u8, text, "test-fixtures") == null);
     }
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, sym_root, .{}, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 1), count);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models") == null);
+        try testing.expect(std.mem.indexOf(u8, text, "test-fixtures") == null);
+    }
 
-    // Opt-in (`--include-fixtures`): includes fixture directories at both depth 1 and depth 2.
+    // Opt-in (`--include-fixtures`): includes fixture directories at both depth 1 and depth 2 (real and symlinked).
     {
         var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer seen_arena.deinit();
@@ -1237,6 +1263,20 @@ test "cli: list skips tiny-models and test-fixtures by default and shows them wi
         try testing.expect(std.mem.indexOf(u8, text, "org/test-fixtures") != null);
         try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
         try testing.expect(std.mem.indexOf(u8, text, "flat-pack") != null);
+    }
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, sym_root, .{ .include_fixtures = true }, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 3), count);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models/linked-tiny") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/test-fixtures") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
     }
 }
 
