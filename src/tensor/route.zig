@@ -115,8 +115,9 @@ pub fn unhold() void {
     active = false;
     // A seal is a load's: with no load of the engine's left, the next one's pipelines are its own warm, not late.
     core.sealed = false;
-    core.drainLendsOnUnhold();
+    // Wake MLX's allocator before draining queued lends so freeing any `.mlx` origin alias on retirement does not count as a rest break.
     legacy.wakeAllocator(mlx_at_rest, mappedTotal);
+    core.drainLendsOnUnhold();
 }
 
 pub fn holding() bool {
@@ -622,6 +623,7 @@ pub fn dtypeOf(a: A) types.DType {
 
 /// Dual-side shape query: Cooler tensors directly, MLX arrays via `legacy` when `enable_mlx`.
 pub fn getShape(a: A) []const c_int {
+    if (a.ctx == null) return &.{};
     if (core.isOurs(a)) return core.of(a).dims();
     if (comptime build_cfg.enable_mlx) return legacy.getShape(a);
     return &.{};
@@ -1049,6 +1051,7 @@ pub fn mlx_vector_array_new_value(a: A) V {
 }
 
 pub fn mlx_vector_array_free(v: V) c_int {
+    if (v.ctx == null) return 0;
     const vec = vecOf(v);
     for (vec.items.items) |a| _ = mlx_array_free(a);
     vec.items.deinit(gpa);

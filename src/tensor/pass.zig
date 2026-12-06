@@ -537,6 +537,11 @@ pub const LateTracker = struct {
 
 // ── Pass Scheduler ──
 
+pub const FreeMlxFn = if (build_cfg.enable_mlx) *const fn (types.Array) void else void;
+pub const noop_free_mlx: FreeMlxFn = if (build_cfg.enable_mlx) struct {
+    fn f(_: types.Array) void {}
+}.f else {};
+
 /// Explicit execution environment passed into pass commit/wait/sync operations so `pass.zig` stays global-free.
 pub const ExecEnv = struct {
     dev: *const metal.Device,
@@ -553,7 +558,7 @@ pub const ExecEnv = struct {
     retired: *std.ArrayList(*Store),
     mapped_counters: *storage.MappedCounters,
     take_back_fn: *const fn () void,
-    free_mlx_fn: if (build_cfg.enable_mlx) *const fn (types.Array) void else void = if (build_cfg.enable_mlx) undefined else {},
+    free_mlx_fn: FreeMlxFn,
 };
 
 pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };

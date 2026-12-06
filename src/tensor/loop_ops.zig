@@ -1587,7 +1587,7 @@ fn loraDownDispatch(s: S, x: A, a_t: A, layout: c_int, grouped_a: bool, l: usize
     // (`n_counters = g * m_blks <= 128 <= 256` unconditionally when `s_k >= 2`, since `g <= 16` and
     // `m_blks <= 8`). Neither admission nor `s_k` depends on `R`, keeping both stacked vs unstacked
     // AND joined `L = 1..32` vs solo `L = 1` 0-ULP bit-exact across every `R`.
-    if (route.enabled and core.isStream(s) and core.isOurs(x) and core.isOurs(a_t) and l <= joined_rows_cap and k >= 1024 and (k & 3) == 0) {
+    if (route.on() and core.isStream(s) and core.isOurs(x) and core.isOurs(a_t) and l <= joined_rows_cap and k >= 1024 and (k & 3) == 0) {
         const max_s: usize = @min(@as(usize, 16), @divTrunc(@as(usize, 32), @max(@as(usize, 1), g)));
         const s_k: usize = @min(max_s, @divTrunc(k, 256));
         const r_blks: usize = (r + 3) / 4;
@@ -2115,7 +2115,7 @@ pub fn loraUpAddRmsNorm(
     defer _ = route.mlx_array_free(eps_t);
 
     const out_shape = [_]c_int{ ci(l), ci(n) };
-    if (route.enabled and core.isStream(s) and core.isOurs(base) and core.isOurs(mid) and core.isOurs(b) and core.isOurs(norm_w) and l <= joined_rows_cap and n >= 512) {
+    if (route.on() and core.isStream(s) and core.isOurs(base) and core.isOurs(mid) and core.isOurs(b) and core.isOurs(norm_w) and l <= joined_rows_cap and n >= 512) {
         const ntg: usize = (n + 127) / 128;
         if (l <= core.counter_words and l * ntg <= core.counter_page_words - core.counter_words) {
             const ctr_shape = [_]c_int{core.counter_page_words};
@@ -3305,7 +3305,7 @@ pub fn warmLoopPipelines(s: S, dtype: types.DType) !void {
             }
             // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= joined_rows_cap)
             // across all 4 valid (LAYOUT, GROUPED_W) pairs for both f32 and native-dtype weights.
-            if (route.enabled and core.isStream(s)) {
+            if (route.on() and core.isStream(s)) {
                 const x2_1k = try opZeros(s, &.{ 1, 1024 }, dtype);
                 defer _ = route.mlx_array_free(x2_1k);
                 const xs_1k = try opZeros(s, &.{ 1, hc, 1024 }, dtype);

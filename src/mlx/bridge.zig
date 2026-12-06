@@ -192,7 +192,7 @@ pub const MlxAtRest = struct {
 pub var mlx_at_rest: MlxAtRest = .{};
 
 pub inline fn isAtRest(r: *const MlxAtRest) bool {
-    return r.on.load(.monotonic);
+    return r.on.load(.acquire);
 }
 
 pub inline fn atRest() ?*MlxAtRest {
@@ -320,7 +320,7 @@ pub fn deviceFacts() ?*const DeviceFacts {
     var dev: DeviceHandle = .{};
     if (call("mlx_get_default_device", fn (*DeviceHandle) callconv(.c) c_int, .{&dev}) != 0) return null;
     defer _ = call("mlx_device_free", fn (DeviceHandle) callconv(.c) c_int, .{dev});
-    var info = call("mlx_device_info_new", fn () callconv(.c) DeviceInfoHandle, .{});
+    var info: DeviceInfoHandle = .{};
     defer _ = call("mlx_device_info_free", fn (DeviceInfoHandle) callconv(.c) c_int, .{info});
     if (call("mlx_device_info_get", fn (*DeviceInfoHandle, DeviceHandle) callconv(.c) c_int, .{ &info, dev }) != 0) return null;
     var facts: DeviceFacts = .{};
@@ -353,6 +353,7 @@ pub fn applyWiredPolicy(mapped_total: u64) ?usize {
 // ── MLX array metadata, zero-copy import, lend, donation, and Metal buffer bridge ──
 
 pub fn getShape(a: A) []const c_int {
+    if (a.ctx == null) return &.{};
     const n = call("mlx_array_ndim", fn (A) callconv(.c) usize, .{a});
     if (n == 0) return &.{};
     const ptr = call("mlx_array_shape", fn (A) callconv(.c) [*]const c_int, .{a});
@@ -397,6 +398,7 @@ pub fn bufferOf(arr: A) MetalBridgeError!metal.Bound {
 }
 
 pub fn freeArrayRc(a: A) c_int {
+    if (a.ctx == null) return 0;
     return call("mlx_array_free", fn (A) callconv(.c) c_int, .{a});
 }
 
