@@ -4052,7 +4052,7 @@ test "ModelRegistry: rescan reads the settings file the registry names instead o
     try testing.expectEqual(@as(u32, 0), (try reg.rescan()).added);
 }
 
-test "ModelRegistry: rescan under a models root never absorbs tiny-models or dot folders" {
+test "ModelRegistry: rescan under a models root never absorbs tiny-models, test-fixtures or dot folders" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -4068,12 +4068,16 @@ test "ModelRegistry: rescan under a models root never absorbs tiny-models or dot
     defer reg.deinit();
 
     try model_discovery.writeLoadablePackStub(io, tmp.dir, "tiny-models/x");
+    try model_discovery.writeLoadablePackStub(io, tmp.dir, "test-fixtures/z");
     try model_discovery.writeLoadablePackStub(io, tmp.dir, ".hidden/y");
     try model_discovery.writeLoadablePackStub(io, tmp.dir, "org/second");
 
     try testing.expectEqual(@as(u32, 1), (try reg.rescanWithSettings(no_settings)).added);
     try testing.expect(reg.peek("org/second") != null);
     try testing.expect(reg.peek("x") == null);
+    try testing.expect(reg.peek("tiny-models/x") == null);
+    try testing.expect(reg.peek("z") == null);
+    try testing.expect(reg.peek("test-fixtures/z") == null);
     try testing.expect(reg.peek("y") == null);
 }
 

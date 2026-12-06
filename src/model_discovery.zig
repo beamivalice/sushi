@@ -382,7 +382,6 @@ pub const ModelKind = enum {
             .unsupported => "an architecture sushi does not support",
         };
     }
-
 };
 
 /// Map a config.json `model_type` to its ModelKind.
@@ -794,16 +793,21 @@ pub fn discoverModelsWithHf(io: std.Io, allocator: std.mem.Allocator, roots: []c
     return .{ .models = try merged.toOwnedSlice(allocator), .allocator = allocator, .roots = roots_owned };
 }
 
-/// Folder name that holds the repo's tiny test models (`${SUSHI_MODELS_DIR}/tiny-models/<name>`).
-const fixtures_dir_name = "tiny-models";
+/// Folder names that hold the repo's tiny test models (`${SUSHI_MODELS_DIR}/tiny-models/<name>`,
+/// and the legacy `${SUSHI_MODELS_DIR}/test-fixtures/<name>` folder).
+const fixtures_dir_names = [_][]const u8{ "tiny-models", "test-fixtures" };
 
 /// A folder met BELOW a root that discovery never lists: dot folders and the test fixtures.
-/// A root the user names is not asked, so `--model-dir .../tiny-models` still lists them.
+/// A root the user names is not asked, so `--model-dir .../tiny-models` and `--model-dir .../test-fixtures` still list them.
 fn skipsBelowRoot(name: []const u8, root: []const u8) bool {
     if (name.len == 0 or name[0] == '.') return true;
-    if (!std.mem.eql(u8, name, fixtures_dir_name)) return false;
-    log.debug("[discovery] skip {s} under {s}: tiny test models are not models to serve\n", .{ name, root });
-    return true;
+    for (fixtures_dir_names) |fixture_name| {
+        if (std.mem.eql(u8, name, fixture_name)) {
+            log.debug("[discovery] skip {s} under {s}: tiny test models are not models to serve\n", .{ name, root });
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Core scan over an already-open root. Three layouts are recognized:
@@ -1460,7 +1464,6 @@ fn lessThanById(_: void, a: DiscoveredModel, b: DiscoveredModel) bool {
 const testing = std.testing;
 
 test "discoverModels finds flat and org/repo model dirs" {
-
     try test_note.needArchs(&.{ "mimo2", "glm5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1556,7 +1559,6 @@ fn writeStreamingQuantFixture(io: std.Io, dir: std.Io.Dir, model_type: []const u
 }
 
 test "expert streaming is qwen4_exp only: the same switch_mlp pack is no candidate under another model_type" {
-
     try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1602,7 +1604,6 @@ test "expert streaming is qwen4_exp only: the same switch_mlp pack is no candida
 }
 
 test "qwen4 streaming index completeness requires every target bank and PLE shard" {
-
     try test_note.needArchs(&.{"qwen4"});
     const complete = "{\"weight_map\":{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":\"a\",\"model.language_model.layers.0.mlp.experts.down_proj\":\"b\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":\"c\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight\":\"d\"}}";
     const missing = "{\"weight_map\":{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":\"a\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":\"c\"}}";
@@ -1611,7 +1612,6 @@ test "qwen4 streaming index completeness requires every target bank and PLE shar
 }
 
 test "a quantized index is a streaming candidate without any PLE shard" {
-
     try test_note.needArchs(&.{"qwen4"});
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
@@ -1653,7 +1653,6 @@ test "real qwen checkpoint is a complete streaming discovery candidate" {
 }
 
 test "discoverModelsMany merges roots in order and de-dups by id" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1730,7 +1729,6 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
 }
 
 test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
-
     try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1756,7 +1754,6 @@ test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
 }
 
 test "discovery counts shard bytes that come through symlinks leaving the pack" {
-
     try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1823,7 +1820,6 @@ test "bytes_on_disk leaves out a shard holding only tables its arch reads from t
 }
 
 test "bytes_total counts every regular file of the pack, a symlink at its target's size, and bytes_on_disk stays the weights" {
-
     try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1859,7 +1855,6 @@ test "bytes_total counts every regular file of the pack, a symlink at its target
 }
 
 test "modelKindFromType labels every family (list TYPE column + run preflight)" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     try testing.expectEqual(ModelKind.chat, modelKindFromType("qwen4_exp"));
     try testing.expectEqual(ModelKind.chat, modelKindFromType("mimo_v2"));
@@ -2013,7 +2008,6 @@ test "isSupportedQuantMode accepts affine, mxfp4 and mxfp8, rejects nvfp4 and un
 }
 
 test "parseStubMeta mimo_v2 reports routed count and image input without video" {
-
     try test_note.needArchs(&.{"mimo2"});
     const m = parseStubMeta(testing.allocator,
         \\{"model_type":"mimo_v2", "num_hidden_layers":4, "hidden_size":384,
@@ -2029,7 +2023,6 @@ test "parseStubMeta mimo_v2 reports routed count and image input without video" 
 }
 
 test "mimo_v2 streaming discovery validates MXFP4 headers without a PLE table" {
-
     try test_note.needArchs(&.{"mimo2"});
     const a = testing.allocator;
     try testing.expect(isSupportedModelType("mimo_v2"));
@@ -2061,7 +2054,6 @@ test "real mimo_v2 original checkpoint discovers complete streamed expert header
 }
 
 test "mimo_v2 original source discovery validates individual MXFP4 tensors" {
-
     try test_note.needArchs(&.{"mimo2"});
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2173,7 +2165,6 @@ test "parseStubMeta extracts dims/ctx/quant/MoE + chat/vision capabilities" {
 }
 
 test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
-
     try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -2246,7 +2237,7 @@ pub fn writeLoadablePackStub(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void
     try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/model.safetensors", .{sub}), .data = "x" });
 }
 
-test "discovery below a root skips tiny-models and dot folders at every depth, but a named root is scanned" {
+test "discovery below a root skips tiny-models, test-fixtures and dot folders at every depth, but a named root is scanned" {
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2254,6 +2245,8 @@ test "discovery below a root skips tiny-models and dot folders at every depth, b
     try writeLoadablePackStub(io, tmp.dir, "org/pack");
     try writeLoadablePackStub(io, tmp.dir, "tiny-models/x");
     try writeLoadablePackStub(io, tmp.dir, "org/tiny-models");
+    try writeLoadablePackStub(io, tmp.dir, "test-fixtures/z");
+    try writeLoadablePackStub(io, tmp.dir, "org/test-fixtures");
     try writeLoadablePackStub(io, tmp.dir, ".hidden/y");
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
@@ -2263,12 +2256,19 @@ test "discovery below a root skips tiny-models and dot folders at every depth, b
     try std.testing.expectEqual(@as(usize, 1), parent.models.len);
     try std.testing.expectEqualStrings("org/pack", parent.models[0].id);
 
-    const fixtures_root = try std.fmt.allocPrint(allocator, "{s}/tiny-models", .{root});
-    defer allocator.free(fixtures_root);
-    var named = try discoverModelsMany(io, allocator, &.{fixtures_root});
-    defer named.deinit();
-    try std.testing.expectEqual(@as(usize, 1), named.models.len);
-    try std.testing.expectEqualStrings("x", named.models[0].id);
+    const tiny_root = try std.fmt.allocPrint(allocator, "{s}/tiny-models", .{root});
+    defer allocator.free(tiny_root);
+    var named_tiny = try discoverModelsMany(io, allocator, &.{tiny_root});
+    defer named_tiny.deinit();
+    try std.testing.expectEqual(@as(usize, 1), named_tiny.models.len);
+    try std.testing.expectEqualStrings("x", named_tiny.models[0].id);
+
+    const legacy_root = try std.fmt.allocPrint(allocator, "{s}/test-fixtures", .{root});
+    defer allocator.free(legacy_root);
+    var named_legacy = try discoverModelsMany(io, allocator, &.{legacy_root});
+    defer named_legacy.deinit();
+    try std.testing.expectEqual(@as(usize, 1), named_legacy.models.len);
+    try std.testing.expectEqualStrings("z", named_legacy.models[0].id);
 }
 
 test "a stub states what its arch wires: the dense prefix from moe_layer_freq, the first routed layer, video" {
@@ -2289,7 +2289,6 @@ test "a stub states what its arch wires: the dense prefix from moe_layer_freq, t
 }
 
 test "parseStubMeta: an arch that renders its own chat template is chat-capable without a template file" {
-
     try test_note.needArchs(&.{"dsv41"});
     const dsv = parseStubMeta(testing.allocator,
         \\{"model_type":"deepseek_v41", "num_hidden_layers":4, "hidden_size":384, "vision_config":{}}
