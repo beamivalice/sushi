@@ -213,6 +213,15 @@ fn sliceAxis1(src: mlx.mlx_array, end_row: c_int, s: mlx.mlx_stream) !mlx.mlx_ar
     return out;
 }
 
+/// One integer `qsa.safetensors` header field, refused when it parses below `min`: a non-positive
+/// ratio divides by zero in `joinSegments`/`qsaGrowth`, and a negative row count wraps in `@intCast`.
+fn qsaMetaInt(meta: ?[]const u8, min: c_int) !?c_int {
+    const s = meta orelse return null;
+    const v = std.fmt.parseInt(c_int, s, 10) catch return error.DiskCacheCorruptSsm;
+    if (v < min) return error.DiskCacheCorruptSsm;
+    return v;
+}
+
 pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.SSMCheckpoint {
     const rd = self.reading();
     defer rd.end();
@@ -228,7 +237,11 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
         if (e.id != id) continue;
         entry_max_rows = e.qsa_history_rows;
         if (e.qsa_segs.len == 0) break;
-        const ratio: u32 = if (loaded.getMeta("qsa_ratio")) |rs| std.fmt.parseInt(u32, rs, 10) catch 4 else 4;
+        const ratio: u32 = if (loaded.getMeta("qsa_ratio")) |rs| blk: {
+            const r = std.fmt.parseInt(u32, rs, 10) catch return error.DiskCacheCorruptSsm;
+            if (r == 0) return error.DiskCacheCorruptSsm;
+            break :blk r;
+        } else 4;
         const joined = self.joinSegments(&loaded, id, 'q', e.qsa_segs.len, qsaGrowth, ratio, cpu) orelse return error.DiskCacheQsaHistoryGap;
         loaded.deinit();
         loaded = joined;
@@ -250,12 +263,10 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
         const pkey = try std.fmt.bufPrint(&key_buf, "l{d}.pooled", .{li});
         if (loaded.take(pkey)) |pooled| l.qsa_pooled = pooled;
     }
-    if (loaded.getMeta("qsa_ratio")) |ratio_s| {
-        const ratio = std.fmt.parseInt(c_int, ratio_s, 10) catch return error.DiskCacheCorruptSsm;
+    if (try qsaMetaInt(loaded.getMeta("qsa_ratio"), 1)) |ratio| {
         for (layers) |*l| l.qsa_ratio = ratio;
     }
-    if (loaded.getMeta("qsa_rows")) |rows_s| {
-        const rows = std.fmt.parseInt(c_int, rows_s, 10) catch return error.DiskCacheCorruptSsm;
+    if (try qsaMetaInt(loaded.getMeta("qsa_rows"), 0)) |rows| {
         for (layers) |*l| l.qsa_rows = rows;
         cp.pos = @intCast(rows);
     } else {
@@ -2662,4 +2673,17 @@ test "M-07: cutEntryTo and loadQsaHistoryFile anchor .aux at old_qsa_rows (omit 
             try testing.expectEqual(@as(c_int, 133), mlx.getShape(loaded.layers[2].qsa_pooled)[1]);
         }
     }
+}
+
+test "qsa.safetensors metadata: a non-positive qsa_ratio and a negative qsa_rows are corruption" {
+    // `loadQsaHistoryFile` reads both fields before `joinSegments` divides by the ratio and before
+    // `@intCast(rows)`; out-of-range values must be refused as corrupt, never wrap or divide by zero.
+    try testing.expectEqual(@as(?c_int, null), try qsaMetaInt(null, 1));
+    try testing.expectEqual(@as(?c_int, 4), try qsaMetaInt("4", 1));
+    try testing.expectEqual(@as(?c_int, 0), try qsaMetaInt("0", 0));
+    try testing.expectEqual(@as(?c_int, 16), try qsaMetaInt("16", 0));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("0", 1));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-4", 1));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-1", 0));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("x", 0));
 }
