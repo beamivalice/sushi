@@ -140,11 +140,32 @@ const max_rows: usize = group_policy.max_rows;
 const cost_policy: group_policy.CostPolicy = .{
     .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
     .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
-    .plain_row_drift = 0.0,
-    .require_measured_plain = false,
-    .guard_sparse_verify = false,
-    .row_alpha = .{ .fast = .{ .fast_steps = 4, .steady_alpha = 0.15 } },
+    .plain_row_drift = 0.02,
+    .require_measured_plain = true,
+    .guard_sparse_verify = true,
+    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX,
 };
+
+/// Total draft-token budget across `n_drafting` drafting slots inside a `cap`-row joined forward over `n` active
+/// slots: each slot reserves 1 mandatory base row (`t1`), leaving at most `cap -| n` verifiable drafts, floored at
+/// `n_drafting` (clamped to `cap`) so `dsv41DraftBatch` never sees zero-width slots when `cap -| n < n_drafting`.
+fn groupDraftCap(cap: usize, n: usize, n_drafting: usize) usize {
+    const avail = cap -| n;
+    if (avail == 0 or n_drafting == 0) return 0;
+    return @min(cap, @max(n_drafting, avail));
+}
+
+/// Feeds one verified grouped DSpark slot's raw confidence logits and accepted count into the model-wide `gs.calib`.
+fn observeGroupCalib(gs: *group_policy.GroupSchedState, conf_logits: []const f32, verified_drafts: usize, accepted: u32) void {
+    const n_conf = @min(verified_drafts, @min(conf_logits.len, max_rows));
+    if (n_conf == 0) return;
+    var probs: [max_rows]f32 = undefined;
+    for (conf_logits[0..n_conf], probs[0..n_conf]) |c, *p| {
+        p.* = group_policy.unitProbF32(group_policy.sigmoidF32(c));
+    }
+    gs.calib.observeRound(probs[0..n_conf], @intCast(n_conf), accepted);
+}
 
 /// Per-drafting-slot verify row budget (including `t1`) when `n_drafting` of `n_slots` slots draft inside `cap` total
 /// joined rows: plain slots reserve 1 row each, and remaining rows divide evenly across drafting slots up to `block + 1`.
@@ -213,7 +234,7 @@ const GroupTraits = struct {
     pub const Rounds = @import("dsv41_dspark.zig");
     pub const cost_policy = dsv41_cost_policy;
     pub const joined_rows_min: usize = 1;
-    pub const deferred_tick_obs: bool = false;
+    pub const deferred_tick_obs: bool = true;
     pub const uniform_widths_in_test: bool = false;
     pub const NoModelErr = error.Dsv41NoModel;
     pub const NoRequestErr = error.Dsv41NoRequest;
@@ -333,7 +354,7 @@ const GroupTraits = struct {
         next_tokens: []const u32,
         reqs: []const Request,
         nax_ok: bool,
-        eval_timer: ?*@import("../io_util.zig").Stopwatch,
+        _: ?*@import("../io_util.zig").Stopwatch,
         forwarded: *bool,
     ) !group_sched.PlainForwardRaw {
         const n = reqs.len;
@@ -355,17 +376,12 @@ const GroupTraits = struct {
                 defer if (push_nax) |p| p.end();
                 try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, raw_views[0..n]);
             }
-            var eval_ns: u64 = 0;
-            if (eval_timer) |t| {
-                try mlx.check(mlx.mlx_array_eval(raw_views[0]));
-                eval_ns = t.read();
-            }
             const out = try allocator.alloc(mlx.mlx_array, n);
             for (raw_views[0..n], 0..) |v, i| {
                 out[i] = v;
                 raw_views[i] = mlx.mlx_array_new();
             }
-            return .{ .out = out, .eval_ns = eval_ns };
+            return .{ .out = out, .eval_ns = 0 };
         }
         forwarded.* = true;
         const joined = blk: {
@@ -374,13 +390,8 @@ const GroupTraits = struct {
             break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
         };
         defer _ = mlx.mlx_array_free(joined);
-        var eval_ns: u64 = 0;
-        if (eval_timer) |t| {
-            try mlx.check(mlx.mlx_array_eval(joined));
-            eval_ns = t.read();
-        }
         const out = try group_sched.rowsOf(allocator, joined, n, dsv41_serving.verdictStream(xfm, xfm.s));
-        return .{ .out = out, .eval_ns = eval_ns };
+        return .{ .out = out, .eval_ns = 0 };
     }
 
     pub fn draftGroup(
@@ -425,9 +436,12 @@ const GroupTraits = struct {
         }
         if (di == 0) return .ineligible;
 
+        const draft_cap = groupDraftCap(cap, n, di);
+        if (draft_cap == 0) return .cap;
+
         allocateDraftWidths(
             di,
-            cap,
+            draft_cap,
             slot_min_d[0..di],
             slot_max_d[0..di],
             slot_priors[0..di],
@@ -456,7 +470,7 @@ const GroupTraits = struct {
 
     pub fn fillSlotBounds(
         m: Model,
-        _: *const group_policy.GroupSchedState,
+        gs: *const group_policy.GroupSchedState,
         batch: []const *Slot,
         scope: *const DraftScope,
         cap: usize,
@@ -478,10 +492,52 @@ const GroupTraits = struct {
             const conf = scope.confFor(d);
             const n_conf = @min(cut -| 1, conf.len);
             for (0..n_conf) |j| {
-                prob_buf[i][j] = gen.drafter_policy.calib.probability(group_policy.unitProbF32(group_policy.sigmoidF32(conf[j])));
+                prob_buf[i][j] = gs.calib.probability(group_policy.unitProbF32(group_policy.sigmoidF32(conf[j])));
             }
             prob_slices[i] = prob_buf[i][0..n_conf];
         }
+    }
+
+    pub fn finalizeWidths(
+        m: Model,
+        gs: *group_policy.GroupSchedState,
+        n: usize,
+        cap: usize,
+        any_forced: bool,
+        min_rows_slot: []const usize,
+        max_rows_slot: []const usize,
+        prob_slices: []const []const f32,
+        _: []const usize,
+        _: []usize,
+        final_rows: []usize,
+    ) group_sched.FinalizeWidthsDecision {
+        group_policy.allocateGroupWidthsPiecewise(
+            &gs.cost,
+            n,
+            cap,
+            min_rows_slot,
+            max_rows_slot,
+            prob_slices,
+            final_rows,
+        );
+        for (final_rows[0..n]) |w| {
+            if (w >= 2) {
+                gs.plain_gain_streak = 0;
+                return .proceed;
+            }
+        }
+        if (comptime !@import("builtin").is_test) {
+            if (!any_forced and gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
+                return .proceed;
+            }
+        }
+        if (m.plans == null or dsv41_plan.groupPlanned(m)) {
+            return .{ .plain_fallback = .{
+                .allow_plain = !@import("builtin").is_test and !any_forced,
+                .template_cap_blocked = false,
+            } };
+        }
+        return .proceed;
     }
 
     pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
@@ -577,11 +633,11 @@ const GroupTraits = struct {
     }
 
     pub fn afterPublishVerifySlot(
-        _: *group_policy.GroupSchedState,
+        gs: *group_policy.GroupSchedState,
         slot: *Slot,
         gen: *Generator,
         tokens: []const u32,
-        _: []const f32,
+        conf_slice: []const f32,
         ids: []const u32,
         verdict: Rounds.Verdict,
     ) void {
@@ -590,6 +646,11 @@ const GroupTraits = struct {
         if (verified_drafts > 0) {
             const trials = @min(verdict.accepted + 1, verified_drafts);
             gen.drafter_policy.observeGroupPrior(@floatFromInt(verdict.accepted), @floatFromInt(trials));
+            if (comptime !@import("builtin").is_test) {
+                if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
+                    observeGroupCalib(gs, conf_slice, verified_drafts, verdict.accepted);
+                }
+            }
         }
     }
 };
@@ -620,6 +681,10 @@ pub fn evalGroupVerdicts(
         verify_ids[vi] = segs[si].ids;
     }
     return group_rt.evalGroupVerdicts(xfm, batch, verify_slot_idx, verify_logits[0..n_verifying], verify_ids[0..n_verifying], planned, verdicts_out, accepteds_out);
+}
+
+pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
+    group_rt.observeBatchedTick(xfm, tick_ns);
 }
 
 /// One decode forward over the group's requests: runs grouped DSpark (`group_sched.Runtime.groupForward`) whenever any
@@ -1444,12 +1509,14 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
 
     var gs: group_policy.GroupSchedState = .{};
     gs.ensure(cost_policy, true);
+    gs.cost.observePlain(2, 18.0);
     gs.gates[2].serial_ms = 10.0;
     gs.observeVerify(2, 6, 4.0, 20.0, 2.0, 5, false, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), gs.cost.row_samples);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
     const row_ms_before = gs.cost.row_ms;
     const gate_ms_before = gs.gates[2].ms;
+    const plain_ms_before = gs.cost.plain_ms[2];
 
     // One slot moves epoch: both group verify and group plain must skip updates.
     slot1.legacy_gen.?.enterEpoch(2);
@@ -1461,11 +1528,11 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     try testing.expectEqual(gate_ms_before, gs.gates[2].ms);
 
     gs.observePlain(2, 500.0, null, group_sched.anyEpochMoved(&batch));
-    try testing.expectEqual(@as(f64, 0), gs.cost.plain_ms[2]);
+    try testing.expectEqual(plain_ms_before, gs.cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 0), gs.gates[2].plain_tokens);
 
     gs.observePlain(2, 500.0, 10.0, group_sched.anyEpochMoved(&batch));
-    try testing.expectEqual(@as(f64, 0), gs.cost.plain_ms[2]);
+    try testing.expectEqual(plain_ms_before, gs.cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
 }
 
@@ -1566,6 +1633,12 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectApproxEqAbs(@as(f64, 35.0), st_streamed.group_sched.cost.base_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 14.0), st_streamed.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
+    try std.testing.expect(cost_policy.require_measured_plain);
+    try std.testing.expect(cost_policy.guard_sparse_verify);
+    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), cost_policy.cliff_rows);
+    try std.testing.expectEqual(group_policy.RowAlpha{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } }, cost_policy.row_alpha);
+    try std.testing.expect(GroupTraits.deferred_tick_obs);
     try std.testing.expectEqual(@as(u32, 1), st_resident.group_sched.gates[0].reprobe_scale);
     for (1..max_rows + 1) |n| {
         try std.testing.expectEqual(@as(u32, @intCast(n)), st_resident.group_sched.gates[n].reprobe_scale);
@@ -1580,7 +1653,8 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectEqual(@as(f64, 0), st_streamed.group_sched.cost.plain_ms[8]);
     try std.testing.expectEqual(@TypeOf(st_streamed.group_sched.gates[8].mode).rounds, st_streamed.group_sched.gates[8].mode);
 
-    // Zero-token verify rounds never corrupt the cost gate.
+    // Zero-token verify rounds never corrupt the cost gate (with measured plain_ms[2], row_samples still updates).
+    st_streamed.group_sched.cost.observePlain(2, 20.0);
     st_streamed.group_sched.observeVerify(2, 6, 4.0, 28.0, 1.0, 0, false, false);
     try std.testing.expectEqual(@as(u32, 1), st_streamed.group_sched.cost.row_samples);
     try std.testing.expectEqual(@as(u32, 0), st_streamed.group_sched.gates[2].window);
@@ -1927,19 +2001,21 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to 32 rows while rowCap caps
         try testing.expectEqual(@as(usize, 16), store_mod.max_joined_slots);
     }
 
-    // c = 8 grouped DSpark with cap = 32 and block = 5 allocates 4 verify rows/slot (32 total, > 16).
+    // c = 8 grouped DSpark with cap = 32 and block = 5 allocates 4 verify rows/slot (32 total, > 16)
+    // and caps total draft tokens at cap - n = 24 (3 drafts/slot, eliminating 8 guaranteed-discarded drafts).
     try testing.expectEqual(@as(usize, 4), groupBudget(5, 32, 8, 8));
+    try testing.expectEqual(@as(usize, 24), groupDraftCap(32, 8, 8));
     var draft_w: [8]u32 = undefined;
     const min_d: [8]usize = @splat(1);
     const max_d: [8]usize = @splat(5);
     const priors: [8]f32 = @splat(0.85);
-    allocateDraftWidths(8, 32, &min_d, &max_d, &priors, 0, &draft_w);
+    allocateDraftWidths(8, groupDraftCap(32, 8, 8), &min_d, &max_d, &priors, 0, &draft_w);
     var sum_draft: usize = 0;
     for (draft_w) |w| {
-        try testing.expectEqual(@as(u32, 4), w);
+        try testing.expectEqual(@as(u32, 3), w);
         sum_draft += w;
     }
-    try testing.expectEqual(@as(usize, 32), sum_draft);
+    try testing.expectEqual(@as(usize, 24), sum_draft);
 
     // Verify-row allocator (`group_policy.allocateGroupWidths`) schedules > 16 (full 32) rows for c = 8
     // under realistic M5 NAX 32-row tile cost slope (fixed weight-stream base, low marginal row cost).
@@ -1955,4 +2031,68 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to 32 rows while rowCap caps
         total_v += w;
     }
     try testing.expectEqual(@as(usize, 32), total_v);
+}
+
+test "dsv41 groupDraftCap avoids wasted drafts at cap - n and preserves non-zero widths when cap - n < n_drafting" {
+    const testing = std.testing;
+
+    // Standard cases where cap - n >= n_drafting: exact cap - n budget (0 guaranteed-discarded drafts).
+    try testing.expectEqual(@as(usize, 24), groupDraftCap(32, 8, 8));
+    try testing.expectEqual(@as(usize, 25), groupDraftCap(32, 7, 7));
+    try testing.expectEqual(@as(usize, 16), groupDraftCap(32, 16, 16));
+    try testing.expectEqual(@as(usize, 8), groupDraftCap(16, 8, 8));
+    try testing.expectEqual(@as(usize, 24), groupDraftCap(32, 8, 4));
+
+    // Tight cap case (e.g. cap=16, n=10, n_drafting=10): floors at n_drafting=10 so allocateDraftWidths gives
+    // every drafting slot width 1 (never 0, avoiding Dsv41RowsWidth in dsv41DraftBatch).
+    try testing.expectEqual(@as(usize, 10), groupDraftCap(16, 10, 10));
+    var tight_w: [10]u32 = undefined;
+    const tight_min: [10]usize = @splat(1);
+    const tight_max: [10]usize = @splat(5);
+    const tight_priors: [10]f32 = @splat(0.85);
+    allocateDraftWidths(10, groupDraftCap(16, 10, 10), &tight_min, &tight_max, &tight_priors, 0, &tight_w);
+    for (tight_w) |w| try testing.expectEqual(@as(u32, 1), w);
+
+    // Exhausted cap or zero drafting slots returns 0.
+    try testing.expectEqual(@as(usize, 0), groupDraftCap(32, 32, 8));
+    try testing.expectEqual(@as(usize, 0), groupDraftCap(32, 8, 0));
+}
+
+test "dsv41 shared gs.calib learns from raw confidence logits via observeGroupCalib across turns" {
+    const testing = std.testing;
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+
+    // Raw logit 0.944 -> sigmoid ≈ 0.72; when DSpark actually accepts 3/3 drafts repeatedly, shared gs.calib
+    // lifts the calibrated probability for subsequent short turns far above the cold identity prior.
+    const logit: f32 = 0.944;
+    const raw_p = group_policy.unitProbF32(group_policy.sigmoidF32(logit));
+    const cold_p = gs.calib.probability(raw_p);
+    try testing.expectApproxEqAbs(raw_p, cold_p, 1e-5);
+
+    const conf_logits = [_]f32{ logit, logit, logit };
+    for (0..20) |_| {
+        observeGroupCalib(&gs, &conf_logits, 3, 3);
+    }
+    const warm_p = gs.calib.probability(raw_p);
+    try testing.expect(warm_p > cold_p + 0.12);
+    try testing.expect(warm_p > 0.85);
+
+    // Partial rejection (accepted = 1 of 3): draft 0 (accepted) lifts its bin, draft 1 (first rejection)
+    // lowers its bin, and draft 2 (unreached past first rejection) leaves its bin untouched.
+    var gs_part: group_policy.GroupSchedState = .{};
+    gs_part.ensure(cost_policy, true);
+    const l0: f32 = 0.0; // sigmoid = 0.50
+    const l1: f32 = 1.5; // sigmoid ≈ 0.818
+    const l2: f32 = 3.0; // sigmoid ≈ 0.953
+    const p0 = group_policy.unitProbF32(group_policy.sigmoidF32(l0));
+    const p1 = group_policy.unitProbF32(group_policy.sigmoidF32(l1));
+    const p2 = group_policy.unitProbF32(group_policy.sigmoidF32(l2));
+    const before0 = gs_part.calib.probability(p0);
+    const before1 = gs_part.calib.probability(p1);
+    const before2 = gs_part.calib.probability(p2);
+    observeGroupCalib(&gs_part, &.{ l0, l1, l2 }, 3, 1);
+    try testing.expect(gs_part.calib.probability(p0) > before0);
+    try testing.expect(gs_part.calib.probability(p1) < before1);
+    try testing.expectEqual(before2, gs_part.calib.probability(p2));
 }
