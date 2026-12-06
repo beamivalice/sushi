@@ -1001,12 +1001,15 @@ pub const NgramTable = struct {
         }
     }
 
-    /// One (row, region) pread into the pool's row buffer. False on a short read.
-    fn preadSite(self: *const NgramTable, r: u64, region: usize, buf: []u8) bool {
+    /// One (row, region) pread into the pool's row buffer. False on an out-of-range row or short read.
+    fn preadSite(self: *const NgramTable, row_id: i64, region: usize, buf: []u8) bool {
+        if (row_id < 0) return false;
+        const r: u64 = @intCast(row_id);
+        if (r >= self.rows) return false;
         if (self.bf16) |*store| {
             const len = @as(usize, store.dim) * 2;
             if (region != 0 or len > buf.len) return false;
-            store.readRowBytes(@intCast(r), buf[0..len]) catch return false;
+            store.readRowBytes(row_id, buf[0..len]) catch return false;
             return true;
         }
         if (self.bits == 16) {
@@ -1428,7 +1431,7 @@ const PrefetchPool = struct {
                 while (i < refs.len) : (i += stride) {
                     if (i > 0 and refs[i - 1].row == refs[i].row) continue;
                     reads += 1;
-                    if (table.preadSite(@intCast(refs[i].row), 0, &buf)) {
+                    if (table.preadSite(refs[i].row, 0, &buf)) {
                         if (table.row_cache) |cache| cache.insertOne(refs[i].row, buf[0..row_bytes]);
                         switch (output) {
                             .floats => |out| {
@@ -1461,7 +1464,7 @@ const PrefetchPool = struct {
                 const r_idx = i % n_rows;
                 const dst_slot: usize = buf_slots[r_idx];
                 reads += 1;
-                if (!table.preadSite(@intCast(rows[r_idx]), region, &self.bufs[dst_slot])) _ = self.failed.fetchAdd(1, .acq_rel);
+                if (!table.preadSite(rows[r_idx], region, &self.bufs[dst_slot])) _ = self.failed.fetchAdd(1, .acq_rel);
             }
             _ = self.narrow_preads.fetchAdd(reads, .monotonic);
             self.finishSlot(io);
@@ -2957,6 +2960,13 @@ test "ngram PrefetchPool: narrow pooled batch sorts and dedups row IDs ascending
     try t.gatherQuantToBf16Checked(&ids, got_bf16, 0);
     try testing.expectEqual(preads1 + palette.len * 3, pool.narrow_preads.load(.monotonic));
     try testing.expectEqualSlices(u16, ref_bf16, got_bf16);
+
+    // 3. Negative and out-of-range row IDs fail cleanly without panicking or reading past the region.
+    var raw_buf: [PrefetchPool.ROW_BUF]u8 = undefined;
+    try testing.expect(!t.preadSite(-1, 0, &raw_buf));
+    try testing.expect(!t.preadSite(@intCast(t.rows), 0, &raw_buf));
+    try testing.expect(!pool.run(&t, &.{ -1, 0 }));
+    try testing.expect(!pool.run(&t, &.{ @intCast(t.rows), 0 }));
 }
 
 test "ngram row cache: headroom gating and oversized quantized and bf16 caches eliminate repeat SSD preads" {

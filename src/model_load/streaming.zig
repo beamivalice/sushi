@@ -583,7 +583,11 @@ pub fn resolveStreamingBudgetPlan(
     var origin_buf: [160]u8 = undefined;
     const mtp_on = if (req.profile == .kld) false else settings.mtpChoiceFor(req.mtp_flag, req.config).on;
     const resolved_stream: struct { plan: streaming_budget_mod.StreamingPlan, weights_budget: u64 } = if (budget.mode == .total_memory) blk: {
-        const pack = streaming_budget_mod.packFromGeometry(&geom, req.config, assistant_bytes);
+        // Stamp the active total-memory budget onto a planning copy BEFORE `packFromGeometry` so
+        // `admission.residentExtra` (e.g. headroom-gated host RowCaches) prices the exact tier runtime will allocate.
+        var plan_cfg = req.config.*;
+        plan_cfg.expert_memory_budget_tenths = budget.tenths;
+        const pack = streaming_budget_mod.packFromGeometry(&geom, &plan_cfg, assistant_bytes);
         planned_pack = pack;
         const solved = try streaming_budget_mod.solveMemoryBudgetForPack(&pack, budget.bytes, req.load_vision, 0, mtp_on);
         switch (solved) {
@@ -1475,4 +1479,103 @@ test "issue #483: residentColdLoadBillBytes includes drafter assistant weights o
     try testing.expect(StubBill.saw_loaded);
     try testing.expect(StubBill.saw_transient > 0);
     try testing.expect(bill_with_ctx > bill_with_drafter);
+}
+
+test "resolveStreamingBudgetPlan: total-memory budget stamps expert_memory_budget_tenths before packFromGeometry so extra resident bytes match runtime" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const a = testing.allocator;
+    const io = testing.io;
+    const status_mod = @import("../status.zig");
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+
+    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, "src/hy4flash/fixtures/hy_v4_flash.json", a, .limited(1 << 20));
+    defer a.free(cfg_json);
+
+    // Minimal sparse BF16 fused-bank fixture (trunk + 41 routed layers of tiny 512x16x16 banks) so
+    // resolveStreamingBudgetPlan exercises the full total-memory solver without large files on disk.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const trunk_bytes: u64 = 16 * mib;
+    const bank_bytes: u64 = 512 * 16 * 16 * 2; // 256 KiB per bank
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    for (1..42) |l| {
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+        off += bank_bytes;
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+        off += bank_bytes;
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+    {
+        var f = try tmp.dir.createFile(io, "model-00001-of-00001.safetensors", .{ .truncate = true });
+        defer f.close(io);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, hdr.written().len, .little);
+        try f.writePositionalAll(io, &len_buf, 0);
+        try f.writePositionalAll(io, hdr.written(), 8);
+        try f.setLength(io, 8 + hdr.written().len + off);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const saved_mem = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved_mem;
+    status_mod.total_mem_override = 256 * gib;
+
+    // Case 1: --memory-budget-gb 32 on a 256 GiB Mac with no overrides -> must bill 0 RowCache bytes (not 3,200 MiB).
+    {
+        var cfg = try model_parse.parseConfigFromJson(a, cfg_json);
+        defer cfg.deinit(a);
+        var settle: bills_machine.SettleBudget = .{};
+        const rs = try resolveStreamingBudgetPlan(io, a, .{
+            .profile = .serve,
+            .model_dir = model_dir,
+            .config = &cfg,
+            .budget = .{ .bytes = 32 * gib, .tenths = 320, .mode = .total_memory, .origin = .flag, .setting_ignored = false },
+            .mtp_flag = false,
+            .load_vision = false,
+            .settle_budget = &settle,
+        });
+        try testing.expectEqual(@as(u32, 320), cfg.expert_memory_budget_tenths);
+        try testing.expectEqual(@as(u64, 0), admission.residentExtra(&cfg));
+        try testing.expectEqual(rs.geom.raw_split.trunk, rs.pack.?.split.trunk);
+    }
+
+    // Case 2: model-settings memory_budget_gb=32 overridden by CLI --memory-budget-gb 192 on a 256 GiB Mac ->
+    // packFromGeometry must see 1920 tenths and bill the full 3,200 MiB matching runtime (zero unbilled allocation).
+    {
+        var cfg = try model_parse.parseConfigFromJson(a, cfg_json);
+        defer cfg.deinit(a);
+        cfg.overrides.memory_budget_tenths = 320;
+        var settle: bills_machine.SettleBudget = .{};
+        const rs = try resolveStreamingBudgetPlan(io, a, .{
+            .profile = .serve,
+            .model_dir = model_dir,
+            .config = &cfg,
+            .budget = .{ .bytes = 192 * gib, .tenths = 1920, .mode = .total_memory, .origin = .flag, .setting_ignored = false },
+            .mtp_flag = false,
+            .load_vision = false,
+            .settle_budget = &settle,
+        });
+        try testing.expectEqual(@as(u32, 1920), cfg.expert_memory_budget_tenths);
+        const expected_extra: u64 = 3200 * mib;
+        try testing.expectEqual(expected_extra, admission.residentExtra(&cfg));
+        try testing.expectEqual(rs.geom.raw_split.trunk + expected_extra, rs.pack.?.split.trunk);
+    }
 }
