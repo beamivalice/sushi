@@ -564,10 +564,49 @@ fn testSharedRows(gs: c_int) !void {
         defer a.free(sh);
         const bh = try a.alloc(u16, sh.len);
         defer a.free(bh);
-        for (wh) |*v| v.* = rng.int(u32);
-        for (sh, bh) |*sc, *bi| {
-            sc.* = @truncate(@as(u32, @bitCast(0.001 + rng.float(f32) * 0.001)) >> 16);
-            bi.* = @truncate(@as(u32, @bitCast(-0.12 + rng.float(f32) * 0.01)) >> 16);
+        if (wh.len >= 65536) {
+            const chunks: usize = 8;
+            var chunk_seeds: [8]u64 = undefined;
+            for (0..chunks) |i| chunk_seeds[i] = rng.int(u64);
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            defer for (threads[0..spawned]) |*t| t.join();
+            const Fill = struct {
+                fn run(wbuf: []u32, sbuf: []u16, bbuf: []u16, seed: u64) void {
+                    var prng = std.Random.DefaultPrng.init(seed);
+                    const r = prng.random();
+                    for (wbuf) |*v| v.* = r.int(u32);
+                    for (sbuf, bbuf) |*sc, *bi| {
+                        sc.* = @truncate(@as(u32, @bitCast(0.001 + r.float(f32) * 0.001)) >> 16);
+                        bi.* = @truncate(@as(u32, @bitCast(-0.12 + r.float(f32) * 0.01)) >> 16);
+                    }
+                }
+            };
+            const wchunk = (wh.len + chunks - 1) / chunks;
+            const schunk = (sh.len + chunks - 1) / chunks;
+            for (0..chunks - 1) |idx| {
+                const ws = idx * wchunk;
+                const we = @min(ws + wchunk, wh.len);
+                const ss = idx * schunk;
+                const se = @min(ss + schunk, sh.len);
+                threads[spawned] = std.Thread.spawn(.{}, Fill.run, .{ wh[ws..we], sh[ss..se], bh[ss..se], chunk_seeds[idx] }) catch {
+                    Fill.run(wh[ws..we], sh[ss..se], bh[ss..se], chunk_seeds[idx]);
+                    continue;
+                };
+                spawned += 1;
+            }
+            const last = chunks - 1;
+            const ws = last * wchunk;
+            const we = @min(ws + wchunk, wh.len);
+            const ss = last * schunk;
+            const se = @min(ss + schunk, sh.len);
+            Fill.run(wh[ws..we], sh[ss..se], bh[ss..se], chunk_seeds[last]);
+        } else {
+            for (wh) |*v| v.* = rng.int(u32);
+            for (sh, bh) |*sc, *bi| {
+                sc.* = @truncate(@as(u32, @bitCast(0.001 + rng.float(f32) * 0.001)) >> 16);
+                bi.* = @truncate(@as(u32, @bitCast(-0.12 + rng.float(f32) * 0.01)) >> 16);
+            }
         }
         const w = try mlx.newData(wh.ptr, &[_]c_int{ n, @divExact(k, 4) }, .uint32);
         defer _ = mlx.mlx_array_free(w);
@@ -590,20 +629,33 @@ fn testSharedRows(gs: c_int) !void {
             // The trunk geometries leave the two-tile arm from five rows on (at seven, where the GPU has matrix units).
             const leaves = rows <= 6 or device.current().has(.matrix_g17);
             if (rows >= 5 and rows <= 7 and leaves and @mod(k, 256) == 0 and @mod(n, 16) == 0) try std.testing.expectEqual(tile_before, rows_arm_calls[0]);
+            var refs = try a.alloc(mlx.mlx_array, rows);
+            defer a.free(refs);
+            var yrs = try a.alloc(mlx.mlx_array, rows);
+            defer a.free(yrs);
+            for (refs) |*r| r.* = mlx.mlx_array_new();
+            for (yrs) |*r| r.* = mlx.mlx_array_new();
+            defer for (refs) |*r| {
+                _ = mlx.mlx_array_free(r.*);
+            };
+            defer for (yrs) |*r| {
+                _ = mlx.mlx_array_free(r.*);
+            };
             for (0..rows) |row| {
                 var xr = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(xr);
-                var yr = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(yr);
                 try mlx.check(mlx.mlx_slice(&xr, x, &[_]c_int{ @intCast(row), 0 }, 2, &[_]c_int{ @intCast(row + 1), k }, 2, &[_]c_int{ 1, 1 }, 2, s));
-                try mlx.check(mlx.mlx_slice(&yr, together, &[_]c_int{ @intCast(row), 0 }, 2, &[_]c_int{ @intCast(row + 1), n }, 2, &[_]c_int{ 1, 1 }, 2, s));
-                var reference = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(reference);
-                try mlx.check(mlx.mlx_quantized_matmul(&reference, xr, w, sc, bi, true, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(8), "affine", s));
-                try mlx.check(mlx.mlx_array_eval(reference));
-                try mlx.check(mlx.mlx_array_eval(yr));
-                const rp = mlx.mlx_array_data_bfloat16(reference) orelse return error.Unreadable;
-                const yp = mlx.mlx_array_data_bfloat16(yr) orelse return error.Unreadable;
+                try mlx.check(mlx.mlx_slice(&yrs[row], together, &[_]c_int{ @intCast(row), 0 }, 2, &[_]c_int{ @intCast(row + 1), n }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                try mlx.check(mlx.mlx_quantized_matmul(&refs[row], xr, w, sc, bi, true, mlx.mlx_optional_int.some(gs), mlx.mlx_optional_int.some(8), "affine", s));
+            }
+            const eval_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+            for (refs) |r| try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, r));
+            for (yrs) |r| try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, r));
+            try mlx.check(mlx.mlx_eval(eval_vec));
+            for (0..rows) |row| {
+                const rp = mlx.mlx_array_data_bfloat16(refs[row]) orelse return error.Unreadable;
+                const yp = mlx.mlx_array_data_bfloat16(yrs[row]) orelse return error.Unreadable;
                 for (0..@intCast(n)) |i| {
                     if (rp[i] != yp[i]) {
                         std.debug.print("qmv8 gs={d} N={d} K={d} M={d} row={d} col={d}: serial={x} shared={x}\n", .{ gs, n, k, rows, row, i, rp[i], yp[i] });
