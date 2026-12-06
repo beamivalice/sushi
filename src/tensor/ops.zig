@@ -249,7 +249,7 @@ pub fn reinterpret(t: *Tensor, dtype: Dtype) Error!*Tensor {
 // ── Precompiled kernels of the engine's own (`sushi.metallib` via `metallib_spec`) ──
 
 fn specDtype(d: Dtype) Error!spec.Dtype {
-    return spec.Dtype.fromInt(@intFromEnum(d)) orelse core.refusing("an ops dtype not supported in sushi.metallib", error.TensorDtype);
+    return spec.Dtype.fromInt(@backingInt(d)) orelse core.refusing("an ops dtype not supported in sushi.metallib", error.TensorDtype);
 }
 
 fn elemKernel(tag: []const u8, mode: spec.ElemMode, in_types: []const Dtype, out_type: Dtype) Error!metal.Pipeline {
@@ -282,7 +282,7 @@ fn copyIntoKernel(src_dtype: Dtype, dst_dtype: Dtype) Error!metal.Pipeline {
     const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
     var key_buf: [128]u8 = undefined;
     const hash = spec.opsFnName(&key_buf, "copy_into", "", &.{s_in}, s_out) catch return error.TensorShape;
-    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(s_out) }};
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(s_out) }};
     return stock.kernelConstants(fn_name, hash, &.{}, &ints);
 }
 
@@ -297,7 +297,7 @@ fn reduceKernel(op: Reduce, dtype: Dtype) Error!metal.Pipeline {
     var key_buf: [128]u8 = undefined;
     const hash = spec.opsFnName(&key_buf, tag, "", &.{s_d}, s_d) catch return error.TensorShape;
     const red_op: spec.RedOp = if (op == .sum) .sum else .max;
-    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(red_op) }};
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(red_op) }};
     return stock.kernelConstants(fn_name, hash, &.{}, &ints);
 }
 
@@ -319,7 +319,7 @@ fn indexedKernel(comptime put: bool, val_dtype: Dtype, idx_dtype: Dtype) Error!m
     const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
     var key_buf: [128]u8 = undefined;
     const hash = std.fmt.bufPrint(&key_buf, "{s}_{s}", .{ fn_name, s_idx.shortName() }) catch return error.TensorShape;
-    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(s_idx) }};
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @backingInt(s_idx) }};
     return stock.kernelConstants(fn_name, hash, &.{}, &ints);
 }
 
@@ -513,7 +513,7 @@ const promote_table = blk: {
 };
 
 pub fn promoteTypes(a: Dtype, b: Dtype) Dtype {
-    return promote_table[@intCast(@intFromEnum(a))][@intCast(@intFromEnum(b))];
+    return promote_table[@intCast(@backingInt(a))][@intCast(@backingInt(b))];
 }
 
 /// An elementwise op of two tensors broadcast together, each cast first to the type they promote to, as MLX does. A
@@ -947,6 +947,107 @@ pub fn maxAll(t: *Tensor, keepdims: bool) Error!*Tensor {
     const flat = try reshape(t, &.{@intCast(t.size())});
     defer core.release(flat);
     return wholeOf(try reduce(.max, flat, 0, false), t, keepdims);
+}
+
+/// MLX's `sum` over every axis (input already promoted via `dtype_rule.sumOf` when `t.ndim > 0`).
+pub fn sumAll(t: *Tensor, keepdims: bool) Error!*Tensor {
+    if (t.ndim == 0) return core.share(t);
+    if (t.size() == 0) {
+        const ones_shape: [max_dims]c_int = @splat(1);
+        return zeros(if (keepdims) ones_shape[0..t.ndim] else &.{}, t.dtype);
+    }
+    if (t.size() == 1) return wholeOf(try reshape(t, &.{}), t, keepdims);
+    switch (t.dtype) {
+        .float16, .bfloat16, .float32 => return wholeOf(try stock_reduce.reduceAll(.sum, t), t, keepdims),
+        else => {},
+    }
+    if (t.size() > std.math.maxInt(c_int)) return core.refusing("a reduction of more than 2^31 elements", error.TensorUnsupported);
+    const flat = try reshape(t, &.{@intCast(t.size())});
+    defer core.release(flat);
+    return wholeOf(try reduce(.sum, flat, 0, false), t, keepdims);
+}
+
+/// MLX's `clip`: clamps `a` to `[a_min, a_max]`, either bound nullable (but not both), broadcasting and promoting
+/// as `maximum` then `minimum`.
+pub fn clip(a: *Tensor, a_min: ?*Tensor, a_max: ?*Tensor) Error!*Tensor {
+    if (a_min == null and a_max == null) return core.refusing("at most one of a_min and a_max may be null", error.TensorUnsupported);
+    var res = try core.share(a);
+    errdefer core.release(res);
+    if (a_min) |lo| {
+        const next = try binary(.maximum, res, lo);
+        core.release(res);
+        res = next;
+    }
+    if (a_max) |hi| {
+        const next = try binary(.minimum, res, hi);
+        core.release(res);
+        res = next;
+    }
+    return res;
+}
+
+/// IEEE-754 round-to-nearest-even (`rint`) for float dtypes via precompiled elementwise ops; integer/bool is a share.
+fn roundZero(a: *Tensor) Error!*Tensor {
+    const magic_val: f64, const sign_dt: Dtype = switch (a.dtype) {
+        .float32 => .{ 8388608.0, .int32 },
+        .float16 => .{ 1024.0, .int16 },
+        .bfloat16 => .{ 128.0, .int16 },
+        .bool_, .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => return core.share(a),
+        else => return core.refusing("round of an unsupported dtype", error.TensorDtype),
+    };
+    if (a.size() == 0) return core.fresh(a.dtype, a.dims());
+    const magic = try core.scalar(magic_val, a.dtype);
+    defer core.release(magic);
+    const ax = try unary(.abs, a);
+    defer core.release(ax);
+    // NaN, +-Inf, and |x| >= magic all evaluate `ax < magic` to false and pass through unchanged.
+    const in_range = try binary(.less, ax, magic);
+    defer core.release(in_range);
+    const shifted = try binary(.add, ax, magic);
+    defer core.release(shifted);
+    const mag = try binary(.subtract, shifted, magic);
+    defer core.release(mag);
+    const neg_mag = try unary(.negative, mag);
+    defer core.release(neg_mag);
+    // Inspect the raw IEEE-754 sign bit so `-0.0` and negative subnormals preserve `-0.0` even if GPU float compares flush subnormals.
+    const raw_bits = try reinterpret(a, sign_dt);
+    defer core.release(raw_bits);
+    const zero_bits = if (sign_dt == .int32) blk: {
+        const z: i32 = 0;
+        break :blk try core.fromHost(std.mem.asBytes(&z), .int32, &.{});
+    } else blk: {
+        const z: i16 = 0;
+        break :blk try core.fromHost(std.mem.asBytes(&z), .int16, &.{});
+    };
+    defer core.release(zero_bits);
+    const is_neg = try binary(.less, raw_bits, zero_bits);
+    defer core.release(is_neg);
+    const signed_r = try where(is_neg, neg_mag, mag);
+    defer core.release(signed_r);
+    return where(in_range, signed_r, a);
+}
+
+/// MLX's `round(a, decimals)`: round-to-nearest-even at `decimals == 0`, or scaled by `10^decimals` in `at_least_float`.
+pub fn round(a: *Tensor, decimals: c_int) Error!*Tensor {
+    if (decimals == 0) return roundZero(a);
+    const work_dtype: Dtype = switch (a.dtype) {
+        .float16, .bfloat16, .float32 => a.dtype,
+        .bool_, .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => .float32,
+        else => return core.refusing("round of an unsupported dtype", error.TensorDtype),
+    };
+    if (a.size() == 0) return core.fresh(a.dtype, a.dims());
+    const scale_f: f32 = @floatCast(std.math.pow(f64, 10.0, @floatFromInt(decimals)));
+    const scale_t = try core.scalar(scale_f, work_dtype);
+    defer core.release(scale_t);
+    const inv_scale_t = try core.scalar(1.0 / scale_f, work_dtype);
+    defer core.release(inv_scale_t);
+    const scaled = try binary(.multiply, a, scale_t);
+    defer core.release(scaled);
+    const rounded = try roundZero(scaled);
+    defer core.release(rounded);
+    const unscaled = try binary(.multiply, rounded, inv_scale_t);
+    defer core.release(unscaled);
+    return if (unscaled.dtype == a.dtype) core.share(unscaled) else astype(unscaled, a.dtype);
 }
 
 /// MLX's `all` over every axis, of a bool array: no element false.

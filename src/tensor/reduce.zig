@@ -157,6 +157,22 @@ pub fn reduce(op: Op, t: *Tensor, axis: usize) Error!*Tensor {
     return out;
 }
 
+/// `t` reduced over every axis into a 0-D scalar.
+pub fn reduceAll(op: Op, t: *Tensor) Error!*Tensor {
+    switch (t.dtype) {
+        .float16, .bfloat16, .float32 => {},
+        else => return core.refusing("this reduction of a dtype other than f32, f16 and bf16", error.TensorDtype),
+    }
+    if (t.size() == 0 or t.size() > std.math.maxInt(i32)) return core.refusing("a reduction of no elements or of more than 2^31", error.TensorUnsupported);
+    if (t.size() == 1) return ops.reshape(t, &.{});
+    const x = try ops.contiguous(t);
+    defer core.release(x);
+    const out = try core.fresh(t.dtype, &.{});
+    errdefer core.release(out);
+    try all(op, x, out);
+    return out;
+}
+
 /// MLX's `all_reduce_dispatch`: every element of the 1-D `in` into the one element of `out`.
 pub fn all(op: Op, in: *Tensor, out: *Tensor) Error!void {
     const kern = try kernelOf("all_reduce_", op, in);

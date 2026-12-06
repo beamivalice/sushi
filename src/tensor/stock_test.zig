@@ -9171,3 +9171,834 @@ test "stock loop_ops: v4 delta_rms_match wide-prefill keeps full f32 projection 
         try testing.expect(max_e <= 2e-5);
     }
 }
+
+fn stockReadRawBytes(alloc: std.mem.Allocator, a_in: @import("../mlx.zig").mlx_array) ![]u8 {
+    const mlx = @import("../mlx.zig");
+    var owned_contig: mlx.mlx_array = .{};
+    defer if (owned_contig.ctx != null) {
+        _ = mlx.mlx_array_free(owned_contig);
+    };
+    const a = if (!mlx.engine.isOurs(a_in) and mlx.mlx_array_ndim(a_in) > 1) blk: {
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        try mlx.check(mlx.mlx_contiguous(&owned_contig, a_in, false, s));
+        break :blk owned_contig;
+    } else a_in;
+    try mlx.check(mlx.mlx_array_eval(a));
+    const n = mlx.mlx_array_size(a);
+    const item = mlx.mlx_array_itemsize(a);
+    const total = n * item;
+    const out = try alloc.alloc(u8, total);
+    errdefer alloc.free(out);
+    if (total == 0) return out;
+    const raw_ptr: [*]const u8 = switch (mlx.mlx_array_dtype(a)) {
+        .bool_ => @ptrCast(mlx.mlx_array_data_bool(a).?),
+        .uint8 => @ptrCast(mlx.mlx_array_data_uint8(a).?),
+        .uint16 => @ptrCast(mlx.mlx_array_data_uint16(a).?),
+        .uint32 => @ptrCast(mlx.mlx_array_data_uint32(a).?),
+        .int32 => @ptrCast(mlx.mlx_array_data_int32(a).?),
+        .float16 => @ptrCast(mlx.mlx_array_data_float16(a).?),
+        .bfloat16 => @ptrCast(mlx.mlx_array_data_bfloat16(a).?),
+        .float32 => @ptrCast(mlx.mlx_array_data_float32(a).?),
+        else => {
+            if (mlx.engine.isOurs(a)) {
+                const bytes = try core.hostRead(core.of(a));
+                @memcpy(out, bytes[0..total]);
+                return out;
+            }
+            // Flatten to 1-D first so 0-D 64-bit scalars can be viewed as uint8 bytes on MLX.
+            const s = mlx.gpuStream();
+            defer _ = mlx.mlx_stream_free(s);
+            const flat_dim = [_]c_int{@intCast(n)};
+            var flat: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_reshape(&flat, a, &flat_dim, 1, s));
+            defer _ = mlx.mlx_array_free(flat);
+            var viewed: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_view(&viewed, flat, .uint8, s));
+            defer _ = mlx.mlx_array_free(viewed);
+            try mlx.check(mlx.mlx_array_eval(viewed));
+            @memcpy(out, mlx.mlx_array_data_uint8(viewed).?[0..total]);
+            return out;
+        },
+    };
+    @memcpy(out, raw_ptr[0..total]);
+    return out;
+}
+
+fn stockExpectParity(
+    build: anytype,
+    inputs: []const @import("../mlx.zig").mlx_array,
+    max_float_ulp_or_tol: ?f64,
+) !void {
+    const mlx = @import("../mlx.zig");
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+
+    const ms = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(ms);
+    const ref = try build(ms, inputs);
+    defer _ = mlx.mlx_array_free(ref);
+    try mlx.check(mlx.mlx_array_eval(ref));
+
+    const es = mlx.engine.stream();
+    const got = blk: {
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        break :blk try build(es, inputs);
+    };
+    defer _ = mlx.mlx_array_free(got);
+    try testing.expect(mlx.engine.isOurs(got));
+    try mlx.check(mlx.mlx_array_eval(got));
+
+    try testing.expectEqual(mlx.mlx_array_dtype(ref), mlx.mlx_array_dtype(got));
+    const ref_nd = mlx.mlx_array_ndim(ref);
+    const got_nd = mlx.mlx_array_ndim(got);
+    try testing.expectEqual(ref_nd, got_nd);
+    if (ref_nd > 0) {
+        try testing.expectEqualSlices(c_int, mlx.mlx_array_shape(ref)[0..ref_nd], mlx.mlx_array_shape(got)[0..got_nd]);
+    }
+
+    const ref_b = try stockReadRawBytes(testing.allocator, ref);
+    defer testing.allocator.free(ref_b);
+    const got_b = try stockReadRawBytes(testing.allocator, got);
+    defer testing.allocator.free(got_b);
+
+    if (max_float_ulp_or_tol) |tol| {
+        const dt = mlx.mlx_array_dtype(ref);
+        const n = mlx.mlx_array_size(ref);
+        for (0..n) |i| {
+            const rv: f64 = switch (dt) {
+                .float32 => std.mem.bytesToValue(f32, ref_b[i * 4 ..][0..4]),
+                .float16 => @floatCast(std.mem.bytesToValue(f16, ref_b[i * 2 ..][0..2])),
+                .bfloat16 => @as(f32, @bitCast(@as(u32, std.mem.bytesToValue(u16, ref_b[i * 2 ..][0..2])) << 16)),
+                else => unreachable,
+            };
+            const gv: f64 = switch (dt) {
+                .float32 => std.mem.bytesToValue(f32, got_b[i * 4 ..][0..4]),
+                .float16 => @floatCast(std.mem.bytesToValue(f16, got_b[i * 2 ..][0..2])),
+                .bfloat16 => @as(f32, @bitCast(@as(u32, std.mem.bytesToValue(u16, got_b[i * 2 ..][0..2])) << 16)),
+                else => unreachable,
+            };
+            if (std.math.isNan(rv)) {
+                try testing.expect(std.math.isNan(gv));
+            } else {
+                try testing.expect(@abs(rv - gv) <= tol);
+            }
+        }
+    } else {
+        try testing.expectEqualSlices(u8, ref_b, got_b);
+    }
+}
+
+test "stock cooler ops: mlx_sum all-axes parity across dtypes, keepdims, scalar, empty, strided, and large" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const Build = struct {
+        fn sumKeep(comptime keepdims: bool) fn (mlx.mlx_stream, []const mlx.mlx_array) anyerror!mlx.mlx_array {
+            return struct {
+                fn f(s: mlx.mlx_stream, in: []const mlx.mlx_array) anyerror!mlx.mlx_array {
+                    var out: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_sum(&out, in[0], keepdims, s));
+                    return out;
+                }
+            }.f;
+        }
+        fn sumTransposed(comptime keepdims: bool) fn (mlx.mlx_stream, []const mlx.mlx_array) anyerror!mlx.mlx_array {
+            return struct {
+                fn f(s: mlx.mlx_stream, in: []const mlx.mlx_array) anyerror!mlx.mlx_array {
+                    var tr: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_transpose(&tr, in[0], s));
+                    defer _ = mlx.mlx_array_free(tr);
+                    var out: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_sum(&out, tr, keepdims, s));
+                    return out;
+                }
+            }.f;
+        }
+        fn sumSliced(comptime keepdims: bool) fn (mlx.mlx_stream, []const mlx.mlx_array) anyerror!mlx.mlx_array {
+            return struct {
+                fn f(s: mlx.mlx_stream, in: []const mlx.mlx_array) anyerror!mlx.mlx_array {
+                    var sl: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_slice(&sl, in[0], &[_]c_int{ 1, 0 }, 2, &[_]c_int{ 3, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+                    defer _ = mlx.mlx_array_free(sl);
+                    var out: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_sum(&out, sl, keepdims, s));
+                    return out;
+                }
+            }.f;
+        }
+        fn sumBroadcast(comptime keepdims: bool) fn (mlx.mlx_stream, []const mlx.mlx_array) anyerror!mlx.mlx_array {
+            return struct {
+                fn f(s: mlx.mlx_stream, in: []const mlx.mlx_array) anyerror!mlx.mlx_array {
+                    var bc: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_broadcast_to(&bc, in[0], &[_]c_int{ 3, 4 }, 2, s));
+                    defer _ = mlx.mlx_array_free(bc);
+                    var out: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_sum(&out, bc, keepdims, s));
+                    return out;
+                }
+            }.f;
+        }
+    };
+
+    const ms = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(ms);
+
+    // 1. Float dtypes (f32, f16, bf16) across 2D, 3D, size-1, 0D scalar, empty, and large (>4096 2-pass).
+    const fdata = [_]f32{ -3.5, 1.25, 0.5, 4.0, -2.0, 0.75, 1.5, -0.25, 2.25, -1.0, 0.125, 3.0 };
+    const f32_2d = mlx.mlx_array_new_data(&fdata, &[_]c_int{ 3, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(f32_2d);
+    const f32_3d = mlx.mlx_array_new_data(&fdata, &[_]c_int{ 2, 2, 3 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(f32_3d);
+    var f16_2d: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&f16_2d, f32_2d, .float16, ms));
+    defer _ = mlx.mlx_array_free(f16_2d);
+    var bf16_2d: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&bf16_2d, f32_2d, .bfloat16, ms));
+    defer _ = mlx.mlx_array_free(bf16_2d);
+
+    for ([_]mlx.mlx_array{ f32_2d, f32_3d, f16_2d, bf16_2d }) |arr| {
+        try stockExpectParity(Build.sumKeep(false), &.{arr}, null);
+        try stockExpectParity(Build.sumKeep(true), &.{arr}, null);
+    }
+
+    // Large float array (> 4096 elements) hits 2-pass all_reduce.
+    const big_n = 5000;
+    const big_buf = try testing.allocator.alloc(f32, big_n);
+    defer testing.allocator.free(big_buf);
+    for (big_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.125;
+    const f32_big = mlx.mlx_array_new_data(big_buf.ptr, &[_]c_int{ 50, 100 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(f32_big);
+    try stockExpectParity(Build.sumKeep(false), &.{f32_big}, null);
+    try stockExpectParity(Build.sumKeep(true), &.{f32_big}, null);
+
+    // Transposed, sliced, and broadcast views.
+    try stockExpectParity(Build.sumTransposed(false), &.{f32_2d}, 1e-5);
+    try stockExpectParity(Build.sumTransposed(true), &.{f32_2d}, 1e-5);
+    try stockExpectParity(Build.sumSliced(false), &.{f32_2d}, null);
+    try stockExpectParity(Build.sumSliced(true), &.{f32_2d}, null);
+    const f32_row = mlx.mlx_array_new_data(&fdata, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(f32_row);
+    try stockExpectParity(Build.sumBroadcast(false), &.{f32_row}, 1e-5);
+    try stockExpectParity(Build.sumBroadcast(true), &.{f32_row}, 1e-5);
+
+    // 2. Integer and bool dtypes (verifies exact MLX output dtype promotion: bool/i8/i16/i32 -> i32, u8/u16/u32 -> u32, i64/u64 kept).
+    const i32_data = [_]i32{ -10, 20, -3, 7, 15, -4 };
+    const i32_arr = mlx.mlx_array_new_data(&i32_data, &[_]c_int{ 2, 3 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(i32_arr);
+    const u32_data = [_]u32{ 1, 2, 3, 4, 5, 6 };
+    const u32_arr = mlx.mlx_array_new_data(&u32_data, &[_]c_int{ 2, 3 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(u32_arr);
+    const b_data = [_]bool{ true, false, true, true, false, true };
+    const b_arr = mlx.mlx_array_new_data(&b_data, &[_]c_int{ 2, 3 }, 2, .bool_);
+    defer _ = mlx.mlx_array_free(b_arr);
+    const i8_data = [_]i8{ -100, -100, 50, 50 };
+    const i8_arr = mlx.mlx_array_new_data(&i8_data, &[_]c_int{ 2, 2 }, 2, .int8);
+    defer _ = mlx.mlx_array_free(i8_arr);
+    const u8_data = [_]u8{ 200, 200, 100, 50 };
+    const u8_arr = mlx.mlx_array_new_data(&u8_data, &[_]c_int{ 2, 2 }, 2, .uint8);
+    defer _ = mlx.mlx_array_free(u8_arr);
+    const i64_data = [_]i64{ 1_000_000_000_000, -500_000_000_000, 42 };
+    const i64_arr = mlx.mlx_array_new_data(&i64_data, &[_]c_int{3}, 1, .int64);
+    defer _ = mlx.mlx_array_free(i64_arr);
+    const u64_data = [_]u64{ 1_000_000_000_000, 2_000_000_000_000 };
+    const u64_arr = mlx.mlx_array_new_data(&u64_data, &[_]c_int{2}, 1, .uint64);
+    defer _ = mlx.mlx_array_free(u64_arr);
+
+    for ([_]mlx.mlx_array{ i32_arr, u32_arr, b_arr, i8_arr, u8_arr, i64_arr, u64_arr }) |arr| {
+        try stockExpectParity(Build.sumKeep(false), &.{arr}, null);
+        try stockExpectParity(Build.sumKeep(true), &.{arr}, null);
+    }
+
+    // 3. 0-D scalars (including bool_ where MLX returns axes-empty no-op preserving dtype!) and size-1 [1, 1].
+    const sc_f32 = mlx.mlx_array_new_float(3.25);
+    defer _ = mlx.mlx_array_free(sc_f32);
+    const sc_i32 = mlx.mlx_array_new_int(-7);
+    defer _ = mlx.mlx_array_free(sc_i32);
+    const sc_bool = mlx.mlx_array_new_bool(true);
+    defer _ = mlx.mlx_array_free(sc_bool);
+    const one_elem = mlx.mlx_array_new_data(&[_]f32{2.5}, &[_]c_int{ 1, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(one_elem);
+    const one_bool = mlx.mlx_array_new_data(&[_]bool{true}, &[_]c_int{ 1, 1 }, 2, .bool_);
+    defer _ = mlx.mlx_array_free(one_bool);
+    for ([_]mlx.mlx_array{ sc_f32, sc_i32, sc_bool, one_elem, one_bool }) |arr| {
+        try stockExpectParity(Build.sumKeep(false), &.{arr}, null);
+        try stockExpectParity(Build.sumKeep(true), &.{arr}, null);
+    }
+
+    // 4. Empty tensors across dtypes (MLX parity for dtypes with init_reduce_sum* in mlx.metallib, plus direct Cooler uint32 check).
+    for ([_]mlx.mlx_dtype{ .float32, .float16, .bfloat16, .int32, .bool_ }) |dt| {
+        var empty1: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_zeros(&empty1, &[_]c_int{0}, 1, dt, ms));
+        defer _ = mlx.mlx_array_free(empty1);
+        var empty3: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_zeros(&empty3, &[_]c_int{ 2, 0, 3 }, 3, dt, ms));
+        defer _ = mlx.mlx_array_free(empty3);
+        try stockExpectParity(Build.sumKeep(false), &.{empty1}, null);
+        try stockExpectParity(Build.sumKeep(true), &.{empty1}, null);
+        try stockExpectParity(Build.sumKeep(false), &.{empty3}, null);
+        try stockExpectParity(Build.sumKeep(true), &.{empty3}, null);
+    }
+    {
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer mlx.engine.enabled = was_enabled;
+        const es = mlx.engine.stream();
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        var empty_u32: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_zeros(&empty_u32, &[_]c_int{ 2, 0, 3 }, 3, .uint32, es));
+        defer _ = mlx.mlx_array_free(empty_u32);
+        var sum0: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_sum(&sum0, empty_u32, false, es));
+        defer _ = mlx.mlx_array_free(sum0);
+        try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(sum0));
+        try testing.expectEqual(@as(usize, 0), mlx.mlx_array_ndim(sum0));
+        try mlx.check(mlx.mlx_array_eval(sum0));
+        try testing.expectEqual(@as(u32, 0), mlx.mlx_array_data_uint32(sum0).?[0]);
+
+        var sumk: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_sum(&sumk, empty_u32, true, es));
+        defer _ = mlx.mlx_array_free(sumk);
+        try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(sumk));
+        try testing.expectEqual(@as(usize, 3), mlx.mlx_array_ndim(sumk));
+        try testing.expectEqualSlices(c_int, &.{ 1, 1, 1 }, mlx.mlx_array_shape(sumk)[0..3]);
+        try mlx.check(mlx.mlx_array_eval(sumk));
+        try testing.expectEqual(@as(u32, 0), mlx.mlx_array_data_uint32(sumk).?[0]);
+    }
+}
+
+test "stock cooler ops: mlx_clip parity with nullable bounds, broadcasting, dtype promotion, and error cases" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const Build = struct {
+        fn both(s: mlx.mlx_stream, in: []const mlx.mlx_array) !mlx.mlx_array {
+            var out: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_clip(&out, in[0], in[1], in[2], s));
+            return out;
+        }
+        fn minOnly(s: mlx.mlx_stream, in: []const mlx.mlx_array) !mlx.mlx_array {
+            var out: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_clip(&out, in[0], in[1], .{}, s));
+            return out;
+        }
+        fn maxOnly(s: mlx.mlx_stream, in: []const mlx.mlx_array) !mlx.mlx_array {
+            var out: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_clip(&out, in[0], .{}, in[1], s));
+            return out;
+        }
+    };
+
+    const ms = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(ms);
+
+    const vals = [_]f32{ -10.0, -1.5, -0.0, 0.0, 0.5, 2.5, 10.0, std.math.nan(f32), std.math.inf(f32), -std.math.inf(f32), 1.0, -3.0 };
+    const a_f32 = mlx.mlx_array_new_data(&vals, &[_]c_int{ 3, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(a_f32);
+    const lo_s = mlx.mlx_array_new_float(-2.0);
+    defer _ = mlx.mlx_array_free(lo_s);
+    const hi_s = mlx.mlx_array_new_float(2.0);
+    defer _ = mlx.mlx_array_free(hi_s);
+
+    // Scalar bounds, nullable bounds, inverted bounds (lo > hi), and NaN bounds.
+    try stockExpectParity(Build.both, &.{ a_f32, lo_s, hi_s }, null);
+    try stockExpectParity(Build.minOnly, &.{ a_f32, lo_s }, null);
+    try stockExpectParity(Build.maxOnly, &.{ a_f32, hi_s }, null);
+    try stockExpectParity(Build.both, &.{ a_f32, hi_s, lo_s }, null);
+    const nan_s = mlx.mlx_array_new_float(std.math.nan(f32));
+    defer _ = mlx.mlx_array_free(nan_s);
+    try stockExpectParity(Build.both, &.{ a_f32, nan_s, hi_s }, null);
+    try stockExpectParity(Build.both, &.{ a_f32, lo_s, nan_s }, null);
+    try stockExpectParity(Build.minOnly, &.{ a_f32, nan_s }, null);
+    try stockExpectParity(Build.maxOnly, &.{ a_f32, nan_s }, null);
+
+    // Broadcasting [3, 1] and [1, 4] bounds onto [3, 4].
+    const lo_col = mlx.mlx_array_new_data(&[_]f32{ -5.0, -1.0, 0.0 }, &[_]c_int{ 3, 1 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(lo_col);
+    const hi_row = mlx.mlx_array_new_data(&[_]f32{ 1.0, 2.0, 3.0, 4.0 }, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(hi_row);
+    try stockExpectParity(Build.both, &.{ a_f32, lo_col, hi_row }, null);
+
+    // Dtype promotion: f16 input + i32 min + f32 max -> f32; f16 + i32 min only -> f16; bf16 + f32 -> f32.
+    var a_f16: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&a_f16, a_f32, .float16, ms));
+    defer _ = mlx.mlx_array_free(a_f16);
+    var a_bf16: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&a_bf16, a_f32, .bfloat16, ms));
+    defer _ = mlx.mlx_array_free(a_bf16);
+    const lo_i32 = mlx.mlx_array_new_int(-1);
+    defer _ = mlx.mlx_array_free(lo_i32);
+    try stockExpectParity(Build.both, &.{ a_f16, lo_i32, hi_s }, null);
+    try stockExpectParity(Build.minOnly, &.{ a_f16, lo_i32 }, null);
+    try stockExpectParity(Build.maxOnly, &.{ a_bf16, hi_s }, null);
+
+    // Integer clip (i32 and u32).
+    const i_vals = [_]i32{ -100, -5, 0, 5, 100 };
+    const a_i32 = mlx.mlx_array_new_data(&i_vals, &[_]c_int{5}, 1, .int32);
+    defer _ = mlx.mlx_array_free(a_i32);
+    const hi_i32 = mlx.mlx_array_new_int(10);
+    defer _ = mlx.mlx_array_free(hi_i32);
+    try stockExpectParity(Build.both, &.{ a_i32, lo_i32, hi_i32 }, null);
+
+    // Empty tensor clip.
+    var empty: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_zeros(&empty, &[_]c_int{ 0, 4 }, 2, .float32, ms));
+    defer _ = mlx.mlx_array_free(empty);
+    try stockExpectParity(Build.both, &.{ empty, lo_s, hi_s }, null);
+
+    // Both bounds null is refused cleanly.
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+    var refused: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(refused);
+    try testing.expect(mlx.mlx_clip(&refused, a_f32, .{}, .{}, mlx.engine.stream()) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+}
+
+test "stock cooler ops: mlx_round exhaustive f16/bf16 rint parity, f32 edge cases, integers, and non-zero decimals" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const Build = struct {
+        fn roundDec(comptime dec: c_int) fn (mlx.mlx_stream, []const mlx.mlx_array) anyerror!mlx.mlx_array {
+            return struct {
+                fn f(s: mlx.mlx_stream, in: []const mlx.mlx_array) anyerror!mlx.mlx_array {
+                    var out: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_round(&out, in[0], dec, s));
+                    return out;
+                }
+            }.f;
+        }
+    };
+
+    const ms = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(ms);
+
+    // 1. Exhaustive 65,536-value bit-for-bit test for float16 and bfloat16 at decimals=0!
+    const all_u16 = try testing.allocator.alloc(u16, 65536);
+    defer testing.allocator.free(all_u16);
+    for (all_u16, 0..) |*v, i| v.* = @intCast(i);
+
+    for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+        const arr = mlx.mlx_array_new_data(all_u16.ptr, &[_]c_int{65536}, 1, dt);
+        defer _ = mlx.mlx_array_free(arr);
+
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer mlx.engine.enabled = was_enabled;
+
+        var ref: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_round(&ref, arr, 0, ms));
+        defer _ = mlx.mlx_array_free(ref);
+        var got: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_round(&got, arr, 0, mlx.engine.stream()));
+        defer _ = mlx.mlx_array_free(got);
+
+        const ref_b = try stockReadRawBytes(testing.allocator, ref);
+        defer testing.allocator.free(ref_b);
+        const got_b = try stockReadRawBytes(testing.allocator, got);
+        defer testing.allocator.free(got_b);
+        const ref_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, ref_b));
+        const got_u16: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, got_b));
+        for (ref_u16, got_u16) |r, g| {
+            const r_nan = if (dt == .float16) (r & 0x7FFF) > 0x7C00 else (r & 0x7FFF) > 0x7F80;
+            const g_nan = if (dt == .float16) (g & 0x7FFF) > 0x7C00 else (g & 0x7FFF) > 0x7F80;
+            if (r_nan) {
+                try testing.expect(g_nan);
+            } else {
+                try testing.expectEqual(r, g);
+            }
+        }
+    }
+
+    // 2. Float32 edge cases at decimals=0 (ties-to-even, -0.0, subnormals, nextafter around 0.5, 2^23 boundary, +-Inf, NaN).
+    const f32_edges = [_]f32{
+        0.0,
+        -0.0,
+        1e-40,
+        -1e-40,
+        0.25,
+        -0.25,
+        std.math.nextAfter(f32, 0.5, 0.0),
+        0.5,
+        std.math.nextAfter(f32, 0.5, 1.0),
+        -std.math.nextAfter(f32, 0.5, 0.0),
+        -0.5,
+        -std.math.nextAfter(f32, 0.5, 1.0),
+        1.5,
+        -1.5,
+        2.5,
+        -2.5,
+        3.5,
+        -3.5,
+        8388607.5,
+        -8388607.5,
+        8388608.0,
+        -8388608.0,
+        8388609.0,
+        -8388609.0,
+        1e20,
+        -1e20,
+        std.math.inf(f32),
+        -std.math.inf(f32),
+        std.math.nan(f32),
+    };
+    const a_edges = mlx.mlx_array_new_data(&f32_edges, &[_]c_int{f32_edges.len}, 1, .float32);
+    defer _ = mlx.mlx_array_free(a_edges);
+    try stockExpectParity(Build.roundDec(0), &.{a_edges}, null);
+
+    // 3. Non-zero decimals (+1, +2, -1, -2) for float32, float16, bfloat16, and int32.
+    const f32_dec = [_]f32{ -123.456, -12.35, -1.25, 0.0, 1.25, 1.235, 12.345, 125.0 };
+    const a_dec = mlx.mlx_array_new_data(&f32_dec, &[_]c_int{ 2, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(a_dec);
+    var a_dec_f16: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&a_dec_f16, a_dec, .float16, ms));
+    defer _ = mlx.mlx_array_free(a_dec_f16);
+    var a_dec_bf16: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&a_dec_bf16, a_dec, .bfloat16, ms));
+    defer _ = mlx.mlx_array_free(a_dec_bf16);
+
+    try stockExpectParity(Build.roundDec(1), &.{a_dec}, null);
+    try stockExpectParity(Build.roundDec(2), &.{a_dec}, null);
+    try stockExpectParity(Build.roundDec(-1), &.{a_dec}, null);
+    try stockExpectParity(Build.roundDec(-2), &.{a_dec}, null);
+    try stockExpectParity(Build.roundDec(1), &.{a_dec_f16}, null);
+    try stockExpectParity(Build.roundDec(-1), &.{a_dec_bf16}, null);
+
+    // 4. Integer & bool dtypes at decimals=0 and decimals=-1, 0-D scalars, non-contiguous/broadcast views, and empty tensor.
+    const ints = [_]i32{ -15, -14, 0, 14, 15, 25 };
+    const a_int = mlx.mlx_array_new_data(&ints, &[_]c_int{6}, 1, .int32);
+    defer _ = mlx.mlx_array_free(a_int);
+    try stockExpectParity(Build.roundDec(0), &.{a_int}, null);
+    try stockExpectParity(Build.roundDec(-1), &.{a_int}, null);
+
+    const sc_half = mlx.mlx_array_new_float(-2.5);
+    defer _ = mlx.mlx_array_free(sc_half);
+    try stockExpectParity(Build.roundDec(0), &.{sc_half}, null);
+    try stockExpectParity(Build.roundDec(1), &.{sc_half}, null);
+    var sc_bf16: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&sc_bf16, sc_half, .bfloat16, ms));
+    defer _ = mlx.mlx_array_free(sc_bf16);
+    try stockExpectParity(Build.roundDec(0), &.{sc_bf16}, null);
+
+    const ViewBuild = struct {
+        fn roundTransposed(s: mlx.mlx_stream, in: []const mlx.mlx_array) !mlx.mlx_array {
+            var tr: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_transpose(&tr, in[0], s));
+            defer _ = mlx.mlx_array_free(tr);
+            var out: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_round(&out, tr, 0, s));
+            return out;
+        }
+        fn roundBroadcast(s: mlx.mlx_stream, in: []const mlx.mlx_array) !mlx.mlx_array {
+            var bc: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_broadcast_to(&bc, in[0], &[_]c_int{ 3, 4 }, 2, s));
+            defer _ = mlx.mlx_array_free(bc);
+            var out: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_round(&out, bc, 0, s));
+            return out;
+        }
+    };
+    try stockExpectParity(ViewBuild.roundTransposed, &.{a_dec}, null);
+    const row_vals = [_]f32{ -2.5, -0.5, 0.5, 2.5 };
+    const a_row = mlx.mlx_array_new_data(&row_vals, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(a_row);
+    try stockExpectParity(ViewBuild.roundBroadcast, &.{a_row}, null);
+
+    var empty: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_zeros(&empty, &[_]c_int{ 2, 0 }, 2, .float32, ms));
+    defer _ = mlx.mlx_array_free(empty);
+    try stockExpectParity(Build.roundDec(0), &.{empty}, null);
+    try stockExpectParity(Build.roundDec(2), &.{empty}, null);
+}
+
+test "stock cooler ops: mlx_random_normal Box-Muller shapes, dtypes, loc/scale, keys, and distribution" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const es = mlx.engine.stream();
+
+    // Explicit Cooler key ([2]u32).
+    const k1_data = [_]u32{ 0x12345678, 0x9ABCDEF0 };
+    const k2_data = [_]u32{ 0xCAFEBABE, 0x0BADF00D };
+    const k1 = mlx.mlx_array_new_data(&k1_data, &[_]c_int{2}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(k1);
+    const k2 = mlx.mlx_array_new_data(&k2_data, &[_]c_int{2}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(k2);
+
+    // 1. Determinism with explicit key and distinctness across keys.
+    var a1: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_normal(&a1, &[_]c_int{ 3, 5 }, 2, .float32, 0.0, 1.0, k1, es));
+    defer _ = mlx.mlx_array_free(a1);
+    var a2: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_normal(&a2, &[_]c_int{ 3, 5 }, 2, .float32, 0.0, 1.0, k1, es));
+    defer _ = mlx.mlx_array_free(a2);
+    var a3: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_normal(&a3, &[_]c_int{ 3, 5 }, 2, .float32, 0.0, 1.0, k2, es));
+    defer _ = mlx.mlx_array_free(a3);
+    const b1 = try stockReadRawBytes(testing.allocator, a1);
+    defer testing.allocator.free(b1);
+    const b2 = try stockReadRawBytes(testing.allocator, a2);
+    defer testing.allocator.free(b2);
+    const b3 = try stockReadRawBytes(testing.allocator, a3);
+    defer testing.allocator.free(b3);
+    try testing.expectEqualSlices(u8, b1, b2);
+    try testing.expect(!std.mem.eql(u8, b1, b3));
+
+    // 2. Default global key (null handle) works with 0 MLX calls and advances between draws.
+    const calls_before = mlx.engine.mlxCalls();
+    var g1: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_normal(&g1, &[_]c_int{ 4, 4 }, 2, .float32, 1.0, 0.5, .{}, es));
+    defer _ = mlx.mlx_array_free(g1);
+    var g2: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_normal(&g2, &[_]c_int{ 4, 4 }, 2, .float32, 1.0, 0.5, .{}, es));
+    defer _ = mlx.mlx_array_free(g2);
+    try testing.expectEqual(calls_before, mlx.engine.mlxCalls());
+    const gb1 = try stockReadRawBytes(testing.allocator, g1);
+    defer testing.allocator.free(gb1);
+    const gb2 = try stockReadRawBytes(testing.allocator, g2);
+    defer testing.allocator.free(gb2);
+    try testing.expect(!std.mem.eql(u8, gb1, gb2));
+
+    // 3. Shapes: 0D scalar, size 1, odd, even, 3D, zero-sized, and scale=0.
+    var s0: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_normal(&s0, &[_]c_int{}, 0, .float32, 5.0, 0.0, k1, es));
+    defer _ = mlx.mlx_array_free(s0);
+    try testing.expectEqual(@as(usize, 0), mlx.mlx_array_ndim(s0));
+    try mlx.check(mlx.mlx_array_eval(s0));
+    try testing.expectEqual(@as(f32, 5.0), mlx.mlx_array_data_float32(s0).?[0]);
+
+    var z0: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_normal(&z0, &[_]c_int{ 2, 0, 3 }, 3, .bfloat16, 0.0, 1.0, k1, es));
+    defer _ = mlx.mlx_array_free(z0);
+    try testing.expectEqual(@as(usize, 3), mlx.mlx_array_ndim(z0));
+    try testing.expectEqual(@as(usize, 0), mlx.mlx_array_size(z0));
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(z0));
+
+    // 4. Statistical validation across f32, f16, bf16 (N = 16384).
+    const n: usize = 16384;
+    const cases = [_]struct { dt: mlx.mlx_dtype, loc: f32, scale: f32 }{
+        .{ .dt = .float32, .loc = -2.5, .scale = 1.75 },
+        .{ .dt = .float16, .loc = 0.5, .scale = 0.75 },
+        .{ .dt = .bfloat16, .loc = 1.25, .scale = 2.0 },
+    };
+    for (cases) |c| {
+        var drawn: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_random_normal(&drawn, &[_]c_int{ 128, 128 }, 2, c.dt, c.loc, c.scale, k1, es));
+        defer _ = mlx.mlx_array_free(drawn);
+        try testing.expectEqual(c.dt, mlx.mlx_array_dtype(drawn));
+        const raw = try stockReadRawBytes(testing.allocator, drawn);
+        defer testing.allocator.free(raw);
+        var sum_v: f64 = 0;
+        var sum_sq: f64 = 0;
+        for (0..n) |i| {
+            const v: f64 = switch (c.dt) {
+                .float32 => std.mem.bytesToValue(f32, raw[i * 4 ..][0..4]),
+                .float16 => @floatCast(std.mem.bytesToValue(f16, raw[i * 2 ..][0..2])),
+                .bfloat16 => @as(f32, @bitCast(@as(u32, std.mem.bytesToValue(u16, raw[i * 2 ..][0..2])) << 16)),
+                else => unreachable,
+            };
+            try testing.expect(std.math.isFinite(v));
+            sum_v += v;
+            sum_sq += v * v;
+        }
+        const mean = sum_v / @as(f64, @floatFromInt(n));
+        const variance = (sum_sq / @as(f64, @floatFromInt(n))) - mean * mean;
+        const std_dev = @sqrt(@max(variance, 0.0));
+        try testing.expect(@abs(mean - c.loc) < 0.08 * c.scale);
+        try testing.expect(@abs(std_dev - c.scale) < 0.08 * c.scale);
+    }
+
+    // 5. Non-float dtype and >2^31 element shape refused cleanly (no overflow/panic).
+    var bad: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(bad);
+    try testing.expect(mlx.mlx_random_normal(&bad, &[_]c_int{4}, 1, .int32, 0.0, 1.0, k1, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+    try testing.expect(mlx.mlx_random_normal(&bad, &[_]c_int{ 3, 5, 17, 257, 641, 65537, 6700417 }, 7, .float32, 0.0, 1.0, k1, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+}
+
+test "stock cooler ops: mlx_random_randint MLX parity across dtypes, broadcasting bounds, empty, and default key" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+    const Build = struct {
+        fn draw(comptime shape: []const c_int, comptime dt: mlx.mlx_dtype) fn (mlx.mlx_stream, []const mlx.mlx_array) anyerror!mlx.mlx_array {
+            return struct {
+                fn f(s: mlx.mlx_stream, in: []const mlx.mlx_array) anyerror!mlx.mlx_array {
+                    var out: mlx.mlx_array = .{};
+                    try mlx.check(mlx.mlx_random_randint(&out, in[0], in[1], shape.ptr, shape.len, dt, in[2], s));
+                    return out;
+                }
+            }.f;
+        }
+    };
+
+    var key: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_key(&key, 0x517CC1B727220A95));
+    defer _ = mlx.mlx_array_free(key);
+
+    // 1. Scalar bounds across i32, u32, i64, u64, i16, u16, i8, u8, bool_.
+    const lo_neg = mlx.mlx_array_new_int(-100);
+    defer _ = mlx.mlx_array_free(lo_neg);
+    const hi_pos = mlx.mlx_array_new_int(100);
+    defer _ = mlx.mlx_array_free(hi_pos);
+    const lo_zero = mlx.mlx_array_new_int(0);
+    defer _ = mlx.mlx_array_free(lo_zero);
+    const hi_two = mlx.mlx_array_new_int(2);
+    defer _ = mlx.mlx_array_free(hi_two);
+
+    inline for (.{ mlx.mlx_dtype.int32, mlx.mlx_dtype.int64, mlx.mlx_dtype.int16, mlx.mlx_dtype.int8 }) |dt| {
+        try stockExpectParity(Build.draw(&.{ 4, 7 }, dt), &.{ lo_neg, hi_pos, key }, null);
+    }
+    inline for (.{ mlx.mlx_dtype.uint32, mlx.mlx_dtype.uint64, mlx.mlx_dtype.uint16, mlx.mlx_dtype.uint8 }) |dt| {
+        try stockExpectParity(Build.draw(&.{ 4, 7 }, dt), &.{ lo_zero, hi_pos, key }, null);
+    }
+    try stockExpectParity(Build.draw(&.{ 4, 7 }, .bool_), &.{ lo_zero, hi_two, key }, null);
+
+    // 2. 0-D scalar shape and empty shape.
+    try stockExpectParity(Build.draw(&.{}, .int32), &.{ lo_neg, hi_pos, key }, null);
+    try stockExpectParity(Build.draw(&.{ 0, 5 }, .int32), &.{ lo_neg, hi_pos, key }, null);
+
+    // 3. Broadcasting low ([3, 1]) and high ([1, 4]) into [3, 4], plus degenerate low >= high parity.
+    const lo_bc = mlx.mlx_array_new_data(&[_]i32{ -10, 0, 10 }, &[_]c_int{ 3, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(lo_bc);
+    const hi_bc = mlx.mlx_array_new_data(&[_]i32{ 20, 30, 40, 50 }, &[_]c_int{ 1, 4 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(hi_bc);
+    try stockExpectParity(Build.draw(&.{ 3, 4 }, .int32), &.{ lo_bc, hi_bc, key }, null);
+
+    const eq_b = mlx.mlx_array_new_int(5);
+    defer _ = mlx.mlx_array_free(eq_b);
+    const lo_gt = mlx.mlx_array_new_int(10);
+    defer _ = mlx.mlx_array_free(lo_gt);
+    const hi_lt = mlx.mlx_array_new_int(3);
+    defer _ = mlx.mlx_array_free(hi_lt);
+    try stockExpectParity(Build.draw(&.{8}, .int32), &.{ eq_b, eq_b, key }, null);
+    try stockExpectParity(Build.draw(&.{8}, .int32), &.{ lo_gt, hi_lt, key }, null);
+
+    // 4. Default global key (null handle), bool_ high bound, rank-mismatch refusals, and float refusal in Cooler hold.
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const es = mlx.engine.stream();
+
+    // Bool bounds (`false`, `true`) work cleanly without hitting numeric-only subtract.
+    const lo_bool = mlx.mlx_array_new_bool(false);
+    defer _ = mlx.mlx_array_free(lo_bool);
+    const hi_bool = mlx.mlx_array_new_bool(true);
+    defer _ = mlx.mlx_array_free(hi_bool);
+    var db: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_randint(&db, lo_bool, hi_bool, &[_]c_int{8}, 1, .int32, .{}, es));
+    defer _ = mlx.mlx_array_free(db);
+    try mlx.check(mlx.mlx_array_eval(db));
+    for (mlx.mlx_array_data_int32(db).?[0..8]) |v| try testing.expectEqual(@as(i32, 0), v);
+
+    // Rank-incompatible size-1 bounds (`[1, 1]` -> `[4]` and `[1]` -> `[]`) are refused matching MLX.
+    const lo_11 = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(lo_11);
+    const hi_11 = mlx.mlx_array_new_data(&[_]i32{10}, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(hi_11);
+    var bad_rank: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(bad_rank);
+    try testing.expect(mlx.mlx_random_randint(&bad_rank, lo_11, hi_11, &[_]c_int{4}, 1, .int32, .{}, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+
+    const lo_1 = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lo_1);
+    const hi_1 = mlx.mlx_array_new_data(&[_]i32{10}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(hi_1);
+    try testing.expect(mlx.mlx_random_randint(&bad_rank, lo_1, hi_1, &[_]c_int{}, 0, .int32, .{}, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+
+    const lo_c = mlx.mlx_array_new_int(-5);
+    defer _ = mlx.mlx_array_free(lo_c);
+    const hi_c = mlx.mlx_array_new_int(12);
+    defer _ = mlx.mlx_array_free(hi_c);
+    var d1: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_randint(&d1, lo_c, hi_c, &[_]c_int{64}, 1, .int32, .{}, es));
+    defer _ = mlx.mlx_array_free(d1);
+    var d2: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_randint(&d2, lo_c, hi_c, &[_]c_int{64}, 1, .int32, .{}, es));
+    defer _ = mlx.mlx_array_free(d2);
+    try mlx.check(mlx.mlx_array_eval(d1));
+    try mlx.check(mlx.mlx_array_eval(d2));
+    const s1 = mlx.mlx_array_data_int32(d1).?[0..64];
+    const s2 = mlx.mlx_array_data_int32(d2).?[0..64];
+    for (s1) |v| try testing.expect(v >= -5 and v < 12);
+    try testing.expect(!std.mem.eql(i32, s1, s2));
+
+    // 5. Float dtype refused cleanly.
+    var bad: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(bad);
+    try testing.expect(mlx.mlx_random_randint(&bad, lo_c, hi_c, &[_]c_int{4}, 1, .float32, .{}, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+}
+
+test "stock cooler ops: zero late Metal pipeline compilations after warmup when core.sealed is true" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const es = mlx.engine.stream();
+
+    const runAll5 = struct {
+        fn go(s: mlx.mlx_stream, seed_lo: u32, n: c_int) !void {
+            const k_vals = [_]u32{ seed_lo, seed_lo ^ 0xA5A5A5A5 };
+            const k = mlx.mlx_array_new_data(&k_vals, &[_]c_int{2}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(k);
+
+            var norm: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_random_normal(&norm, &[_]c_int{ 2, n }, 2, .float32, 0.25, 1.5, k, s));
+            defer _ = mlx.mlx_array_free(norm);
+
+            const lo = mlx.mlx_array_new_float(-1.0);
+            defer _ = mlx.mlx_array_free(lo);
+            const hi = mlx.mlx_array_new_float(1.0);
+            defer _ = mlx.mlx_array_free(hi);
+            var clipped: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_clip(&clipped, norm, lo, hi, s));
+            defer _ = mlx.mlx_array_free(clipped);
+
+            var rounded: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_round(&rounded, clipped, 0, s));
+            defer _ = mlx.mlx_array_free(rounded);
+
+            var total: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_sum(&total, rounded, false, s));
+            defer _ = mlx.mlx_array_free(total);
+
+            const ilo = mlx.mlx_array_new_int(0);
+            defer _ = mlx.mlx_array_free(ilo);
+            const ihi = mlx.mlx_array_new_int(100);
+            defer _ = mlx.mlx_array_free(ihi);
+            var rint: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_random_randint(&rint, ilo, ihi, &[_]c_int{ 2, n }, 2, .int32, k, s));
+            defer _ = mlx.mlx_array_free(rint);
+
+            try mlx.check(mlx.mlx_array_eval(total));
+            try mlx.check(mlx.mlx_array_eval(rint));
+        }
+    }.go;
+
+    // Warm up all 5 ops before sealing.
+    try runAll5(es, 1, 8);
+
+    const late_before = mlx.engine.latePipelines();
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+
+    // Re-run all 5 ops with a different size and key under seal: zero late compilations.
+    try runAll5(es, 2, 16);
+    try testing.expectEqual(late_before, mlx.engine.latePipelines());
+}
