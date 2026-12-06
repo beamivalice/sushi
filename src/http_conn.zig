@@ -1153,16 +1153,37 @@ const ChunkDecoder = struct {
     }
 };
 
-/// Answers `Expect: 100-continue` so a client holding its body back sends it; any other expectation is a 417.
-/// False when the request was refused.
-fn answerExpect(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !bool {
-    const expect = http_head.value(head, "expect") orelse return true;
-    if (std.ascii.eqlIgnoreCase(expect, "100-continue")) {
-        try stream.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
-        return true;
+/// Whether every `Expect` field of `head` names `100-continue` alone: the one expectation the server answers. An empty
+/// list element is no expectation and is ignored (RFC 9110 §5.6.1.2).
+fn expectSupported(head: []const u8) bool {
+    var it = http_head.fields(head, "expect");
+    while (it.next()) |v| {
+        var items = std.mem.splitScalar(u8, v, ',');
+        while (items.next()) |item| {
+            const token = std.mem.trim(u8, item, " \t");
+            if (token.len == 0) continue;
+            if (!std.ascii.eqlIgnoreCase(token, "100-continue")) return false;
+        }
     }
+    return true;
+}
+
+/// Whether the head asks for the interim answer, `Expect: 100-continue` (the only expectation `checkExpect` lets by).
+fn continueAsked(head: []const u8) bool {
+    return http_head.hasToken(head, "expect", "100-continue");
+}
+
+/// Refuses an `Expect` the server does not support (417) before any body is read, whether or not the body came with
+/// the head; true when the request may go on.
+fn checkExpect(allocator: std.mem.Allocator, stream: *Conn, head: []const u8) !bool {
+    if (expectSupported(head)) return true;
     try sendErrorResponse(allocator, stream, "417 Expectation Failed", "invalid_request_error", "Only Expect: 100-continue is supported", 417);
     return false;
+}
+
+/// Answers `Expect: 100-continue` so a client holding its body back sends it.
+fn sendContinue(stream: *Conn) !void {
+    try stream.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
 }
 
 /// A shutdown ended a request's read: one whose request line arrived gets the shutdown error, an idle connection
@@ -1217,10 +1238,8 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
         }
         if (!asked) {
             asked = true;
-            if (!try answerExpect(allocator, stream, head)) {
-                out.deinit(allocator);
-                return .refused;
-            }
+            // Only a head that asked for it gets the interim answer (RFC 9110 §15.2.1).
+            if (continueAsked(head)) try sendContinue(stream);
         }
         const left = body_deadline -| nowMsMonotonic(stream.io);
         if (left <= 0) {
@@ -1284,8 +1303,8 @@ pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MA
 }
 
 /// Phase 2 of request reading: parses body framing (`Content-Length` or `Transfer-Encoding: chunked`)
-/// from a validated `req_head`, enforces `max_request_bytes`, answers `Expect: 100-continue`, and
-/// reads the complete request body within `limit_ms`.
+/// from a validated `req_head`, enforces `max_request_bytes`, refuses an `Expect` it does not support (417),
+/// answers `Expect: 100-continue` when the body is still to come, and reads the complete request body within `limit_ms`.
 pub fn readBodyWithin(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64) !ReadOutcome {
     return readBodyWithinLimit(allocator, stream, req_head, limit_ms, server_state.max_request_bytes.load(.monotonic));
 }
@@ -1312,6 +1331,7 @@ pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head
                 try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
                 return .refused;
             }
+            if (!try checkExpect(allocator, stream, head)) return .refused;
             return readChunkedRequest(allocator, stream, limit_ms, head, req_head.leftover(), max_request_bytes);
         },
         .length => |n| n,
@@ -1324,12 +1344,14 @@ pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head
         try sendErrorResponse(allocator, stream, "413 Payload Too Large", "invalid_request_error", msg, 413);
         return .refused;
     }
+    // An expectation the server does not support is refused whether or not the body came with the head.
+    if (!try checkExpect(allocator, stream, head)) return .refused;
 
     const buf = try allocator.alloc(u8, @max(total_size, total_read));
     var whole = false;
     defer if (!whole) allocator.free(buf);
     var got = seedRequestBuf(buf, req_head.buf[0..total_read]);
-    if (got < total_size and !try answerExpect(allocator, stream, head)) return .refused;
+    if (got < total_size and continueAsked(head)) try sendContinue(stream);
     const body_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     while (got < total_size) {
         const left = body_deadline -| nowMsMonotonic(stream.io);
@@ -3291,6 +3313,123 @@ test "M-48: readHeadWithin parses headers with zero heap allocation and defers b
         defer t.allocator.free(body_out.request.buf);
         try t.expectEqualStrings(case.body, body_out.request.buf[body_out.request.header_end..body_out.request.end]);
     }
+}
+
+/// `readHeadWithin` then `readBodyWithinLimit` over a socketpair the client sent `wire` whole, and the reply the
+/// server wrote. A request that was read is freed here, so only its tag is kept.
+const WholeRead = struct { outcome: std.meta.Tag(ReadOutcome), reply: []u8 };
+
+fn readWholeRequestForTest(wire: []const u8) !WholeRead {
+    const t = std.testing;
+    const sv = try widePair();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    defer conn.close();
+    defer _ = std.c.close(sv[1]);
+    _ = std.c.send(sv[1], wire.ptr, wire.len, 0);
+    var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+    const head_out = try readHeadWithin(t.allocator, &conn, &hdr_buf, 1000);
+    const outcome: ReadOutcome = switch (head_out) {
+        .head => |h| blk: {
+            const o = try readBodyWithinLimit(t.allocator, &conn, h, 1000, server_state.max_request_bytes.load(.monotonic));
+            if (o == .request) t.allocator.free(o.request.buf);
+            break :blk o;
+        },
+        else => .closed,
+    };
+    return .{ .outcome = std.meta.activeTag(outcome), .reply = try drainReply(t.allocator, sv[1]) };
+}
+
+test "read: an Expect the server does not support is a 417 even when the body came with the head" {
+    const t = std.testing;
+    for ([_][]const u8{
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nExpect: 200-ok\r\nContent-Length: 2\r\n\r\n{}",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nExpect: 200-ok\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        "POST /v1/completions HTTP/1.1\r\nHost: x\r\nExpect: 100-continue, 200-ok\r\nContent-Length: 2\r\n\r\n{}",
+    }) |wire| {
+        const r = try readWholeRequestForTest(wire);
+        defer t.allocator.free(r.reply);
+        if (r.outcome != .refused) {
+            std.debug.print("an unsupported Expect was not refused: {s}\n", .{wire});
+            return error.ExpectAccepted;
+        }
+        try t.expect(std.mem.startsWith(u8, r.reply, "HTTP/1.1 417 Expectation Failed\r\n"));
+        try t.expect(std.mem.indexOf(u8, r.reply, "100 Continue") == null);
+    }
+}
+
+test "read: Expect 100-continue with the body already arrived is read without an interim answer" {
+    const t = std.testing;
+    const r = try readWholeRequestForTest("POST /v1/completions HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}");
+    defer t.allocator.free(r.reply);
+    try t.expect(r.outcome == .request);
+    try t.expectEqual(@as(usize, 0), r.reply.len);
+}
+
+/// `readHeadWithin` on `head_wire` alone, then `readBodyWithinLimit` in a thread while the client sends `body` after
+/// `wait_ms`; the reply the server wrote before the body went out, and the outcome.
+const SplitRead = struct { outcome: std.meta.Tag(ReadOutcome), interim: []u8 };
+
+fn readSplitRequestForTest(head_wire: []const u8, body: []const u8, wait_ms: u64) !SplitRead {
+    const t = std.testing;
+    const sv = try widePair();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    defer conn.close();
+    defer _ = std.c.close(sv[1]);
+    _ = std.c.send(sv[1], head_wire.ptr, head_wire.len, 0);
+    var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
+    const head_out = try readHeadWithin(t.allocator, &conn, &hdr_buf, 1000);
+    try t.expect(head_out == .head);
+    const State = struct { done: std.atomic.Value(bool) = .init(false), outcome: ?ReadOutcome = null };
+    var st: State = .{};
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn, h: RequestHead, s: *State) void {
+            s.outcome = readBodyWithin(t.allocator, c, h, 5000) catch null;
+            s.done.store(true, .release);
+        }
+    }.run, .{ &conn, head_out.head, &st });
+    var interim: std.ArrayList(u8) = .empty;
+    errdefer interim.deinit(t.allocator);
+    var buf: [64]u8 = undefined;
+    var waited: u64 = 0;
+    // Wait for the interim answer to end, or for `wait_ms` when none comes.
+    while (waited < wait_ms and !std.mem.endsWith(u8, interim.items, "\r\n\r\n")) : (waited += 1) {
+        const n = std.c.recv(sv[1], &buf, buf.len, std.posix.MSG.DONTWAIT);
+        if (n > 0) try interim.appendSlice(t.allocator, buf[0..@intCast(n)]);
+        std.Io.sleep(t.io, .fromMilliseconds(1), .real) catch {};
+    }
+    _ = std.c.send(sv[1], body.ptr, body.len, 0);
+    while (!st.done.load(.acquire)) std.Io.sleep(t.io, .fromMilliseconds(1), .real) catch {};
+    reader.join();
+    const outcome: ReadOutcome = st.outcome orelse .closed;
+    if (outcome == .request) t.allocator.free(outcome.request.buf);
+    return .{ .outcome = std.meta.activeTag(outcome), .interim = try interim.toOwnedSlice(t.allocator) };
+}
+
+test "read: Expect 100-continue is answered before a body still to come" {
+    const t = std.testing;
+    const r = try readSplitRequestForTest("POST /v1/completions HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n", "{}", 5000);
+    defer t.allocator.free(r.interim);
+    try t.expect(std.mem.startsWith(u8, r.interim, "HTTP/1.1 100 Continue\r\n\r\n"));
+    try t.expect(r.outcome == .request);
+}
+
+test "read: an empty Expect list element is ignored, never a 417" {
+    const t = std.testing;
+    const r = try readSplitRequestForTest("POST /v1/completions HTTP/1.1\r\nHost: x\r\nExpect: 100-continue,\r\nContent-Length: 2\r\n\r\n", "{}", 5000);
+    defer t.allocator.free(r.interim);
+    try t.expect(std.mem.startsWith(u8, r.interim, "HTTP/1.1 100 Continue\r\n\r\n"));
+    try t.expect(r.outcome == .request);
+}
+
+test "read: a body sent after a head with no Expect gets no interim answer" {
+    const t = std.testing;
+    // RFC 9110 §15.2.1: a server sends no 100 Continue to a request that did not ask for one.
+    const r = try readSplitRequestForTest("POST /v1/completions HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", "{}", 100);
+    defer t.allocator.free(r.interim);
+    try t.expectEqual(@as(usize, 0), r.interim.len);
+    try t.expect(r.outcome == .request);
 }
 
 test "ChunkDecoder rejects bare LF in Transfer-Encoding: chunked (RFC 9112 §7.1)" {
