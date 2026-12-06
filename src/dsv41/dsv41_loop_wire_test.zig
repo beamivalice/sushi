@@ -4470,6 +4470,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
 
     // 2. Capture stock looped DSpark baseline BEFORE folded_dspark.safetensors exists.
     var stock_loop_owned_len: usize = 0;
+    var stock_loop_audit: @import("../owned_weights.zig").Audit = .{};
     var stock_loop_digest: u64 = 0;
     var stock_loop_env_key: [32]u8 = undefined;
     var stock_loop_prefix_key: []u8 = undefined;
@@ -4483,6 +4484,7 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
         try testing.expectEqual(@as(u32, 0), lp.folded_dspark_rate_n);
         try testing.expectEqual(@as(u32, 0), srv.config.loop.folded_dspark_rate_n);
         stock_loop_owned_len = m.owned.items.len;
+        stock_loop_audit = try dsv41_model.memoryAudit(m);
         stock_loop_digest = lp.digest;
         const mk = @import("../pipeline_manifest.zig").Key{ .build = @splat('a'), .scope = @splat('b') };
         stock_loop_env_key = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
@@ -4542,12 +4544,15 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
         try testing.expectEqual(@as(u32, 80), srv.config.loop.folded_dspark_rate_n);
         try testing.expect(lp.digest != stock_loop_digest);
 
-        // Zero leaked weight arrays: disowning replaced stock DSpark arrays leaves owned count identical!
+        // Zero leaked weight arrays and zero new pool/MLX allocations: every folded DSpark array
+        // lives in sushi's owned weight regions, matching the stock looped baseline 1:1.
         try testing.expectEqual(stock_loop_owned_len, m.owned.items.len);
         try testing.expect(m.widthExactLinears());
         try testing.expect(m.widthExact());
         const audit = try dsv41_model.memoryAudit(m);
-        try testing.expectEqual(@as(usize, 0), audit.pool_arrays);
+        try testing.expectEqual(stock_loop_audit.pool_arrays, audit.pool_arrays);
+        try testing.expectEqual(stock_loop_audit.mlx_arrays, audit.mlx_arrays);
+        try testing.expectEqual(stock_loop_audit.owned_arrays, audit.owned_arrays);
         try testing.expect(audit.owned_arrays > 0);
 
         // Pre-load `probeLoop` runs BEFORE `stream_mtp_head` is resolved in production (`model_load.zig`,
