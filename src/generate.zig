@@ -749,11 +749,11 @@ pub const Generator = struct {
         const mode = self.specMode();
         if (mode == .none) return .{};
         if (self.drafter_on) {
-            return .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain };
+            return .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain };
         }
         return switch (mode) {
             .none => .{},
-            .dspark, .dfly2 => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain },
+            .dspark, .dfly2 => .{ .rounds = self.drafter_stats.rounds, .drafted = self.drafter_stats.drafted, .accepted = self.drafter_stats.accepted, .plain = self.drafter_stats.plain + self.drafter_stats.group_plain },
             // A prompt-lookup round is a verify forward too; `[spec-stats]` prints it apart, as `lookup=`.
             .mtp => .{
                 .rounds = self.mtp_attempted + self.mtp_lookup.rounds,
@@ -1146,6 +1146,15 @@ pub const Generator = struct {
             clearPool(self.xfm);
             self.last_cache_clear_step = self.step;
         }
+    }
+
+    /// The `cache.step` a partial-accept rollback leaves behind. `step` advances on global layer 0
+    /// only: on an attention-first trunk it IS the KV length, so it must advance to the committed
+    /// length (`truncate` already set it); on a linear-layer-0 trunk it is a stale counter the model
+    /// never reads (positioning is `moe_seq_offset`), so the pre-verify value is preserved for
+    /// prefix-cache `kv_step` bookkeeping.
+    pub fn partialAcceptCacheStep(self: *const Generator, kv_step_snap: usize, committed_len: usize) usize {
+        return if (self.ctx.ssm_entries == null) committed_len else kv_step_snap;
     }
 
     pub fn hasPrePayloadConstraint(self: *const Generator) bool {
@@ -3036,6 +3045,31 @@ test "specTotals: a DFlash2 request reports the ticks it ran without a draft as 
     g.dflash_state = .{ .attempted = 6, .accepted_tokens = 9 };
     try testing.expectEqual(Generator.SpecMode.dflash, g.specMode());
     try testing.expectEqual(spec_stats.Totals{ .rounds = 6, .drafted = 24, .accepted = 9, .plain = 3 }, g.specTotals());
+}
+
+test "specTotals: a grouped block-drafter request reports its grouped plain rounds beside the solo ones" {
+    var xfm = @import("test_support.zig").testTrunk("deepseek_v41");
+    const kind = @import("arch/drafter.zig").Drafter.roundKindOf(&xfm) orelse return error.SkipZigTest;
+    if (kind != .dspark) return error.SkipZigTest;
+    var g: Generator = undefined;
+    g.xfm = &xfm;
+    g.drafter_on = true;
+    g.mtp = null;
+    g.dflash = null;
+    g.drafter_stats = .{ .rounds = 10, .drafted = 20, .accepted = 15, .plain = 2, .group_plain = 5 };
+    try testing.expectEqual(Generator.SpecMode.dspark, g.specMode());
+    try testing.expectEqual(spec_stats.Totals{ .rounds = 10, .drafted = 20, .accepted = 15, .plain = 7 }, g.specTotals());
+}
+
+test "partialAcceptCacheStep: an attention-first trunk advances cache.step to the accepted length; a linear-layer-0 trunk keeps the pre-verify counter" {
+    var cache: trunk.KVCache = undefined;
+    var off: usize = 0;
+    var g: Generator = undefined;
+    g.ctx = .{ .cache = &cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    try testing.expectEqual(@as(usize, 7), g.partialAcceptCacheStep(3, 7));
+    var entries: [1]trunk.SSMCacheEntry = undefined;
+    g.ctx = .{ .cache = &cache, .moe_seq_offset = &off, .ssm_entries = &entries, .capture_hidden = null, .vision_embeddings = null };
+    try testing.expectEqual(@as(usize, 3), g.partialAcceptCacheStep(3, 7));
 }
 
 test "drafterSpecMetrics: folds group_plain honestly without double-counting solo plain and guards rounds == 0" {
