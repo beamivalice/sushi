@@ -612,17 +612,17 @@ test "hy4 bill: engramCacheBytes and arch.residentExtra bill headroom-gated RowC
     try testing.expectEqual(@as(u64, 0), arch_mod.residentExtra(&config));
 
     status_mod.total_mem_override = 64 * gib;
-    try testing.expectEqual(@as(u64, 800) << 20, engramCacheBytes(&config));
-    try testing.expectEqual(@as(u64, 800) << 20, arch_mod.residentExtra(&config));
+    try testing.expectEqual(@as(u64, 802) << 20, engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 802) << 20, arch_mod.residentExtra(&config));
 
     status_mod.total_mem_override = 128 * gib;
-    try testing.expectEqual(@as(u64, 1600) << 20, engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 1604) << 20, engramCacheBytes(&config));
 
     status_mod.total_mem_override = 256 * gib;
-    try testing.expectEqual(@as(u64, 3200) << 20, engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 3208) << 20, engramCacheBytes(&config));
 
     status_mod.total_mem_override = 512 * gib;
-    try testing.expectEqual(@as(u64, 6400) << 20, engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 6416) << 20, engramCacheBytes(&config));
 
     // Explicit tight --memory-budget-gb (32 GiB on a 256 GiB box) disables the cache cleanly.
     status_mod.total_mem_override = 256 * gib;
@@ -630,13 +630,13 @@ test "hy4 bill: engramCacheBytes and arch.residentExtra bill headroom-gated RowC
     try testing.expectEqual(@as(u64, 0), engramCacheBytes(&config));
     try testing.expectEqual(@as(u64, 0), arch_mod.residentExtra(&config));
 
-    // Explicit 64 GiB memory budget on a 256 GiB box caps at the 1M-row (800 MiB) tier.
+    // Explicit 64 GiB memory budget on a 256 GiB box caps at the 1M-row (802 MiB) tier.
     config.expert_memory_budget_tenths = 640;
-    try testing.expectEqual(@as(u64, 800) << 20, engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 802) << 20, engramCacheBytes(&config));
 
     // Explicit SUSHI_ENGRAM_CACHE_ROWS override via engramCacheRowsCapWithEnv bills identically.
     try testing.expectEqual(@as(u64, 8 << 20), hy4_config.engramCacheRowsCapWithEnv(64 * gib, .{ .cache_rows = 8 << 20 }));
-    try testing.expectEqual(@as(u64, 6400) << 20, hy4_config.engramCacheBytesWithCap(config.hy4flash.?.engram, 8 << 20));
+    try testing.expectEqual(@as(u64, 6416) << 20, hy4_config.engramCacheBytesWithCap(config.hy4flash.?.engram, 8 << 20));
 
     // Overrides memory_budget_tenths applies when expert_memory_budget_tenths is 0.
     config.expert_memory_budget_tenths = 0;

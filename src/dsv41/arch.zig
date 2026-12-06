@@ -176,7 +176,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
 pub fn residentExtra(config: *const Config) u64 {
     const c = config.dsv41 orelse return 0;
     const loop_bytes: u64 = if (config.loop.billedActive()) bill.loopResidentBytes(@max(c.loopResidentBytes(), config.loop.resident_bytes)) else 0;
-    return @import("dsv41_engram.zig").cacheBytes(c.engram) +| loop_bytes;
+    return bill.engramHostPlanForConfig(config).totalBytes() +| loop_bytes;
 }
 
 pub const media = @import("dsv41_media.zig"); // slot:media (S2f)
@@ -569,6 +569,52 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     var m_act = m;
     m_act.act = .float16;
     try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_act, null, null, 2048)));
+}
+
+test "dsv41 arch: residentExtra bills Engram headroom tiers and honors --memory-budget-gb on 256/512 GiB Macs" {
+    const status = @import("../status.zig");
+    const engram_store = @import("../engram_store.zig");
+    const gib: u64 = 1 << 30;
+    const own = try config_file.parseText(config_file.release_config);
+    var cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own };
+
+    const saved_total = status.total_mem_override;
+    defer status.total_mem_override = saved_total;
+
+    // 128 GiB Mac: 0 headroom -> 1M RowCache + disk scales (~545 MiB).
+    status.total_mem_override = 128 * gib;
+    const plan_128 = engram_store.hostPlanWith(own.engram, 0, .{});
+    try std.testing.expectEqual(engram_store.cache_rows, plan_128.cache_rows_per_table);
+    try std.testing.expect(!plan_128.resident_scales);
+    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+
+    // 256 GiB Mac (56 GiB headroom): 8M RowCache (sl=0) + resident scales.
+    status.total_mem_override = 256 * gib;
+    const plan_256 = engram_store.hostPlanWith(own.engram, 56 * gib, .{});
+    try std.testing.expectEqual(engram_store.large_cache_rows, plan_256.cache_rows_per_table);
+    try std.testing.expect(plan_256.resident_scales);
+    try std.testing.expectEqual(plan_256.totalBytes(), residentExtra(&cfg));
+
+    // 256 GiB Mac with explicit --memory-budget-gb 114 (or 192): drops cleanly back to 1M baseline (matching runtime).
+    cfg.expert_memory_budget_tenths = 1140;
+    try std.testing.expectEqual(@as(u64, 0), bill.engramHeadroomBytes(&cfg));
+    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
+    try std.testing.expectEqual(
+        residentExtra(&cfg),
+        engram_store.hostPlanForLoadWith(own.engram, bill.engramHeadroomBytes(&cfg), 240 * gib, .{}).totalBytes(),
+    );
+
+    // 512 GiB Mac (312 GiB headroom): 16M RowCache (sl=0) + resident scales; overrides.memory_budget_tenths=1920 caps to 1M.
+    status.total_mem_override = 512 * gib;
+    cfg.expert_memory_budget_tenths = 0;
+    const plan_512 = engram_store.hostPlanWith(own.engram, 312 * gib, .{});
+    try std.testing.expectEqual(engram_store.max_cache_rows, plan_512.cache_rows_per_table);
+    try std.testing.expect(plan_512.resident_scales);
+    try std.testing.expectEqual(plan_512.totalBytes(), residentExtra(&cfg));
+
+    cfg.overrides.memory_budget_tenths = 1920;
+    try std.testing.expectEqual(@as(u64, 0), bill.engramHeadroomBytes(&cfg));
+    try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
 }
 
 pub const adaptive = @import("dsv41_adaptive.zig");

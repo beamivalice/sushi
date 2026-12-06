@@ -769,26 +769,34 @@ test "hy4 config: Engram RowCache row cap and host byte bill gate cleanly on RAM
         try testing.expectEqual(@as(u64, 0), engramCacheRowsCap(ram));
         try testing.expectEqual(@as(u64, 0), engramCacheBytesForRam(c.engram, ram));
     }
-    // Unread RAM (0) and normal Macs (48..128 GiB): 1M rows/table = 4 * 1M * (192 + 8) = 800 MiB.
+    // Unread RAM (0) and normal Macs (48..128 GiB): 1M rows/table = 4 * (200 MiB + 0.5 MiB doorkeeper) = 802 MiB.
     for ([_]u64{ 0, 48 * gib, 64 * gib, 96 * gib }) |ram| {
         try testing.expectEqual(engram_cache_rows_min, engramCacheRowsCap(ram));
-        try testing.expectEqual(@as(u64, 800) << 20, engramCacheBytesForRam(c.engram, ram));
+        try testing.expectEqual(@as(u64, 802) << 20, engramCacheBytesForRam(c.engram, ram));
     }
-    // 128..192 GiB: 2M rows/table = 1,600 MiB.
+    // 128..192 GiB: 2M rows/table = 4 * (400 MiB + 1 MiB doorkeeper) = 1,604 MiB.
     for ([_]u64{ 128 * gib, 160 * gib }) |ram| {
         try testing.expectEqual(engram_cache_rows_mid, engramCacheRowsCap(ram));
-        try testing.expectEqual(@as(u64, 1600) << 20, engramCacheBytesForRam(c.engram, ram));
+        try testing.expectEqual(@as(u64, 1604) << 20, engramCacheBytesForRam(c.engram, ram));
     }
-    // >= 192 GiB: 4M rows/table = 3,200 MiB.
-    for ([_]u64{ 192 * gib, 256 * gib, 512 * gib }) |ram| {
+    // 192..384 GiB (256 GiB Macs): 4M rows/table = 4 * (800 MiB + 2 MiB doorkeeper) = 3,208 MiB.
+    for ([_]u64{ 192 * gib, 256 * gib }) |ram| {
         try testing.expectEqual(engram_cache_rows_max, engramCacheRowsCap(ram));
-        try testing.expectEqual(@as(u64, 3200) << 20, engramCacheBytesForRam(c.engram, ram));
+        try testing.expectEqual(@as(u64, 3208) << 20, engramCacheBytesForRam(c.engram, ram));
     }
-    // Tiny table (< 8 rows) rounds down to 0 sets -> 0 bytes; table smaller than cap clamps to table rows.
+    // >= 384 GiB (512 GiB Macs): 8M rows/table = 4 * (1,600 MiB + 4 MiB doorkeeper) = 6,416 MiB.
+    for ([_]u64{ 384 * gib, 512 * gib }) |ram| {
+        try testing.expectEqual(engram_cache_rows_512g, engramCacheRowsCap(ram));
+        try testing.expectEqual(@as(u64, 6416) << 20, engramCacheBytesForRam(c.engram, ram));
+    }
+    // Tiny table (< 8 rows) rounds down to 0 sets -> 0 bytes; table smaller than cap clamps to table rows (+ doorkeeper).
     var tiny = c.engram;
     tiny.n = 1;
     tiny.rows[0] = 7;
     try testing.expectEqual(@as(u64, 0), engramCacheBytesWithCap(tiny, engram_cache_rows_min));
     tiny.rows[0] = 29;
-    try testing.expectEqual(@as(u64, 24 * (2 * 96 + 8)), engramCacheBytesWithCap(tiny, engram_cache_rows_min));
+    try testing.expectEqual(
+        @as(u64, 24 * (2 * 96 + 8)) + engram_store.RowCache.doorkeeperBytesFor(24),
+        engramCacheBytesWithCap(tiny, engram_cache_rows_min),
+    );
 }

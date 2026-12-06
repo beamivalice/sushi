@@ -791,6 +791,9 @@ pub const Opts = struct {
     /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
     tp_plan: ?tp.SlicePlan = null,
     adaptive_tp: bool = false,
+    /// Optional effective Engram host-RAM headroom (honoring `--memory-budget-gb`), passed by `dsv41_serving`.
+    /// When null, `initEngram` falls back to `engram_store.defaultHeadroomBytes()`.
+    engram_headroom_bytes: ?u64 = null,
 };
 
 pub const Want = enum { last, all };
@@ -1654,6 +1657,7 @@ pub const LoadCtx = struct {
     hash: *?engram.Hash,
     token_map: *[]u32,
     engram_pool: *?*engram.ReadPool,
+    engram_headroom_bytes: ?u64 = null,
     dspark: *?DsparkW,
 
     pub fn own(self: *LoadCtx, x: A) !A {
@@ -2265,8 +2269,11 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
         for (temps.items) |t| _ = mlx.mlx_array_free(t);
         temps.deinit(lc.gpa);
     }
-    const plan = engram_core.hostPlanForLoad(e, status.getAvailableMemBytes());
     const env = engram_core.envOverrides();
+    const plan = if (lc.engram_headroom_bytes) |headroom|
+        engram_core.hostPlanForLoadWith(e, headroom, status.getAvailableMemBytes(), env)
+    else
+        engram_core.hostPlanForLoad(e, status.getAvailableMemBytes());
     var scales_resident_bytes: u64 = 0;
     var row_cache_bytes: u64 = 0;
     var tables_with_resident_scales: usize = 0;

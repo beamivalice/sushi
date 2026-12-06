@@ -3048,7 +3048,10 @@ test "engram: RowCache with omitted scales (sl=0) serves bit-exact rows alongsid
     defer cache.destroy();
     try testing.expectEqual(@as(usize, 0), cache.s.len);
     try testing.expectEqual(@as(u32, 0), cache.sl);
-    try testing.expectEqual(RowCache.bytesFor(rows, table.w_row, 0), cache.keys.len * 4 + cache.ages.len * 4 + cache.w.len + cache.s.len);
+    try testing.expectEqual(
+        RowCache.bytesFor(rows, table.w_row, 0),
+        cache.keys.len * 4 + cache.ages.len * 4 + cache.w.len + cache.s.len + cache.filter.len * 8,
+    );
     table.cache = cache;
 
     var reads = std.atomic.Value(u64).init(0);
@@ -3135,4 +3138,46 @@ test "engram: SUSHI_ENGRAM_NOCACHE and loadResidentScales toggle and restore F_N
         try expectPatternRows(raw, &.{ 0, 5, 17 });
         try testing.expectEqual(@as(u64, 0), advised.load(.monotonic));
     }
+}
+
+test "engram: PoolCore.runTasks(caller_participates=false) finishes unclaimed parts inline on mid-wait part_stop, insertRawLocked guards sl>0, and readPartsFor saturates" {
+    // 1. readPartsFor saturates cleanly near maxInt(usize).
+    try testing.expectEqual(engram_store.maxParThreads(), readPartsFor(std.math.maxInt(usize), true));
+    try testing.expectEqual(engram_store.maxParThreads(), readPartsFor(std.math.maxInt(usize), false));
+
+    // 2. insertRawLocked is a safe no-op when sl > 0 (never slices &.{} out of bounds).
+    var sc = try RowCache.init(testing.allocator, 16, 16, 4);
+    defer sc.deinit();
+    var payload: [16]u8 = @splat(0x5a);
+    sc.lock();
+    sc.insertRawLocked(0, &payload);
+    sc.unlock();
+    try testing.expect(!sc.hasAll(&.{0}));
+
+    // 3. Mid-wait part_stop during caller_participates=false never returns partial success: every part runs once.
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+    const core = pool.core orelse return error.TestExpectedCore;
+    const parts: usize = 16;
+    const StopCtx = struct {
+        core: *engram_store.PoolCore,
+        counts: [parts]std.atomic.Value(u32) = @splat(.init(0)),
+        triggered: std.atomic.Value(bool) = .init(false),
+        fn run(raw_ctx: *anyopaque, part_idx: usize, _: usize, _: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+            _ = self.counts[part_idx].fetchAdd(1, .monotonic);
+            if (!self.triggered.swap(true, .acq_rel)) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                self.core.part_mu.lockUncancelable(io);
+                self.core.part_stop = true;
+                self.core.part_cv.broadcast(io);
+                self.core.part_done_cv.broadcast(io);
+                self.core.part_mu.unlock(io);
+            }
+            return true;
+        }
+    };
+    var ctx: StopCtx = .{ .core = core };
+    try testing.expect(core.runTasks(&ctx, StopCtx.run, null, parts, false, null));
+    for (&ctx.counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.acquire));
 }

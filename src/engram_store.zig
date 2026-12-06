@@ -336,9 +336,12 @@ pub const RowCache = struct {
         return doorkeeperBitsFor(rows) / 8;
     }
 
-    /// Host bytes a cache of `rows` rows holds for keys, ages, weight payload, and optional scale payload.
+    /// Host bytes a cache of `rows` rows holds for keys, ages, weight payload, optional scale payload,
+    /// and the compact doorkeeper bitset.
     pub fn bytesFor(rows: u64, wl: u32, sl: u32) u64 {
-        return rows / WAYS * WAYS * (@as(u64, wl) + @as(u64, sl) + 8);
+        const n = rows / WAYS * WAYS;
+        if (n == 0) return 0;
+        return n *| (@as(u64, wl) + @as(u64, sl) + 8) +| doorkeeperBytesFor(n);
     }
 
     pub fn init(gpa: std.mem.Allocator, rows: u64, wl: u32, sl: u32) !RowCache {
@@ -600,8 +603,9 @@ pub const RowCache = struct {
     }
 
     /// Caller holds `mu`. Inserts a single raw-payload row with 2-hit doorkeeper scan resistance on full sets.
+    /// Only valid on scale-free (`sl == 0`) caches.
     pub fn insertRawLocked(self: *RowCache, id: u32, raw: []const u8) void {
-        if (raw.len < self.wl) return;
+        if (self.sl != 0 or raw.len < self.wl) return;
         self.insertPairLocked(id, raw[0..self.wl], &.{});
     }
 
@@ -1112,6 +1116,15 @@ pub const PoolCore = struct {
         self.part_busy = false;
         self.part_done_cv.broadcast(io);
         self.part_mu.unlock(io);
+        if (!caller_participates and !batch.stopped()) {
+            // If `part_stop` interrupted mid-wait before workers claimed every part, finish any
+            // unclaimed parts inline so `runTasks` never reports partial execution as success.
+            while (!batch.stopped()) {
+                const k = batch.next_part.fetchAdd(1, .monotonic);
+                if (k >= parts) break;
+                if (!run_part(ctx, k, parts, 0)) failed = true;
+            }
+        }
         return !failed and !batch.failed.load(.acquire) and !batch.stopped();
     }
 
@@ -1339,7 +1352,7 @@ pub fn readPartsFor(n: usize, disk_scales: bool) usize {
     if (n <= 1) return 1;
     const ops_per_row: usize = if (disk_scales) 2 else 1;
     const total_ops = n *| ops_per_row;
-    const want = (total_ops + PAR_OPS_PER_THREAD - 1) / PAR_OPS_PER_THREAD;
+    const want = (total_ops +| (PAR_OPS_PER_THREAD - 1)) / PAR_OPS_PER_THREAD;
     return std.math.clamp(want, 1, @min(n, maxParThreads()));
 }
 

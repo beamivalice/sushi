@@ -1015,6 +1015,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         m.vocab_hi = c.vocab;
     }
     var lc = m.loadCtx();
+    lc.engram_headroom_bytes = opts.engram_headroom_bytes;
     m.embed = try w_mod.loadEmbed(&lc, weights);
     m.head = if (try w_mod.loadStq(&lc, weights, "head")) |q|
         .{ .w = none, .stq = q }
