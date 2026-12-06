@@ -5879,6 +5879,42 @@ test "exl3 row32 auto nsplit heuristic covers wide, narrow, and grouped dense sh
 }
 
 /// Exact FP32 host reference for dense EXL3 projection `y = (x * suh * H128) * W * H128 * svh`.
+fn colWorker(
+    dst: []f32,
+    sc: []const f32,
+    tr: []const u16,
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    ot: usize,
+    n: u32,
+    dec: exl3.Decode,
+    tn_lo: usize,
+    tn_hi: usize,
+) void {
+    const Vec = @Vector(16, f32);
+    var tile_u16: [exl3.TILE_VALUES]u16 = undefined;
+    var tile_f: [16]Vec = undefined;
+    for (0..in_dim / 16) |tk| for (tn_lo..tn_hi) |tn| {
+        exl3.decodeTile(tr[(tk * ot + tn) * n ..][0..n], .{ .n = n }, dec, &tile_u16);
+        for (0..16) |r| {
+            var row_v: [16]f32 = undefined;
+            for (0..16) |c| row_v[c] = exl3.f16BitsToF32(tile_u16[r * 16 + c]);
+            tile_f[r] = row_v;
+        }
+        for (0..rows) |k| {
+            const crow = sc[k * in_dim + tk * 16 ..][0..16];
+            const dptr = dst[k * out_dim + tn * 16 ..][0..16];
+            var acc: Vec = dptr.*;
+            for (0..16) |r| {
+                const sv: Vec = @splat(crow[r]);
+                acc += sv * tile_f[r];
+            }
+            dptr.* = acc;
+        }
+    };
+}
+
 fn hostDenseRef(
     alloc: std.mem.Allocator,
     x_f32: []const f32,
@@ -5903,28 +5939,25 @@ fn hostDenseRef(
     const dst = try alloc.alloc(f32, rows * out_dim);
     errdefer alloc.free(dst);
     @memset(dst, 0);
-    const Vec = @Vector(16, f32);
-    var tile_u16: [exl3.TILE_VALUES]u16 = undefined;
-    var tile_f: [16]Vec = undefined;
     const ot = out_dim / 16;
-    for (0..in_dim / 16) |tk| for (0..ot) |tn| {
-        exl3.decodeTile(tr[(tk * ot + tn) * n ..][0..n], .{ .n = n }, dec, &tile_u16);
-        for (0..16) |r| {
-            var row_v: [16]f32 = undefined;
-            for (0..16) |c| row_v[c] = exl3.f16BitsToF32(tile_u16[r * 16 + c]);
-            tile_f[r] = row_v;
+    const total_work = (in_dim / 16) * ot * rows;
+    if (ot >= 4 and total_work >= 4096) {
+        const n_threads = @min(@as(usize, 8), ot);
+        var handles: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_threads - 1) |t| {
+            const tn_lo = t * ot / n_threads;
+            const tn_hi = (t + 1) * ot / n_threads;
+            const h = std.Thread.spawn(.{}, colWorker, .{ dst, sc, tr, rows, in_dim, out_dim, ot, n, dec, tn_lo, tn_hi }) catch break;
+            handles[spawned] = h;
+            spawned += 1;
         }
-        for (0..rows) |k| {
-            const crow = sc[k * in_dim + tk * 16 ..][0..16];
-            const dptr = dst[k * out_dim + tn * 16 ..][0..16];
-            var acc: Vec = dptr.*;
-            for (0..16) |r| {
-                const sv: Vec = @splat(crow[r]);
-                acc += sv * tile_f[r];
-            }
-            dptr.* = acc;
-        }
-    };
+        const last_lo = spawned * ot / n_threads;
+        colWorker(dst, sc, tr, rows, in_dim, out_dim, ot, n, dec, last_lo, ot);
+        for (handles[0..spawned]) |h| h.join();
+    } else {
+        colWorker(dst, sc, tr, rows, in_dim, out_dim, ot, n, dec, 0, ot);
+    }
     for (0..rows) |r| {
         const drow = dst[r * out_dim ..][0..out_dim];
         var o: usize = 0;
