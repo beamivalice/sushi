@@ -206,6 +206,13 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             entry.prefix_cache.?.disk != null,
             snapshots_ram,
         );
+        // Lazy / on-eviction SSD persistence for RAM-backed entries (disabled when RAM is off, under SSD-first,
+        // or when SUSHI_PREFIX_DISK_WRITE_THROUGH=1 forces eager write-through).
+        entry.prefix_cache.?.lazy_disk_persist = prefix_cache_mod.lazyDiskPersistActive(
+            entry.prefix_cache.?.disk != null,
+            entry.prefix_cache.?.ram_enabled,
+            entry.prefix_cache.?.ssd_first,
+        );
         // Every tier writes off the inference thread, so a commit lands whole after the response.
         if (entry.prefix_cache.?.disk) |*d| {
             d.writer_permit_bytes = server_state.disk_writer_permit_bytes;
@@ -771,5 +778,53 @@ test "rearmDiskTier: per-model prefix_cache_disk_gb arms a declined auto tier on
         try testing.expectEqual(calls_after_load, CapGate.calls);
         try testing.expect(!rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
         try testing.expectEqual(calls_after_load, CapGate.calls);
+    }
+}
+
+test "attachPrefixCache: lazy_disk_persist arms for RAM+SSD non-SSD-first, disables for SSD-only and write-through override" {
+    const saved_wt = prefix_cache_mod.disk_write_through_override;
+    defer prefix_cache_mod.disk_write_through_override = saved_wt;
+    prefix_cache_mod.disk_write_through_override = false;
+
+    // 1. RAM + SSD, non-SSD-first -> lazy_disk_persist enabled.
+    {
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.setPlan(true, 1 << 30, 1 << 30);
+        attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+        const hc = &f.entry.prefix_cache.?;
+        try testing.expect(hc.ram_enabled);
+        try testing.expect(!hc.ssd_first);
+        try testing.expect(hc.lazy_disk_persist);
+        try testing.expect(hc.lazyDiskPersist());
+    }
+
+    // 2. RAM off (prefix_cache_mem_gb == 0, SSD-only) -> lazy_disk_persist disabled (write-through).
+    {
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.setPlan(false, 0, 1 << 30);
+        attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+        const hc = &f.entry.prefix_cache.?;
+        try testing.expect(!hc.ram_enabled);
+        try testing.expect(!hc.lazy_disk_persist);
+        try testing.expect(!hc.lazyDiskPersist());
+    }
+
+    // 3. Explicit write-through override (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`) -> lazy_disk_persist disabled.
+    {
+        prefix_cache_mod.disk_write_through_override = true;
+        var f: AttachFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        f.setPlan(true, 1 << 30, 1 << 30);
+        attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+        const hc = &f.entry.prefix_cache.?;
+        try testing.expect(hc.ram_enabled);
+        try testing.expect(!hc.ssd_first);
+        try testing.expect(!hc.lazy_disk_persist);
+        try testing.expect(!hc.lazyDiskPersist());
     }
 }

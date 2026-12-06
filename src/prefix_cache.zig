@@ -90,6 +90,19 @@ pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_
     return has_disk and ssdFirstEnabled() and (config.ssdFirstCapable() or !ram_enabled);
 }
 
+/// Test seam: forces eager SSD write-through on (true) or off (false); null = read `SUSHI_PREFIX_DISK_WRITE_THROUGH`.
+pub var disk_write_through_override: ?bool = null;
+
+pub fn diskWriteThroughEnabled() bool {
+    return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
+}
+
+/// True when RAM-backed entries should persist lazily to SSD (on RAM eviction, trim, idle, unload, or shutdown)
+/// rather than writing every intermediate turn eagerly on `flushPendingDisk`.
+pub fn lazyDiskPersistActive(has_disk: bool, ram_enabled: bool, ssd_first: bool) bool {
+    return prefix_policy.lazyDiskPersistActive(has_disk, ram_enabled, ssd_first, diskWriteThroughEnabled());
+}
+
 pub const PendingDiskFlush = prefix_cache_types.PendingDiskFlush;
 pub const DflashSnap = prefix_cache_types.DflashSnap;
 pub const DflashCommit = prefix_cache_types.DflashCommit;
@@ -244,6 +257,16 @@ pub const HotPrefixCache = struct {
     session_floor: u32 = 1,
     /// The live-cache state of the most recent commit, flushed instead of the (possibly trimmed) RAM entry.
     pending_disk: ?PendingDiskFlush = null,
+    /// Lazy / on-eviction SSD persistence for RAM-backed entries (`ram_enabled and !ssd_first`).
+    /// Armed at model load (`attachPrefixCache`) unless `SUSHI_PREFIX_DISK_WRITE_THROUGH=1`.
+    lazy_disk_persist: bool = false,
+    /// Diagnostic counters for lazy SSD persistence (inference thread only).
+    lazy_deferred_commits: u64 = 0,
+    lazy_eviction_spills: u64 = 0,
+    lazy_flush_writes: u64 = 0,
+    /// Dirty lazy entries evicted while `sch.queue_mu` was held (`evictOldestForTokensDeferringSpill`),
+    /// awaiting spill + free outside the lock inside `arch_handle.turnFor` (`flushDeferredEvicts`).
+    deferred_evicts: std.ArrayList(Entry) = .empty,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
 
@@ -280,6 +303,10 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, e);
         }
         self.entries.deinit(self.allocator);
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.deinit(self.allocator);
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
         prefix_arch.deinitCacheState(&self.arch, self.allocator);
@@ -329,6 +356,21 @@ pub const HotPrefixCache = struct {
 
     pub const capturesLiveForDisk = commit_ops.capturesLiveForDisk;
 
+    /// True when this cache defers SSD writes for RAM-retained entries until eviction, trim, idle, unload, or shutdown.
+    pub fn lazyDiskPersist(self: *const HotPrefixCache) bool {
+        return self.lazy_disk_persist and lazyDiskPersistActive(self.disk != null, self.ram_enabled, self.ssd_first);
+    }
+
+    /// True if any non-checked-out RAM entry holds unpersisted changes awaiting lazy spill or idle/shutdown flush.
+    pub fn hasDirtyEntries(self: *const HotPrefixCache) bool {
+        if (self.disk == null) return false;
+        if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.items.len > 0) return true;
+        for (self.entries.items) |*e| {
+            if (e.disk_dirty and e.checkout == null) return true;
+        }
+        return false;
+    }
+
     /// Bytes the cache currently holds resident. A hint for the connection thread's admission
     /// guard; the decision that matters is made on the inference thread by `evictLruToAdmit`.
     /// Host bytes this cache's SSD writer holds for files not yet written (up to the permit,
@@ -366,6 +408,10 @@ pub const HotPrefixCache = struct {
             p.deinit(self.allocator);
             self.pending_disk = null;
         }
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.clearRetainingCapacity();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
         for (self.entries.items) |*e| {
@@ -420,6 +466,14 @@ pub const HotPrefixCache = struct {
         self.disk_dirty = false;
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.clearRetainingCapacity();
+        for (self.entries.items) |*e| {
+            e.disk_dirty = false;
+            e.disk_restored = null;
+        }
         self.last_restored_disk_id = null;
         self.last_restored_held = false;
     }
@@ -429,18 +483,25 @@ pub const HotPrefixCache = struct {
     /// generation in tail positions. Other entries from prior healthy
     /// requests remain untouched (improvement over the legacy nuke-everything).
     pub fn invalidateLatest(self: *HotPrefixCache, reason: []const u8) void {
-        if (self.disk) |*d| d.invalidateNewest();
+        var skip_disk_invalidate = false;
+        if (self.entries.items.len > 0) {
+            const newest_idx = prefix_policy.newestIndex(Entry, self.entries.items, .last).?;
+            var evicted = self.entries.swapRemove(newest_idx);
+            // Under lazy persistence, if the bad latest RAM entry never landed on SSD, do not delete
+            // an unrelated healthy older SSD entry.
+            skip_disk_invalidate = self.lazyDiskPersist() and evicted.disk_dirty and self.pending_disk == null;
+            self.current_kv_bytes -|= evicted.kv_bytes;
+            freeEntryOwnedState(self.allocator, &evicted);
+            log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
+        }
+        if (!skip_disk_invalidate) {
+            if (self.disk) |*d| d.invalidateNewest();
+        }
         self.disk_dirty = false;
         if (self.pending_disk) |*p| {
             p.deinit(self.allocator);
             self.pending_disk = null;
         }
-        if (self.entries.items.len == 0) return;
-        const newest_idx = prefix_policy.newestIndex(Entry, self.entries.items, .last).?;
-        var evicted = self.entries.swapRemove(newest_idx);
-        self.current_kv_bytes -|= evicted.kv_bytes;
-        freeEntryOwnedState(self.allocator, &evicted);
-        log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
     }
 
     pub fn entryCount(self: *const HotPrefixCache) usize {
@@ -541,7 +602,10 @@ pub const HotPrefixCache = struct {
     pub const dropLastRestored = evict_ops.dropLastRestored;
     pub const dropQsaGapEntry = evict_ops.dropQsaGapEntry;
     pub const evictAt = evict_ops.evictAt;
+    pub const evictAtNoSpill = evict_ops.evictAtNoSpill;
     pub const evictOldestForTokens = evict_ops.evictOldestForTokens;
+    pub const evictOldestForTokensDeferringSpill = evict_ops.evictOldestForTokensDeferringSpill;
+    pub const flushDeferredEvicts = evict_ops.flushDeferredEvicts;
     pub const SHARED_RATIO_MIN_BYTES = prefix_cache_evict.SHARED_RATIO_MIN_BYTES;
     pub const SHARED_RETURN_DIVISOR = prefix_cache_evict.SHARED_RETURN_DIVISOR;
     pub const RESTORE_PIN_MIN_BYTES = prefix_cache_evict.RESTORE_PIN_MIN_BYTES;
@@ -572,6 +636,7 @@ pub const HotPrefixCache = struct {
     pub const flushPendingRecord = commit_ops.flushPendingRecord;
     pub const releaseRingCpsToDisk = commit_ops.releaseRingCpsToDisk;
     pub const flushPendingDisk = commit_ops.flushPendingDisk;
+    pub const flushDirtyEntries = commit_ops.flushDirtyEntries;
     pub const mergeCheckpointLists = commit_ops.mergeCheckpointLists;
     pub const mergeCheckpointListsCap = commit_ops.mergeCheckpointListsCap;
     pub const mergeDiskCheckpoints = prefix_cache_commit.mergeDiskCheckpoints;

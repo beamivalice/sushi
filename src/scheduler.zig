@@ -492,6 +492,10 @@ const PrefixBridge = struct {
     fn publishModelReserved(sch_raw: *anyopaque, model: *LoadedModel) void {
         slot_admission.publishModelReserved(@ptrCast(@alignCast(sch_raw)), model);
     }
+    fn markLiveUnflushed(sch_raw: *anyopaque) void {
+        const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
+        sch.live_unflushed.store(true, .release);
+    }
 };
 
 const prefix_hooks: prefix_ops.PrefixHooks = .{
@@ -518,6 +522,7 @@ const prefix_hooks: prefix_ops.PrefixHooks = .{
     .reset_tables = PrefixBridge.resetTables,
     .close_request = PrefixBridge.closeRequest,
     .publish_model_reserved = PrefixBridge.publishModelReserved,
+    .mark_live_unflushed = PrefixBridge.markLiveUnflushed,
 };
 
 const PrefillBridge = struct {
