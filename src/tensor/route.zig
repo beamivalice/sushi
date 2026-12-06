@@ -1370,6 +1370,32 @@ fn sumOf(x: *Tensor, axis: c_int, keepdims: bool) core.Error!*Tensor {
     return ops.reduce(.sum, t, axis, keepdims);
 }
 
+pub fn mlx_sum(res: *A, a: A, keepdims: bool, _: S) c_int {
+    return op1("sum", res, a, sumAllOf, .{keepdims});
+}
+
+fn sumAllOf(x: *Tensor, keepdims: bool) core.Error!*Tensor {
+    if (x.ndim == 0) return core.share(x);
+    const t = try dtype_rule.as(x, dtype_rule.sumOf(x.dtype));
+    defer core.release(t);
+    return ops.sumAll(t, keepdims);
+}
+
+pub fn mlx_clip(res: *A, a: A, a_min: A, a_max: A, _: S) c_int {
+    if (a_min.ctx == null and a_max.ctx == null) return fail("clip", core.refusing("at most one of a_min and a_max may be null", error.TensorUnsupported));
+    const x = core.take(a) catch |e| return fail("clip", e);
+    defer core.release(x);
+    const lo: ?*Tensor = if (a_min.ctx != null) core.take(a_min) catch |e| return fail("clip", e) else null;
+    defer if (lo) |t| core.release(t);
+    const hi: ?*Tensor = if (a_max.ctx != null) core.take(a_max) catch |e| return fail("clip", e) else null;
+    defer if (hi) |t| core.release(t);
+    return put(res, ops.clip(x, lo, hi) catch |e| return fail("clip", e));
+}
+
+pub fn mlx_round(res: *A, a: A, decimals: c_int, _: S) c_int {
+    return op1("round", res, a, ops.round, .{decimals});
+}
+
 pub fn mlx_max_axis(res: *A, a: A, axis: c_int, keepdims: bool, _: S) c_int {
     return op1("max", res, a, maxOf, .{ axis, keepdims });
 }
@@ -2030,6 +2056,22 @@ pub fn mlx_random_categorical(res: *A, logits: A, axis: c_int, key: A, _: S) c_i
     const x = core.take(logits) catch |e| return fail("random_categorical", e);
     defer core.release(x);
     return put(res, random.categorical(x, axis, k) catch |e| return fail("random_categorical", e));
+}
+
+pub fn mlx_random_normal(res: *A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, loc: f32, scale: f32, key: A, _: S) c_int {
+    const k = (if (key.ctx != null) core.take(key) else random.nextDefaultKey()) catch |e| return fail("random_normal", e);
+    defer core.release(k);
+    return put(res, random.normal(dims[0..n], dtype, loc, scale, k) catch |e| return fail("random_normal", e));
+}
+
+pub fn mlx_random_randint(res: *A, low: A, high: A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, key: A, _: S) c_int {
+    const k = (if (key.ctx != null) core.take(key) else random.nextDefaultKey()) catch |e| return fail("random_randint", e);
+    defer core.release(k);
+    const lo = core.take(low) catch |e| return fail("random_randint", e);
+    defer core.release(lo);
+    const hi = core.take(high) catch |e| return fail("random_randint", e);
+    defer core.release(hi);
+    return put(res, random.randint(lo, hi, dims[0..n], dtype, k) catch |e| return fail("random_randint", e));
 }
 
 // ── Custom kernels ──

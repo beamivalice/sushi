@@ -66,6 +66,15 @@ pub fn drawKey(root: u64, position: u64) [2]u32 {
 const root_domain: u64 = 0x5EED_D2A5_7DEC_0DE5;
 const position_step: u64 = 0x9E37_79B9_7F4A_7C15;
 
+var default_key_seq: std.atomic.Value(u64) = .init(0);
+
+/// Returns a fresh Cooler-owned `[2]u32` key from the default global sequence when a caller omits `key`.
+pub fn nextDefaultKey() Error!*Tensor {
+    const seq = default_key_seq.fetchAdd(1, .monotonic);
+    const k = drawKey(0, seq);
+    return core.fromHost(std.mem.asBytes(&k), .uint32, &.{2});
+}
+
 fn mix(x: u64) u64 {
     var z = x;
     z = (z ^ (z >> 30)) *% 0xBF58_476D_1CE4_E5B9;
@@ -77,6 +86,23 @@ fn fill(value: f32, dtype: Dtype) Error!*Tensor {
     const as_f32 = try scalar(f32, value, .float32);
     defer core.release(as_f32);
     return ops.astype(as_f32, dtype);
+}
+
+/// Validates that `t` broadcasts into `shape`; collapses single-element inputs (including `[1, 1]` -> `[4]`) to 0-D
+/// scalars for the flat path, matching MLX's `random::uniform` / `random::randint`.
+fn broadcastOperand(t: *Tensor, shape: []const c_int) Error!*Tensor {
+    var empty = false;
+    for (shape) |d| {
+        if (d < 0) return error.TensorShape;
+        if (d == 0) empty = true;
+    }
+    if (t.size() == 1) {
+        const s0 = if (t.ndim > 0) try ops.reshape(t, &.{}) else try core.share(t);
+        if (!empty) return s0;
+        defer core.release(s0);
+        return ops.broadcastTo(s0, shape);
+    }
+    return ops.broadcastTo(t, shape);
 }
 
 /// The largest value below one in `dtype`, as a float32 scalar (`random::below_one`).
@@ -95,13 +121,12 @@ pub fn uniform(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, 
     defer core.release(lo);
     const hi = try ops.astype(high, dtype);
     defer core.release(hi);
-    const range = try ops.binary(.subtract, hi, lo);
-    defer core.release(range);
-    if (!std.mem.eql(c_int, range.dims(), shape) and range.size() != 1) return error.TensorShape;
-    const range_b = if (!std.mem.eql(c_int, range.dims(), shape) and range.ndim > 0) try ops.reshape(range, &.{}) else try core.share(range);
-    defer core.release(range_b);
-    const lo_b = if (!std.mem.eql(c_int, lo.dims(), shape) and lo.size() == 1 and lo.ndim > 0) try ops.reshape(lo, &.{}) else try core.share(lo);
+    const lo_b = try broadcastOperand(lo, shape);
     defer core.release(lo_b);
+    const hi_b = try broadcastOperand(hi, shape);
+    defer core.release(hi_b);
+    const range_b = try ops.binary(.subtract, hi_b, lo_b);
+    defer core.release(range_b);
     const upper = try upperBound(dtype);
     defer core.release(upper);
     const maxval = try scalar(f32, @floatFromInt(std.math.maxInt(u32)), .float32);
@@ -119,6 +144,144 @@ pub fn uniform(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, 
     const scaled = try ops.binary(.multiply, range_b, drawn);
     defer core.release(scaled);
     return ops.binary(.add, scaled, lo_b);
+}
+
+/// `random::normal`: Gaussian draws `N(loc, scale^2)` of `shape` and float `dtype`, via Box-Muller over `bits`.
+pub fn normal(shape: []const c_int, dtype: Dtype, loc: f32, scale: f32, key: *Tensor) Error!*Tensor {
+    switch (dtype) {
+        .float32, .float16, .bfloat16 => {},
+        else => return core.refusing("random normal of a dtype other than f32, f16 and bf16", error.TensorDtype),
+    }
+    if (key.dtype != .uint32 or key.ndim != 1 or key.shape[0] != 2) return error.TensorShape;
+    if (shape.len > core.max_dims) return error.TensorShape;
+    var total: usize = 1;
+    for (shape) |d| {
+        if (d < 0) return error.TensorShape;
+        total = std.math.mul(usize, total, @intCast(d)) catch return error.TensorShape;
+    }
+    if (total == 0) return core.fresh(dtype, shape);
+
+    const pairs = (total + 1) / 2;
+    const pairs_c = std.math.cast(c_int, pairs) orelse return error.TensorShape;
+    const total_c = std.math.cast(c_int, total) orelse return error.TensorShape;
+    const raw = try bits(&.{ 2, pairs_c }, 4, key);
+    defer core.release(raw);
+
+    const s0 = try ops.slice(raw, &.{ 0, 0 }, &.{ 1, pairs_c }, &.{ 1, 1 });
+    defer core.release(s0);
+    const r1 = try ops.reshape(s0, &.{pairs_c});
+    defer core.release(r1);
+    const s1 = try ops.slice(raw, &.{ 1, 0 }, &.{ 2, pairs_c }, &.{ 1, 1 });
+    defer core.release(s1);
+    const r2 = try ops.reshape(s1, &.{pairs_c});
+    defer core.release(r2);
+
+    const f1 = try ops.astype(r1, .float32);
+    defer core.release(f1);
+    const f2 = try ops.astype(r2, .float32);
+    defer core.release(f2);
+
+    // Map uint32 into u1 in (0, 1] via (u + 0.5) / 2^32 so log(u1) is strictly finite and <= 0.
+    const half = try scalar(f32, 0.5, .float32);
+    defer core.release(half);
+    const inv_2p32 = try scalar(f32, 1.0 / 4294967296.0, .float32);
+    defer core.release(inv_2p32);
+    const f1_shifted = try ops.binary(.add, f1, half);
+    defer core.release(f1_shifted);
+    const u_rad = try ops.binary(.multiply, f1_shifted, inv_2p32);
+    defer core.release(u_rad);
+    const log_u1 = try ops.unary(.log, u_rad);
+    defer core.release(log_u1);
+    const neg_two = try scalar(f32, -2.0, .float32);
+    defer core.release(neg_two);
+    const rad_sq_raw = try ops.binary(.multiply, log_u1, neg_two);
+    defer core.release(rad_sq_raw);
+    const zero = try scalar(f32, 0.0, .float32);
+    defer core.release(zero);
+    const rad_sq = try ops.binary(.maximum, rad_sq_raw, zero);
+    defer core.release(rad_sq);
+    const rad = try ops.unary(.sqrt, rad_sq);
+    defer core.release(rad);
+
+    // Map uint32 into theta in [0, 2*pi).
+    const two_pi_over_2p32 = try scalar(f32, @floatCast((2.0 * std.math.pi) / 4294967296.0), .float32);
+    defer core.release(two_pi_over_2p32);
+    const theta = try ops.binary(.multiply, f2, two_pi_over_2p32);
+    defer core.release(theta);
+
+    const cos_t = try stock.cos(theta);
+    defer core.release(cos_t);
+    const z0 = try ops.binary(.multiply, rad, cos_t);
+    defer core.release(z0);
+
+    const flat = if (total == 1)
+        try core.share(z0)
+    else blk: {
+        const sin_t = try stock.sin(theta);
+        defer core.release(sin_t);
+        const z1 = try ops.binary(.multiply, rad, sin_t);
+        defer core.release(z1);
+        const joined = try ops.concatenate(&.{ z0, z1 }, 0);
+        if (2 * pairs == total) break :blk joined;
+        defer core.release(joined);
+        break :blk try ops.slice(joined, &.{0}, &.{total_c}, &.{1});
+    };
+    defer core.release(flat);
+
+    const scaled = if (scale != 1.0) blk: {
+        const sc = try scalar(f32, scale, .float32);
+        defer core.release(sc);
+        break :blk try ops.binary(.multiply, flat, sc);
+    } else try core.share(flat);
+    defer core.release(scaled);
+
+    const shifted = if (loc != 0.0) blk: {
+        const lc = try scalar(f32, loc, .float32);
+        defer core.release(lc);
+        break :blk try ops.binary(.add, scaled, lc);
+    } else try core.share(scaled);
+    defer core.release(shifted);
+
+    const typed = if (dtype == .float32) try core.share(shifted) else try ops.astype(shifted, dtype);
+    defer core.release(typed);
+    return ops.reshape(typed, shape);
+}
+
+/// `random::randint`: uniform integers in `[low, high)` of `shape` and integer/bool `dtype`, op-for-op with MLX.
+pub fn randint(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, key: *Tensor) Error!*Tensor {
+    switch (dtype) {
+        .bool_, .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => {},
+        else => return core.refusing("randint only accepts integer dtypes and bool", error.TensorDtype),
+    }
+    const u = try uniform(low, high, shape, .float32, key);
+    defer core.release(u);
+    const fl = try ops.unary(.floor, u);
+    defer core.release(fl);
+    const out = try ops.astype(fl, dtype);
+    defer core.release(out);
+
+    const hi_dt: Dtype = if (high.dtype == .bool_) .int32 else high.dtype;
+    const hi_src = if (high.dtype == .bool_) try ops.astype(high, .int32) else try core.share(high);
+    defer core.release(hi_src);
+    const one_i32 = try scalar(i32, 1, .int32);
+    defer core.release(one_i32);
+    const one = try ops.astype(one_i32, hi_dt);
+    defer core.release(one);
+    const hi_sub = try ops.binary(.subtract, hi_src, one);
+    defer core.release(hi_sub);
+    const hi_cast = try ops.astype(hi_sub, dtype);
+    defer core.release(hi_cast);
+    const hi_b = try broadcastOperand(hi_cast, shape);
+    defer core.release(hi_b);
+
+    const lo_cast = try ops.astype(low, dtype);
+    defer core.release(lo_cast);
+    const lo_b = try broadcastOperand(lo_cast, shape);
+    defer core.release(lo_b);
+
+    const clamped_hi = try ops.binary(.minimum, out, hi_b);
+    defer core.release(clamped_hi);
+    return ops.binary(.maximum, clamped_hi, lo_b);
 }
 
 fn uniformUnit(shape: []const c_int, dtype: Dtype, key: *Tensor) Error!*Tensor {
