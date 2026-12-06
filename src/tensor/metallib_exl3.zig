@@ -1288,7 +1288,7 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
     }.f;
 
     const Shape = struct { in_dim: c_int, out_dim: c_int, groups: c_int, n: c_int };
-    var shape_buf: [64]Shape = undefined;
+    var shape_buf: [80]Shape = undefined;
     var n_shapes: usize = 0;
     for (pol.NAX_TUNED) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
@@ -1300,6 +1300,10 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
     }
     for (pol.SIMD_TUNED) |t| {
         shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 80 };
+        n_shapes += 1;
+    }
+    for (pol.SIMD_SCALAR_TUNED) |t| {
+        shape_buf[n_shapes] = .{ .in_dim = t.in_dim, .out_dim = t.out_dim, .groups = t.groups, .n = 96 };
         n_shapes += 1;
     }
     for ([_]Shape{
@@ -1610,6 +1614,20 @@ test "exl3 metallib contract: rowsGeometry, countedKernelFits, dynRowsFits, and 
     var l_grp_thru1 = l_grp_thru;
     l_grp_thru1.groups = 1;
     try testing.expect(pr.countedKernelFits(l_grp_thru1, g_simd_ok, .thru, .spec1));
+    const g_simd42_ok: pol.RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 8, .chunk = 512 };
+    const l_q4_bf: pr.RowsLaunch = .{ .in_dim = 4096, .out_dim = 2048, .rows = 2, .groups = 1, .n = 96, .out_dt = .bfloat16 };
+    const l_q4_thru: pr.RowsLaunch = .{ .in_dim = 4096, .out_dim = 2048, .rows = 2, .groups = 1, .n = 96, .out_dt = .float32, .thru = true };
+    try testing.expect(pr.countedKernelFits(l_q4_bf, g_simd42_ok, .stored, .spec1));
+    var l_q4_f32 = l_q4_bf;
+    l_q4_f32.in_dt = .bfloat16;
+    l_q4_f32.out_dt = .float32;
+    try testing.expect(pr.countedKernelFits(l_q4_f32, g_simd42_ok, .f32_out, .spec1));
+    try testing.expect(pr.countedKernelFits(l_q4_thru, g_simd42_ok, .thru, .spec1));
+    try testing.expect(pr.countedKernelFits(l_q4_thru, g_simd42_ok, .normed, .spec1));
+    try testing.expect(pr.countedKernelFits(l_q4_thru, g_simd42_ok, .pair, .spec1));
+    try testing.expect(!pr.countedKernelFits(l_q4_bf, .{ .tgrp = 4, .kph = 4, .nsplit = 8, .chunk = 512 }, .stored, .spec1));
+    try testing.expect(!pr.countedKernelFits(l_q4_bf, .{ .tgrp = 2, .kph = 2, .nsplit = 8, .chunk = 512 }, .stored, .spec1));
+    try testing.expect(!pr.countedKernelFits(l_q4_bf, .{ .tgrp = 4, .kph = 2, .nsplit = 1, .chunk = 2048 }, .stored, .spec1));
     var l_grp0 = l_grp;
     l_grp0.groups = 0;
     try testing.expect(!pr.countedKernelFits(l_grp0, g_smat_ok, .stored, .spec1));

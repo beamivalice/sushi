@@ -221,6 +221,23 @@ pub const SIMD_TUNED = [_]SimdTuned{
     .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 1, .nsplit = 4 },
 };
 
+/// Shape-keyed scalar SIMD (`!nax and !smat`) dense-rows tuning table (`tgrp == 4`, 128 cols/TG, `kph == 2`,
+/// 256 threads/TG). Replaces the generic `tgrp=1/2, kph=4` fallback (32/64 cols/TG, `BT=4/2`, heavy split-K
+/// counter contention and redundant input prep) on M1..M4 Qwen4 trunk projections while keeping `rows=1..8`
+/// bit-identical across widths and leaving shared-expert and unmeasured shapes untouched.
+pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
+    // Qwen4-MoE (hidden=2048) trunk shapes.
+    .{ .in_dim = 2048, .out_dim = 12288, .groups = 1, .kph = 2, .nsplit = 1 },
+    .{ .in_dim = 4096, .out_dim = 2048, .groups = 1, .kph = 2, .nsplit = 8 },
+    .{ .in_dim = 2048, .out_dim = 9216, .groups = 1, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 2048, .out_dim = 640, .groups = 1, .kph = 2, .nsplit = 16 },
+    // Qwen4-exp (hidden=2560) trunk shapes.
+    .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 2, .nsplit = 5 },
+    .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 2, .nsplit = 4 },
+    .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 2, .nsplit = 8 },
+    .{ .in_dim = 2560, .out_dim = 640, .groups = 1, .kph = 2, .nsplit = 10 },
+};
+
 /// Tuned `(kph, nsplit)` pair for the NAX dense-rows arm.
 pub const NaxSplit = struct { kph: c_int, nsplit: c_int };
 
@@ -677,6 +694,11 @@ fn rowsLaunch(
             return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit), .smat = true };
         }
     };
+    if (!nax and !smat) for (SIMD_SCALAR_TUNED) |t| {
+        if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            return .{ .tgrp = 4, .kph = t.kph, .nsplit = t.nsplit, .chunk = rowsChunk(in_dim, rows, t.nsplit) };
+        }
+    };
     if (@divExact(out_dim, 128) * groups >= 1024) return .{ .tgrp = 4, .kph = if (nax or smat) 1 else 2, .nsplit = 1, .chunk = rowsChunk(in_dim, rows, 1), .nax = nax, .smat = smat };
     const blocks = @divExact(in_dim, 128);
     const tgs = groups * @divExact(out_dim, @as(c_int, if (nax or smat) 128 else 32));
@@ -1115,9 +1137,24 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         try t.expect(!g_vh.nax and !g_vh.smat and g_vh.tgrp == 2 and g_vh.kph == 4 and g_vh.nsplit == 10);
         // Explicit smat_force overrides default routing.
         const g_sc = rowsGeometry(2560, 16384, 16, 1, 80, exact_wide, p, null, null, .{ .smat_force = false });
-        try t.expect(!g_sc.nax and !g_sc.smat and g_sc.tgrp == 2 and g_sc.kph == 4);
+        try t.expect(!g_sc.nax and !g_sc.smat and g_sc.tgrp == 4 and g_sc.kph == 2 and g_sc.nsplit == 5);
         const g_sm = rowsGeometry(2560, 16384, 1, 1, 80, exact_wide, p, null, null, .{ .smat_force = true });
         try t.expect(!g_sm.nax and g_sm.smat and g_sm.tgrp == 4 and g_sm.kph == 1 and g_sm.nsplit == 5);
+        // Scalar SIMD tuned Qwen4 trunk shapes hold row-invariant (tgrp=4, kph=2, nsplit) across 1..8 rows
+        // (including folded nsplit=1 on 2048->12288) while groups > 1 stays on the generic fallback.
+        for (SIMD_SCALAR_TUNED) |st| {
+            for (1..@as(usize, @intCast(PROJECT_ROWS_MAX)) + 1) |r| {
+                const gs = rowsGeometry(st.in_dim, st.out_dim, @intCast(r), st.groups, 96, exact_wide, p, null, null, .{});
+                try t.expect(!gs.nax and !gs.smat);
+                try t.expectEqual(@as(c_int, 4), gs.tgrp);
+                try t.expectEqual(st.kph, gs.kph);
+                try t.expectEqual(st.nsplit, gs.nsplit);
+                try t.expectEqual(st.nsplit == 1, rowsFolds(gs));
+                try t.expectEqual(@as(c_int, 0), @rem(gs.chunk, 128));
+            }
+            const gg = rowsGeometry(st.in_dim, st.out_dim, 1, 2, 96, exact_wide, p, null, null, .{});
+            try t.expect(!gg.nax and !gg.smat and gg.tgrp == 1 and gg.kph == 4);
+        }
     }
 }
 
