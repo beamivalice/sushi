@@ -692,9 +692,53 @@ test "ReplyDecoder.decodeAppend: carried lead bytes end where their own output e
     try testing.expectEqual(diverged.flush_end, diverged.token_from);
     try testing.expectEqual(@as(usize, 5), diverged.token_to);
     // A lead a plain token spells whole belongs to that token alone.
-    const whole = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    const addPlainToken = struct {
+        fn run(t: *Tokenizer, arena: std.mem.Allocator, id: u32, raw_bytes: []const u8) !void {
+            var enc = std.ArrayList(u8).empty;
+            defer enc.deinit(arena);
+            for (raw_bytes) |b| {
+                var buf: [4]u8 = undefined;
+                const n = try std.unicode.utf8Encode(t.byte_to_unicode[b], &buf);
+                try enc.appendSlice(arena, buf[0..n]);
+            }
+            try t.id_to_token.put(id, try arena.dupe(u8, enc.items));
+        }
+    }.run;
+    const whole_lead_id: u32 = 300;
+    const complete_tail_id: u32 = 301;
+    try addPlainToken(&tok, arena_state.allocator(), whole_lead_id, "\u{fdd1}");
+    try addPlainToken(&tok, arena_state.allocator(), complete_tail_id, "\x91tail");
+
+    const whole = try dec.decodeAppend(a, &tok, whole_lead_id, &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}\xefa\u{fffd}", out.items);
     try testing.expectEqual(@as(usize, 5), whole.flush_end);
-    try testing.expectEqual(whole.flush_end, whole.token_from);
+    try testing.expectEqual(@as(usize, 5), whole.token_from);
+    try testing.expectEqual(@as(usize, 8), whole.token_to);
+    try testing.expect(!dec.hasHeld());
+
+    // A multi-byte token completing a carried lead with trailing bytes: flush_end covers `\u{fffd}`,
+    // and token_from..token_to covers the trailing bytes.
+    _ = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    _ = try dec.decodeAppend(a, &tok, 0xB7, &out, &scratch);
+    const tail_done = try dec.decodeAppend(a, &tok, complete_tail_id, &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}\xefa\u{fffd}\u{fffd}tail", out.items);
+    try testing.expectEqual(@as(usize, 11), tail_done.flush_end);
+    try testing.expectEqual(@as(usize, 11), tail_done.token_from);
+    try testing.expectEqual(@as(usize, 15), tail_done.token_to);
+    try testing.expect(!dec.hasHeld());
+
+    // Consecutive 0xEF bytes: the second flushes the first raw byte and carries the second without advancing token_to.
+    const ef1 = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    try testing.expectEqual(@as(usize, 15), ef1.flush_end);
+    try testing.expectEqual(@as(usize, 15), ef1.token_from);
+    try testing.expectEqual(@as(usize, 15), ef1.token_to);
+    try testing.expect(dec.hasHeld());
+    const ef2 = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}\xefa\u{fffd}\u{fffd}tail\xef", out.items);
+    try testing.expectEqual(@as(usize, 16), ef2.flush_end);
+    try testing.expectEqual(@as(usize, 16), ef2.token_from);
+    try testing.expectEqual(@as(usize, 16), ef2.token_to);
+    try testing.expect(dec.hasHeld());
 }
 
 test "partialTagTailLen: a chunk's trailing partial opener or closer prefix is held, a diverged one is not" {
