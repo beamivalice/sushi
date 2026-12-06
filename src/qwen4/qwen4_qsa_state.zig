@@ -557,7 +557,7 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
         if (le.extra_kv) |*kv| {
             // Core QSA layer: pack extra-pass K/V into unused `dst.conv_state` / `dst.ssm_state`,
             // and stack axis-0 extra-pass QSA raw-key leftover onto `dst.aux_state` (and pooled onto `dst.qsa_pooled`).
-            if (cp.pos > 0 and kv.entries.len > 0 and kv.entries[0].initialized) {
+            if (dst.conv_state.ctx == null and dst.ssm_state.ctx == null and cp.pos > 0 and kv.entries.len > 0 and kv.entries[0].initialized) {
                 const pk = try packExtraKvSide(le.gpa, kv, true, cp.pos, s);
                 errdefer if (pk.ctx != null) {
                     _ = mlx.mlx_array_free(pk);
@@ -610,8 +610,10 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
                     any = true;
                 }
             }
-        } else if (le.extra_ssm[0].conv_state.ctx != null and le.extra_ssm[0].ssm_state.ctx != null) {
+        } else if (dst.aux_state.ctx == null and dst.qsa_pooled.ctx == null and le.extra_ssm[0].conv_state.ctx != null and le.extra_ssm[0].ssm_state.ctx != null) {
             // Core GDN layer: stack `[E, K-1, C]` conv into `dst.aux_state` and `[E, hv, dv, dk]` ssm into `dst.qsa_pooled`.
+            // Skip already-populated checkpoints so later `attachQsaHistoryToLatestMode` calls never overwrite
+            // a checkpoint captured at `cp.pos = P` with `live`'s future `P + K` extra-pass states.
             const cvec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(cvec);
             const svec = mlx.mlx_vector_array_new();
@@ -627,17 +629,15 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
             }
             if (ok) {
                 var c_cat = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(c_cat);
+                defer _ = mlx.mlx_array_free(c_cat);
                 try mlx.check(mlx.mlx_concatenate_axis(&c_cat, cvec, 0, s));
                 const c_own = try materializedOwnedCopy(s, c_cat);
-                _ = mlx.mlx_array_free(c_cat);
                 errdefer _ = mlx.mlx_array_free(c_own);
 
                 var s_cat = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(s_cat);
+                defer _ = mlx.mlx_array_free(s_cat);
                 try mlx.check(mlx.mlx_concatenate_axis(&s_cat, svec, 0, s));
                 const s_own = try materializedOwnedCopy(s, s_cat);
-                _ = mlx.mlx_array_free(s_cat);
 
                 if (dst.aux_state.ctx != null) _ = mlx.mlx_array_free(dst.aux_state);
                 if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);

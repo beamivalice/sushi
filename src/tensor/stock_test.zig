@@ -5688,6 +5688,54 @@ fn loopRefCdHidden(
     }
 }
 
+test "stock loop_ops warmLoopPipelines(bf16): warms f32-input split-K loraDownStream with 0 late pipelines" {
+    const mlx = @import("../mlx.zig");
+    try mlx.requireGpu();
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer mlx.engine.unhold();
+    const s = mlx.engine.stream();
+
+    // Warm ONLY `.bfloat16` (not `.float32`), matching served DSv4.1 startup.
+    try loop_ops.warmLoopPipelines(s, .bfloat16);
+
+    const late_before = core.pipelines_late;
+    const was_sealed = core.sealed;
+    core.sealed = true;
+    defer core.sealed = was_sealed;
+
+    var x2_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x2_f32);
+    try mlx.check(mlx.mlx_zeros(&x2_f32, &[_]c_int{ 1, 1024 }, 2, .float32, s));
+    var xs_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xs_f32);
+    try mlx.check(mlx.mlx_zeros(&xs_f32, &[_]c_int{ 1, 2, 1024 }, 3, .float32, s));
+    var xg_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xg_f32);
+    try mlx.check(mlx.mlx_zeros(&xg_f32, &[_]c_int{ 2, 1, 1024 }, 3, .float32, s));
+    var a2_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a2_f32);
+    try mlx.check(mlx.mlx_zeros(&a2_f32, &[_]c_int{ 4, 1024 }, 2, .float32, s));
+    var a3_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a3_f32);
+    try mlx.check(mlx.mlx_zeros(&a3_f32, &[_]c_int{ 2, 4, 1024 }, 3, .float32, s));
+
+    const y0 = try loop_ops.loraDown(s, x2_f32, a2_f32);
+    defer _ = mlx.mlx_array_free(y0);
+    const y1 = try loop_ops.loraDownStream(s, xs_f32, a2_f32);
+    defer _ = mlx.mlx_array_free(y1);
+    const y2 = try loop_ops.loraDownStream(s, xs_f32, a3_f32);
+    defer _ = mlx.mlx_array_free(y2);
+    const y3 = try loop_ops.loraDown(s, xg_f32, a3_f32);
+    defer _ = mlx.mlx_array_free(y3);
+    try mlx.check(mlx.mlx_array_eval(y3));
+
+    try testing.expectEqual(late_before, core.pipelines_late);
+}
+
 test "stock loop_ops entryApply: f64 parity, zero-gate bit-exactness, joined M=1..32 bitwise parity, and norm/s_hat modes" {
     const mlx = @import("../mlx.zig");
     try mlx.requireGpu();
