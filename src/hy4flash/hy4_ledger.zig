@@ -260,6 +260,25 @@ pub fn chunkTransientFloor(config: *const model_mod.ModelConfig) ?u64 {
     return visionEncodeArenaFloor(config);
 }
 
+/// Effective RAM ceiling governing Hy4's Engram RowCache tier: total physical RAM capped by any explicit
+/// `--memory-budget-gb` / `memory_budget_gb` budget (0 = unread -> 1M-row default).
+pub fn engramCacheRamBytes(config: *const model_mod.ModelConfig) u64 {
+    const total = @import("../status.zig").getTotalMemBytes();
+    const tenths: u32 = if (config.expert_memory_budget_tenths > 0)
+        config.expert_memory_budget_tenths
+    else
+        config.overrides.memory_budget_tenths;
+    const budget: u64 = if (tenths > 0) (@as(u64, tenths) * (1 << 30)) / 10 else 0;
+    if (budget == 0) return total;
+    return if (total > 0) @min(total, budget) else budget;
+}
+
+/// Host bytes held by Hy4's Engram `RowCache`s across all modules, billed via `arch.residentExtra`.
+pub fn engramCacheBytes(config: *const model_mod.ModelConfig) u64 {
+    const c = config.hy4flash orelse return 0;
+    return hy4_config.engramCacheBytesForRam(c.engram, engramCacheRamBytes(config));
+}
+
 const testing = std.testing;
 const static_bill = @import("../static_bill.zig");
 
@@ -574,4 +593,45 @@ test "hy4 bill: encodeArenaBytes handles sub-cell patch counts, zero group, and 
     const delta_q8 = encodeArenaBytes(&c, v_m4, 32) - encodeArenaBytes(&c, v_m4_fp, 32);
     // Both merger linears split-K: dm->dm adds 65,536 B partials (vs 16,384 B if 4*d were passed) and dm->out adds 65,536 B.
     try testing.expect(delta_q8 >= 128 * 1024);
+}
+
+test "hy4 bill: engramCacheBytes and arch.residentExtra bill headroom-gated RowCache and honor explicit memory budgets" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const status_mod = @import("../status.zig");
+    const arch_mod = @import("arch.zig");
+    const gib: u64 = 1 << 30;
+    var config = try model_parse.parseConfigText(io, a, "", hy4_config.release_config);
+    defer config.deinit(a);
+
+    const saved = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved;
+
+    status_mod.total_mem_override = 32 * gib;
+    try testing.expectEqual(@as(u64, 0), engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 0), arch_mod.residentExtra(&config));
+
+    status_mod.total_mem_override = 64 * gib;
+    try testing.expectEqual(@as(u64, 800) << 20, engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 800) << 20, arch_mod.residentExtra(&config));
+
+    status_mod.total_mem_override = 128 * gib;
+    try testing.expectEqual(@as(u64, 1600) << 20, engramCacheBytes(&config));
+
+    status_mod.total_mem_override = 256 * gib;
+    try testing.expectEqual(@as(u64, 3200) << 20, engramCacheBytes(&config));
+
+    // Explicit tight --memory-budget-gb (32 GiB on a 256 GiB box) disables the cache cleanly.
+    config.expert_memory_budget_tenths = 320;
+    try testing.expectEqual(@as(u64, 0), engramCacheBytes(&config));
+    try testing.expectEqual(@as(u64, 0), arch_mod.residentExtra(&config));
+
+    // Explicit 64 GiB memory budget on a 256 GiB box caps at the 1M-row (800 MiB) tier.
+    config.expert_memory_budget_tenths = 640;
+    try testing.expectEqual(@as(u64, 800) << 20, engramCacheBytes(&config));
+
+    // Overrides memory_budget_tenths applies when expert_memory_budget_tenths is 0.
+    config.expert_memory_budget_tenths = 0;
+    config.overrides.memory_budget_tenths = 400;
+    try testing.expectEqual(@as(u64, 0), engramCacheBytes(&config));
 }

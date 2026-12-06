@@ -341,7 +341,7 @@ test "hy4 bill: on a load that drafts, the closed-form terms at a request's reac
     }
 }
 
-test "hy4: a load keeps no Engram row cache, so a repeated request reads its rows through the shard again (HY4_STQ_TINY)" {
+test "hy4: a load keeps an Engram row cache when headroom allows, so a repeated request hits RAM instead of the shard (HY4_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
     const hy4_contract = @import("hy4_contract.zig");
@@ -352,10 +352,15 @@ test "hy4: a load keeps no Engram row cache, so a repeated request reads its row
     defer a.free(ids);
     const ld = h.ld;
     const m = ld.xfm.arch_state.hy4flash.model.?;
+    const cap_rows = @import("hy4_config.zig").engramCacheRowsCap(@import("hy4_ledger.zig").engramCacheRamBytes(&ld.config));
     var reads = std.atomic.Value(u64).init(0);
     var tables: usize = 0;
+    var cached_tables: usize = 0;
     for (m.engram_store) |*e| if (e.disk) |*d| {
-        try testing.expect(d.cache == null);
+        if (cap_rows >= 8 and d.rows >= 8) {
+            try testing.expect(d.cache != null);
+            cached_tables += 1;
+        }
         d.rows_read = &reads;
         tables += 1;
     };
@@ -372,9 +377,12 @@ test "hy4: a load keeps no Engram row cache, so a repeated request reads its row
     var again = try hy4_contract.specTokens(a, ld.xfm, ids[0..24], 8);
     defer again.deinit(a);
     const second = reads.load(.monotonic) - first;
-    errdefer std.debug.print("hy4: the same request read {d} then {d} Engram rows from the shard\n", .{ first, second });
-    try testing.expect(first > 0);
-    try testing.expectEqual(first, second);
+    errdefer std.debug.print("hy4: the same request read {d} then {d} Engram rows from the shard (cached_tables={d})\n", .{ first, second, cached_tables });
+    if (cached_tables == tables) {
+        try testing.expectEqual(@as(u64, 0), second);
+    } else {
+        try testing.expect(first > 0);
+    }
 }
 
 test "hy4 dfly: a resident load keeps DFly2 by default where the pack ships it and drops it under mtp off (HY4_STQ_TINY)" {

@@ -1562,3 +1562,65 @@ test "issue #483: memory_bill parseArgs handles --loop before or after pack with
         try testing.expectEqual(@as(?u32, 3), r_d3.ok.loop.depth);
     }
 }
+
+test "memory-bill: explicit --memory-budget-gb gates host-resident table cache extra bytes identically to runtime" {
+    if (comptime !@hasField(arch_registry.Tag, "hy4flash")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json = @import("hy4flash/hy4_config.zig").release_config;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const trunk_bytes: u64 = 16 * MiB;
+    const bank_bytes: u64 = 512 * 16 * 16 * 2;
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    for (1..42) |l| {
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+        off += bank_bytes;
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+        off += bank_bytes;
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const m_256 = MachineProfile.fromSynthetic("applegpu_g17s", 256 * GiB, 240 * GiB, 240 * GiB);
+    const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
+
+    // 256 GiB default -> 4M rows/table = 3,200 MiB.
+    var r_256_def = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false }, m_256);
+    defer r_256_def.deinit(a);
+    try testing.expectEqual(@as(u64, 3200 * MiB), r_256_def.weights_extra_bytes);
+
+    // 256 GiB with --memory-budget-gb 32 -> tight budget disables RowCache (0 B, matching runtime).
+    var r_256_32 = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 320, .vision_flag = false, .mtp_flag = false }, m_256);
+    defer r_256_32.deinit(a);
+    try testing.expectEqual(@as(u64, 0), r_256_32.weights_extra_bytes);
+
+    // 128 GiB default -> 2M rows/table = 1,600 MiB.
+    var r_128_def = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false }, m_128);
+    defer r_128_def.deinit(a);
+    try testing.expectEqual(@as(u64, 1600 * MiB), r_128_def.weights_extra_bytes);
+
+    // 128 GiB with --memory-budget-gb 108 -> caps into 48..128 GiB tier (1M rows/table = 800 MiB, matching runtime).
+    var r_128_108 = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 1080, .vision_flag = false, .mtp_flag = false }, m_128);
+    defer r_128_108.deinit(a);
+    try testing.expectEqual(@as(u64, 800 * MiB), r_128_108.weights_extra_bytes);
+}

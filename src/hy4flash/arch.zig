@@ -55,6 +55,11 @@ pub const ubench = @import("ubench.zig");
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model_weights.zig").ResidentSplit {
     return try load.streamedSplit(io, allocator, model_dir, config);
 }
+
+/// Host-resident bytes held beside the trunk weights: Hy4's headroom-gated Engram `RowCache`s (`hy4_weights.initEngram`).
+pub fn residentExtra(config: *const Config) u64 {
+    return bill.engramCacheBytes(config);
+}
 /// Every Hy4-Flash load runs on Sushi Cooler: there is no MLX arm to opt out to.
 pub const cooler: arch_config.Cooler = .{ .opt_out = null };
 /// What the shared Sushi Cooler contract suite asks of this arch (`src/cooler_contract_test.zig`).
@@ -126,7 +131,13 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         if (quant.expert) |dec| try kernels.prepareGemmNax(dec, if (config.expert_tile_order == .pair_major) .tile_major else .pack, model_stream);
         if (quant.trunk) |dec| try kernels.prepareGemmNax(dec, .pack, model_stream);
     }
-    st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{ .experts = shell.expert_stream, .dir = dir, .quant = quant, .served = true });
+    st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{
+        .experts = shell.expert_stream,
+        .dir = dir,
+        .quant = quant,
+        .served = true,
+        .engram_cache_rows = config_file.engramCacheRowsCap(bill.engramCacheRamBytes(&config)),
+    });
     // A conversation's state stays live between its turns, one seat for each request the load runs at once.
     try st.model.?.setSeats(config.max_concurrent);
     // DFly2, when the load keeps it: the shared drafter rounds over the model's own state (`hy4_drafter`).

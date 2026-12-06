@@ -1453,6 +1453,7 @@ pub fn compute(
     const planning_ceiling = ceiling.planning();
 
     const given_mem_budget = streaming_budget.memoryBudgetTenthsToBytes(opts.memory_budget_tenths);
+    if (opts.memory_budget_tenths > 0) config.expert_memory_budget_tenths = opts.memory_budget_tenths;
     const effective_budget: u64 = if (given_mem_budget > 0)
         @min(planning_ceiling, given_mem_budget)
     else
