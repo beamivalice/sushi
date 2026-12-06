@@ -624,6 +624,7 @@ pub fn validateAndFinalize(
             log.err("--prefill-decode-share: expected a number from 0 to 0.9; got '{s}'\n", .{text});
             std.process.exit(1);
         };
+        scheduler_mod.prefill_decode_share_explicit = true;
         log.info("[prefill] decode share: configured={d}, effective={d} (--prefill-decode-share)\n", .{
             scheduler_mod.prefill_decode_share, scheduler_mod.prefillDecodeShare(),
         });

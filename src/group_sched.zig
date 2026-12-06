@@ -863,6 +863,26 @@ pub const FinalizeWidthsDecision = union(enum) {
     },
 };
 
+/// Whether a plain 1-row slot in a grouped verify tick can safely fuse its sampling into
+/// `evalGroupVerdictsWithPlain` (inside the same `beginSample` + single `mlx_eval` scope):
+/// requires an active generator, no grammar constraint or logprob request, and (on Cooler planned
+/// narrow arenas) no active history penalties outside `sample_arena.recordGroupedVerdicts`'s envelope.
+pub fn canFusePlainSlot(slot: *const Slot, planned: bool) bool {
+    const gen = if (slot.legacy_gen) |*g| g else return false;
+    if (gen.sampling.constraint != null or slot.top_logprobs != null) return false;
+    if (planned and sampler.penaltyActive(gen.sampling) and gen.generated_ids.items.len > 0) return false;
+    return true;
+}
+
+/// Whether fusing `total_slots` verifying + plain slots into one `beginSample` narrow execution stays
+/// within `sample_arena.recordGroupedVerdicts`'s probed simultaneous-slot envelope (`cap >= 4` and
+/// `total_slots <= cap / 2` on planned loads; always allowed on unplanned loads up to `max_rows`).
+pub fn plainFusionAllowed(planned: bool, cap: usize, total_slots: usize) bool {
+    if (total_slots == 0 or total_slots > max_rows) return false;
+    if (!planned) return true;
+    return cap >= 4 and total_slots <= cap / 2;
+}
+
 /// Comptime-parameterized grouped-speculation runtime shared across block-drafter architectures.
 ///
 /// Required `Traits` declarations:
@@ -896,27 +916,69 @@ pub fn Runtime(comptime Traits: type) type {
             verdicts_out: []Traits.Rounds.Verdict,
             accepteds_out: ?[]usize,
         ) !void {
+            return evalGroupVerdictsWithPlain(
+                xfm,
+                batch,
+                verify_slot_idx,
+                verify_logits,
+                verify_ids,
+                &.{},
+                &.{},
+                planned,
+                verdicts_out,
+                accepteds_out,
+                &.{},
+            );
+        }
+
+        /// Encodes all verifying slots' verdicts AND any fused 1-row plain slots' draws lazily inside at
+        /// most ONE `arch_cooler.beginSample` scope, waits ONCE via `mlx_eval` (eliminating the 3rd GPU
+        /// sync behind `finishGroupVerify` on mixed ticks), reads all verdicts and plain token IDs, frees
+        /// every lazy GPU handle before `run.end()`, and aborts `run` cleanly on any error.
+        pub fn evalGroupVerdictsWithPlain(
+            xfm: *Trunk,
+            batch: []const *Slot,
+            verify_slot_idx: []const usize,
+            verify_logits: []const mlx.mlx_array,
+            verify_ids: []const []const u32,
+            plain_slot_idx: []const usize,
+            plain_logits: []const mlx.mlx_array,
+            planned: bool,
+            verdicts_out: []Traits.Rounds.Verdict,
+            accepteds_out: ?[]usize,
+            plain_tokens_out: []i32,
+        ) !void {
             const n_verifying = verify_slot_idx.len;
-            if (n_verifying == 0) return;
-            if (n_verifying > max_rows or verify_logits.len < n_verifying or verify_ids.len < n_verifying or verdicts_out.len < n_verifying) {
+            const n_plain = plain_slot_idx.len;
+            if (n_verifying == 0 and n_plain == 0) return;
+            if (n_verifying + n_plain > max_rows or
+                verify_logits.len < n_verifying or verify_ids.len < n_verifying or verdicts_out.len < n_verifying or
+                plain_logits.len < n_plain or plain_tokens_out.len < n_plain)
+            {
                 return Traits.RowsWidthErr;
             }
             if (accepteds_out) |acc| if (acc.len < n_verifying) return Traits.RowsWidthErr;
 
             const run: arch_cooler.Sample = if (planned) blk: {
-                var verifying_rows: usize = 0;
+                var total_sample_rows: usize = 0;
                 var any_sampled = false;
                 var any_suppress = false;
                 for (verify_slot_idx, 0..) |si, vi| {
                     if (verify_ids[vi].len == 0) return Traits.RowsWidthErr;
-                    const gen = &batch[si].legacy_gen.?;
-                    verifying_rows += verify_ids[vi].len;
+                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                    total_sample_rows += verify_ids[vi].len;
+                    if (!sampler.isGreedyTemperature(gen.sampling.temperature)) any_sampled = true;
+                    if (gen.sampling.suppress_mask != null) any_suppress = true;
+                }
+                for (plain_slot_idx) |si| {
+                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                    total_sample_rows += 1;
                     if (!sampler.isGreedyTemperature(gen.sampling.temperature)) any_sampled = true;
                     if (gen.sampling.suppress_mask != null) any_suppress = true;
                 }
                 break :blk try arch_cooler.beginSample(xfm, .{
                     .entry = .verdict,
-                    .rows = @intCast(verifying_rows),
+                    .rows = @intCast(total_sample_rows),
                     .suppress = any_suppress,
                     .greedy = !any_sampled,
                 });
@@ -927,20 +989,41 @@ pub fn Runtime(comptime Traits: type) type {
                 var lvs: [max_rows]Traits.Rounds.LazyVerdict = @splat(.{});
                 var lv_made: usize = 0;
                 defer for (lvs[0..lv_made]) |*lv| lv.deinit();
+                var plain_lazies: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
+                var plain_made: usize = 0;
+                defer for (plain_lazies[0..plain_made]) |a| if (a.ctx != null) {
+                    _ = mlx.mlx_array_free(a);
+                };
                 var lazy_arrs: [max_rows]mlx.mlx_array = undefined;
+                var n_eval: usize = 0;
                 for (verify_slot_idx, 0..) |si, vi| {
                     if (verify_ids[vi].len == 0) return Traits.RowsWidthErr;
-                    const gen = &batch[si].legacy_gen.?;
+                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
                     lvs[vi] = try Traits.Rounds.verdictBegin(Traits.Rounds.verdictInFor(gen, verify_logits[vi], verify_ids[vi], null));
                     lv_made = vi + 1;
-                    lazy_arrs[vi] = lvs[vi].lazy();
+                    lazy_arrs[n_eval] = lvs[vi].lazy();
+                    n_eval += 1;
                 }
-                const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_verifying);
+                const plain_s = if (planned) Traits.verdictStream(xfm, xfm.outStream()) else Traits.verdictStream(xfm, xfm.s);
+                for (plain_slot_idx, 0..) |si, pi| {
+                    const gen = if (batch[si].legacy_gen) |*g| g else return Traits.NoGeneratorErr;
+                    const step = gen.stepFor(plain_logits[pi]);
+                    plain_lazies[pi] = try sampler.sampleStep(std.heap.page_allocator, step, plain_s);
+                    plain_made = pi + 1;
+                    lazy_arrs[n_eval] = plain_lazies[pi];
+                    n_eval += 1;
+                }
+                const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_eval);
                 defer _ = mlx.mlx_vector_array_free(eval_vec);
                 try mlx.check(mlx.mlx_eval(eval_vec));
                 for (0..n_verifying) |vi| {
                     verdicts_out[vi] = try lvs[vi].read(verify_ids[vi][1..]);
                     if (accepteds_out) |acc| acc[vi] = verdicts_out[vi].accepted;
+                }
+                for (0..n_plain) |pi| {
+                    var tok: i32 = 0;
+                    try mlx.check(mlx.mlx_array_item_int32(&tok, plain_lazies[pi]));
+                    plain_tokens_out[pi] = tok;
                 }
             }
             if (!run_done) {
@@ -1306,10 +1389,42 @@ pub fn Runtime(comptime Traits: type) type {
             );
             defer _ = mlx.mlx_array_free(fwd_anchor);
 
-            // If confidence pruning kept every slot at 1 row, evaluate once (for gate accounting) and return plain views.
+            // If confidence pruning kept every slot at 1 row, fuse plain sampling into one eval when allowed
+            // (eliminating the second GPU wait in `decode_tick`), else evaluate once and return plain views.
+            const planned = Traits.samplePlanned(m, &draft_scope);
             if (n_verifying_pre == 0) {
-                const eval_target = if (fwd_anchor.ctx != null) fwd_anchor else views[0];
-                try mlx.check(mlx.mlx_array_eval(eval_target));
+                var plain_slot_idx: [max_rows]usize = undefined;
+                var plain_logits: [max_rows]mlx.mlx_array = undefined;
+                var can_fuse_all = plainFusionAllowed(planned, cap, n);
+                if (can_fuse_all) {
+                    for (batch.*, 0..) |slot, i| {
+                        if (!canFusePlainSlot(slot, planned)) {
+                            can_fuse_all = false;
+                            break;
+                        }
+                        plain_slot_idx[i] = i;
+                        plain_logits[i] = views[i];
+                    }
+                }
+                var plain_tokens: [max_rows]i32 = undefined;
+                if (can_fuse_all) {
+                    try evalGroupVerdictsWithPlain(
+                        xfm,
+                        batch.*,
+                        &.{},
+                        &.{},
+                        &.{},
+                        plain_slot_idx[0..n],
+                        plain_logits[0..n],
+                        planned,
+                        &.{},
+                        null,
+                        plain_tokens[0..n],
+                    );
+                } else {
+                    const eval_target = if (fwd_anchor.ctx != null) fwd_anchor else views[0];
+                    try mlx.check(mlx.mlx_array_eval(eval_target));
+                }
                 const verify_ns = verify_timer.read();
                 const out = try allocator.alloc(mlx.mlx_array, n);
                 if (comptime !builtin.is_test) {
@@ -1318,6 +1433,7 @@ pub fn Runtime(comptime Traits: type) type {
                 }
                 for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, i| {
                     ctx.cache.step = Traits.requestPos(req).?;
+                    if (can_fuse_all) slot.setFusedSample(plain_tokens[i]);
                     out[i] = views[i];
                     views[i] = mlx.mlx_array_new();
                     if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
@@ -1332,7 +1448,8 @@ pub fn Runtime(comptime Traits: type) type {
                 return out;
             }
 
-            // Phase 1: evaluate ALL verifying slots' verdicts in one GPU wait before any state cutback.
+            // Phase 1: evaluate ALL verifying slots' verdicts AND any fusable plain slots' 1-row draws
+            // in one GPU wait before any state cutback or async `finishGroupVerify` work queues.
             var verify_slot_idx: [max_rows]usize = undefined;
             var verify_reqs: [max_rows]Traits.Request = undefined;
             var verify_ctxs: [max_rows]*ForwardCtx = undefined;
@@ -1345,9 +1462,22 @@ pub fn Runtime(comptime Traits: type) type {
             var verify_ids: [max_rows][]const u32 = undefined;
             var n_verifying: usize = 0;
 
+            var plain_slot_idx: [max_rows]usize = undefined;
+            var plain_logits: [max_rows]mlx.mlx_array = undefined;
+            var slot_plain_idx: [max_rows]?usize = @splat(null);
+            var n_plain_cand: usize = 0;
+
             for (batch.*, 0..) |slot, orig| {
                 const w = final_rows[orig];
-                if (w < 2) continue;
+                if (w < 2) {
+                    if (canFusePlainSlot(slot, planned)) {
+                        slot_plain_idx[orig] = n_plain_cand;
+                        plain_slot_idx[n_plain_cand] = orig;
+                        plain_logits[n_plain_cand] = views[orig];
+                        n_plain_cand += 1;
+                    }
+                    continue;
+                }
                 const gen = if (slot.legacy_gen) |*g| g else return Traits.NoGeneratorErr;
                 const cut = Traits.Rounds.roundRows(gen, seg_ids[orig], w);
                 if (cut < w) {
@@ -1366,17 +1496,27 @@ pub fn Runtime(comptime Traits: type) type {
                 n_verifying += 1;
             }
 
+            const n_plain_fused: usize = if (n_plain_cand > 0 and plainFusionAllowed(planned, cap, n_verifying + n_plain_cand))
+                n_plain_cand
+            else
+                0;
+            if (n_plain_fused == 0) @memset(slot_plain_idx[0..n], null);
+
             var verdicts: [max_rows]Traits.Rounds.Verdict = undefined;
             var accepteds: [max_rows]usize = undefined;
-            try evalGroupVerdicts(
+            var plain_tokens: [max_rows]i32 = undefined;
+            try evalGroupVerdictsWithPlain(
                 xfm,
                 batch.*,
                 verify_slot_idx[0..n_verifying],
                 verify_logits[0..n_verifying],
                 verify_ids[0..n_verifying],
-                Traits.samplePlanned(m, &draft_scope),
+                plain_slot_idx[0..n_plain_fused],
+                plain_logits[0..n_plain_fused],
+                planned,
                 verdicts[0..n_verifying],
                 accepteds[0..n_verifying],
+                plain_tokens[0..n_plain_fused],
             );
             const verify_eval_ns = verify_timer.read();
 
@@ -1458,6 +1598,7 @@ pub fn Runtime(comptime Traits: type) type {
                             Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[orig], prob_slices[orig]);
                         };
                     }
+                    if (slot_plain_idx[orig]) |pi| slot.setFusedSample(plain_tokens[pi]);
                     out[kept] = views[orig];
                     views[orig] = mlx.mlx_array_new();
                     batch.*[kept] = slot;
@@ -1468,8 +1609,9 @@ pub fn Runtime(comptime Traits: type) type {
             if (comptime !builtin.is_test) {
                 const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_eval_ns)) / 1e6;
                 const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_ns -| verify_eval_ns)) / 1e6);
+                const unfused_plain_n = kept - n_plain_fused;
                 if (comptime Traits.deferred_tick_obs) {
-                    if (kept == 0) {
+                    if (unfused_plain_n == 0) {
                         gs.observeVerify(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, post_epoch_moved);
                     } else {
                         gs.pending_tick_obs = .{ .verify = .{
@@ -1791,4 +1933,207 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
     const dec_plain = finalizeTemplateWidths(&gs, 2, false, true, &tpls, &.{ 1, 1 }, &.{ 4, 4 }, &probs, &.{ 1, 1 }, &perm2, &final2, null);
     try testing.expect(dec_plain == .plain_fallback);
     try testing.expect(!dec_plain.plain_fallback.template_cap_blocked);
+}
+
+test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-count and constraint/penalty gates" {
+    const decode_constraints = @import("text/decode_constraints.zig");
+    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    try testing.expect(!canFusePlainSlot(&slot, false));
+    try testing.expect(!canFusePlainSlot(&slot, true));
+
+    var gen: Generator = undefined;
+    gen.sampling = .{ .temperature = 0.6, .top_p = 1.0, .seed = null };
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    slot.legacy_gen = gen;
+
+    try testing.expect(canFusePlainSlot(&slot, false));
+    try testing.expect(canFusePlainSlot(&slot, true));
+
+    // Seeded and greedy slots are both fusable.
+    slot.legacy_gen.?.sampling = .{ .temperature = 0.7, .top_p = 0.9, .seed = 123 };
+    try testing.expect(canFusePlainSlot(&slot, true));
+    slot.legacy_gen.?.sampling = .{ .temperature = 0.0 };
+    try testing.expect(canFusePlainSlot(&slot, true));
+
+    // top_logprobs and grammar constraints disqualify fusion.
+    slot.top_logprobs = 5;
+    try testing.expect(!canFusePlainSlot(&slot, false));
+    try testing.expect(!canFusePlainSlot(&slot, true));
+    slot.top_logprobs = null;
+    var dummy_constraint: decode_constraints.Constraint = undefined;
+    slot.legacy_gen.?.sampling.constraint = &dummy_constraint;
+    try testing.expect(!canFusePlainSlot(&slot, false));
+    try testing.expect(!canFusePlainSlot(&slot, true));
+    slot.legacy_gen.?.sampling.constraint = null;
+
+    // Active penalty with generated history stays fusable when unplanned, disqualified on planned narrow arena.
+    slot.legacy_gen.?.sampling = .{ .temperature = 0.7, .repeat_penalty = 1.1 };
+    try testing.expect(canFusePlainSlot(&slot, true)); // empty history still OK
+    try slot.legacy_gen.?.generated_ids.append(testing.allocator, 42);
+    try testing.expect(canFusePlainSlot(&slot, false));
+    try testing.expect(!canFusePlainSlot(&slot, true));
+
+    // plainFusionAllowed enforces cap >= 4 and total_slots <= cap / 2 when planned.
+    try testing.expect(!plainFusionAllowed(true, 32, 0));
+    try testing.expect(!plainFusionAllowed(false, 32, 0));
+    try testing.expect(!plainFusionAllowed(false, 32, max_rows + 1));
+    try testing.expect(plainFusionAllowed(true, 32, 8));
+    try testing.expect(plainFusionAllowed(true, 16, 8));
+    try testing.expect(plainFusionAllowed(true, 4, 2));
+    try testing.expect(!plainFusionAllowed(true, 4, 3));
+    try testing.expect(!plainFusionAllowed(true, 2, 1));
+    try testing.expect(plainFusionAllowed(false, 4, 3));
+}
+
+test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greedy/seeded plain slots with bit-exact parity" {
+    const drafter_round = @import("drafter_round.zig");
+    const testTrunk = @import("test_support.zig").testTrunk;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const StubHooks = struct {
+        pub fn verdictStream(_: *Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, st: mlx.mlx_stream) !mlx.mlx_array {
+            const probs = try sampler.probsAllPositions(logits, sampling, st);
+            defer _ = mlx.mlx_array_free(probs);
+            const rows2d = try @import("spec_types.zig").verifyRows2d(probs, @intCast(rows - 1), st);
+            defer _ = mlx.mlx_array_free(rows2d);
+            const vocab = mlx.getShape(rows2d)[1];
+            var draws: [8]mlx.mlx_array = undefined;
+            var made: usize = 0;
+            defer for (draws[0..made]) |d| {
+                _ = mlx.mlx_array_free(d);
+            };
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            for (0..rows) |j| {
+                var row = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(row);
+                const at: c_int = @intCast(j);
+                try mlx.check(mlx.mlx_slice(&row, rows2d, &.{ at, 0 }, 2, &.{ at + 1, vocab }, 2, &.{ 1, 1 }, 2, st));
+                var keyed = sampling;
+                keyed.draw +%= j;
+                draws[made] = try sampler.sampleFromProbsLazy(row, keyed, st);
+                made += 1;
+                _ = mlx.mlx_vector_array_append_value(vec, draws[j]);
+            }
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, st));
+            return out;
+        }
+    };
+    const StubTraits = struct {
+        pub const Rounds = drafter_round.Rounds(StubHooks);
+        pub const RowsWidthErr = error.TestRowsWidth;
+        pub const NoGeneratorErr = error.TestNoGen;
+        pub fn verdictStream(_: *Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+    };
+    const Rt = Runtime(StubTraits);
+
+    var xfm = testTrunk("deepseek_v41");
+    xfm.s = s;
+
+    const vocab: usize = 16;
+    const v0_ids = [_]u32{ 1, 2, 3 };
+    const v1_ids = [_]u32{ 4, 5 };
+
+    // Build logits for 2 verifying slots (0: greedy 3 rows, 1: seeded 2 rows) and 2 plain slots (2: greedy 1 row, 3: seeded 1 row).
+    var logits: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (&logits) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    {
+        var d0: [3 * 16]f32 = @splat(-5.0);
+        d0[0 * vocab + 2] = 10.0;
+        d0[1 * vocab + 3] = 10.0;
+        d0[2 * vocab + 11] = 10.0;
+        const sh0 = [_]c_int{ 1, 3, @intCast(vocab) };
+        logits[0] = mlx.mlx_array_new_data(&d0, &sh0, 3, .float32);
+
+        var d1: [2 * 16]f32 = @splat(0.1);
+        d1[0 * vocab + 5] = 2.5;
+        d1[1 * vocab + 9] = 1.8;
+        const sh1 = [_]c_int{ 1, 2, @intCast(vocab) };
+        logits[1] = mlx.mlx_array_new_data(&d1, &sh1, 3, .float32);
+
+        var d2: [16]f32 = @splat(-4.0);
+        d2[13] = 9.0;
+        const sh2 = [_]c_int{ 1, 1, @intCast(vocab) };
+        logits[2] = mlx.mlx_array_new_data(&d2, &sh2, 3, .float32);
+
+        var d3: [16]f32 = @splat(0.2);
+        d3[6] = 1.4;
+        d3[7] = 1.5;
+        d3[8] = 1.3;
+        const sh3 = [_]c_int{ 1, 1, @intCast(vocab) };
+        logits[3] = mlx.mlx_array_new_data(&d3, &sh3, 3, .float32);
+    }
+
+    var slots: [4]Slot = undefined;
+    for (&slots, 0..) |*sl, si| {
+        sl.* = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+        var g: Generator = undefined;
+        g.xfm = &xfm;
+        g.generated_ids = .empty;
+        g.sampling = switch (si) {
+            0 => .{ .temperature = 0.0, .draw_root = 10 },
+            1 => .{ .temperature = 0.8, .top_p = 0.9, .seed = 77, .draw_root = 20, .draw = 3 },
+            2 => .{ .temperature = 0.0, .draw_root = 30 },
+            else => .{ .temperature = 0.7, .top_p = 0.95, .top_k = 8, .seed = 99, .draw_root = 40, .draw = 5 },
+        };
+        sl.legacy_gen = g;
+    }
+    const batch = [_]*Slot{ &slots[0], &slots[1], &slots[2], &slots[3] };
+
+    // Reference solo verdicts and solo plain sampleStep draws.
+    const want_v0 = try StubTraits.Rounds.verdictOf(StubTraits.Rounds.verdictInFor(&slots[0].legacy_gen.?, logits[0], &v0_ids, null));
+    const want_v1 = try StubTraits.Rounds.verdictOf(StubTraits.Rounds.verdictInFor(&slots[1].legacy_gen.?, logits[1], &v1_ids, null));
+    var want_plain: [2]i32 = undefined;
+    for ([_]usize{ 2, 3 }, 0..) |si, pi| {
+        const lazy = try sampler.sampleStep(testing.allocator, slots[si].legacy_gen.?.stepFor(logits[si]), s);
+        defer _ = mlx.mlx_array_free(lazy);
+        try mlx.check(mlx.mlx_array_eval(lazy));
+        try mlx.check(mlx.mlx_array_item_int32(&want_plain[pi], lazy));
+    }
+
+    // Fused single-eval execution for mixed verify + plain slots.
+    var got_verdicts: [2]StubTraits.Rounds.Verdict = undefined;
+    var got_accepteds: [2]usize = undefined;
+    var got_plain: [2]i32 = undefined;
+    try Rt.evalGroupVerdictsWithPlain(
+        &xfm,
+        &batch,
+        &.{ 0, 1 },
+        &.{ logits[0], logits[1] },
+        &.{ &v0_ids, &v1_ids },
+        &.{ 2, 3 },
+        &.{ logits[2], logits[3] },
+        false,
+        &got_verdicts,
+        &got_accepteds,
+        &got_plain,
+    );
+    try testing.expectEqual(want_v0, got_verdicts[0]);
+    try testing.expectEqual(want_v1, got_verdicts[1]);
+    try testing.expectEqual(@as(usize, want_v0.accepted), got_accepteds[0]);
+    try testing.expectEqual(@as(usize, want_v1.accepted), got_accepteds[1]);
+    try testing.expectEqual(want_plain[0], got_plain[0]);
+    try testing.expectEqual(want_plain[1], got_plain[1]);
+    try testing.expectEqual(@as(i32, 13), got_plain[0]);
+
+    // Plain-only fused execution (n_verifying == 0) matches solo draws identically.
+    var plain_only: [2]i32 = undefined;
+    try Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{}, &.{}, &.{}, &.{ 2, 3 }, &.{ logits[2], logits[3] }, false, &.{}, null, &plain_only);
+    try testing.expectEqualSlices(i32, &want_plain, &plain_only);
+
+    // Bounds & missing-generator error paths reject cleanly.
+    try testing.expectError(error.TestRowsWidth, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &.{}));
+    slots[2].legacy_gen = null;
+    try testing.expectError(error.TestNoGen, Rt.evalGroupVerdictsWithPlain(&xfm, &batch, &.{0}, &.{logits[0]}, &.{&v0_ids}, &.{2}, &.{logits[2]}, false, &got_verdicts, null, &got_plain));
 }
