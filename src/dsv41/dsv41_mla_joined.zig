@@ -340,6 +340,7 @@ pub fn kvRowRingBatchInPlace(
     targets: []const RingTarget,
 ) !bool {
     if (!mlx.engine.isStream(sc.s)) return false;
+    if (kv.ctx == null or w.ctx == null or freqs.ctx == null or pos.ctx == null) return false;
     if (targets.len < 2) return false;
     const kv_sh = mlx.getShape(kv);
     const pos_sh = mlx.getShape(pos);
@@ -446,6 +447,85 @@ pub fn kvRowRingBatchInPlace(
         seg0 += b;
     }
     return true;
+}
+
+/// Geometry and dtype specification for prewarming every `dsv41_mla_joined` Metal PSO before `core.seal()`.
+pub const WarmSpec = struct {
+    heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    o_groups: usize,
+    act: mlx.mlx_dtype,
+    sink_dt: mlx.mlx_dtype,
+    qat_on: bool,
+    attn_nax: bool,
+};
+
+/// Precompiles the joined MLA span & batched-ring Metal pipelines for `spec` before `core.seal()`:
+/// - single-split (`splits == 1`: `dsv41_attn_dec_nax_span` or `dsv41_attn_decode_span`),
+/// - split-K (`splits == 2`: `dsv41_attn_split[_nax]` + `dsv41_attn_merge_span`), and
+/// - `dsv41_kv_row_ring_ip_batch`.
+/// Covers `--no-dspark`, `p.joined == 2`, off-plan wide runs, `--loop` short windows, and `--adaptive-tp` `o_groups`.
+pub fn warmSpanPipelines(gpa: std.mem.Allocator, s: mlx.mlx_stream, spec: WarmSpec) !void {
+    if (!mlx.engine.isStream(s)) return;
+    const H = spec.heads;
+    const D = spec.head_dim;
+    const rd = spec.rope_dim;
+    if (H == 0 or rd == 0 or !kernels.attnDecodeFits(D) or rd > D or rd % 2 != 0) return;
+    if (spec.act != .bfloat16 and spec.act != .float32) return;
+    if (spec.sink_dt != .bfloat16 and spec.sink_dt != .float32) return;
+
+    var sc = Scope.plain(gpa, s);
+    defer sc.deinit();
+
+    const og: usize = if (spec.o_groups > 0 and H % spec.o_groups == 0) spec.o_groups else 0;
+    const L: usize = 2;
+    const cap: usize = 4;
+    const q = try sc.zeros(&.{ ci(L), ci(H), ci(D) }, spec.act);
+    const ring = try sc.zeros(&.{ ci(cap), ci(D) }, spec.act);
+    const sink = try sc.zeros(&.{ 1, ci(H), 1 }, spec.sink_dt);
+    const freqs = if (rd > 0) try sc.zeros(&.{ci(rd / 2)}, .float32) else sc_mod.none;
+
+    const base_args: kernels.DecodeArgs = .{
+        .q = q,
+        .ring = ring,
+        .sink = sink,
+        .p0 = 0,
+        .window = 2,
+        .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D))),
+        .freqs = freqs,
+        .rd = rd,
+        .qat_fp8 = spec.qat_on,
+        .out_dt = spec.act,
+        .groups = og,
+        .nax = spec.attn_nax,
+    };
+
+    const dst: SpanDst = .{ .into = sc_mod.none, .first = 0, .rows = L };
+    const o1 = try attnDecodeSpanSplit(&sc, base_args, 1, dst);
+    const o2 = try attnDecodeSpanSplit(&sc, base_args, 2, dst);
+    var ev: [4]A = .{ o1, o2, sc_mod.none, sc_mod.none };
+    var n_ev: usize = 2;
+
+    if (kernels.kvRowFits(D) and D % 8 == 0) {
+        const kv = try sc.zeros(&.{ ci(L), ci(D) }, spec.act);
+        const w = try sc.zeros(&.{ci(D)}, spec.act);
+        const pos = try sc.ints(&.{ 0, 0 }, &.{ci(L)});
+        const r0 = try sc.zeros(&.{ ci(cap), ci(D) }, spec.act);
+        const r1 = try sc.zeros(&.{ ci(cap), ci(D) }, spec.act);
+        const fr_kv = if (rd > 0) freqs else try sc.zeros(&.{1}, .float32);
+        const targets = [_]RingTarget{
+            .{ .ring = r0, .cap = cap, .row = 0, .rows = 1 },
+            .{ .ring = r1, .cap = cap, .row = 1, .rows = 1 },
+        };
+        if (try kvRowRingBatchInPlace(&sc, kv, w, fr_kv, pos, rd, 1e-6, spec.qat_on, &targets)) {
+            ev[n_ev] = r0;
+            n_ev += 1;
+            ev[n_ev] = r1;
+            n_ev += 1;
+        }
+    }
+    try sc_mod.evalAll(ev[0..n_ev]);
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────
@@ -764,4 +844,67 @@ test "dsv41_mla_joined: denseF32x stays width-exact up to L=32 (JOINED_NARROW_RO
             try testing.expectEqualSlices(f32, solo_f, batch_f[r * N ..][0..N]);
         }
     }
+}
+
+test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merge, and batched KV ring PSOs" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+
+    const spec: WarmSpec = .{
+        .heads = 32,
+        .head_dim = 256,
+        .rope_dim = 64,
+        .o_groups = 4,
+        .act = .bfloat16,
+        .sink_dt = .float32,
+        .qat_on = true,
+        .attn_nax = nax_gate.verifyQmmNaxAvailable(),
+    };
+    try warmSpanPipelines(testing.allocator, s, spec);
+    const after_warm = core.pipelines;
+
+    // A second warm and direct launches across splits=1, splits=2, and n=3 batched ring write must compile 0 new PSOs.
+    try warmSpanPipelines(testing.allocator, s, spec);
+    try testing.expectEqual(after_warm, core.pipelines);
+
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const q = try sc.zeros(&.{ 3, 32, 256 }, .bfloat16);
+    const ring = try sc.zeros(&.{ 16, 256 }, .bfloat16);
+    const sink = try sc.zeros(&.{ 1, 32, 1 }, .float32);
+    const freqs = try sc.zeros(&.{32}, .float32);
+    const args: kernels.DecodeArgs = .{
+        .q = q,
+        .ring = ring,
+        .sink = sink,
+        .p0 = 0,
+        .window = 4,
+        .scale = 1.0 / 16.0,
+        .freqs = freqs,
+        .rd = 64,
+        .qat_fp8 = true,
+        .out_dt = .bfloat16,
+        .groups = 4,
+        .nax = spec.attn_nax,
+    };
+    const o1 = try attnDecodeSpanSplit(&sc, args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
+    const o2 = try attnDecodeSpanSplit(&sc, args, 2, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
+    const kv = try sc.zeros(&.{ 3, 256 }, .bfloat16);
+    const w = try sc.zeros(&.{256}, .bfloat16);
+    const pos = try sc.ints(&.{ 0, 1, 2 }, &.{3});
+    const r0 = try sc.zeros(&.{ 8, 256 }, .bfloat16);
+    const r1 = try sc.zeros(&.{ 8, 256 }, .bfloat16);
+    const r2 = try sc.zeros(&.{ 8, 256 }, .bfloat16);
+    const targets = [_]RingTarget{
+        .{ .ring = r0, .cap = 8, .row = 0, .rows = 1 },
+        .{ .ring = r1, .cap = 8, .row = 1, .rows = 1 },
+        .{ .ring = r2, .cap = 8, .row = 2, .rows = 1 },
+    };
+    try testing.expect(try kvRowRingBatchInPlace(&sc, kv, w, freqs, pos, 64, 1e-6, true, &targets));
+    try sc_mod.evalAll(&.{ o1, o2, r0, r1, r2 });
+    try testing.expectEqual(after_warm, core.pipelines);
 }

@@ -298,6 +298,18 @@ pub fn prewarmAdaptivePsos(m: *model.Model) !void {
     for (0..modes.views.len) |slot| {
         try switchTo(m, modes, slot);
         try h.resident_views.?.warm(h.ctx, m);
+        if (m.fused and m.cfg.layers > 0) {
+            try @import("dsv41_mla_joined.zig").warmSpanPipelines(m.gpa, m.s, .{
+                .heads = m.cfg.heads,
+                .head_dim = m.cfg.head_dim,
+                .rope_dim = m.cfg.rope_dim,
+                .o_groups = m.cfg.o_groups,
+                .act = m.act,
+                .sink_dt = mlx.mlx_array_dtype(m.layers[0].sink),
+                .qat_on = m.qat_on,
+                .attn_nax = m.attn_nax,
+            });
+        }
         var seen: std.AutoHashMapUnmanaged(struct { dec: exl3.format.Decode, dims: [4]c_int, ot: usize, lo: c_int, grouped: bool, in_dt: mlx.mlx_dtype }, void) = .empty;
         defer seen.deinit(m.gpa);
         for (m.layers[0..m.cfg.layers]) |ly| {
