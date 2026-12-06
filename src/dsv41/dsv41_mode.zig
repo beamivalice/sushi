@@ -282,6 +282,12 @@ fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_
         try sc.zeros(&.{ rows, shape[1] * 16 }, in_dt);
     const output = if (grouped) try q.applyGrouped(&sc, input) else try q.apply(&sc, input);
     try mlx.check(mlx.mlx_array_eval(output));
+    if (grouped and rows > 1) {
+        if (try exl3.linear.linearGroupedRows(sc.s, input, q.p, q.dec, .{ .rows = sc.rows })) |rm| {
+            defer _ = mlx.mlx_array_free(rm);
+            try mlx.check(mlx.mlx_array_eval(rm));
+        }
+    }
 }
 
 pub fn prewarmAdaptivePsos(m: *model.Model) !void {
