@@ -2119,20 +2119,21 @@ fn strftimeNow(r: *Renderer, fmt: []const u8) Failure![]const u8 {
         const ok = if (builtin.os.tag == .windows) c_time._localtime64_s(&tm, &now) == 0 else c_time.localtime_r(&now, &tm) != null;
         if (!ok) return r.fail("strftime_now: the local time is unknown", .{});
     }
-    const fmt_z = try r.arena.dupeSentinel(u8, fmt, 0);
-    const max_buf: usize = r.limits.max_string +| 1;
-    // C's 0 means "did not fit" and also "the time formats to nothing" (`%p` where the locale has no AM/PM).
-    // CPython tells them apart the same way: a buffer of 256 bytes per format byte that still yields 0 is ''.
-    const python_cap = 256 *| fmt.len;
+    // Prepend a 1-byte sentinel so C's strftime returns >= 1 for valid 0-byte output
+    // (e.g. `%p` in locales without AM/PM), distinguishing `""` from buffer-too-small (`n == 0`).
+    const fmt_z = try r.arena.allocSentinel(u8, fmt.len + 1, 0);
+    fmt_z[0] = ' ';
+    @memcpy(fmt_z[1..], fmt);
+    const max_buf: usize = r.limits.max_string +| 2;
     var size: usize = @min(1024, max_buf);
     while (true) {
         const buf = try r.arena.alloc(u8, size);
         const n = c_time.strftime(buf.ptr, buf.len, fmt_z.ptr, &tm);
         if (n > 0) {
-            try r.charge(n);
-            return buf[0..n];
+            const out_len = n - 1;
+            try r.charge(out_len);
+            return buf[1..n];
         }
-        if (size >= python_cap) return "";
         if (size >= max_buf) break;
         size = @min(size *| 2, max_buf);
     }
@@ -2370,4 +2371,45 @@ test "dict(), *args, **kwargs, is le, dictsort, and pinned UTC strftime_now" {
         .now_unix = 1768478400,
     }, &diag);
     try testing.expectEqualStrings("2026-01-15 12:00:00", pinned);
+}
+
+test "strftime_now: accepts valid 0-byte locale output below 256*fmt.len and rejects genuine limit overflow" {
+    // Genuine limit overflow: 10-byte output exceeds max_string = 5.
+    {
+        var diag = template.Diagnostic{};
+        var tpl = try template.Template.compile(testing.allocator, "{{ strftime_now('1234567890') }}", &diag);
+        defer tpl.deinit();
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const jc: template.JsonContext = .{ .messages = "[]", .extra = "{}" };
+        try testing.expectError(error.TemplateRuntime, tpl.render(arena.allocator(), .{
+            .context = jc.context(),
+            .add_generation_prompt = false,
+            .limits = .{ .max_string = 5 },
+        }, &diag));
+        try testing.expect(diag.messageIs("strftime_now: the formatted time exceeds the render's limit"));
+    }
+
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const c_loc = struct {
+        const LC_TIME: c_int = 5;
+        extern "c" fn setlocale(category: c_int, locale: ?[*:0]const u8) ?[*:0]const u8;
+    };
+    const prev_ptr = c_loc.setlocale(c_loc.LC_TIME, null) orelse return error.SkipZigTest;
+    const prev = try testing.allocator.dupeSentinel(u8, std.mem.span(prev_ptr), 0);
+    defer testing.allocator.free(prev);
+    if (c_loc.setlocale(c_loc.LC_TIME, "de_DE.UTF-8") == null) return error.SkipZigTest;
+    defer _ = c_loc.setlocale(c_loc.LC_TIME, prev.ptr);
+
+    // Sanity check: under a large max_string, `%p` in de_DE.UTF-8 legitimately produces "".
+    const empty = try renderWithLimits(testing.allocator, "{{ strftime_now('%p') }}", .{ .max_string = 1024 }, null);
+    defer testing.allocator.free(empty);
+    try testing.expectEqualStrings("", empty);
+
+    // With max_string = 64 (< 256 * "%p".len = 512) and even max_string = 0, a 0-byte empty string fits.
+    for ([_]usize{ 64, 0 }) |limit| {
+        const out = try renderWithLimits(testing.allocator, "{{ strftime_now('%p') }}", .{ .max_string = limit }, null);
+        defer testing.allocator.free(out);
+        try testing.expectEqualStrings("", out);
+    }
 }
