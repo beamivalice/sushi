@@ -368,6 +368,7 @@ pub fn depthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor) Error!*Tensor {
     const T: usize = @intCast(in.shape[1]);
     const C: usize = @intCast(in.shape[2]);
     const K: usize = @intCast(w.shape[1]);
+    if (w.shape[0] != @as(c_int, @intCast(C)) or w.shape[2] != 1) return error.TensorShape;
     if (K == 0 or K > T) return error.TensorShape;
     const tout = T - K + 1;
     const out = try core.fresh(in.dtype, &.{ @intCast(B), @intCast(tout), @intCast(C) });
@@ -376,7 +377,7 @@ pub fn depthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor) Error!*Tensor {
     if (in.size() > std.math.maxInt(i32)) return core.refusing("a conv1d input past int32 elements", error.TensorUnsupported);
     var buf: [64]u8 = undefined;
     const k = try kernel(try named(&buf, "depthwise_conv_1d_{s}", .{try typeName(in.dtype)}));
-    const strides = [3]i32{ @intCast(in.strides[0]), @intCast(in.strides[1]), @intCast(in.strides[2]) };
+    const strides = [4]i32{ @intCast(in.strides[0]), @intCast(in.strides[1]), @intCast(in.strides[2]), @intCast(in.strides[1]) };
     const p = try core.pass();
     p.pipeline(k);
     core.bind(p, in, 0);
@@ -455,42 +456,8 @@ pub fn rope(x: *Tensor, dims: usize, traditional: bool, base: f32, scale: f32, o
     return out;
 }
 
-/// `MLXConvParams<2>` (kernels/steel/conv/params.h), field for field.
-const ConvParams2 = extern struct {
-    N: i32,
-    C: i32,
-    O: i32,
-    iS: [2]i32,
-    wS: [2]i32,
-    oS: [2]i32,
-    str: [2]i32,
-    pad: [2]i32,
-    kdil: [2]i32,
-    idil: [2]i32,
-    in_strides: [4]i64,
-    wt_strides: [4]i64,
-    out_strides: [4]i64,
-    groups: i32,
-    flip: bool,
-};
-
-/// `ImplicitGemmConv2DParams`.
-const ImplicitGemmParams = extern struct {
-    M: i32,
-    N: i32,
-    K: i32,
-    gemm_k_iterations: i32,
-    inp_jump_w: i32,
-    inp_jump_h: i32,
-    inp_jump_c: i32,
-    tiles_n: i32,
-    tiles_m: i32,
-    swizzle_log: i32,
-};
-
-/// A depthwise conv1d with a dilated kernel, as `conv_1D_gpu` sends it on: as a 2-D conv with a unit second axis to
-/// `dispatch_conv_2D_gpu`, which, for one channel a group under a dilated kernel, runs `implicit_gemm_conv_2D_gpu`
-/// (the steel implicit GEMM). Qwen's PLE conv (dilation the n-gram size) only ever takes this path.
+/// Depthwise conv1d with a dilated kernel: `in [N, T, C]`, `w [C, K, 1]`, stride 1, no padding,
+/// stepping by `in.strides[1] * dilation` in `depthwise_conv_1d` (used by Qwen's PLE conv1d).
 pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) Error!*Tensor {
     switch (in_pre.dtype) {
         .float32, .float16, .bfloat16 => {},
@@ -506,6 +473,7 @@ pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) 
     const t: usize = @intCast(in.shape[1]);
     const c: usize = @intCast(in.shape[2]);
     const k: usize = @intCast(w.shape[1]);
+    if (w.shape[0] != @as(c_int, @intCast(c)) or w.shape[2] != 1) return error.TensorShape;
     if (k == 0) return error.TensorShape;
     const span_tail = std.math.mul(usize, dilation, k - 1) catch return error.TensorShape;
     const span = std.math.add(usize, span_tail, 1) catch return error.TensorShape;
@@ -515,52 +483,19 @@ pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) 
     errdefer core.release(out);
     if (out.size() == 0) return out;
     if (in.size() > std.math.maxInt(i32) or n * tout > std.math.maxInt(i32)) return core.refusing("a conv1d past int32 elements", error.TensorUnsupported);
-    const params = ConvParams2{
-        .N = @intCast(n),
-        .C = @intCast(c),
-        .O = @intCast(c),
-        .iS = .{ @intCast(t), 1 },
-        .wS = .{ @intCast(k), 1 },
-        .oS = .{ @intCast(tout), 1 },
-        .str = .{ 1, 1 },
-        .pad = .{ 0, 0 },
-        .kdil = .{ @intCast(dilation), 1 },
-        .idil = .{ 1, 1 },
-        .in_strides = .{ @intCast(in.strides[0]), @intCast(in.strides[1]), 0, @intCast(in.strides[2]) },
-        .wt_strides = .{ @intCast(w.strides[0]), @intCast(w.strides[1]), 0, @intCast(w.strides[2]) },
-        .out_strides = .{ @intCast(out.strides[0]), @intCast(out.strides[1]), 0, @intCast(out.strides[2]) },
-        .groups = @intCast(c),
-        .flip = false,
-    };
-    // `implicit_gemm_conv_2D_gpu` at one channel a group: N = 1 forces bn 8, wm 4, wn 1; C_per_group 1 is the
-    // one-channel specialization, so the filter is the large one.
-    const m: i32 = @intCast(n * tout);
-    const bm: i32 = 32;
-    const bn: i32 = 8;
-    const bk: i32 = 16;
-    const ijh: i32 = @intCast(in.strides[1] * dilation);
-    const gemm = ImplicitGemmParams{
-        .M = m,
-        .N = 1,
-        .K = @intCast(k),
-        .gemm_k_iterations = @divTrunc(@as(i32, @intCast(k)) + bk - 1, bk),
-        .inp_jump_w = 0,
-        .inp_jump_h = ijh,
-        .inp_jump_c = bk - (@as(i32, @intCast(k)) - 1) * ijh,
-        .tiles_n = @divTrunc(1 + bn - 1, bn),
-        .tiles_m = @divTrunc(m + bm - 1, bm),
-        .swizzle_log = 0,
-    };
-    var buf: [96]u8 = undefined;
-    const kern = try kernel(try named(&buf, "implicit_gemm_conv_2d_{s}_bm32_bn8_bk16_wm4_wn1_channel_1_filter_l", .{try typeName(in.dtype)}));
+    const step = std.math.mul(usize, in.strides[1], dilation) catch return error.TensorShape;
+    if (step > std.math.maxInt(i32)) return core.refusing("a conv1d dilation stride past int32", error.TensorUnsupported);
+    var buf: [64]u8 = undefined;
+    const kern = try kernel(try named(&buf, "depthwise_conv_1d_{s}", .{try typeName(in.dtype)}));
+    const strides = [4]i32{ @intCast(in.strides[0]), @intCast(in.strides[1]), @intCast(in.strides[2]), @intCast(step) };
     const p = try core.pass();
     p.pipeline(kern);
     core.bind(p, in, 0);
     core.bind(p, w, 1);
     core.bindOut(p, out, 2);
-    p.bytes(std.mem.asBytes(&params), 3);
-    p.bytes(std.mem.asBytes(&gemm), 4);
-    core.dispatchGroups(p, .{ .x = @intCast(gemm.tiles_n), .y = @intCast(gemm.tiles_m), .z = c }, .{ .x = 32, .y = 1, .z = 4 });
+    p.bytes(std.mem.sliceAsBytes(&strides), 3);
+    p.constant(@as(c_int, @intCast(k)), 4);
+    core.dispatch(p, .{ .x = c, .y = tout, .z = n }, blockDims(c, tout, n));
     return out;
 }
 

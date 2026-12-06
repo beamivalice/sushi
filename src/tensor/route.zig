@@ -1424,7 +1424,7 @@ pub fn mlx_conv1d(res: *A, input: A, weight: A, stride: c_int, padding: c_int, d
     const depthwise = x.ndim == 3 and w.ndim == 3 and groups == x.shape[2] and groups == w.shape[0] and w.shape[2] == 1;
     if (!depthwise or stride != 1 or padding != 0 or dilation < 1)
         return fail("conv1d", core.refusing("a conv1d that is not depthwise at stride 1 with no padding is not ported", error.TensorUnsupported));
-    // `conv_1D_gpu`: its depthwise kernel undilated, the steel implicit GEMM dilated.
+    // Depthwise conv1d with dilation step `stride_t * dilation` in `depthwise_conv_1d`.
     if (dilation == 1) return put(res, stock.depthwiseConv1d(x, w) catch |e| return fail("conv1d", e));
     return put(res, stock.dilatedDepthwiseConv1d(x, w, @intCast(dilation)) catch |e| return fail("conv1d", e));
 }

@@ -201,7 +201,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("block_logsumexp_{s}", .{t});
         check.fmt("looped_logsumexp_{s}", .{t});
         check.fmt("depthwise_conv_1d_{s}", .{t});
-        check.fmt("implicit_gemm_conv_2d_{s}_bm32_bn8_bk16_wm4_wn1_channel_1_filter_l", .{t});
         for ([_][]const u8{ "", "single_" }) |s| for ([_][]const u8{ "", "freqs_" }) |f| {
             check.fmt("rope_{s}{s}{s}", .{ s, f, t });
         };

@@ -304,7 +304,16 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   plus per-query partial causal tails into deterministic `U_max`-bounded `unique_blocks`, 4-bit `row_mask`, and `tile_counts`)
   with `sushi_attn_qsa256_tiled` (dense BF16) and `sushi_attn_qsa256_tiled_packed` (packed KV2/3/4/6/8 TG unpack):
   `4q × gqa` rows per threadgroup (`NSG = ceil(4*gqa/8)`: 0% MMA row padding at `gqa = 8, 12, 16`), 16.9 KiB shared K/V TG tile,
-  `vec<T, 2>` Q fragments, and per-`kt` active-query skipping (`kt_active`), leaving the native NAX kernels untouched when `use_nax`.
+  `vec<T, 2>` Q fragments, 4-way unrolled `dd`-outer QK MMA (`static_assert(KT == 4)` with unbranched `kt_active == 0xFu` fast path),
+  and per-`kt` active-query skipping (`kt_active`), leaving the native NAX kernels untouched when `use_nax`.
+- Multi-row BF16 router/gate verify (`src/mtp_dense_rows.zig`, `src/mtp_qmv.zig`): `mtp_dense_router_rows` shares each
+  weight load across up to 4 activation rows using explicit scalar/`float4` register accumulators (bit-exact to 1-row MLX
+  `bm4_bn1` `gemv` for general `16 <= N < 4096`, `N % 16 == 0`, `K >= 128`, `K % 128 == 0`, `K < 16 * N`, covering both
+  `qwen4_exp` `2560×512` and `qwen4_moe` `2048×256`), `mtp_dense_gate_rows` generalizes `dot_product` to any `K <= 16384`
+  (`K % 8 == 0`), and `mtp_qmv.denseMatmul` leaves `rows == 1` on native `gemv`/`dot_product`.
+- Dilated depthwise conv1d (`src/tensor/stock.zig`, `src/tensor/metallib/stock_small_a.metal`): `dilatedDepthwiseConv1d`
+  (Qwen4 PLE conv1d) runs `depthwise_conv_1d_{float32,float16,bfloat16}` with an explicit dilation step `strides[3] = stride_t * dilation`
+  instead of `implicit_gemm_conv_2d_*`, preserving MLX output bytes while dropping the 3 dead steel conv kernels from `sushi.metallib`.
 
 ### DeepSeek-V4.1 fused gather-attention (`dsv41_attn_fused`)
 
