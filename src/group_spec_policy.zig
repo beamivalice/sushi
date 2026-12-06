@@ -520,8 +520,11 @@ pub const CostPolicy = struct {
     row_alpha: RowAlpha = .{ .fast = .{} },
 
     pub const default: CostPolicy = .{
+        // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
+        // partial-resident loads do not hit `q_min > 1.0` `plain_gain` lockout; slower SSD-bound loads
+        // converge upward on dense verify rounds.
         .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
-        .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
     };
 };
 
@@ -1981,4 +1984,35 @@ test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and
         allocateGroupWidthsPiecewise(&const_m, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
         try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
     }
+}
+
+test "group spec policy: CostPolicy.default streamed row_ms avoids cold-start c=4 plain_gain lockout" {
+    const t = std.testing;
+    const resident = GroupCost.forLoad(CostPolicy.default, true);
+    try t.expectApproxEqAbs(@as(f64, 12.5), resident.base_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 3.8), resident.row_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 4.0), resident.draft_ms, 1e-9);
+
+    var streamed = GroupCost.forLoad(CostPolicy.default, false);
+    try t.expectApproxEqAbs(@as(f64, 35.0), streamed.base_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 5.0), streamed.row_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 5.0), streamed.draft_ms, 1e-9);
+
+    // Partial-resident streamed c=4 (plain_ms[4] = 55ms): old row_ms=14.0 gave q_min = 56/55 > 1.0 (total
+    // plain_gain lockout even at 99% acceptance); row_ms=5.0 gives q_min = 20/55 ≈ 0.364, admitting
+    // high-hit drafts while still pruning <35% slots to 1 row.
+    streamed.observePlain(4, 55.0);
+    const hi = [_]f32{ 0.90, 0.88, 0.86 };
+    const lo = [_]f32{ 0.30, 0.25, 0.20 };
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    var out4: [4]usize = undefined;
+
+    const probs_hi: [4][]const f32 = @splat(&hi);
+    allocateGroupWidths(4, 16, streamed.plainAt(4), streamed.row_ms, &mins4, &maxs4, &probs_hi, &out4);
+    for (out4) |w| try t.expect(w >= 2);
+
+    const probs_lo: [4][]const f32 = @splat(&lo);
+    allocateGroupWidths(4, 16, streamed.plainAt(4), streamed.row_ms, &mins4, &maxs4, &probs_lo, &out4);
+    try t.expectEqual([4]usize{ 1, 1, 1, 1 }, out4);
 }
