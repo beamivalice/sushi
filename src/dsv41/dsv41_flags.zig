@@ -72,20 +72,23 @@ pub const serve = struct {
             log.info("[spec] DeepSeek-V4.1-Flash decodes with plain ticks ({s})\n", .{why});
         }
         if (config.loop.active) {
+            const drm_tag: []const u8 = if (config.loop.delta_rms_match) ", delta_rms_match" else "";
             if (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos) {
-                log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2}, exit_cos={d:.3})\n", .{
+                log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2}, exit_cos={d:.3}{s})\n", .{
                     config.loop.depth,
                     config.loop.trained_passes,
                     c.loopExtraLayers(),
                     config.loop.cd_omega,
                     config.loop.exit_cos,
+                    drm_tag,
                 });
             } else {
-                log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2})\n", .{
+                log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2}{s})\n", .{
                     config.loop.depth,
                     config.loop.trained_passes,
                     c.loopExtraLayers(),
                     config.loop.cd_omega,
+                    drm_tag,
                 });
             }
         }
@@ -100,8 +103,16 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     const eff_depth = use.loop.effectiveDepth(mt.passes, mt.control);
     return std.fmt.bufPrint(
         buf,
-        "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s})",
-        .{ mt.core_start, mt.core_end - 1, eff_depth, mt.passes, @tagName(mt.round), if (mt.control) ", control export" else "" },
+        "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s}{s})",
+        .{
+            mt.core_start,
+            mt.core_end - 1,
+            eff_depth,
+            mt.passes,
+            @tagName(mt.round),
+            if (mt.delta_rms_match) ", delta_rms_match" else "",
+            if (mt.control) ", control export" else "",
+        },
     ) catch null;
 }
 
@@ -111,6 +122,7 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
 pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
     if (config.loop.active) return;
     config.loop.folded_rate_n = 0;
+    config.loop.delta_rms_match = false;
     if (config.dsv41) |*c| c.setLoopStats(0, 0);
     if (!enabled or !config.loop.spec.isRequested()) return;
     const gpa = std.heap.c_allocator;
@@ -146,6 +158,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.core_end = mt.core_end;
     config.loop.resident_bytes = resident;
     config.loop.folded_rate_n = folded_rate_n;
+    config.loop.delta_rms_match = mt.delta_rms_match;
     if (config.dsv41) |*c| c.setLoopStats(extra_layers, resident);
 }
 

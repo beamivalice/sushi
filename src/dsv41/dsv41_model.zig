@@ -2099,8 +2099,9 @@ fn loadFoldedLayers(
 }
 
 /// Attaches a validated loop export `ex` at pass depth `depth` once at load time before any state is created.
-/// Uploads pre-baked `tanh(gs)` (f32, `gs_is_tanh = true`), pre-transposed `a_t` (`loop_ops.prepareLoraAT`),
-/// and pre-stacked shared-input LoRA down-projections (`wq_a`+`wkv` and `shexp_w1`+`shexp_w3`).
+/// Uploads pre-baked `tanh(gs)` (f32, `gs_is_tanh = true`), pre-baked `tanh(gm)` when `delta_rms_match` is set,
+/// pre-transposed `a_t` (`loop_ops.prepareLoraAT`), and pre-stacked shared-input LoRA down-projections
+/// (`wq_a`+`wkv` and `shexp_w1`+`shexp_w3`).
 pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
     return attachLoopWithFolded(m, ex, depth, null, null, .{});
 }
@@ -2198,7 +2199,11 @@ pub fn attachLoopWithFolded(
             for (ex.entries, entries) |e, *w| {
                 for (e.gs, gs_tmp) |v, *o| o.* = std.math.tanh(v);
                 const gs_tanh = try ownHostF32(m, gs_tmp, &.{ ci(mt.hc), D }, &resident_bytes);
-                const gm = try ownHostF32(m, e.gm, &.{ ci(mt.hc), D }, &resident_bytes);
+                const gm_src = if (mt.delta_rms_match) blk: {
+                    for (e.gm, gs_tmp) |v, *o| o.* = std.math.tanh(v);
+                    break :blk gs_tmp;
+                } else e.gm;
+                const gm = try ownHostF32(m, gm_src, &.{ ci(mt.hc), D }, &resident_bytes);
                 const a_raw = try mlx.newData(e.a.ptr, &.{ 2 * D, ci(mt.entry_rank) }, .float32);
                 defer _ = mlx.mlx_array_free(a_raw);
                 const a_t = try loop_ops.prepareLoraAT(s, a_raw);
@@ -2215,6 +2220,7 @@ pub fn attachLoopWithFolded(
                         .b = b,
                         .s_hat_mode = .rms_match,
                         .gs_is_tanh = true,
+                        .delta_rms_match = mt.delta_rms_match,
                         .eps = 1e-6,
                     },
                     .zero = e.zero,
