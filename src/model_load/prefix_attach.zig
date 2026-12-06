@@ -213,6 +213,30 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             entry.prefix_cache.?.ram_enabled,
             entry.prefix_cache.?.ssd_first,
         );
+        if (mode == .rearm and entry.prefix_cache.?.lazyDiskPersist()) {
+            const hc = &entry.prefix_cache.?;
+            const d = &hc.disk.?;
+            for (hc.entries.items) |*e| {
+                if (e.disk_dirty or e.checkout != null) continue;
+                const text_len = prefix_cache_mod.diskTextLen(e.tokens.len, e.vision_key, e.media_start);
+                if (text_len < kv_disk_cache.MIN_PERSIST_TOKENS) continue;
+                if (e.disk_restored) |r| if (e.tokens.len <= r.rows) continue;
+                const covered_on_disk = if (e.rows == null)
+                    d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, e.tokens[0..text_len], e.has_tools, e.snapshot.config) != null
+                else blk: {
+                    for (d.entries.items) |*de| {
+                        if (!de.poisoned and de.has_tools == e.has_tools and std.meta.eql(de.quant, e.quant_config) and
+                            de.tokens.len >= text_len and std.mem.eql(u32, de.tokens[0..text_len], e.tokens[0..text_len]) and
+                            de.kv_len >= e.rows.?.len())
+                            break :blk true;
+                    }
+                    break :blk false;
+                };
+                if (covered_on_disk) continue;
+                e.disk_dirty = true;
+                hc.lazy_deferred_commits += 1;
+            }
+        }
         // Every tier writes off the inference thread, so a commit lands whole after the response.
         if (entry.prefix_cache.?.disk) |*d| {
             d.writer_permit_bytes = server_state.disk_writer_permit_bytes;
@@ -827,4 +851,47 @@ test "attachPrefixCache: lazy_disk_persist arms for RAM+SSD non-SSD-first, disab
         try testing.expect(!hc.lazy_disk_persist);
         try testing.expect(!hc.lazyDiskPersist());
     }
+}
+
+test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arming lazy_disk_persist" {
+    const mlx = @import("../mlx.zig");
+    const saved_wt = prefix_cache_mod.disk_write_through_override;
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        prefix_cache_mod.disk_write_through_override = saved_wt;
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    prefix_cache_mod.disk_write_through_override = false;
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
+    const cpu = mlx.gpuStream();
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const s = try declinedFixture(&f, true, 1 << 30, disk_placement.DISK_FREE_RESERVE + (8 << 30));
+    const hc = &f.entry.prefix_cache.?;
+    try testing.expect(hc.ram_enabled);
+    try testing.expect(hc.disk == null);
+    try testing.expect(!hc.lazy_disk_persist);
+
+    // Commit a >= 512 token entry into RAM while SSD tier is declined (`disk == null`).
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(6000 + i);
+    var kv = try trunk.KVCache.init(testing.allocator, 2);
+    defer kv.deinit();
+    try prefix_cache_mod.testFillCache(&kv, cpu, 2, toks.len);
+    _ = try hc.commit(&kv, &toks, false);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+
+    // Re-arm attaches SSD and enables lazy persistence.
+    try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+    try testing.expect(hc.disk != null);
+    try testing.expect(hc.lazyDiskPersist());
+
+    // Shutdown/eviction flush must persist the pre-rearm RAM entry to the newly-attached SSD tier.
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
 }

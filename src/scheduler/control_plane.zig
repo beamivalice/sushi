@@ -677,8 +677,14 @@ pub fn flushLiveStates(
         defer registry.mutex.unlock(io);
         picked.captureLocked(registry, isReadyModel);
     }
-    if (picked.truncated) live_unflushed.store(true, .release);
-    for (picked.items) |entry| flushLiveState(entry, why, flush_resident, sync_parked);
+    var any_dirty = picked.truncated;
+    for (picked.items) |entry| {
+        flushLiveState(entry, why, flush_resident, sync_parked);
+        if (entry.prefix_cache) |*hc| {
+            if (hc.hasDirtyEntries()) any_dirty = true;
+        }
+    }
+    if (any_dirty) live_unflushed.store(true, .release);
 }
 
 /// Shutdown exit: writes any armed activation capture while the inference thread is still alive.
@@ -1269,4 +1275,62 @@ test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident model
     try testing.expect(!live_unflushed.load(.acquire));
     try testing.expectEqual(total, Hooks.flushed);
     try testing.expectEqual(total, Hooks.synced);
+}
+
+test "flushLiveStates: preserves live_unflushed when dirty lazy RAM entry fails or skips on idle flush" {
+    const cpu = mlx.gpuStream();
+    const saved_wt = prefix_cache_mod.disk_write_through_override;
+    defer prefix_cache_mod.disk_write_through_override = saved_wt;
+    prefix_cache_mod.disk_write_through_override = false;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+
+    var cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp" };
+    const entry = try reg.registerStub("m-dirty", "/m-dirty", 1);
+    entry.state = .ready;
+    entry.config = &cfg;
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer {
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.state = .unloaded;
+        entry.config = null;
+    }
+    const hc = &entry.prefix_cache.?;
+    const kv_disk_cache = @import("../kv_disk_cache.zig");
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, base, "fp-cp-unflushed", 0, 128);
+    hc.lazy_disk_persist = true;
+
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(7500 + i);
+    var kv = try trunk.KVCache.init(testing.allocator, 2);
+    defer kv.deinit();
+    try prefix_cache_mod.testFillCache(&kv, cpu, 2, toks.len);
+    _ = try hc.commit(&kv, &toks, false);
+    try testing.expect(hc.hasDirtyEntries());
+
+    const Hooks = struct {
+        fn flushResident(m: *LoadedModel, why: []const u8) void {
+            if (m.prefix_cache) |*cache| cache.flushDirtyEntries(mlx.gpuStream(), why);
+        }
+        fn syncParked(_: *LoadedModel) void {}
+    };
+
+    hc.disk.?.store_declined = true;
+    var live_unflushed = std.atomic.Value(bool).init(true);
+    flushLiveStates(testing.io, reg, &live_unflushed, "idle", Hooks.flushResident, Hooks.syncParked);
+    try testing.expect(hc.hasDirtyEntries());
+    try testing.expect(live_unflushed.load(.acquire));
+
+    hc.disk.?.store_declined = false;
+    flushLiveStates(testing.io, reg, &live_unflushed, "shutdown", Hooks.flushResident, Hooks.syncParked);
+    try testing.expect(!hc.hasDirtyEntries());
+    try testing.expect(!live_unflushed.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
 }
