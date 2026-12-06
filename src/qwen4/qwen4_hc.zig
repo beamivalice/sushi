@@ -3804,6 +3804,27 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                 defer allocator.free(ref_inj);
                 var ref_str = try allocator.alloc(u8, @intCast(max_rows * K * 2));
                 defer allocator.free(ref_str);
+                const HcReadOutT = HcFusedOut;
+                var o1s: [@intCast(max_rows)]HcReadOutT = undefined;
+                var o1_made: usize = 0;
+                defer {
+                    for (o1s[0..o1_made]) |o1| {
+                        _ = mlx.mlx_array_free(o1.mixed);
+                        if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
+                        if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
+                    }
+                }
+                var oms: [6]HcReadOutT = undefined;
+                var om_made: usize = 0;
+                defer {
+                    for (oms[0..om_made]) |om| {
+                        _ = mlx.mlx_array_free(om.mixed);
+                        if (om.inj.ctx != null) _ = mlx.mlx_array_free(om.inj);
+                        if (om.stream.ctx != null) _ = mlx.mlx_array_free(om.stream);
+                    }
+                }
+                const eval_vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(eval_vec);
                 for (0..@intCast(max_rows)) |ri| {
                     const r_c: c_int = @intCast(ri);
                     var xr = mlx.mlx_array_new();
@@ -3817,11 +3838,33 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                     try mlx.check(mlx.mlx_slice(&wir, wi_all, &.{ 0, r_c, 0, 0 }, 4, &.{ 1, r_c + 1, HC, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
                     const pend: ?HcPending = if (use_wr) .{ .out = wor, .inj = wir } else null;
                     const o1 = (try hcReadFused(s, xr, 1, 1, nw, down.w, down.sc, down.bi, up.w, up.sc, up.bi, if (use_inj) iw else .{ .ctx = null }, eps, HC, H, bits, gs, pend)) orelse return error.HcFusedDeclined;
-                    defer {
-                        _ = mlx.mlx_array_free(o1.mixed);
-                        if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
-                        if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
-                    }
+                    o1s[ri] = o1;
+                    o1_made += 1;
+                    try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, o1.mixed));
+                    if (use_inj) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, o1.inj));
+                    if (use_wr) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, o1.stream));
+                }
+                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }, 0..) |rows, oi| {
+                    var xm = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(xm);
+                    try mlx.check(mlx.mlx_slice(&xm, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, K }, 3, &.{ 1, 1, 1 }, 3, s));
+                    var wom = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wom);
+                    try mlx.check(mlx.mlx_slice(&wom, wo_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, H }, 3, &.{ 1, 1, 1 }, 3, s));
+                    var wim = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wim);
+                    try mlx.check(mlx.mlx_slice(&wim, wi_all, &.{ 0, 0, 0, 0 }, 4, &.{ 1, rows, HC, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                    const pend: ?HcPending = if (use_wr) .{ .out = wom, .inj = wim } else null;
+                    const om = (try hcReadFused(s, xm, 1, rows, nw, down.w, down.sc, down.bi, up.w, up.sc, up.bi, if (use_inj) iw else .{ .ctx = null }, eps, HC, H, bits, gs, pend)) orelse return error.HcFusedDeclined;
+                    oms[oi] = om;
+                    om_made += 1;
+                    try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, om.mixed));
+                    if (use_inj) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, om.inj));
+                    if (use_wr) try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, om.stream));
+                }
+                try mlx.check(mlx.mlx_eval(eval_vec));
+                for (0..@intCast(max_rows)) |ri| {
+                    const o1 = o1s[ri];
                     const mix1 = try readBytes(allocator, o1.mixed);
                     defer allocator.free(mix1);
                     @memcpy(ref_mix[ri * @as(usize, @intCast(H * 2)) ..][0..@intCast(H * 2)], mix1);
@@ -3836,23 +3879,8 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                         @memcpy(ref_str[ri * @as(usize, @intCast(K * 2)) ..][0..@intCast(K * 2)], str1);
                     }
                 }
-                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }) |rows| {
-                    var xm = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(xm);
-                    try mlx.check(mlx.mlx_slice(&xm, x_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, K }, 3, &.{ 1, 1, 1 }, 3, s));
-                    var wom = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(wom);
-                    try mlx.check(mlx.mlx_slice(&wom, wo_all, &.{ 0, 0, 0 }, 3, &.{ 1, rows, H }, 3, &.{ 1, 1, 1 }, 3, s));
-                    var wim = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(wim);
-                    try mlx.check(mlx.mlx_slice(&wim, wi_all, &.{ 0, 0, 0, 0 }, 4, &.{ 1, rows, HC, 1 }, 4, &.{ 1, 1, 1, 1 }, 4, s));
-                    const pend: ?HcPending = if (use_wr) .{ .out = wom, .inj = wim } else null;
-                    const om = (try hcReadFused(s, xm, 1, rows, nw, down.w, down.sc, down.bi, up.w, up.sc, up.bi, if (use_inj) iw else .{ .ctx = null }, eps, HC, H, bits, gs, pend)) orelse return error.HcFusedDeclined;
-                    defer {
-                        _ = mlx.mlx_array_free(om.mixed);
-                        if (om.inj.ctx != null) _ = mlx.mlx_array_free(om.inj);
-                        if (om.stream.ctx != null) _ = mlx.mlx_array_free(om.stream);
-                    }
+                for ([_]c_int{ 2, 3, 4, 7, 8, 9 }, 0..) |rows, oi| {
+                    const om = oms[oi];
                     const mm = try readBytes(allocator, om.mixed);
                     defer allocator.free(mm);
                     try testing.expectEqualSlices(u8, ref_mix[0..@intCast(rows * H * 2)], mm);

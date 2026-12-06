@@ -2130,6 +2130,11 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
                         var got = (try stepFoldDecode(g, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldDecodeDeclined;
                         defer got.deinit();
 
+                        // Batch-evaluate all six arrays in one GPU sync before comparing.
+                        const eval_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ ref_gated, got.gated, ref.conv_state, got.conv_state, ref.ssm_state, got.ssm_state }, 6);
+                        defer _ = mlx.mlx_vector_array_free(eval_vec);
+                        try mlx.check(mlx.mlx_eval(eval_vec));
+
                         try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
                         try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));
                         try testing.expect(try qsaArraysAllEqual(ref.ssm_state, got.ssm_state, s));
@@ -2160,6 +2165,11 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
 
                         var got = (try stepFoldNocap(g, t_len, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldNocapDeclined;
                         defer got.deinit();
+
+                        // Batch-evaluate all eight arrays in one GPU sync before comparing.
+                        const eval_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ ref_gated, got.gated, ref.conv_state, got.conv_state, ref.ssm_state, got.ssm_state, ref_cin, got.conv_input }, 8);
+                        defer _ = mlx.mlx_vector_array_free(eval_vec);
+                        try mlx.check(mlx.mlx_eval(eval_vec));
 
                         try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
                         try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));

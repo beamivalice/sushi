@@ -4031,14 +4031,21 @@ test "qsa score kernel: fused score sheet is bit-identical to the composed chain
             .{ .nb = 262144, .rows = 64 },
             .{ .nb = 2048, .rows = 4096 },
         };
+        // Hoist the shared nb = 262144 pooled/k32t setup once across all three rows cases.
+        const big_nb: c_int = 262144;
+        const big_pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, big_nb, 128 }, s);
+        defer _ = mlx.mlx_array_free(big_pooled);
+        try mlx.check(mlx.mlx_array_eval(big_pooled));
+        const big_k32t = try qsaScoreK32tFromPooled(s, big_pooled);
+        defer _ = mlx.mlx_array_free(big_k32t);
         for (extras) |c| {
             const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, c.rows, 128 }, s);
             defer _ = mlx.mlx_array_free(q);
-            const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, c.nb, 128 }, s);
-            defer _ = mlx.mlx_array_free(pooled);
-            try mlx.check(mlx.mlx_array_eval(pooled));
-            const k32t = try qsaScoreK32tFromPooled(s, pooled);
-            defer _ = mlx.mlx_array_free(k32t);
+            const pooled = if (c.nb == big_nb) big_pooled else try attn256RandBf16(rnd, &[_]c_int{ 1, c.nb, 128 }, s);
+            defer if (c.nb != big_nb) { _ = mlx.mlx_array_free(pooled); };
+            if (c.nb != big_nb) try mlx.check(mlx.mlx_array_eval(pooled));
+            const k32t = if (c.nb == big_nb) big_k32t else try qsaScoreK32tFromPooled(s, pooled);
+            defer if (c.nb != big_nb) { _ = mlx.mlx_array_free(k32t); };
             const want = try qsaScoreSheetComposed(s, q, k32t);
             defer _ = mlx.mlx_array_free(want);
             for (layouts) |layout| {
