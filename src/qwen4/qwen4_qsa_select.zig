@@ -2812,26 +2812,126 @@ fn qsaExactTopHost(alloc: std.mem.Allocator, scores: []const f32, rows: c_int, n
     const out = try alloc.alloc(i32, @as(usize, @intCast(rows)) * ku);
     errdefer alloc.free(out);
     const Cand = struct { v: f32, i: i32 };
-    const cand = try alloc.alloc(Cand, nbu);
-    defer alloc.free(cand);
-    const pick = try alloc.alloc(i32, ku);
-    defer alloc.free(pick);
-    const Lt = struct {
-        fn lt(_: void, a: Cand, b: Cand) bool {
-            if (a.v != b.v) return a.v > b.v;
+    const total_rows: usize = @intCast(rows);
+    const Ctx = struct {
+        scores: []const f32,
+        bounds: []const i32,
+        out: []i32,
+        heap: []Cand,
+        nbu: usize,
+        ku: usize,
+        r0: usize,
+        r1: usize,
+
+        fn better(a: Cand, b: Cand) bool {
+            const an = std.math.isNan(a.v);
+            const bn = std.math.isNan(b.v);
+            if (an != bn) return an;
+            if (!an and a.v != b.v) return a.v > b.v;
             return a.i < b.i;
         }
+
+        fn siftDown(heap: []Cand, start_in: usize) void {
+            var start = start_in;
+            const n = heap.len;
+            while (true) {
+                const l = 2 * start + 1;
+                if (l >= n) break;
+                var worst = start;
+                if (better(heap[worst], heap[l])) worst = l;
+                const rgt = l + 1;
+                if (rgt < n and better(heap[worst], heap[rgt])) worst = rgt;
+                if (worst == start) break;
+                const tmp = heap[start];
+                heap[start] = heap[worst];
+                heap[worst] = tmp;
+                start = worst;
+            }
+        }
+
+        fn run(ctx: *const @This()) void {
+            const heap = ctx.heap;
+            var r = ctx.r0;
+            while (r < ctx.r1) : (r += 1) {
+                const vb: usize = @intCast(@max(ctx.bounds[r], 0));
+                const base = r * ctx.ku;
+                if (vb <= ctx.ku) {
+                    for (0..vb) |i| {
+                        ctx.out[base + i] = @intCast(i);
+                    }
+                    for (vb..ctx.ku) |i| {
+                        ctx.out[base + i] = std.math.maxInt(i32);
+                    }
+                    continue;
+                }
+                for (0..ctx.ku) |i| {
+                    heap[i] = .{ .v = ctx.scores[r * ctx.nbu + i], .i = @intCast(i) };
+                }
+                var s = ctx.ku / 2;
+                while (s > 0) {
+                    s -= 1;
+                    siftDown(heap[0..ctx.ku], s);
+                }
+                for (ctx.ku..vb) |i| {
+                    const c = Cand{ .v = ctx.scores[r * ctx.nbu + i], .i = @intCast(i) };
+                    if (better(c, heap[0])) {
+                        heap[0] = c;
+                        siftDown(heap[0..ctx.ku], 0);
+                    }
+                }
+                const dst = ctx.out[base..][0..ctx.ku];
+                for (0..ctx.ku) |i| {
+                    dst[i] = heap[i].i;
+                }
+                std.sort.pdq(i32, dst, {}, std.sort.asc(i32));
+            }
+        }
     };
-    for (0..@intCast(rows)) |r| {
-        const vb: usize = @intCast(@max(bounds[r], 0));
-        for (0..vb) |i| cand[i] = .{ .v = scores[r * nbu + i], .i = @intCast(i) };
-        std.sort.pdq(Cand, cand[0..vb], {}, Lt.lt);
-        const take = @min(vb, ku);
-        for (0..take) |i| pick[i] = cand[i].i;
-        std.sort.pdq(i32, pick[0..take], {}, std.sort.asc(i32));
-        for (0..take) |i| out[r * ku + i] = pick[i];
-        for (take..ku) |i| out[r * ku + i] = std.math.maxInt(i32);
+    if (total_rows == 0 or ku == 0) return out;
+    const n_threads: usize = if (total_rows >= 2 and total_rows * nbu >= 65536) 8 else 1;
+    const n_active: usize = @min(n_threads, total_rows);
+    const heaps = try alloc.alloc(Cand, n_active * ku);
+    defer alloc.free(heaps);
+    if (n_active <= 1) {
+        const ctx = Ctx{
+            .scores = scores,
+            .bounds = bounds,
+            .out = out,
+            .heap = heaps[0..ku],
+            .nbu = nbu,
+            .ku = ku,
+            .r0 = 0,
+            .r1 = total_rows,
+        };
+        ctx.run();
+        return out;
     }
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_active) |i| {
+        const start = (total_rows * i) / n_active;
+        const end = (total_rows * (i + 1)) / n_active;
+        ctxs[i] = .{
+            .scores = scores,
+            .bounds = bounds,
+            .out = out,
+            .heap = heaps[i * ku ..][0..ku],
+            .nbu = nbu,
+            .ku = ku,
+            .r0 = start,
+            .r1 = end,
+        };
+    }
+    for (0..n_active - 1) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            ctxs[i].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    ctxs[n_active - 1].run();
+    for (threads[0..spawned]) |th| th.join();
     return out;
 }
 
