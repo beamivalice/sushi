@@ -200,8 +200,9 @@ pub const ContentStream = struct {
     look_at: usize = 0,
     look_run: usize = 0,
     look_for: ?usize = null,
-    /// Trailing partial prefix of an orphan closer (`</think>` / `<channel|>`) held in `.text` reading
-    /// until the next chunk either completes the closer (so it drops cleanly) or diverges (flushing as text).
+    /// Trailing partial prefix of an orphan closer (`</think>` / `<channel|>`) or of an opener (`<think>` /
+    /// `<|channel>thought`) held in `.text` reading until the next chunk either completes the tag (so it is structure)
+    /// or diverges (flushing as text).
     partial: [16]u8 = undefined,
     partial_len: u8 = 0,
 
@@ -271,18 +272,20 @@ pub const ContentStream = struct {
     }
 
     fn partialCloserTailLen(s: []const u8) usize {
-        const closers = [_][]const u8{ BARE_THINK_CLOSER, "<channel|>" };
-        var best: usize = 0;
-        for (closers) |tag| {
-            var l = @min(s.len, tag.len - 1);
-            while (l > best) : (l -= 1) {
-                if (std.mem.endsWith(u8, s, tag[0..l])) {
-                    best = l;
-                    break;
-                }
-            }
-        }
-        return best;
+        return reply_tags.partialTagTailLen(s, &.{ BARE_THINK_CLOSER, "<channel|>" });
+    }
+
+    /// Trailing partial prefix of an opener (`<think>`, `<|channel>thought`) a chunk ends on: a BPE token may split the
+    /// opener across two chunks (`"<t"` then `"hink>"`), and shipping the first half as content leaks the tag and the
+    /// thought behind it. Held until the next chunk completes the opener or diverges. A chunk-final `<|channel>` is
+    /// already a marker (`nextEmbeddedMarker`), so only the bytes past it are held: holding the bare marker's own
+    /// prefixes would merge them into a marker that a code span quotes.
+    fn partialOpenerTailLen(s: []const u8) usize {
+        const channel = reply_tags.partialTagTailLen(s, &.{"<|channel>thought"});
+        return @max(
+            reply_tags.partialTagTailLen(s, &.{BARE_THINK_OPENER}),
+            if (channel > "<|channel>".len) channel else 0,
+        );
     }
 
     fn queuePiece(self: *ContentStream, allocator: std.mem.Allocator, piece: []const u8) !void {
@@ -342,7 +345,7 @@ pub const ContentStream = struct {
         while (rem.len > 0) {
             const m = nextEmbeddedMarker(self.reading, rem) orelse {
                 if (self.reading == .text) {
-                    const hold = partialCloserTailLen(rem);
+                    const hold = @max(partialCloserTailLen(rem), partialOpenerTailLen(rem));
                     if (hold > 0) {
                         if (rem.len > hold) try self.queuePiece(allocator, rem[0 .. rem.len - hold]);
                         @memcpy(self.partial[0..hold], rem[rem.len - hold ..]);
@@ -1416,6 +1419,10 @@ pub fn reasoningTokenCount(
             for (carry_start.?..i) |ci| tok_spans[ci].to = step.flush_end;
         }
         tok_spans[i] = .{ .from = step.token_from, .to = step.token_to };
+        // The token that completed the carried lead spelled no bytes of its own: the replacement character it
+        // completed is the one it contributed, so its span covers it too.
+        if (prev_carry > 0 and step.token_from == step.token_to and step.flush_end > tok_spans[carry_start.?].from)
+            tok_spans[i].from = step.flush_end -| "\u{fffd}".len;
         if (dec.carry_len == 0) {
             carry_start = null;
         } else if (carry_start == null) {

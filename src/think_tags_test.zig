@@ -1758,3 +1758,34 @@ test "N391-07B: ContentStream.quotedTag never suppresses <|channel>thought after
     try testing.expect(r == .opens);
     try testing.expectEqualStrings("<|channel>thought", r.opens);
 }
+
+test "ContentStream: a split think opener is held, never leaked as content" {
+    const a = testing.allocator;
+    var content = ContentStream{ .reading = .text };
+    defer content.deinit(a);
+    // A BPE token splits the opener: the half the chunk ends on waits instead of shipping as visible content.
+    try content.arrive(a, "<t");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try testing.expect(content.waiting());
+    try content.arrive(a, "hink>");
+    const opened = (try content.ready(a, false, false)).?;
+    try testing.expectEqualStrings(BARE_THINK_OPENER, opened.opens);
+    try testing.expect(!content.waiting());
+    // The bytes past a chunk-final `<|channel>` marker split the same way.
+    try content.arrive(a, "<|channel>thou");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try content.arrive(a, "ght");
+    try testing.expect((try content.ready(a, false, false)).?.step.step == .marker);
+    const channel = (try content.ready(a, true, false)).?;
+    try testing.expectEqualStrings("<|channel>thought", channel.opens);
+    content.endPart();
+    // A tail that diverges from the opener is text, and one the reply ends on ships too.
+    try content.arrive(a, "a <t");
+    try testing.expectEqualStrings("a", (try content.ready(a, false, false)).?.step.step.send);
+    try content.arrive(a, "able");
+    try testing.expectEqualStrings(" <table", (try content.ready(a, false, false)).?.step.step.send);
+    try content.arrive(a, " <thi");
+    try testing.expect((try content.ready(a, false, false)).?.step.step == .hold);
+    try content.flushPartial(a);
+    try testing.expectEqualStrings(" <thi", (try content.ready(a, false, true)).?.step.step.send);
+}
