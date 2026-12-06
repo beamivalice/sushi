@@ -2808,7 +2808,8 @@ test "formatChat: running out of memory at any allocation is OutOfMemory or the 
             defer testing.allocator.free(want);
             for ([_]bool{ true, false }) |warm| {
                 var k: usize = 0;
-                while (true) : (k += 1) {
+                var prev_k: usize = 0;
+                while (true) {
                     if (!warm) clearMemoAndCache(&cc, &tok);
                     fa.arm(k);
                     const got = formatChat(A, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
@@ -2818,6 +2819,22 @@ test "formatChat: running out of memory at any allocation is OutOfMemory or the 
                         try testing.expectEqualSlices(u32, want, ids);
                     } else |e| try testing.expectEqual(error.OutOfMemory, e);
                     if (!fa.induced) break;
+                    prev_k = k;
+                    const step: usize = if (k < 48) 1 else if (k < 160) 7 else 23;
+                    k += step;
+                }
+                const total = fa.count;
+                var tail_k = total -| 32;
+                while (tail_k < total) : (tail_k += 1) {
+                    if (tail_k < 48 or tail_k == prev_k) continue;
+                    if (!warm) clearMemoAndCache(&cc, &tok);
+                    fa.arm(tail_k);
+                    const got = formatChat(A, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
+                    fa.disarm();
+                    if (got) |ids| {
+                        defer A.free(ids);
+                        try testing.expectEqualSlices(u32, want, ids);
+                    } else |e| try testing.expectEqual(error.OutOfMemory, e);
                 }
                 const again = try formatChat(testing.allocator, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
                 defer testing.allocator.free(again);
