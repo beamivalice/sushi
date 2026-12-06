@@ -542,7 +542,10 @@ pub fn DecodeTickFor(comptime Deps: type) type {
         pub fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
             const N = active.len;
             if (N == 0) return null;
-            defer for (active) |s| s.setMtpPlainTick(false);
+            defer for (active) |s| {
+                s.setMtpPlainTick(false);
+                s.setFusedSample(null);
+            };
             const allocator = sch.allocator;
 
             // Phase D: all batched slots must share the same model — the caller
@@ -629,6 +632,7 @@ pub fn DecodeTickFor(comptime Deps: type) type {
                 allocator.free(rows);
             };
             const arm = arm_ready orelse return error.NoBatchedKernel;
+            for (batch) |s| s.setFusedSample(null);
             sch.noteJoinedForward(batch.len);
             var tick_watch = io_util.Stopwatch.init(active[0].io);
             const logits_arr = try Deps.batchedForward(sch, allocator, xfm_ptr, &batch, next_tokens, ctxs, rope_offsets, arm, if (want_hidden) &hidden_rows else null);
@@ -667,18 +671,34 @@ pub fn DecodeTickFor(comptime Deps: type) type {
             std.debug.assert(batch.len <= sample_params.len);
             {
                 var gens: [sched_policy.MAX_BATCH_GROUP]*Generator = undefined;
+                var unfused_idx: [sched_policy.MAX_BATCH_GROUP]usize = undefined;
+                var unfused_n: usize = 0;
                 for (batch, 0..) |slot, i| {
-                    gens[i] = &slot.legacy_gen.?;
-                    sample_params[i] = slot.legacy_gen.?.sampling;
-                    sample_rows[i] = logits_arr[i];
+                    if (slot.takeFusedSample()) |tok| {
+                        sample_ids[i] = tok;
+                        slot.legacy_gen.?.sampling.draw +%= 1;
+                        continue;
+                    }
+                    gens[unfused_n] = &slot.legacy_gen.?;
+                    sample_params[unfused_n] = slot.legacy_gen.?.sampling;
+                    sample_rows[unfused_n] = logits_arr[i];
+                    unfused_idx[unfused_n] = i;
+                    unfused_n += 1;
                 }
-                // An arch that plans its samples draws each row through its own request's root; every other load samples the
-                // rows as one batch.
-                const planned = try Deps.sampleJoinedRows(xfm_ptr, gens[0..batch.len], sample_rows[0..batch.len], sample_params[0..batch.len], sample_ids[0..batch.len]);
-                if (!planned and batch.len > 0) {
-                    try sampler.sampleRows(sample_ids[0..batch.len], sample_rows[0..batch.len], sample_params[0..batch.len], xfm_ptr.s);
+                if (unfused_n > 0) {
+                    var unfused_ids: [sched_policy.MAX_BATCH_GROUP]i32 = undefined;
+                    // An arch that plans its samples draws each row through its own request's root; every other load samples the
+                    // rows as one batch.
+                    const planned = try Deps.sampleJoinedRows(xfm_ptr, gens[0..unfused_n], sample_rows[0..unfused_n], sample_params[0..unfused_n], unfused_ids[0..unfused_n]);
+                    if (!planned) {
+                        try sampler.sampleRows(unfused_ids[0..unfused_n], sample_rows[0..unfused_n], sample_params[0..unfused_n], xfm_ptr.s);
+                    }
+                    for (0..unfused_n) |ui| {
+                        const i = unfused_idx[ui];
+                        sample_ids[i] = unfused_ids[ui];
+                        batch[i].legacy_gen.?.sampling.draw = sample_params[ui].draw;
+                    }
                 }
-                for (batch, 0..) |slot, i| slot.legacy_gen.?.sampling.draw = sample_params[i].draw;
             }
 
             // Sample per slot, emit prev id, set new next_token_id.

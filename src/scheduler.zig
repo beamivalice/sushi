@@ -847,6 +847,7 @@ const InferenceLoopDeps = struct {
     pub const closePrefill = self_mod.closePrefill;
     pub const endPrefillPass = self_mod.endPrefillPass;
     pub const prefillDecodeShare = self_mod.prefillDecodeShare;
+    pub const prefillDecodeShareFor = self_mod.prefillDecodeShareFor;
     pub const cullDecoding = self_mod.cullDecoding;
     pub const prefillUnitsLeft = self_mod.prefillUnitsLeft;
     pub const failPrefill = self_mod.failPrefill;
@@ -1755,10 +1756,16 @@ const deinitSlotsReturningPool = queue_ops.deinitSlotsReturningPool;
 pub const prefillInterleaveEnabled = prefill_driver.prefillInterleaveEnabled;
 const swapPrefillInterleaveForTest = prefill_driver.swapPrefillInterleaveForTest;
 
-pub var prefill_decode_share: f32 = 0.25;
+pub var prefill_decode_share: f32 = sched_policy.PREFILL_DECODE_SHARE_DEFAULT;
+pub var prefill_decode_share_explicit: bool = false;
 
 pub fn prefillDecodeShare() f32 {
     return if (prefillInterleaveEnabled()) prefill_decode_share else 0;
+}
+
+pub fn prefillDecodeShareFor(n_dec: usize, n_pref: usize) f32 {
+    if (!prefillInterleaveEnabled()) return 0;
+    return sched_policy.effectiveDecodeShare(prefill_decode_share, prefill_decode_share_explicit, n_dec, n_pref);
 }
 
 pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = prefix_ops.WRITE_THROUGH_FLUSH_BOUND_BYTES;

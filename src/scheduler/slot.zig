@@ -159,6 +159,9 @@ pub const DecodingPhase = struct {
     was_pad_only: bool = true,
     /// `"spec"` or `"batch"` where the finishing tick knew; empty derives from slot mode.
     stop_path: []const u8 = "",
+    /// Plain-slot token pre-sampled inside `group_sched.evalGroupVerdictsWithPlain` so `decode_tick`
+    /// consumes it without a second `beginSample` scope or 3rd GPU wait.
+    fused_sample: ?i32 = null,
 };
 
 /// Phase-exclusive state once the slot has been finalized or terminated.
@@ -1018,6 +1021,27 @@ pub fn SlotFor(comptime Deps: type) type {
                 },
                 .prefilling, .terminated => {},
             }
+        }
+
+        pub fn setFusedSample(self: *Self, token: ?i32) void {
+            switch (self.exec_phase) {
+                .decoding => |*d| d.fused_sample = token,
+                .pending => if (token) |tok| {
+                    self.ensureDecoding().fused_sample = tok;
+                },
+                .prefilling, .terminated => {},
+            }
+        }
+
+        pub fn takeFusedSample(self: *Self) ?i32 {
+            return switch (self.exec_phase) {
+                .decoding => |*d| blk: {
+                    const tok = d.fused_sample;
+                    d.fused_sample = null;
+                    break :blk tok;
+                },
+                else => null,
+            };
         }
 
         // ── Telemetry atomic helpers ──
