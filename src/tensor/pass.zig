@@ -560,6 +560,100 @@ fn noteTestEvent(ev: TestPassEvent) void {
     if (comptime builtin.is_test) if (test_pass_events) |events| events.append(std.heap.c_allocator, ev) catch {};
 }
 
+/// Small per-dispatch set of distinct `*Store` pointers backed by a fixed inline buffer
+/// (`inline_cap = 16`) with automatic dynamic overflow only when a dispatch binds `> 16`
+/// distinct stores. `clearRetainingCapacity()` resets in O(1) without touching heap metadata,
+/// and subsequent dispatches return directly to the inline L1 fast path.
+pub const InlineStoreSet = struct {
+    pub const inline_cap = 16;
+    pub const empty: InlineStoreSet = .{};
+
+    spill: std.ArrayList(*Store) = .empty,
+    inline_len: u8 = 0,
+    inline_buf: [inline_cap]*Store = undefined,
+
+    pub inline fn count(self: *const InlineStoreSet) usize {
+        return self.inline_len + self.spill.items.len;
+    }
+
+    pub inline fn slice(self: *const InlineStoreSet) []const *Store {
+        if (self.spill.items.len == 0) {
+            @branchHint(.likely);
+            return self.inline_buf[0..self.inline_len];
+        }
+        return self.spill.items;
+    }
+
+    pub fn contains(self: *const InlineStoreSet, store: *Store) bool {
+        return sliceContains(self.slice(), store);
+    }
+
+    /// Inserts `store` if not already present; returns `true` if newly inserted, `false` if duplicate.
+    pub fn add(self: *InlineStoreSet, allocator: std.mem.Allocator, store: *Store) std.mem.Allocator.Error!bool {
+        if (self.spill.items.len == 0) {
+            @branchHint(.likely);
+            if (sliceContains(self.inline_buf[0..self.inline_len], store)) return false;
+            if (self.inline_len < inline_cap) {
+                @branchHint(.likely);
+                self.inline_buf[self.inline_len] = store;
+                self.inline_len += 1;
+                return true;
+            }
+            try self.spill.ensureTotalCapacity(allocator, inline_cap + 1);
+            self.spill.appendSliceAssumeCapacity(self.inline_buf[0..inline_cap]);
+            self.spill.appendAssumeCapacity(store);
+            self.inline_len = 0;
+            return true;
+        }
+        if (sliceContains(self.spill.items, store)) return false;
+        try self.spill.append(allocator, store);
+        return true;
+    }
+
+    /// HashMap-compatible insertion used by external tests (e.g. `core_test.zig`).
+    pub fn put(self: *InlineStoreSet, allocator: std.mem.Allocator, store: *Store, _: void) std.mem.Allocator.Error!void {
+        _ = try self.add(allocator, store);
+    }
+
+    /// HashMap-compatible removal used by external tests (e.g. `core_test.zig`).
+    pub fn remove(self: *InlineStoreSet, store: *Store) bool {
+        if (self.spill.items.len == 0) {
+            for (self.inline_buf[0..self.inline_len], 0..) |existing, i| {
+                if (existing == store) {
+                    self.inline_len -= 1;
+                    self.inline_buf[i] = self.inline_buf[self.inline_len];
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (self.spill.items, 0..) |existing, i| {
+            if (existing == store) {
+                _ = self.spill.swapRemove(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    pub inline fn clearRetainingCapacity(self: *InlineStoreSet) void {
+        self.inline_len = 0;
+        self.spill.items.len = 0;
+    }
+
+    pub fn deinit(self: *InlineStoreSet, allocator: std.mem.Allocator) void {
+        self.spill.deinit(allocator);
+        self.inline_len = 0;
+    }
+};
+
+inline fn sliceContains(stores: []const *Store, store: *Store) bool {
+    for (stores) |existing| {
+        if (existing == store) return true;
+    }
+    return false;
+}
+
 pub const Scheduler = struct {
     pass: ?metal.Pass = null,
     /// Submitted and not yet waited on, oldest first.
@@ -569,11 +663,12 @@ pub const Scheduler = struct {
     /// Every pass up to this one has run.
     done: u64 = 0,
     /// The stores the dispatch being encoded reads and writes, which give its level (`dispatchLevel`).
-    next_in: Stores = .empty,
-    next_out: Stores = .empty,
-    /// Every store the open pass reads or writes, and those it writes. No buffer of ours is hazard-tracked, so a
-    /// pass waits for the fence of each earlier pass, not yet run, that wrote a store it binds (MLX's rule).
-    pass_binds: Stores = .empty,
+    next_in: InlineStoreSet = .empty,
+    next_out: InlineStoreSet = .empty,
+    /// Every distinct store the open pass reads or writes (deduplicated in O(1) via `store.seq == self.seq`),
+    /// and those it writes. No buffer of ours is hazard-tracked, so a pass waits for the fence of each earlier
+    /// pass, not yet run, that wrote a store it binds (MLX's rule).
+    pass_binds: std.ArrayList(*Store) = .empty,
     pass_writes: Stores = .empty,
     /// The byte ranges the open pass binds of mappings the engine wraps: a slab's views share its one store, and a
     /// host fill of one part of it must not refuse a pass that reads another (`refuseFillingReads`).
@@ -676,24 +771,26 @@ pub const Scheduler = struct {
     /// in steps that double, so the GPU starts on a draft or a layer while the host still builds the rest of it.
     pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
         if (self.pass) |open| {
-            if (kernel_prof_on and self.pass_dispatches > 0 and self.next_in.count() == 0 and self.next_out.count() == 0) {
-                self.pass = null;
-                try self.commitPass(open, env);
-            } else if (self.pass_dispatches >= self.kick_after and self.next_in.count() == 0 and self.next_out.count() == 0 and (self.burst or self.gpuIdle())) {
-                self.pass = null;
-                try self.commitPass(open, env);
-                self.kick_after *|= 2;
-                self.burst = true;
-                env.stats.kicks += 1;
-            } else if (self.pass_freed >= pass_freed_cap and self.next_in.count() == 0 and self.next_out.count() == 0) {
-                // What it freed goes back to the pool once handed over: a later pass may take it.
-                self.pass = null;
-                try self.commitPass(open, env);
-                env.stats.freed_kicks += 1;
-            } else if (env.narrow_mode and self.pass_dispatches >= env.pass_bounds.dispatches and self.next_in.count() == 0 and self.next_out.count() == 0) {
-                self.pass = null;
-                try self.commitPass(open, env);
-                env.stats.bound_kicks += 1;
+            if (self.next_in.count() == 0 and self.next_out.count() == 0) {
+                if (kernel_prof_on and self.pass_dispatches > 0) {
+                    self.pass = null;
+                    try self.commitPass(open, env);
+                } else if (self.pass_dispatches >= self.kick_after and (self.burst or self.gpuIdle())) {
+                    self.pass = null;
+                    try self.commitPass(open, env);
+                    self.kick_after *|= 2;
+                    self.burst = true;
+                    env.stats.kicks += 1;
+                } else if (self.pass_freed >= pass_freed_cap) {
+                    // What it freed goes back to the pool once handed over: a later pass may take it.
+                    self.pass = null;
+                    try self.commitPass(open, env);
+                    env.stats.freed_kicks += 1;
+                } else if (env.narrow_mode and self.pass_dispatches >= env.pass_bounds.dispatches) {
+                    self.pass = null;
+                    try self.commitPass(open, env);
+                    env.stats.bound_kicks += 1;
+                }
             }
         }
         if (self.pass == null) {
@@ -716,9 +813,9 @@ pub const Scheduler = struct {
         kernel_prof_on: bool,
         arena_tail_range: ?Range,
     ) void {
-        const g = self.next_in.getOrPut(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+        const added = self.next_in.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
         if (dry_on) return;
-        if (!g.found_existing and kernel_prof_on) self.pass_kernels.read += t.reach();
+        if (added and kernel_prof_on) self.pass_kernels.read += t.reach();
         self.bindBuffer(p, t, index, arena_tail_range);
     }
 
@@ -732,8 +829,11 @@ pub const Scheduler = struct {
         kernel_prof_on: bool,
         arena_tail_range: ?Range,
     ) void {
-        self.next_in.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
-        if (dry_on) return self.next_out.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        _ = self.next_in.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+        if (dry_on) {
+            _ = self.next_out.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+            return;
+        }
         self.bindBuffer(p, t, index, arena_tail_range);
         self.bindOutTail(t, kernel_prof_on);
     }
@@ -750,7 +850,10 @@ pub const Scheduler = struct {
         kernel_prof_on: bool,
         arena_tail_range: ?Range,
     ) void {
-        if (dry_on) return self.next_out.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        if (dry_on) {
+            _ = self.next_out.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+            return;
+        }
         self.bindBuffer(p, t, index, arena_tail_range);
         self.bindOutTail(t, kernel_prof_on);
     }
@@ -762,8 +865,10 @@ pub const Scheduler = struct {
         if (written > self.rdma.gpu_waited_rdma) {
             self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
         }
-        t.store.seq = self.seq;
-        self.pass_binds.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        if (t.store.seq != self.seq) {
+            t.store.seq = self.seq;
+            self.pass_binds.append(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
+        }
         if (t.store.origin == .mapped) {
             self.appendPassMapped(@intFromPtr(t.store.ptr) + t.offset, t.reach());
         } else if (arena_tail_range) |range| {
@@ -773,9 +878,10 @@ pub const Scheduler = struct {
     }
 
     fn bindOutTail(self: *Scheduler, t: *const Tensor, kernel_prof_on: bool) void {
-        const g = self.next_out.getOrPut(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
-        if (!g.found_existing and kernel_prof_on) self.pass_kernels.write += t.reach();
-        self.pass_writes.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        if (self.next_out.add(gpa, t.store) catch @panic("engine: out of memory tracking a pass")) {
+            if (kernel_prof_on) self.pass_kernels.write += t.reach();
+            self.pass_writes.put(gpa, t.store, {}) catch @panic("engine: out of memory tracking a pass");
+        }
     }
 
     pub fn beforeDispatch(
@@ -791,9 +897,8 @@ pub const Scheduler = struct {
     ) void {
         if (dry_on) {
             self.noteDispatch(recording_gen);
-            var it = self.next_out.keyIterator();
-            while (it.next()) |k| if (k.*.origin != .dry and (counters == null or k.* != counters.?.store)) {
-                k.*.dry_written = true;
+            for (self.next_out.slice()) |store| if (store.origin != .dry and (counters == null or store != counters.?.store)) {
+                store.dry_written = true;
             };
             self.next_in.clearRetainingCapacity();
             self.next_out.clearRetainingCapacity();
@@ -817,8 +922,7 @@ pub const Scheduler = struct {
 
     /// Marks stores written by the dispatch just encoded so dry/real readback checks recognize GPU writes.
     fn noteDispatch(self: *const Scheduler, recording_gen: u32) void {
-        var it = self.next_out.keyIterator();
-        while (it.next()) |k| k.*.wrote_gen = recording_gen;
+        for (self.next_out.slice()) |store| store.wrote_gen = recording_gen;
     }
 
     fn levOf(store: *const Store, seq: u64) struct { read: u32, write: u32, whole: u32 } {
@@ -852,27 +956,29 @@ pub const Scheduler = struct {
 
     /// The level in the open pass of the dispatch whose stores were just bound (`Scheduler.rec`), noted for its stores.
     fn dispatchLevel(self: *Scheduler) u32 {
+        const in_stores = self.next_in.slice();
+        const out_stores = self.next_out.slice();
         var lev: u32 = 0;
-        var it = self.next_in.keyIterator();
-        while (it.next()) |k| lev = @max(lev, levOf(k.*, self.seq).write);
-        it = self.next_out.keyIterator();
-        while (it.next()) |k| {
-            const l = levOf(k.*, self.seq);
-            const after = if (self.next_in.contains(k.*)) l.write else l.whole;
+        for (in_stores) |store| lev = @max(lev, levOf(store, self.seq).write);
+        var out_is_whole: u16 = 0;
+        for (out_stores, 0..) |store, i| {
+            const l = levOf(store, self.seq);
+            const whole = sliceContains(in_stores, store);
+            if (i < 16 and whole) out_is_whole |= @as(u16, 1) << @intCast(i);
+            const after = if (whole) l.write else l.whole;
             lev = @max(lev, @max(after, l.read));
         }
         lev += 1;
         self.pass_level_hi = @max(self.pass_level_hi, lev);
-        it = self.next_in.keyIterator();
-        while (it.next()) |k| {
-            if (k.*.origin == .arena) noteArenaLevel(k.*, self.seq, lev);
-            if (self.next_out.contains(k.*)) continue;
-            levSet(k.*, self.seq, lev);
+        for (in_stores) |store| {
+            if (sliceContains(out_stores, store)) continue;
+            if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
+            levSet(store, self.seq, lev);
         }
-        it = self.next_out.keyIterator();
-        while (it.next()) |k| {
-            if (k.*.origin == .arena) noteArenaLevel(k.*, self.seq, lev);
-            levSetWrite(k.*, self.seq, lev, self.next_in.contains(k.*));
+        for (out_stores, 0..) |store, i| {
+            if (store.origin == .arena) noteArenaLevel(store, self.seq, lev);
+            const whole = if (i < 16) (out_is_whole & (@as(u16, 1) << @intCast(i))) != 0 else sliceContains(in_stores, store);
+            levSetWrite(store, self.seq, lev, whole);
         }
         return lev;
     }
@@ -888,18 +994,17 @@ pub const Scheduler = struct {
         // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
         // until a later pass ran, and a request whose first buffer needs that room would be refused for good. Also clear
         // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
-        var binds = self.pass_binds.keyIterator();
-        while (binds.next()) |store| {
-            if (store.*.seq == self.seq) store.*.seq = self.seq -| 1;
-            if (store.*.lev_seq == self.seq) {
-                store.*.lev_seq = 0;
-                store.*.lev_read = 0;
-                store.*.lev_write = 0;
-                store.*.lev_whole = 0;
+        for (self.pass_binds.items) |store| {
+            if (store.seq == self.seq) store.seq = self.seq -| 1;
+            if (store.lev_seq == self.seq) {
+                store.lev_seq = 0;
+                store.lev_read = 0;
+                store.lev_write = 0;
+                store.lev_whole = 0;
             }
-            if (store.*.level_seq == self.seq) {
-                store.*.level_seq = 0;
-                store.*.level_hi = 0;
+            if (store.level_seq == self.seq) {
+                store.level_seq = 0;
+                store.level_hi = 0;
             }
         }
         self.clearPassBinds();
@@ -940,12 +1045,11 @@ pub const Scheduler = struct {
     /// A pass that binds bytes a host fill is still writing is dropped unrun: the GPU would read them half written.
     fn refuseFillingReads(self: *Scheduler, open: metal.Pass, refused_fill: *RefusedFill, rdma_cfg: ?RdmaSync) Error!void {
         const marks = fill_marks.snapshot();
-        var binds = self.pass_binds.keyIterator();
         const read: Range, const mark: [2]usize = blk: {
             for (self.pass_mapped.items) |range| if (marks.met(range.ptr, range.len)) |m| break :blk .{ range, m };
             // An import is of one MLX array, so its store is the range it reads; a pool buffer is never a host fill's.
-            while (binds.next()) |store| if (store.*.origin == .mlx) {
-                const range: Range = .{ .ptr = @intFromPtr(store.*.ptr), .len = store.*.len };
+            for (self.pass_binds.items) |store| if (store.origin == .mlx) {
+                const range: Range = .{ .ptr = @intFromPtr(store.ptr), .len = store.len };
                 if (marks.met(range.ptr, range.len)) |m| break :blk .{ range, m };
             };
             return;
@@ -977,9 +1081,8 @@ pub const Scheduler = struct {
                 self.pass_waited_n = 1;
             }
         }
-        var binds = self.pass_binds.keyIterator();
-        while (binds.next()) |store| {
-            const writer = self.writers.get(store.*) orelse continue;
+        for (self.pass_binds.items) |store| {
+            const writer = self.writers.get(store) orelse continue;
             if (writer.seq <= self.done) continue;
             var seen = false;
             for (self.pass_waited[0..self.pass_waited_n]) |w| seen = seen or w.raw == writer.fence.raw;
@@ -1078,7 +1181,7 @@ pub const Scheduler = struct {
         if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
         const open = self.pass.?;
         self.pass = null;
-        const src_gpu_seq = if (src.store.seq == self.seq or self.pass_binds.contains(src.store)) self.seq else src.store.seq;
+        const src_gpu_seq = src.store.seq;
         if (env.rdma_cb_stride > 1 and self.rdma.pass_rdma_ops + 1 < env.rdma_cb_stride and self.pass_dispatches < env.pass_bounds.dispatches and self.pass_freed < pass_freed_cap) {
             self.pass = try self.flushPassForRdma(open, env, src, rdma_seq);
         } else {
@@ -1381,4 +1484,251 @@ test "GPU time taken is what ran since the last take" {
     const second = sched.takeGpuTime(&stats);
     try t.expectEqual(@as(u64, 1_000_000), (second[0] + 500) / 1000 * 1000);
     try t.expectEqual(@as(u64, 2_000_000), (second[1] + 500) / 1000 * 1000);
+}
+
+fn makeTestStore(idx: usize, origin: Store.Origin) Store {
+    return .{
+        .buffer = .{ .raw = null },
+        .at = idx * 64,
+        .ptr = @ptrFromInt(0x10000 + idx * 64),
+        .len = 64,
+        .origin = origin,
+    };
+}
+
+test "pass InlineStoreSet handles inline inserts, deduplication, spill past 16, remove, and clear reuse" {
+    const t = std.testing;
+    var stores: [24]Store = undefined;
+    for (&stores, 0..) |*s, i| s.* = makeTestStore(i, .held);
+
+    var set: InlineStoreSet = .empty;
+    defer set.deinit(t.allocator);
+
+    // Inline path (<= 16 stores): never allocates even with failing_allocator.
+    for (0..InlineStoreSet.inline_cap) |i| {
+        try t.expect(try set.add(t.failing_allocator, &stores[i]));
+        try t.expectEqual(i + 1, set.count());
+        try t.expect(set.contains(&stores[i]));
+    }
+    try t.expectEqual(@as(usize, 0), set.spill.capacity);
+
+    // Duplicate insertion at inline capacity (16) does NOT trigger spill or allocation.
+    for (0..InlineStoreSet.inline_cap) |i| {
+        try t.expect(!try set.add(t.failing_allocator, &stores[i]));
+    }
+    try t.expectEqual(@as(usize, InlineStoreSet.inline_cap), set.count());
+    try t.expectEqual(@as(usize, 0), set.spill.capacity);
+
+    // OOM on spill preserves all 16 inline entries intact.
+    try t.expectError(error.OutOfMemory, set.add(t.failing_allocator, &stores[16]));
+    try t.expectEqual(@as(usize, InlineStoreSet.inline_cap), set.count());
+    for (0..InlineStoreSet.inline_cap) |i| try t.expect(set.contains(&stores[i]));
+
+    // Spill past 16 stores preserves all prior + newly added entries and deduplicates.
+    for (InlineStoreSet.inline_cap..stores.len) |i| {
+        try t.expect(try set.add(t.allocator, &stores[i]));
+        try t.expectEqual(i + 1, set.count());
+    }
+    for (&stores) |*s| {
+        try t.expect(set.contains(s));
+        try t.expect(!try set.add(t.allocator, s));
+    }
+    try t.expectEqual(stores.len, set.slice().len);
+
+    // Remove works in spilled mode, including emptying a spilled set back to 0 and re-inserting inline.
+    try t.expect(set.remove(&stores[20]));
+    try t.expect(!set.remove(&stores[20]));
+    try t.expect(!set.contains(&stores[20]));
+    try t.expectEqual(stores.len - 1, set.count());
+    for (&stores) |*s| _ = set.remove(s);
+    try t.expectEqual(@as(usize, 0), set.count());
+    try t.expectEqual(@as(usize, 0), set.spill.items.len);
+    try t.expect(try set.add(t.failing_allocator, &stores[2]));
+    try t.expectEqual(@as(usize, 1), set.count());
+    try t.expectEqual(@as(usize, 0), set.spill.items.len);
+    for (0..stores.len) |i| _ = try set.add(t.allocator, &stores[i]);
+    try t.expectEqual(stores.len, set.count());
+
+    // Clear resets in O(1) and returns to the inline fast path while retaining spill capacity.
+    const cap_before = set.spill.capacity;
+    try t.expect(cap_before >= stores.len);
+    set.clearRetainingCapacity();
+    try t.expectEqual(@as(usize, 0), set.count());
+    try t.expectEqual(@as(usize, 0), set.slice().len);
+    try t.expectEqual(@as(usize, 0), set.spill.items.len);
+    try t.expectEqual(cap_before, set.spill.capacity);
+
+    // Subsequent dispatch uses inline buffer with zero allocation, and supports put/remove.
+    try set.put(t.failing_allocator, &stores[3], {});
+    try set.put(t.failing_allocator, &stores[3], {});
+    try set.put(t.failing_allocator, &stores[7], {});
+    try t.expectEqual(@as(usize, 2), set.count());
+    try t.expectEqual(@as(usize, 0), set.spill.items.len);
+    try t.expect(set.remove(&stores[3]));
+    try t.expect(!set.contains(&stores[3]));
+    try t.expect(set.contains(&stores[7]));
+    try t.expectEqual(@as(usize, 1), set.count());
+
+    // Re-spilling up to previously retained capacity needs zero new heap allocations.
+    set.clearRetainingCapacity();
+    for (0..20) |i| {
+        try t.expect(try set.add(t.failing_allocator, &stores[i]));
+    }
+    try t.expectEqual(@as(usize, 20), set.count());
+    for (0..20) |i| try t.expect(set.contains(&stores[i]));
+    for (20..stores.len) |i| try t.expect(!set.contains(&stores[i]));
+}
+
+test "pass Scheduler.dispatchLevel matches RAW, WAR, WAW, disjoint write, and spill (>16) hazard rules" {
+    const t = std.testing;
+    var arena_dummy: usize = 0;
+    const arena_handle: *storage.ArenaHandle = @ptrCast(&arena_dummy);
+
+    var stores: [24]Store = undefined;
+    for (&stores, 0..) |*s, i| {
+        s.* = makeTestStore(i, if (i < 4) .{ .arena = .{ .owner = arena_handle, .at = i * 64, .len = 64, .host = false } } else .held);
+    }
+
+    var sched: Scheduler = .{};
+    defer {
+        sched.next_in.deinit(t.allocator);
+        sched.next_out.deinit(t.allocator);
+    }
+
+    // Dispatch 1: reads stores[0], writes stores[1] (whole write => in next_in + next_out).
+    try sched.next_in.put(t.allocator, &stores[0], {});
+    try sched.next_in.put(t.allocator, &stores[1], {});
+    try sched.next_out.put(t.allocator, &stores[1], {});
+    try t.expectEqual(@as(u32, 1), sched.dispatchLevel());
+    try t.expectEqual(@as(u32, 1), stores[0].lev_read);
+    try t.expectEqual(@as(u32, 0), stores[0].lev_write);
+    try t.expectEqual(@as(u32, 1), stores[1].lev_write);
+    try t.expectEqual(@as(u32, 1), stores[1].lev_whole);
+    try t.expectEqual(@as(u32, 0), stores[1].lev_read);
+    try t.expectEqual(@as(u32, 1), stores[0].level_hi);
+    try t.expectEqual(@as(u32, 1), stores[1].level_hi);
+    sched.clearHazards();
+
+    // Dispatch 2 (RAW on stores[1]): reads stores[1], disjoint-writes stores[2] (only in next_out).
+    try sched.next_in.put(t.allocator, &stores[1], {});
+    try sched.next_out.put(t.allocator, &stores[2], {});
+    try t.expectEqual(@as(u32, 2), sched.dispatchLevel());
+    try t.expectEqual(@as(u32, 2), stores[1].lev_read);
+    try t.expectEqual(@as(u32, 2), stores[2].lev_write);
+    try t.expectEqual(@as(u32, 0), stores[2].lev_whole);
+    sched.clearHazards();
+
+    // Dispatch 3 (disjoint write on stores[2]): does NOT wait for Dispatch 2's disjoint write (level 1).
+    try sched.next_out.put(t.allocator, &stores[2], {});
+    try t.expectEqual(@as(u32, 1), sched.dispatchLevel());
+    try t.expectEqual(@as(u32, 2), stores[2].lev_write);
+    try t.expectEqual(@as(u32, 0), stores[2].lev_whole);
+    sched.clearHazards();
+
+    // Dispatch 4 (WAR on stores[1] which was read at level 2, plus WAW on stores[2] whole write):
+    // must wait for max(stores[1].lev_read=2, stores[2].lev_write=2) => level 3.
+    try sched.next_in.put(t.allocator, &stores[1], {});
+    try sched.next_out.put(t.allocator, &stores[1], {});
+    try sched.next_in.put(t.allocator, &stores[2], {});
+    try sched.next_out.put(t.allocator, &stores[2], {});
+    try t.expectEqual(@as(u32, 3), sched.dispatchLevel());
+    try t.expectEqual(@as(u32, 3), stores[1].lev_whole);
+    try t.expectEqual(@as(u32, 0), stores[1].lev_read);
+    try t.expectEqual(@as(u32, 3), stores[2].lev_whole);
+    try t.expectEqual(@as(u32, 3), sched.pass_level_hi);
+    sched.clearHazards();
+
+    // Dispatch 5 (spill > 16 stores in next_in and > 16 stores in next_out):
+    // reads stores[0..20], whole-writes stores[1..18], disjoint-writes stores[18..22].
+    // Max incoming write level is 3 (from stores[1] and stores[2]), so level must be 4.
+    for (0..18) |i| try sched.next_in.put(t.allocator, &stores[i], {});
+    for (1..22) |i| try sched.next_out.put(t.allocator, &stores[i], {});
+    try t.expect(sched.next_in.count() > InlineStoreSet.inline_cap);
+    try t.expect(sched.next_out.count() > InlineStoreSet.inline_cap);
+    try t.expectEqual(@as(u32, 4), sched.dispatchLevel());
+    try t.expectEqual(@as(u32, 4), sched.pass_level_hi);
+    try t.expectEqual(@as(u32, 4), stores[0].lev_read);
+    // stores[1..18] are in both next_in and next_out => whole write at level 4.
+    for (1..18) |i| {
+        try t.expectEqual(@as(u32, 4), stores[i].lev_write);
+        try t.expectEqual(@as(u32, 4), stores[i].lev_whole);
+    }
+    // stores[18..22] are ONLY in next_out (including index >= 16!) => disjoint write at level 4 (lev_whole stays 0).
+    for (18..22) |i| {
+        try t.expectEqual(@as(u32, 4), stores[i].lev_write);
+        try t.expectEqual(@as(u32, 0), stores[i].lev_whole);
+    }
+    sched.clearHazards();
+    try t.expectEqual(@as(usize, 0), sched.next_in.count());
+    try t.expectEqual(@as(usize, 0), sched.next_out.count());
+}
+
+test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks levels, and spills past 16" {
+    const t = std.testing;
+    var stores: [20]Store = undefined;
+    var tensors: [20]Tensor = undefined;
+    for (&stores, &tensors, 0..) |*s, *ten, i| {
+        s.* = makeTestStore(i, .held);
+        ten.* = .{
+            .store = s,
+            .offset = 0,
+            .dtype = .float32,
+            .ndim = 1,
+            .shape = .{ 16, 0, 0, 0, 0, 0, 0, 0 },
+            .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+        };
+    }
+
+    var sched: Scheduler = .{};
+    defer {
+        sched.next_in.deinit(gpa);
+        sched.next_out.deinit(gpa);
+        sched.pass_binds.deinit(gpa);
+        sched.pass_writes.deinit(gpa);
+    }
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var dry_rec: metal.Recorder = .{};
+    const p: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null, .rec = &sched.rec };
+
+    // Dispatch 1: bind duplicate input + whole output (stores[0] read twice, stores[1] written twice).
+    sched.bind(p, &tensors[0], 0, false, false, null);
+    sched.bind(p, &tensors[0], 1, false, false, null);
+    sched.bindOut(p, &tensors[1], 2, false, false, null);
+    sched.bindOut(p, &tensors[1], 3, false, false, null);
+    try t.expectEqual(@as(usize, 2), sched.next_in.count());
+    try t.expectEqual(@as(usize, 1), sched.next_out.count());
+    try t.expectEqual(@as(usize, 2), sched.pass_binds.items.len);
+    try t.expectEqual(@as(usize, 1), sched.pass_writes.count());
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try t.expectEqual(@as(u32, 2), sched.rec.next_level);
+    try t.expectEqual(@as(usize, 0), sched.next_in.count());
+    try t.expectEqual(@as(usize, 0), sched.next_out.count());
+
+    // Dispatch 2: 18 distinct inputs (spills > 16) + 2 disjoint outputs, reusing stores[0..2] already in pass_binds.
+    for (0..18) |i| sched.bind(p, &tensors[i], i, false, false, null);
+    sched.bindOutDisjoint(p, &tensors[18], 18, false, false, null);
+    sched.bindOutDisjoint(p, &tensors[19], 19, false, false, null);
+    try t.expectEqual(@as(usize, 18), sched.next_in.count());
+    try t.expectEqual(@as(usize, 2), sched.next_out.count());
+    try t.expectEqual(@as(usize, 20), sched.pass_binds.items.len);
+    try t.expectEqual(@as(usize, 3), sched.pass_writes.count());
+    sched.beforeDispatch(&stats, false, &dry_rec, null, true, 7, false, &profiler);
+    // Depends on Dispatch 1's write to stores[1] (lev 1) => lev 2 => next_level = 4.
+    try t.expectEqual(@as(u32, 4), sched.rec.next_level);
+    try t.expectEqual(@as(u32, 7), stores[18].wrote_gen);
+    try t.expectEqual(@as(u32, 7), stores[19].wrote_gen);
+    try t.expectEqual(@as(usize, 0), sched.next_in.count());
+    try t.expectEqual(@as(usize, 0), sched.next_out.count());
+    try t.expectEqual(@as(u64, 2), stats.dispatches);
+
+    // Dispatch 3: back on inline fast path after spill + clear.
+    sched.bind(p, &tensors[18], 0, false, false, null);
+    sched.bindOut(p, &tensors[0], 1, false, false, null);
+    try t.expectEqual(@as(usize, 0), sched.next_in.spill.items.len);
+    try t.expectEqual(@as(usize, 2), sched.next_in.count());
+    try t.expectEqual(@as(usize, 20), sched.pass_binds.items.len);
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    // RAW on stores[18] (lev 2) and WAR on stores[0] (read at lev 2) => lev 3 => next_level = 6.
+    try t.expectEqual(@as(u32, 6), sched.rec.next_level);
 }
