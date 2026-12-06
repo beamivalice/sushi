@@ -820,6 +820,26 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 if (tl < MIN_TRIMMED_VICTIM_TOKENS) return "no prefix fits";
             }
             const stream = types.arraysStream(self.arrays_on);
+            // Under lazy SSD persistence, spill the full untrimmed entry BEFORE `trimmedCopy` and
+            // `truncateCheckpointsCap` mutate/free `e.ssm_checkpoints` (preventing UAF & checkpoint loss).
+            if (prefix_policy.shouldSpillDirtyOnEvict(
+                self.lazyDiskPersist(),
+                e.disk_dirty,
+                e.checkout != null,
+                e.tokens.len,
+                kv_disk_cache.MIN_PERSIST_TOKENS,
+            )) {
+                if (self.disk) |*d| {
+                    switch (persistEntryToDisk(d, e, stream, true)) {
+                        .persisted => {
+                            e.disk_dirty = false;
+                            self.lazy_eviction_spills += 1;
+                        },
+                        .skipped => e.disk_dirty = false,
+                        .failed => {},
+                    }
+                }
+            }
             const tokens = self.allocator.dupe(u32, e.tokens[0..tl]) catch return "token copy failed";
             var snap = e.snapshot.trimmedCopy(tl, null, stream) catch {
                 self.allocator.free(tokens);
@@ -842,25 +862,6 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const old_len = e.tokens.len;
             const old_bytes = e.kv_bytes;
             const new_bytes = snapshotBytes(&snap) + ssm;
-            // Under lazy SSD persistence, spill the full untrimmed entry before shrinking its RAM copy.
-            if (prefix_policy.shouldSpillDirtyOnEvict(
-                self.lazyDiskPersist(),
-                e.disk_dirty,
-                e.checkout != null,
-                e.tokens.len,
-                kv_disk_cache.MIN_PERSIST_TOKENS,
-            )) {
-                if (self.disk) |*d| {
-                    switch (persistEntryToDisk(d, e, stream, true)) {
-                        .persisted => {
-                            e.disk_dirty = false;
-                            self.lazy_eviction_spills += 1;
-                        },
-                        .skipped => e.disk_dirty = false,
-                        .failed => {},
-                    }
-                }
-            }
             self.allocator.free(e.tokens);
             e.tokens = tokens;
             e.snapshot.deinit();
@@ -1033,6 +1034,17 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         /// uses and the candidate's own restore match; nothing else is protected (a previous request's restore is not).
         /// Returns the tokens freed.
         pub fn evictOldestForTokens(self: *HotPrefixCache, tokens: u64, protect: []const u64) u64 {
+            return evictOldestForTokensImpl(self, tokens, protect, false);
+        }
+
+        /// Like `evictOldestForTokens`, but when running under `sch.queue_mu` (and outside `arch_handle.turnFor`),
+        /// parks lazy-dirty victims in `self.deferred_evicts` instead of running GPU/disk spill under the lock.
+        /// Caller drains them via `flushDeferredEvicts` once `queue_mu` is released inside `turnFor`.
+        pub fn evictOldestForTokensDeferringSpill(self: *HotPrefixCache, tokens: u64, protect: []const u64) u64 {
+            return evictOldestForTokensImpl(self, tokens, protect, true);
+        }
+
+        fn evictOldestForTokensImpl(self: *HotPrefixCache, tokens: u64, protect: []const u64, defer_spill: bool) u64 {
             var freed: u64 = 0;
             while (freed < tokens) {
                 var idx: ?usize = null;
@@ -1047,10 +1059,67 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
                 const i = idx orelse break;
                 const held: u64 = self.entries.items[i].tokens.len;
-                evictAt(self, i, "max_kv_tokens");
+                if (defer_spill) {
+                    var evicted = self.entries.swapRemove(i);
+                    const tokens_len = evicted.tokens.len;
+                    const kv_mb = @as(f64, @floatFromInt(evicted.kv_bytes)) / (1024.0 * 1024.0);
+                    const had_ssm = evicted.ssm_checkpoints != null;
+                    const ssm_mb = @as(f64, @floatFromInt(evicted.ssm_bytes)) / (1024.0 * 1024.0);
+                    const key = evicted.cache_key;
+                    self.current_kv_bytes -|= evicted.kv_bytes;
+                    if (prefix_policy.shouldSpillDirtyOnEvict(
+                        self.lazyDiskPersist(),
+                        evicted.disk_dirty,
+                        evicted.checkout != null,
+                        evicted.tokens.len,
+                        kv_disk_cache.MIN_PERSIST_TOKENS,
+                    )) {
+                        self.deferred_evicts.append(self.allocator, evicted) catch {
+                            freeEntryOwnedState(self.allocator, &evicted);
+                        };
+                    } else {
+                        freeEntryOwnedState(self.allocator, &evicted);
+                    }
+                    if (had_ssm) {
+                        log.info("  [hot-cache] evicted LRU entry (max_kv_tokens; key={x}; was {d} tokens, {d:.2} MB; ssm {d:.2} MB)\n", .{
+                            key, tokens_len, kv_mb, ssm_mb,
+                        });
+                    } else {
+                        log.info("  [hot-cache] evicted LRU entry (max_kv_tokens; key={x}; was {d} tokens, {d:.2} MB)\n", .{
+                            key, tokens_len, kv_mb,
+                        });
+                    }
+                } else {
+                    evictAt(self, i, "max_kv_tokens");
+                }
                 freed +|= held;
             }
             return freed;
+        }
+
+        /// Spill and free any lazy-dirty entries parked by `evictOldestForTokensDeferringSpill`.
+        /// Must run outside `queue_mu` and inside the model's `arch_handle.turnFor`.
+        pub fn flushDeferredEvicts(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
+            if (self.deferred_evicts.items.len == 0) return;
+            const s = self.arrays_on orelse caller_stream;
+            while (self.deferred_evicts.items.len > 0) {
+                var evicted = self.deferred_evicts.orderedRemove(0);
+                if (prefix_policy.shouldSpillDirtyOnEvict(
+                    self.lazyDiskPersist(),
+                    evicted.disk_dirty,
+                    evicted.checkout != null,
+                    evicted.tokens.len,
+                    kv_disk_cache.MIN_PERSIST_TOKENS,
+                )) {
+                    if (self.disk) |*d| {
+                        if (persistEntryToDisk(d, &evicted, s, true) == .persisted) {
+                            self.lazy_eviction_spills += 1;
+                            log.info("  [hot-cache] lazy-spilled evicted entry to SSD (max_kv_tokens; key={x}; {d} tokens)\n", .{ evicted.cache_key, evicted.tokens.len });
+                        }
+                    }
+                }
+                freeEntryOwnedState(self.allocator, &evicted);
+            }
         }
 
         pub fn evictLruToAdmit(

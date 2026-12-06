@@ -475,7 +475,9 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             if (protect_oom) continue;
             const held = live.reserved +| sib_reserved +| (retainedTokensFor(sch, s.model) -| own -| sib_own) +| slotReservation(s);
             const need = held -| cfg.max_kv_tokens;
-            if (need == 0 or hc.evictOldestForTokens(need, protect.items()) == 0) continue;
+            // `queue_mu` is held here and we are outside `arch_handle.turnFor`: defer any lazy SSD
+            // eviction spills until `admitPending` unlocks `queue_mu` and enters each model's turn.
+            if (need == 0 or hc.evictOldestForTokensDeferringSpill(need, protect.items()) == 0) continue;
             reclaimed = true;
         }
         if (!reclaimed or pass >= 8) break;

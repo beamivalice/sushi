@@ -264,6 +264,9 @@ pub const HotPrefixCache = struct {
     lazy_deferred_commits: u64 = 0,
     lazy_eviction_spills: u64 = 0,
     lazy_flush_writes: u64 = 0,
+    /// Dirty lazy entries evicted while `sch.queue_mu` was held (`evictOldestForTokensDeferringSpill`),
+    /// awaiting spill + free outside the lock inside `arch_handle.turnFor` (`flushDeferredEvicts`).
+    deferred_evicts: std.ArrayList(Entry) = .empty,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
 
@@ -300,6 +303,10 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, e);
         }
         self.entries.deinit(self.allocator);
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.deinit(self.allocator);
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
         prefix_arch.deinitCacheState(&self.arch, self.allocator);
@@ -357,7 +364,7 @@ pub const HotPrefixCache = struct {
     /// True if any non-checked-out RAM entry holds unpersisted changes awaiting lazy spill or idle/shutdown flush.
     pub fn hasDirtyEntries(self: *const HotPrefixCache) bool {
         if (self.disk == null) return false;
-        if (self.disk_dirty or self.pending_disk != null) return true;
+        if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.items.len > 0) return true;
         for (self.entries.items) |*e| {
             if (e.disk_dirty and e.checkout == null) return true;
         }
@@ -401,6 +408,10 @@ pub const HotPrefixCache = struct {
             p.deinit(self.allocator);
             self.pending_disk = null;
         }
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.clearRetainingCapacity();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
         for (self.entries.items) |*e| {
@@ -455,6 +466,10 @@ pub const HotPrefixCache = struct {
         self.disk_dirty = false;
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.clearRetainingCapacity();
         for (self.entries.items) |*e| {
             e.disk_dirty = false;
             e.disk_restored = null;
@@ -468,18 +483,25 @@ pub const HotPrefixCache = struct {
     /// generation in tail positions. Other entries from prior healthy
     /// requests remain untouched (improvement over the legacy nuke-everything).
     pub fn invalidateLatest(self: *HotPrefixCache, reason: []const u8) void {
-        if (self.disk) |*d| d.invalidateNewest();
+        var skip_disk_invalidate = false;
+        if (self.entries.items.len > 0) {
+            const newest_idx = prefix_policy.newestIndex(Entry, self.entries.items, .last).?;
+            var evicted = self.entries.swapRemove(newest_idx);
+            // Under lazy persistence, if the bad latest RAM entry never landed on SSD, do not delete
+            // an unrelated healthy older SSD entry.
+            skip_disk_invalidate = self.lazyDiskPersist() and evicted.disk_dirty and self.pending_disk == null;
+            self.current_kv_bytes -|= evicted.kv_bytes;
+            freeEntryOwnedState(self.allocator, &evicted);
+            log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
+        }
+        if (!skip_disk_invalidate) {
+            if (self.disk) |*d| d.invalidateNewest();
+        }
         self.disk_dirty = false;
         if (self.pending_disk) |*p| {
             p.deinit(self.allocator);
             self.pending_disk = null;
         }
-        if (self.entries.items.len == 0) return;
-        const newest_idx = prefix_policy.newestIndex(Entry, self.entries.items, .last).?;
-        var evicted = self.entries.swapRemove(newest_idx);
-        self.current_kv_bytes -|= evicted.kv_bytes;
-        freeEntryOwnedState(self.allocator, &evicted);
-        log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
     }
 
     pub fn entryCount(self: *const HotPrefixCache) usize {
@@ -582,6 +604,8 @@ pub const HotPrefixCache = struct {
     pub const evictAt = evict_ops.evictAt;
     pub const evictAtNoSpill = evict_ops.evictAtNoSpill;
     pub const evictOldestForTokens = evict_ops.evictOldestForTokens;
+    pub const evictOldestForTokensDeferringSpill = evict_ops.evictOldestForTokensDeferringSpill;
+    pub const flushDeferredEvicts = evict_ops.flushDeferredEvicts;
     pub const SHARED_RATIO_MIN_BYTES = prefix_cache_evict.SHARED_RATIO_MIN_BYTES;
     pub const SHARED_RETURN_DIVISOR = prefix_cache_evict.SHARED_RETURN_DIVISOR;
     pub const RESTORE_PIN_MIN_BYTES = prefix_cache_evict.RESTORE_PIN_MIN_BYTES;

@@ -170,6 +170,7 @@ pub const PrefixHooks = struct {
     reset_tables: *const fn (xfm: *trunk.Trunk) void = noopTrunk,
     close_request: *const fn (cfg: *const model_mod.ModelConfig) void = noopConfig,
     publish_model_reserved: *const fn (sch: *anyopaque, model: *LoadedModel) void = noopSchModel,
+    mark_live_unflushed: *const fn (sch: *anyopaque) void = noopSch,
 
     fn noopPrepareCommit(_: *anyopaque) anyerror!void {}
     fn defaultLabel(_: *anyopaque) []const u8 {

@@ -1026,6 +1026,7 @@ fn validateHooks(comptime HotPrefixCache: type) void {
         "lazy_deferred_commits",
         "lazy_eviction_spills",
         "lazy_flush_writes",
+        "deferred_evicts",
     };
     inline for (required_fields) |field| {
         if (!@hasField(HotPrefixCache, field)) {
@@ -1146,12 +1147,19 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             const disk_len = diskTextLen(tokens.len, eff_vision_key, eff_media_start);
             const lazy_disk = self.lazyDiskPersist();
+            // Split-tier archs (e.g. GLM-5) pass pre-sized `tier_rows.disk` that may exceed `tier_rows.ram`
+            // (or have `ram == null` when oversized for RAM): capture `pending_disk` so the longer SSD rows
+            // are never dropped when lazy mode skips normal eager capture.
+            const split_disk_exceeds_ram = lazy_disk and disk_rows != null and
+                (new_rows == null or disk_rows.?.len() > new_rows.?.len());
             var record_taken = false;
-            if (capturesLiveForDisk(self) and disk_len > 0) {
+            var oversized_pending = false;
+            if ((capturesLiveForDisk(self) or split_disk_exceeds_ram) and disk_len > 0) {
                 const rows: ?*const prefix_arch.Rows = if (disk_rows) |*r| r else if (new_rows) |*r| r else null;
                 capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, ssm_cps, dflash, mtp, new_rings, rows);
                 record_taken = self.pending_disk != null;
                 if (record_taken) self.disk_dirty = true;
+                if (split_disk_exceeds_ram and record_taken) oversized_pending = true;
             }
             errdefer if (self.pending_disk) |*p| {
                 p.deinit(self.allocator);
@@ -1198,9 +1206,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var new_bytes = new_kv_bytes + new_ssm_bytes + new_dflash_bytes + new_mtp_bytes + new_ring_bytes + new_rows_bytes;
             var eff_tokens = tokens;
             var eff_cps = ssm_cps;
-            var oversized_pending = false;
             if (self.max_kv_bytes > 0 and new_bytes > self.max_kv_bytes) {
-                if (lazy_disk and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS and self.pending_disk == null) {
+                // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
+                // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
+                if (lazy_disk and !oversized_pending and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS) {
                     const rows_opt: ?*const prefix_arch.Rows = if (disk_rows) |*r| r else if (new_rows) |*r| r else null;
                     capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, eff_cps, dflash, mtp, new_rings, rows_opt);
                     if (self.pending_disk != null) {
@@ -1516,9 +1525,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.media_start = eff_media_start;
                 e.quant_config = quant_config;
                 e.end_note = end_note;
-                const entry_dirty = lazy_disk and !oversized_pending and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
+                const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
+                const entry_dirty = lazy_disk and !oversized_pending and !ssd_already_covers and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
                 e.disk_dirty = entry_dirty;
-                e.disk_restored = restored;
+                e.disk_restored = restored orelse e.disk_restored;
                 e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes + ring_bytes + new_rows_bytes;
                 if (e.rows) |*rows| rows.deinit();
                 e.rows = new_rows;
@@ -1562,7 +1572,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 new_bytes -|= new_ssm_bytes -| kept_bytes;
                 new_ssm_bytes = kept_bytes;
             }
-            const incoming_dirty = lazy_disk and !oversized_pending and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
+            const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
+            const incoming_dirty = lazy_disk and !oversized_pending and !ssd_already_covers and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
             const incoming: Entry = .{
                 .tokens = tokens_owned,
                 .has_tools = has_tools,
@@ -1787,7 +1798,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         pub fn flushPendingDisk(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
             const s = self.arrays_on orelse caller_stream;
-            if (!self.disk_dirty) return;
+            if (self.deferred_evicts.items.len > 0) evict.flushDeferredEvicts(self, s);
+            if (!self.disk_dirty and self.pending_disk == null) return;
             self.disk_dirty = false;
             const d = if (self.disk) |*dd| dd else return;
             defer releaseRingCpsToDisk(self);
@@ -1800,16 +1812,18 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         /// Flush all dirty RAM-tier entries to the SSD tier (called on idle timeout, model unload, and
         /// graceful server shutdown). Entries flush in ascending `last_used` order (oldest -> MRU) so
-        /// SSD LRU order matches RAM LRU order; on `"shutdown"` or `"unload"`, drains the background
-        /// writer so every staged file lands cleanly before teardown.
+        /// SSD LRU order matches RAM LRU order; on `"shutdown"`, `"unload"`, or `"evict"`, drains the
+        /// background writer so every staged file lands cleanly before teardown.
         pub fn flushDirtyEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream, why: []const u8) void {
             const s = self.arrays_on orelse caller_stream;
+            if (self.deferred_evicts.items.len > 0) evict.flushDeferredEvicts(self, s);
             if (self.disk_dirty or self.pending_disk != null) {
                 flushPendingDisk(self, s);
             }
             const d = if (self.disk) |*dd| dd else return;
             const is_shutdown = std.mem.eql(u8, why, "shutdown");
             const is_unload = std.mem.eql(u8, why, "unload");
+            const is_evict = std.mem.eql(u8, why, "evict");
             var order_stack: [64]usize = undefined;
             var order_heap: ?[]usize = null;
             defer if (order_heap) |buf| self.allocator.free(buf);
@@ -1824,9 +1838,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var flushed: usize = 0;
             var skipped_budget: usize = 0;
             const sw = io_util.Stopwatch.init(d.io);
-            for (order_buf[0..n]) |idx| {
+            for (order_buf[0..n], 0..) |idx, i| {
                 if (is_shutdown and flushed > 0 and sw.read() >= SHUTDOWN_FLUSH_BUDGET_NS) {
-                    skipped_budget = n - flushed;
+                    skipped_budget = n - i;
                     break;
                 }
                 const e = &self.entries.items[idx];
@@ -1843,7 +1857,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
             }
             if (flushed > 0) releaseRingCpsToDisk(self);
-            if (is_shutdown or is_unload) d.drainWriter();
+            if (is_shutdown or is_unload or is_evict) d.drainWriter();
             if (flushed > 0 or skipped_budget > 0) {
                 const elapsed_ms = sw.read() / std.time.ns_per_ms;
                 if (skipped_budget > 0) {

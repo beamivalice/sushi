@@ -528,10 +528,43 @@ pub fn QueueOpsFor(comptime Deps: type) type {
         }
 
         /// The loop's admission step: how many requests left `pending` for `prefilling`.
+        /// Any lazy-dirty prefix entries evicted under `queue_mu` (`evictOldestForTokensDeferringSpill`)
+        /// are spilled to SSD AFTER `queue_mu` is released and inside each model's `arch_handle.turnFor`.
         pub fn admitPending(sch: *Scheduler) usize {
-            sch.queue_mu.lockUncancelable(sch.io);
-            defer sch.queue_mu.unlock(sch.io);
-            return admitPendingLocked(sch);
+            var cand_models: [64]*LoadedModel = undefined;
+            var n_cand_models: usize = 0;
+            const n_prefill = blk: {
+                sch.queue_mu.lockUncancelable(sch.io);
+                defer sch.queue_mu.unlock(sch.io);
+                // Snapshot candidate models BEFORE `admitPendingLocked` removes admitted/refused slots
+                // so even a refused candidate's model still drains any deferred eviction spills.
+                for (sch.pending.items[0..@min(sch.pending.items.len, Deps.cand_max)]) |s| {
+                    if (std.mem.indexOfScalar(*LoadedModel, cand_models[0..n_cand_models], s.model) != null) continue;
+                    if (n_cand_models < cand_models.len) {
+                        cand_models[n_cand_models] = s.model;
+                        n_cand_models += 1;
+                    }
+                }
+                const admitted = admitPendingLocked(sch);
+                // Filter down to only models that actually parked deferred evictions while `queue_mu` was held.
+                var kept: usize = 0;
+                for (cand_models[0..n_cand_models]) |m| {
+                    const hc = if (m.prefix_cache) |*h| h else continue;
+                    if (hc.deferred_evicts.items.len == 0) continue;
+                    cand_models[kept] = m;
+                    kept += 1;
+                }
+                n_cand_models = kept;
+                break :blk admitted;
+            };
+            for (cand_models[0..n_cand_models]) |m| {
+                const hc = if (m.prefix_cache) |*h| h else continue;
+                const turn = arch_handle.turnFor(m.handle, m.config);
+                defer turn.end();
+                const s = if (m.handle) |h| arch_handle.stream(h) else mlx.gpuStream();
+                hc.flushDeferredEvicts(s);
+            }
+            return n_prefill;
         }
 
         /// Removes `slot` from `pending` if it is there (queue_mu held).

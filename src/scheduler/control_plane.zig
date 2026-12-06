@@ -331,19 +331,28 @@ pub const BudgetReviseTarget = struct {
 
 /// Re-clamps every resident model's hot-cache budget after residency changed, using each model's own
 /// resolved RAM ask and excluding its own resident snapshot or parked-seat bytes.
+/// Snapshots ready models under `registry.mutex` and releases the lock before running `setBudget`
+/// inside each model's `arch_handle.turnFor`, so lazy eviction spills never hold `registry.mutex`
+/// or execute outside the model's Cooler/MLX engine turn.
 pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
     defer _ = target.budget_revise_gen.fetchAdd(1, .release);
     const resolve = target.prefix_cache_mem_resolver orelse return;
-    target.residency.registry.mutex.lockUncancelable(target.residency.io);
+    var picked: ReadyModelList = .{};
+    defer picked.deinit();
+    {
+        target.residency.registry.mutex.lockUncancelable(target.residency.io);
+        defer target.residency.registry.mutex.unlock(target.residency.io);
+        picked.captureLocked(target.residency.registry, isReadyModel);
+    }
     for ([_]bool{ false, true }) |current_pass| {
-        var it = target.residency.registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
+        for (picked.items) |entry| {
             if ((entry == target.current_model) != current_pass) continue;
             if (entry.state != .ready) continue;
             const hc = if (entry.prefix_cache) |*h| h else continue;
             if (!hc.ram_enabled and !hc.seats_ram_enabled) continue;
             const config = entry.config orelse continue;
+            const turn = arch_handle.turnFor(entry.handle, entry.config);
+            defer turn.end();
             const ram_ask = config.prefix_cache.plan.ram.bytes;
             var idle: u64 = 0;
             if (hc.seats_ram_enabled) {
@@ -358,7 +367,6 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
             target.sync_parked(entry);
         }
     }
-    target.residency.registry.mutex.unlock(target.residency.io);
     publishHotCacheResidency(target.residency);
 }
 
