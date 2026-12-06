@@ -869,7 +869,7 @@ pub const FinalizeWidthsDecision = union(enum) {
 /// narrow arenas) no active history penalties outside `sample_arena.recordGroupedVerdicts`'s envelope.
 pub fn canFusePlainSlot(slot: *const Slot, planned: bool) bool {
     const gen = if (slot.legacy_gen) |*g| g else return false;
-    if (gen.sampling.constraint != null or slot.top_logprobs != null) return false;
+    if (gen.sampling.constraint != null or slot.top_logprobs != null or gen.top_logprobs != null) return false;
     if (planned and sampler.penaltyActive(gen.sampling) and gen.generated_ids.items.len > 0) return false;
     return true;
 }
@@ -1944,8 +1944,9 @@ test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-coun
     var gen: Generator = undefined;
     gen.sampling = .{ .temperature = 0.6, .top_p = 1.0, .seed = null };
     gen.generated_ids = .empty;
-    defer gen.generated_ids.deinit(testing.allocator);
+    gen.top_logprobs = null;
     slot.legacy_gen = gen;
+    defer slot.legacy_gen.?.generated_ids.deinit(testing.allocator);
 
     try testing.expect(canFusePlainSlot(&slot, false));
     try testing.expect(canFusePlainSlot(&slot, true));
@@ -1956,11 +1957,15 @@ test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-coun
     slot.legacy_gen.?.sampling = .{ .temperature = 0.0 };
     try testing.expect(canFusePlainSlot(&slot, true));
 
-    // top_logprobs and grammar constraints disqualify fusion.
+    // top_logprobs (on slot or generator) and grammar constraints disqualify fusion.
     slot.top_logprobs = 5;
     try testing.expect(!canFusePlainSlot(&slot, false));
     try testing.expect(!canFusePlainSlot(&slot, true));
     slot.top_logprobs = null;
+    slot.legacy_gen.?.top_logprobs = 5;
+    try testing.expect(!canFusePlainSlot(&slot, false));
+    try testing.expect(!canFusePlainSlot(&slot, true));
+    slot.legacy_gen.?.top_logprobs = null;
     var dummy_constraint: decode_constraints.Constraint = undefined;
     slot.legacy_gen.?.sampling.constraint = &dummy_constraint;
     try testing.expect(!canFusePlainSlot(&slot, false));
@@ -2081,6 +2086,7 @@ test "group_sched: evalGroupVerdictsWithPlain fuses verifying verdicts and greed
         var g: Generator = undefined;
         g.xfm = &xfm;
         g.generated_ids = .empty;
+        g.top_logprobs = null;
         g.sampling = switch (si) {
             0 => .{ .temperature = 0.0, .draw_root = 10 },
             1 => .{ .temperature = 0.8, .top_p = 0.9, .seed = 77, .draw_root = 20, .draw = 3 },
