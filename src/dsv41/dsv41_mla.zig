@@ -9,6 +9,7 @@ const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
+const mla_joined = @import("dsv41_mla_joined.zig");
 const exl3 = @import("sushi_exl3");
 const store_mod = @import("dsv41_store.zig");
 const loop_mod = @import("dsv41_loop.zig");
@@ -144,9 +145,9 @@ pub fn ropeQ(sc: *Scope, ctx: AttnCtx, x: A, freqs: A, pos: A, inverse: bool, qa
     return if (out_dt) |dt| sc.astype(q, dt) else q;
 }
 
-/// Whether the f32 kernel sums `l` over the rows `x`: a dense weight at decode width.
+/// Whether the f32 kernel sums `l` over the rows `x`: a dense weight at decode or joined-decode width (`<= 32`).
 fn denseNarrow(fused: bool, l: *const Lin, x: A) bool {
-    return fused and l.stq == null and l.s.ctx == null and dim(x, 0) <= NARROW_ROWS and kernels.denseF32xFits(dim(l.w, 0), dim(l.w, 1));
+    return fused and l.stq == null and l.s.ctx == null and dim(x, 0) <= JOINED_NARROW_ROWS and kernels.denseF32xFits(dim(l.w, 0), dim(l.w, 1));
 }
 
 /// `x` (f32) through `l`: a dense weight at decode width is summed in f32 by the kernel, as the reference does after
@@ -1074,6 +1075,8 @@ const PreJoined = struct {
     q_roped: A = none,
     comp_proj: ?[2]A = null,
     comp_done: bool = false,
+    ring_done: bool = false,
+    span_dst: ?mla_joined.SpanDst = null,
     idx: ?PreIdx = null,
 };
 
@@ -1088,37 +1091,42 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
     const H = c.heads;
     const rd = c.rope_dim;
     const rope = ctx.ropeFor(li).freqs;
-    const pos = try sh.pos(sc, p0, L, 1);
     const pf = ctx.prof(L);
     const qr = in[0];
-    const joint = ctx.fusedOn(sc) and pf == null and kernels.kvRowFits(hd) and (pre.q_roped.ctx != null or mlx.mlx_array_dtype(q_flat) == mlx.mlx_array_dtype(in[1]));
-    const ring_joint = joint and ls.win.dt == mlx.mlx_array_dtype(in[1]) and ls.win.width == hd and hd % 8 == 0;
 
     var q: A = none;
     var kv: A = none;
     var next_ring = none;
     var ring_in_place = false;
-    if (pre.q_roped.ctx != null) {
+    if (pre.q_roped.ctx != null and pre.ring_done) {
         q = pre.q_roped;
-        if (ring_joint and try kernels.kvRowRingInPlace(sc, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on, ls.win.buf.array, ls.win.cap)) {
-            ring_in_place = true;
-        } else {
-            kv = try windowRow(sc, ctx, ly, in[1], rope, pos);
-        }
-    } else if (ring_joint and try kernels.ropeKvRingInPlace(sc, q_flat, in[1], ly.kv_norm, rope, pos, H, rd, c.eps, ctx.qat_on, ls.win.buf.array, ls.win.cap)) {
-        q = try sc.reshape(q_flat, &.{ ci(L), ci(H), ci(hd) });
         ring_in_place = true;
     } else {
-        const q_proj = try sc.reshape(q_flat, &.{ ci(L), ci(H), ci(hd) });
-        const rk: ?kernels.QKv = if (ring_joint) blk: {
-            const r = try kernels.ropeKvRing(sc, q_proj, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on, ls.win.buf.array, ls.win.cap, ls.win.width);
-            next_ring = r.ring;
-            break :blk .{ .q = r.q, .kv = none };
-        } else if (joint) try kernels.ropeKv(sc, q_proj, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on) else null;
-        q = if (rk) |r| r.q else try ropeQ(sc, ctx, q_proj, rope, pos, false, .none, null);
-        if (pf) |p| try p.mark(.q, &.{ qr, q });
-        kv = if (rk) |r| r.kv else try windowRow(sc, ctx, ly, in[1], rope, pos);
-        if (pf) |p| try p.mark(.kv_row, &.{kv});
+        const pos = try sh.pos(sc, p0, L, 1);
+        const joint = ctx.fusedOn(sc) and pf == null and kernels.kvRowFits(hd) and (pre.q_roped.ctx != null or mlx.mlx_array_dtype(q_flat) == mlx.mlx_array_dtype(in[1]));
+        const ring_joint = joint and ls.win.dt == mlx.mlx_array_dtype(in[1]) and ls.win.width == hd and hd % 8 == 0;
+        if (pre.q_roped.ctx != null) {
+            q = pre.q_roped;
+            if (ring_joint and try kernels.kvRowRingInPlace(sc, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on, ls.win.buf.array, ls.win.cap)) {
+                ring_in_place = true;
+            } else {
+                kv = try windowRow(sc, ctx, ly, in[1], rope, pos);
+            }
+        } else if (ring_joint and try kernels.ropeKvRingInPlace(sc, q_flat, in[1], ly.kv_norm, rope, pos, H, rd, c.eps, ctx.qat_on, ls.win.buf.array, ls.win.cap)) {
+            q = try sc.reshape(q_flat, &.{ ci(L), ci(H), ci(hd) });
+            ring_in_place = true;
+        } else {
+            const q_proj = try sc.reshape(q_flat, &.{ ci(L), ci(H), ci(hd) });
+            const rk: ?kernels.QKv = if (ring_joint) blk: {
+                const r = try kernels.ropeKvRing(sc, q_proj, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on, ls.win.buf.array, ls.win.cap, ls.win.width);
+                next_ring = r.ring;
+                break :blk .{ .q = r.q, .kv = none };
+            } else if (joint) try kernels.ropeKv(sc, q_proj, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on) else null;
+            q = if (rk) |r| r.q else try ropeQ(sc, ctx, q_proj, rope, pos, false, .none, null);
+            if (pf) |p| try p.mark(.q, &.{ qr, q });
+            kv = if (rk) |r| r.kv else try windowRow(sc, ctx, ly, in[1], rope, pos);
+            if (pf) |p| try p.mark(.kv_row, &.{kv});
+        }
     }
 
     if (ly.comp != null and sh.floor == null and !pre.comp_done) try compress(sc, ctx, st, li, h, p0, in[2], sh, pre.comp_proj);
@@ -1147,7 +1155,7 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
     }
     var grouped = false;
     var rode_split: ?kernels.HcSplit = null;
-    const o = try kernels.attnDecode(sc, .{
+    const decode_args: kernels.DecodeArgs = .{
         .q = q,
         .ring = ls.win.buf.array,
         .comp = if (picks.store) |st_c| st_c.buf.array else picks.comp_rows,
@@ -1172,7 +1180,11 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
         .nax = ctx.attn_nax,
         .groups = if (ctx.tap == null and ctx.trace == null and w_mod.width_probe == null and c.heads % c.o_groups == 0) c.o_groups else 0,
         .grouped = &grouped,
-    });
+    };
+    const o = if (pre.span_dst) |sd|
+        try mla_joined.attnDecodeSpan(sc, decode_args, sd)
+    else
+        try kernels.attnDecode(sc, decode_args);
     if (pf) |p| try p.mark(.core, &.{o});
     if (w_mod.width_probe) |t| try t.put("a_o_{d}", .{li}, o);
     return .{ .o = o, .grouped = grouped, .split = rode_split };
@@ -1286,10 +1298,27 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
     else
         null;
 
-    const os = try sc.a.alloc(A, n);
-    defer sc.a.free(os);
-    const seg_grouped = try sc.a.alloc(bool, n);
-    defer sc.a.free(seg_grouped);
+    // Collapse all joined segments' in-place KV window ring writes into a single batched launch (up to 8 rings/dispatch).
+    var ring_done_all = false;
+    if (n > 1 and fus and mlx.engine.isStream(sc.s)) {
+        const targets = try sc.a.alloc(mla_joined.RingTarget, n);
+        defer sc.a.free(targets);
+        for (segs, 0..) |sg, i| {
+            const ls = &sg.st.layers[li];
+            targets[i] = .{ .ring = ls.win.buf.array, .cap = ls.win.cap, .row = sg.row, .rows = sg.rows };
+        }
+        ring_done_all = try mla_joined.kvRowRingBatchInPlace(sc, in[1], ly.kv_norm, rope, pos_all, c.rope_dim, c.eps, ctx.qat_on, targets);
+    }
+
+    // Zero-copy strided attention output: on Cooler with `n > 1`, allocate one `[og, L, H/og * D]` (or `[L, H, D]`)
+    // buffer on the first segment and let every segment write its disjoint rows directly (`bindOutDisjoint`),
+    // eliminating the per-layer `concat` copy and inter-segment output barriers.
+    const use_span = n > 1 and mlx.engine.isStream(sc.s);
+    var joined_out: A = none;
+    const os: []A = if (use_span) &.{} else try sc.a.alloc(A, n);
+    defer if (!use_span) sc.a.free(os);
+    const seg_grouped: []bool = if (use_span) &.{} else try sc.a.alloc(bool, n);
+    defer if (!use_span) sc.a.free(seg_grouped);
     var any_grouped = false;
 
     var attn_sc = ctx.scope();
@@ -1315,36 +1344,48 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
         const r0 = sg.row;
         const r1 = sg.row + sg.rows;
         var mine: [3]A = .{ none, none, none };
-        for (in, &mine) |a, *o| if (a.ctx != null) {
-            o.* = try sg_sc.slice(a, 0, r0, r1);
-        };
+        if (in[0].ctx != null) mine[0] = try sg_sc.slice(in[0], 0, r0, r1);
+        if (!ring_done_all and in[1].ctx != null) mine[1] = try sg_sc.slice(in[1], 0, r0, r1);
+        if (!comp_done_all and in[2].ctx != null) mine[2] = try sg_sc.slice(in[2], 0, r0, r1);
         const pre: PreJoined = .{
             .q_roped = try sg_sc.slice(q_all, 0, r0, r1),
             .comp_proj = if (comp_proj_all) |cp| .{ try sg_sc.slice(cp[0], 0, r0, r1), try sg_sc.slice(cp[1], 0, r0, r1) } else null,
             .comp_done = comp_done_all,
+            .ring_done = ring_done_all,
+            .span_dst = if (use_span) .{ .into = joined_out, .first = r0, .rows = L } else null,
             .idx = if (idx_all) |ia| .{ .q = try sg_sc.slice(ia.q, 0, r0, r1), .wts = try sg_sc.slice(ia.wts, 0, r0, r1) } else null,
         };
         const dh = try decodeHeads(&sg_sc, ctx, sg.st, li, try sg_sc.slice(h, 0, r0, r1), r1 - r0, mine, none, sg.p0, sg.sh, null, pre);
-        seg_grouped[i] = dh.grouped;
-        any_grouped = any_grouped or dh.grouped;
-        os[i] = try attn_sc.keep(sg_sc.out(dh.o));
+        if (use_span) {
+            if (joined_out.ctx == null) joined_out = try attn_sc.keep(sg_sc.out(dh.o));
+        } else {
+            seg_grouped[i] = dh.grouped;
+            any_grouped = any_grouped or dh.grouped;
+            os[i] = try attn_sc.keep(sg_sc.out(dh.o));
+        }
     }
     const res = blk: {
         var post_sc = ctx.scope();
         defer post_sc.deinit();
-        // If a multi-row verify segment crossed an attention split count and returned ungrouped `[Ls, H, hd]` while
-        // peer segments returned grouped `[og, Ls, H/og*hd]`, transpose the ungrouped slice to match the grouped banks.
-        if (any_grouped) {
-            const og = c.o_groups;
-            const gin = c.heads * c.head_dim / og;
-            for (segs, 0..) |sg, i| if (!seg_grouped[i]) {
-                os[i] = try post_sc.transpose(try post_sc.reshape(os[i], &.{ ci(sg.rows), ci(og), ci(gin) }), &.{ 1, 0, 2 });
-            };
-        }
-        const joined: DecodeHeads = .{
-            .o = try post_sc.concat(os, if (any_grouped) 1 else 0),
-            .grouped = any_grouped,
+        const joined: DecodeHeads = if (use_span) .{
+            .o = joined_out,
+            .grouped = c.heads % c.o_groups == 0,
             .split = split_all,
+        } else blk_cat: {
+            // If a multi-row verify segment crossed an attention split count and returned ungrouped `[Ls, H, hd]` while
+            // peer segments returned grouped `[og, Ls, H/og*hd]`, transpose the ungrouped slice to match the grouped banks.
+            if (any_grouped) {
+                const og = c.o_groups;
+                const gin = c.heads * c.head_dim / og;
+                for (segs, 0..) |sg, i| if (!seg_grouped[i]) {
+                    os[i] = try post_sc.transpose(try post_sc.reshape(os[i], &.{ ci(sg.rows), ci(og), ci(gin) }), &.{ 1, 0, 2 });
+                };
+            }
+            break :blk_cat .{
+                .o = try post_sc.concat(os, if (any_grouped) 1 else 0),
+                .grouped = any_grouped,
+                .split = split_all,
+            };
         };
         const out = try decodeOut(&post_sc, ctx, li, joined, ride);
         break :blk try sc.keep(post_sc.out(out));

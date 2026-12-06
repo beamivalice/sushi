@@ -14,6 +14,7 @@ const exl3 = @import("sushi_exl3");
 const store_mod = @import("dsv41_store.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
+const mla_joined = @import("dsv41_mla_joined.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
@@ -163,6 +164,18 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
             dsv41_borrow.enterWarmRowsMlx(seqs[0..n], &m.cfg);
             try warmRun(try dsv41_forward.extendRows(m, segs[0..n]));
         }
+    }
+    if (m.fused and m.cfg.layers > 0) {
+        try mla_joined.warmSpanPipelines(m.gpa, m.s, .{
+            .heads = m.cfg.heads,
+            .head_dim = m.cfg.head_dim,
+            .rope_dim = m.cfg.rope_dim,
+            .o_groups = m.cfg.o_groups,
+            .act = m.act,
+            .sink_dt = mlx.mlx_array_dtype(m.layers[0].sink),
+            .qat_on = m.qat_on,
+            .attn_nax = m.attn_nax,
+        });
     }
     // A load whose plans hold its grouped DSpark ticks makes their pipelines from the plans' own probes, with no
     // forward.

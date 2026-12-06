@@ -127,6 +127,7 @@ const allowed_dsv_mla = [_][]const u8{
     "src/dsv41/dsv41_kernels.zig",
     "src/dsv41/dsv41_loop.zig",
     "src/dsv41/dsv41_lora.zig",
+    "src/dsv41/dsv41_mla_joined.zig",
     "src/dsv41/dsv41_qat.zig",
     "src/dsv41/dsv41_scope.zig",
     "src/dsv41/dsv41_store.zig",
