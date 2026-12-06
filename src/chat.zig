@@ -523,6 +523,11 @@ pub const asks = struct {
     pub fn effort(f: *const Facts) bool {
         return f.reads("reasoning_effort");
     }
+    /// Inkling-2's effort level: reads `reasoning_effort` and prints it as `Thinking effort level: <number>`, mapping
+    /// none|minimal|low|medium|high|xhigh|max itself (and raising on any other word).
+    pub fn effortLevel(f: *const Facts) bool {
+        return f.reads("reasoning_effort") and f.emits("Thinking effort level: ") and f.hasLiteral("none") and f.hasLiteral("minimal");
+    }
     /// Qwen4's effort ladder: reads `reasoning_effort` with both 'xhigh' and 'off' (`xhigh | high | low | off`).
     pub fn effortOffLadder(f: *const Facts) bool {
         return f.reads("reasoning_effort") and f.hasLiteral("xhigh") and f.hasLiteral("off");
@@ -2058,6 +2063,13 @@ fn ladderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
     return "xhigh";
 }
 
+fn levelEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "none";
+    const e = effort orelse return "high";
+    for ([_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "max" }) |w| if (std.mem.eql(u8, e, w)) return w;
+    return "high";
+}
+
 fn offLadderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
     if (!enable_thinking) return "off";
     const e = effort orelse return "high";
@@ -2085,6 +2097,9 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
     else if (scale_style)
         // V4.1 renders a numeric budget for every thinking turn, on its own ladder.
         scaleEffort(scaleEffortFor(effort))
+    else if (asks.effortLevel(facts))
+        // Inkling-2's level words (`none` turns thinking off); its template's own default is high (0.9).
+        .{ .word = levelEffortFor(effort, enable_thinking) }
     else if (asks.effortOffLadder(facts))
         // Qwen4's vocabulary (`xhigh|high|low|off`): `enable_thinking=false` requires `off`, and default thinking is `high`.
         .{ .word = offLadderEffortFor(effort, enable_thinking) }

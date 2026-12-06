@@ -8,4 +8,5 @@ pub const tests = .{};
 pub const host_tests = .{
     @import("inkling2_config.zig"),
     @import("inkling2_census.zig"),
+    @import("inkling2_chat.zig"),
 };
