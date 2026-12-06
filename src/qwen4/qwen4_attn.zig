@@ -780,8 +780,8 @@ fn gatedFullAttnImpl(
             _ = mlx.mlx_array_free(attn_out);
             attn_out = fused;
         } else if (try splitCausalSdpa(self.s, q_rope, kv_view.k, kv_view.v, attn_scale)) |split_out| {
-            // Verify-width (6..9) dense blocks: two vector-path halves
-            // beat MLX's internal hd-256 fallback.
+            // Verify-width (<= 9) dense blocks exceeding sdpa_vector's q*gqa <= 32 / q <= 8 wall:
+            // vector-sized chunks beat MLX's unfused hd-256 fallback.
             _ = mlx.mlx_array_free(attn_out);
             attn_out = split_out;
         } else {

@@ -40,6 +40,8 @@ const bf16Scalar = trunk_mod.bf16Scalar;
 const maxAbsDiffF32 = trunk_helpers_test.maxAbsDiffF32;
 const sliceAttentionSeq = trunk_mod.sliceAttentionSeq;
 const splitKAttnDispatch = trunk_mod.splitKAttnDispatch;
+const sdpaForceFused = qwen4_attn_kernels.sdpaForceFused;
+const splitCausalSdpa = qwen4_attn_kernels.splitCausalSdpa;
 const splitMaskedSdpa256 = qwen4_attn_kernels.splitMaskedSdpa256;
 const qwen4Standin = qwen4_common.qwen4Standin;
 // Tier 0 (`qwen4_qsa_state`)
@@ -1349,9 +1351,14 @@ pub fn qsaBatchedGatherAttnWith(
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "array", mask, .{ .ctx = null }, false, s));
             }
         } else {
-            const none = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(none);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, false, s));
+            if (try splitCausalSdpa(s, q_slot, kv_view.k, kv_view.v, attn_scale)) |split_out| {
+                _ = mlx.mlx_array_free(outs[i]);
+                outs[i] = split_out;
+            } else {
+                const none = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(none);
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, sdpaForceFused(q_slot, kv_view.k), s));
+            }
         }
     }
     const vec = mlx.mlx_vector_array_new_data(outs.ptr, n);
