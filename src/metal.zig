@@ -6,6 +6,7 @@
 //! failed command buffer is reported at its `wait`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const id = ?*anyopaque;
 const SEL = ?*anyopaque;
@@ -190,6 +191,45 @@ fn rawDevice() id {
 pub fn allocatedBytes() u64 {
     const raw = rawDevice() orelse return 0;
     return send(usize, raw, "currentAllocatedSize", .{});
+}
+
+var force_no_gpu_for_test: bool = false;
+
+/// A test build reads `SUSHI_TEST_NO_GPU` (empty or a leading `0` is off) as a machine without a Metal GPU.
+fn testNoGpuEnv() bool {
+    const v = std.c.getenv("SUSHI_TEST_NO_GPU") orelse return false;
+    return v[0] != 0 and v[0] != '0';
+}
+
+/// True when a Metal GPU device is available (`rawDevice() != null`), honoring `SUSHI_TEST_NO_GPU` in
+/// test builds. Never initializes Cooler's command queue or residency sets.
+pub fn isAvailable() bool {
+    if (comptime builtin.is_test) {
+        if (force_no_gpu_for_test or testNoGpuEnv()) return false;
+    }
+    return rawDevice() != null;
+}
+
+/// The first line of a test that needs Metal: skips with `error.SkipZigTest` when `!isAvailable()`.
+/// Never initializes Cooler's command queue or residency sets.
+pub fn requireGpu() !void {
+    if (!isAvailable()) {
+        return if (comptime builtin.is_test) error.SkipZigTest else error.MetalUnavailable;
+    }
+}
+
+var recommended_max_working_set_cached = std.atomic.Value(usize).init(0);
+
+/// Cached `MTLDevice.recommendedMaxWorkingSetSize` on `rawDevice()`, without initializing Cooler's
+/// `MTLCommandQueue` or residency sets. Thread-safe; returns 0 if no Metal device is available.
+pub fn recommendedMaxWorkingSet() usize {
+    const cached = recommended_max_working_set_cached.load(.acquire);
+    if (cached != 0) return cached;
+    const raw = rawDevice() orelse return 0;
+    if (!verifyObjcMethod(raw, sel("recommendedMaxWorkingSetSize"), "Q@:", false)) return 0;
+    const val = send(usize, raw, "recommendedMaxWorkingSetSize", .{});
+    if (val != 0) recommended_max_working_set_cached.store(val, .release);
+    return val;
 }
 
 var shared_mu: std.c.pthread_mutex_t = .{};
@@ -1020,8 +1060,41 @@ fn loadTestScale(dev: *const Device) !Pipeline {
         lib,
         test_scale_fn,
         &.{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = true } },
-        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.multiply) }},
+        &.{.{ .index = spec.fc_op, .value = @backingInt(spec.BinSameOp.multiply) }},
     );
+}
+
+test "isAvailable, requireGpu, and recommendedMaxWorkingSet match MTLDevice without initializing Cooler Device" {
+    const t = std.testing;
+    const was_init = deviceInitialized();
+
+    const saved = force_no_gpu_for_test;
+    defer force_no_gpu_for_test = saved;
+    force_no_gpu_for_test = true;
+    try t.expect(!isAvailable());
+    try t.expectError(error.SkipZigTest, requireGpu());
+    force_no_gpu_for_test = false;
+
+    const raw = rawDevice();
+    try t.expectEqual(raw != null and !testNoGpuEnv(), isAvailable());
+    if (isAvailable()) {
+        try requireGpu();
+    } else {
+        try t.expectError(error.SkipZigTest, requireGpu());
+    }
+
+    const ws = recommendedMaxWorkingSet();
+    if (raw) |dev_raw| {
+        const direct = send(usize, dev_raw, "recommendedMaxWorkingSetSize", .{});
+        try t.expect(ws > 0);
+        try t.expectEqual(direct, ws);
+        // Second call hits the atomic cache and returns the identical value.
+        try t.expectEqual(direct, recommendedMaxWorkingSet());
+    } else {
+        try t.expectEqual(@as(usize, 0), ws);
+    }
+    // None of these read-only queries may initialize Cooler's command queue or residency sets.
+    try t.expectEqual(was_init, deviceInitialized());
 }
 
 test "allocatedBytes is thread-safe and does not initialize Cooler Device, and device() concurrent init is unique" {
