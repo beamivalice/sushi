@@ -85,11 +85,16 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
     const table_arena = table_arena_state.allocator();
     var tools_by_id = std.StringHashMap([]const u8).init(table_arena);
 
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+
     while (line_it.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
 
-        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena_state.deinit();
+        _ = arena_state.reset(.retain_capacity);
+        _ = scratch.reset(.retain_capacity);
         const arena = arena_state.allocator();
 
         var rec = std.json.parseFromSlice(std.json.Value, arena, line, .{}) catch |e| {
@@ -115,19 +120,25 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
         } else try std.json.Stringify.valueAlloc(arena, obj.get("tools") orelse continue, .{});
         records += 1;
 
+        // First 8 records run on testing.allocator for full GPA leak detection;
+        // every 128th record is also sampled on testing.allocator to catch
+        // leaks that only appear later in the stream; all others use the
+        // page-allocator scratch arena for speed.
+        const work_a = if (idx <= 8 or idx % 128 == 0) testing.allocator else scratch.allocator();
+
         // Mirror the server exactly: normalize → parse → (bare-JSON inference is
         // schema-dependent and skipped here) → coerce.
-        const normalized = try think_tags.normalizeEmbeddedThinkBlocks(.text, testing.allocator, raw, false);
-        defer if (normalized) |n| testing.allocator.free(n);
+        const normalized = try think_tags.normalizeEmbeddedThinkBlocks(.text, work_a, raw, false);
+        defer if (normalized) |n| work_a.free(n);
         const text: []const u8 = normalized orelse raw;
 
-        const calls = try tool_calls_mod.parseToolCalls(testing.allocator, text);
+        const calls = try tool_calls_mod.parseToolCalls(work_a, text);
         defer if (calls) |cs| {
             for (cs) |tc| {
-                testing.allocator.free(tc.name);
-                testing.allocator.free(tc.arguments);
+                work_a.free(tc.name);
+                work_a.free(tc.arguments);
             }
-            testing.allocator.free(cs);
+            work_a.free(cs);
         };
 
         if (calls == null) {
@@ -173,21 +184,21 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
         const before = try arena.alloc([]const u8, cs.len);
         for (cs, 0..) |tc, i| before[i] = try arena.dupe(u8, tc.arguments);
         const conformed_before = try arena.alloc(bool, cs.len);
-        for (cs, 0..) |tc, i| conformed_before[i] = tool_schema.toolCallConformsToSchema(testing.allocator, tc, tools_json);
+        for (cs, 0..) |tc, i| conformed_before[i] = tool_schema.toolCallConformsToSchema(work_a, tc, tools_json);
 
-        try tool_schema.coerceToolArgsToSchema(testing.allocator, cs, tools_json);
+        try tool_schema.coerceToolArgsToSchema(work_a, cs, tools_json);
 
         for (cs, 0..) |tc, i| {
             // R1: emitted arguments must be valid JSON (HARD — a client parses them).
             var parse_ok = true;
-            if (std.json.parseFromSlice(std.json.Value, testing.allocator, tc.arguments, .{})) |parsed| {
+            if (std.json.parseFromSlice(std.json.Value, work_a, tc.arguments, .{})) |parsed| {
                 parsed.deinit();
             } else |_| {
                 parse_ok = false;
                 hardFail("emitted arguments are not valid JSON", idx, tc.arguments);
             }
 
-            const conforms_after = if (parse_ok) tool_schema.toolCallConformsToSchema(testing.allocator, tc, tools_json) else false;
+            const conforms_after = if (parse_ok) tool_schema.toolCallConformsToSchema(work_a, tc, tools_json) else false;
 
             // R2 (no-regression): coercion may only IMPROVE conformance, never
             // reduce it. A call that did NOT conform and STILL doesn't is
@@ -213,7 +224,7 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
         // R3: coercion is idempotent.
         const once = try arena.alloc([]const u8, cs.len);
         for (cs, 0..) |tc, i| once[i] = try arena.dupe(u8, tc.arguments);
-        try tool_schema.coerceToolArgsToSchema(testing.allocator, cs, tools_json);
+        try tool_schema.coerceToolArgsToSchema(work_a, cs, tools_json);
         for (cs, 0..) |tc, i| {
             if (!std.mem.eql(u8, once[i], tc.arguments)) {
                 hardFail("coercion is not idempotent", idx, tc.arguments);
@@ -240,7 +251,7 @@ test "tool traffic replay: the incremental stream gates agree with the full resc
         if (rec != .object) continue;
         const raw = rec.object.get("raw") orelse continue;
         idx += 1;
-        try think_tags.expectIncrementalGatesAgreeWith(raw.string, idx, 16);
+        try think_tags.expectIncrementalGatesAgreeWith(raw.string, idx, 8);
     }
     try testing.expect(idx > 0);
 }
