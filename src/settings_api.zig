@@ -175,7 +175,8 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .off => 0,
         .auto, .cap => blk: {
             const b = bare_disk.bytes;
-            break :blk if (b >= (1 << 30)) @intCast(b >> 30) else null;
+            // A cap the key cannot hold saturates at its widest, never traps on the cast.
+            break :blk if (b >= (1 << 30)) @intCast(@min(b >> 30, std.math.maxInt(u32))) else null;
         },
     };
     o.prefix_cache_mem_tenths = if (!bare.prefix_cache.plan.ram.enabled)
@@ -3154,6 +3155,24 @@ test "settings api: server and per-model prefix_cache_disk_gb and prefix_cache_m
     try testing.expectApproxEqAbs(@as(f64, 2.5), m0.get("defaults").?.object.get("prefix_cache_mem_gb").?.float, 1e-6);
     try testing.expectEqual(@as(i64, 8), m0.get("settings").?.object.get("prefix_cache_disk_gb").?.object.get("file").?.integer);
     try testing.expectEqual(@as(i64, 0), m0.get("settings").?.object.get("prefix_cache_mem_gb").?.object.get("file").?.integer);
+}
+
+test "settings api: a --prefix-cache-disk ask past the key's range saturates the default instead of trapping" {
+    const globals = SavedGlobals.take();
+    defer globals.restore();
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+
+    const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    // 2^32 GiB: one GiB past what the key (a u32) holds.
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = (@as(u64, 1) << 32) << 30, .source = .flag };
+    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), resolvedDefaults(&cfg).prefix_cache_disk_gb);
+    // A cap it holds is reported as it is, and one under a GiB is no cap at all.
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 40 << 30, .source = .flag };
+    try testing.expectEqual(@as(?u32, 40), resolvedDefaults(&cfg).prefix_cache_disk_gb);
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = (1 << 30) - 1, .source = .flag };
+    try testing.expectEqual(@as(?u32, null), resolvedDefaults(&cfg).prefix_cache_disk_gb);
 }
 
 test "settings api: resolvedDefaults, loadedWith, and inheritsServerDiskCap stay race-free over live PrefixCacheState atomics" {
