@@ -508,48 +508,123 @@ pub fn expectAttnPdNoWorse(nax: []const f32, simd: []const f32, truth: []const f
 /// `q` is `[hq, ql, qk]`, `k`/`v` are `[hk, t, *]`.
 pub fn attnPdCausalTruth(alloc: std.mem.Allocator, g: SwaGeom, q: []const f32, k: []const f32, v: []const f32, ql: usize, scale: f64) ![]f64 {
     const out = try alloc.alloc(f64, g.hq * ql * g.vd);
+    errdefer alloc.free(out);
     @memset(out, 0);
-    const logits = try alloc.alloc(f64, g.t);
-    defer alloc.free(logits);
-    for (0..g.hq) |h| {
-        const kh = h / (g.hq / g.hk);
-        for (0..ql) |r| {
-            const p = g.t - ql + r;
-            const qrow = q[(h * ql + r) * g.qk ..][0..g.qk];
-            var m: f64 = -std.math.inf(f64);
-            for (0..p + 1) |j| {
-                const krow = k[(kh * g.t + j) * g.qk ..][0..g.qk];
-                var dot_v: @Vector(4, f64) = @splat(0);
-                var c: usize = 0;
-                while (c + 4 <= g.qk) : (c += 4) {
-                    const qv: @Vector(4, f32) = qrow[c..][0..4].*;
-                    const kv: @Vector(4, f32) = krow[c..][0..4].*;
-                    dot_v += @as(@Vector(4, f64), qv) * @as(@Vector(4, f64), kv);
-                }
-                var dot: f64 = @reduce(.Add, dot_v);
-                while (c < g.qk) : (c += 1) dot += @as(f64, qrow[c]) * krow[c];
-                logits[j] = dot * scale;
-                m = @max(m, logits[j]);
-            }
-            var denom: f64 = 0;
-            for (logits[0 .. p + 1]) |l| denom += @exp(l - m);
-            const orow = out[(h * ql + r) * g.vd ..][0..g.vd];
-            for (0..p + 1) |j| {
-                const w = @exp(logits[j] - m) / denom;
-                const w_v: @Vector(4, f64) = @splat(w);
-                const vrow = v[(kh * g.t + j) * g.vd ..][0..g.vd];
-                var c: usize = 0;
-                while (c + 4 <= g.vd) : (c += 4) {
-                    const vv: @Vector(4, f32) = vrow[c..][0..4].*;
-                    var ov: @Vector(4, f64) = orow[c..][0..4].*;
-                    ov += w_v * @as(@Vector(4, f64), vv);
-                    orow[c..][0..4].* = ov;
-                }
-                while (c < g.vd) : (c += 1) orow[c] += w * vrow[c];
+
+    const total_rows = g.hq * ql;
+    const n_active: usize = if (total_rows >= 8 and g.t >= 64) @min(@as(usize, 8), total_rows) else 1;
+
+    if (n_active <= 1) {
+        const logits = try alloc.alloc(f64, g.t);
+        defer alloc.free(logits);
+        var row_idx: usize = 0;
+        while (row_idx < total_rows) : (row_idx += 1) {
+            attnPdCausalTruthRow(g, q, k, v, ql, scale, logits, out, row_idx);
+        }
+        return out;
+    }
+
+    const Ctx = struct {
+        g: SwaGeom,
+        q: []const f32,
+        k: []const f32,
+        v: []const f32,
+        ql: usize,
+        scale: f64,
+        out: []f64,
+        row_start: usize,
+        row_end: usize,
+        err: ?anyerror,
+
+        fn run(ctx: *@This()) void {
+            const logits = std.heap.page_allocator.alloc(f64, ctx.g.t) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer std.heap.page_allocator.free(logits);
+            var row_idx: usize = ctx.row_start;
+            while (row_idx < ctx.row_end) : (row_idx += 1) {
+                attnPdCausalTruthRow(ctx.g, ctx.q, ctx.k, ctx.v, ctx.ql, ctx.scale, logits, ctx.out, row_idx);
             }
         }
+    };
+
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    var ctxs: [8]Ctx = undefined;
+    for (0..n_active) |i| {
+        const start = (total_rows * i) / n_active;
+        const end = (total_rows * (i + 1)) / n_active;
+        ctxs[i] = .{
+            .g = g,
+            .q = q,
+            .k = k,
+            .v = v,
+            .ql = ql,
+            .scale = scale,
+            .out = out,
+            .row_start = start,
+            .row_end = end,
+            .err = null,
+        };
+    }
+    for (0..n_active - 1) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    Ctx.run(&ctxs[n_active - 1]);
+    for (threads[0..spawned]) |th| th.join();
+    for (0..n_active) |i| {
+        if (ctxs[i].err) |e| return e;
     }
     return out;
+}
+
+fn attnPdCausalTruthRow(g: SwaGeom, q: []const f32, k: []const f32, v: []const f32, ql: usize, scale: f64, logits: []f64, out: []f64, row_idx: usize) void {
+    const h = row_idx / ql;
+    const r = row_idx % ql;
+    const kh = h / (g.hq / g.hk);
+    const p = g.t - ql + r;
+    const qrow = q[(h * ql + r) * g.qk ..][0..g.qk];
+    var m: f64 = -std.math.inf(f64);
+    for (0..p + 1) |j| {
+        const krow = k[(kh * g.t + j) * g.qk ..][0..g.qk];
+        var dot_v: @Vector(8, f64) = @splat(0);
+        var c: usize = 0;
+        while (c + 8 <= g.qk) : (c += 8) {
+            const qv8: @Vector(8, f32) = qrow[c..][0..8].*;
+            const kv8: @Vector(8, f32) = krow[c..][0..8].*;
+            dot_v += @as(@Vector(8, f64), qv8) * @as(@Vector(8, f64), kv8);
+        }
+        var dot: f64 = @reduce(.Add, dot_v);
+        while (c < g.qk) : (c += 1) dot += @as(f64, qrow[c]) * krow[c];
+        logits[j] = dot * scale;
+        m = @max(m, logits[j]);
+    }
+    var denom: f64 = 0;
+    for (0..p + 1) |j| {
+        const e = @exp(logits[j] - m);
+        logits[j] = e;
+        denom += e;
+    }
+    const inv_denom = 1.0 / denom;
+    const orow = out[(h * ql + r) * g.vd ..][0..g.vd];
+    for (0..p + 1) |j| {
+        const w = logits[j] * inv_denom;
+        const w_v: @Vector(8, f64) = @splat(w);
+        const vrow = v[(kh * g.t + j) * g.vd ..][0..g.vd];
+        var c: usize = 0;
+        while (c + 8 <= g.vd) : (c += 8) {
+            const vv8: @Vector(8, f32) = vrow[c..][0..8].*;
+            var ov: @Vector(8, f64) = orow[c..][0..8].*;
+            ov += w_v * @as(@Vector(8, f64), vv8);
+            orow[c..][0..8].* = ov;
+        }
+        while (c < g.vd) : (c += 1) orow[c] += w * vrow[c];
+    }
 }
 
 pub fn verifyRollbackEvalStorage(entry: *const KVCacheEntry) !void {
