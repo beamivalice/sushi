@@ -1166,6 +1166,14 @@ test "DeepSeek loop bill: extra_layers == 0 and resident == 0 are zero and leave
     var no_dspark = c.*;
     no_dspark.dspark = .{};
     try t.expectEqual(@as(u64, 12) * one_ring_plain, dsv41_bill.loopExtraRingBytes(&no_dspark, extra_d2));
+
+    // SUSHI_LOOP_RING_WINDOW billing: 0 == default, N < window shrinks per-ring bytes, N >= window keeps full SWA ring.
+    try t.expectEqual(dsv41_bill.loopExtraRingBytesWith(c, extra_d3, true), dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 0));
+    try t.expectEqual(dsv41_bill.loopExtraRingBytesWith(c, extra_d3, true), dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 4096));
+    const one_ring_cap32 = pool_class.poolBytes(@intCast((@as(u64, 32) + dsv41_config.ring_slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    const cap32_bytes = dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 32);
+    try t.expectEqual(@as(u64, 24) * one_ring_cap32, cap32_bytes);
+    try t.expect(cap32_bytes < dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 0));
 }
 
 test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --max-concurrent > 1, preserves room in chooseLedgerPrefillChunk, and matches cold-load gate" {

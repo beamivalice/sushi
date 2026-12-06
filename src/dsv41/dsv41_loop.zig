@@ -512,6 +512,27 @@ pub fn liveOverrideOn() bool {
         std.ascii.eqlIgnoreCase(v, "on");
 }
 
+/// Internal opt-in sliding/capped KV window for extra loop passes (`q >= 1`), parsed from
+/// `SUSHI_LOOP_RING_WINDOW=<N>`. `0` (default when unset, `"0"`, or invalid) keeps full-context
+/// behavior 100% unchanged.
+pub fn ringWindow() u32 {
+    const raw = std.c.getenv("SUSHI_LOOP_RING_WINDOW") orelse return 0;
+    return parseRingWindow(std.mem.span(raw));
+}
+
+pub fn parseRingWindow(raw: []const u8) u32 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return 0;
+    return std.fmt.parseInt(u32, trimmed, 10) catch 0;
+}
+
+/// Effective sliding-window length for an extra loop pass (`q >= 1`): capped at `ring_window`
+/// when `ring_window > 0` and smaller than `cfg_window`, otherwise identical to `cfg_window`.
+pub fn extraRingWindow(cfg_window: usize, ring_window: u32) usize {
+    if (ring_window == 0) return cfg_window;
+    return @min(cfg_window, @as(usize, ring_window));
+}
+
 /// Fast (`< 1 ms`) deterministic SHA-256 over the pack's base trunk safetensors JSON headers and file sizes
 /// for `adapted_layers`. Covers both per-layer `model-trunk-LL.safetensors` packs and single-shard indexed
 /// packs (e.g. `model-00001-of-00001.safetensors` via `model.safetensors.index.json`).
@@ -1264,6 +1285,15 @@ test "dsv41 loop: an export's meta and entries parse, a zero gate pair is flagge
     try testing.expectEqual(@as(usize, 1), mt.entryOf(1));
     try testing.expectEqual(@as(usize, 2), mt.entryOf(2));
     try testing.expectEqual(@as(usize, 2), mt.entryOf(5));
+    try testing.expectEqual(@as(u32, 0), parseRingWindow(""));
+    try testing.expectEqual(@as(u32, 0), parseRingWindow("0"));
+    try testing.expectEqual(@as(u32, 0), parseRingWindow("bogus"));
+    try testing.expectEqual(@as(u32, 0), parseRingWindow("-64"));
+    try testing.expectEqual(@as(u32, 4096), parseRingWindow("4096"));
+    try testing.expectEqual(@as(u32, 8192), parseRingWindow(" 8192\n"));
+    try testing.expectEqual(@as(usize, 128), extraRingWindow(128, 0));
+    try testing.expectEqual(@as(usize, 64), extraRingWindow(128, 64));
+    try testing.expectEqual(@as(usize, 128), extraRingWindow(128, 4096));
     const es = try parseEntries(a, mt, f.entry);
     defer {
         for (es) |e| for ([_][]f32{ e.gs, e.gm, e.a, e.b }) |t| a.free(t);

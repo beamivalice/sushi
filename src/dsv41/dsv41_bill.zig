@@ -27,13 +27,22 @@ pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
 }
 
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
+/// looped core passes with opt-in `ring_window` (`0` = full `c.window`), sized at Cooler's pool
+/// class (`pool_class.poolBytes`) including DSpark verify slack when `dspark` is true.
+/// Returns 0 when loop is OFF (`extra_layers == 0`).
+pub fn loopExtraRingBytesWithWindow(c: *const dsv41_config.Config, extra_layers: usize, dspark: bool, ring_window: u32) u64 {
+    if (extra_layers == 0) return 0;
+    const slack: u64 = if (dspark) dsv41_config.ring_slack else 0;
+    const win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, ring_window);
+    const one_ring = pool_class.poolBytes(@intCast((win + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    return @as(u64, extra_layers) *| one_ring;
+}
+
+/// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
 /// looped core passes, sized at Cooler's pool class (`pool_class.poolBytes`) including DSpark
 /// verify slack when `dspark` is true. Returns 0 when loop is OFF (`extra_layers == 0`).
 pub fn loopExtraRingBytesWith(c: *const dsv41_config.Config, extra_layers: usize, dspark: bool) u64 {
-    if (extra_layers == 0) return 0;
-    const slack: u64 = if (dspark) dsv41_config.ring_slack else 0;
-    const one_ring = pool_class.poolBytes(@intCast((@as(u64, c.window) + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
-    return @as(u64, extra_layers) *| one_ring;
+    return loopExtraRingBytesWithWindow(c, extra_layers, dspark, @import("dsv41_loop.zig").ringWindow());
 }
 
 /// Extra SWA window-ring bytes held per active request slot for `extra_layers` looped passes
@@ -305,6 +314,11 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         owners_fixed +|= loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), true);
     }
     owners_fixed +|= win_ring_bytes;
+    const extra_layers_n = activeExtraLayers(config, &c);
+    const ring_win = @import("dsv41_loop.zig").ringWindow();
+    if (extra_layers_n > 0 and @import("dsv41_loop.zig").extraRingWindow(c.window, ring_win) < c.window) {
+        owners_fixed +|= loopExtraRingBytesWithWindow(&c, 1, drafts, ring_win);
+    }
     if (max_r > 1) {
         owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1) * @as(u64, c.head_dim) * 4));
         if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));

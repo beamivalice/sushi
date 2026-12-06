@@ -11,6 +11,7 @@ const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const exl3 = @import("sushi_exl3");
 const store_mod = @import("dsv41_store.zig");
+const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
 const tp = @import("../tp.zig");
@@ -468,6 +469,53 @@ fn indexStreamMode(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale:
 /// Precomputed indexer queries and head weights sliced from a joined layer's shared projections.
 const PreIdx = struct { q: A, wts: A };
 
+/// Effective sliding-window length for the active pass (`q = 0` keeps `c.window`, `q >= 1` caps at `sh.loop_window`).
+fn effWindow(c: *const Config, sh: *const Shared) usize {
+    return loop_mod.extraRingWindow(c.window, sh.loop_window);
+}
+
+/// Streamed top-k over the contiguous tail slice `[key_lo, key_lo + tail_nb)` for `SUSHI_LOOP_RING_WINDOW > 0`
+/// on wide prefill chunks (`tail_nb > index_stream_tile`), returning local indices in `[0, tail_nb)`.
+fn indexStreamWindowed(
+    sc: *Scope,
+    rows: *const Rows,
+    key_lo: usize,
+    tail_nb: usize,
+    q: A,
+    w: A,
+    wscale: f32,
+    p0_eff: usize,
+    r: usize,
+    k: usize,
+    tile: usize,
+    row_lo_local: A,
+) !A {
+    std.debug.assert(tile % kernels.indexKeyTile(rows.dtype) == 0);
+    const q_cast = try sc.astype(q, rows.dtype);
+    var picks = Running{};
+    defer picks.free();
+    var t0: usize = 0;
+    while (t0 < tail_nb) : (t0 += tile) {
+        const t1 = @min(tail_nb, t0 + tile);
+        var ts = sc.child();
+        defer ts.deinit();
+        var scores = try kernels.indexScoresTile(&ts, q_cast, try rows.rowsIn(&ts, key_lo + t0, key_lo + t1), w, wscale, p0_eff, r, t0);
+        if (row_lo_local.ctx != null) {
+            const cols = try ts.reshape(try ts.arange(t0, t1), &.{ 1, ci(t1 - t0) });
+            scores = try ts.where(try ts.ge(cols, row_lo_local), scores, try ts.f(-std.math.inf(f32)));
+        }
+        var next = try picks.folded(&ts, scores, t0, k);
+        errdefer next.free();
+        const done = [_]A{ next.ids, next.vals };
+        if (mlx.engine.isStream(sc.s)) try w_mod.submitAll(&done) else try evalAll(&done);
+        picks.free();
+        picks = next;
+    }
+    const idx = try sc.keep(picks.ids);
+    picks.ids = none;
+    return idx;
+}
+
 /// The top-`index_topk` compressed groups each of a span's queries keeps (`[Ls, k]` int32, -1 = none),
 /// scored against the latest index-key owner's keys. The candidate source also publishes its pinned
 /// blocks in `cand`; later index sources score only inside them.
@@ -487,8 +535,64 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
     };
     const wscale = 1.0 / @sqrt(@as(f32, @floatFromInt(ihd))) / @sqrt(@as(f32, @floatFromInt(ih)));
     const wts = if (pre) |p| p.wts else try indexWeights(sc, ctx.fusedOn(sc), &iw.weights_proj, x);
-    const lens = try sh.lens(sc, p0, Ls, r);
     const ninf = try sc.f(-std.math.inf(f32));
+
+    // Opt-in sliding/capped KV window for extra loop passes (q >= 1): scan only the contiguous tail
+    // `[key_lo, nb)` covering each query's last `sh.loop_window` tokens, slashing indexer scan bandwidth
+    // at 32k-128k without touching `q = 0` or mutating `cand`.
+    if (sh.loop_window > 0 and p0 + Ls > @as(usize, sh.loop_window)) {
+        const win_tok: usize = @intCast(sh.loop_window);
+        const key_lo: usize = ((p0 + 1) -| win_tok) / r;
+        const tail_nb: usize = nb - key_lo;
+        const p0_eff: usize = p0 - key_lo * r;
+        const tail_kk: usize = @min(c.index_topk, tail_nb);
+        const lens_eff = try sh.lens(sc, p0_eff, Ls, r);
+        const row_lo_local: A = if (Ls > 1) blk: {
+            const lo_h = try sc.a.alloc(i32, Ls);
+            defer sc.a.free(lo_h);
+            for (lo_h, 0..) |*v, i| v.* = @intCast(((p0 + i + 1) -| win_tok) / r - key_lo);
+            break :blk try sc.ints(lo_h, &.{ ci(Ls), 1 });
+        } else none;
+        var local_picked: A = undefined;
+        if (streamsIndex(sc, ctx, Ls, tail_nb)) {
+            _ = index_streams.fetchAdd(1, .monotonic);
+            const raw_idx = try indexStreamWindowed(sc, rows, key_lo, tail_nb, q, wts, wscale, p0_eff, r, tail_kk, ctx.index_stream_tile, row_lo_local);
+            local_picked = try sc.where(try sc.lt(raw_idx, lens_eff), raw_idx, try sc.i(-1));
+        } else {
+            const packed_scan = rows.pack != null and narrowIndex(sc, ctx, Ls, tail_nb);
+            var scores = if (packed_scan) blk: {
+                const pk = rows.pack.?;
+                const keys = try sc.slice(rows.buf.array, 0, key_lo, nb);
+                const key_scales = try sc.slice(rows.sbuf.array, 0, key_lo, nb);
+                break :blk if (indexNaxOn(ctx, pk, q, tail_nb, false))
+                    try kernels.indexScoresPackedNax(sc, q, keys, key_scales, wts, wscale, p0_eff, r, pk.mode, pk.group)
+                else
+                    try kernels.indexScoresPacked(sc, q, keys, key_scales, wts, wscale, p0_eff, r, pk.mode, pk.group);
+            } else try indexScores(sc, ctx.fused, q, try rows.rowsIn(sc, key_lo, nb), wts, wscale, p0_eff, r);
+            if (row_lo_local.ctx != null) {
+                const cols = try sc.reshape(try sc.arange(0, tail_nb), &.{ 1, ci(tail_nb) });
+                scores = try sc.where(try sc.ge(cols, row_lo_local), scores, ninf);
+            }
+            const ssh = mlx.getShape(scores);
+            if (ctx.fusedOn(sc) and ssh.len == 2 and kernels.topkSplits(@intCast(ssh[0]), @intCast(ssh[1]), tail_kk) == 1) {
+                local_picked = try kernels.topkIndicesBelow(sc, try sc.astype(scores, .float32), @intCast(ssh[0]), tail_kk, lens_eff);
+            } else {
+                const raw_idx = try w_mod.topkRows(sc, ctx.fused, scores, tail_kk);
+                local_picked = try sc.where(try sc.lt(raw_idx, lens_eff), raw_idx, try sc.i(-1));
+            }
+        }
+        if (row_lo_local.ctx != null) {
+            local_picked = try sc.where(try sc.ge(local_picked, row_lo_local), local_picked, try sc.i(-1));
+        }
+        const picked = if (key_lo > 0)
+            try sc.where(try sc.ge(local_picked, try sc.i(0)), try sc.add(local_picked, try sc.i(ci(key_lo))), local_picked)
+        else
+            local_picked;
+        if (ctx.trace) |t| try t.put("index_idx_{d}", .{li}, picked);
+        return picked;
+    }
+
+    const lens = try sh.lens(sc, p0, Ls, r);
     const kk = @min(c.index_topk, nb);
 
     const cs = c.cand_source;
@@ -634,6 +738,9 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
     const ly = &ctx.layers[li];
     const r = ly.ratio;
     if (r == 0) return .{};
+    // Opt-in sliding/capped KV window for extra loop passes (q >= 1): when `loop_window <= c.window`,
+    // all retained tokens already live in the SWA ring, so skip both the indexer and compressed KV.
+    if (sh.loop_window > 0 and sh.loop_window <= c.window) return .{};
     const clen = (p0 + b) / r;
     if (ly.idx != null and clen > 0) {
         const sp = try indexer(sc, ctx, st, li, try sc.slice(h, 0, a, b), try sc.slice(qr, 0, a, b), p0 + a, &sh.cand[si], sh, pre_idx);
@@ -646,7 +753,29 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
         else
             sc.out(sp) else sc.out(sp);
         sh.topk_ratio[si] = ly.ratio;
+        if (si < sh.topk_windowed.len) sh.topk_windowed[si] = sh.loop_window > 0;
         sh.clearUnpacked(si);
+    } else if (sh.loop_window > 0 and !(si < sh.topk_windowed.len and sh.topk_windowed[si]) and clen > 0 and sh.topk[si].ctx != null) {
+        // Non-indexer core layer inheriting `topk` from a pre-core layer on `q >= 1`: drop picks older than
+        // `sh.loop_window` once per span so subsequent core layers reuse both the filtered `topk` and unpacked rows.
+        const win_tok: usize = @intCast(sh.loop_window);
+        if (p0 + b > win_tok) {
+            const Ls = b - a;
+            const eff_r: usize = if (sh.topk_ratio[si] > 0) sh.topk_ratio[si] else r;
+            const lo_h = try sc.a.alloc(i32, Ls);
+            defer sc.a.free(lo_h);
+            for (lo_h, 0..) |*v, i| v.* = @intCast(((p0 + a + i + 1) -| win_tok) / eff_r);
+            const lo_arr = try sc.ints(lo_h, &.{ ci(Ls), 1 });
+            const filtered = try sc.where(try sc.ge(sh.topk[si], lo_arr), sh.topk[si], try sc.i(-1));
+            _ = mlx.mlx_array_free(sh.topk[si]);
+            sh.topk[si] = none;
+            sh.topk[si] = if (ctx.activePassFixed()) |pf| if (si == 0 and Ls <= store_mod.slot_row_cap and sh.slot < store_mod.max_joined_slots and pf.topk[sh.slot] != null)
+                try store_mod.storeFixed(&pf.topk[sh.slot], filtered, pf.topk_cap, sc.s)
+            else
+                sc.out(filtered) else sc.out(filtered);
+            sh.clearUnpacked(si);
+        }
+        if (si < sh.topk_windowed.len) sh.topk_windowed[si] = true;
     }
     if (clen == 0 or sh.topk[si].ctx == null) return .{};
     const src = c.latest(li, Config.isKvSource);
@@ -729,7 +858,8 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
 
     const fus = ctx.fusedOn(sc);
     const pf = ctx.prof(L);
-    if (decodeAttnFits(sc, ctx, st, li, L) and pf == null and ctx.tap == null) {
+    const window = effWindow(c, sh);
+    if (decodeAttnFits(sc, ctx, st, li, L, window) and pf == null and ctx.tap == null) {
         if (try attentionDecodeFused(sc, ctx, st, li, h, p0, sh, pos, rope, ride)) |y| return y;
     }
     const in = try attnQuery(sc, ctx, ly, h, @intCast(exl3.project_rows.rowsMax(sc.rows)));
@@ -740,7 +870,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
         try qProjRopeLora(sc, ly, qr, rope, pos, hd, rd)
     else
         null;
-    if (decodeAttnFits(sc, ctx, st, li, L)) {
+    if (decodeAttnFits(sc, ctx, st, li, L, window)) {
         if (q_roped_flat) |qf| {
             const q3 = try sc.reshape(qf, &.{ ci(L), ci(H), ci(hd) });
             const dh = try decodeHeads(sc, ctx, st, li, h, L, in, none, p0, sh, if (ride) |rs| rs.z else null, .{ .q_roped = q3 });
@@ -752,7 +882,6 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     }
     const q_flat = q_roped_flat orelse try qProj(sc, ly, qr);
     const joint = fus and pf == null and kernels.kvRowFits(hd) and mlx.mlx_array_dtype(q_flat) == mlx.mlx_array_dtype(in[1]);
-    const window = c.window;
     const ip_q = q_roped_flat != null or (joint and rd > 0 and try kernels.ropeTailInPlace(sc, q_flat, rope, pos, L, H, hd, rd));
     const q_proj = try sc.reshape(q_flat, &.{ ci(L), ci(H), ci(hd) });
     const rk: ?kernels.QKv = if (joint and !ip_q) try kernels.ropeKv(sc, q_proj, in[1], ly.kv_norm, rope, pos, rd, c.eps, ctx.qat_on) else null;
@@ -842,9 +971,9 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
 
 /// Whether the decode kernel serves `L` rows of `st` at layer `li`: a decode block's heads read the ring after this step's
 /// write, which the kernel's launch makes.
-fn decodeAttnFits(sc: *const Scope, ctx: AttnCtx, st: *const State, li: usize, L: usize) bool {
+fn decodeAttnFits(sc: *const Scope, ctx: AttnCtx, st: *const State, li: usize, L: usize, window: usize) bool {
     const c = ctx.cfg;
-    return ctx.fusedOn(sc) and L <= NARROW_ROWS and c.rope_dim > 0 and kernels.attnDecodeFits(c.head_dim) and st.layers[li].win.cap >= c.window + L - 1;
+    return ctx.fusedOn(sc) and L <= NARROW_ROWS and c.rope_dim > 0 and kernels.attnDecodeFits(c.head_dim) and st.layers[li].win.cap >= window + L - 1;
 }
 
 /// What a decode-width attention leaves before its output projection: the heads (`[og, L, in]` when `grouped`, else
@@ -922,7 +1051,7 @@ fn attentionDecodeFused(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p
         .topk = picks.topk,
         .sink = ly.sink,
         .p0 = p0,
-        .window = c.window,
+        .window = effWindow(c, sh),
         .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
         .freqs = rope,
         .rd = rd,
@@ -1029,7 +1158,7 @@ fn decodeHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, L: usize, 
         .topk = picks.topk,
         .sink = ly.sink,
         .p0 = p0,
-        .window = c.window,
+        .window = effWindow(c, sh),
         .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd))),
         .freqs = rope,
         .rd = rd,
@@ -1075,8 +1204,8 @@ pub const AttnSeg = struct { st: *State, p0: usize, sh: *Shared, span: usize, ro
 fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const AttnSeg, ride: ?RideSplit) !?A {
     const L = dim(h, 0);
     if (ctx.prof(L) != null or ctx.tap != null or ctx.trace != null or w_mod.width_probe != null) return null;
-    for (segs) |sg| if (!decodeAttnFits(sc, ctx, sg.st, li, sg.rows)) return null;
     const c = ctx.cfg;
+    for (segs) |sg| if (!decodeAttnFits(sc, ctx, sg.st, li, sg.rows, effWindow(c, sg.sh))) return null;
     const ly = &ctx.layers[li];
     const n = segs.len;
     const fus = ctx.fusedOn(sc);
@@ -1090,7 +1219,8 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
     var any_clen = false;
     for (segs) |sg| {
         if (sg.sh.floor != null) all_no_floor = false;
-        if (ly.ratio > 0 and (sg.p0 + sg.rows) / ly.ratio > 0) any_clen = true;
+        const skip_comp = sg.sh.loop_window > 0 and sg.sh.loop_window <= c.window;
+        if (!skip_comp and ly.ratio > 0 and (sg.p0 + sg.rows) / ly.ratio > 0) any_clen = true;
         for (0..sg.rows) |t| pos_host[sg.row + t] = @intCast(sg.p0 + t);
     }
     const pos_all = try sc.ints(pos_host, &.{ci(L)});

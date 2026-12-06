@@ -1149,6 +1149,7 @@ pub const Undo = struct {
     li: usize,
     fixed: bool,
     win_saved: bool = false,
+    win_extra: bool = false,
     ring: mlx_pages.InPlace = .none,
     comp_used: usize,
     idx_used: usize,
@@ -1167,10 +1168,17 @@ pub const Undo = struct {
     pub fn take(c: *const Config, st: *State, li: usize, rows: usize, s: S) !Undo {
         const ls = &st.layers[li];
         const v = if (st.verify) |*vv| vv else null;
-        if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap) {
+        const su_win: ?*store_mod.Ring = if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap)
+            &st.spec_undo.win
+        else if (st.spec_undo.win_extra.cap > 0 and st.spec_undo.win_extra.cap == ls.win.cap)
+            &st.spec_undo.win_extra
+        else
+            null;
+        if (su_win) |dst_win| {
             var su = &st.spec_undo;
             const win_saved = rows > 1;
-            if (win_saved) try su.win.writeAll(ls.win.buf.array, s);
+            const use_extra = dst_win == &su.win_extra;
+            if (win_saved) try dst_win.writeAll(ls.win.buf.array, s);
             const r = c.ratios[li];
             const hd = c.head_dim;
             const kv_rows = store_mod.rowsOf(ls.pend_kv);
@@ -1190,6 +1198,7 @@ pub const Undo = struct {
                 .li = li,
                 .fixed = true,
                 .win_saved = win_saved,
+                .win_extra = use_extra,
                 .comp_used = if (ls.comp) |rc| rc.used else 0,
                 .idx_used = if (ls.idx_k) |rc| rc.used else 0,
                 .pend_kv_rows = kv_rows,
@@ -1240,7 +1249,10 @@ pub const Undo = struct {
         if (ls.idx_k) |*r| r.used = self.idx_used;
         if (self.fixed) {
             const su = &self.st.spec_undo;
-            if (self.win_saved) try ls.win.writeAll(su.win.buf.array, self.s);
+            if (self.win_saved) {
+                const src_win = if (self.win_extra) &su.win_extra else &su.win;
+                try ls.win.writeAll(src_win.buf.array, self.s);
+            }
             if (self.ratio > 1) {
                 if (su.pend_kv_buf) |pkv| try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, pkv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
                 if (su.pend_gate_buf) |pg| try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, pg, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
@@ -1409,6 +1421,14 @@ pub const Shared = struct {
     slot: u8 = 0,
     /// Current logical visit index in the forward pass (`li` when loop is off).
     visit: usize = 0,
+    /// Active opt-in sliding/capped KV window for extra loop passes (`q >= 1`); 0 = full context.
+    loop_window: u32 = 0,
+    /// Per-span flag: true once `topk[si]` for the current `q >= 1` pass has already been restricted to `loop_window`.
+    topk_windowed: []bool = &.{},
+
+    pub fn clearTopkWindowed(self: *Shared) void {
+        @memset(self.topk_windowed, false);
+    }
 
     /// `indexArray` once per distinct `spec` in the pass; the array is the pass's, not the scope's.
     pub fn index(self: *Shared, sc: *Scope, spec: IndexKey) !A {
@@ -1472,6 +1492,8 @@ pub const Shared = struct {
         const us = try gpa.alloc(usize, spans);
         errdefer gpa.free(us);
         const uc = try gpa.alloc(usize, spans);
+        errdefer gpa.free(uc);
+        const tw = try gpa.alloc(bool, spans);
         @memset(t, none);
         @memset(cd, none);
         @memset(tr, 0);
@@ -1479,7 +1501,8 @@ pub const Shared = struct {
         @memset(ui, none);
         @memset(us, std.math.maxInt(usize));
         @memset(uc, 0);
-        return .{ .topk = t, .topk_ratio = tr, .cand = cd, .urows = ur, .uids = ui, .usrc = us, .uclen = uc };
+        @memset(tw, false);
+        return .{ .topk = t, .topk_ratio = tr, .cand = cd, .urows = ur, .uids = ui, .usrc = us, .uclen = uc, .topk_windowed = tw };
     }
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
@@ -1504,6 +1527,7 @@ pub const Shared = struct {
         gpa.free(self.uids);
         gpa.free(self.usrc);
         gpa.free(self.uclen);
+        if (self.topk_windowed.len != 0) gpa.free(self.topk_windowed);
     }
 };
 
