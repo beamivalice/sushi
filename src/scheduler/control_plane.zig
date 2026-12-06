@@ -303,6 +303,15 @@ pub fn hotCacheMemForLoad(
     return resolve(config, requested, .{}, ssd_idle_out);
 }
 
+/// The conversations a RAM-backed hot cache keeps. A byte budget (`max_kv_bytes > 0`) is the RAM ceiling, so the
+/// count cap stays well above the load's `max_concurrent`: at a count cap of `max_concurrent` every commit at full
+/// concurrency evicts the least recently used conversation (and lazily spills it to SSD) while the byte budget sits
+/// idle. Without a byte budget the count is the only ceiling, so it is the load's `max_concurrent`.
+pub fn hotCacheMaxEntries(max_kv_bytes: u64, max_concurrent: u32) u32 {
+    if (max_kv_bytes == 0) return max_concurrent;
+    return @max(32, max_concurrent *| 4);
+}
+
 pub const ParkedBytesFn = *const fn (*LoadedModel) u64;
 pub const AppendSeatedSessionsFn = *const fn (*LoadedModel, []metrics_mod.Session, *usize) void;
 
@@ -362,6 +371,7 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
                 config.prefix_cache.setResolvedRamBytes(cap);
             } else {
                 hc.setBudget(resolve(config, ram_ask, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
+                hc.setMaxEntries(hotCacheMaxEntries(hc.max_kv_bytes, config.max_concurrent));
                 hc.ssd_idle_mem = idle;
             }
             target.sync_parked(entry);
@@ -1185,6 +1195,105 @@ test "control_plane: reviseHotCacheBudgets isolates per-model RAM asks across sn
     try testing.expectEqual(@as(u64, 2 << 30), e_seat.prefix_cache.?.seat_ram_cap);
     try testing.expectEqual(@as(u64, 2 << 30), cfg_seat.prefix_cache.resolvedRamBytes());
     try testing.expect(!cfg_off.prefix_cache.hasResolvedRamBytes());
+}
+
+test "control_plane: reviseHotCacheBudgets syncs max_entries via hotCacheMaxEntries on 0 <-> positive transitions" {
+    try testing.expectEqual(@as(u32, 1), hotCacheMaxEntries(0, 1));
+    try testing.expectEqual(@as(u32, 8), hotCacheMaxEntries(0, 8));
+    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(4 << 30, 1));
+    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(4 << 30, 8));
+    try testing.expectEqual(@as(u32, 64), hotCacheMaxEntries(4 << 30, 16));
+
+    var reg = try ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+
+    var cfg: model_mod.ModelConfig = .{ .model_type = "qwen4_exp", .max_concurrent = 4 };
+    cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    cfg.prefix_cache.stamped = true;
+
+    const e = try reg.registerStub("m-sync", "/m-sync", 1);
+    e.state = .ready;
+    e.config = &cfg;
+    e.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, hotCacheMaxEntries(4 << 30, cfg.max_concurrent), 4 << 30);
+    defer {
+        e.prefix_cache.?.deinit();
+        e.prefix_cache = null;
+        e.state = .unloaded;
+        e.config = null;
+    }
+
+    // Seed 6 resident entries under the 32-entry byte-budgeted cap.
+    for (1..7) |i| {
+        try e.prefix_cache.?.entries.append(testing.allocator, .{
+            .id = i,
+            .tokens = try testing.allocator.dupe(u32, &.{ @intCast(i), @intCast(i + 10) }),
+            .has_tools = false,
+            .snapshot = .{ .entries = try testing.allocator.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk.KVQuantConfig.dense },
+            .last_used = i,
+            .quant_config = trunk.KVQuantConfig.dense,
+            .kv_bytes = 64 << 20,
+        });
+        e.prefix_cache.?.current_kv_bytes += 64 << 20;
+    }
+    try testing.expectEqual(@as(u32, 32), e.prefix_cache.?.max_entries);
+    try testing.expectEqual(@as(usize, 6), e.prefix_cache.?.entries.items.len);
+
+    const Hooks = struct {
+        var next_budget: u64 = 0;
+        fn resolve(_: *model_mod.ModelConfig, _: u64, _: BudgetRevise, _: *u64) u64 {
+            return next_budget;
+        }
+        fn syncParked(_: *LoadedModel) void {}
+    };
+
+    var gen = std.atomic.Value(u64).init(0);
+    var declined = std.atomic.Value(u32).init(0);
+    var digest_mu: std.Io.Mutex = .init;
+    var cached_sessions: [4]metrics_mod.Session = undefined;
+    var cached_count: usize = 0;
+
+    // 1. Transition max_kv_bytes -> 0: max_entries reverts to max_concurrent (4) and excess LRU entries evict immediately.
+    Hooks.next_budget = 0;
+    reviseHotCacheBudgets(.{
+        .residency = .{
+            .io = testing.io,
+            .registry = reg,
+            .storage = .{},
+            .tiers_declined = &declined,
+            .metrics = null,
+            .digest_mu = &digest_mu,
+            .cached_sessions = &cached_sessions,
+            .cached_session_count = &cached_count,
+        },
+        .current_model = e,
+        .prefix_cache_mem_resolver = Hooks.resolve,
+        .budget_revise_gen = &gen,
+        .sync_parked = Hooks.syncParked,
+    });
+    try testing.expectEqual(@as(u64, 0), e.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u32, 4), e.prefix_cache.?.max_entries);
+    try testing.expectEqual(@as(usize, 4), e.prefix_cache.?.entries.items.len);
+
+    // 2. Transition max_kv_bytes -> 2 GiB: max_entries expands back to 32.
+    Hooks.next_budget = 2 << 30;
+    reviseHotCacheBudgets(.{
+        .residency = .{
+            .io = testing.io,
+            .registry = reg,
+            .storage = .{},
+            .tiers_declined = &declined,
+            .metrics = null,
+            .digest_mu = &digest_mu,
+            .cached_sessions = &cached_sessions,
+            .cached_session_count = &cached_count,
+        },
+        .current_model = e,
+        .prefix_cache_mem_resolver = Hooks.resolve,
+        .budget_revise_gen = &gen,
+        .sync_parked = Hooks.syncParked,
+    });
+    try testing.expectEqual(@as(u64, 2 << 30), e.prefix_cache.?.max_kv_bytes);
+    try testing.expectEqual(@as(u32, 32), e.prefix_cache.?.max_entries);
 }
 
 test "H2-01: flushLiveStates and rearmDeclinedTiers visit all >16 resident models without truncation" {
