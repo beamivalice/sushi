@@ -510,7 +510,7 @@ pub const RowAlpha = union(enum) {
 pub const CostPolicy = struct {
     resident: CostPriors,
     streamed: CostPriors,
-    /// Per-plain-tick drift pulling `row_ms` toward its load prior (`0` disables drift).
+    /// Per-plain-tick downward-only drift decaying inflated `row_ms` / `wide_row_ms` toward their load prior (`0` disables drift).
     plain_row_drift: f64 = 0.0,
     /// Require a measured `plain_ms[n] > 0` before fitting `row_ms` from verify batches.
     require_measured_plain: bool = false,
@@ -568,7 +568,7 @@ pub const GroupCost = struct {
     }
 
     /// Minimum extra verify rows (`total_rows - n`) required by `guard_sparse_verify` to treat a
-    /// verify round as dense enough to fit `row_ms` and feed the concurrency cost gate.
+    /// verify round as dense enough to fit `row_ms` without `1 / extra_rows` jitter amplification.
     pub fn minDenseExtraRows(n: usize) usize {
         return @max(@as(usize, 2), (n * 3) / 4);
     }
@@ -862,7 +862,7 @@ pub const GroupSchedState = struct {
             var best_i: ?usize = null;
             var best_q: f64 = 0.0;
             for (0..n) |k| {
-                const i = (self.draft_rr + k) % n;
+                const i = ((self.draft_rr % n) + k) % n;
                 if (final_rows[i] == 0 or final_rows[i] >= max_rows_slot[i]) continue;
                 const next_j = final_rows[i] - 1;
                 if (next_j >= prob_slices[i].len) continue;
@@ -889,8 +889,8 @@ pub const GroupSchedState = struct {
     }
 
     /// Feeds one verified grouped tick into `cost` and `gates[n]`. Skips both when `epoch_moved`, and guards
-    /// `gates[n].observeRound` on `!any_forced`, `total_tokens > 0`, non-sparse extra rows (so 1-draft probes or
-    /// sparse verify rounds never poison `gates[n]` into `.plain`), and finite non-negative timings with positive total.
+    /// `gates[n].observeRound` on `!any_forced`, `total_tokens > 0`, and finite non-negative timings with positive total
+    /// so zero-token or non-finite rounds never corrupt the gate (`guard_sparse_verify` remains scoped to `cost.row_ms`).
     pub fn observeVerify(
         self: *GroupSchedState,
         n: usize,
@@ -904,9 +904,7 @@ pub const GroupSchedState = struct {
     ) void {
         if (epoch_moved or n == 0 or n > max_rows) return;
         self.cost.observeVerify(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms);
-        const extra_rows = total_rows -| n;
-        const sparse_verify = extra_rows < 2 or (self.cost.policy.guard_sparse_verify and extra_rows < GroupCost.minDenseExtraRows(n));
-        if (!any_forced and total_tokens > 0 and !sparse_verify) {
+        if (!any_forced and total_tokens > 0) {
             const round_ms = draft_ms + verify_only_ms + finish_overhead_ms;
             if (std.math.isFinite(draft_ms) and draft_ms >= 0 and
                 std.math.isFinite(verify_only_ms) and verify_only_ms >= 0 and
@@ -1676,11 +1674,12 @@ test "group spec policy: maybeProbePlainGain breaks calibration starvation witho
     try t.expect(gs.calib.probability(raw_p) > 0.80);
 
     // 4. When only 1 slot is eligible during a plain_gain streak, maybeProbePlainGain promotes only that 1 slot
-    //    (extra_rows = 1), and both guard_sparse_verify (cost.row_ms) and GroupSchedState.observeVerify (gates[n])
-    //    skip the sparse probe so it can feed calib without poisoning row_ms or tripping plain_gate.
+    //    (extra_rows = 1): guard_sparse_verify still protects cost.row_ms from 1/extra_rows noise, while gates[4]
+    //    observes the round's true end-to-end ms/tok (so steady-state losing sparse batches still trip plain_gate).
     {
         var gs_sparse: GroupSchedState = .{};
         gs_sparse.ensure(cliff_test_policy, false);
+        gs_sparse.draft_rr = std.math.maxInt(usize); // exercise wrapping tie-breaker near maxInt(usize)
         gs_sparse.cost.observePlain(4, 55.0);
         gs_sparse.gates[4].serial_ms = 13.75;
         const row_before = gs_sparse.cost.row_ms;
@@ -1694,19 +1693,18 @@ test "group spec policy: maybeProbePlainGain breaks calibration starvation witho
             var out4: [4]usize = @splat(1);
             if (gs_sparse.maybeProbePlainGain(4, 16, &maxs_one, &probs_one, &out4)) {
                 try t.expectEqual([4]usize{ 2, 1, 1, 1 }, out4);
-                // Even a slow losing 1-draft probe must NOT corrupt row_ms or feed gates[4].
                 gs_sparse.observeVerify(4, 5, 5.0, 90.0, 2.0, 4, false, false);
                 probed = true;
             }
         }
         try t.expect(probed);
         try t.expectApproxEqAbs(row_before, gs_sparse.cost.row_ms, 1e-12);
-        try t.expectEqual(@as(u32, 0), gs_sparse.gates[4].window);
+        try t.expectEqual(@as(u32, 1), gs_sparse.gates[4].window);
         try t.expectEqual(@TypeOf(gs_sparse.gates[4].mode).rounds, gs_sparse.gates[4].mode);
     }
 }
 
-test "group spec policy: plain_row_drift never inflates fast slopes, sparse verify spares gates, and dense probe recovers row_ms" {
+test "group spec policy: plain_row_drift never inflates fast slopes, sparse verify protects row_ms while gate catches unprofitable sparse batches, and dense probe recovers row_ms" {
     const t = std.testing;
 
     // 1. Streamed piecewise cost with fast measured slopes (< prior_row_ms): plain ticks decay cliff_ms only,
@@ -1723,30 +1721,42 @@ test "group spec policy: plain_row_drift never inflates fast slopes, sparse veri
         try t.expect(cost.cliff_ms < 7.0);
     }
 
-    // 2. Sparse verify rounds (extra_rows < 2 for any policy, or extra_rows < minDenseExtraRows(n) under
-    //    guard_sparse_verify) never poison gates[n] into .plain even after many losing rounds.
+    // 2. Sparse verify rounds skip cost.row_ms fitting under guard_sparse_verify, yet gates[n] observes true
+    //    realized ms/tok and trips .plain on unprofitable steady-state sparse batches across c=4 and c=8.
     {
-        var gs_guarded: GroupSchedState = .{};
-        gs_guarded.ensure(cliff_test_policy, false);
-        gs_guarded.cost.observePlain(4, 55.0);
-        gs_guarded.gates[4].serial_ms = 13.75;
-        for (0..32) |_| {
-            gs_guarded.observeVerify(4, 5, 5.0, 80.0, 2.0, 4, false, false); // extra=1 < 3
-            gs_guarded.observeVerify(4, 6, 5.0, 80.0, 2.0, 4, false, false); // extra=2 < 3
+        // 2a. Streamed c=4 {2,2,1,1} (extra=2 < minDenseExtraRows(4)=3) losing 20.6%: 94.5ms / 5 tok = 18.9 vs 15.0 ms/tok.
+        var gs4_stream: GroupSchedState = .{};
+        gs4_stream.ensure(cliff_test_policy, false);
+        gs4_stream.cost.observePlain(4, 60.0);
+        gs4_stream.cost.row_ms = 5.0;
+        gs4_stream.gates[4].serial_ms = 15.0;
+        for (0..16) |_| {
+            gs4_stream.observeVerify(4, 6, 5.0, 88.0, 1.5, 5, false, false);
         }
-        try t.expectEqual(@as(u32, 0), gs_guarded.gates[4].window);
-        try t.expectEqual(@TypeOf(gs_guarded.gates[4].mode).rounds, gs_guarded.gates[4].mode);
+        try t.expectEqual(@as(u32, 0), gs4_stream.cost.row_samples);
+        try t.expectApproxEqAbs(@as(f64, 5.0), gs4_stream.cost.row_ms, 1e-12);
+        try t.expectEqual(@TypeOf(gs4_stream.gates[4].mode).plain, gs4_stream.gates[4].mode);
 
-        var gs_fast: GroupSchedState = .{};
-        gs_fast.ensure(fast_test_policy, false);
-        gs_fast.gates[4].serial_ms = 13.75;
-        for (0..32) |_| {
-            gs_fast.observeVerify(4, 5, 5.0, 80.0, 2.0, 4, false, false); // extra=1 < 2 -> skipped
+        // 2b. Resident c=4 {2,1,1,1} (extra=1) losing 12%: 40ms / 4.4 tok (4 or 5 tokens) vs 8.0 ms/tok.
+        var gs4_res: GroupSchedState = .{};
+        gs4_res.ensure(fast_test_policy, true);
+        gs4_res.gates[4].serial_ms = 8.0;
+        for (0..16) |step| {
+            const toks: u32 = if (step % 5 < 2) 5 else 4; // avg 4.4 tok/round -> 9.09 ms/tok > 8.4 ms/tok
+            gs4_res.observeVerify(4, 5, 4.5, 34.0, 1.5, toks, false, false);
         }
-        try t.expectEqual(@as(u32, 0), gs_fast.gates[4].window);
-        // extra=2 >= 2 feeds gate when guard_sparse_verify == false.
-        gs_fast.observeVerify(4, 6, 5.0, 60.0, 1.0, 6, false, false);
-        try t.expectEqual(@as(u32, 1), gs_fast.gates[4].window);
+        try t.expectEqual(@TypeOf(gs4_res.gates[4].mode).plain, gs4_res.gates[4].mode);
+
+        // 2c. Mixed c=8 5-slot sparse batch (extra=5 < minDenseExtraRows(8)=6) losing throughput still trips gates[8].
+        var gs8: GroupSchedState = .{};
+        gs8.ensure(cliff_test_policy, true);
+        gs8.cost.observePlain(8, 48.0);
+        gs8.gates[8].serial_ms = 6.0;
+        for (0..16) |_| {
+            gs8.observeVerify(8, 13, 4.5, 68.0, 1.5, 10, false, false); // 7.4 ms/tok > 6.3 ms/tok
+        }
+        try t.expectEqual(@as(u32, 0), gs8.cost.row_samples);
+        try t.expectEqual(@TypeOf(gs8.gates[8].mode).plain, gs8.gates[8].mode);
     }
 
     // 3. Poisoned row_ms = 14.0 on streamed c=4 (plain_ms = 55ms, real row_ms = 4ms, 92% acceptance):
