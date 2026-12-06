@@ -191,7 +191,7 @@ pub const Loop = struct {
     };
 
     pub fn earlyExitActive(self: *const Loop) bool {
-        return self.depth >= 3 and std.math.isFinite(self.early_exit_cos) and self.early_exit_cos > 0.0;
+        return !tp.on() and self.depth >= 3 and std.math.isFinite(self.early_exit_cos) and self.early_exit_cos > 0.0;
     }
 
     pub fn earlyExitSummary(self: *const Loop) EarlyExitSummary {
@@ -911,9 +911,9 @@ pub const Model = struct {
         return self.on_engine;
     }
 
-    /// Whether a row has one arm at every width: no linear runs an MLX quantized product (an mxfp8 trunk linear, an
-    /// mxfp4 expert bank), whose plan follows the row count. An STQ pack whose trunk and experts are trellis banks is.
-    pub fn widthExact(self: *const Model) bool {
+    /// Whether the loaded pack's linears and experts have one arm at every width: no linear runs an MLX quantized
+    /// product (an mxfp8 trunk linear, an mxfp4 expert bank), whose plan follows the row count.
+    pub fn widthExactLinears(self: *const Model) bool {
         if (self.cfg.expert_dec == null) return false;
         const mlxQuant = struct {
             fn of(l: Lin) bool {
@@ -928,6 +928,25 @@ pub const Model = struct {
         }
         for (self.engrams) |e| if (mlxQuant(e.wkv)) return false;
         if (self.dspark) |ds| if (mlxQuant(ds.main_proj)) return false;
+        return true;
+    }
+
+    /// Whether a verify row is bit-exact with its one-row step at every width: trellis linears and experts, no active
+    /// loop early-exit gate (whose batch-wide convergence couples rows), and no cache-dependent streamed routing
+    /// (`--expert-cache-bias` / `--expert-pick-tolerance`).
+    pub fn widthExact(self: *const Model) bool {
+        if (!self.widthExactLinears()) return false;
+        if (self.loop) |lp| if (lp.earlyExitActive()) return false;
+        switch (self.experts) {
+            .resident => {},
+            .hook => |hk| {
+                const streamed = if (hk.all_resident) |ar| !ar(hk.ctx) else true;
+                if (streamed and @import("../expert_plan.zig").pick_tolerance > 0) return false;
+                if (hk.has_penalty) |hp| {
+                    for (0..self.layers.len) |li| if (hp(hk.ctx, li)) return false;
+                }
+            },
+        }
         return true;
     }
 
@@ -2248,6 +2267,12 @@ pub fn attachLoopWithFolded(
                 .setting => "loop_exit_cos",
                 else => unreachable,
             };
+            if (tp.on()) {
+                log.info("[dsv41] loop: {s}={d:.4} ignored under tensor parallel (tp={d})\n", .{
+                    label, thr, tp.size,
+                });
+                break :blk 0;
+            }
             if (depth >= 3) {
                 log.info("[dsv41] loop: early exit active ({s}={d:.4}, depth={d}, max_rows={d})\n", .{
                     label, thr, depth, loop_mod.early_exit_max_rows,

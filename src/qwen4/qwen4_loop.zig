@@ -404,7 +404,7 @@ pub fn resolveDir(
         _ = try readMetaFromDir(allocator, io, d);
         return try allocator.dupe(u8, d);
     }
-    if (!hasBakedAdapter(io, model_dir)) return null;
+    if (!loop_spec.hasBakedManifestFile(io, model_dir, manifest_filename)) return null;
     const baked = try std.fs.path.join(allocator, &.{ model_dir, baked_subdir });
     errdefer allocator.free(baked);
     _ = try readMetaFromDir(allocator, io, baked);
@@ -1797,9 +1797,19 @@ test "qwen4_loop: visit mapping, directory discovery, default-off invariant, and
     const est = try estimateResidentBytesFromDir(testing.allocator, io, resolved);
     try testing.expectEqual(loaded.residentBytes(), est);
 
-    // A 0-byte manifest is rejected by hasBakedAdapter (matching loop_spec).
+    // A 0-byte manifest is rejected by hasBakedAdapter and treated as absent by resolveDir.
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ manifest_filename, .data = "" });
     try testing.expect(!hasBakedAdapter(io, model_dir));
+    try testing.expect((try resolveDir(testing.allocator, io, model_dir, null)) == null);
+
+    // A non-empty corrupt baked manifest keeps hasBakedAdapter false (for Download repair),
+    // while resolveDir propagates LoopMalformed / LoopFormat instead of silently returning null.
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ manifest_filename, .data = "{not json" });
+    try testing.expect(!hasBakedAdapter(io, model_dir));
+    try testing.expectError(error.LoopMalformed, resolveDir(testing.allocator, io, model_dir, null));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ manifest_filename, .data = "{\"format\":\"wrong\"}" });
+    try testing.expectError(error.LoopFormat, resolveDir(testing.allocator, io, model_dir, null));
 }
 
 test "R2L-03: qwen4_loop Loaded.digest distinguishes loop_cd_omega, loop_cd_ref, and loop_cd_rms_mode and canonicalizes -0.0" {

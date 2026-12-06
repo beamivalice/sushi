@@ -244,7 +244,7 @@ pub fn resolveDir(
         _ = try readMetaFromDir(allocator, io, d);
         return try allocator.dupe(u8, d);
     }
-    if (!hasBakedAdapter(io, model_dir)) return null;
+    if (!loop_spec.hasBakedManifestFile(io, model_dir, "loop.json")) return null;
     const baked = try std.fs.path.join(allocator, &.{ model_dir, baked_subdir });
     errdefer allocator.free(baked);
     _ = try readMetaFromDir(allocator, io, baked);
@@ -1517,13 +1517,20 @@ test "dsv41 loop: baked <model-dir>/loop/ discovery, hasBakedAdapter, explicit o
     const f = try fakeLoop(a, .{ 24, 36 }, 3, 4, 5120, 128, 0.5, "");
     defer f.deinit(a);
 
-    // Absent `<model-dir>/loop/loop.json` or 0-byte / corrupt manifest: hasBakedAdapter is false and resolveDir returns null.
+    // Absent `<model-dir>/loop/loop.json` or 0-byte manifest: hasBakedAdapter is false and resolveDir returns null.
     try testing.expect(!hasBakedAdapter(io, root));
     try testing.expect((try resolveDir(a, io, root, null)) == null);
     try tmp.dir.createDirPath(io, "loop");
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "" });
     try testing.expect(!hasBakedAdapter(io, root));
     try testing.expect((try resolveDir(a, io, root, null)) == null);
+
+    // Non-empty corrupt baked manifest: hasBakedAdapter stays false while resolveDir propagates LoopMalformed / LoopFormat.
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{not json" });
+    try testing.expect(!hasBakedAdapter(io, root));
+    try testing.expectError(error.LoopMalformed, resolveDir(a, io, root, null));
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = "{\"format\":\"wrong\"}" });
+    try testing.expectError(error.LoopFormat, resolveDir(a, io, root, null));
 
     // Baked `<model-dir>/loop/loop.json`: discovered when requested, untouched when loop is OFF.
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop.json", .data = f.json });

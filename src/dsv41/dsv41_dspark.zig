@@ -8,7 +8,7 @@ const dsv41_serving = @import("dsv41_serving.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 
-const Hooks = struct {
+pub const Hooks = struct {
     pub const Draft = dsv41_forward.Draft;
     pub const row_grammar = @import("../text/row_grammar.zig");
     /// A ring slack's rows.
@@ -42,6 +42,7 @@ const Hooks = struct {
 
     pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
         const m = dsv41_state.modelOf(xfm) orelse return null;
+        if (!m.widthExact()) return null;
         return .{ .exact_rows = m.exactVerifyRows(), .block = m.cfg.dspark.block };
     }
 

@@ -118,7 +118,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
             (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)
         else
             dsv41_loop.resolveEarlyExitCos(config.loop.spec) > 0;
-        if (eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
+        if (!@import("../tp.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
         const rw = dsv41_loop.ringWindow();
         if (rw != 0) d.addInt("loop ring window", rw);
         if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
@@ -505,6 +505,22 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     var loop_d2_exit = loop_d2;
     loop_d2_exit.loop.spec.exit_cos = 0.98;
     try testing.expectEqualSlices(u8, &scopeKey(&loop_d2), &scopeKey(&loop_d2_exit));
+
+    // Under TP (`tp.on()`), exit_cos stays inactive in both pre-load and active scope keys.
+    {
+        const tp = @import("../tp.zig");
+        const plan_api = @import("../tensor/plan/plan_api.zig");
+        const prev_mode = plan_api.session.mode;
+        const prev_planned = tp.planned_size;
+        defer {
+            plan_api.session.mode = prev_mode;
+            tp.planned_size = prev_planned;
+        }
+        plan_api.session.mode = .dry;
+        tp.planned_size = 2;
+        try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit));
+        try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit_active));
+    }
 
     // `delta_rms_match` salting isolates `true` from `false`.
     var loop_base = base;

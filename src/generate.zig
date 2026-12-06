@@ -1429,10 +1429,10 @@ pub const Generator = struct {
             defer _ = mlx.mlx_array_free(step_logits);
             break :blk try self.sampleLazy(step_logits);
         };
+        defer _ = mlx.mlx_array_free(lazy);
         try mlx.check(mlx.mlx_array_eval(lazy));
         var val: i32 = 0;
         try mlx.check(mlx.mlx_array_item_int32(&val, lazy));
-        _ = mlx.mlx_array_free(lazy);
         self.next_token_id = @intCast(val);
         return token;
     }
