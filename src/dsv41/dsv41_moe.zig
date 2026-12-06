@@ -479,12 +479,12 @@ fn prefillWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3
 /// SwiGLU of each, summed, plus the shared expert's output (`[L, dim]`, f32). Decode-width chunks ride the
 /// one-dispatch-per-stage decode chain, whose reduce adds the shared expert, wider ones the grouped GEMM.
 pub fn stqRouted(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp) !A {
-    return stqRoutedEarly(sc, dec, limit, rb, x, slots, wts, shared, null, null);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, true, true);
 }
 
 /// `stqRouted` at decode width, keeping the down planes of the fused chain in `keep` where that chain runs.
 pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, keep: *exl3.rate_groups.Kept) !A {
-    return stqRoutedEarly(sc, dec, limit, rb, x, slots, wts, shared, null, keep);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, keep, true, false);
 }
 
 /// `stqRouted` over the slots `host_slots` (flat, as `slots`), reusing the planes `kept` holds for every pick not in `bad`
@@ -507,12 +507,12 @@ pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
 /// `stqRouted` with shared-folded LoRA disabled (used by speculative settle on streamed layers so
 /// `route_spec=true` matches `route_spec=false` bit-for-bit on adapted non-resident layers).
 pub fn stqRoutedNoLora(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, false);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, false, false);
 }
 
 /// `stqRouted`, a wide chunk keeping each pool's gate and up planes in `early` (`rate_groups.EarlyPlanes`).
 pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true, false);
 }
 
 /// Whether a `17..JOINED_NARROW_ROWS` joined `.rows` pass stays on the decode MoE chain
@@ -527,7 +527,7 @@ pub fn joinedDecodeMoeRow(rows: usize, top_k: usize, rows_mode: exl3.project_row
         rows * top_k <= @as(usize, @intCast(exl3.policy.DECODE_GROUP_MAX_SLOTS));
 }
 
-fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !A {
+fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool, allow_joined_decode: bool) !A {
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
     const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{ci(L) * k});
@@ -536,7 +536,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     exl3.kernels.setDecodeParams(dec);
     // `shared.expandOf()`: the new stream rather than the sum, written directly by the finish reduce.
     const expand: ?Expand = shared.expandOf();
-    const joined_decode = early == null and !rb.prefill_only and joinedDecodeMoeRow(L, @intCast(k), sc.rows);
+    const joined_decode = allow_joined_decode and early == null and !rb.prefill_only and joinedDecodeMoeRow(L, @intCast(k), sc.rows);
     // The decode reduce returns one row as `[dim]`.
     if (L <= exl3.kernels.DECODE_ROWS_MAX or joined_decode) {
         if (L <= exl3.kernels.DECODE_ROWS_MAX and shared == .layer) {

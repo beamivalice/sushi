@@ -409,7 +409,7 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
         const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
         const rows = dim(h, 0);
-        const act = if (sl.fused and mlx.streamIsGpu(sc.s) and sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS and mlx.mlx_array_dtype(g) == sl.act and mlx.mlx_array_dtype(u) == sl.act) blk: {
+        const act = if (sl.fused and mlx.streamIsGpu(sc.s) and sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS and (sl.act == .bfloat16 or sl.act == .float32) and mlx.mlx_array_dtype(g) == sl.act and mlx.mlx_array_dtype(u) == sl.act) blk: {
             const N = dim(g, 1);
             const ones_buf: [JOINED_NARROW_ROWS]f32 = @splat(1.0);
             const ones = try sc.floats(ones_buf[0..rows], &.{ci(rows)});
