@@ -2016,9 +2016,7 @@ const DecodedExperts = struct {
         return .{ .gate = gate, .up = up, .down = down };
     }
 
-    fn decode(alloc: std.mem.Allocator, slot: *?[]f32, tr: []const u16, in_f: usize, out_f: usize, rate: exl3.Rate, dec: exl3.Decode) ![]const f32 {
-        if (slot.*) |w| return w;
-        const w = try alloc.alloc(f32, in_f * out_f);
+    fn decodeInto(w: []f32, tr: []const u16, in_f: usize, out_f: usize, rate: exl3.Rate, dec: exl3.Decode) void {
         var tile: [exl3.TILE_VALUES]u16 = undefined;
         const ot = out_f / 16;
         const nh = rate.halfwords();
@@ -2028,13 +2026,75 @@ const DecodedExperts = struct {
                 w[(tk * 16 + r) * out_f + tn * 16 + cc] = exl3.f16BitsToF32(tile[r * 16 + cc]);
             };
         };
+    }
+
+    fn decode(alloc: std.mem.Allocator, slot: *?[]f32, tr: []const u16, in_f: usize, out_f: usize, rate: exl3.Rate, dec: exl3.Decode) ![]const f32 {
+        if (slot.*) |w| return w;
+        const w = try alloc.alloc(f32, in_f * out_f);
+        decodeInto(w, tr, in_f, out_f, rate, dec);
         slot.* = w;
         return w;
     }
+
+    fn predecodeActive(self: *DecodedExperts, alloc: std.mem.Allocator, f: *const kernels.MoeFixture, c: kernels.MoeCase, slots: []const u32) !void {
+        const nh = c.rate.halfwords();
+        const gu_tile = (c.hidden / 16) * (c.inter / 16) * nh;
+        const Job = struct { dst: []f32, tr: []const u16, in_f: usize, out_f: usize };
+        var jobs = std.ArrayList(Job).empty;
+        defer jobs.deinit(alloc);
+        for (slots) |e| {
+            if (self.gate[e] == null) {
+                const w = try alloc.alloc(f32, c.hidden * c.inter);
+                self.gate[e] = w;
+                try jobs.append(alloc, .{ .dst = w, .tr = f.gate_t[e * gu_tile ..][0..gu_tile], .in_f = c.hidden, .out_f = c.inter });
+            }
+            if (self.up[e] == null) {
+                const w = try alloc.alloc(f32, c.hidden * c.inter);
+                self.up[e] = w;
+                try jobs.append(alloc, .{ .dst = w, .tr = f.up_t[e * gu_tile ..][0..gu_tile], .in_f = c.hidden, .out_f = c.inter });
+            }
+            if (self.down[e] == null) {
+                const w = try alloc.alloc(f32, c.inter * c.hidden);
+                self.down[e] = w;
+                try jobs.append(alloc, .{ .dst = w, .tr = f.down_t[e * gu_tile ..][0..gu_tile], .in_f = c.inter, .out_f = c.hidden });
+            }
+        }
+        if (jobs.items.len == 0) return;
+        const Ctx = struct {
+            jobs: []const Job,
+            start: usize,
+            end: usize,
+            rate: exl3.Rate,
+            dec: exl3.Decode,
+
+            fn run(ctx: *const @This()) void {
+                for (ctx.jobs[ctx.start..ctx.end]) |j| {
+                    decodeInto(j.dst, j.tr, j.in_f, j.out_f, ctx.rate, ctx.dec);
+                }
+            }
+        };
+        const n_active: usize = @min(jobs.items.len, 8);
+        var ctxs: [8]Ctx = undefined;
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_active) |i| {
+            const lo = (jobs.items.len * i) / n_active;
+            const hi = (jobs.items.len * (i + 1)) / n_active;
+            ctxs[i] = .{ .jobs = jobs.items, .start = lo, .end = hi, .rate = c.rate, .dec = c.dec };
+            if (i + 1 < n_active) {
+                threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                    ctxs[i].run();
+                    continue;
+                };
+                spawned += 1;
+            }
+        }
+        ctxs[n_active - 1].run();
+        for (threads[0..spawned]) |th| th.join();
+    }
 };
 
-fn exl3SwigluF32(
-    alloc: std.mem.Allocator,
+fn exl3SwigluF32WithScratch(
     x: []const f32,
     f: *const kernels.MoeFixture,
     c: kernels.MoeCase,
@@ -2042,15 +2102,13 @@ fn exl3SwigluF32(
     scores: []const f32,
     peaks: *Exl3F32Peaks,
     out: []f32,
-    decoded: *DecodedExperts,
+    decoded: *const DecodedExperts,
+    t_h: []f32,
+    t_i: []f32,
+    gy: []f32,
+    uy: []f32,
+    dy: []f32,
 ) !void {
-    const n = c.rate.halfwords();
-    const gu_tile = (c.hidden / 16) * (c.inter / 16) * n;
-    const t_h = try alloc.alloc(f32, c.hidden);
-    const t_i = try alloc.alloc(f32, c.inter);
-    const gy = try alloc.alloc(f32, c.inter);
-    const uy = try alloc.alloc(f32, c.inter);
-    const dy = try alloc.alloc(f32, c.hidden);
     @memset(out, 0);
     const proj = struct {
         fn run(src: []const f32, w: []const f32, suh: []const u16, svh: []const u16, in_f: usize, out_f: usize, scratch: []f32, dst: []f32) void {
@@ -2063,13 +2121,20 @@ fn exl3SwigluF32(
             }
             @memset(dst, 0);
             for (0..in_f) |k| {
-                const xv: @Vector(4, f32) = @splat(scratch[k]);
+                const xv8: @Vector(8, f32) = @splat(scratch[k]);
                 const wrow = w[k * out_f ..][0..out_f];
                 var col: usize = 0;
+                while (col + 8 <= out_f) : (col += 8) {
+                    const wv: @Vector(8, f32) = wrow[col..][0..8].*;
+                    var d: @Vector(8, f32) = dst[col..][0..8].*;
+                    d += xv8 * wv;
+                    dst[col..][0..8].* = d;
+                }
                 while (col + 4 <= out_f) : (col += 4) {
+                    const xv4: @Vector(4, f32) = @splat(scratch[k]);
                     const wv: @Vector(4, f32) = wrow[col..][0..4].*;
                     var d: @Vector(4, f32) = dst[col..][0..4].*;
-                    d += xv * wv;
+                    d += xv4 * wv;
                     dst[col..][0..4].* = d;
                 }
                 while (col < out_f) : (col += 1) dst[col] += scratch[k] * wrow[col];
@@ -2084,10 +2149,9 @@ fn exl3SwigluF32(
         }
     }.run;
     for (slots, scores) |e, w| {
-        const go = e * gu_tile;
-        const gw = try DecodedExperts.decode(alloc, &decoded.gate[e], f.gate_t[go..][0..gu_tile], c.hidden, c.inter, c.rate, c.dec);
-        const uw = try DecodedExperts.decode(alloc, &decoded.up[e], f.up_t[go..][0..gu_tile], c.hidden, c.inter, c.rate, c.dec);
-        const dw = try DecodedExperts.decode(alloc, &decoded.down[e], f.down_t[e * gu_tile ..][0..gu_tile], c.inter, c.hidden, c.rate, c.dec);
+        const gw = decoded.gate[e] orelse return error.MissingDecodedExpert;
+        const uw = decoded.up[e] orelse return error.MissingDecodedExpert;
+        const dw = decoded.down[e] orelse return error.MissingDecodedExpert;
         proj(x, gw, f.suh_h[e * c.hidden ..][0..c.hidden], f.svh_i[e * c.inter ..][0..c.inter], c.hidden, c.inter, t_h, gy);
         proj(x, uw, f.suh_h[e * c.hidden ..][0..c.hidden], f.svh_i[e * c.inter ..][0..c.inter], c.hidden, c.inter, t_h, uy);
         for (gy, uy) |*g, u| {
@@ -2100,6 +2164,33 @@ fn exl3SwigluF32(
         for (dy) |v| peaks.down_inner = @max(peaks.down_inner, @abs(@as(f64, v)));
         for (out, dy) |*o, v| o.* += w * v;
     }
+}
+
+fn exl3SwigluF32(
+    alloc: std.mem.Allocator,
+    x: []const f32,
+    f: *const kernels.MoeFixture,
+    c: kernels.MoeCase,
+    slots: []const u32,
+    scores: []const f32,
+    peaks: *Exl3F32Peaks,
+    out: []f32,
+    decoded: *DecodedExperts,
+) !void {
+    const n = c.rate.halfwords();
+    const gu_tile = (c.hidden / 16) * (c.inter / 16) * n;
+    for (slots) |e| {
+        const go = e * gu_tile;
+        _ = try DecodedExperts.decode(alloc, &decoded.gate[e], f.gate_t[go..][0..gu_tile], c.hidden, c.inter, c.rate, c.dec);
+        _ = try DecodedExperts.decode(alloc, &decoded.up[e], f.up_t[go..][0..gu_tile], c.hidden, c.inter, c.rate, c.dec);
+        _ = try DecodedExperts.decode(alloc, &decoded.down[e], f.down_t[e * gu_tile ..][0..gu_tile], c.inter, c.hidden, c.rate, c.dec);
+    }
+    const t_h = try alloc.alloc(f32, c.hidden);
+    const t_i = try alloc.alloc(f32, c.inter);
+    const gy = try alloc.alloc(f32, c.inter);
+    const uy = try alloc.alloc(f32, c.inter);
+    const dy = try alloc.alloc(f32, c.hidden);
+    try exl3SwigluF32WithScratch(x, f, c, slots, scores, peaks, out, decoded, t_h, t_i, gy, uy, dy);
 }
 
 /// Both arms against the f32 SwiGLU, at whatever magnitude the case carries.
@@ -3038,28 +3129,151 @@ fn bf16TruthCaseMultiRows(base_c: kernels.MoeCase, win: c_int, require_nax: bool
     try mlx.check(mlx.mlx_eval(pending));
 
     // Compute per-row host truth + composite squared error ONCE for all max_rows.
+    const comp_ptrs = try alloc.alloc([*]const f32, max_rows);
+    for (0..max_rows) |r| {
+        comp_ptrs[r] = mlx.mlx_array_data_float32(cfs[r]) orelse return error.F32Unreadable;
+    }
     var peaks: Exl3F32Peaks = .{};
     var decoded = try DecodedExperts.init(alloc, c.e);
     const truths = try alloc.alloc(f32, max_rows * hidden);
     const row_comp_err = try alloc.alloc(f64, max_rows);
     const row_ulps_sq = try alloc.alloc(f64, max_rows);
-    for (0..max_rows) |r| {
-        const slots = f.slots[r * c.topk ..][0..c.topk];
-        const scores = f.scores[r * c.topk ..][0..c.topk];
-        const tr = truths[r * hidden ..][0..hidden];
-        try exl3SwigluF32(alloc, f.xf[r * hidden ..][0..hidden], &f, c, slots, scores, &peaks, tr, &decoded);
-        const comp = mlx.mlx_array_data_float32(cfs[r]) orelse return error.F32Unreadable;
-        var ec: f64 = 0;
-        var uq: f64 = 0;
-        for (tr, 0..) |v, j| {
-            const b: f64 = comp[j];
-            try std.testing.expect(std.math.isFinite(b) and std.math.isFinite(v));
-            ec += (b - v) * (b - v);
-            const u = bf16Ulp(v);
-            uq += u * u;
+    try decoded.predecodeActive(alloc, &f, c, f.slots[0 .. max_rows * c.topk]);
+    if (max_rows >= 2) {
+        const Ctx = struct {
+            idx: usize,
+            start: usize,
+            end: usize,
+            hidden: usize,
+            f: *const kernels.MoeFixture,
+            c: kernels.MoeCase,
+            truths: []f32,
+            comp_ptrs: []const [*]const f32,
+            row_comp_err: []f64,
+            row_ulps_sq: []f64,
+            decoded: *const DecodedExperts,
+            errs: *[8]?anyerror,
+            peaks_out: *[8]Exl3F32Peaks,
+
+            fn run(ctx: *@This()) void {
+                const scratch = std.heap.page_allocator;
+                const t_h = scratch.alloc(f32, ctx.hidden) catch {
+                    ctx.errs[ctx.idx] = error.OutOfMemory;
+                    return;
+                };
+                defer scratch.free(t_h);
+                const t_i = scratch.alloc(f32, ctx.c.inter) catch {
+                    ctx.errs[ctx.idx] = error.OutOfMemory;
+                    return;
+                };
+                defer scratch.free(t_i);
+                const gy = scratch.alloc(f32, ctx.c.inter) catch {
+                    ctx.errs[ctx.idx] = error.OutOfMemory;
+                    return;
+                };
+                defer scratch.free(gy);
+                const uy = scratch.alloc(f32, ctx.c.inter) catch {
+                    ctx.errs[ctx.idx] = error.OutOfMemory;
+                    return;
+                };
+                defer scratch.free(uy);
+                const dy = scratch.alloc(f32, ctx.hidden) catch {
+                    ctx.errs[ctx.idx] = error.OutOfMemory;
+                    return;
+                };
+                defer scratch.free(dy);
+                var local_peaks: Exl3F32Peaks = .{};
+                for (ctx.start..ctx.end) |r| {
+                    const slots = ctx.f.slots[r * ctx.c.topk ..][0..ctx.c.topk];
+                    const scores = ctx.f.scores[r * ctx.c.topk ..][0..ctx.c.topk];
+                    const tr = ctx.truths[r * ctx.hidden ..][0..ctx.hidden];
+                    exl3SwigluF32WithScratch(ctx.f.xf[r * ctx.hidden ..][0..ctx.hidden], ctx.f, ctx.c, slots, scores, &local_peaks, tr, ctx.decoded, t_h, t_i, gy, uy, dy) catch |err| {
+                        ctx.errs[ctx.idx] = err;
+                        return;
+                    };
+                    const comp = ctx.comp_ptrs[r];
+                    var ec: f64 = 0;
+                    var uq: f64 = 0;
+                    for (tr, 0..) |v, j| {
+                        const b: f64 = comp[j];
+                        if (!(std.math.isFinite(b) and std.math.isFinite(v))) {
+                            ctx.errs[ctx.idx] = error.NonFinite;
+                            return;
+                        }
+                        ec += (b - v) * (b - v);
+                        const u = bf16Ulp(v);
+                        uq += u * u;
+                    }
+                    ctx.row_comp_err[r] = ec;
+                    ctx.row_ulps_sq[r] = uq;
+                }
+                ctx.peaks_out[ctx.idx] = local_peaks;
+            }
+        };
+        const n_active: usize = @min(max_rows, 8);
+        var ctxs: [8]Ctx = undefined;
+        var errs: [8]?anyerror = @splat(null);
+        var peaks_out: [8]Exl3F32Peaks = undefined;
+        for (0..n_active) |i| {
+            const start = (max_rows * i) / n_active;
+            const end = (max_rows * (i + 1)) / n_active;
+            ctxs[i] = .{
+                .idx = i,
+                .start = start,
+                .end = end,
+                .hidden = hidden,
+                .f = &f,
+                .c = c,
+                .truths = truths,
+                .comp_ptrs = comp_ptrs,
+                .row_comp_err = row_comp_err,
+                .row_ulps_sq = row_ulps_sq,
+                .decoded = &decoded,
+                .errs = &errs,
+                .peaks_out = &peaks_out,
+            };
         }
-        row_comp_err[r] = ec;
-        row_ulps_sq[r] = uq;
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_active - 1) |i| {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                Ctx.run(&ctxs[i]);
+                continue;
+            };
+            spawned += 1;
+        }
+        Ctx.run(&ctxs[n_active - 1]);
+        for (threads[0..spawned]) |th| th.join();
+        for (0..n_active) |i| {
+            if (errs[i]) |e| return e;
+        }
+        for (0..n_active) |i| {
+            peaks = .{
+                .g = @max(peaks.g, peaks_out[i].g),
+                .u = @max(peaks.u, peaks_out[i].u),
+                .mid = @max(peaks.mid, peaks_out[i].mid),
+                .down_inner = @max(peaks.down_inner, peaks_out[i].down_inner),
+            };
+        }
+    } else {
+        for (0..max_rows) |r| {
+            const slots = f.slots[r * c.topk ..][0..c.topk];
+            const scores = f.scores[r * c.topk ..][0..c.topk];
+            const tr = truths[r * hidden ..][0..hidden];
+            try exl3SwigluF32(alloc, f.xf[r * hidden ..][0..hidden], &f, c, slots, scores, &peaks, tr, &decoded);
+            const comp = comp_ptrs[r];
+            var ec: f64 = 0;
+            var uq: f64 = 0;
+            for (tr, 0..) |v, j| {
+                const b: f64 = comp[j];
+                try std.testing.expect(std.math.isFinite(b) and std.math.isFinite(v));
+                ec += (b - v) * (b - v);
+                const u = bf16Ulp(v);
+                uq += u * u;
+            }
+            row_comp_err[r] = ec;
+            row_ulps_sq[r] = uq;
+        }
     }
 
     for (runs, 0..) |run, ri| {
