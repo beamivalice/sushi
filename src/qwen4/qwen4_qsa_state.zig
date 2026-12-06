@@ -587,6 +587,10 @@ pub fn isLoopGdnBlob(arr: mlx.mlx_array) bool {
 /// Pack `le.extra_ssm`'s conv (`[E, K-1, C]`) and ssm (`[E, hv, dv, dk]`) stacks into one flat uint8 blob.
 fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array {
     if (le.extra_ssm.len == 0) return error.MlxError;
+    const e_u32 = std.math.cast(u32, le.extra_ssm.len) orelse return error.MlxError;
+    const e_ci = std.math.cast(c_int, le.extra_ssm.len) orelse return error.MlxError;
+    const host = mlx.engine.enter(s);
+    defer host.end();
     const cvec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(cvec);
     const svec = mlx.mlx_vector_array_new();
@@ -604,28 +608,39 @@ fn packLoopGdnBlob(le: *const LoopLayerExtra, s: mlx.mlx_stream) !mlx.mlx_array 
     try mlx.check(mlx.mlx_concatenate_axis(&s_cat, svec, 0, s));
     const csh = mlx.getShape(c_cat);
     const ssh = mlx.getShape(s_cat);
-    if (csh.len != 3 or ssh.len != 4) return error.MlxError;
+    if (csh.len != 3 or ssh.len != 4 or csh[0] != e_ci or ssh[0] != e_ci) return error.MlxError;
+    if (csh[1] <= 0 or csh[2] <= 0 or ssh[1] <= 0 or ssh[2] <= 0 or ssh[3] <= 0) return error.MlxError;
     const cdt = loopGdnBlobDtypeCode(mlx.mlx_array_dtype(c_cat)) orelse return error.MlxError;
     const sdt = loopGdnBlobDtypeCode(mlx.mlx_array_dtype(s_cat)) orelse return error.MlxError;
-    const c_bytes = mlx.mlx_array_size(c_cat) * mlx.mlx_array_itemsize(c_cat);
-    const s_bytes = mlx.mlx_array_size(s_cat) * mlx.mlx_array_itemsize(s_cat);
-    const total = LOOP_GDN_BLOB_HDR + c_bytes + s_bytes;
+    // `concatenate` on a 1-element vector (`T = 2` / `extra_passes == 1`) returns `arrays[0]` verbatim,
+    // which may be a broadcast or strided view; force row-contiguous storage before reading raw bytes.
+    var c_contig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c_contig);
+    try mlx.check(mlx.mlx_contiguous(&c_contig, c_cat, false, s));
+    var s_contig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(s_contig);
+    try mlx.check(mlx.mlx_contiguous(&s_contig, s_cat, false, s));
+    try mlx.check(mlx.mlx_array_eval(c_contig));
+    try mlx.check(mlx.mlx_array_eval(s_contig));
+    const c_bytes = mlx.mlx_array_size(c_contig) * mlx.mlx_array_itemsize(c_contig);
+    const s_bytes = mlx.mlx_array_size(s_contig) * mlx.mlx_array_itemsize(s_contig);
+    const payload_bytes = std.math.add(usize, c_bytes, s_bytes) catch return error.MlxError;
+    const total = std.math.add(usize, LOOP_GDN_BLOB_HDR, payload_bytes) catch return error.MlxError;
+    const total_ci = std.math.cast(c_int, total) orelse return error.MlxError;
     const buf = try le.gpa.alloc(u8, total);
     defer le.gpa.free(buf);
     @memset(buf[0..LOOP_GDN_BLOB_HDR], 0);
     std.mem.writeInt(u32, buf[0..4], LOOP_GDN_BLOB_MAGIC, .little);
-    std.mem.writeInt(u32, buf[4..8], @intCast(le.extra_ssm.len), .little);
+    std.mem.writeInt(u32, buf[4..8], e_u32, .little);
     for (0..3) |i| std.mem.writeInt(u32, buf[8 + i * 4 ..][0..4], @intCast(csh[i]), .little);
     std.mem.writeInt(u32, buf[20..24], cdt, .little);
     for (0..4) |i| std.mem.writeInt(u32, buf[24 + i * 4 ..][0..4], @intCast(ssh[i]), .little);
     std.mem.writeInt(u32, buf[40..44], sdt, .little);
-    try mlx.check(mlx.mlx_array_eval(c_cat));
-    try mlx.check(mlx.mlx_array_eval(s_cat));
-    const cd = mlx.mlx_array_data_uint8(c_cat) orelse return error.MlxError;
-    const sd = mlx.mlx_array_data_uint8(s_cat) orelse return error.MlxError;
+    const cd = mlx.mlx_array_data_uint8(c_contig) orelse return error.MlxError;
+    const sd = mlx.mlx_array_data_uint8(s_contig) orelse return error.MlxError;
     @memcpy(buf[LOOP_GDN_BLOB_HDR..][0..c_bytes], cd[0..c_bytes]);
     @memcpy(buf[LOOP_GDN_BLOB_HDR + c_bytes ..][0..s_bytes], sd[0..s_bytes]);
-    return mlx.newData(buf.ptr, &[_]c_int{@intCast(total)}, .uint8);
+    return mlx.newData(buf.ptr, &[_]c_int{total_ci}, .uint8);
 }
 
 /// Unpack a flat extra-pass GDN blob into `le.extra_ssm`'s conv/ssm slots on stream `s`.
@@ -634,33 +649,47 @@ fn unpackLoopGdnBlob(le: *LoopLayerExtra, blob: mlx.mlx_array, s: mlx.mlx_stream
     const d = mlx.mlx_array_data_uint8(blob) orelse return error.MlxError;
     const e_cnt: usize = std.mem.readInt(u32, d[4..8], .little);
     if (e_cnt == 0 or e_cnt != le.extra_ssm.len) return error.MlxError;
+    const e_ci = std.math.cast(c_int, e_cnt) orelse return error.MlxError;
     var csh: [3]c_int = undefined;
-    for (0..3) |i| csh[i] = @intCast(std.mem.readInt(u32, d[8 + i * 4 ..][0..4], .little));
+    for (0..3) |i| {
+        const dim = std.math.cast(c_int, std.mem.readInt(u32, d[8 + i * 4 ..][0..4], .little)) orelse return error.MlxError;
+        if (dim <= 0) return error.MlxError;
+        csh[i] = dim;
+    }
     const cdt = loopGdnBlobDtype(std.mem.readInt(u32, d[20..24], .little)) orelse return error.MlxError;
     var ssh: [4]c_int = undefined;
-    for (0..4) |i| ssh[i] = @intCast(std.mem.readInt(u32, d[24 + i * 4 ..][0..4], .little));
+    for (0..4) |i| {
+        const dim = std.math.cast(c_int, std.mem.readInt(u32, d[24 + i * 4 ..][0..4], .little)) orelse return error.MlxError;
+        if (dim <= 0) return error.MlxError;
+        ssh[i] = dim;
+    }
     const sdt = loopGdnBlobDtype(std.mem.readInt(u32, d[40..44], .little)) orelse return error.MlxError;
-    if (csh[0] != @as(c_int, @intCast(e_cnt)) or ssh[0] != @as(c_int, @intCast(e_cnt))) return error.MlxError;
+    if (csh[0] != e_ci or ssh[0] != e_ci) return error.MlxError;
     const c_elems = std.math.mul(usize, std.math.mul(usize, @intCast(csh[1]), @intCast(csh[2])) catch return error.MlxError, e_cnt) catch return error.MlxError;
     const s_elems = std.math.mul(usize, std.math.mul(usize, std.math.mul(usize, @intCast(ssh[1]), @intCast(ssh[2])) catch return error.MlxError, @intCast(ssh[3])) catch return error.MlxError, e_cnt) catch return error.MlxError;
     const c_itemsize: usize = if (cdt == .float32) 4 else 2;
     const s_itemsize: usize = if (sdt == .float32) 4 else 2;
     const c_bytes = std.math.mul(usize, c_elems, c_itemsize) catch return error.MlxError;
     const s_bytes = std.math.mul(usize, s_elems, s_itemsize) catch return error.MlxError;
-    if (LOOP_GDN_BLOB_HDR + c_bytes + s_bytes != mlx.mlx_array_size(blob)) return error.MlxError;
+    const payload_bytes = std.math.add(usize, c_bytes, s_bytes) catch return error.MlxError;
+    const total_bytes = std.math.add(usize, LOOP_GDN_BLOB_HDR, payload_bytes) catch return error.MlxError;
+    if (total_bytes != mlx.mlx_array_size(blob)) return error.MlxError;
     const c_per = c_bytes / e_cnt;
     const s_per = s_bytes / e_cnt;
+    const c_pass_sh = [_]c_int{ 1, csh[1], csh[2] };
+    const s_pass_sh = [_]c_int{ 1, ssh[1], ssh[2], ssh[3] };
+    const host = mlx.engine.enter(s);
+    defer host.end();
     for (le.extra_ssm, 0..) |*xs, i| {
-        const co = try mlx.newData(d + LOOP_GDN_BLOB_HDR + i * c_per, &csh, cdt);
+        const co = try mlx.newData(d + LOOP_GDN_BLOB_HDR + i * c_per, &c_pass_sh, cdt);
         errdefer _ = mlx.mlx_array_free(co);
-        const so = try mlx.newData(d + LOOP_GDN_BLOB_HDR + c_bytes + i * s_per, &ssh, sdt);
+        const so = try mlx.newData(d + LOOP_GDN_BLOB_HDR + c_bytes + i * s_per, &s_pass_sh, sdt);
         if (xs.conv_state.ctx != null) _ = mlx.mlx_array_free(xs.conv_state);
         if (xs.ssm_state.ctx != null) _ = mlx.mlx_array_free(xs.ssm_state);
         xs.conv_state = co;
         xs.ssm_state = so;
         xs.initialized = true;
     }
-    _ = s;
 }
 
 /// Packs all extra-pass GDN states and extra-pass QSA KV/history states from `entries` onto `cp`
@@ -729,17 +758,23 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
                     any = true;
                 }
             }
-        } else if (dst.aux_state.ctx != null and dst.qsa_pooled.ctx == null and
-            dst.conv_state.ctx != null and mlx.mlx_array_size(dst.conv_state) > 0 and
-            le.extra_ssm[0].conv_state.ctx != null and le.extra_ssm[0].ssm_state.ctx != null)
+        } else if (dst.initialized and dst.aux_state.ctx != null and dst.qsa_pooled.ctx == null and
+            dst.conv_state.ctx != null and mlx.mlx_array_size(dst.conv_state) > 0)
         {
             // PLE layer in the loop core: `aux_state` is the PLE dilated-conv window, so the
             // extra-pass conv `[E, K-1, C]` and ssm `[E, hv, dv, dk]` stacks share `qsa_pooled`
             // as one flat blob. `qsa_pooled` non-null also skips an already-populated checkpoint.
-            const blob = try packLoopGdnBlob(le, s);
-            errdefer _ = mlx.mlx_array_free(blob);
-            dst.qsa_pooled = blob;
-            any = true;
+            var ok = true;
+            for (le.extra_ssm) |*xs| {
+                if (xs.conv_state.ctx == null or xs.ssm_state.ctx == null) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) {
+                dst.qsa_pooled = try packLoopGdnBlob(le, s);
+                any = true;
+            }
         } else if (dst.aux_state.ctx == null and dst.qsa_pooled.ctx == null and le.extra_ssm[0].conv_state.ctx != null and le.extra_ssm[0].ssm_state.ctx != null) {
             // Core GDN layer: stack `[E, K-1, C]` conv into `dst.aux_state` and `[E, hv, dv, dk]` ssm into `dst.qsa_pooled`.
             // Skip already-populated checkpoints so later `attachQsaHistoryToLatestMode` calls never overwrite
@@ -5256,74 +5291,275 @@ test "a PLE layer in the loop core keeps its conv window and round-trips the ext
     const a = testing.allocator;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    const extra_cnt: usize = 2;
     const pos: usize = 10;
 
-    var live = [_]SSMCacheEntry{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true }};
-    defer {
-        ssmFreeSpecCapture(&live[0]);
-        if (live[0].conv_state.ctx != null) _ = mlx.mlx_array_free(live[0].conv_state);
-        if (live[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(live[0].ssm_state);
-        ssmFreeQsaState(&live[0]);
-    }
-    try mlx.check(mlx.mlx_ones(&live[0].conv_state, &[_]c_int{ 1, 3, 8 }, 3, .float32, s));
-    try mlx.check(mlx.mlx_ones(&live[0].ssm_state, &[_]c_int{ 1, 2, 4, 4 }, 4, .float32, s));
-    // The PLE dilated-conv window: `[1, (kernel-1)*ngram, hc*hidden]`.
-    const seven = try mlx.newFloat(7.0);
-    defer _ = mlx.mlx_array_free(seven);
-    try mlx.check(mlx.mlx_full(&live[0].aux_state, &[_]c_int{ 1, 9, 8 }, 3, seven, .float32, s));
-    const le = try ensureLoopLayerExtra(&live[0], a, extra_cnt, null);
-    for (le.extra_ssm, 0..) |*xs, i| {
-        xs.initialized = true;
-        const cv = try mlx.newFloat(11.0 + @as(f32, @floatFromInt(i)));
-        defer _ = mlx.mlx_array_free(cv);
-        const sv = try mlx.newFloat(101.0 + @as(f32, @floatFromInt(i)));
-        defer _ = mlx.mlx_array_free(sv);
-        try mlx.check(mlx.mlx_full(&xs.conv_state, &[_]c_int{ 1, 3, 8 }, 3, cv, .float32, s));
-        try mlx.check(mlx.mlx_full(&xs.ssm_state, &[_]c_int{ 1, 2, 4, 4 }, 4, sv, .float32, s));
-    }
+    // 1. `extra_cnt = 1` (T = 2) with stride-0 broadcast inputs + mixed bf16/f32 dtypes:
+    //    `mlx_concatenate_axis` returns `arrays[0]` verbatim, so `packLoopGdnBlob` must materialize
+    //    row-contiguous storage before copying bytes.
+    {
+        const extra_cnt: usize = 1;
+        var live = [_]SSMCacheEntry{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+        defer {
+            ssmFreeSpecCapture(&live[0]);
+            if (live[0].conv_state.ctx != null) _ = mlx.mlx_array_free(live[0].conv_state);
+            if (live[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(live[0].ssm_state);
+            ssmFreeQsaState(&live[0]);
+        }
+        try mlx.check(mlx.mlx_ones(&live[0].conv_state, &[_]c_int{ 1, 3, 8 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&live[0].ssm_state, &[_]c_int{ 1, 2, 4, 4 }, 4, .float32, s));
+        const seven = try mlx.newFloat(7.0);
+        defer _ = mlx.mlx_array_free(seven);
+        try mlx.check(mlx.mlx_full(&live[0].aux_state, &[_]c_int{ 1, 9, 8 }, 3, seven, .float32, s));
 
-    var cps = [_]SSMCheckpoint{try captureSsmCheckpoint(a, &live, pos, s)};
-    defer cps[0].deinit(a);
-    try attachLoopExtraToCheckpoint(&cps[0], &live, s);
+        const le = try ensureLoopLayerExtra(&live[0], a, extra_cnt, null);
+        le.extra_ssm[0].initialized = true;
+        const cv_f32 = try mlx.newFloat(13.0);
+        defer _ = mlx.mlx_array_free(cv_f32);
+        var cv_bf16 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cv_bf16);
+        try mlx.check(mlx.mlx_astype(&cv_bf16, cv_f32, .bfloat16, s));
+        var c_bcast = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_broadcast_to(&c_bcast, cv_bf16, &[_]c_int{ 1, 3, 8 }, 3, s));
+        le.extra_ssm[0].conv_state = c_bcast;
+        const sv_f32 = try mlx.newFloat(107.0);
+        defer _ = mlx.mlx_array_free(sv_f32);
+        var s_bcast = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_broadcast_to(&s_bcast, sv_f32, &[_]c_int{ 1, 2, 4, 4 }, 4, s));
+        le.extra_ssm[0].ssm_state = s_bcast;
 
-    // The window stays in `aux_state`; the packed stacks land in `qsa_pooled` and never read as QSA history.
-    try testing.expect(cps[0].layers[0].aux_state.ctx != null);
-    try testing.expectEqual(@as(c_int, 9), mlx.getShape(cps[0].layers[0].aux_state)[1]);
-    try testing.expect(isLoopGdnBlob(cps[0].layers[0].qsa_pooled));
-    try testing.expect(!snapshotHasQsaHistory(&cps[0].layers[0]));
-    try testing.expect(!checkpointHasQsaHistory(&cps[0]));
+        var cp = try captureSsmCheckpoint(a, &live, pos, s);
+        defer cp.deinit(a);
+        try attachLoopExtraToCheckpoint(&cp, &live, s);
+        try testing.expect(isLoopGdnBlob(cp.layers[0].qsa_pooled));
 
-    var dst = [_]SSMCacheEntry{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false }};
-    defer {
-        ssmFreeSpecCapture(&dst[0]);
-        if (dst[0].conv_state.ctx != null) _ = mlx.mlx_array_free(dst[0].conv_state);
-        if (dst[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(dst[0].ssm_state);
-        ssmFreeQsaState(&dst[0]);
-    }
-    try ssm_cache.ssmRestoreWith(&dst[0], &cps[0].layers[0], s, &ssm_hooks);
-    // The blob is stashed for `unpackPendingLoopExtra`, never left as a live pooled bank.
-    try testing.expect(dst[0].qsa_pooled.ctx == null);
-    try testing.expect(dst[0].aux_state.ctx != null);
-    try testing.expectEqual(@as(c_int, 9), mlx.getShape(dst[0].aux_state)[1]);
-    const dst_le = try ensureLoopLayerExtra(&dst[0], a, extra_cnt, null);
-    try unpackPendingLoopExtra(&dst[0], s);
-    for (dst_le.extra_ssm, 0..) |*xs, i| {
+        var dst = [_]SSMCacheEntry{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false }};
+        defer {
+            ssmFreeSpecCapture(&dst[0]);
+            if (dst[0].conv_state.ctx != null) _ = mlx.mlx_array_free(dst[0].conv_state);
+            if (dst[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(dst[0].ssm_state);
+            ssmFreeQsaState(&dst[0]);
+        }
+        try ssm_cache.ssmRestoreWith(&dst[0], &cp.layers[0], s, &ssm_hooks);
+        const dst_le = try ensureLoopLayerExtra(&dst[0], a, extra_cnt, null);
+        try unpackPendingLoopExtra(&dst[0], s);
+        const xs = &dst_le.extra_ssm[0];
         try testing.expect(xs.initialized);
-        try mlx.check(mlx.mlx_array_eval(xs.conv_state));
+        try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 3, 8 }, mlx.getShape(xs.conv_state));
+        try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 2, 4, 4 }, mlx.getShape(xs.ssm_state));
+        try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(xs.conv_state));
+        try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(xs.ssm_state));
+        var c_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_out);
+        try mlx.check(mlx.mlx_astype(&c_out, xs.conv_state, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(c_out));
         try mlx.check(mlx.mlx_array_eval(xs.ssm_state));
-        const cd = mlx.mlx_array_data_float32(xs.conv_state).?;
+        const cd = mlx.mlx_array_data_float32(c_out).?;
         const sd = mlx.mlx_array_data_float32(xs.ssm_state).?;
-        try testing.expectApproxEqAbs(11.0 + @as(f32, @floatFromInt(i)), cd[0], 1e-6);
-        try testing.expectApproxEqAbs(101.0 + @as(f32, @floatFromInt(i)), sd[0], 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 13.0), cd[0], 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 13.0), cd[23], 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 107.0), sd[0], 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 107.0), sd[31], 1e-6);
     }
-    // The PLE window survived the restore untouched.
-    try mlx.check(mlx.mlx_array_eval(dst[0].aux_state));
-    try testing.expectApproxEqAbs(@as(f32, 7.0), mlx.mlx_array_data_float32(dst[0].aux_state).?[0], 1e-6);
+
+    // 2. `extra_cnt = 2` (T = 3) with mixed bf16/f32 dtypes, distinct per-element values,
+    //    `dropQsaHistory` preservation, and re-attach idempotency.
+    {
+        const extra_cnt: usize = 2;
+        var live = [_]SSMCacheEntry{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+        defer {
+            ssmFreeSpecCapture(&live[0]);
+            if (live[0].conv_state.ctx != null) _ = mlx.mlx_array_free(live[0].conv_state);
+            if (live[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(live[0].ssm_state);
+            ssmFreeQsaState(&live[0]);
+        }
+        try mlx.check(mlx.mlx_ones(&live[0].conv_state, &[_]c_int{ 1, 3, 8 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_ones(&live[0].ssm_state, &[_]c_int{ 1, 2, 4, 4 }, 4, .float32, s));
+        // The PLE dilated-conv window: `[1, (kernel-1)*ngram, hc*hidden]`.
+        const seven = try mlx.newFloat(7.0);
+        defer _ = mlx.mlx_array_free(seven);
+        try mlx.check(mlx.mlx_full(&live[0].aux_state, &[_]c_int{ 1, 9, 8 }, 3, seven, .float32, s));
+        const le = try ensureLoopLayerExtra(&live[0], a, extra_cnt, null);
+        for (le.extra_ssm, 0..) |*xs, i| {
+            xs.initialized = true;
+            var c_vals: [24]f32 = undefined;
+            for (&c_vals, 0..) |*v, idx| v.* = 11.0 + @as(f32, @floatFromInt(i * 100 + idx));
+            const cf = try mlx.newData(&c_vals, &[_]c_int{ 1, 3, 8 }, .float32);
+            defer _ = mlx.mlx_array_free(cf);
+            var cb = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&cb, cf, .bfloat16, s));
+            xs.conv_state = cb;
+            var s_vals: [32]f32 = undefined;
+            for (&s_vals, 0..) |*v, idx| v.* = 101.0 + @as(f32, @floatFromInt(i * 100 + idx));
+            xs.ssm_state = try mlx.newData(&s_vals, &[_]c_int{ 1, 2, 4, 4 }, .float32);
+        }
+
+        var cps = [_]SSMCheckpoint{try captureSsmCheckpoint(a, &live, pos, s)};
+        defer cps[0].deinit(a);
+        try attachLoopExtraToCheckpoint(&cps[0], &live, s);
+
+        // The window stays in `aux_state`; the packed stacks land in `qsa_pooled` and never read as QSA history.
+        try testing.expect(cps[0].layers[0].aux_state.ctx != null);
+        try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 9, 8 }, mlx.getShape(cps[0].layers[0].aux_state));
+        try testing.expect(isLoopGdnBlob(cps[0].layers[0].qsa_pooled));
+        try testing.expect(!snapshotHasQsaHistory(&cps[0].layers[0]));
+        try testing.expect(!checkpointHasQsaHistory(&cps[0]));
+
+        // `dropQsaHistory` must preserve the PLE blob, and a second attach after mutating `live` must not overwrite it.
+        dropQsaHistory(&cps[0]);
+        try testing.expect(isLoopGdnBlob(cps[0].layers[0].qsa_pooled));
+        const poison = try mlx.newFloat(250.0);
+        defer _ = mlx.mlx_array_free(poison);
+        var poison_conv = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_full(&poison_conv, &[_]c_int{ 1, 3, 8 }, 3, poison, .bfloat16, s));
+        _ = mlx.mlx_array_free(le.extra_ssm[0].conv_state);
+        le.extra_ssm[0].conv_state = poison_conv;
+        try attachLoopExtraToCheckpoint(&cps[0], &live, s);
+
+        var dst = [_]SSMCacheEntry{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false }};
+        defer {
+            ssmFreeSpecCapture(&dst[0]);
+            if (dst[0].conv_state.ctx != null) _ = mlx.mlx_array_free(dst[0].conv_state);
+            if (dst[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(dst[0].ssm_state);
+            ssmFreeQsaState(&dst[0]);
+        }
+        try ssm_cache.ssmRestoreWith(&dst[0], &cps[0].layers[0], s, &ssm_hooks);
+        // The blob is stashed for `unpackPendingLoopExtra`, never left as a live pooled bank.
+        try testing.expect(dst[0].qsa_pooled.ctx == null);
+        try testing.expect(dst[0].aux_state.ctx != null);
+        try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 9, 8 }, mlx.getShape(dst[0].aux_state));
+        const dst_le = try ensureLoopLayerExtra(&dst[0], a, extra_cnt, null);
+        try unpackPendingLoopExtra(&dst[0], s);
+        for (dst_le.extra_ssm, 0..) |*xs, i| {
+            try testing.expect(xs.initialized);
+            try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 3, 8 }, mlx.getShape(xs.conv_state));
+            try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 2, 4, 4 }, mlx.getShape(xs.ssm_state));
+            try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(xs.conv_state));
+            try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(xs.ssm_state));
+            var c_out = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_out);
+            try mlx.check(mlx.mlx_astype(&c_out, xs.conv_state, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(c_out));
+            try mlx.check(mlx.mlx_array_eval(xs.ssm_state));
+            const cd = mlx.mlx_array_data_float32(c_out).?;
+            const sd = mlx.mlx_array_data_float32(xs.ssm_state).?;
+            try testing.expectApproxEqAbs(11.0 + @as(f32, @floatFromInt(i * 100)), cd[0], 1e-6);
+            try testing.expectApproxEqAbs(11.0 + @as(f32, @floatFromInt(i * 100 + 23)), cd[23], 1e-6);
+            try testing.expectApproxEqAbs(101.0 + @as(f32, @floatFromInt(i * 100)), sd[0], 1e-6);
+            try testing.expectApproxEqAbs(101.0 + @as(f32, @floatFromInt(i * 100 + 31)), sd[31], 1e-6);
+        }
+        // The PLE window survived the restore untouched.
+        try mlx.check(mlx.mlx_array_eval(dst[0].aux_state));
+        const wd = mlx.mlx_array_data_float32(dst[0].aux_state).?;
+        try testing.expectApproxEqAbs(@as(f32, 7.0), wd[0], 1e-6);
+        try testing.expectApproxEqAbs(@as(f32, 7.0), wd[71], 1e-6);
+    }
+
+    // 3. Partial extra_ssm (pass 0 populated, pass 1 null) skips cleanly without error.
+    {
+        var live = [_]SSMCacheEntry{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+        defer {
+            ssmFreeSpecCapture(&live[0]);
+            if (live[0].conv_state.ctx != null) _ = mlx.mlx_array_free(live[0].conv_state);
+            if (live[0].ssm_state.ctx != null) _ = mlx.mlx_array_free(live[0].ssm_state);
+            ssmFreeQsaState(&live[0]);
+        }
+        try mlx.check(mlx.mlx_ones(&live[0].conv_state, &[_]c_int{ 1, 3, 8 }, 3, .float32, s));
+        try mlx.check(mlx.mlx_ones(&live[0].ssm_state, &[_]c_int{ 1, 2, 4, 4 }, 4, .float32, s));
+        try mlx.check(mlx.mlx_ones(&live[0].aux_state, &[_]c_int{ 1, 9, 8 }, 3, .float32, s));
+        const le = try ensureLoopLayerExtra(&live[0], a, 2, null);
+        le.extra_ssm[0].initialized = true;
+        var c0 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&c0, &[_]c_int{ 1, 3, 8 }, 3, .float32, s));
+        le.extra_ssm[0].conv_state = c0;
+        var s0 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&s0, &[_]c_int{ 1, 2, 4, 4 }, 4, .float32, s));
+        le.extra_ssm[0].ssm_state = s0;
+
+        var cp = try captureSsmCheckpoint(a, &live, pos, s);
+        defer cp.deinit(a);
+        try attachLoopExtraToCheckpoint(&cp, &live, s);
+        try testing.expect(cp.layers[0].qsa_pooled.ctx == null);
+    }
+}
+
+test "unpackLoopGdnBlob rejects corrupt headers without trapping" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    defer ssmFreeQsaState(&entry);
+    const le = try ensureLoopLayerExtra(&entry, a, 1, null);
+
+    // Valid baseline: e_cnt=1, csh=[1,2,2] bf16 (8B), ssh=[1,1,2,2] f32 (16B) => 48 + 24 = 72 bytes.
+    var valid: [LOOP_GDN_BLOB_HDR + 24]u8 = @splat(0);
+    std.mem.writeInt(u32, valid[0..4], LOOP_GDN_BLOB_MAGIC, .little);
+    std.mem.writeInt(u32, valid[4..8], 1, .little);
+    std.mem.writeInt(u32, valid[8..12], 1, .little);
+    std.mem.writeInt(u32, valid[12..16], 2, .little);
+    std.mem.writeInt(u32, valid[16..20], 2, .little);
+    std.mem.writeInt(u32, valid[20..24], 0, .little); // bfloat16
+    std.mem.writeInt(u32, valid[24..28], 1, .little);
+    std.mem.writeInt(u32, valid[28..32], 1, .little);
+    std.mem.writeInt(u32, valid[32..36], 2, .little);
+    std.mem.writeInt(u32, valid[36..40], 2, .little);
+    std.mem.writeInt(u32, valid[40..44], 1, .little); // float32
+
+    const checkReject = struct {
+        fn run(le_in: *LoopLayerExtra, bytes: []const u8, st: mlx.mlx_stream) !void {
+            const arr = try mlx.newData(bytes.ptr, &[_]c_int{@intCast(bytes.len)}, .uint8);
+            defer _ = mlx.mlx_array_free(arr);
+            try testing.expectError(error.MlxError, unpackLoopGdnBlob(le_in, arr, st));
+        }
+    }.run;
+
+    // Truncated below header size.
+    try checkReject(le, valid[0 .. LOOP_GDN_BLOB_HDR - 4], s);
+
+    // Single-field corruptions: wrong magic, e_cnt=0, e_cnt mismatch, bit-31 dims, zero dims, bad dtypes, axis-0 mismatch, size mismatch.
+    const mutations = [_]struct { off: usize, val: u32 }{
+        .{ .off = 0, .val = 0xDEADBEEF },
+        .{ .off = 4, .val = 0 },
+        .{ .off = 4, .val = 2 },
+        .{ .off = 8, .val = 2 },
+        .{ .off = 12, .val = 0x8000_0001 },
+        .{ .off = 16, .val = 0 },
+        .{ .off = 20, .val = 2 },
+        .{ .off = 24, .val = 2 },
+        .{ .off = 28, .val = 0x8000_0001 },
+        .{ .off = 36, .val = 0 },
+        .{ .off = 40, .val = 2 },
+        .{ .off = 12, .val = 3 },
+    };
+    for (mutations) |m| {
+        var bad = valid;
+        std.mem.writeInt(u32, bad[m.off..][0..4], m.val, .little);
+        try checkReject(le, &bad, s);
+    }
+
+    // `c_bytes + s_bytes` usize overflow (each product fits in u64: 2^62 + 3*2^62 == 2^64).
+    {
+        var ovf = valid;
+        std.mem.writeInt(u32, ovf[12..16], 0x4000_0000, .little);
+        std.mem.writeInt(u32, ovf[16..20], 0x4000_0000, .little);
+        std.mem.writeInt(u32, ovf[20..24], 1, .little); // f32 -> 2^62 bytes
+        std.mem.writeInt(u32, ovf[28..32], 0x4000_0000, .little);
+        std.mem.writeInt(u32, ovf[32..36], 0x4000_0000, .little);
+        std.mem.writeInt(u32, ovf[36..40], 3, .little); // f32 -> 3*2^62 bytes
+        std.mem.writeInt(u32, ovf[40..44], 1, .little);
+        try checkReject(le, &ovf, s);
+    }
+
+    // Control: unmutated baseline unpacks cleanly with exact per-pass shapes.
+    const good = try mlx.newData(&valid, &[_]c_int{@intCast(valid.len)}, .uint8);
+    defer _ = mlx.mlx_array_free(good);
+    try unpackLoopGdnBlob(le, good, s);
+    try testing.expect(le.extra_ssm[0].initialized);
+    try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 2, 2 }, mlx.getShape(le.extra_ssm[0].conv_state));
+    try testing.expectEqualSlices(c_int, &[_]c_int{ 1, 1, 2, 2 }, mlx.getShape(le.extra_ssm[0].ssm_state));
 }
 
 test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees pending handles on resize failure" {
-
     const a = testing.allocator;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
