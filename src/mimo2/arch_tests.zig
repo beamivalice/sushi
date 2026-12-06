@@ -17,6 +17,7 @@ pub const tests = .{
     @import("mimo_scheduler_test.zig"),
     @import("mimo2_load.zig"),
     @import("mimo2_drafter.zig"),
+    @import("mimo2_prefix.zig"),
     @import("mimo_bill.zig"),
     @import("mimo_bill_test.zig"),
     @import("arch.zig"),

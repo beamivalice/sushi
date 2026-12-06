@@ -3706,3 +3706,176 @@ test "qwen4 plan: non-NAX without MTP routes multi-row forwards (2..9) to wide a
         }
     }.run);
 }
+
+test "qwen4 BF16 loads resident by default with PLE on SSD, matches streamed BF16 on Cooler and MLX, and runs MTP and PLE-less qwen4_moe (QWEN4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const t = testing;
+    const a = t.allocator;
+    const io = t.io;
+    const dir = std.mem.span(std.c.getenv("QWEN4_BF16_TINY") orelse return error.SkipZigTest);
+    const cooler_side = @import("../cooler_side.zig");
+    const qwen4_load = @import("qwen4_load.zig");
+    const qwen4_contract = @import("qwen4_contract.zig");
+    const model_discovery = @import("../model_discovery.zig");
+
+    // 1. Discovery & billing: pure PLE shards excluded from bytes_on_disk; residentLoadBytes excludes all PLE tensors.
+    const probe = try model_discovery.probeModelDir(io, a, dir);
+    try t.expect(probe.bytes_on_disk != null and probe.bytes_on_disk.? > 0);
+    if (probe.bytes_total) |tot| try t.expect(probe.bytes_on_disk.? < tot);
+
+    const prompt = [_]u32{ 5, 17, 29, 41, 53, 65, 77, 89 };
+    const n_gen: u32 = 6;
+
+    // Helper: load QWEN4_BF16_TINY on MLX or Cooler, resident or streamed, and run greedy + optional MTP tokens.
+    const Runner = struct {
+        fn runGreedy(
+            alloc: std.mem.Allocator,
+            io_arg: std.Io,
+            model_dir: []const u8,
+            use_cooler: bool,
+            streamed: bool,
+            bf16_kernels: bool,
+            ids: []const u32,
+            n: u32,
+            check_mtp: bool,
+        ) !struct { tokens: []u32, logits: []f32 } {
+            var cfg = try model_parse.parseConfig(io_arg, alloc, model_dir);
+            defer cfg.deinit(alloc);
+            try t.expect(cfg.supportsExpertStreaming() and !cfg.expertStreamingRequired());
+            if (streamed) {
+                cfg.expert_streaming = true;
+                cfg.stream_mtp_head = false;
+                cfg.expert_cache_bytes = 64 << 20;
+                cfg.expert_source_dir = try alloc.dupe(u8, model_dir);
+            }
+            cooler_side.forTest(&cfg, use_cooler);
+            if (!streamed) {
+                const res_bill = (try qwen4_load.residentLoadBytes(io_arg, alloc, model_dir, &cfg, false, true)) orelse return error.TestUnexpectedResult;
+                try t.expect(res_bill > 0);
+            }
+            var weights = try model_weights.loadWeightsForConfig(io_arg, alloc, model_dir, &cfg, false);
+            defer weights.deinit();
+            model_weights.resolveWeightPrefix(&cfg, &weights);
+            var xfm = try Trunk.init(io_arg, alloc, cfg, &weights);
+            defer xfm.deinit();
+            xfm.expert_bf16_kernels = bf16_kernels;
+            try t.expectEqual(streamed, xfm.config.expert_streaming);
+            // PLE table must stay on SSD via sharded BF16 pread on BOTH resident and streamed loads.
+            const st = xfm.arch_state.qwen4.model orelse return error.TestUnexpectedResult;
+            if (cfg.ple_layer_idx >= 0) {
+                try t.expect(st.table.bf16 != null);
+            } else {
+                try t.expect(st.table.bf16 == null and st.table.rows == 0);
+            }
+            if (!streamed) {
+                try t.expect(xfm.expert_stream == null);
+                try t.expect(xfm.arch_state.qwen4.mtp != null);
+            }
+            // Capture prefill last-token logits for cosine parity against streamed BF16.
+            var prompt_i32: [8]i32 = undefined;
+            for (ids, 0..) |id, i| prompt_i32[i] = @intCast(id);
+            const slot = try Qwen4TestSlot.initWith(alloc, xfm.config.num_hidden_layers, xfm.cache.config);
+            defer slot.deinit(alloc);
+            const prefill_logits = try slot.forward(&xfm, prompt_i32[0..ids.len]);
+            defer _ = mlx.mlx_array_free(prefill_logits);
+            const sh = mlx.getShape(prefill_logits);
+            var last_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(last_logits);
+            try mlx.check(mlx.mlx_slice(&last_logits, prefill_logits, &[_]c_int{ 0, sh[1] - 1, 0 }, 3, &[_]c_int{ 1, sh[1], sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
+            const logits_f32 = try qwen4ReadF32(alloc, last_logits, xfm.s);
+            errdefer alloc.free(logits_f32);
+
+            var tok = @import("../text/tokenizer.zig").Tokenizer.initEmpty(alloc);
+            defer tok.deinit();
+            var gen = try @import("../prefill_job.zig").init(io_arg, alloc, &xfm, &tok, ids, n, .{ .temperature = 0.0 }, &.{});
+            defer gen.deinit(alloc);
+            var out = try alloc.alloc(u32, n);
+            errdefer alloc.free(out);
+            for (0..n) |i| out[i] = (try gen.next(alloc)) orelse return error.TestUnexpectedResult;
+            if (check_mtp and !streamed and use_cooler) {
+                try t.expectEqual(@as(usize, 0), try qwen4_contract.weightsOutsideRegions(&xfm));
+                // Verify resident BF16 MTP rounds execute cleanly on Cooler.
+                var spec = try qwen4_contract.specTokens(alloc, &xfm, ids, n);
+                defer spec.deinit(alloc);
+                try t.expectEqual(@as(usize, n), spec.items.len);
+            }
+            return .{ .tokens = out, .logits = logits_f32 };
+        }
+
+        fn cosine(x: []const f32, y: []const f32) f64 {
+            var dot: f64 = 0;
+            var nx: f64 = 0;
+            var ny: f64 = 0;
+            for (x, y) |a_v, b_v| {
+                const fa: f64 = a_v;
+                const fb: f64 = b_v;
+                dot += fa * fb;
+                nx += fa * fa;
+                ny += fb * fb;
+            }
+            return dot / (@sqrt(nx) * @sqrt(ny));
+        }
+    };
+
+    const was_eng = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was_eng);
+    mlx.engine.enable();
+
+    // 2. Compare resident BF16 against streamed BF16 (same gather_mm path -> exact token + logit parity,
+    //    and default fused-kernel streamed path -> > 0.999 logit cosine).
+    const mlx_streamed = try Runner.runGreedy(a, io, dir, false, true, false, &prompt, n_gen, false);
+    defer a.free(mlx_streamed.tokens);
+    defer a.free(mlx_streamed.logits);
+    const mlx_resident = try Runner.runGreedy(a, io, dir, false, false, false, &prompt, n_gen, false);
+    defer a.free(mlx_resident.tokens);
+    defer a.free(mlx_resident.logits);
+    try t.expectEqualSlices(u32, mlx_streamed.tokens, mlx_resident.tokens);
+    const cos_mlx = Runner.cosine(mlx_streamed.logits, mlx_resident.logits);
+    errdefer std.debug.print("cos_mlx={d:.6}\n", .{cos_mlx});
+    try t.expect(cos_mlx > 0.99999);
+
+    const cooler_streamed = try Runner.runGreedy(a, io, dir, true, true, false, &prompt, n_gen, false);
+    defer a.free(cooler_streamed.tokens);
+    defer a.free(cooler_streamed.logits);
+    const cooler_resident = try Runner.runGreedy(a, io, dir, true, false, false, &prompt, n_gen, true);
+    defer a.free(cooler_resident.tokens);
+    defer a.free(cooler_resident.logits);
+    try t.expectEqualSlices(u32, cooler_streamed.tokens, cooler_resident.tokens);
+    const cos_cooler = Runner.cosine(cooler_streamed.logits, cooler_resident.logits);
+    errdefer std.debug.print("cos_cooler={d:.6}\n", .{cos_cooler});
+    try t.expect(cos_cooler > 0.99999);
+
+    const cooler_streamed_fused = try Runner.runGreedy(a, io, dir, true, true, true, &prompt, 1, false);
+    defer a.free(cooler_streamed_fused.tokens);
+    defer a.free(cooler_streamed_fused.logits);
+    const cos_fused = Runner.cosine(cooler_streamed_fused.logits, cooler_resident.logits);
+    errdefer std.debug.print("cos_fused={d:.6}\n", .{cos_fused});
+    try t.expect(cos_fused > 0.999);
+
+    // 3. `qwen4_moe` with `ple_layer_ids: []` (no PLE table required) loads and generates cleanly resident.
+    {
+        var tmp = t.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try @import("../test_support.zig").linkInto(tmp.dir, dir, &.{"config.json"});
+        var src_dir = try std.Io.Dir.openDirAbsolute(io, dir, .{});
+        defer src_dir.close(io);
+        const raw_cfg = try src_dir.readFileAlloc(io, "config.json", a, .limited(1 << 20));
+        defer a.free(raw_cfg);
+        // Rewrite model_type to qwen4_moe / qwen4_moe_text and empty ple_layer_ids (handles pretty-printed JSON).
+        const r1 = try std.mem.replaceOwned(u8, a, raw_cfg, "\"qwen4_exp_text\"", "\"qwen4_moe_text\"");
+        defer a.free(r1);
+        const r2 = try std.mem.replaceOwned(u8, a, r1, "\"qwen4_exp\"", "\"qwen4_moe\"");
+        defer a.free(r2);
+        const ple_pos = std.mem.indexOf(u8, r2, "\"ple_layer_ids\"") orelse return error.TestUnexpectedResult;
+        const ple_end = std.mem.indexOfScalarPos(u8, r2, ple_pos, ']') orelse return error.TestUnexpectedResult;
+        const r3 = try std.mem.concat(a, u8, &.{ r2[0..ple_pos], "\"ple_layer_ids\": []", r2[ple_end + 1 ..] });
+        defer a.free(r3);
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = r3 });
+        var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const no_ple_dir = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+        const no_ple = try Runner.runGreedy(a, io, no_ple_dir, true, false, false, &prompt, 3, false);
+        defer a.free(no_ple.tokens);
+        defer a.free(no_ple.logits);
+        try t.expectEqual(@as(usize, 3), no_ple.tokens.len);
+    }
+}

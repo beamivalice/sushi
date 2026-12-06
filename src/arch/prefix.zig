@@ -225,6 +225,12 @@ pub fn headDigest(xfm: *trunk.Trunk, h: *std.crypto.hash.sha2.Sha256, st: mlx.ml
 
 /// A lookup may read the arch's state: an arch whose state is lent per request refuses one with none lent, before
 /// anything is touched.
+pub fn liveVariant(s: State) bool {
+    switch (s) {
+        inline else => |p, t| return if (comptime @hasDecl(P(t), "liveVariant")) P(t).liveVariant(p) else false,
+    }
+}
+
 pub fn checkLent(s: State) !void {
     switch (s) {
         inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime @hasDecl(P(t), "checkLent")) try P(t).checkLent(p),
@@ -603,6 +609,7 @@ pub const aux = firstWith("aux") orelse struct {
     pub fn applyQsaHistoryAt(_: []ssm_cache.SSMCacheEntry, _: *const ssm_cache.SSMCheckpoint, _: usize, _: mlx.mlx_stream, _: bool) !void {}
     pub fn attachQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
     pub fn handoffQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
+    pub fn lendQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
     pub fn commitQsaHistoryToLatest(_: []ssm_cache.SSMCheckpoint, _: []const ssm_cache.SSMCacheEntry, _: mlx.mlx_stream) !void {}
     pub fn sliceQsaHistoryOntoCheckpoint(_: *ssm_cache.SSMCheckpoint, _: *const ssm_cache.SSMCheckpoint, _: usize, _: mlx.mlx_stream) !void {}
     pub fn keepOnlyLatestQsaHistory(_: []ssm_cache.SSMCheckpoint) void {}

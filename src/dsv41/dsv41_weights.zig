@@ -14,6 +14,8 @@ const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
+const engram_core = @import("../engram.zig");
+const status = @import("../status.zig");
 const source = @import("dsv41_source.zig");
 const owned_mod = @import("../owned_weights.zig");
 const model_mod = @import("../model.zig");
@@ -82,6 +84,13 @@ pub const Lin = struct {
         return sc.res(mlx.mlx_quantized_matmul(&o, x, self.w, self.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &o);
     }
 
+    /// Projects `x` returning `.float32`: for STQ keeps `bf16` inputs directly (bit-exact with `astype(f32)` +
+    /// `apply`, zero `astype` dispatch); for dense/mxfp8 casts `x` to `.float32` so non-STQ parity is untouched.
+    pub fn applyF32Out(self: *const Lin, sc: *Scope, x: A) !A {
+        if (self.stq) |q| return q.applyF32Out(sc, x);
+        return self.apply(sc, try sc.astype(x, .float32));
+    }
+
     pub fn applyShared(sc: *Scope, x: A, lins: []const *const Lin, outs: []A) !bool {
         if (!sc.prefill_int8 or exact_matmul or @import("../fp8_block.zig").reference_route) return false;
         if (lins.len < 2 or lins.len > 3 or outs.len < lins.len) return false;
@@ -116,6 +125,7 @@ pub const Stq = struct {
     geo: ?*const exl3.linear.Geo = null,
 
     pub fn outDim(self: Stq) usize {
+        if (self.p.columns) |tiles| return @as(usize, @intCast(tiles.ot)) * 16;
         return dim(self.p.trellis, 2) * 16;
     }
 
@@ -137,11 +147,40 @@ pub const Stq = struct {
         return sc.astype(try sc.reshape(y, shape[0..sh.len]), dt);
     }
 
+    /// `x` `[..., in]` through the one-bank projection, returning exact unrounded `.float32` without casting
+    /// `bf16` inputs first (keeps `Geo` + single-dispatch counted launches on STQ).
+    pub fn applyF32Out(self: Stq, sc: *Scope, x: A) !A {
+        const sh = mlx.getShape(x);
+        const in = sh[sh.len - 1];
+        const dt = mlx.mlx_array_dtype(x);
+        const rows: c_int = @intCast(@divExact(mlx.mlx_array_size(x), @as(usize, @intCast(in))));
+        const on_engine = mlx.engine.isStream(sc.s);
+        const x2 = if (on_engine and sh.len == 2) x else try sc.reshape(x, &.{ rows, in });
+        var rmode = sc.rows;
+        rmode.out_f32 = true;
+        const bound = if (self.geo != null and dt == .bfloat16) try exl3.linear.linearGeo(sc.s, x2, rows, self.p, self.geo.?, self.dec, .{ .rows = rmode }) else null;
+        const y = try sc.keep(bound orelse try exl3.linear.linearWith(sc.s, x2, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        if (on_engine and sh.len == 2 and mlx.mlx_array_dtype(y) == .float32) return y;
+        var shape: [8]c_int = undefined;
+        @memcpy(shape[0..sh.len], sh);
+        shape[sh.len - 1] = @intCast(self.outDim());
+        const yr = try sc.reshape(y, shape[0..sh.len]);
+        return if (mlx.mlx_array_dtype(yr) == .float32) yr else sc.astype(yr, .float32);
+    }
+
     /// `x` `[G, rows, in]`, bank g serving `x[g]`.
     pub fn applyGrouped(self: Stq, sc: *Scope, x: A) !A {
         const dt = mlx.mlx_array_dtype(x);
         const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = sc.rows, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
         return if (mlx.mlx_array_dtype(y) == dt) y else sc.astype(y, dt);
+    }
+
+    /// `x` `[G, rows, in]`, bank g serving `x[g]`, returning exact unrounded `.float32` without casting `bf16` inputs.
+    pub fn applyGroupedF32Out(self: Stq, sc: *Scope, x: A) !A {
+        var rmode = sc.rows;
+        rmode.out_f32 = true;
+        const y = try sc.keep(try exl3.linear.linearGroupedWith(sc.s, x, self.p, self.dec, .{ .rows = rmode, .decoded_billed = true, .decoded_max_weights = 1 << 26 }));
+        return if (mlx.mlx_array_dtype(y) == .float32) y else sc.astype(y, .float32);
     }
 };
 
@@ -254,16 +293,40 @@ pub const SharedLayer = struct {
     expand: ?Expand = null,
 };
 
+/// Precomputed shared expert output paired with the stream expand to fold into the routed finish reduce.
+pub const SharedExpanded = struct {
+    y: A,
+    expand: Expand,
+};
+
 /// The shared expert's `[L, dim]` output, or the layer to run it from: at decode width the routed chain takes the
 /// expert into its own launches, so it is built only where that chain does not apply.
 pub const SharedOp = union(enum) {
     array: A,
+    array_expand: SharedExpanded,
     layer: SharedLayer,
 
     pub fn value(self: SharedOp, sc: *Scope, x: A) !A {
         return switch (self) {
             .array => |a| a,
+            .array_expand => |ae| ae.y,
             .layer => |l| sharedExpert(sc, l, x),
+        };
+    }
+
+    pub fn precomputed(self: SharedOp) ?A {
+        return switch (self) {
+            .array => |a| a,
+            .array_expand => |ae| ae.y,
+            .layer => null,
+        };
+    }
+
+    pub fn expandOf(self: SharedOp) ?Expand {
+        return switch (self) {
+            .array => null,
+            .array_expand => |ae| ae.expand,
+            .layer => |l| l.expand,
         };
     }
 };
@@ -282,6 +345,7 @@ pub fn sharedFused(sc: *Scope, sl: SharedLayer, h: A) !?A {
     const ly = sl.ly;
     if (sharedLora(ly)) return null;
     const q = [3]Stq{ ly.shared[0].stq orelse return null, ly.shared[1].stq orelse return null, ly.shared[2].stq orelse return null };
+    if (q[0].p.columns != null) return null;
     const r: c_int = @intCast(rows);
     const zero_ids: [exl3.kernels.DECODE_ROWS_MAX]i32 = @splat(0);
     const unit: [exl3.kernels.DECODE_ROWS_MAX]f32 = @splat(1);
@@ -293,49 +357,170 @@ pub fn sharedFused(sc: *Scope, sl: SharedLayer, h: A) !?A {
     return try sc.reshape(y, &.{ r, ci(dim(h, 1)) });
 }
 
+fn pairNeedsF32Base(p: ?LoraPair) bool {
+    const lp = p orelse return false;
+    return !lp.zero and lp.scale != 0.0 and lp.round == .trainer;
+}
+
+/// Projects `h` through `ly.shared[0]` (gate) and `ly.shared[1]` (up), returning each in `.float32` when its
+/// LoRA uses `.trainer` rounding and in `dtype(h)` otherwise. Uses the non-destructive stacked `ly.shared_gu`
+/// bank in one STQ launch at decode widths (`rows <= rowsMax(sc.rows)`).
+fn sharedGateUpBase(sc: *Scope, ly: *const Layer, h: A, p0: ?LoraPair, p1: ?LoraPair) ![2]A {
+    const f0 = pairNeedsF32Base(p0);
+    const f1 = pairNeedsF32Base(p1);
+    const dt = mlx.mlx_array_dtype(h);
+    if (ly.shared_gu) |sh| if (dim(h, 0) <= @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows)))) {
+        var outs: [2]A = .{ none, none };
+        if (f0 or f1) {
+            try sharedApplyF32Out(sc, sh, ly.shared[0].stq.?.dec, h, &outs);
+            if (!f0) outs[0] = try sc.astype(outs[0], dt);
+            if (!f1) outs[1] = try sc.astype(outs[1], dt);
+        } else {
+            try sharedApply(sc, sh, ly.shared[0].stq.?.dec, h, &outs);
+        }
+        return outs;
+    };
+    if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
+        var rmode = sc.rows;
+        if (f0 or f1) rmode.out_f32 = true;
+        if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = rmode })) |raw| {
+            var outs: [2]A = .{ none, none };
+            outs[0] = sc.keep(raw[0]) catch |e| {
+                _ = mlx.mlx_array_free(raw[1]);
+                return e;
+            };
+            outs[1] = try sc.keep(raw[1]);
+            if ((f0 or f1) and !f0) outs[0] = try sc.astype(outs[0], dt);
+            if ((f0 or f1) and !f1) outs[1] = try sc.astype(outs[1], dt);
+            return outs;
+        }
+    };
+    const need_hf = (f0 and ly.shared[0].stq == null) or (f1 and ly.shared[1].stq == null);
+    const hf = if (need_hf) try sc.astype(h, .float32) else none;
+    const base0 = if (f0)
+        (if (ly.shared[0].stq) |q| try q.applyF32Out(sc, h) else try ly.shared[0].apply(sc, hf))
+    else
+        try ly.shared[0].apply(sc, h);
+    const base1 = if (f1)
+        (if (ly.shared[1].stq) |q| try q.applyF32Out(sc, h) else try ly.shared[1].apply(sc, hf))
+    else
+        try ly.shared[1].apply(sc, h);
+    return .{ base0, base1 };
+}
+
+fn applyLoraToBase(sc: *Scope, base: A, x: A, pair: ?LoraPair, dt: mlx.mlx_dtype) !A {
+    const p = pair orelse return sc.share(base);
+    if (p.zero or p.scale == 0.0) return sc.share(base);
+    var lp = p;
+    lp.out_dtype = dt;
+    return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
+}
+
 pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
     const ly = sl.ly;
     const ll: ?*const LayerLora = if (sharedLora(ly)) ly.lora.? else null;
     if (ll == null) {
         if (try sharedFused(sc, sl, h)) |y| return y;
         var pair: [2]A = .{ none, none };
-        const shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
+        var shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
+        if (!shared) if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
+            if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = sc.rows })) |raw| {
+                pair[0] = sc.keep(raw[0]) catch |e| {
+                    _ = mlx.mlx_array_free(raw[1]);
+                    return e;
+                };
+                pair[1] = try sc.keep(raw[1]);
+                shared = true;
+            }
+        };
         const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
         const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
-        const act = try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
+        const rows = dim(h, 0);
+        const act = if (sl.fused and mlx.streamIsGpu(sc.s) and sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS and (sl.act == .bfloat16 or sl.act == .float32) and mlx.mlx_array_dtype(g) == sl.act and mlx.mlx_array_dtype(u) == sl.act) blk: {
+            const N = dim(g, 1);
+            const ones_buf: [JOINED_NARROW_ROWS]f32 = @splat(1.0);
+            const ones = try sc.floats(ones_buf[0..rows], &.{ci(rows)});
+            const act3 = try kernels.moeAct(sc, try sc.reshape(g, &.{ ci(rows), 1, ci(N) }), try sc.reshape(u, &.{ ci(rows), 1, ci(N) }), ones, sl.swiglu_limit);
+            break :blk try sc.reshape(act3, &.{ ci(rows), ci(N) });
+        } else try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
         if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
         return ly.shared[2].apply(sc, act);
     }
     const l = ll.?;
-    var g: A = none;
-    var u: A = none;
-    if (l.ffn_in_stack) |stk| {
-        const dt = mlx.mlx_array_dtype(h);
-        const p0 = l.sh[0].?;
-        const p1 = l.sh[1].?;
-        var msc = sc.child();
-        defer msc.deinit();
-        const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
-        const mid0 = try msc.slice(mid, -1, 0, stk.r0);
-        const mid1 = try msc.slice(mid, -1, stk.r0, stk.r0 + stk.r1);
-        const hf = if (p0.round == .trainer or p1.round == .trainer) try msc.astype(h, .float32) else none;
-        {
-            var bsc = sc.child();
-            defer bsc.deinit();
-            const base0 = try ly.shared[0].apply(&bsc, if (p0.round == .trainer) hf else h);
-            g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base0, mid0, p0.b, p0.scale, p0.round, dt));
+    const dt = mlx.mlx_array_dtype(h);
+    const act: A = blk: {
+        if (dt == sl.act) {
+            if (l.ffn_in_stack) |stk| {
+                const p0 = l.sh[0].?;
+                const p1 = l.sh[1].?;
+                var msc = sc.child();
+                defer msc.deinit();
+                const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
+                const bases = try sharedGateUpBase(&msc, ly, h, p0, p1);
+                break :blk try sc.keep(try loop_ops.loraUpPairSwigluStacked(
+                    sc.s,
+                    bases[0],
+                    bases[1],
+                    mid,
+                    stk.r0,
+                    p0.b,
+                    p1.b,
+                    p0.scale,
+                    p1.scale,
+                    p0.round,
+                    p1.round,
+                    sl.swiglu_limit,
+                    sl.act,
+                ));
+            }
+            if (l.sh[0]) |p0| if (l.sh[1]) |p1| if (!p0.zero and p0.scale != 0.0 and !p1.zero and p1.scale != 0.0) {
+                var msc = sc.child();
+                defer msc.deinit();
+                const mid0 = try msc.keep(try loop_ops.loraDown(sc.s, h, p0.a_t));
+                const mid1 = try msc.keep(try loop_ops.loraDown(sc.s, h, p1.a_t));
+                const bases = try sharedGateUpBase(&msc, ly, h, p0, p1);
+                break :blk try sc.keep(try loop_ops.loraUpPairSwiglu(
+                    sc.s,
+                    bases[0],
+                    bases[1],
+                    mid0,
+                    mid1,
+                    p0.b,
+                    p1.b,
+                    p0.scale,
+                    p1.scale,
+                    p0.round,
+                    p1.round,
+                    sl.swiglu_limit,
+                    sl.act,
+                ));
+            };
         }
-        {
-            var bsc = sc.child();
-            defer bsc.deinit();
-            const base1 = try ly.shared[1].apply(&bsc, if (p1.round == .trainer) hf else h);
-            u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, base1, mid1, p1.b, p1.scale, p1.round, dt));
+        var g: A = none;
+        var u: A = none;
+        if (l.ffn_in_stack) |stk| {
+            const p0 = l.sh[0].?;
+            const p1 = l.sh[1].?;
+            var msc = sc.child();
+            defer msc.deinit();
+            const mid = try msc.keep(try loop_ops.loraDown(sc.s, h, stk.a_t));
+            const mid0 = try msc.slice(mid, -1, 0, stk.r0);
+            const mid1 = try msc.slice(mid, -1, stk.r0, stk.r0 + stk.r1);
+            const bases = try sharedGateUpBase(&msc, ly, h, p0, p1);
+            g = try sc.keep(try loop_ops.loraUpAddInto(sc.s, bases[0], mid0, p0.b, p0.scale, p0.round, dt));
+            u = try sc.keep(try loop_ops.loraUpAddInto(sc.s, bases[1], mid1, p1.b, p1.scale, p1.round, dt));
+        } else if (ly.shared_gu != null and dim(h, 0) <= @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows)))) {
+            var msc = sc.child();
+            defer msc.deinit();
+            const bases = try sharedGateUpBase(&msc, ly, h, l.sh[0], l.sh[1]);
+            g = try applyLoraToBase(sc, bases[0], h, l.sh[0], dt);
+            u = try applyLoraToBase(sc, bases[1], h, l.sh[1], dt);
+        } else {
+            g = try linLora(sc, &ly.shared[0], h, l.sh[0]);
+            u = try linLora(sc, &ly.shared[1], h, l.sh[1]);
         }
-    } else {
-        g = try linLora(sc, &ly.shared[0], h, l.sh[0]);
-        u = try linLora(sc, &ly.shared[1], h, l.sh[1]);
-    }
-    const act = try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
+        break :blk try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
+    };
     if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
     return linLora(sc, &ly.shared[2], act, l.sh[2]);
 }
@@ -347,6 +532,7 @@ pub const Experts = union(enum) {
 
     pub const Hook = struct {
         ctx: *anyopaque,
+        resident_views: ?ResidentViews = null,
         /// The routed sum (f32 `[L, dim]`) of normed `x` over router picks `idx` (`[L, k]`) weighted `wts`, plus `shared`
         /// (the shared expert's `[L, dim]`) added in f32 when given. `logits` are the router's (`Routes.logits`).
         /// `local` (none when the router made none): the picks' slots in a resident layer's bank, which `slot_map` gave it.
@@ -383,6 +569,15 @@ pub const Experts = union(enum) {
         prefetch_penalty: ?*const fn (ctx: *anyopaque, layer: usize, out: []f32) bool = null,
         /// Fixes GPU cache maps in place at load before dry plan recording.
         fix_spec: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+    };
+
+    pub const ResidentViews = struct {
+        /// The immutable TP1 bank, also while another mode is active.
+        full_bank: *const fn (*anyopaque, usize) anyerror!*const exl3.Ragged,
+        pin: ?*const fn (*anyopaque) void = null,
+        warm: *const fn (*anyopaque, *const anyopaque) anyerror!void,
+        /// Borrows one descriptor per layer until the next bind. Null selects TP1.
+        bind: *const fn (*anyopaque, ?[]const exl3.Ragged) anyerror!void,
     };
 
     pub const Spec = struct {
@@ -443,11 +638,59 @@ pub const Layer = struct {
     shared: [3]Lin, // w1 (gate), w3 (up), w2 (down)
     /// The trellis shared bank's lane shapes, read once at load.
     shared_lane: ?exl3.rate_groups.SharedLane = null,
+    /// `--loop`: `shared[0]` (gate) and `shared[1]` (up) stacked non-destructively into one STQ bank for adapted
+    /// passes; `shared[0]`/`shared[1]` keep their original row-contiguous banks for Pass 0 stock `sharedBank`.
+    shared_gu: ?exl3.linear.Shared = null,
     top_k: usize,
     /// wq_a and wkv (and a ratio-1 compressor's wkv) stacked into one bank: they all project the attention input.
     in_shared: ?exl3.linear.Shared = null,
     /// `--loop`: the adapter this layer runs in the current pass (`runLayers` sets it); null runs the stock layer.
     lora: ?*const LayerLora = null,
+    /// `--loop`: true while calibrated LDLQ folded trunk projections are swapped into this layer.
+    folded_active: bool = false,
+};
+
+/// Snapshot of a layer's 8 adapted trunk linears plus its stock `in_shared` and `shared_lane` chains.
+/// Swapped into `Layer` on adapted passes (`q >= 1` core / `coda`) when `folded_trunk.safetensors` is active.
+pub const TrunkSlice = struct {
+    wq_a: Lin,
+    wq_b: Lin,
+    wkv: Lin,
+    wo_a: Lin,
+    wo_b: Lin,
+    shared: [3]Lin,
+    shared_lane: ?exl3.rate_groups.SharedLane = null,
+    in_shared: ?exl3.linear.Shared = null,
+
+    pub fn capture(ly: *const Layer) TrunkSlice {
+        return .{
+            .wq_a = ly.wq_a,
+            .wq_b = ly.wq_b,
+            .wkv = ly.wkv,
+            .wo_a = ly.wo_a,
+            .wo_b = ly.wo_b,
+            .shared = ly.shared,
+            .shared_lane = ly.shared_lane,
+            .in_shared = ly.in_shared,
+        };
+    }
+
+    pub fn applyTo(self: *const TrunkSlice, ly: *Layer) void {
+        ly.wq_a = self.wq_a;
+        ly.wq_b = self.wq_b;
+        ly.wkv = self.wkv;
+        ly.wo_a = self.wo_a;
+        ly.wo_b = self.wo_b;
+        ly.shared = self.shared;
+        ly.shared_lane = self.shared_lane;
+        ly.in_shared = self.in_shared;
+    }
+};
+
+/// Paired stock + folded `TrunkSlice` for one adapted layer, allowing zero-allocation pass swaps.
+pub const FoldedSlot = struct {
+    stock: TrunkSlice,
+    folded: TrunkSlice,
 };
 
 pub const LoraPair = loop_ops.LoraPair;
@@ -508,14 +751,14 @@ pub fn linLora(sc: *Scope, lin: *const Lin, x: A, pair: ?LoraPair) !A {
     const dt = mlx.mlx_array_dtype(x);
     var bsc = sc.child();
     defer bsc.deinit();
-    const base = try lin.apply(&bsc, if (p.round == .trainer) try bsc.astype(x, .float32) else x);
+    const base = if (p.round == .trainer) try lin.applyF32Out(&bsc, x) else try lin.apply(&bsc, x);
     var lp = p;
     lp.out_dtype = dt;
     return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
 }
 
 /// The site of `lin` over `x` with `pair` (null: `stock`, the projection the stock path made): a `trainer` pair
-/// takes its base from the f32 input so `(base_f32 + scale * delta)` rounds once to `dtype(x)`.
+/// takes its exact f32 base so `(base_f32 + scale * delta)` rounds once to `dtype(x)`.
 pub fn loraSite(sc: *Scope, lin: *const Lin, x: A, stock: A, pair: ?LoraPair) !A {
     const p = pair orelse return stock;
     if (p.zero or p.scale == 0.0) return stock;
@@ -525,7 +768,7 @@ pub fn loraSite(sc: *Scope, lin: *const Lin, x: A, stock: A, pair: ?LoraPair) !A
     if (p.round == .trainer) {
         var bsc = sc.child();
         defer bsc.deinit();
-        const base = try lin.apply(&bsc, try bsc.astype(x, .float32));
+        const base = try lin.applyF32Out(&bsc, x);
         return sc.keep(try loop_ops.loraAddInto(sc.s, base, x, lp));
     }
     return sc.keep(try loop_ops.loraAdd(sc.s, stock, x, lp));
@@ -572,6 +815,10 @@ pub const Opts = struct {
     on_engine: bool = false,
     /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
     tp_plan: ?tp.SlicePlan = null,
+    adaptive_tp: bool = false,
+    /// Optional effective Engram host-RAM headroom (honoring `--memory-budget-gb`), passed by `dsv41_serving`.
+    /// When null, `initEngram` falls back to `engram_store.defaultHeadroomBytes()`.
+    engram_headroom_bytes: ?u64 = null,
 };
 
 pub const Want = enum { last, all };
@@ -939,6 +1186,7 @@ pub const Undo = struct {
     li: usize,
     fixed: bool,
     win_saved: bool = false,
+    win_extra: bool = false,
     ring: mlx_pages.InPlace = .none,
     comp_used: usize,
     idx_used: usize,
@@ -957,10 +1205,17 @@ pub const Undo = struct {
     pub fn take(c: *const Config, st: *State, li: usize, rows: usize, s: S) !Undo {
         const ls = &st.layers[li];
         const v = if (st.verify) |*vv| vv else null;
-        if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap) {
+        const su_win: ?*store_mod.Ring = if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap)
+            &st.spec_undo.win
+        else if (st.spec_undo.win_extra.cap > 0 and st.spec_undo.win_extra.cap == ls.win.cap)
+            &st.spec_undo.win_extra
+        else
+            null;
+        if (su_win) |dst_win| {
             var su = &st.spec_undo;
             const win_saved = rows > 1;
-            if (win_saved) try su.win.writeAll(ls.win.buf.array, s);
+            const use_extra = dst_win == &su.win_extra;
+            if (win_saved) try dst_win.writeAll(ls.win.buf.array, s);
             const r = c.ratios[li];
             const hd = c.head_dim;
             const kv_rows = store_mod.rowsOf(ls.pend_kv);
@@ -980,6 +1235,7 @@ pub const Undo = struct {
                 .li = li,
                 .fixed = true,
                 .win_saved = win_saved,
+                .win_extra = use_extra,
                 .comp_used = if (ls.comp) |rc| rc.used else 0,
                 .idx_used = if (ls.idx_k) |rc| rc.used else 0,
                 .pend_kv_rows = kv_rows,
@@ -1030,7 +1286,10 @@ pub const Undo = struct {
         if (ls.idx_k) |*r| r.used = self.idx_used;
         if (self.fixed) {
             const su = &self.st.spec_undo;
-            if (self.win_saved) try ls.win.writeAll(su.win.buf.array, self.s);
+            if (self.win_saved) {
+                const src_win = if (self.win_extra) &su.win_extra else &su.win;
+                try ls.win.writeAll(src_win.buf.array, self.s);
+            }
             if (self.ratio > 1) {
                 if (su.pend_kv_buf) |pkv| try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, pkv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
                 if (su.pend_gate_buf) |pg| try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, pg, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
@@ -1085,6 +1344,72 @@ pub fn adoptFixedStream(pf: *store_mod.PassFixed, x_turn: *u1, cpre_turn: *u1, x
     cpre_turn.* = nc_slot;
 }
 
+/// Applies workspace entry `e` transitioning `x.*` for core pass `q > 0`:
+/// - `e.zero`: re-aliases `anchor_x` with 0 GPU copies.
+/// - `pf_opt != null`: writes `entryApplyInto` directly into the next sole `pf.x[x_turn ^ 1]` fixed slot
+///   with 0 intermediate output allocation and 0 `storeFixed` copy (falling back cleanly if ineligible).
+/// - `pf_opt == null`: writes `entryApplyInto` in-place over sole `x.*` when eligible, else fresh `entryApply`.
+pub fn applyEntryStream(pf_opt: ?*store_mod.PassFixed, x_turn: *u1, x: *A, anchor_x: A, e: EntryW, s: S, s_state: S) !void {
+    if (e.zero) {
+        freeHandle(x);
+        x.* = handle(anchor_x);
+        return;
+    }
+    if (pf_opt) |pf| {
+        const nxt = x_turn.* ^ 1;
+        if (pf.x[nxt]) |dst| {
+            if (try loop_ops.entryApplyInto(s, dst, anchor_x, x.*, e.bufs)) {
+                const fx = try store_mod.viewFixed(dst, mlx.getShape(anchor_x), s_state);
+                freeHandle(x);
+                x.* = fx;
+                x_turn.* = nxt;
+                return;
+            }
+        }
+        const next_x = try loop_ops.entryApply(s, anchor_x, x.*, e.bufs);
+        defer _ = mlx.mlx_array_free(next_x);
+        const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
+        freeHandle(x);
+        x.* = fx;
+        x_turn.* = nxt;
+        return;
+    }
+    if (try loop_ops.entryApplyInto(s, x.*, anchor_x, x.*, e.bufs)) return;
+    const next_x = try loop_ops.entryApply(s, anchor_x, x.*, e.bufs);
+    freeHandle(x);
+    x.* = next_x;
+}
+
+/// Applies LoopCD-Hidden to `x.*` against `cd_ref`:
+/// - `pf_opt != null`: writes `loopCdHiddenInto` directly into the next sole `pf.x[x_turn ^ 1]` fixed slot
+///   with 0 intermediate output allocation and 0 `storeFixed` copy (falling back cleanly if ineligible).
+/// - `pf_opt == null`: writes `loopCdHiddenInto` in-place over sole `x.*` when eligible, else fresh `loopCdHidden`.
+pub fn applyLoopCdStream(pf_opt: ?*store_mod.PassFixed, x_turn: *u1, x: *A, cd_ref: A, omega: f32, thinking_mask: u32, s: S, s_state: S) !void {
+    if (pf_opt) |pf| {
+        const nxt = x_turn.* ^ 1;
+        if (pf.x[nxt]) |dst| {
+            if (try loop_ops.loopCdHiddenInto(s, dst, x.*, cd_ref, omega, thinking_mask)) {
+                const fx = try store_mod.viewFixed(dst, mlx.getShape(x.*), s_state);
+                freeHandle(x);
+                x.* = fx;
+                x_turn.* = nxt;
+                return;
+            }
+        }
+        const next_x = try loop_ops.loopCdHidden(s, x.*, cd_ref, omega, thinking_mask);
+        defer _ = mlx.mlx_array_free(next_x);
+        const fx = try store_mod.storeFixed(&pf.x[nxt], next_x, pf.x_cap, s_state);
+        freeHandle(x);
+        x.* = fx;
+        x_turn.* = nxt;
+        return;
+    }
+    if (try loop_ops.loopCdHiddenInto(s, x.*, x.*, cd_ref, omega, thinking_mask)) return;
+    const next_x = try loop_ops.loopCdHidden(s, x.*, cd_ref, omega, thinking_mask);
+    freeHandle(x);
+    x.* = next_x;
+}
+
 pub fn adoptFixedUnresolved(pass_fixed: ?*store_mod.PassFixed, turn: *u1, u: *Unresolved, s: S) !void {
     const pf = pass_fixed orelse return;
     const slot = &pf.unres[turn.*];
@@ -1133,6 +1458,14 @@ pub const Shared = struct {
     slot: u8 = 0,
     /// Current logical visit index in the forward pass (`li` when loop is off).
     visit: usize = 0,
+    /// Active opt-in sliding/capped KV window for extra loop passes (`q >= 1`); 0 = full context.
+    loop_window: u32 = 0,
+    /// Per-span flag: true once `topk[si]` for the current `q >= 1` pass has already been restricted to `loop_window`.
+    topk_windowed: []bool = &.{},
+
+    pub fn clearTopkWindowed(self: *Shared) void {
+        @memset(self.topk_windowed, false);
+    }
 
     /// `indexArray` once per distinct `spec` in the pass; the array is the pass's, not the scope's.
     pub fn index(self: *Shared, sc: *Scope, spec: IndexKey) !A {
@@ -1196,6 +1529,8 @@ pub const Shared = struct {
         const us = try gpa.alloc(usize, spans);
         errdefer gpa.free(us);
         const uc = try gpa.alloc(usize, spans);
+        errdefer gpa.free(uc);
+        const tw = try gpa.alloc(bool, spans);
         @memset(t, none);
         @memset(cd, none);
         @memset(tr, 0);
@@ -1203,7 +1538,8 @@ pub const Shared = struct {
         @memset(ui, none);
         @memset(us, std.math.maxInt(usize));
         @memset(uc, 0);
-        return .{ .topk = t, .topk_ratio = tr, .cand = cd, .urows = ur, .uids = ui, .usrc = us, .uclen = uc };
+        @memset(tw, false);
+        return .{ .topk = t, .topk_ratio = tr, .cand = cd, .urows = ur, .uids = ui, .usrc = us, .uclen = uc, .topk_windowed = tw };
     }
 
     pub fn deinit(self: *Shared, gpa: std.mem.Allocator) void {
@@ -1228,6 +1564,7 @@ pub const Shared = struct {
         gpa.free(self.uids);
         gpa.free(self.usrc);
         gpa.free(self.uclen);
+        if (self.topk_windowed.len != 0) gpa.free(self.topk_windowed);
     }
 };
 
@@ -1293,17 +1630,21 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
     if (fused and mlx.streamIsGpu(sc.s) and dim(hc.fn_w, 0) == (2 + c.hc_mult) * c.hc_mult and dim(x, 2) % 32 == 0) {
         const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
         const hw = kernels.HcWeights{ .fn_w = hc.fn_w, .scale = hc.scale, .base = hc.base };
-        if (dim(x, 0) <= NARROW_ROWS) {
-            if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and (ex == null or (tp.on() and kernels.hcExpandProbed()))) {
-                if (ex) |e| {
-                    const s = try e.prev.split(sc, c);
-                    const st = try kernels.hcStageFastEx(sc, x, e.y, s.post, s.comb, s.pre, norm_w, hw, eps);
-                    return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
-                } else {
-                    const st = try kernels.hcStageFast(sc, x, cpre, norm_w, hw, eps);
-                    return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
-                }
+        const rows = dim(x, 0);
+        const joined_fast = sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS;
+        if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and
+            ((rows <= NARROW_ROWS and (ex == null or (tp.on() and kernels.hcExpandProbed()))) or joined_fast))
+        {
+            if (ex) |e| {
+                const s = try e.prev.split(sc, c);
+                const st = try kernels.hcStageFastEx(sc, x, e.y, s.post, s.comb, s.pre, norm_w, hw, eps);
+                return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
+            } else {
+                const st = try kernels.hcStageFast(sc, x, cpre, norm_w, hw, eps);
+                return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
             }
+        }
+        if (rows <= NARROW_ROWS) {
             const kex: ?kernels.HcExpand = if (ex) |e| blk: {
                 const s_opt = e.prev.sp orelse if (dim(e.prev.z, 1) != (2 + c.hc_mult) * c.hc_mult) try e.prev.split(sc, c) else null;
                 break :blk .{ .y = e.y, .prev = if (s_opt) |s| .{ .split = .{ .pre = s.pre, .post = s.post, .comb = s.comb } } else .{ .z = .{ .z = e.prev.z, .iters = c.hc_iters } } };
@@ -1341,6 +1682,7 @@ pub const LoadCtx = struct {
     hash: *?engram.Hash,
     token_map: *[]u32,
     engram_pool: *?*engram.ReadPool,
+    engram_headroom_bytes: ?u64 = null,
     dspark: *?DsparkW,
 
     pub fn own(self: *LoadCtx, x: A) !A {
@@ -1445,6 +1787,10 @@ pub fn getW(w: *const model_weights.Weights, name: []const u8) !A {
     };
 }
 
+pub fn expectRank(a: A, want: usize) !void {
+    if (mlx.mlx_array_ndim(a) != want) return error.Dsv41WeightLayout;
+}
+
 /// `<base>.weight` as a `Lin`: the release's fp8 + 32x32 block scale becomes mxfp8, a dense one is
 /// cast to `dense` (null keeps its dtype).
 pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense: ?mlx.mlx_dtype) !Lin {
@@ -1459,10 +1805,12 @@ pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense:
         source.drop(w, sname);
     }
     if (w.get(sname)) |scales| {
-        if (mlx.mlx_array_dtype(wt) != .uint8 or mlx.mlx_array_ndim(wt) != 2 or mlx.mlx_array_dtype(scales) != .uint8) {
+        if (mlx.mlx_array_dtype(wt) != .uint8 or mlx.mlx_array_dtype(scales) != .uint8) {
             log.err("deepseek_v41: {s} is not an fp8 weight with an e8m0 scale\n", .{base});
             return error.Dsv41WeightLayout;
         }
+        try expectRank(wt, 2);
+        try expectRank(scales, 2);
         const out = dim(wt, 0);
         const inp = dim(wt, 1);
         if (inp % 32 != 0 or dim(scales, 0) != (out + 31) / 32 or dim(scales, 1) != inp / 32) {
@@ -1486,6 +1834,7 @@ pub fn loadLin(lc: *LoadCtx, w: *model_weights.Weights, base: []const u8, dense:
         try lc.stageEval(rows);
         return .{ .w = codes, .s = rows };
     }
+    try expectRank(wt, 2);
     return .{ .w = if (dense) |dt| try lc.ownCast(wt, dt) else try lc.ownCast(wt, mlx.mlx_array_dtype(wt)) };
 }
 
@@ -1496,7 +1845,10 @@ pub fn loadStored(lc: *LoadCtx, w: *model_weights.Weights, name: []const u8) !A 
 
 /// `embed.weight` dense, or MLX's affine triple with `embed.scales` and `embed.biases` (bits and group from the shapes).
 pub fn loadEmbed(lc: *LoadCtx, w: *model_weights.Weights) !Embed {
-    const scales = w.get("embed.scales") orelse return .{ .w = try loadDense(lc, w, "embed.weight", lc.act) };
+    const scales = w.get("embed.scales") orelse {
+        try expectRank(try getW(w, "embed.weight"), 2);
+        return .{ .w = try loadDense(lc, w, "embed.weight", lc.act) };
+    };
     defer for ([_][]const u8{ "embed.weight", "embed.scales", "embed.biases" }) |n| source.drop(w, n);
     const wt = try getW(w, "embed.weight");
     const biases = try getW(w, "embed.biases");
@@ -1583,6 +1935,9 @@ pub fn loadHc(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: usiz
     const fn_w = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_fn"), .float32);
     const scale = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_scale"), .float32);
     const base = try loadDense(lc, w, try lkey(&b, pfx, id, "hc_" ++ which ++ "_base"), .float32);
+    try expectRank(fn_w, 2);
+    try expectRank(scale, 1);
+    try expectRank(base, 1);
     return .{ .fn_w = fn_w, .scale = scale, .base = base };
 }
 
@@ -1604,6 +1959,8 @@ pub fn loadBank(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: us
         const sname = try key(&b2, "{s}.{d}.ffn.experts.{d}." ++ proj ++ ".scale", .{ pfx, id, e });
         const wt = try getW(w, wname);
         const sc_ = try getW(w, sname);
+        try expectRank(wt, 2);
+        try expectRank(sc_, 2);
         if (mlx.mlx_array_dtype(wt) != .int8 or dim(wt, 0) != rows or dim(wt, 1) * 2 != cols or dim(sc_, 0) != rows or dim(sc_, 1) * 32 != cols) {
             log.err("deepseek_v41: {s} is not a {d}x{d} fp4 expert with an e8m0 scale per 32\n", .{ wname, rows, cols });
             return error.Dsv41WeightLayout;
@@ -1665,12 +2022,21 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
 
     var wo_a = try loadLin(lc, w, try lkey(&base, pfx, id, "attn.wo_a"), act);
     if (wo_a.stq) |q| {
+        try expectRank(q.p.trellis, 4);
         if (dim(q.p.trellis, 0) != og or q.outDim() != ol) return error.Dsv41WeightLayout;
     } else {
+        try expectRank(wo_a.w, 2);
+        if (dim(wo_a.w, 0) != @as(usize, @intCast(og)) * @as(usize, @intCast(ol))) return error.Dsv41WeightLayout;
         wo_a.w = try lc.ownReshape(wo_a.w, &.{ og, ol, ci(dim(wo_a.w, 1)) });
-        if (wo_a.s.ctx != null) wo_a.s = try lc.ownReshape(wo_a.s, &.{ og, ol, ci(dim(wo_a.s, 1)) });
+        if (wo_a.s.ctx != null) {
+            try expectRank(wo_a.s, 2);
+            if (dim(wo_a.s, 0) != @as(usize, @intCast(og)) * @as(usize, @intCast(ol))) return error.Dsv41WeightLayout;
+            wo_a.s = try lc.ownReshape(wo_a.s, &.{ og, ol, ci(dim(wo_a.s, 1)) });
+        }
     }
 
+    const gate_key = try lkey(&b, pfx, id, "ffn.gate.weight");
+    try expectRank(try getW(w, gate_key), 2);
     const sink = try loadDense(lc, w, try lkey(&b, pfx, id, "attn.attn_sink"), .float32);
     var ly: Layer = .{
         .attn_norm = try loadDense(lc, w, try lkey(&b, pfx, id, "attn_norm.weight"), act),
@@ -1790,9 +2156,103 @@ pub fn fuseShared(lc: *LoadCtx, lins: []const *Lin) !?exl3.linear.Shared {
     return .{ .p = .{ .trellis = cat[0], .suh = cat[1], .svh = cat[2] }, .cols = cols, .count = lins.len };
 }
 
+/// Non-destructive `fuseShared`: stacks STQ linears into a new one-bank `exl3.linear.Shared` owned by `owned`
+/// WITHOUT disowning or slicing the original `lins` (so Pass 0 stock `sharedBank` keeps its row-contiguous banks).
+/// Accounts for every newly allocated GPU weight byte in `resident_bytes` (and `built.stacks` when `owned_mod.stack`
+/// succeeds). Null, with nothing changed, unless every linear is a one-bank STQ linear of matching input width,
+/// rate, and codebook with output width a multiple of 128.
+pub fn fuseSharedNonDestructive(
+    gpa: std.mem.Allocator,
+    owned: *std.ArrayList(A),
+    built: *BuiltBytes,
+    s: S,
+    lins: []const *const Lin,
+    resident_bytes: *u64,
+) !?exl3.linear.Shared {
+    const L = exl3.linear;
+    if (lins.len < 2 or lins.len > L.SHARED_MAX) return null;
+    const q0 = lins[0].stq orelse return null;
+    const t0_sh = mlx.getShape(q0.p.trellis);
+    if (t0_sh.len != 4) return null;
+    const t0: [4]c_int = t0_sh[0..4].*;
+    var cols: [L.SHARED_MAX + 1]c_int = @splat(0);
+    for (lins, 0..) |l, i| {
+        const q = l.stq orelse return null;
+        const t = mlx.getShape(q.p.trellis);
+        if (t.len != 4 or t[0] != 1 or t[1] != t0[1] or t[3] != t0[3] or !std.meta.eql(q.dec, q0.dec) or @rem(t[2] * 16, 128) != 0) return null;
+        cols[i + 1] = cols[i] + t[2] * 16;
+    }
+    var parts: [3][L.SHARED_MAX]A = undefined;
+    for (lins, 0..) |l, i| {
+        parts[0][i] = l.stq.?.p.trellis;
+        parts[1][i] = l.stq.?.p.suh;
+        parts[2][i] = l.stq.?.p.svh;
+    }
+    var cat: [3]A = .{ none, none, none };
+    var added_bytes: u64 = 0;
+    var stack_bytes: u64 = 0;
+    const start_owned = owned.items.len;
+    errdefer {
+        while (owned.items.len > start_owned) {
+            _ = mlx.mlx_array_free(owned.pop().?);
+        }
+    }
+    for (0..3) |k| {
+        if (try owned_mod.stack(parts[k][0..lins.len], @fromBackingInt(@intCast(k)))) |stacked| {
+            errdefer _ = mlx.mlx_array_free(stacked);
+            const nbytes: u64 = @intCast(mlx.mlx_array_size(stacked) * mlx.mlx_array_itemsize(stacked));
+            try owned.append(gpa, stacked);
+            cat[k] = stacked;
+            added_bytes += nbytes;
+            stack_bytes += nbytes;
+            continue;
+        }
+        const v = mlx.mlx_vector_array_new_data(&parts[k], lins.len);
+        defer _ = mlx.mlx_vector_array_free(v);
+        var made = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(made);
+        try mlx.check(mlx.mlx_concatenate_axis(&made, v, @as(c_int, if (k == 0) 2 else if (k == 1) 0 else 1), s));
+        try mlx.check(mlx.mlx_array_eval(made));
+        const nbytes: u64 = @intCast(mlx.mlx_array_size(made) * mlx.mlx_array_itemsize(made));
+        try owned.append(gpa, made);
+        cat[k] = made;
+        added_bytes += nbytes;
+    }
+    const total = cols[lins.len];
+    var bounds: [3]c_int = @splat(total);
+    for (1..lins.len) |i| bounds[i - 1] = cols[i];
+    const geo = try L.Geo.get(cat[0], bounds, .{});
+    built.stacks += stack_bytes;
+    resident_bytes.* += added_bytes;
+    return .{ .p = .{ .trellis = cat[0], .suh = cat[1], .svh = cat[2] }, .cols = cols, .count = lins.len, .geo = geo };
+}
+
 /// `x` through the stacked bank `sh`: `outs[s]` is linear s's `[rows, width]` in x's dtype, owned by `sc`.
 pub fn sharedApply(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
-    try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = sc.rows });
+    const used_geo = if (sh.geo != null and mlx.mlx_array_dtype(x) == .bfloat16)
+        try exl3.linear.linearSharedGeo(sc.s, x, @intCast(dim(x, 0)), sh, dec, outs, .{ .rows = sc.rows })
+    else
+        false;
+    if (!used_geo) {
+        try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = sc.rows });
+    }
+    for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
+        for (outs[i + 1 ..]) |rest| _ = mlx.mlx_array_free(rest);
+        return e;
+    };
+}
+
+/// `x` through the stacked bank `sh` returning exact unrounded `.float32` without casting `bf16` inputs.
+pub fn sharedApplyF32Out(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
+    var rmode = sc.rows;
+    rmode.out_f32 = true;
+    const used_geo = if (sh.geo != null and mlx.mlx_array_dtype(x) == .bfloat16)
+        try exl3.linear.linearSharedGeo(sc.s, x, @intCast(dim(x, 0)), sh, dec, outs, .{ .rows = rmode })
+    else
+        false;
+    if (!used_geo) {
+        try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = rmode });
+    }
     for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
         for (outs[i + 1 ..]) |rest| _ = mlx.mlx_array_free(rest);
         return e;
@@ -1834,6 +2294,14 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
         for (temps.items) |t| _ = mlx.mlx_array_free(t);
         temps.deinit(lc.gpa);
     }
+    const env = engram_core.envOverrides();
+    const plan = if (lc.engram_headroom_bytes) |headroom|
+        engram_core.hostPlanForLoadWith(e, headroom, status.getAvailableMemBytes(), env)
+    else
+        engram_core.hostPlanForLoad(e, status.getAvailableMemBytes());
+    var scales_resident_bytes: u64 = 0;
+    var row_cache_bytes: u64 = 0;
+    var tables_with_resident_scales: usize = 0;
     var b: NameBuf = undefined;
     var base: NameBuf = undefined;
     for (0..e.n) |i| {
@@ -1850,13 +2318,47 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
         const prod = try lc.res(mlx.mlx_multiply(&made, qw, kw, lc.s), &made);
         try lc.stageEval(prod);
         var table = try engram.openTable(lc.gpa, dir_path, l, e.rows[i], e.head_dim);
-        errdefer table.close();
-        const rows = @min(engram.cache_rows, e.rows[i]);
-        if (engram.RowCache.bytesFor(rows, e.head_dim, e.head_dim / 32) > 0) table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, e.head_dim / 32);
+        errdefer {
+            if (table.cache) |rc| {
+                rc.destroy();
+                table.cache = null;
+            }
+            table.close();
+        }
+        if (plan.resident_scales) {
+            table.loadResidentScales(lc.gpa) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    if (env.resident_scales == true) return err;
+                    log.warn("[engram] layer {d}: OOM loading resident e8m0 scales; keeping disk-backed scales\n", .{l});
+                },
+                else => return err,
+            };
+            if (table.hasResidentScales()) {
+                scales_resident_bytes +|= table.residentScaleBytes();
+                tables_with_resident_scales += 1;
+            }
+        }
+        // Omit RowCache.s allocation when e8m0 scales are RAM-resident (saves 64-256 MiB RAM + skips per-hit scale memcpy).
+        const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
+        const rows = @min(plan.cache_rows_per_table, e.rows[i]);
+        const rc_bytes = engram.RowCache.bytesFor(rows, e.head_dim, cache_sdim);
+        if (rc_bytes > 0) {
+            table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, cache_sdim);
+            row_cache_bytes +|= rc_bytes;
+        }
         table.pool = engram_pool;
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
+    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, nocache={d}, threads={d})\n", .{
+        e.n,
+        plan.cache_rows_per_table,
+        @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
+        if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
+        @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
+        @as(u8, @intFromBool(engram_core.noCacheEnabled())),
+        engram_core.maxParThreads(),
+    });
     // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.
     if (lc.init_batch) |batch| try batch.flush();
     lc.token_map.* = token_map;
@@ -1963,6 +2465,10 @@ pub fn initDspark(lc: *LoadCtx, w: *model_weights.Weights) !void {
         .banks = banks,
         .stq = stq,
     };
+    try expectRank(ds.markov_embed, 2);
+    try expectRank(ds.markov_head, 2);
+    try expectRank(conf, 2);
+    if (ds.main_proj.stq == null) try expectRank(ds.main_proj.w, 2);
     if (dim(ds.markov_embed, 1) != rank or dim(ds.markov_head, 1) != rank or ds.main_proj.outDim() != c.dim or dim(conf, 1) != c.dim + rank) {
         log.err("deepseek_v41: the DSpark heads do not match rank {d} over dim {d}\n", .{ rank, c.dim });
         return error.Dsv41WeightLayout;

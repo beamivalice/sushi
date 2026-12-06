@@ -4,6 +4,7 @@
 const std = @import("std");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const dflash_policy = @import("dflash_policy.zig");
+const mtp_lookup = @import("mtp_lookup.zig");
 
 /// Maximum concurrent joined decode rows supported by grouped speculation (`NAX_ROWS_MAX`).
 pub const max_rows: usize = 32;
@@ -303,6 +304,12 @@ pub fn allocateGroupWidths(
 
 /// Same greedy allocator as `allocateGroupWidths`, optionally recording counterfactual cap-refused
 /// gain-positive drafts when `total_rows >= cap`.
+///
+/// When `cap > 2 * n` (e.g. `n = 6..8` slots inside `cap = 32`), runs in two marginal-gain passes:
+/// first capping each slot at its fair share `cap / n` (so high-confidence slots cannot exhaust `cap`
+/// at `rows = 5..6` and force tail gain-positive slots into `plain_cap` at `rows = 1`), then spilling
+/// any remaining row budget up to `max_rows_slot[i]`. Both passes enforce the exact same marginal-gain
+/// cutoff `q * exp_ms > exp_tok * row_ms`, so genuinely low-acceptance slots are still pruned to 1 row.
 pub fn allocateGroupWidthsWithCensus(
     n: usize,
     cap: usize,
@@ -335,26 +342,37 @@ pub fn allocateGroupWidthsWithCensus(
     if (!std.math.isFinite(row_ms) or row_ms <= 0) return;
     const safe_base = if (std.math.isFinite(base_ms) and base_ms > 0) base_ms else 1e-3;
     var exp_ms: f64 = safe_base + row_ms * @as(f64, @floatFromInt(total_rows -| n));
-    while (total_rows < cap) {
-        var best_i: ?usize = null;
-        var best_q: f64 = 0;
-        for (0..n) |i| {
-            const next_j = out_rows[i] - 1;
-            if (out_rows[i] >= max_rows_slot[i] or next_j >= probs[i].len) continue;
-            const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
-            const q = surv[i] * pj;
-            if (q > best_q) {
-                best_q = q;
-                best_i = i;
+    var pass_caps: [2]usize = undefined;
+    var n_passes: usize = 0;
+    if (cap > 2 * n) {
+        pass_caps[n_passes] = cap / n;
+        n_passes += 1;
+    }
+    pass_caps[n_passes] = std.math.maxInt(usize);
+    n_passes += 1;
+    for (pass_caps[0..n_passes]) |slot_cap| {
+        while (total_rows < cap) {
+            var best_i: ?usize = null;
+            var best_q: f64 = 0;
+            for (0..n) |i| {
+                const next_j = out_rows[i] - 1;
+                const slot_lim = @min(max_rows_slot[i], slot_cap);
+                if (out_rows[i] >= slot_lim or next_j >= probs[i].len) continue;
+                const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
+                const q = surv[i] * pj;
+                if (q > best_q) {
+                    best_q = q;
+                    best_i = i;
+                }
             }
+            const bi = best_i orelse break;
+            if (best_q * exp_ms <= exp_tok * row_ms) break;
+            surv[bi] = best_q;
+            out_rows[bi] += 1;
+            total_rows += 1;
+            exp_tok += best_q;
+            exp_ms += row_ms;
         }
-        const bi = best_i orelse break;
-        if (best_q * exp_ms <= exp_tok * row_ms) break;
-        surv[bi] = best_q;
-        out_rows[bi] += 1;
-        total_rows += 1;
-        exp_tok += best_q;
-        exp_ms += row_ms;
     }
     if (census) |c| if (total_rows >= cap) {
         var sim_rows: [max_rows]usize = undefined;
@@ -387,11 +405,92 @@ pub fn allocateGroupWidthsWithCensus(
     };
 }
 
-/// Initial latency priors (ms) for a grouped-speculation load class (resident or streamed).
+/// Evaluates expected batch tokens/ms for a concrete per-slot row allocation `rows[0..n]` under `cost`
+/// (piecewise when `cost.cliff_rows > 0`, linear otherwise).
+pub fn expectedAllocationRate(
+    cost: *const GroupCost,
+    n: usize,
+    rows: []const usize,
+    probs: []const []const f32,
+) f64 {
+    if (n == 0 or n > max_rows) return 0.0;
+    var total_rows: usize = 0;
+    var exp_tok: f64 = 0.0;
+    for (0..n) |i| {
+        const w = rows[i];
+        total_rows += w;
+        exp_tok += 1.0;
+        var surv: f64 = 1.0;
+        for (0..w -| 1) |j| {
+            const pj: f64 = if (j < probs[i].len) unitProb(@floatCast(probs[i][j])) else 0.0;
+            surv *= pj;
+            exp_tok += surv;
+        }
+    }
+    const exp_ms = cost.expectedMs(n, total_rows);
+    if (!std.math.isFinite(exp_ms) or exp_ms <= 0) return 0.0;
+    return exp_tok / @max(exp_ms, 1e-3);
+}
+
+/// Globally optimal verify-width allocator for a piecewise-linear `GroupCost` with at most one row-count
+/// kernel cliff (`cost.cliff_rows`, e.g. 16): solves the narrow (`<= cliff_rows`) and wide (`> cliff_rows`)
+/// affine regimes independently via `allocateGroupWidths` and picks whichever yields higher expected tokens/ms.
+/// Reduces identically to `allocateGroupWidths` when `cliff_rows == 0` or `[n, cap]` does not straddle `cliff_rows`.
+pub fn allocateGroupWidthsPiecewise(
+    cost: *const GroupCost,
+    n: usize,
+    cap: usize,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+) void {
+    if (n == 0 or n > max_rows) return;
+    const cliff = cost.cliff_rows;
+    if (cliff == 0 or n > cliff or cap <= cliff) {
+        allocateGroupWidths(n, cap, cost.plainAt(n), cost.row_ms, min_rows, max_rows_slot, probs, out_rows);
+        return;
+    }
+
+    var min_sum: usize = 0;
+    for (0..n) |i| {
+        min_sum += @max(@as(usize, 1), @min(min_rows[i], max_rows_slot[i]));
+    }
+
+    const base_ms = cost.plainAt(n);
+    var wide_rows: [max_rows]usize = @splat(1);
+    allocateGroupWidths(n, cap, base_ms + cost.cliff_ms, cost.wide_row_ms, min_rows, max_rows_slot, probs, wide_rows[0..n]);
+    if (min_sum > cliff) {
+        @memcpy(out_rows[0..n], wide_rows[0..n]);
+        return;
+    }
+
+    var narrow_rows: [max_rows]usize = @splat(1);
+    allocateGroupWidths(n, cliff, base_ms, cost.row_ms, min_rows, max_rows_slot, probs, narrow_rows[0..n]);
+
+    var wide_total: usize = 0;
+    for (wide_rows[0..n]) |w| wide_total += w;
+    if (wide_total > cliff) {
+        const rate_narrow = expectedAllocationRate(cost, n, narrow_rows[0..n], probs);
+        const rate_wide = expectedAllocationRate(cost, n, wide_rows[0..n], probs);
+        if (rate_wide > rate_narrow) {
+            @memcpy(out_rows[0..n], wide_rows[0..n]);
+            return;
+        }
+    }
+    @memcpy(out_rows[0..n], narrow_rows[0..n]);
+}
+
+/// Initial latency priors (ms) and optional kernel-cliff row threshold for a grouped-speculation load class
+/// (resident or streamed).
 pub const CostPriors = struct {
     base_ms: f64,
     row_ms: f64,
     draft_ms: f64,
+    /// Optional row-count kernel cliff threshold (e.g. `16` for `DECODE_ROWS_MAX`; `0` disables piecewise modeling).
+    /// When `> 0`, `GroupCost` isolates `total_rows > cliff_rows` step latency into `cliff_ms` + `wide_row_ms`
+    /// so crossing the cliff never spikes narrow `row_ms` or triggers a `plain_gain` death spiral.
+    cliff_rows: usize = 0,
 };
 
 /// Step-size schedule for online `GroupCost.row_ms` adaptation.
@@ -412,7 +511,7 @@ pub const RowAlpha = union(enum) {
 pub const CostPolicy = struct {
     resident: CostPriors,
     streamed: CostPriors,
-    /// Per-plain-tick drift pulling `row_ms` toward its load prior (`0` disables drift).
+    /// Per-plain-tick downward-only drift decaying inflated `row_ms` / `wide_row_ms` toward their load prior (`0` disables drift).
     plain_row_drift: f64 = 0.0,
     /// Require a measured `plain_ms[n] > 0` before fitting `row_ms` from verify batches.
     require_measured_plain: bool = false,
@@ -422,21 +521,36 @@ pub const CostPolicy = struct {
     row_alpha: RowAlpha = .{ .fast = .{} },
 
     pub const default: CostPolicy = .{
+        // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
+        // partial-resident loads do not hit `q_min > 1.0` `plain_gain` lockout; slower SSD-bound loads
+        // converge upward on dense verify rounds.
         .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
-        .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
     };
 };
 
-/// Online linear batch row-cost model for grouped speculative verify width allocation.
+/// Online linear (or optional piecewise-cliff) batch row-cost model for grouped speculative verify width allocation.
 pub const GroupCost = struct {
     policy: CostPolicy = CostPolicy.default,
     base_ms: f64 = CostPolicy.default.resident.base_ms,
     row_ms: f64 = CostPolicy.default.resident.row_ms,
     prior_row_ms: f64 = CostPolicy.default.resident.row_ms,
     draft_ms: f64 = CostPolicy.default.resident.draft_ms,
+    /// Active row-count kernel cliff threshold resolved from the selected load class (`0` disables piecewise modeling).
+    cliff_rows: usize = CostPolicy.default.resident.cliff_rows,
     finish_ms: f64 = 0,
     row_samples: u32 = 0,
     plain_ms: [max_rows + 1]f64 = @splat(0),
+    /// Learned fixed latency step when `n <= cliff_rows < total_rows` (`0` when `cliff_rows == 0`).
+    cliff_ms: f64 = 0,
+    /// Learned marginal slope in the wide regime `total_rows > cliff_rows`.
+    wide_row_ms: f64 = CostPolicy.default.resident.row_ms,
+    wide_samples: u32 = 0,
+    wide_slope_samples: u32 = 0,
+    wide_pair_samples: u32 = 0,
+    last_wide_n: usize = 0,
+    last_wide_extra: usize = 0,
+    last_wide_excess: f64 = 0,
 
     pub fn forLoad(policy: CostPolicy, resident: bool) GroupCost {
         const p = if (resident) policy.resident else policy.streamed;
@@ -446,16 +560,41 @@ pub const GroupCost = struct {
             .row_ms = p.row_ms,
             .prior_row_ms = p.row_ms,
             .draft_ms = p.draft_ms,
+            .cliff_rows = p.cliff_rows,
+            .wide_row_ms = p.row_ms,
         };
+    }
+
+    fn stepAlpha(self: *const GroupCost, samples: u32) f64 {
+        return switch (self.policy.row_alpha) {
+            .fast => |f| if (samples <= f.fast_steps) 1.0 / @as(f64, @floatFromInt(samples)) else f.steady_alpha,
+            .bounded => |b| 1.0 / @as(f64, @floatFromInt(@min(samples +| b.prior_weight, @max(b.max_denom, 1)))),
+        };
+    }
+
+    /// Minimum extra verify rows (`total_rows - n`) required by `guard_sparse_verify` to treat a
+    /// verify round as dense enough to fit `row_ms` without `1 / extra_rows` jitter amplification.
+    pub fn minDenseExtraRows(n: usize) usize {
+        return @max(@as(usize, 2), (n * 3) / 4);
     }
 
     pub fn observePlain(self: *GroupCost, n: usize, ms: f64) void {
         if (!std.math.isFinite(ms) or ms <= 0 or n == 0 or n > max_rows) return;
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
         if (self.policy.plain_row_drift > 0) {
-            // Gently drift `row_ms` toward its load prior during plain stretches so outlier verify batches never
-            // lock out future speculative rounds indefinitely (mirroring `drafter_rows.Cost.tick`).
-            self.row_ms += self.policy.plain_row_drift * (self.prior_row_ms - self.row_ms);
+            // Gently decay inflated `row_ms` / `wide_row_ms` downward toward the load prior during plain
+            // stretches so outlier verify batches never lock out future speculative rounds indefinitely,
+            // without ever inflating a fast measured slope back up toward a pessimistic prior.
+            const drift = @min(self.policy.plain_row_drift, 1.0);
+            if (self.row_ms > self.prior_row_ms) {
+                self.row_ms += drift * (self.prior_row_ms - self.row_ms);
+            }
+            if (self.cliff_rows > 0) {
+                if (self.wide_row_ms > self.prior_row_ms) {
+                    self.wide_row_ms += drift * (self.prior_row_ms - self.wide_row_ms);
+                }
+                self.cliff_ms *= (1.0 - drift);
+            }
         }
     }
 
@@ -475,20 +614,159 @@ pub const GroupCost = struct {
         if (!std.math.isFinite(verify_only_ms) or verify_only_ms <= 0 or total_rows <= n) return;
         if (self.policy.require_measured_plain and self.plain_ms[n] == 0) return;
         const extra_rows = total_rows - n;
-        if (self.policy.guard_sparse_verify and extra_rows < @max(@as(usize, 2), (n * 3) / 4)) return;
+        if (self.policy.guard_sparse_verify and extra_rows < minDenseExtraRows(n)) return;
         const base_n = self.plainAt(n);
         const extra: f64 = @floatFromInt(extra_rows);
+
+        if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
+            const excess = verify_only_ms - base_n;
+            const avg_slope = std.math.clamp(excess / extra, 0.05, 80.0);
+            self.wide_samples +|= 1;
+            const alpha = self.stepAlpha(self.wide_samples);
+            var cliff_slope = self.wide_row_ms;
+            if (self.last_wide_n == n and self.last_wide_extra > 0) {
+                const diff_extra: isize = @as(isize, @intCast(extra_rows)) - @as(isize, @intCast(self.last_wide_extra));
+                if (@abs(diff_extra) >= 4) {
+                    const pair_slope = std.math.clamp(
+                        (excess - self.last_wide_excess) / @as(f64, @floatFromInt(diff_extra)),
+                        0.05,
+                        80.0,
+                    );
+                    self.wide_pair_samples +|= 1;
+                    self.wide_slope_samples +|= 1;
+                    const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                    self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * pair_slope;
+                    cliff_slope = self.wide_row_ms;
+                    self.last_wide_extra = extra_rows;
+                    self.last_wide_excess = excess;
+                } else {
+                    const eff_excess = if (extra_rows == self.last_wide_extra) blk: {
+                        self.last_wide_excess = 0.7 * self.last_wide_excess + 0.3 * excess;
+                        break :blk self.last_wide_excess;
+                    } else excess;
+                    const eff_slope = std.math.clamp(eff_excess / extra, 0.05, 80.0);
+                    const res = eff_excess - self.wide_row_ms * extra;
+                    const narrow_res = eff_excess - self.row_ms * extra;
+                    if (eff_slope < self.wide_row_ms) {
+                        self.wide_slope_samples +|= 1;
+                        const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                        self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
+                        cliff_slope = self.wide_row_ms;
+                    } else if (self.row_samples > 0 and self.wide_row_ms < self.row_ms and eff_slope <= self.row_ms * 1.15) {
+                        // On a flat curve at constant total_rows, allow EMA-smoothed wide slope to recover
+                        // upward toward narrow row_ms without a knife-edge cliff_ms==0 latch.
+                        self.wide_slope_samples +|= 1;
+                        const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                        self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * @min(eff_slope, self.row_ms);
+                        cliff_slope = self.wide_row_ms;
+                    } else if (res > 60.0 and eff_slope > self.wide_row_ms * 1.5) {
+                        // Regime shift far exceeding any hardware kernel cliff invalidates stale pair slopes
+                        // and re-anchors `last_wide_extra` / `last_wide_excess` to the new regime.
+                        self.wide_pair_samples = 0;
+                        self.last_wide_extra = extra_rows;
+                        self.last_wide_excess = excess;
+                        self.wide_slope_samples +|= 1;
+                        const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                        self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
+                        cliff_slope = eff_slope;
+                    } else if (self.wide_pair_samples == 0 and (self.row_samples == 0 or narrow_res > 40.0)) {
+                        // Steady constant-width wide batches running persistently above a low prior (e.g.
+                        // streamed row_ms=5.0 on a flat 7.5 ms/row or SSD-bound 14 ms/row curve) must adapt
+                        // wide_row_ms upward rather than freezing at the prior and inflating cliff_ms.
+                        self.wide_slope_samples +|= 1;
+                        const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                        self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
+                        cliff_slope = eff_slope;
+                    }
+                }
+            } else {
+                self.last_wide_n = n;
+                self.last_wide_extra = extra_rows;
+                self.last_wide_excess = excess;
+                if (avg_slope < self.wide_row_ms) {
+                    self.wide_slope_samples +|= 1;
+                    const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                    self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * avg_slope;
+                    cliff_slope = self.wide_row_ms;
+                } else if (self.row_samples > 0 and self.wide_row_ms < self.row_ms and avg_slope <= self.row_ms * 1.15) {
+                    self.wide_slope_samples +|= 1;
+                    const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                    self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * @min(avg_slope, self.row_ms);
+                    cliff_slope = self.wide_row_ms;
+                }
+            }
+            // Keep the signed residual inside the EMA before clamping at 0 so zero-mean tick jitter on a
+            // flat curve cannot accumulate into a phantom positive cliff via Jensen bias.
+            const raw_cliff = std.math.clamp(excess - cliff_slope * extra, -200.0, 200.0);
+            self.cliff_ms = std.math.clamp((1.0 - alpha) * self.cliff_ms + alpha * raw_cliff, 0.0, 200.0);
+            // Before any narrow verify round has been measured, keep linear row_ms aligned with a cheaper
+            // measured wide slope or a steady flat wide curve (no cliff separated by pair_slope) so piecewise
+            // allocation does not misprice narrow <= cliff_rows at a stale prior.
+            if (self.row_samples == 0) {
+                if (self.wide_row_ms < self.row_ms) {
+                    self.row_ms = self.wide_row_ms;
+                } else if (self.wide_pair_samples == 0 and self.wide_slope_samples >= 2 and self.cliff_ms < 10.0) {
+                    self.row_ms = self.wide_row_ms;
+                }
+            }
+            return;
+        }
+
         const sample = std.math.clamp((verify_only_ms - base_n) / extra, 0.05, 80.0);
         self.row_samples +|= 1;
-        const alpha: f64 = switch (self.policy.row_alpha) {
-            .fast => |f| if (self.row_samples <= f.fast_steps) 1.0 / @as(f64, @floatFromInt(self.row_samples)) else f.steady_alpha,
-            .bounded => |b| 1.0 / @as(f64, @floatFromInt(@min(self.row_samples +| b.prior_weight, @max(b.max_denom, 1)))),
-        };
+        const alpha = self.stepAlpha(self.row_samples);
         self.row_ms = (1.0 - alpha) * self.row_ms + alpha * sample;
+        if (self.cliff_rows > 0 and self.wide_slope_samples == 0) {
+            self.wide_row_ms = self.row_ms;
+        }
+    }
+
+    pub fn expectedMs(self: *const GroupCost, n: usize, total_rows: usize) f64 {
+        const base = self.plainAt(n);
+        const extra: f64 = @floatFromInt(total_rows -| n);
+        if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
+            return base + self.cliff_ms + self.wide_row_ms * extra;
+        }
+        return base + self.row_ms * extra;
     }
 
     pub fn plainAt(self: *const GroupCost, n: usize) f64 {
-        if (n <= max_rows and self.plain_ms[n] > 0) return self.plain_ms[n];
+        if (n <= max_rows and std.math.isFinite(self.plain_ms[n]) and self.plain_ms[n] > 0) {
+            return self.plain_ms[n];
+        }
+        // When concurrency `n` has not yet run a full-batch plain tick, anchor on the nearest
+        // measured `plain_ms[k]` shifted linearly by `(n - k) * row_ms` so deeper trunks (e.g.
+        // Loop3) or fluctuating concurrencies never fall back to a stale cold `base_ms` prior
+        // and over-prune into `plain_gain`. Preserves monotonicity even when `plain_ms[k] < base_ms`.
+        if (n > 0 and n <= max_rows and std.math.isFinite(self.row_ms) and self.row_ms >= 0) {
+            var best_k: ?usize = null;
+            var best_dist: usize = max_rows + 1;
+            for (1..max_rows + 1) |k| {
+                const pk = self.plain_ms[k];
+                if (!std.math.isFinite(pk) or pk <= 0) continue;
+                const dist = if (k > n) k - n else n - k;
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best_k = k;
+                }
+            }
+            if (best_k) |k| {
+                const pk = self.plain_ms[k];
+                const delta: f64 = @as(f64, @floatFromInt(n)) - @as(f64, @floatFromInt(k));
+                const est = pk + delta * self.row_ms;
+                if (n >= k) {
+                    if (std.math.isFinite(est) and est > 0) return est;
+                } else {
+                    const proportional = pk * (@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(k)));
+                    const floor_ms = if (std.math.isFinite(self.base_ms) and self.base_ms > 0)
+                        @min(self.base_ms, proportional)
+                    else
+                        proportional;
+                    const clamped = if (std.math.isFinite(est)) @max(floor_ms, est) else floor_ms;
+                    if (std.math.isFinite(clamped) and clamped > 0) return clamped;
+                }
+            }
+        }
         return self.base_ms + self.row_ms * @as(f64, @floatFromInt(n));
     }
 
@@ -506,6 +784,7 @@ pub const PendingTickObs = union(enum) {
     plain: struct {
         n: usize,
         round_draft_ms: ?f64,
+        lookup_plain: bool = false,
         epoch_moved: bool,
     },
     verify: struct {
@@ -517,6 +796,7 @@ pub const PendingTickObs = union(enum) {
         pre_ns: u64,
         total_tokens: u32,
         any_forced: bool,
+        lookup_only: bool = false,
         epoch_moved: bool,
     },
 };
@@ -537,15 +817,169 @@ pub fn identityCalibration() dflash_policy.Calibration {
     return .{ .identity_prior = true, .seen = @splat(30) };
 }
 
+/// Online empirical per-token acceptance tracker for grouped prompt-lookup copy drafts, using
+/// decayed censored trials (`min(accepted + 1, verified_drafts)`) completely isolated from
+/// DSpark's `calib` confidence curve.
+pub const CopyAcceptTracker = struct {
+    pub const prior_prob: f32 = 0.92;
+    pub const strong_bonus: f32 = 0.04;
+    pub const min_prob: f32 = 0.25;
+    pub const max_prob: f32 = 0.98;
+    const prior_weight: f32 = 8.0;
+    const decay: f32 = 0.90;
+
+    hits: f32 = prior_prob * prior_weight,
+    trials: f32 = prior_weight,
+
+    /// Calibrated per-token acceptance probability for a copied span (`strong` lifts `suffix >= STRONG_SUFFIX`).
+    pub fn probability(self: *const CopyAcceptTracker, strong: bool) f32 {
+        const base = if (self.trials > 0 and std.math.isFinite(self.hits) and std.math.isFinite(self.trials))
+            std.math.clamp(self.hits / self.trials, min_prob, max_prob)
+        else
+            prior_prob;
+        return if (strong) @min(max_prob, base + strong_bonus) else base;
+    }
+
+    /// Updates empirical copy acceptance from `verified_drafts` copy drafts of which `accepted` landed.
+    pub fn observe(self: *CopyAcceptTracker, verified_drafts: usize, accepted: u32) void {
+        if (verified_drafts == 0) return;
+        const acc = @min(@as(usize, accepted), verified_drafts);
+        const t = @min(acc + 1, verified_drafts);
+        self.hits = self.hits * decay + @as(f32, @floatFromInt(acc));
+        self.trials = self.trials * decay + @as(f32, @floatFromInt(t));
+    }
+};
+
+/// Result of a grouped prompt-lookup copy probe (`probeGroupCopy` or `probeGroupCopyExtend`).
+pub const GroupCopyResult = struct {
+    len: usize = 0,
+    strong: bool = false,
+};
+
+/// Bounds and policy inputs for probing a slot's `mtp_lookup.Index` before grouped stage drafting.
+pub const GroupCopyOpts = struct {
+    /// Widest verify row count allowed for a single copy slot on this load
+    /// (e.g., `min(ring_slack, exactVerifyRows, groupVerifyMax_if_planned, drafter_copy_rows)`).
+    verify_rows_cap: usize,
+    /// Remaining completion token budget (`max_tokens - completion_tokens`).
+    rem_tokens: usize,
+    /// Joined row capacity `cap` and active batch slot count `n`.
+    cap: usize,
+    n: usize,
+    /// DSpark stage block drafts (`stage_max_d`) for this slot.
+    stage_max_d: usize,
+    /// Minimum drafts required by slot policy (`min_rows -| 1`, >= 1).
+    min_d: usize,
+    /// Narrow copy draft threshold (`copy_narrow`, e.g. `route_spec_rows - 1`).
+    copy_narrow: usize,
+    /// Maximum drafts that fit in `out_drafts` (`drafter_rows.max_drafts`).
+    max_drafts_cap: usize,
+    /// True when the grouped cost gate is in `.plain` cooldown (no stage drafter running on this tick).
+    copy_only: bool = false,
+};
+
+/// Remaining DSpark draft-token budget across `n_dspark` stage-drafting slots when `copy_draft_lens.len`
+/// sibling slots in the same `n`-slot tick are already satisfied by free context copy inside `cap` total rows.
+/// Reduces identically to `groupDraftCap(cap, n, n_dspark)` when `copy_draft_lens.len == 0`.
+pub fn dsparkDraftCapWithCopy(cap: usize, n: usize, n_dspark: usize, copy_draft_lens: []const usize) usize {
+    const avail = cap -| n;
+    if (avail == 0 or n_dspark == 0) return 0;
+    if (copy_draft_lens.len == 0) return @min(cap, @max(n_dspark, avail));
+    const n_total = n_dspark + copy_draft_lens.len;
+    const fair_share = @max(@as(usize, 1), avail / n_total);
+    var copy_reserved: usize = 0;
+    for (copy_draft_lens) |cl| copy_reserved += @min(cl, fair_share);
+    return @min(cap, @max(n_dspark, avail -| copy_reserved));
+}
+
+/// Probes `idx` for a verified context-copy continuation after `t1` suitable for grouped speculation,
+/// writing copied draft tokens into `out_drafts` and honoring `CopyBackoff`, `copy_narrow`, and verify ceilings.
+pub fn probeGroupCopy(
+    idx: *const mtp_lookup.Index,
+    t1: u32,
+    backoff: *mtp_lookup.CopyBackoff,
+    opts: GroupCopyOpts,
+    out_drafts: []u32,
+) GroupCopyResult {
+    const copy_cap = @min(
+        @min(out_drafts.len, opts.max_drafts_cap),
+        @min(opts.rem_tokens -| 1, @min(opts.verify_rows_cap -| 1, opts.cap -| opts.n)),
+    );
+    if (copy_cap == 0) return .{};
+    const min_copy: usize = if (opts.copy_only)
+        @max(@min(copy_cap, 2), opts.min_d)
+    else
+        @max(@min(opts.stage_max_d, 3), opts.min_d);
+    if (min_copy == 0 or copy_cap < min_copy) return .{};
+
+    const match = idx.matchBest(t1, @intCast(copy_cap)) orelse return .{};
+    const available = idx.copyAvailable(t1, match, min_copy - 1);
+    if (available < min_copy) return .{};
+
+    const strong = match.suffix >= mtp_lookup.STRONG_SUFFIX;
+    const width_cap = if (strong) copy_cap else @min(copy_cap, opts.copy_narrow);
+    const n_copy = @min(available, backoff.width(width_cap, opts.copy_narrow));
+    const min_accept = @max(opts.min_d, @min(min_copy, 2));
+    if (n_copy < min_accept or !backoff.take()) return .{};
+
+    @memcpy(out_drafts[0..n_copy], match.draft[0..n_copy]);
+    return .{ .len = n_copy, .strong = strong };
+}
+
+/// Attempts to extend a stage-drafted block `tail_ids` (`[t1, drafts...]`) with free context-copied tokens
+/// when `verify_rows_cap` and `cap -| n` have headroom past `tail_ids.len`.
+pub fn probeGroupCopyExtend(
+    idx: *const mtp_lookup.Index,
+    tail_ids: []const u32,
+    block: usize,
+    verify_rows_cap: usize,
+    rem_tokens: usize,
+    cap: usize,
+    n: usize,
+    max_drafts_cap: usize,
+    out_extra: []u32,
+) GroupCopyResult {
+    const rows = tail_ids.len;
+    if (rows < mtp_lookup.NGRAM or out_extra.len == 0) return .{};
+    const max_total_rows = @min(
+        @min(max_drafts_cap + 1, rem_tokens),
+        @min(verify_rows_cap, (cap -| n) + 1),
+    );
+    if (max_total_rows <= rows) return .{};
+    const extra = @min(@min(max_total_rows - rows, rows - 1), out_extra.len);
+    if (extra == 0) return .{};
+
+    const match = idx.matchTail(tail_ids, @intCast(extra)) orelse return .{};
+    const min_suffix: u32 = if (rows - 1 >= block and rows > mtp_lookup.NGRAM)
+        @intCast(rows - 1)
+    else
+        @max(@as(u32, @intCast(rows - 1)), mtp_lookup.MIN_SUFFIX);
+    if (match.suffix < min_suffix or match.draft.len == 0) return .{};
+
+    @memcpy(out_extra[0..match.draft.len], match.draft);
+    return .{ .len = match.draft.len, .strong = match.suffix >= mtp_lookup.STRONG_SUFFIX };
+}
+
 /// Per-model grouped-speculation scheduler state: per-concurrency cost gates (carrying batch signature
-/// and `.plain` episode reprice state), online row-cost model, confidence calibration, round-robin draft
-/// tie-breaker, first-engagement log flags, and deferred post-sample tick observation.
+/// and `.plain` episode reprice state), online row-cost model, confidence calibration, empirical copy
+/// acceptance tracker, round-robin draft tie-breaker, first-engagement log flags, and deferred post-sample
+/// tick observation.
 pub const GroupSchedState = struct {
+    /// Anti-starvation probe cadence when marginal-gain pruning collapses every slot to 1 row.
+    /// Matches `EpisodeGate.window_rounds` so a transient `row_ms` spike is re-probed before a 2-strike `.plain` lockout.
+    pub const plain_gain_probe_interval: u32 = 8;
+    /// Minimum calibrated first-draft probability worth probing during a `plain_gain` streak.
+    pub const plain_gain_probe_min_prob: f32 = 0.35;
+
     inited: bool = false,
     gates: [max_rows + 1]spec_cost_gate.EpisodeGate = initGroupGates(),
     cost: GroupCost = .{},
     calib: dflash_policy.Calibration = identityCalibration(),
+    copy_accept: CopyAcceptTracker = .{},
     draft_rr: usize = 0,
+    plain_gain_streak: u32 = 0,
+    plain_gain_probed: bool = false,
+    plain_gain_probe_lost: bool = false,
     rows_logged: bool = false,
     group_logged: bool = false,
     pending_tick_obs: ?PendingTickObs = null,
@@ -557,22 +991,114 @@ pub const GroupSchedState = struct {
         self.gates = initGroupGates();
         self.cost = GroupCost.forLoad(policy, resident);
         self.calib = identityCalibration();
+        self.copy_accept = .{};
         self.draft_rr = 0;
+        self.plain_gain_streak = 0;
+        self.plain_gain_probed = false;
+        self.plain_gain_probe_lost = false;
         self.rows_logged = false;
         self.group_logged = false;
         self.pending_tick_obs = null;
+    }
+
+    pub fn resetPlainGain(self: *GroupSchedState) void {
+        self.plain_gain_streak = 0;
+        self.plain_gain_probed = false;
+        self.plain_gain_probe_lost = false;
+    }
+
+    /// Anti-starvation guard for `plain_gain` streaks: when marginal-gain pruning collapses every slot to 1 row
+    /// despite at least one eligible draft with `prob >= plain_gain_probe_min_prob`, promotes up to
+    /// `target_extra = min(avail, max(2, (n * 3 + 3) / 4))` extra verify rows across the highest-confidence
+    /// slots once every `plain_gain_probe_interval` consecutive pruned ticks so the probe BOTH satisfies
+    /// `guard_sparse_verify` (re-measuring real `row_ms`) AND amortizes `draft_ms` while feeding `calib`.
+    pub fn maybeProbePlainGain(
+        self: *GroupSchedState,
+        n: usize,
+        cap: usize,
+        max_rows_slot: []const usize,
+        prob_slices: []const []const f32,
+        final_rows: []usize,
+    ) bool {
+        if (n == 0 or n > max_rows) return false;
+        var total_rows: usize = 0;
+        for (final_rows[0..n]) |w| total_rows += w;
+        const avail = cap -| total_rows;
+        if (avail == 0) {
+            self.plain_gain_streak = 0;
+            return false;
+        }
+
+        var has_candidate = false;
+        for (0..n) |i| {
+            if (final_rows[i] == 0 or final_rows[i] >= max_rows_slot[i]) continue;
+            const next_j = final_rows[i] - 1;
+            if (next_j >= prob_slices[i].len) continue;
+            if (unitProbF32(prob_slices[i][next_j]) >= plain_gain_probe_min_prob) {
+                has_candidate = true;
+                break;
+            }
+        }
+        if (!has_candidate) {
+            self.plain_gain_streak = 0;
+            return false;
+        }
+        self.plain_gain_streak +|= 1;
+        if (self.plain_gain_streak < plain_gain_probe_interval) return false;
+        self.plain_gain_streak = 0;
+
+        const target_extra = @min(avail, @max(@as(usize, 2), (n * 3 + 3) / 4));
+        var surv: [max_rows]f64 = @splat(1.0);
+        for (0..n) |i| {
+            for (0..final_rows[i] -| 1) |j| {
+                const pj: f64 = if (j < prob_slices[i].len) unitProb(@floatCast(prob_slices[i][j])) else 0.0;
+                surv[i] *= pj;
+            }
+        }
+        var added: usize = 0;
+        while (added < target_extra) {
+            var best_i: ?usize = null;
+            var best_q: f64 = 0.0;
+            for (0..n) |k| {
+                const i = ((self.draft_rr % n) + k) % n;
+                if (final_rows[i] == 0 or final_rows[i] >= max_rows_slot[i]) continue;
+                const next_j = final_rows[i] - 1;
+                if (next_j >= prob_slices[i].len) continue;
+                const q = surv[i] * unitProb(@floatCast(prob_slices[i][next_j]));
+                if (q > best_q) {
+                    best_q = q;
+                    best_i = i;
+                }
+            }
+            const bi = best_i orelse break;
+            if (best_q < @as(f64, plain_gain_probe_min_prob)) break;
+            surv[bi] = best_q;
+            final_rows[bi] += 1;
+            added += 1;
+        }
+        if (added > 0) self.plain_gain_probed = true;
+        return added > 0;
     }
 
     /// When a new set of requests enters concurrency `n`, clears any stale `.plain` cooldown inherited from an
     /// earlier low-acceptance batch while keeping the calibrated `serial_ms` baseline.
     pub fn resetGateOnBatchChange(self: *GroupSchedState, n: usize, sig: u64) void {
         if (n == 0 or n > max_rows) return;
+        const was_plain = self.gates[n].mode == .plain;
         self.gates[n].resetOnBatchChange(sig);
+        if (was_plain and self.gates[n].mode != .plain) self.resetPlainGain();
+    }
+
+    /// True when `gates[n]` is in `.plain` cooldown past its 3-tick `episode_reprice` window (`3 * n` plain tokens),
+    /// so free copy-only probing may run without disrupting `.probe` or `.plain` ticks 1..3 repricing.
+    pub fn copyOnlyAllowedDuringPlain(self: *const GroupSchedState, n: usize) bool {
+        if (n == 0 or n > max_rows) return false;
+        return self.gates[n].mode == .plain and self.gates[n].plain_tokens >= 3 *| @as(u32, @intCast(n));
     }
 
     /// Feeds one verified grouped tick into `cost` and `gates[n]`. Skips both when `epoch_moved`, and guards
     /// `gates[n].observeRound` on `!any_forced`, `total_tokens > 0`, and finite non-negative timings with positive total
-    /// so zero-token or non-finite rounds never corrupt the gate.
+    /// so zero-token or non-finite rounds never corrupt the gate (`guard_sparse_verify` remains scoped to `cost.row_ms`).
     pub fn observeVerify(
         self: *GroupSchedState,
         n: usize,
@@ -584,18 +1110,75 @@ pub const GroupSchedState = struct {
         any_forced: bool,
         epoch_moved: bool,
     ) void {
+        self.observeVerifyWithLookup(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, false, epoch_moved);
+    }
+
+    /// Like `observeVerify`, with `lookup_only` distinguishing zero-draft context-copy ticks (`all_copy` or
+    /// `copy_only_gate`): updates `cost.row_ms` / `finish_ms` and advances gate clocks via `gates[n].observeLookup`
+    /// (so `.plain` cooldowns still count down to `.rounds` and `.rounds` `since_probe` advances) without distorting
+    /// DSpark's `EpisodeGate.ms` / `tokens` / `window` or `cost.draft_ms`.
+    pub fn observeVerifyWithLookup(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        epoch_moved: bool,
+    ) void {
+        const was_probe = self.plain_gain_probed;
+        self.plain_gain_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
+        const prev_row_ms = self.cost.row_ms;
+        const plain_ready = !self.cost.policy.require_measured_plain or self.cost.plain_ms[n] > 0;
         self.cost.observeVerify(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms);
+        if (!was_probe) {
+            self.plain_gain_streak = 0;
+            self.plain_gain_probe_lost = false;
+        } else if (self.cost.row_ms < prev_row_ms - 1e-6) {
+            self.plain_gain_probe_lost = false;
+        }
         if (!any_forced and total_tokens > 0) {
+            if (lookup_only) {
+                self.gates[n].observeLookup(total_tokens);
+                return;
+            }
             const round_ms = draft_ms + verify_only_ms + finish_overhead_ms;
             if (std.math.isFinite(draft_ms) and draft_ms >= 0 and
                 std.math.isFinite(verify_only_ms) and verify_only_ms >= 0 and
                 std.math.isFinite(finish_overhead_ms) and finish_overhead_ms >= 0 and
                 std.math.isFinite(round_ms) and round_ms > 0)
             {
-                self.gates[n].observeRound(round_ms, total_tokens);
+                const gate = &self.gates[n];
+                const lost = if (gate.serial_ms) |serial|
+                    spec_cost_gate.Profitability.msPerTokLoses(round_ms, @floatFromInt(total_tokens), serial, gate.cfg.margin)
+                else
+                    false;
+                gate.observeRound(round_ms, total_tokens);
+                if (gate.mode == .plain) {
+                    self.resetPlainGain();
+                } else if (was_probe) {
+                    if (lost and plain_ready and self.cost.row_ms >= prev_row_ms - 1e-6) {
+                        self.plain_gain_probe_lost = true;
+                    } else if (!lost or self.cost.row_ms < prev_row_ms - 1e-6) {
+                        self.plain_gain_probe_lost = false;
+                    }
+                }
             }
         }
+    }
+
+    /// Feeds a post-draft plain fallback from a zero-draft copy tick (`all_copy` in `.rounds`) into `cost`
+    /// and advances gate clocks via `observeLookup`, preserving `plain_gain_streak` so tick-8
+    /// `maybeProbePlainGain` can fire and recover from a transient `row_ms` spike.
+    pub fn observePlainLookup(self: *GroupSchedState, n: usize, ms: f64, epoch_moved: bool) void {
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
+        self.cost.observePlain(n, ms);
+        self.gates[n].observeLookup(@intCast(n));
     }
 
     /// Feeds one plain joined tick into `cost` and `gates[n]`: counts `n` emitted tokens via `observePlainBatch`
@@ -613,11 +1196,20 @@ pub const GroupSchedState = struct {
         const gate = &self.gates[n];
         if (round_draft_ms) |draft_ms| {
             gate.reprice_first = 0;
-            const round_ms = draft_ms + ms;
-            if (std.math.isFinite(draft_ms) and draft_ms >= 0 and std.math.isFinite(round_ms) and round_ms > 0) {
-                gate.observeRound(round_ms, @intCast(n));
+            // While waiting for `maybeProbePlainGain` to re-probe stale `row_ms` (or on a fresh `.plain`
+            // recovery `trial` before any probe has confirmed the slowdown), shield `EpisodeGate` from
+            // 0-draft `plain_gain` ticks so they cannot trip `.plain` or poison the trial EMA early.
+            const shield_probe = self.plain_gain_streak > 0 and
+                (!self.plain_gain_probe_lost or (gate.trial and gate.window == 0));
+            if (!shield_probe) {
+                const round_ms = draft_ms + ms;
+                if (std.math.isFinite(draft_ms) and draft_ms >= 0 and std.math.isFinite(round_ms) and round_ms > 0) {
+                    gate.observeRound(round_ms, @intCast(n));
+                    if (gate.mode == .plain) self.resetPlainGain();
+                }
             }
         } else {
+            self.resetPlainGain();
             const per_tok = ms / @as(f64, @floatFromInt(n));
             gate.observePlainBatch(per_tok, @intCast(n));
         }
@@ -630,16 +1222,20 @@ pub const GroupSchedState = struct {
         switch (obs) {
             .plain => |p| {
                 if (tick_ns == 0) return;
+                const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
+                if (p.lookup_plain) {
+                    self.observePlainLookup(p.n, ms_total, p.epoch_moved);
+                    return;
+                }
                 if (p.round_draft_ms) |d| {
                     if (!std.math.isFinite(d) or d < 0) return;
                 }
-                const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
                 const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
                 self.observePlain(p.n, plain_only_ms, p.round_draft_ms, p.epoch_moved);
             },
             .verify => |v| {
                 const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
-                self.observeVerify(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.epoch_moved);
+                self.observeVerifyWithLookup(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
             },
         }
     }
@@ -834,11 +1430,16 @@ test "group spec policy: GroupCost bounded-measured policy requires measured pla
     try std.testing.expectEqual(@as(u32, 1), cost.row_samples);
     try std.testing.expectApproxEqAbs(@as(f64, 0.75 * 2.5 + 0.25 * 5.0), cost.row_ms, 1e-9);
 
-    // Plain ticks gently drift row_ms back toward prior_row_ms (drift = 0.02).
+    // Plain ticks gently decay inflated row_ms back downward toward prior_row_ms (drift = 0.02).
     const high_row_ms = cost.row_ms;
     cost.observePlain(8, 50.0);
     try std.testing.expect(cost.row_ms < high_row_ms);
     try std.testing.expectApproxEqAbs(high_row_ms + 0.02 * (2.5 - high_row_ms), cost.row_ms, 1e-9);
+
+    // Plain ticks must NEVER inflate a fast measured row_ms upward toward a pessimistic prior_row_ms.
+    cost.row_ms = 1.4;
+    for (0..20) |_| cost.observePlain(8, 50.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.4), cost.row_ms, 1e-12);
 }
 
 test "group spec policy: GroupCost.observeVerify isolates finish_overhead_ms from row_ms while gate sees end-to-end latency" {
@@ -1149,4 +1750,1240 @@ test "group_spec_policy: TemplateList, pickPlannedTemplate, sortPermByDesired, a
     var slot_buf: [max_rows]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 2, 3, 4 }, joinedGroupProbeSlots(8, 16, &slot_buf));
     try t.expectEqual(@as(usize, 0), joinedGroupProbeSlots(3, 16, &slot_buf).len);
+}
+
+const cliff_test_policy: CostPolicy = .{
+    .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0, .cliff_rows = 16 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = 16 },
+    .plain_row_drift = 0.02,
+    .require_measured_plain = true,
+    .guard_sparse_verify = true,
+    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+};
+
+test "group spec policy: piecewise GroupCost prevents 8x 16-row cliff plain_gain death spiral" {
+    const t = std.testing;
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4); // t1 + up to 3 drafts/slot (8 * 4 = 32 = cap)
+    const p945 = [_]f32{ 0.945, 0.945, 0.945 };
+    const probs_hi: [8][]const f32 = @splat(&p945);
+
+    // 1. Live 8x trace: plain_ms[8] = 38ms, narrow slope = 1.8 ms/row (<= 16),
+    //    wide cliff = +20ms + 1.35 ms/row (M=24 -> 79.6ms, M=32 -> 90.4ms).
+    {
+        var cost = GroupCost.forLoad(cliff_test_policy, true);
+        cost.observePlain(8, 38.0);
+
+        // Even an immediate worst-case cliff-edge sample (M=17, 79.6ms -> 4.62 ms/row average!) must NOT
+        // spike narrow row_ms or wide_row_ms above the prior; the step jump is absorbed into cliff_ms.
+        cost.observeVerify(8, 17, 79.6, 1.0, 4.4);
+        try t.expect(cost.row_ms <= 3.8 + 1e-9);
+        try t.expect(cost.wide_row_ms <= 3.8 + 1e-9);
+        try t.expect(cost.cliff_ms > 0.0);
+
+        // Simulate 40 live 8x ticks: zero plain_gain collapse and converges to full 32 rows.
+        var out: [8]usize = undefined;
+        var last_total: usize = 0;
+        for (0..40) |_| {
+            allocateGroupWidthsPiecewise(&cost, 8, 32, &mins, &maxs, &probs_hi, &out);
+            var total: usize = 0;
+            for (out) |w| {
+                try t.expect(w >= 2); // never collapses to plain_gain
+                total += w;
+            }
+            const extra: f64 = @floatFromInt(total - 8);
+            const sim_verify_ms: f64 = if (total <= 16)
+                38.0 + 1.8 * extra
+            else
+                38.0 + 20.0 + 1.35 * extra;
+            cost.observeVerify(8, total, sim_verify_ms, 1.0, 4.4);
+            last_total = total;
+        }
+        try t.expectEqual(@as(usize, 32), last_total);
+        try t.expect(cost.wide_row_ms < 2.8);
+        try t.expectApproxEqAbs(@as(f64, 90.4), cost.expectedMs(8, 32), 4.0);
+    }
+
+    // 2. Deeper-trunk 1.6x trace: plain_ms[8] = 60ms, M=17 cliff jump = 127ms (7.44 ms/row avg!),
+    //    M=24 = 125.6ms, M=32 = 142.4ms, acceptance = 88%. Must not trigger plain_gain death spiral.
+    {
+        var cost = GroupCost.forLoad(cliff_test_policy, true);
+        cost.observePlain(8, 60.0);
+        cost.observeVerify(8, 16, 82.4, 1.0, 4.4); // narrow: 2.8 ms/row
+        cost.observeVerify(8, 17, 127.0, 1.0, 4.4); // worst-case cliff edge
+
+        const p88 = [_]f32{ 0.88, 0.88, 0.88 };
+        const probs88: [8][]const f32 = @splat(&p88);
+        var out: [8]usize = undefined;
+        for (0..30) |_| {
+            allocateGroupWidthsPiecewise(&cost, 8, 32, &mins, &maxs, &probs88, &out);
+            var total: usize = 0;
+            for (out) |w| {
+                try t.expect(w >= 2);
+                total += w;
+            }
+            const extra: f64 = @floatFromInt(total - 8);
+            const sim_ms: f64 = if (total <= 16) 60.0 + 2.8 * extra else 60.0 + 32.0 + 2.1 * extra;
+            cost.observeVerify(8, total, sim_ms, 1.0, 4.4);
+        }
+    }
+
+    // 3. Low-acceptance regime (65%): piecewise allocator stays cleanly at M=16 rather than paying a +22ms cliff.
+    {
+        var cost = GroupCost.forLoad(cliff_test_policy, true);
+        cost.observePlain(8, 38.0);
+        cost.row_ms = 1.8;
+        cost.row_samples = 10;
+        cost.wide_row_ms = 1.4;
+        cost.cliff_ms = 22.0;
+        cost.wide_samples = 10;
+
+        const p65 = [_]f32{ 0.65, 0.65, 0.65 };
+        const probs65: [8][]const f32 = @splat(&p65);
+        var out: [8]usize = undefined;
+        allocateGroupWidthsPiecewise(&cost, 8, 32, &mins, &maxs, &probs65, &out);
+        try t.expectEqual([8]usize{ 2, 2, 2, 2, 2, 2, 2, 2 }, out);
+    }
+
+    // 4. Forced min_rows exceeding cliff_rows (e.g. diag .rows(4) -> 32 rows) stays in wide regime without clamping to 16.
+    {
+        var cost = GroupCost.forLoad(cliff_test_policy, true);
+        cost.observePlain(8, 38.0);
+        cost.row_ms = 1.8;
+        cost.wide_row_ms = 1.4;
+        cost.cliff_ms = 30.0;
+        const forced_mins: [8]usize = @splat(4);
+        var out: [8]usize = undefined;
+        allocateGroupWidthsPiecewise(&cost, 8, 32, &forced_mins, &maxs, &probs_hi, &out);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out);
+    }
+
+    // 5. Cliff removal (eliminating the 16-row step) + plain drift decay cliff_ms cleanly toward 0.
+    {
+        var cost = GroupCost.forLoad(cliff_test_policy, true);
+        cost.observePlain(8, 38.0);
+        cost.cliff_ms = 24.0;
+        cost.wide_row_ms = 2.0;
+        cost.wide_samples = 8;
+
+        const cliff_before_plain = cost.cliff_ms;
+        cost.observePlain(8, 38.0);
+        try t.expect(cost.cliff_ms < cliff_before_plain);
+
+        // Once wide M=24 drops to 56ms (1.125 ms/row, no cliff), cliff_ms decays toward 0 and wide_row_ms -> 1.125.
+        for (0..40) |_| {
+            cost.observeVerify(8, 24, 56.0, 0.5, 4.4);
+        }
+        try t.expect(cost.cliff_ms < 4.0);
+        try t.expect(cost.wide_row_ms < 1.35);
+    }
+}
+
+test "group spec policy: maybeProbePlainGain breaks calibration starvation without probing low-confidence prose" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(cliff_test_policy, true);
+    gs.cost.observePlain(8, 38.0);
+
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(4);
+
+    // 1. Low-confidence prose (< plain_gain_probe_min_prob) never probes and resets streak.
+    {
+        const prose = [_]f32{ 0.20, 0.15, 0.10 };
+        const probs: [8][]const f32 = @splat(&prose);
+        var final_rows: [8]usize = @splat(1);
+        for (0..40) |_| {
+            try t.expect(!gs.maybeProbePlainGain(8, 32, &maxs, &probs, &final_rows));
+            try t.expectEqual(@as(u32, 0), gs.plain_gain_streak);
+        }
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, final_rows);
+    }
+
+    // 2. Ineligible slots (max_rows_slot == 1) never probe.
+    {
+        const raw_p = [_]f32{ 0.72, 0.72, 0.72 };
+        const probs: [8][]const f32 = @splat(&raw_p);
+        const inelig: [8]usize = @splat(1);
+        var final_rows: [8]usize = @splat(1);
+        for (0..32) |_| {
+            try t.expect(!gs.maybeProbePlainGain(8, 32, &inelig, &probs, &final_rows));
+        }
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, final_rows);
+    }
+
+    // 3. Underconfident raw logits (sigmoid=0.72 vs cutoff 0.80 at row_ms=3.8, plain_ms=38.0) with true 94.5%
+    //    acceptance: periodic dense probes promote target_extra = max(2, (8*3+3)/4) = 6 slots (total = 14 <= 16),
+    //    both feeding gs.calib across all 6 probed slots AND satisfying guard_sparse_verify so row_ms can be
+    //    re-measured when real row_ms is lower, until full 8-slot speculation resumes automatically.
+    const raw_p: f32 = 0.72;
+    var probes: usize = 0;
+    var resumed = false;
+    for (0..300) |_| {
+        const cal_p = gs.calib.probability(raw_p);
+        const slot_p = [_]f32{ cal_p, cal_p, cal_p };
+        const probs: [8][]const f32 = @splat(&slot_p);
+        var out: [8]usize = undefined;
+        allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs, &out);
+        var any_verify = false;
+        for (out) |w| if (w >= 2) {
+            any_verify = true;
+            break;
+        };
+        if (any_verify) {
+            resumed = true;
+            break;
+        }
+        if (gs.maybeProbePlainGain(8, 32, &maxs, &probs, &out)) {
+            probes += 1;
+            // Dense probe promotes 6 slots to 2 rows (total = 14, extra = 6 == minDenseExtraRows(8)).
+            var total: usize = 0;
+            for (out) |w| total += w;
+            try t.expectEqual(@as(usize, 14), total);
+            // At real 3.8 ms/row, verify_only_ms = 38 + 6 * 3.8 = 60.8 ms keeps row_ms calibrated.
+            gs.cost.observeVerify(8, total, 38.0 + 6.0 * 3.8, 1.0, 4.4);
+            try t.expectApproxEqAbs(@as(f64, 3.8), gs.cost.row_ms, 1e-9);
+            // Accepted probes across all 6 promoted slots update shared calibration.
+            for (out) |w| if (w >= 2) gs.calib.observeRound(&.{raw_p}, 1, 1);
+        }
+    }
+    try t.expect(probes >= 1);
+    try t.expect(resumed);
+    try t.expect(gs.calib.probability(raw_p) > 0.80);
+
+    // 4. When only 1 slot is eligible during a plain_gain streak, maybeProbePlainGain promotes only that 1 slot
+    //    (extra_rows = 1): guard_sparse_verify still protects cost.row_ms from 1/extra_rows noise, while gates[4]
+    //    observes the round's true end-to-end ms/tok (so steady-state losing sparse batches still trip plain_gate).
+    {
+        var gs_sparse: GroupSchedState = .{};
+        gs_sparse.ensure(cliff_test_policy, false);
+        gs_sparse.draft_rr = std.math.maxInt(usize); // exercise wrapping tie-breaker near maxInt(usize)
+        gs_sparse.cost.observePlain(4, 55.0);
+        gs_sparse.gates[4].serial_ms = 13.75;
+        const row_before = gs_sparse.cost.row_ms;
+
+        const maxs_one = [4]usize{ 2, 1, 1, 1 };
+        const p_one = [_]f32{0.60};
+        const p_empty = [_]f32{};
+        const probs_one = [4][]const f32{ &p_one, &p_empty, &p_empty, &p_empty };
+        var probed = false;
+        for (0..GroupSchedState.plain_gain_probe_interval) |_| {
+            var out4: [4]usize = @splat(1);
+            if (gs_sparse.maybeProbePlainGain(4, 16, &maxs_one, &probs_one, &out4)) {
+                try t.expectEqual([4]usize{ 2, 1, 1, 1 }, out4);
+                gs_sparse.observeVerify(4, 5, 5.0, 90.0, 2.0, 4, false, false);
+                probed = true;
+            }
+        }
+        try t.expect(probed);
+        try t.expectApproxEqAbs(row_before, gs_sparse.cost.row_ms, 1e-12);
+        try t.expectEqual(@as(u32, 1), gs_sparse.gates[4].window);
+        try t.expectEqual(@TypeOf(gs_sparse.gates[4].mode).rounds, gs_sparse.gates[4].mode);
+    }
+}
+
+test "group spec policy: plain_row_drift never inflates fast slopes, sparse verify protects row_ms while gate catches unprofitable sparse batches, and dense probe recovers row_ms" {
+    const t = std.testing;
+
+    // 1. Streamed piecewise cost with fast measured slopes (< prior_row_ms): plain ticks decay cliff_ms only,
+    //    never inflating row_ms or wide_row_ms upward toward prior_row_ms.
+    {
+        var cost = GroupCost.forLoad(cliff_test_policy, false);
+        cost.observePlain(4, 55.0);
+        cost.row_ms = 3.8;
+        cost.wide_row_ms = 3.4;
+        cost.cliff_ms = 18.0;
+        for (0..50) |_| cost.observePlain(4, 55.0);
+        try t.expectApproxEqAbs(@as(f64, 3.8), cost.row_ms, 1e-12);
+        try t.expectApproxEqAbs(@as(f64, 3.4), cost.wide_row_ms, 1e-12);
+        try t.expect(cost.cliff_ms < 7.0);
+    }
+
+    // 2. Sparse verify rounds skip cost.row_ms fitting under guard_sparse_verify, yet gates[n] observes true
+    //    realized ms/tok and trips .plain on unprofitable steady-state sparse batches across c=4 and c=8.
+    {
+        // 2a. Streamed c=4 {2,2,1,1} (extra=2 < minDenseExtraRows(4)=3) losing 20.6%: 94.5ms / 5 tok = 18.9 vs 15.0 ms/tok.
+        var gs4_stream: GroupSchedState = .{};
+        gs4_stream.ensure(cliff_test_policy, false);
+        gs4_stream.cost.observePlain(4, 60.0);
+        gs4_stream.cost.row_ms = 5.0;
+        gs4_stream.gates[4].serial_ms = 15.0;
+        for (0..16) |_| {
+            gs4_stream.observeVerify(4, 6, 5.0, 88.0, 1.5, 5, false, false);
+        }
+        try t.expectEqual(@as(u32, 0), gs4_stream.cost.row_samples);
+        try t.expectApproxEqAbs(@as(f64, 5.0), gs4_stream.cost.row_ms, 1e-12);
+        try t.expectEqual(@TypeOf(gs4_stream.gates[4].mode).plain, gs4_stream.gates[4].mode);
+
+        // 2b. Resident c=4 {2,1,1,1} (extra=1) losing 12%: 40ms / 4.4 tok (4 or 5 tokens) vs 8.0 ms/tok.
+        var gs4_res: GroupSchedState = .{};
+        gs4_res.ensure(fast_test_policy, true);
+        gs4_res.gates[4].serial_ms = 8.0;
+        for (0..16) |step| {
+            const toks: u32 = if (step % 5 < 2) 5 else 4; // avg 4.4 tok/round -> 9.09 ms/tok > 8.4 ms/tok
+            gs4_res.observeVerify(4, 5, 4.5, 34.0, 1.5, toks, false, false);
+        }
+        try t.expectEqual(@TypeOf(gs4_res.gates[4].mode).plain, gs4_res.gates[4].mode);
+
+        // 2c. Mixed c=8 5-slot sparse batch (extra=5 < minDenseExtraRows(8)=6) losing throughput still trips gates[8].
+        var gs8: GroupSchedState = .{};
+        gs8.ensure(cliff_test_policy, true);
+        gs8.cost.observePlain(8, 48.0);
+        gs8.gates[8].serial_ms = 6.0;
+        for (0..16) |_| {
+            gs8.observeVerify(8, 13, 4.5, 68.0, 1.5, 10, false, false); // 7.4 ms/tok > 6.3 ms/tok
+        }
+        try t.expectEqual(@as(u32, 0), gs8.cost.row_samples);
+        try t.expectEqual(@TypeOf(gs8.gates[8].mode).plain, gs8.gates[8].mode);
+    }
+
+    // 3. Poisoned row_ms = 14.0 on streamed c=4 (plain_ms = 55ms, real row_ms = 4ms, 92% acceptance):
+    //    dense maybeProbePlainGain promotes 3 extra rows (total = 7, satisfying guard_sparse_verify),
+    //    re-measuring row_ms downward and escaping plain_gain without tripping gates[4] into .plain.
+    {
+        var gs: GroupSchedState = .{};
+        gs.ensure(cliff_test_policy, false);
+        gs.cost.observePlain(4, 55.0);
+        gs.gates[4].serial_ms = 13.75;
+        const p92 = [_]f32{ 0.92, 0.92, 0.92 };
+        const probs: [4][]const f32 = @splat(&p92);
+        const mins: [4]usize = @splat(1);
+        const maxs: [4]usize = @splat(4);
+
+        var recovered = false;
+        for (0..40) |_| {
+            var out: [4]usize = @splat(1);
+            allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins, &maxs, &probs, &out);
+            var extra: usize = 0;
+            for (out) |w| extra += w -| 1;
+            if (extra > 0) {
+                recovered = true;
+                break;
+            }
+            if (gs.maybeProbePlainGain(4, 16, &maxs, &probs, &out)) {
+                var total: usize = 0;
+                for (out) |w| total += w;
+                try t.expectEqual(@as(usize, 7), total);
+                gs.observeVerify(4, total, 5.0, 55.0 + 3.0 * 4.0, 1.5, 7, false, false);
+                try t.expect(gs.cost.row_ms < 14.0);
+            } else {
+                gs.observePlain(4, 55.0, 5.0, false);
+            }
+            try t.expect(gs.gates[4].mode != .plain);
+        }
+        try t.expect(recovered);
+        try t.expect(gs.gates[4].mode != .plain);
+    }
+}
+
+test "group spec policy: fair-cap verify allocation eliminates plain_cap at n=6..8, cap=32 while pruning <40% slots" {
+    const t = std.testing;
+    const hi96 = [_]f32{ 0.96, 0.96, 0.96, 0.96, 0.96 };
+    const hi92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
+    const med78 = [_]f32{ 0.78, 0.75, 0.72, 0.70, 0.68 };
+    const low35 = [_]f32{ 0.35, 0.30, 0.25, 0.20, 0.15 };
+
+    // 1. n=8, cap=32, max_rows=6 (sum requested = 48 > 32): 92-96% slots trim fairly to 8x4=32 (d=3/slot), 0 plain_cap.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &hi92, &hi92, &hi92, &hi92 };
+        var out: [8]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out);
+        for (0..8) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+    }
+
+    // 2. n=8, cap=32 with 7 very high (96%, q5=0.815) + 1 medium-good (78%) slot:
+    //    without fair first pass, slots 0..6 grab rows=5..6 and force slot 7 into plain_cap (rows=1).
+    //    With fair pass, slot 7 keeps rows >= 2 and cap_blocked_first_draft is false for all 8 slots.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &hi96, &hi96, &hi96, &med78 };
+        var out: [8]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        var sum: usize = 0;
+        for (out, 0..) |w, i| {
+            try t.expect(w >= 2);
+            try t.expect(!census.cap_blocked_first_draft[i]);
+            sum += w;
+        }
+        try t.expectEqual(@as(usize, 32), sum);
+    }
+
+    // 3. n=7, cap=32 at 92-96%: all 7 get >= 4 rows, top 4 spill to 5 (4x5 + 3x4 = 32), 0 plain_cap.
+    {
+        const mins: [7]usize = @splat(1);
+        const maxs: [7]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &hi92, &hi92, &hi92 };
+        var out: [7]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(7, 32, 60.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        try t.expectEqual([7]usize{ 5, 5, 5, 5, 4, 4, 4 }, out);
+        for (0..7) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+    }
+
+    // 4. n=6, cap=32 at 92-96%: all 6 get >= 5 rows, top 2 spill to 6 (2x6 + 4x5 = 32), 0 plain_cap.
+    {
+        const mins: [6]usize = @splat(1);
+        const maxs: [6]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi92, &hi92, &hi92, &hi92 };
+        var out: [6]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(6, 32, 56.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        try t.expectEqual([6]usize{ 6, 6, 5, 5, 5, 5 }, out);
+        for (0..6) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+    }
+
+    // 5. Genuinely low-acceptance (<40%) slots are still pruned to 1 row:
+    //    mixed batch lets high slots spill all the way to rows=6 in Pass 2 while low slots stay 1.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs_mixed = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &low35, &low35, &low35, &low35 };
+        var out: [8]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 3.0, &mins, &maxs, &probs_mixed, &out, &census);
+        try t.expectEqual([8]usize{ 6, 6, 6, 6, 1, 1, 1, 1 }, out);
+        for (4..8) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+
+        // All-low batch (<40%) prunes every slot to 1 row.
+        const probs_low: [8][]const f32 = @splat(&low35);
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 3.4, &mins, &maxs, &probs_low, &out, &census);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
+    }
+}
+
+test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and cliff_rows resists flat-curve noise" {
+    const t = std.testing;
+
+    // 1. Cross-concurrency plainAt extrapolation prevents cold-prior over-pruning on deeper trunks (e.g. Loop3 64L):
+    //    only plain_ms[7] is measured (60.15ms); n=6 and n=8 extrapolate cleanly instead of falling back to 24 + 2*n.
+    const flat_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    var cost = GroupCost.forLoad(flat_policy, true);
+    try t.expectEqual(@as(usize, 0), cost.cliff_rows);
+    try t.expectEqual(@as(usize, 16), GroupCost.forLoad(flat_policy, false).cliff_rows);
+    cost.observePlain(7, 60.15);
+    // Train row_ms on n=7 flat Loop3 curve (36 + 3.45 * total_rows).
+    for (0..20) |_| {
+        cost.observeVerify(7, 32, 36.0 + 32.0 * 3.45, 0.5, 4.9);
+    }
+    try t.expectApproxEqAbs(@as(f64, 3.45), cost.row_ms, 0.25);
+    try t.expectApproxEqAbs(@as(f64, 60.15 + cost.row_ms), cost.plainAt(8), 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 60.15 - cost.row_ms), cost.plainAt(6), 1e-6);
+    try t.expect(cost.plainAt(8) > 62.0 and cost.plainAt(6) > 55.0);
+
+    // 1b. plainAt(n) stays strictly positive and monotonic when plain_ms[k] < base_ms (e.g. TP2/TP4)
+    //     and under extreme downward extrapolation with large row_ms.
+    {
+        var fast_tp = GroupCost.forLoad(flat_policy, true);
+        fast_tp.observePlain(4, 16.0); // < base_ms (24.0)
+        fast_tp.row_ms = 1.0;
+        try t.expectApproxEqAbs(@as(f64, 15.0), fast_tp.plainAt(3), 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 16.0), fast_tp.plainAt(4), 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 17.0), fast_tp.plainAt(5), 1e-9);
+        try t.expect(fast_tp.plainAt(2) < fast_tp.plainAt(3));
+        try t.expect(fast_tp.plainAt(3) < fast_tp.plainAt(4));
+        try t.expect(fast_tp.plainAt(4) < fast_tp.plainAt(5));
+
+        // Extreme n < k with large row_ms (est = 40 - 6*8 = -8) floors cleanly at proportional = 40 * (2/8) = 10.
+        var steep = GroupCost.forLoad(flat_policy, true);
+        steep.observePlain(8, 40.0);
+        steep.row_ms = 8.0;
+        try t.expectApproxEqAbs(@as(f64, 10.0), steep.plainAt(2), 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 5.0), steep.plainAt(1), 1e-9);
+        try t.expect(steep.plainAt(1) < steep.plainAt(2) and steep.plainAt(2) < steep.plainAt(8));
+    }
+
+    // Sustained n=6, 7, 8 ticks at 92-96% acceptance sustain full 32-row allocation with 0 plain_gain and 0 plain_cap.
+    const p93 = [_]f32{ 0.93, 0.93, 0.93, 0.93, 0.93 };
+    const probs8: [8][]const f32 = @splat(&p93);
+    const mins8: [8]usize = @splat(1);
+    const maxs8: [8]usize = @splat(6);
+    for ([_]usize{ 6, 7, 8 }) |n| {
+        var out: [8]usize = @splat(0);
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(n, 32, cost.plainAt(n), cost.row_ms, mins8[0..n], maxs8[0..n], probs8[0..n], out[0..n], &census);
+        var sum: usize = 0;
+        for (0..n) |i| {
+            try t.expect(out[i] >= 4); // sustained d>=3 without plain_gain oscillation
+            try t.expect(!census.cap_blocked_first_draft[i]);
+            sum += out[i];
+        }
+        try t.expectEqual(@as(usize, 32), sum);
+    }
+
+    // 2. Even when cliff_rows = 16 is enabled, a flat 17..32 curve with zero-mean +/-6ms jitter does not
+    //    accumulate a phantom cliff or trap piecewise allocation in narrow_rows (cap=16) -- both for
+    //    varying total_rows and for constant total_rows = 32 (where |diff_extra| == 0 every tick).
+    {
+        var noisy = GroupCost.forLoad(cliff_test_policy, true);
+        noisy.observePlain(8, 64.0);
+        noisy.observeVerify(8, 16, 64.0 + 8.0 * 2.6, 0.5, 4.9);
+        const jitter = [_]f64{ 6.0, -6.0, 5.0, -5.0, 4.0, -4.0, 6.0, -6.0 };
+        const totals = [_]usize{ 24, 28, 32, 24, 30, 26, 32, 24 };
+        for (0..40) |step| {
+            const tot = totals[step % totals.len];
+            const j = jitter[step % jitter.len];
+            noisy.observeVerify(8, tot, 64.0 + @as(f64, @floatFromInt(tot - 8)) * 2.6 + j, 0.5, 4.9);
+        }
+        try t.expect(noisy.cliff_ms < 4.0);
+        var out_pw: [8]usize = undefined;
+        allocateGroupWidthsPiecewise(&noisy, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
+    }
+    {
+        var const_m = GroupCost.forLoad(cliff_test_policy, true);
+        const_m.observePlain(8, 64.0);
+        for (0..10) |_| const_m.observeVerify(8, 16, 64.0 + 8.0 * 2.6, 0.5, 4.9);
+        // Constant total_rows = 32 with alternating +/-6ms jitter starting positive (would previously latch
+        // cliff_ms > 1e-6 and lock wide_row_ms into one-sided downward drift).
+        const jitter = [_]f64{ 6.0, -6.0, 5.0, -5.0, 4.0, -4.0, 6.0, -6.0 };
+        for (0..500) |step| {
+            const j = jitter[step % jitter.len];
+            const_m.observeVerify(8, 32, 64.0 + 24.0 * 2.6 + j, 0.5, 4.9);
+        }
+        try t.expect(const_m.wide_row_ms > 2.45 and const_m.wide_row_ms < 2.75);
+        try t.expect(const_m.cliff_ms < 2.5);
+        var out_pw: [8]usize = undefined;
+        allocateGroupWidthsPiecewise(&const_m, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
+    }
+}
+
+test "group spec policy: CostPolicy.default streamed row_ms avoids cold-start c=4 plain_gain lockout" {
+    const t = std.testing;
+    const resident = GroupCost.forLoad(CostPolicy.default, true);
+    try t.expectApproxEqAbs(@as(f64, 12.5), resident.base_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 3.8), resident.row_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 4.0), resident.draft_ms, 1e-9);
+
+    var streamed = GroupCost.forLoad(CostPolicy.default, false);
+    try t.expectApproxEqAbs(@as(f64, 35.0), streamed.base_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 5.0), streamed.row_ms, 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 5.0), streamed.draft_ms, 1e-9);
+
+    // Partial-resident streamed c=4 (plain_ms[4] = 55ms): old row_ms=14.0 gave q_min = 56/55 > 1.0 (total
+    // plain_gain lockout even at 99% acceptance); row_ms=5.0 gives q_min = 20/55 ≈ 0.364, admitting
+    // high-hit drafts while still pruning <35% slots to 1 row.
+    streamed.observePlain(4, 55.0);
+    const hi = [_]f32{ 0.90, 0.88, 0.86 };
+    const lo = [_]f32{ 0.30, 0.25, 0.20 };
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    var out4: [4]usize = undefined;
+
+    const probs_hi: [4][]const f32 = @splat(&hi);
+    allocateGroupWidths(4, 16, streamed.plainAt(4), streamed.row_ms, &mins4, &maxs4, &probs_hi, &out4);
+    for (out4) |w| try t.expect(w >= 2);
+
+    const probs_lo: [4][]const f32 = @splat(&lo);
+    allocateGroupWidths(4, 16, streamed.plainAt(4), streamed.row_ms, &mins4, &maxs4, &probs_lo, &out4);
+    try t.expectEqual([4]usize{ 1, 1, 1, 1 }, out4);
+}
+
+test "group spec policy: plain_gain ticks with prior strike/window do not lock streamed c=4 to .plain before tick-8 probe" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    const p95 = [_]f32{ 0.95, 0.95, 0.95 };
+    const probs95: [4][]const f32 = @splat(&p95);
+
+    var gs: GroupSchedState = .{};
+    gs.ensure(policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.gates[4].serial_ms = 55.0 / 4.0;
+    gs.gates[4].strike = true;
+    gs.gates[4].window = 2;
+    gs.cost.row_ms = 14.0;
+
+    for (0..12) |_| {
+        try t.expect(gs.gates[4].next() != .plain);
+        var out4: [4]usize = @splat(1);
+        allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4, &probs95, &out4);
+        var any_v = false;
+        for (out4) |w| if (w >= 2) {
+            any_v = true;
+            break;
+        };
+        if (!any_v) {
+            if (!gs.maybeProbePlainGain(4, 16, &maxs4, &probs95, &out4)) {
+                gs.observePlain(4, 55.0, 5.0, false);
+                continue;
+            }
+        }
+        var total_rows: usize = 0;
+        for (out4) |w| total_rows += w;
+        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, 7, false, false);
+    }
+    try t.expect(gs.cost.row_ms < 8.0);
+}
+
+test "group spec policy: 7 plain_gain ticks do not poison trial window so profitable tick-8 probe avoids doubling retrial" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    // p70 keeps plain_gain pruned for all 7 ticks (0..6) even as plain_row_drift decays 14.0 -> ~10.65,
+    // advancing EpisodeGate.window from 0 -> 7 with losing 0-draft ticks before tick 8's probe fires.
+    const p70 = [_]f32{ 0.70, 0.68, 0.65 };
+    const probs70: [4][]const f32 = @splat(&p70);
+
+    var gs: GroupSchedState = .{};
+    gs.ensure(policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.gates[4].serial_ms = 55.0 / 4.0;
+    gs.gates[4].trial = true;
+    gs.gates[4].retrial = 64;
+    gs.cost.row_ms = 14.0;
+    for (0..16) |_| gs.cost.observePlain(4, 55.0);
+
+    for (0..8) |_| {
+        try t.expectEqual(spec_cost_gate.Action.round, gs.gates[4].next());
+        var out4: [4]usize = @splat(1);
+        allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4, &probs70, &out4);
+        var any_v = false;
+        for (out4) |w| if (w >= 2) {
+            any_v = true;
+            break;
+        };
+        if (!any_v) {
+            if (!gs.maybeProbePlainGain(4, 16, &maxs4, &probs70, &out4)) {
+                gs.observePlain(4, 55.0, 5.0, false);
+                continue;
+            }
+        }
+        var total_rows: usize = 0;
+        for (out4) |w| total_rows += w;
+        // Tick 8 probes total_rows=7; 2/3 drafts accepted => 6 tokens in 74ms (12.33 ms/tok < 13.75 serial).
+        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 2.0, 6, false, false);
+    }
+    try t.expect(gs.gates[4].mode != .plain);
+    try t.expectEqual(@as(u32, 64), gs.gates[4].retrial);
+}
+
+test "group spec policy: GroupCost.observeVerify adapts wide_row_ms upward on flat 7.5 ms/row curve without cliff inflation" {
+    const t = std.testing;
+    const streamed_cliff_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    const mins8: [8]usize = @splat(1);
+    const maxs8: [8]usize = @splat(4);
+    const p90 = [_]f32{ 0.90, 0.90, 0.90 };
+    const probs8: [8][]const f32 = @splat(&p90);
+
+    var cost = GroupCost.forLoad(streamed_cliff_policy, false);
+    cost.observePlain(8, 60.0);
+    for (0..50) |_| {
+        cost.observeVerify(8, 32, 60.0 + 24.0 * 7.5, 1.0, 5.0);
+    }
+    try t.expect(cost.wide_row_ms > 6.5);
+    try t.expect(cost.cliff_ms < 10.0);
+    try t.expectApproxEqAbs(@as(f64, 60.0 + 24.0 * 7.5), cost.expectedMs(8, 32), 5.0);
+
+    // At realistic streamed plain_ms[8]=110.0 where 8x4 @ 7.5 ms/row beats narrow 8x2, piecewise
+    // allocation must sustain full 8x4 = 32 instead of hallucinating a +60ms cliff and collapsing to 8x2.
+    var cost_wide = GroupCost.forLoad(streamed_cliff_policy, false);
+    cost_wide.observePlain(8, 110.0);
+    for (0..50) |_| {
+        cost_wide.observeVerify(8, 32, 110.0 + 24.0 * 7.5, 1.0, 5.0);
+    }
+    try t.expect(cost_wide.wide_row_ms > 6.5);
+    try t.expect(cost_wide.cliff_ms < 10.0);
+    var out_pw: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&cost_wide, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+    var sum: usize = 0;
+    for (out_pw) |w| sum += w;
+    try t.expectEqual(@as(usize, 32), sum);
+}
+
+test "group spec policy: GroupCost.observeVerify adapts wide_row_ms upward on slow 14.0 ms/row SSD-bound wide batches" {
+    const t = std.testing;
+    const streamed_cliff_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    var slow = GroupCost.forLoad(streamed_cliff_policy, false);
+    slow.observePlain(8, 60.0);
+    for (0..50) |_| {
+        slow.observeVerify(8, 24, 60.0 + 16.0 * 14.0, 1.0, 5.0);
+    }
+    try t.expect(slow.wide_row_ms > 10.0);
+    try t.expect(slow.cliff_ms < 10.0);
+
+    // Genuine slow SSD contention also adapts wide_row_ms upward even after narrow row_samples > 0
+    // (or prior pair_slope), while a real +30 ms cliff learned via pair_slope stays decomposed.
+    var shifted = GroupCost.forLoad(streamed_cliff_policy, false);
+    shifted.observePlain(8, 60.0);
+    shifted.observeVerify(8, 16, 60.0 + 8.0 * 5.0, 1.0, 5.0); // row_samples = 1, row_ms = 5.0
+    for (0..50) |_| {
+        shifted.observeVerify(8, 32, 60.0 + 24.0 * 14.0, 1.0, 5.0);
+    }
+    try t.expect(shifted.wide_row_ms > 10.0);
+    try t.expect(shifted.cliff_ms < 10.0);
+
+    var real_cliff = GroupCost.forLoad(cliff_test_policy, true);
+    real_cliff.observePlain(8, 38.0);
+    for (0..4) |_| {
+        real_cliff.observeVerify(8, 24, 38.0 + 30.0 + 16.0 * 2.0, 1.0, 4.4);
+        real_cliff.observeVerify(8, 32, 38.0 + 30.0 + 24.0 * 2.0, 1.0, 4.4); // pair_slope = 2.0
+    }
+    for (0..30) |_| {
+        real_cliff.observeVerify(8, 32, 38.0 + 30.0 + 24.0 * 2.0, 1.0, 4.4);
+    }
+    try t.expect(real_cliff.wide_row_ms < 2.8);
+    try t.expect(real_cliff.cliff_ms > 12.0);
+}
+
+test "group spec policy: plain_gain shields transient spikes and trials while genuine slow probes still trip .plain" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    const p45 = [_]f32{ 0.45, 0.40, 0.35 };
+    const probs45: [4][]const f32 = @splat(&p45);
+
+    var gs: GroupSchedState = .{};
+    gs.ensure(policy, false);
+    gs.cost.observePlain(4, 60.0);
+    gs.gates[4].serial_ms = 15.0;
+    gs.cost.row_ms = 14.0;
+
+    // Sustained 14 ms/row SSD-bound load at 45% acceptance (>= 0.35 probe floor): tick-8 probe loses
+    // without lowering row_ms, so subsequent plain_gain ticks trip .plain; once .plain finishes,
+    // the recovery trial shields ticks 0..6 until the trial's tick-8 probe runs.
+    var saw_plain = false;
+    var saw_trial = false;
+    var tick: usize = 0;
+    while (tick < 60) : (tick += 1) {
+        if (gs.gates[4].next() == .plain) {
+            saw_plain = true;
+            gs.observePlain(4, 60.0, null, false);
+            continue;
+        }
+        if (gs.gates[4].trial) {
+            saw_trial = true;
+            // Verify ticks 0..6 of the trial remain shielded (window stays 0 until tick-8 probe).
+            for (0..GroupSchedState.plain_gain_probe_interval - 1) |_| {
+                try t.expectEqual(spec_cost_gate.Action.round, gs.gates[4].next());
+                var out_t: [4]usize = @splat(1);
+                allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4, &probs45, &out_t);
+                try t.expect(!gs.maybeProbePlainGain(4, 16, &maxs4, &probs45, &out_t));
+                gs.observePlain(4, 60.0, 5.0, false);
+                try t.expectEqual(@as(u32, 0), gs.gates[4].window);
+            }
+            break;
+        }
+        var out4: [4]usize = @splat(1);
+        allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4, &probs45, &out4);
+        var any_v = false;
+        for (out4) |w| if (w >= 2) {
+            any_v = true;
+            break;
+        };
+        if (!any_v) {
+            if (!gs.maybeProbePlainGain(4, 16, &maxs4, &probs45, &out4)) {
+                gs.observePlain(4, 60.0, 5.0, false);
+                continue;
+            }
+        }
+        var total_rows: usize = 0;
+        for (out4) |w| total_rows += w;
+        gs.observeVerify(4, total_rows, 5.0, 60.0 + @as(f64, @floatFromInt(total_rows - 4)) * 14.0, 1.5, 5, false, false);
+    }
+    try t.expect(saw_plain);
+    try t.expect(saw_trial);
+}
+
+test "group spec policy: observeVerify clears plain_gain_probed on epoch_moved early return" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0, .cliff_rows = 16 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+    };
+    var gs: GroupSchedState = .{};
+    gs.ensure(policy, false);
+    gs.cost.observePlain(4, 60.0);
+    gs.gates[4].serial_ms = 15.0;
+    gs.plain_gain_streak = GroupSchedState.plain_gain_probe_interval - 1;
+
+    const maxs4: [4]usize = @splat(4);
+    const p80 = [_]f32{ 0.80, 0.70, 0.60 };
+    const probs80: [4][]const f32 = @splat(&p80);
+    var out4: [4]usize = @splat(1);
+    try t.expect(gs.maybeProbePlainGain(4, 16, &maxs4, &probs80, &out4));
+    try t.expect(gs.plain_gain_probed);
+
+    // An epoch_moved verify tick skips cost/gate updates, but MUST still consume plain_gain_probed
+    // so a later unrelated normal verify tick cannot run with was_probe == true and latch probe_lost.
+    gs.observeVerify(4, 7, 5.0, 90.0, 1.0, 5, false, true);
+    try t.expect(!gs.plain_gain_probed);
+
+    gs.plain_gain_streak = 3;
+    gs.observeVerify(4, 7, 5.0, 110.0, 1.0, 4, false, false);
+    try t.expectEqual(@as(u32, 0), gs.plain_gain_streak);
+    try t.expect(!gs.plain_gain_probe_lost);
+}
+
+test "group spec policy: GroupCost regime shift re-anchors last_wide_extra and last_wide_excess" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0, .cliff_rows = 16 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    var cost = GroupCost.forLoad(policy, false);
+    cost.observePlain(4, 60.0);
+
+    // Establish an initial wide anchor at extra_rows = 16 (total_rows = 20) in a 5 ms/row regime (excess = 80 ms).
+    cost.observeVerify(4, 20, 140.0, 1.0, 5.0);
+    // Add a pair sample at extra_rows = 20 (total_rows = 24, excess = 100 ms) so wide_pair_samples = 1.
+    cost.observeVerify(4, 24, 160.0, 1.0, 5.0);
+    try t.expectEqual(@as(u32, 1), cost.wide_pair_samples);
+    try t.expectEqual(@as(usize, 20), cost.last_wide_extra);
+
+    // Regime shift to 15 ms/row observed at extra_rows = 21 (|21 - 20| = 1 < 4, excess = 315 ms -> res > 60).
+    cost.observeVerify(4, 25, 375.0, 1.0, 5.0);
+    try t.expectEqual(@as(u32, 0), cost.wide_pair_samples);
+    try t.expectEqual(@as(usize, 21), cost.last_wide_extra);
+    try t.expectApproxEqAbs(@as(f64, 315.0), cost.last_wide_excess, 1e-6);
+
+    // Subsequent wide tick at extra_rows = 25 (|25 - 21| = 4 >= 4, excess = 375 ms in same 15 ms/row regime):
+    // must measure pair_slope = (375 - 315) / 4 = 15.0 ms/row, NOT (375 - 100) / 5 = 55.0 ms/row.
+    const before_wide = cost.wide_row_ms;
+    cost.observeVerify(4, 29, 435.0, 1.0, 5.0);
+    try t.expect(cost.wide_row_ms > before_wide);
+    try t.expect(cost.wide_row_ms < 16.0);
+}
+
+test "group spec policy: all-copy grouped tick skips GPU draft (draft_ms == 0), updates row_ms without poisoning cost.draft_ms or EpisodeGate" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // Build an index with a strong 34-token repeating span followed by 10 continuation tokens.
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var prefix: [44]u32 = undefined;
+    for (&prefix, 0..) |*v, i| v.* = @intCast(100 + i);
+    try idx.extend(&prefix, TestLines{});
+    // Append separator + matching 33-token prefix so t1 = prefix[33] yields suffix=34 >= STRONG_SUFFIX.
+    try idx.extend(&.{ 9999, 9998 }, TestLines{});
+    try idx.extend(prefix[0..33], TestLines{});
+    const t1 = prefix[33];
+
+    // 8 concurrent slots in cap=32, planned verify_rows_cap=6 (block=5): every slot hits copy.
+    var backoffs: [8]mtp_lookup.CopyBackoff = @splat(.{});
+    var drafts: [8][16]u32 = undefined;
+    var copy_lens: [8]usize = undefined;
+    var n_copy: usize = 0;
+    for (0..8) |i| {
+        const res = probeGroupCopy(&idx, t1, &backoffs[i], .{
+            .verify_rows_cap = 6,
+            .rem_tokens = 128,
+            .cap = 32,
+            .n = 8,
+            .stage_max_d = 5,
+            .min_d = 1,
+            .copy_narrow = 7,
+            .max_drafts_cap = 16,
+            .copy_only = false,
+        }, &drafts[i]);
+        try t.expectEqual(@as(usize, 5), res.len);
+        try t.expect(res.strong);
+        try t.expectEqualSlices(u32, prefix[34..39], drafts[i][0..5]);
+        copy_lens[n_copy] = res.len;
+        n_copy += 1;
+    }
+    try t.expectEqual(@as(usize, 8), n_copy);
+    // All 8 slots satisfied by copy -> n_dspark == 0 -> dsparkDraftCapWithCopy == 0 (draftBatch skipped, draft_ms = 0).
+    try t.expectEqual(@as(usize, 0), dsparkDraftCapWithCopy(32, 8, 0, copy_lens[0..n_copy]));
+
+    // Width allocation with strong copy probability gives all 8 slots 4 verify rows (total = 32).
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+    gs.cost.observePlain(8, 44.0);
+    gs.gates[8].serial_ms = 5.5;
+    const draft_ms_before = gs.cost.draft_ms;
+    const calib_seen_before = gs.calib.seen;
+
+    const p_strong = gs.copy_accept.probability(true);
+    try t.expectApproxEqAbs(@as(f32, 0.96), p_strong, 1e-5);
+    var p_buf: [8][5]f32 = @splat(@splat(p_strong));
+    var probs: [8][]const f32 = undefined;
+    for (0..8) |i| probs[i] = &p_buf[i];
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(6);
+    var out_rows: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs, &out_rows);
+    var sum_rows: usize = 0;
+    for (out_rows) |w| {
+        try t.expectEqual(@as(usize, 4), w);
+        sum_rows += w;
+    }
+    try t.expectEqual(@as(usize, 32), sum_rows);
+
+    // Observe all-copy verify tick with draft_ms = 0.0 and lookup_only = true:
+    // updates row_ms and finish_ms from real trunk verify and advances gate.since_probe via observeLookup,
+    // without poisoning draft_ms, EpisodeGate.ms/tokens/window, or calib.
+    gs.observeVerifyWithLookup(8, 32, 0.0, 44.0 + 24.0 * 3.5, 1.2, 30, false, true, false);
+    try t.expectEqual(@as(u32, 1), gs.cost.row_samples);
+    try t.expect(gs.cost.row_ms > 2.5);
+    try t.expectApproxEqAbs(@as(f64, 1.2), gs.cost.finish_ms, 1e-9);
+    try t.expectApproxEqAbs(draft_ms_before, gs.cost.draft_ms, 1e-12);
+    try t.expectEqual(@as(u32, 0), gs.gates[8].window);
+    try t.expectEqual(@as(f64, 0.0), gs.gates[8].ms);
+    try t.expectEqual(@as(u32, 30), gs.gates[8].since_probe);
+    try t.expectEqual(calib_seen_before, gs.calib.seen);
+
+    // CopyAcceptTracker updates smoothly on copy outcomes without touching gs.calib.
+    for (0..8) |_| gs.copy_accept.observe(3, 3);
+    try t.expect(gs.copy_accept.probability(false) > CopyAcceptTracker.prior_prob);
+    try t.expectEqual(calib_seen_before, gs.calib.seen);
+}
+
+test "group spec policy: mixed copy + DSpark shrinks DSpark draft cap, respects cap <= 32, and supports copy-extension" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // Mixed c=8, cap=32: 3 copy slots (5 drafts each) + 5 DSpark slots.
+    // Fair share across 8 slots is 24/8 = 3, so copy slots reserve 3*3 = 9 drafts, leaving 15 for DSpark (3 each).
+    try t.expectEqual(@as(usize, 15), dsparkDraftCapWithCopy(32, 8, 5, &.{ 5, 5, 5 }));
+    // When copy_draft_lens is empty, matches groupDraftCap identically.
+    try t.expectEqual(@as(usize, 24), dsparkDraftCapWithCopy(32, 8, 8, &.{}));
+    try t.expectEqual(@as(usize, 10), dsparkDraftCapWithCopy(16, 10, 10, &.{}));
+    // Mixed c=4, cap=32: 2 copy slots (5 drafts each) + 2 DSpark slots -> fair share = 7, copy reserves 10, DSpark gets 18.
+    try t.expectEqual(@as(usize, 18), dsparkDraftCapWithCopy(32, 4, 2, &.{ 5, 5 }));
+    // Tight cap=16, n=8, 4 copy + 4 DSpark -> floors at n_dspark = 4 so no DSpark slot gets width 0.
+    try t.expectEqual(@as(usize, 4), dsparkDraftCapWithCopy(16, 8, 4, &.{ 5, 5, 5, 5 }));
+
+    // Mixed verify allocation inside cap=32: 3 copy slots (p=0.96) + 5 DSpark slots (3 high @ 0.85, 2 low @ 0.30).
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+    gs.cost.observePlain(8, 50.0);
+    gs.cost.row_ms = 3.0;
+    const p_copy = [_]f32{ 0.96, 0.96, 0.96, 0.96, 0.96 };
+    const p_hi = [_]f32{ 0.85, 0.82, 0.80 };
+    const p_lo = [_]f32{ 0.30, 0.25, 0.20 };
+    const probs = [8][]const f32{ &p_copy, &p_copy, &p_copy, &p_hi, &p_hi, &p_hi, &p_lo, &p_lo };
+    const mins: [8]usize = @splat(1);
+    const maxs = [8]usize{ 6, 6, 6, 4, 4, 4, 4, 4 };
+    var out: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs, &out);
+    var total_rows: usize = 0;
+    for (out) |w| total_rows += w;
+    try t.expect(total_rows <= 32);
+    // Copy slots (q_5 = 0.96^5 = 0.815) get full 6 rows, high DSpark slots take 3 rows (q_3 = 0.558 < cutoff),
+    // and low DSpark slots prune to 1 row: 3*6 + 3*3 + 2*1 = 29 <= 32.
+    try t.expectEqual([8]usize{ 6, 6, 6, 3, 3, 3, 1, 1 }, out);
+
+    // Copy-extension (`probeGroupCopyExtend`):
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var span: [30]u32 = undefined;
+    for (&span, 0..) |*v, i| v.* = @intCast(500 + i);
+    try idx.extend(&span, TestLines{});
+    try idx.extend(&.{ 8888, 8887 }, TestLines{});
+    // Put 6 matching tokens into committed history before the DSpark block starts at span[6].
+    try idx.extend(span[0..6], TestLines{});
+
+    // 1. Planned load (verify_rows_cap=6): 3-draft DSpark block (4 rows = span[6..10]) agrees 10 tokens back (>= MIN_SUFFIX=8)
+    //    and extends by +2 free context tokens (span[10..12]) to reach verify_rows_cap = 6.
+    var ext_plan: [16]u32 = undefined;
+    const r_plan = probeGroupCopyExtend(&idx, span[6..10], 5, 6, 64, 32, 8, 16, &ext_plan);
+    try t.expectEqual(@as(usize, 2), r_plan.len);
+    try t.expectEqualSlices(u32, span[10..12], ext_plan[0..2]);
+
+    // 2. Unplanned load (verify_rows_cap=16, c=2, cap=32): full 5-draft DSpark block (6 rows = span[6..12]) extends past
+    //    block=5 by +5 free tokens (span[12..17]) up to 11 rows total.
+    var ext_unplan: [16]u32 = undefined;
+    const r_unplan = probeGroupCopyExtend(&idx, span[6..12], 5, 16, 64, 32, 2, 16, &ext_unplan);
+    try t.expectEqual(@as(usize, 5), r_unplan.len);
+    try t.expectEqualSlices(u32, span[12..17], ext_unplan[0..5]);
+
+    // 3. Respects remaining token budget (`rem_tokens = 8` -> at most 2 extra rows past 6).
+    const r_rem = probeGroupCopyExtend(&idx, span[6..12], 5, 16, 8, 32, 2, 16, &ext_unplan);
+    try t.expectEqual(@as(usize, 2), r_rem.len);
+    try t.expectEqualSlices(u32, span[12..14], ext_unplan[0..2]);
+}
+
+test "group spec policy: plain_gain does not starve high-confidence copy slots while bad copies decay and back off" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // High row_ms regime (e.g. streamed SSD jitter): plain_ms[4]=55, row_ms=9.5 -> cutoff q > (4/55)*9.5 = 0.691.
+    // Medium/low DSpark slots (p=0.55) get pruned to 1 row (plain_gain), while copy slots (p=0.92..0.96) keep speculating!
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.cost.row_ms = 9.5;
+    gs.cost.wide_row_ms = 9.5;
+
+    const p_copy_strong = gs.copy_accept.probability(true);
+    const p_copy_ord = gs.copy_accept.probability(false);
+    const copy_s = [_]f32{ p_copy_strong, p_copy_strong, p_copy_strong, p_copy_strong, p_copy_strong };
+    const copy_o = [_]f32{ p_copy_ord, p_copy_ord, p_copy_ord, p_copy_ord, p_copy_ord };
+    const dspark_med = [_]f32{ 0.55, 0.50, 0.45, 0.40, 0.35 };
+    const probs = [4][]const f32{ &copy_s, &copy_o, &dspark_med, &dspark_med };
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(6);
+    var out: [4]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 4, 32, &mins, &maxs, &probs, &out);
+    try t.expect(out[0] >= 4); // strong copy slot NOT starved by plain_gain
+    try t.expect(out[1] >= 3); // ordinary copy slot NOT starved by plain_gain
+    try t.expectEqual(@as(usize, 1), out[2]); // genuinely unprofitable DSpark slot still pruned
+    try t.expectEqual(@as(usize, 1), out[3]);
+
+    // Repeated bad copy misses decay CopyAcceptTracker toward min_prob AND trigger CopyBackoff skip.
+    var tracker: CopyAcceptTracker = .{};
+    for (0..30) |_| tracker.observe(5, 0);
+    try t.expect(tracker.probability(false) < 0.35);
+    try t.expect(tracker.probability(false) >= CopyAcceptTracker.min_prob);
+
+    // Non-finite / zero safety on CopyAcceptTracker.
+    var bad: CopyAcceptTracker = .{ .hits = std.math.nan(f32), .trials = 1.0 };
+    try t.expectEqual(CopyAcceptTracker.prior_prob, bad.probability(false));
+    bad.observe(0, 5); // no-op
+
+    // Backoff skip + copy_only during `.plain` cooldown + short/ambiguous match guards.
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var seq: [24]u32 = undefined;
+    for (&seq, 0..) |*v, i| v.* = @intCast(200 + i);
+    try idx.extend(&seq, TestLines{});
+    try idx.extend(&.{7777}, TestLines{});
+    // Match 18 tokens back (COPY_SUFFIX = 16), leaving 5 continuation tokens (seq[19..24]).
+    try idx.extend(seq[0..18], TestLines{});
+
+    var backoff: mtp_lookup.CopyBackoff = .{};
+    for (0..6) |_| backoff.observeStage(3, 9.0); // 3 ms/tok stage baseline
+    var buf: [16]u32 = undefined;
+    const hit = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expectEqual(@as(usize, 5), hit.len);
+    try t.expect(!hit.strong);
+
+    // Losing copy round triggers CopyBackoff (`owed = 1`): next probe skips without copying, then retries.
+    backoff.observeCopy(5, 0, 15.0, 7);
+    try t.expectEqual(@as(u32, 1), backoff.owed);
+    const skipped = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expectEqual(@as(usize, 0), skipped.len);
+    const retried = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expect(retried.len >= 2);
+
+    // Remaining budget of 3 tokens (2 drafts max): rejected when stage_max_d=5 (min_copy=3), accepted when copy_only=true (min_copy=2)!
+    const short_stage = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 3,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+        .copy_only = false,
+    }, &buf);
+    try t.expectEqual(@as(usize, 0), short_stage.len);
+    const short_copy_only = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 3,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+        .copy_only = true,
+    }, &buf);
+    try t.expectEqual(@as(usize, 2), short_copy_only.len);
+    try t.expectEqualSlices(u32, seq[19..21], buf[0..2]);
+}
+
+test "group spec policy: copy_only_gate respects 3-tick episode_reprice and advances .plain cooldown via observeLookup" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+
+    // Put gates[8] into `.plain` cooldown (`retrial = 64`).
+    gs.gates[8] = .{
+        .cfg = .{ .episode_reprice = true },
+        .mode = .plain,
+        .ms = 560.0,
+        .tokens = 80.0, // 7.0 ms/tok (loses to 5.0 ms/tok plain)
+        .serial_ms = 5.0,
+        .retrial = 64,
+        .reprobe_scale = 8,
+    };
+
+    // Ticks 1..3 of `.plain` (plain_tokens = 0, 8, 16 < 24 = 3 * 8): copyOnlyAllowedDuringPlain is FALSE
+    // so episode_reprice always runs 3 clean plain ticks first.
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 8
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 16 (captures reprice_first)
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 24 (completes reprice; still loses 7.0 > 5.0 * 1.05)
+    try t.expectEqual(@TypeOf(gs.gates[8].mode).plain, gs.gates[8].mode);
+    try t.expect(gs.copyOnlyAllowedDuringPlain(8));
+
+    // Continuous copy-only ticks during `.plain` advance `plain_tokens` via `observeLookup` without distorting
+    // `ms`/`tokens`, guaranteeing `.plain` exits cleanly to a `.rounds` trial instead of freezing forever.
+    const ms_before = gs.gates[8].ms;
+    const toks_before = gs.gates[8].tokens;
+    var exited = false;
+    for (0..10) |_| {
+        if (gs.gates[8].next() == .round) {
+            exited = true;
+            break;
+        }
+        gs.observeVerifyWithLookup(8, 12, 0.0, 52.0, 1.0, 12, false, true, false);
+    }
+    try t.expect(exited);
+    try t.expectEqual(@TypeOf(gs.gates[8].mode).rounds, gs.gates[8].mode);
+    try t.expect(gs.gates[8].trial);
+    try t.expectEqual(@as(f64, 0.0), gs.gates[8].ms); // reset for fresh trial
+    try t.expect(ms_before > 0 and toks_before > 0);
+
+    // Deferred PendingTickObs.verify preserves lookup_only through completePendingTick.
+    gs.pending_tick_obs = .{ .verify = .{
+        .n = 4,
+        .total_rows = 12,
+        .draft_ms = 0.0,
+        .verify_only_ms = 32.0,
+        .finish_overhead_ms = 1.0,
+        .pre_ns = 33_000_000,
+        .total_tokens = 11,
+        .any_forced = false,
+        .lookup_only = true,
+        .epoch_moved = false,
+    } };
+    gs.completePendingTick(34_000_000);
+    try t.expectEqual(@as(u32, 11), gs.gates[4].since_probe);
+    try t.expectEqual(@as(u32, 0), gs.gates[4].window);
+}
+
+test "group spec policy: pruned all-copy ticks preserve plain_gain_streak through tick-8 maybeProbePlainGain" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.gates[4].serial_ms = 55.0 / 4.0;
+    // Extreme transient row_ms spike so even copy probability 0.92 gets pruned (cutoff = (4/55)*15 = 1.09 > 0.92).
+    gs.cost.row_ms = 15.0;
+    gs.cost.wide_row_ms = 15.0;
+
+    const p92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
+    const probs: [4][]const f32 = @splat(&p92);
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(6);
+
+    var probed_tick: ?usize = null;
+    for (0..GroupSchedState.plain_gain_probe_interval) |tick| {
+        var out: [4]usize = @splat(1);
+        allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins, &maxs, &probs, &out);
+        for (out) |w| try t.expectEqual(@as(usize, 1), w);
+        if (gs.maybeProbePlainGain(4, 16, &maxs, &probs, &out)) {
+            probed_tick = tick;
+            var total_rows: usize = 0;
+            for (out) |w| total_rows += w;
+            try t.expect(total_rows >= 4 + GroupCost.minDenseExtraRows(4));
+            // Probe re-measures real 4.0 ms/row via observeVerifyWithLookup(lookup_only = true).
+            gs.observeVerifyWithLookup(4, total_rows, 0.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.0, @intCast(total_rows), false, true, false);
+            break;
+        }
+        // Deferred lookup_plain path preserves plain_gain_streak instead of resetting it to 0.
+        gs.pending_tick_obs = .{ .plain = .{ .n = 4, .round_draft_ms = null, .lookup_plain = true, .epoch_moved = false } };
+        gs.completePendingTick(55_000_000);
+        try t.expectEqual(@as(u32, @intCast(tick + 1)), gs.plain_gain_streak);
+    }
+    try t.expectEqual(@as(?usize, GroupSchedState.plain_gain_probe_interval - 1), probed_tick);
+    try t.expectEqual(@as(u32, 1), gs.cost.row_samples);
+    try t.expect(gs.cost.row_ms < 12.5); // real 4.0 ms/row probe pulled row_ms downward from 15.0 -> ~12.15 on sample 1
+    try t.expect(gs.gates[4].since_probe >= 4 * (GroupSchedState.plain_gain_probe_interval - 1));
+    try t.expectEqual(@as(u32, 0), gs.gates[4].window);
 }

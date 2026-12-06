@@ -212,9 +212,9 @@ engine) do not cover it. At 1M: 3.69 GB in all.
   unwired in T ms` and `[dsv41-borrow] restored n layers (X GB) in T ms before decode`.
 
 Why it never over-commits: admission proved `state + max(decode, prefill - lendable) <= available` against live
-memory; in the original exclusive proposal the request ran alone (`exclusive`). Today, resident and `>= 2 * top_k`-slot
-streamed Cooler loads batch decode and Grouped DSpark concurrently (`dsv41_sched.coolerRows`), while exclusive decode
-applies only to tighter streamed caches, non-width-exact layouts, or the legacy MLX opt-out. During the prefill each forward runs only once `headroom >= need`,
+memory; in the original exclusive proposal the request ran alone (`exclusive`). Today, resident and multi-request
+streamed Cooler loads with working-set headroom batch decode and Grouped DSpark concurrently (`dsv41_sched.coolerRows`), while exclusive decode
+applies to single-request streamed loads (`--max-concurrent 1`), tighter streamed caches, non-width-exact layouts, or the legacy MLX opt-out. During the prefill each forward runs only once `headroom >= need`,
 counting the bytes just released; its transient is freed before the next, so the state it promised later still fits.
 A restore gives back exactly the bytes released, so the decode finds what admission promised it.
 

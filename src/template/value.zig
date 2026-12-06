@@ -184,6 +184,14 @@ pub const Str = struct {
 pub const Builder = struct {
     bytes: std.ArrayListUnmanaged(u8) = .empty,
     runs: std.ArrayListUnmanaged(Run) = .empty,
+    /// The leading runs a string already handed out references (`Renderer.textAfter`): they are never extended,
+    /// so a byte appended with the last one's origin starts a run of its own.
+    sealed: usize = 0,
+    /// Strictest origin across all runs appended so far, kept incrementally so `str()` is O(1).
+    origin: Origin = .template,
+    /// When true (`Renderer.textAfter`), buffers grow into fresh arena allocations without calling `gpa.free`,
+    /// so previously handed-out `Str` slices (and self-concat operands `a + a` / `a ~ a`) are never poisoned.
+    keep_old: bool = false,
 
     pub fn append(self: *Builder, gpa: Allocator, piece: Str) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
@@ -195,7 +203,7 @@ pub const Builder = struct {
         @setRuntimeSafety(true);
         if (a >= b) return;
         spend((b - a) / 64 + 1);
-        try self.bytes.appendSlice(gpa, piece.bytes[a..b]);
+        try self.appendBytesRaw(gpa, piece.bytes[a..b]);
         if (piece.runs.len == 0) return self.mark(gpa, piece.origin);
         // The first run ending past `a`, by binary search: a string cut a character at a time must not rescan its runs.
         var lo: usize = 0;
@@ -213,7 +221,7 @@ pub const Builder = struct {
         @setRuntimeSafety(true);
         if (a >= b) return;
         spend((b - a) / 64 + 1);
-        try self.bytes.appendSlice(gpa, piece.bytes[a..b]);
+        try self.appendBytesRaw(gpa, piece.bytes[a..b]);
         if (piece.runs.len == 0) return self.mark(gpa, piece.origin);
         while (cursor.* < piece.runs.len and piece.runs[cursor.*].end <= a) {
             spend(1);
@@ -235,8 +243,44 @@ pub const Builder = struct {
     pub fn appendBytes(self: *Builder, gpa: Allocator, bytes: []const u8, origin: Origin) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
         if (bytes.len == 0) return;
-        try self.bytes.appendSlice(gpa, bytes);
+        try self.appendBytesRaw(gpa, bytes);
         try self.mark(gpa, origin);
+    }
+
+    fn appendBytesRaw(self: *Builder, gpa: Allocator, slice: []const u8) error{OutOfMemory}!void {
+        @setRuntimeSafety(true);
+        if (slice.len == 0) return;
+        if (!self.keep_old) return self.bytes.appendSlice(gpa, slice);
+        const old_len = self.bytes.items.len;
+        const need = old_len + slice.len;
+        if (self.bytes.capacity - old_len >= slice.len) {
+            @memcpy(self.bytes.items.ptr[old_len..need], slice);
+            self.bytes.items.len = need;
+            return;
+        }
+        const cap = @max(64, need +| need / 2);
+        const buf = try gpa.alloc(u8, cap);
+        @memcpy(buf[0..old_len], self.bytes.items);
+        @memcpy(buf[old_len..need], slice);
+        self.bytes.items = buf[0..need];
+        self.bytes.capacity = cap;
+    }
+
+    fn appendRunRaw(self: *Builder, gpa: Allocator, run: Run) error{OutOfMemory}!void {
+        @setRuntimeSafety(true);
+        if (!self.keep_old) return self.runs.append(gpa, run);
+        const old_len = self.runs.items.len;
+        if (old_len < self.runs.capacity) {
+            self.runs.appendAssumeCapacity(run);
+            return;
+        }
+        const need = old_len + 1;
+        const cap = @max(8, need +| need / 2);
+        const buf = try gpa.alloc(Run, cap);
+        @memcpy(buf[0..old_len], self.runs.items);
+        self.runs.items = buf[0..old_len];
+        self.runs.capacity = cap;
+        self.runs.appendAssumeCapacity(run);
     }
 
     /// The bytes not yet in a run are `origin`'s.
@@ -247,12 +291,13 @@ pub const Builder = struct {
 
     fn markTo(self: *Builder, gpa: Allocator, end: usize, origin: Origin) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
+        self.origin = self.origin.strictest(origin);
         const runs = self.runs.items;
-        if (runs.len > 0 and runs[runs.len - 1].origin == origin) {
+        if (runs.len > self.sealed and runs[runs.len - 1].origin == origin) {
             runs[runs.len - 1].end = end;
             return;
         }
-        try self.runs.append(gpa, .{ .end = end, .origin = origin });
+        try self.appendRunRaw(gpa, .{ .end = end, .origin = origin });
     }
 
     pub fn deinit(self: *Builder, gpa: Allocator) void {
@@ -266,9 +311,7 @@ pub const Builder = struct {
         @setRuntimeSafety(true);
         const runs = self.runs.items;
         if (runs.len <= 1) return .{ .bytes = self.bytes.items, .origin = if (runs.len == 1) runs[0].origin else .template };
-        var o: Origin = .template;
-        for (runs) |run| o = o.strictest(run.origin);
-        return .{ .bytes = self.bytes.items, .origin = o, .runs = runs };
+        return .{ .bytes = self.bytes.items, .origin = self.origin, .runs = runs };
     }
 };
 
@@ -415,7 +458,7 @@ pub const Macro = struct {
     is_caller: bool = false,
 };
 
-pub const Global = enum { range, namespace, raise_exception, strftime_now };
+pub const Global = enum { range, namespace, raise_exception, strftime_now, dict };
 
 pub const Method = enum {
     // str
@@ -757,8 +800,13 @@ fn floatDigits(f: f64, buf: *[320]u8) []const u8 {
         var carry: u8 = 0;
         for (buf[0..n]) |*d| {
             const v = d.* * 2 + carry;
-            d.* = v % 10;
-            carry = v / 10;
+            if (v >= 10) {
+                d.* = v - 10;
+                carry = 1;
+            } else {
+                d.* = v;
+                carry = 0;
+            }
         }
         if (carry > 0) {
             buf[n] = carry;

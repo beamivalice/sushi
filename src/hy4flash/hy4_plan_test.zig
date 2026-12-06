@@ -418,7 +418,7 @@ fn BiasedCache(comptime bytes: u64) type {
     return struct {
         pub fn prepare(a: std.mem.Allocator, config: *@import("../model.zig").ModelConfig, dir: []const u8) !void {
             try StreamedCache(bytes).prepare(a, config, dir);
-            config.overrides.expert_cache_bias = @import("../model_settings.zig").expert_cache_bias_max;
+            config.overrides.expert_cache_bias = .{ .preset = .max };
         }
     };
 }
@@ -1512,12 +1512,34 @@ test "hy4 plan: joined ticks of 2, 3 and 8 requests at different positions run a
         errdefer std.debug.print("width {d}: wide {d} exec {d}\n", .{ n, after.wide_executions - before.wide_executions, after.executions - before.executions });
         try testing.expectEqual(@as(u64, 0), after.wide_executions - before.wide_executions);
         try testing.expectEqual(@as(u64, 1), after.executions - before.executions);
+        const exact_join = n <= @as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax()));
         for (0..n) |i| {
             got[i] = try a.alloc(u8, vb);
             gc = i + 1;
-            @memcpy(got[i], std.mem.sliceAsBytes((mlx.mlx_array_data_float32(out[i]) orelse return error.TestNoLogits)[0..vocab]));
-            errdefer std.debug.print("width {d} row {d} at {d}: not its solo bytes\n", .{ n, i, picks[k][i] });
-            try testing.expectEqualSlices(u8, want[k][i], got[i]);
+            const got_f = (mlx.mlx_array_data_float32(out[i]) orelse return error.TestNoLogits)[0..vocab];
+            @memcpy(got[i], std.mem.sliceAsBytes(got_f));
+            if (exact_join) {
+                errdefer std.debug.print("width {d} row {d} at {d}: not its solo bytes\n", .{ n, i, picks[k][i] });
+                try testing.expectEqualSlices(u8, want[k][i], got[i]);
+            } else {
+                const want_f = std.mem.bytesAsSlice(f32, want[k][i]);
+                var dot: f64 = 0;
+                var wn: f64 = 0;
+                var gn: f64 = 0;
+                var num: f64 = 0;
+                for (want_f, got_f) |wv, gv| {
+                    try testing.expect(std.math.isFinite(gv));
+                    const d = @as(f64, gv) - wv;
+                    num += d * d;
+                    dot += @as(f64, gv) * wv;
+                    wn += @as(f64, wv) * wv;
+                    gn += @as(f64, gv) * gv;
+                }
+                const cos = dot / @sqrt(wn * gn);
+                const rms = @sqrt(num / wn);
+                errdefer std.debug.print("width {d} row {d} at {d}: cos={d:.5} rms={d:.5}\n", .{ n, i, picks[k][i], cos, rms });
+                try testing.expect(std.math.isFinite(cos) and cos > 0.995 and rms < 0.1);
+            }
             try testing.expectEqual(picks[k][i] + 1, caches[i].step);
         }
     }
@@ -1710,12 +1732,34 @@ test "hy4 plan: joined ticks of 9, 12 and 16 requests run as executions of their
         errdefer std.debug.print("width {d}: wide {d} exec {d}\n", .{ n, after.wide_executions - before.wide_executions, after.executions - before.executions });
         try testing.expectEqual(@as(u64, 0), after.wide_executions - before.wide_executions);
         try testing.expectEqual(@as(u64, 1), after.executions - before.executions);
+        const exact_join = n <= @as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax()));
         for (0..n) |i| {
             got[i] = try a.alloc(u8, vb);
             gc = i + 1;
-            @memcpy(got[i], std.mem.sliceAsBytes((mlx.mlx_array_data_float32(out[i]) orelse return error.TestNoLogits)[0..vocab]));
-            errdefer std.debug.print("width {d} row {d} at {d}: not its solo bytes\n", .{ n, i, picks[k][i] });
-            try testing.expectEqualSlices(u8, want[k][i], got[i]);
+            const got_f = (mlx.mlx_array_data_float32(out[i]) orelse return error.TestNoLogits)[0..vocab];
+            @memcpy(got[i], std.mem.sliceAsBytes(got_f));
+            if (exact_join) {
+                errdefer std.debug.print("width {d} row {d} at {d}: not its solo bytes\n", .{ n, i, picks[k][i] });
+                try testing.expectEqualSlices(u8, want[k][i], got[i]);
+            } else {
+                const want_f = std.mem.bytesAsSlice(f32, want[k][i]);
+                var dot: f64 = 0;
+                var wn: f64 = 0;
+                var gn: f64 = 0;
+                var num: f64 = 0;
+                for (want_f, got_f) |wv, gv| {
+                    try testing.expect(std.math.isFinite(gv));
+                    const d = @as(f64, gv) - wv;
+                    num += d * d;
+                    dot += @as(f64, gv) * wv;
+                    wn += @as(f64, wv) * wv;
+                    gn += @as(f64, gv) * gv;
+                }
+                const cos = dot / @sqrt(wn * gn);
+                const rms = @sqrt(num / wn);
+                errdefer std.debug.print("width {d} row {d} at {d}: cos={d:.5} rms={d:.5}\n", .{ n, i, picks[k][i], cos, rms });
+                try testing.expect(std.math.isFinite(cos) and cos > 0.995 and rms < 0.1);
+            }
             try testing.expectEqual(picks[k][i] + 1, caches[i].step);
         }
     }
@@ -1844,10 +1888,31 @@ test "hy4 plan: a joined tick of 16 requests runs on a book recorded to a reach 
     try testing.expectEqual(@as(u64, 1), after.executions - before.executions);
     try testing.expectEqual(@as(u64, 0), after.wide_executions - before.wide_executions);
     const vocab: usize = @intCast(m.config.vocab);
+    const exact_join = cap <= @as(usize, @intCast(@import("sushi_exl3").project_rows.exactRowsMax()));
     for (0..cap) |i| {
         const got = (mlx.mlx_array_data_float32(out[i]) orelse return error.TestNoLogits)[0..vocab];
-        errdefer std.debug.print("row {d} at {d}: not its solo bytes\n", .{ i, picks[i] });
-        try testing.expectEqualSlices(u8, want[picks[i]], std.mem.sliceAsBytes(got));
+        if (exact_join) {
+            errdefer std.debug.print("row {d} at {d}: not its solo bytes\n", .{ i, picks[i] });
+            try testing.expectEqualSlices(u8, want[picks[i]], std.mem.sliceAsBytes(got));
+        } else {
+            const want_f = std.mem.bytesAsSlice(f32, want[picks[i]]);
+            var dot: f64 = 0;
+            var wn: f64 = 0;
+            var gn: f64 = 0;
+            var num: f64 = 0;
+            for (want_f, got) |wv, gv| {
+                try testing.expect(std.math.isFinite(gv));
+                const d = @as(f64, gv) - wv;
+                num += d * d;
+                dot += @as(f64, gv) * wv;
+                wn += @as(f64, wv) * wv;
+                gn += @as(f64, gv) * gv;
+            }
+            const cos = dot / @sqrt(wn * gn);
+            const rms = @sqrt(num / wn);
+            errdefer std.debug.print("row {d} at {d}: cos={d:.5} rms={d:.5}\n", .{ i, picks[i], cos, rms });
+            try testing.expect(std.math.isFinite(cos) and cos > 0.995 and rms < 0.1);
+        }
     }
 }
 

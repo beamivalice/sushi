@@ -332,8 +332,164 @@ pub fn writeQwenTrunk(
     return trunk;
 }
 
-pub const NgramSpec = struct { bits: u32 = 4, group: u32 = 32 };
+pub const NgramSpec = struct { bits: u32 = 4, group: u32 = 32, in_safetensors: bool = false };
 pub const NgramResult = struct { rows: u64, dim: usize, shards: usize };
+
+fn cloneOrCopyShard(io: std.Io, src_dir: std.Io.Dir, src_name: []const u8, out_dir: std.Io.Dir, dst_name: []const u8) !void {
+    var tmp_buf: [256]u8 = undefined;
+    const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{dst_name});
+    out_dir.deleteFile(io, tmp_name) catch {};
+    errdefer out_dir.deleteFile(io, tmp_name) catch {};
+    var cloned = false;
+    if (@import("builtin").os.tag == .macos) {
+        var sp: [std.fs.max_path_bytes]u8 = undefined;
+        var dp: [std.fs.max_path_bytes]u8 = undefined;
+        const sl = try src_dir.realPath(io, &sp);
+        const dl = try out_dir.realPath(io, &dp);
+        var sf: [std.fs.max_path_bytes]u8 = undefined;
+        var df: [std.fs.max_path_bytes]u8 = undefined;
+        const src_z = try std.fmt.bufPrintSentinel(&sf, "{s}/{s}", .{ sp[0..sl], src_name }, 0);
+        const dst_z = try std.fmt.bufPrintSentinel(&df, "{s}/{s}", .{ dp[0..dl], tmp_name }, 0);
+        const clonefile = struct {
+            extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+        }.clonefile;
+        cloned = clonefile(src_z.ptr, dst_z.ptr, 0) == 0;
+    }
+    if (!cloned) {
+        try src_dir.copyFile(src_name, out_dir, tmp_name, io, .{});
+        var f = try out_dir.openFile(io, tmp_name, .{});
+        defer f.close(io);
+        try shard_mod.fullSync(f.handle);
+    }
+    try out_dir.rename(tmp_name, out_dir, dst_name, io);
+    try shard_mod.fullSyncDir(out_dir);
+}
+
+/// Preserve the source's original BF16 `ngram_embedding.shard_*.weight` tensors in standard
+/// `.safetensors` shards (`ngram-00000.safetensors`, ...) so quantized packs need no custom
+/// `ngram_table.bin` format. Pure n-gram source shards are APFS CoW-cloned verbatim; mixed
+/// shards have only their n-gram tensors stream-copied verbatim.
+pub fn writeNgramShards(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    src_dir: std.Io.Dir,
+    out_dir: std.Io.Dir,
+    src: *const source.SafetensorsSource,
+) !?NgramResult {
+    var shards = std.ArrayList(NgramShard).empty;
+    defer shards.deinit(allocator);
+    const total_per_file = try allocator.alloc(usize, src.shards.len);
+    defer allocator.free(total_per_file);
+    @memset(total_per_file, 0);
+    const ngram_per_file = try allocator.alloc(usize, src.shards.len);
+    defer allocator.free(ngram_per_file);
+    @memset(ngram_per_file, 0);
+
+    var layer: ?usize = null;
+    var it = src.tensors.iterator();
+    while (it.next()) |e| {
+        total_per_file[e.value_ptr.shard_idx] += 1;
+        const parsed = (try ngramShardIndex(e.key_ptr.*)) orelse continue;
+        if (layer) |l| {
+            if (l != parsed.layer) return error.UnknownSourceTensor;
+        } else layer = parsed.layer;
+        ngram_per_file[e.value_ptr.shard_idx] += 1;
+        try shards.append(allocator, .{ .key = e.key_ptr.*, .index = parsed.shard });
+    }
+    if (shards.items.len == 0) return null;
+    std.mem.sortUnstable(NgramShard, shards.items, {}, struct {
+        fn lt(_: void, a: NgramShard, b: NgramShard) bool {
+            return a.index < b.index;
+        }
+    }.lt);
+    for (shards.items, 0..) |sh, i| if (sh.index != i) return error.UnknownSourceTensor;
+
+    const first = src.tensors.get(shards.items[0].key).?;
+    if (!std.mem.eql(u8, first.dtype, "BF16") or first.shape.len != 2) return error.TrunkShapeUnsupported;
+    const rps = first.shape[0];
+    const dim = first.shape[1];
+    for (shards.items) |sh| {
+        const loc = src.tensors.get(sh.key).?;
+        if (!std.mem.eql(u8, loc.dtype, "BF16") or loc.shape.len != 2 or loc.shape[0] != rps or loc.shape[1] != dim) return error.TrunkShapeUnsupported;
+    }
+
+    // Visit source shard files in deterministic first-ngram-index order.
+    var file_order = std.ArrayList(usize).empty;
+    defer file_order.deinit(allocator);
+    const seen_file = try allocator.alloc(bool, src.shards.len);
+    defer allocator.free(seen_file);
+    @memset(seen_file, false);
+    for (shards.items) |sh| {
+        const fi = src.tensors.get(sh.key).?.shard_idx;
+        if (!seen_file[fi]) {
+            seen_file[fi] = true;
+            try file_order.append(allocator, fi);
+        }
+    }
+
+    const chunk = try allocator.alloc(u8, 16 << 20);
+    defer allocator.free(chunk);
+    for (file_order.items, 0..) |fi, out_idx| {
+        var name_buf: [64]u8 = undefined;
+        const dst_name = try std.fmt.bufPrint(&name_buf, "ngram-{d:0>5}.safetensors", .{out_idx});
+        if (ngram_per_file[fi] == total_per_file[fi]) {
+            try cloneOrCopyShard(io, src_dir, src.shards[fi], out_dir, dst_name);
+            continue;
+        }
+        // Mixed source shard: stream-copy only its n-gram tensors verbatim with original keys.
+        var head = std.ArrayList(u8).empty;
+        defer head.deinit(allocator);
+        try head.append(allocator, '{');
+        var data_off: u64 = 0;
+        var first_entry = true;
+        for (shards.items) |sh| {
+            const loc = src.tensors.get(sh.key).?;
+            if (loc.shard_idx != fi) continue;
+            const len = loc.end - loc.start;
+            if (!first_entry) try head.append(allocator, ',');
+            first_entry = false;
+            try head.print(allocator, "{f}:{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{
+                std.json.fmt(sh.key, .{}),
+                loc.shape[0],
+                loc.shape[1],
+                data_off,
+                data_off + len,
+            });
+            data_off += len;
+        }
+        try head.append(allocator, '}');
+        while (head.items.len % 8 != 0) try head.append(allocator, ' ');
+
+        var tmp_buf: [72]u8 = undefined;
+        const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{dst_name});
+        errdefer out_dir.deleteFile(io, tmp_name) catch {};
+        var out_f = try out_dir.createFile(io, tmp_name, .{});
+        {
+            defer out_f.close(io);
+            var len_buf: [8]u8 = undefined;
+            std.mem.writeInt(u64, &len_buf, head.items.len, .little);
+            try out_f.writeStreamingAll(io, &len_buf);
+            try out_f.writeStreamingAll(io, head.items);
+            for (shards.items) |sh| {
+                const loc = src.tensors.get(sh.key).?;
+                if (loc.shard_idx != fi) continue;
+                const total = loc.end - loc.start;
+                var at: u64 = 0;
+                while (at < total) {
+                    const n: usize = @intCast(@min(chunk.len, total - at));
+                    try src.readRange(loc, at, chunk[0..n]);
+                    try out_f.writeStreamingAll(io, chunk[0..n]);
+                    at += n;
+                }
+            }
+            try shard_mod.fullSync(out_f.handle);
+        }
+        try out_dir.rename(tmp_name, out_dir, dst_name, io);
+        try shard_mod.fullSyncDir(out_dir);
+    }
+
+    return .{ .rows = rps * shards.items.len, .dim = dim, .shards = shards.items.len };
+}
 
 const NgramShard = struct { key: []const u8, index: usize };
 
@@ -488,13 +644,13 @@ pub fn buildConfig(
     try root.put(a, "quantization", .{ .object = quant });
     try root.put(a, "quantization_config", .{ .object = quant });
 
-    if (ngram) |n| {
+    if (ngram) |n| if (!n.in_safetensors) {
         var table = std.json.ObjectMap.empty;
         try table.put(a, "file", .{ .string = "ngram_table.bin" });
         try table.put(a, "bits", .{ .integer = n.bits });
         try table.put(a, "group_size", .{ .integer = n.group });
         try root.put(a, "ngram_table", .{ .object = table });
-    }
+    };
 
     const eq = eq_opt orelse return std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
     var expert = std.json.ObjectMap.empty;
@@ -577,7 +733,7 @@ pub fn buildIndex(allocator: std.mem.Allocator, entries: []const IndexEntry, tot
 }
 
 fn sidecarWanted(name: []const u8, kind: std.Io.File.Kind) bool {
-    if (kind != .file or name.len == 0 or name[0] == '.') return false;
+    if ((kind != .file and kind != .sym_link) or name.len == 0 or name[0] == '.') return false;
     const skip_suffix = [_][]const u8{ ".safetensors", ".bin", ".pt", ".pth", ".gguf", ".orig-262k" };
     for (skip_suffix) |suf| if (std.mem.endsWith(u8, name, suf)) return false;
     if (std.mem.eql(u8, name, "config.json") or std.mem.eql(u8, name, "model.safetensors.index.json")) return false;
@@ -590,15 +746,33 @@ pub fn copySidecars(allocator: std.mem.Allocator, io: std.Io, src_dir: std.Io.Di
         for (names.items) |n| allocator.free(n);
         names.deinit(allocator);
     }
+    var has_root_tokenizer = false;
+    var has_root_template = false;
     var it = src_dir.iterate();
     while (try it.next(io)) |entry| {
         if (sidecarWanted(entry.name, entry.kind)) {
+            if (std.mem.eql(u8, entry.name, "tokenizer.json")) has_root_tokenizer = true;
+            if (std.mem.eql(u8, entry.name, "chat_template.jinja")) has_root_template = true;
             try names.ensureUnusedCapacity(allocator, 1);
             names.appendAssumeCapacity(try allocator.dupe(u8, entry.name));
         }
     }
     for (names.items) |n| try src_dir.copyFile(n, out_dir, n, io, .{});
-    return names.items.len;
+    var copied = names.items.len;
+    for ([_]struct { present: bool, compat: []const u8, dest: []const u8 }{
+        .{ .present = has_root_tokenizer, .compat = "tokenizer-compat/tokenizer.json", .dest = "tokenizer.json" },
+        .{ .present = has_root_template, .compat = "tokenizer-compat/chat_template.jinja", .dest = "chat_template.jinja" },
+    }) |f| {
+        if (!f.present) {
+            if (src_dir.copyFile(f.compat, out_dir, f.dest, io, .{})) |_| {
+                copied += 1;
+            } else |err| switch (err) {
+                error.FileNotFound, error.NotDir => {},
+                else => return err,
+            }
+        }
+    }
+    return copied;
 }
 
 pub const fixture = struct {
@@ -1043,4 +1217,56 @@ test "pack: openOutputDir refuses --resume on missing or empty dir without creat
     // Completed pack with config.json returns ResumePackComplete.
     try resumed.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
     try t.expectError(error.ResumePackComplete, openOutputDir(io, empty_p, true));
+}
+
+test "pack: copySidecars promotes tokenizer-compat/tokenizer.json when root tokenizer.json is absent" {
+    const t = std.testing;
+    const io = t.io;
+    var src = t.tmpDir(.{ .iterate = true });
+    defer src.cleanup();
+    var out = t.tmpDir(.{ .iterate = true });
+    defer out.cleanup();
+
+    try src.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"bos\":\"a\"}" });
+    try src.dir.createDirPath(io, "tokenizer-compat");
+    try src.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{\"compat\":true}" });
+
+    try t.expectEqual(@as(usize, 2), try copySidecars(t.allocator, io, src.dir, out.dir));
+    const got = try out.dir.readFileAlloc(io, "tokenizer.json", t.allocator, .limited(1024));
+    defer t.allocator.free(got);
+    try t.expectEqualStrings("{\"compat\":true}", got);
+
+    // When root tokenizer.json exists, it wins over tokenizer-compat/tokenizer.json.
+    var out2 = t.tmpDir(.{ .iterate = true });
+    defer out2.cleanup();
+    try src.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"root\":true}" });
+    try t.expectEqual(@as(usize, 2), try copySidecars(t.allocator, io, src.dir, out2.dir));
+    const got2 = try out2.dir.readFileAlloc(io, "tokenizer.json", t.allocator, .limited(1024));
+    defer t.allocator.free(got2);
+    try t.expectEqualStrings("{\"root\":true}", got2);
+}
+
+test "pack: cloneOrCopyShard stages through temp file so failures preserve existing destination" {
+    const t = std.testing;
+    const io = t.io;
+    var src = t.tmpDir(.{ .iterate = true });
+    defer src.cleanup();
+    var out = t.tmpDir(.{ .iterate = true });
+    defer out.cleanup();
+
+    try out.dir.writeFile(io, .{ .sub_path = "ngram-00000.safetensors", .data = "OLD_CONTENT" });
+    // Missing source must fail without deleting the existing destination or leaving a temp file.
+    try t.expectError(error.FileNotFound, cloneOrCopyShard(io, src.dir, "missing.safetensors", out.dir, "ngram-00000.safetensors"));
+    const preserved = try out.dir.readFileAlloc(io, "ngram-00000.safetensors", t.allocator, .limited(1024));
+    defer t.allocator.free(preserved);
+    try t.expectEqualStrings("OLD_CONTENT", preserved);
+    try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
+
+    // Present source atomically replaces destination and leaves no temp file.
+    try src.dir.writeFile(io, .{ .sub_path = "src.safetensors", .data = "NEW_CONTENT" });
+    try cloneOrCopyShard(io, src.dir, "src.safetensors", out.dir, "ngram-00000.safetensors");
+    const replaced = try out.dir.readFileAlloc(io, "ngram-00000.safetensors", t.allocator, .limited(1024));
+    defer t.allocator.free(replaced);
+    try t.expectEqualStrings("NEW_CONTENT", replaced);
+    try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
 }

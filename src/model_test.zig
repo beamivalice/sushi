@@ -1138,13 +1138,49 @@ test "isExpertStreamingArch admits only implemented streaming families" {
         .hidden_size = 2560,
         .moe_intermediate_size = 640,
     };
-    try t.expect(q4.supportsExpertStreaming() and q4.expertStreamingRequired());
+    try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
+    q4.model_type = "qwen4_moe";
+    try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
     q4.model_type = "mimo_v2";
     q4.first_k_dense_replace = 1;
+    try t.expect(q4.supportsExpertStreaming() and q4.expertStreamingRequired());
     q4.quant_bits = 4;
     try t.expect(q4.supportsExpertStreaming() and !q4.expertStreamingRequired());
     q4.first_k_dense_replace = q4.num_hidden_layers;
     try t.expect(!q4.supportsExpertStreaming());
+}
+
+test "splitFusedGateUpDirect splits multi-expert 3D BF16 bank bit-exactly into owned regions with zero leaks" {
+    const t = std.testing;
+    const regions0 = model_weights_mod.ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+
+    // 3 experts, 2*inter=4, hidden=2 => 24 bf16 values = 48 bytes.
+    var raw: [24]u16 = undefined;
+    for (&raw, 0..) |*v, i| v.* = @intCast(0x3f80 + i);
+    const shape = [_]c_int{ 3, 4, 2 };
+    {
+        const pair = (try model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &shape, .bfloat16, 1)) orelse return error.TestUnexpectedResult;
+        defer {
+            _ = mlx.mlx_array_free(pair[0]);
+            _ = mlx.mlx_array_free(pair[1]);
+        }
+        try t.expectEqualSlices(c_int, &.{ 3, 2, 2 }, mlx.getShape(pair[0]));
+        try t.expectEqualSlices(c_int, &.{ 3, 2, 2 }, mlx.getShape(pair[1]));
+        const gate = mlx.mlx_array_data_uint8(pair[0]).?[0..24];
+        const up = mlx.mlx_array_data_uint8(pair[1]).?[0..24];
+        for (0..3) |e| {
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(raw[e * 8 .. e * 8 + 4]), gate[e * 8 .. e * 8 + 8]);
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(raw[e * 8 + 4 .. e * 8 + 8]), up[e * 8 .. e * 8 + 8]);
+        }
+    }
+    try t.expectEqual(regions0, model_weights_mod.ownedRegionCount());
+    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+
+    // Threshold skips direct split for small banks; odd or non-positive middle dim refuses by name.
+    try t.expect((try model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &shape, .bfloat16, 1 << 20)) == null);
+    try t.expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, 3, 2 }, .bfloat16, 1));
+    try t.expectError(error.BadPackedGateUpShape, model_weights_mod.splitFusedGateUpDirect(std.mem.sliceAsBytes(&raw), &[_]c_int{ 3, -2, 2 }, .bfloat16, 1));
 }
 
 test "layer value width and sink placement preserve existing defaults" {
@@ -2436,13 +2472,44 @@ test "yarn_factor: a native checkpoint is extended from its own window, and the 
     }
 }
 
-test "yarn_factor: a config that already declares YaRN is re-scaled from its original window, never stacked" {
+test "yarn_factor: a config that already declares YaRN is re-scaled from its original window, never stacked, and 1 resets to native RoPE" {
     if (registry.ofModelType("qwen4_exp") == null) return error.SkipZigTest;
-    var c = try parseConfigFromJsonFor(testing.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"), 2);
+    const yarn_doc = @embedFile("fixtures/model-configs/qwen4_exp.json");
+
+    // Unset (null) keeps the pack's declared YaRN x4 (262144 -> 1048576).
+    var def = try parseConfigFromJsonFor(testing.allocator, yarn_doc, null);
+    defer def.deinit(testing.allocator);
+    try testing.expect(def.rope_yarn);
+    try testing.expectEqual(@as(f32, 4), def.yarn_factor);
+    try testing.expectEqual(@as(u32, 262_144), def.yarn_orig_max_pos);
+    try testing.expectEqual(@as(u32, 1_048_576), def.max_position_embeddings);
+    try testing.expectEqual(@as(u32, 1_048_576), def.contextWindow());
+    try testing.expectEqual(@as(?u8, null), def.overrides.yarn_factor);
+
+    // yarn_factor = 1 overrides declared YaRN back to native RoPE (262144, no mscale/ramp), keeping sibling RoPE fields.
+    var native = try parseConfigFromJsonFor(testing.allocator, yarn_doc, 1);
+    defer native.deinit(testing.allocator);
+    try testing.expect(!native.rope_yarn);
+    try testing.expectEqual(@as(f32, 1.0), native.yarn_factor);
+    try testing.expectEqual(@as(u32, 0), native.yarn_orig_max_pos);
+    try testing.expectEqual(@as(f32, 1.0), native.yarn_attention_factor);
+    try testing.expectEqual(@as(u32, 262_144), native.max_position_embeddings);
+    try testing.expectEqual(@as(u32, 262_144), native.contextWindow());
+    try testing.expectEqual(@as(u32, 262_144), native.contextCap());
+    try testing.expectEqual(@as(?u8, 1), native.overrides.yarn_factor);
+    try testing.expectEqual(@as(f32, 10_000_000), native.rope_theta);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), native.partial_rotary_factor, 1e-6);
+    try testing.expect(native.mrope_interleaved);
+    try testing.expectEqualSlices(u32, &.{ 11, 11, 10 }, &native.mrope_section);
+
+    // yarn_factor = 2 re-scales from original 262144 -> 524288, never stacking on x4.
+    var c = try parseConfigFromJsonFor(testing.allocator, yarn_doc, 2);
     defer c.deinit(testing.allocator);
+    try testing.expect(c.rope_yarn);
     try testing.expectEqual(@as(f32, 2), c.yarn_factor);
     try testing.expectEqual(@as(u32, 262_144), c.yarn_orig_max_pos);
     try testing.expectEqual(@as(u32, 524_288), c.max_position_embeddings);
+    try testing.expectEqual(@as(?u8, 2), c.overrides.yarn_factor);
 }
 
 test "yarn_factor: an arch whose RoPE does not read YaRN parses as if unset; --config-overrides outranks the setting" {
@@ -2463,14 +2530,22 @@ test "yarn_factor: an arch whose RoPE does not read YaRN parses as if unset; --c
     try testing.expectEqual(@as(f32, 4), c.yarn_factor);
 }
 
-test "yarnOverrideDoc: the overlay nests under text_config only where the config does, and a window it cannot read is refused" {
+test "yarnOverrideDoc: the overlay nests under text_config only where the config does, resets to default for 1, and refuses unknown windows or 0" {
     const nested = try yarnOverrideDoc(testing.allocator, "{\"text_config\":{\"max_position_embeddings\":1000}}", 4);
     defer testing.allocator.free(nested);
-    try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":4000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":1000}}}", nested);
+    try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":4000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":1000,\"attention_factor\":null,\"attn_factor\":null}}}", nested);
+    const nested_native = try yarnOverrideDoc(testing.allocator, "{\"text_config\":{\"max_position_embeddings\":1048576,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":4.0,\"original_max_position_embeddings\":262144}}}", 1);
+    defer testing.allocator.free(nested_native);
+    try testing.expectEqualStrings("{\"text_config\":{\"max_position_embeddings\":262144,\"rope_parameters\":{\"rope_type\":\"default\"}}}", nested_native);
     const flat = try yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 2);
     defer testing.allocator.free(flat);
-    try testing.expectEqualStrings("{\"max_position_embeddings\":2000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0,\"original_max_position_embeddings\":1000}}", flat);
+    try testing.expectEqualStrings("{\"max_position_embeddings\":2000,\"rope_parameters\":{\"rope_type\":\"yarn\",\"factor\":2.0,\"original_max_position_embeddings\":1000,\"attention_factor\":null,\"attn_factor\":null}}", flat);
+    const flat_native = try yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 1);
+    defer testing.allocator.free(flat_native);
+    try testing.expectEqualStrings("{\"max_position_embeddings\":1000,\"rope_parameters\":{\"rope_type\":\"default\"}}", flat_native);
     try testing.expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 2));
+    try testing.expectError(error.YarnNativeWindowUnknown, yarnOverrideDoc(testing.allocator, "{\"model_type\":\"x\"}", 1));
+    try testing.expectError(error.InvalidRopeScalingFactor, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":1000}", 0));
     try testing.expectError(error.YarnWindowTooLarge, yarnOverrideDoc(testing.allocator, "{\"max_position_embeddings\":4294967295}", 2));
 }
 
@@ -2488,19 +2563,53 @@ test "configOverridesSetRope: only an override that names the RoPE or the window
     try testing.expect(!configOverridesSetRope());
 }
 
-test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else 0" {
+test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else 0, translating presets per architecture" {
     const t = std.testing;
     const saved = model_settings_mod.expert_cache_bias_flag;
     defer model_settings_mod.expert_cache_bias_flag = saved;
-    var c: ModelConfig = .{};
+    var c: ModelConfig = .{ .model_type = "deepseek_v41" };
     model_settings_mod.expert_cache_bias_flag = null;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());
-    c.overrides.expert_cache_bias = 0.2;
+    c.overrides.expert_cache_bias = .{ .raw = 0.2 };
     try t.expectEqual(@as(f32, 0.2), c.expertCacheBias());
-    model_settings_mod.expert_cache_bias_flag = 0;
+    model_settings_mod.expert_cache_bias_flag = .off;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());
-    model_settings_mod.expert_cache_bias_flag = 0.5;
+    model_settings_mod.expert_cache_bias_flag = .{ .raw = 0.5 };
     try t.expectEqual(@as(f32, 0.5), c.expertCacheBias());
+    if (registry.ofModelType("deepseek_v41") != null) {
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.60), c.expertCacheBias());
+        const dsv_stq: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .exl3_k4 };
+        const dsv_mxfp4: ModelConfig = .{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123 };
+        try t.expectEqual(@as(f32, 0.60), dsv_stq.effectiveExpertCacheBias());
+        try t.expectEqual(@as(f32, 0), dsv_mxfp4.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 1.50), c.expertCacheBias());
+    }
+    if (registry.ofModelType("hy_v4_flash") != null) {
+        const hy_stq: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .exl3_k4 };
+        const hy_bf16: ModelConfig = .{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused };
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.15), hy_stq.expertCacheBias());
+        try t.expectEqual(@as(f32, 0.15), hy_stq.effectiveExpertCacheBias());
+        try t.expectEqual(@as(f32, 0), hy_bf16.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 1.00), hy_stq.expertCacheBias());
+    }
+    if (registry.ofModelType("qwen4_exp") != null) {
+        const qw: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused };
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.50), qw.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 2.00), qw.expertCacheBias());
+    }
+    if (registry.ofModelType("step5_vl") != null) {
+        const s5: ModelConfig = .{ .model_type = "step5_vl", .expert_layout = .bf16_split };
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .medium };
+        try t.expectEqual(@as(f32, 0.15), s5.effectiveExpertCacheBias());
+        model_settings_mod.expert_cache_bias_flag = .{ .preset = .max };
+        try t.expectEqual(@as(f32, 1.00), s5.effectiveExpertCacheBias());
+    }
 }
 
 test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and ExpertStore match path-based readers with zero extra parses" {
@@ -2912,4 +3021,104 @@ test "R4M-07: model_parse rejects invalid sliding_window_pattern / partial_rotar
         };
         try testing.expectEqual(@as(u32, 0), ycfg.contextWindow());
     }
+}
+
+test "issue #469: isStackedStqProjection keeps fused STQ trunk weights out of shared WeightArena slabs" {
+    const t = std.testing;
+    const io = t.io;
+    const alloc = t.allocator;
+
+    // 1. Every STQ projection fused and dropped by trunk_moe.stackProjs must be classified as transient.
+    const stacked_keys = [_][]const u8{
+        "model.layers.0.linear_attn.in_proj_qkv.trellis",
+        "model.layers.0.linear_attn.in_proj_qkv.suh",
+        "model.layers.0.linear_attn.in_proj_qkv.svh",
+        "model.layers.0.linear_attn.in_proj_z.trellis",
+        "model.layers.0.linear_attn.in_proj_z.suh",
+        "model.layers.0.linear_attn.in_proj_z.svh",
+        "model.layers.3.self_attn.q_proj.trellis",
+        "model.layers.3.self_attn.k_proj.suh",
+        "model.layers.3.self_attn.v_proj.svh",
+        "model.layers.0.mlp.shared_expert.gate_proj.trellis",
+        "model.layers.0.mlp.shared_expert.up_proj.trellis",
+        "model.layers.0.mlp.gate_proj.trellis",
+        "model.layers.0.mlp.up_proj.svh",
+        "model.layers.24.attn.wq_a.trellis",
+        "model.layers.24.attn.wkv.suh",
+    };
+    for (stacked_keys) |k| try t.expect(model_weights_mod.isStackedStqProjection(k));
+
+    // Permanent non-stacked STQ projections must stay packed in shared WeightArena slabs.
+    const kept_keys = [_][]const u8{
+        "model.layers.0.linear_attn.out_proj.trellis",
+        "model.layers.3.self_attn.o_proj.trellis",
+        "model.layers.0.mlp.shared_expert.down_proj.trellis",
+        "model.layers.0.mlp.down_proj.trellis",
+        "model.layers.3.self_attn.index_qk_proj.trellis",
+        "lm_head.trellis",
+        "mtp.layers.0.mlp.gate_proj.trellis",
+        "mtp.layers.0.mlp.down_proj.trellis",
+    };
+    for (kept_keys) |k| try t.expect(!model_weights_mod.isStackedStqProjection(k));
+
+    // 2. Live Cooler safetensors load: dropping a stacked STQ tensor must immediately unmap its dedicated
+    //    region even while a permanent tensor loaded from the same shard stays resident in WeightArena.
+    try mlx.requireGpu();
+    const was_en = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.own_weights = was_own;
+        @import("test_support.zig").restoreEngine(was_en);
+    }
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Two 64 KiB tensors (< 16 MiB WeightArena.large_threshold): one permanent, one stacked STQ.
+    const nbytes: usize = 64 * 1024;
+    const hdr =
+        "{\"model.layers.0.linear_attn.out_proj.trellis\":{\"dtype\":\"U16\",\"shape\":[32768],\"data_offsets\":[0,65536]}," ++
+        "\"model.layers.0.linear_attn.in_proj_qkv.trellis\":{\"dtype\":\"U16\",\"shape\":[32768],\"data_offsets\":[65536,131072]}}";
+    const padded = std.mem.alignForward(usize, hdr.len, 8);
+    const file_bytes = try alloc.alloc(u8, 8 + padded + 2 * nbytes);
+    defer alloc.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], padded, .little);
+    @memset(file_bytes[8 .. 8 + padded], ' ');
+    @memcpy(file_bytes[8 .. 8 + hdr.len], hdr);
+    @memset(file_bytes[8 + padded ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "stq_drop.safetensors", .data = file_bytes });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const full = try std.fmt.bufPrint(&path_z, "{s}/stq_drop.safetensors", .{pbuf[0..plen]});
+    path_z[full.len] = 0;
+
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const regions0 = ownedRegionCount();
+    {
+        var w = Weights.init(alloc);
+        defer w.deinit();
+        try model_weights_mod.loadSafetensorsFile(alloc, &w, @ptrCast(path_z[0..full.len :0].ptr), s, false);
+        // Permanent tensor went into WeightArena (1 region), stacked STQ got a dedicated region (1 region).
+        try t.expectEqual(regions0 + 2, ownedRegionCount());
+        const owned_both = model.owned_bytes.load(.monotonic);
+        try t.expect(owned_both >= owned0 + 2 * nbytes);
+
+        // Dropping the stacked STQ tensor must immediately unmap its dedicated region without being pinned by out_proj.
+        w.drop("model.layers.0.linear_attn.in_proj_qkv.trellis");
+        mlx.engine.close();
+        try t.expectEqual(regions0 + 1, ownedRegionCount());
+        try t.expect(model.owned_bytes.load(.monotonic) <= owned_both - nbytes);
+    }
+    mlx.engine.close();
+    mlx.engine.trim();
+    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(regions0, ownedRegionCount());
 }

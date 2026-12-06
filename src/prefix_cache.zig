@@ -90,6 +90,19 @@ pub fn ssdFirstActive(config: *const model_mod.ModelConfig, has_disk: bool, ram_
     return has_disk and ssdFirstEnabled() and (config.ssdFirstCapable() or !ram_enabled);
 }
 
+/// Test seam: forces eager SSD write-through on (true) or off (false); null = read `SUSHI_PREFIX_DISK_WRITE_THROUGH`.
+pub var disk_write_through_override: ?bool = null;
+
+pub fn diskWriteThroughEnabled() bool {
+    return disk_write_through_override orelse prefix_policy.diskWriteThroughEnv();
+}
+
+/// True when RAM-backed entries should persist lazily to SSD (on RAM eviction, trim, idle, unload, or shutdown)
+/// rather than writing every intermediate turn eagerly on `flushPendingDisk`.
+pub fn lazyDiskPersistActive(has_disk: bool, ram_enabled: bool, ssd_first: bool) bool {
+    return prefix_policy.lazyDiskPersistActive(has_disk, ram_enabled, ssd_first, diskWriteThroughEnabled());
+}
+
 pub const PendingDiskFlush = prefix_cache_types.PendingDiskFlush;
 pub const DflashSnap = prefix_cache_types.DflashSnap;
 pub const DflashCommit = prefix_cache_types.DflashCommit;
@@ -108,8 +121,8 @@ pub const HotCacheGauge = struct {
     /// The residency the digests describe, published under the same lock.
     digest_residency: u64 = 0,
 
-    /// Publishes `hc` (null: the model holds none). An allocation failure keeps the previous digests: a stale digest is
-    /// a hint, an empty one credits bytes that exist.
+    /// Publishes `hc` (null: the model holds none). On digest allocation failure, clears the published digests and
+    /// `digest_residency` to zero so a shrink never leaves stale larger reclaimable bytes.
     pub fn publish(self: *HotCacheGauge, allocator: std.mem.Allocator, io: std.Io, hc: ?*const HotPrefixCache) void {
         self.publishWithExtra(allocator, io, hc, 0);
     }
@@ -122,11 +135,13 @@ pub const HotCacheGauge = struct {
         const evictable: u64 = if (hc) |c| c.evictableBytes() else 0;
         self.resident.store(residency, .monotonic);
         self.reclaimable.store(if (hc) |c| c.reclaimableBytes() else 0, .monotonic);
-        const fresh: []HotPrefixCache.EntryDigest = if (hc) |c| (c.digestsAlloc(allocator) catch return) else &.{};
+        const fresh_opt: ?[]HotPrefixCache.EntryDigest = if (hc) |c| (c.digestsAlloc(allocator) catch null) else &.{};
+        const fresh: []HotPrefixCache.EntryDigest = fresh_opt orelse &.{};
+        const digest_residency: u64 = if (fresh_opt != null) evictable else 0;
         self.mu.lockUncancelable(io);
         const old = self.digests;
         self.digests = fresh;
-        self.digest_residency = evictable;
+        self.digest_residency = digest_residency;
         self.mu.unlock(io);
         if (old.len > 0) allocator.free(old);
     }
@@ -139,10 +154,18 @@ pub const HotCacheGauge = struct {
         return HotPrefixCache.reclaimableFromDigests(self.digests, self.digest_residency, fp);
     }
 
-    /// Back to nothing published, for a model nobody holds (its unload, its teardown).
+    /// Back to nothing published (model unload, teardown). Locks `mu` so an in-flight `reclaimableFor`
+    /// reader finishes before the digest slice is freed and `mu` is never overwritten while held.
     pub fn reset(self: *HotCacheGauge, allocator: std.mem.Allocator) void {
-        if (self.digests.len > 0) allocator.free(self.digests);
-        self.* = .{};
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        const old = self.digests;
+        self.digests = &.{};
+        self.digest_residency = 0;
+        self.resident.store(0, .release);
+        self.reclaimable.store(0, .release);
+        self.mu.unlock(io);
+        if (old.len > 0) allocator.free(old);
     }
 };
 
@@ -234,6 +257,20 @@ pub const HotPrefixCache = struct {
     session_floor: u32 = 1,
     /// The live-cache state of the most recent commit, flushed instead of the (possibly trimmed) RAM entry.
     pending_disk: ?PendingDiskFlush = null,
+    /// SSD entry id created or updated by the latest `disk_only` / RAM-declined commit flush.
+    disk_only_written_id: ?u64 = null,
+    /// Monotonic `counter` sequence of the commit that produced `disk_only_written_id`.
+    disk_only_written_seq: u64 = 0,
+    /// Lazy / on-eviction SSD persistence for RAM-backed entries (`ram_enabled and !ssd_first`).
+    /// Armed at model load (`attachPrefixCache`) unless `SUSHI_PREFIX_DISK_WRITE_THROUGH=1`.
+    lazy_disk_persist: bool = false,
+    /// Diagnostic counters for lazy SSD persistence (inference thread only).
+    lazy_deferred_commits: u64 = 0,
+    lazy_eviction_spills: u64 = 0,
+    lazy_flush_writes: u64 = 0,
+    /// Dirty lazy entries evicted while `sch.queue_mu` was held (`evictOldestForTokensDeferringSpill`),
+    /// awaiting spill + free outside the lock inside `arch_handle.turnFor` (`flushDeferredEvicts`).
+    deferred_evicts: std.ArrayList(Entry) = .empty,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
 
@@ -270,6 +307,10 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, e);
         }
         self.entries.deinit(self.allocator);
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.deinit(self.allocator);
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
         prefix_arch.deinitCacheState(&self.arch, self.allocator);
@@ -319,6 +360,21 @@ pub const HotPrefixCache = struct {
 
     pub const capturesLiveForDisk = commit_ops.capturesLiveForDisk;
 
+    /// True when this cache defers SSD writes for RAM-retained entries until eviction, trim, idle, unload, or shutdown.
+    pub fn lazyDiskPersist(self: *const HotPrefixCache) bool {
+        return self.lazy_disk_persist and lazyDiskPersistActive(self.disk != null, self.ram_enabled, self.ssd_first);
+    }
+
+    /// True if any non-checked-out RAM entry holds unpersisted changes awaiting lazy spill or idle/shutdown flush.
+    pub fn hasDirtyEntries(self: *const HotPrefixCache) bool {
+        if (self.disk == null) return false;
+        if (self.disk_dirty or self.pending_disk != null or self.deferred_evicts.items.len > 0) return true;
+        for (self.entries.items) |*e| {
+            if (e.disk_dirty and e.checkout == null) return true;
+        }
+        return false;
+    }
+
     /// Bytes the cache currently holds resident. A hint for the connection thread's admission
     /// guard; the decision that matters is made on the inference thread by `evictLruToAdmit`.
     /// Host bytes this cache's SSD writer holds for files not yet written (up to the permit,
@@ -352,10 +408,16 @@ pub const HotPrefixCache = struct {
         // Suspect state must die on both tiers.
         if (self.disk) |*d| d.invalidateAll();
         self.disk_dirty = false;
+        self.disk_only_written_id = null;
+        self.disk_only_written_seq = 0;
         if (self.pending_disk) |*p| {
             p.deinit(self.allocator);
             self.pending_disk = null;
         }
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.clearRetainingCapacity();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
         for (self.entries.items) |*e| {
@@ -408,10 +470,34 @@ pub const HotPrefixCache = struct {
         if (d.writer) |w| w.fence(null);
         d.invalidateAll();
         self.disk_dirty = false;
+        self.disk_only_written_id = null;
+        self.disk_only_written_seq = 0;
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
+        for (self.deferred_evicts.items) |*e| {
+            freeEntryOwnedState(self.allocator, e);
+        }
+        self.deferred_evicts.clearRetainingCapacity();
+        for (self.entries.items) |*e| {
+            e.disk_dirty = false;
+            e.disk_restored = null;
+            e.disk_written_id = null;
+        }
         self.last_restored_disk_id = null;
         self.last_restored_held = false;
+    }
+
+    fn newestDiskEntryId(d: *const kv_disk_cache.DiskTier) ?u64 {
+        if (d.entries.items.len == 0) return null;
+        var newest_id: u64 = d.entries.items[0].id;
+        var newest_used: u64 = 0;
+        for (d.entries.items) |*e| {
+            if (e.last_used >= newest_used) {
+                newest_used = e.last_used;
+                newest_id = e.id;
+            }
+        }
+        return newest_id;
     }
 
     /// Drop the most recently committed entry — used after a pad-only
@@ -419,18 +505,60 @@ pub const HotPrefixCache = struct {
     /// generation in tail positions. Other entries from prior healthy
     /// requests remain untouched (improvement over the legacy nuke-everything).
     pub fn invalidateLatest(self: *HotPrefixCache, reason: []const u8) void {
-        if (self.disk) |*d| d.invalidateNewest();
-        self.disk_dirty = false;
-        if (self.pending_disk) |*p| {
-            p.deinit(self.allocator);
-            self.pending_disk = null;
+        var invalidate_disk_id: ?u64 = null;
+        var dropped_ram_id: u64 = 0;
+        var dropped_ram_gen: u64 = 0;
+        const newest_idx_opt = if (self.entries.items.len > 0)
+            prefix_policy.newestIndex(Entry, self.entries.items, .last)
+        else
+            null;
+        const newest_ram_used: u64 = if (newest_idx_opt) |idx| self.entries.items[idx].last_used else 0;
+        // A disk-only or RAM-declined commit (`pending_disk.ram_entry_id == 0` or `disk_only_written_id != null`)
+        // may coexist with older healthy RAM entries; only treat it as the latest commit when it was captured
+        // strictly after the newest RAM entry (or when no RAM entries exist).
+        const pending_is_latest_disk_only = if (self.pending_disk) |p|
+            p.ram_entry_id == 0 and (newest_idx_opt == null or p.commit_seq > newest_ram_used)
+        else
+            false;
+        const flushed_is_latest_disk_only = self.disk_only_written_id != null and
+            (newest_idx_opt == null or self.disk_only_written_seq > newest_ram_used);
+        const latest_disk_only = pending_is_latest_disk_only or flushed_is_latest_disk_only;
+        if (!latest_disk_only and newest_idx_opt != null) {
+            var evicted = self.entries.swapRemove(newest_idx_opt.?);
+            dropped_ram_id = evicted.id;
+            dropped_ram_gen = evicted.snapshot_gen;
+            invalidate_disk_id = evicted.disk_written_id;
+            self.current_kv_bytes -|= evicted.kv_bytes;
+            freeEntryOwnedState(self.allocator, &evicted);
+            log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
+        } else {
+            if (flushed_is_latest_disk_only) {
+                invalidate_disk_id = self.disk_only_written_id;
+                self.disk_only_written_id = null;
+                self.disk_only_written_seq = 0;
+            }
+            if (latest_disk_only) {
+                log.info("  [hot-cache] invalidated latest disk-only entry: {s}\n", .{reason});
+            }
         }
-        if (self.entries.items.len == 0) return;
-        const newest_idx = prefix_policy.newestIndex(Entry, self.entries.items, .last).?;
-        var evicted = self.entries.swapRemove(newest_idx);
-        self.current_kv_bytes -|= evicted.kv_bytes;
-        freeEntryOwnedState(self.allocator, &evicted);
-        log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
+        if (invalidate_disk_id) |target_id| {
+            if (self.disk) |*d| {
+                if (newestDiskEntryId(d) == target_id) {
+                    d.invalidateNewest();
+                }
+            }
+        }
+        if (self.pending_disk) |*p| {
+            if (pending_is_latest_disk_only or
+                (dropped_ram_id != 0 and p.ram_entry_id == dropped_ram_id and p.ram_snapshot_gen == dropped_ram_gen))
+            {
+                p.deinit(self.allocator);
+                self.pending_disk = null;
+                self.disk_dirty = false;
+            }
+        } else {
+            self.disk_dirty = false;
+        }
     }
 
     pub fn entryCount(self: *const HotPrefixCache) usize {
@@ -531,7 +659,10 @@ pub const HotPrefixCache = struct {
     pub const dropLastRestored = evict_ops.dropLastRestored;
     pub const dropQsaGapEntry = evict_ops.dropQsaGapEntry;
     pub const evictAt = evict_ops.evictAt;
+    pub const evictAtNoSpill = evict_ops.evictAtNoSpill;
     pub const evictOldestForTokens = evict_ops.evictOldestForTokens;
+    pub const evictOldestForTokensDeferringSpill = evict_ops.evictOldestForTokensDeferringSpill;
+    pub const flushDeferredEvicts = evict_ops.flushDeferredEvicts;
     pub const SHARED_RATIO_MIN_BYTES = prefix_cache_evict.SHARED_RATIO_MIN_BYTES;
     pub const SHARED_RETURN_DIVISOR = prefix_cache_evict.SHARED_RETURN_DIVISOR;
     pub const RESTORE_PIN_MIN_BYTES = prefix_cache_evict.RESTORE_PIN_MIN_BYTES;
@@ -562,6 +693,7 @@ pub const HotPrefixCache = struct {
     pub const flushPendingRecord = commit_ops.flushPendingRecord;
     pub const releaseRingCpsToDisk = commit_ops.releaseRingCpsToDisk;
     pub const flushPendingDisk = commit_ops.flushPendingDisk;
+    pub const flushDirtyEntries = commit_ops.flushDirtyEntries;
     pub const mergeCheckpointLists = commit_ops.mergeCheckpointLists;
     pub const mergeCheckpointListsCap = commit_ops.mergeCheckpointListsCap;
     pub const mergeDiskCheckpoints = prefix_cache_commit.mergeDiskCheckpoints;

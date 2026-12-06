@@ -11,9 +11,10 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-expert-streaming](
 
 - It serves `deepseek_v41` from the ORIGINAL checkpoint (`config.json`, `model-*.safetensors`, the index). Text in,
   text out; a fully resident Cooler load joins up to `maxJoinedRows` (16 on NAX, 8 on SIMD) requests as rows of one
-  decode forward, and a streamed Cooler load whose expert cache holds at least `2 * top_k` slots per layer
-  (`arch/sched.streamedRowsCap`) joins up to `min(maxJoinedRows, slots / top_k)` requests so one tick fits in the
-  cache without intra-tick eviction; tighter streamed budgets and MLX opt-out loads serve one request at a time
+  decode forward, and a multi-request streamed Cooler load (`--max-concurrent > 1`) whose expert cache holds working-set
+  headroom (`arch/sched.streamedRowsCap`) joins up to `streamedRowsCap` requests while preserving cross-tick expert
+  cache reuse; single-request streamed loads (`--max-concurrent 1`), tighter streamed budgets, and MLX opt-out loads
+  serve one request at a time
   (`ownsModuleDecodeState`, [below](#prefix-cache)). Joined decode shares batched hyper-connections, projections,
   Engram gathers (inline `RowCache.tryReadCached` fast path when hot), fused per-row RoPE + KV-ring updates
   (`ropeKvRingInPlace`), deferred logit evaluation (`forwardRowsDeferred`), and overlapped `route_spec` + partial redo
@@ -1282,7 +1283,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   the rows for everything but the attention, which runs per request over its own state, the hc split's ride on its
   slice. A row is its request's one-row step bit for bit: the `.rows` arm is exact and wide, a load that joins rows
   steps one row on the exact arm too (`serves_rows`), and a forward joins at most `joinedRows` (`maxJoinedRows` on resident
-  loads, or `arch/sched.streamedRowsCap` on streamed Cooler loads with `>= 2 * top_k` cached slots per layer). Both
+  loads, or `arch/sched.streamedRowsCap` on multi-request streamed Cooler loads with working-set headroom). Both
   resident and qualifying streamed Cooler loads must be width-exact (`Config.widthExactLayout`, `Model.widthExact`): the
   release's FP8/FP4 layout and tighter streamed caches serve one row.
   The warm runs one `.rows` forward at every width the load joins (`warmOwnRows`, 2 to `maxJoinedRows`): past 8 rows
@@ -1304,7 +1305,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   stream equals serial decode there too (before 1.7.4 it parted at token 8,293 of an 8k code reply on 2.7bpw, 8,303 on
   1.75bpw).
 - **A load that joins rows keeps each conversation's state live on a seat** (`serves_rows`, `Model.seats`,
-  `arch/seats.zig`, on resident and `>= 2 * top_k`-slot streamed Cooler loads): the load fixes `max_concurrent` seats (`setSeats`), each the state a finished request left and,
+  `arch/seats.zig`, on resident and multi-request streamed Cooler loads): the load fixes `max_concurrent` seats (`setSeats`), each the state a finished request left and,
   in the cache, its live record (`dsv41_prefix.Lives`, by the seat's index). A request takes a seat before its lookup
   (`seatRequest`): the one whose conversation its prompt continues furthest, else one that parks nothing, else the
   least recently used. A prompt is a seat's own when the seat's state serves it from where its last request landed, or
@@ -1346,17 +1347,16 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
 - **A resident or qualifying streamed Cooler load joins rows** (`dsv41_sched.coolerRows`, on Sushi Cooler only, so the
   legacy MLX opt-out — cut in 2.0 — keeps one request at a time): when the expert plan holds every routed expert
   (`ModelConfig.expert_resident`, from `CachePlan.resident`; only an STQ pack's rate-grouped store can), or when a
-  streamed STQ load holds at least `2 * top_k` slots per layer (`arch/sched.streamedRowsCap > 1`, fitting a joined
-  tick in one cache working set without intra-tick eviction), one forward carries up to `min(joinedRows, 16)` concurrent
+  streamed STQ load holds working-set headroom for `>= 2` rows (`arch/sched.streamedRowsCap > 1`) with `--max-concurrent > 1`, one forward carries up to `min(joinedRows, 16)` concurrent
   requests spanning up to `joinedRows` total rows (`maxJoinedRows`: 32 with matrix units, 8 without; or
-  `min(maxJoinedRows, slots / top_k)` streamed), each its
-  solo step's bytes at `<= 16` rows and INT8 row-32 NAX (`projectRowsI8`) across `17..32` grouped DSpark rows; tighter streamed caches stay at 1. The load
+  `streamedRowsCap` streamed), each its
+  solo step's bytes at `<= 16` rows and INT8 row-32 NAX (`projectRowsI8`) across `17..32` grouped DSpark rows; single-request streamed loads (`--max-concurrent 1`) and tighter streamed caches stay at 1. The load
   sets `serves_rows` (`dsv41_serving.applyRows`), is no longer one
   request at a time (`ownsModuleDecodeState`), and the scheduler's plain decode tick joins the slots
   (`dsv41_sched.batchedForward` over `forwardRows`, each slot's position moved as its solo step would). A slot joins
   once its prefill made its state (`readyToBatch`), an image prompt's too (its decode rows carry no image rows); with
   `rows_company_min = 2`, DSpark slots in company run Grouped DSpark (`dsv41_sched.tickClass` `.rows_company` ->
-  `groupForward`, [above](#dspark)) on both resident and `>= 2 * top_k` streamed loads, while a lone DSpark slot drafts
+  `groupForward`, [above](#dspark)) on both resident and multi-request streamed loads, while a lone DSpark slot drafts
   solo. Historical pre-grouped-DSpark measurements on the M5 Ultra (`d35144e3`, STQ 1.75bpw, when `rows_company_min` was
   3 and DSpark slots rode joined ticks as plain rows, aggregate tok/s, DSpark against joined plain): 2 slots 95.3 / 92.2
   greedy, 3 slots 94.0 / 107.5, 4 slots 87.1 / 116.7;
@@ -1633,3 +1633,11 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
   against 1,179-1,313 (six boots, mean 1,243), chunk 1 2,026 ms against 2,081-3,382, the 31-row pass 188 ms against
   646-664; the same greedy tokens and top-5 logprobs on all four requests. The warm adds 0.2-0.5 s on a cached boot
   (10.9 s against 10.4-10.8 s, one cached boot) and the same on an uncached one (38.9 against 37.6-38.1 s).
+
+### Adaptive TP and session migration
+
+A loaded adaptive trunk can rebind its resident projections between TP1, TP2 and TP4. DSpark drafts on rank zero using its full-width local views. The leader sends each request's ablation selection to followers during target execution. Directional projection applies to the embedding after image substitution, attention outputs, the added FFN contribution and the Engram value.
+
+An adaptive load sizes one shared arena to the largest scratch and host requirements measured across TP1, TP2 and TP4, and caches it under a separate envelope digest. It measures DSpark drafts at full width. Sharded views route experts synchronously. A vision-capable follower holds one billed input block for the image rows in the current prefill chunk.
+
+Sushi-to-Sushi transfer serializes the committed token IDs and compressed KV state of a parked text session. Import validates the pack, KV settings and ablation profile, stages the state, then publishes it as a live prefix for the next request. Media and Loop extra-ring snapshots are unsupported.

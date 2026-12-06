@@ -72,6 +72,7 @@ pub const Lookup = struct {
 
 /// Concrete per-slot view consumed by `prefill_driver` without importing `scheduler.zig`.
 pub const PrefillSlot = struct {
+    ablated: bool = false,
     raw: *anyopaque,
     allocator: std.mem.Allocator,
     request_id: u64 = 0,
@@ -281,6 +282,73 @@ pub fn swapPrefillInterleaveForTest(next: ?bool) ?bool {
         else => true,
     };
 }
+
+/// Maximum final-span token count (`prompt_ids.len - loop_end`) where a resident model runs
+/// `PrefillJob.finish()` immediately at the end of its final prefix chunk instead of yielding `.more`
+/// for a full `DecodeShare` round-trip. On DeepSeek-V4.1, `snapshotBackoff` leaves only 2–3 narrow
+/// tokens; finishing immediately eliminates `.prefix_done` TTFT stalls and immediately graduates the
+/// slot into the active decode batch, while models with wider final spans (e.g. 30-token backoff) or
+/// SSD-streamed experts keep yielding cleanly.
+pub const TINY_FINISH_SPAN_MAX: usize = 8;
+
+/// Whether `SlotPrefill.chunk` yields `.more` after `PrefillJob.step` reaches `.done` (`.prefix_done`),
+/// letting active decoders tick before `PrefillJob.finish()` runs the final span.
+pub fn shouldYieldBeforeFinish(
+    interleave_enabled: bool,
+    ran_chunk: bool,
+    has_active_decoders: bool,
+    final_span_tokens: usize,
+    experts_resident: bool,
+) bool {
+    if (!sched_policy.yieldBeforePrefillFinish(interleave_enabled, ran_chunk, has_active_decoders)) return false;
+    if (experts_resident and final_span_tokens <= TINY_FINISH_SPAN_MAX) return false;
+    return true;
+}
+
+/// Priority scan state for `InferenceLoop.pickPrefillSlot`: tracks the highest-priority
+/// slot index across `cancelled > restoring > (whole ? started) > finishing (.prefix_done) > unstarted`.
+pub const PrefillPriorityScan = struct {
+    cancelled: ?usize = null,
+    restoring: ?usize = null,
+    finishing: ?usize = null,
+    finishing_req_id: u64 = std.math.maxInt(u64),
+    unstarted: ?usize = null,
+    unstarted_req_id: u64 = std.math.maxInt(u64),
+    started: ?usize = null,
+
+    pub fn observe(
+        self: *PrefillPriorityScan,
+        idx: usize,
+        request_id: u64,
+        is_cancelled: bool,
+        has_driver: bool,
+        is_restoring: bool,
+        is_prefix_done: bool,
+    ) void {
+        if (self.cancelled == null and is_cancelled) self.cancelled = idx;
+        if (has_driver) {
+            if (is_restoring) self.restoring = idx;
+            if (is_prefix_done and (self.finishing == null or request_id < self.finishing_req_id)) {
+                self.finishing = idx;
+                self.finishing_req_id = request_id;
+            }
+            if (self.started == null) self.started = idx;
+        } else {
+            if (self.unstarted == null or request_id < self.unstarted_req_id) {
+                self.unstarted = idx;
+                self.unstarted_req_id = request_id;
+            }
+        }
+    }
+
+    pub fn pick(self: PrefillPriorityScan, whole_prefill: bool) ?usize {
+        return self.cancelled orelse
+            self.restoring orelse
+            (if (whole_prefill) self.started else null) orelse
+            self.finishing orelse
+            self.unstarted;
+    }
+};
 
 pub fn shouldAbortEarlyOnCancel(phase: Phase, cancelled: bool) bool {
     return phase != .chunks and cancelled;
@@ -694,6 +762,9 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
 
         /// Drives one unit of `slot`'s prefill state machine (`restore -> encode -> plan -> chunks`).
         pub fn phases(sp: *Self, host: *const PrefillHost, slot: *const PrefillSlot) !PrefillStep {
+            const policy = @import("../bills_policy.zig");
+            const previous_ablation = policy.priceAblation(slot.ablated);
+            defer policy.pricing_ablation = previous_ablation;
             sp.looked_up = false;
             // In `.chunks`, `PrefillJob.step` checks cancel itself so it can salvage forwarded progress and SSM checkpoints.
             // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
@@ -917,6 +988,8 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 }
                 lk.mtp = null;
             }
+            // Return any rejected spec-snap or lookup scratch buffers to Metal before `plan()` reserves.
+            if (mlx.engine.isStream(xfm_ptr.s)) mlx.engine.trim();
             if (restore_tape_emit.tapeOn()) restore_tape_emit.tapeLookup(.{
                 .hc = hc,
                 .request = slot.request_id,
@@ -1187,7 +1260,15 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             const pos_before = job.pos;
             const stepped = try job.step(interleaveCap(host, slot));
             const ran_chunk = job.pos > pos_before;
-            if (stepped == .more or sched_policy.yieldBeforePrefillFinish(prefillInterleaveEnabled(), ran_chunk, host.hooks.has_active_decoders(host.raw))) {
+            const final_span_tokens = job.prompt_ids.len -| job.loop_end;
+            const experts_resident = if (slot.model.config) |cfg| (!cfg.expert_streaming or cfg.expert_resident) else true;
+            if (stepped == .more or shouldYieldBeforeFinish(
+                prefillInterleaveEnabled(),
+                ran_chunk,
+                host.hooks.has_active_decoders(host.raw),
+                final_span_tokens,
+                experts_resident,
+            )) {
                 sp.chunks_seen += 1;
                 host.queue_mu.lockUncancelable(host.io);
                 defer host.queue_mu.unlock(host.io);
@@ -1268,6 +1349,55 @@ test "prefill_driver: prefillComputeNs, interleave kill-switch, and takeOwned" {
     var held: ?u32 = 42;
     try testing.expectEqual(@as(?u32, 42), takeOwned(u32, &held));
     try testing.expect(held == null);
+}
+
+test "prefill_driver: shouldYieldBeforeFinish skips yield only for resident tiny final spans" {
+    // Resident model with tiny final span (e.g. DeepSeek-V4.1 2-token `<｜Assistant｜><think>` backoff):
+    // finish immediately instead of stalling behind DecodeShare / unstarted arrivals.
+    try testing.expect(!shouldYieldBeforeFinish(true, true, true, 1, true));
+    try testing.expect(!shouldYieldBeforeFinish(true, true, true, 2, true));
+    try testing.expect(!shouldYieldBeforeFinish(true, true, true, TINY_FINISH_SPAN_MAX, true));
+
+    // Wider final span (e.g. default 30-token snapshot_backoff) keeps yielding beside active decoders.
+    try testing.expect(shouldYieldBeforeFinish(true, true, true, TINY_FINISH_SPAN_MAX + 1, true));
+    try testing.expect(shouldYieldBeforeFinish(true, true, true, 30, true));
+
+    // SSD-streamed model (e.g. M5 Max 128 GB) keeps yielding even on tiny final spans.
+    try testing.expect(shouldYieldBeforeFinish(true, true, true, 2, false));
+
+    // Single-stream (`has_active_decoders = false`), interleave off, or `ran_chunk = false` never yield.
+    try testing.expect(!shouldYieldBeforeFinish(true, true, false, 30, false));
+    try testing.expect(!shouldYieldBeforeFinish(false, true, true, 30, false));
+    try testing.expect(!shouldYieldBeforeFinish(true, false, true, 30, false));
+}
+
+test "prefill_driver: PrefillPriorityScan prioritizes prefix_done finishing slots ahead of unstarted arrivals" {
+    // Earliest `.prefix_done` slot beats both `unstarted` and mid-chunk `.stepping` slots.
+    var scan: PrefillPriorityScan = .{};
+    scan.observe(0, 1, false, true, false, false); // stepping
+    scan.observe(1, 2, false, false, false, false); // unstarted
+    scan.observe(2, 4, false, true, false, true); // prefix_done (later arrival)
+    scan.observe(3, 3, false, true, false, true); // prefix_done (earlier arrival)
+    try testing.expectEqual(@as(?usize, 3), scan.pick(false));
+
+    // When interleave is OFF (`whole_prefill = true`), the first started slot still runs to completion.
+    try testing.expectEqual(@as(?usize, 0), scan.pick(true));
+
+    // Without any `.prefix_done` slot, earliest `unstarted` runs ahead of `.stepping`.
+    var scan_unstarted: PrefillPriorityScan = .{};
+    scan_unstarted.observe(0, 1, false, true, false, false);
+    scan_unstarted.observe(1, 5, false, false, false, false);
+    scan_unstarted.observe(2, 2, false, false, false, false);
+    try testing.expectEqual(@as(?usize, 2), scan_unstarted.pick(false));
+
+    // Restoring and cancelled still outrank `.prefix_done`.
+    var scan_restore = scan;
+    scan_restore.observe(4, 10, false, true, true, false);
+    try testing.expectEqual(@as(?usize, 4), scan_restore.pick(false));
+
+    var scan_cancel = scan_restore;
+    scan_cancel.observe(5, 20, true, false, false, false);
+    try testing.expectEqual(@as(?usize, 5), scan_cancel.pick(false));
 }
 
 test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsLeft" {

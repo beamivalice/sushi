@@ -69,12 +69,14 @@ pub const Facts = struct {
     expert_pool_bytes: u64 = 0,
     /// Its routed experts always stream.
     streams_experts: bool = false,
+    /// Unquantized BF16 checkpoints can load resident without expert streaming (explicit memory/SSD budgets still stream).
+    resident_bf16: bool = false,
     /// Its MTP head draws its drafts at this temperature; null takes the shared sidecar head's.
     mtp_draft_temp: ?f32 = null,
     /// The adaptive MTP controller's cost surface was calibrated for its head, though the head is not one the trunk carries.
     mtp_adaptive_calibrated: bool = false,
-    /// The quoted tensor key whose presence in `model.safetensors.index.json` says a pack carries the arch's MTP head.
-    mtp_head_marker: []const u8 = "",
+    /// Quoted tensor keys whose presence in `model.safetensors.index.json` says a pack carries the arch's MTP head.
+    mtp_head_markers: []const []const u8 = &.{},
     /// The context length below which the adaptive switch does not exist; 0 takes the shared floor.
     mtp_adaptive_min_kv: u32 = 0,
     /// A speculative round rolls the cache back by truncating it: the layers keep no recurrent state to restore.
@@ -185,6 +187,14 @@ pub fn hasLedgerTerms(config: *const model.ModelConfig) bool {
     };
 }
 
+/// Whether `config`'s arch builds a coarse draft-rerank `lm_head` at load (`State.buildDraftRerank`).
+pub fn hasDraftRerank(config: *const model.ModelConfig) bool {
+    const tag = tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| @hasDecl(registry.Mod(t).State, "buildDraftRerank"),
+    };
+}
+
 /// The widest chunk a load of the config's arch may fix when it is on the static bill (`Facts.static_chunk_max`); 0 when
 /// it is not, or the config is unclaimed.
 pub fn staticChunkMax(config: *const model.ModelConfig) u32 {
@@ -211,19 +221,26 @@ pub const static_bill_types = blk: {
     break :blk out;
 };
 
-/// The `mtp_head_marker` of every built arch that has one.
+/// The `mtp_head_markers` of every built arch that declares any.
 pub const mtp_head_markers = blk: {
     var out: []const []const u8 = &.{};
     for (std.enums.values(Tag)) |t| {
-        const marker = registry.Mod(t).config_facts.mtp_head_marker;
-        if (marker.len != 0) out = out ++ &[_][]const u8{marker};
+        for (registry.Mod(t).config_facts.mtp_head_markers) |marker| {
+            if (marker.len != 0) out = out ++ &[_][]const u8{marker};
+        }
     }
     const final = out[0..out.len].*;
     break :blk final;
 };
 
 pub fn tagOf(config: *const model.ModelConfig) ?Tag {
-    return config.arch.tag orelse registry.ofModelType(config.model_type);
+    return config.arch.tag orelse tagOfType(config.model_type);
+}
+
+/// The arch that serves `model_type`, or whose config parse reads it (a text-only twin such as `<type>_text`, which a
+/// stub's config.json may declare by itself); null when no enabled arch does.
+pub fn tagOfType(model_type: []const u8) ?Tag {
+    return registry.ofModelType(model_type) orelse ofConfigType(model_type);
 }
 
 /// `is` for a config held by value or by pointer.
@@ -291,8 +308,16 @@ pub fn repackOf(model_type: []const u8) ?Repack {
     }
 }
 
-/// The facts of the arch that serves `model_type`; null when no enabled arch does.
+/// The facts of the arch that serves `model_type`, or whose config parse reads it (a text-only twin); null when no
+/// enabled arch does.
 pub fn factsOfType(model_type: []const u8) ?Facts {
+    const tag = tagOfType(model_type) orelse return null;
+    return factsOf(tag);
+}
+
+/// The facts of the arch that serves `model_type` itself, never a text-only twin: expert streaming is implemented for
+/// the served layouts only.
+pub fn servedFactsOfType(model_type: []const u8) ?Facts {
     const tag = registry.ofModelType(model_type) orelse return null;
     return factsOf(tag);
 }
@@ -548,6 +573,19 @@ test "a config type resolves to the arch that parses it and an unknown one to no
     try std.testing.expectEqual(@as(?Tag, null), ofConfigType(""));
     inline for (comptime std.enums.values(Tag)) |tag| {
         for (registry.Mod(tag).config_types) |t| try std.testing.expectEqual(@as(?Tag, tag), ofConfigType(t));
+    }
+}
+
+test "a text-only config type keeps its arch through tagOf and factsOfType, so a stub declaring it keeps its features" {
+    try std.testing.expectEqual(@as(?Tag, null), tagOfType("mistral"));
+    try std.testing.expect(factsOfType("mistral") == null);
+    inline for (comptime std.enums.values(Tag)) |tag| {
+        for (registry.Mod(tag).config_types) |t| {
+            try std.testing.expectEqual(@as(?Tag, tag), tagOfType(t));
+            try std.testing.expect(factsOfType(t) != null);
+            const cfg: model.ModelConfig = .{ .model_type = t };
+            try std.testing.expectEqual(@as(?Tag, tag), tagOf(&cfg));
+        }
     }
 }
 

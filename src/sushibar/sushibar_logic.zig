@@ -271,14 +271,59 @@ pub fn formatPackPullCommand(buf: []u8, repo: []const u8) ?[]const u8 {
 /// Any server-supplied `command` field is ignored; `sushibar` constructs `"sushi pull <repo>"` from validated `repo`.
 pub const PackUpdate = struct { current: []const u8 = "", latest: []const u8 = "", repo: []const u8 = "" };
 
-pub const ModelState = struct { ready: ?[]const u8 = null, loading: ?[]const u8 = null, pack_update: ?PackUpdate = null };
+/// `meta.loop` of a `/v1/models` row when looped reasoning is active on the ready model.
+pub const LoopInfo = struct {
+    active: bool = false,
+    depth: u32 = 0,
+    cd_omega: f64 = 0,
+};
+
+pub const ModelState = struct {
+    ready: ?[]const u8 = null,
+    loading: ?[]const u8 = null,
+    pack_update: ?PackUpdate = null,
+    loop: ?LoopInfo = null,
+};
+
+fn loopOf(val: std.json.Value) ?LoopInfo {
+    const obj = switch (val) {
+        .object => |o| o,
+        else => return null,
+    };
+    const active = switch (obj.get("active") orelse return null) {
+        .bool => |b| b,
+        else => return null,
+    };
+    if (!active) return null;
+    const depth: u32 = switch (obj.get("depth") orelse return null) {
+        .integer => |n| blk: {
+            const d = std.math.cast(u32, n) orelse return null;
+            if (d == 0) return null;
+            break :blk d;
+        },
+        else => return null,
+    };
+    const cd_raw: f64 = if (obj.get("cd_omega")) |cv| switch (cv) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        else => 0,
+    } else 0;
+    return .{
+        .active = true,
+        .depth = depth,
+        .cd_omega = if (std.math.isFinite(cd_raw) and cd_raw > 0) cd_raw else 0,
+    };
+}
 
 /// Which model `/v1/models` lists as ready, and which as loading.
 pub fn parseModelState(arena: std.mem.Allocator, body: []const u8) !ModelState {
     const List = struct { data: []const struct {
         id: []const u8 = "",
         state: []const u8 = "",
-        meta: struct { pack_update: ?PackUpdate = null } = .{},
+        meta: struct {
+            pack_update: ?PackUpdate = null,
+            loop: ?std.json.Value = null,
+        } = .{},
     } = &.{} };
     const list = try std.json.parseFromSliceLeaky(List, arena, body, .{ .ignore_unknown_fields = true });
     var out: ModelState = .{};
@@ -288,6 +333,7 @@ pub fn parseModelState(arena: std.mem.Allocator, body: []const u8) !ModelState {
             if (m.meta.pack_update) |u| if (u.latest.len > 0 and validPackRepo(u.repo)) {
                 out.pack_update = u;
             };
+            if (m.meta.loop) |lv| out.loop = loopOf(lv);
         }
         if (out.loading == null and std.mem.eql(u8, m.state, "loading")) out.loading = m.id;
     }
@@ -1137,6 +1183,7 @@ pub const HeaderIn = struct {
     /// The model Load brings back.
     last_model: []const u8 = "",
     model: ?[]const u8 = null,
+    loop: ?LoopInfo = null,
     pack_update: ?PackUpdate = null,
     mem_mb: ?u64 = null,
     bar_version: []const u8 = "",
@@ -1163,6 +1210,8 @@ pub const Header = struct {
     version_tail: []const u8,
     pill: Pill,
     line1: []const u8,
+    /// Status line under the model: active looped-reasoning mode; empty when off.
+    loop_line: []const u8,
     /// Accent line under the model: a newer pack revision is published; empty when not.
     pack_line: []const u8,
     line2: []const u8,
@@ -1182,6 +1231,20 @@ fn fmt(a: std.mem.Allocator, comptime f: []const u8, args: anytype) []const u8 {
 /// The header's port line names a LAN bind beside the port.
 fn lanTail(lan: bool) []const u8 {
     return if (lan) " · LAN" else "";
+}
+
+/// Formats an active looped-reasoning summary (e.g. `"3 Loops Reasoning, CD=0.3"` or `"2 Loops Reasoning"`).
+pub fn formatLoopLine(a: std.mem.Allocator, lp: LoopInfo) []const u8 {
+    if (!lp.active or lp.depth == 0) return "";
+    const unit = if (lp.depth == 1) "Loop" else "Loops";
+    if (std.math.isFinite(lp.cd_omega) and lp.cd_omega >= 0.0005 and lp.cd_omega <= 100.0) {
+        var buf: [32]u8 = undefined;
+        if (std.fmt.bufPrint(&buf, "{d:.3}", .{lp.cd_omega})) |raw| {
+            const trimmed = std.mem.trimEnd(u8, std.mem.trimEnd(u8, raw, "0"), ".");
+            return fmt(a, "{d} {s} Reasoning, CD={s}", .{ lp.depth, unit, trimmed });
+        } else |_| {}
+    }
+    return fmt(a, "{d} {s} Reasoning", .{ lp.depth, unit });
 }
 
 /// Everything the menu's header card shows, as strings; the view only draws them.
@@ -1240,6 +1303,10 @@ pub fn buildHeader(a: std.mem.Allocator, in: HeaderIn) !Header {
         h.line2 = fmt(a, "Port {d}{s}", .{ in.port, lanTail(in.lan) });
     }
     h.show_stats = in.link == .up and in.model != null;
+    h.loop_line = "";
+    if ((in.link == .up or in.link == .metrics_off) and !in.loading and in.model != null) if (in.loop) |lp| {
+        h.loop_line = formatLoopLine(a, lp);
+    };
     h.pack_line = "";
     if (in.link == .up and !in.loading and in.model != null) if (in.pack_update) |u| {
         h.pack_line = fmt(a, "Pack {s} available (you have {s})", .{ u.latest, u.current });
@@ -1269,6 +1336,7 @@ pub fn buildHeader(a: std.mem.Allocator, in: HeaderIn) !Header {
     var out = fmt(a, "sushi {s} on port {d}", .{ word, in.port });
     if (in.link == .offline and !in.starting) out = fmt(a, "sushi stopped, port {d}", .{in.port});
     if (in.model) |m| out = fmt(a, "{s}, {s}", .{ out, m });
+    if (h.loop_line.len > 0) out = fmt(a, "{s}, {s}", .{ out, h.loop_line });
     if (speed) |t| out = fmt(a, "{s}, {s}generation speed {d:.0} tokens per second", .{ out, if (in.decoding) "" else "last ", t });
     h.a11y = out;
     return h;
@@ -1913,26 +1981,41 @@ pub fn barMode(screen_count: usize, separate_spaces: bool) BarMode {
 
 pub const Rect = struct { x: f64, y: f64, w: f64, h: f64 };
 
+pub const MainBarPlacement = union(enum) {
+    /// Placed cleanly left of the leftmost visible right-side menu bar status item.
+    placed: Rect,
+    /// Menu bar is hidden (auto-hide retracted or full-screen Space) or geometry is empty.
+    hidden,
+    /// Menu bar is visible, yet the window scan saw no right-side status items (e.g., macOS 27 where
+    /// MenuBarAgent composites status items inside the layer-24 strip instead of separate layer-25 windows).
+    unplaceable,
+};
+
 /// Computes the Cocoa screen frame of the main-monitor-only panel on `main` (`NSScreen.screens[0]`), placed just
 /// left of the leftmost existing right-side menu bar status item (`occupied_x` in CG screen coordinates relative to
-/// `main.x == 0`) while keeping clear of `aux_right` (MacBook Pro notch area) when present. Returns null when the
-/// menu bar is hidden (e.g., auto-hide retracted or full-screen Space).
-pub fn mainBarFrame(
+/// `main.x == 0`) while keeping clear of `aux_right` (MacBook Pro notch area) when present. Returns `.hidden` when
+/// the menu bar is hidden, and `.unplaceable` when the menu bar is visible yet exposes no right-side status items
+/// (placing blindly at the right edge would cover the clock / Control Center).
+pub fn mainBarPlacement(
     main: Rect,
     aux_right: Rect,
     bar_h: f64,
     occupied_x: []const f64,
     item_w: f64,
     bar_visible: bool,
-) ?Rect {
-    if (!bar_visible or main.w <= 0 or bar_h <= 0 or item_w <= 0) return null;
+) MainBarPlacement {
+    if (!bar_visible or main.w <= 0 or bar_h <= 0 or item_w <= 0) return .hidden;
     const has_notch = aux_right.w > 0;
     const min_zone = if (has_notch) aux_right.x - 1.0 else main.w * 0.25;
-    var left_edge = main.w - 8.0;
+    const max_edge = main.w - 8.0;
+    var left_edge: ?f64 = null;
     for (occupied_x) |ox| {
-        if (ox >= min_zone and ox < left_edge) left_edge = ox;
+        if (ox >= min_zone and ox < max_edge) {
+            left_edge = if (left_edge) |cur| @min(cur, ox) else ox;
+        }
     }
-    var x = left_edge - item_w - 4.0;
+    const edge = left_edge orelse return .unplaceable;
+    var x = edge - item_w - 4.0;
     if (has_notch) {
         const safe_left = aux_right.x + 2.0;
         if (x < safe_left) x = safe_left;
@@ -1940,11 +2023,34 @@ pub fn mainBarFrame(
         if (x < 0) x = 0;
     }
     if (x + item_w > main.w) x = @max(0.0, main.w - item_w);
-    return .{
+    return .{ .placed = .{
         .x = main.x + x,
         .y = main.y + main.h - bar_h,
         .w = item_w,
         .h = bar_h,
+    } };
+}
+
+pub const BarModeDecision = struct {
+    mode: BarMode,
+    /// True only when topology wants `.main_window` while currently in `.status_item` and the menu bar is
+    /// hidden (so we have not yet seen whether the OS exposes layer-25 status items).
+    probe_pending: bool,
+};
+
+/// Resolves the active bar mode from display topology (`wants_main_window`) and the latest menu-bar scan.
+/// Falls back to `.status_item` whenever a visible bar is `.unplaceable`, stays safely in `.status_item`
+/// with `probe_pending = true` if launched/hotplugged while the bar is hidden, and keeps an already-proven
+/// `.main_window` hidden across full-screen Spaces.
+pub fn resolveBarMode(current: BarMode, wants_main_window: bool, placement: MainBarPlacement) BarModeDecision {
+    if (!wants_main_window) return .{ .mode = .status_item, .probe_pending = false };
+    return switch (placement) {
+        .placed => .{ .mode = .main_window, .probe_pending = false },
+        .unplaceable => .{ .mode = .status_item, .probe_pending = false },
+        .hidden => switch (current) {
+            .main_window => .{ .mode = .main_window, .probe_pending = false },
+            .status_item => .{ .mode = .status_item, .probe_pending = true },
+        },
     };
 }
 
@@ -1970,24 +2076,86 @@ test "multimonitor: status_item on one screen or unified Spaces, main_window whe
     try std.testing.expectEqual(BarMode.main_window, barMode(3, true));
 }
 
-test "multimonitor: mainBarFrame places left of existing status items, respects notch, and hides when bar is hidden" {
+test "multimonitor: mainBarPlacement places left of status items, respects notch, hides when bar hidden, and rejects empty scan" {
     const ext = Rect{ .x = 0, .y = 0, .w = 2560, .h = 1440 };
     const no_notch = Rect{ .x = 0, .y = 0, .w = 0, .h = 0 };
-    const placed = mainBarFrame(ext, no_notch, 24, &.{ 2400, 2150, 2280 }, 80, true).?;
+    const placed = mainBarPlacement(ext, no_notch, 24, &.{ 2400, 2150, 2280 }, 80, true).placed;
     try std.testing.expectEqual(@as(f64, 2150 - 80 - 4), placed.x);
     try std.testing.expectEqual(@as(f64, 1440 - 24), placed.y);
     try std.testing.expectEqual(@as(f64, 80), placed.w);
     try std.testing.expectEqual(@as(f64, 24), placed.h);
 
+    // Mixed left-side and right-side windows ignore left-side windows and place left of the leftmost right-side item.
+    const mixed = mainBarPlacement(ext, no_notch, 24, &.{ 120, 2300, 2450 }, 80, true).placed;
+    try std.testing.expectEqual(@as(f64, 2300 - 80 - 4), mixed.x);
+
     // Notched built-in display: clamps right of the notch if status items crowd close to it.
     const mbp = Rect{ .x = 0, .y = 0, .w = 1728, .h = 1117 };
     const aux = Rect{ .x = 956, .y = 1085, .w = 772, .h = 32 };
-    const notched = mainBarFrame(mbp, aux, 33, &.{ 1007, 1593 }, 80, true).?;
+    const notched = mainBarPlacement(mbp, aux, 33, &.{ 1007, 1593 }, 80, true).placed;
     try std.testing.expectEqual(@as(f64, 958), notched.x);
     try std.testing.expectEqual(@as(f64, 1117 - 33), notched.y);
 
-    // Hidden menu bar (auto-hide / full-screen) returns null so the panel orders out.
-    try std.testing.expect(mainBarFrame(ext, no_notch, 24, &.{2400}, 80, false) == null);
+    // Hidden menu bar (auto-hide / full-screen) or empty geometry returns `.hidden` (not `.unplaceable`).
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(ext, no_notch, 24, &.{2400}, 80, false));
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(ext, no_notch, 24, &.{}, 80, false));
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(.{ .x = 0, .y = 0, .w = 0, .h = 1080 }, no_notch, 24, &.{2400}, 80, true));
+    try std.testing.expectEqual(MainBarPlacement.hidden, mainBarPlacement(ext, no_notch, 0, &.{2400}, 80, true));
+
+    // Visible menu bar with zero right-side status items (macOS 27 window scan) returns `.unplaceable`
+    // rather than placing over the clock/Control Center.
+    const ext1080 = Rect{ .x = 0, .y = 0, .w = 1920, .h = 1080 };
+    try std.testing.expectEqual(MainBarPlacement.unplaceable, mainBarPlacement(ext1080, no_notch, 30, &.{}, 80, true));
+    // Stray left-side windows (< min_zone) or far-right slivers (>= main.w - 8) also cannot anchor placement.
+    try std.testing.expectEqual(MainBarPlacement.unplaceable, mainBarPlacement(ext1080, no_notch, 30, &.{ 16, 400, 1915 }, 80, true));
+    try std.testing.expectEqual(MainBarPlacement.unplaceable, mainBarPlacement(mbp, aux, 33, &.{ 200, 900 }, 80, true));
+}
+
+test "multimonitor: resolveBarMode falls back to status_item when unplaceable and preserves panel across full-screen" {
+    const placed: MainBarPlacement = .{ .placed = .{ .x = 1600, .y = 1050, .w = 80, .h = 30 } };
+
+    // Single display or unified Spaces always uses NSStatusItem with no pending probe.
+    for ([_]BarMode{ .status_item, .main_window }) |cur| {
+        for ([_]MainBarPlacement{ placed, .hidden, .unplaceable }) |p| {
+            const d = resolveBarMode(cur, false, p);
+            try std.testing.expectEqual(BarMode.status_item, d.mode);
+            try std.testing.expect(!d.probe_pending);
+        }
+    }
+
+    // macOS 27 desktop launch (multi-display, visible bar, 0 detected status items): stay on NSStatusItem, stop probing.
+    const m27 = resolveBarMode(.status_item, true, .unplaceable);
+    try std.testing.expectEqual(BarMode.status_item, m27.mode);
+    try std.testing.expect(!m27.probe_pending);
+
+    // Launch while main menu bar is hidden (auto-hide / full-screen): stay safely on NSStatusItem and probe once visible.
+    const hidden_launch = resolveBarMode(.status_item, true, .hidden);
+    try std.testing.expectEqual(BarMode.status_item, hidden_launch.mode);
+    try std.testing.expect(hidden_launch.probe_pending);
+
+    // When the menu bar reappears: macOS 26 promotes to `.main_window`; macOS 27 clears `probe_pending` on `.status_item`.
+    const m26_promote = resolveBarMode(hidden_launch.mode, true, placed);
+    try std.testing.expectEqual(BarMode.main_window, m26_promote.mode);
+    try std.testing.expect(!m26_promote.probe_pending);
+
+    const m27_settle = resolveBarMode(hidden_launch.mode, true, .unplaceable);
+    try std.testing.expectEqual(BarMode.status_item, m27_settle.mode);
+    try std.testing.expect(!m27_settle.probe_pending);
+
+    // Already in `.main_window`: entering full-screen keeps `.main_window` (panel hides); visible `.unplaceable` falls back.
+    const fs_hide = resolveBarMode(.main_window, true, .hidden);
+    try std.testing.expectEqual(BarMode.main_window, fs_hide.mode);
+    try std.testing.expect(!fs_hide.probe_pending);
+
+    const runtime_fallback = resolveBarMode(.main_window, true, .unplaceable);
+    try std.testing.expectEqual(BarMode.status_item, runtime_fallback.mode);
+    try std.testing.expect(!runtime_fallback.probe_pending);
+
+    // Display detach from `.main_window` -> `.status_item`; re-attach on macOS 26 -> `.main_window`.
+    const detach = resolveBarMode(.main_window, false, .hidden);
+    try std.testing.expectEqual(BarMode.status_item, detach.mode);
+    const reattach = resolveBarMode(detach.mode, true, placed);
+    try std.testing.expectEqual(BarMode.main_window, reattach.mode);
 }
 
 test "ports: an explicit --port beats the saved one, which beats the default" {
@@ -2744,6 +2912,52 @@ test "pack update: the card names it under a loaded model, the menu offers its c
     const cmd = formatPackPullCommand(&cmd_b, pu.repo).?;
     var b: [160]u8 = undefined;
     try std.testing.expectEqualStrings("Copy “sushi pull beamster/Example-Pack-Sushi-2bpw”", copyLabel(&b, cmd));
+}
+
+test "loop indicator: ready model meta.loop is parsed and formatted under the model name" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const active = try parseModelState(a, "{\"data\":[{\"id\":\"a\",\"state\":\"unloaded\",\"meta\":{\"loop\":{\"active\":true,\"depth\":4,\"cd_omega\":0.5}}},{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":{\"active\":true,\"depth\":3,\"cd_omega\":0.30000001192092896}}}]}");
+    try std.testing.expect(active.loop != null);
+    try std.testing.expectEqual(@as(u32, 3), active.loop.?.depth);
+
+    const h = try buildHeader(a, .{ .link = .up, .port = 1, .model = "DeepSeek-V4.1", .loop = active.loop });
+    try std.testing.expectEqualStrings("3 Loops Reasoning, CD=0.3", h.loop_line);
+    try std.testing.expect(std.mem.indexOf(u8, h.a11y, "3 Loops Reasoning, CD=0.3") != null);
+
+    // Zero CD omits the CD suffix; 2-decimal and integer CD values trim trailing zeros cleanly.
+    try std.testing.expectEqualStrings("2 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 2, .cd_omega = 0 }));
+    try std.testing.expectEqualStrings("2 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 2, .cd_omega = 0.0004 }));
+    try std.testing.expectEqualStrings("2 Loops Reasoning, CD=0.001", formatLoopLine(a, .{ .active = true, .depth = 2, .cd_omega = 0.0005 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning, CD=0.25", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 0.25 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning, CD=1", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 1.0 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning, CD=100", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 100.0 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = 101.0 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = -0.3 }));
+    try std.testing.expectEqualStrings("3 Loops Reasoning", formatLoopLine(a, .{ .active = true, .depth = 3, .cd_omega = std.math.nan(f64) }));
+    try std.testing.expectEqualStrings("1 Loop Reasoning", formatLoopLine(a, .{ .active = true, .depth = 1, .cd_omega = 0 }));
+    try std.testing.expectEqualStrings("", formatLoopLine(a, .{ .active = false, .depth = 3, .cd_omega = 0.3 }));
+
+    // Inactive, depth-0, null, malformed, or unloaded-only loop metadata does not fail parseModelState or produce a loop line.
+    const off = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":{\"active\":false,\"depth\":3,\"cd_omega\":0.3}}}]}");
+    try std.testing.expect(off.loop == null);
+    const other = try parseModelState(a, "{\"data\":[{\"id\":\"a\",\"state\":\"unloaded\",\"meta\":{\"loop\":{\"active\":\"bad\",\"depth\":-1}}},{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":null}}]}");
+    try std.testing.expectEqualStrings("b", other.ready.?);
+    try std.testing.expect(other.loop == null);
+    const malformed = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":{\"active\":true,\"depth\":-2,\"cd_omega\":\"bad\"}}}]}");
+    try std.testing.expectEqualStrings("b", malformed.ready.?);
+    try std.testing.expect(malformed.loop == null);
+    const zero_depth = try parseModelState(a, "{\"data\":[{\"id\":\"b\",\"state\":\"ready\",\"meta\":{\"loop\":{\"active\":true,\"depth\":0,\"cd_omega\":0.3}}}]}");
+    try std.testing.expect(zero_depth.loop == null);
+
+    // Header suppresses the loop line when offline, loading, or no model is loaded, but shows it under metrics_off.
+    const lp: LoopInfo = .{ .active = true, .depth = 3, .cd_omega = 0.3 };
+    try std.testing.expectEqualStrings("", (try buildHeader(a, .{ .link = .offline, .port = 1, .model = "m", .loop = lp })).loop_line);
+    try std.testing.expectEqualStrings("", (try buildHeader(a, .{ .link = .up, .port = 1, .model = "m", .loading = true, .loop = lp })).loop_line);
+    try std.testing.expectEqualStrings("", (try buildHeader(a, .{ .link = .up, .port = 1, .loop = lp })).loop_line);
+    try std.testing.expectEqualStrings("3 Loops Reasoning, CD=0.3", (try buildHeader(a, .{ .link = .metrics_off, .port = 1, .model = "m", .loop = lp })).loop_line);
 }
 
 test "clipboard safety: malicious server commands and invalid pack repos are rejected" {

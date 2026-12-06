@@ -732,6 +732,28 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     if (xfm.yarn.mscale) |ym| _ = try trunk_mod.constTableAs(ym, .bfloat16, &xfm.yarn.mscale_cast, s);
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
     try xfm.prepareSharedConsts(rope_dims, cfg.rope_theta);
+    // Warm the batched-decode dynamic RoPE stock PSO (`rope_[freqs_]bfloat16_[transpose]`)
+    // before `core.seal()`: solo `cooler_warm` runs fused `sushi_qk_norm_rope*` and fused
+    // `sushi_qsa_idx_q_norm_rope`, so dense BF16 models with `coolerRows.rows == 1` would
+    // otherwise compile `rope_bfloat16_` late on the first concurrent batched decode.
+    if (rope_dims > 0 and cfg.head_dim > 0) {
+        const use_yarn = xfm.yarnActive();
+        const rope_base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
+        const rope_freqs: mlx.mlx_array = if (use_yarn) xfm.yarn.freqs.? else .{ .ctx = null };
+        var q_w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_w);
+        try mlx.check(mlx.mlx_zeros(&q_w, &[_]c_int{ 2, 1, 2, @intCast(cfg.head_dim) }, 4, .bfloat16, s));
+        var q_t = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_t);
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        try mlx.check(mlx.mlx_transpose_axes(&q_t, q_w, &perm, 4, s));
+        const off_w = try mlx.newData(&[_]i32{ 0, 1 }, &[_]c_int{2}, .int32);
+        defer _ = mlx.mlx_array_free(off_w);
+        var q_ro = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_ro);
+        try mlx.check(mlx.mlx_fast_rope_dynamic(&q_ro, q_t, rope_dims, false, rope_base, 1.0, off_w, rope_freqs, s));
+        try mlx.check(mlx.mlx_array_eval(q_ro));
+    }
     if (!xfm.yarnActive()) {
         const idx_rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.indexer_head_dim)) * cfg.partial_rotary_factor);
         const extra_dims = [_]c_int{
@@ -1127,7 +1149,8 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
         }
     } else {
         const deep = reach -| 1;
-        if (@import("qwen4_sched.zig").batches(cfg)) {
+        const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
+        if (@import("qwen4_sched.zig").batches(cfg) and !loop_active) {
             const batch_n: usize = @min(@max(@as(usize, cfg.max_concurrent), 2), MAX_BATCH_ROWS);
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_padded, .rows = 1, .batch_n = batch_n, .n = deep });
             probes += 1;
@@ -1232,7 +1255,7 @@ pub fn wideProbeWidths(
     affine_on: bool,
     fp8_block_on: bool,
     mxfp8_on: bool,
-    buf: *[7]usize,
+    buf: *[8]usize,
 ) []const usize {
     var pre_buf: [3]usize = .{ 0, 0, 0 };
     const pre = preThresholdWidths(r_use, nax_avail, affine_on, fp8_block_on, mxfp8_on, &pre_buf);
@@ -1249,13 +1272,13 @@ pub fn wideProbeWidths(
 
 /// Deduplicated wide probe widths run with `skip_lm_head = false` (final prompt spans, `cooler_warm`
 /// narrow prompts, and non-MTP/DFlash wide forwards). On non-NAX GPUs, also covers both sides of the
-/// EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `gemm_simdmat` (`>= 9`) cliff.
+/// EXL3 `projectRows` (`<= PROJECT_ROWS_MAX = 8`) -> `ROWS_SMAT` (`9..16`) -> `gemm_simdmat` (`>= 17`) cliffs.
 pub fn lmSpanProbeWidths(
     r_use: usize,
     span_lm: usize,
     no_cadence: usize,
     nax_avail: bool,
-    buf: *[4]usize,
+    buf: *[5]usize,
 ) []const usize {
     return plan.cliffs.lmSpanCliffWidths(r_use, span_lm, no_cadence, nax_avail, buf);
 }
@@ -1316,7 +1339,7 @@ fn wideProbeContext(xfm: *const Trunk, rows: usize, reach: usize) WideProbeConte
     };
 }
 
-fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[7]usize) []const usize {
+fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[8]usize) []const usize {
     const ctx = wideProbeContext(xfm, rows, reach);
     return wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, buf);
 }
@@ -1324,7 +1347,7 @@ fn wideProbeWidthsFor(xfm: *const Trunk, rows: usize, reach: usize, buf: *[7]usi
 fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
     if (rows == 0 or reach == 0) return;
     const cfg = &xfm.config;
-    var widths_buf: [7]usize = undefined;
+    var widths_buf: [8]usize = undefined;
     const widths = wideProbeWidthsFor(xfm, rows, reach, &widths_buf);
     const wide = core.widePhase();
     defer wide.end();
@@ -1345,7 +1368,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     const ctx = wideProbeContext(xfm, rows, p.reach);
     const r_use = ctx.r_use;
     const span_lm = ctx.span_lm;
-    var widths_buf: [7]usize = undefined;
+    var widths_buf: [8]usize = undefined;
     const widths = wideProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, ctx.affine_on, ctx.fp8_block_on, ctx.mxfp8_on, &widths_buf);
     try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
@@ -1354,7 +1377,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = 0, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
     // Final prompt span (`SSM_SNAPSHOT_BACKOFF + 1` or `cooler_warm.narrow_max`) runs with lm_head enabled.
-    var lm_spans_buf: [4]usize = undefined;
+    var lm_spans_buf: [5]usize = undefined;
     for (lmSpanProbeWidths(ctx.r_use, ctx.span_lm, ctx.no_cadence, ctx.nax_avail, &lm_spans_buf)) |sr| {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = p.reach -| sr, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = 0, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
@@ -1454,7 +1477,7 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
-pub const envelope_arch = "qwen4-v2";
+pub const envelope_arch = "qwen4-v5";
 
 /// Exact inputs steering Qwen4's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {
@@ -1651,6 +1674,7 @@ pub fn envelopeKeyFor(
 ) [32]u8 {
     const cfg = &xfm.config;
     const has_mtp = xfm.arch_state.qwen4.mtp != null;
+    const loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false;
     const final_span: usize = @max(
         @as(usize, prefill_plan.final_span_rows),
         @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
@@ -1664,7 +1688,7 @@ pub fn envelopeKeyFor(
         .mtp_head_kv = if (has_mtp) qwen4_common.qwen4MtpHeadKvConfig(kv) else KVQuantConfig.dense,
         .has_mtp = has_mtp,
         .max_concurrent = cfg.max_concurrent,
-        .sched_batches = @import("qwen4_sched.zig").batches(cfg),
+        .sched_batches = @import("qwen4_sched.zig").batches(cfg) and !loop_active,
         .has_vision = cfg.qwen_vision,
         .has_encode = tower != null,
         .vision_quantized = if (tower) |t| (t.merger_fc1_q != null) else false,
@@ -1723,7 +1747,7 @@ pub fn envelopeKeyFor(
         .num_experts_per_tok = cfg.num_experts_per_tok,
         .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
         .layer_types_hash = layerTypesHash(xfm),
-        .loop_active = if (xfm.arch_state.qwen4.loop) |lp| lp.isActive() else false,
+        .loop_active = loop_active,
         .loop_depth = if (xfm.arch_state.qwen4.loop) |lp| lp.depth else 1,
         .loop_cd_armed = if (xfm.arch_state.qwen4.loop) |lp| (lp.cd_omega != 0.0 and lp.depth >= 2) else false,
         .loop_cd_ref = if (xfm.arch_state.qwen4.loop) |lp| @backingInt(lp.cd_ref) else 0,
@@ -1946,7 +1970,7 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     const fp8_int8 = @import("../fp8_int8_nax.zig");
     const fp8_block = @import("../fp8_block.zig");
 
-    var buf: [7]usize = undefined;
+    var buf: [8]usize = undefined;
     // NAX + affine active at r_use=300: must include pre-threshold width MIN_M-1 (255) where
     // producer->int8 fusion drops out and BF16 intermediates remain live.
     const w_aff = wideProbeWidths(300, 17, 31, true, true, false, false, &buf);
@@ -1968,10 +1992,10 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     try t.expect(std.mem.indexOfScalar(usize, w_fp8, fp8_int8.block_min_m - 1) != null);
     try t.expect(std.mem.indexOfScalar(usize, w_fp8, fp8_int8.mxfp8_min_m - 1) != null);
 
-    // Non-NAX emits the EXL3 projectRows (8) -> gemm_simdmat (9) cliff instead of INT8 NAX thresholds;
+    // Non-NAX emits the EXL3 scalar (8) -> ROWS_SMAT (9..16) -> gemm_simdmat cliffs instead of INT8 NAX thresholds;
     // NAX below all INT8 thresholds emits no extra probes.
     const w_nonax = wideProbeWidths(512, 17, 31, false, true, true, true, &buf);
-    try t.expectEqualSlices(usize, &.{ 512, 17, 511, 31, 8, 9 }, w_nonax);
+    try t.expectEqualSlices(usize, &.{ 512, 17, 511, 31, 8, 9, 16 }, w_nonax);
     const w_small = wideProbeWidths(60, 17, 31, true, true, true, true, &buf);
     try t.expectEqualSlices(usize, &.{ 60, 17, 59, 31 }, w_small);
 
@@ -2013,17 +2037,18 @@ test "qwen4 plan: wideProbeWidths covers pre-threshold INT8 NAX cliffs and int8N
     try t.expect(!std.mem.eql(u8, &envelopeKey(base_key), &envelopeKey(ref_key)));
 }
 
-const DecodeProbeWidths = struct { vals: [4]usize = @splat(0), len: usize = 0 };
+const DecodeProbeWidths = struct { vals: [5]usize = @splat(0), len: usize = 0 };
 
 fn decodeProbeWidths(joined: usize, num_experts: u32, top_k: u32) DecodeProbeWidths {
     var out: DecodeProbeWidths = .{};
     if (joined < 2) return out;
+    const simd_bn: usize = @min(joined, plan.cliffs.project_rows_max);
     const mtp_bn: usize = @min(joined, qwen4_plan_exec.max_mtp_joined_slots);
     const max_joined_moe: usize = if (num_experts > 0 and top_k > 0)
         @min(joined, (4 * @as(usize, num_experts) -| 1) / @as(usize, top_k))
     else
         joined;
-    for ([_]usize{ 2, mtp_bn, max_joined_moe, joined }) |bn| {
+    for ([_]usize{ 2, simd_bn, mtp_bn, max_joined_moe, joined }) |bn| {
         if (bn < 2) continue;
         var dup = false;
         for (out.vals[0..out.len]) |prev| if (prev == bn) {
@@ -2037,22 +2062,25 @@ fn decodeProbeWidths(joined: usize, num_experts: u32, top_k: u32) DecodeProbeWid
     return out;
 }
 
-test "qwen4 plan: decodeProbeWidths covers BF16 NAX ceiling, joined-MoE solo-fallback cliff, and full joined cap" {
+test "qwen4 plan: decodeProbeWidths covers SIMD (8), BF16 NAX/SMAT (16), joined-MoE solo-fallback cliff, and full joined cap" {
     const t = std.testing;
     // 512-expert Qwen3.8 (top-10) on M5 NAX: max_joined_moe (32) deduplicates with joined (32).
     const q38 = decodeProbeWidths(32, 512, 10);
-    try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, q38.vals[0..q38.len]);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32 }, q38.vals[0..q38.len]);
     // 64-expert top-8 model on M5 NAX: includes bn=31 right below the solo-fallback cliff at 32.
     const tiny64 = decodeProbeWidths(32, 64, 8);
-    try t.expectEqualSlices(usize, &.{ 2, 16, 31, 32 }, tiny64.vals[0..tiny64.len]);
-    // M1 / SIMD joined=8: unchanged {2, 8}.
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 31, 32 }, tiny64.vals[0..tiny64.len]);
+    // Non-NAX SIMD joined=16: probes scalar ceiling (8) and ROWS_SMAT ceiling (16).
+    const simd16 = decodeProbeWidths(16, 512, 10);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16 }, simd16.vals[0..simd16.len]);
+    // Capped joined=8: {2, 8}.
     const m1 = decodeProbeWidths(8, 512, 10);
     try t.expectEqualSlices(usize, &.{ 2, 8 }, m1.vals[0..m1.len]);
     // Dense (no experts) and degenerate tiny expert cliff (<2): skips invalid widths cleanly.
     const dense = decodeProbeWidths(32, 0, 0);
-    try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, dense.vals[0..dense.len]);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32 }, dense.vals[0..dense.len]);
     const tiny_cliff = decodeProbeWidths(32, 2, 8);
-    try t.expectEqualSlices(usize, &.{ 2, 16, 32 }, tiny_cliff.vals[0..tiny_cliff.len]);
+    try t.expectEqualSlices(usize, &.{ 2, 8, 16, 32 }, tiny_cliff.vals[0..tiny_cliff.len]);
 }
 
 test "qwen4 plan: narrowMaxRows gates multi-row narrow execution on loaded MTP head" {
@@ -2076,15 +2104,15 @@ test "qwen4 plan: verifyProbeWidths and lmSpanProbeWidths cover the non-NAX PROJ
     try t.expectEqualSlices(usize, &.{ 2, 8, 9 }, verifyProbeWidths(9, &vr_buf));
     try t.expectEqualSlices(usize, &.{ 2, 8, 9, 12 }, verifyProbeWidths(12, &vr_buf));
 
-    var lm_buf: [4]usize = undefined;
+    var lm_buf: [5]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanProbeWidths(512, 17, 31, true, &lm_buf));
-    try t.expectEqualSlices(usize, &.{ 17, 31, 8, 9 }, lmSpanProbeWidths(512, 17, 31, false, &lm_buf));
+    try t.expectEqualSlices(usize, &.{ 17, 31, 8, 9, 16 }, lmSpanProbeWidths(512, 17, 31, false, &lm_buf));
     try t.expectEqualSlices(usize, &.{ 12, 8, 9 }, lmSpanProbeWidths(12, 12, 12, false, &lm_buf));
     try t.expectEqualSlices(usize, &.{ 9, 8 }, lmSpanProbeWidths(9, 9, 9, false, &lm_buf));
     try t.expectEqualSlices(usize, &.{8}, lmSpanProbeWidths(8, 8, 8, false, &lm_buf));
     try t.expectEqualSlices(usize, &.{5}, lmSpanProbeWidths(5, 5, 5, false, &lm_buf));
 
-    var w_buf: [7]usize = undefined;
+    var w_buf: [8]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 12, 11, 8, 9 }, wideProbeWidths(12, 12, 12, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 9, 8 }, wideProbeWidths(9, 9, 9, false, false, false, false, &w_buf));
     try t.expectEqualSlices(usize, &.{ 8, 7 }, wideProbeWidths(8, 8, 8, false, false, false, false, &w_buf));
@@ -2141,6 +2169,17 @@ test "R4P-07 qwen4 plan: envelopeKeyFor invalidates on loop cd_omega, cd_ref, cd
     lp.s_hat_mode = .rms_match;
     const k_shat = envelopeKeyFor(mk, &xfm, 4096, kv, 4, null, 0, false);
     try t.expect(!std.mem.eql(u8, &k_rms, &k_shat));
+
+    // With a Qwen4 config where `qwen4_sched.batches(cfg)` is true, toggling `lp.depth`
+    // between 1 (loop inactive) and 2 (loop active) must invalidate the envelope key.
+    xfm.config.model_type = "qwen4_exp";
+    xfm.config.full_attention_interval = 4;
+    try t.expect(@import("qwen4_sched.zig").batches(&xfm.config));
+    lp.depth = 1;
+    const k_d1 = envelopeKeyFor(mk, &xfm, 4096, kv, 1, null, 0, false);
+    lp.depth = 2;
+    const k_d2 = envelopeKeyFor(mk, &xfm, 4096, kv, 1, null, 0, false);
+    try t.expect(!std.mem.eql(u8, &k_d1, &k_d2));
 }
 
 test "R4P-03 qwen4 plan: wide forward with skip_lm_head=false past logits_rows runs without WideFull (QWEN4_STQ_TINY)" {

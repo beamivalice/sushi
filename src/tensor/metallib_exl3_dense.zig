@@ -15,11 +15,11 @@ const KernelSpec = custom.KernelSpec;
 const InputSlot = custom.InputSlot;
 const CtVal = custom.CtVal;
 
-fn srcRows(comptime raw: []const u8, comptime is_nax: bool, comptime is_counted: bool) ?custom.SourceFn {
+fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, comptime is_counted: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
-            var tr = try common.transformRowsSource(a, raw, is_nax, is_counted);
+            var tr = try common.transformRowsSource(a, raw, kind, is_counted);
             if (std.mem.eql(u8, raw, project_rows.ROWS_NAX_SOURCE) or
                 std.mem.eql(u8, raw, project_rows.ROWS_NAX_PEND_SOURCE))
             {
@@ -28,7 +28,6 @@ fn srcRows(comptime raw: []const u8, comptime is_nax: bool, comptime is_counted:
                 tr = try common.replaceOnceAlloc(a, tr, "const uint col0 = sg & 3u;", "const uint col0 = sg % COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint kslice = sg >> 2u;", "const uint kslice = sg / COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("threadgroup float tgm[ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F)];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
-                tr = try common.replaceOnceAlloc(a, tr, "const uint nb = (c1 - c0) / 8u;\n  threadgroup_barrier(mem_flags::mem_threadgroup);", "const uint nb = (c1 - c0) / 8u;\n  if (ROW_CAP != 1 || c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);");
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
             }
             return common.fcSingleRateNhw(a, tr);
@@ -142,7 +141,8 @@ pub const rows_finish_specs = [_]KernelSpec{
 };
 
 /// Filter for SIMD `project_rows`: only the 5 served `(ROW_CAP, TGRP, KPH)` geometries
-/// `{(1,1,4), (4,2,4), (8,2,4), (4,4,2), (8,4,2)}` and valid `(OutT, Y)` pairs (`Y=f32` when `TGRP<4`, `Y=OutT` when `TGRP==4`).
+/// `{(1,1,4), (4,2,4), (8,2,4), (4,4,2), (8,4,2)}` and valid `(OutT, Y)` pairs (`Y=f32` when `TGRP<4`,
+/// `Y=OutT` or `Y=f32` when `TGRP==4` to serve both folded `nsplit==1` and split-K `nsplit>1` launches).
 fn rowsSimdFilter(vals: []const CtVal) bool {
     // Variant order: [OutT, Y, ROW_CAP, TGRP, KPH]
     const out_t = vals[0].dtype;
@@ -155,7 +155,7 @@ fn rowsSimdFilter(vals: []const CtVal) bool {
         ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);
     if (!geom_ok) return false;
     if (tgrp < 4) return y_t == .float32;
-    return y_t == out_t;
+    return y_t == out_t or y_t == .float32;
 }
 
 fn rowsSimdPendFilter(vals: []const CtVal) bool {
@@ -173,7 +173,7 @@ fn rowsSimdPendFilter(vals: []const CtVal) bool {
         ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);
     if (!geom_ok) return false;
     if (tgrp < 4) return y_t == .float32;
-    return y_t == out_t;
+    return y_t == out_t or y_t == .float32;
 }
 
 fn rowsSimdThruFilter(vals: []const CtVal) bool {
@@ -188,12 +188,34 @@ fn rowsSimdThruFilter(vals: []const CtVal) bool {
 }
 
 fn rowsSimdCountedFilter(vals: []const CtVal) bool {
-    // Variant order: [OutT, (FIN or W)?, ROW_CAP, TGRP, KPH]
+    // Variant order: [OutT, (W)?, ROW_CAP, TGRP, KPH]
     const n = vals.len;
     const cap = vals[n - 3].int;
     const tgrp = vals[n - 2].int;
     const kph = vals[n - 1].int;
-    return ((cap == 1 and tgrp == 1) or ((cap == 4 or cap == 8) and tgrp == 2)) and kph == 4;
+    return (((cap == 1 and tgrp == 1) or ((cap == 4 or cap == 8) and tgrp == 2)) and kph == 4) or
+        ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);
+}
+
+fn rowsSimdCountedXFilter(vals: []const CtVal) bool {
+    // Variant order: [OutT, X, FIN, ROW_CAP, TGRP, KPH]
+    const out_t = vals[0].dtype;
+    const x_t = vals[1].dtype;
+    const fin_t = vals[2].dtype;
+    const cap = vals[3].int;
+    if (out_t == .float32) {
+        if (x_t != .bfloat16 or fin_t != .float32 or cap > 4) return false;
+    } else {
+        if (x_t == .bfloat16 and (fin_t != .bfloat16 or cap > 4)) return false;
+    }
+    return rowsSimdCountedFilter(vals);
+}
+
+fn rowsSmatFilter(vals: []const CtVal) bool {
+    // Variant order: [OutT, Y, ROW_CAP, KPH]
+    const out_t = vals[0].dtype;
+    const y_t = vals[1].dtype;
+    return y_t == .float32 or y_t == out_t;
 }
 
 const rows_ins = [_]InputSlot{
@@ -219,8 +241,8 @@ const rows_thru_ins = [_]InputSlot{
     common.inSlot("svh", common.fix(.float16)),
 };
 
-const rows_cnt_ins = [_]InputSlot{
-    common.inSlot("x", common.fix(.float32)),
+const rows_cnt_x_ins = [_]InputSlot{
+    common.inSlot("x", common.par("X")),
     common.inSlot("trellis", common.fix(.uint16)),
     common.inSlot("suh", common.fix(.float16)),
     common.inSlot("svh", common.fix(.float16)),
@@ -253,12 +275,41 @@ const rows_cnt_pair_ins = [_]InputSlot{
     common.inSlot("svh2", common.fix(.float16)),
 };
 
-pub const rows_simd_specs = [_]KernelSpec{
+fn foldColumnRowsSpec(comptime original: KernelSpec) KernelSpec {
+    var s = original;
+    s.params = original.params ++ &[_]custom.ParamSpec{ common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) };
+    s.source_fn = custom.codegenFn(struct {
+        fn source(a: std.mem.Allocator, arg: usize) ![]const u8 {
+            const body = try original.source_fn.?(a, arg);
+            defer a.free(body);
+            return common.replaceOnceAlloc(a, body, "const uint OT = uint(ODIM) / TILE;", project_rows.FOLD_COLUMN_ADDRESS);
+        }
+    }.source);
+    return s;
+}
+
+fn foldColumnRowsSpecs(comptime list: []const KernelSpec, comptime base: []const u8) [list.len]KernelSpec {
+    var result: [list.len]KernelSpec = undefined;
+    var n = 0;
+    for (list, 0..) |s, idx| {
+        if (std.mem.eql(u8, s.name, base ++ "_scalar") or std.mem.eql(u8, s.name, base ++ "_pair1")) {
+            result[idx] = foldColumnRowsSpec(s);
+            n += 1;
+        } else {
+            result[idx] = s;
+        }
+    }
+    if (n != 2) @compileError("missing EXL3 projection kernel");
+    return result;
+}
+
+pub const rows_simd_specs = foldColumnRowsSpecs(&rows_simd_base, "sushi_exl3_rows");
+const rows_simd_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_simd,
-        .source_fn = srcRows(project_rows.ROWS_SOURCE, false, false),
+        .source_fn = srcRows(project_rows.ROWS_SOURCE, .simd, false),
         .inputs = &rows_ins,
         .outputs = &.{common.outSlot("y", common.par("Y"))},
         .params = &.{
@@ -268,7 +319,16 @@ pub const rows_simd_specs = [_]KernelSpec{
             .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
-            common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("GROUPS"), common.fcInt("NSPLIT"), common.fcInt("CHUNK"), common.fcInt("FOLD"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
         },
         .filter = rowsSimdFilter,
     },
@@ -276,17 +336,26 @@ pub const rows_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_rows_pair1",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_pair1_rows_simd,
-        .source_fn = srcRows(project_rows.ROWS_SOURCE, false, false),
+        .source_fn = srcRows(project_rows.ROWS_SOURCE, .simd, false),
         .inputs = &rows_ins,
         .outputs = &.{common.outSlot("y", common.par("Y"))},
         .params = &.{
-            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f16 },
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
             .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
-            common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("GROUPS"), common.fcInt("NSPLIT"), common.fcInt("CHUNK"), common.fcInt("FOLD"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
         },
         .filter = rowsSimdFilter,
     },
@@ -294,7 +363,7 @@ pub const rows_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_rows_pend_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_simd,
-        .source_fn = srcRows(project_rows.ROWS_PEND_SOURCE, false, false),
+        .source_fn = srcRows(project_rows.ROWS_PEND_SOURCE, .simd, false),
         .inputs = &rows_pend_ins,
         .outputs = &.{common.outSlot("y", common.par("Y"))},
         .params = &.{
@@ -305,7 +374,18 @@ pub const rows_simd_specs = [_]KernelSpec{
             .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
-            common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("GROUPS"), common.fcInt("NSPLIT"), common.fcInt("CHUNK"), common.fcInt("FOLD"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"), common.fcInt("XSPLIT"), common.fcInt("XODIM"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
+            common.fcInt("XSPLIT"),
+            common.fcInt("XODIM"),
         },
         .filter = rowsSimdPendFilter,
     },
@@ -313,7 +393,7 @@ pub const rows_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_rows_thru_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_simd,
-        .source_fn = srcRows(project_rows.ROWS_THRU_SOURCE, false, false),
+        .source_fn = srcRows(project_rows.ROWS_THRU_SOURCE, .simd, false),
         .inputs = &rows_thru_ins,
         .outputs = &.{common.outSlot("y", common.fix(.float32))},
         .params = &.{
@@ -323,7 +403,16 @@ pub const rows_simd_specs = [_]KernelSpec{
             .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
-            common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("GROUPS"), common.fcInt("NSPLIT"), common.fcInt("CHUNK"), common.fcInt("FOLD"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
         },
         .filter = rowsSimdThruFilter,
     },
@@ -331,35 +420,54 @@ pub const rows_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_rows_thru_counted_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_simd_cnt,
-        .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_SOURCE, false, true),
-        .inputs = &rows_cnt_ins,
+        .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_SOURCE, .simd, true),
+        .inputs = &rows_cnt_x_ins,
         .outputs = &.{ common.outSlot("y", common.fix(.float32)), common.outSlot("fin", common.par("FIN")), common.outSlot("ctr", common.fix(.uint32)) },
         .params = &.{
-            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f32 },
+            .{ .name = "X", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "FIN", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
-            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2 } },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
-            common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("GROUPS"), common.fcInt("NSPLIT"), common.fcInt("CHUNK"), common.fcInt("FOLD"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
         },
-        .filter = rowsSimdCountedFilter,
+        .filter = rowsSimdCountedXFilter,
     },
     .{
         .name = "sushi_exl3_rows_thru_counted_rms_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_simd_cnt,
-        .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_RMS_SOURCE, false, true),
+        .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_RMS_SOURCE, .simd, true),
         .inputs = &rows_cnt_rms_ins,
         .outputs = &.{ common.outSlot("y", common.fix(.float32)), common.outSlot("fin", common.fix(.float32)), common.outSlot("ctr", common.fix(.uint32)) },
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
             .{ .name = "W", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
-            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2 } },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
-            common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("GROUPS"), common.fcInt("NSPLIT"), common.fcInt("CHUNK"), common.fcInt("FOLD"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
         },
         .filter = rowsSimdCountedFilter,
     },
@@ -367,22 +475,206 @@ pub const rows_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_rows_thru_counted_pair_scalar",
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_simd_cnt,
-        .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_PAIR_SOURCE, false, true),
+        .source_fn = srcRows(project_rows.ROWS_THRU_COUNTED_PAIR_SOURCE, .simd, true),
         .inputs = &rows_cnt_pair_ins,
         .outputs = &.{ common.outSlot("y", common.fix(.float32)), common.outSlot("fin", common.fix(.float32)), common.outSlot("ctr", common.fix(.uint32)) },
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
-            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2 } },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
-            common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("ROWS"), common.fcInt("GROUPS"), common.fcInt("NSPLIT"), common.fcInt("CHUNK"), common.fcInt("FOLD"), common.fcInt("SB1"), common.fcInt("SB2"), common.fcInt("SB3"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
         },
         .filter = rowsSimdCountedFilter,
+    },
+    // Pure-SIMD `simdgroup_matrix<half,8,8>` dense multi-row kernels (1..16 rows, TGRP=4, KPH=1)
+    .{
+        .name = "sushi_exl3_rows_smat_scalar",
+        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .source_arg = common.hdr_scalar_rows_smat,
+        .source_fn = srcRows(project_rows.ROWS_SMAT_SOURCE, .smat, false),
+        .inputs = &rows_ins,
+        .outputs = &.{common.outSlot("y", common.par("Y"))},
+        .params = &.{
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
+            .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            common.fcInt("NHW"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.ign("TGRP"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
+        },
+        .filter = rowsSmatFilter,
+    },
+    .{
+        .name = "sushi_exl3_rows_smat_pair1",
+        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .source_arg = common.hdr_pair1_rows_smat,
+        .source_fn = srcRows(project_rows.ROWS_SMAT_SOURCE, .smat, false),
+        .inputs = &rows_ins,
+        .outputs = &.{common.outSlot("y", common.par("Y"))},
+        .params = &.{
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
+            .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            common.fcInt("NHW"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.ign("TGRP"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
+        },
+        .filter = rowsSmatFilter,
+    },
+    .{
+        .name = "sushi_exl3_rows_smat_dyn_scalar",
+        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .source_arg = common.hdr_scalar_rows_smat,
+        .source_fn = srcRows(project_rows.ROWS_SMAT_DYN_SOURCE, .smat, false),
+        .inputs = &rows_ins,
+        .outputs = &.{common.outSlot("y", common.par("Y"))},
+        .params = &.{
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f16 },
+            .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            common.fcInt("NHW"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.ign("TGRP"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
+        },
+        .filter = rowsSmatFilter,
+    },
+    .{
+        .name = "sushi_exl3_rows_smat_pend_scalar",
+        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .source_arg = common.hdr_scalar_rows_smat,
+        .source_fn = srcRows(project_rows.ROWS_SMAT_PEND_SOURCE, .smat, false),
+        .inputs = &rows_pend_ins,
+        .outputs = &.{common.outSlot("y", common.par("Y"))},
+        .params = &.{
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "XT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.bf_f32 },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            common.fcInt("NHW"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.ign("TGRP"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
+            common.fcInt("XSPLIT"),
+            common.fcInt("XODIM"),
+        },
+    },
+    .{
+        .name = "sushi_exl3_rows_smat_thru_scalar",
+        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .source_arg = common.hdr_scalar_rows_smat,
+        .source_fn = srcRows(project_rows.ROWS_SMAT_THRU_SOURCE, .smat, false),
+        .inputs = &rows_thru_ins,
+        .outputs = &.{common.outSlot("y", common.fix(.float32))},
+        .params = &.{
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "X", .kind = .io_dtype, .dtypes = &common.bf_f32 },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            common.fcInt("NHW"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.ign("TGRP"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
+        },
+    },
+    .{
+        .name = "sushi_exl3_rows_smat_thru_counted_scalar",
+        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .source_arg = common.hdr_scalar_rows_smat_cnt,
+        .source_fn = srcRows(project_rows.ROWS_SMAT_THRU_COUNTED_SOURCE, .smat, true),
+        .inputs = &rows_cnt_x_ins,
+        .outputs = &.{ common.outSlot("y", common.fix(.float32)), common.outSlot("fin", common.par("OutT")), common.outSlot("ctr", common.fix(.uint32)) },
+        .params = &.{
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f32 },
+            .{ .name = "X", .kind = .io_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            common.fcInt("NHW"),
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("ROWS"),
+            common.fcInt("GROUPS"),
+            common.ign("TGRP"),
+            common.fcInt("NSPLIT"),
+            common.fcInt("CHUNK"),
+            common.fcInt("FOLD"),
+            common.fcInt("SB1"),
+            common.fcInt("SB2"),
+            common.fcInt("SB3"),
+        },
     },
 };
 
 const dense_nax_p = common.nhwParams(&.{ common.fcInt("IDIM"), common.fcInt("ODIM") });
+const dense_columns_p = dense_nax_p ++ [_]custom.ParamSpec{ common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) };
+
+fn trunkDenseColumnsFit(args: []const custom.RuntimeTarg) bool {
+    const stride_opt = common.findIntTarg(args, "OT_STRIDE");
+    const lo_opt = common.findIntTarg(args, "OT_LO");
+    if (stride_opt == null and lo_opt == null) return true;
+    const stride = stride_opt orelse return false;
+    const lo = lo_opt orelse return false;
+    if (stride == 0 and lo == 0) return true;
+    const out = common.findIntTarg(args, "ODIM") orelse return false;
+    return out > 0 and @rem(out, 32) == 0 and stride >= @divExact(out, 16) and lo >= 0 and lo <= stride - @divExact(out, 16);
+}
 
 const gemm_i8_ins = [_]InputSlot{
     common.inSlot("x", common.fix(.int8)),
@@ -416,15 +708,27 @@ const dense_row32_i8_p = [_]custom.ParamSpec{
     common.fcInt("INV_SW_H"),
 };
 
+const gemm_resident_p = [_]custom.ParamSpec{
+    common.fcIntDefault("IT_STRIDE", 0),
+    common.fcIntDefault("OT_STRIDE", 0),
+    common.fcIntDefault("IT_LO", 0),
+    common.fcIntDefault("OT_LO", 0),
+};
+
+const gemm_sorted_folded_p = common.gemm_sorted_p ++ gemm_resident_p;
+const gemm_sorted_i8_folded_p = gemm_sorted_i8_p ++ gemm_resident_p;
+const dense_nax_i8_folded_p = dense_nax_i8_p ++ [_]custom.ParamSpec{ common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) };
+const dense_row32_i8_folded_p = dense_row32_i8_p ++ [_]custom.ParamSpec{ common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) };
+
 pub const gemm_nax_specs =
-    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
-    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_TM_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
-    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_SOURCE), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_p) ++
-    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_TM_SOURCE), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_p) ++
-    common.pairCodecSpecs("sushi_exl3_dense_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_DENSE_SOURCE), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_p) ++
-    common.pairCodecSpecs("sushi_exl3_dense_row32_i8", true, common.hdr_scalar_rows_nax, common.hdr_pair1_rows_nax, common.srcSingleClean(src_i8.DENSE_ROW32_I8_SOURCE), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &dense_row32_i8_p) ++
+    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_SOURCE, false)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
+    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_f16.GEMM_NAX_TM_SOURCE, true)), &common.gemm_ins, &common.gemm_outs, &gemm_sorted_folded_p) ++
+    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_SOURCE, false)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.foldResidentGemm(src_i8.GEMM_NAX_I8_TM_SOURCE, true)), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_folded_p) ++
+    common.pairCodecSpecs("sushi_exl3_dense_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.DENSE_I8_FOLD_COLUMNS), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_folded_p) ++
+    common.pairCodecSpecs("sushi_exl3_dense_row32_i8", true, common.hdr_scalar_rows_nax, common.hdr_pair1_rows_nax, common.srcSingleClean(src_i8.DENSE_ROW32_I8_FOLD_COLUMNS), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &dense_row32_i8_folded_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_ref", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_REFERENCE_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
-    common.pairCodecSpecs("sushi_exl3_trunk_dense_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(trunk_gemm.DENSE_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_nax_p) ++
+    common.pairCodecSpecsFiltered("sushi_exl3_trunk_dense_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(trunk_gemm.DENSE_FOLD_COLUMNS_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_columns_p, trunkDenseColumnsFit) ++
     common.pairCodecSpecs("sushi_prefill_grid_transpose", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(prefill_grid.SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p);
 
 fn rowsNaxFilter(vals: []const CtVal) bool {
@@ -482,19 +786,34 @@ fn rowsNaxThruFilter(vals: []const CtVal) bool {
 }
 
 fn rowsNaxCountedFilter(vals: []const CtVal) bool {
-    // Variant order: [OutT, (FIN|W)?, ROW_CAP, KPH, UNR]
+    // Variant order: [OutT, (W)?, ROW_CAP, KPH, UNR]
     const n = vals.len;
     const unr = vals[n - 1].int;
     return unr == 2;
 }
 
-pub const rows_nax_specs = [_]KernelSpec{
+fn rowsNaxCountedXFilter(vals: []const CtVal) bool {
+    // Variant order: [OutT, X, FIN, ROW_CAP, KPH, UNR]
+    const out_t = vals[0].dtype;
+    const x_t = vals[1].dtype;
+    const fin_t = vals[2].dtype;
+    const cap = vals[3].int;
+    if (out_t == .float32) {
+        if (x_t != .bfloat16 or fin_t != .float32 or cap > 4) return false;
+    } else {
+        if (x_t == .bfloat16 and (fin_t != .bfloat16 or cap > 4)) return false;
+    }
+    return rowsNaxCountedFilter(vals);
+}
+
+pub const rows_nax_specs = foldColumnRowsSpecs(&rows_nax_base, "sushi_exl3_rows_nax");
+const rows_nax_base = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rows_nax_scalar",
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax,
-        .source_fn = srcRows(project_rows.ROWS_NAX_SOURCE, true, false),
+        .source_fn = srcRows(project_rows.ROWS_NAX_SOURCE, .nax, false),
         .inputs = &rows_ins,
         .outputs = &.{common.outSlot("y", common.par("Y"))},
         .params = &.{
@@ -525,14 +844,14 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_pair1_rows_nax,
-        .source_fn = srcRows(project_rows.ROWS_NAX_SOURCE, true, false),
+        .source_fn = srcRows(project_rows.ROWS_NAX_SOURCE, .nax, false),
         .inputs = &rows_ins,
         .outputs = &.{common.outSlot("y", common.par("Y"))},
         .params = &.{
-            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f16 },
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
             .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{16} },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{2} },
             common.fcInt("NHW"),
             common.fcInt("IDIM"),
@@ -556,7 +875,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax,
-        .source_fn = srcRows(project_rows.ROWS_NAX_ROPE_SOURCE, true, false),
+        .source_fn = srcRows(project_rows.ROWS_NAX_ROPE_SOURCE, .nax, false),
         .inputs = &rows_rope_ins,
         .outputs = &.{common.outSlot("y", common.par("OutT"))},
         .params = &.{
@@ -588,13 +907,13 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_pair1_rows_nax,
-        .source_fn = srcRows(project_rows.ROWS_NAX_ROPE_SOURCE, true, false),
+        .source_fn = srcRows(project_rows.ROWS_NAX_ROPE_SOURCE, .nax, false),
         .inputs = &rows_rope_ins,
         .outputs = &.{common.outSlot("y", common.par("OutT"))},
         .params = &.{
-            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f16 },
-            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{16} },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{1} },
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.floats },
+            .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
             .{ .name = "UNR", .kind = .ct_int, .ints = &.{2} },
             common.fcInt("NHW"),
             common.fcInt("IDIM"),
@@ -620,7 +939,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax,
-        .source_fn = srcRows(project_rows.ROWS_NAX_DYN_SOURCE, true, false),
+        .source_fn = srcRows(project_rows.ROWS_NAX_DYN_SOURCE, .nax, false),
         .inputs = &rows_ins,
         .outputs = &.{common.outSlot("y", common.par("Y"))},
         .params = &.{
@@ -651,7 +970,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax,
-        .source_fn = srcRows(project_rows.ROWS_NAX_PEND_SOURCE, true, false),
+        .source_fn = srcRows(project_rows.ROWS_NAX_PEND_SOURCE, .nax, false),
         .inputs = &rows_pend_ins,
         .outputs = &.{common.outSlot("y", common.par("Y"))},
         .params = &.{
@@ -685,7 +1004,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax,
-        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_SOURCE, true, false),
+        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_SOURCE, .nax, false),
         .inputs = &rows_thru_ins,
         .outputs = &.{common.outSlot("y", common.fix(.float32))},
         .params = &.{
@@ -716,11 +1035,12 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax_cnt,
-        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_SOURCE, true, true),
-        .inputs = &rows_cnt_ins,
+        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_SOURCE, .nax, true),
+        .inputs = &rows_cnt_x_ins,
         .outputs = &.{ common.outSlot("y", common.fix(.float32)), common.outSlot("fin", common.par("FIN")), common.outSlot("ctr", common.fix(.uint32)) },
         .params = &.{
-            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f32 },
+            .{ .name = "X", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "FIN", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 4, 8 } },
             .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
@@ -740,14 +1060,14 @@ pub const rows_nax_specs = [_]KernelSpec{
             common.fcInt("SB2"),
             common.fcInt("SB3"),
         },
-        .filter = rowsNaxCountedFilter,
+        .filter = rowsNaxCountedXFilter,
     },
     .{
         .name = "sushi_exl3_rows_nax_thru_counted_rms_scalar",
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax_cnt,
-        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_RMS_SOURCE, true, true),
+        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_RMS_SOURCE, .nax, true),
         .inputs = &rows_cnt_rms_ins,
         .outputs = &.{ common.outSlot("y", common.fix(.float32)), common.outSlot("fin", common.fix(.float32)), common.outSlot("ctr", common.fix(.uint32)) },
         .params = &.{
@@ -778,7 +1098,7 @@ pub const rows_nax_specs = [_]KernelSpec{
         .nax = true,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
         .source_arg = common.hdr_scalar_rows_nax_cnt,
-        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, true, true),
+        .source_fn = srcRows(project_rows.ROWS_NAX_THRU_COUNTED_PAIR_SOURCE, .nax, true),
         .inputs = &rows_cnt_pair_ins,
         .outputs = &.{ common.outSlot("y", common.fix(.float32)), common.outSlot("fin", common.fix(.float32)), common.outSlot("ctr", common.fix(.uint32)) },
         .params = &.{

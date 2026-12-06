@@ -320,31 +320,57 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     const st = try allocator.create(qwen4_mod.Qwen4State);
     {
         errdefer allocator.destroy(st);
-        st.* = .{
-            .hash = try qwen4_mod.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, eos),
-            .table = switch (config.ngramTableSource()) {
-                .bf16_override => blk: {
-                    const dir = config.ngram_bf16_dir.?;
-                    log.info("[qwen4] ngram table from the bf16 shards in {s} (SUSHI_NGRAM_BF16_DIR)\n", .{dir});
-                    break :blk try qwen4_mod.NgramTable.openBf16(allocator, dir);
+        if (config.ple_layer_idx >= 0) {
+            st.* = .{
+                .hash = try qwen4_mod.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, eos),
+                .table = switch (config.ngramTableSource()) {
+                    .bf16_override => blk: {
+                        const dir = config.ngram_bf16_dir.?;
+                        log.info("[qwen4] ngram table from the bf16 shards in {s} (SUSHI_NGRAM_BF16_DIR)\n", .{dir});
+                        break :blk try qwen4_mod.NgramTable.openBf16(allocator, dir);
+                    },
+                    .bf16_streamed => try qwen4_mod.NgramTable.openBf16(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir),
+                    .quantized => blk: {
+                        const model_dir = config.expert_source_dir orelse if (config.ngram_table_path) |p| std.fs.path.dirname(p) else null;
+                        if (model_dir) |dir| {
+                            if (@import("../ngram_store.zig").hasShardsInDir(allocator, dir)) {
+                                break :blk try qwen4_mod.NgramTable.openBf16(allocator, dir);
+                            }
+                        }
+                        break :blk try qwen4_mod.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable);
+                    },
                 },
-                .bf16_streamed => try qwen4_mod.NgramTable.openBf16(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir),
-                .quantized => try qwen4_mod.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable),
-            },
-        };
+            };
+        } else {
+            st.* = .{
+                .hash = .{
+                    .ngram_size = 2,
+                    .heads_per_ngram = 0,
+                    .n_heads = 0,
+                    .eos = eos,
+                    .multipliers = @splat(0),
+                    .vocab = @splat(0),
+                    .offsets = @splat(0),
+                    .total_rows = 0,
+                },
+                .table = qwen4_mod.NgramTable.empty(),
+            };
+        }
     }
     // Once published the state may run its table's warm thread, which `deinit` joins.
     errdefer {
         st.deinit();
         allocator.destroy(st);
     }
-    if (st.table.rows != st.hash.total_rows or st.table.dim * st.hash.n_heads != config.ple_embed_dim) {
-        log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ st.table.rows, st.table.dim, st.hash.total_rows, st.hash.n_heads });
-        return error.NgramTableMismatch;
+    if (config.ple_layer_idx >= 0) {
+        if (st.table.rows != st.hash.total_rows or st.table.dim * st.hash.n_heads != config.ple_embed_dim) {
+            log.err("[qwen4] ngram_table.bin geometry {d}x{d} does not match the config ({d} rows, {d} heads x dim)\n", .{ st.table.rows, st.table.dim, st.hash.total_rows, st.hash.n_heads });
+            return error.NgramTableMismatch;
+        }
+        var gpu_bytes: usize = 0;
+        _ = mlx.mlx_get_active_memory(&gpu_bytes);
+        st.table.calibrateArm();
     }
-    var gpu_bytes: usize = 0;
-    _ = mlx.mlx_get_active_memory(&gpu_bytes);
-    st.table.calibrateArm();
     // Overlap bulk expert SSD reads with MTP head loading/eval, `ones_hidden`, and `qwen4_cooler.ownBuiltWeights`.
     // Qwen4 does not run `probeReadRate()` / SSD prefetch, so streamed cache warming is always safe here when not skipped.
     const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
@@ -380,7 +406,11 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         ones_hidden = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_full(&ones_hidden.?, &h_shape, 1, one_val, .bfloat16, s));
     }
-    log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (config.expert_streaming and st.table.bits == 16) "sharded pread" else "mmapped", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+    if (config.ple_layer_idx >= 0) {
+        log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (st.table.bf16 != null) "sharded pread" else "mmapped", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
+    } else {
+        log.info("[qwen4] PLE disabled, QSA budget {d}/{d}\n", .{ config.indexer_budget, config.indexer_compress_ratio });
+    }
     self.* = .{
         .model = st,
         .mixer = mixer,

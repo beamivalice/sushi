@@ -227,6 +227,7 @@ const SlotDeps = struct {
 pub const SubmitParams = slot_mod.SubmitParamsFor(SlotDeps);
 pub const Slot = slot_mod.SlotFor(SlotDeps);
 pub const ExecPhase = Slot.ExecPhase;
+pub const freeVisionArray = vision_queue.freeVisionArray;
 
 fn slotPrefixView(slot: *Slot) prefix_ops.PrefixSlot {
     const Callbacks = struct {
@@ -363,6 +364,7 @@ fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .enable_thinking = slot.enable_thinking,
         .enable_drafter = slot.enable_drafter,
         .dflash = slot.dflash,
+        .ablated = @import("arch/adaptive.zig").requestAblated(&slot.request),
         .enable_mtp = slot.enable_mtp,
         .return_progress = slot.return_progress,
         .mtp = slot.mtp,
@@ -490,6 +492,10 @@ const PrefixBridge = struct {
     fn publishModelReserved(sch_raw: *anyopaque, model: *LoadedModel) void {
         slot_admission.publishModelReserved(@ptrCast(@alignCast(sch_raw)), model);
     }
+    fn markLiveUnflushed(sch_raw: *anyopaque) void {
+        const sch: *Scheduler = @ptrCast(@alignCast(sch_raw));
+        sch.live_unflushed.store(true, .release);
+    }
 };
 
 const prefix_hooks: prefix_ops.PrefixHooks = .{
@@ -516,6 +522,7 @@ const prefix_hooks: prefix_ops.PrefixHooks = .{
     .reset_tables = PrefixBridge.resetTables,
     .close_request = PrefixBridge.closeRequest,
     .publish_model_reserved = PrefixBridge.publishModelReserved,
+    .mark_live_unflushed = PrefixBridge.markLiveUnflushed,
 };
 
 const PrefillBridge = struct {
@@ -845,6 +852,7 @@ const InferenceLoopDeps = struct {
     pub const closePrefill = self_mod.closePrefill;
     pub const endPrefillPass = self_mod.endPrefillPass;
     pub const prefillDecodeShare = self_mod.prefillDecodeShare;
+    pub const prefillDecodeShareFor = self_mod.prefillDecodeShareFor;
     pub const cullDecoding = self_mod.cullDecoding;
     pub const prefillUnitsLeft = self_mod.prefillUnitsLeft;
     pub const failPrefill = self_mod.failPrefill;
@@ -1007,6 +1015,7 @@ pub const Scheduler = struct {
     /// environment variable (`=1` to enable).
     force_batched: bool,
 
+    adaptive_exit: ?struct { ctx: *anyopaque, run: *const fn (*anyopaque) void } = null,
     queue_mu: std.Io.Mutex,
     queue_cond: std.Io.Condition,
     pending: std.ArrayList(*Slot),
@@ -1429,7 +1438,7 @@ pub const Scheduler = struct {
     }
 
     /// Hands `cmd` to the inference thread through `admin`, refused once a shutdown was asked.
-    fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
+    pub fn postAdmin(self: *Scheduler, cmd: AdminCmd) (error{Shutdown} || std.mem.Allocator.Error)!void {
         return self.admin.post(self.allocator, self.io, &self.queue_mu, &self.queue_cond, cmd, self.shutdownGate());
     }
 
@@ -1752,10 +1761,16 @@ const deinitSlotsReturningPool = queue_ops.deinitSlotsReturningPool;
 pub const prefillInterleaveEnabled = prefill_driver.prefillInterleaveEnabled;
 const swapPrefillInterleaveForTest = prefill_driver.swapPrefillInterleaveForTest;
 
-pub var prefill_decode_share: f32 = 0.25;
+pub var prefill_decode_share: f32 = sched_policy.PREFILL_DECODE_SHARE_DEFAULT;
+pub var prefill_decode_share_explicit: bool = false;
 
 pub fn prefillDecodeShare() f32 {
     return if (prefillInterleaveEnabled()) prefill_decode_share else 0;
+}
+
+pub fn prefillDecodeShareFor(n_dec: usize, n_pref: usize) f32 {
+    if (!prefillInterleaveEnabled()) return 0;
+    return sched_policy.effectiveDecodeShare(prefill_decode_share, prefill_decode_share_explicit, n_dec, n_pref);
 }
 
 pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = prefix_ops.WRITE_THROUGH_FLUSH_BOUND_BYTES;

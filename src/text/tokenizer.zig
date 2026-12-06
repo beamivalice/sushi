@@ -7,6 +7,7 @@ const template_engine = @import("../template/template.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const pretok_json = @import("pretok_json.zig");
 const segment_cache_mod = @import("segment_cache.zig");
+const prompt_tok_cache_mod = @import("prompt_tok_cache.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const nfc = @import("tokenizer_nfc.zig");
 
@@ -72,6 +73,8 @@ const SpecialScan = struct {
     cands: []Cand,
     /// The length of the allocation `cands` is the front of.
     all_len: usize,
+    /// Maximum byte length across all indexed special tokens (0 when empty).
+    max_len: usize,
     bucket_start: [257]u32,
 
     fn init(tok: *const Tokenizer, allocator: std.mem.Allocator) !SpecialScan {
@@ -79,9 +82,11 @@ const SpecialScan = struct {
         const all = try allocator.alloc(Cand, tok.special_tokens.count());
         errdefer allocator.free(all);
         var i: usize = 0;
+        var max_len: usize = 0;
         var sit = tok.special_tokens.iterator();
         while (sit.next()) |entry| if (entry.key_ptr.len > 0) {
             all[i] = .{ .bytes = entry.key_ptr.*, .id = entry.value_ptr.* };
+            max_len = @max(max_len, entry.key_ptr.len);
             i += 1;
         };
         const cands = all[0..i];
@@ -101,7 +106,7 @@ const SpecialScan = struct {
             while (ci < cands.len and cands[ci].bytes.len > 0 and cands[ci].bytes[0] == b) ci += 1;
         }
         bucket_start[256] = @intCast(cands.len);
-        return .{ .cands = cands, .all_len = all.len, .bucket_start = bucket_start };
+        return .{ .cands = cands, .all_len = all.len, .max_len = max_len, .bucket_start = bucket_start };
     }
 
     fn deinit(self: *SpecialScan, allocator: std.mem.Allocator) void {
@@ -177,6 +182,9 @@ pub const Tokenizer = struct {
     /// The ids of segments already encoded, shared by every thread that encodes with this tokenizer
     /// (`enableSegmentCache`); owned, dropped with the tokenizer at unload.
     segment_cache: ?*segment_cache_mod.SegmentCache = null,
+    /// Incremental prefix tokenization LRU cache (`enablePromptTokCache`), reusing verified
+    /// special-token boundaries across growing multi-turn prompts; owned, dropped at unload.
+    prompt_tok_cache: ?*prompt_tok_cache_mod.PromptTokCache = null,
 
     const MergePair = struct {
         left: []const u8,
@@ -256,9 +264,16 @@ pub const Tokenizer = struct {
         self.unicode_to_byte.deinit();
     }
 
-    /// Encode text to token IDs (no BOS/EOS added).
+    /// Encode engine/template text to token IDs (no BOS/EOS added). Recognises special-token spellings and
+    /// preserves raw bytes without NFC normalization; use `encodeRequest` for client/request text.
     pub fn encode(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
         return self.encodeSpans(allocator, .{ .bytes = text });
+    }
+
+    /// Encode client/request text to token IDs (no BOS/EOS added). Applies the tokenizer's declared NFC
+    /// normalizer (`nfc_input`) and treats special-token spellings in user text as literal text.
+    pub fn encodeRequest(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+        return self.encodeSpans(allocator, .{ .bytes = text, .origin = .input });
     }
 
     fn freeLoadIndexes(self: *Tokenizer) void {
@@ -273,6 +288,11 @@ pub const Tokenizer = struct {
             self.allocator.destroy(c);
         }
         self.segment_cache = null;
+        if (self.prompt_tok_cache) |c| {
+            c.deinit();
+            self.allocator.destroy(c);
+        }
+        self.prompt_tok_cache = null;
     }
 
     /// Keeps the ids of every segment encoded from here on, up to `budget` bytes (`segment_cache.zig`).
@@ -284,6 +304,28 @@ pub const Tokenizer = struct {
             self.allocator.destroy(old);
         }
         self.segment_cache = c;
+    }
+
+    /// Enables incremental prefix prompt tokenization up to `max_total_bytes` (`prompt_tok_cache.zig`).
+    pub fn enablePromptTokCache(self: *Tokenizer, max_total_bytes: usize) !void {
+        const c = try self.allocator.create(prompt_tok_cache_mod.PromptTokCache);
+        c.* = prompt_tok_cache_mod.PromptTokCache.init(self.allocator, max_total_bytes);
+        if (self.prompt_tok_cache) |old| {
+            old.deinit();
+            self.allocator.destroy(old);
+        }
+        self.prompt_tok_cache = c;
+    }
+
+    /// Enables incremental prefix prompt tokenization with explicit configuration (`prompt_tok_cache.zig`).
+    pub fn enablePromptTokCacheWithConfig(self: *Tokenizer, cfg: prompt_tok_cache_mod.Config) !void {
+        const c = try self.allocator.create(prompt_tok_cache_mod.PromptTokCache);
+        c.* = prompt_tok_cache_mod.PromptTokCache.initWithConfig(self.allocator, cfg);
+        if (self.prompt_tok_cache) |old| {
+            old.deinit();
+            self.allocator.destroy(old);
+        }
+        self.prompt_tok_cache = c;
     }
 
     /// Ids of `segment`, text with no recognised special in it: a function of its bytes alone, so the cache
@@ -303,6 +345,7 @@ pub const Tokenizer = struct {
         const scan = try SpecialScan.init(self, self.allocator);
         if (self.specials_index) |*old| old.deinit(self.allocator);
         self.specials_index = scan;
+        if (self.prompt_tok_cache) |c| c.clear();
     }
 
     /// The matcher built at load, or when the specials changed since, one built into `temp` for this call.
@@ -345,6 +388,7 @@ pub const Tokenizer = struct {
         if (self.assistant_blocked.len > 0) self.allocator.free(self.assistant_blocked);
         self.reserved_ids = reserved_owned;
         self.assistant_blocked = owned;
+        if (self.prompt_tok_cache) |c| c.clear();
     }
 
     /// The added tokens the template prints only outside an assistant turn (its framing, as `<|im_start|>`): a
@@ -411,12 +455,183 @@ pub const Tokenizer = struct {
         var temp: ?SpecialScan = null;
         defer if (temp) |*t| t.deinit(allocator);
         const scan = try self.specialScan(allocator, &temp);
-        const bytes = text.bytes;
+        if (self.prompt_tok_cache) |cache| {
+            if (temp == null and text.bytes.len >= cache.min_prompt_bytes) {
+                return self.encodeSpansIncremental(allocator, scan, cache, text);
+            }
+        }
         var result = std.ArrayList(u32).empty;
         errdefer result.deinit(allocator);
-        var run: usize = 0;
-        var pos: usize = 0;
-        var seg_start: usize = 0;
+        try self.encodeSpansRange(allocator, scan, text, 0, &result, null);
+        return result.toOwnedSlice(allocator);
+    }
+
+    const SpecialCrossCtx = struct {
+        tok: *const Tokenizer,
+        scan: *const SpecialScan,
+        text: template_engine.Str,
+
+        /// Returns true iff no recognised special token in `self.text` starting at any
+        /// `pos <= byte_start` can extend past `lcp`.
+        fn isSafeBoundary(raw_ctx: *const anyopaque, byte_start: usize, lcp: usize) bool {
+            const self: *const SpecialCrossCtx = @ptrCast(@alignCast(raw_ctx));
+            const max_len = self.scan.max_len;
+            if (max_len == 0 or byte_start +| max_len <= lcp) return true;
+            const check_from = lcp -| (max_len - 1);
+            const bytes = self.text.bytes;
+            var run = findRunIndex(self.text.runs, check_from);
+            var pos = check_from;
+            while (pos <= byte_start) : (pos += 1) {
+                for (self.scan.startingWith(bytes[pos])) |c| {
+                    const end = pos + c.bytes.len;
+                    // Candidates in each first-byte bucket are sorted longest-first.
+                    if (end <= lcp) break;
+                    if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and
+                        self.tok.recognised(originOf(self.text, &run, pos, end), c.id))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    };
+
+    fn promptTokCacheSig(self: *const Tokenizer) u64 {
+        var h = std.hash.Wyhash.init(0x50544348);
+        const counts = [_]usize{ self.vocab.count(), self.merge_ranks.count(), self.special_tokens.count(), self.assistant_blocked.len };
+        h.update(std.mem.sliceAsBytes(&counts));
+        const flags = [_]u8{
+            self.digit_group,
+            @intFromEnum(self.pretok_style),
+            @intFromEnum(self.word_rules),
+            @intFromBool(self.ignore_merges),
+            @intFromBool(self.nfc_input),
+        };
+        h.update(&flags);
+        h.update(std.mem.sliceAsBytes(self.assistant_blocked));
+        return h.final();
+    }
+
+    fn encodeSpansIncremental(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scan: *const SpecialScan,
+        cache: *prompt_tok_cache_mod.PromptTokCache,
+        text: template_engine.Str,
+    ) ![]u32 {
+        const tok_sig = self.promptTokCacheSig();
+        const can_store = text.bytes.len <= std.math.maxInt(u32) and
+            text.bytes.len < cache.max_entry_bytes and
+            text.bytes.len < cache.max_total_bytes;
+        const safety_ctx = SpecialCrossCtx{
+            .tok = self,
+            .scan = scan,
+            .text = text,
+        };
+        const lookup = try cache.lookup(
+            allocator,
+            tok_sig,
+            text,
+            scan.max_len,
+            can_store,
+            &safety_ctx,
+            SpecialCrossCtx.isSafeBoundary,
+        );
+        switch (lookup) {
+            .exact => |tokens| {
+                log.debug("[prompt-tok-cache] hit=exact reused_tokens={d} encoded_suffix_tokens=0 split_byte={d}/{d}\n", .{
+                    tokens.len,
+                    text.bytes.len,
+                    text.bytes.len,
+                });
+                return tokens;
+            },
+            .prefix => |hit| {
+                var result = std.ArrayList(u32).fromOwnedSlice(hit.prefix_tokens);
+                errdefer result.deinit(allocator);
+                var boundaries = std.ArrayList(prompt_tok_cache_mod.Boundary).fromOwnedSlice(hit.prefix_boundaries);
+                defer boundaries.deinit(allocator);
+
+                const reused_tokens = result.items.len;
+                try self.encodeSpansRange(
+                    allocator,
+                    scan,
+                    text,
+                    hit.split_byte,
+                    &result,
+                    if (can_store) &boundaries else null,
+                );
+                const suffix_tokens = result.items.len - reused_tokens;
+                cache.recordSuffixTokens(suffix_tokens);
+                log.debug("[prompt-tok-cache] hit=prefix reused_tokens={d} encoded_suffix_tokens={d} split_byte={d}/{d}\n", .{
+                    reused_tokens,
+                    suffix_tokens,
+                    hit.split_byte,
+                    text.bytes.len,
+                });
+                if (can_store) {
+                    cache.put(
+                        tok_sig,
+                        text,
+                        result.items,
+                        boundaries.items,
+                        if (hit.strict_extension) hit.entry_id else null,
+                    ) catch {};
+                }
+                return result.toOwnedSlice(allocator);
+            },
+            .miss => {
+                var result = std.ArrayList(u32).empty;
+                errdefer result.deinit(allocator);
+                var boundaries = std.ArrayList(prompt_tok_cache_mod.Boundary).empty;
+                defer boundaries.deinit(allocator);
+
+                try self.encodeSpansRange(
+                    allocator,
+                    scan,
+                    text,
+                    0,
+                    &result,
+                    if (can_store) &boundaries else null,
+                );
+                if (can_store) {
+                    cache.put(tok_sig, text, result.items, boundaries.items, null) catch {};
+                }
+                return result.toOwnedSlice(allocator);
+            },
+        }
+    }
+
+    fn findRunIndex(runs: []const template_engine.Run, pos: usize) usize {
+        if (runs.len == 0 or pos == 0) return 0;
+        var lo: usize = 0;
+        var hi: usize = runs.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (runs[mid].end <= pos) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn encodeSpansRange(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scan: *const SpecialScan,
+        text: template_engine.Str,
+        start_pos: usize,
+        result: *std.ArrayList(u32),
+        boundaries: ?*std.ArrayList(prompt_tok_cache_mod.Boundary),
+    ) !void {
+        const bytes = text.bytes;
+        var run: usize = findRunIndex(text.runs, start_pos);
+        var seg_run: usize = run;
+        var pos: usize = start_pos;
+        var seg_start: usize = start_pos;
         while (pos < bytes.len) {
             // The longest special at `pos` that is recognised there: a longer one that is not (it straddles an
             // origin) hides neither a shorter one at the same start nor one that starts inside it.
@@ -429,31 +644,40 @@ pub const Tokenizer = struct {
                 continue;
             };
             const end = pos + m.bytes.len;
-            if (pos > seg_start) try self.appendSpanSegment(allocator, &result, text, seg_start, pos);
+            if (pos > seg_start) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, pos);
             try result.append(allocator, m.id);
+            if (boundaries) |b_list| {
+                if (end <= std.math.maxInt(u32) and result.items.len <= std.math.maxInt(u32)) {
+                    try b_list.append(allocator, .{
+                        .byte_start = @intCast(pos),
+                        .byte_end = @intCast(end),
+                        .tok_end = @intCast(result.items.len),
+                    });
+                }
+            }
             pos = end;
             seg_start = pos;
         }
-        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, &result, text, seg_start, bytes.len);
-        return result.toOwnedSlice(allocator);
+        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, bytes.len);
     }
 
     /// `text`'s bytes `from..to` as one segment, each request-origin run of it in NFC when the tokenizer declares it.
-    fn appendSpanSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: template_engine.Str, from: usize, to: usize) !void {
+    /// `seg_run` is a monotonic cursor into `text.runs` that advances with `from..to`.
+    fn appendSpanSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: template_engine.Str, seg_run: *usize, from: usize, to: usize) !void {
         const segment = text.bytes[from..to];
         if (!self.nfc_input) return self.appendSegment(allocator, out, segment);
         var composed = std.ArrayList(u8).empty;
         defer composed.deinit(allocator);
         var changed = false;
         var at = from;
-        var run: usize = 0;
+        if (text.runs.len > 0 and (seg_run.* >= text.runs.len or (seg_run.* > 0 and text.runs[seg_run.* - 1].end > at))) seg_run.* = 0;
         while (at < to) {
             var end = to;
             var origin = text.origin;
             if (text.runs.len > 0) {
-                while (text.runs[run].end <= at) run += 1;
-                end = @min(to, text.runs[run].end);
-                origin = text.runs[run].origin;
+                while (text.runs[seg_run.*].end <= at) seg_run.* += 1;
+                end = @min(to, text.runs[seg_run.*].end);
+                origin = text.runs[seg_run.*].origin;
             }
             const piece = text.bytes[at..end];
             const normal = if (origin == .input) try nfc.normalize(allocator, piece) else null;
@@ -1168,12 +1392,23 @@ fn buildBytesToUnicode() [256]u21 {
     return table;
 }
 
-/// Parse tokenizer.json and return a Tokenizer.
+/// Parse tokenizer.json (falling back to tokenizer-compat/tokenizer.json for checkpoints such as Qwen4
+/// that keep a fast BPE tokenizer in a compatibility subdirectory) and return a Tokenizer.
 pub fn loadTokenizer(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer.json", .{model_dir});
     defer allocator.free(path);
 
-    const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => blk: {
+            const compat = try std.fmt.allocPrint(allocator, "{s}/tokenizer-compat/tokenizer.json", .{model_dir});
+            defer allocator.free(compat);
+            break :blk std.Io.Dir.openFileAbsolute(io, compat, .{}) catch |cerr| switch (cerr) {
+                error.NotDir => return error.FileNotFound,
+                else => return cerr,
+            };
+        },
+        else => return err,
+    };
     defer file.close(io);
 
     var read_buf: [4096]u8 = undefined;
@@ -1288,7 +1523,7 @@ fn copyPool(pool: []u8, cursor: *usize, src: []const u8) []const u8 {
 /// by `std.heap.page_allocator` and unmapped immediately before returning; all
 /// retained string bytes live in a single compact `string_pool` owned by `allocator`.
 /// The tokenizer owns every part from the start, so a failed load is its one `deinit`.
-fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
     var sw = io_util.Stopwatch.init(io);
     var tok = Tokenizer.initEmpty(allocator);
     errdefer tok.deinit();
@@ -2872,4 +3107,135 @@ test "Qwen pack: request text in NFD encodes as transformers encodes it, and an 
     const nfd_reply = try tok.encodeSpans(a, .{ .bytes = "e\u{301}", .origin = .assistant });
     defer a.free(nfd_reply);
     try testing.expect(!std.mem.eql(u32, &.{933}, nfd_reply));
+}
+
+test "loadTokenizer falls back to tokenizer-compat/tokenizer.json when root tokenizer.json is absent" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    const compat_json =
+        \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "model":{"type":"BPE","ignore_merges":true,
+        \\   "vocab":{"a":0,"b":1,"ab":2},"merges":[]}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = compat_json });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var tok = try loadTokenizer(io, a, dir);
+    defer tok.deinit();
+    try testing.expect(tok.ignore_merges);
+    const ids = try tok.encode(a, "ab");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{2}, ids);
+
+    // Root tokenizer.json still takes precedence when present.
+    const root_json =
+        \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "model":{"type":"BPE","ignore_merges":false,
+        \\   "vocab":{"a":0,"b":1,"ab":2},"merges":[]}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = root_json });
+    var tok_root = try loadTokenizer(io, a, dir);
+    defer tok_root.deinit();
+    try testing.expect(!tok_root.ignore_merges);
+    const root_ids = try tok_root.encode(a, "ab");
+    defer a.free(root_ids);
+    try testing.expectEqualSlices(u32, &.{ 0, 1 }, root_ids);
+}
+
+test "Tokenizer.encodeRequest applies NFC normalization matching encodeSpans(.input) while encode keeps template specials" {
+    const a = testing.allocator;
+    const json =
+        \\{"normalizer":{"type":"NFC"},
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "added_tokens":[{"id":4,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE","vocab":{"e":0,"\u00c3":1,"\u00a9":2,"\u00c3\u00a9":3,"<|im_end|>":4},"merges":["\u00c3 \u00a9"]}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    try testing.expect(tok.nfc_input);
+
+    // Byte-level UTF-8 of NFD "e\u{0301}" (0x65, 0xCC, 0x81) normalizes under NFC to UTF-8 "é" (0xC3, 0xA9 -> token 3).
+    const nfd = "e\u{0301}";
+    const nfc_s = "\u{00e9}";
+    const req_nfd = try tok.encodeRequest(a, nfd);
+    defer a.free(req_nfd);
+    const req_nfc = try tok.encodeRequest(a, nfc_s);
+    defer a.free(req_nfc);
+    const span_nfd = try tok.encodeSpans(a, .{ .bytes = nfd, .origin = .input });
+    defer a.free(span_nfd);
+    try testing.expectEqualSlices(u32, &.{3}, req_nfc);
+    try testing.expectEqualSlices(u32, req_nfc, req_nfd);
+    try testing.expectEqualSlices(u32, span_nfd, req_nfd);
+
+    // Engine/template `encode` keeps special tokens intact while `encodeRequest` treats them as literal text.
+    const sp = try tok.encode(a, "<|im_end|>");
+    defer a.free(sp);
+    try testing.expectEqualSlices(u32, &.{4}, sp);
+    const req_sp = try tok.encodeRequest(a, "<|im_end|>");
+    defer a.free(req_sp);
+    try testing.expect(!std.mem.eql(u32, &.{4}, req_sp));
+}
+
+test "encodeSpans with NFC advances origin-run cursor monotonically across many turns and preserves exact parity" {
+    const a = testing.allocator;
+    const Run = template_engine.Run;
+    const json =
+        \\{"normalizer":{"type":"NFC"},
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "added_tokens":[{"id":7,"content":"<|im_start|>","special":true},{"id":8,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE",
+        \\   "vocab":{"e":0,"\u00c3":1,"\u00a9":2,"\u00c3\u00a9":3,"\u00cc":4,"\u0123":5,"a":6,"<|im_start|>":7,"<|im_end|>":8},
+        \\   "merges":["\u00c3 \u00a9"]}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    try testing.expect(tok.nfc_input);
+
+    // Byte-level UTF-8 of NFD "e\u{0301}" (0x65, 0xCC, 0x81 -> tokens 0, 4, 5) vs NFC "é" (0xC3, 0xA9 -> token 3).
+    const nfd = "e\u{0301}";
+    const input_only = try tok.encodeSpans(a, .{ .bytes = nfd, .origin = .input });
+    defer a.free(input_only);
+    try testing.expectEqualSlices(u32, &.{3}, input_only);
+    const assistant_only = try tok.encodeSpans(a, .{ .bytes = nfd, .origin = .assistant });
+    defer a.free(assistant_only);
+    try testing.expectEqualSlices(u32, &.{ 0, 4, 5 }, assistant_only);
+
+    // Build a 512-turn prompt with ~2.5k origin runs alternating template specials, input NFD, and assistant NFD.
+    const n_turns: usize = 512;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    var runs: std.ArrayList(Run) = .empty;
+    defer runs.deinit(a);
+    var expected: std.ArrayList(u32) = .empty;
+    defer expected.deinit(a);
+
+    for (0..n_turns) |_| {
+        try bytes.appendSlice(a, "<|im_start|>");
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .template });
+        try expected.append(a, 7);
+
+        // Multi-run segment without an intervening special: template "a" + input NFD "e\u{0301}".
+        try bytes.appendSlice(a, "a");
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .template });
+        try bytes.appendSlice(a, nfd);
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .input });
+        try expected.appendSlice(a, &.{ 6, 3 });
+
+        try bytes.appendSlice(a, "<|im_end|>");
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .template });
+        try expected.append(a, 8);
+
+        // Assistant NFD must NOT be normalized to NFC.
+        try bytes.appendSlice(a, nfd);
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .assistant });
+        try expected.appendSlice(a, &.{ 0, 4, 5 });
+    }
+
+    const got = try tok.encodeSpans(a, .{ .bytes = bytes.items, .origin = .template, .runs = runs.items });
+    defer a.free(got);
+    try testing.expectEqualSlices(u32, expected.items, got);
 }

@@ -111,6 +111,39 @@ pub const MappedSlab = struct {
     refs: std.atomic.Value(usize) = .init(1),
 };
 
+/// Queue-local watermarks on storage that may outlive a TP group. The engine thread owns
+/// both the queue switch and these marks. Metal pass sequences have a separate lifetime.
+var rdma_generation: u64 = 1;
+
+pub fn changeRdmaQueue() void {
+    rdma_generation = std.math.add(u64, rdma_generation, 1) catch @panic("RDMA queue generation exhausted");
+}
+
+pub fn RdmaFences(comptime Marks: type) type {
+    return struct {
+        queue: u64 = 0,
+        marks: Marks = .{},
+
+        pub fn get(self: *const @This()) Marks {
+            return if (self.queue == rdma_generation) self.marks else .{};
+        }
+
+        pub fn update(self: *@This()) *Marks {
+            if (self.queue != rdma_generation) self.* = .{ .queue = rdma_generation };
+            return &self.marks;
+        }
+    };
+}
+
+pub const StoreFences = RdmaFences(struct {
+    write_seq: u64 = 0,
+    read_seq: u64 = 0,
+
+    pub fn last(marks: @This()) u64 {
+        return @max(marks.write_seq, marks.read_seq);
+    }
+});
+
 /// The bytes a tensor's data lives in. A view shares its base's store.
 pub const Store = struct {
     buffer: metal.Buffer,
@@ -123,6 +156,9 @@ pub const Store = struct {
     lent: std.atomic.Value(u32) = .init(0),
     /// The last pass that binds it. The host touches the bytes only once that pass has run.
     seq: u64 = 0,
+    /// Pass sequence watermark tracking membership in `Scheduler.pass_binds` (preserved across
+    /// `ar.spare` store-struct reuse so recycled arena `*Store` pointers are never appended twice).
+    bind_seq: u64 = 0,
     origin: Origin,
     /// The recording that asked for it (`Recording.gen`, 0 for none) and its ask there.
     plan_gen: u32 = 0,
@@ -146,8 +182,7 @@ pub const Store = struct {
     /// Every byte is zero: the buffer is new from the device and nothing has written it (`takeZero`).
     known_zero: bool = false,
     /// Highest RDMA sequence reading from or writing into this store.
-    rdma_write_seq: u64 = 0,
-    rdma_read_seq: u64 = 0,
+    rdma: StoreFences = .{},
 
     pub const Origin = union(enum) {
         /// An ask of a dry recording: no buffer. A host ask keeps a host scratch of its bytes, which its filler writes
@@ -841,7 +876,12 @@ pub fn lendTensor(
 /// bytes MLX made this is MLX's own rule for writing in place: the kept handle is the array's and the buffer's only
 /// holder, a command buffer of MLX's still in flight counted.
 pub fn sole(store: *const Store) Error!bool {
-    if (store.refs != 1) return false;
+    return soleWith(store, 0);
+}
+
+/// Like `sole`, allowing `extra_refs` caller-owned alias handles (e.g. a live view slicing its own backing buffer).
+pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
+    if (store.refs != 1 + extra_refs) return false;
     switch (store.origin) {
         .pool, .dry, .arena => return true,
         .mlx => |kept| {

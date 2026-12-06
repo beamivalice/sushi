@@ -57,7 +57,7 @@ const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
 const gatherQsa256 = qwen4_qsa_gather.gatherQsa256;
 const gatherQsa256Packed = qwen4_qsa_gather.gatherQsa256Packed;
 const noteQsaArmForSlots = qwen4_qsa_attn.noteQsaArmForSlots;
-const qsaAlignedSparseAttn = qwen4_qsa_attn.qsaAlignedSparseAttn;
+const qsaAlignedSparseAttnWith = qwen4_qsa_attn.qsaAlignedSparseAttnWith;
 const qsaDecodeGatherAttn = qwen4_qsa_attn.qsaDecodeGatherAttn;
 const qsaMaskFromBlocks = qwen4_qsa_attn.qsaMaskFromBlocks;
 const qsaPackedGatherServes = qwen4_qsa_attn.qsaPackedGatherServes;
@@ -713,7 +713,9 @@ fn gatedFullAttnImpl(
         const qsa_ok = ctx.arch_ctx.qwen4.qsa_blocks.ctx != null and ctx.arch_ctx.qwen4.qsa_mask.ctx == null and !qwen4Standin().attn_sdpa;
         if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
             // One fused dispatch per layer: each row indexes its own selection + tail.
-            gathered = try qsaAlignedSparseAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget));
+            // Keep `nsplit` width-invariant when speculative verification (MTP, DFlash2, or
+            // active verify/capture) is in play so verify blocks stay bit-identical to serial ticks.
+            gathered = try qsaAlignedSparseAttnWith(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget), qwen4_qsa.qsaAdaptiveNsplit(self, ctx));
             if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 1;
         }
         if (gathered == null and qsa_ok and seq_len == 1) {
@@ -778,8 +780,8 @@ fn gatedFullAttnImpl(
             _ = mlx.mlx_array_free(attn_out);
             attn_out = fused;
         } else if (try splitCausalSdpa(self.s, q_rope, kv_view.k, kv_view.v, attn_scale)) |split_out| {
-            // Verify-width (6..9) dense blocks: two vector-path halves
-            // beat MLX's internal hd-256 fallback.
+            // Verify-width (<= 9) dense blocks exceeding sdpa_vector's q*gqa <= 32 / q <= 8 wall:
+            // vector-sized chunks beat MLX's unfused hd-256 fallback.
             _ = mlx.mlx_array_free(attn_out);
             attn_out = split_out;
         } else {

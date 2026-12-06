@@ -617,12 +617,17 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
   drafter, `dflash` for a loaded DFlash drafter, else `none` (an MTP head is `settings.mtp`'s). A request's
   `<drafter>=enabled (streaming, depth=N)` line and the load's `[mtp] on (source), drafting with DSpark` say the same.
 - `/props` `settings.loop` (and `/v1/models` `meta.loop`, and each model row's `loop` in `GET /v1/settings`) reports
-  arch-neutral looped-decoder status: `{"supported":bool,"baked_available":bool,"active":bool,"depth":int,"trained_passes":int,"cd_omega":number,"cd_ref":"prev"|"first","source":"flag"|"model"|"default"}`.
+  arch-neutral looped-decoder status: `{"supported":bool,"exit_supported":bool,"baked_available":bool,"active":bool,"depth":int,"trained_passes":int,"cd_omega":number,"cd_ref":"prev"|"first","exit_cos":number,"source":"flag"|"model"|"default"}`.
   `baked_available` probes `<model-dir>/loop/` (`loop.json` or `loop_adapter_mlx.json`) only when `supported` is true
-  (`arch_flags.supportsLoop`); non-loop architectures never probe the filesystem and report `supported: false, baked_available: false, active: false`.
+  (`arch_flags.supportsLoop`, which requires both a loop-capable architecture and a Sushi Cooler-eligible pack/load — STQ
+  packs, Qwen3.8 BF16, or DeepSeek-V4.1 FP8+MXFP4 checkpoints without an MLX opt-out); non-loop architectures and legacy
+  MLX packs/opt-outs (such as affine-EXL3 Qwen3.8 or `*_cooler: false`) never probe the filesystem and report
+  `supported: false, exit_supported: false, baked_available: false, active: false` on loaded and unloaded rows alike.
+  `exit_supported` is true only when `supported` is true and the architecture declares `supports_loop_exit` (DeepSeek-V4.1);
+  `exit_cos` reports the live adaptive early-exit threshold (`1` when off, `(0, 1)` when active).
   Default-off invariant: without launch `--loop` / `--loop-depth >= 2` or per-model `loop: true` in `model-settings.json`,
   looping stays off (`active: false`, `depth: 1`, `source: "default"`). Launch flags (`--no-loop` / `--loop off`, `--loop [<dir>]`,
-  `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`) outrank `model-settings.json`.
+  `--loop-depth`, `--loopcd-omega`, `--loopcd-ref`, `--loop-exit-cos`) outrank `model-settings.json`.
 - A live `sessions` row carries its restored tokens (`cached_tokens`) from the moment the restore lands, before the
   prefill's first chunk; every settled reader (usage, timings, metrics, request log) reads `slot_outcome.settledCachedTokens`,
   which is 0 until prefill completes (`prompt_tokens > 0`).
@@ -688,7 +693,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   (null: the file had none then), in the shape of `settings.<key>.file`, so a page tells "saved differs from loaded".
   Each model row also carries `rope`, what its own `config.json` declares before any setting or flag (`method`
   `native|yarn`, `factor`, `native` window, `window`; null when unreadable), which the page's Context extension control
-  uses to preview the window and RoPE a choice gives; `yarn_factor` (`"2"|"4"`, Qwen only) is locked, with the flag
+  uses to preview the window and RoPE a choice gives; `yarn_factor` (`"1"|"2"|"4"`, where `"1"` / `"off"` / `"native"` resets to native RoPE, Qwen only) is locked, with the flag
   `--config-overrides`, while that flag names the RoPE or the window.
   A ready model's row also carries `defaults`, `{key: value}` for the keys whose unset value the server can state (null while the model
   is not loaded): `settings_api.resolvedDefaults` reads it from the loader's own resolvers on the config with the file's values and the
@@ -710,7 +715,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   folder a 400 naming why (`models_dir: <the picker's reason>`), an unknown model a 404, a settings file that is not a JSON object a 409; every key is checked before anything
   is written, and the write is a temp file plus rename (through a symlinked settings file, to its target; a model section is found
   without regard to a trailing slash in its key). A key a launch flag pins is still written (it applies at a start
-  without the flag) and reported with the flag's source; `--prefix-cache-disk` and `--prefix-cache-mem` lock both the `server` key and every model's own key. Per-model keys include `prefix_cache_disk_gb` (whole GiB `0..1048576`; `0` = SSD off, `null` = inherit `server.prefix_cache_disk_gb`) and `prefix_cache_mem_gb` (`0..512`, `max_decimals: 1`; `0` = RAM off, `null` = inherit `server.prefix_cache_mem_gb`), stamped at load so they apply at the model's next load (the page offers the reload), and the looped-reasoning keys `loop` (bool; `true` enables baked `<model-dir>/loop/`, `false` forces off, `null` = default off), `loop_depth` (integer `1..8`), `loop_cd_omega` (finite number `0..4`), and `loop_cd_ref` (`"prev"` | `"first"`), gated to architectures where `supports_loop` is true and a baked or active loop adapter is available (out-of-range values, `NaN`, unknown `loop_cd_ref`, or non-null writes on unsupported/adapterless models return 400 `invalid_setting`; `null` clears cleanly; changes take effect on the model's next load/reload). Saving `server.prefix_cache_disk_gb` (> 0, unlocked) resizes running tiers that inherit from the server at once (skipping loaded models with an explicit per-model `prefix_cache_disk_gb`), and every later load, cold loads included; the answer says "applied to the running tiers" only when a tier was resized, else "applies at the next model load"; 0 and removal apply at the next load. Saving `<model>.prefix_cache_disk_gb` (unlocked) on a loaded model with an active `DiskTier` (`namespace != 0`) and an explicit positive effective disk ask (a positive per-model cap, or clearing to `null` while `server.prefix_cache_disk_gb` is explicitly > 0) resizes that model's `DiskTier` immediately (`applied.model: "applied to the running tier"`) and updates its live override so no reload is needed; `0 <-> >0` transitions, clearing back to default automatic sizing (when `server.prefix_cache_disk_gb` is unset), and `prefix_cache_mem_gb` edits apply at the model's next load (on a loaded model whose SSD tier was declined at load, saving `<model>.prefix_cache_disk_gb` updates the live override and triggers a re-arm check immediately). `models_dir`
+  without the flag) and reported with the flag's source; `--prefix-cache-disk` and `--prefix-cache-mem` lock both the `server` key and every model's own key. Per-model keys include `prefix_cache_disk_gb` (whole GiB `0..1048576`; `0` = SSD off, `null` = inherit `server.prefix_cache_disk_gb`) and `prefix_cache_mem_gb` (`0..512`, `max_decimals: 1`; `0` = RAM off, `null` = inherit `server.prefix_cache_mem_gb`), stamped at load so they apply at the model's next load (the page offers the reload), and the looped-reasoning keys `loop` (bool; `true` enables baked `<model-dir>/loop/`, `false` forces off, `null` = default off), `loop_depth` (integer `1..8`), `loop_cd_omega` (finite number `0..4`), `loop_cd_ref` (`"prev"` | `"first"`), and `loop_exit_cos` (`0.95..1`, `max_decimals: 3`; `1` = off, gated to architectures where `supports_loop_exit` is true, currently DeepSeek-V4.1 on Sushi Cooler), gated to architectures where `supports_loop` is true and a baked or active loop adapter is available (out-of-range values, `NaN`, unknown `loop_cd_ref`, or non-null writes on unsupported/adapterless models return 400 `invalid_setting`; `null` clears cleanly; changes take effect on the model's next load/reload). Saving `server.prefix_cache_disk_gb` (> 0, unlocked) resizes running tiers that inherit from the server at once (skipping loaded models with an explicit per-model `prefix_cache_disk_gb`), and every later load, cold loads included; the answer says "applied to the running tiers" only when a tier was resized, else "applies at the next model load"; 0 and removal apply at the next load. Saving `<model>.prefix_cache_disk_gb` (unlocked) on a loaded model with an active `DiskTier` (`namespace != 0`) and an explicit positive effective disk ask (a positive per-model cap, or clearing to `null` while `server.prefix_cache_disk_gb` is explicitly > 0) resizes that model's `DiskTier` immediately (`applied.model: "applied to the running tier"`) and updates its live override so no reload is needed; `0 <-> >0` transitions, clearing back to default automatic sizing (when `server.prefix_cache_disk_gb` is unset), and `prefix_cache_mem_gb` edits apply at the model's next load (on a loaded model whose SSD tier was declined at load, saving `<model>.prefix_cache_disk_gb` updates the live override and triggers a re-arm check immediately). `models_dir`
   triggers a rescan that adds the folder's models, also on a `--model`-only server, and says how many added (a rescan
   also drops an unheld model whose folder is gone; the boot discovery follows it at the next start).
 - The page shows both in its **Models** (`/models`: a list with a detail form per model: size, load/unload, settings, a
@@ -951,7 +956,10 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
 ## Agent launcher (`sushi launch <agent>`)
 
 - `src/launch.zig` (claude/pi/omp/opencode/dsh/codex/hermes/zcode/grok/agy): reads `/v1/models`, writes agent configs into
-  `~/.sushi/<agent>/`. Launcher env: `ANTHROPIC_BASE_URL` + dummy keys + `ANTHROPIC_DEFAULT_*_MODEL=sushi`.
+  `~/.sushi/<agent>/`. Launcher env: `ANTHROPIC_BASE_URL` + the launch key + `ANTHROPIC_DEFAULT_*_MODEL=sushi`.
+- One key (`resolveLaunchKey`, the REPL's order: explicit, server key, `SUSHI_API_KEY`, else the placeholder `sushi`)
+  rides every agent's config and script and the `/v1/models` read (`Authorization: Bearer`); a 401 there names
+  `SUSHI_API_KEY`. codex stays keyless.
 - Every model id and URL in the zsh script is one single-quoted word (`appendQuoted`) and every config writer escapes
   them for its format (JSON/TOML/YAML `Esc`): ids come from folder names or a `--url` server, so never interpolate bare.
 - codex's config also sets `web_search = "disabled"` (the server runs no hosted search, so it refuses that tool), and its instructions name the members of `multi_agent_v1`, not the namespace; keep both equal to the tools it declares.
@@ -1144,3 +1152,11 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   an explicit overflow error past the cap) so large tool calls and replies are never silently dropped at 64 KiB.
 - Every failure is a short tool-result string; results are data, never executed. A DuckDuckGo bot check (HTTP 202,
   `anomaly-modal`) reads as "search unavailable", never as zero results.
+
+### Adaptive Cooler endpoints
+
+The router reads `server_version`, `pack_identity`, `settings_key` and `cache_transfer` from `GET /props` before moving a session between Sushi peers. Use the same `X-Session-Key` on generation and import. HTTP import accepts a length-framed `SUSHICACHE01` binary body at `POST /v1/cache/import`. Export accepts a JSON object with `session_key` at `POST /v1/cache/export`. Transfer uses its own bearer key. The RDMA routes under `/v1/cache/rdma/` support info, offer, accept, pull, offer cleanup and quiesce.
+
+With the internal bearer key, poll `GET /v1/internal/mode` or `/v1/internal/health`. The router uses POST for `drain`, `form`, `tp4`, `join`, `tp1` and `abort` under that prefix. Generation receives HTTP 503 while admission is closed. Disabled transfer and internal endpoints return 404.
+
+Chat and text completions accept `"ablation":{"profile":"cand-l17-p2","strength":0.5}` and require `X-Ablation-Key` when selecting a profile. Successful streaming and JSON responses report the profile, strength and hash in `X-Ablation`. Strength zero shares plain KV state. Responses, Anthropic and Ollama requests with an ablation field return 400.

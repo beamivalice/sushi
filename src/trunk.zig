@@ -1159,7 +1159,15 @@ fn scanAffinePrefillProfile(
         };
         var geometry = config.expertGeometry();
         geometry.drop = drop;
-        engine.* = try expert_stream_mod.Engine.initWithOptions(allocator, dir, geometry, config.expert_cache_bytes, s, .{ .layout = config.expert_layout, .drop_owned = drop, .tile_major = traits.tile_major, .cache_bias = if (traits.cache_bias) config.expertCacheBias() else 0, .defer_resident_load = engine_opts.defer_resident_load, .catalog = cat });
+        engine.* = try expert_stream_mod.Engine.initWithOptions(allocator, dir, geometry, config.expert_cache_bytes, s, .{
+            .layout = config.expert_layout,
+            .drop_owned = drop,
+            .tile_major = traits.tile_major,
+            .cache_bias = config.effectiveExpertCacheBias(),
+            .cache_bias_label = if (traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
+            .defer_resident_load = engine_opts.defer_resident_load,
+            .catalog = cat,
+        });
         return engine;
     }
 

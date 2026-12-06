@@ -33,17 +33,14 @@ const shared =
     \\                      whether tools are on. The same chat opens in a
     \\                      browser at the URL it prints. /update installs
     \\                      a newer release and restarts the chat.
-    \\  pull <model>        Download a Sushi pack from the Hugging Face org
-    \\                      beamster into ~/.sushi/models: a short name
-    \\                      (qwen3.8-flash-next[:tag], mimo-v2.6-flash,
-    \\                      glm-5.3-flash[:tag]) or beamster/<repo>. Warns
-    \\                      when this Mac has less memory than the pack's
-    \\                      documented tier, then pulls anyway.
+    \\  pull <model>        @@pull@@
     \\  list                Show the Sushi packs with their size, whether they
     \\                      are downloaded and whether this Mac meets their
     \\                      memory tier (the recommended one marked), then
-    \\                      the other models on disk. Offline: the local
-    \\                      models only.
+    \\                      the other models on disk (hiding test-fixture
+    \\                      folders unless --include-fixtures is given).
+    \\                      Offline: the local models only.
+    \\                      `sushi list --help` for options
     \\  serve               Start the server over ~/.sushi/models
     \\                      (every pulled model loads on demand by name)
     \\  launch <agent>      Configure + launch a coding agent CLI against the
@@ -219,11 +216,15 @@ const shared =
     \\                      thinking rows.
     \\  --loopcd-ref <r>    LoopCD-Hidden reference pass: first, or prev (the pass
     \\                      before the last; default).
+    \\  --loop-exit-cos <c> DeepSeek-V4.1 with --loop at depth >= 3: cosine threshold,
+    \\                      0.95..1 in 0.001 steps (default 1, off). Skips pass 3 per
+    \\                      decode step when passes 1 and 2 already agree (e.g. 0.999
+    \\                      strictest, 0.98 balanced, 0.95 faster).
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8, 6 or 4 — affine group quant; default 8 on
     \\                          every model but DeepSeek-V4.1, which has no
     \\                          KV cache and refuses the flag (GLM refuses
-    \\                          4). 16 (or `off`)
+    \\                          4). 16 (or `off` / 0)
     \\                          keeps dense bf16 KV. It outranks a
     \\                          model's model-settings.json `kv_quant`.
     \\                          Per-request override via the `kv_quant`
@@ -283,7 +284,7 @@ const shared =
     \\  --wired-margin-gib <n>
     \\                      Extra headroom kept unplanned under iogpu.wired_limit_mb
     \\                        (default:
-    ++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
+++ std.fmt.comptimePrint(" {d} = auto, GPU floor + 512 MiB slack; integers {d}..{d}).\n", .{ model_settings.default_wired_margin_gib, model_settings.wired_margin_gib_min, model_settings.wired_margin_gib_max }) ++
     \\  --expert-pick-tolerance <n>
     \\                      LOSSY, streamed packs only (default: 0 = off,
     \\                        exact routing). A routed expert missing from the
@@ -292,16 +293,15 @@ const shared =
     \\                        is at least (1 - n) x the missed one's. 0..0.6;
     \\                        0.3 is a mild setting. A sigmoid router (MiMo)
     \\                        compares sigmoid probabilities.
-    \\  --expert-cache-bias <n>
-    \\                      LOSSY, DeepSeek-V4.1, Qwen3.8, Hy4-Flash and Step-5
-    \\                        streamed packs only (default: 0 = off, exact routing). At
-    \\                        decode widths the router scores an expert the layer's
-    \\                        cache lacks n lower, so a cached expert within n of it
-    \\                        wins the pick; the weights stay the unbiased scores. A
-    \\                        bigger n is more lossy and, when streaming, faster.
-    \\                        0..2, 0.2 suggested; each model reads n in its own
-    \\                        router units, so a value does not carry from one to
-    \\                        another. Ignored when --expert-pick-tolerance is set.
+    \\  --expert-cache-bias <level|n>
+    \\                      LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
+    \\                        Hy4-Flash and Step-5 streamed packs only
+    \\                        (default: off = exact routing).
+    \\                        Accepts a calibrated preset (off, low, medium, high,
+    \\                        max) or a raw router penalty (0..2). At decode widths
+    \\                        the router scores an uncached expert lower so a cached
+    \\                        near-tie wins; routing weights stay unbiased. Ignored
+    \\                        when --expert-pick-tolerance is set.
     \\  --memory-budget-gb <n[.d]>
     \\                      Total RAM budget (GiB, up to 1 decimal digit, e.g. 46
     \\                        or 45.5) for streaming routed experts from SSD
@@ -356,6 +356,11 @@ const shared =
     \\                        declared types (e.g. Python `False` -> JSON
     \\                        `false`). Args then pass through as the model
     \\                        emitted them (still valid JSON). Default: on.
+    \\  --internal-key-file <path>       Mode control key (SUSHI_INTERNAL_KEY_FILE).
+    \\  --cache-transfer-key-file <path> Cache transfer key (SUSHI_CACHE_TRANSFER_KEY_FILE).
+    \\  --ablation-profiles-dir <path>   Profile directory (SUSHI_ABLATION_PROFILES_DIR).
+    \\  --ablation-key-file <path>       Profile key (SUSHI_ABLATION_KEY_FILE).
+    \\  --adaptive-tp       Prewarm resident DeepSeek STQ views for TP1, TP2 and TP4.
     \\  --api-key <token>   Require this key on every request (OpenAI/
     \\                        Anthropic/Gemini APIs + metrics; the chat page
     \\                        is served open and asks for the key).
@@ -430,17 +435,46 @@ fn indentLines(comptime paragraph: []const u8) []const u8 {
     }
 }
 
+fn wrapParagraph(comptime paragraph: []const u8, comptime indent: []const u8, comptime max_width: usize) []const u8 {
+    comptime {
+        var out: []const u8 = "";
+        var line_len: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, paragraph, ' ');
+        while (it.next()) |word| {
+            if (line_len == 0) {
+                out = out ++ word;
+                line_len = word.len;
+            } else if (line_len + 1 + word.len <= max_width) {
+                out = out ++ " " ++ word;
+                line_len += 1 + word.len;
+            } else {
+                out = out ++ "\n" ++ indent ++ word;
+                line_len = word.len;
+            }
+        }
+        return out;
+    }
+}
+
+const pull_placeholder = "@@pull@@";
+const pull_short_clause = if (packs.pull_short_names.len > 0) "a short name (" ++ packs.pull_short_names ++ ") or " else "";
+const pull_help = wrapParagraph(
+    "Download a Sushi pack from the Hugging Face org beamster into ~/.sushi/models: " ++ pull_short_clause ++ "beamster/<repo>. Warns when this Mac has less memory than the pack's documented tier, then pulls anyway.",
+    think_indent,
+    50,
+);
+
 /// What `sushi pull --help` and `sushi list --help` print; the rest of the text is `text`.
-pub const pull_usage =
-    \\usage: sushi pull <model>
-    \\  <model> is a short name (qwen3.8-flash-next[:tag], mimo-v2.6-flash, glm-5.3-flash[:tag])
-    \\  or beamster/<repo>; it downloads into the models folder. `sushi --help` lists the packs.
-    \\
-;
+pub const pull_usage = "usage: sushi pull <model>\n  " ++ wrapParagraph(
+    "<model> is " ++ pull_short_clause ++ "beamster/<repo>; it downloads into the models folder. `sushi --help` lists the packs.",
+    "  ",
+    74,
+) ++ "\n";
 pub const list_usage =
-    \\usage: sushi list [--hf-cache]
+    \\usage: sushi list [--hf-cache] [--include-fixtures]
     \\  Show the Sushi packs and the other models on disk.
-    \\  --hf-cache  Also include models from the Hugging Face Hub cache.
+    \\  --hf-cache          Also include models from the Hugging Face Hub cache.
+    \\  --include-fixtures  Also include local test-fixture folders (tiny-models, test-fixtures).
     \\
 ;
 pub const memory_bill_usage =
@@ -496,12 +530,14 @@ pub const text = blk: {
             body = insertBefore(body, chunk.before, chunk.text);
         };
     }
+    const pull_at = std.mem.indexOf(u8, body, pull_placeholder) orelse @compileError("--help has no " ++ pull_placeholder);
+    body = body[0..pull_at] ++ pull_help ++ body[pull_at + pull_placeholder.len ..];
     const at = std.mem.indexOf(u8, body, think_marker) orelse @compileError("--help has no " ++ think_marker);
     break :blk body[0..at] ++ "--think <value>: " ++ indentLines(thinkParts("think_help", "")) ++ body[at + think_marker.len ..];
 };
 
 test "--help is byte for byte what it has always printed, every arch built" {
-    if (registry.served_model_types.len != 6) return error.SkipZigTest;
+    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(@embedFile("fixtures/help.txt"), text);
 }
 
@@ -542,12 +578,13 @@ test "the --think words follow each arch's effort offer" {
 }
 
 test "the arch gate order and the packs' product names make the refusal lists" {
-    if (registry.served_model_types.len != 6) return error.SkipZigTest;
+    if (std.meta.tags(registry.Tag).len != 6) return error.SkipZigTest;
     try std.testing.expectEqualStrings(
         "qwen4_exp (Qwen3.8-Flash-Next), mimo_v2 (MiMo-V2.6-Flash), glm5_next (GLM-5.3-Flash), deepseek_v41 (DeepSeek-V4.1-Flash), hy_v4_flash (Hy4-Flash), and step5_vl (Step-5)",
         packs.served_list,
     );
     try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
     try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
+    try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag], hy4-flash[:tag]", packs.pull_short_names);
     try std.testing.expectEqualStrings("run, pull, list, launch, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
 }

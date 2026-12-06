@@ -11,6 +11,7 @@ const rate_plan = @import("rate_plan.zig");
 const gpu_factor = @import("gpu_factor.zig");
 const source = @import("source.zig");
 const dsv41 = @import("dsv41.zig");
+const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
 const hy4 = @import("hy4.zig");
 const step5 = @import("step5.zig");
 const hessians = @import("hessians.zig");
@@ -48,7 +49,7 @@ pub const ArgError = error{
     StqModeConflict,
 };
 
-pub const Subcommand = enum { exl3, vision_affine8, stq };
+pub const Subcommand = enum { exl3, vision_affine8, stq, stq_fold_loop };
 
 pub const Options = struct {
     help: bool = false,
@@ -97,12 +98,16 @@ pub const Options = struct {
     pin_pass: u32 = encode.default_pin_pass,
     layer_cooldown: u32 = 0,
     cpu_threads: ?u32 = null,
-    /// `sushi convert stq` options; include/exclude globs live in the fixed buffers below.
+    /// `sushi convert stq fold-loop` options (strictly internal encoder command).
+    fold_loop: dsv41_loop_fold.Options = .{ .pack_dir = "" },
+    /// `sushi convert stq` options; include/exclude globs and CLI rules live in the fixed buffers below.
     stq: stq_tensor.Options = .{},
     stq_include_buf: [16][]const u8 = undefined,
     stq_include_len: usize = 0,
     stq_exclude_buf: [16][]const u8 = undefined,
     stq_exclude_len: usize = 0,
+    stq_rules_buf: [32]stq_tensor.Rule = undefined,
+    stq_rules_len: usize = 0,
 };
 
 pub const Target = enum { none, compensated };
@@ -285,7 +290,9 @@ pub const USAGE =
     \\  --window <12..16>       trellis window (default 16 for spec1/pair1; 15 for std1/mcg/mul1)
     \\  --tile-order <order>    pair-major (default, 16 KiB aligned .trellis_pm) or pack (.trellis)
     \\  --pin-pass <16..128>    search pin-pass width (default 64)
-    \\  --hessians <file>       optional .safetensors of [in,in] Grams for LDLQ (default: fast H=I)
+    \\  --hessians <file|dir>   optional .safetensors (or dir of per-shard files) of [in,in] / [E,in,in] Grams (default: fast H=I)
+    \\  --k-rule <glob>=<spec>  per-tensor override: <K>[:<codebook>[:<table>]] or skip (repeatable, up to 32; last match wins)
+    \\  --recipe <file>         JSON mixed-precision rules file (applied before --k-rule overrides)
     \\  --include <glob>        only quantize matching tensor names (repeatable, up to 16)
     \\  --exclude <glob>        skip matching tensor names (repeatable, up to 16)
     \\  --min-numel <n>         minimum tensor elements to quantize (default 16384)
@@ -394,8 +401,75 @@ fn parseVisionArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     return o;
 }
 
+/// Internal encoder subcommand: `stq fold-loop <pack-dir> [--loop <loop-dir>] [--base-model <src-dir>] [--calib <path>] [--out <path>] [--rate <n>] [--max-tokens <N>]`
+fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+    var o = Options{ .subcommand = .stq_fold_loop };
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) return .{ .help = true, .subcommand = .stq_fold_loop };
+        if (!std.mem.startsWith(u8, a, "-") and o.fold_loop.pack_dir.len == 0) {
+            o.fold_loop.pack_dir = a;
+            continue;
+        }
+        if (i + 1 >= args.len) {
+            if (diag) |d| d.flag = a;
+            return error.MissingFlagValue;
+        }
+        i += 1;
+        const v = args[i];
+        if (std.mem.eql(u8, a, "--pack") or std.mem.eql(u8, a, "--model")) {
+            o.fold_loop.pack_dir = v;
+        } else if (std.mem.eql(u8, a, "--loop")) {
+            o.fold_loop.loop_dir = v;
+        } else if (std.mem.eql(u8, a, "--base-model")) {
+            o.fold_loop.base_model_dir = v;
+        } else if (std.mem.eql(u8, a, "--calib")) {
+            o.fold_loop.calib_path = v;
+        } else if (std.mem.eql(u8, a, "--out")) {
+            o.fold_loop.out_path = v;
+        } else if (std.mem.eql(u8, a, "--rate")) {
+            const rn = std.fmt.parseInt(u32, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            if (!encode.runnableRate(.{ .n = rn }) or !encode.searchable(dsv41.trunk_dec, .{ .n = rn })) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.fold_loop.rate = .{ .n = rn };
+        } else if (std.mem.eql(u8, a, "--max-tokens")) {
+            const mt = std.fmt.parseInt(u32, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            if (mt == 0) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.fold_loop.max_tokens = mt;
+        } else if (std.mem.eql(u8, a, "--pin-pass")) {
+            const pp = std.fmt.parseInt(u32, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            if (!encode.validPinPass(pp)) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.fold_loop.pin_pass = pp;
+        } else {
+            if (diag) |d| d.flag = a;
+            return error.UnknownFlag;
+        }
+    }
+    if (o.fold_loop.pack_dir.len == 0) return error.MissingModel;
+    return o;
+}
+
 /// `stq`: architecture-agnostic tensor STQ quantize, dequantize, and verify.
 fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
+    if (args.len > 0 and std.mem.eql(u8, args[0], "fold-loop")) return parseFoldLoopArgs(args[1..], diag);
     var o = Options{ .subcommand = .stq };
     var cb: format.Codebook = .spec1;
     var table: ?*const codebook_tables.Table = null;
@@ -435,6 +509,18 @@ fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
             o.stq.stq_path = v;
         } else if (std.mem.eql(u8, a, "--hessians")) {
             o.stq.hessians_path = v;
+        } else if (std.mem.eql(u8, a, "--recipe")) {
+            o.stq.recipe_path = v;
+        } else if (std.mem.eql(u8, a, "--k-rule")) {
+            if (o.stq_rules_len >= o.stq_rules_buf.len) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.stq_rules_buf[o.stq_rules_len] = stq_tensor.parseRuleSpec(v) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            o.stq_rules_len += 1;
         } else if (std.mem.eql(u8, a, "--k")) {
             n = parseExpertsN(v) orelse {
                 if (diag) |d| d.flag = a;
@@ -549,6 +635,18 @@ fn parseStqArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
         o.stq.rate = .{ .n = n };
         o.stq.dec = .{ .codebook = cb, .window = win, .table = if (table) |tb| codebook_tables.index(tb) else null };
         if (!encode.searchable(o.stq.dec, o.stq.rate)) return error.BadFlagValue;
+        for (o.stq_rules_buf[0..o.stq_rules_len]) |r| {
+            if (r.skip) continue;
+            _ = stq_tensor.resolveRuleSpec(r, o.stq.rate, o.stq.dec) catch |err| {
+                if (diag) |d| d.flag = "--k-rule";
+                return switch (err) {
+                    error.Pair1WindowNot16 => error.Pair1WindowNot16,
+                    error.Pair1RateUnsupported => error.Pair1RateUnsupported,
+                    error.CodebookTableMismatch => error.CodebookTableMismatch,
+                    else => error.BadFlagValue,
+                };
+            };
+        }
     }
     return o;
 }
@@ -751,7 +849,8 @@ fn writeStdout(bytes: []const u8) void {
 }
 
 fn printOut(comptime fmt: []const u8, args: anytype) void {
-    var buf: [8192]u8 = undefined;
+    var buf: [16384]u8 = undefined;
+    comptime std.debug.assert(USAGE.len + 512 <= buf.len);
     const text = std.fmt.bufPrint(&buf, fmt, args) catch return;
     writeStdout(text);
 }
@@ -815,6 +914,7 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     }
     if (opts.subcommand == .vision_affine8) return convertVisionAffine(allocator, io, opts);
     if (opts.subcommand == .stq) return convertStq(allocator, io, opts);
+    if (opts.subcommand == .stq_fold_loop) return convertFoldLoop(allocator, io, opts);
     const cwd = std.Io.Dir.cwd();
     if (missingFile(io, cwd, opts)) |missing| {
         printOut("sushi convert: {s}: {s}\n", .{ missing.path, argMessage(missing.err) });
@@ -1037,10 +1137,28 @@ fn convertVisionAffine(allocator: std.mem.Allocator, io: std.Io, opts: Options) 
     printOut("wrote {s} into {s}: {d} matrices affine 8 at group {d}, {d} matrices kept BF16 ({d} bytes, named in vision_quant.bf16_kept), {d} tensors as stored in all, {d} -> {d} bytes; {d} shards rewritten without the tower, {d} files cloned\n", .{ vision_affine.vision_file, opts.out, s.quantized, s.group, s.kept, s.kept_bytes, s.stored, s.bytes_before, s.bytes_after, s.rewritten, s.cloned });
 }
 
+fn convertFoldLoop(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
+    var fl_opts = opts.fold_loop;
+    fl_opts.version = version;
+    const s = dsv41_loop_fold.run(allocator, io, fl_opts, .{ .write = progress }) catch |err| {
+        printOut("sushi convert stq fold-loop: {s}\n", .{@errorName(err)});
+        return err;
+    };
+    printOut("fold-loop done: {d} core + {d} coda layers ({d} matrices, rate_n={d}, {d} calib rows, {d:.1} MB)\n", .{
+        s.core_layers,
+        s.coda_layers,
+        s.matrices_quantized,
+        s.rate_n,
+        s.calib_rows,
+        @as(f64, @floatFromInt(s.out_bytes)) / (1024.0 * 1024.0),
+    });
+}
+
 fn convertStq(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     var stq_opts = opts.stq;
     stq_opts.include = opts.stq_include_buf[0..opts.stq_include_len];
     stq_opts.exclude = opts.stq_exclude_buf[0..opts.stq_exclude_len];
+    stq_opts.rules = opts.stq_rules_buf[0..opts.stq_rules_len];
     stq_opts.version = version;
     const rep = struct {
         fn print(_: ?*anyopaque, line: []const u8) void {
@@ -1583,6 +1701,20 @@ test "convert cli: stq parses quantize, dequantize, verify, tile-order, and defa
     try t.expectError(error.StqModeConflict, parseArgs(&.{ "stq", "--dequantize", "--verify", "--in", "a", "--out", "b", "--stq", "c" }, null));
     try t.expectError(error.Pair1WindowNot16, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "2", "--window", "15" }, null));
     try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "5" }, null));
+
+    // Mixed-precision --k-rule and --recipe flags.
+    const mix = try expectParse(&.{
+        "stq",      "--in",   "a",        "--out",             "b",        "--codebook",                    "pair1",    "--k",           "3",
+        "--recipe", "r.json", "--k-rule", "*lm_head*=6:spec1", "--k-rule", "*self_attn*=5:spec1:spec1-w15", "--k-rule", "*router*=skip",
+    });
+    try t.expectEqualStrings("r.json", mix.stq.recipe_path);
+    try t.expectEqual(@as(usize, 3), mix.stq_rules_len);
+    try t.expectEqual(@as(u32, 96), mix.stq_rules_buf[0].rate.?.n);
+    try t.expectEqual(format.Codebook.spec1, mix.stq_rules_buf[0].codebook.?);
+    try t.expect(mix.stq_rules_buf[2].skip);
+
+    try t.expectError(error.Pair1RateUnsupported, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--codebook", "pair1", "--k", "3", "--k-rule", "*lm_head*=6" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "--in", "a", "--out", "b", "--k-rule", "badspec" }, null));
 }
 
 test "convert cli: --drafter-experts-k outside PAIR1's grid is refused even when --expert-codebook is omitted" {
@@ -1699,4 +1831,29 @@ test "convert cli: ResumeNothingToResume and ResumePackComplete carry actionable
     const done = errorDetail(error.ResumePackComplete) orelse return error.TestUnexpectedResult;
     try t.expect(std.mem.indexOf(u8, done, "config.json") != null);
     try t.expect(errorDetail(error.OutOfMemory) == null);
+}
+
+test "convert cli: internal stq fold-loop parses pack, loop, base-model, calib, out, rate, and max-tokens" {
+    const t = std.testing;
+    const o = try parseArgs(&.{
+        "stq",      "fold-loop",    "/tmp/pack",
+        "--loop",   "/tmp/loop",    "--base-model",
+        "/tmp/src", "--calib",      "/tmp/calib.txt",
+        "--out",    "/tmp/f.st",    "--rate",
+        "80",       "--max-tokens", "2048",
+    }, null);
+    try t.expectEqual(Subcommand.stq_fold_loop, o.subcommand);
+    try t.expectEqualStrings("/tmp/pack", o.fold_loop.pack_dir);
+    try t.expectEqualStrings("/tmp/loop", o.fold_loop.loop_dir.?);
+    try t.expectEqualStrings("/tmp/src", o.fold_loop.base_model_dir.?);
+    try t.expectEqualStrings("/tmp/calib.txt", o.fold_loop.calib_path.?);
+    try t.expectEqualStrings("/tmp/f.st", o.fold_loop.out_path.?);
+    try t.expectEqual(@as(u32, 80), o.fold_loop.rate.n);
+    try t.expectEqual(@as(u32, 2048), o.fold_loop.max_tokens);
+
+    try t.expectError(error.MissingModel, parseArgs(&.{ "stq", "fold-loop" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--rate", "13" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--rate", "16" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--max-tokens", "0" }, null));
+    try t.expectError(error.UnknownFlag, parseArgs(&.{ "stq", "fold-loop", "/tmp/pack", "--bogus", "1" }, null));
 }

@@ -10,6 +10,7 @@ const dsv41_prefix = @import("dsv41_prefix.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const ledger = @import("../ledger.zig");
+const engram = @import("../engram_store.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const sched = @import("../arch/sched.zig");
 const Room = @import("../kv_cache.zig").Room;
@@ -26,14 +27,64 @@ pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
     return meta_resident_bytes;
 }
 
+/// Minimum RAM headroom above the model bill required to keep DeepSeek Engram `e8m0` scale tables resident in RAM.
+pub const engram_resident_scales_min_headroom: u64 = engram.resident_scales_min_headroom;
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` from `1M` to `4M` rows/table.
+pub const engram_expanded_cache_min_headroom: u64 = engram.expanded_cache_min_headroom;
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `8M` rows/table (36–47 GiB headroom).
+pub const engram_large_cache_min_headroom: u64 = engram.large_cache_min_headroom;
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `16M` rows/table (256/512 GiB Macs).
+pub const engram_max_cache_min_headroom: u64 = engram.max_cache_min_headroom;
+
+/// Effective RAM headroom above DeepSeek's conservative model bill, honoring `--memory-budget-gb` overrides.
+pub fn engramHeadroomBytes(config: *const model_mod.ModelConfig) u64 {
+    const total = @import("../status.zig").getTotalMemBytes();
+    const tenths: u32 = if (config.expert_memory_budget_tenths > 0)
+        config.expert_memory_budget_tenths
+    else
+        config.overrides.memory_budget_tenths;
+    const budget: u64 = if (tenths > 0) (@as(u64, tenths) * (1 << 30)) / 10 else 0;
+    return engram.headroomBytesForBudget(total, budget);
+}
+
+/// Pure headroom-gated host memory plan (RowCaches + optional RAM-resident e8m0 scale tables) for DeepSeek Engram.
+pub fn engramHostPlan(e: dsv41_config.Engram, free_above_bill: u64) engram.HostPlan {
+    return engram.hostPlanForHeadroom(e, free_above_bill);
+}
+
+/// Host memory plan for DeepSeek Engram honoring `--memory-budget-gb` overrides on `config`.
+pub fn engramHostPlanForConfig(config: *const model_mod.ModelConfig) engram.HostPlan {
+    const c = config.dsv41 orelse return .{};
+    return engram.hostPlanForHeadroom(c.engram, engramHeadroomBytes(config));
+}
+
+/// Total host bytes billed for DeepSeek Engram (RowCaches + optional RAM-resident e8m0 scales) given `free_above_bill`.
+pub fn engramResidentBytes(e: dsv41_config.Engram, free_above_bill: u64) u64 {
+    return engramHostPlan(e, free_above_bill).totalBytes();
+}
+
+/// Total host bytes currently billed by `arch.residentExtra` for `e` on this machine.
+pub fn engramBilledBytes(e: dsv41_config.Engram) u64 {
+    return engram.cacheBytes(e);
+}
+
+/// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
+/// looped core passes with opt-in `ring_window` (`0` = full `c.window`), sized at Cooler's pool
+/// class (`pool_class.poolBytes`) including DSpark verify slack when `dspark` is true.
+/// Returns 0 when loop is OFF (`extra_layers == 0`).
+pub fn loopExtraRingBytesWithWindow(c: *const dsv41_config.Config, extra_layers: usize, dspark: bool, ring_window: u32) u64 {
+    if (extra_layers == 0) return 0;
+    const slack: u64 = if (dspark) dsv41_config.ring_slack else 0;
+    const win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, ring_window);
+    const one_ring = pool_class.poolBytes(@intCast((win + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    return @as(u64, extra_layers) *| one_ring;
+}
+
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`
 /// looped core passes, sized at Cooler's pool class (`pool_class.poolBytes`) including DSpark
 /// verify slack when `dspark` is true. Returns 0 when loop is OFF (`extra_layers == 0`).
 pub fn loopExtraRingBytesWith(c: *const dsv41_config.Config, extra_layers: usize, dspark: bool) u64 {
-    if (extra_layers == 0) return 0;
-    const slack: u64 = if (dspark) dsv41_config.ring_slack else 0;
-    const one_ring = pool_class.poolBytes(@intCast((@as(u64, c.window) + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
-    return @as(u64, extra_layers) *| one_ring;
+    return loopExtraRingBytesWithWindow(c, extra_layers, dspark, @import("dsv41_loop.zig").ringWindow());
 }
 
 /// Extra SWA window-ring bytes held per active request slot for `extra_layers` looped passes
@@ -43,8 +94,41 @@ pub fn loopExtraRingBytes(c: *const dsv41_config.Config, extra_layers: usize) u6
     return loopExtraRingBytesWith(c, extra_layers, c.dspark.block > 0);
 }
 
+/// Pool-classed GPU bytes held by one `PassFixed.urows[slot]` unpacked compressed-KV cache buffer
+/// (`slot_row_cap * index_topk * head_dim * act_bytes` rounded up to Cooler's pool size class).
+/// Returns 0 when compressed-KV indexing is disabled (`c.index_topk == 0`).
+pub fn passFixedUrowsSlotBytes(c: *const dsv41_config.Config) u64 {
+    const elems: u64 = @import("dsv41_store.zig").PassFixed.urowsSlotElems(c);
+    if (elems == 0) return 0;
+    return pool_class.poolBytes(@intCast(elems *| dsv41_config.act_bytes));
+}
+
+/// Total pool-classed GPU bytes held by `PassFixed.urows[0..n_slots]` (`max_joined_slots` when
+/// `serves_rows` is true, else 1).
+pub fn passFixedUrowsBytes(c: *const dsv41_config.Config, serves_rows: bool) u64 {
+    const n_slots: u64 = if (serves_rows) @import("dsv41_store.zig").max_joined_slots else 1;
+    return n_slots *| passFixedUrowsSlotBytes(c);
+}
+
+/// Exact pool-classed GPU byte delta of sizing `PassFixed.urows[1..n_slots]` for full `slot_row_cap`
+/// rows instead of 1 row per secondary slot (0 when `!serves_rows` or `c.index_topk == 0`).
+pub fn passFixedUrowsDeltaBytes(c: *const dsv41_config.Config, serves_rows: bool) u64 {
+    if (!serves_rows or c.index_topk == 0 or c.head_dim == 0) return 0;
+    const store = @import("dsv41_store.zig");
+    if (store.max_joined_slots <= 1) return 0;
+    const full_slot = passFixedUrowsSlotBytes(c);
+    const one_row_slot = pool_class.poolBytes(@intCast(@as(u64, c.index_topk) *| @as(u64, c.head_dim) *| dsv41_config.act_bytes));
+    return (@as(u64, store.max_joined_slots) - 1) *| (full_slot -| one_row_slot);
+}
+
 fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) usize {
-    return if (config.loop.active) c.loopExtraLayers() else 0;
+    if (!config.loop.billedActive()) return 0;
+    const stamped = c.loopExtraLayers();
+    if (stamped > 0) return stamped;
+    if (config.loop.core_end > config.loop.core_start and config.loop.billedDepth() > 1) {
+        return @as(usize, config.loop.billedDepth() - 1) * @as(usize, config.loop.core_end - config.loop.core_start);
+    }
+    return 0;
 }
 
 fn fixedWithLoop(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) u64 {
@@ -74,6 +158,10 @@ pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 
 pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix) ?u64 {
+    return requestBillWith(config, seq, max_tokens, kv_bits, chunk, warm, warm.ablated);
+}
+
+pub fn requestBillWith(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_bits: u64, chunk: u64, warm: bills_policy.WarmPrefix, ablated: bool) ?u64 {
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
     // The row stores are made at the request's last row, so it holds them whole from its first chunk on.
@@ -84,13 +172,48 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     // last runs at the reply's end, its verify block past it. On MLX the decode pool is parked beside either. On a
     // Cooler load the engine's pool is the cap itself (its free buffers are inside it) and MLX holds nothing.
     const decode_end = seq +| max_tokens +| dsv41_borrow.verify_rows;
-    const capped = @max(c.forwardCap(dsv41_borrow.verify_rows, decode_end), c.forwardCapOn(engine, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq) -| bills_policy.lendableBytes(config));
+    const capped = @max(forwardCapOnWith(&c, true, dsv41_borrow.verify_rows, decode_end, ablated), forwardCapOnWith(&c, engine, bills_ledger.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq, ablated) -| bills_policy.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills_policy.billMargin` adds to the bill: the bill takes the cost.
     const forward = if (engine) capped -| bills_policy.BILL_MARGIN_BYTES else capped;
     const work = forward +| (if (engine) 0 else config.expertPoolBytes());
     const stored = held +| checkpointReserve(config, seq, chunk);
     // On Sushi Cooler the bill is exact (`bills_policy.billMargin` adds the one margin); MLX keeps its calibrated quarter.
     return (if (engine) stored else stored *| 5 / 4) +| work +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
+}
+
+/// An active request runs in the pool beside the static ledger's still-mounted plain arena.
+pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32) u64 {
+    const c = &(config.dsv41 orelse return std.math.maxInt(u64));
+    const chunk = bills_ledger.widestServedRung(config);
+    const rows = bills_ledger.requestForwardRows(config, prompt_len, chunk, 0);
+    const verify = dsv41_config.verify_rows;
+    const end = @as(u64, prompt_len) +| max_tokens +| verify;
+    const prefill = forwardCapOnWith(c, true, rows, prompt_len, true);
+    var peak = @max(prefill, forwardCapOnWith(c, true, verify, end, true));
+
+    const row_cap = coolerJoinedMax(config);
+    const slots = @min(config.max_concurrent, @import("dsv41_store.zig").max_joined_slots, row_cap);
+    if (slots < 2) return peak;
+    // Plain peers bring no extra pool reservation and may already be near the load's context limit.
+    const context = if (config.static_ledger) |l| l.served_context.load(.acquire) else 0;
+    const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
+    var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
+    seqs[0] = end;
+    const per_slot: u64 = @as(u64, c.dspark.block) + 1;
+    const max_rows = @min(slots * per_slot, row_cap);
+    // Check every reachable width: 17 joined rows already use the wide MoE bill, while scalar verify is narrow.
+    for (2..max_rows + 1) |total| {
+        const n = @min(slots, total);
+        var widths: [seqs.len]u64 = undefined;
+        @memset(widths[0..n], total / n);
+        @memset(widths[0 .. total % n], total / n + 1);
+        // Each slot is narrow, so its plain score term depends only on its position. Bound the independently
+        // rounded projections for any split, including a shorter batch with one long verify span.
+        const plain = c.joinedGroupsCapOn(true, widths[0..n], seqs[0..n]);
+        const spans = n * @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, @min(total - 1, per_slot));
+        peak = @max(peak, joinedAblatedCap(c, true, total, seqs[0..n], spans, plain));
+    }
+    return peak;
 }
 
 /// A fully resident load joins rows (`dsv41_sched.coolerRows`): a request's decode state is its own, made at its first
@@ -104,7 +227,7 @@ pub fn commitBytes(config: *const model_mod.ModelConfig, prompt_len: usize, max_
     // Every Cooler load that joins rows (resident or cache-generous streamed, exact layout only) gives each concurrent
     // request its own decode state, which admission must bill. Matches `dsv41_sched.coolerRows`.
     if (!@import("../cooler_side.zig").onEngine(config) or !c.widthExactLayout()) return null;
-    const joins = config.expert_resident or sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1;
+    const joins = config.expert_resident or (!sched.singleRequestStreamedOneRow(config) and sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, 2) > 1);
     if (!joins) return null;
     return c.stateReservedBytes(true, @as(u64, prompt_len) +| max_tokens) +| fixedWithLoop(config, &c);
 }
@@ -260,6 +383,11 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         owners_fixed +|= loopExtraRingBytesWith(&c, activeExtraLayers(config, &c), true);
     }
     owners_fixed +|= win_ring_bytes;
+    const extra_layers_n = activeExtraLayers(config, &c);
+    const ring_win = @import("dsv41_loop.zig").ringWindow();
+    if (extra_layers_n > 0 and @import("dsv41_loop.zig").extraRingWindow(c.window, ring_win) < c.window) {
+        owners_fixed +|= loopExtraRingBytesWithWindow(&c, 1, drafts, ring_win);
+    }
     if (max_r > 1) {
         owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1) * @as(u64, c.head_dim) * 4));
         if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
@@ -283,4 +411,40 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
         .points = points,
         .copy_cap = copy_cap,
     };
+}
+
+pub fn forwardCapOnWith(c: *const dsv41_config.Config, engine: bool, rows: u64, seq: u64, ablated: bool) u64 {
+    const plain = c.forwardCapOn(engine, rows, seq);
+    if (!ablated or rows == 0) return plain;
+    const wide = @import("dsv41_wide_bytes.zig");
+    const active = wide.ablatedBytes(c, rows, @max(seq, 1));
+    if (engine and rows > dsv41_config.verify_rows) return active +| bills_policy.BILL_MARGIN_BYTES;
+    const extra = active -| wide.bytes(c, rows, @max(seq, 1));
+    return @max(plain +| extra, active +| bills_policy.BILL_MARGIN_BYTES);
+}
+
+pub fn joinedCapOnWith(c: *const dsv41_config.Config, engine: bool, seqs: []const u64, ablated: bool) u64 {
+    const plain = c.joinedCapOn(engine, seqs);
+    if (!ablated or seqs.len == 0) return plain;
+    const spans = @as(u64, seqs.len) *| @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, 1);
+    return joinedAblatedCap(c, engine, seqs.len, seqs, spans, plain);
+}
+
+pub fn joinedGroupsCapOnWith(c: *const dsv41_config.Config, engine: bool, rows: []const u64, seqs: []const u64, ablated: bool) u64 {
+    const plain = c.joinedGroupsCapOn(engine, rows, seqs);
+    if (!ablated or rows.len == 0) return plain;
+    var total: u64 = 0;
+    var spans: u64 = 0;
+    for (rows) |r| {
+        total += r;
+        spans +|= @import("dsv41_wide_bytes.zig").joinedProjectionBytes(c, r);
+    }
+    return joinedAblatedCap(c, engine, total, seqs, spans, plain);
+}
+
+fn joinedAblatedCap(c: *const dsv41_config.Config, engine: bool, rows: u64, seqs: []const u64, spans: u64, plain: u64) u64 {
+    const end = std.mem.max(u64, seqs);
+    const scalar = c.forwardCapOn(engine, rows, end);
+    const active = forwardCapOnWith(c, engine, rows, end, true);
+    return @max(active, plain +| (active -| scalar)) +| spans;
 }

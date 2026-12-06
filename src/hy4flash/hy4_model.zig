@@ -571,7 +571,13 @@ pub const Model = struct {
     /// each Engram table the pack's tensors lack, by row from the checkpoint at `dir`.
     /// `served`: a served load, whose handle drops the EXL3 module's host arrays with the last model of its side
     /// (`arch/handle`); a model made directly drops them with itself.
-    pub const Sources = struct { experts: ?*expert_stream.Engine = null, dir: ?[]const u8 = null, quant: hy4_stq.Quant = .{}, served: bool = false };
+    pub const Sources = struct {
+        experts: ?*expert_stream.Engine = null,
+        dir: ?[]const u8 = null,
+        quant: hy4_stq.Quant = .{},
+        served: bool = false,
+        engram_cache_rows: ?u64 = null,
+    };
 
     pub fn initWith(gpa: std.mem.Allocator, config: hy4_config.Config, weights: *model_weights.Weights, s: mlx.mlx_stream, src: Sources) !*Model {
         // Its f32 products keep f32 on the engine's stream (`forwardReadout`) and the CPU's; MLX's GPU may take TF32.
@@ -627,6 +633,7 @@ pub const Model = struct {
             .token_map = &m.token_map,
             .engram_store = &m.engram_store,
             .engram_pool = &m.engram_pool,
+            .engram_cache_rows = src.engram_cache_rows,
         }, weights, src.dir);
         if (fwd.hc_kernels_on and mlx.streamIsGpu(s)) {
             try @import("../hc_kernels.zig").probeIdentity(s, config.hc_mult, config.dim);

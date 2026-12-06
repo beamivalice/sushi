@@ -483,12 +483,34 @@ pub fn specTickMode(
     };
 }
 
+pub const PREFILL_DECODE_SHARE_DEFAULT: f32 = 0.25;
+pub const PREFILL_DECODE_SHARE_AUTO_MAX: f32 = 0.50;
 pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
 
 pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
     const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
     if (!(v >= 0 and v <= PREFILL_DECODE_SHARE_MAX)) return error.InvalidDecodeShare;
     return v;
+}
+
+/// Effective decode share during prefill-decode interleaving for `n_dec` active decoding slots
+/// competing against `n_pref` active prefilling slots.
+///
+/// Explicit overrides (`explicit_override == true`, or any non-default `base_share != 0.25`) are
+/// preserved verbatim. Under the un-overridden default (`0.25`):
+/// - `n_dec <= 2`: stays at `0.25` (low-concurrency contracts unchanged).
+/// - `n_dec >= 3`: ramps smoothly toward `0.50` as `0.25 + 0.25 * min(1, (n_dec - 2) / (max(n_pref, 1) + 2))`,
+///   preventing 1 prefiller from starving 4–7 concurrent decoding slots while always keeping >= 50% GPU
+///   time for prefill (and scaling back down when multiple slots prefill simultaneously).
+pub fn effectiveDecodeShare(base_share: f32, explicit_override: bool, n_dec: usize, n_pref: usize) f32 {
+    if (std.math.isNan(base_share) or base_share <= 0) return 0;
+    const clamped = @min(base_share, PREFILL_DECODE_SHARE_MAX);
+    if (explicit_override or clamped != PREFILL_DECODE_SHARE_DEFAULT) return clamped;
+    if (n_dec <= 2) return clamped;
+    const excess: f32 = @floatFromInt(n_dec - 2);
+    const denom: f32 = @floatFromInt(@max(n_pref, 1) + 2);
+    const ramp: f32 = @min(@as(f32, 1.0), excess / denom);
+    return clamped + (PREFILL_DECODE_SHARE_AUTO_MAX - clamped) * ramp;
 }
 pub fn decodeShareBudgetNs(chunk_ns: u64, share: f32) u64 {
     if (std.math.isNan(share) or share <= 0) return 0;
@@ -1519,6 +1541,74 @@ test "decode share: a first tick that waited out the unit's GPU work gives that 
     share.prefillRan(100 * ms);
     try testing.expectEqual(@as(u64, 0), share.decodeRan(19 * ms));
     try testing.expectEqual(@as(u64, 100 * ms), share.unit_ns);
+}
+
+test "decode share: effectiveDecodeShare scales smoothly with n_dec vs n_pref under default 0.25 and preserves overrides" {
+    const def = PREFILL_DECODE_SHARE_DEFAULT;
+
+    // Low concurrency (n_dec <= 2): always stays at default 0.25 regardless of n_pref.
+    for ([_]usize{ 0, 1, 2 }) |n_dec| {
+        for ([_]usize{ 0, 1, 2, 4, 8 }) |n_pref| {
+            try testing.expectEqual(def, effectiveDecodeShare(def, false, n_dec, n_pref));
+        }
+    }
+
+    // 8x serving regimes under un-overridden default 0.25:
+    // 7 decoders vs 1 prefiller -> 0.50 (2x decode budget vs 0.25); 6 dec vs 2 pref -> 0.50;
+    // 4 dec vs 1 pref -> 0.25 + 0.25*(2/3) = 0.4167; 5 dec vs 3 pref -> 0.40; 4 dec vs 4 pref -> 0.3333.
+    try testing.expectApproxEqAbs(@as(f32, 0.50), effectiveDecodeShare(def, false, 7, 1), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.50), effectiveDecodeShare(def, false, 6, 1), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.50), effectiveDecodeShare(def, false, 5, 1), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.25 + 0.25 * (2.0 / 3.0)), effectiveDecodeShare(def, false, 4, 1), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.25 + 0.25 * (1.0 / 3.0)), effectiveDecodeShare(def, false, 3, 1), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.50), effectiveDecodeShare(def, false, 6, 2), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.4375), effectiveDecodeShare(def, false, 5, 2), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.375), effectiveDecodeShare(def, false, 4, 2), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.40), effectiveDecodeShare(def, false, 5, 3), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.25 + 0.25 * (2.0 / 6.0)), effectiveDecodeShare(def, false, 4, 4), 1e-6);
+
+    // Monotonicity: non-decreasing in n_dec, non-increasing in n_pref, always in [0.25, 0.50].
+    for (1..9) |n_pref| {
+        var prev: f32 = 0;
+        for (0..16) |n_dec| {
+            const s = effectiveDecodeShare(def, false, n_dec, n_pref);
+            try testing.expect(s >= def and s <= PREFILL_DECODE_SHARE_AUTO_MAX);
+            try testing.expect(s >= prev);
+            prev = s;
+        }
+    }
+    for (0..12) |n_dec| {
+        var prev: f32 = 1.0;
+        for (1..10) |n_pref| {
+            const s = effectiveDecodeShare(def, false, n_dec, n_pref);
+            try testing.expect(s <= prev);
+            prev = s;
+        }
+    }
+
+    // Explicit --prefill-decode-share override (including explicit 0.25!) is preserved 100%.
+    for ([_]f32{ 0.0, 0.1, 0.25, 0.45, 0.75, 0.9 }) |ov| {
+        try testing.expectEqual(ov, effectiveDecodeShare(ov, true, 7, 1));
+        try testing.expectEqual(ov, effectiveDecodeShare(ov, true, 1, 1));
+    }
+    // Non-default base_share (e.g. test setting scheduler.prefill_decode_share directly) is also preserved.
+    try testing.expectEqual(@as(f32, 0.4), effectiveDecodeShare(0.4, false, 7, 1));
+    try testing.expectEqual(@as(f32, 0.0), effectiveDecodeShare(0.0, false, 7, 1));
+
+    // Edge cases: NaN, negative, > max, n_pref == 0, huge concurrency.
+    try testing.expectEqual(@as(f32, 0.0), effectiveDecodeShare(std.math.nan(f32), false, 7, 1));
+    try testing.expectEqual(@as(f32, 0.0), effectiveDecodeShare(-0.5, true, 7, 1));
+    try testing.expectEqual(PREFILL_DECODE_SHARE_MAX, effectiveDecodeShare(1.5, true, 7, 1));
+    try testing.expectApproxEqAbs(@as(f32, 0.50), effectiveDecodeShare(def, false, 7, 0), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.50), effectiveDecodeShare(def, false, 1000, 1), 1e-6);
+
+    // DecodeShare budget integration: 600ms prefill unit gives 200ms at 1 dec / 1 pref (0.25)
+    // vs 600ms at 7 dec / 1 pref (0.50).
+    const ms = std.time.ns_per_ms;
+    const budget_1x = decodeShareBudgetNs(600 * ms, effectiveDecodeShare(def, false, 1, 1));
+    const budget_7x = decodeShareBudgetNs(600 * ms, effectiveDecodeShare(def, false, 7, 1));
+    try testing.expectApproxEqAbs(@as(f64, 200 * ms), @as(f64, @floatFromInt(budget_1x)), 1e4);
+    try testing.expectApproxEqAbs(@as(f64, 600 * ms), @as(f64, @floatFromInt(budget_7x)), 1e4);
 }
 
 test "interleave chunk: the arch's width on Cooler, never above the load's chunk; none off the engine" {

@@ -127,19 +127,22 @@ pub fn onLedger(config: *const ModelConfig, warms: bool) bool {
 
 /// B (part 9): the static-bill planning ceiling (`bills_machine.ceilingNowStatic`, 0 GiB default wired margin unless
 /// overridden) less what the process held before this load: what MLX holds, its cache too, and the other resident
-/// models (the engine's free buffers among them, each load on the ledger at its whole budget), and the decoder pools
-/// lent out of it.
+/// models (only the pre-load engine free-pool bytes still sitting idle in `engineFree()`, since any byte trimmed back
+/// to Metal is gone and any byte reused by this load is already counted in `activeSince()`/`heldSince()`), and the
+/// decoder pools lent out of it.
 pub fn budgetFor(b: Before) u64 {
-    const mlx_cache = gpu_mem.cacheBytes() -| gpu_mem.engineFree();
-    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
+    const engine_free = gpu_mem.engineFree();
+    const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
     return bills_machine.ceilingNowStatic().planning() -| others;
 }
 
 /// Exact unsigned bytes donors must cede so `budgetFor(b) >= target`, preserving any saturation deficit
 /// when `others > ceilingNowStatic().planning()`.
 pub fn budgetShortfall(b: Before, target: u64) u64 {
-    const mlx_cache = gpu_mem.cacheBytes() -| gpu_mem.engineFree();
-    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
+    const engine_free = gpu_mem.engineFree();
+    const mlx_cache = gpu_mem.cacheBytes() -| engine_free;
+    const others = (bills_machine.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| @min(b.held.free, engine_free);
     return (others +| target) -| bills_machine.ceilingNowStatic().planning();
 }
 
@@ -154,6 +157,15 @@ pub fn budgetWithin(room: u64, config: *const ModelConfig) u64 {
 /// The load's ledger opens with its budget, read once here. Returns the room its chunk and context are chosen in: the
 /// budget less what the load holds now and its margin.
 pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
+    // Release idle load-time temporary pool buffers (e.g. stacked STQ fuse, ownBuiltWeights, coarse rerank build)
+    // before reading `heldSince` so dead freed buffers are not charged against the ledger's prefill/context room.
+    if (comptime !@import("build_options").host_tier) {
+        if (@import("cooler_side.zig").onEngine(config)) {
+            const mlx = @import("mlx.zig");
+            mlx.engine.close();
+            mlx.engine.trim();
+        }
+    }
     const l = try std.heap.c_allocator.create(ledger.Ledger);
     l.* = .{};
     const room = budgetFor(b);
@@ -175,6 +187,22 @@ pub fn close(config: *ModelConfig) void {
     std.heap.c_allocator.destroy(l);
 }
 
+const SealContext = struct {
+    ctx: bills_ledger.LedgerContext,
+    fits: u32,
+    auto_window: u32,
+    window: u32,
+};
+
+fn sealContext(config: *const ModelConfig, room: u64, terms: ledger.RequestTerms) SealContext {
+    const auto_window = bills_ledger.ledgerAutoWindow(config);
+    const window = bills_ledger.ledgerWindow(config);
+    const auto_fits = ledger.contextFor(room, terms, auto_window);
+    const ctx = bills_ledger.ledgerContext(config, auto_fits);
+    const fits = if (window == auto_window) auto_fits else ledger.contextFor(room, terms, window);
+    return .{ .ctx = ctx, .fits = fits, .auto_window = auto_window, .window = window };
+}
+
 /// The load's warm ended: its plans are built and its pool keeps only what the load made. Its model bill is committed
 /// on the ledger, and its context computed once in closed form beside it (`ledger.contextFor`) and kept on the ledger
 /// (`Ledger.context`). The static and pipelines the warm added were not known when the chunk was chosen, so a fixed
@@ -192,8 +220,9 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     };
     const terms = l.terms.?;
     const room = l.room();
-    const fits = ledger.contextFor(room, terms, bills_ledger.ledgerWindow(config));
-    const ctx = bills_ledger.ledgerContext(config, fits);
+    const sc = sealContext(config, room, terms);
+    const ctx = sc.ctx;
+    const fits = sc.fits;
     if (ctx.tokens == 0 or ctx.tokens > fits) {
         var rung: ?u32 = null;
         var chunks_buf: [256]u8 = undefined;
@@ -211,16 +240,15 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     }
     if (ctx.source == .auto) config.pinned_context = ctx.tokens;
     l.context.store(fits, .release);
-    const window = bills_ledger.ledgerWindow(config);
     // `bill.sum()` already includes `bill.host = bills.heldPointsBill(config)`.
     const floor = sealFloorBytes(config, l.budget(), bill.sum(), terms, ctx.tokens);
-    l.sealFloor(bill.sum(), ctx.tokens, window, floor);
+    l.sealFloor(bill.sum(), ctx.tokens, sc.window, floor);
     l.holdWhole(gpu_mem.activeBytes() -| b.active);
-    if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < window) {
+    if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < sc.auto_window) {
         var tbuf: [16]u8 = undefined;
         log.info("[ledger] kept all routed experts resident inside --memory-budget-gb {s} GiB by trading down context from {d} default to {d} tokens\n", .{
             bills_refusal.formatTenthsGb(&tbuf, config.expert_memory_budget_tenths),
-            window,
+            sc.auto_window,
             ctx.tokens,
         });
     }
@@ -281,6 +309,7 @@ pub fn kvRefusal(buf: []u8, config: *const ModelConfig, kv: kv_quant.KVQuantConf
 pub const Reservation = struct {
     /// The load's terms at the request's reach (prompt and max_tokens), device.
     reach: u64,
+    projection: u64 = 0,
     /// The rows its images' encode writes, device.
     encode: u64 = 0,
     /// Its images' decoded pixels, host.
@@ -288,7 +317,7 @@ pub const Reservation = struct {
 
     /// What goes on the ledger's `state` line.
     pub fn state(r: Reservation) u64 {
-        return r.reach +| r.encode;
+        return r.reach +| r.encode +| r.projection;
     }
 
     pub fn total(r: Reservation) u64 {
@@ -308,6 +337,7 @@ pub const Reservation = struct {
 /// A request's bill on a load on the ledger, from the terms the load fixed (`Ledger.terms`) and the media it brings.
 pub fn reservation(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, media: ?*const vision_queue.DeferredMedia) Reservation {
     var r: Reservation = .{ .reach = config.static_ledger.?.terms.?.at(@as(u64, prompt_len) +| max_tokens) };
+    if (bills_policy.pricing_ablation) r.projection = bills_policy.archHook("ablationWorkspace", u64, config, .{ prompt_len, max_tokens }) orelse std.math.maxInt(u64);
     if (media) |d| {
         const in = request_media.mediaInputs(config, d.images, d.videos);
         var rows: usize = 0;
@@ -341,7 +371,7 @@ pub fn check(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, med
     if (ledger.decide(s, r.total()) != .refuse) return .proceed;
     const room = s.roomAfter(.running);
     // The reach that fits is what the room leaves past the encode's rows and the pixels.
-    const maximum = ledger.contextFor(room -| r.encode -| r.media, l.terms.?, bills_ledger.ledgerWindow(config));
+    const maximum = ledger.contextFor(room -| r.encode -| r.media -| r.projection, l.terms.?, bills_ledger.ledgerWindow(config));
     const prompt: u64 = prompt_len;
     log.warn("  prompt {d} tokens needs {d} MB, {d} MB is free once the running request ends and the parked state is released - rejecting\n", .{ prompt_len, r.total() / mb, room / mb });
     return .{ .refused = .{
@@ -543,6 +573,8 @@ pub fn admitProtecting(slot: *scheduler_mod.Slot, protect_ids: []const u64) erro
     // A slot holds one reservation: a prefill run again (a retry) is admitted again from nothing.
     if (slot.ledger) |held| held.give(l);
     slot.ledger = null;
+    const pricing = bills_policy.priceAblation(@import("arch/adaptive.zig").requestAblated(&slot.request));
+    defer bills_policy.pricing_ablation = pricing;
     const r = reservation(config, slot.full_prompt.len, slot.max_tokens, slot.deferred_media);
     // The parked line as held now: a release is sized from it, so one that lags would leave the request short.
     syncParked(slot.model);
@@ -943,4 +975,68 @@ test "static bill: holdBillProtecting subtracts live-protected parked entries fr
     const protected = holdBillProtecting(&cfg, &lm, 1, 6143, null, &.{7}).?;
     try testing.expectEqual(@as(u64, 6 * gib), protected.needed);
     try testing.expectEqual(@as(u64, 2 * gib), protected.available);
+}
+
+test "static bill: sealContext keeps serve_defaults.context for auto, admits explicit --ctx-size up to window, and preserves donor cede invariants" {
+    const server_state = @import("server_state.zig");
+    const saved_ctx = server_state.server_config.max_context_size;
+    defer server_state.server_config.max_context_size = saved_ctx;
+    server_state.server_config.max_context_size = 0;
+
+    var cfg = ModelConfig{
+        .model_type = "deepseek_v41",
+        .max_position_embeddings = 1_048_576,
+        .serve_defaults = .{ .context = 1_000_000 },
+    };
+    const terms: ledger.RequestTerms = .{ .per_token = 1000, .fixed = 100 * mb };
+    const plenty: u64 = 4 << 30;
+
+    // 1. Omitted --ctx-size seals at serve_defaults.context (1,000,000).
+    const auto_sc = sealContext(&cfg, plenty, terms);
+    try testing.expectEqual(bills_ledger.ContextSource.auto, auto_sc.ctx.source);
+    try testing.expectEqual(@as(u32, 1_000_000), auto_sc.ctx.tokens);
+    try testing.expectEqual(@as(u32, 1_000_000), auto_sc.fits);
+    try testing.expectEqual(@as(u32, 1_000_000), auto_sc.window);
+
+    // 2. Explicit --ctx-size 1,048,576 seals at 1,048,576 with window=1,048,576 so donor cede preserves next_ctx >= served_context.
+    server_state.server_config.max_context_size = 1_048_576;
+    const full_sc = sealContext(&cfg, plenty, terms);
+    try testing.expectEqual(bills_ledger.ContextSource.flag, full_sc.ctx.source);
+    try testing.expectEqual(@as(u32, 1_048_576), full_sc.ctx.tokens);
+    try testing.expectEqual(@as(u32, 1_048_576), full_sc.fits);
+    try testing.expectEqual(@as(u32, 1_048_576), full_sc.window);
+
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    l.terms = terms;
+    const model_bill_bytes: u64 = 10 << 30;
+    const budget: u64 = model_bill_bytes + plenty;
+    l.setBudget(budget);
+    try l.reserve(.weights, model_bill_bytes, null);
+    l.context.store(full_sc.fits, .release);
+    const floor = sealFloorBytes(&cfg, budget, model_bill_bytes, terms, full_sc.ctx.tokens);
+    l.sealFloor(model_bill_bytes, full_sc.ctx.tokens, full_sc.window, floor);
+    l.holdWhole(model_bill_bytes);
+    const ceded = l.cede(budget);
+    try testing.expect(ceded > 0);
+    try testing.expectEqual(@as(u32, 1_048_576), l.context.load(.acquire));
+
+    // 3. Tight room holding 1,020,000 tokens refuses --ctx-size 1,048,576 with accurate fits=1,020,000 (not capped at 1M).
+    const room_1020k = terms.at(1_020_000);
+    const tight_sc = sealContext(&cfg, room_1020k, terms);
+    try testing.expectEqual(@as(u32, 1_048_576), tight_sc.ctx.tokens);
+    try testing.expectEqual(@as(u32, 1_020_000), tight_sc.fits);
+    try testing.expect(tight_sc.ctx.tokens > tight_sc.fits);
+
+    // 4. static_bill.check() under --ctx-size 1,048,576 reports maximum up to 1,048,576 (not falsely capped at 1,000,000).
+    var l_check: ledger.Ledger = .{};
+    defer l_check.letGo();
+    l_check.terms = terms;
+    l_check.setBudget(model_bill_bytes + room_1020k);
+    try l_check.reserve(.weights, model_bill_bytes, null);
+    cfg.static_ledger = &l_check;
+    defer cfg.static_ledger = null;
+    const chk = check(&cfg, 1_020_000, 28_576, null);
+    try testing.expect(chk == .refused);
+    try testing.expectEqual(@as(u32, 1_020_000), chk.refused.maximum);
 }

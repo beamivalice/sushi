@@ -44,16 +44,17 @@ pub const File = struct {
 pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !File {
     if (raw.len < 8) return error.TruncatedSafetensors;
     const header_len = std.mem.readInt(u64, raw[0..8], .little);
-    if (8 + header_len > raw.len) return error.TruncatedSafetensors;
+    if (header_len > raw.len - 8) return error.TruncatedSafetensors;
     const header = raw[8 .. 8 + header_len];
     const data = raw[8 + header_len ..];
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, header, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.BadSafetensorsHeader;
-    var tensors = std.StringHashMap(TensorView).init(allocator);
-    errdefer tensors.deinit();
-    var metadata = std.StringHashMap([]const u8).init(allocator);
-    errdefer metadata.deinit();
+    var file = File{
+        .tensors = std.StringHashMap(TensorView).init(allocator),
+        .metadata = std.StringHashMap([]const u8).init(allocator),
+    };
+    errdefer file.deinit(allocator);
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "__metadata__")) {
@@ -61,10 +62,11 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !File {
             var meta = entry.value_ptr.*.object.iterator();
             while (meta.next()) |m| {
                 if (m.value_ptr.* != .string) return error.BadSafetensorsHeader;
-                try metadata.ensureUnusedCapacity(1);
+                try file.metadata.ensureUnusedCapacity(1);
                 const key = try allocator.dupe(u8, m.key_ptr.*);
                 errdefer allocator.free(key);
-                metadata.putAssumeCapacity(key, try allocator.dupe(u8, m.value_ptr.*.string));
+                const val = try allocator.dupe(u8, m.value_ptr.*.string);
+                file.metadata.putAssumeCapacity(key, val);
             }
             continue;
         }
@@ -86,18 +88,39 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !File {
             if (d != .integer) return error.TruncatedSafetensors;
             shape[i] = std.math.cast(usize, d.integer) orelse return error.TruncatedSafetensors;
         }
-        try tensors.ensureUnusedCapacity(1);
+        try file.tensors.ensureUnusedCapacity(1);
         const key = try allocator.dupe(u8, entry.key_ptr.*);
         errdefer allocator.free(key);
-        tensors.putAssumeCapacity(key, .{
-            .dtype = try allocator.dupe(u8, dtype.string),
+        const dtype_copy = try allocator.dupe(u8, dtype.string);
+        file.tensors.putAssumeCapacity(key, .{
+            .dtype = dtype_copy,
             .shape = shape,
             .bytes = data[start..end],
         });
     }
-    return .{ .tensors = tensors, .metadata = metadata };
+    return file;
 }
 
 pub fn slice(comptime T: type, view: TensorView) []const T {
     return @alignCast(std.mem.bytesAsSlice(T, view.bytes));
+}
+
+test "safetensors: parse frees already-parsed tensors and metadata on mid-parse error" {
+    const t = std.testing;
+    const cases = [_][]const u8{
+        // Valid metadata + valid first tensor, followed by out-of-bounds second tensor offsets.
+        "{\"__metadata__\":{\"rev\":\"abc\"},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,999]}}",
+        // Valid metadata + valid first tensor, followed by negative dimension in second tensor shape.
+        "{\"__metadata__\":{\"rev\":\"abc\"},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,4]}}",
+    };
+    for (cases) |hdr| {
+        var buf = std.ArrayList(u8).empty;
+        defer buf.deinit(t.allocator);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, hdr.len, .little);
+        try buf.appendSlice(t.allocator, &len_buf);
+        try buf.appendSlice(t.allocator, hdr);
+        try buf.appendSlice(t.allocator, &.{ 0, 0, 0, 0 });
+        try t.expectError(error.TruncatedSafetensors, parse(t.allocator, buf.items));
+    }
 }

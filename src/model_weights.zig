@@ -154,6 +154,7 @@ pub fn resolveWeightPrefix(config: *ModelConfig, weights: *const Weights) void {
 
 pub fn streamingWeightKey(layout: expert_quant.Layout, buf: []u8, key: []const u8) ?[]const u8 {
     if (expert_quant.isRoutedExpertKey(layout, key)) return null;
+    if (std.mem.indexOf(u8, key, ".ple.ple_embedding.ngram_embedding.shard_") != null) return null;
     if (layout == .mxfp4_split or layout == .mxfp4_individual) {
         if (std.mem.startsWith(u8, key, "mtp.") or std.mem.startsWith(u8, key, "model.mtp.")) return null;
         return key;
@@ -190,9 +191,90 @@ fn transposeFusedConv(value: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     return result;
 }
 
+fn dtypeElemBytes(dtype: mlx.mlx_dtype) ?usize {
+    return switch (dtype) {
+        .bfloat16, .float16 => 2,
+        .float32 => 4,
+        else => null,
+    };
+}
+
+pub fn splitFusedGateUpDirect(src_bytes: []const u8, shape: []const c_int, dtype: mlx.mlx_dtype, min_half_bytes: usize) !?[2]mlx.mlx_array {
+    if (shape.len != 3 or shape[1] <= 0 or @mod(shape[1], 2) != 0) return error.BadPackedGateUpShape;
+    const elem_bytes = dtypeElemBytes(dtype) orelse return null;
+    if (shape[0] <= 0 or shape[2] <= 0) return null;
+    const e: usize = @intCast(shape[0]);
+    const half: usize = @intCast(@divExact(shape[1], 2));
+    const d: usize = @intCast(shape[2]);
+    const half_row = std.math.mul(usize, half, d) catch return null;
+    const half_row_bytes = std.math.mul(usize, half_row, elem_bytes) catch return null;
+    const full_row_bytes = std.math.mul(usize, half_row_bytes, 2) catch return null;
+    const half_bytes = std.math.mul(usize, e, half_row_bytes) catch return null;
+    const full_bytes = std.math.mul(usize, e, full_row_bytes) catch return null;
+    if (half_bytes == 0 or src_bytes.len != full_bytes or half_bytes < min_half_bytes) return null;
+
+    var gate_reg: ?*MappedRegion = try ownedRegion(half_bytes);
+    errdefer if (gate_reg) |r| destroyRegion(r);
+    var up_reg: ?*MappedRegion = try ownedRegion(half_bytes);
+    errdefer if (up_reg) |r| destroyRegion(r);
+
+    const gate_dst = gate_reg.?.ptr[0..half_bytes];
+    const up_dst = up_reg.?.ptr[0..half_bytes];
+    for (0..e) |ei| {
+        const src_off = ei * full_row_bytes;
+        const dst_off = ei * half_row_bytes;
+        @memcpy(gate_dst[dst_off .. dst_off + half_row_bytes], src_bytes[src_off .. src_off + half_row_bytes]);
+        @memcpy(up_dst[dst_off .. dst_off + half_row_bytes], src_bytes[src_off + half_row_bytes .. src_off + full_row_bytes]);
+    }
+
+    const half_shape = [_]c_int{ shape[0], @intCast(half), shape[2] };
+    const gate_r = gate_reg.?;
+    gate_reg = null;
+    const gate_wrapped = try wrapRegion(gate_r, &half_shape, dtype);
+    errdefer _ = mlx.mlx_array_free(gate_wrapped.array);
+    const up_r = up_reg.?;
+    up_reg = null;
+    const up_wrapped = try wrapRegion(up_r, &half_shape, dtype);
+    return .{ gate_wrapped.array, up_wrapped.array };
+}
+
+fn putSplitGateUp(allocator: std.mem.Allocator, weights: *Weights, key_str: []const u8, pair_in: [2]mlx.mlx_array) !void {
+    var pair = pair_in;
+    errdefer {
+        if (pair[0].ctx != null) _ = mlx.mlx_array_free(pair[0]);
+        if (pair[1].ctx != null) _ = mlx.mlx_array_free(pair[1]);
+    }
+    var gate_key_buf: [512]u8 = undefined;
+    var up_key_buf: [512]u8 = undefined;
+    const prefix_len = key_str.len - "experts.gate_up_proj".len;
+    const gate_key = std.fmt.bufPrint(&gate_key_buf, "{s}switch_mlp.gate_proj.weight", .{key_str[0..prefix_len]}) catch return error.NameTooLong;
+    const up_key = std.fmt.bufPrint(&up_key_buf, "{s}switch_mlp.up_proj.weight", .{key_str[0..prefix_len]}) catch return error.NameTooLong;
+    try putLoadedWeight(allocator, weights, gate_key, pair[0]);
+    pair[0] = .{ .ctx = null };
+    try putLoadedWeight(allocator, weights, up_key, pair[1]);
+    pair[1] = .{ .ctx = null };
+}
+
+fn tryInstallDirectSplitGateUp(
+    allocator: std.mem.Allocator,
+    weights: *Weights,
+    key_str: []const u8,
+    src_bytes: []const u8,
+    shape: []const c_int,
+    dtype: mlx.mlx_dtype,
+) !bool {
+    // On Cooler, keep tiny split banks (< large_threshold) in the pool so `ownBuiltWeights` packs them into
+    // one shared slab; split big banks (>= large_threshold, e.g. 537 MiB/layer) directly into dedicated owned
+    // regions so peak RAM never spikes by all layers' gate_up_proj at once.
+    const min_half_bytes = if (mlx.engine.own_weights) WeightArena.large_threshold else importFloor(false);
+    const pair = (try splitFusedGateUpDirect(src_bytes, shape, dtype, min_half_bytes)) orelse return false;
+    try putSplitGateUp(allocator, weights, key_str, pair);
+    return true;
+}
+
 fn splitFusedGateUp(value: mlx.mlx_array, s: mlx.mlx_stream) ![2]mlx.mlx_array {
     const shape = mlx.getShape(value);
-    if (shape.len != 3 or shape[1] == 0 or @mod(shape[1], 2) != 0) return error.BadPackedGateUpShape;
+    if (shape.len != 3 or shape[1] <= 0 or @mod(shape[1], 2) != 0) return error.BadPackedGateUpShape;
     const half = @divExact(shape[1], 2);
     const strides = [_]c_int{ 1, 1, 1 };
     var result = [2]mlx.mlx_array{ mlx.mlx_array_new(), mlx.mlx_array_new() };
@@ -255,6 +337,18 @@ pub const ClassifiedKey = struct {
     canonical: []const u8 = "",
 };
 
+fn isNativeFusedExpertKey(key: []const u8) bool {
+    return (std.mem.startsWith(u8, key, "model.language_model.layers.") or std.mem.startsWith(u8, key, "mtp.layers.")) and
+        std.mem.endsWith(u8, key, ".mlp.experts.gate_up_proj");
+}
+
+fn catalogIsNativeFusedBf16(catalog: *const CheckpointCatalog) bool {
+    for (catalog.tensors) |*entry| {
+        if (isNativeFusedExpertKey(entry.name)) return true;
+    }
+    return false;
+}
+
 /// Single declarative classifier driving both byte accounting (`indexedResidentSplitFromCatalog`)
 /// and weight loading (`loadWeightsFromCatalogMode`, `loadSafetensorsFile`).
 pub fn classifyWeightKey(
@@ -262,9 +356,21 @@ pub fn classifyWeightKey(
     key_buf: []u8,
     streaming: ?StreamingLoad,
 ) ClassifiedKey {
+    return classifyWeightKeyMode(key_raw, key_buf, streaming, false);
+}
+
+fn classifyWeightKeyMode(
+    key_raw: []const u8,
+    key_buf: []u8,
+    streaming: ?StreamingLoad,
+    native_fused: bool,
+) ClassifiedKey {
     if (std.mem.eql(u8, key_raw, "__metadata__")) return .{ .role = .skipped };
+    if (std.mem.indexOf(u8, key_raw, ".ple.ple_embedding.ngram_embedding.shard_") != null) return .{ .role = .skipped };
     const canonical = if (streaming) |load|
         streamedResidentKey(load, key_buf, key_raw) orelse return .{ .role = .skipped }
+    else if (native_fused)
+        arch_load.fusedStreamKey(key_buf, key_raw) orelse return .{ .role = .skipped }
     else
         key_raw;
     if (std.mem.startsWith(u8, canonical, "language_model.mtp.")) return .{ .role = .mtp, .canonical = canonical };
@@ -324,10 +430,11 @@ pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, stream
     var stq_head = false;
     var found: usize = 0;
     const stream_mode: ?StreamingLoad = if (streaming) |layout| .{ .layout = layout, .keep_mtp = true } else null;
+    const native_fused = streaming == null and catalogIsNativeFusedBf16(catalog);
     for (catalog.tensors) |*entry| {
         if (catalog.get(entry.name) != entry) continue;
         var key_buf: [512]u8 = undefined;
-        const classified = classifyWeightKey(entry.name, &key_buf, stream_mode);
+        const classified = classifyWeightKeyMode(entry.name, &key_buf, stream_mode, native_fused);
         if (classified.role == .skipped) continue;
         if (classified.role == .mtp and !mtp_on) continue;
         const shard = catalog.shardOf(entry);
@@ -428,7 +535,8 @@ pub fn loadWeightsForConfig(
 pub fn loadWeightsGenericFromCatalog(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !Weights {
     if (config.expert_streaming) return loadWeightsStreamingFromCatalog(io, allocator, catalog, config.expert_layout, load_vision, config.stream_mtp_head);
     const mtp_off = config.fact("skips_mtp_weights_when_off") and config.overrides.mtp == false;
-    return loadWeightsFromCatalogMode(allocator, catalog, load_vision, null, mtp_off);
+    const native_fused = config.quant_bits == 0 and config.fact("resident_bf16") and catalogIsNativeFusedBf16(catalog);
+    return loadWeightsFromCatalogImpl(allocator, catalog, load_vision, null, mtp_off, native_fused);
 }
 
 pub fn loadWeightsGeneric(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !Weights {
@@ -506,6 +614,10 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
 
 /// `drop_mtp` skips the MTP head's tensors before they are read; a streamed load drops them unless `keep_mtp`.
 pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, load_vision: bool, streaming: ?StreamingLoad, drop_mtp: bool) !Weights {
+    return loadWeightsFromCatalogImpl(allocator, catalog, load_vision, streaming, drop_mtp, false);
+}
+
+fn loadWeightsFromCatalogImpl(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, load_vision: bool, streaming: ?StreamingLoad, drop_mtp: bool, native_fused: bool) !Weights {
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
@@ -519,6 +631,7 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
 
     const file_count: u32 = @intCast(catalog.shards.len);
     const fused_streaming = streaming != null and streaming.?.layout == .bf16_fused;
+    const fused_transforms = fused_streaming or native_fused;
     const drops_mtp = drop_mtp or (streaming != null and !streaming.?.keep_mtp);
 
     const Pending = struct {
@@ -551,7 +664,7 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
         for (tensors) |*entry| {
             if (catalog.get(entry.name) != entry) continue;
             var key_buf: [512]u8 = undefined;
-            const key_str = loadedKey(entry.name, &key_buf, load_vision, streaming, drops_mtp, null) orelse continue;
+            const key_str = loadedKeyMode(entry.name, &key_buf, load_vision, streaming, drops_mtp, native_fused) orelse continue;
             const entry_end = std.math.add(u64, entry.file_offset, entry.nbytes) catch return error.SafetensorsTensorOutOfBounds;
             if (entry_end > shard.file_size) return error.SafetensorsTensorOutOfBounds;
             if (fd_idx == null) {
@@ -587,7 +700,7 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
         const nbytes: usize = @intCast(p.entry.nbytes);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and WeightArena.packsSize(nbytes) and !isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_streaming)) {
+        } else if (own and WeightArena.packsSize(nbytes) and !isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_transforms)) {
             p.slot = try arena.reserve(nbytes);
         } else {
             p.region = try ownedRegion(nbytes);
@@ -624,6 +737,14 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
         const nbytes: usize = @intCast(p.entry.nbytes);
         var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
         const shape = p.entry.shapeCInt(&shape_buf);
+        if (fused_transforms and p.region != null and std.mem.endsWith(u8, p.key, ".mlp.experts.gate_up_proj")) {
+            const region = p.region.?;
+            if (try tryInstallDirectSplitGateUp(allocator, &weights, p.key, region.ptr[0..nbytes], shape, p.entry.dtype)) {
+                p.region = null;
+                destroyRegion(region);
+                continue;
+            }
+        }
         const wrapped = if (p.slot) |slot|
             try arena.wrapSlot(slot, nbytes, shape, p.entry.dtype)
         else if (p.region) |region| blk: {
@@ -633,7 +754,7 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
             const host = p.host.?;
             break :blk try wrapSmallHostBytes(host, nbytes, shape, p.entry.dtype);
         };
-        try installLoadedTensor(allocator, &weights, p.key, wrapped.array, s, fused_streaming);
+        try installLoadedTensor(allocator, &weights, p.key, wrapped.array, s, fused_transforms);
     }
 
     // Incomplete-checkpoint guard. A dir with config/tokenizer but no (or no
@@ -717,8 +838,41 @@ pub fn loadSafetensorsFile(
     return loadSafetensorsFileMode(allocator, &io_pool, weights, path, s, load_vision, null, false, null);
 }
 
+/// STQ trunk projections fused and dropped by `trunk_moe.zig` (`stackProjs` -> `trunk_stq.drop`)
+/// and `dsv41_model.zig` (`fuseShared` -> `lc.disown`): kept out of shared `WeightArena` slabs so
+/// dropping the individual banks unmaps 100% of their pages instead of pinning dead weights beside
+/// permanent tensors.
+pub fn isStackedStqProjection(key_str: []const u8) bool {
+    if (std.mem.startsWith(u8, key_str, "mtp.") or std.mem.indexOf(u8, key_str, ".mtp.") != null) return false;
+    const base = for ([_][]const u8{ ".trellis", ".suh", ".svh" }) |suffix| {
+        if (std.mem.endsWith(u8, key_str, suffix)) break key_str[0 .. key_str.len - suffix.len];
+    } else return false;
+    for ([_][]const u8{
+        ".linear_attn.in_proj_qkv",
+        ".linear_attn.in_proj_z",
+        ".self_attn.q_proj",
+        ".self_attn.k_proj",
+        ".self_attn.v_proj",
+        ".mlp.shared_expert.gate_proj",
+        ".mlp.shared_expert.up_proj",
+        ".mlp.gate_proj",
+        ".mlp.up_proj",
+        ".attn.wq_a",
+        ".attn.wkv",
+    }) |proj| {
+        if (std.mem.endsWith(u8, base, proj)) return true;
+    }
+    return false;
+}
+
 fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtype, fused_streaming: bool) bool {
     if (narrowsLoadedF16(key_str, ndim, dtype)) return true;
+    if (isStackedStqProjection(key_str)) return true;
+    if (!std.mem.startsWith(u8, key_str, "mtp.") and std.mem.indexOf(u8, key_str, ".mtp.") == null and
+        (std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.weight") or
+            std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.scales") or
+            std.mem.endsWith(u8, key_str, ".self_attn.qkv_proj.biases")))
+        return true;
     if (!fused_streaming) return false;
     if (std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) return true;
     if (arch_load.fusedStreamFoldsNorm(key_str)) return true;
@@ -748,7 +902,6 @@ pub const TensorArray = struct {
     /// The mapping MLX imported as the array's buffer; null when it copied instead.
     mapped: ?[*]const u8 = null,
 };
-
 
 /// The size from which the load maps a weight: every weight when the engine of our own holds the weights, since a
 /// weight in its pool would sit under every forward's cap; `model.import_min_bytes` when MLX does.
@@ -1217,7 +1370,18 @@ pub fn loadedKey(
     drops_mtp: bool,
     _: anytype,
 ) ?[]const u8 {
-    const classified = classifyWeightKey(key_raw, key_buf, streaming);
+    return loadedKeyMode(key_raw, key_buf, load_vision, streaming, drops_mtp, false);
+}
+
+fn loadedKeyMode(
+    key_raw: []const u8,
+    key_buf: []u8,
+    load_vision: bool,
+    streaming: ?StreamingLoad,
+    drops_mtp: bool,
+    native_fused: bool,
+) ?[]const u8 {
+    const classified = classifyWeightKeyMode(key_raw, key_buf, streaming, native_fused);
     return switch (classified.role) {
         .skipped => null,
         .vision => if (load_vision) classified.canonical else null,
@@ -1226,7 +1390,7 @@ pub fn loadedKey(
     };
 }
 
-fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str: []const u8, value: mlx.mlx_array, s: mlx.mlx_stream, fused_streaming: bool) !void {
+fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str: []const u8, value: mlx.mlx_array, s: mlx.mlx_stream, fused_transforms: bool) !void {
     // Read the shape BEFORE the cast frees `value` — a freed handle's
     // ndim is a use-after-free, not a zero.
     const ndim = mlx.mlx_array_ndim(value);
@@ -1243,38 +1407,26 @@ fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str:
         if (ndim == 1) _ = narrowed_1d.fetchAdd(1, .monotonic);
     }
 
-    if (fused_streaming and std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) {
-        var pair = try splitFusedGateUp(final_value, s);
-        errdefer {
-            if (pair[0].ctx != null) _ = mlx.mlx_array_free(pair[0]);
-            if (pair[1].ctx != null) _ = mlx.mlx_array_free(pair[1]);
-        }
+    if (fused_transforms and std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) {
+        const pair = try splitFusedGateUp(final_value, s);
         _ = mlx.mlx_array_free(final_value);
         final_value = .{ .ctx = null };
-        var gate_key_buf: [512]u8 = undefined;
-        var up_key_buf: [512]u8 = undefined;
-        const prefix_len = key_str.len - "experts.gate_up_proj".len;
-        const gate_key = std.fmt.bufPrint(&gate_key_buf, "{s}switch_mlp.gate_proj.weight", .{key_str[0..prefix_len]}) catch return error.NameTooLong;
-        const up_key = std.fmt.bufPrint(&up_key_buf, "{s}switch_mlp.up_proj.weight", .{key_str[0..prefix_len]}) catch return error.NameTooLong;
-        try putLoadedWeight(allocator, weights, gate_key, pair[0]);
-        pair[0] = .{ .ctx = null };
-        try putLoadedWeight(allocator, weights, up_key, pair[1]);
-        pair[1] = .{ .ctx = null };
+        try putSplitGateUp(allocator, weights, key_str, pair);
         return;
     }
-    if (fused_streaming and std.mem.endsWith(u8, key_str, ".mlp.experts.down_proj")) {
+    if (fused_transforms and std.mem.endsWith(u8, key_str, ".mlp.experts.down_proj")) {
         var down_key_buf: [512]u8 = undefined;
         const prefix_len = key_str.len - "experts.down_proj".len;
         const down_key = std.fmt.bufPrint(&down_key_buf, "{s}switch_mlp.down_proj.weight", .{key_str[0..prefix_len]}) catch return error.NameTooLong;
         try putLoadedWeight(allocator, weights, down_key, final_value);
         return;
     }
-    if (fused_streaming and arch_load.fusedStreamFoldsNorm(key_str)) {
+    if (fused_transforms and arch_load.fusedStreamFoldsNorm(key_str)) {
         const folded = try foldDeltaNorm(final_value, s);
         _ = mlx.mlx_array_free(final_value);
         final_value = folded;
     }
-    if (fused_streaming and std.mem.endsWith(u8, key_str, "conv1d.weight") and mlx.mlx_array_ndim(final_value) == 3) {
+    if (fused_transforms and std.mem.endsWith(u8, key_str, "conv1d.weight") and mlx.mlx_array_ndim(final_value) == 3) {
         const transposed = try transposeFusedConv(final_value, s);
         _ = mlx.mlx_array_free(final_value);
         final_value = transposed;

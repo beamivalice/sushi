@@ -1243,3 +1243,65 @@ two requests coexist); `--prefix-cache-mem` (a RAM entry rebinds instead of rehy
 resident, which this box does not have spare). The chunk itself - 93% Cooler rows at 389 KB/row - is the only
 structural item left: tiling the rate-group, PLE or head rows inside a chunk would shrink it, and it needs a
 boot-per-arm measurement ([measurement](process-measurement.md)).
+
+<a id="qwen4-stq-rerank-prior"></a>
+## Qwen4 / Qwen4-MoE: BF16 & 4D STQ coarse draft rerank + calibrated STQ MTP cost prior
+
+`buildRerankCoarse` / `rerankShortlistRow` (`src/mtp.zig`) now build and rescore a 3-bit/gs64 coarse draft head for
+both dense BF16 `lm_head` (saving ~795 MB/draft on 2048-wide `qwen4_moe`) and 4D STQ trellis `lm_head` (grouped-bank
+`I_128` decode in `requantizeStqRows` + 32-block Hadamard gather in `rescoreStqTop32`, zero new Metal kernels, fixed D97
+shapes, 65-88 ms build), billed via `bills_policy.rerankCoarseBill`. `qwen4_cost_profile.zig` replaces `.generic`
+(`per_pos_lo = 0.10`) on `.exl3_k4` MoE packs with `QWEN4_STQ_NAX_SURFACE` and `QWEN4_STQ_SIMD_SURFACE` (fitted from 8k
+forced-depth sweeps `d = 1..6`). 3-bit default preserves 100.0% top-32 recall (`acc_idx` exact match vs full head),
+whereas 2-bit lost 5.8-6.8% code acceptance to shortlist misses for only 0.01-0.02 ms/draft saved.
+
+Cooler `ReleaseFast` A/B on M5 Ultra (`Qwen3.8-Flash-Next-Sushi-STQ-2bpw`, `--kv-quant 8 --mtp --no-loop --no-vision
+--ctx-size 32768 --tokens 128`, `SUSHI_ROUND_COST_PERSIST=0`, `de70da75f` base vs PR, under GPU lock):
+
+| Hardware | Rung | Base tok/s | PR tok/s | Delta | GPU mJ/tok |
+|---|---|---:|---:|---:|---:|
+| Native NAX | code 4k | 213.3 | **238.1** | **+11.6%** | 503.0 -> 463.4 (-7.9%) |
+| Native NAX | code 16k | 253.7 | **268.2** | **+5.7%** | 452.7 -> 442.3 (-2.3%) |
+| Native NAX | prose 4k | 112.1 | **124.5** | **+11.1%** | 799.2 -> 715.1 (-10.5%) |
+| Native NAX | prose 16k | 124.2 | **139.0** | **+11.9%** | 737.0 -> 630.3 (-14.5%) |
+| Non-NAX (`FALLBACK=1`) | code 4k | 215.7 | **226.4** | **+5.0%** | 525.9 -> 503.9 (-4.2%) |
+| Non-NAX (`FALLBACK=1`) | code 16k | 258.5 | **264.6** | **+2.4%** | 483.0 -> 458.5 (-5.1%) |
+| Non-NAX (`FALLBACK=1`) | prose 4k | 106.0 | **111.7** | **+5.4%** | 819.7 -> 778.0 (-5.1%) |
+| Non-NAX (`FALLBACK=1`) | prose 16k | 134.8 | **139.0** | **+3.1%** | 649.1 -> 629.5 (-3.0%) |
+
+Fixed-depth `d=3` (`SUSHI_MTP_TRACE=1 SUSHI_MTP_TRACE_SYNC=1`, `--no-mtp-lookup`): draft chain (`sync` + `predraft`)
+dropped `2.64 -> 2.21 ms/round` (**-16.3%**, NAX) and `3.00 -> 2.27 ms/round` (**-24.3%**, non-NAX), with identical
+`acc_idx` (`0.94/0.94/0.88` NAX code, `0.97/0.94/0.88` non-NAX code, `0.57/0.33/0.18` NAX prose, `0.45/0.16/0.07`
+non-NAX prose).
+
+<a id="qwen4-hc-fast8"></a>
+## M1 Max: Qwen4 8-bit Hyper-Connections decode (`sushi_hc_read_{n8,d8,u8}`)
+
+For `HC=4`, `BITS=8`, `H in [512, 4096]` step `512`, `R % 64 == 0`, `R * 16 >= H`, and `GS % 16 == 0` (covering both
+`qwen4_moe` `H=2048, R=256, g64` and `qwen4_exp` `H=2560, R=320, g64`), `hcReadFused` (`src/qwen4/qwen4_hc.zig`) now
+routes to three precompiled 8-bit kernels in `sushi.metallib` (`latePipelines() == 0`, metallib delta `+288 KB` /
+`+0.49%`):
+
+- `sushi_hc_read_n8`: 1-pass `vec<T,4>` RMSNorm + pending write (`128` threads/stream, registers hold `bs[0..7]` with
+  zero second pass over `x`/`wo`), moving the `iw` inject projection out of the 4-TG norm launch.
+- `sushi_hc_read_d8`: `128`-thread coalesced `uint4` (`16`-byte) `uchar4` `metal::dot` down projection (`2` rows/TG at
+  `ROWS == 1`, `1` row/TG sharing weight loads across `ROWS` at `ROWS >= 2`) plus zero-tail distributed `iw` partials
+  (`H/32` slices of 128 elements across the first `H/32` TGs). Both `ROWS == 1` and `ROWS >= 2` use the exact same
+  `128`-thread `uint4` reduction tree so multi-row verify is bit-identical to stacked single-row reads.
+- `sushi_hc_read_u8`: `8`-lane-per-column (`4` cols/simdgroup, `TG=(32,4,1)`) `uint2` up projection + sigmoid-mix
+  (`4x` fewer threads, `8x` fewer SFU `exp` calls, `act_in` cached in registers for `ROWS == 1 && R <= 320`), reducing
+  `ipart_in -> inj_out` in parallel inside `tg_y == 0`.
+- Ruled out on M1 Max: fusing `N+D` into one kernel (`nd8`) was slower than `n8 -> d8` (`2.384` vs `1.973 ms/tok` in
+  cold-ring microbench; `2543` vs `2520 ms` live GPU busy) because M1/G13 emulates `bfloat` roundings in software and
+  repeating `wr4`/`norm4` across `64` TGs outweighed saving 1 intra-CB barrier.
+
+M1 Max 32 GB (`ReleaseFast`, `taskpolicy -a`, base `3b9c992d8` vs PR, `Qwen4-35B-A3B-Sushi-STQ-4bpw`, `--ctx-size 4096
+--no-vision --temp 0 --max-tokens 128`, interleaved `A1/B1/A2/B2`, 0 late pipelines):
+
+| Measurement | Base (`3b9c992d8`) | PR (`n8/d8/u8`) | Delta |
+|---|---:|---:|---:|
+| Live `--no-mtp` decode tok/s (`A1/A2` vs `B1/B2`) | `48.4 / 50.2` (mean `49.30`) | `51.1 / 51.0` (mean **`51.05`**) | **`+3.55%`** (`+1.75 tok/s`) |
+| Live `--no-mtp` GPU busy (128 tok) | `2587 / 2575` (mean `2581.0 ms`) | `2529 / 2512` (mean **`2520.5 ms`**) | **`-2.34%`** (`-0.47 ms/tok`) |
+| Live `--mtp` decode tok/s (`A1/A2` vs `B1/B2`) | `50.0 / 55.5` (mean `52.75`) | `58.4 / 55.4` (mean **`56.90`**) | `+7.9%` (warm `55.5` vs `55.4`, no regression) |
+| `SUSHI_ENGINE_KERNEL_PROF=all` HC total (31 tok) | `4.246 ms/tok` (`n 1.110 / d 1.706 / u 1.430`) | **`3.548 ms/tok`** (`n8 1.010 / d8 1.257 / u8 1.282`) | **`-16.4%`** (`-0.698 ms/tok`; `d8 -26.3%`) |
+| Cold-ring Metal microbench (`WR=1, INJ=1`, 80 calls) | `2.887 ms/tok` (`36.09 us/call`) | **`1.973 ms/tok`** (`24.66 us/call`) | **`-31.7%`** (`-0.914 ms/tok`) |

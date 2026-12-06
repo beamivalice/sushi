@@ -197,7 +197,7 @@ pub fn streamingIndexLayout(allocator: std.mem.Allocator, model_type: []const u8
 fn streamingIndexLayoutRange(allocator: std.mem.Allocator, model_type: []const u8, raw: []const u8, layers: u16, first_moe: u16, last_moe_excl: ?u16, ple_shards: u16) ?expert_quant.Layout {
     const layout = expert_quant.layoutFromIndexJsonRange(allocator, model_type, raw, layers, first_moe, last_moe_excl) orelse return null;
     if (layout != .bf16_fused) return layout;
-    if (!fusedPleShardsComplete(allocator, raw, ple_shards)) return null;
+    if (ple_shards > 0 and !fusedPleShardsComplete(allocator, raw, ple_shards)) return null;
     return layout;
 }
 
@@ -215,7 +215,6 @@ fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_sha
     const seen = allocator.alloc(bool, ple_shards) catch return false;
     defer allocator.free(seen);
     @memset(seen, false);
-    const prefix = "model.language_model.layers.";
     const middle = ".ple.ple_embedding.ngram_embedding.shard_";
     const suffix = ".weight";
     var ple_layer: ?u16 = null;
@@ -223,7 +222,13 @@ fn fusedPleShardsComplete(allocator: std.mem.Allocator, raw: []const u8, ple_sha
     var it = weight_map.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (!std.mem.startsWith(u8, key, prefix) or !std.mem.endsWith(u8, key, suffix)) continue;
+        const prefix: []const u8 = if (std.mem.startsWith(u8, key, "model.language_model.layers."))
+            "model.language_model.layers."
+        else if (std.mem.startsWith(u8, key, "language_model.model.layers."))
+            "language_model.model.layers."
+        else
+            continue;
+        if (!std.mem.endsWith(u8, key, suffix)) continue;
         const body = key[prefix.len .. key.len - suffix.len];
         const split = std.mem.indexOf(u8, body, middle) orelse continue;
         const layer = std.fmt.parseInt(u16, body[0..split], 10) catch return false;
@@ -259,7 +264,8 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 * 1024 * 1024)) catch return null;
     defer allocator.free(raw);
-    const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, 128) orelse return null;
+    const ple_shards: u16 = if (meta.has_ple) meta.split_ngram_parts else 0;
+    const layout = streamingIndexLayoutRange(allocator, meta.modelType(), raw, geometry.layers, geometry.first_moe_layer, geometry.last_moe_layer_excl, ple_shards) orelse return null;
     var shards = indexShardSet(io, dir) orelse return null;
     defer freeShardSet(&shards);
     var keys = shards.keyIterator();
@@ -276,13 +282,26 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
                 .intermediate = geometry.intermediate,
             }) catch return null;
             experts.deinit();
-            var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return null;
-            defer table.deinit();
-            if (table.dim != 160 or table.rows != 320_001_536) return null;
+            if (meta.has_ple) {
+                var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return null;
+                defer table.deinit();
+                if (table.rows == 0 or table.dim == 0) return null;
+                if (meta.ple_n_heads > 0 and meta.ple_embed_dim > 0) {
+                    if (@as(u64, table.dim) * @as(u64, meta.ple_n_heads) != @as(u64, meta.ple_embed_dim)) return null;
+                } else if (table.dim != 160 or table.rows != 320_001_536) {
+                    return null;
+                }
+            }
         },
         .quantized_split => {
-            const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-            if (stat.kind != .file) return null;
+            if (meta.has_ple) {
+                const has_bf16_shards = (ple_shards == 0 or fusedPleShardsComplete(allocator, raw, ple_shards)) and
+                    bf16NgramShardsValid(allocator, model_dir, meta);
+                if (!has_bf16_shards) {
+                    const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                    if (stat.kind != .file) return null;
+                }
+            }
             var experts = expert_quant.QuantStore.open(allocator, model_dir, geometry) catch return null;
             experts.deinit();
         },
@@ -291,15 +310,29 @@ pub fn streamingIndexComplete(io: std.Io, allocator: std.mem.Allocator, model_di
             experts.deinit();
         },
         .exl3_k4 => {
-            if (factsOf(meta.modelType()).expert_source == .language_model_banks) {
-                const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
-                if (stat.kind != .file) return null;
+            if (meta.has_ple and factsOf(meta.modelType()).expert_source == .language_model_banks) {
+                const has_bf16_shards = (ple_shards == 0 or fusedPleShardsComplete(allocator, raw, ple_shards)) and
+                    bf16NgramShardsValid(allocator, model_dir, meta);
+                if (!has_bf16_shards) {
+                    const stat = dir.statFile(io, "ngram_table.bin", .{}) catch return null;
+                    if (stat.kind != .file) return null;
+                }
             }
             var experts = expert_quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout) catch return null;
             experts.deinit();
         },
     }
     return layout;
+}
+
+fn bf16NgramShardsValid(allocator: std.mem.Allocator, model_dir: []const u8, meta: StubMeta) bool {
+    var table = ngram_store.Bf16NgramStore.open(allocator, model_dir) catch return false;
+    defer table.deinit();
+    if (table.rows == 0 or table.dim == 0) return false;
+    if (meta.ple_n_heads > 0 and meta.ple_embed_dim > 0) {
+        return @as(u64, table.dim) * @as(u64, meta.ple_n_heads) == @as(u64, meta.ple_embed_dim);
+    }
+    return table.dim == 160 and table.rows == 320_001_536;
 }
 
 /// True if `path` names a `.gguf` file or a directory holding one. The engine
@@ -349,7 +382,6 @@ pub const ModelKind = enum {
             .unsupported => "an architecture sushi does not support",
         };
     }
-
 };
 
 /// Map a config.json `model_type` to its ModelKind.
@@ -761,16 +793,27 @@ pub fn discoverModelsWithHf(io: std.Io, allocator: std.mem.Allocator, roots: []c
     return .{ .models = try merged.toOwnedSlice(allocator), .allocator = allocator, .roots = roots_owned };
 }
 
-/// Folder name that holds the repo's tiny test models (`${SUSHI_MODELS_DIR}/tiny-models/<name>`).
-const fixtures_dir_name = "tiny-models";
+/// Folder names that hold the repo's tiny test models (`${SUSHI_MODELS_DIR}/tiny-models/<name>`,
+/// and the legacy `${SUSHI_MODELS_DIR}/test-fixtures/<name>` folder).
+const fixtures_dir_names = [_][]const u8{ "tiny-models", "test-fixtures" };
+
+/// True when `name` is one of the repo's test-fixture folder names (`tiny-models`, `test-fixtures`).
+pub fn isFixturesDirName(name: []const u8) bool {
+    for (fixtures_dir_names) |fixture_name| {
+        if (std.mem.eql(u8, name, fixture_name)) return true;
+    }
+    return false;
+}
 
 /// A folder met BELOW a root that discovery never lists: dot folders and the test fixtures.
-/// A root the user names is not asked, so `--model-dir .../tiny-models` still lists them.
+/// A root the user names is not asked, so `--model-dir .../tiny-models` and `--model-dir .../test-fixtures` still list them.
 fn skipsBelowRoot(name: []const u8, root: []const u8) bool {
     if (name.len == 0 or name[0] == '.') return true;
-    if (!std.mem.eql(u8, name, fixtures_dir_name)) return false;
-    log.debug("[discovery] skip {s} under {s}: tiny test models are not models to serve\n", .{ name, root });
-    return true;
+    if (isFixturesDirName(name)) {
+        log.debug("[discovery] skip {s} under {s}: tiny test models are not models to serve\n", .{ name, root });
+        return true;
+    }
+    return false;
 }
 
 /// Core scan over an already-open root. Three layouts are recognized:
@@ -1174,6 +1217,11 @@ pub const StubMeta = struct {
     /// (video piggybacks the vision tower — see src/qwen_vision.zig).
     has_video: bool = false,
     has_chat: bool = false,
+    /// True when the checkpoint installs a PLE n-gram table (`ple_layer_idx >= 0`); false for PLE-off Qwen4 packs.
+    has_ple: bool = true,
+    ple_embed_dim: u32 = 0,
+    ple_n_heads: u32 = 0,
+    split_ngram_parts: u16 = 128,
     /// generation_config.json's thinking default (`ModelConfig.gen_enable_thinking`).
     enable_thinking: ?bool = null,
     model_type_buf: [64]u8 = @splat(0),
@@ -1229,6 +1277,8 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     meta.hidden_size = cfgU32(root, text_cfg, "hidden_size");
     meta.num_hidden_layers = cfgU32(root, text_cfg, "num_hidden_layers");
     meta.max_position_embeddings = cfgU32(root, text_cfg, "max_position_embeddings");
+    const split_parts = cfgU32(root, text_cfg, "split_ngram_parts");
+    if (split_parts > 0 and split_parts <= std.math.maxInt(u16)) meta.split_ngram_parts = @intCast(split_parts);
     meta.rope = ropeFacts(text_cfg orelse root);
     if (root.get("quantization")) |q| {
         if (q == .object) meta.quant_bits = jsonU32(q.object, "bits");
@@ -1373,6 +1423,11 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
         defer cfg.deinit(allocator);
         meta.context_cap = cfg.contextCap();
         if (cfg.max_position_embeddings > 0) meta.max_position_embeddings = cfg.max_position_embeddings;
+        meta.has_ple = cfg.ple_layer_idx >= 0;
+        if (meta.has_ple and cfg.ngram_size >= 2 and cfg.heads_per_ngram > 0) {
+            meta.ple_embed_dim = cfg.ple_embed_dim;
+            meta.ple_n_heads = (cfg.ngram_size - 1) * cfg.heads_per_ngram;
+        }
     } else |_| {}
     if (dir.openFile(io, "generation_config.json", .{})) |gen| {
         defer gen.close(io);
@@ -1392,9 +1447,11 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 /// for "this is an instruct/chat model" used to gate chat/tool capabilities on
 /// unloaded stubs.
 fn hasChatTemplate(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
-    if (dir.statFile(io, "chat_template.jinja", .{})) |st| {
-        if (st.kind == .file) return true;
-    } else |_| {}
+    for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |rel| {
+        if (dir.statFile(io, rel, .{})) |st| {
+            if (st.kind == .file) return true;
+        } else |_| {}
+    }
     var f = dir.openFile(io, "tokenizer_config.json", .{}) catch return false;
     defer f.close(io);
     var rbuf: [4096]u8 = undefined;
@@ -1413,7 +1470,6 @@ fn lessThanById(_: void, a: DiscoveredModel, b: DiscoveredModel) bool {
 const testing = std.testing;
 
 test "discoverModels finds flat and org/repo model dirs" {
-
     try test_note.needArchs(&.{ "mimo2", "glm5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1509,7 +1565,6 @@ fn writeStreamingQuantFixture(io: std.Io, dir: std.Io.Dir, model_type: []const u
 }
 
 test "expert streaming is qwen4_exp only: the same switch_mlp pack is no candidate under another model_type" {
-
     try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1555,7 +1610,6 @@ test "expert streaming is qwen4_exp only: the same switch_mlp pack is no candida
 }
 
 test "qwen4 streaming index completeness requires every target bank and PLE shard" {
-
     try test_note.needArchs(&.{"qwen4"});
     const complete = "{\"weight_map\":{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":\"a\",\"model.language_model.layers.0.mlp.experts.down_proj\":\"b\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":\"c\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight\":\"d\"}}";
     const missing = "{\"weight_map\":{\"model.language_model.layers.0.mlp.experts.gate_up_proj\":\"a\",\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":\"c\"}}";
@@ -1564,7 +1618,6 @@ test "qwen4 streaming index completeness requires every target bank and PLE shar
 }
 
 test "a quantized index is a streaming candidate without any PLE shard" {
-
     try test_note.needArchs(&.{"qwen4"});
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(std.testing.allocator);
@@ -1606,7 +1659,6 @@ test "real qwen checkpoint is a complete streaming discovery candidate" {
 }
 
 test "discoverModelsMany merges roots in order and de-dups by id" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1683,7 +1735,6 @@ test "discoverModelsMany merges roots in order and de-dups by id" {
 }
 
 test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
-
     try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1709,7 +1760,6 @@ test "discovery measures a SYMLINKED (HF hub cache) model dir's real bytes" {
 }
 
 test "discovery counts shard bytes that come through symlinks leaving the pack" {
-
     try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1738,8 +1788,8 @@ test "discovery counts shard bytes that come through symlinks leaving the pack" 
     try testing.expectEqual(@as(u64, 16), probe.bytes_linked);
 }
 
-test "bytes_on_disk leaves out a shard holding only tables its arch reads from the SSD (Engram), on discovery and by path" {
-    try test_note.needArchs(&.{ "hy4flash", "dsv41" });
+test "bytes_on_disk leaves out a shard holding only tables its arch reads from the SSD (Engram / PLE), on discovery and by path" {
+    try test_note.needArchs(&.{ "hy4flash", "dsv41", "qwen4" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1747,6 +1797,8 @@ test "bytes_on_disk leaves out a shard holding only tables its arch reads from t
     const packs = [_]struct { dir: []const u8, model_type: []const u8, table: []const u8 }{
         .{ .dir = "hy4", .model_type = "hy_v4_flash", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
         .{ .dir = "ds", .model_type = "deepseek_v41", .table = "layers.1.engram.embed.weight" },
+        .{ .dir = "q4exp", .model_type = "qwen4_exp", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
+        .{ .dir = "q4moe", .model_type = "qwen4_moe", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
     };
     for (packs) |pk| {
         var buf: [512]u8 = undefined;
@@ -1758,7 +1810,7 @@ test "bytes_on_disk leaves out a shard holding only tables its arch reads from t
     }
     var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
     defer result.deinit();
-    try testing.expectEqual(@as(usize, 2), result.models.len);
+    try testing.expectEqual(@as(usize, packs.len), result.models.len);
     for (result.models) |m| {
         try testing.expectEqual(@as(?u64, 4), m.bytes_on_disk);
         try testing.expect(m.bytes_total.? >= 20);
@@ -1774,7 +1826,6 @@ test "bytes_on_disk leaves out a shard holding only tables its arch reads from t
 }
 
 test "bytes_total counts every regular file of the pack, a symlink at its target's size, and bytes_on_disk stays the weights" {
-
     try test_note.needArchs(&.{"mimo2"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -1810,7 +1861,6 @@ test "bytes_total counts every regular file of the pack, a symlink at its target
 }
 
 test "modelKindFromType labels every family (list TYPE column + run preflight)" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     try testing.expectEqual(ModelKind.chat, modelKindFromType("qwen4_exp"));
     try testing.expectEqual(ModelKind.chat, modelKindFromType("mimo_v2"));
@@ -1964,7 +2014,6 @@ test "isSupportedQuantMode accepts affine, mxfp4 and mxfp8, rejects nvfp4 and un
 }
 
 test "parseStubMeta mimo_v2 reports routed count and image input without video" {
-
     try test_note.needArchs(&.{"mimo2"});
     const m = parseStubMeta(testing.allocator,
         \\{"model_type":"mimo_v2", "num_hidden_layers":4, "hidden_size":384,
@@ -1980,7 +2029,6 @@ test "parseStubMeta mimo_v2 reports routed count and image input without video" 
 }
 
 test "mimo_v2 streaming discovery validates MXFP4 headers without a PLE table" {
-
     try test_note.needArchs(&.{"mimo2"});
     const a = testing.allocator;
     try testing.expect(isSupportedModelType("mimo_v2"));
@@ -2012,7 +2060,6 @@ test "real mimo_v2 original checkpoint discovers complete streamed expert header
 }
 
 test "mimo_v2 original source discovery validates individual MXFP4 tensors" {
-
     try test_note.needArchs(&.{"mimo2"});
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -2124,7 +2171,6 @@ test "parseStubMeta extracts dims/ctx/quant/MoE + chat/vision capabilities" {
 }
 
 test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
-
     try test_note.needArchs(&.{"qwen4"});
     const io = std.testing.io;
     const allocator = std.testing.allocator;
@@ -2138,9 +2184,14 @@ test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
     defer allocator.free(model_dir);
 
     try std.testing.expect(!readStubMeta(io, allocator, model_dir).has_mtp);
-    // qwen4_exp's head is the checkpoint's own layer.
+    // qwen4_exp / qwen4_moe packs advertise either the converted `language_model.mtp.` key or native HF `mtp.`.
     try tmp.dir.writeFile(io, .{ .sub_path = "m/model.safetensors.index.json", .data =
         \\{"weight_map":{"language_model.mtp.fc_hidden.weight":"model-00002.safetensors"}}
+    });
+    try std.testing.expect(readStubMeta(io, allocator, model_dir).has_mtp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/config.json", .data = "{\"model_type\":\"qwen4_moe\",\"hidden_size\":8}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "m/model.safetensors.index.json", .data =
+        \\{"weight_map":{"mtp.fc_hidden.weight":"model-00033-of-00033.safetensors"}}
     });
     try std.testing.expect(readStubMeta(io, allocator, model_dir).has_mtp);
 }
@@ -2192,7 +2243,11 @@ pub fn writeLoadablePackStub(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void
     try dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&buf, "{s}/model.safetensors", .{sub}), .data = "x" });
 }
 
-test "discovery below a root skips tiny-models and dot folders at every depth, but a named root is scanned" {
+test "discovery below a root skips tiny-models, test-fixtures and dot folders at every depth, but a named root is scanned" {
+    try std.testing.expect(isFixturesDirName("tiny-models"));
+    try std.testing.expect(isFixturesDirName("test-fixtures"));
+    try std.testing.expect(!isFixturesDirName("beamster"));
+    try std.testing.expect(!isFixturesDirName(""));
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2200,6 +2255,8 @@ test "discovery below a root skips tiny-models and dot folders at every depth, b
     try writeLoadablePackStub(io, tmp.dir, "org/pack");
     try writeLoadablePackStub(io, tmp.dir, "tiny-models/x");
     try writeLoadablePackStub(io, tmp.dir, "org/tiny-models");
+    try writeLoadablePackStub(io, tmp.dir, "test-fixtures/z");
+    try writeLoadablePackStub(io, tmp.dir, "org/test-fixtures");
     try writeLoadablePackStub(io, tmp.dir, ".hidden/y");
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
@@ -2209,12 +2266,19 @@ test "discovery below a root skips tiny-models and dot folders at every depth, b
     try std.testing.expectEqual(@as(usize, 1), parent.models.len);
     try std.testing.expectEqualStrings("org/pack", parent.models[0].id);
 
-    const fixtures_root = try std.fmt.allocPrint(allocator, "{s}/tiny-models", .{root});
-    defer allocator.free(fixtures_root);
-    var named = try discoverModelsMany(io, allocator, &.{fixtures_root});
-    defer named.deinit();
-    try std.testing.expectEqual(@as(usize, 1), named.models.len);
-    try std.testing.expectEqualStrings("x", named.models[0].id);
+    const tiny_root = try std.fmt.allocPrint(allocator, "{s}/tiny-models", .{root});
+    defer allocator.free(tiny_root);
+    var named_tiny = try discoverModelsMany(io, allocator, &.{tiny_root});
+    defer named_tiny.deinit();
+    try std.testing.expectEqual(@as(usize, 1), named_tiny.models.len);
+    try std.testing.expectEqualStrings("x", named_tiny.models[0].id);
+
+    const legacy_root = try std.fmt.allocPrint(allocator, "{s}/test-fixtures", .{root});
+    defer allocator.free(legacy_root);
+    var named_legacy = try discoverModelsMany(io, allocator, &.{legacy_root});
+    defer named_legacy.deinit();
+    try std.testing.expectEqual(@as(usize, 1), named_legacy.models.len);
+    try std.testing.expectEqualStrings("z", named_legacy.models[0].id);
 }
 
 test "a stub states what its arch wires: the dense prefix from moe_layer_freq, the first routed layer, video" {
@@ -2235,7 +2299,6 @@ test "a stub states what its arch wires: the dense prefix from moe_layer_freq, t
 }
 
 test "parseStubMeta: an arch that renders its own chat template is chat-capable without a template file" {
-
     try test_note.needArchs(&.{"dsv41"});
     const dsv = parseStubMeta(testing.allocator,
         \\{"model_type":"deepseek_v41", "num_hidden_layers":4, "hidden_size":384, "vision_config":{}}
@@ -2294,7 +2357,7 @@ fn writeTestShard(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, names: []co
 }
 
 test "a pack with no index leaves out a shard whose every tensor is an arch SSD table" {
-    try test_note.needArchs(&.{ "hy4flash", "dsv41" });
+    try test_note.needArchs(&.{ "hy4flash", "dsv41", "qwen4" });
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -2302,6 +2365,7 @@ test "a pack with no index leaves out a shard whose every tensor is an arch SSD 
     const packs = [_]struct { dir: []const u8, config: []const u8, table: []const u8 }{
         .{ .dir = "hy4", .config = "{\"model_type\":\"hy_v4_flash\"}", .table = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight" },
         .{ .dir = "ds", .config = "{\"model_type\":\"deepseek_v41\"}", .table = "layers.1.engram.embed.weight" },
+        .{ .dir = "q4", .config = "{\"model_type\":\"qwen4_moe\"}", .table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight" },
     };
     for (packs) |pk| {
         const table = pk.table;
@@ -2315,7 +2379,7 @@ test "a pack with no index leaves out a shard whose every tensor is an arch SSD 
     }
     var result = try discoverModelsInDir(io, allocator, tmp.dir, "/root");
     defer result.deinit();
-    try std.testing.expectEqual(@as(usize, 2), result.models.len);
+    try std.testing.expectEqual(@as(usize, packs.len), result.models.len);
     for (packs) |pk| {
         var buf: [64]u8 = undefined;
         const mixed_len = (try tmp.dir.statFile(io, try std.fmt.bufPrint(&buf, "{s}/mixed.safetensors", .{pk.dir}), .{})).size;

@@ -20,12 +20,18 @@ body:
         - low (minor annoyance)
     validations:
       required: true
-  - type: input
+  - type: textarea
     id: version
     attributes:
-      label: sushi version(s)
-      description: If it's a regression, name BOTH versions
-      placeholder: "1.0.1 vs 1.0.0"
+      label: sushi --version
+      description: Full `sushi --version` output (must include the `git` describe line for source builds; if it's a regression, include BOTH versions)
+      placeholder: |
+        sushi 1.9.1
+        git v1.9.1-11-g6c1a0a25a
+        mlx 0.32.2
+        mlx-c 56b2d39
+        nax on (M5 neural accelerators)
+      render: text
     validations:
       required: true
   - type: input

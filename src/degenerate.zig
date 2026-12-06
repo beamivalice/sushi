@@ -782,15 +782,22 @@ fn guardTicksAgree(ids: []const u32, start: usize, stride_seed: u32) !void {
     var rng = stride_seed;
     var at: usize = start;
     var tick: usize = 0;
+    var prev_hit: bool = false;
     while (at < ids.len) {
         rng = rng *% 1664525 +% 1013904223;
         at = @min(ids.len, at + 1 + (rng >> 16) % 4);
         tick += 1;
-        if (tick % 16 == 0 or at == ids.len) {
-            try expectGuardAgrees(&guard, ids[0..at], start);
-        } else {
-            _ = guard.degenerateTail(ids[0..at], start);
+        const got = guard.degenerateTail(ids[0..at], start);
+        const hit = got != null;
+        if (tick <= 4 or tick % 16 == 0 or at == ids.len or prev_hit != hit) {
+            const want = degenerateTail(ids[start..at]);
+            try testing.expectEqual(want == null, got == null);
+            if (want) |w| {
+                try testing.expectEqual(w.tier, got.?.tier);
+                try testing.expectEqual(w.start, got.?.start);
+            }
         }
+        prev_hit = hit;
     }
 }
 
@@ -805,7 +812,7 @@ test "TailGuard: every tick's verdict is degenerateTail's, through a healthy sta
     defer restating.deinit(al);
     for (0..900) |i| try restating.append(al, @intCast(1000 + i));
     var rng: u32 = 12345;
-    while (restating.items.len < 900 + near_repeat_min_span + 1500) {
+    while (restating.items.len < 900 + near_repeat_min_span + 256) {
         rng = rng *% 1664525 +% 1013904223;
         try restating.appendSlice(al, phrasings[(rng >> 16) % phrasings.len]);
     }

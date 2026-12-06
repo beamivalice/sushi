@@ -9,8 +9,10 @@ const trunk_mod = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const disk_format = @import("disk_format.zig");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const prefix_arch = @import("arch/prefix.zig");
+const prefix_policy = @import("prefix_policy.zig");
 const types = @import("prefix_cache_types.zig");
 const prefix_cache_evict = @import("prefix_cache_evict.zig");
 
@@ -765,8 +767,44 @@ fn buildPendingDiskRecord(
     return rec;
 }
 
+/// Find the live RAM entry matching `(id, snapshot_gen)`, or null if replaced/evicted.
+fn findEntryBySnapshot(entries: []Entry, id: u64, gen: u64) ?*Entry {
+    if (id == 0) return null;
+    for (entries) |*e| {
+        if (e.id == id and e.snapshot_gen == gen) return e;
+    }
+    return null;
+}
+
+/// Verify a candidate disk entry has no queued writer chunks, no new write failures, and all chunk files on disk.
+fn entryDurableOnDisk(d: *kv_disk_cache.DiskTier, disk_id: ?u64, errs_before: u64) bool {
+    const id = disk_id orelse return false;
+    if (d.entryWritesPending(id)) return false;
+    if (d.writeErrors() != errs_before) return false;
+    if (d.entryPoisoned(id)) return false;
+    return d.entryWholeOnDisk(id);
+}
+
+/// Resolve the SSD entry id holding `e`'s state after `persistEntryToDisk` returned `.persisted`.
+fn entryPersistedDiskId(d: *const kv_disk_cache.DiskTier, e: *const Entry) ?u64 {
+    if (d.last_store_id) |id| return id;
+    const text_len = diskTextLen(e.tokens.len, e.vision_key, e.media_start);
+    if (text_len == 0) return null;
+    const tokens = e.tokens[0..text_len];
+    if (e.rows) |*rows| {
+        for (d.entries.items) |*de| {
+            if (!de.poisoned and de.has_tools == e.has_tools and std.meta.eql(de.quant, e.quant_config) and
+                de.tokens.len >= tokens.len and std.mem.eql(u32, de.tokens[0..tokens.len], tokens) and de.kv_len >= rows.len())
+                return de.id;
+        }
+        return null;
+    }
+    return d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, tokens, e.has_tools, e.snapshot.config);
+}
+
 /// Write one idle RAM entry to the SSD tier and verify durability; returns true when marked `spill_durable`.
 fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s: mlx.mlx_stream) bool {
+    defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const specs = entrySpecCommits(e);
     if (e.rows) |*rows| {
         const media = MediaStamp.of(e.vision_key, e.media_start);
@@ -827,11 +865,12 @@ fn spillOneIdleEntry(d: *kv_disk_cache.DiskTier, e: *Entry, errs_before: u64, s:
     return true;
 }
 
-/// Write a `PendingDiskFlush` whole to `d` and release it.
-fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDiskFlush, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) void {
+/// Write a `PendingDiskFlush` whole to `d`; frees and returns true only on `.persisted`.
+fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDiskFlush, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) bool {
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
-    defer pending_ptr.deinit(allocator);
+    // LIFO: `pending_ptr.deinit` frees snapshot handles before `trim()` returns their buffers to Metal.
+    defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const p_dflash: ?kv_disk_cache.SpecCommit = if (pending_ptr.dflash) |*df| .{
         .entries = df.snapshot.entries,
         .step = df.snapshot.step,
@@ -847,7 +886,7 @@ fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDis
         .head_pos_base = mm.head_pos_base,
         .head_marks = mm.head_marks.slice(),
     } else null;
-    _ = (if (pending_ptr.rows) |*rows| rows.persist(d, pending_ptr.tokens, pending_ptr.has_tools, pending_ptr.media, pending_ptr.ssm_cps, p_dflash, true, s) else d.appendCommitWith(.{
+    const outcome = (if (pending_ptr.rows) |*rows| rows.persist(d, pending_ptr.tokens, pending_ptr.has_tools, pending_ptr.media, pending_ptr.ssm_cps, p_dflash, true, s) else d.appendCommitWith(.{
         .kv_entries = pending_ptr.snapshot.entries,
         .step = pending_ptr.snapshot.step,
         .config = pending_ptr.snapshot.config,
@@ -863,7 +902,15 @@ fn flushPendingRecordImpl(allocator: std.mem.Allocator, pending_ptr: *PendingDis
         .restored = pending_ptr.restored,
     }, s, .{ .whole = true })) catch |err| {
         log.warn("  [disk-cache] persist failed: {s}\n", .{@errorName(err)});
+        return false;
     };
+    switch (outcome) {
+        .persisted => {
+            pending_ptr.deinit(allocator);
+            return true;
+        },
+        .partial, .skipped => return false,
+    }
 }
 
 /// Release older RAM ring checkpoints whose files the SSD tier already holds.
@@ -916,8 +963,10 @@ fn writeThroughHybridImpl(
     s: mlx.mlx_stream,
 ) void {
     if (live_ssm.len > 0 and cps.len == 0 and restored == null) return;
+    // LIFO: drop lent views and settle checkpoints first, then return chunk/checkpoint scratch to Metal.
+    defer if (mlx.engine.isStream(s)) mlx.engine.trim();
     const lent = cps.len > 0 and live_ssm.len > 0 and !checkpointHasQsaPooled(&cps[cps.len - 1]);
-    if (lent) prefix_arch.aux.handoffQsaHistoryToLatest(cps, live_ssm, s) catch |err| {
+    if (lent) prefix_arch.aux.lendQsaHistoryToLatest(cps, live_ssm, s) catch |err| {
         log.warn("  [disk-cache] prefill write-through: QSA history not lent: {s}\n", .{@errorName(err)});
     };
     defer if (lent) prefix_arch.aux.dropQsaHistory(&cps[cps.len - 1]);
@@ -971,6 +1020,7 @@ fn flushNewestEntryToDisk(
             log.warn("  [disk-cache] persist failed: {s}\n", .{@errorName(err)});
             return false;
         };
+        if (d.last_store_id) |sid| newest.disk_written_id = sid;
         return !done.nothingPending();
     }
     const complete = d.appendCommitWith(.{
@@ -989,6 +1039,7 @@ fn flushNewestEntryToDisk(
         log.warn("  [disk-cache] persist failed: {s}\n", .{@errorName(err)});
         return false;
     };
+    if (d.last_store_id) |sid| newest.disk_written_id = sid;
     return !complete.nothingPending();
 }
 
@@ -1015,6 +1066,13 @@ fn validateHooks(comptime HotPrefixCache: type) void {
         "ssd_idle_mem",
         "session_floor",
         "pending_disk",
+        "disk_only_written_id",
+        "disk_only_written_seq",
+        "lazy_disk_persist",
+        "lazy_deferred_commits",
+        "lazy_eviction_spills",
+        "lazy_flush_writes",
+        "deferred_evicts",
     };
     inline for (required_fields) |field| {
         if (!@hasField(HotPrefixCache, field)) {
@@ -1046,9 +1104,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         /// Does a commit record the live state for the SSD tier (`pending_disk`)? Wherever the flush
-        /// lands it whole: SSD-first, or a tier with the background writer.
+        /// lands it whole: SSD-first, or a tier with the background writer — except under lazy RAM
+        /// persistence, where RAM-retained entries stay dirty in RAM until eviction, idle, or shutdown.
         pub fn capturesLiveForDisk(self: *const HotPrefixCache) bool {
             const d = if (self.disk) |*dd| dd else return false;
+            if (self.lazyDiskPersist()) return false;
             return self.ssd_first or d.writer != null;
         }
 
@@ -1132,19 +1192,30 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             }
 
             const disk_len = diskTextLen(tokens.len, eff_vision_key, eff_media_start);
+            const lazy_disk = self.lazyDiskPersist();
+            // Split-tier archs (e.g. GLM-5) pass pre-sized `tier_rows.disk` that may exceed `tier_rows.ram`
+            // (or have `ram == null` when oversized for RAM): capture `pending_disk` so the longer SSD rows
+            // are never dropped when lazy mode skips normal eager capture.
+            const split_disk_exceeds_ram = lazy_disk and disk_rows != null and
+                (new_rows == null or disk_rows.?.len() > new_rows.?.len());
             var record_taken = false;
-            if (capturesLiveForDisk(self) and disk_len > 0) {
+            var oversized_pending = false;
+            if ((capturesLiveForDisk(self) or split_disk_exceeds_ram) and disk_len > 0) {
                 const rows: ?*const prefix_arch.Rows = if (disk_rows) |*r| r else if (new_rows) |*r| r else null;
                 capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, ssm_cps, dflash, mtp, new_rings, rows);
                 record_taken = self.pending_disk != null;
                 if (record_taken) self.disk_dirty = true;
+                if (split_disk_exceeds_ram and record_taken) oversized_pending = true;
             }
             errdefer if (self.pending_disk) |*p| {
                 p.deinit(self.allocator);
                 self.pending_disk = null;
+                self.disk_dirty = false;
             };
 
             if (!self.ram_enabled or (tier_rows.disk != null and new_rows == null)) {
+                self.disk_only_written_id = null;
+                self.disk_only_written_seq = 0;
                 if (ssm_cps) |cps| {
                     for (cps) |*cp| cp.deinit(self.allocator);
                     self.allocator.free(cps);
@@ -1184,6 +1255,16 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var eff_tokens = tokens;
             var eff_cps = ssm_cps;
             if (self.max_kv_bytes > 0 and new_bytes > self.max_kv_bytes) {
+                // Capture full untrimmed prefix before trimming/declining; do NOT gate on `pending_disk == null`,
+                // so consecutive oversized commits (e.g. two cancels culled in one pass) flush the prior record first.
+                if (lazy_disk and !oversized_pending and disk_len >= kv_disk_cache.MIN_PERSIST_TOKENS) {
+                    const rows_opt: ?*const prefix_arch.Rows = if (disk_rows) |*r| r else if (new_rows) |*r| r else null;
+                    capturePendingDisk(self, source_cache, tokens, disk_len, has_tools, eff_vision_key, eff_media_start, media_chain, restored, prompt_len, eff_cps, dflash, mtp, new_rings, rows_opt);
+                    if (self.pending_disk != null) {
+                        self.disk_dirty = true;
+                        oversized_pending = true;
+                    }
+                }
                 var trimmed_ok = false;
                 var decline: TrimDecline = .no_restorable_prefix;
                 var decline_err: ?anyerror = null;
@@ -1205,7 +1286,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     const tl = tl_opt orelse break :trim_blk;
                     if (replace_idx) |idx| {
                         if (self.entries.items[idx].checkout == null and self.entries.items[idx].tokens.len >= tl) {
-                            spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
+                            self.disk_only_written_id = null;
+                            self.disk_only_written_seq = 0;
+                            if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
                             var discarded = new_snap;
                             discarded.deinit();
                             if (new_dflash) |*d| d.deinit();
@@ -1300,7 +1383,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     break;
                 }
                 if (!trimmed_ok) {
-                    spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
+                    self.disk_only_written_id = null;
+                    self.disk_only_written_seq = 0;
+                    if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
                     var discarded_snap = new_snap;
                     discarded_snap.deinit();
                     if (new_dflash) |*d| d.deinit();
@@ -1438,7 +1523,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                             snap.deinit();
                             if (new_dflash) |*d| d.deinit();
                             if (new_mtp) |*m3| m3.deinit();
-                            evict.evictAt(self, idx, "checkpoint trim failed");
+                            evict.evictAtNoSpill(self, idx, "checkpoint trim failed");
                             return err;
                         };
                         old_cap = 0;
@@ -1453,7 +1538,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         snap.deinit();
                         if (new_dflash) |*d| d.deinit();
                         if (new_mtp) |*m3| m3.deinit();
-                        evict.evictAt(self, idx, "checkpoint merge failed");
+                        evict.evictAtNoSpill(self, idx, "checkpoint merge failed");
                         return err;
                     };
                 };
@@ -1492,6 +1577,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.media_start = eff_media_start;
                 e.quant_config = quant_config;
                 e.end_note = end_note;
+                const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
+                const entry_dirty = lazy_disk and !oversized_pending and !ssd_already_covers and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
+                e.disk_dirty = entry_dirty;
+                e.disk_restored = restored orelse e.disk_restored;
+                e.disk_written_id = null;
                 e.kv_bytes = new_kv_bytes + merged_ssm_bytes + new_dflash_bytes + new_mtp_bytes + ring_bytes + new_rows_bytes;
                 if (e.rows) |*rows| rows.deinit();
                 e.rows = new_rows;
@@ -1506,7 +1596,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.mtp_bytes = new_mtp_bytes;
                 endCheckout(e);
                 const replaced_used = types.bumpCounter(&self.counter);
+                const replaced_id = e.id;
+                const replaced_gen = e.snapshot_gen;
                 e.last_used = replaced_used;
+                self.disk_only_written_id = null;
+                self.disk_only_written_seq = 0;
                 self.current_kv_bytes += e.kv_bytes;
                 if (self.max_kv_bytes > 0) {
                     while (self.current_kv_bytes > self.max_kv_bytes and self.entries.items.len > 1) {
@@ -1517,7 +1611,17 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         if (!evict.evictOneLruProgress(self, "byte budget", null)) break;
                     }
                 }
-                if (self.disk != null) self.disk_dirty = true;
+                if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
+                    if (findEntryBySnapshot(self.entries.items, replaced_id, replaced_gen) != null) {
+                        p.ram_entry_id = replaced_id;
+                        p.ram_snapshot_gen = replaced_gen;
+                    }
+                };
+                if (self.disk != null and !lazy_disk) {
+                    self.disk_dirty = true;
+                } else if (entry_dirty) {
+                    self.lazy_deferred_commits += 1;
+                }
                 types.logResident(self.current_kv_bytes, self.max_kv_bytes, self.entries.items.len, self.max_entries);
                 return .{ .ok = eff_tokens.len };
             }
@@ -1531,6 +1635,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 new_bytes -|= new_ssm_bytes -| kept_bytes;
                 new_ssm_bytes = kept_bytes;
             }
+            const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
+            const incoming_dirty = lazy_disk and !oversized_pending and !ssd_already_covers and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
+            const incoming_id = types.bumpCounter(&self.counter);
+            const incoming_gen = types.bumpCounter(&self.counter);
+            self.disk_only_written_id = null;
+            self.disk_only_written_seq = 0;
             const incoming: Entry = .{
                 .tokens = tokens_owned,
                 .has_tools = has_tools,
@@ -1538,10 +1648,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 .cache_key = cache_key,
                 .media_start = eff_media_start,
                 .snapshot = new_snap,
-                .id = types.bumpCounter(&self.counter),
-                .snapshot_gen = types.bumpCounter(&self.counter),
+                .id = incoming_id,
+                .snapshot_gen = incoming_gen,
                 .last_used = types.bumpCounter(&self.counter),
                 .quant_config = quant_config,
+                .disk_dirty = incoming_dirty,
+                .disk_restored = restored,
                 .end_note = end_note,
                 .kv_bytes = new_bytes,
                 .ssm_checkpoints = eff_cps,
@@ -1557,8 +1669,16 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             new_rings = null;
             new_rows = null;
             if (!try evict.retainNewEntry(self, incoming)) return .declined;
+            if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
+                p.ram_entry_id = incoming_id;
+                p.ram_snapshot_gen = incoming_gen;
+            };
             if (self.max_kv_bytes > 0) evict.shedCheckpointsToFit(self);
-            if (self.disk != null) self.disk_dirty = true;
+            if (self.disk != null and !lazy_disk) {
+                self.disk_dirty = true;
+            } else if (incoming_dirty) {
+                self.lazy_deferred_commits += 1;
+            }
             types.logResident(self.current_kv_bytes, self.max_kv_bytes, self.entries.items.len, self.max_entries);
             return .{ .ok = eff_tokens.len };
         }
@@ -1588,6 +1708,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const saved_cap = d.max_flush_bytes;
             d.max_flush_bytes = @max(saved_cap, kv_disk_cache.DECLINE_SPILL_FLUSH_FLOOR);
             defer d.max_flush_bytes = saved_cap;
+            d.last_store_id = null;
             const outcome = (if (rows) |r| r.persist(d, tokens, has_tools, media, cps, null, false, types.arraysStream(self.arrays_on)) else d.appendCommitWith(.{
                 .kv_entries = snap.entries,
                 .step = snap.step,
@@ -1602,6 +1723,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 log.warn("  [disk-cache] declined-candidate spill failed: {s}\n", .{@errorName(err)});
                 return;
             };
+            if (d.last_store_id) |disk_id| {
+                self.disk_only_written_id = disk_id;
+                self.disk_only_written_seq = types.bumpCounter(&self.counter);
+            }
             const note: []const u8 = switch (outcome) {
                 .persisted => "complete",
                 .partial => "byte-capped, continues on later commits",
@@ -1633,6 +1758,19 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (self.pending_disk != null) {
                 if (self.disk) |*d| flushPendingRecord(self, d, types.arraysStream(self.arrays_on));
             }
+            if (self.pending_disk) |*stale| {
+                // Previous flush skipped/failed: drop the superseded record so it never leaks, and mark
+                // its retained RAM entry dirty if eligible so SSD persistence stays retryable.
+                if (findEntryBySnapshot(self.entries.items, stale.ram_entry_id, stale.ram_snapshot_gen)) |e| {
+                    if (diskTextLen(e.tokens.len, e.vision_key, e.media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS) {
+                        e.disk_dirty = true;
+                    }
+                }
+                stale.deinit(self.allocator);
+                self.pending_disk = null;
+            }
+            self.disk_only_written_id = null;
+            self.disk_only_written_seq = 0;
             self.pending_disk = buildPendingDiskRecord(
                 self.allocator,
                 self.arrays_on,
@@ -1652,6 +1790,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 ring_cps,
                 rows,
             );
+            if (self.pending_disk) |*p| p.commit_seq = types.bumpCounter(&self.counter);
         }
 
         pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
@@ -1681,7 +1820,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             while (idle_bytes > self.ssd_idle_mem) {
                 const idx = oldestIdleIndex(self, keep_from, true) orelse break;
                 idle_bytes -|= self.entries.items[idx].kv_bytes;
-                evict.evictAt(self, idx, "SSD-first idle spill");
+                evict.evictAtNoSpill(self, idx, "SSD-first idle spill");
                 evicted += 1;
             }
             while (idle_bytes > self.ssd_idle_mem) {
@@ -1732,8 +1871,25 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         pub fn flushPendingRecord(self: *HotPrefixCache, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) void {
             var pending = self.pending_disk orelse return;
+            const ram_entry_id = pending.ram_entry_id;
+            const ram_snapshot_gen = pending.ram_snapshot_gen;
+            const commit_seq = pending.commit_seq;
             self.pending_disk = null;
-            flushPendingRecordImpl(self.allocator, &pending, d, s);
+            // Clear any prior entry's `last_store_id` before attempting persistence so a pre-commit
+            // error (e.g. OOM in `rows.persist` before `appendCommitWith`) never stamps a stale disk ID.
+            d.last_store_id = null;
+            if (!flushPendingRecordImpl(self.allocator, &pending, d, s)) {
+                self.pending_disk = pending;
+                self.disk_dirty = true;
+            }
+            if (d.last_store_id) |disk_id| {
+                if (findEntryBySnapshot(self.entries.items, ram_entry_id, ram_snapshot_gen)) |e| {
+                    e.disk_written_id = disk_id;
+                } else if (ram_entry_id == 0) {
+                    self.disk_only_written_id = disk_id;
+                    self.disk_only_written_seq = commit_seq;
+                }
+            }
         }
 
         pub fn releaseRingCpsToDisk(self: *HotPrefixCache) void {
@@ -1742,15 +1898,128 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             releaseRingCpsToDiskIn(self.allocator, self.entries.items, &self.current_kv_bytes, d);
         }
 
+        /// Time budget for flushing dirty lazy RAM entries during graceful server shutdown (10s).
+        /// Checked between entries so shutdown stays snappy even on slow storage, while flushing all
+        /// active sessions on NVMe (< 0.3s).
+        pub const SHUTDOWN_FLUSH_BUDGET_NS: u64 = 10 * std.time.ns_per_s;
+
         pub fn flushPendingDisk(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
             const s = self.arrays_on orelse caller_stream;
-            if (!self.disk_dirty) return;
-            self.disk_dirty = false;
+            if (self.deferred_evicts.items.len > 0) evict.flushDeferredEvicts(self, s);
+            if (!self.disk_dirty and self.pending_disk == null) return;
             const d = if (self.disk) |*dd| dd else return;
+            self.disk_dirty = false;
             defer releaseRingCpsToDisk(self);
             if (self.pending_disk != null) return flushPendingRecord(self, d, s);
+            if (self.lazyDiskPersist()) return;
             if (flushNewestEntryToDisk(self.allocator, self.arrays_on, self.entries.items, d, s)) {
                 self.disk_dirty = true;
+            }
+        }
+
+        /// Flush all dirty RAM-tier entries to the SSD tier (called on idle timeout, model unload, and
+        /// graceful server shutdown). Entries flush in ascending `last_used` order (oldest -> MRU) so
+        /// SSD LRU order matches RAM LRU order; on `"shutdown"`, `"unload"`, or `"evict"`, drains the
+        /// background writer so every staged file lands cleanly before teardown.
+        pub fn flushDirtyEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream, why: []const u8) void {
+            const s = self.arrays_on orelse caller_stream;
+            if (self.deferred_evicts.items.len > 0) evict.flushDeferredEvicts(self, s);
+            if (self.disk_dirty or self.pending_disk != null) {
+                flushPendingDisk(self, s);
+            }
+            const d = if (self.disk) |*dd| dd else return;
+            const is_shutdown = std.mem.eql(u8, why, "shutdown");
+            const is_unload = std.mem.eql(u8, why, "unload");
+            const is_evict = std.mem.eql(u8, why, "evict");
+            const drain = is_shutdown or is_unload or is_evict;
+            _ = d.harvestWriteFailures();
+            const errs_before = d.writeErrors();
+            var order_stack: [64]usize = undefined;
+            var order_heap: ?[]usize = null;
+            defer if (order_heap) |buf| self.allocator.free(buf);
+            const order_buf: []usize = if (self.entries.items.len <= order_stack.len)
+                order_stack[0..self.entries.items.len]
+            else blk: {
+                const buf = self.allocator.alloc(usize, self.entries.items.len) catch order_stack[0..order_stack.len];
+                if (buf.ptr != &order_stack) order_heap = buf;
+                break :blk buf;
+            };
+            const StagedFlush = struct { idx: usize, disk_id: ?u64, stored_id: ?u64 };
+            var staged_stack: [64]StagedFlush = undefined;
+            var staged_heap: ?[]StagedFlush = null;
+            defer if (staged_heap) |buf| self.allocator.free(buf);
+            const staged_buf: []StagedFlush = if (order_buf.len <= staged_stack.len)
+                staged_stack[0..order_buf.len]
+            else blk: {
+                const buf = self.allocator.alloc(StagedFlush, order_buf.len) catch staged_stack[0..staged_stack.len];
+                if (buf.ptr != &staged_stack) staged_heap = buf;
+                break :blk buf;
+            };
+            var n_staged: usize = 0;
+            const confirmEntry = struct {
+                fn check(
+                    hc: *HotPrefixCache,
+                    disk_tier: *kv_disk_cache.DiskTier,
+                    e: *Entry,
+                    disk_id: ?u64,
+                    stored_id: ?u64,
+                    base_errs: u64,
+                    count: *usize,
+                ) void {
+                    if (!entryDurableOnDisk(disk_tier, disk_id, base_errs)) return;
+                    e.disk_dirty = false;
+                    if (stored_id) |sid| e.disk_written_id = sid;
+                    count.* += 1;
+                    hc.lazy_flush_writes += 1;
+                }
+            }.check;
+            const n = prefix_policy.selectDirtyFlushOrder(Entry, self.entries.items, order_buf);
+            var flushed: usize = 0;
+            var skipped_budget: usize = 0;
+            const sw = io_util.Stopwatch.init(d.io);
+            for (order_buf[0..n], 0..) |idx, i| {
+                if (is_shutdown and (flushed + n_staged) > 0 and sw.read() >= SHUTDOWN_FLUSH_BUDGET_NS) {
+                    skipped_budget = n - i;
+                    break;
+                }
+                const e = &self.entries.items[idx];
+                switch (prefix_cache_evict.persistEntryToDisk(d, e, s, true)) {
+                    .persisted => {
+                        const stored_id = d.last_store_id;
+                        const disk_id = entryPersistedDiskId(d, e);
+                        if (stored_id) |sid| e.disk_written_id = sid;
+                        if (drain) {
+                            if (n_staged < staged_buf.len) {
+                                staged_buf[n_staged] = .{ .idx = idx, .disk_id = disk_id, .stored_id = stored_id };
+                                n_staged += 1;
+                            } else {
+                                d.drainWriter();
+                                _ = d.harvestWriteFailures();
+                                confirmEntry(self, d, e, disk_id, stored_id, errs_before, &flushed);
+                            }
+                        } else {
+                            _ = d.harvestWriteFailures();
+                            confirmEntry(self, d, e, disk_id, stored_id, errs_before, &flushed);
+                        }
+                    },
+                    .skipped, .failed => {},
+                }
+            }
+            if (drain) {
+                d.drainWriter();
+                _ = d.harvestWriteFailures();
+                for (staged_buf[0..n_staged]) |st| {
+                    confirmEntry(self, d, &self.entries.items[st.idx], st.disk_id, st.stored_id, errs_before, &flushed);
+                }
+            }
+            if (flushed > 0) releaseRingCpsToDisk(self);
+            if (flushed > 0 or skipped_budget > 0) {
+                const elapsed_ms = sw.read() / std.time.ns_per_ms;
+                if (skipped_budget > 0) {
+                    log.info("  [disk-cache] lazy flush ({s}): persisted {d} dirty RAM entries ({d} skipped at shutdown budget, {d} ms)\n", .{ why, flushed, skipped_budget, elapsed_ms });
+                } else {
+                    log.info("  [disk-cache] lazy flush ({s}): persisted {d} dirty RAM entries ({d} ms)\n", .{ why, flushed, elapsed_ms });
+                }
             }
         }
 

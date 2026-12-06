@@ -1,6 +1,7 @@
 //! Flash-Next (`qwen4_exp`) as the registry sees it: its one public face.
 const std = @import("std");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
@@ -23,9 +24,12 @@ pub const packs = struct { // slot:packs (S2h)
     pub const dflash_target = true;
     pub const product = "Qwen3.8-Flash-Next";
     pub const aliases = [_]@import("../arch/packs.zig").Alias{
-        .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-2bpw", .tier_gb = 48, .recommend_gb = 32, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", .tier_gb = 48, .recommend_gb = 32, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 250000 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
-        .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-4bpw", .tier_gb = 96, .recommend_gb = 96, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .tier_gb = 96, .recommend_gb = 96, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen4-35b-a3b", .tag = "2.25bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", .tier_gb = 24, .recommend_gb = 16, .serve_flags = "--memory-budget-gb 10 --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen4-35b-a3b", .tag = "3bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", .tier_gb = 24, .recommend_gb = 24, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen4-35b-a3b", .tag = "4bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 32, .recommend_gb = 32, .serve_flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
     };
 };
 /// A streamed Sushi EXL3 pack keeps its MTP head, whose resident tensors carry the canonical `language_model.mtp.` keys.
@@ -72,18 +76,24 @@ pub const kernels = struct {
 
 const config_file = @import("qwen4_config.zig");
 const arch_config = @import("../arch/config.zig");
-pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text" };
+pub const config_types = chat.config_types;
 pub const discovery_types = config_types;
-pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .mtp_head_marker = "\"language_model.mtp.fc_hidden.weight\"", .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096 };
+pub const config_facts: arch_config.Facts = .{ .interleave_chunk = 2048, .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .ssd_tables = &.{".ple.ple_embedding.ngram_embedding.shard_"}, .resident_bf16 = true, .mtp_head_markers = &.{ "\"language_model.mtp.fc_hidden.weight\"", "\"mtp.fc_hidden.weight\"" }, .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096 };
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.model", .head = .{ .layer = "language_model.mtp.layers.0" }, .streams_groups = true };
 pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
 pub const samplingDefaults = config_file.samplingDefaults;
 
-/// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`)
+/// Propagates load-stamped loop state (`active`, `depth`, `trained_passes`, `cd_omega`, `cd_ref`, etc.)
 /// from the loaded trunk's config back to the caller's `ModelConfig` for `/props`, `/v1/models`, and billing.
 pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     config.loop = loaded.loop;
+}
+
+/// Resident GPU weight bytes (loop adapter) and headroom-gated host PLE `NgramRowCache` bytes held beside the trunk.
+pub fn residentExtra(config: *const Config) u64 {
+    const loop_bytes: u64 = if (config.loop.billedActive()) config.loop.resident_bytes else 0;
+    return qwen4_exp.ngramRowCacheBytes(config) +| loop_bytes;
 }
 
 pub const media = @import("qwen4_media.zig"); // slot:media (S2f)
@@ -124,7 +134,6 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         xfm.arch_state.qwen4.deinit(allocator);
         xfm.deinitTrunk();
     }
-    if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
     if (xfm.config.loop.spec.isRequested()) {
         const qwen4_loop = @import("qwen4_loop.zig");
         const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
@@ -151,6 +160,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
             };
         }
     }
+    if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
     if (xfm.expert_stream) |eng| {
         try eng.awaitAsyncResidentLoad();
         try eng.awaitAsyncWarmCache();
@@ -193,27 +203,35 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", config.num_hidden_layers },                                                     .{ "hidden", config.hidden_size },
-        .{ "heads", config.num_attention_heads },                                                    .{ "vocab", config.vocab_size },
-        .{ "experts", config.num_experts },                                                          .{ "expert width", config.moe_intermediate_size },
-        .{ "indexer budget", config.indexer_budget },                                                .{ "expert layout", @backingInt(config.expert_layout) },
-        .{ "codebook", @backingInt(config.expert_quant_codebook) },                                  .{ "window", @backingInt(config.expert_quant_window) },
-        .{ "table", config.expert_quant_table orelse 0xff },                                         .{ "rate", config.expert_quant_rate.n },
-        .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },                              .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },
-        .{ "tile order", @backingInt(config.expert_tile_order) },                                    .{ "quant bits", config.quant_bits },
-        .{ "quant group", config.quant_group_size },                                                 .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
-        .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },     .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },
-        .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },            .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },
-        .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
+        .{ "layers", config.num_hidden_layers },                                              .{ "hidden", config.hidden_size },
+        .{ "heads", config.num_attention_heads },                                             .{ "vocab", config.vocab_size },
+        .{ "experts", config.num_experts },                                                   .{ "expert width", config.moe_intermediate_size },
+        .{ "indexer budget", config.indexer_budget },                                         .{ "indexer head dim", config.indexer_head_dim },
+        .{ "kda sigmoid gate", @intFromBool(config.kda_sigmoid_out_gate) },                   .{ "ple layer", @as(u32, @bitCast(config.ple_layer_idx)) },
+        .{ "expert layout", @backingInt(config.expert_layout) },                              .{ "codebook", @backingInt(config.expert_quant_codebook) },
+        .{ "window", @backingInt(config.expert_quant_window) },                               .{ "table", config.expert_quant_table orelse 0xff },
+        .{ "rate", config.expert_quant_rate.n },                                              .{ "rates lo", @truncate(config.expert_quant_rates orelse 0) },
+        .{ "rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },               .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "quant bits", config.quant_bits },                                                 .{ "quant group", config.quant_group_size },
+        .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff }, .{ "mtp codebook", if (config.mtp_expert_quant) |m| @backingInt(m.codebook) else 0xff },
+        .{ "mtp window", if (config.mtp_expert_quant) |m| @backingInt(m.window) else 0xff },  .{ "mtp table", if (config.mtp_expert_quant) |m| m.table orelse 0xff else 0xff },
+        .{ "mtp rate", if (config.mtp_expert_quant) |m| m.rate.n else 0 },                    .{ "mtp tile order", if (config.mtp_expert_quant) |m| @backingInt(m.tile_order) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
-    // The loop as the launch asked for it: the scope is read before `qwen4_loop_rt.loadForConfig` makes it active, and
-    // reads the same once it is, so a stock and a looped load of one pack never share a manifest or a warm marker.
+    // The loop as the launch asked for it + probed/loaded adapter identity: `stampLoopAvailability` stamps the
+    // manifest digest, `delta_rms_match`, `w_dtype`, and `core_start..core_end` before `beginPipelinesAsync`
+    // reads this scope, and `loadForConfig` stamps the exact same values once loaded, so in-place `<model>/loop/`
+    // adapter upgrades always invalidate cached pipeline manifests and warm markers.
     const lp = config.loop;
     if (lp.spec.isRequested() or lp.active) {
         d.addInt("loop active", 1);
         d.addInt("loop depth", lp.spec.depth orelse 0);
         d.addInt("loop cd omega", @as(u32, @bitCast(lp.spec.cd_omega)));
         d.addInt("loop cd ref", @backingInt(lp.spec.cd_ref));
+        d.addInt("loop digest", lp.digest);
+        d.addInt("loop delta rms match", @intFromBool(lp.delta_rms_match));
+        d.addInt("loop w dtype", lp.w_dtype_tag);
+        d.addInt("loop core start", lp.core_start);
+        d.addInt("loop core end", lp.core_end);
         if (lp.spec.dir) |ldir| d.add("loop dir", ldir);
     }
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
@@ -373,11 +391,18 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     return false;
 }
 
-/// A quantized pack drops experts by its usage list and its router can favour the cached ones; the BF16 checkpoint's
-/// fused banks are read whole.
+/// Calibrated softmax-logit router penalties for `--expert-cache-bias low|medium|high|max`.
+pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
+    .low = 0.20,
+    .medium = 0.50,
+    .high = 1.00,
+    .max = 2.00,
+};
+
+/// A quantized pack drops experts by its usage list; every streamed layout's router can favour the cached experts.
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     const bf16 = config.expert_layout == .bf16_fused or config.expert_layout == .bf16_individual;
-    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = !bf16 };
+    return .{ .drop_expert = !bf16, .stq_experts = !bf16, .cache_bias = true };
 }
 
 pub const memory_bill = struct {
@@ -456,6 +481,111 @@ test "qwen4 coolerPipelineScope keys a looped load apart from stock before the l
     try std.testing.expect(!std.mem.eql(u8, &trunkWarmMarker(keys[0], kv), &trunkWarmMarker(keys[1], kv)));
 }
 
+test "issue #483: qwen4 coolerPipelineScope invalidates across in-place loop adapter v3 vs v4 delta_rms_match swap" {
+    const t = std.testing;
+    const io = std.testing.io;
+    const a = t.allocator;
+    const qwen4_loop = @import("qwen4_loop.zig");
+    const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+    const load_settings = @import("../model_load/settings.zig");
+    try mlx.requireGpu();
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var model_cfg: Config = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 8,
+        .full_attention_interval = 4,
+        .hidden_size = 64,
+        .hc_count = 4,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 16,
+        .attn_output_gate = true,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 16,
+        .linear_value_head_dim = 16,
+        .num_experts = 8,
+        .shared_expert_intermediate_size = 64,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    @import("../cooler_side.zig").forTest(&model_cfg, true);
+    model_cfg.loop.spec = .{ .enabled = true, .depth = 2 };
+
+    const geom: qwen4_loop.Geometry = .{
+        .layers = model_cfg.num_hidden_layers,
+        .full_attention_interval = model_cfg.full_attention_interval,
+        .hidden_size = model_cfg.hidden_size,
+        .hc_count = model_cfg.hc_count,
+        .num_attention_heads = model_cfg.num_attention_heads,
+        .num_key_value_heads = model_cfg.num_key_value_heads,
+        .head_dim = model_cfg.head_dim,
+        .linear_num_key_heads = model_cfg.linear_num_key_heads,
+        .linear_num_value_heads = model_cfg.linear_num_value_heads,
+        .linear_key_head_dim = model_cfg.linear_key_head_dim,
+        .linear_value_head_dim = model_cfg.linear_value_head_dim,
+        .num_experts = model_cfg.num_experts,
+        .shared_expert_intermediate_size = model_cfg.shared_expert_intermediate_size,
+    };
+    var root_buf: [512]u8 = undefined;
+    const model_dir = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // 1. Baked `<model_dir>/loop/` v3 BF16 (`delta_rms_match = false`).
+    const v3_dir = try qwen4_loop.writeMinimalTestAdapter(a, io, tmp.dir, "loop", geom, .{
+        .num_passes = 2,
+        .core_start = 2,
+        .core_end = 6,
+        .wdt = .bfloat16,
+        .delta_rms_match = false,
+    });
+    defer a.free(v3_dir);
+    var cfg_v3 = model_cfg;
+    load_settings.stampLoopAvailability(io, &cfg_v3, model_dir);
+    const scope_v3_pre = coolerPipelineScope(&cfg_v3);
+    const rt_v3 = (try qwen4_loop_rt.loadForConfig(io, a, &cfg_v3, model_dir, s)).?;
+    defer {
+        rt_v3.deinit();
+        a.destroy(rt_v3);
+    }
+    const scope_v3_post = coolerPipelineScope(&cfg_v3);
+    try t.expectEqualSlices(u8, &scope_v3_pre, &scope_v3_post);
+
+    // 2. Swap `<model_dir>/loop/` in-place to v4 F16 (`delta_rms_match = true`, same `spec.dir == null` & `depth == 2`).
+    try tmp.dir.deleteTree(io, "loop");
+    const v4_dir = try qwen4_loop.writeMinimalTestAdapter(a, io, tmp.dir, "loop", geom, .{
+        .num_passes = 2,
+        .core_start = 2,
+        .core_end = 6,
+        .wdt = .float16,
+        .delta_rms_match = true,
+        .sushi_compat = true,
+    });
+    defer a.free(v4_dir);
+    var cfg_v4 = model_cfg;
+    load_settings.stampLoopAvailability(io, &cfg_v4, model_dir);
+    const scope_v4_pre = coolerPipelineScope(&cfg_v4);
+    const rt_v4 = (try qwen4_loop_rt.loadForConfig(io, a, &cfg_v4, model_dir, s)).?;
+    defer {
+        rt_v4.deinit();
+        a.destroy(rt_v4);
+    }
+    const scope_v4_post = coolerPipelineScope(&cfg_v4);
+    try t.expectEqualSlices(u8, &scope_v4_pre, &scope_v4_post);
+
+    try t.expect(rt_v3.digest != rt_v4.digest);
+    try t.expect(!std.mem.eql(u8, &scope_v3_post, &scope_v4_post));
+}
+
 test "qwen4 coolerPipelineScope hashes both 64-bit halves of expert_quant_rates" {
     var base: Config = .{ .model_type = "qwen4_exp", .num_hidden_layers = 4, .hidden_size = 256, .num_experts = 8 };
     base.expert_quant_rates = 3;
@@ -487,4 +617,91 @@ test "an unbound persistent group releases nothing, so a forward on another arch
     ctx.ssm_entries = &.{};
     try qwen4_ssm_group.ssmGroupReleaseCtx(&group, mlx.mlx_stream{ .ctx = null }, &ctx);
     try std.testing.expect(!group.live);
+}
+
+test "qwen4 residentExtra bills NgramRowCache host RAM and honors memory-budget-gb tiers" {
+    const engram_store = @import("../engram_store.zig");
+    const status_mod = @import("../status.zig");
+    const t = std.testing;
+    const io = t.io;
+    const gib: u64 = 1 << 30;
+
+    const saved_mem = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved_mem;
+    const saved_nc = engram_store.nocache_override;
+    defer engram_store.nocache_override = saved_nc;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const rows: usize = 64;
+    const dim: usize = 256;
+    const key0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const data_bytes = rows * dim * 2;
+    const header = try std.fmt.allocPrint(t.allocator, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ key0, rows, dim, data_bytes });
+    defer t.allocator.free(header);
+    const file_bytes = try t.allocator.alloc(u8, 8 + header.len + data_bytes);
+    defer t.allocator.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], header.len, .little);
+    @memcpy(file_bytes[8 .. 8 + header.len], header);
+    @memset(file_bytes[8 + header.len ..], 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard0.safetensors", .data = file_bytes });
+    const index = try std.fmt.allocPrint(t.allocator, "{{\"weight_map\":{{\"{s}\":\"shard0.safetensors\"}}}}", .{key0});
+    defer t.allocator.free(index);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    status_mod.total_mem_override = 128 * gib;
+    engram_store.nocache_override = true;
+    var tbl = try qwen4_exp.NgramTable.openBf16(t.allocator, dir);
+    defer tbl.close();
+    const rc = tbl.row_cache orelse return error.TestUnexpectedResult;
+    const alloc_bytes = engram_store.RowCache.bytesFor(rc.keys.len, rc.wl, rc.sl);
+
+    var cfg: Config = .{ .model_type = "qwen4_exp", .hidden_size = 2048, .num_hidden_layers = 4, .ple_layer_idx = 1 };
+    const billed = residentExtra(&cfg);
+    try t.expect(alloc_bytes > 0);
+    try t.expect(billed >= alloc_bytes);
+
+    // Release 160-dim BF16 PLE geometry on 128 GiB vs 256 GiB and under --memory-budget-gb tiers.
+    engram_store.nocache_override = false;
+    var rel: Config = .{
+        .model_type = "qwen4_exp",
+        .hidden_size = 2560,
+        .ple_embed_dim = 2560,
+        .num_hidden_layers = 48,
+        .ple_layer_idx = 1,
+        .ngram_size = 3,
+        .heads_per_ngram = 8,
+        .ngram_vocab_base = 20_000_000,
+        .ngram_vocab_divisor = 128,
+    };
+    const want_1m = engram_store.RowCache.bytesFor(1 << 20, 320, 0);
+    const want_256k = engram_store.RowCache.bytesFor(256 << 10, 320, 0);
+
+    // 128 GiB: 102.4 GB BF16 PLE exceeds 64 GiB cap -> 1M RowCache (328.5 MiB).
+    status_mod.total_mem_override = 128 * gib;
+    try t.expectEqual(want_1m, residentExtra(&rel));
+
+    // 256 GiB: 102.4 GB fits under 128 GiB cap -> 0 B (unless NOCACHE=1).
+    status_mod.total_mem_override = 256 * gib;
+    try t.expectEqual(@as(u64, 0), residentExtra(&rel));
+    engram_store.nocache_override = true;
+    try t.expectEqual(want_1m, residentExtra(&rel));
+    engram_store.nocache_override = false;
+
+    // Explicit --memory-budget-gb (48 -> 256K rows, 24 -> 0 B) and model-settings fallback.
+    status_mod.total_mem_override = 128 * gib;
+    rel.expert_memory_budget_tenths = 480;
+    try t.expectEqual(want_256k, residentExtra(&rel));
+    rel.expert_memory_budget_tenths = 240;
+    try t.expectEqual(@as(u64, 0), residentExtra(&rel));
+    rel.expert_memory_budget_tenths = 0;
+    rel.overrides.memory_budget_tenths = 240;
+    try t.expectEqual(@as(u64, 0), residentExtra(&rel));
+
+    // qwen4_moe (ple_layer_idx = -1) bills 0 PLE RowCache bytes even with NOCACHE=1.
+    engram_store.nocache_override = true;
+    const moe: Config = .{ .model_type = "qwen4_moe", .hidden_size = 2048, .num_hidden_layers = 40, .ple_layer_idx = -1 };
+    try t.expectEqual(@as(u64, 0), residentExtra(&moe));
 }

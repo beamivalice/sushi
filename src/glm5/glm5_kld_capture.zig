@@ -457,7 +457,6 @@ const Ledger = struct {
         if (check.changed.load(.acquire)) return error.GlmLayerMajorWindowChanged;
     }
 
-
     // The imatrix sums of the first `n` committed windows are `imatrix-<n>.safetensors`. A batch writes its file before its
     // log lines, and the earlier file goes only after those lines are durable, so one file always matches the log.
     fn imatrixStatePath(self: *Ledger, buf: []u8, n: usize, tmp: bool) ![]const u8 {
@@ -480,8 +479,8 @@ const Ledger = struct {
         if (n == 0) return;
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         const path = try self.imatrixStatePath(&buf, n, false);
-    std.Io.Dir.cwd().access(io, path, .{}) catch return error.GlmLayerMajorImatrixStateMissing;
-    try c.loadState(path);
+        std.Io.Dir.cwd().access(io, path, .{}) catch return error.GlmLayerMajorImatrixStateMissing;
+        try c.loadState(path);
     }
 
     fn dropImatrixStatesExcept(self: *Ledger, io: std.Io, keep: usize) void {
@@ -495,7 +494,6 @@ const Ledger = struct {
             if (std.mem.startsWith(u8, entry.name, "imatrix-") and !std.mem.eql(u8, entry.name, keep_name)) dir.deleteFile(io, entry.name) catch {};
         }
     }
-
 
     /// How many of the first `windows` windows the imatrix counts.
     fn covered(b: Batch, windows: usize) usize {
@@ -685,7 +683,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     defer for (inputs[0..encoded]) |ids| a.free(ids);
     var max_tokens: usize = 0;
     for (prompts.items, inputs) |p, *ids| {
-        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try tok.encode(a, p.text);
+        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try tok.encodeRequest(a, p.text);
         encoded += 1;
         if (ids.len == 0) return error.EmptyPrompt;
         for (ids.*) |id| if (id >= cfg.vocab_size) return error.InvalidGlmPrompt;
@@ -1156,7 +1154,7 @@ fn imatrixEntry(a: std.mem.Allocator, bytes: []const u8, name: []const u8) ![]f3
     const entry = (parsed.value.object.get(name) orelse return error.ImatrixEntryMissing).object;
     try std.testing.expectEqualStrings("F32", entry.get("dtype").?.string);
     const range = entry.get("data_offsets").?.array.items;
-    const data = bytes[8 + header_len + @as(usize, @intCast(range[0].integer)) ..][0 .. @as(usize, @intCast(range[1].integer - range[0].integer))];
+    const data = bytes[8 + header_len + @as(usize, @intCast(range[0].integer)) ..][0..@as(usize, @intCast(range[1].integer - range[0].integer))];
     const out = try a.alloc(f32, data.len / 4);
     for (out, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, data[i * 4 ..][0..4], .little));
     return out;

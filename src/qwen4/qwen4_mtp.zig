@@ -304,6 +304,7 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
     trunk_mod.ssm_cache.ssmFreeFixed(&m.entry);
     ssmFreeQsaState(&m.entry);
     m.qsa_marks.deinit();
+    if (mlx.engine.isStream(self.s)) mlx.engine.trim();
     m.seq_offset = 0;
     m.pos_base = -1;
     if (self.arch_state.qwen4.plans != null) {
@@ -1215,6 +1216,8 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
         try model_weights.ownInPlace(rc.q.w);
         try model_weights.ownInPlace(rc.q.s);
         try model_weights.ownInPlace(rc.q.b);
+        mlx.engine.close();
+        mlx.engine.trim();
     }
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);

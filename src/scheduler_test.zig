@@ -1210,16 +1210,39 @@ test "decode share: the default is 0.25 and reaches /props" {
 
 test "decode share: the kill switch disables the effective share" {
     const saved_share = scheduler.prefill_decode_share;
+    const saved_explicit = scheduler.prefill_decode_share_explicit;
     const saved_interleave = swapPrefillInterleaveForTest(false);
     defer {
         scheduler.prefill_decode_share = saved_share;
+        scheduler.prefill_decode_share_explicit = saved_explicit;
         _ = swapPrefillInterleaveForTest(saved_interleave);
     }
     scheduler.prefill_decode_share = 0.5;
     try testing.expectEqual(@as(f32, 0), prefillDecodeShare());
+    try testing.expectEqual(@as(f32, 0), scheduler.prefillDecodeShareFor(7, 1));
     _ = swapPrefillInterleaveForTest(true);
     try testing.expectEqual(@as(f32, 0.5), prefillDecodeShare());
+    try testing.expectEqual(@as(f32, 0.5), scheduler.prefillDecodeShareFor(7, 1));
+    // Default (0.25, not explicit) scales with active decoding concurrency; explicit 0.25 stays pinned.
+    scheduler.prefill_decode_share = sched_policy.PREFILL_DECODE_SHARE_DEFAULT;
+    scheduler.prefill_decode_share_explicit = false;
+    try testing.expectEqual(@as(f32, 0.25), scheduler.prefillDecodeShareFor(2, 1));
+    try testing.expectApproxEqAbs(@as(f32, 0.50), scheduler.prefillDecodeShareFor(7, 1), 1e-6);
+    scheduler.prefill_decode_share_explicit = true;
+    try testing.expectEqual(@as(f32, 0.25), scheduler.prefillDecodeShareFor(7, 1));
     try testing.expectEqual(std.math.maxInt(u64), sched_policy.decodeShareBudgetNs(std.math.maxInt(u64), 0.9));
+}
+
+test "slot: fused_sample is one-shot consumed in decoding phase and cleared cleanly" {
+    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    try testing.expectEqual(@as(?i32, null), slot.takeFusedSample());
+    slot.setFusedSample(42);
+    try testing.expectEqual(@as(?i32, 42), slot.takeFusedSample());
+    // Second read returns null (one-shot handoff).
+    try testing.expectEqual(@as(?i32, null), slot.takeFusedSample());
+    slot.setFusedSample(99);
+    slot.setFusedSample(null);
+    try testing.expectEqual(@as(?i32, null), slot.takeFusedSample());
 }
 
 test "prefill pick: the loop runs the request with the fewest units left, one its client left before any, and counts each wait" {
@@ -5486,4 +5509,299 @@ test "R3S-11: live_unflushed idle park does not starve tiers_declined rearm chec
         testing.io.sleep(.fromMilliseconds(5), .awake) catch {};
     }
     try testing.expect(fired);
+}
+
+test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state and trims pool before drainSlots" {
+    try mlx.requireGpu();
+    const ta = testing.allocator;
+    const cooler_side = @import("cooler_side.zig");
+    const ledger_mod = @import("ledger.zig");
+    const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    mlx.engine.close();
+    mlx.engine.trim();
+    const baseline = mlx.engine.poolTotal();
+
+    var led: ledger_mod.Ledger = .{};
+    led.setBudget(1 << 30);
+    try led.reserve(.state, 16 << 20, null);
+
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 2,
+        .full_attention_interval = 2,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .spec1,
+    };
+    cooler_side.forTest(&cfg, true);
+    cfg.static_ledger = &led;
+
+    var reg = try ModelRegistry.init(ta, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const model = try reg.registerStub("cooler-release", "/stub", 1);
+    model.config = &cfg;
+    defer model.config = null;
+
+    var slot = Slot.initForTest(testing.io, ta, model);
+    var gen_xfm: trunk.Trunk = undefined;
+    gen_xfm.s = s;
+    gen_xfm.config = cfg;
+    gen_xfm.arch_state = .{};
+    defer {
+        slot.cache.deinit();
+        if (slot.ssm_entries) |entries| {
+            for (entries) |*e| {
+                trunk.ssmFreeSpecCapture(e);
+                trunk.ssm_cache.ssmFreeFixed(e);
+                if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+                if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+                qsa_state.ssmFreeQsaState(e);
+            }
+            ta.free(entries);
+        }
+        if (slot.vision_embeddings) |ve| _ = mlx.mlx_array_free(ve);
+        if (slot.legacy_gen) |*g| g.deinit(ta);
+    }
+    slot.cache.deinit();
+    slot.cache = try KVCache.initWithConfig(ta, 2, .affine(8));
+    slot.cache.entries[1].keys = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 64 }, .uint32, s);
+    slot.cache.entries[1].values = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 64 }, .uint32, s);
+    slot.cache.entries[1].keys_scales = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].keys_biases = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].values_scales = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].values_biases = try mlx_pages.inPlaceBuffer(&.{ 1, 2, 256, 4 }, .bfloat16, s);
+    slot.cache.entries[1].offset = 256;
+    slot.cache.entries[1].initialized = true;
+    slot.cache.step = 256;
+
+    const entries = try ta.alloc(trunk.SSMCacheEntry, 2);
+    for (entries) |*e| e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 };
+    slot.ssm_entries = entries;
+    try mlx.check(mlx.mlx_zeros(&entries[0].ssm_state, &.{ 1, 16, 128, 128 }, 4, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(entries[0].ssm_state));
+    entries[0].initialized = true;
+    const acc = qsa_state.qsaAccel(&entries[1]);
+    acc.pooled_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 512, 128 }, .bfloat16, s);
+    acc.score_buf = try mlx_pages.inPlaceBuffer(&.{ 1, 1, 128, 512 }, .float32, s);
+    try mlx.check(mlx.mlx_array_eval(acc.pooled_buf.array));
+    try mlx.check(mlx.mlx_array_eval(acc.score_buf.array));
+
+    var ve = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&ve, &.{ 1, 64, 128 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(ve));
+    slot.vision_embeddings = ve;
+
+    var last_h = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&last_h, &.{ 1, 1, 256 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(last_h));
+    var gen = Generator.initForTest(&gen_xfm, slot.ctx, &.{}, testing.io);
+    gen.max_tokens = 16;
+    gen.prompt_tokens = 1;
+    gen.completion_tokens = 3;
+    gen.last_hidden = last_h;
+    gen.has_last_hidden = true;
+    slot.legacy_gen = gen;
+
+    slot.ledger = .{ .reach = 16 << 20 };
+    slot.bindCtxForTest();
+    try testing.expect(slot.cache.residentBytes() > 0);
+    try testing.expect(mlx.engine.poolTotal() > baseline);
+
+    // Release request state WITHOUT calling `complete()` / `drainSlots()` / `Slot.deinit()`.
+    releaseRequestState(&slot, "slot release");
+    try testing.expectEqual(@as(u64, 0), led.of(.state));
+    try testing.expectEqual(@as(u64, 0), slot.cache.residentBytes());
+    try testing.expectEqual(@as(u64, 0), scheduler.slotStateBytes(&slot));
+    try testing.expect(slot.vision_embeddings == null);
+    try testing.expect(!slot.legacy_gen.?.has_last_hidden);
+    // Scalar metrics on Generator remain intact for post-release logging.
+    try testing.expectEqual(@as(usize, 3), slot.legacy_gen.?.completion_tokens);
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+    try testing.expectEqual(baseline, mlx.engine.poolTotal());
+}
+
+test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram RowCache" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const Env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const Fx = struct {
+        fn writeCheckpoint(
+            alloc: std.mem.Allocator,
+            io_ctx: std.Io,
+            dir_handle: std.Io.Dir,
+            cfg_text: []const u8,
+            n_experts: u32,
+        ) !void {
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "config.json", .data = cfg_text });
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
+
+            const trunk_bytes: u64 = 16 * (1 << 20);
+            const bank_bytes: u64 = @as(u64, n_experts) * 16 * 16 * 2;
+            var hdr: std.Io.Writer.Allocating = .init(alloc);
+            defer hdr.deinit();
+            var idx: std.Io.Writer.Allocating = .init(alloc);
+            defer idx.deinit();
+            var off: u64 = 0;
+            try hdr.writer.writeAll("{");
+            try idx.writer.writeAll("{\"weight_map\":{");
+            try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+            try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+            off += trunk_bytes;
+            for (1..42) |l| {
+                try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[{d},16,16],\"data_offsets\":[{d},{d}]}}", .{ l, n_experts, off, off + bank_bytes });
+                try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+                off += bank_bytes;
+                try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[{d},16,16],\"data_offsets\":[{d},{d}]}}", .{ l, n_experts, off, off + bank_bytes });
+                try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+                off += bank_bytes;
+            }
+            try hdr.writer.writeAll("}");
+            try idx.writer.writeAll("}}");
+            {
+                var f = try dir_handle.createFile(io_ctx, "model-00001-of-00001.safetensors", .{ .truncate = true });
+                defer f.close(io_ctx);
+                var len_buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &len_buf, hdr.written().len, .little);
+                try f.writePositionalAll(io_ctx, &len_buf, 0);
+                try f.writePositionalAll(io_ctx, hdr.written(), 8);
+                try f.setLength(io_ctx, 8 + hdr.written().len + off);
+            }
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+        }
+    };
+    const status_mod = @import("status.zig");
+    const mls = @import("model_load/streaming.zig");
+    const bills_machine = @import("bills_machine.zig");
+    const arch_admission = @import("arch/admission.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+
+    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, "src/hy4flash/fixtures/hy_v4_flash.json", a, .limited(1 << 20));
+    defer a.free(cfg_json);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try Fx.writeCheckpoint(a, io, tmp.dir, cfg_json, 512);
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const saved_mem = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved_mem;
+    status_mod.total_mem_override = 256 * gib;
+
+    // 1. False SsdBudgetBelowResident rejection: runtime accepts `min_tenths` (billing 0 RowCache bytes),
+    //    so Stage-1 must accept `min_tenths` too and reach the posted LoadRequest (`error.LoadFailed`).
+    var runtime_cfg = try model_parse.parseConfig(io, a, dir);
+    defer runtime_cfg.deinit(a);
+    var settle: bills_machine.SettleBudget = .{};
+    const solved = try mls.resolveStreamingBudgetPlan(io, a, .{
+        .profile = .serve,
+        .model_dir = dir,
+        .config = &runtime_cfg,
+        .budget = .{ .bytes = 32 * gib, .tenths = 320, .mode = .total_memory, .origin = .flag, .setting_ignored = false },
+        .mtp_flag = false,
+        .load_vision = false,
+        .settle_budget = &settle,
+    });
+    try testing.expectEqual(@as(u64, 0), arch_admission.residentExtra(&runtime_cfg));
+
+    const probe_floor = try streaming_budget.solveMemoryBudgetForPack(&solved.pack.?, 1 * gib, false, 0, false);
+    const min_tenths = probe_floor.too_small.min_tenths;
+    const min_bytes = streaming_budget.memoryBudgetTenthsToBytes(min_tenths);
+    try testing.expect(min_bytes < 48 * gib);
+
+    {
+        var reg = try ModelRegistry.init(a, io, null, 2, 0, null);
+        defer reg.deinit();
+        _ = try reg.registerStub("m", dir, 100);
+
+        var sch = coldLoadTestScheduler(reg);
+        defer sch.admin.deinit(a);
+        sch.memory_budget_tenths = min_tenths;
+        sch.mtp = false;
+
+        var fail_load = FailNextLoad{ .sch = &sch, .err = error.LoadFailed };
+        const th = try std.Thread.spawn(.{}, FailNextLoad.run, .{&fail_load});
+        const res = sch.ensureLoaded("m", null);
+        fail_load.end();
+        th.join();
+        try testing.expectError(error.LoadFailed, res);
+    }
+
+    // 2. Reverse under-billing: model-settings `memory_budget_gb=32` overridden by CLI `--memory-budget-gb 192`
+    //    on a fixture whose full 32-expert bank fits under 192 GiB must bill the 192 GiB RowCache (+3,208 MiB)
+    //    in Stage-1 and refuse `max_resident_mem = need_without_cache` with `error.NotEnoughMemory`.
+    {
+        var tmp2 = testing.tmpDir(.{ .iterate = true });
+        defer tmp2.cleanup();
+        const cfg_32 = try std.mem.replaceOwned(u8, a, cfg_json, "\"n_routed_experts\": 512", "\"n_routed_experts\": 32");
+        defer a.free(cfg_32);
+        try Fx.writeCheckpoint(a, io, tmp2.dir, cfg_32, 32);
+
+        var pbuf2: [std.fs.max_path_bytes]u8 = undefined;
+        const dir2 = pbuf2[0..try tmp2.dir.realPath(io, &pbuf2)];
+
+        const saved_home = if (std.c.getenv("HOME")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_home) |v| {
+            _ = Env.setenv("HOME", v, 1);
+            a.free(v);
+        } else {
+            _ = Env.unsetenv("HOME");
+        };
+        var dir_z: [std.fs.max_path_bytes]u8 = undefined;
+        @memcpy(dir_z[0..dir2.len], dir2);
+        dir_z[dir2.len] = 0;
+        try testing.expectEqual(@as(c_int, 0), Env.setenv("HOME", dir_z[0..dir2.len :0], 1));
+        try tmp2.dir.createDir(io, ".sushi", .default_dir);
+        const ms_json = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"memory_budget_gb\":32}}}}", .{dir2});
+        defer a.free(ms_json);
+        try tmp2.dir.writeFile(io, .{ .sub_path = ".sushi/model-settings.json", .data = ms_json });
+
+        var cfg_no_cache = try model_parse.parseConfig(io, a, dir2);
+        defer cfg_no_cache.deinit(a);
+        cfg_no_cache.overrides.memory_budget_tenths = 320;
+        const geom = try mls.computeStreamingGeometryForDir(io, a, dir2, &cfg_no_cache);
+        const pack_no_cache = streaming_budget.packFromGeometry(&geom, &cfg_no_cache, 0);
+        const need_without_cache = (try streaming_budget.solveMemoryBudgetForPack(&pack_no_cache, 192 * gib, false, 0, false)).fits.breakdown.total_need_bytes;
+
+        var cfg_with_cache = try model_parse.parseConfig(io, a, dir2);
+        defer cfg_with_cache.deinit(a);
+        cfg_with_cache.overrides.memory_budget_tenths = 320;
+        cfg_with_cache.expert_memory_budget_tenths = 1920;
+        const pack_with_cache = streaming_budget.packFromGeometry(&geom, &cfg_with_cache, 0);
+        const need_with_cache = (try streaming_budget.solveMemoryBudgetForPack(&pack_with_cache, 192 * gib, false, 0, false)).fits.breakdown.total_need_bytes;
+        try testing.expectEqual(need_without_cache + arch_admission.residentExtra(&cfg_with_cache), need_with_cache);
+        try testing.expect(need_with_cache > need_without_cache + 3000 * mib);
+
+        var reg2 = try ModelRegistry.init(a, io, null, 2, need_without_cache, null);
+        defer reg2.deinit();
+        _ = try reg2.registerStub("m", dir2, 100);
+
+        var sch2 = coldLoadTestScheduler(reg2);
+        defer sch2.admin.deinit(a);
+        sch2.memory_budget_tenths = 1920;
+        sch2.mtp = false;
+
+        var fail_load2 = FailNextLoad{ .sch = &sch2, .err = error.LoadFailed };
+        const th2 = try std.Thread.spawn(.{}, FailNextLoad.run, .{&fail_load2});
+        const res2 = sch2.ensureLoaded("m", null);
+        fail_load2.end();
+        th2.join();
+        try testing.expectError(error.NotEnoughMemory, res2);
+    }
 }

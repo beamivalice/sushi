@@ -64,9 +64,14 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.loop_depth = o.loop_depth;
     config.overrides.loop_cd_omega = o.loop_cd_omega;
     config.overrides.loop_cd_ref = o.loop_cd_ref;
+    config.overrides.loop_exit_cos = o.loop_exit_cos;
     settings_resolve.resolveConcurrency(config);
     settings_resolve.resolvePrefixCache(config);
     settings_resolve.resolveLoop(config, arch_flags.supportsLoop(config));
+    if (!arch_flags.supportsLoopExit(config)) {
+        config.loop.spec.exit_cos = loop_spec.default_exit_cos;
+        config.loop.spec.exit_cos_given = false;
+    }
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
     if (streaming_budget_mod.resolveBudget(0, 0, config.overrides.memory_budget_tenths, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored) {
         if (config.overrides.memory_budget_tenths > 0)
@@ -140,6 +145,7 @@ pub fn launchRefusal(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuantCo
 
 /// `launchRefusal` of a load for `use`.
 pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuantConfig, ctx_flag: u32, mtp_head_kv_quant: bool, use: LoadUse) ?LaunchRefusal {
+    _ = use;
     if (model_mod.archGateLine(buf, config)) |line| return .{ .err = error.ArchitectureUnsupported, .line = line };
     const launch_kv = KvCacheChoice.resolve(kv_quant, config.overrides.kv_quant);
     if (arch_flags.kvQuantRequestRefusal(config, launch_kv.config)) |why| {
@@ -163,17 +169,34 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     }
     if (contextWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     if (contextKvTokensRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveKvTokens, .line = line };
-    if (use == .serves) if (bills_ledger.ledgerWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     return null;
 }
 
-/// Stamps `config.loop.baked_available` by probing `<model_dir>/loop/` ONLY when `arch_flags.supportsLoop(config)` is true.
-/// Non-loop architectures never touch the filesystem.
+/// Stamps `config.loop.baked_available` and, when a loop adapter is requested, probes its manifest and
+/// header-only resident weight estimate (`arch_flags.probeLoop`) ONLY when `arch_flags.supportsLoop(config)`
+/// is true (loop-capable architecture running on Sushi Cooler). Non-loop arches and legacy MLX packs never
+/// touch the filesystem.
 pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
-    config.loop.baked_available = if (arch_flags.supportsLoop(config))
+    const supported = arch_flags.supportsLoop(config);
+    config.loop.baked_available = if (supported)
         loop_spec.hasBakedAdapter(io, model_dir)
     else
         false;
+    if (!config.loop.active) {
+        config.loop.planned_active = false;
+        config.loop.probed = false;
+        config.loop.depth = 1;
+        config.loop.trained_passes = 1;
+        config.loop.core_start = 0;
+        config.loop.core_end = 0;
+        config.loop.resident_bytes = 0;
+        config.loop.digest = 0;
+        config.loop.folded_rate_n = 0;
+        config.loop.delta_rms_match = false;
+        config.loop.w_dtype_tag = 0;
+        config.loop.exit_cos = loop_spec.default_exit_cos;
+        arch_flags.probeLoop(io, config, model_dir, supported and config.loop.spec.isRequested());
+    }
 }
 
 /// The load lines for each setting and flag the model takes no effect from.
@@ -597,6 +620,20 @@ test "a saved ctx_size above the window the loaded config has is refused by name
     c.overrides.yarn_factor = 2;
     try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 524288-token window this model has with yarn_factor 2; lower ctx_size or yarn_factor", contextWindowRefusal(&buf, &c, 0).?);
 
+    c.rope_yarn = false;
+    c.yarn_factor = 1;
+    c.yarn_orig_max_pos = 0;
+    c.max_position_embeddings = 262144;
+    c.overrides.yarn_factor = 1;
+    try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size or raise yarn_factor", contextWindowRefusal(&buf, &c, 0).?);
+    c.overrides.ctx = 262144;
+    try testing.expect(contextWindowRefusal(&buf, &c, 0) == null);
+
+    c.rope_yarn = true;
+    c.yarn_factor = 2;
+    c.yarn_orig_max_pos = 262144;
+    c.max_position_embeddings = 524288;
+    c.overrides.yarn_factor = 2;
     c.overrides.ctx = 524288;
     try testing.expect(contextWindowRefusal(&buf, &c, 0) == null);
     c.overrides.ctx = 0;
@@ -682,7 +719,7 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     const scope = @import("sushi_exl3").device.forceMatrix(false);
     defer scope.end();
     try testing.expect(!arch_config.exclusiveDecode(&joins));
-    try testing.expectEqual(@as(u32, 8), arch_flags.settingsFit(&joins).max_concurrent_cap);
+    try testing.expectEqual(@as(u32, 16), arch_flags.settingsFit(&joins).max_concurrent_cap);
     // No setting: the default is one request, joined rows or not.
     applyModelSettings(&joins, .{});
     try testing.expectEqual(@as(u32, 1), joins.max_concurrent);
@@ -692,14 +729,14 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
     applyModelSettings(&off, .{});
     try testing.expectEqual(@as(u32, 1), off.max_concurrent);
-    server_state.setMaxConcurrentFile(16);
+    server_state.setMaxConcurrentFile(24);
     applyModelSettings(&joins, .{});
-    try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
+    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
     server_state.setMaxConcurrentFile(null);
     applyModelSettings(&joins, .{ .max_concurrent = 4 });
     try testing.expectEqual(@as(u32, 4), joins.max_concurrent);
-    applyModelSettings(&joins, .{ .max_concurrent = 12 });
-    try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
+    applyModelSettings(&joins, .{ .max_concurrent = 20 });
+    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
 }
 
 test "model settings: max_concurrent is the launch flag, else the model key, else the saved server key, else 1; a value is held to the batch width, and a never-batching arch is fixed at 1" {
@@ -805,47 +842,51 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
         const kv = launchRefusal(&buf, &hy, null, 16384, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
     }
-    // With serve_defaults.context < ctx <= max_kv_tokens < contextWindow, ledgerWindowRefusal reports contextWindow
-    // (not contextCap clamped to max_kv_tokens), and a direct max_kv_tokens without serve_defaults.context does not
-    // falsely fire ledgerWindowRefusal.
+    // With serve_defaults.context < ctx <= max_kv_tokens < contextWindow, explicit --ctx-size / ctx_size
+    // within max_kv_tokens and contextWindow is admitted on Sushi Cooler; values above max_kv_tokens still
+    // refuse with ContextSizeAboveKvTokens, and values above contextWindow refuse with ContextSizeAboveWindow.
     if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
         var cl = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
         cl.cooler.for_test = true;
-        cl.max_kv_tokens = 4096;
-        try testing.expect(bills_ledger.ledgerWindowRefusal(&buf, &cl, 16384) == null);
-
         cl.serve_defaults.context = 200_000;
         applyModelSettings(&cl, .{ .max_kv_tokens = 220_000 });
         const above_kv = launchRefusal(&buf, &cl, null, 250_000, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.ContextSizeAboveKvTokens, above_kv.err);
-        const between = launchRefusal(&buf, &cl, null, 210_000, false) orelse return error.TestExpectedRefusal;
-        try testing.expectEqual(error.ContextSizeAboveWindow, between.err);
-        try testing.expectEqualStrings("--ctx-size 210000 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower --ctx-size to 200000 or less", between.line);
+        try testing.expect(launchRefusal(&buf, &cl, null, 210_000, false) == null);
     }
 }
 
-test "a fixed context past what the ledger serves is refused before the load reads a weight, naming that context, and a load off the ledger takes it" {
-    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+test "a fixed context between serve_defaults.context and the model window is admitted on Sushi Cooler, while contexts past the window are refused" {
+    if (@import("../arch/registry.zig").ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var buf: [384]u8 = undefined;
-    var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
-    c.serve_defaults.context = 200_000;
+    var c = ModelConfig{
+        .model_type = "deepseek_v41",
+        .max_position_embeddings = 1_048_576,
+        .serve_defaults = arch_config.releaseServeDefaults("dsv41"),
+    };
     c.cooler.for_test = true;
     try testing.expect(bills_ledger.ledgerArch(&c));
-    // Inside the model's window, past its default context: after a whole load the ledger's seal blamed memory for it.
-    const r = launchRefusal(&buf, &c, null, 262_144, false) orelse return error.TestExpectedRefusal;
-    try testing.expectEqual(error.ContextSizeAboveWindow, r.err);
-    try testing.expectEqualStrings("--ctx-size 262144 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower --ctx-size to 200000 or less", r.line);
-    c.overrides.ctx = 250_000;
-    try testing.expectEqualStrings("[model-settings] ctx_size 250000 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower ctx_size to 200000 or less", (launchRefusal(&buf, &c, null, 0, false) orelse return error.TestExpectedRefusal).line);
-    c.overrides.ctx = 0;
-    try testing.expect(launchRefusal(&buf, &c, null, 200_000, false) == null);
+    try testing.expectEqual(@as(u32, 1_000_000), c.defaultContext());
+    try testing.expectEqual(@as(u32, 1_048_576), c.contextWindow());
+
+    // Explicit --ctx-size or model-settings ctx_size between serve_defaults.context (1M) and window (1,048,576) is admitted.
+    try testing.expect(launchRefusal(&buf, &c, null, 1_048_576, false) == null);
+    try testing.expect(launchRefusal(&buf, &c, null, 1_024_000, false) == null);
+    c.overrides.ctx = 1_048_576;
     try testing.expect(launchRefusal(&buf, &c, null, 0, false) == null);
-    // A load that serves no request (`sushi kld`) is on no ledger: its context is held to the window alone.
-    try testing.expect(launchRefusalFor(&buf, &c, null, 262_144, false, .offline) == null);
-    try testing.expectEqual(error.ContextSizeAboveWindow, (launchRefusalFor(&buf, &c, null, 2_000_000, false, .offline) orelse return error.TestExpectedRefusal).err);
-    // The same model kept on MLX has no ledger: the window alone bounds its context.
-    c.cooler.for_test = false;
-    try testing.expect(launchRefusal(&buf, &c, null, 262_144, false) == null);
+    c.overrides.ctx = 0;
+    try testing.expect(launchRefusal(&buf, &c, null, 1_000_000, false) == null);
+    try testing.expect(launchRefusal(&buf, &c, null, 0, false) == null);
+
+    // Above max_position_embeddings is still refused cleanly (both serving and offline).
+    const over = launchRefusal(&buf, &c, null, 1_048_577, false) orelse return error.TestExpectedRefusal;
+    try testing.expectEqual(error.ContextSizeAboveWindow, over.err);
+    c.overrides.ctx = 1_048_577;
+    const over_setting = launchRefusal(&buf, &c, null, 0, false) orelse return error.TestExpectedRefusal;
+    try testing.expectEqual(error.ContextSizeAboveWindow, over_setting.err);
+    c.overrides.ctx = 0;
+    try testing.expect(launchRefusalFor(&buf, &c, null, 1_048_576, false, .offline) == null);
+    try testing.expectEqual(error.ContextSizeAboveWindow, (launchRefusalFor(&buf, &c, null, 1_048_577, false, .offline) orelse return error.TestExpectedRefusal).err);
 }
 
 test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-counting, and formats them" {
@@ -989,5 +1030,60 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         try testing.expectEqual(model_mod.LoopConfig.Source.flag, ds.loop.source);
         var buf: [384]u8 = undefined;
         try testing.expect(launchRefusal(&buf, &ds, null, 0, false) == null);
+    }
+
+    // Qwen3.8-Flash-Next: Cooler-only (STQ packs and BF16 checkpoints support loop; affine-EXL3 packs and MLX opt-outs do not).
+    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        var qtmp = testing.tmpDir(.{});
+        defer qtmp.cleanup();
+        try qtmp.dir.createDirPath(io, "loop");
+        try qtmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var qroot_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const qroot = qroot_buf[0..try qtmp.dir.realPath(io, &qroot_buf)];
+
+        // Affine-EXL3 pack (`codebook: .mcg`) runs on legacy MLX: never probes `loop/`, ignores saved `loop: true`, refuses `--loop`.
+        var affine_exl3 = ModelConfig{
+            .model_type = "qwen4_exp",
+            .quant_bits = 8,
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .mcg,
+        };
+        try testing.expect(!arch_flags.supportsLoop(&affine_exl3));
+        stampLoopAvailability(io, &affine_exl3, qroot);
+        try testing.expect(!affine_exl3.loop.baked_available);
+
+        server_state.loop_flag = .{};
+        applyModelSettings(&affine_exl3, .{ .loop = true, .loop_depth = 2 });
+        try testing.expect(!affine_exl3.loop.spec.isRequested());
+        const ignored = arch_flags.settingsLoopIgnoredLine(&affine_exl3) orelse return error.TestExpectedIgnoredLine;
+        try testing.expect(std.mem.indexOf(u8, ignored, "Sushi Cooler") != null);
+
+        server_state.loop_flag = .{ .enabled = true, .loop_flag_given = true };
+        var buf: [384]u8 = undefined;
+        const ref = launchRefusal(&buf, &affine_exl3, null, 0, false) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.LaunchFlagUnsupported, ref.err);
+        try testing.expect(std.mem.indexOf(u8, ref.line, "Sushi Cooler") != null);
+
+        // STQ pack supports Cooler + loop when Cooler is on, and disables loop when opted out via `qwen_cooler: false`.
+        server_state.loop_flag = .{};
+        var stq = ModelConfig{
+            .model_type = "qwen4_exp",
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .spec1,
+            .cooler = .{ .for_test = true },
+        };
+        try testing.expect(arch_flags.supportsLoop(&stq));
+        stampLoopAvailability(io, &stq, qroot);
+        try testing.expect(stq.loop.baked_available);
+        applyModelSettings(&stq, .{ .loop = true, .loop_depth = 2 });
+        try testing.expect(stq.loop.spec.isRequested());
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) == null);
+
+        applyModelSettings(&stq, .{ .qwen_cooler = false, .loop = true, .loop_depth = 2 });
+        try testing.expect(!arch_flags.supportsLoop(&stq));
+        try testing.expect(!stq.loop.spec.isRequested());
+        stampLoopAvailability(io, &stq, qroot);
+        try testing.expect(!stq.loop.baked_available);
+        try testing.expect(arch_flags.settingsLoopIgnoredLine(&stq) != null);
     }
 }

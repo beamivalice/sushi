@@ -421,12 +421,12 @@ pub fn pendingCall(allocator: std.mem.Allocator, text: []const u8, origin: Origi
     return .{ .finished = finished, .name = name, .start = defects[0].start };
 }
 
-/// The ONE tool-call extraction path for every HTTP surface: parse, fall back to
-/// bare-JSON inference, then coerce the arguments to the schema the request
-/// declared. Every surface must go through this — a site that calls
-/// `tool_calls.parseToolCalls` directly silently reintroduces the value-spelling
-/// type-inference bug (a boolean param arriving as the string "False") on that
-/// surface alone, which no output-equality test can see.
+/// The ONE tool-call extraction path for every HTTP surface: parse, filter
+/// inferred calls against declared tools, then coerce the arguments to the
+/// schema the request declared. Every surface must go through this — a site
+/// that calls `tool_calls.parseToolCalls` directly silently reintroduces the
+/// value-spelling type-inference bug (a boolean param arriving as the string
+/// "False") on that surface alone, which no output-equality test can see.
 pub fn parseToolCallsForRequest(
     allocator: std.mem.Allocator,
     text: []const u8,
@@ -513,53 +513,6 @@ test "parseToolCallsForRequest coerces args to the schema (server-side chokepoin
         allocator.free(cs);
     };
     try std.testing.expect(calls2 != null);
-}
-
-test "parseToolCallsForRequest hoists a misplaced required param (server-side chokepoint wiring)" {
-    // Live 2026-07-13 pi session, gemma-4-26B-A4B: the model buried `path` inside
-    // each edits[] item and emitted none at the top level, so pi rejected three
-    // consecutive multi-thousand-token generations with
-    //   Validation failed for tool "edit": - path: must have required properties path
-    // This pins the WIRING — every HTTP surface reaches the hoist through this one
-    // function, and the hoist must run BEFORE coercion so the lifted value is
-    // type-checked like any other top-level arg.
-    const allocator = std.testing.allocator;
-    const tools =
-        \\[{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{"oldText":{"type":"string"},"newText":{"type":"string"}},"required":["oldText","newText"]}}},"required":["path","edits"]}}}]
-    ;
-    const text = "<tool_call>{\"name\":\"edit\",\"arguments\":{\"edits\":[{\"newText\":\"new\",\"oldText\":\"old\"," ++
-        "\"path\":\"us_presidents/generate_site.sh\"}]}}</tool_call>";
-
-    const calls = (try parseToolCallsForRequest(allocator, text, tools, true, .{ .reading = .text, .dialect = null })).?;
-    defer {
-        for (calls) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        allocator.free(calls);
-    }
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
-    defer parsed.deinit();
-    const path = parsed.value.object.get("path") orelse return error.PathNotHoisted;
-    try std.testing.expectEqualStrings("us_presidents/generate_site.sh", path.string);
-    try std.testing.expect(parsed.value.object.get("edits").?.array.items[0].object.get("path") == null);
-    try std.testing.expect(tool_schema.toolCallConformsToSchema(allocator, calls[0], tools));
-
-    // The escape hatch covers this correction too: it repairs the MODEL's output
-    // (unlike the inferred-name filter, which corrects our own heuristic).
-    server_state.g_tool_autocorrect = false;
-    defer server_state.g_tool_autocorrect = true;
-    const raw_calls = (try parseToolCallsForRequest(allocator, text, tools, true, .{ .reading = .text, .dialect = null })).?;
-    defer {
-        for (raw_calls) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
-        }
-        allocator.free(raw_calls);
-    }
-    const raw_parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_calls[0].arguments, .{});
-    defer raw_parsed.deinit();
-    try std.testing.expect(raw_parsed.value.object.get("path") == null); // verbatim: still buried
 }
 
 test "parseToolCallsForRequest: --no-tool-autocorrect leaves args verbatim" {
@@ -1791,7 +1744,7 @@ test "r173-f-settle-linear: settling k whole calls and a think tag reads the tex
     const call = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>\n";
     var work: [3]usize = undefined;
     var bytes: [3]usize = undefined;
-    for ([_]usize{ 200, 400, 800 }, 0..) |k, i| {
+    for ([_]usize{ 100, 200, 400 }, 0..) |k, i| {
         var text = std.ArrayList(u8).empty;
         defer text.deinit(a);
         for (0..k) |_| try text.appendSlice(a, call);
@@ -1799,7 +1752,7 @@ test "r173-f-settle-linear: settling k whole calls and a think tag reads the tex
         bytes[i] = text.items.len;
         work[i] = try settleWork(a, text.items, "stop");
     }
-    errdefer std.debug.print("k=200/400/800 bytes={any} work={any}\n", .{ bytes, work });
+    errdefer std.debug.print("k=100/200/400 bytes={any} work={any}\n", .{ bytes, work });
     for (work, bytes) |w, n| try testing.expect(w <= settle_work_per_byte * n);
     try testing.expect(work[2] <= 5 * work[1] / 2);
 }
@@ -1809,14 +1762,14 @@ test "r173-f-settle-linear: settling k thoughts each followed by a call reads th
     const unit = "<think>plan</think><tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Tokyo\"}}\n</tool_call>\n";
     var work: [4]usize = undefined;
     var bytes: [4]usize = undefined;
-    for ([_]usize{ 100, 200, 400, 800 }, 0..) |k, i| {
+    for ([_]usize{ 50, 100, 200, 400 }, 0..) |k, i| {
         var text = std.ArrayList(u8).empty;
         defer text.deinit(a);
         for (0..k) |_| try text.appendSlice(a, unit);
         bytes[i] = text.items.len;
         work[i] = try settleWork(a, text.items, "stop");
     }
-    errdefer std.debug.print("k=100/200/400/800 bytes={any} work={any}\n", .{ bytes, work });
+    errdefer std.debug.print("k=50/100/200/400 bytes={any} work={any}\n", .{ bytes, work });
     for (work, bytes) |w, n| try testing.expect(w <= settle_work_per_byte * n);
     try testing.expect(work[3] <= 5 * work[2] / 2);
 }

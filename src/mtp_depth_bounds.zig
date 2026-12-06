@@ -1,6 +1,7 @@
 //! `--mtp-min-depth` / `--mtp-max-depth`: the range every MTP draft-depth decision stays inside.
 
 const std = @import("std");
+const flag_value = @import("flag_value.zig");
 
 /// Hard draft-depth ceiling shared across launch flags, `--help`, and `mtp.MAX_DEPTH` (MLX-free for host tests).
 pub const default_max_depth: u32 = 8;
@@ -29,7 +30,7 @@ pub const Bounds = struct {
 pub var active: Bounds = .{};
 
 pub fn parseDepth(text: []const u8, max_depth: u32) error{NotADepth}!u32 {
-    const n = std.fmt.parseInt(u32, text, 10) catch return error.NotADepth;
+    const n = flag_value.parseDigits(u32, text) orelse return error.NotADepth;
     if (n < 1 or n > max_depth) return error.NotADepth;
     return n;
 }
@@ -71,6 +72,8 @@ test "mtp depth bounds: parseDepth takes 1..max_depth and nothing else" {
     try std.testing.expectError(error.NotADepth, parseDepth("0", 8));
     try std.testing.expectError(error.NotADepth, parseDepth("9", 8));
     try std.testing.expectError(error.NotADepth, parseDepth("-1", 8));
+    try std.testing.expectError(error.NotADepth, parseDepth("+2", 8));
+    try std.testing.expectError(error.NotADepth, parseDepth("0_2", 8));
     try std.testing.expectError(error.NotADepth, parseDepth("three", 8));
 }
 

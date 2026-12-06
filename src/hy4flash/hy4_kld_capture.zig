@@ -8,7 +8,9 @@ const model_weights = @import("../model_weights.zig");
 const kld = @import("../kld.zig");
 const kv_quant = @import("../kv_quant.zig");
 const layer_major = @import("hy4_layer_major.zig");
+const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
+const model_settings = @import("../model_settings.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const bills_machine = @import("../bills_machine.zig");
 
@@ -64,6 +66,23 @@ pub fn accepts(config: *const model.ModelConfig, opts: kld.Options) !bool {
     return true;
 }
 
+fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) streaming_budget.SsdBudgetChoice {
+    model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
+    const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    if (asked.mode == .total_memory) cfg.expert_memory_budget_tenths = asked.tenths;
+    return asked;
+}
+
+/// Forward load options with `ssd_budget_bytes = floor` while preserving `--memory-budget-gb` so host Engram caches match capture.
+fn loadOptions(opts: kld.Options, floor: u64) kld.Options {
+    var load = opts;
+    load.ssd_budget_bytes = floor;
+    load.engram_memory_budget_tenths = opts.memory_budget_tenths;
+    load.memory_budget_tenths = 0;
+    load.memory_budget_bytes = 0;
+    return load;
+}
+
 /// The layer-major capture (`hy4_layer_major`): the load keeps its expert cache at the two-slot floor, and the rest of
 /// the budget (the flag, else the setting, else serve's RAM default) buys windows a batch.
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
@@ -73,18 +92,14 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     if (!try accepts(&cfg, opts)) return false;
     const c = cfg.hy4flash orelse return error.Hy4ConfigMissing;
     const mode = try layer_major.modeFromEnv();
+    const asked = applyCaptureSettings(a, io, &cfg, opts);
     layerMajorLoad(&cfg);
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const chunk = kld.promptChunk(&cfg);
     const rows: u64 = try longestWindow(a, io, opts);
-    const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills_machine.SettleBudget = .{};
     const budget = (try model_load_streaming.withRamDefault(io, a, &cfg, opts.model_dir, asked, streaming_budget.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
-    var load = opts;
-    load.memory_budget_tenths = 0;
-    load.memory_budget_bytes = 0;
-    load.ssd_budget_bytes = floor;
-    const loaded = try kld.loadModel(io, a, load);
+    const loaded = try kld.loadModel(io, a, loadOptions(opts, floor));
     defer loaded.deinit();
     // A window's pieces are measured on the load, dry (D104): the batch is what the budget holds beside it.
     const window = try layer_major.windowBytes(loaded.xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing, a, rows, chunk);
@@ -112,7 +127,7 @@ pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelCon
     const expert_plan = @import("../expert_plan.zig");
     const layout = try expert_plan.quant.streamingLayoutOfDir(a, io, cfg.model_type, model_dir, @intCast(cfg.num_hidden_layers), cfg.expertGeometry().first_moe_layer);
     const per_expert = (try expert_plan.expertBillFor(a, model_dir, cfg.expertGeometry(), layout)).expert_bytes;
-    return layer_major.floorBudget(&c, split.trunk + cfg.expertPoolBytes(), per_expert);
+    return layer_major.floorBudget(&c, split.trunk +| @import("hy4_ledger.zig").engramCacheBytes(cfg) +| cfg.expertPoolBytes(), per_expert);
 }
 
 /// The latent widths the model stores (`arch.zig` `kvWidth`): BF16, or the engine's affine kv8 in groups of 64.
@@ -137,7 +152,7 @@ test "kld: hy_v4_flash takes its two latent widths and refuses by name what it c
     try testing.expectError(error.Hy4HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
     try testing.expectError(error.Hy4ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
     try testing.expectError(error.Hy4ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
-    try refuse(&config, .{ .command = .compare, .cache_bias = 0.5 });
+    try refuse(&config, .{ .command = .compare, .cache_bias = .{ .raw = 0.5 } });
     try testing.expectError(error.Hy4DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
 }
 
@@ -375,4 +390,115 @@ test "kld: a hy_v4_flash teacher captured streamed holds the oracle's logits, a 
     }
     // The tiny's random routing magnifies any rounding: the bound says the 8-bit latent moves the logits, not by how much.
     try testing.expect(kv8 > 0 and kv8 < 0.1);
+}
+
+test "hy4 layer-major capture honors model-settings.json and preserves --memory-budget-gb" {
+    const a = testing.allocator;
+    const status = @import("../status.zig");
+    const hy4_cfg = @import("hy4_config.zig");
+    const gib: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = hy4_cfg.release_config });
+
+    const trunk_bytes: u64 = 16 << 20;
+    const bank_bytes: u64 = 512 * 16 * 16 * 2;
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    for (1..42) |l| {
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+        off += bank_bytes;
+        try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[512,16,16],\"data_offsets\":[{d},{d}]}}", .{ l, off, off + bank_bytes });
+        try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+        off += bank_bytes;
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+    {
+        var f = try tmp.dir.createFile(io, "model-00001-of-00001.safetensors", .{ .truncate = true });
+        defer f.close(io);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, hdr.written().len, .little);
+        try f.writePositionalAll(io, &len_buf, 0);
+        try f.writePositionalAll(io, hdr.written(), 8);
+        try f.setLength(io, 8 + hdr.written().len + off);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const saved_home = if (std.c.getenv("HOME")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_home) |v| {
+        _ = setenv("HOME", v, 1);
+        a.free(v);
+    } else {
+        _ = unsetenv("HOME");
+    };
+    var dir_z: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(dir_z[0..dir.len], dir);
+    dir_z[dir.len] = 0;
+    try testing.expectEqual(@as(c_int, 0), setenv("HOME", dir_z[0..dir.len :0], 1));
+    try tmp.dir.createDir(io, ".sushi", .default_dir);
+    const ms_json = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"memory_budget_gb\":32}}}}", .{dir});
+    defer a.free(ms_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".sushi/model-settings.json", .data = ms_json });
+
+    const saved_mem = status.total_mem_override;
+    defer status.total_mem_override = saved_mem;
+    status.total_mem_override = 256 * gib;
+
+    var cfg_try = try model_parse.parseConfig(io, a, dir);
+    defer cfg_try.deinit(a);
+    const no_flag: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir };
+    const asked_try = applyCaptureSettings(a, io, &cfg_try, no_flag);
+    layerMajorLoad(&cfg_try);
+    const floor_try_run = try captureFloor(io, a, &cfg_try, dir);
+
+    var cfg_cli = try model_parse.parseConfig(io, a, dir);
+    defer cfg_cli.deinit(a);
+    const cli_opts: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir, .memory_budget_tenths = 640 };
+    const asked_cli = applyCaptureSettings(a, io, &cfg_cli, cli_opts);
+    layerMajorLoad(&cfg_cli);
+    const floor_cli = try captureFloor(io, a, &cfg_cli, dir);
+    const forwarded_load = loadOptions(cli_opts, floor_cli);
+
+    var cfg_runtime = try model_parse.parseConfig(io, a, dir);
+    defer cfg_runtime.deinit(a);
+    model_load_settings.applyModelSettings(&cfg_runtime, model_settings.overrideFor(a, io, dir));
+    layerMajorLoad(&cfg_runtime);
+    const floor_runtime = try captureFloor(io, a, &cfg_runtime, dir);
+
+    var cfg_runtime_cli = try model_parse.parseConfig(io, a, dir);
+    defer cfg_runtime_cli.deinit(a);
+    model_load_settings.applyModelSettings(&cfg_runtime_cli, model_settings.overrideFor(a, io, dir));
+    cfg_runtime_cli.expert_memory_budget_tenths = cli_opts.memory_budget_tenths;
+    layerMajorLoad(&cfg_runtime_cli);
+    const floor_runtime_cli = try captureFloor(io, a, &cfg_runtime_cli, dir);
+
+    try testing.expectEqual(floor_runtime, floor_try_run);
+    try testing.expectEqual(@as(u32, 320), asked_try.tenths);
+    try testing.expectEqual(@as(u32, 320), cfg_try.expert_memory_budget_tenths);
+    try testing.expectEqual(floor_runtime_cli, floor_cli);
+    try testing.expectEqual(@as(u32, 640), asked_cli.tenths);
+    try testing.expectEqual(@as(u32, 0), forwarded_load.memory_budget_tenths);
+    try testing.expectEqual(@as(u64, 0), forwarded_load.memory_budget_bytes);
+    try testing.expectEqual(floor_cli, forwarded_load.ssd_budget_bytes);
+    try testing.expectEqual(cli_opts.memory_budget_tenths, forwarded_load.engram_memory_budget_tenths);
+    // The load must see the two-slot floor, not the 640-tenths total-memory budget the CLI flag names.
+    const resolved = try streaming_budget.resolveBudgetChecked(&cfg_cli, forwarded_load.memory_budget_tenths, forwarded_load.ssd_budget_bytes, null, null);
+    try testing.expectEqual(floor_cli, resolved.budget.bytes);
+    try testing.expectEqual(streaming_budget.BudgetMode.weights_only, resolved.budget.mode);
+    try testing.expectEqual(cli_opts.memory_budget_tenths, cfg_cli.expert_memory_budget_tenths);
 }

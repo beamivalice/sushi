@@ -566,36 +566,43 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
     const requests = try corpusRequests(arena);
     chat.engine_spy = .{ .ctx = capture, .see = Capture.see };
     defer chat.engine_spy = null;
+    var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_state.deinit();
     for (served) |s| {
+        var iter_idx: usize = 0;
         for (requests) |r| for (r.arms) |arm| {
             if (r.only) |only| if (!std.mem.eql(u8, only, s.id)) continue;
+            iter_idx += 1;
+            const use_gpa = iter_idx <= 4 or iter_idx % 64 == 0;
+            if (!use_gpa) _ = scratch_state.reset(.retain_capacity);
+            const iter_a = if (use_gpa) a else scratch_state.allocator();
             capture.label = try std.fmt.allocPrint(arena, "{s} | {s} | thinking={} effort={s} preserve={?}{s}", .{
                 s.id, r.label, arm.thinking, arm.effort orelse "none", arm.preserve, if (r.continue_final) " continue" else "",
             });
             var cfg = s.config;
             cfg.preserve_thinking = arm.preserve;
             if (s.tok) |tok| {
-                const ids = chat.formatChat(a, tok, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
+                const ids = chat.formatChat(iter_a, tok, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
                     error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
                     else => return e,
                 };
-                defer a.free(ids);
+                defer if (use_gpa) a.free(ids);
                 // The prompt the tokenizer encodes is the rendered text, byte for byte: the spans after the think-tag
                 // collapse, the thinking-off tail and the continuation cut join to what `renderChatTemplate` gives.
-                const text = try chat.renderChatTemplate(a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final);
-                defer a.free(text);
-                const decoded = try tok.decode(a, ids);
-                defer a.free(decoded);
+                const text = try chat.renderChatTemplate(iter_a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final);
+                defer if (use_gpa) a.free(text);
+                const decoded = try tok.decode(iter_a, ids);
+                defer if (use_gpa) a.free(decoded);
                 testing.expectEqualStrings(text, decoded) catch |e| {
                     std.debug.print("spans differ from the text: {s}\n", .{capture.label});
                     return e;
                 };
             } else {
-                const text = chat.renderChatTemplate(a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
+                const text = chat.renderChatTemplate(iter_a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
                     error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
                     else => return e,
                 };
-                a.free(text);
+                if (use_gpa) a.free(text);
             }
             if (capture.failure) |e| return e;
         };

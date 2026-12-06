@@ -1,9 +1,9 @@
 // Sushi Cooler consolidated small stock kernels (unit A) — instantiates MLX's
 // MIT-licensed kernels (Copyright (c) 2023-2026 Apple Inc., see NOTICE):
 // rope, argmax (arg_reduce), forward rms_norm, softmax, dot, gather_mm_offsets,
-// steel_conv, depthwise_conv_1d (conv), and contiguous rbitsc (random).
+// depthwise_conv_1d (conv), and contiguous rbitsc (random).
 // Split from stock_small_b.metal because rms_norm and layer_norm share
-// function_constant(20), and steel/gemm/mma.h conflicts with steel/attn/mma.h.
+// function_constant(20).
 
 #include <metal_common>
 #include <metal_simdgroup>
@@ -68,39 +68,15 @@ instantiate_sushi_rms(bfloat16, bfloat16_t)
 #include "mlx/backend/metal/kernels/softmax.metal"
 #include "mlx/backend/metal/kernels/dot.metal"
 #include "mlx/backend/metal/kernels/gather_mm_offsets.metal"
-
-// ── Steel dilated depthwise conv1d (1ch tile) ──
-#include "mlx/backend/metal/kernels/steel/gemm/mma.h"
-#include "mlx/backend/metal/kernels/steel/conv/conv.h"
-#include "mlx/backend/metal/kernels/steel/conv/params.h"
-#include "mlx/backend/metal/kernels/steel/conv/kernels/steel_conv.h"
-
-#define instantiate_sushi_conv_1ch(name, itype)                                       \
-  template [[host_name("implicit_gemm_conv_2d_" #name                                 \
-                       "_bm32_bn8_bk16_wm4_wn1_channel_1_filter_l")]] [[kernel]] void \
-  implicit_gemm_conv_2d<itype, 32, 8, 16, 4, 1, 1, false>(                            \
-      const device itype* A [[buffer(0)]],                                            \
-      const device itype* B [[buffer(1)]],                                            \
-      device itype* C [[buffer(2)]],                                                  \
-      const constant MLXConvParams<2>* params [[buffer(3)]],                          \
-      const constant ImplicitGemmConv2DParams* gemm_params [[buffer(4)]],             \
-      uint3 tid [[threadgroup_position_in_grid]],                                     \
-      uint3 lid [[thread_position_in_threadgroup]],                                   \
-      uint simd_gid [[simdgroup_index_in_threadgroup]],                               \
-      uint simd_lid [[thread_index_in_simdgroup]]);
-
-instantiate_sushi_conv_1ch(float32, float);
-instantiate_sushi_conv_1ch(float16, half);
-instantiate_sushi_conv_1ch(bfloat16, bfloat16_t);
 // clang-format on
 
-// ── Depthwise conv1d (adapted from MLX conv.metal; drops 2d/unfold/winograd/int64) ──
+// ── Depthwise conv1d (adapted from MLX conv.metal; adds dilation step for PLE conv1d) ──
 template <typename T, typename IdxT>
 [[kernel]] void depthwise_conv_1d(
     const device T* in [[buffer(0)]],
     const device T* w [[buffer(1)]],
     device T* out [[buffer(2)]],
-    constant const IdxT strides[3],
+    constant const IdxT strides[4],
     constant const int& kernel_size,
     uint3 tid [[thread_position_in_grid]],
     uint3 grid_dim [[threads_per_grid]]) {
@@ -108,10 +84,11 @@ template <typename T, typename IdxT>
   in += tid.z * strides[0] + tid.y * strides[1] + tid.x * strides[2];
   w += tid.x * kernel_size;
 
+  const IdxT step = strides[3];
   float acc = 0.0;
   for (int i = 0; i < kernel_size; ++i) {
-    acc += static_cast<float>(in[0]) * w[i];
-    in += strides[1];
+    acc += static_cast<float>(in[0]) * static_cast<float>(w[i]);
+    in += step;
   }
   *out = static_cast<T>(acc);
 }

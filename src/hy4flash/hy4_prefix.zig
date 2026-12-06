@@ -615,7 +615,7 @@ pub fn restoreEntry(hc: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap:
 /// so no exact boot reads them. An exact load keeps the config's own namespace (null).
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelConfig, model_dir: []const u8, xfm: *trunk.Trunk) !?[]u8 {
     _ = .{ model_dir, xfm };
-    const bias = config.expertCacheBias();
+    const bias = config.effectiveExpertCacheBias();
     if (!(bias > 0)) return null;
     const ns = config.cacheLayoutNamespace() orelse "";
     return try std.fmt.allocPrint(allocator, "{s}{s}cbias{x:0>8}", .{ ns, if (ns.len > 0) "-" else "", @as(u32, @bitCast(bias)) });
@@ -885,27 +885,37 @@ test "hy4 prefix: a cache-biased load's SSD tier is its own namespace, apart fro
     defer settings.expert_cache_bias_flag = flag_was;
     settings.expert_cache_bias_flag = null;
     const fingerprint = struct {
-        fn of(al: std.mem.Allocator, i: std.Io, d: []const u8, bias: ?f32) ![]u8 {
-            const config = model.ModelConfig{ .model_type = "hy_v4_flash", .overrides = .{ .expert_cache_bias = bias } };
+        fn of(al: std.mem.Allocator, i: std.Io, d: []const u8, layout: @TypeOf(@as(model.ModelConfig, .{}).expert_layout), bias: ?settings.ExpertCacheBias) ![]u8 {
+            const config = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = layout, .overrides = .{ .expert_cache_bias = bias } };
             const key = try diskLayoutKey(al, &config, d, undefined);
             defer if (key) |k| al.free(k);
             return @import("../disk_placement.zig").modelFingerprintFor(al, i, d, key orelse config.cacheLayoutNamespace(), null);
         }
     }.of;
-    const exact = try fingerprint(a, io, dir, null);
+    const exact = try fingerprint(a, io, dir, .exl3_k4, null);
     defer a.free(exact);
-    const off = try fingerprint(a, io, dir, 0);
+    const off = try fingerprint(a, io, dir, .exl3_k4, .off);
     defer a.free(off);
-    const biased = try fingerprint(a, io, dir, 0.05);
+    const biased = try fingerprint(a, io, dir, .exl3_k4, .{ .raw = 0.05 });
     defer a.free(biased);
-    const other = try fingerprint(a, io, dir, 0.1);
+    const preset_low = try fingerprint(a, io, dir, .exl3_k4, .{ .preset = .low });
+    defer a.free(preset_low);
+    const other = try fingerprint(a, io, dir, .exl3_k4, .{ .raw = 0.1 });
     defer a.free(other);
+    // Layouts whose router ignores cache bias (e.g. BF16) stay in the exact namespace.
+    const bf16_preset = try fingerprint(a, io, dir, .bf16_fused, .{ .preset = .medium });
+    defer a.free(bf16_preset);
+    const bf16_raw = try fingerprint(a, io, dir, .bf16_fused, .{ .raw = 0.5 });
+    defer a.free(bf16_raw);
     try std.testing.expectEqualStrings(exact, off);
+    try std.testing.expectEqualStrings(exact, bf16_preset);
+    try std.testing.expectEqualStrings(exact, bf16_raw);
     try std.testing.expect(!std.mem.eql(u8, exact, biased));
+    try std.testing.expectEqualStrings(biased, preset_low);
     try std.testing.expect(!std.mem.eql(u8, biased, other));
-    // The launch flag outranks the setting: a flag of 0 is an exact boot.
-    settings.expert_cache_bias_flag = 0;
-    const flag_off = try fingerprint(a, io, dir, 0.05);
+    // The launch flag outranks the setting: a flag of off is an exact boot.
+    settings.expert_cache_bias_flag = .off;
+    const flag_off = try fingerprint(a, io, dir, .exl3_k4, .{ .raw = 0.05 });
     defer a.free(flag_off);
     try std.testing.expectEqualStrings(exact, flag_off);
 }

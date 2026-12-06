@@ -72,6 +72,7 @@ boot || exit 1
 until_d "d['catalog'] != 'loading'" 30
 check "with Hugging Face unreachable the catalog says offline" "$(t "d['catalog'] == 'offline'")"
 check "the known packs are listed with their tiers, no size" "$(t "len(d['packs']) > 0 and all(p['size_bytes'] is None and p['tier_gb'] for p in d['packs'])")"
+check "Qwen4-35B-A3B 3bpw (24 GB) and 4bpw (32 GB) are in the known catalog" "$(t "set((p['repo'], p['name'], p['tag'], p['tier_gb']) for p in d['packs']) >= set([('beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw', 'qwen4-35b-a3b', '3bpw', 24), ('beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw', 'qwen4-35b-a3b', '4bpw', 32)])")"
 check "this Mac's RAM and the destination are reported" "$(t "d['ram_bytes'] > 0 and d['dest']['path'] == '$MODELS' and d['dest']['locked'] and d['dest']['free_bytes'] > 0")"
 
 echo "[2/7] the stub: the org's public pack with its size, nothing private or unpublished"

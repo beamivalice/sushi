@@ -271,15 +271,19 @@ pub fn ModelLifecycleFor(comptime Deps: type) type {
                     else
                         try Deps.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned.config);
                     const load_vision = Deps.coldLoadVision(owned.config, true);
-                    const pack = streaming_budget.packFromGeometry(&geom, owned.config, assistant_bytes);
+                    // Stamp `--memory-budget-gb` / `memory_budget_gb` onto a planning copy BEFORE `packFromGeometry`
+                    // so `admission.residentExtra` prices the exact host RowCache/scale tier runtime allocates.
+                    var plan_cfg = owned.config.*;
+                    if (settings_choice.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = settings_choice.tenths;
+                    const pack = streaming_budget.packFromGeometry(&geom, &plan_cfg, assistant_bytes);
                     const gate_budget: streaming_budget.SsdBudgetChoice = if (settings_choice.mode == .total_memory or settings_budget > 0)
                         settings_choice
                     else
-                        .{ .bytes = Deps.ramDefaultFromGeometry(self.io, owned.config, &geom, streaming_budget.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
+                        .{ .bytes = Deps.ramDefaultFromGeometry(self.io, &plan_cfg, &geom, streaming_budget.ramDefaultTierFor(&plan_cfg).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
                     const gate_solved = streaming_budget.resolveStreamedColdLoadGate(&pack, gate_budget.mode, gate_budget.bytes, load_vision, mtp.on, true) catch |e| {
                         if (e == error.SsdBudgetBelowResident) {
                             var text_buf: [512]u8 = undefined;
-                            const text = Deps.ssdBudgetBelowRefusalFromGeometry(&text_buf, owned.config, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
+                            const text = Deps.ssdBudgetBelowRefusalFromGeometry(&text_buf, &plan_cfg, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
                             log.err("{s}\n", .{text});
                             rep.record(text);
                         }

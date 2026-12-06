@@ -258,6 +258,12 @@ pub const Entry = struct {
     last_used: u64,
     quant_config: kv_quant.KVQuantConfig,
     spill_durable: bool = false,
+    /// True when this RAM entry has changes not yet persisted to the SSD tier (lazy/on-eviction persistence).
+    disk_dirty: bool = false,
+    /// The SSD entry and rows this entry's turn restored from, preserved for donor chunk linking on lazy spill.
+    disk_restored: ?kv_disk_types.RestoredRows = null,
+    /// SSD entry id created or updated when this RAM entry's current snapshot wrote to `DiskTier`.
+    disk_written_id: ?u64 = null,
     end_note: []const u8 = "",
     kv_bytes: u64,
     ssm_checkpoints: ?[]SSMCheckpoint = null,
@@ -316,6 +322,11 @@ pub const PendingDiskFlush = struct {
     mtp: ?DflashSnap = null,
     rows: ?prefix_arch.Rows = null,
     restored: ?kv_disk_types.RestoredRows = null,
+    /// RAM entry identity whose snapshot this pending record mirrors (`0` when `disk_only` or declined).
+    ram_entry_id: u64 = 0,
+    ram_snapshot_gen: u64 = 0,
+    /// Monotonic `HotPrefixCache.counter` value assigned when this pending record was captured.
+    commit_seq: u64 = 0,
 
     pub fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
         self.snapshot.deinit();

@@ -504,6 +504,29 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
     return true;
   }, 'a stream that ends without a finish reason is an interrupted reply');
 
+  // W5: a mid-stream reader.read() network failure maps to a page-owned sentence while keeping the partial reply.
+  broken.api = async () => ({
+    ok: true,
+    headers: new Headers(),
+    body: {
+      getReader: () => {
+        let step = 0;
+        return {
+          read: async () => {
+            if (step++ === 0) return { done: false, value: Buffer.from(`data: ${JSON.stringify({ choices: [{ delta: { content: 'half' } }] })}\n\n`) };
+            throw new TypeError('network error');
+          },
+        };
+      },
+    },
+  });
+  await assert.rejects(broken.streamReply('test', [], { aborted: false }, null), (error) => {
+    assert.match(error.message, /Lost connection to the sushi server.*Retry\./);
+    assert.doesNotMatch(error.message, /^network error$/i);
+    assert.deepEqual({ ...error.partial }, { text: 'half', reasoning: '' });
+    return true;
+  }, 'W5: mid-stream socket drop maps to a page-owned error and preserves partial text');
+
   const messages = [{ role: 'user', content: 'q' }];
   broken.streamReply = async () => { throw Object.assign(new Error('Metal OOM'), { partial: { text: 'half an answer', reasoning: 'thought' } }); };
   await assert.rejects(broken.runResearchTurn('test', messages, { aborted: false }, undefined, false), /Metal OOM/);
@@ -535,11 +558,13 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   console.log('Web UI L-100 chatNumber badInput validation: passed');
 }
 
-/* L-109: imagePreviewCache holds > 32 URLs with LRU eviction and evicts rejected promises so retries succeed. */
+/* L-109 + Hunt3-2: imagePreviewCache holds > 32 URLs with LRU, caches failed sentinel to prevent per-frame
+   view_image storms during streaming, and allows explicit Retry preview clicks to recover. */
 (async () => {
   const mkNode = (tag, className, text) => ({
     tag, className, textContent: text ?? '', hidden: false, src: '', alt: '', href: '', target: '', rel: '', children: [],
     append(...kids) { this.children.push(...kids); },
+    remove() { this.removed = true; },
   });
   const PNG_DATA = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=';
   let calls = [];
@@ -564,22 +589,36 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   vm.runInContext(script.slice(imgStart, imgEnd) + '\nthis.imagePreviewCache = imagePreviewCache; this.IMAGE_PREVIEW_CACHE_MAX = IMAGE_PREVIEW_CACHE_MAX;', imgCtx);
   assert.ok(imgCtx.IMAGE_PREVIEW_CACHE_MAX >= 128, `cache cap raised cleanly (got ${imgCtx.IMAGE_PREVIEW_CACHE_MAX})`);
 
-  // 1) Transient failure evicts rejected promise so a subsequent render retries and succeeds.
+  // 1) Failure caches a failed sentinel so repeated streaming re-renders do NOT trigger a view_image storm.
   const firstFail = imgCtx.remoteImageNode('https://example.test/flaky.png', 'Flaky');
   await new Promise((r) => setImmediate(r));
-  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/flaky.png'), false, 'rejected promise evicted from cache');
+  assert.equal(imgCtx.imagePreviewCache.get('https://example.test/flaky.png')?.failed, true, 'failed sentinel cached');
   assert.match(firstFail.children[1].textContent, /preview unavailable/);
-  const retryOk = imgCtx.remoteImageNode('https://example.test/flaky.png', 'Flaky');
+  for (let frame = 0; frame < 5; frame++) {
+    const rerendered = imgCtx.remoteImageNode('https://example.test/flaky.png', 'Flaky');
+    assert.match(rerendered.children[1].textContent, /preview unavailable/, 'cached failure renders fallback synchronously');
+  }
   await new Promise((r) => setImmediate(r));
-  assert.equal(retryOk.children[0].src, PNG_DATA, 'retry after transient error succeeds');
-  assert.equal(retryOk.children[0].hidden, false, 'retried image becomes visible');
-  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/flaky.png'), true, 'successful retry is cached');
-  assert.equal(calls.filter((u) => u === 'https://example.test/flaky.png').length, 2, 'fetched twice: failed attempt + successful retry');
+  assert.equal(calls.filter((u) => u === 'https://example.test/flaky.png').length, 1, 'broken URL fetched only once across repeated renders');
 
-  // Invalid data URI response also evicts itself rather than poisoning the cache.
+  // Explicit Retry preview click clears the failed sentinel and succeeds once.
+  const retryBtn = firstFail.children.find((c) => c.tag === 'button');
+  assert.ok(retryBtn, 'failed preview renders Retry preview button');
+  retryBtn.onclick();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(firstFail.children[0].src, PNG_DATA, 'explicit retry after transient error succeeds');
+  assert.equal(firstFail.children[0].hidden, false, 'retried image becomes visible');
+  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/flaky.png'), true, 'successful retry is cached');
+  assert.equal(Boolean(imgCtx.imagePreviewCache.get('https://example.test/flaky.png')?.failed), false, 'failed sentinel replaced by resolved promise');
+  assert.equal(calls.filter((u) => u === 'https://example.test/flaky.png').length, 2, 'fetched twice: failed attempt + explicit retry');
+
+  // Invalid data URI response also caches failed sentinel so streaming does not re-fetch it every frame.
   imgCtx.remoteImageNode('https://example.test/invalid-data.png', 'Bad');
   await new Promise((r) => setImmediate(r));
-  assert.equal(imgCtx.imagePreviewCache.has('https://example.test/invalid-data.png'), false, 'invalid data URI rejection evicted');
+  assert.equal(imgCtx.imagePreviewCache.get('https://example.test/invalid-data.png')?.failed, true, 'invalid data URI caches failed sentinel');
+  imgCtx.remoteImageNode('https://example.test/invalid-data.png', 'Bad');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls.filter((u) => u === 'https://example.test/invalid-data.png').length, 1, 'invalid data URI not re-fetched on subsequent render');
 
   // 2) > 32 distinct URLs stay cached without thrashing, and LRU keeps recently hit entries over stale ones.
   imgCtx.imagePreviewCache.clear();

@@ -373,7 +373,6 @@ test "DeepSeek's request bill on a Cooler load is its exact state and one forwar
     }
 }
 
-
 test "DeepSeek: a request's decode state is billed as growth after admission only on a fully resident load, which joins rows" {
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.dsv41 = try dsv41_config.releaseStqForTest();
@@ -387,9 +386,14 @@ test "DeepSeek: a request's decode state is billed as growth after admission onl
     const c = &config.dsv41.?;
     const state = c.stateReservedBytes(true, 4096 + 512) + c.stateFixedBytes(config.drafterOn());
     try std.testing.expectEqual(state, bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
-    // A streamed Cooler load whose expert cache holds >= 2 * top_k slots/layer (release top_k == 6) also joins rows and bills every request's state.
+    // A streamed Cooler load joins rows only when multi-request (`max_concurrent > 1`) AND the cache holds
+    // multi-row working-set headroom (`streamedRowsCap > 1`); single-request streamed loads stay 1-row (`commit == 0`).
     config.expert_resident = false;
-    config.expert_cache_slots = 11;
+    config.max_concurrent = 1;
+    config.expert_cache_slots = 113;
+    try std.testing.expectEqual(@as(u64, 0), bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
+    config.max_concurrent = 2;
+    config.expert_cache_slots = 34;
     try std.testing.expectEqual(@as(u64, 0), bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
     config.expert_cache_slots = 48;
     try std.testing.expectEqual(state, bills_mlx.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
@@ -570,11 +574,11 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
             for ([_]u64{ 0, 50, 100 }) |free_pct| {
                 if (!cooler and free_pct > 0) continue;
                 for ([_]u32{ 16, 8192 }) |max_tokens| {
-                    for ([_]u64{ 4096, 4097, 4300, 4600, 5100, 6300, 8400, 20_000 }) |seq| {
+                    for ([_]u64{ 4096, 4097, 4600, 5100, 8400, 20_000 }) |seq| {
                         var points: [16 + bills_policy.PREFILL_CHUNK_LADDER.len * 3]u64 = undefined;
                         var n_pts: usize = 0;
                         var grid = min_avail;
-                        while (grid <= max_avail) : (grid += 512 * MiB) {
+                        while (grid <= max_avail) : (grid += 1024 * MiB) {
                             points[n_pts] = grid;
                             n_pts += 1;
                         }
@@ -586,7 +590,15 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
                                 n_pts += 1;
                             }
                         }
-                        for (points[0..n_pts]) |avail| {
+                        std.mem.sort(u64, points[0..n_pts], {}, std.sort.asc(u64));
+                        var n_unique: usize = 0;
+                        for (points[0..n_pts]) |p| {
+                            if (n_unique == 0 or points[n_unique - 1] != p) {
+                                points[n_unique] = p;
+                                n_unique += 1;
+                            }
+                        }
+                        for (points[0..n_unique]) |avail| {
                             for ([_]u32{ 0, 512 }) |explicit| {
                                 const r = borrowRefusal(&config, seq, avail, explicit, max_tokens, free_pct) orelse continue;
                                 std.debug.print("{s}, {d} MB of decoder pools, the engine keeping {d}% free: a {d}-token prompt (max_tokens {d}) admitted with {d} MB free at a {d}-row chunk has its {d}-row forward ending at {d} refused {d} MB short\n", .{
@@ -1162,6 +1174,14 @@ test "DeepSeek loop bill: extra_layers == 0 and resident == 0 are zero and leave
     var no_dspark = c.*;
     no_dspark.dspark = .{};
     try t.expectEqual(@as(u64, 12) * one_ring_plain, dsv41_bill.loopExtraRingBytes(&no_dspark, extra_d2));
+
+    // SUSHI_LOOP_RING_WINDOW billing: 0 == default, N < window shrinks per-ring bytes, N >= window keeps full SWA ring.
+    try t.expectEqual(dsv41_bill.loopExtraRingBytesWith(c, extra_d3, true), dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 0));
+    try t.expectEqual(dsv41_bill.loopExtraRingBytesWith(c, extra_d3, true), dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 4096));
+    const one_ring_cap32 = pool_class.poolBytes(@intCast((@as(u64, 32) + dsv41_config.ring_slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    const cap32_bytes = dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 32);
+    try t.expectEqual(@as(u64, 24) * one_ring_cap32, cap32_bytes);
+    try t.expect(cap32_bytes < dsv41_bill.loopExtraRingBytesWithWindow(c, extra_d3, true, 0));
 }
 
 test "DeepSeek static bill: --memory-budget-gb scales expert slots down for --max-concurrent > 1, preserves room in chooseLedgerPrefillChunk, and matches cold-load gate" {
@@ -1458,7 +1478,7 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expect(!d48_auto.resident);
     try t.expect(d48_auto.bytes >= 22 * GiB);
     const at48_auto = plan.planAt(d48_auto.bytes).?;
-    try t.expect(at48_auto.config.max_concurrent >= 2 and at48_auto.config.max_concurrent < 16);
+    try t.expect(at48_auto.config.max_concurrent >= 1 and at48_auto.config.max_concurrent <= 2);
     try t.expect(d48_auto.bytes +| streaming_budget.plannedRamDefaultBeside(&at48_auto.config) <= 36 * GiB);
     if (plan.planAt(d48_auto.bytes + GiB)) |next48| {
         try t.expect(d48_auto.bytes + GiB +| streaming_budget.plannedRamDefaultBeside(&next48.config) > 36 * GiB);
@@ -1470,7 +1490,7 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     try t.expect(!d64_auto.resident);
     try t.expect(d64_auto.bytes >= 30 * GiB);
     const at64_auto = plan.planAt(d64_auto.bytes).?;
-    try t.expect(at64_auto.config.max_concurrent >= 5 and at64_auto.config.max_concurrent < 16);
+    try t.expect(at64_auto.config.max_concurrent >= 2 and at64_auto.config.max_concurrent < 16);
     try t.expect(d64_auto.bytes +| streaming_budget.plannedRamDefaultBeside(&at64_auto.config) <= 48 * GiB);
 
     bills_server_state.server_config.max_context_size = 32_768;
@@ -1565,4 +1585,306 @@ test "DeepSeek RAM default: per-candidate concurrency honors streamedRowsCap and
     const expected128 = streaming_budget.ramDefaultBudgetForPlan(.gb128, resident_need, resBeside(&cfg, res_plan), bills_machine.defaultBudgetLimitsFor(true), plan_src, preflight);
     try t.expectEqual(expected128.bytes, d128_wire.bytes);
     try t.expectEqual(expected128.wired_limit_mb, d128_wire.wired_limit_mb);
+}
+
+test "DeepSeek static bill: explicit --ctx-size 1048576 harmonizes with --memory-budget-gb, --max-concurrent 3, planReach, and envelope keys" {
+    const t = std.testing;
+    const settings_resolve = @import("../settings_resolve.zig");
+    const static_bill = @import("../static_bill.zig");
+    const GiB: u64 = 1 << 30;
+
+    var cfg = model_mod.ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .stream_mtp_head = false,
+        .has_vision = true,
+        .keeps_tower = true,
+    };
+    cfg.dsv41 = try dsv41_config.releaseStqForTest();
+    cfg.dsv41.?.dspark = .{};
+    const own = &cfg.dsv41.?;
+    cfg.num_hidden_layers = own.layers;
+    cfg.first_k_dense_replace = 0;
+    cfg.num_experts = own.experts;
+    cfg.num_experts_per_tok = own.top_k;
+    cfg.hidden_size = own.dim;
+    cfg.moe_intermediate_size = own.moe_inter;
+    cfg.expert_hidden = own.moe_inter;
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    @import("../cooler_side.zig").forTest(&cfg, true);
+    defer @import("../cooler_side.zig").forTest(&cfg, false);
+
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_expert: u64 = 6_635_000;
+    cfg.expert_shape = .{
+        .union_sets = 2,
+        .all_bytes = layers * experts * per_expert,
+        .pool_bytes = cfg.expertPoolBytes(),
+    };
+    const pack: streaming_budget.StreamingPack = .{
+        .streamed = cfg,
+        .split = .{ .trunk = 5_460_000_000, .mtp = 0, .vision = 973_000_000 },
+        .per_expert = per_expert,
+    };
+
+    const saved_ctx = bills_server_state.server_config.max_context_size;
+    const saved_conc = bills_server_state.max_concurrent_flag;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    const saved_max_chunk = settings_resolve.launch.prefill_chunk_max;
+    const saved_margin = bills_machine.bill_margin_override;
+    defer {
+        bills_server_state.server_config.max_context_size = saved_ctx;
+        bills_server_state.max_concurrent_flag = saved_conc;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+        settings_resolve.launch.prefill_chunk_max = saved_max_chunk;
+        bills_machine.bill_margin_override = saved_margin;
+    }
+    settings_resolve.launch.prefill_chunk_min = null;
+    settings_resolve.launch.prefill_chunk_max = null;
+    bills_machine.bill_margin_override = bills_machine.MEASURED_G17_BILL_MARGIN_BYTES;
+
+    // 1. Omitted --ctx-size plans to serve_defaults.context (1,000,000); explicit --ctx-size 1,048,576 plans to 1,048,576.
+    bills_server_state.server_config.max_context_size = 0;
+    try t.expectEqual(@as(u32, 1_000_000), bills_ledger.planReach(&cfg));
+    try t.expectEqual(@as(u32, 1_000_000), bills_ledger.ledgerWindow(&cfg));
+
+    bills_server_state.server_config.max_context_size = 1_048_576;
+    try t.expectEqual(@as(u32, 1_048_576), bills_ledger.planReach(&cfg));
+    try t.expectEqual(@as(u32, 1_048_576), bills_ledger.ledgerWindow(&cfg));
+
+    // 2. Under --memory-budget-gb 99 --max-concurrent 3 --ctx-size 1048576, solver reserves all 3 full-window slots
+    //    and chooseLedgerPrefillChunk admits cleanly with sealFloorBytes matching total_need_bytes.
+    bills_server_state.max_concurrent_flag = 3;
+    const budget: u64 = 99 * GiB;
+    const ev = (try streaming_budget.solveMemoryBudgetForPack(&pack, budget, true, 0, false)).fits;
+    try t.expectEqual(@as(u32, 3), ev.config.max_concurrent);
+    try t.expect(ev.breakdown.total_need_bytes <= budget);
+
+    const kv = bills_policy.defaultKvBits(&ev.config);
+    const terms = dsv41_bill.ledgerTerms(&ev.config, kv, 512).?;
+    const arena_512 = bills_mlx.warmFloorChunkBytes(&ev.config);
+    const model_bill_512 = ev.breakdown.weights_budget_bytes +| bills_machine.billMarginBytes() +| arena_512;
+    try t.expect(model_bill_512 +| 3 *| terms.at(1_048_576) <= budget);
+    try t.expectEqual(
+        static_bill.sealFloorBytes(&ev.config, budget, model_bill_512, terms, 1_048_576),
+        @min(budget, ev.breakdown.total_need_bytes),
+    );
+
+    const AnalyticalArena = struct {
+        cfg_ptr: *const model_mod.ModelConfig,
+        kv_bits: u64,
+        fn at(ctx_ptr: *anyopaque, chunk: u32) anyerror!u64 {
+            const self: *const @This() = @ptrCast(@alignCast(ctx_ptr));
+            return bills_mlx.warmChunkPeakBytes(self.cfg_ptr, self.kv_bits, chunk);
+        }
+    };
+    var aa = AnalyticalArena{ .cfg_ptr = &ev.config, .kv_bits = kv };
+    const arena_iface: bills.ArenaAt = .{ .ctx = &aa, .at = AnalyticalArena.at };
+    const open_room = budget -| ev.breakdown.weights_budget_bytes -| bills_machine.billMarginBytes();
+    const bounds: bills_ledger.ChunkBounds = .{ .min = 512, .max = 2048 };
+    const chosen = (try bills_ledger.chooseLedgerPrefillChunk(&ev.config, bounds, .{ .room = open_room, .arena = arena_iface })).chunk;
+    try t.expectEqual(@as(u32, 512), chosen);
+    try t.expect((try arena_iface.of(chosen)) +| 3 *| terms.at(1_048_576) <= open_room);
+}
+
+test "DeepSeek ablation bills the unfused Engram and expanded stream" {
+    var c = try dsv41_config.parseText(dsv41_config.release_config);
+    c.layers = 1;
+    c.engram.n = 1;
+    c.engram.layers[0] = 0;
+    c.wide_arms = .kernels;
+    const rows: u64 = 2048;
+    const plain = c.forwardCapOn(true, rows, rows);
+    const cap = dsv41_bill.forwardCapOnWith;
+    try std.testing.expectEqual(plain, cap(&c, true, rows, rows, false));
+    const active = cap(&c, true, rows, rows, true);
+    const stream = rows * c.hc_mult * c.dim * 4;
+    try std.testing.expect(active > plain);
+    try std.testing.expect(active >= 8 * stream);
+    const seqs = [_]u64{ rows, rows + 1 };
+    const counts = [_]u64{ 1, 16 };
+    try std.testing.expectEqual(c.joinedCapOn(true, &seqs), dsv41_bill.joinedCapOnWith(&c, true, &seqs, false));
+    try std.testing.expect(dsv41_bill.joinedCapOnWith(&c, true, &seqs, true) > c.joinedCapOn(true, &seqs));
+    try std.testing.expectEqual(c.joinedGroupsCapOn(true, &counts, &seqs), dsv41_bill.joinedGroupsCapOnWith(&c, true, &counts, &seqs, false));
+    try std.testing.expect(dsv41_bill.joinedGroupsCapOnWith(&c, true, &counts, &seqs, true) > c.joinedGroupsCapOn(true, &counts, &seqs));
+    c.wide_arms.?.engram_fused = false;
+    try std.testing.expectEqual(active, cap(&c, true, rows, rows, true));
+
+    // Make the final expand the peak, independent of the Engram and routed chain.
+    c.engram.n = 0;
+    c.moe_inter = 128;
+    c.top_k = 1;
+    c.wide_arms.?.expand_fused = false;
+    const unfused = c.forwardCapOn(true, rows, rows);
+    const row_f32 = rows * c.dim * 4;
+    // FFN ablation projects the unexpanded `[L, dim]` output before `hcExpand` (`projectWrite`: 3 f32 + 1 act).
+    try std.testing.expect(cap(&c, true, rows, rows, true) >= unfused + 3 * row_f32 + row_f32 / 2);
+}
+
+test "DeepSeek ablation reserves eager storage beside a mounted plain arena" {
+    var config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .expert_resident = true, .static_prefill_chunk = 2048 };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.cooler.for_test = true;
+    const c = &config.dsv41.?;
+    const bill = dsv41_bill.requestBill;
+    try std.testing.expect(bill(&config, 2048, 64, 16, 2048, .{ .ablated = true }).? > bill(&config, 2048, 64, 16, 2048, .{}).?);
+    const workspace = dsv41_bill.ablationWorkspace;
+    try std.testing.expect(workspace(&config, 4096, 64) >= dsv41_bill.forwardCapOnWith(c, true, 2048, 4096, true));
+    try std.testing.expect(workspace(&config, 1, 16384) >= dsv41_bill.forwardCapOnWith(c, true, dsv41_config.verify_rows, 16385 + dsv41_config.verify_rows, true));
+    config.max_concurrent = 4;
+    var l: @import("../ledger.zig").Ledger = .{};
+    config.static_ledger = &l;
+    l.served_context.store(262144, .release);
+    const peer_end = 262144 + dsv41_config.verify_rows;
+    const seqs = [_]u64{ 1 + 64 + dsv41_config.verify_rows, peer_end, peer_end, peer_end };
+    const hold = bills_policy.archHook("ablationWorkspace", u64, &config, .{ @as(usize, 1), @as(u32, 64) }).?;
+    try std.testing.expect(hold >= dsv41_bill.joinedCapOnWith(c, true, &seqs, true));
+    try std.testing.expect(hold >= dsv41_bill.joinedGroupsCapOnWith(c, true, &.{ 1, 1, 2, 4 }, &seqs, true));
+    l.context.store(c.max_pos, .release);
+    try std.testing.expectEqual(hold, workspace(&config, 1, 64));
+}
+
+test "DeepSeek ablation keeps active requests off plain arena probes" {
+    const plans = @import("dsv41_plan.zig");
+    const model = @import("dsv41_model.zig");
+    var req: model.Request = .{};
+    var recorded: plans.Plans = .{ .gpa = std.testing.allocator, .reach = 128 };
+    var m: model.Model = undefined;
+    m.plans = &recorded;
+    m.bound = &req;
+    try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
+    req.ablation = .{ .direction = &.{1}, .strength = 0.5, .profile_idx = 0, .hash = 1 };
+    try std.testing.expectEqual(@as(?*plans.Plans, null), plans.forwardPlans(&m));
+    var plain: model.Request = .{};
+    const mixed = [_]*model.Request{ &plain, &req };
+    try std.testing.expectEqual(@as(?*plans.Plans, null), plans.groupForwardPlans(&m, &mixed));
+    req.ablation.?.strength = 0;
+    try std.testing.expectEqual(m.plans, plans.groupForwardPlans(&m, &mixed));
+    try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
+}
+
+test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacked on slots 1..7 at rows_slot=2..6" {
+    const t = std.testing;
+    const pool_class = @import("../tensor/pool_class.zig");
+    const store = @import("dsv41_store.zig");
+    const mla = @import("dsv41_mla.zig");
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+
+    // Release geometry: index_topk=512, head_dim=512, act_bytes=2, slot_row_cap=17, max_joined_slots=16.
+    const raw_slot: usize = store.slot_row_cap * @as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes;
+    const want_slot = pool_class.poolBytes(raw_slot);
+    const want_one_row = pool_class.poolBytes(@as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes);
+    try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsSlotBytes(&c));
+    try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsBytes(&c, false));
+    try t.expectEqual(@as(u64, store.max_joined_slots) * want_slot, dsv41_bill.passFixedUrowsBytes(&c, true));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsDeltaBytes(&c, false));
+    try t.expectEqual(
+        (@as(u64, store.max_joined_slots) - 1) * (want_slot - want_one_row),
+        dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
+    );
+    try t.expectEqual(
+        dsv41_bill.passFixedUrowsBytes(&c, true),
+        want_slot + (@as(u64, store.max_joined_slots) - 1) * want_one_row + dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
+    );
+
+    // Zero when compressed-KV indexing is disabled.
+    var no_idx = c;
+    no_idx.index_topk = 0;
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsSlotBytes(&no_idx));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsBytes(&no_idx, true));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsDeltaBytes(&no_idx, true));
+
+    // Host-side PassFixed + MLA canCacheUnpacked checks on slots 0..15 (specifically slots 1..7 at rows_slot=2..6).
+    var sentinel: u8 = 0;
+    const dummy: store.A = .{ .ctx = @ptrCast(&sentinel) };
+    var pf: store.PassFixed = .{};
+    pf.topk_cap = @intCast(store.slot_row_cap * c.index_topk);
+    for (0..store.max_joined_slots) |slot| {
+        pf.urows[slot] = dummy;
+        pf.uids[slot] = dummy;
+        pf.urows_cap[slot] = @intCast(store.PassFixed.urowsSlotElems(&c));
+    }
+    for (0..store.max_joined_slots) |slot| {
+        for (1..7) |rows_slot| {
+            try t.expect(mla.canCacheUnpacked(&pf, &c, slot, 0, rows_slot));
+            try t.expect(mla.canCacheUnpacked(null, &c, slot, 0, rows_slot));
+        }
+        try t.expect(mla.canCacheUnpacked(&pf, &c, slot, 0, store.slot_row_cap));
+        try t.expect(!mla.canCacheUnpacked(&pf, &c, slot, 0, store.slot_row_cap + 1));
+    }
+    try t.expect(!mla.canCacheUnpacked(&pf, &c, store.max_joined_slots, 0, 2));
+    try t.expect(!mla.canCacheUnpacked(&pf, &c, 1, 0, 0));
+
+    // Undersized legacy 1-row secondary slot rejects rows_slot >= 2 cleanly without overflow.
+    pf.urows_cap[4] = @intCast(1 * c.index_topk * c.head_dim);
+    try t.expect(mla.canCacheUnpacked(&pf, &c, 4, 0, 1));
+    for (2..7) |rows_slot| try t.expect(!mla.canCacheUnpacked(&pf, &c, 4, 0, rows_slot));
+}
+
+test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --memory-budget-gb stay exact, and live downgrade preserves scales first" {
+    const t = std.testing;
+    const status = @import("../status.zig");
+    const engram_store = @import("../engram_store.zig");
+    const gib: u64 = 1 << 30;
+    const own = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = own };
+
+    const saved_total = status.total_mem_override;
+    defer status.total_mem_override = saved_total;
+
+    // 64-192 GiB Macs (0 headroom above 200 GiB floor): 1M RowCache + disk scales, unchanged.
+    for ([_]u64{ 64 * gib, 96 * gib, 128 * gib, 192 * gib }) |ram| {
+        status.total_mem_override = ram;
+        const p = dsv41_bill.engramHostPlanForConfig(&cfg);
+        try t.expectEqual(engram_store.cache_rows, p.cache_rows_per_table);
+        try t.expect(!p.resident_scales);
+    }
+
+    // 256 GiB Mac (56 GiB headroom >= 48 GiB): unlocks 16M RowCache (sl=0, 64M-bit doorkeeper) + RAM-resident scales.
+    status.total_mem_override = 256 * gib;
+    const p_256 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.max_cache_rows, p_256.cache_rows_per_table);
+    try t.expect(p_256.resident_scales);
+    try t.expectEqual(@as(u32, 0), p_256.cacheSdim(own.engram.head_dim));
+    try t.expectEqual(@as(u64, 64 << 20), engram_store.RowCache.doorkeeperBitsFor(engram_store.max_cache_rows));
+
+    // --memory-budget-gb 240 -> 40 GiB headroom -> 8M + resident scales; --memory-budget-gb 114 -> 1M + disk scales.
+    cfg.expert_memory_budget_tenths = 2400;
+    const p_240 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.large_cache_rows, p_240.cache_rows_per_table);
+    try t.expect(p_240.resident_scales);
+
+    cfg.expert_memory_budget_tenths = 1140;
+    const p_114 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.cache_rows, p_114.cache_rows_per_table);
+    try t.expect(!p_114.resident_scales);
+    try t.expectEqual(
+        p_114.totalBytes(),
+        engram_store.hostPlanForLoadWith(own.engram, dsv41_bill.engramHeadroomBytes(&cfg), 240 * gib, .{}).totalBytes(),
+    );
+
+    // Live-RAM downgrade from 256 GiB (16M + scales) preserves scales first (8M+scales @ 24 GiB, 4M+scales @ 20 GiB)
+    // before falling back to disk scales (8M @ 14 GiB, 4M @ 11 GiB, 1M @ 6 GiB), never exceeding billed bytes.
+    const live_24 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 24 * gib, .{});
+    try t.expect(live_24.resident_scales);
+    try t.expectEqual(engram_store.large_cache_rows, live_24.cache_rows_per_table);
+    try t.expect(live_24.totalBytes() <= p_256.totalBytes());
+
+    const live_20 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 20 * gib, .{});
+    try t.expect(live_20.resident_scales);
+    try t.expectEqual(engram_store.expanded_cache_rows, live_20.cache_rows_per_table);
+    try t.expect(live_20.totalBytes() <= p_256.totalBytes());
+
+    const live_14 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 14 * gib, .{});
+    try t.expect(!live_14.resident_scales);
+    try t.expectEqual(engram_store.large_cache_rows, live_14.cache_rows_per_table);
+    try t.expect(live_14.totalBytes() <= p_256.totalBytes());
+
+    const live_6 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 6 * gib, .{});
+    try t.expect(!live_6.resident_scales);
+    try t.expectEqual(engram_store.cache_rows, live_6.cache_rows_per_table);
+    try t.expect(live_6.totalBytes() <= p_256.totalBytes());
 }

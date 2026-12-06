@@ -608,7 +608,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    var widths_buf: [7]usize = undefined;
+    var widths_buf: [8]usize = undefined;
     const widths = plan.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,
@@ -1105,7 +1105,7 @@ pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const hy4_joined
     };
 }
 
-pub const envelope_arch = "hy4flash";
+pub const envelope_arch = "hy4flash-v2";
 
 /// Exact inputs steering Hy4-Flash's static-bill plan envelopes and latched HC grants.
 pub const EnvelopeKeyInput = struct {

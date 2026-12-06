@@ -122,8 +122,8 @@ pub fn fullSyncDir(dir: std.Io.Dir) !void {
 pub fn writeAtomicSynced(io: std.Io, dir: std.Io.Dir, file_name: []const u8, data: []const u8) !void {
     var tmp_buf: [256]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
-    try writeFileChunked(io, dir, tmp_name, data, write_chunk);
     errdefer dir.deleteFile(io, tmp_name) catch {};
+    try writeFileChunked(io, dir, tmp_name, data, write_chunk);
     try dir.rename(tmp_name, dir, file_name, io);
     try fullSyncDir(dir);
 }

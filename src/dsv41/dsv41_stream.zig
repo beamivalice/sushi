@@ -213,6 +213,7 @@ pub fn drySplitOverflow(
 pub const StqStream = struct {
     engine: *stream.Engine,
     cfg: *const Config,
+    mode_banks: ?[]const exl3.Ragged = null,
     settles: u64 = 0,
     /// A wide chunk starts each rate group's GEMMs as its experts land (`Engine.fillStaged`); false reads the whole fill
     /// first (the byte-identity test's reference).
@@ -292,7 +293,8 @@ pub const StqStream = struct {
         const WarmKey = struct {
             dec: ?exl3.format.Decode,
             sn: [3]c_int,
-            routed_mask: u128,
+            rates: @FieldType(exl3.Ragged, "rates"),
+            tile_major: bool,
         };
         var seen: [64]WarmKey = undefined;
         var seen_n: usize = 0;
@@ -300,14 +302,8 @@ pub const StqStream = struct {
         const k: usize = self.cfg.top_k;
         for (engine.layers, 0..) |*layer, li| {
             if (!layer.active or layer.grouped == null) continue;
-            const rb = &layer.grouped.?.cache_ragged;
+            const rb = self.activeBank(li, &layer.grouped.?.cache_ragged);
             if (rb.experts == 0) continue;
-            var rmask: u128 = 0;
-            for (0..rb.count) |g| {
-                for (rb.rates[g]) |n| if (n < 128) {
-                    rmask |= @as(u128, 1) << @intCast(n);
-                };
-            }
             const key: WarmKey = if (w_mod.sharedBank(&m.layers[li])) |se| .{
                 .dec = se.dec,
                 .sn = .{
@@ -315,8 +311,9 @@ pub const StqStream = struct {
                     mlx.getShape(se.bank.up.trellis)[3],
                     mlx.getShape(se.bank.down.trellis)[3],
                 },
-                .routed_mask = rmask,
-            } else .{ .dec = null, .sn = .{ 0, 0, 0 }, .routed_mask = rmask };
+                .rates = rb.rates,
+                .tile_major = rb.tile_major,
+            } else .{ .dec = null, .sn = .{ 0, 0, 0 }, .rates = rb.rates, .tile_major = rb.tile_major };
             var dup = false;
             for (seen[0..seen_n]) |prev| if (std.meta.eql(prev, key)) {
                 dup = true;
@@ -327,16 +324,34 @@ pub const StqStream = struct {
                 seen[seen_n] = key;
                 seen_n += 1;
             }
-            var sc = Scope.plain(engine.allocator, mlx.engine.stream());
-            defer sc.deinit();
-            const host = mlx.engine.enter(sc.s);
-            defer host.end();
-            const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX };
-            const extra_rows = [_]usize{exl3.kernels.DECODE_ROWS_MAX};
-            const widths: []const usize = if (!warmed_first) &first_rows else &extra_rows;
+            const warm_joined17 = m.servedJoinedRows() > exl3.kernels.DECODE_ROWS_MAX and
+                moe_mod.joinedDecodeMoeRow(exl3.kernels.DECODE_ROWS_MAX + 1, k, m.rowsOf(.rows));
+            const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
+            const extra_rows = [_]usize{ exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
+            const adaptive_max = if (m.adaptive_tp) @min(@max(exl3.kernels.DECODE_ROWS_MAX, m.servedJoinedRows()), w_mod.JOINED_NARROW_ROWS) else exl3.kernels.DECODE_ROWS_MAX;
+            var adaptive_rows: [w_mod.JOINED_NARROW_ROWS + 1]usize = undefined;
+            for (adaptive_rows[0..adaptive_max], 1..) |*row, i| row.* = i;
+            adaptive_rows[adaptive_max] = 64;
+            const widths: []const usize = if (m.adaptive_tp)
+                adaptive_rows[0 .. adaptive_max + 1]
+            else if (!warmed_first)
+                (if (warm_joined17) first_rows[0..4] else first_rows[0..3])
+            else if (warm_joined17)
+                extra_rows[0..2]
+            else
+                extra_rows[0..1];
             warmed_first = true;
             for (widths) |rows| {
-                if (rows > exl3.kernels.DECODE_ROWS_MAX) continue;
+                var sc = Scope.plain(engine.allocator, mlx.engine.stream());
+                defer sc.deinit();
+                // Adaptive TP serves joined `.rows` passes at `17..servedJoinedRows()` via `joinedDecodeMoeRow`
+                // and `dsv41_moe_act(N)` on sharded TP2/TP4 views; set `.rows` so those sharded PSOs precompile
+                // before `core.seal()`. Keep `1..16` on `Scope.plain` (`exact = false`) so NAX shared warms too.
+                if (rows > exl3.kernels.DECODE_ROWS_MAX and rows <= w_mod.JOINED_NARROW_ROWS) {
+                    sc.rows = m.rowsOf(.rows);
+                }
+                const host = mlx.engine.enter(sc.s);
+                defer host.end();
                 const ids = try engine.allocator.alloc(i32, rows * k);
                 defer engine.allocator.free(ids);
                 for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
@@ -345,16 +360,143 @@ pub const StqStream = struct {
                 const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
                 const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = m.sharedLayer(li, null) });
                 try sc_mod.evalAll(&.{out});
+                if (rb.inter_lo != null and rows <= exl3.kernels.DECODE_ROWS_MAX) {
+                    if (w_mod.sharedBank(&m.layers[li])) |se| {
+                        const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{@intCast(rows * k)});
+                        const scores = try sc.reshape(wts, &.{@intCast(rows * k)});
+                        exl3.kernels.setDecodeParams(self.cfg.expert_dec.?);
+                        if (try exl3.rate_groups.moeDecodeClampedSharedFused(sc.s, x, rb, flat, scores, @intCast(k), m.act, se, @intFromFloat(self.cfg.swiglu_limit))) |fused| {
+                            defer _ = mlx.mlx_array_free(fused);
+                            try sc_mod.evalAll(&.{fused});
+                        }
+                    }
+                }
+            }
+        }
+        // Pre-warm shared-folded LoRA pipelines (`fz_mid_lora[_snax]` + `reduce_fused_{shared,expand}_lora`)
+        // when `--loop` is active so Cooler sees 0 late PSOs on adapted decode after `core.seal()`.
+        if (m.loop) |lp| {
+            const LoraWarmKey = struct {
+                dec: exl3.format.Decode,
+                sn: [3]c_int,
+                routed_mask: u128,
+                w_dt: mlx.mlx_dtype,
+                has_down: bool,
+            };
+            var lseen: [64]LoraWarmKey = undefined;
+            var lseen_n: usize = 0;
+            const spans = [_]struct { first: usize, set: []const w_mod.LayerLora }{
+                .{ .first = lp.meta.core_start, .set = lp.core },
+                .{ .first = lp.meta.core_end, .set = lp.coda },
+            };
+            for (spans) |sp| {
+                for (sp.set, 0..) |*ll, off| {
+                    if (!ll.shared()) continue;
+                    const li = sp.first + off;
+                    if (li >= engine.layers.len or li >= m.layers.len) continue;
+                    const layer = &engine.layers[li];
+                    if (!layer.active or layer.grouped == null) continue;
+                    const rb = &layer.grouped.?.cache_ragged;
+                    if (rb.experts == 0) continue;
+                    const q0 = m.layers[li].shared[0].stq orelse continue;
+                    const q1 = m.layers[li].shared[1].stq orelse continue;
+                    const q2 = m.layers[li].shared[2].stq orelse continue;
+                    const w_dt: mlx.mlx_dtype = if (ll.sh[0]) |p| mlx.mlx_array_dtype(p.b) else if (ll.sh[1]) |p| mlx.mlx_array_dtype(p.b) else if (ll.sh[2]) |p| mlx.mlx_array_dtype(p.b) else continue;
+                    const has_down = if (ll.sh[2]) |p| (!p.zero and p.scale != 0.0) else false;
+                    var rmask: u128 = 0;
+                    for (0..rb.count) |g| {
+                        for (rb.rates[g]) |n| if (n < 128) {
+                            rmask |= @as(u128, 1) << @intCast(n);
+                        };
+                    }
+                    const lkey: LoraWarmKey = .{
+                        .dec = q0.dec,
+                        .sn = .{ mlx.getShape(q0.p.trellis)[3], mlx.getShape(q1.p.trellis)[3], mlx.getShape(q2.p.trellis)[3] },
+                        .routed_mask = rmask,
+                        .w_dt = w_dt,
+                        .has_down = has_down,
+                    };
+                    var ldup = false;
+                    for (lseen[0..lseen_n]) |prev| if (std.meta.eql(prev, lkey)) {
+                        ldup = true;
+                        break;
+                    };
+                    if (ldup) continue;
+                    if (lseen_n < lseen.len) {
+                        lseen[lseen_n] = lkey;
+                        lseen_n += 1;
+                    }
+                    var tmp_ly = m.layers[li];
+                    tmp_ly.lora = ll;
+                    var sc = Scope.plain(engine.allocator, mlx.engine.stream());
+                    defer sc.deinit();
+                    const host = mlx.engine.enter(sc.s);
+                    defer host.end();
+                    for ([_]usize{ 1, 3 }) |rows| {
+                        if (rows > exl3.kernels.DECODE_ROWS_MAX) continue;
+                        const ids = try engine.allocator.alloc(i32, rows * k);
+                        defer engine.allocator.free(ids);
+                        for (ids, 0..) |*id, i| id.* = @intCast(i % rb.experts);
+                        const x = try sc.zeros(&.{ @intCast(rows), @intCast(self.cfg.dim) }, .bfloat16);
+                        const slots = try sc.ints(ids, &.{ @intCast(rows), @intCast(k) });
+                        const wts = try sc.zeros(&.{ @intCast(rows), @intCast(k) }, .float32);
+                        var sl = m.sharedLayer(li, null);
+                        sl.ly = &tmp_ly;
+                        const out = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl });
+                        try sc_mod.evalAll(&.{out});
+                        if (self.cfg.hc_mult == 4) {
+                            const x1 = try sc.zeros(&.{ @intCast(rows), 4, @intCast(self.cfg.dim) }, .bfloat16);
+                            const post = try sc.zeros(&.{ @intCast(rows), 4 }, .float32);
+                            const comb = try sc.zeros(&.{ @intCast(rows), 4, 4 }, .float32);
+                            sl.expand = .{ .x = x1, .post = post, .comb = comb };
+                            const out_e = try moe_mod.stqRouted(&sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, slots, wts, .{ .layer = sl });
+                            try sc_mod.evalAll(&.{out_e});
+                        }
+                    }
+                }
             }
         }
     }
 
     pub fn hook(self: *StqStream) w_mod.Experts.Hook {
-        return .{ .ctx = self, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
+        return .{ .ctx = self, .resident_views = .{ .full_bank = fullBank, .bind = bindBanks, .warm = warmBanks, .pin = pinBanks }, .apply = applyOpaque, .lease = leaseOpaque, .release = releaseOpaque, .host_ns = hostNsOpaque, .slot_map = slotMapOpaque, .prefetch = prefetchOpaque, .prefetch_visit = prefetchVisitOpaque, .can_prefetch = canPrefetchOpaque, .spec = .{
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
         }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident };
+    }
+
+    fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        try self.warmDecodeFallback(@ptrCast(@alignCast(model_ctx)));
+    }
+
+    fn pinBanks(ctx: *anyopaque) void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        // The views borrow handles from these slabs until model teardown.
+        self.engine.borrow_from = @intCast(self.engine.layers.len);
+        self.engine.publishBorrowable();
+    }
+
+    fn fullBank(ctx: *anyopaque, layer: usize) anyerror!*const exl3.Ragged {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        if (!self.engine.plan.resident or layer >= self.engine.layers.len or self.engine.layers[layer].grouped == null or self.engine.layers[layer].aliased)
+            return error.Dsv41AdaptiveRequiresResidentStq;
+        const route = self.engine.residentRoute(@intCast(layer)) orelse return error.Dsv41AdaptiveRequiresResidentStq;
+        return route.bank;
+    }
+
+    fn bindBanks(ctx: *anyopaque, banks: ?[]const exl3.Ragged) anyerror!void {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        if (banks) |views| {
+            if (views.len != self.engine.layers.len) return error.Dsv41WeightLayout;
+            for (0..views.len) |li| _ = try fullBank(ctx, li);
+        }
+        self.mode_banks = banks;
+    }
+
+    fn activeBank(self: *const StqStream, layer: usize, full: *const exl3.Ragged) *const exl3.Ragged {
+        return if (self.mode_banks) |views| &views[layer] else full;
     }
 
     fn fixSpecOpaque(ctx: *anyopaque) anyerror!void {
@@ -391,7 +533,7 @@ pub const StqStream = struct {
 
     fn canQueue(ctx: *anyopaque, layer: usize) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
-        if (expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
+        if (self.mode_banks != null or expert_plan.pick_tolerance > 0 or layer >= self.engine.layers.len) return false;
         const state = &self.engine.layers[layer];
         return state.grouped != null and state.active and !state.borrowed and state.resident_map.ctx == null;
     }
@@ -431,7 +573,7 @@ pub const StqStream = struct {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
-        const ids = try sc_mod.hostResultI32(idx, @intCast(self.cfg.experts));
+        const ids = try sc_mod.hostResultI32Async(idx, @intCast(self.cfg.experts));
         const host = try self.fillPicks(gpa, ids);
         const dry = plan_api.session.mode == .dry;
         var prepared = if (dry) blk: {
@@ -494,7 +636,7 @@ pub const StqStream = struct {
             }
         }
         if (!dry) moe_mod.spec_redo_picks += host.len;
-        const out = try moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
+        const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
         if (!dry) self.engine.noteExpertCompute(@intCast(layer), clock.lap());
         return out;
     }
@@ -555,8 +697,9 @@ pub const StqStream = struct {
         // A resident layer maps the picks to slots on the GPU: no host read, so the forward is never stalled on one.
         if (self.engine.residentRoute(@intCast(layer))) |rr| {
             const local = if (local_in.ctx != null) local_in else try sc.take(rr.map, try sc.astype(idx, .int32), 0);
-            return moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rr.bank, x, local, wts, shared);
+            return moe_mod.stqRouted(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), self.activeBank(layer, rr.bank), x, local, wts, shared);
         }
+        if (self.mode_banks != null) return error.Dsv41AdaptiveRequiresResidentStq;
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
         const wide = @as(usize, @intCast(mlx.getShape(x)[0])) > exl3.kernels.DECODE_ROWS_MAX;
@@ -568,15 +711,24 @@ pub const StqStream = struct {
             null;
         const idx32 = try sc.astype(idx, .int32);
         // The wait for the picks is the GPU's attention of this layer; the breakdown line reports it as idswait.
+        // Wide prefill chunks call `evalAll` (with `evalPoint`) so the wide host ring reclaims per-layer host asks;
+        // decode widths wait only for `idx32` (and optional `scores`) so `sharedExpert` stays in flight on the GPU.
         const read_t0 = w_mod.readStart();
-        try sc_mod.evalAll(if (scores) |sv| &.{ idx32, sv } else &.{idx32});
-        const ids = try sc_mod.hostResultI32(idx32, @intCast(self.cfg.experts));
+        const ids = if (wide) blk: {
+            try sc_mod.evalAll(if (scores) |sv| &.{ idx32, sv } else &.{idx32});
+            break :blk try sc_mod.hostResultI32(idx32, @intCast(self.cfg.experts));
+        } else blk: {
+            if (scores) |sv| {
+                if (mlx.engine.isOurs(sv)) try mlx.engine.waitWritten(sv) else try mlx.check(mlx.mlx_array_eval(sv));
+            }
+            break :blk try sc_mod.hostResultI32Async(idx32, @intCast(self.cfg.experts));
+        };
         w_mod.readDone(.picks_sync, read_t0);
         const dry = plan_api.session.mode == .dry;
         if (!dry) self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
         const host = try self.fillPicks(gpa, ids);
         if (scores) |sv| {
-            const svals = try sc_mod.hostResultF32(sv);
+            const svals = if (wide) try sc_mod.hostResultF32(sv) else try sc_mod.hostResultF32Async(sv);
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
         }
         const on_engine = mlx.engine.isStream(sc.s);
@@ -1086,6 +1238,7 @@ fn denseTwin(sc: *Scope, m: *model.Model, dir: []const u8) !void {
     }.swap;
     for (m.layers[0..m.cfg.layers]) |*ly| {
         ly.in_shared = null;
+        ly.shared_gu = null;
         for ([_]*w_mod.Lin{ &ly.wq_a, &ly.wq_b, &ly.wkv, &ly.wo_a, &ly.wo_b, &ly.shared[0], &ly.shared[1], &ly.shared[2] }) |l| try lin(sc, m, l, dec);
         if (ly.comp) |*cw| {
             cw.shared = null;

@@ -231,9 +231,16 @@ pub fn layerKinds(allocator: std.mem.Allocator, config_json: []const u8, layers:
     const out = try allocator.alloc(bool, layers);
     errdefer allocator.free(out);
     @memset(out, false);
-    const types = parsed.value.object.get("text_config").?.object.get("layer_types") orelse return out;
+    if (parsed.value != .object) return error.SourceConfigInvalid;
+    const text = if (parsed.value.object.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else parsed.value.object;
+    const types = text.get("layer_types") orelse return out;
     if (types != .array or types.array.items.len < layers) return error.SourceConfigInvalid;
-    for (out, types.array.items[0..layers]) |*o, k| o.* = k == .string and std.mem.eql(u8, k.string, "full_attention");
+    for (out, types.array.items[0..layers]) |*o, k| {
+        o.* = k == .string and (std.mem.eql(u8, k.string, "full_attention") or std.mem.eql(u8, k.string, "indexed_attention"));
+    }
     return out;
 }
 
@@ -242,9 +249,10 @@ pub fn readGeometry(allocator: std.mem.Allocator, config_json: []const u8, src: 
     defer parsed.deinit();
     if (parsed.value != .object) return error.SourceConfigInvalid;
     const root = parsed.value.object;
-    const text_v = root.get("text_config") orelse return error.SourceConfigInvalid;
-    if (text_v != .object) return error.SourceConfigInvalid;
-    const text = text_v.object;
+    const text = if (root.get("text_config")) |tc| blk: {
+        if (tc != .object) return error.SourceConfigInvalid;
+        break :blk tc.object;
+    } else root;
     const mtp_layers: usize = if (text.get("mtp_num_hidden_layers")) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
     var key: [128]u8 = undefined;
     const has_mtp = mtp_layers > 0 and src.tensors.contains(try std.fmt.bufPrint(&key, "mtp.layers.0.mlp.experts.gate_up_proj", .{}));
@@ -300,8 +308,8 @@ fn gptqRounds(bits: u32, overrides: []const pack.Override) bool {
 }
 
 /// Names the first per-layer input file a run reads that is not there, before the run writes anything. A layer a
-/// resumed run keeps (its shard is complete in `out`) reads none.
-fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src: *const source.SafetensorsSource, layers: u32, out: ?std.Io.Dir, sink: ?Sink) !void {
+/// resumed run keeps (its hidden boundary is ready and its shard is complete in `out`) reads none.
+fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src: *const source.SafetensorsSource, layers: u32, out: ?std.Io.Dir, calibrator: ?Calibrator, sink: ?Sink) !void {
     if (opts.fisher_dir == null and opts.target_boundaries == null) return;
     const cwd = std.Io.Dir.cwd();
     var layer: u32 = 0;
@@ -310,7 +318,8 @@ fn checkLayerInputs(allocator: std.mem.Allocator, io: std.Io, opts: Options, src
         const probe = try std.fmt.bufPrint(&kb, "model.language_model.layers.{d}.mlp.experts.gate_up_proj", .{layer});
         if (!src.tensors.contains(probe)) continue;
         if (out) |dir| {
-            if (layerKept(allocator, io, dir, opts.trunk, layers, layer)) continue;
+            const hidden_ready = if (calibrator) |c| c.ready(c.ctx, layer, layer + 1 == layers) else true;
+            if (hidden_ready and layerKept(allocator, io, dir, opts.trunk, layers, layer)) continue;
         }
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (opts.fisher_dir) |dir| {
@@ -525,7 +534,9 @@ pub fn run(
     {
         var existing = if (opts.resuming) cwd.openDir(io, opts.out_dir, .{ .iterate = true }) catch null else null;
         defer if (existing) |*d| d.close(io);
-        try checkLayerInputs(allocator, io, opts, &src, geom.layers, existing, sink);
+        // Pre-open check before writing anything; when resuming with a calibrator whose `ready` needs `prepare`,
+        // a second pre-loop check right after `calibrator.prepare` verifies layers that lack a saved boundary.
+        try checkLayerInputs(allocator, io, opts, &src, geom.layers, existing, null, sink);
     }
 
     var out = try pack.openOutputDir(io, opts.out_dir, opts.resuming);
@@ -563,7 +574,7 @@ pub fn run(
         const sv = &served.?;
         if (!progress.trunk_done) {
             say(sink, "trunk: copying the non-expert shards of {s}", .{path});
-            const copied = try trunk_from.copy(allocator, io, from, out, perms, sv.ngram != null, opts.trunk == .gptq);
+            const copied = try trunk_from.copy(allocator, io, from, out, perms, sv.ngram != null and !sv.ngram.?.in_safetensors, opts.trunk == .gptq);
             say(sink, "trunk: {d} shards copied", .{copied});
             progress.trunk_done = true;
             progress.ngram_done = true;
@@ -599,8 +610,8 @@ pub fn run(
     }
 
     if (!progress.ngram_done) {
-        say(sink, "n-gram table: merging shards", .{});
-        const result = try pack.writeNgramTable(allocator, io, out, &src, .{});
+        say(sink, "n-gram table: preserving original BF16 safetensors shards", .{});
+        const result = try pack.writeNgramShards(allocator, io, src_dir, out, &src);
         progress.ngram_present = result != null;
         progress.ngram_done = true;
         const carried = try allocator.alloc(OverrideJson, overrides.items.len);
@@ -609,7 +620,7 @@ pub fn run(
         progress.overrides = carried;
         try writeProgress(allocator, io, out, progress);
     }
-    if (progress.ngram_present) ngram_spec = if (served) |sv| sv.ngram else .{};
+    if (progress.ngram_present) ngram_spec = if (served) |sv| sv.ngram else .{ .bits = 16, .group = 0, .in_safetensors = true };
 
     var k_buf: [16]u8 = undefined;
     const k_text = ceiling.kText(&k_buf);
@@ -659,6 +670,7 @@ pub fn run(
             .target_in_run = opts.target_in_run,
             .trunk_gptq = opts.trunk == .gptq,
         });
+        if (opts.resuming) try checkLayerInputs(allocator, io, opts, &src, geom.layers, out, calibrator, sink);
     }
 
     var layer: u32 = 0;
@@ -799,6 +811,7 @@ const Fake = struct {
     /// advance.
     write_trunk: bool = false,
     write_head: bool = false,
+    not_ready_layer: ?u32 = null,
 
     fn begin(ctx: *anyopaque, layer: u32, mtp: bool) anyerror!?convert.HessianSource {
         const self: *Fake = @ptrCast(@alignCast(ctx));
@@ -836,8 +849,9 @@ const Fake = struct {
         }
     }
 
-    fn ready(_: *anyopaque, _: u32, _: bool) bool {
-        return true;
+    fn ready(ctx: *anyopaque, layer: u32, _: bool) bool {
+        const self: *Fake = @ptrCast(@alignCast(ctx));
+        return if (self.not_ready_layer) |l| l != layer else true;
     }
 
     fn finish(_: *anyopaque) void {}
@@ -929,15 +943,17 @@ test "driver: a tiny Qwen source becomes a complete pack, and a second run into 
 
     var pack_dir = try work.dir.openDir(io, "pack", .{ .iterate = true });
     defer pack_dir.close(io);
-    for ([_][]const u8{ "config.json", "model.safetensors.index.json", "layer-0.safetensors", "layer-1.safetensors", "mtp-0.safetensors", "ngram_table.bin", "tokenizer.json", "model-trunk-00000.safetensors" }) |n| {
+    for ([_][]const u8{ "config.json", "model.safetensors.index.json", "layer-0.safetensors", "layer-1.safetensors", "mtp-0.safetensors", "ngram-00000.safetensors", "tokenizer.json", "model-trunk-00000.safetensors" }) |n| {
         try pack_dir.access(io, n, .{});
     }
+    try t.expectError(error.FileNotFound, pack_dir.access(io, "ngram_table.bin", .{}));
     try t.expectError(error.FileNotFound, pack_dir.access(io, progress_name, .{}));
 
     const cfg_raw = try pack_dir.readFileAlloc(io, "config.json", t.allocator, .limited(1 << 20));
     defer t.allocator.free(cfg_raw);
     const cfg = try std.json.parseFromSlice(std.json.Value, t.allocator, cfg_raw, .{});
     defer cfg.deinit();
+    try t.expect(cfg.value.object.get("ngram_table") == null);
     const parsed = try api.parseExpertQuant(cfg.value.object);
     try t.expectEqual(@as(u32, 32), parsed.rate.n);
     try t.expectEqual(format.Window.w12, parsed.window);
@@ -948,6 +964,7 @@ test "driver: a tiny Qwen source becomes a complete pack, and a second run into 
     const idx = try std.json.parseFromSlice(std.json.Value, t.allocator, idx_raw, .{});
     defer idx.deinit();
     const wm = idx.value.object.get("weight_map").?.object;
+    try t.expectEqualStrings("ngram-00000.safetensors", wm.get("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight").?.string);
     try t.expectEqualStrings("layer-1.safetensors", wm.get("language_model.model.layers.1.mlp.switch_mlp.up_proj.trellis").?.string);
     try t.expectEqualStrings("mtp-0.safetensors", wm.get("language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.suh").?.string);
     try t.expect(wm.get("language_model.lm_head.scales") != null);
@@ -1656,11 +1673,32 @@ test "driver: a missing Fisher or stored-boundary file is named before anything 
     defer src.deinit();
     var resume_opts = tinyOptions(model, out_path, true);
     resume_opts.target_boundaries = inputs;
-    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null);
+    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null);
+    // When layer-0's shard is complete (layerKept == true) but calibrator.ready is false, pre-flight
+    // must require layer 0's boundary/fisher file BEFORE run deletes layer-0.safetensors.
+    var not_ready = Fake{ .not_ready_layer = 0 };
+    defer not_ready.deinit();
+    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, not_ready.calibrator(), null));
+    try pack_dir.deleteFile(io, "config.json");
+    const arch = try source.identifySourceDir(t.allocator, io, src_dir);
+    const target_key = try policyKey(t.allocator, resume_opts, arch.defaultTrunkBits(), arch.defaultTrunkGroup());
+    defer t.allocator.free(target_key);
+    try writeProgress(t.allocator, io, pack_dir, .{ .policy = target_key, .trunk_done = true, .ngram_done = true });
+    try t.expectError(error.TargetBoundaryMissing, run(t.allocator, io, mlx.gpuStream(), resume_opts, not_ready.calibrator(), null));
+    _ = try pack_dir.statFile(io, "layer-0.safetensors", .{});
+    var fisher_opts = resume_opts;
+    fisher_opts.target_boundaries = null;
+    fisher_opts.fisher_dir = inputs;
+    const fisher_key = try policyKey(t.allocator, fisher_opts, arch.defaultTrunkBits(), arch.defaultTrunkGroup());
+    defer t.allocator.free(fisher_key);
+    try writeProgress(t.allocator, io, pack_dir, .{ .policy = fisher_key, .trunk_done = true, .ngram_done = true });
+    try t.expectError(error.FisherFileMissing, run(t.allocator, io, mlx.gpuStream(), fisher_opts, not_ready.calibrator(), null));
+    _ = try pack_dir.statFile(io, "layer-0.safetensors", .{});
+
     try pack_dir.deleteFile(io, "layer-1.safetensors");
-    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null));
+    try t.expectError(error.TargetBoundaryMissing, checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null));
     try work.dir.writeFile(io, .{ .sub_path = "inputs/boundary-01.u16", .data = "x" });
-    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null);
+    try checkLayerInputs(t.allocator, io, resume_opts, &src, 2, pack_dir, null, null);
 }
 
 test "driver: config.json's expert_quant carries every provenance key a shard does" {

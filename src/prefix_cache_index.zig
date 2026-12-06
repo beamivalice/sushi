@@ -240,7 +240,6 @@ fn textOnlyRecordTokens(tokens: []const u32, vision_key: u64, media_start: ?usiz
 pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () bool) type {
     const evict = prefix_cache_evict.Ops(HotPrefixCache, restoreMoveEnabled);
     return struct {
-
         pub fn findBestRestorableMatch(
             self: *const HotPrefixCache,
             prompt_ids: []const u32,
@@ -304,7 +303,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             dflash_target: ?DflashTarget,
             mtp_target: ?DflashTarget,
         ) !LookupResult {
-            return lookupAndRestoreWithMedia(self, 
+            return lookupAndRestoreWithMedia(
+                self,
                 target_cache,
                 target_moe_seq_offset,
                 target_ssm_entries,
@@ -336,7 +336,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             mtp_target: ?DflashTarget,
             slot_id: usize,
         ) !LookupResult {
-            return lookupAndRestoreWithMedia(self, 
+            return lookupAndRestoreWithMedia(
+                self,
                 target_cache,
                 target_moe_seq_offset,
                 target_ssm_entries,
@@ -421,8 +422,17 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // pixels.
             const media_rule: MediaRule = .{ .vision_key = vision_key, .media_start = media_start, .chain = media_chain };
             const media_limits = media_rule.limits();
+            if (rec == .arch and prefix_arch.liveVariant(rec.arch)) {
+                if (prefix_arch.rollbackLive(self, rec.arch, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, null)) |res| return res;
+                prefix_arch.handover(self, rec.arch, s);
+                try target_cache.truncate(0, s);
+                rec.reset();
+                target_moe_seq_offset.* = 0;
+                return .{ .matched = 0, .full_match = false };
+            }
             var probe: MatchProbe = .{};
-            const match = findBestRestorableMatch(self, 
+            const match = findBestRestorableMatch(
+                self,
                 prompt_ids,
                 has_tools,
                 vision_key,
@@ -820,7 +830,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
         pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32, key: RestoreKey) RestoreMatch {
             if (prompt.len <= 1) return .{};
-            const m = findBestRestorableMatch(self, 
+            const m = findBestRestorableMatch(
+                self,
                 prompt,
                 key.has_tools,
                 key.vision_key,
@@ -915,7 +926,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         (@as(u8, @intFromBool(has_tools)) << 1) |
                         (@as(u8, @intFromBool(media_start != null)) << 2);
                     w.update(&.{flags});
-                    const q_scheme = @intFromEnum(quant.scheme);
+                    const q_scheme = @backingInt(quant.scheme);
                     w.update(std.mem.asBytes(&q_scheme));
                     w.update(std.mem.asBytes(&quant.bits));
                     w.update(std.mem.asBytes(&quant.group_size));

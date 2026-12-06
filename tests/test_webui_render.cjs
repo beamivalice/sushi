@@ -64,17 +64,21 @@ const checks = async function () {
     const bad = inlineNodes('![Bad](javascript:alert%281%29)');
     assert(!bad.querySelector('img'), 'unsafe image URL accepted');
   });
-  await test('L-109: imagePreviewCache holds > 32 URLs with LRU and evicts rejected promises on failure', async () => {
+  await test('L-109 + Hunt3-2: imagePreviewCache holds > 32 URLs with LRU, caches failed sentinel, and supports explicit retry', async () => {
     assert(IMAGE_PREVIEW_CACHE_MAX >= 128, `expected cap >= 128, got ${IMAGE_PREVIEW_CACHE_MAX}`);
+    const beforeFail = imageRequests;
     const failRow = el('div');
     failRow.appendChild(inlineNodes('![Flaky](https://example.com/flaky.png)'));
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert(failRow.querySelector('a').textContent.includes('preview unavailable'), 'first attempt shows fallback');
-    assert(!imagePreviewCache.has('https://example.com/flaky.png'), 'rejected promise evicted');
-    const retryRow = el('div');
-    retryRow.appendChild(inlineNodes('![Flaky](https://example.com/flaky.png)'));
+    assert(imagePreviewCache.get('https://example.com/flaky.png')?.failed === true, 'failed sentinel cached');
+    const repeatRow = el('div');
+    repeatRow.appendChild(inlineNodes('![Flaky](https://example.com/flaky.png)'));
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert(retryRow.querySelector('img').src.startsWith('data:image/png;base64,'), 'retry succeeds after eviction');
+    assert(imageRequests - beforeFail === 1, 'repeated render does not re-fetch failed URL');
+    repeatRow.querySelector('button').click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert(repeatRow.querySelector('img').src.startsWith('data:image/png;base64,'), 'explicit retry succeeds');
     const before = imageRequests;
     for (let i = 0; i < 40; i++) inlineNodes(`![U${i}](https://example.com/bulk-${i}.png)`);
     await new Promise((resolve) => setTimeout(resolve, 0));

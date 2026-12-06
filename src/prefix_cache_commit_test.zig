@@ -3144,3 +3144,972 @@ test "prefix_cache_commit: commit declines step > 0 cache whose shared views wer
     try testing.expectEqual(orig_kv_bytes, hc.entries.items[0].kv_bytes);
     for (hc.entries.items[0].snapshot.entries) |le| try testing.expect(le.initialized);
 }
+
+test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-exact on RAM eviction, writes through when ram_cap==0, and flushes on shutdown" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [640]u32 = undefined;
+    var toks_b: [512]u32 = undefined;
+    var toks_c: [512]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(1000 + i);
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(5000 + i);
+    for (&toks_c, 0..) |*t, i| t.* = @intCast(9000 + i);
+
+    // 1. Multi-turn hot RAM session -> 0 SSD writes; RAM eviction spills dirty LRU entry bit-exact; shutdown flushes remaining dirty entries.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-life", 0, 128);
+        hc.disk.?.enableBackgroundWriter();
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        // Turn 1 (conv A, 512 tokens >= MIN_PERSIST_TOKENS) -> hot in RAM, 0 SSD writes even after flushPendingDisk.
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 512);
+            _ = try hc.commit(&c, toks_a[0..512], false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expect(!hc.disk_dirty);
+        try testing.expect(hc.pending_disk == null);
+        try testing.expect(hc.hasDirtyEntries());
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 1), hc.lazy_deferred_commits);
+
+        // Turn 2 (conv A extended to 640 tokens) -> replaces in RAM, STILL 0 SSD writes!
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 640);
+            _ = try hc.commit(&c, &toks_a, false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 2), hc.lazy_deferred_commits);
+
+        // Turn 3 (conv B, 512 tokens) -> fills 2nd RAM slot, STILL 0 SSD writes!
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 512);
+            _ = try hc.commit(&c, &toks_b, false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expectEqual(@as(usize, 2), hc.entryCount());
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 3), hc.lazy_deferred_commits);
+
+        // Turn 4 (conv C, 512 tokens) -> evicts LRU conv A (640 tokens), spilling A cleanly to SSD!
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 512);
+            _ = try hc.commit(&c, &toks_c, false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expectEqual(@as(usize, 2), hc.entryCount());
+        try testing.expectEqual(@as(u64, 1), hc.lazy_eviction_spills);
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u32, 640), hc.disk.?.entries.items[0].kv_len);
+
+        // Graceful shutdown flush persists conv B and conv C cleanly in ascending last_used order and drains writer.
+        hc.flushDirtyEntries(cpu, "shutdown");
+        try testing.expect(!hc.hasDirtyEntries());
+        try testing.expectEqual(@as(u64, 2), hc.lazy_flush_writes);
+        try testing.expectEqual(@as(usize, 3), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+    }
+
+    // Fresh "post-restart" cache verifies bit-exact restore of evicted conv A (640) and shutdown-flushed conv B & C (512).
+    {
+        var hc2 = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+        hc2.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-life", 0, 128);
+        defer hc2.deinit();
+        try testing.expectEqual(@as(usize, 3), hc2.disk.?.entryCount());
+
+        var ref_a = try KVCache.init(testing.allocator, 2);
+        defer ref_a.deinit();
+        try testFillCache(&ref_a, cpu, 2, 640);
+
+        var restored_a = try KVCache.init(testing.allocator, 2);
+        defer restored_a.deinit();
+        var moe_off: usize = 0;
+        const hit_a = try hc2.lookupAndRestore(&restored_a, &moe_off, null, cpu, &toks_a, false, 0, null, null);
+        try testing.expectEqual(@as(usize, 639), hit_a.matched);
+        try testing.expectEqual(cache_stats.Source.ssd, hc2.lastRestoredTier());
+        for (0..2) |li| {
+            try pcExpectRowsEqual(cpu, restored_a.entries[li].keys.array, ref_a.entries[li].keys.array, 639);
+            try pcExpectRowsEqual(cpu, restored_a.entries[li].values.array, ref_a.entries[li].values.array, 639);
+        }
+
+        // Also verify shutdown-flushed conv B and conv C restore from SSD.
+        for ([_][]const u32{ &toks_b, &toks_c }) |toks| {
+            var restored = try KVCache.init(testing.allocator, 2);
+            defer restored.deinit();
+            var off: usize = 0;
+            const hit = try hc2.lookupAndRestore(&restored, &off, null, cpu, toks, false, 0, null, null);
+            try testing.expectEqual(@as(usize, 511), hit.matched);
+            try testing.expectEqual(cache_stats.Source.ssd, hc2.lastRestoredTier());
+        }
+    }
+
+    // 2. ram_cap == 0 (`max_entries == 0`) still writes through immediately to SSD even if `lazy_disk_persist = true`.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-ram0", 0, 128);
+        hc.disk.?.enableBackgroundWriter();
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        try testing.expect(!hc.lazyDiskPersist());
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        try testFillCache(&c, cpu, 2, 512);
+        const st = try hc.commit(&c, &toks_b, false);
+        try testing.expectEqual(CommitStatus{ .disk_only = 512 }, st);
+        hc.flushPendingDisk(cpu);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    }
+
+    // 3. Explicit write-through override forces immediate write-through even with `lazy_disk_persist = true` and RAM enabled.
+    {
+        pc.disk_write_through_override = true;
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-wt", 0, 128);
+        hc.disk.?.enableBackgroundWriter();
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        try testing.expect(!hc.lazyDiskPersist());
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        try testFillCache(&c, cpu, 2, 512);
+        _ = try hc.commit(&c, &toks_b, false);
+        hc.flushPendingDisk(cpu);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 0), hc.lazy_deferred_commits);
+    }
+
+    // 4. clearDisk clears dirty flags so cleared RAM entries do NOT resurrect on later eviction/shutdown.
+    {
+        pc.disk_write_through_override = false;
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-clear", 0, 128);
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        try testFillCache(&c, cpu, 2, 512);
+        _ = try hc.commit(&c, &toks_b, false);
+        try testing.expect(hc.hasDirtyEntries());
+
+        hc.clearDisk();
+        try testing.expect(!hc.hasDirtyEntries());
+        hc.flushDirtyEntries(cpu, "shutdown");
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+    }
+}
+
+test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before truncation without UAF, deferred evicts spill cleanly, and unmodified SSD restores stay clean" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [900]u32 = undefined;
+    var toks_b: [600]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(2000 + i);
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(7000 + i);
+
+    // 1. P0 regression: hybrid trimVictim under testing.allocator spills full untrimmed checkpoints
+    // BEFORE truncateCheckpointsCap frees e.ssm_checkpoints (zero UAF, upper checkpoint preserved on SSD).
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-trim-hyb", 0, 128);
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        var c = try KVCache.init(testing.allocator, 3);
+        defer c.deinit();
+        try testFillCache(&c, cpu, 3, 900);
+        var src512 = pcBuildHybrid(cpu, 11.0, 22.0);
+        defer pcFreeHybrid(&src512);
+        var src768 = pcBuildHybrid(cpu, 33.0, 44.0);
+        defer pcFreeHybrid(&src768);
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 2);
+        cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
+        cps[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src768, 768, cpu);
+        _ = try hc.commitWithSsm(&c, &toks_a, false, cps, null, null);
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+        try testing.expect(hc.entries.items[0].disk_dirty);
+
+        // Trim victim down to 512 (freeing the 768 checkpoint in RAM); lazy pre-trim spill must save BOTH
+        // 512 and 768 to SSD before truncateCheckpointsCap frees cps[1] and the old slice.
+        const full_bytes = hc.entries.items[0].kv_bytes;
+        const need = full_bytes / 4;
+        const decline = hc.trimVictim(0, "test-trim", need);
+        try testing.expect(decline == null);
+        try testing.expectEqual(@as(usize, 512), hc.entries.items[0].tokens.len);
+        try testing.expect(!hc.entries.items[0].disk_dirty);
+        try testing.expectEqual(@as(u64, 1), hc.lazy_eviction_spills);
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u32, 900), hc.disk.?.entries.items[0].kv_len);
+        try testing.expectEqual(@as(usize, 2), hc.disk.?.entries.items[0].ssm_positions.len);
+        try testing.expectEqual(@as(u32, 768), hc.disk.?.entries.items[0].ssm_positions[1]);
+    }
+
+    // 2. Deferred token eviction (`evictOldestForTokensDeferringSpill` + `flushDeferredEvicts`),
+    // unmodified vs extended SSD-restored commits, and `invalidateLatest` preserving healthy SSD entries.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-defer", 0, 128);
+        hc.disk.?.enableBackgroundWriter();
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        // Commit conv A (600 tokens) lazily -> 0 SSD writes.
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 600);
+            _ = try hc.commit(&c, toks_a[0..600], false);
+        }
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+
+        // Evict under deferred mode (as `admitWithinCaps` does under `queue_mu`): RAM is freed immediately,
+        // SSD write is deferred until `flushDeferredEvicts` runs outside the lock.
+        const freed = hc.evictOldestForTokensDeferringSpill(500, &.{});
+        try testing.expectEqual(@as(u64, 600), freed);
+        try testing.expectEqual(@as(usize, 0), hc.entryCount());
+        try testing.expectEqual(@as(usize, 1), hc.deferred_evicts.items.len);
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+
+        hc.flushDeferredEvicts(cpu);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.items.len);
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        const disk_id = hc.disk.?.entries.items[0].id;
+
+        // Unmodified SSD-restored commit (`eff_tokens.len <= restored.rows`) stays clean (0 redundant writes).
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 600);
+            hc.commit_restored = .{ .id = disk_id, .rows = 600 };
+            _ = try hc.commit(&c, toks_a[0..600], false);
+        }
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        try testing.expect(!hc.entries.items[0].disk_dirty);
+        try testing.expect(!hc.hasDirtyEntries());
+
+        // Extending past `restored.rows` marks `disk_dirty = true` and preserves `disk_restored`.
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 800);
+            _ = try hc.commit(&c, toks_a[0..800], false);
+        }
+        try testing.expect(hc.entries.items[0].disk_dirty);
+        try testing.expectEqual(@as(?u64, disk_id), if (hc.entries.items[0].disk_restored) |r| r.id else null);
+
+        // `invalidateLatest` on a lazy-dirty RAM entry drops RAM without deleting the healthy older SSD entry.
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 600);
+            _ = try hc.commit(&c, &toks_b, false);
+        }
+        try testing.expectEqual(@as(usize, 2), hc.entryCount());
+        hc.invalidateLatest("pad-only");
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expectEqual(disk_id, hc.disk.?.entries.items[0].id);
+
+        // `flushDirtyEntries(cpu, "evict")` flushes the extended conv A and drains writer.
+        hc.flushDirtyEntries(cpu, "evict");
+        try testing.expect(!hc.hasDirtyEntries());
+        try testing.expectEqual(@as(u32, 800), hc.disk.?.entries.items[0].kv_len);
+    }
+
+    // 3. P1 regression: consecutive oversized commits under lazy mode persist BOTH full untrimmed entries.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 16 * 1024);
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-oversized2", 0, 128);
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        var c1 = try KVCache.init(testing.allocator, 2);
+        defer c1.deinit();
+        try testFillCache(&c1, cpu, 2, 600);
+        _ = try hc.commit(&c1, toks_a[0..600], false);
+        try testing.expect(hc.pending_disk != null);
+
+        // Second oversized commit BEFORE `flushPendingDisk` flushes the first pending record and captures the second.
+        var c2 = try KVCache.init(testing.allocator, 2);
+        defer c2.deinit();
+        try testFillCache(&c2, cpu, 2, 600);
+        _ = try hc.commit(&c2, &toks_b, false);
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expect(hc.pending_disk != null);
+
+        hc.flushPendingDisk(cpu);
+        try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+    }
+}
+
+test "HotPrefixCache: invalidateLatest preserves healthy older SSD entry when latest short commit never persisted" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [600]u32 = undefined;
+    var toks_b: [100]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(1000 + i);
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(5000 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-inv-short", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 600);
+    _ = try hc.commit(&c_a, &toks_a, false);
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    const healthy_id = hc.disk.?.entries.items[0].id;
+
+    // Short bad latest commit (< MIN_PERSIST_TOKENS = 512) has `disk_dirty = false` and never wrote to SSD.
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 100);
+    _ = try hc.commit(&c_b, &toks_b, false);
+    try testing.expect(!hc.entries.items[1].disk_dirty);
+
+    hc.invalidateLatest("pad-only");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(healthy_id, hc.disk.?.entries.items[0].id);
+}
+
+test "HotPrefixCache: invalidateLatest preserves healthy older SSD entry when latest oversized commit sits in pending_disk" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [600]u32 = undefined;
+    var toks_b: [600]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(1000 + i);
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(5000 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 16 * 1024);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-inv-over", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 600);
+    _ = try hc.commit(&c_a, &toks_a, false);
+    hc.flushPendingDisk(cpu);
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    const healthy_id = hc.disk.?.entries.items[0].id;
+
+    // Oversized bad latest commit captures `pending_disk != null` and sets trimmed `e.disk_dirty = false`.
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 600);
+    _ = try hc.commit(&c_b, &toks_b, false);
+    try testing.expect(hc.pending_disk != null);
+
+    hc.invalidateLatest("pad-only");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(healthy_id, hc.disk.?.entries.items[0].id);
+}
+
+test "HotPrefixCache: flushDirtyEntries(idle) keeps disk_dirty on .skipped when store_declined is set" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(3000 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-dirty-skip", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c = try KVCache.init(testing.allocator, 2);
+    defer c.deinit();
+    try testFillCache(&c, cpu, 2, 512);
+    _ = try hc.commit(&c, &toks, false);
+    try testing.expect(hc.hasDirtyEntries());
+
+    hc.disk.?.store_declined = true;
+    hc.flushDirtyEntries(cpu, "idle");
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+
+    // Once disk condition recovers, shutdown flush must still persist the entry.
+    hc.disk.?.store_declined = false;
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: flushDirtyEntries(idle) keeps disk_dirty until async background writer finishes" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(3100 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-dirty-async", 0, 128);
+    hc.disk.?.enableBackgroundWriter();
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c = try KVCache.init(testing.allocator, 2);
+    defer c.deinit();
+    try testFillCache(&c, cpu, 2, 512);
+    _ = try hc.commit(&c, &toks, false);
+
+    hc.disk.?.writer.?.setPaused(true);
+    hc.disk.?.writer.?.injectFailure("c000003", .write);
+    hc.flushDirtyEntries(cpu, "idle");
+    // Release the writer and let the queued chunk fail (or drain inside idle flush), leaving no valid entry on SSD.
+    hc.disk.?.writer.?.setPaused(false);
+    hc.disk.?.drainWriter();
+    _ = hc.disk.?.harvestWriteFailures();
+    try testing.expect(hc.disk.?.bestMatch(&toks, false, c.config, .{}) == null);
+
+    // Writer recovers; shutdown must retry and restore a usable SSD entry.
+    hc.disk.?.writer.?.injectFailure(null, .write);
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expect(hc.disk.?.bestMatch(&toks, false, c.config, .{}) != null);
+}
+
+test "HotPrefixCache: trimVictim keeps disk_dirty on .skipped when store_declined is set" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks: [900]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(3200 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-trim-skip", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c = try KVCache.init(testing.allocator, 3);
+    defer c.deinit();
+    try testFillCache(&c, cpu, 3, 900);
+    var src512 = pcBuildHybrid(cpu, 11.0, 22.0);
+    defer pcFreeHybrid(&src512);
+    const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
+    _ = try hc.commitWithSsm(&c, &toks, false, cps, null, null);
+
+    hc.disk.?.store_declined = true;
+    const need = hc.entries.items[0].kv_bytes / 4;
+    try testing.expect(hc.trimVictim(0, "test-trim", need) == null);
+
+    hc.disk.?.store_declined = false;
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: oversized commit retains SSD persistence when flushPendingDisk skips or fails" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks: [600]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(4000 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 16 * 1024);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-over-skip", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c = try KVCache.init(testing.allocator, 2);
+    defer c.deinit();
+    try testFillCache(&c, cpu, 2, 600);
+    _ = try hc.commit(&c, &toks, false);
+    try testing.expect(hc.pending_disk != null);
+
+    // Transient disk refusal when flushPendingDisk runs must not permanently drop SSD persistence.
+    hc.disk.?.store_declined = true;
+    hc.flushPendingDisk(cpu);
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+
+    hc.disk.?.store_declined = false;
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: invalidateLatest deletes bad newest SSD entry when persisted while preserving healthy older entry" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [600]u32 = undefined;
+    var toks_b: [600]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(1200 + i);
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(5200 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-inv-persisted", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 600);
+    _ = try hc.commit(&c_a, &toks_a, false);
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    const healthy_id = hc.disk.?.entries.items[0].id;
+
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 600);
+    _ = try hc.commit(&c_b, &toks_b, false);
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+
+    // Now B was actually written to disk, so invalidateLatest removes B from both RAM and SSD while preserving A.
+    hc.invalidateLatest("pad-only");
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(healthy_id, hc.disk.?.entries.items[0].id);
+}
+
+test "HotPrefixCache: invalidateLatest preserves healthy SSD entry when latest commit was ssd_already_covers" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [600]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(1500 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-inv-cov", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 600);
+    _ = try hc.commit(&c_a, &toks_a, false);
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    const healthy_id = hc.disk.?.entries.items[0].id;
+    hc.evictAtNoSpill(0, "test-drop-ram");
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+
+    // Restored from healthy SSD entry without extending past restored.rows (`ssd_already_covers`).
+    hc.commit_restored = .{ .id = healthy_id, .rows = 600 };
+    _ = try hc.commit(&c_a, &toks_a, false);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expect(!hc.entries.items[0].disk_dirty);
+
+    hc.invalidateLatest("pad-only");
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(healthy_id, hc.disk.?.entries.items[0].id);
+}
+
+test "HotPrefixCache: consecutive oversized commits under store_declined do not leak pending_disk and keep trimmed entry retryable" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [600]u32 = undefined;
+    var toks_b: [600]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(4100 + i);
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(6100 + i);
+
+    // Budget (145 KiB) rejects 1200-token commits (3 layers * 64B = 192B/tok -> 225 KiB > 145 KiB),
+    // trimming each to its 512-token checkpoint (~96 KiB) — wait: 2 * 96 KiB > 145 KiB, so use 2 layers (128B/tok):
+    // 1200 tokens = 150 KiB > 145 KiB, trimmed to 512 tokens (~66 KiB), so both entries fit (132 KiB <= 145 KiB).
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 145 * 1024);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-over-consec", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var src512 = pcBuildHybrid(cpu, 11.0, 22.0);
+    defer pcFreeHybrid(&src512);
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 1200);
+    var toks_a1200: [1200]u32 = undefined;
+    for (&toks_a1200, 0..) |*t, i| t.* = @intCast(4100 + i);
+    const cps_a = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps_a[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
+    _ = try hc.commitWithSsm(&c_a, &toks_a1200, false, cps_a, null, null);
+    try testing.expect(hc.pending_disk != null);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+
+    // Disk declines while commit B arrives; capturePendingDisk flushes A (skips), drops old pending cleanly,
+    // marks A's trimmed RAM entry dirty so A is not lost, and captures B in pending_disk.
+    hc.disk.?.store_declined = true;
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 1200);
+    var toks_b1200: [1200]u32 = undefined;
+    for (&toks_b1200, 0..) |*t, i| t.* = @intCast(6100 + i);
+    const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src512, 512, cpu);
+    _ = try hc.commitWithSsm(&c_b, &toks_b1200, false, cps_b, null, null);
+    try testing.expect(hc.pending_disk != null);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    try testing.expect(hc.entries.items[0].disk_dirty);
+
+    hc.disk.?.store_declined = false;
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: evictOldestForTokensDeferringSpill skips vision-only entries with diskTextLen below persist floor" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(8100 + i);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-vision-evict", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c = try KVCache.init(testing.allocator, 2);
+    defer c.deinit();
+    try testFillCache(&c, cpu, 2, 512);
+    // vision_key != 0 with media_start == null -> diskTextLen == 0 (< MIN_PERSIST_TOKENS).
+    _ = try hc.commitWithState(&c, &toks, false, 0xCAFE, null, null, null);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    // Even if marked dirty externally, eviction must use diskTextLen (0) and free immediately without deferring.
+    hc.entries.items[0].disk_dirty = true;
+
+    const freed = hc.evictOldestForTokensDeferringSpill(256, &.{});
+    try testing.expectEqual(@as(u64, 512), freed);
+    try testing.expectEqual(@as(usize, 0), hc.deferred_evicts.items.len);
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: invalidateLatest preserves healthy RAM entry when latest commit was disk-only pending_disk or disk_only_written_id" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    // Budget fits healthy 512-token entry A (~64 KiB for 2 layers) but declines oversized 1200-token entry B (~150 KiB)
+    // whose only SSM checkpoint sits at 1024 (> 100 KiB budget, cannot trim), so B lands in pending_disk with
+    // ram_entry_id == 0 while A stays in RAM.
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 100 * 1024);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-inv-disk-only", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var src_ssm = pcBuildHybrid(cpu, 11.0, 22.0);
+    defer pcFreeHybrid(&src_ssm);
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 512);
+    var toks_a: [512]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(1000 + i);
+    _ = try hc.commit(&c_a, &toks_a, false);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    const healthy_id = hc.entries.items[0].id;
+
+    // Case 1: Bad oversized commit B sits in pending_disk (ram_entry_id == 0) beside healthy RAM entry A.
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 1200);
+    var toks_b: [1200]u32 = undefined;
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(5000 + i);
+    const cps_b1 = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps_b1[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 1024, cpu);
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps_b1, null, null));
+    try testing.expect(hc.pending_disk != null);
+    try testing.expectEqual(@as(u64, 0), hc.pending_disk.?.ram_entry_id);
+
+    hc.invalidateLatest("pad-only pending disk-only");
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(healthy_id, hc.entries.items[0].id);
+    try testing.expect(hc.pending_disk == null);
+    try testing.expect(!hc.disk_dirty);
+
+    // Case 2: Bad oversized commit B already flushed to SSD (`disk_only_written_id != null`) beside healthy RAM entry A.
+    const cps_b2 = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps_b2[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 1024, cpu);
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps_b2, null, null));
+    hc.flushPendingDisk(cpu);
+    try testing.expect(hc.pending_disk == null);
+    try testing.expect(hc.disk_only_written_id != null);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+    hc.invalidateLatest("pad-only flushed disk-only");
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(healthy_id, hc.entries.items[0].id);
+    try testing.expect(hc.disk_only_written_id == null);
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: flushPendingRecord clears stale last_store_id before failing persist" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 100 * 1024);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-stale-store-id", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var src_ssm = pcBuildHybrid(cpu, 11.0, 22.0);
+    defer pcFreeHybrid(&src_ssm);
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 512);
+    var toks_a: [512]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(2000 + i);
+    _ = try hc.commit(&c_a, &toks_a, false);
+    hc.flushDirtyEntries(cpu, "shutdown");
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    const prev_disk_id = hc.entries.items[0].disk_written_id.?;
+    try testing.expectEqual(@as(?u64, prev_disk_id), hc.disk.?.last_store_id);
+
+    // Oversized B sits in pending_disk (only checkpoint at 1024 > budget); disk refuses stores so flushPendingRecord fails (.skipped).
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 1200);
+    var toks_b: [1200]u32 = undefined;
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(7000 + i);
+    const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 1024, cpu);
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps_b, null, null));
+    hc.disk.?.last_store_id = prev_disk_id;
+    hc.disk.?.store_declined = true;
+    hc.flushPendingDisk(cpu);
+    try testing.expect(hc.pending_disk != null);
+    try testing.expect(hc.disk_only_written_id == null);
+    try testing.expect(hc.disk.?.last_store_id == null);
+}
+
+test "HotPrefixCache: invalidateLatest respects commit order when older disk-only pending_disk precedes a newer bad RAM commit" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 100 * 1024);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-inv-order", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var src_ssm = pcBuildHybrid(cpu, 11.0, 22.0);
+    defer pcFreeHybrid(&src_ssm);
+
+    // Older healthy oversized commit B is declined from RAM and remains in pending_disk (ram_entry_id == 0).
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 1200);
+    var toks_b: [1200]u32 = undefined;
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(5100 + i);
+    const cps_b = try testing.allocator.alloc(SSMCheckpoint, 1);
+    cps_b[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src_ssm, 1024, cpu);
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commitWithSsm(&c_b, &toks_b, false, cps_b, null, null));
+    try testing.expect(hc.pending_disk != null);
+    try testing.expectEqual(@as(u64, 0), hc.pending_disk.?.ram_entry_id);
+
+    // Newer bad RAM-sized commit C lands in RAM after B.
+    var c_c = try KVCache.init(testing.allocator, 2);
+    defer c_c.deinit();
+    try testFillCache(&c_c, cpu, 2, 512);
+    var toks_c: [512]u32 = undefined;
+    for (&toks_c, 0..) |*t, i| t.* = @intCast(9100 + i);
+    _ = try hc.commit(&c_c, &toks_c, false);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expect(hc.pending_disk != null);
+
+    // Variant A (before flush): invalidateLatest must evict newer bad RAM entry C and keep older healthy pending_disk B.
+    hc.invalidateLatest("pad-only newer RAM over older pending_disk");
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    try testing.expect(hc.pending_disk != null);
+
+    // Variant B (after flush of older B while newer bad RAM C is resident): flushPendingDisk writes B with B's older
+    // commit_seq, so invalidateLatest must still drop bad RAM C and leave healthy B on SSD.
+    _ = try hc.commit(&c_c, &toks_c, false);
+    hc.flushPendingDisk(cpu);
+    try testing.expect(hc.pending_disk == null);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+
+    hc.invalidateLatest("pad-only newer RAM over older flushed disk-only");
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+}
+
+test "HotPrefixCache: retainNewEntry decline keeps pending_disk disk-only and tracks declineIncoming spill for invalidateLatest" {
+    const io = std.testing.io;
+    const cpu = mlx.gpuStream();
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    // max_entries = 1 with entry A checked out -> incoming B is declined by retainNewEntry and lazily spilled to SSD.
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 1, 0);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-decline-spill", 0, 128);
+    hc.lazy_disk_persist = true;
+    defer hc.deinit();
+
+    var c_a = try KVCache.init(testing.allocator, 2);
+    defer c_a.deinit();
+    try testFillCache(&c_a, cpu, 2, 512);
+    var toks_a: [512]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(3100 + i);
+    _ = try hc.commit(&c_a, &toks_a, false);
+    const healthy_id = hc.entries.items[0].id;
+    hc.entries.items[0].checkout = .{ .slot = 1, .kind = .whole };
+    defer if (hc.entries.items.len > 0) {
+        hc.entries.items[0].checkout = null;
+    };
+
+    var c_b = try KVCache.init(testing.allocator, 2);
+    defer c_b.deinit();
+    try testFillCache(&c_b, cpu, 2, 512);
+    var toks_b: [512]u32 = undefined;
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(6100 + i);
+    try testing.expectEqual(pc.CommitStatus.declined, try hc.commit(&c_b, &toks_b, false));
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expect(hc.disk_only_written_id != null);
+
+    // invalidateLatest must remove declined bad B from SSD and leave checked-out healthy RAM entry A untouched.
+    hc.invalidateLatest("pad-only declined incoming spill");
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(healthy_id, hc.entries.items[0].id);
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+    try testing.expect(hc.disk_only_written_id == null);
+}

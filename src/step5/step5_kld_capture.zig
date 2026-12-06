@@ -124,7 +124,7 @@ fn longestWindow(a: std.mem.Allocator, io: std.Io, opts: kld.Options, tok: ?*con
                 owned_tok = try tokenizer_mod.loadTokenizer(io, a, abs);
                 break :load &owned_tok.?;
             };
-            const ids = try tk.encode(a, p.text);
+            const ids = try tk.encodeRequest(a, p.text);
             defer a.free(ids);
             break :blk ids.len;
         };
@@ -227,7 +227,7 @@ test "kld: step5_vl takes its supported KV widths (off, kv8/6/4 group 64) and re
     try testing.expectError(error.Step5HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
     try testing.expectError(error.Step5ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
     try testing.expectError(error.Step5ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
-    try refuse(&config, .{ .command = .compare, .cache_bias = 0.5 });
+    try refuse(&config, .{ .command = .compare, .cache_bias = .{ .raw = 0.5 } });
     try testing.expectError(error.Step5DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
 }
 

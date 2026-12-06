@@ -62,7 +62,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
 pub const cooler: arch_config.Cooler = .{ .opt_out = null };
 pub const cooler_contract = @import("step5_contract.zig");
 
-pub const config_types = [_][]const u8{ "step5_vl", "step5" };
+pub const config_types = chat.config_types;
 pub const discovery_types = config_types;
 /// Step-5 checkpoints declare per-layer `rope_theta` as a JSON array (`step5_config.zig`).
 pub const per_layer_rope_theta: bool = true;
@@ -548,6 +548,14 @@ pub fn ownsModuleDecodeState(xfm: Model) bool {
     const m = xfm.arch_state.step5.model orelse return true;
     return !m.serves_requests;
 }
+
+/// Calibrated sigmoid-score (0..1) router penalties for `--expert-cache-bias low|medium|high|max`.
+pub const cache_bias_scale: @import("../model_settings.zig").CacheBiasScale = .{
+    .low = 0.05,
+    .medium = 0.15,
+    .high = 0.35,
+    .max = 1.00,
+};
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
     return .{

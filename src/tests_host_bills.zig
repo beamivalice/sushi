@@ -61,6 +61,7 @@ test {
     _ = @import("prefix_policy.zig");
     _ = @import("residency_policy.zig");
     _ = @import("sched_policy.zig");
+    _ = @import("sdpa_split.zig");
     _ = @import("scheduler/slot.zig");
     _ = @import("prefetch_plan.zig");
     _ = @import("fill_marks.zig");

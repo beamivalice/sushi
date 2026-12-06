@@ -59,7 +59,7 @@ const qsaGatherMinKv = qwen4_qsa_gather.qsaGatherMinKv;
 const qsaNaxEnabled = qwen4_qsa_gather.qsaNaxEnabled;
 const qsaPrefillGatherMinKvFrom = qwen4_qsa_gather.qsaPrefillGatherMinKvFrom;
 // Tier 2 (`qwen4_qsa_attn`)
-const qsaBatchedGatherAttn = qwen4_qsa_attn.qsaBatchedGatherAttn;
+const qsaBatchedGatherAttnWith = qwen4_qsa_attn.qsaBatchedGatherAttnWith;
 const qsaMaskFromBlockSel = qwen4_qsa_attn.qsaMaskFromBlockSel;
 const qsaMaskFromBlocks = qwen4_qsa_attn.qsaMaskFromBlocks;
 const qsaPackedGatherServes = qwen4_qsa_attn.qsaPackedGatherServes;
@@ -392,57 +392,76 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     }
 
     // Index queries: per-head norm → [B, n, S, hd] → partial RoPE at the
-    // chunk's positions.
-    var q = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q);
-    try mlx.check(mlx.mlx_slice(&q, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, n_idx * idx_hd }, 3, &strides3, 3, self.s));
-    const q_shape = [_]c_int{ batch, seq_len, n_idx, idx_hd };
-    var q4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q4);
-    try mlx.check(mlx.mlx_reshape(&q4, q, &q_shape, 4, self.s));
-    const qn = try self.rmsNorm(q4, fa.idx_q_norm);
-    defer _ = mlx.mlx_array_free(qn);
-    const perm = [_]c_int{ 0, 2, 1, 3 };
-    var qt = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(qt);
-    try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, self.s));
+    // chunk's positions (with optional YaRN mscale). Fast path fuses all 5 ops into 1 kernel.
     var q_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rope);
-    if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
-        _ = mlx.mlx_array_free(q_rope);
-        q_rope = try self.applyMrope(qt, cos, ctx.arch_ctx.qwen4.mrope_sin_cur.?, rope_dims);
-    } else {
-        const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
-        // The SAME spectrum attention rotates with (scaled when the config
-        // says YaRN): the index queries and keys are the only place the
-        // model asks "how far apart are these two blocks", and a block
-        // pick made on unscaled angles at 1M positions would select
-        // against a position notion the attention layers no longer have.
-        // Indexer is 128-wide / 64 rotated, so score = ms²·A+B and mscale
-        // CAN change a top-k. M-RoPE tables already carry mscale via
-        // fillCosSin; this scalar arm must too. Never yarnScaleQK here
-        // (that table is [head_dim] = 256). Keep mlx_fast_rope scale=1.0.
+    var fused_idx_q = false;
+    if ((idx_hd == 128 or idx_hd == 256) and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
+        qwen4_qsa_select.fusedIdxQNormRopeApplies(self.s, qk, fa.idx_q_norm, self.scalars.rms_eps_arr, n_idx, seq_len, idx_hd, rope_dims))
+    blk: {
         const use_yarn = self.yarnActive();
-        try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
-            .value = cfg.rope_theta,
-            .has_value = !use_yarn,
-        }, 1.0, eff_off, if (use_yarn) self.yarn.freqs.? else .{ .ctx = null }, self.s));
-        if (use_yarn) {
-            if (self.yarn.mscale != null and rope_dims == @as(c_int, @intCast(cfg.yarnRotaryDim())) and idx_hd <= @as(c_int, @intCast(cfg.head_dim))) {
-                const ms_full = try trunk_mod.constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(q_rope), &self.yarn.mscale_cast, self.s);
-                if (idx_hd <= mlx.getShape(ms_full)[0]) {
-                    var ms_idx = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(ms_idx);
-                    try mlx.check(mlx.mlx_slice(&ms_idx, ms_full, &[_]c_int{0}, 1, &[_]c_int{idx_hd}, 1, &[_]c_int{1}, 1, self.s));
-                    var scaled = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_multiply(&scaled, q_rope, ms_idx, self.s));
-                    _ = mlx.mlx_array_free(q_rope);
-                    q_rope = scaled;
+        const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+        const rope_family: usize = if (use_yarn) 1 else 0;
+        const rope_base = mlx.mlx_optional_float{ .value = cfg.rope_theta, .has_value = !use_yarn };
+        const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
+        const rope_mscale: f32 = if (use_yarn) cfg.yarn_attention_factor else 1.0;
+        const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
+        const fused_q = (try qwen4_qsa_select.fusedIdxQNormRope(
+            self.s,
+            qk,
+            fa.idx_q_norm,
+            angles,
+            self.scalars.rms_eps_arr,
+            n_idx,
+            seq_len,
+            idx_hd,
+            rope_dims,
+        )) orelse break :blk;
+        _ = mlx.mlx_array_free(q_rope);
+        q_rope = fused_q;
+        fused_idx_q = true;
+    }
+    if (!fused_idx_q) {
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        try mlx.check(mlx.mlx_slice(&q, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, n_idx * idx_hd }, 3, &strides3, 3, self.s));
+        const q_shape = [_]c_int{ batch, seq_len, n_idx, idx_hd };
+        var q4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q4);
+        try mlx.check(mlx.mlx_reshape(&q4, q, &q_shape, 4, self.s));
+        const qn = try self.rmsNorm(q4, fa.idx_q_norm);
+        defer _ = mlx.mlx_array_free(qn);
+        const perm = [_]c_int{ 0, 2, 1, 3 };
+        var qt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(qt);
+        try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, self.s));
+        if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
+            _ = mlx.mlx_array_free(q_rope);
+            q_rope = try self.applyMrope(qt, cos, ctx.arch_ctx.qwen4.mrope_sin_cur.?, rope_dims);
+        } else {
+            const eff_off: c_int = pos_base + offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
+            const use_yarn = self.yarnActive();
+            try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
+                .value = cfg.rope_theta,
+                .has_value = !use_yarn,
+            }, 1.0, eff_off, if (use_yarn) self.yarn.freqs.? else .{ .ctx = null }, self.s));
+            if (use_yarn) {
+                if (self.yarn.mscale != null and rope_dims == @as(c_int, @intCast(cfg.yarnRotaryDim())) and idx_hd <= @as(c_int, @intCast(cfg.head_dim))) {
+                    const ms_full = try trunk_mod.constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(q_rope), &self.yarn.mscale_cast, self.s);
+                    if (idx_hd <= mlx.getShape(ms_full)[0]) {
+                        var ms_idx = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(ms_idx);
+                        try mlx.check(mlx.mlx_slice(&ms_idx, ms_full, &[_]c_int{0}, 1, &[_]c_int{idx_hd}, 1, &[_]c_int{1}, 1, self.s));
+                        var scaled = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_multiply(&scaled, q_rope, ms_idx, self.s));
+                        _ = mlx.mlx_array_free(q_rope);
+                        q_rope = scaled;
+                    } else {
+                        try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
+                    }
                 } else {
                     try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
                 }
-            } else {
-                try qwen4_common.yarnScaleRotated(self, &q_rope, rope_dims);
             }
         }
     }
@@ -462,8 +481,12 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     const quantized = ctx.cache.config.scheme == .affine;
     const row_sparse = qsaAttnKernelEnabled() and
         (qsaSparseAttnServes(quantized, seq_len) or (quantized and seq_len >= FUSED256_MIN_Q_LEN));
-    const nax_geometry = seq_len >= FUSED256_MIN_Q_LEN and ratio == 4 and block_topk == 512 and cfg.head_dim == 256 and
-        cfg.num_attention_heads == 24 and cfg.num_key_value_heads == 2 and mlx.mlx_array_dtype(qk) == .bfloat16;
+    const gqa_ok = cfg.num_key_value_heads > 0 and
+        cfg.num_attention_heads % cfg.num_key_value_heads == 0 and
+        cfg.num_attention_heads / cfg.num_key_value_heads >= 8 and
+        cfg.num_attention_heads / cfg.num_key_value_heads <= 16;
+    const nax_geometry = seq_len >= FUSED256_MIN_Q_LEN and ratio == 4 and block_topk > 0 and cfg.head_dim == 256 and
+        gqa_ok and mlx.mlx_array_dtype(qk) == .bfloat16;
     const gather_floor = if (nax_geometry) qsaPrefillGatherMinKv() else qsaGatherMinKv();
     const legacy_blocks = kv > gather_floor and
         (seq_len >= FUSED256_MIN_Q_LEN or (seq_len == 1 and qsaDecodeGatherEnabled()) or
@@ -749,7 +772,16 @@ pub fn qsaBatchedAttn(
         qsa_batched_gather_logged = true;
         log.info("[qsa-batched-gather] engaged (slots={d} S={d})\n", .{ slots.len, seq_len });
     }
-    const stacked = try qsaBatchedGatherAttn(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget));
+    var adaptive_nsplit = qsaAdaptiveNsplit(self, ctx);
+    if (adaptive_nsplit) {
+        for (slots) |slot_ctx| {
+            if (!qsaAdaptiveNsplit(self, slot_ctx)) {
+                adaptive_nsplit = false;
+                break;
+            }
+        }
+    }
+    const stacked = try qsaBatchedGatherAttnWith(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget), adaptive_nsplit);
     for (slots, arms) |slot_ctx, arm| {
         slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
         if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {
@@ -760,6 +792,19 @@ pub fn qsaBatchedAttn(
         };
     }
     return stacked;
+}
+
+/// Whether fused QSA split-K attention may vary `nsplit` with query width `S`.
+/// Disabled whenever speculative verification (MTP, DFlash2, or an active verify/capture pass)
+/// can compare multi-token verify blocks against serial `S = 1` ticks.
+pub fn qsaAdaptiveNsplit(self: *const Trunk, ctx: ?*const ForwardCtx) bool {
+    if (self.arch_state.qwen4.mtp != null) return false;
+    if (self.config.dflash.loaded) return false;
+    if (self.spec_capture_ssm) return false;
+    if (ctx) |c| {
+        if (c.capture_ssm_seq or c.capture_layers != null) return false;
+    }
+    return true;
 }
 
 pub fn resetQsaPooledRope(self: *Trunk) void {
@@ -903,4 +948,50 @@ test "the warm's packed tail is the narrowest past the aligned kernel, over the 
         try t.expect(tail[0] > geo[0]);
     }
     try t.expectEqual(@as(?[2]usize, null), packedGatherTail(0, 4));
+}
+
+test "qsaAdaptiveNsplit disables width-dependent split-K for MTP, DFlash2, and active verify/capture" {
+    var tr = testTrunk("qwen4_exp");
+    tr.spec_capture_ssm = false;
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var seq_off: usize = 0;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &seq_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    // Plain decode/prefill with no speculative drafter or capture: adaptive split-K allowed.
+    try testing.expect(qsaAdaptiveNsplit(&tr, &ctx));
+    try testing.expect(qsaAdaptiveNsplit(&tr, null));
+
+    // DFlash2 loaded: keep nsplit width-invariant across serial and verify widths.
+    tr.config.dflash.loaded = true;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    try testing.expect(!qsaAdaptiveNsplit(&tr, null));
+    tr.config.dflash.loaded = false;
+
+    // Active speculative verify pass (`spec_capture_ssm` or `ctx.capture_ssm_seq`): width-invariant.
+    tr.spec_capture_ssm = true;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    tr.spec_capture_ssm = false;
+
+    ctx.capture_ssm_seq = true;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    ctx.capture_ssm_seq = false;
+
+    // Legacy DFlash capture (`ctx.capture_layers != null`): width-invariant.
+    var cap: trunk_mod.CaptureLayers = .{ .ids = &.{}, .out = &.{} };
+    ctx.capture_layers = &cap;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
+    ctx.capture_layers = null;
+
+    // MTP loaded: width-invariant.
+    const dummy_mtp: @TypeOf(tr.arch_state.qwen4.mtp.?) = undefined;
+    tr.arch_state.qwen4.mtp = dummy_mtp;
+    defer tr.arch_state.qwen4.mtp = null;
+    try testing.expect(!qsaAdaptiveNsplit(&tr, &ctx));
 }

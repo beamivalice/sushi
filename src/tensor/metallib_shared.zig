@@ -166,6 +166,64 @@ fn expertBf16GateUpFcFilter(targs: []const custom.RuntimeTarg) bool {
         isPow2Range(lpr, 1, 32) and sgs >= 1 and sgs <= 32;
 }
 
+fn expertBf16ResGateUpFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const gs4 = findIntTarg(targs, "GSTRIDE_4") orelse return false;
+    const us4 = findIntTarg(targs, "USTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return topk >= 1 and ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and gs4 >= 1 and us4 >= 1 and experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16DownRedRegFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const ssg = findIntTarg(targs, "SSG") orelse return false;
+    const ds4 = findIntTarg(targs, "DSTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return topk >= 1 and topk <= 32 and ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and ssg >= 1 and ssg <= 32 and (ssg == 1 or sgs == ssg) and
+        ds4 >= 1 and experts >= 0 and experts < (1 << 22);
+}
+
+fn expertBf16RoutePackFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16ResGateUpGroupedFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const gs4 = findIntTarg(targs, "GSTRIDE_4") orelse return false;
+    const us4 = findIntTarg(targs, "USTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return topk >= 1 and ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and gs4 >= 1 and us4 >= 1 and experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16ResDownGroupedFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    const kdim = findIntTarg(targs, "KDIM") orelse return false;
+    const sgs = findIntTarg(targs, "SGS") orelse return false;
+    const ds4 = findIntTarg(targs, "DSTRIDE_4") orelse return false;
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return ndim >= 1 and kdim >= 8 and @rem(kdim, 4) == 0 and
+        sgs >= 1 and sgs <= 32 and ds4 >= 1 and experts >= 1 and experts < (1 << 22);
+}
+
+fn expertBf16WeightedSumFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const ndim = findIntTarg(targs, "NDIM") orelse return false;
+    return topk >= 1 and ndim >= 8 and @rem(ndim, 4) == 0;
+}
+
 fn expertBf16DownRedFcFilter(targs: []const custom.RuntimeTarg) bool {
     const topk = findIntTarg(targs, "TOPK") orelse return false;
     const ndim = findIntTarg(targs, "NDIM") orelse return false;
@@ -1087,7 +1145,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = qmvRowsFcFilter,
     },
 
-    // ── src/expert_bf16_kernels.zig (2 kernels) ──
+    // ── src/expert_bf16_kernels.zig (8 kernels) ──
     .{
         .name = "sushi_expert_bf16_gateup_swiglu",
         .source = expert_bf16.GATEUP_SOURCE,
@@ -1129,6 +1187,123 @@ const static_specs = [_]KernelSpec{
             .{ .name = "STAGE", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
         .fc_filter = expertBf16DownRedFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_res_gateup_swiglu",
+        .source = expert_bf16.RES_GATEUP_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "gate", .ty = par("T") },
+            .{ .name = "up", .ty = par("T") },
+            .{ .name = "inds", .ty = fix(.uint32), .allow_i32_as_u32 = true },
+        },
+        .outputs = &.{.{ .name = "h", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "GSTRIDE_4", .kind = .fc_int },
+            .{ .name = "USTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16ResGateUpFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_down_reduce_reg",
+        .source = expert_bf16.DOWNRED_REG_SOURCE,
+        .inputs = &.{
+            .{ .name = "h", .ty = par("T") },
+            .{ .name = "down", .ty = par("T") },
+            .{ .name = "slots", .ty = fix(.uint32), .allow_i32_as_u32 = true },
+            .{ .name = "weights", .ty = par("WT") },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "SSG", .kind = .fc_int },
+            .{ .name = "DSTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
+        },
+        .fc_filter = expertBf16DownRedRegFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_route_pack",
+        .source = expert_bf16.ROUTE_PACK_SOURCE,
+        .inputs = &.{
+            .{ .name = "inds", .ty = fix(.uint32), .allow_i32_as_u32 = true },
+            .{ .name = "M_size", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "chunks", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16RoutePackFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_res_gateup_grouped",
+        .source = expert_bf16.RES_GATEUP_GROUPED_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "gate", .ty = par("T") },
+            .{ .name = "up", .ty = par("T") },
+            .{ .name = "chunks", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "h", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "GSTRIDE_4", .kind = .fc_int },
+            .{ .name = "USTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16ResGateUpGroupedFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_res_down_grouped",
+        .source = expert_bf16.RES_DOWN_GROUPED_SOURCE,
+        .inputs = &.{
+            .{ .name = "h", .ty = par("T") },
+            .{ .name = "down", .ty = par("T") },
+            .{ .name = "chunks", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "KDIM", .kind = .fc_int },
+            .{ .name = "SGS", .kind = .fc_int },
+            .{ .name = "DSTRIDE_4", .kind = .fc_int },
+            .{ .name = "EXPERTS", .kind = .fc_int },
+        },
+        .fc_filter = expertBf16ResDownGroupedFcFilter,
+    },
+    .{
+        .name = "sushi_expert_bf16_weighted_sum",
+        .source = expert_bf16.WEIGHTED_SUM_SOURCE,
+        .inputs = &.{
+            .{ .name = "down_tmp", .ty = par("T") },
+            .{ .name = "weights", .ty = par("WT") },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "NDIM", .kind = .fc_int },
+            .{ .name = "WT", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
+        },
+        .fc_filter = expertBf16WeightedSumFcFilter,
     },
 
     // ── src/fp8_block.zig (8 kernels, 2 NAX) ──
@@ -1885,7 +2060,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "CTR", .kind = .fc_int },
         },
     },
-    // ── src/tensor/loop_ops.zig (2 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
+    // ── src/tensor/loop_ops.zig (10 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
     .{
         .name = "sushi_loop_proj",
         .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
@@ -1936,6 +2111,190 @@ const static_specs = [_]KernelSpec{
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NSW", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NAW", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_pair_swiglu",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_PAIR_SWIGLU_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base_g", .ty = par("TG") },
+            .{ .name = "base_u", .ty = par("TU") },
+            .{ .name = "mid_g", .ty = fix(.float32) },
+            .{ .name = "mid_u", .ty = fix(.float32) },
+            .{ .name = "b_g", .ty = par("WG") },
+            .{ .name = "b_u", .ty = par("WU") },
+            .{ .name = "scale_g", .ty = fix(.float32), .scalar = true },
+            .{ .name = "scale_u", .ty = fix(.float32), .scalar = true },
+            .{ .name = "limit", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "mg_stride", .ty = fix(.int32), .scalar = true },
+            .{ .name = "mg_off", .ty = fix(.int32), .scalar = true },
+            .{ .name = "mu_stride", .ty = fix(.int32), .scalar = true },
+            .{ .name = "mu_off", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "TG", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "TU", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WG", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WU", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_up_rmsnorm",
+        .header = if (custom.is_codegen) loop_ops.LORA_UP_RMSNORM_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_UP_RMSNORM_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "norm_w", .ty = par("NW") },
+            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "CAP", .kind = .fc_int, .ints = &.{ 8, 16, 32 } },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "NW", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_up_expand",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_UP_EXPAND_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "x", .ty = par("XT") },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("XT") }},
+        .params = &.{
+            .{ .name = "HC", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "XT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_up_proj_ss",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.UP_PROJ_SS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "hc_s", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "acc_out", .ty = fix(.float32) },
+            .{ .name = "part_ss", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "GROUPED_W", .kind = .fc_bool },
+            .{ .name = "TILE_M", .kind = .fc_int, .ints = &.{ 1, 4 } },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_up_mix_rms",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.UP_MIX_RMS_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "aux", .ty = par("T") },
+            .{ .name = "acc", .ty = fix(.float32) },
+            .{ .name = "part_ss", .ty = fix(.float32) },
+            .{ .name = "p0", .ty = fix(.float32) },
+            .{ .name = "p1", .ty = fix(.float32) },
+            .{ .name = "p2", .ty = fix(.float32) },
+            .{ .name = "stats", .ty = fix(.float32) },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "MODE", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_up_rope",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_UP_ROPE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "freqs", .ty = fix(.float32) },
+            .{ .name = "pos", .ty = fix(.int32) },
+            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "head_dim", .ty = fix(.int32), .scalar = true },
+            .{ .name = "rope_dim", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_down_splitk",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_DOWN_SPLITK_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "a_t", .ty = par("WT") },
+            .{ .name = "s_k_arg", .ty = fix(.int32), .scalar = true },
+            .{ .name = "chunk_k_arg", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = fix(.float32) },
+            .{ .name = "part", .ty = fix(.float32) },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "LAYOUT", .kind = .fc_int, .ints = &.{ 0, 1, 2 } },
+            .{ .name = "GROUPED_W", .kind = .fc_bool },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+        },
+    },
+    .{
+        .name = "sushi_loop_lora_up_rmsnorm_mt",
+        .header = if (custom.is_codegen) loop_ops.LOOP_HEADER else "",
+        .source = if (custom.is_codegen) loop_ops.LORA_UP_RMSNORM_MT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "mid", .ty = fix(.float32) },
+            .{ .name = "b", .ty = par("WT") },
+            .{ .name = "norm_w", .ty = par("NW") },
+            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
+            .{ .name = "flags", .ty = fix(.int32), .scalar = true },
+            .{ .name = "eps", .ty = fix(.float32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "out", .ty = par("OT") },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "CTR_OFF", .kind = .fc_int },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "WT", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "NW", .kind = .fc_dtype, .dtypes = &floats },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
         },
     },
 

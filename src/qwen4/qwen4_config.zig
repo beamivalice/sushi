@@ -36,9 +36,47 @@ pub fn qwen4ConfigU32(cfg_obj: std.json.ObjectMap, key: []const u8) !?u32 {
     return @intCast(v);
 }
 
-/// The Flash-Next part of the parse: the folded-norm trunk defaults, hyper-connections, PLE, QSA and the vision tower.
+fn isQwen4MoeType(root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) bool {
+    for ([_]std.json.ObjectMap{ root, cfg_obj }) |obj| {
+        if (obj.get("model_type")) |v| if (v == .string) {
+            if (std.mem.eql(u8, v.string, "qwen4_moe") or std.mem.eql(u8, v.string, "qwen4_moe_text")) return true;
+        };
+    }
+    return false;
+}
+
+/// Derive a uniform periodic full-attention cadence directly from `cfg_obj["layer_types"]`
+/// (e.g. Qwen4's `"linear_attention"` / `"indexed_attention"` array when `full_attention_interval` is omitted).
+/// Validates length == `num_hidden_layers` and rejects unknown layer-type names rather than truncating at 128.
+fn deriveFullAttentionInterval(cfg_obj: std.json.ObjectMap, num_hidden_layers: u32) !?u32 {
+    const lt_val = cfg_obj.get("layer_types") orelse return null;
+    if (lt_val != .array) return error.InvalidQwen4ConfigField;
+    const items = lt_val.array.items;
+    if (items.len != num_hidden_layers or num_hidden_layers == 0) return error.InvalidQwen4Geometry;
+    var first_global: ?usize = null;
+    for (items, 0..) |item, i| {
+        if (item != .string) return error.InvalidQwen4ConfigField;
+        const is_global = std.mem.eql(u8, item.string, "full_attention") or
+            std.mem.eql(u8, item.string, "indexed_attention");
+        if (!is_global and !std.mem.eql(u8, item.string, "linear_attention")) {
+            return error.InvalidQwen4ConfigField;
+        }
+        if (is_global and first_global == null) first_global = i;
+    }
+    const first = first_global orelse return null;
+    const interval = first + 1;
+    for (items, 0..) |item, i| {
+        const is_global = std.mem.eql(u8, item.string, "full_attention") or
+            std.mem.eql(u8, item.string, "indexed_attention");
+        if (is_global != ((i + 1) % interval == 0)) return null;
+    }
+    return @intCast(interval);
+}
+
+/// The Qwen4 (`qwen4_exp` / `qwen4_moe`) part of the parse: the folded-norm trunk defaults, hyper-connections, PLE, QSA and the vision tower.
 pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
-    config.model_type = "qwen4_exp";
+    const is_moe = isQwen4MoeType(root, cfg_obj);
+    config.model_type = if (is_moe) "qwen4_moe" else "qwen4_exp";
     config.weight_prefix = "language_model.model";
     config.norm_has_offset = false; // the converter folds every (1 + w) norm
     config.has_final_norm = false; // hyper_connection_mixer replaces model.norm
@@ -48,7 +86,22 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
     config.hidden_act = .silu;
     config.has_sliding_window = false;
     config.attn_output_gate = true;
-    config.kda_sigmoid_out_gate = true; // output_gate_type "sigmoid"
+    config.kda_sigmoid_out_gate = !is_moe; // qwen4_exp defaults to sigmoid; qwen4_moe defaults to silu unless output_gate_type overrides
+    if (cfgField(cfg_obj, "output_gate_type")) |v| {
+        if (v != .string) return error.InvalidQwen4ConfigField;
+        if (std.mem.eql(u8, v.string, "sigmoid")) {
+            config.kda_sigmoid_out_gate = true;
+        } else if (std.mem.eql(u8, v.string, "silu")) {
+            config.kda_sigmoid_out_gate = false;
+        } else {
+            return error.InvalidQwen4ConfigField;
+        }
+    }
+    if (config.full_attention_interval == 0 and config.has_explicit_layer_types) {
+        if (try deriveFullAttentionInterval(cfg_obj, config.num_hidden_layers)) |interval| {
+            config.full_attention_interval = interval;
+        }
+    }
     config.rope_scaling_factor = 1.0;
     config.rope_local_base_freq = config.rope_theta;
     if (cfg_obj.get("query_pre_attn_scalar") == null) {
@@ -65,14 +118,22 @@ pub fn parseFamily(config: *ModelConfig, root: std.json.ObjectMap, cfg_obj: std.
     // Read strictly; range-checked in `validateQwen4Config` once every field is in.
     if (try qwen4ConfigU32(cfg_obj, "hc_count")) |v| config.hc_count = v;
     if (try qwen4ConfigU32(cfg_obj, "hc_lowrank")) |v| config.hc_lowrank = v;
-    {
-        const v = cfg_obj.get("ple_layer_ids") orelse return error.InvalidQwen4PleLayer;
-        if (v != .array or v.array.items.len != 1 or v.array.items[0] != .integer) {
+    if (cfgField(cfg_obj, "ple_layer_ids")) |v| {
+        if (v != .array) return error.InvalidQwen4PleLayer;
+        if (v.array.items.len == 0) {
+            if (!is_moe) return error.InvalidQwen4PleLayer;
+            config.ple_layer_idx = -1;
+        } else if (v.array.items.len == 1 and v.array.items[0] == .integer) {
+            const id = v.array.items[0].integer;
+            if (id < 1 or id > @as(i64, config.num_hidden_layers)) return error.InvalidQwen4PleLayer;
+            config.ple_layer_idx = @intCast(id - 1);
+        } else {
             return error.InvalidQwen4PleLayer;
         }
-        const id = v.array.items[0].integer;
-        if (id < 1 or id > @as(i64, config.num_hidden_layers)) return error.InvalidQwen4PleLayer;
-        config.ple_layer_idx = @intCast(id - 1);
+    } else if (is_moe) {
+        config.ple_layer_idx = -1;
+    } else {
+        return error.InvalidQwen4PleLayer;
     }
     if (try qwen4ConfigU32(cfg_obj, "ple_embed_dim")) |v| config.ple_embed_dim = v;
     if (try qwen4ConfigU32(cfg_obj, "ple_conv_kernel_size")) |v| config.ple_conv_kernel = v;
@@ -139,26 +200,32 @@ pub fn validateQwen4Config(config: *const ModelConfig) !void {
     {
         return error.InvalidQwen4Geometry;
     }
-    // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
-    if (config.ngram_size < 2 or config.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) {
-        return error.InvalidQwen4NgramSize;
+    const has_ple = config.ple_layer_idx >= 0;
+    if (!has_ple and !std.mem.eql(u8, config.model_type, "qwen4_moe")) {
+        return error.InvalidQwen4PleLayer;
     }
-    // `vocab`/`offsets` are [MAX_HEADS]i64, written n_heads deep.
-    if (config.heads_per_ngram == 0) return error.InvalidQwen4NgramHeads;
-    if (config.heads_per_ngram > qwen4_exp.MAX_HEADS / (config.ngram_size - 1)) {
-        return error.InvalidQwen4NgramHeads;
-    }
-    if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2) {
-        return error.InvalidQwen4NgramVocab;
+    if (has_ple) {
+        if (config.ple_layer_idx >= @as(i32, @intCast(config.num_hidden_layers))) {
+            return error.InvalidQwen4PleLayer;
+        }
+        // `NgramHash.multipliers` is [MAX_NGRAM_SIZE]i64; `ple_prev` is written ngram_size-1 deep.
+        if (config.ngram_size < 2 or config.ngram_size > qwen4_exp.MAX_NGRAM_SIZE) {
+            return error.InvalidQwen4NgramSize;
+        }
+        // `vocab`/`offsets` are [MAX_HEADS]i64, written n_heads deep.
+        if (config.heads_per_ngram == 0) return error.InvalidQwen4NgramHeads;
+        if (config.heads_per_ngram > qwen4_exp.MAX_HEADS / (config.ngram_size - 1)) {
+            return error.InvalidQwen4NgramHeads;
+        }
+        if (config.ngram_vocab_divisor == 0 or config.ngram_vocab_base < 2) {
+            return error.InvalidQwen4NgramVocab;
+        }
     }
     // The forward divides kv by the ratio and selects `budget / ratio` blocks.
     if (config.indexer_n_heads > 0) {
         if (config.indexer_head_dim == 0) return error.InvalidQwen4Indexer;
         if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
         if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
-    }
-    if (config.ple_layer_idx < 0 or config.ple_layer_idx >= @as(i32, @intCast(config.num_hidden_layers))) {
-        return error.InvalidQwen4PleLayer;
     }
 }
 
@@ -406,17 +473,23 @@ test "parseConfigFromJson accepts dense qwen4 as an expert streaming architectur
     try std.testing.expect(config.supportsExpertStreaming());
 }
 
-test "expert streaming is a capability of every qwen4 pack and required only by the dense one" {
+test "expert streaming is a capability of every qwen4 pack and never required (BF16 loads resident by default)" {
     const t = std.testing;
-    const dense =
+    const dense_exp =
         \\{"model_type":"qwen4_exp","text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":20000000,"make_ngram_vocab_size_divisible_by":128,"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4}}
+    ;
+    const dense_moe =
+        \\{"model_type":"qwen4_moe","text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":40,"num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"num_experts":256,"num_experts_per_tok":8,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":20000000,"make_ngram_vocab_size_divisible_by":128,"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4}}
     ;
     const quantized =
         \\{"model_type":"qwen4_exp","quantization":{"group_size":64,"bits":4,"mode":"affine"},"text_config":{"model_type":"qwen4_exp_text","hidden_size":2560,"num_hidden_layers":48,"num_attention_heads":24,"num_key_value_heads":2,"head_dim":256,"full_attention_interval":4,"num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":640,"shared_expert_intermediate_size":640,"ple_layer_ids":[2],"ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":20000000,"make_ngram_vocab_size_divisible_by":128,"indexer_n_heads":4,"indexer_head_dim":128,"indexer_budget":2048,"indexer_compress_ratio":4}}
     ;
-    var dense_config = try parseConfigFromJson(t.allocator, dense);
-    defer dense_config.deinit(t.allocator);
-    try t.expect(dense_config.supportsExpertStreaming() and dense_config.expertStreamingRequired());
+    var dense_exp_cfg = try parseConfigFromJson(t.allocator, dense_exp);
+    defer dense_exp_cfg.deinit(t.allocator);
+    try t.expect(dense_exp_cfg.supportsExpertStreaming() and !dense_exp_cfg.expertStreamingRequired());
+    var dense_moe_cfg = try parseConfigFromJson(t.allocator, dense_moe);
+    defer dense_moe_cfg.deinit(t.allocator);
+    try t.expect(dense_moe_cfg.supportsExpertStreaming() and !dense_moe_cfg.expertStreamingRequired());
     var quant_config = try parseConfigFromJson(t.allocator, quantized);
     defer quant_config.deinit(t.allocator);
     try t.expectEqual(@as(u32, 4), quant_config.quant_bits);
@@ -844,4 +917,287 @@ test "qwen4_exp config: optional mtp_quant parses tabled STQ spec and rejects no
 
     const bad_pm = "{" ++ base ++ ",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}";
     try expectError(error.Exl3TileOrderUnsupported, parseConfigFromJson(t.allocator, bad_pm));
+}
+
+test "parseConfigFromJson: qwen4_moe reads indexed_attention, derives cadence, parses output_gate_type, and allows optional PLE" {
+    const t = testing;
+    const json =
+        \\{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe",
+        \\ "image_token_id":248056,"video_token_id":248057,"vision_start_token_id":248053,"vision_end_token_id":248054,
+        \\ "text_config":{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":8,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention",
+        \\                "linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "hc_count":4,"hc_lowrank":320,"ple_layer_ids":[2],"ple_embed_dim":2048,"ple_conv_kernel_size":4,
+        \\ "ngram_size":3,"heads_per_ngram":8,"ngram_vocab_size_base":20000000,"make_ngram_vocab_size_divisible_by":128,
+        \\ "indexer_n_heads":4,"indexer_kv_heads":1,"indexer_head_dim":256,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\ "linear_num_key_heads":16,"linear_num_value_heads":32,"linear_key_head_dim":128,"linear_value_head_dim":128,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,"shared_expert_intermediate_size":512,
+        \\ "eos_token_id":248044,"vocab_size":248320,"rms_norm_eps":1e-6,"output_gate_type":"sigmoid",
+        \\ "rope_parameters":{"rope_theta":10000000,"partial_rotary_factor":0.25,"mrope_section":[11,11,10],"mrope_interleaved":true}},
+        \\ "quantization":{"group_size":64,"bits":4,"mode":"affine"}}
+    ;
+    const c = try parseConfigFromJson(t.allocator, json);
+    try t.expectEqualStrings("qwen4_moe", c.model_type);
+    try t.expect(arch_config.isOf(c, "qwen4"));
+    try t.expectEqual(@as(u32, 4), c.full_attention_interval);
+    try t.expect(c.isLinearLayer(0) and !c.isLinearLayer(3) and c.isLinearLayer(4) and !c.isLinearLayer(7));
+    try t.expectEqual(@as(u32, 2), c.attnCacheLayerCount());
+    try t.expectEqual(@as(u32, 256), c.indexer_head_dim);
+    try t.expectEqual(@as(i32, 1), c.ple_layer_idx);
+    try t.expect(c.kda_sigmoid_out_gate);
+
+    // Text-only qwen4_moe_text with omitted output_gate_type defaults to silu and allows empty/omitted ple_layer_ids.
+    const text_only =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "indexer_n_heads":4,"indexer_head_dim":256,"indexer_budget":2048,"indexer_compress_ratio":4,
+        \\ "ple_layer_ids":[],"vocab_size":248320}
+    ;
+    const c2 = try parseConfigFromJson(t.allocator, text_only);
+    try t.expectEqualStrings("qwen4_moe", c2.model_type);
+    try t.expectEqual(@as(u32, 4), c2.full_attention_interval);
+    try t.expectEqual(@as(i32, -1), c2.ple_layer_idx);
+    try t.expect(!c2.kda_sigmoid_out_gate);
+
+    // Explicit silu and invalid output_gate_type.
+    const explicit_silu =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "output_gate_type":"silu","vocab_size":248320}
+    ;
+    const c3 = try parseConfigFromJson(t.allocator, explicit_silu);
+    try t.expect(!c3.kda_sigmoid_out_gate);
+
+    const bad_gate =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["linear_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "output_gate_type":"tanh","vocab_size":248320}
+    ;
+    try expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(t.allocator, bad_gate));
+
+    // Non-periodic layer_types without full_attention_interval fails geometry validation.
+    const non_periodic =
+        \\{"model_type":"qwen4_moe_text","hidden_size":2048,"num_hidden_layers":4,
+        \\ "layer_types":["indexed_attention","linear_attention","linear_attention","indexed_attention"],
+        \\ "num_attention_heads":16,"num_key_value_heads":2,"head_dim":256,
+        \\ "num_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":512,
+        \\ "vocab_size":248320}
+    ;
+    try expectError(error.InvalidQwen4Geometry, parseConfigFromJson(t.allocator, non_periodic));
+}
+
+test "qwen4 resident BF16 loader remaps keys, splits trunk+MTP experts, folds norms, transposes conv1d, skips PLE, and bills resident bytes accurately" {
+    const t = std.testing;
+    const io = t.io;
+    const a = t.allocator;
+    const qwen4_load = @import("qwen4_load.zig");
+
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const model_dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    // Native HF BF16 checkpoint in one mixed shard: trunk experts (2 experts, gate_up [2,4,2], down [2,2,2]),
+    // delta norm (0.0 -> +1.0), conv1d [1,1,2] -> [1,2,1], PLE shard (must be skipped), MTP experts + norm,
+    // lm_head, and vision tensor.
+    // Use 0x3f80 (1.0), 0x4000 (2.0), 0x4040 (3.0), 0x4080 (4.0), 0x40a0 (5.0), 0x40c0 (6.0), 0x40e0 (7.0), 0x4100 (8.0).
+    // Expert 0 gate=[1,2,3,4], up=[5,6,7,8]; Expert 1 gate=[2,3,4,5], up=[6,7,8,1].
+    const gu_vals = [_]u16{
+        0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100,
+        0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100, 0x3f80,
+    };
+    const dn_vals = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0, 0x4100 };
+    const ple_vals = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080 };
+    const gate_vals = [_]u16{ 0x3f80, 0x4000 };
+    const norm_vals = [_]u16{0x0000}; // delta 0.0 -> folded 1.0 (0x3f80)
+    const conv_vals = [_]u16{ 0x3f80, 0x4000 }; // [1,1,2] -> [1,2,1]
+    const mtp_gu_vals = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080 }; // [1,4,1]: gate=[1,2], up=[3,4]
+    const mtp_dn_vals = [_]u16{ 0x40a0, 0x40c0 };
+    const mtp_norm_vals = [_]u16{0x3f80}; // delta 1.0 -> folded 2.0 (0x4000)
+    const head_vals = [_]u16{ 0x3f80, 0x4000 };
+    const vis_vals = [_]u16{ 0x4040, 0x4080 };
+
+    const header =
+        \\{"model.language_model.layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[2,4,2],"data_offsets":[0,32]},
+        \\"model.language_model.layers.0.mlp.experts.down_proj":{"dtype":"BF16","shape":[2,2,2],"data_offsets":[32,48]},
+        \\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":{"dtype":"BF16","shape":[2,2],"data_offsets":[48,56]},
+        \\"model.language_model.layers.0.mlp.gate.weight":{"dtype":"BF16","shape":[2],"data_offsets":[56,60]},
+        \\"model.language_model.layers.0.self_attn.q_norm.weight":{"dtype":"BF16","shape":[1],"data_offsets":[60,62]},
+        \\"model.language_model.layers.0.linear_attn.conv1d.weight":{"dtype":"BF16","shape":[1,1,2],"data_offsets":[62,66]},
+        \\"mtp.layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[1,4,1],"data_offsets":[66,74]},
+        \\"mtp.layers.0.mlp.experts.down_proj":{"dtype":"BF16","shape":[1,1,2],"data_offsets":[74,78]},
+        \\"mtp.pre_fc_norm_hidden.weight":{"dtype":"BF16","shape":[1],"data_offsets":[78,80]},
+        \\"lm_head.weight":{"dtype":"BF16","shape":[1,2],"data_offsets":[80,84]},
+        \\"model.visual.patch_embed.bias":{"dtype":"BF16","shape":[2],"data_offsets":[84,88]}}
+    ;
+    const payload_len: usize = 88;
+    const padded_header_len = std.mem.alignForward(usize, header.len, 8);
+    const file_bytes = try a.alloc(u8, 8 + padded_header_len + payload_len);
+    defer a.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], padded_header_len, .little);
+    @memset(file_bytes[8 .. 8 + padded_header_len], ' ');
+    @memcpy(file_bytes[8 .. 8 + header.len], header);
+    var p = file_bytes[8 + padded_header_len ..];
+    const chunks = [_][]const u8{
+        std.mem.sliceAsBytes(&gu_vals),
+        std.mem.sliceAsBytes(&dn_vals),
+        std.mem.sliceAsBytes(&ple_vals),
+        std.mem.sliceAsBytes(&gate_vals),
+        std.mem.sliceAsBytes(&norm_vals),
+        std.mem.sliceAsBytes(&conv_vals),
+        std.mem.sliceAsBytes(&mtp_gu_vals),
+        std.mem.sliceAsBytes(&mtp_dn_vals),
+        std.mem.sliceAsBytes(&mtp_norm_vals),
+        std.mem.sliceAsBytes(&head_vals),
+        std.mem.sliceAsBytes(&vis_vals),
+    };
+    var cursor: usize = 0;
+    for (chunks) |ch| {
+        @memcpy(p[cursor .. cursor + ch.len], ch);
+        cursor += ch.len;
+    }
+    try t.expectEqual(payload_len, cursor);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-00001.safetensors", .data = file_bytes });
+    const index_json =
+        \\{"weight_map":{
+        \\"model.language_model.layers.0.mlp.experts.gate_up_proj":"model-00001.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.down_proj":"model-00001.safetensors",
+        \\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight":"model-00001.safetensors",
+        \\"model.language_model.layers.0.mlp.gate.weight":"model-00001.safetensors",
+        \\"model.language_model.layers.0.self_attn.q_norm.weight":"model-00001.safetensors",
+        \\"model.language_model.layers.0.linear_attn.conv1d.weight":"model-00001.safetensors",
+        \\"mtp.layers.0.mlp.experts.gate_up_proj":"model-00001.safetensors",
+        \\"mtp.layers.0.mlp.experts.down_proj":"model-00001.safetensors",
+        \\"mtp.pre_fc_norm_hidden.weight":"model-00001.safetensors",
+        \\"lm_head.weight":"model-00001.safetensors",
+        \\"model.visual.patch_embed.bias":"model-00001.safetensors"
+        \\}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index_json });
+
+    var cfg = ModelConfig{ .model_type = "qwen4_moe", .expert_layout = .bf16_fused, .quant_bits = 0 };
+    // 1. Resident load with vision + MTP: keeps split trunk & MTP experts, folds delta norms, transposes conv1d, skips PLE.
+    {
+        var w = try model_weights.loadWeightsForConfig(io, a, model_dir, &cfg, true);
+        defer w.deinit();
+        try t.expect(w.get("model.language_model.layers.0.mlp.experts.gate_up_proj") == null);
+        try t.expect(w.get("language_model.model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight") == null);
+        try t.expect(w.get("model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight") == null);
+        const gate_w = w.get("language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight") orelse return error.TestUnexpectedResult;
+        const up_w = w.get("language_model.model.layers.0.mlp.switch_mlp.up_proj.weight") orelse return error.TestUnexpectedResult;
+        const down_w = w.get("language_model.model.layers.0.mlp.switch_mlp.down_proj.weight") orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(c_int, &.{ 2, 2, 2 }, mlx.getShape(gate_w));
+        try t.expectEqualSlices(c_int, &.{ 2, 2, 2 }, mlx.getShape(up_w));
+        try t.expectEqualSlices(c_int, &.{ 2, 2, 2 }, mlx.getShape(down_w));
+        try mlx.check(mlx.mlx_array_eval(gate_w));
+        try mlx.check(mlx.mlx_array_eval(up_w));
+        const want_gate = [_]u16{ 0x3f80, 0x4000, 0x4040, 0x4080, 0x4000, 0x4040, 0x4080, 0x40a0 };
+        const want_up = [_]u16{ 0x40a0, 0x40c0, 0x40e0, 0x4100, 0x40c0, 0x40e0, 0x4100, 0x3f80 };
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_gate), mlx.mlx_array_data_uint8(gate_w).?[0..16]);
+        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&want_up), mlx.mlx_array_data_uint8(up_w).?[0..16]);
+
+        const qnorm = w.get("language_model.model.layers.0.self_attn.q_norm.weight") orelse return error.TestUnexpectedResult;
+        try mlx.check(mlx.mlx_array_eval(qnorm));
+        try t.expectEqual(@as(u16, 0x3f80), std.mem.readInt(u16, mlx.mlx_array_data_uint8(qnorm).?[0..2], .little));
+
+        const conv = w.get("language_model.model.layers.0.linear_attn.conv1d.weight") orelse return error.TestUnexpectedResult;
+        try t.expectEqualSlices(c_int, &.{ 1, 2, 1 }, mlx.getShape(conv));
+
+        const mtp_gate = w.get("language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.weight") orelse return error.TestUnexpectedResult;
+        const mtp_up = w.get("language_model.mtp.layers.0.mlp.switch_mlp.up_proj.weight") orelse return error.TestUnexpectedResult;
+        try t.expect(w.get("language_model.mtp.layers.0.mlp.switch_mlp.down_proj.weight") != null);
+        try t.expectEqualSlices(c_int, &.{ 1, 2, 1 }, mlx.getShape(mtp_gate));
+        try t.expectEqualSlices(c_int, &.{ 1, 2, 1 }, mlx.getShape(mtp_up));
+        const mtp_norm = w.get("language_model.mtp.pre_fc_norm_hidden.weight") orelse return error.TestUnexpectedResult;
+        try mlx.check(mlx.mlx_array_eval(mtp_norm));
+        try t.expectEqual(@as(u16, 0x4000), std.mem.readInt(u16, mlx.mlx_array_data_uint8(mtp_norm).?[0..2], .little));
+
+        try t.expect(w.get("language_model.lm_head.weight") != null);
+        try t.expect(w.get("model.visual.patch_embed.bias") != null);
+    }
+
+    // 2. Resident load honoring --no-mtp and --no-vision drops MTP and vision tensors cleanly.
+    {
+        var cfg_off = cfg;
+        cfg_off.overrides.mtp = false;
+        var w = try model_weights.loadWeightsForConfig(io, a, model_dir, &cfg_off, false);
+        defer w.deinit();
+        try t.expect(w.get("language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight") != null);
+        try t.expect(w.get("language_model.mtp.layers.0.mlp.switch_mlp.gate_proj.weight") == null);
+        try t.expect(w.get("language_model.mtp.pre_fc_norm_hidden.weight") == null);
+        try t.expect(w.get("model.visual.patch_embed.bias") == null);
+    }
+
+    // 3. Resident byte billing excludes PLE (8 B) even inside a mixed shard and separates MTP (14 B) & vision (4 B).
+    // Trunk = 32 + 16 + 4 + 2 + 4 + 4 = 62 B; MTP = 8 + 4 + 2 = 14 B; vision = 4 B; PLE = 8 B (excluded).
+    const split_all = try model_weights.residentWeightBytes(io, a, model_dir, true, true, false);
+    try t.expectEqual(@as(u64, 66), split_all.trunk); // 62 trunk + 4 vision
+    try t.expectEqual(@as(u64, 14), split_all.mtp);
+    const split_no_mtp_vis = try model_weights.residentWeightBytes(io, a, model_dir, false, false, false);
+    try t.expectEqual(@as(u64, 62), split_no_mtp_vis.trunk);
+    try t.expectEqual(@as(u64, 0), split_no_mtp_vis.mtp);
+    const load_bill_no_mtp = (try qwen4_load.residentLoadBytes(io, a, model_dir, &cfg, true, false)) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u64, 66), load_bill_no_mtp); // 62 trunk + 4 vision (0 PLE)
+    const load_bill_text = (try qwen4_load.residentLoadBytes(io, a, model_dir, &cfg, false, false)) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u64, 62), load_bill_text); // 62 trunk only (0 PLE, 0 vision)
+    var tiny_cfg = cfg;
+    tiny_cfg.vocab_size = 1;
+    tiny_cfg.hidden_size = 2;
+    const load_bill_mtp = (try qwen4_load.residentLoadBytes(io, a, model_dir, &tiny_cfg, true, true)) orelse return error.TestUnexpectedResult;
+    try t.expectEqual(@as(u64, 80), load_bill_mtp); // 62 trunk + 14 mtp + 4 vision (0 PLE)
+
+    // 4. Already-converted pack (`language_model.model.*`) must NOT trigger native BF16 delta-norm fold.
+    var conv_tmp = t.tmpDir(.{ .iterate = true });
+    defer conv_tmp.cleanup();
+    var conv_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const conv_dir = conv_path_buf[0..try conv_tmp.dir.realPath(io, &conv_path_buf)];
+    const conv_hdr = "{\"language_model.model.layers.0.self_attn.q_norm.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+    const conv_pad = std.mem.alignForward(usize, conv_hdr.len, 8);
+    const conv_file = try a.alloc(u8, 8 + conv_pad + 2);
+    defer a.free(conv_file);
+    std.mem.writeInt(u64, conv_file[0..8], conv_pad, .little);
+    @memset(conv_file[8 .. 8 + conv_pad], ' ');
+    @memcpy(conv_file[8 .. 8 + conv_hdr.len], conv_hdr);
+    @memcpy(conv_file[8 + conv_pad ..], std.mem.sliceAsBytes(&[_]u16{0x3f80}));
+    try conv_tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = conv_file });
+    var w_conv = try model_weights.loadWeightsForConfig(io, a, conv_dir, &cfg, false);
+    defer w_conv.deinit();
+    const conv_qnorm = w_conv.get("language_model.model.layers.0.self_attn.q_norm.weight") orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(conv_qnorm));
+    try t.expectEqual(@as(u16, 0x3f80), std.mem.readInt(u16, mlx.mlx_array_data_uint8(conv_qnorm).?[0..2], .little));
+}
+
+test "parseConfigFromJsonFor: a yarn_factor over a pack with a pinned mscale recomputes it for the new factor" {
+    const a = testing.allocator;
+    const pinned = try std.mem.replaceOwned(u8, a, QWEN4_YARN, "\"factor\": 4.0,", "\"factor\": 4.0, \"attention_factor\": 1.138629, \"attn_factor\": 0.5,");
+    defer a.free(pinned);
+    // The pack's own factor keeps its pinned value.
+    const own = try model_parse.parseConfigFromJsonFor(a, pinned, null);
+    try testing.expectApproxEqAbs(@as(f32, 1.138629), own.yarn_attention_factor, 1e-6);
+    // yarn_factor 2 computes 0.1·ln(2)+1, not the stale x4 value.
+    const two = try model_parse.parseConfigFromJsonFor(a, pinned, 2);
+    try testing.expect(two.rope_yarn);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), two.yarn_factor, 1e-9);
+    try testing.expectApproxEqAbs(@as(f32, 1.0693147), two.yarn_attention_factor, 1e-6);
+    try testing.expectEqual(@as(u32, 524_288), two.max_position_embeddings);
+    // Back at x4 through the setting, the mscale is HF's computed one for x4.
+    const four = try model_parse.parseConfigFromJsonFor(a, pinned, 4);
+    try testing.expectApproxEqAbs(@as(f32, 1.138629436111989), four.yarn_attention_factor, 1e-6);
+}
+
+test "qwen4 text-only config types resolve to qwen4 for stub facts, Cooler and loop support" {
+    const flags = @import("../arch/flags.zig");
+    for ([_][]const u8{ "qwen4_moe_text", "qwen4_exp_text" }) |t| {
+        try testing.expect(arch_config.factsOfType(t) != null);
+        try testing.expect(flags.archDeclaresLoop(t));
+        const cfg: ModelConfig = .{ .model_type = t };
+        try testing.expect(arch_config.isOf(&cfg, "qwen4"));
+    }
 }

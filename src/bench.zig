@@ -290,13 +290,13 @@ pub const Corpus = struct {
         for (0..3 + r.below(4)) |_| try w.print("  {s}{s}: {s};\n", .{ r.pick(&verbs), r.pick(&nouns), r.pick(&ts_types) });
         try w.writeAll("}\n\n");
         try w.print("export class {s}Service{d} {{\n  private readonly cache = new Map<string, {s}Record{d}>();\n", .{ Noun, n, Noun, n });
-        try w.print("  constructor(private readonly log: Logger, private readonly limit = {d}) {{}}\n", .{ 16 + r.below(4096) });
+        try w.print("  constructor(private readonly log: Logger, private readonly limit = {d}) {{}}\n", .{16 + r.below(4096)});
         for (0..3 + r.below(3)) |_| {
             const verb = r.pick(&verbs);
             var vb: [32]u8 = undefined;
             const Verb = cap(&vb, verb);
             try w.print("\n  async {s}{s}(id: string, attempt = {d}): Promise<{s}Record{d} | undefined> {{\n", .{ verb, Noun, r.below(5), Noun, n });
-            try w.print("    const hit = this.cache.get(id);\n    if (hit && attempt < {d}) return hit;\n", .{ 1 + r.below(9) });
+            try w.print("    const hit = this.cache.get(id);\n    if (hit && attempt < {d}) return hit;\n", .{1 + r.below(9)});
             try w.print("    try {{\n      const next = await {s}{s}(id, {{ timeoutMs: {d} }});\n", .{ verb, Other, 50 * (1 + r.below(200)) });
             try w.print("      this.cache.set(id, next);\n      this.log.info(`{s}{s} ${{id}} size=${{this.cache.size}}`);\n      return next;\n", .{ Verb, Noun });
             try w.print("    }} catch (err) {{\n      if (attempt >= {d}) throw new Error(`{s} failed for ${{id}}: ${{String(err)}}`);\n", .{ 2 + r.below(6), verb });
@@ -768,7 +768,7 @@ fn worstPressure(levels: []const ?gpu_clock.Pressure) ?gpu_clock.Pressure {
     var worst: ?gpu_clock.Pressure = null;
     for (levels) |l| {
         const p = l orelse continue;
-        if (worst == null or @intFromEnum(p) > @intFromEnum(worst.?)) worst = p;
+        if (worst == null or @backingInt(p) > @backingInt(worst.?)) worst = p;
     }
     return worst;
 }
@@ -1378,8 +1378,8 @@ fn runArms(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, opts: Optio
             const s = try backend.requestFn(backend.ptr, a, ids.items, req, arm, sampler, &meter);
             try samples.append(a, s);
             log.info("[bench] {s} {d} {s}: restored {d}, new {d}, prefill {d:.0} tok/s, ttft {d:.2} s, decode {d:.1} tok/s, mode {s}, gpu {d:.0} MHz {s}{s}\n", .{
-                @tagName(arm),                     s.prompt_len,  @tagName(s.kind), s.cached_n, s.newTokens(), s.prefillTps(), s.ttftMs() / 1000.0, s.decodeTps(),
-                if (s.mode.len > 0) s.mode else "none", s.gpu_mhz, if (s.gpu_pressure) |p| gpu_clock.pressureLabel(p) else "unmonitored", if (check(s) != null) " WARNING" else "",
+                @tagName(arm),                          s.prompt_len, @tagName(s.kind),                                                      s.cached_n,                               s.newTokens(), s.prefillTps(), s.ttftMs() / 1000.0, s.decodeTps(),
+                if (s.mode.len > 0) s.mode else "none", s.gpu_mhz,    if (s.gpu_pressure) |p| gpu_clock.pressureLabel(p) else "unmonitored", if (check(s) != null) " WARNING" else "",
             });
             if (check(s) == .gpu_throttled) {
                 aborted = try throttleMessage(a, s);
@@ -1422,7 +1422,7 @@ const LocalBackend = struct {
 
     fn tokenize(ptr: *anyopaque, a: std.mem.Allocator, text: []const u8, ids: *std.ArrayList(u32)) anyerror!void {
         const self: *LocalBackend = @ptrCast(@alignCast(ptr));
-        const piece = try self.lm.tokenizer.?.encode(a, text);
+        const piece = try self.lm.tokenizer.?.encodeRequest(a, text);
         defer a.free(piece);
         try ids.appendSlice(a, piece);
     }
@@ -1918,8 +1918,20 @@ test "bench table: one row a decode rung with the window that ends at it, the de
 
 test "bench samples: a restore may run past the previous prompt end by the tokens that request generated, and no further" {
     var s: Sample = .{
-        .prompt_len = 32768, .kind = .ladder, .base = 24576, .tail = 1, .max_tokens = 1, .prompt_n = 32768, .cached_n = 24577,
-        .completion_n = 1, .prompt_ms = 5000, .predicted_ms = 50, .wall_ms = 5100, .restore_ms = 1000, .restore_logged = true, .mode = "",
+        .prompt_len = 32768,
+        .kind = .ladder,
+        .base = 24576,
+        .tail = 1,
+        .max_tokens = 1,
+        .prompt_n = 32768,
+        .cached_n = 24577,
+        .completion_n = 1,
+        .prompt_ms = 5000,
+        .predicted_ms = 50,
+        .wall_ms = 5100,
+        .restore_ms = 1000,
+        .restore_logged = true,
+        .mode = "",
     };
     try testing.expect(check(s) == null);
     s.cached_n = 24578;
@@ -1928,8 +1940,19 @@ test "bench samples: a restore may run past the previous prompt end by the token
 
 test "bench samples: the prefill rate is the new tokens over the server's prefill time, which holds no restore, and a missed restore is flagged" {
     var s: Sample = .{
-        .prompt_len = 16384, .kind = .ladder, .base = 8192, .max_tokens = 1, .prompt_n = 16384, .cached_n = 8161,
-        .completion_n = 1, .prompt_ms = 4000, .predicted_ms = 50, .wall_ms = 5100, .restore_ms = 1000, .restore_logged = true, .mode = "",
+        .prompt_len = 16384,
+        .kind = .ladder,
+        .base = 8192,
+        .max_tokens = 1,
+        .prompt_n = 16384,
+        .cached_n = 8161,
+        .completion_n = 1,
+        .prompt_ms = 4000,
+        .predicted_ms = 50,
+        .wall_ms = 5100,
+        .restore_ms = 1000,
+        .restore_logged = true,
+        .mode = "",
     };
     try testing.expectEqual(@as(u32, 8223), s.newTokens());
     try testing.expectApproxEqAbs(@as(f64, 2055.75), s.prefillTps(), 0.01);

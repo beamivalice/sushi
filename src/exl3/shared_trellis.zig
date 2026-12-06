@@ -30,8 +30,8 @@ fn isF16(a: mlx.mlx_array, size: c_int) bool {
     return a.ctx != null and mlx.mlx_array_dtype(a) == .float16 and mlx.mlx_array_size(a) == @as(usize, @intCast(size));
 }
 
-/// What the parts serve for `rows` rows of `hidden`-wide inputs, or null: NAX launches with a k split on both
-/// linears, every bank on the 128 grid.
+/// What the parts serve for `rows` rows of `hidden`-wide inputs, or null: NAX or SIMD `smat` launches
+/// (`tgrp = 4`, 128 threads, `kph = 1`) with a k split on both linears, every bank on the 128 grid.
 pub fn geometry(b: Banks, hidden: c_int, rows: c_int) ?Geo {
     if (b.gate_up.trellis.ctx == null or b.down.trellis.ctx == null) return null;
     const gs = mlx.getShape(b.gate_up.trellis);
@@ -46,9 +46,11 @@ pub fn geometry(b: Banks, hidden: c_int, rows: c_int) ?Geo {
     b.dec.requireTable() catch return null;
     const n_gu = (kernels.packedRate(gs[3]) catch return null).n;
     const n_dn = (kernels.packedRate(ds[3]) catch return null).n;
-    const gu = project_rows.rowsGeometry(hidden, both, rows, 1, gs[3], .{ .exact = true });
-    const dn = project_rows.rowsGeometry(width, hidden, rows, 1, ds[3], .{ .exact = true });
-    for ([_]project_rows.RowsGeom{ gu, dn }) |g| if (!g.nax or g.kph != 1 or g.nsplit < 2) return null;
+    const nax = kernels.gemmNaxOn();
+    const gu = project_rows.rowsGeometryArm(hidden, both, rows, 1, gs[3], nax, !nax);
+    const dn = project_rows.rowsGeometryArm(width, hidden, rows, 1, ds[3], nax, !nax);
+    for ([_]project_rows.RowsGeom{ gu, dn }) |g| if ((!g.nax and !g.smat) or g.tgrp != 4 or g.kph != 1 or g.nsplit < 2) return null;
+    if (gu.nax != dn.nax or gu.smat != dn.smat) return null;
     return .{ .hidden = hidden, .width = width, .gu = gu, .dn = dn, .n_gu = n_gu, .n_dn = n_dn, .dec = b.dec };
 }
 
@@ -116,14 +118,22 @@ pub const MID_HEADER: [:0]const u8 =
     \\
 ;
 
-/// The down kernel, preparing its input from the gate/up partials instead of reading it.
+/// The down kernel (NAX), preparing its input from the gate/up partials instead of reading it.
 pub const DOWN_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     project_rows.ROWS_NAX_SOURCE,
     "const auto xr = x + (size_t)r * uint(IDIM) + k;",
     "const mid_row_t xr = mid_row(g1, g1svh, sigmoid, r, k, lane, uint(GNSPLIT), uint(GODIM), uint(GWIDTH));",
 );
 
+/// The down kernel (pure-SIMD `simdgroup_matrix<half,8,8>`), preparing its input from the gate/up partials.
+pub const DOWN_SIMD_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
+    project_rows.ROWS_SMAT_SOURCE,
+    "const auto xr = x + (size_t)r * uint(IDIM) + k;",
+    "const mid_row_t xr = mid_row(g1, g1svh, sigmoid, r, k, lane, uint(GNSPLIT), uint(GODIM), uint(GWIDTH));",
+);
+
 const SOURCE: [:0]const u8 = project_rows.ROWS_NAX_SOURCE;
+const SIMD_SOURCE: [:0]const u8 = project_rows.ROWS_SMAT_SOURCE;
 
 fn partialOut(alloc: std.mem.Allocator, g: project_rows.RowsGeom, rows: c_int, out_dim: c_int) ![]const fuse.Out {
     const outs = try alloc.alloc(fuse.Out, 1);
@@ -131,7 +141,7 @@ fn partialOut(alloc: std.mem.Allocator, g: project_rows.RowsGeom, rows: c_int, o
     return outs;
 }
 
-/// Threadgroups across the output: one per 128-wide block (the NAX threadgroup is four tile pairs).
+/// Threadgroups across the output: one per 128-wide block (four tile pairs on both NAX and SMAT).
 fn tiles(out_dim: c_int) c_int {
     return @divExact(out_dim, 128);
 }
@@ -141,8 +151,10 @@ fn tiles(out_dim: c_int) c_int {
 pub fn gateUpPart(alloc: std.mem.Allocator, geo: Geo, rows: c_int, extra_x: c_int, extra_ints: []const fuse.IntArg, prefix: []const u8) !fuse.Part {
     const both = 2 * geo.width;
     const g = geo.gu;
-    const body = try std.mem.concat(alloc, u8, &.{ prefix, "{\n", OUT_TYPE, SOURCE, "\n}\n" });
-    const head = try std.mem.concat(alloc, u8, &.{ try codecHeader(alloc, geo.dec), project_rows.ROWS_NAX_FRAGS });
+    const src = if (g.nax) SOURCE else SIMD_SOURCE;
+    const frags = if (g.nax) project_rows.ROWS_NAX_FRAGS else project_rows.ROWS_SMAT_FRAGS;
+    const body = try std.mem.concat(alloc, u8, &.{ prefix, "{\n", OUT_TYPE, src, "\n}\n" });
+    const head = try std.mem.concat(alloc, u8, &.{ try codecHeader(alloc, geo.dec), frags });
     return .{
         .launch = .{ .tgs = .{ tiles(both) + extra_x, g.nsplit, 1 }, .threads = g.tgrp * g.kph * 32, .ints = try ints(alloc, g, geo.hidden, both, geo.width, rows, geo.n_gu, extra_ints), .outs = try partialOut(alloc, g, rows, both) },
         .body = body,
@@ -155,8 +167,10 @@ pub fn gateUpPart(alloc: std.mem.Allocator, geo: Geo, rows: c_int, extra_x: c_in
 /// Down partials `[rows * nsplit, hidden]` f32 from the gate/up partials `g1` of `gateUpPart`.
 pub fn downPart(alloc: std.mem.Allocator, geo: Geo, rows: c_int) !fuse.Part {
     const g = geo.dn;
-    const body = try std.mem.concat(alloc, u8, &.{ OUT_TYPE, DOWN_SOURCE });
-    const head = try std.mem.concat(alloc, u8, &.{ try codecHeader(alloc, geo.dec), project_rows.ROWS_NAX_FRAGS, MID_HEADER });
+    const src = if (g.nax) DOWN_SOURCE else DOWN_SIMD_SOURCE;
+    const frags = if (g.nax) project_rows.ROWS_NAX_FRAGS else project_rows.ROWS_SMAT_FRAGS;
+    const body = try std.mem.concat(alloc, u8, &.{ OUT_TYPE, src });
+    const head = try std.mem.concat(alloc, u8, &.{ try codecHeader(alloc, geo.dec), frags, MID_HEADER });
     const extra = [_]fuse.IntArg{ .{ .name = "GNSPLIT", .value = geo.gu.nsplit }, .{ .name = "GODIM", .value = 2 * geo.width }, .{ .name = "GWIDTH", .value = geo.width } };
     return .{
         .launch = .{ .tgs = .{ tiles(geo.hidden), g.nsplit, 1 }, .threads = g.tgrp * g.kph * 32, .ints = try ints(alloc, g, geo.width, geo.hidden, geo.hidden, rows, geo.n_dn, &extra), .outs = try partialOut(alloc, g, rows, geo.hidden) },

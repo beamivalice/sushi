@@ -10,9 +10,40 @@ pub fn isHelp(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
 }
 
+/// The launch flags `cli_flags.parseLaunchArgs` (and `loop_spec`) read a value for. An unparsed argument named here
+/// lacked its value; any other flag is unknown. Arch-owned flags answer through `arch_flags.options`.
+pub const launch_value_flags = [_][]const u8{
+    "--model",             "--port",                 "--host",               "--tool",              "--edit",
+    "--prompt",            "-p",                     "--max-tokens",         "--temp",              "--top-p",
+    "--top-k",             "--ctx-size",             "--config-overrides",   "--timeout",           "--drafter",
+    "--api-key",           "--api-key-env",          "--drafter-min-depth",  "--drafter-max-depth", "--mtp-min-depth",
+    "--mtp-max-depth",     "--max-mtp-ctx",          "--log-level",          "--log-file",          "--parent-pid",
+    "--rank",              "--world-size",           "--tp-coord",           "--ibv-devices",       "--prefix-cache-mem",
+    "--prefix-cache-disk", "--preserve-thinking",    "--ssm-checkpoint-max", "--wired-margin-gib",  "--expert-pick-tolerance",
+    "--expert-cache-bias", "--prefill-decode-share", "--max-concurrent",     "--model-dir",         "--max-resident-models",
+    "--max-resident-mem",  "--gpu-warm-secs",        "--idle-evict-secs",    "--kv-quant",          "--memory-budget-gb",
+    "--ssd-budget-gb",     "--ssd-prefetch",         "--loop-depth",         "--loopcd-omega",      "--loopcd-ref",
+    "--loop-exit-cos",     "--think",
+};
+
+pub fn isLaunchValueFlag(arg: []const u8) bool {
+    for (launch_value_flags) |f| if (std.mem.eql(u8, arg, f)) return true;
+    return false;
+}
+
+/// A whole number written in plain decimal digits: `std.fmt.parseInt` also takes a leading `+` and `_`
+/// separators (`+80`, `8_0`), which no flag documents; signed `T` takes one leading `-`. Null on
+/// anything else or on overflow.
+pub fn parseDigits(comptime T: type, text: []const u8) ?T {
+    const digits = if (@typeInfo(T).int.signedness == .signed and std.mem.startsWith(u8, text, "-")) text[1..] else text;
+    if (digits.len == 0) return null;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(T, text, 10) catch null;
+}
+
 /// A TCP port a server can bind: 1..65535.
 pub fn parsePort(text: []const u8) ?u16 {
-    const n = std.fmt.parseInt(u16, text, 10) catch return null;
+    const n = parseDigits(u16, text) orelse return null;
     return if (n == 0) null else n;
 }
 
@@ -30,7 +61,7 @@ pub fn parseTopP(text: []const u8) ?f32 {
 
 /// A top-k cap: whole number from 0 to 1000 (0 = off, matching request_fields).
 pub fn parseTopK(text: []const u8) ?u32 {
-    const n = std.fmt.parseInt(u32, text, 10) catch return null;
+    const n = parseDigits(u32, text) orelse return null;
     return if (n <= 1000) n else null;
 }
 
@@ -50,6 +81,25 @@ test "flag value: ports are 1..65535" {
     try t.expectEqual(@as(?u16, null), parsePort("70000"));
     try t.expectEqual(@as(?u16, null), parsePort("-1"));
     try t.expectEqual(@as(?u16, null), parsePort("http"));
+    try t.expectEqual(@as(?u16, null), parsePort("+80"));
+    try t.expectEqual(@as(?u16, null), parsePort("8_0"));
+    try t.expectEqual(@as(?u16, null), parsePort(""));
+}
+
+test "flag value: whole numbers are plain digits, with no sign or underscore" {
+    const t = std.testing;
+    try t.expectEqual(@as(?u32, 80), parseDigits(u32, "80"));
+    try t.expectEqual(@as(?u32, 8), parseDigits(u32, "08"));
+    try t.expectEqual(@as(?u32, null), parseDigits(u32, "+80"));
+    try t.expectEqual(@as(?u32, null), parseDigits(u32, "-0"));
+    try t.expectEqual(@as(?u32, null), parseDigits(u32, "8_0"));
+    try t.expectEqual(@as(?u32, null), parseDigits(u32, " 8"));
+    try t.expectEqual(@as(?u32, null), parseDigits(u32, "99999999999"));
+    try t.expectEqual(@as(?i32, -1), parseDigits(i32, "-1"));
+    try t.expectEqual(@as(?i32, null), parseDigits(i32, "-"));
+    try t.expectEqual(@as(?i32, null), parseDigits(i32, "+1"));
+    try t.expectEqual(@as(?i32, null), parseDigits(i32, "-1_0"));
+    try t.expectEqual(@as(?u32, null), parseTopK("+40"));
 }
 
 test "flag value: temperature is in [0, 2], top-p is in (0, 1], and top-k is in [0, 1000]" {
@@ -71,4 +121,12 @@ test "flag value: temperature is in [0, 2], top-p is in (0, 1], and top-k is in 
     try t.expectEqual(@as(?u32, null), parseTopK("1001"));
     try t.expectEqual(@as(?u32, null), parseTopK("2000"));
     try t.expectEqual(@as(?u32, null), parseTopK("-1"));
+}
+
+test "flag value: --think is listed in launch_value_flags" {
+    const t = std.testing;
+    try t.expect(isLaunchValueFlag("--think"));
+    try t.expect(isLaunchValueFlag("--loop-depth"));
+    try t.expect(isLaunchValueFlag("--loop-exit-cos"));
+    try t.expect(!isLaunchValueFlag("--no-such-flag"));
 }

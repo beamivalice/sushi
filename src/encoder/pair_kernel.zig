@@ -82,7 +82,7 @@ pub fn header(allocator: std.mem.Allocator, n: u32) ![:0]u8 {
     try out.appendSlice(allocator,
         \\static inline float2 pair_dec_pm(uint p, uint rot, uint m0, uint m1) {
         \\    const half4 h = as_type<half4>(uint2(p & m0, rotate(p, rot) & m1));
-        \\    return float2(float(h.x + h.y), float(h.z + h.w)) * 4096.0f;
+        \\    return float2(h.xz + h.yw) * 4096.0f;
         \\}
         \\
     );
@@ -132,16 +132,16 @@ const Ctx = struct {
             try self.dec("cw");
             try self.w(
                 \\;
-                \\                        const float d0 = v.x - t0_{d}, d1 = v.y - t1_{d};
-                \\                        err = fma(d1, d1, d0 * d0);
+                \\                        const float2 d = v - t_{d};
+                \\                        err = fma(d.y, d.y, d.x * d.x);
                 \\                        if (err > INF) err = INF;
                 \\                    }}
                 \\                    if (err < best) best = err;
                 \\                }}
-                \\                costs[{d}][0u][e] = half(best);
+                \\                costs[{d}u + e] = half(best);
                 \\                if (keep) row{d}[ulong(pi) * {d}u + e] = half(best);
                 \\            }}
-            , .{ j, j, j, j, self.shape.sm });
+            , .{ j, j * 2 * self.shape.sm, j, self.shape.sm });
         }
     }
 
@@ -152,53 +152,111 @@ const Ctx = struct {
         const gi = @min(gsz, @as(u32, 1) << @intCast(kc));
         const rows = @min(self.plan.table_rows, nb);
         const m = self.plan.tiles;
+        const sm = self.shape.sm;
         const pa_step: u32 = (@as(u32, 1) << @intCast(s_bits)) *% self.p.mult;
         try self.w("\n            const uint ebase = tid * {d}u;\n            float best[{d}];\n            for (uint g = 0u; g < {d}u; g++) best[g] = INF;\n", .{ gsz, m * gsz, m * gsz });
-        if (rows < nb) {
-            try self.w("            uint pe[{d}];", .{gsz});
-            for (0..gsz) |g| try self.w(" pe[{d}] = (ebase + {d}u) * 0x{x}u;", .{ g, g, self.p.mult });
-            try self.w("\n", .{});
-        }
         for ([_]bool{ true, false }) |table| {
             if (table and rows == 0) continue;
             if (!table and rows == nb) continue;
             if (table) {
                 try self.w("            for (uint a = 0u; a < {d}u; a++) {{\n", .{rows});
             } else {
-                try self.w("            uint pa = 0x{x}u;\n            {s}\n            for (uint a = {d}u; a < {d}u; a++) {{\n", .{ rows *% pa_step, if (nb - rows <= 16) "#pragma clang loop unroll(full)" else "", rows, nb });
+                try self.w("            uint p_base = 0x{x}u + ebase * 0x{x}u;\n            {s}\n            for (uint a = {d}u; a < {d}u; a++) {{\n                uint p = p_base;\n", .{ rows *% pa_step, self.p.mult, if (nb - rows <= 16) "#pragma clang loop unroll(full)" else "", rows, nb });
             }
             var gb: u32 = 0;
             while (gb * gi < gsz) : (gb += 1) {
                 try self.w("                ", .{});
-                for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[{d}][prev_buf][(a << {d}u) | ((ebase + {d}u) >> {d}u)]); ", .{ j, gb, j, s_bits - kc, gb * gi, kc });
+                for (0..m) |j| try self.w("const float prev{d}_{d} = float(costs[({d}u + prev_buf) * {d}u + ((a << {d}u) | ((ebase + {d}u) >> {d}u))]); ", .{ j, gb, j * 2, sm, s_bits - kc, gb * gi, kc });
                 try self.w("\n", .{});
-                for (gb * gi..(gb + 1) * gi) |g| {
-                    if (table) {
-                        try self.w("                {{ const float2 v = float2(as_type<half2>(dq_tab[(a << {d}u) | (ebase + {d}u)]));", .{ s_bits, g });
-                    } else {
-                        try self.w("                {{ const uint p = pa + pe[{d}]; const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const float s0 = float(h.x + h.y), s1 = float(h.z + h.w);", .{ g, self.p.mask0, self.p.rot, self.p.mask1 });
-                    }
-                    for (0..m) |j| {
-                        const bi = j * gsz + g;
-                        if (table) {
-                            try self.w(" {{ const float d0 = v.x - t0_{d}, d1 = v.y - t1_{d};", .{ j, j });
+                if (table) {
+                    const lane_names = [_][]const u8{ "x", "y", "z", "w" };
+                    const vw: u32 = if (gi % 4 == 0 and self.plan.threads >= 256) 4 else if (gi % 2 == 0) 2 else 1;
+                    var g: u32 = gb * gi;
+                    while (g < (gb + 1) * gi) : (g += vw) {
+                        if (vw == 4) {
+                            try self.w("                {{ const uint4 qw = ((const device uint4*)dq_tab)[((a << {d}u) | (ebase + {d}u)) >> 2u];\n", .{ s_bits, g });
+                            for (0..4) |k| {
+                                try self.w("                  {{ const float2 v = float2(as_type<half2>(qw.{s}));", .{lane_names[k]});
+                                for (0..m) |j| {
+                                    const bi = j * gsz + g + k;
+                                    try self.w(" {{ const float2 d = v - t_{d}; best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                                }
+                                try self.w(" }}\n", .{});
+                            }
+                            try self.w("                }}\n", .{});
+                        } else if (vw == 2) {
+                            try self.w("                {{ const uint2 qw = ((const device uint2*)dq_tab)[((a << {d}u) | (ebase + {d}u)) >> 1u];\n", .{ s_bits, g });
+                            for (0..2) |k| {
+                                try self.w("                  {{ const float2 v = float2(as_type<half2>(qw.{s}));", .{lane_names[k]});
+                                for (0..m) |j| {
+                                    const bi = j * gsz + g + k;
+                                    try self.w(" {{ const float2 d = v - t_{d}; best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                                }
+                                try self.w(" }}\n", .{});
+                            }
+                            try self.w("                }}\n", .{});
                         } else {
-                            try self.w(" {{ const float d0 = fma(s0, 4096.0f, -t0_{d}), d1 = fma(s1, 4096.0f, -t1_{d});", .{ j, j });
+                            try self.w("                {{ const float2 v = float2(as_type<half2>(dq_tab[(a << {d}u) | (ebase + {d}u)]));", .{ s_bits, g });
+                            for (0..m) |j| {
+                                const bi = j * gsz + g;
+                                try self.w(" {{ const float2 d = v - t_{d}; best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                            }
+                            try self.w(" }}\n", .{});
                         }
-                        try self.w(" best[{d}] = fmin(best[{d}], fma(d1, d1, fma(d0, d0, prev{d}_{d}))); }}", .{ bi, bi, j, gb });
                     }
-                    try self.w(" }}\n", .{});
+                } else {
+                    for (gb * gi..(gb + 1) * gi) |g| {
+                        try self.w("                {{ const half4 h = as_type<half4>(uint2(p & 0x{x}u, rotate(p, {d}u) & 0x{x}u)); const float2 sf = float2(h.xz + h.yw);", .{ self.p.mask0, self.p.rot, self.p.mask1 });
+                        for (0..m) |j| {
+                            const bi = j * gsz + g;
+                            try self.w(" {{ const float2 d = fma(sf, float2(4096.0f), -t_{d}); best[{d}] = fmin(best[{d}], fma(d.y, d.y, fma(d.x, d.x, prev{d}_{d}))); }}", .{ j, bi, bi, j, gb });
+                        }
+                        if (g + 1 < gsz) {
+                            try self.w(" }} p += 0x{x}u;\n", .{self.p.mult});
+                        } else {
+                            try self.w(" }}\n", .{});
+                        }
+                    }
                 }
             }
-            if (!table) try self.w("                pa += 0x{x}u;\n", .{pa_step});
+            if (!table) try self.w("                p_base += 0x{x}u;\n", .{pa_step});
             try self.w("            }}\n", .{});
         }
+        const sw: u32 = if (gsz % 4 == 0) 4 else if (gsz % 2 == 0) 2 else 1;
         for (0..m) |j| {
             try self.w("            ", .{});
-            for (0..gsz) |g| try self.w("costs[{d}][curr][ebase + {d}u] = half(best[{d}]); ", .{ j, g, j * gsz + g });
-            try self.w("\n            if (keep) {{ ", .{});
-            for (0..gsz) |g| try self.w("row{d}[ulong(pi) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j, self.shape.sm, g, j * gsz + g });
-            try self.w("}}\n", .{});
+            if (sw == 4) {
+                var v: u32 = 0;
+                while (v < gsz / 4) : (v += 1) {
+                    const b = j * gsz + v * 4;
+                    try self.w("((threadgroup half4*)costs)[({d}u + curr) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ j * 2, sm / 4, v, b, b + 1, b + 2, b + 3 });
+                }
+                try self.w("\n            if (keep) {{ ", .{});
+                v = 0;
+                while (v < gsz / 4) : (v += 1) {
+                    const b = j * gsz + v * 4;
+                    try self.w("((device half4*)row{d})[ulong(pi) * {d}u + (ebase >> 2u) + {d}u] = half4(best[{d}], best[{d}], best[{d}], best[{d}]); ", .{ j, sm / 4, v, b, b + 1, b + 2, b + 3 });
+                }
+                try self.w("}}\n", .{});
+            } else if (sw == 2) {
+                var v: u32 = 0;
+                while (v < gsz / 2) : (v += 1) {
+                    const b = j * gsz + v * 2;
+                    try self.w("((threadgroup half2*)costs)[({d}u + curr) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ j * 2, sm / 2, v, b, b + 1 });
+                }
+                try self.w("\n            if (keep) {{ ", .{});
+                v = 0;
+                while (v < gsz / 2) : (v += 1) {
+                    const b = j * gsz + v * 2;
+                    try self.w("((device half2*)row{d})[ulong(pi) * {d}u + (ebase >> 1u) + {d}u] = half2(best[{d}], best[{d}]); ", .{ j, sm / 2, v, b, b + 1 });
+                }
+                try self.w("}}\n", .{});
+            } else {
+                for (0..gsz) |g| try self.w("costs[({d}u + curr) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j * 2, sm, g, j * gsz + g });
+                try self.w("\n            if (keep) {{ ", .{});
+                for (0..gsz) |g| try self.w("row{d}[ulong(pi) * {d}u + ebase + {d}u] = half(best[{d}]); ", .{ j, sm, g, j * gsz + g });
+                try self.w("}}\n", .{});
+            }
         }
     }
 };
@@ -224,7 +282,12 @@ pub fn source(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32) !
         \\    uint pin{d} = 0u;
         \\
     , .{ j, m, j, j, m, j, sm, j });
-    try c.w("    threadgroup half costs[{d}][2][{d}];\n", .{ m, sm });
+    try c.w(
+        \\    threadgroup ulong costs_qwords[{d}u];
+        \\    threadgroup half* costs = (threadgroup half*)costs_qwords;
+        \\    threadgroup ushort* sh_cw = (threadgroup ushort*)costs_qwords;
+        \\
+    , .{m * sm / 2});
     if (!shape.pins_device) try c.w("    threadgroup uint sh_pin[{d}];\n", .{m});
     try c.w("    bool pinned = false;\n    const float INF = 65504.0f;\n", .{});
     var nsteps_buf: [48]u8 = undefined;
@@ -243,7 +306,7 @@ pub fn source(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32) !
     const targets = struct {
         fn emit(cc: Ctx) !void {
             try cc.w("            ", .{});
-            for (0..cc.plan.tiles) |j| try cc.w("const float t0_{d} = in{d}[2u * pi], t1_{d} = in{d}[2u * pi + 1u]; ", .{ j, j, j, j });
+            for (0..cc.plan.tiles) |j| try cc.w("const float2 t_{d} = ((const device float2*)in{d})[pi]; ", .{ j, j });
             try cc.w("\n", .{});
         }
     };
@@ -284,28 +347,34 @@ pub fn source(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32) !
     try c.pinAt("j");
     try c.w(
         \\;
+        \\            const uint lane = tid & 31u;
         \\            if (pass == 0u) {{
         \\                float lbest = INF; uint lidx = 0xFFFFFFFFu;
-        \\                const uint s_last = 1u << (16u - uint(KST[roll & 7u]));
-        \\                for (uint e = tid & 31u; e < s_last; e += 32u) {{
-        \\                    const float v = float(costs[j][curr][e]);
-        \\                    if (v < lbest) {{ lbest = v; lidx = e; }}
+        \\                const uint s_last4 = 1u << (14u - uint(KST[roll & 7u]));
+        \\                const threadgroup half4* c4 = (const threadgroup half4*)costs + (j * 2u + curr) * {d}u;
+        \\                for (uint e4 = lane; e4 < s_last4; e4 += 32u) {{
+        \\                    const half4 hv = c4[e4];
+        \\                    const uint eb = e4 << 2u;
+        \\                    if (float(hv.x) < lbest) {{ lbest = float(hv.x); lidx = eb; }}
+        \\                    if (float(hv.y) < lbest) {{ lbest = float(hv.y); lidx = eb + 1u; }}
+        \\                    if (float(hv.z) < lbest) {{ lbest = float(hv.z); lidx = eb + 2u; }}
+        \\                    if (float(hv.w) < lbest) {{ lbest = float(hv.w); lidx = eb + 3u; }}
         \\                }}
         \\                const float sv = simd_min(lbest);
         \\                const uint si = simd_min(lbest == sv ? lidx : 0xFFFFFFFFu);
         \\                edge = si == 0xFFFFFFFFu ? 0u : si;
         \\            }}
         \\            const device half* row = (const device half*)temp_edges + ulong(tile) * 128u * {d}u;
-        \\            const device float* in_t = tiles + tile * 256u;
-        \\            const uint lane = tid & 31u, pin_j =
-    , .{sm});
+        \\            const device float2* in_t = (const device float2*)(tiles + tile * 256u);
+        \\            const uint pin_j =
+    , .{ sm / 4, sm });
     try c.pinAt("j");
     try c.w(
         \\;
         \\            for (int st = int(nsteps) - 1; st >= 0; st--) {{
         \\                const uint pi = (uint(st) + roll) & 127u;
         \\                const uint kn = uint(KST[(pi + 1u) & 7u]), kc = uint(KST[pi & 7u]), s_bits = 16u - kn;
-        \\                const float t0 = in_t[2u * pi], t1 = in_t[2u * pi + 1u];
+        \\                const float2 t = in_t[pi];
         \\                const ulong prow = ulong((pi + 127u) & 127u) * {d}u;
         \\                float lb = INF; uint la = 0xFFFFFFFFu;
         \\                for (uint a = lane; a < (1u << kn); a += 32u) {{
@@ -315,13 +384,13 @@ pub fn source(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32) !
     try c.dec("cw");
     try c.w(
         \\;
-        \\                    const float d0 = v.x - t0, d1 = v.y - t1;
+        \\                    const float2 d = v - t;
         \\                    float err;
         \\                    if (st == 0) {{
         \\                        if (pinned && (cw >> kc) != pin_j) err = INF;
-        \\                        else {{ err = fma(d1, d1, d0 * d0); if (err > INF) err = INF; }}
+        \\                        else {{ err = fma(d.y, d.y, d.x * d.x); if (err > INF) err = INF; }}
         \\                    }} else {{
-        \\                        err = fma(d1, d1, fma(d0, d0, float(row[prow + (cw >> kc)])));
+        \\                        err = fma(d.y, d.y, fma(d.x, d.x, float(row[prow + (cw >> kc)])));
         \\                    }}
         \\                    if (err < lb) {{ lb = err; la = a; }}
         \\                }}
@@ -330,36 +399,39 @@ pub fn source(allocator: std.mem.Allocator, n: u32, plan: Plan, pin_pass: u32) !
         \\                const uint cw = ((sa == 0xFFFFFFFFu ? 0u : sa) << s_bits) | edge;
         \\                edge = cw >> kc;
         \\                if (last) {{
-        \\                    if (lane == 0u) {{
-        \\                        indices[tile * 128u + pi] = ushort(cw);
-        \\                        const float2 v =
-    , .{});
-    try c.dec("cw");
-    try c.w(
-        \\;
-        \\                        q_tiles[tile * 256u + 2u * pi] = v.x;
-        \\                        q_tiles[tile * 256u + 2u * pi + 1u] = v.y;
-        \\                    }}
+        \\                    if (lane == 0u) sh_cw[j * 128u + pi] = ushort(cw);
         \\                }} else if (pi == 0u) {{
         \\                    break;
         \\                }}
         \\            }}
-        \\            if (lane == 0u)
+        \\            if (last) {{
+        \\                simdgroup_barrier(mem_flags::mem_threadgroup);
+        \\                for (uint pi = lane; pi < 128u; pi += 32u) {{
+        \\                    const uint cw = uint(sh_cw[j * 128u + pi]);
+        \\                    indices[tile * 128u + pi] = ushort(cw);
+        \\                    ((device float2*)q_tiles)[tile * 128u + pi] =
+    , .{});
+    try c.dec("cw");
+    try c.w(
+        \\;
+        \\                }}
+        \\            }} else if (lane == 0u)
     , .{});
     try c.pinAt("j");
     try c.w(
         \\ = edge;
         \\        }}
-        \\        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        \\        if (!last) {{
+        \\            threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
         \\
     , .{});
     for (0..m) |j| {
         var jb: [8]u8 = undefined;
-        try c.w("        pin{d} = ", .{j});
+        try c.w("            pin{d} = ", .{j});
         try c.pinAt(std.fmt.bufPrint(&jb, "{d}u", .{j}) catch unreachable);
         try c.w(";\n", .{});
     }
-    try c.w("        pinned = true;\n    }}\n", .{});
+    try c.w("            pinned = true;\n        }}\n    }}\n", .{});
     return out.toOwnedSliceSentinel(allocator, 0);
 }
 

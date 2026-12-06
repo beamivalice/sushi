@@ -16,6 +16,7 @@ const kv_quant = @import("../kv_quant.zig");
 const KVQuantConfig = kv_quant.KVQuantConfig;
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
+const status = @import("../status.zig");
 const testing = std.testing;
 const test_support = @import("../test_support.zig");
 const testTrunk = test_support.testTrunk;
@@ -39,6 +40,8 @@ const bf16Scalar = trunk_mod.bf16Scalar;
 const maxAbsDiffF32 = trunk_helpers_test.maxAbsDiffF32;
 const sliceAttentionSeq = trunk_mod.sliceAttentionSeq;
 const splitKAttnDispatch = trunk_mod.splitKAttnDispatch;
+const sdpaForceFused = qwen4_attn_kernels.sdpaForceFused;
+const splitCausalSdpa = qwen4_attn_kernels.splitCausalSdpa;
 const splitMaskedSdpa256 = qwen4_attn_kernels.splitMaskedSdpa256;
 const qwen4Standin = qwen4_common.qwen4Standin;
 // Tier 0 (`qwen4_qsa_state`)
@@ -76,13 +79,19 @@ const qsaGatherMinKv = qwen4_qsa_gather.qsaGatherMinKv;
 const qsaGatherRowL = qwen4_qsa_gather.qsaGatherRowL;
 const qsaGatherRowPos = qwen4_qsa_gather.qsaGatherRowPos;
 
-/// Measured split count (M5 Max, qwen4_exp, kv 62k, 8-bit KV, 12 counterbalanced boots):
-/// every count 8..64 beats the union gather by 5-13%, only S=6's 16-vs-32 clears the noise
-/// floor, so one flat constant. The un-split kernel (12 threadgroups at S=6) ran +15.6%.
+/// Baseline split count (and floor): at wider verify widths (`S >= 3`, `h_kv = 2`), 16 already
+/// produces >= 96 threadgroups while keeping f32 `pacc` partial traffic bounded.
 pub const QSA_ATTN_NSPLIT_DEFAULT: c_int = 16;
 
-/// Ceiling on the split count; past it the f32 partial buffer costs more traffic than it buys.
+/// Ceiling on the split count; past it the f32 partial buffer costs more traffic than it buys
+/// (and default `indexer_budget = 2048` / `BK = 32` only has 64 tiles total).
 pub const QSA_ATTN_MAX_NSPLIT: c_int = 64;
+
+/// Target threadgroup grid cap (`seq_len * h_kv * nsplit`) for adaptive split-K scaling on 32+ core
+/// Apple Silicon GPUs (Max / Ultra). At `S=1..2` (non-MTP decode / 2-row batches), targeting 128 TGs
+/// avoids leaving wide GPUs under-occupied and skips the `tgs=64` (`nsgt=8`) cliff without inflating
+/// `S >= 3` `pacc` partial traffic.
+pub const QSA_ATTN_TARGET_TGS_CAP: c_int = 128;
 
 /// Test and microbench seam: forces the split count.
 pub var qsa_attn_nsplit_override: ?c_int = null;
@@ -91,6 +100,7 @@ pub var qsa_attn_nsplit_override: ?c_int = null;
 /// thread exists: first touch of a `?bool`/`?c_int` from two threads is a race.
 pub fn warmQsaEnvCaches() void {
     _ = qsaScoreSheetBudget();
+    _ = status.getGpuCoreCount();
 }
 
 pub fn qsaAttnNSplit() c_int {
@@ -101,6 +111,33 @@ pub fn qsaAttnNSplit() c_int {
         return f;
     }
     return QSA_ATTN_NSPLIT_DEFAULT;
+}
+
+/// Adaptive split-K count for `(seq_len, h_kv)`: on 32+ core Max/Ultra Apple Silicon GPUs,
+/// doubles from `QSA_ATTN_NSPLIT_DEFAULT` (16) up to `QSA_ATTN_MAX_NSPLIT` (64) while
+/// `seq_len * h_kv * (nsplit * 2) <= QSA_ATTN_TARGET_TGS_CAP` (128 TGs: `S=1 -> 64`, `S=2 -> 32`,
+/// `S>=3 -> 16` at `h_kv=2`). Targeting 128 TGs avoids the `tgs=64` (`nsgt=8`) cliff measured on
+/// 32c M1 Max (+39–49% at `S=1..2`), captures `S=1..2` wins on 40c M5 Max (+5–32%) and 64c M5
+/// Ultra (+8–29%), and keeps `S>=4` MTP verify at 16 (zero regression). Base/Pro Macs (< 32 cores)
+/// and unavailable core counts stay at 16 everywhere.
+pub fn qsaAttnNSplitFor(seq_len: c_int, h_kv: c_int) c_int {
+    const forced = qsa_attn_nsplit_override orelse 0;
+    if (forced > 0) {
+        var f: c_int = 1;
+        while (f < forced and f < QSA_ATTN_MAX_NSPLIT) f *= 2;
+        return f;
+    }
+    const cores = status.getGpuCoreCount();
+    if (cores < 32) return QSA_ATTN_NSPLIT_DEFAULT;
+    if (seq_len > QSA_ATTN_TARGET_TGS_CAP or h_kv > QSA_ATTN_TARGET_TGS_CAP) return QSA_ATTN_NSPLIT_DEFAULT;
+    var nsplit: c_int = QSA_ATTN_NSPLIT_DEFAULT;
+    const rows: u64 = @intCast(@max(seq_len, 1));
+    const heads: u64 = @intCast(@max(h_kv, 1));
+    const cap: u64 = @intCast(QSA_ATTN_TARGET_TGS_CAP);
+    while (nsplit < QSA_ATTN_MAX_NSPLIT and rows *| heads *| @as(u64, @intCast(nsplit * 2)) <= cap) {
+        nsplit *= 2;
+    }
+    return nsplit;
 }
 
 /// Test and microbench seam: forces the simdgroups per threadgroup (floored at the computing ones).
@@ -131,7 +168,16 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
     const gqa = @divExact(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv);
     const quant = kv.scheme != .off;
     const nsg = @divTrunc(gqa + 7, 8);
-    const nsplit = qsaAttnNSplit();
+    // Probe the widest `nsgt` any packed width `1..QSA_ATTN_PACKED_MAX_S` can ask for under both
+    // width-invariant (MTP) and adaptive (non-MTP) split counts so `grantedNsgt` covers every served width.
+    var max_nsgt: c_int = nsg;
+    {
+        var seq: c_int = 1;
+        while (seq <= QSA_ATTN_PACKED_MAX_S) : (seq += 1) {
+            max_nsgt = @max(max_nsgt, qsaAttnSimdgroups(seq, h_kv, nsg, qsaAttnNSplit()));
+            max_nsgt = @max(max_nsgt, qsaAttnSimdgroups(seq, h_kv, nsg, qsaAttnNSplitFor(seq, h_kv)));
+        }
+    }
     const base_key: QsaAttnCfgKey = .{
         .q_shape = ShapeKey.from(&.{ 1, gqa * h_kv, 1, 256 }),
         .h_kv = h_kv,
@@ -141,8 +187,8 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
         .quant = quant,
         .sparse = true,
         .nsg = nsg,
-        .nsgt = qsaAttnSimdgroups(1, h_kv, nsg, nsplit),
-        .nsplit = nsplit,
+        .nsgt = max_nsgt,
+        .nsplit = qsaAttnNSplit(),
         .bk = qsaAttnBk(),
         .ratio = @intCast(cfg.indexer_compress_ratio),
         .dtype = .bfloat16,
@@ -152,11 +198,13 @@ pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, 
     if (granted > nsg and granted <= 32) warmed |= @as(u64, 1) << @intCast(granted);
     var seq: c_int = 1;
     while (seq <= QSA_ATTN_PACKED_MAX_S) : (seq += 1) {
-        const nsgt = @max(nsg, @min(qsaAttnSimdgroups(seq, h_kv, nsg, nsplit), granted));
-        const bit = @as(u64, 1) << @intCast(nsgt);
-        if ((warmed & bit) != 0) continue;
-        warmed |= bit;
-        try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+        for ([_]c_int{ qsaAttnNSplit(), qsaAttnNSplitFor(seq, h_kv) }) |nsplit| {
+            const nsgt = @max(nsg, @min(qsaAttnSimdgroups(seq, h_kv, nsg, nsplit), granted));
+            const bit = @as(u64, 1) << @intCast(nsgt);
+            if ((warmed & bit) != 0) continue;
+            warmed |= bit;
+            try attn_kernels.warmSplitKWidth(s, base_key, 256, nsgt);
+        }
     }
 }
 
@@ -214,6 +262,21 @@ pub fn qsaSparseAttn(
     ratio: c_int,
     attn_scale: f32,
 ) !?mlx.mlx_array {
+    return qsaSparseAttnWith(s, q_rope, kv_view, blocks, ratio, attn_scale, false);
+}
+
+/// Fused QSA split-K sparse attention. When `adaptive_nsplit` is true (non-MTP loads where
+/// speculative verify-vs-serial bit-identity across widths is not required), scales `nsplit`
+/// via `qsaAttnNSplitFor(seq_len, h_kv)`; otherwise keeps width-invariant `qsaAttnNSplit()`.
+pub fn qsaSparseAttnWith(
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array, // [1, Hq, S, 256] bf16, post-RoPE
+    kv_view: *const DenseKVView, // cache AFTER this block's append
+    blocks: mlx.mlx_array, // [1, S, kb] int32 ascending, INT_MAX padded
+    ratio: c_int,
+    attn_scale: f32,
+    adaptive_nsplit: bool,
+) !?mlx.mlx_array {
     if (!qsaAttnKernelEnabled()) return null;
     if (!mlx.streamIsGpu(s)) return null;
     if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks) != 3) return null;
@@ -259,6 +322,7 @@ pub fn qsaSparseAttn(
     }
     if (mlx.mlx_array_strides(q_rope)[3] != 1 or mlx.mlx_array_strides(blocks)[2] != 1) return null;
 
+    const nsplit = if (adaptive_nsplit) qsaAttnNSplitFor(seq_len, h_kv) else qsaAttnNSplit();
     const key = QsaAttnCfgKey{
         .q_shape = ShapeKey.from(qs),
         .h_kv = h_kv,
@@ -268,8 +332,8 @@ pub fn qsaSparseAttn(
         .quant = quant,
         .sparse = true,
         .nsg = @divTrunc(gqa + 7, 8),
-        .nsgt = qsaAttnSimdgroups(seq_len, h_kv, @divTrunc(gqa + 7, 8), qsaAttnNSplit()),
-        .nsplit = qsaAttnNSplit(),
+        .nsgt = qsaAttnSimdgroups(seq_len, h_kv, @divTrunc(gqa + 7, 8), nsplit),
+        .nsplit = nsplit,
         .bk = qsaAttnBk(),
         .ratio = ratio,
         .dtype = .bfloat16,
@@ -1132,10 +1196,14 @@ pub fn noteQsaArmForSlots(slots: []const *ForwardCtx, arm: QsaArm) void {
 
 /// Rows still inside the indexer's budget read the dense prefix (`view.dense`); past it the rows read the quant triples.
 pub fn qsaAlignedSparseAttn(s: mlx.mlx_stream, q: mlx.mlx_array, view: *DenseKVView, blocks: mlx.mlx_array, ratio: c_int, scale: f32, budget: c_int) !?mlx.mlx_array {
+    return qsaAlignedSparseAttnWith(s, q, view, blocks, ratio, scale, budget, false);
+}
+
+pub fn qsaAlignedSparseAttnWith(s: mlx.mlx_stream, q: mlx.mlx_array, view: *DenseKVView, blocks: mlx.mlx_array, ratio: c_int, scale: f32, budget: c_int, adaptive_nsplit: bool) !?mlx.mlx_array {
     const width = mlx.getShape(q)[2];
     const length = view.kShape()[2];
     const cut = std.math.clamp(budget + ratio - 1 - (length - width), 0, width);
-    if (budget <= 0 or cut == 0) return qsaSparseAttn(s, q, view, blocks, ratio, scale);
+    if (budget <= 0 or cut == 0) return qsaSparseAttnWith(s, q, view, blocks, ratio, scale, adaptive_nsplit);
     if (width >= FUSED256_MIN_Q_LEN) return null;
     try view.dense(s);
     var parts: [FUSED256_MIN_Q_LEN]mlx.mlx_array = @splat(.{});
@@ -1159,7 +1227,7 @@ pub fn qsaAlignedSparseAttn(s: mlx.mlx_stream, q: mlx.mlx_array, view: *DenseKVV
         var br = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(br);
         try mlx.check(mlx.mlx_slice(&br, blocks, &[_]c_int{ 0, cut, 0 }, 3, &[_]c_int{ 1, width, mlx.getShape(blocks)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        parts[count] = (try qsaSparseAttn(s, qr, view, br, ratio, scale)) orelse return null;
+        parts[count] = (try qsaSparseAttnWith(s, qr, view, br, ratio, scale, adaptive_nsplit)) orelse return null;
         count += 1;
     }
     const vector = mlx.mlx_vector_array_new_data(&parts, count);
@@ -1181,6 +1249,22 @@ pub fn qsaBatchedGatherAttn(
     attn_scale: f32,
     out_arms: []QsaArm,
     budget: c_int,
+) !mlx.mlx_array {
+    return qsaBatchedGatherAttnWith(allocator, s, q_rope, views, blocks, masks, ratio, attn_scale, out_arms, budget, false);
+}
+
+pub fn qsaBatchedGatherAttnWith(
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    q_rope: mlx.mlx_array,
+    views: []DenseKVView,
+    blocks: []const mlx.mlx_array,
+    masks: []const mlx.mlx_array,
+    ratio: c_int,
+    attn_scale: f32,
+    out_arms: []QsaArm,
+    budget: c_int,
+    adaptive_nsplit: bool,
 ) !mlx.mlx_array {
     const qs = mlx.getShape(q_rope);
     const n: usize = @intCast(qs[0]);
@@ -1217,7 +1301,7 @@ pub fn qsaBatchedGatherAttn(
         var gathered: ?mlx.mlx_array = null;
         const qsa_ok = blk.ctx != null and slot_mask.ctx == null and !standin_sdpa;
         if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
-            gathered = try qsaAlignedSparseAttn(s, q_slot, kv_view, blk, ratio, attn_scale, budget);
+            gathered = try qsaAlignedSparseAttnWith(s, q_slot, kv_view, blk, ratio, attn_scale, budget, adaptive_nsplit);
         }
         if (gathered == null and qsa_ok and seq_len == 1) {
             gathered = try qsaDecodeGatherAttn(s, q_slot, kv_view, blk, ratio, attn_scale);
@@ -1267,9 +1351,14 @@ pub fn qsaBatchedGatherAttn(
                 try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "array", mask, .{ .ctx = null }, false, s));
             }
         } else {
-            const none = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(none);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, false, s));
+            if (try splitCausalSdpa(s, q_slot, kv_view.k, kv_view.v, attn_scale)) |split_out| {
+                _ = mlx.mlx_array_free(outs[i]);
+                outs[i] = split_out;
+            } else {
+                const none = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(none);
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, sdpaForceFused(q_slot, kv_view.k), s));
+            }
         }
     }
     const vec = mlx.mlx_vector_array_new_data(outs.ptr, n);
@@ -2459,17 +2548,46 @@ test "qsa sparse attn: the split-K merge is invariant in the split count (1, 8, 
     }
 }
 
-test "qsa sparse attn: NSPLIT is one MEASURED constant, and the width floor binds the DISPATCH" {
+test "qsa sparse attn: adaptive NSPLIT scales with gpu_cores and seq_len, override wins, and BK binds the DISPATCH" {
     defer qsa_attn_nsplit_override = null;
+    const prev_cores = status.gpu_core_count_override;
+    defer status.gpu_core_count_override = prev_cores;
+
     qsa_attn_nsplit_override = null;
     try std.testing.expectEqual(QSA_ATTN_NSPLIT_DEFAULT, qsaAttnNSplit());
     try std.testing.expectEqual(@as(c_int, 16), QSA_ATTN_NSPLIT_DEFAULT);
+
+    // Base/Pro (< 32 cores: 0, 10, 16, 20, 24) stay at 16 across all widths.
+    for ([_]u32{ 0, 10, 16, 20, 24 }) |c| {
+        status.gpu_core_count_override = c;
+        for ([_]c_int{ 1, 2, 4, 6 }) |seq| try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(seq, 2));
+    }
+    // Max & Ultra (>= 32 cores: 32c M1/M2 Max, 40c M3/M4/M5 Max, 60-80c Ultra):
+    // target 128 TGs -> 64 at S=1, 32 at S=2, 16 at S>=3.
+    for ([_]u32{ 32, 40, 60, 64, 80 }) |c| {
+        status.gpu_core_count_override = c;
+        try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, 2));
+        try std.testing.expectEqual(@as(c_int, 32), qsaAttnNSplitFor(2, 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(3, 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(4, 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(6, 2));
+        // Overflow / extreme boundary inputs must never wrap or panic.
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(std.math.maxInt(c_int), 2));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(2, std.math.maxInt(c_int)));
+        try std.testing.expectEqual(@as(c_int, 16), qsaAttnNSplitFor(std.math.maxInt(c_int), std.math.maxInt(c_int)));
+        try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(std.math.minInt(c_int), 2));
+        try std.testing.expectEqual(@as(c_int, 64), qsaAttnNSplitFor(1, std.math.minInt(c_int)));
+    }
+    status.gpu_core_count_override = null;
+
     qsa_attn_nsplit_override = 8;
     try std.testing.expectEqual(@as(c_int, 8), qsaAttnNSplit());
+    try std.testing.expectEqual(@as(c_int, 8), qsaAttnNSplitFor(1, 2));
     qsa_attn_nsplit_override = 5;
     try std.testing.expectEqual(@as(c_int, 8), qsaAttnNSplit());
     qsa_attn_nsplit_override = 1000;
     try std.testing.expectEqual(QSA_ATTN_MAX_NSPLIT, qsaAttnNSplit());
+    try std.testing.expectEqual(QSA_ATTN_MAX_NSPLIT, qsaAttnNSplitFor(1, 2));
     qsa_attn_nsplit_override = null;
 
     defer qsa_attn_bk_override = null;

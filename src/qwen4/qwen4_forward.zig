@@ -333,6 +333,9 @@ pub fn forwardQwen4VerifyRows(
         const previous_hc_prepared = qwen4_common.mtp_verify_hc_prepared_active;
         qwen4_common.mtp_verify_hc_prepared_active = true;
         defer qwen4_common.mtp_verify_hc_prepared_active = previous_hc_prepared;
+        const prev_group_rows = verify_moe.group_rows;
+        verify_moe.group_rows = token_rows.len;
+        defer verify_moe.group_rows = prev_group_rows;
         const cfg = &self.config;
         const layers = self.moe_layers.?;
         const hc: c_int = @intCast(cfg.hc_count);
@@ -673,8 +676,9 @@ pub fn forwardQwen4DecodeRows(
             qwen4_common.qwen4_rows_logged = true;
             log.info("[batched] qwen4 per-row decode engaged (slots={d})\n", .{n});
         }
+        const prev_group_rows = verify_moe.group_rows;
         verify_moe.group_rows = n;
-        defer verify_moe.group_rows = 1;
+        defer verify_moe.group_rows = prev_group_rows;
         const cfg = &self.config;
         const layers = self.moe_layers.?;
         const hc: c_int = @intCast(cfg.hc_count);
@@ -1508,6 +1512,7 @@ pub fn forwardMoeBatchedDecode(
     std.debug.assert(N >= 1);
     const ml = self.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
     if (self.arch_state.qwen4.model == null) return error.BatchedRowsNeedQwen4State;
+    if (activeLoopOf(self) != null) return error.BatchedGdnUnsupportedWithLoop;
 
     if (self.arch_state.qwen4.plans != null) {
         for (ctxs, rope_offsets) |ctx, off| {
@@ -1611,6 +1616,7 @@ pub fn forwardMoeBatchedRows(
     std.debug.assert(N >= 1);
     const ml = self.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
     if (self.arch_state.qwen4.model == null) return error.BatchedRowsNeedQwen4State;
+    if (activeLoopOf(self) != null) return error.BatchedGdnUnsupportedWithLoop;
 
     const persist = self.arch_state.qwen4.persistent_group_state_override orelse true;
     self.arch_state.qwen4.ssm_group.allocator = self.allocator;
@@ -1632,6 +1638,10 @@ pub fn forwardMoeBatchedRows(
         try qwen4_store.reserveGroupFor(self, merged, ctxs.len);
     }
 
+    // A verify's captures live on the merged entries until split below (or freed on error).
+    defer if (capture_ssm) {
+        for (merged) |*m| ssmFreeSpecCapture(m);
+    };
     const logits = try forwardMoeBatchedBound(self, token_arr, ctxs, rope_offsets, capture_ssm, hidden_last, hidden_all, merged);
     errdefer _ = mlx.mlx_array_free(logits);
 
@@ -1688,10 +1698,6 @@ fn forwardMoeBatchedBound(
         .batch_slots = ctxs,
         .batch_rope_offsets = rope_offset_arr,
         .lazy_ids = self.arch_state.qwen4.model != null,
-    };
-    // A verify's captures live on the merged entries until split below.
-    defer if (capture_ssm) {
-        for (merged) |*m| ssmFreeSpecCapture(m);
     };
 
     // GDN + PLE window merged here, QSA key histories reached per slot through `batch_slots` (kv differs).
@@ -1927,6 +1933,6 @@ pub fn warmMlxProducerInt8Kernels(self: *Trunk) !void {
 
     if (n_outs > 0) {
         try mlx.check(mlx.mlx_eval(eval_vec));
-        _ = mlx.mlx_clear_cache();
+        if (mlx.engine.isStream(s)) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
     }
 }

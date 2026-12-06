@@ -31,8 +31,123 @@ pub const default_static_wired_margin_gib: u32 = default_wired_margin_gib;
 pub const wired_margin_gib_min: u32 = 0;
 pub const wired_margin_gib_max: u32 = 32;
 
-/// `--expert-cache-bias <n>`; null = not given. It outranks a model's `expert_cache_bias`.
-pub var expert_cache_bias_flag: ?f32 = null;
+/// Cross-model `--expert-cache-bias` preset names; each arch maps them to native router score units.
+pub const CacheBiasPreset = enum {
+    off,
+    low,
+    medium,
+    high,
+    max,
+
+    pub const choices = [_][]const u8{ "off", "low", "medium", "high", "max" };
+
+    pub fn parse(raw: []const u8) ?CacheBiasPreset {
+        if (std.mem.eql(u8, raw, "off")) return .off;
+        if (std.mem.eql(u8, raw, "low")) return .low;
+        if (std.mem.eql(u8, raw, "medium")) return .medium;
+        if (std.mem.eql(u8, raw, "high")) return .high;
+        if (std.mem.eql(u8, raw, "max")) return .max;
+        return null;
+    }
+
+    pub fn wireName(self: CacheBiasPreset) []const u8 {
+        return @tagName(self);
+    }
+};
+
+/// Native router-unit penalties for each named cache-bias preset on one architecture.
+pub const CacheBiasScale = struct {
+    low: f32,
+    medium: f32,
+    high: f32,
+    max: f32,
+
+    pub fn resolve(self: CacheBiasScale, preset: CacheBiasPreset) f32 {
+        return switch (preset) {
+            .off => 0,
+            .low => self.low,
+            .medium => self.medium,
+            .high => self.high,
+            .max => self.max,
+        };
+    }
+};
+
+/// A user-configured `--expert-cache-bias` / `expert_cache_bias`: either a named cross-model preset
+/// (`off|low|medium|high|max`) or an explicit raw router penalty (`0..2`, stored as f64 to avoid f32->f64 JSON drift).
+pub const ExpertCacheBias = union(enum) {
+    preset: CacheBiasPreset,
+    raw: f64,
+
+    pub const off: ExpertCacheBias = .{ .preset = .off };
+
+    pub fn isActive(self: ExpertCacheBias) bool {
+        return switch (self) {
+            .preset => |p| p != .off,
+            .raw => |r| r > 0,
+        };
+    }
+
+    pub fn resolve(self: ExpertCacheBias, scale: ?CacheBiasScale) f32 {
+        return switch (self) {
+            .preset => |p| if (p == .off) 0 else if (scale) |s| s.resolve(p) else 0,
+            .raw => |r| if (r > 0) @floatCast(r) else 0,
+        };
+    }
+
+    pub fn parse(raw_str: []const u8) error{InvalidCacheBias}!ExpertCacheBias {
+        if (CacheBiasPreset.parse(raw_str)) |p| return .{ .preset = p };
+        const value = std.fmt.parseFloat(f64, raw_str) catch return error.InvalidCacheBias;
+        if (!std.math.isFinite(value) or value < 0 or value > expert_cache_bias_max) return error.InvalidCacheBias;
+        if (value == 0) return .off;
+        return .{ .raw = value };
+    }
+
+    pub fn fromJsonValue(v: std.json.Value) ?ExpertCacheBias {
+        return switch (v) {
+            .string => |s| if (CacheBiasPreset.parse(s)) |p| .{ .preset = p } else null,
+            .integer => |i| blk: {
+                const f: f64 = @floatFromInt(i);
+                if (f < 0 or f > expert_cache_bias_max) break :blk null;
+                break :blk if (i == 0) .off else .{ .raw = f };
+            },
+            .float => |f| if (std.math.isFinite(f) and f >= 0 and f <= expert_cache_bias_max)
+                (if (f == 0) .off else .{ .raw = f })
+            else
+                null,
+            else => null,
+        };
+    }
+
+    pub fn toJsonValue(self: ExpertCacheBias) std.json.Value {
+        return switch (self) {
+            .preset => |p| .{ .string = p.wireName() },
+            .raw => |r| if (r <= 0)
+                .{ .string = "off" }
+            else if (@floor(r) == r and r <= expert_cache_bias_max)
+                .{ .integer = @intFromFloat(r) }
+            else
+                .{ .float = r },
+        };
+    }
+
+    pub fn formatLabel(self: ExpertCacheBias, buf: []u8) []const u8 {
+        return switch (self) {
+            .preset => |p| p.wireName(),
+            .raw => |r| std.fmt.bufPrint(buf, "{d}", .{r}) catch "0",
+        };
+    }
+
+    pub fn presetName(self: ExpertCacheBias) ?[]const u8 {
+        return switch (self) {
+            .preset => |p| p.wireName(),
+            .raw => null,
+        };
+    }
+};
+
+/// `--expert-cache-bias <level|n>`; null = not given. It outranks a model's `expert_cache_bias`.
+pub var expert_cache_bias_flag: ?ExpertCacheBias = null;
 /// The most `--expert-cache-bias` / `expert_cache_bias` takes, in the router's own score units.
 pub const expert_cache_bias_max: f32 = 2;
 
@@ -183,10 +298,10 @@ pub const Override = struct {
     qwen_cooler: ?bool = null,
     /// The omitted-`max_tokens` budget.
     max_tokens: ?u32 = null,
-    /// The YaRN factor the config is parsed with; null = the config.json's own RoPE.
+    /// The YaRN factor the config is parsed with (`1` = native RoPE, `2` / `4` = YaRN); null = the config.json's own RoPE.
     yarn_factor: ?u8 = null,
-    /// The cache-favoring pick (`--expert-cache-bias`, DeepSeek-V4.1 and Hy4-Flash), lossy; 0 = exact routing.
-    expert_cache_bias: ?f32 = null,
+    /// The cache-favoring pick (`--expert-cache-bias`), lossy; `off` / `0` = exact routing.
+    expert_cache_bias: ?ExpertCacheBias = null,
     /// The rows a static-bill load's prefill chunk is chosen within (`--prefill-chunk-max` / `--prefill-chunk-min`).
     prefill_chunk_max: ?u32 = null,
     prefill_chunk_min: ?u32 = null,
@@ -206,6 +321,8 @@ pub const Override = struct {
     loop_cd_omega: ?f64 = null,
     /// Per-model LoopCD-Hidden reference pass (`prev` | `first`).
     loop_cd_ref: ?loop_spec.CdRef = null,
+    /// Per-model token-level adaptive early-exit cosine threshold (`0.95..1`, `1` = off, stored as f64 to avoid f32->f64 JSON drift).
+    loop_exit_cos: ?f64 = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
@@ -214,7 +331,7 @@ pub const Override = struct {
             o.prefill_chunk_max == null and o.prefill_chunk_min == null and
             o.max_concurrent == null and o.max_kv_tokens == null and
             o.prefix_cache_disk_gb == null and o.prefix_cache_mem_tenths == null and
-            o.loop == null and o.loop_depth == null and o.loop_cd_omega == null and o.loop_cd_ref == null;
+            o.loop == null and o.loop_depth == null and o.loop_cd_omega == null and o.loop_cd_ref == null and o.loop_exit_cos == null;
     }
 };
 
@@ -316,11 +433,7 @@ fn fromValue(v: std.json.Value) Override {
         o.yarn_factor = std.fmt.parseInt(u8, yarnChoice(g).?, 10) catch unreachable;
     };
     if (obj.get("expert_cache_bias")) |b| if (accepts("expert_cache_bias", b)) {
-        o.expert_cache_bias = @floatCast(switch (b) {
-            .float => |f| f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => unreachable,
-        });
+        o.expert_cache_bias = ExpertCacheBias.fromJsonValue(b);
     };
     if (obj.get("loop")) |l| switch (l) {
         .bool => |b| o.loop = b,
@@ -339,6 +452,9 @@ fn fromValue(v: std.json.Value) Override {
     if (obj.get("loop_cd_ref")) |r| if (accepts("loop_cd_ref", r)) {
         o.loop_cd_ref = loop_spec.parseCdRef(r.string);
     };
+    if (obj.get("loop_exit_cos")) |e| if (parseExitCosJson(e)) |cos| {
+        o.loop_exit_cos = cos;
+    };
     return o;
 }
 
@@ -348,7 +464,7 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
         .bool => std.fmt.bufPrint(buf, "true or false", .{}),
         .int => std.fmt.bufPrint(buf, "a whole number from {d} to {d}", .{ spec.min, spec.max }),
         .number => if (spec.max_decimals) |d|
-            std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit", .{ spec.min, spec.max, d })
+            std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit{s}", .{ spec.min, spec.max, d, if (d == 1) "" else "s" })
         else
             std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
         .choice => if (spec.choices.len == 0)
@@ -357,6 +473,7 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
             var w = std.Io.Writer.fixed(buf);
             w.writeAll("one of ") catch break :blk error.NoSpaceLeft;
             for (spec.choices, 0..) |c, i| w.print("{s}{s}", .{ if (i > 0) ", " else "", c }) catch break :blk error.NoSpaceLeft;
+            if (spec.allow_number) w.print(", or a number from {d} to {d}", .{ spec.min, spec.max }) catch break :blk error.NoSpaceLeft;
             break :blk w.buffered();
         },
     }) catch "a valid value";
@@ -462,7 +579,8 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRejected(model_path, obj, &model_keys);
         _ = warnRemoved(model_path, obj);
     }
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s}\n", .{
+    var bias_buf: [32]u8 = undefined;
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -477,7 +595,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         if (o.qwen_cooler) |v| (if (v) "on" else "off") else "default",
         o.max_tokens orelse 0,
         o.yarn_factor orelse 0,
-        o.expert_cache_bias orelse 0,
+        if (o.expert_cache_bias) |b| b.formatLabel(&bias_buf) else "default",
         o.prefill_chunk_max,
         o.prefill_chunk_min,
         o.prefix_cache_disk_gb,
@@ -487,6 +605,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.loop_depth,
         o.loop_cd_omega,
         if (o.loop_cd_ref) |r| @tagName(r) else "default",
+        o.loop_exit_cos,
     });
     return o;
 }
@@ -514,6 +633,8 @@ pub const KeySpec = struct {
     max: f64 = 0,
     max_decimals: ?u8 = null,
     choices: []const []const u8 = &.{},
+    /// For a `.choice` key that also accepts a bounded JSON number in `[min, max]` (e.g. `expert_cache_bias`).
+    allow_number: bool = false,
     /// Maps every spelling the loader reads to its choice name; null = not a value.
     normalize: ?*const fn (std.json.Value) ?[]const u8 = null,
 };
@@ -591,8 +712,13 @@ fn kvQuantChoice(v: std.json.Value) ?[]const u8 {
 
 fn yarnChoice(v: std.json.Value) ?[]const u8 {
     return switch (v) {
-        .integer => |i| if (i == 2) "2" else if (i == 4) "4" else null,
-        .string => |t| if (std.mem.eql(u8, t, "2") or std.mem.eql(u8, t, "4")) t else null,
+        .integer => |i| if (i == 1) "1" else if (i == 2) "2" else if (i == 4) "4" else null,
+        .string => |t| if (std.mem.eql(u8, t, "1") or std.mem.eql(u8, t, "off") or std.mem.eql(u8, t, "native"))
+            "1"
+        else if (std.mem.eql(u8, t, "2") or std.mem.eql(u8, t, "4"))
+            t
+        else
+            null,
         else => null,
     };
 }
@@ -626,8 +752,8 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ds41_cooler", .kind = .bool },
     .{ .name = "qwen_cooler", .kind = .bool },
     .{ .name = "max_tokens", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
-    .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "2", "4" }, .normalize = yarnChoice },
-    .{ .name = "expert_cache_bias", .kind = .number, .min = 0, .max = expert_cache_bias_max },
+    .{ .name = "yarn_factor", .kind = .choice, .choices = &.{ "1", "2", "4" }, .normalize = yarnChoice },
+    .{ .name = "expert_cache_bias", .kind = .choice, .choices = &CacheBiasPreset.choices, .min = 0, .max = expert_cache_bias_max, .allow_number = true },
     .{ .name = "prefill_chunk_max", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
     .{ .name = "prefill_chunk_min", .kind = .choice, .choices = &chunk_choices, .normalize = chunkChoice },
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
@@ -638,6 +764,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "loop_depth", .kind = .int, .min = 1, .max = loop_spec.max_depth },
     .{ .name = "loop_cd_omega", .kind = .number, .min = 0, .max = loop_spec.max_cd_omega },
     .{ .name = "loop_cd_ref", .kind = .choice, .choices = &loop_cd_ref_choices },
+    .{ .name = "loop_exit_cos", .kind = .number, .min = loop_spec.min_exit_cos, .max = loop_spec.max_exit_cos, .max_decimals = loop_spec.exit_cos_max_decimals },
 };
 
 /// Server-wide keys, under the file's `"server"` object (a model's key is its absolute path, so the two never meet).
@@ -708,6 +835,8 @@ pub const Fit = struct {
     max_concurrent_cap: u32 = sched_policy.MAX_BATCH_GROUP,
     /// The model's architecture supports looped-decoder execution (`arch_flags.supportsLoop`).
     supports_loop: bool = false,
+    /// The model's architecture supports token-level adaptive early exit (`arch_flags.supportsLoopExit`).
+    supports_loop_exit: bool = false,
     /// The model has a baked `<model-dir>/loop/` adapter (or an active loop adapter loaded).
     loop_available: bool = false,
 };
@@ -753,10 +882,16 @@ pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: s
     if (ctx == 0 or window == 0 or ctx <= window) return null;
     const key = if (source == .flag) "--ctx-size" else "ctx_size";
     const prefix = if (source == .flag) "" else "[model-settings] ";
-    return (if (yarn) |n|
-        std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has with yarn_factor {d}; lower {s} or yarn_factor", .{ prefix, key, ctx, window, n, key })
-    else
-        std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has without yarn_factor; lower {s} or set yarn_factor", .{ prefix, key, ctx, window, key })) catch null;
+    const n = yarn orelse return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has without yarn_factor; lower {s} or set yarn_factor", .{ prefix, key, ctx, window, key }) catch null;
+    // yarn_factor 1 is the native window already: only a higher factor widens it.
+    const fix = if (n <= 1) "raise yarn_factor" else "yarn_factor";
+    return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d}-token window this model has with yarn_factor {d}; lower {s} or {s}", .{ prefix, key, ctx, window, n, key, fix }) catch null;
+}
+
+fn isLoopKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "loop") or std.mem.eql(u8, key, "loop_depth") or
+        std.mem.eql(u8, key, "loop_cd_omega") or std.mem.eql(u8, key, "loop_cd_ref") or
+        std.mem.eql(u8, key, "loop_exit_cos");
 }
 
 /// Why the loader ignores `key` for this model, as a sentence for the person editing; null when it takes effect.
@@ -783,13 +918,13 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     if (eql(u8, key, "preserve_thinking")) return if (fit.template_preserves_thinking) null else "This model's chat template has no preserve-thinking switch.";
     if (eql(u8, key, "yarn_factor")) return if (fit.reads_yarn) null else "This model's RoPE has no YaRN context extension.";
     if (eql(u8, key, "expert_cache_bias")) {
-        // The pick runs in the arch's router, on the rate-grouped (STQ) layers whose cache map the GPU holds.
+        // The pick runs in the arch's router on whichever streamed layouts `ExpertStreamTraits.cache_bias` declares.
         if (!fit.cache_bias) return "This model's router cannot favour the experts already in memory.";
         if (!fit.streams_experts) return "This model does not stream its experts from SSD.";
-        if (!fit.stq_experts) return "This pack has no STQ experts, so its router has no cached experts to favour.";
     }
-    if (eql(u8, key, "loop") or eql(u8, key, "loop_depth") or eql(u8, key, "loop_cd_omega") or eql(u8, key, "loop_cd_ref")) {
+    if (isLoopKey(key)) {
         if (!fit.supports_loop) return "This model does not support looped reasoning.";
+        if (eql(u8, key, "loop_exit_cos") and !fit.supports_loop_exit) return "This model does not support adaptive early exit.";
         if (!fit.loop_available) return "This model has no baked loop adapter (<model-dir>/loop/).";
         return null;
     }
@@ -869,9 +1004,12 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         if (v == .string and !choiceAllowed(e.key, v.string, fit)) return .{ .key = e.key, .why = "This model's cache cannot store that width." };
         if (isChunkBound(e.key) and v == .integer and !setting_source.isStaticChunkRung(@intCast(@max(v.integer, 0))))
             return .{ .key = e.key, .why = "This model's prefill chunk is one of " ++ setting_source.static_chunk_rungs_text ++ "." };
-        if (lim.max > 0 and v == .integer and v.integer > lim.max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, lim.max) };
+        // `max_tokens` is bounded by the window the save leaves (its `yarn_factor` applied), as `ctx_size` is.
+        const max = if (std.mem.eql(u8, e.key, "max_tokens")) windowUnder(fit, yarnOf(stateOf(existing, edits, "yarn_factor"))) else lim.max;
+        if (max > 0 and v == .integer and v.integer > max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, max) };
         for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
     }
+    if (loopWithoutCooler(fit, existing, edits)) |r| return r;
     if (bothBudgetsSet(existing, edits)) |r| return r;
     if (chunkMinAboveMax(existing, edits, buf)) |r| return r;
     if (chunkMinAboveCeiling(fit, existing, edits, buf)) |r| return r;
@@ -880,6 +1018,27 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
     if (flagAboveWindow(fit, existing, edits, buf)) |r| return r;
     if (ctxAboveKvTokens(existing, edits, buf)) |r| return r;
     return ctxAboveWindow(fit, existing, edits, buf);
+}
+
+/// A save that leaves looped reasoning on with this arch's Sushi Cooler off, judged on the merged post-edit state: `loop:
+/// true` with the Cooler setting false, or a loop knob the save sets while `loop` is not false. Turning both off, or both
+/// on, is allowed; a save that touches neither the Cooler setting nor a loop key judges nothing.
+fn loopWithoutCooler(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit) ?Refusal {
+    const cs = fit.cooler_setting orelse return null;
+    var touches_cooler = false;
+    var loop_edit: ?[]const u8 = null;
+    for (edits) |e| {
+        if (std.mem.eql(u8, e.key, cs)) touches_cooler = true;
+        if (loop_edit == null and isLoopKey(e.key) and e.value != null) loop_edit = e.key;
+    }
+    if (!touches_cooler and loop_edit == null) return null;
+    const cv = stateOf(existing, edits, cs) orelse return null;
+    if (cv != .bool or cv.bool) return null;
+    const lv = stateOf(existing, edits, "loop");
+    const loop_on = if (lv) |l| l == .bool and l.bool else false;
+    const loop_off = if (lv) |l| l == .bool and !l.bool else false;
+    if (loop_off or (!loop_on and loop_edit == null)) return null;
+    return .{ .key = loop_edit orelse cs, .why = "Looped reasoning requires Sushi Cooler." };
 }
 
 /// A save that leaves both `memory_budget_gb` and `ssd_budget_gb` set on the same model.
@@ -920,7 +1079,7 @@ fn flagAboveWindow(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
     for (edits) |e| if (std.mem.eql(u8, e.key, "yarn_factor")) {
         const yarn = yarnOf(stateOf(existing, edits, "yarn_factor"));
         const window = windowUnder(fit, yarn);
-        const shown: ?u8 = if (yarn) |n| @intCast(n) else null; // yarnChoice keeps 2 and 4
+        const shown: ?u8 = if (yarn) |n| @intCast(n) else null; // yarnChoice keeps 1, 2 and 4
         const line = ctxAboveWindowLine(buf, fit.ctx_flag, window, shown, .flag) orelse return null;
         return .{ .key = "yarn_factor", .why = line };
     };
@@ -984,7 +1143,75 @@ fn stateOf(existing: ?std.json.ObjectMap, edits: []const Edit, key: []const u8) 
 /// The one stored spelling of a value, for a key that has several (`kv_quant`: 0, 16, "16" and "off" are one choice).
 pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
     if (spec.normalize) |norm| if (norm(v)) |text| return .{ .string = text };
+    if (spec.allow_number) switch (v) {
+        .integer => |i| if (i == 0) return .{ .string = "off" },
+        .float => |f| if (f == 0) return .{ .string = "off" },
+        else => {},
+    };
     return v;
+}
+
+/// Parse a JSON number for `loop_exit_cos` (`0.95..1.0` with at most 3 decimal digits) into exact f64.
+pub fn parseExitCosJson(v: std.json.Value) ?f64 {
+    const scaled = parseScaledDecimalJson(v, 950, 1000, loop_spec.exit_cos_max_decimals) orelse return null;
+    return @as(f64, @floatFromInt(scaled)) / 1000.0;
+}
+
+/// Parse a non-negative JSON number with at most `decimals` fractional digits (`1..6`) into exact
+/// fixed-point units within `[min_scaled, max_scaled]`; returns null on invalid type, out-of-range,
+/// or more than `decimals` fractional digits.
+fn parseScaledDecimalJson(v: std.json.Value, min_scaled: u64, max_scaled: u64, decimals: u8) ?u64 {
+    if (decimals == 0 or decimals > 6) return null;
+    const scale: u64 = std.math.powi(u64, 10, decimals) catch return null;
+    const scale_f: f64 = @floatFromInt(scale);
+    switch (v) {
+        .integer => |i| {
+            const u = std.math.cast(u64, i) orelse return null;
+            const scaled = std.math.mul(u64, u, scale) catch return null;
+            if (scaled < min_scaled or scaled > max_scaled) return null;
+            return scaled;
+        },
+        .float => |f| {
+            if (!std.math.isFinite(f) or f < 0) return null;
+            const scaled = f * scale_f;
+            if (!std.math.isFinite(scaled)) return null;
+            const rounded = @round(scaled);
+            if (@abs(scaled - rounded) > 1e-9) return null;
+            if (rounded < @as(f64, @floatFromInt(min_scaled)) or rounded > @as(f64, @floatFromInt(max_scaled))) return null;
+            const u: u64 = @intFromFloat(rounded);
+            if (u < min_scaled or u > max_scaled) return null;
+            return u;
+        },
+        .number_string => |s| {
+            if (s.len == 0) return null;
+            const dot = std.mem.indexOfScalar(u8, s, '.');
+            const whole_slice: []const u8 = if (dot) |d| blk: {
+                if (d == 0 or d + 1 >= s.len or s.len - (d + 1) > decimals) return null;
+                break :blk s[0..d];
+            } else s;
+            const max_whole: u64 = max_scaled / scale;
+            var whole: u64 = 0;
+            for (whole_slice) |c| {
+                if (c < '0' or c > '9') return null;
+                whole = whole * 10 + (c - '0');
+                if (whole > max_whole) return null;
+            }
+            var frac: u64 = 0;
+            if (dot) |d| {
+                const frac_slice = s[d + 1 ..];
+                var mult: u64 = scale / 10;
+                for (frac_slice) |fc| {
+                    if (fc < '0' or fc > '9') return null;
+                    frac += @as(u64, fc - '0') * mult;
+                    mult /= 10;
+                }
+            }
+            const scaled = whole * scale + frac;
+            if (scaled < min_scaled or scaled > max_scaled) return null;
+            return scaled;
+        },
+        else => return null,
+    }
 }
 
 /// Is `v` a value the key takes? A `choice` with no list (models_dir) takes an absolute path.
@@ -996,10 +1223,17 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             else => return error.InvalidSetting,
         },
         .number => {
-            if (spec.max_decimals == 1) {
-                const min_tenths: u32 = @intFromFloat(@round(spec.min * 10.0));
-                const max_tenths: u32 = @intFromFloat(@round(spec.max * 10.0));
-                if (parseTenthsJson(v, min_tenths, max_tenths) == null) return error.InvalidSetting;
+            if (spec.max_decimals) |d| {
+                if (d == 1) {
+                    const min_tenths: u32 = @intFromFloat(@round(spec.min * 10.0));
+                    const max_tenths: u32 = @intFromFloat(@round(spec.max * 10.0));
+                    if (parseTenthsJson(v, min_tenths, max_tenths) == null) return error.InvalidSetting;
+                    return;
+                }
+                const scale: f64 = @floatFromInt(std.math.powi(u64, 10, d) catch return error.InvalidSetting);
+                const min_scaled: u64 = @intFromFloat(@round(spec.min * scale));
+                const max_scaled: u64 = @intFromFloat(@round(spec.max * scale));
+                if (parseScaledDecimalJson(v, min_scaled, max_scaled, d) == null) return error.InvalidSetting;
                 return;
             }
             const x: f64 = switch (v) {
@@ -1010,6 +1244,18 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             if (!std.math.isFinite(x) or x < spec.min or x > spec.max) return error.InvalidSetting;
         },
         .choice => {
+            if (spec.allow_number) switch (v) {
+                .integer => |i| {
+                    const x: f64 = @floatFromInt(i);
+                    if (x < spec.min or x > spec.max) return error.InvalidSetting;
+                    return;
+                },
+                .float => |f| {
+                    if (!std.math.isFinite(f) or f < spec.min or f > spec.max) return error.InvalidSetting;
+                    return;
+                },
+                else => {},
+            };
             const text: []const u8 = if (spec.normalize) |norm| (norm(v) orelse return error.InvalidSetting) else switch (v) {
                 .string => |t| t,
                 else => return error.InvalidSetting,
@@ -1456,32 +1702,43 @@ test "an explicit --ctx-size outranks the per-model ctx_size; 0 is auto on both 
     try t.expectEqual(Source.default, auto.source);
 }
 
-test "model_settings: expert_cache_bias is a number from 0 to 2, anything else is ignored by name, never clamped" {
+test "model_settings: expert_cache_bias takes presets (off|low|medium|high|max) or a number from 0 to 2, anything else is ignored" {
     var s = try parse(std.testing.allocator,
-        \\{"/m/a": {"expert_cache_bias": 0.2}, "/m/b": {"expert_cache_bias": 2}, "/m/c": {"expert_cache_bias": 2.5}, "/m/d": {"expert_cache_bias": -0.1}, "/m/e": {"expert_cache_bias": "0.2"}, "/m/f": {"expert_cache_bias": 0}, "/m/g": {"expert_cache_bias": 8}}
+        \\{"/m/a": {"expert_cache_bias": 0.2}, "/m/b": {"expert_cache_bias": 2}, "/m/c": {"expert_cache_bias": 2.5}, "/m/d": {"expert_cache_bias": -0.1}, "/m/e": {"expert_cache_bias": "0.2"}, "/m/f": {"expert_cache_bias": 0}, "/m/g": {"expert_cache_bias": 8}, "/m/off": {"expert_cache_bias": "off"}, "/m/low": {"expert_cache_bias": "low"}, "/m/med_ok": {"expert_cache_bias": "medium"}, "/m/med_bad": {"expert_cache_bias": "med"}, "/m/high": {"expert_cache_bias": "high"}, "/m/max": {"expert_cache_bias": "max"}}
     );
     defer s.deinit();
-    try std.testing.expectEqual(@as(?f32, 0.2), s.lookup("/m/a").expert_cache_bias);
-    try std.testing.expectEqual(@as(?f32, 2), s.lookup("/m/b").expert_cache_bias);
-    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/g" }) |m| try std.testing.expect(s.lookup(m).isEmpty());
-    try std.testing.expectEqual(@as(?f32, 0), s.lookup("/m/f").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 0.2 }), s.lookup("/m/a").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .raw = 2 }), s.lookup("/m/b").expert_cache_bias);
+    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/g", "/m/med_bad" }) |m| try std.testing.expect(s.lookup(m).isEmpty());
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .off), s.lookup("/m/f").expert_cache_bias);
     try std.testing.expect(!s.lookup("/m/f").isEmpty());
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .off }), s.lookup("/m/off").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .low }), s.lookup("/m/low").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .medium }), s.lookup("/m/med_ok").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .high }), s.lookup("/m/high").expert_cache_bias);
+    try std.testing.expectEqual(@as(?ExpertCacheBias, .{ .preset = .max }), s.lookup("/m/max").expert_cache_bias);
     // A value saved under the old 0 to 8 range is named when the model loads, and its row stays exact.
     var buf: [512]u8 = undefined;
     try std.testing.expectEqualStrings(
-        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected a number from 0 to 2",
+        "[model-settings] /m/g: expert_cache_bias 8 is ignored; expected one of off, low, medium, high, max, or a number from 0 to 2",
         rejectionLine(&buf, "/m/g", findKey(&model_keys, "expert_cache_bias").?, .{ .integer = 8 }).?,
     );
+    // Numeric 0 canonicalizes to "off", positive floats stay numeric.
+    const spec = findKey(&model_keys, "expert_cache_bias").?;
+    try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .integer = 0 }).string);
+    try std.testing.expectEqualStrings("off", canonicalValue(spec, .{ .float = 0.0 }).string);
+    try std.testing.expectEqual(@as(f64, 0.6), canonicalValue(spec, .{ .float = 0.6 }).float);
 }
 
-test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose STQ experts stream" {
+test "model_settings: expert_cache_bias shows only for a pack whose router favours cached experts and whose experts stream" {
     const t = std.testing;
     const dsv: Fit = .{ .arch = "prefetcher", .prefetch = true, .cache_bias = true, .streams_experts = true, .has_vision = true };
     try t.expect(applies("expert_cache_bias", .{ .arch = "hy_v4_flash", .cache_bias = true, .streams_experts = true, .has_vision = true }));
     try t.expect(applies("expert_cache_bias", dsv));
-    var not_stq = dsv;
-    not_stq.stq_experts = false;
-    try t.expectEqualStrings("This pack has no STQ experts, so its router has no cached experts to favour.", unavailable("expert_cache_bias", not_stq).?);
+    var bf16_qwen = Fit{ .arch = "qwen4_moe", .cache_bias = true, .stq_experts = false, .streams_experts = true, .has_vision = true };
+    try t.expect(applies("expert_cache_bias", bf16_qwen));
+    bf16_qwen.streams_experts = false;
+    try t.expectEqualStrings("This model does not stream its experts from SSD.", unavailable("expert_cache_bias", bf16_qwen).?);
     var resident = dsv;
     resident.streams_experts = false;
     try t.expectEqualStrings("This model does not stream its experts from SSD.", unavailable("expert_cache_bias", resident).?);
@@ -1545,6 +1802,11 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "kv_quant", .v = .{ .integer = 0 } },
         .{ .k = "mtp", .v = .{ .bool = false } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 0 } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "off" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "low" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "medium" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "high" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "max" } },
         .{ .k = "expert_cache_bias", .v = .{ .float = 0.2 } },
         .{ .k = "expert_cache_bias", .v = .{ .integer = 2 } },
     };
@@ -1555,6 +1817,8 @@ test "model_settings: validate takes the values the loader reads and names the r
         .{ .k = "mtp", .v = .{ .string = "on" } },
         .{ .k = "ssd_budget_gb", .v = .{ .integer = 513 } },
         .{ .k = "ssd_prefetch", .v = .{ .integer = 101 } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "med" } },
+        .{ .k = "expert_cache_bias", .v = .{ .string = "0.2" } },
         .{ .k = "expert_cache_bias", .v = .{ .float = 2.5 } },
         .{ .k = "expert_cache_bias", .v = .{ .integer = 8 } },
         .{ .k = "vision", .v = .{ .integer = 1 } },
@@ -1818,16 +2082,29 @@ test "model_settings: server.port is a whole port from 1 to 65535, anything else
     try t.expectEqual(@as(f64, 65535), spec.max);
 }
 
-test "model_settings: yarn_factor is 2 or 4 in either spelling, offered and honoured only where the arch reads YaRN" {
+test "model_settings: yarn_factor is 1 (or off/native), 2, or 4 in either spelling, offered and honoured only where the arch reads YaRN" {
     const t = std.testing;
     var s = try parse(t.allocator,
-        \\{"/m/a": {"yarn_factor": "4"}, "/m/b": {"yarn_factor": 2}, "/m/c": {"yarn_factor": "3"}, "/m/d": {"yarn_factor": 8}, "/m/e": {"yarn_factor": true}, "/m/f": {"yarn_factor": 2.5}}
+        \\{"/m/a": {"yarn_factor": "4"}, "/m/b": {"yarn_factor": 2}, "/m/n1": {"yarn_factor": 1}, "/m/n2": {"yarn_factor": "1"}, "/m/n3": {"yarn_factor": "off"}, "/m/n4": {"yarn_factor": "native"}, "/m/z": {"yarn_factor": 0}, "/m/neg": {"yarn_factor": -1}, "/m/c": {"yarn_factor": "3"}, "/m/d": {"yarn_factor": 8}, "/m/e": {"yarn_factor": true}, "/m/f": {"yarn_factor": 2.5}, "/m/g": {"yarn_factor": null}}
     );
     defer s.deinit();
     try t.expectEqual(@as(?u8, 4), s.lookup("/m/a").yarn_factor);
     try t.expectEqual(@as(?u8, 2), s.lookup("/m/b").yarn_factor);
-    for ([_][]const u8{ "/m/c", "/m/d", "/m/e", "/m/f" }) |m| try t.expectEqual(@as(?u8, null), s.lookup(m).yarn_factor);
-    try t.expectEqualStrings("2", canonicalValue(findKey(&model_keys, "yarn_factor").?, .{ .integer = 2 }).string);
+    for ([_][]const u8{ "/m/n1", "/m/n2", "/m/n3", "/m/n4" }) |m| try t.expectEqual(@as(?u8, 1), s.lookup(m).yarn_factor);
+    for ([_][]const u8{ "/m/z", "/m/neg", "/m/c", "/m/d", "/m/e", "/m/f", "/m/g" }) |m| try t.expectEqual(@as(?u8, null), s.lookup(m).yarn_factor);
+    const spec = findKey(&model_keys, "yarn_factor").?;
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .integer = 1 }).string);
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .string = "1" }).string);
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .string = "off" }).string);
+    try t.expectEqualStrings("1", canonicalValue(spec, .{ .string = "native" }).string);
+    try t.expectEqualStrings("2", canonicalValue(spec, .{ .integer = 2 }).string);
+    try t.expectEqualStrings("4", canonicalValue(spec, .{ .integer = 4 }).string);
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 0 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = -1 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 3 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .integer = 8 }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "0" }));
+    try t.expectError(error.InvalidSetting, validate(spec, .{ .string = "auto" }));
 
     const qwen: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true };
     const other: Fit = .{ .arch = "glm5_next", .streams_experts = false, .has_vision = false, .reads_yarn = false };
@@ -1837,19 +2114,26 @@ test "model_settings: yarn_factor is 2 or 4 in either spelling, offered and hono
     var buf: [128]u8 = undefined;
     const edit: Edit = .{ .key = "yarn_factor", .value = .{ .string = "2" } };
     try t.expect(refuseEdits(qwen, null, &.{edit}, &buf) == null);
+    try t.expect(refuseEdits(qwen, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf) == null);
     const refused = refuseEdits(other, null, &.{edit}, &buf).?;
     try t.expectEqualStrings("yarn_factor", refused.key);
     try t.expect(std.mem.indexOf(u8, refused.why, "YaRN") != null);
+    const refused_native = refuseEdits(other, null, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf).?;
+    try t.expectEqualStrings("yarn_factor", refused_native.key);
     try t.expect(refuseEdits(other, null, &.{.{ .key = "yarn_factor", .value = null }}, &buf) == null);
+    try t.expect((Override{ .yarn_factor = 1 }).isEmpty() == false);
     try t.expect((Override{ .yarn_factor = 2 }).isEmpty() == false);
 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "model-settings.json", .data = "{\"/m/a\":{\"yarn_factor\":\"2\"}}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model-settings.json", .data = "{\"/m/a\":{\"yarn_factor\":\"2\"},\"/m/off\":{\"yarn_factor\":\"off\"},\"/m/nat\":{\"yarn_factor\":\"native\"},\"/m/one\":{\"yarn_factor\":1}}" });
     var dir_buf: [512]u8 = undefined;
     var path_buf: [600]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/model-settings.json", .{dir_buf[0..try tmp.dir.realPath(t.io, &dir_buf)]});
     try t.expectEqual(@as(?u8, 2), yarnFactorIn(t.allocator, t.io, path, "/m/a"));
+    try t.expectEqual(@as(?u8, 1), yarnFactorIn(t.allocator, t.io, path, "/m/off"));
+    try t.expectEqual(@as(?u8, 1), yarnFactorIn(t.allocator, t.io, path, "/m/nat"));
+    try t.expectEqual(@as(?u8, 1), yarnFactorIn(t.allocator, t.io, path, "/m/one"));
     try t.expectEqual(@as(?u8, null), yarnFactorIn(t.allocator, t.io, path, "/m/b"));
 }
 
@@ -1888,6 +2172,23 @@ test "model_settings: a save that leaves ctx_size above the window the model wou
     // A window the editor cannot know judges nothing.
     const unknown: Fit = .{ .arch = "x", .streams_experts = false, .has_vision = false };
     try t.expect(refuseEdits(unknown, bare, &.{.{ .key = "ctx_size", .value = .{ .integer = 1 << 30 } }}, &buf) == null);
+
+    // A pack that ships YaRN x4 (native 262144, default 1048576): setting yarn_factor="1" shrinks the window back to 262144.
+    const yarn_pack: Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .reads_yarn = true, .context_cap = 1048576, .window_native = 262144, .window_default = 1048576 };
+    try t.expect(refuseEdits(yarn_pack, bare, &.{.{ .key = "ctx_size", .value = .{ .integer = 1048576 } }}, &buf) == null);
+    const native_refused = refuseEdits(yarn_pack, file(arena, "{\"ctx_size\":524288}"), &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf).?;
+    try t.expectEqualStrings("ctx_size", native_refused.key);
+    try t.expectEqualStrings("ctx_size 524288 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size first", native_refused.why);
+    // Lowering ctx_size to the native window alongside yarn_factor="1" succeeds; raising past 262144 under yarn_factor="1" is refused.
+    try t.expect(refuseEdits(yarn_pack, file(arena, "{\"ctx_size\":524288}"), &.{ .{ .key = "yarn_factor", .value = .{ .string = "1" } }, .{ .key = "ctx_size", .value = .{ .integer = 262144 } } }, &buf) == null);
+    const over_native = refuseEdits(yarn_pack, file(arena, "{\"yarn_factor\":\"1\"}"), &.{.{ .key = "ctx_size", .value = .{ .integer = 300000 } }}, &buf).?;
+    try t.expectEqualStrings("ctx_size 300000 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size first", over_native.why);
+    // --ctx-size above native is refused when setting yarn_factor="1" on a YaRN x4 pack.
+    var yarn_pack_flag = yarn_pack;
+    yarn_pack_flag.ctx_flag = 524288;
+    const flag_native = refuseEdits(yarn_pack_flag, bare, &.{.{ .key = "yarn_factor", .value = .{ .string = "1" } }}, &buf).?;
+    try t.expectEqualStrings("yarn_factor", flag_native.key);
+    try t.expectEqualStrings("--ctx-size 524288 is above the 262144-token window this model has with yarn_factor 1; lower --ctx-size or raise yarn_factor", flag_native.why);
 }
 
 test "a hand-edited value the loader ignores gets one warning naming the model, the key, the value and what it takes" {
@@ -2285,12 +2586,42 @@ test "model_settings: loop keys round-trip, validate bounds, reject invalid valu
     // Fit gating: requires both supports_loop and loop_available.
     const unsupported: Fit = .{ .arch = "other", .streams_experts = false, .has_vision = false };
     const no_baked: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = false };
-    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true };
+    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true, .cooler_setting = "qwen_cooler" };
     for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |k| {
         try t.expect(!applies(k, unsupported));
         try t.expect(!applies(k, no_baked));
         try t.expect(applies(k, ready));
     }
+
+    // Contradictory Cooler-off + loop edits are refused (both single-request and against existing file state),
+    // while standalone Cooler-off and clearing loop keys remain allowed.
+    var why_buf: [192]u8 = undefined;
+    const both_bad = [_]Edit{
+        .{ .key = "qwen_cooler", .value = .{ .bool = false } },
+        .{ .key = "loop", .value = .{ .bool = true } },
+    };
+    const r_both = refuseEdits(ready, null, &both_bad, &why_buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("loop", r_both.key);
+    try t.expect(std.mem.indexOf(u8, r_both.why, "Sushi Cooler") != null);
+
+    var existing_off = try parse(t.allocator, "{\"qwen_cooler\": false}");
+    defer existing_off.deinit();
+    const existing_map = existing_off.parsed.?.value.object;
+    const set_depth = [_]Edit{.{ .key = "loop_depth", .value = .{ .integer = 3 } }};
+    const r_existing = refuseEdits(ready, existing_map, &set_depth, &why_buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("loop_depth", r_existing.key);
+
+    const only_cooler_off = [_]Edit{.{ .key = "qwen_cooler", .value = .{ .bool = false } }};
+    try t.expect(refuseEdits(ready, null, &only_cooler_off, &why_buf) == null);
+
+    const clear_loop = [_]Edit{.{ .key = "loop", .value = null }};
+    try t.expect(refuseEdits(ready, existing_map, &clear_loop, &why_buf) == null);
+
+    const reenable_both = [_]Edit{
+        .{ .key = "qwen_cooler", .value = null },
+        .{ .key = "loop", .value = .{ .bool = true } },
+    };
+    try t.expect(refuseEdits(ready, existing_map, &reenable_both, &why_buf) == null);
 }
 
 test "M-09: model_settings load and writeSectionsLocked handle empty or relative paths safely without writing .tmp to CWD" {
@@ -2307,4 +2638,113 @@ test "M-09: model_settings load and writeSectionsLocked handle empty or relative
     var tmp_name_buf: [64]u8 = undefined;
     const cwd_tmp = try std.fmt.bufPrint(&tmp_name_buf, ".tmp{d}", .{std.c.getpid()});
     try t.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(t.io, cwd_tmp, .{}));
+}
+
+test "model_settings: Cooler and loop edits are judged on the merged post-edit state, symmetrically" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const obj = struct {
+        fn of(a: std.mem.Allocator, body: []const u8) std.json.ObjectMap {
+            return (std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch unreachable).object;
+        }
+    }.of;
+    const ready: Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true, .cooler_setting = "qwen_cooler" };
+    var buf: [192]u8 = undefined;
+
+    // Turning both off at once is allowed, over a file that has both on or loop on.
+    const both_off = [_]Edit{ .{ .key = "qwen_cooler", .value = .{ .bool = false } }, .{ .key = "loop", .value = .{ .bool = false } } };
+    try t.expect(refuseEdits(ready, null, &both_off, &buf) == null);
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":true}"), &both_off, &buf) == null);
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":true,\"loop_depth\":3}"), &both_off, &buf) == null);
+
+    // Turning both on at once over a file with the Cooler off is allowed.
+    const both_on = [_]Edit{ .{ .key = "qwen_cooler", .value = .{ .bool = true } }, .{ .key = "loop", .value = .{ .bool = true } } };
+    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false}"), &both_on, &buf) == null);
+
+    // Turning the Cooler off while the file keeps loop on is refused, naming the Cooler setting.
+    const cooler_off = [_]Edit{.{ .key = "qwen_cooler", .value = .{ .bool = false } }};
+    const kept = refuseEdits(ready, obj(arena, "{\"loop\":true}"), &cooler_off, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("qwen_cooler", kept.key);
+    try t.expectEqualStrings("Looped reasoning requires Sushi Cooler.", kept.why);
+    // ... but allowed with loop off or unset in the file.
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop\":false,\"loop_depth\":3}"), &cooler_off, &buf) == null);
+    try t.expect(refuseEdits(ready, obj(arena, "{\"loop_depth\":3}"), &cooler_off, &buf) == null);
+
+    // A loop knob set while loop is off stays allowed with the Cooler off; loop on is refused.
+    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false,\"loop\":false}"), &.{.{ .key = "loop_depth", .value = .{ .integer = 2 } }}, &buf) == null);
+    const loop_on = refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false}"), &.{.{ .key = "loop", .value = .{ .bool = true } }}, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("loop", loop_on.key);
+    // An unrelated edit does not judge a contradictory file it does not touch.
+    try t.expect(refuseEdits(ready, obj(arena, "{\"qwen_cooler\":false,\"loop\":true}"), &.{.{ .key = "max_tokens", .value = .{ .integer = 8 } }}, &buf) == null);
+}
+
+test "model_settings: max_tokens is bounded by the window the saved yarn_factor leaves" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const obj = struct {
+        fn of(a: std.mem.Allocator, body: []const u8) std.json.ObjectMap {
+            return (std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch unreachable).object;
+        }
+    }.of;
+    // A pack that ships YaRN x4: native 262144, default 1048576.
+    const pack: Fit = .{ .arch = "yarn_arch", .streams_experts = false, .has_vision = false, .reads_yarn = true, .context_cap = 1048576, .window_native = 262144, .window_default = 1048576 };
+    var buf: [192]u8 = undefined;
+    const big = Edit{ .key = "max_tokens", .value = .{ .integer = 500000 } };
+    const native = obj(arena, "{\"yarn_factor\":\"1\"}");
+    const r = refuseEdits(pack, native, &.{big}, &buf) orelse return error.TestExpectedRefusal;
+    try t.expectEqualStrings("max_tokens", r.key);
+    try t.expectEqualStrings("This model's context window is 262144 tokens.", r.why);
+    try t.expect(refuseEdits(pack, null, &.{ .{ .key = "yarn_factor", .value = .{ .string = "1" } }, big }, &buf) != null);
+    // Clearing yarn_factor back to the pack's x4 window admits it.
+    try t.expect(refuseEdits(pack, native, &.{ .{ .key = "yarn_factor", .value = null }, big }, &buf) == null);
+    try t.expect(refuseEdits(pack, null, &.{big}, &buf) == null);
+    try t.expect(refuseEdits(pack, native, &.{.{ .key = "max_tokens", .value = .{ .integer = 262144 } }}, &buf) == null);
+
+    // yarn_factor 1 is already native: the window line never says to lower it.
+    var line_buf: [256]u8 = undefined;
+    const line = ctxAboveWindowLine(&line_buf, 300000, 262144, 1, .model_settings).?;
+    try t.expect(std.mem.indexOf(u8, line, "or yarn_factor") == null);
+    try t.expect(std.mem.endsWith(u8, line, "lower ctx_size or raise yarn_factor"));
+}
+
+test "model_settings: loop_exit_cos accepts number_string and rejects extreme or over-precise floats without panicking" {
+    const t = std.testing;
+    const k = findKey(&model_keys, "loop_exit_cos").?;
+
+    // Valid representations: integer 1, float 0.999, number_string "0.98" / "0.999" / "1.000".
+    try t.expectEqual(@as(?f64, 1.0), parseExitCosJson(.{ .integer = 1 }));
+    try t.expectEqual(@as(?f64, 0.999), parseExitCosJson(.{ .float = 0.999 }));
+    try t.expectEqual(@as(?f64, 0.98), parseExitCosJson(.{ .number_string = "0.98" }));
+    try t.expectEqual(@as(?f64, 0.999), parseExitCosJson(.{ .number_string = "0.999" }));
+    try t.expectEqual(@as(?f64, 1.0), parseExitCosJson(.{ .number_string = "1.000" }));
+    try validate(k, .{ .number_string = "0.98" });
+    try validate(k, .{ .integer = 1 });
+
+    // Invalid representations: overflow float 1e308, near-boundary over-precise 0.999999999, 4-decimal number_string, out-of-range.
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .float = 1e308 }));
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .float = 0.999999999 }));
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .number_string = "0.9995" }));
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .number_string = "0.94" }));
+    try t.expectError(error.InvalidSetting, validate(k, .{ .float = 1e308 }));
+    try t.expectError(error.InvalidSetting, validate(k, .{ .float = 0.999999999 }));
+    try t.expectError(error.InvalidSetting, validate(k, .{ .number_string = "0.9995" }));
+
+    // fromValue parses number_string without panicking and ignores invalid floats cleanly.
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var num_str_obj: std.json.ObjectMap = .empty;
+    try num_str_obj.put(a, "loop_exit_cos", .{ .number_string = "0.98" });
+    const parsed_str = fromValue(.{ .object = num_str_obj });
+    try t.expectEqual(@as(?f64, 0.98), parsed_str.loop_exit_cos);
+
+    var bad_float_obj: std.json.ObjectMap = .empty;
+    try bad_float_obj.put(a, "loop_exit_cos", .{ .float = 1e308 });
+    const parsed_bad = fromValue(.{ .object = bad_float_obj });
+    try t.expectEqual(@as(?f64, null), parsed_bad.loop_exit_cos);
 }

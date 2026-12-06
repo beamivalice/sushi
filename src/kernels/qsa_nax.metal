@@ -149,18 +149,19 @@ const short qid = lane >> 2;
 const short fm = (qid & 4) | ((lane >> 1) & 3);
 const short fn = ((qid & 2) | (lane & 1)) * 4;
 
-const int qL = q_shape[2], kL = k_shape[2];
+const int qL = q_shape[2], kL = k_shape[2], KB = blocks_shape[2];
+const int Hq = q_shape[1], Hk = k_shape[1], gqa = Hq / Hk;
 const int bb = int(threadgroup_position_in_grid.z);
 const float scale2 = scl[0] * 1.44269504089f;
 const int p = kL - qL + tq;
 const int complete = (p + 1) >> 2;
-const int nsel = min(TOPK, complete);
+const int nsel = min(KB, complete);
 const int ntail = p + 1 - (complete << 2);
 const int U = nsel + (ntail > 0 ? 1 : 0);
 const int nsteps = (U + SB - 1) / SB;
-const bool r1_ok = fm + 8 < GQA;
-const int h0 = kvh * GQA + fm;
-const int h1 = kvh * GQA + (r1_ok ? fm + 8 : fm);
+const bool r1_ok = fm + 8 < gqa;
+const int h0 = kvh * gqa + fm;
+const int h1 = kvh * gqa + (r1_ok ? fm + 8 : fm);
 
 const int64_t sqh = q_strides[1], sql = q_strides[2];
 const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
@@ -368,7 +369,7 @@ UNROLL for (short i = 0; i < 2; ++i) {
     continue;
   }
   const float rr = 1.0f / sum_s[i];
-  device bfloat* o = (device bfloat*)out + ((size_t(bb) * (2 * GQA) + (i == 0 ? h0 : h1)) * qL + tq) * D + dh * 128 + fcol;
+  device bfloat* o = (device bfloat*)out + ((size_t(bb) * size_t(Hq) + (i == 0 ? h0 : h1)) * qL + tq) * D + dh * 128 + fcol;
   UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
     vec<bfloat, 8> w;
     UNROLL for (short j = 0; j < 4; ++j) {

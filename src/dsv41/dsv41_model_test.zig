@@ -1468,7 +1468,7 @@ test "dsv41 Engram: each table keeps a row cache of exactly the bytes the load b
     var held: u64 = 0;
     for (m.engrams) |e| {
         const c = e.table.cache orelse return error.TestExpectedRowCache;
-        held += c.keys.len * 4 + c.ages.len * 4 + c.w.len + c.s.len;
+        held += c.keys.len * 4 + c.ages.len * 4 + c.w.len + c.s.len + c.filter.len * 8;
     }
     try testing.expect(held > 0);
     try testing.expectEqual(engram.cacheBytes(m.cfg.engram), held);
@@ -1652,7 +1652,6 @@ test "dsv41 Engram: the carried look-ahead is freed by a reset, by a failed pass
     try testing.expect(m.engram_ahead != null);
 }
 
-
 fn maxRelErr(got: []const f32, want: []const f32) f64 {
     var peak: f64 = 1e-30;
     for (want) |v| peak = @max(peak, @abs(v));
@@ -1721,7 +1720,6 @@ test "dsv41 fused attention: the one-pass kernel is no further from the f32 trut
         }
     }
 }
-
 
 test "dsv41 packed picks: the fused kernel reading the picked rows packed gives the heads of the unpacked and gathered rows, byte for byte (release span shapes)" {
     try mlx.requireGpu();
@@ -2207,7 +2205,6 @@ test "dsv41 draftBatch: NAX dsparkAttention and batched Markov match solo NAX dr
 }
 
 const StreamCase = struct { L: usize, nb: usize, r: usize, tile: usize, distinct: usize, masked: bool = false };
-
 
 fn expectSameInts(want: A, got: A) !void {
     const w = try sc_mod.hostI32(want);
@@ -3603,20 +3600,21 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
     }.run;
 
     for ([_][]const u8{
-        "mtp.0.attn.wo_a.weight",           "mtp.0.attn.wq_a.weight",
-        "mtp.0.attn.wq_b.weight",           "mtp.0.attn.wkv.weight",
-        "mtp.0.attn.wo_b.weight",           "mtp.0.ffn.gate.weight",
+        "mtp.0.attn.wo_a.weight",             "mtp.0.attn.wq_a.weight",
+        "mtp.0.attn.wq_b.weight",             "mtp.0.attn.wkv.weight",
+        "mtp.0.attn.wo_b.weight",             "mtp.0.ffn.gate.weight",
         "mtp.0.ffn.shared_experts.w1.weight", "mtp.0.ffn.shared_experts.w3.weight",
         "mtp.0.ffn.shared_experts.w2.weight", "mtp.0.main_proj.weight",
     }) |n| try putZeros(&w, n, &.{ 32, 32 }, .bfloat16, s);
     for ([_][]const u8{
-        "mtp.0.attn_norm.weight", "mtp.0.ffn_norm.weight",
+        "mtp.0.attn_norm.weight",   "mtp.0.ffn_norm.weight",
         "mtp.0.attn.q_norm.weight", "mtp.0.attn.kv_norm.weight",
-        "mtp.0.main_norm.weight", "mtp.0.norm.weight",
+        "mtp.0.main_norm.weight",   "mtp.0.norm.weight",
     }) |n| try putZeros(&w, n, &.{32}, .bfloat16, s);
+    for ([_][]const u8{ "mtp.0.hc_attn_fn", "mtp.0.hc_ffn_fn" }) |n| try putZeros(&w, n, &.{ 1, 1 }, .float32, s);
     for ([_][]const u8{
-        "mtp.0.hc_attn_fn", "mtp.0.hc_attn_scale", "mtp.0.hc_attn_base",
-        "mtp.0.hc_ffn_fn",  "mtp.0.hc_ffn_scale",  "mtp.0.hc_ffn_base",
+        "mtp.0.hc_attn_scale", "mtp.0.hc_attn_base",
+        "mtp.0.hc_ffn_scale",  "mtp.0.hc_ffn_base",
     }) |n| try putZeros(&w, n, &.{1}, .float32, s);
     try putZeros(&w, "mtp.0.attn.attn_sink", &.{1}, .float32, s);
     try putZeros(&w, "mtp.0.ffn.gate.bias", &.{2}, .float32, s);
@@ -4127,5 +4125,274 @@ test "dsv41 warmKernelsFor unwinds ownBegin on error and joined forward ignores 
         // Neither fixed stream slot may be written during a .wide session.
         for (px0) |b| try testing.expectEqual(@as(u8, 0xA5), b);
         for (px1) |b| try testing.expectEqual(@as(u8, 0xA5), b);
+    }
+}
+
+test "issue #483: dsv41 Request.reset frees logits_fixed and pick_fixed so idle slots hold zero off-ledger bytes" {
+    try mlx.requireGpu();
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_en);
+
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var m: Model = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 4, .hc_mult = 2, .vocab = 4096, .max_pos = 64, .eps = 1e-6 },
+        .on_engine = true,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+        .logits_rows = 16,
+    };
+
+    var req: Request = .{};
+    defer req.deinit();
+
+    const pool_before = mlx.engine.poolTotal();
+    try m.makeRequestLogits(&req);
+    try testing.expect(req.logits_fixed[0] != null);
+    try testing.expect(req.logits_fixed[1] != null);
+    try testing.expect(req.pick_fixed[0] != null);
+    try testing.expect(req.pick_fixed[1] != null);
+    req.logits_turn = 1;
+    req.pick_turn = 1;
+    try testing.expect(mlx.engine.poolTotal() > pool_before);
+
+    req.reset();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    try testing.expect(req.logits_fixed[0] == null);
+    try testing.expect(req.logits_fixed[1] == null);
+    try testing.expect(req.pick_fixed[0] == null);
+    try testing.expect(req.pick_fixed[1] == null);
+    try testing.expectEqual(@as(u1, 0), req.logits_turn);
+    try testing.expectEqual(@as(u1, 0), req.pick_turn);
+    try testing.expectEqual(pool_before, mlx.engine.poolTotal());
+}
+
+test "dsv41 weights: loadLin, loadHc, loadBank, loadLayer, and initDspark reject wrong-rank tensors before dim() without panicking" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const putZeros = struct {
+        fn run(map: *model_weights.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: S) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try map.map.put(try map.allocator.dupe(u8, name), arr);
+        }
+    }.run;
+
+    var cfg: cfg_mod.Config = .{
+        .vocab = 4,
+        .dim = 32,
+        .layers = 0,
+        .heads = 1,
+        .head_dim = 32,
+        .o_groups = 1,
+        .o_lora = 32,
+        .moe_inter = 32,
+        .n_mtp = 1,
+        .dspark = .{ .block = 2, .experts = 1, .top_k = 1, .rank = 16 },
+    };
+
+    const mkCtx = struct {
+        fn f(
+            c: *const cfg_mod.Config,
+            st: S,
+            owned: *std.ArrayList(A),
+            built: *w_mod.BuiltBytes,
+            layers: *[]Layer,
+            engrams: *[]w_mod.EngramLayer,
+            hash: *?engram.Hash,
+            token_map: *[]u32,
+            engram_pool: *?*engram.ReadPool,
+            dspark: *?w_mod.DsparkW,
+        ) w_mod.LoadCtx {
+            return .{
+                .gpa = testing.allocator,
+                .cfg = c,
+                .s = st,
+                .on_engine = false,
+                .act = .bfloat16,
+                .drop = null,
+                .owned = owned,
+                .built = built,
+                .init_batch = null,
+                .layers = layers,
+                .engrams = engrams,
+                .hash = hash,
+                .token_map = token_map,
+                .engram_pool = engram_pool,
+                .dspark = dspark,
+            };
+        }
+    }.f;
+
+    var owned: std.ArrayList(A) = .empty;
+    defer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(testing.allocator);
+    }
+    var built: w_mod.BuiltBytes = .{};
+    var layers: []Layer = &.{};
+    defer if (layers.len > 0) testing.allocator.free(layers);
+    var engrams: []w_mod.EngramLayer = &.{};
+    var hash: ?engram.Hash = null;
+    var token_map: []u32 = &.{};
+    var engram_pool: ?*engram.ReadPool = null;
+    var dspark: ?w_mod.DsparkW = null;
+    var lc = mkCtx(&cfg, s, &owned, &built, &layers, &engrams, &hash, &token_map, &engram_pool, &dspark);
+
+    // 1. loadLin: rank-1 fp8 scale and rank-1 dense weight both return Dsv41WeightLayout (no dim(scales, 1) OOB).
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "p.weight", &.{ 32, 32 }, .uint8, s);
+        try putZeros(&w, "p.scale", &.{1}, .uint8, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLin(&lc, &w, "p", .bfloat16));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "p.weight", &.{32}, .bfloat16, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLin(&lc, &w, "p", .bfloat16));
+    }
+
+    // 2. loadHc: rank-1 fn_w, rank-2 scale, rank-2 base all return Dsv41WeightLayout.
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.hc_attn_fn", &.{24}, .float32, s);
+        try putZeros(&w, "layers.0.hc_attn_scale", &.{3}, .float32, s);
+        try putZeros(&w, "layers.0.hc_attn_base", &.{24}, .float32, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.hc_attn_fn", &.{ 24, 128 }, .float32, s);
+        try putZeros(&w, "layers.0.hc_attn_scale", &.{ 1, 3 }, .float32, s);
+        try putZeros(&w, "layers.0.hc_attn_base", &.{24}, .float32, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.hc_attn_fn", &.{ 24, 128 }, .float32, s);
+        try putZeros(&w, "layers.0.hc_attn_scale", &.{3}, .float32, s);
+        try putZeros(&w, "layers.0.hc_attn_base", &.{ 1, 24 }, .float32, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadHc(&lc, &w, "layers", 0, "attn"));
+    }
+
+    // 3. loadBank: rank-1 expert weight or rank-1 expert scale returns Dsv41WeightLayout.
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.ffn.experts.0.w1.weight", &.{32}, .int8, s);
+        try putZeros(&w, "layers.0.ffn.experts.0.w1.scale", &.{ 32, 1 }, .uint8, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadBank(&lc, &w, "layers", 0, "w1", 1, 32, 32));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.ffn.experts.0.w1.weight", &.{ 32, 16 }, .int8, s);
+        try putZeros(&w, "layers.0.ffn.experts.0.w1.scale", &.{32}, .uint8, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadBank(&lc, &w, "layers", 0, "w1", 1, 32, 32));
+    }
+
+    // 4. loadLayer: rank-1 dense wo_a.weight and rank-1 ffn.gate.weight return Dsv41WeightLayout before dim() / ownReshape.
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.attn.wo_a.weight", &.{32}, .bfloat16, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "layers.0.attn.wo_a.weight", &.{ 32, 32 }, .bfloat16, s);
+        try putZeros(&w, "layers.0.ffn.gate.weight", &.{32}, .bfloat16, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadLayer(&lc, &w, "layers", 0, 0));
+    }
+
+    // 4b. loadEmbed and dsv41_model.init: rank-1 dense embed.weight and rank-1 dense head.weight return Dsv41WeightLayout.
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "embed.weight", &.{32}, .bfloat16, s);
+        try testing.expectError(error.Dsv41WeightLayout, w_mod.loadEmbed(&lc, &w));
+    }
+    {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        try putZeros(&w, "embed.weight", &.{ 4, 32 }, .bfloat16, s);
+        try putZeros(&w, "head.weight", &.{32}, .bfloat16, s);
+        try putZeros(&w, "norm.weight", &.{32}, .bfloat16, s);
+        const init_cfg: cfg_mod.Config = .{
+            .vocab = 4,
+            .dim = 32,
+            .layers = 0,
+            .heads = 1,
+            .head_dim = 32,
+            .rope_dim = 32,
+            .o_groups = 1,
+            .o_lora = 32,
+            .moe_inter = 32,
+        };
+        try testing.expectError(error.Dsv41WeightLayout, init(testing.allocator, init_cfg, &w, "", s, .{ .experts = false, .dspark = false, .on_engine = false }));
+    }
+
+    // 5. initDspark: rank-1 confidence_head.proj.weight / markov_head.embed.weight return Dsv41WeightLayout.
+    for ([_]bool{ false, true }) |bad_embed| {
+        var w = model_weights.Weights.init(testing.allocator);
+        defer w.deinit();
+        for ([_][]const u8{
+            "mtp.0.attn.wo_a.weight",             "mtp.0.attn.wq_a.weight",
+            "mtp.0.attn.wq_b.weight",             "mtp.0.attn.wkv.weight",
+            "mtp.0.attn.wo_b.weight",             "mtp.0.ffn.gate.weight",
+            "mtp.0.ffn.shared_experts.w1.weight", "mtp.0.ffn.shared_experts.w3.weight",
+            "mtp.0.ffn.shared_experts.w2.weight", "mtp.0.main_proj.weight",
+        }) |n| try putZeros(&w, n, &.{ 32, 32 }, .bfloat16, s);
+        for ([_][]const u8{
+            "mtp.0.attn_norm.weight",   "mtp.0.ffn_norm.weight",
+            "mtp.0.attn.q_norm.weight", "mtp.0.attn.kv_norm.weight",
+            "mtp.0.main_norm.weight",   "mtp.0.norm.weight",
+        }) |n| try putZeros(&w, n, &.{32}, .bfloat16, s);
+        for ([_][]const u8{ "mtp.0.hc_attn_fn", "mtp.0.hc_ffn_fn" }) |n| try putZeros(&w, n, &.{ 1, 1 }, .float32, s);
+        for ([_][]const u8{
+            "mtp.0.hc_attn_scale", "mtp.0.hc_attn_base",
+            "mtp.0.hc_ffn_scale",  "mtp.0.hc_ffn_base",
+        }) |n| try putZeros(&w, n, &.{1}, .float32, s);
+        try putZeros(&w, "mtp.0.attn.attn_sink", &.{1}, .float32, s);
+        try putZeros(&w, "mtp.0.ffn.gate.bias", &.{1}, .float32, s);
+        for ([_][]const u8{ "w1", "w3", "w2" }) |p| {
+            var wb: NameBuf = undefined;
+            var sb: NameBuf = undefined;
+            try putZeros(&w, try key(&wb, "mtp.0.ffn.experts.0.{s}.weight", .{p}), &.{ 32, 16 }, .int8, s);
+            try putZeros(&w, try key(&sb, "mtp.0.ffn.experts.0.{s}.scale", .{p}), &.{ 32, 1 }, .uint8, s);
+        }
+        if (bad_embed) {
+            try putZeros(&w, "mtp.0.confidence_head.proj.weight", &.{ 1, 48 }, .float32, s);
+            try putZeros(&w, "mtp.0.markov_head.embed.weight", &.{16}, .bfloat16, s);
+        } else {
+            try putZeros(&w, "mtp.0.confidence_head.proj.weight", &.{48}, .float32, s);
+            try putZeros(&w, "mtp.0.markov_head.embed.weight", &.{ 4, 16 }, .bfloat16, s);
+        }
+        try putZeros(&w, "mtp.0.markov_head.head.weight", &.{ 4, 16 }, .bfloat16, s);
+        try testing.expectError(error.Dsv41WeightLayout, initDspark(&lc, &w));
     }
 }

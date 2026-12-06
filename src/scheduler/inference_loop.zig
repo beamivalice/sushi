@@ -97,6 +97,21 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
             }
         };
 
+        fn attachLoadedProfiles(handle: ?arch_handle.Handle, verify_tp: bool) !void {
+            const h = handle orelse return;
+            const profiles = @import("../adaptive_config.zig").active_profiles.load(.acquire);
+            @import("../arch/adaptive.zig").attachProfiles(arch_handle.trunk(h), profiles);
+            if (!verify_tp) return;
+            const tp = @import("../tp.zig");
+            if (!tp.configured() or tp.isLost()) return;
+            const fp: [32]u8 = if (profiles) |reg| reg.fingerprint() else @splat(0);
+            var leader_fp = fp;
+            try tp.bcastBytes(&leader_fp);
+            if (try tp.minU32(@intFromBool(std.mem.eql(u8, &leader_fp, &fp))) == 0) {
+                return error.SushiTpConfigMismatch;
+            }
+        }
+
         pub fn inferenceLoop(ctx: ThreadCtx) void {
             const sch = ctx.scheduler;
             const params = ctx.params;
@@ -121,10 +136,20 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 sleep_inhibit.setActive(true);
                 sch.beginModelLoad();
                 if (Deps.doLoadOnInferenceThread(sch, params)) |_| {
-                    sch.syncModelRuntime();
-                    log.info("Model ready (loaded on inference thread).\n", .{});
-                    Deps.signalStarted(sch);
-                    if (Deps.runTpFollowerIfNeeded(params.entry.handle)) return;
+                    if (attachLoadedProfiles(params.entry.handle, true)) |_| {
+                        sch.syncModelRuntime();
+                        log.info("Model ready (loaded on inference thread).\n", .{});
+                        Deps.signalStarted(sch);
+                        if (Deps.runTpFollowerIfNeeded(params.entry.handle)) return;
+                    } else |err| {
+                        sch.syncModelRuntime();
+                        Deps.recordLoadError(sch, @errorName(err));
+                        sch.registry.mutex.lockUncancelable(sch.io);
+                        sch.registry.markErrorLocked(params.entry, @errorName(err));
+                        sch.registry.mutex.unlock(sch.io);
+                        Deps.signalStarted(sch);
+                        return;
+                    }
                 } else |err| {
                     sch.syncModelRuntime();
                     Deps.recordLoadError(sch, @errorName(err));
@@ -182,6 +207,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                         const s: *Scheduler = @ptrCast(@alignCast(raw));
                         s.beginModelLoad();
                         const ok = Deps.runLoadRequest(s, req);
+                        if (ok) attachLoadedProfiles(req.entry.handle, false) catch {};
                         s.syncModelRuntime();
                         return ok;
                     }
@@ -316,6 +342,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 worked = loopUnit(sch, &loop);
             }
             endPrefilling(sch);
+            if (sch.adaptive_exit) |cb| cb.run(cb.ctx);
             Deps.flushLiveStates(sch, "shutdown");
             Deps.flushImatrixCaptures(sch);
         }
@@ -344,15 +371,26 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 sch.queue_mu.lockUncancelable(sch.io);
                 defer sch.queue_mu.unlock(sch.io);
                 var left = false;
-                for (sch.prefilling.items) |s| left = left or s.cancelled.load(.acquire);
-                break :blk .{ .any = sch.prefilling.items.len > 0, .left = left };
+                var n_pref: usize = 0;
+                for (sch.prefilling.items) |s| {
+                    if (s.cancelled.load(.acquire)) {
+                        left = true;
+                    } else {
+                        n_pref += 1;
+                    }
+                }
+                var n_dec: usize = 0;
+                for (sch.decoding.items) |s| {
+                    if (!s.cancelled.load(.acquire)) n_dec += 1;
+                }
+                break :blk .{ .any = sch.prefilling.items.len > 0, .left = left, .n_dec = n_dec, .n_pref = n_pref };
             };
             if (!waiting.any) {
                 loop.paid_for = null;
                 return decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, null);
             }
             // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
-            if (!waiting.left and loop.share.owed(Deps.prefillDecodeShare()) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) return true;
+            if (!waiting.left and loop.share.owed(Deps.prefillDecodeShareFor(waiting.n_dec, waiting.n_pref)) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) return true;
             const slot = pickPrefillSlot(sch) orelse {
                 loop.paid_for = null;
                 return false;
@@ -396,30 +434,25 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
         }
 
         /// The request whose prefill runs the next unit. One its client left runs first, so its connection is not kept
-        /// waiting; then one whose restore from SSD is pending, so no other request's lookup runs inside it; then one not
-        /// started yet, the earliest arrival (admission waits until every admitted request has taken
-        /// its ledger lines and its rows); then `sched_policy.pickPrefill`, every other one waiting passed over once. With
+        /// waiting; then one whose restore from SSD is pending, so no other request's lookup runs inside it; then one
+        /// already at `.prefix_done` (all prefix chunks complete, waiting only for `finish()` to join decode); then one
+        /// not started yet, the earliest arrival (admission waits until every admitted request has taken its ledger
+        /// lines and its rows); then `sched_policy.pickPrefill`, every other one waiting passed over once. With
         /// the interleave off a prefill that started runs to its end before another starts.
         pub fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             const all = sch.prefilling.items;
             if (all.len == 0) return null;
-            var cancelled: ?usize = null;
-            var restoring: ?usize = null;
-            var unstarted: ?usize = null;
-            var started: ?usize = null;
+            var scan: prefill_driver.PrefillPriorityScan = .{};
             for (all, 0..) |slot, i| {
-                if (cancelled == null and slot.cancelled.load(.acquire)) cancelled = i;
-                if (slot.prefillDriver()) |sp| if (sp.lookup != null) {
-                    restoring = i;
-                };
-                if (slot.prefillDriver() == null) {
-                    if (unstarted == null or slot.request_id < all[unstarted.?].request_id) unstarted = i;
-                } else if (started == null) started = i;
+                const sp = slot.prefillDriver();
+                const is_restoring = if (sp) |d| d.lookup != null else false;
+                const is_prefix_done = if (sp) |d| (if (d.job) |*j| j.phase == .prefix_done else false) else false;
+                scan.observe(i, slot.request_id, slot.cancelled.load(.acquire), sp != null, is_restoring, is_prefix_done);
             }
             const whole = !prefillInterleaveEnabled();
-            const at = cancelled orelse restoring orelse (if (whole) started else null) orelse unstarted orelse blk: {
+            const at = scan.pick(whole) orelse blk: {
                 const waiting = all[0..@min(all.len, sched_policy.MAX_BATCH_GROUP * 2)];
                 var cands: [sched_policy.MAX_BATCH_GROUP * 2]sched_policy.PrefillCand = undefined;
                 for (waiting, 0..) |slot, i| {
@@ -857,7 +890,21 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 const sp = slot.prefillDriver().?;
                 const at_last_chunk = if (sp.job) |*j| j.phase == .prefix_done else false;
                 if (sp.looked_up or at_last_chunk) continue;
-                while (prefillInterleaveEnabled() and share.owed(Deps.prefillDecodeShare()) and !slot.cancelled.load(.acquire)) {
+                while (prefillInterleaveEnabled() and !slot.cancelled.load(.acquire)) {
+                    const counts = blk: {
+                        sch.queue_mu.lockUncancelable(sch.io);
+                        defer sch.queue_mu.unlock(sch.io);
+                        var n_dec: usize = 0;
+                        for (sch.decoding.items) |s| {
+                            if (!s.cancelled.load(.acquire)) n_dec += 1;
+                        }
+                        var n_pref: usize = 0;
+                        for (sch.prefilling.items) |s| {
+                            if (!s.cancelled.load(.acquire)) n_pref += 1;
+                        }
+                        break :blk .{ .n_dec = n_dec, .n_pref = @max(n_pref, 1) };
+                    };
+                    if (!share.owed(Deps.prefillDecodeShareFor(counts.n_dec, counts.n_pref))) break;
                     if (!decodeTick(sch, &active, &share, &model_share, &last_decode_model, slot)) break;
                 }
             }

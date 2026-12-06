@@ -77,7 +77,7 @@ fn noteRequestLine(stream: *Conn, head: []const u8) void {
     const path = line.target[0 .. std.mem.indexOfScalar(u8, line.target, '?') orelse line.target.len];
     stream.api = http.apiOfPath(path);
     stream.head_only = std.mem.eql(u8, line.method, "HEAD");
-    stream.cors_restricted = if (http_routes.find(path)) |r| r.restrictsCors() else false;
+    stream.cors_restricted = http_routes.restrictsCorsPath(path);
 }
 
 /// Bridge that lets a Conn route OpenAI-Responses output through a WebSocket
@@ -177,6 +177,7 @@ pub const SocketWriter = struct {
 
     fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const w: *SocketWriter = @alignCast(@fieldParentPtr("interface", io_w));
+        if (w.err != null) return error.WriteFailed;
         var iov: [16]std.posix.iovec_const = undefined;
         var n: usize = 0;
         const parts = .{ io_w.buffered(), data[0 .. data.len - 1] };
@@ -242,7 +243,14 @@ pub const SocketWriter = struct {
 /// Connection wrapper bundling a TCP stream with its `Io` and per-connection
 /// reader/writer buffers. Replaces `std.net.Stream` in 0.16 — methods that took
 /// a bare stream now take `*Conn` so the IO interface and buffers travel together.
+const ablation_mod = @import("ablation.zig");
+
 pub const Conn = struct {
+    ablation_key: ?[]const u8 = null,
+    ablation_profiles: ?*const ablation_mod.Registry = null,
+    ablation: ?ablation_mod.Active = null,
+    ablation_selected: ?ablation_mod.Selected = null,
+    session_tag: [32]u8 = @splat(0),
     stream: std.Io.net.Stream,
     io: std.Io,
     write_buf: [16 * 1024]u8,
@@ -309,6 +317,11 @@ pub const Conn = struct {
         c.ws_mode = null;
         c.early = &.{};
         c.api = .openai;
+        c.ablation_key = null;
+        c.ablation_profiles = null;
+        c.ablation = null;
+        c.ablation_selected = null;
+        c.session_tag = @splat(0);
         c.sse_headers_sent = false;
         c.chunked_json_stream = false;
         c.chunked_json_has_items = false;
@@ -470,23 +483,33 @@ pub const Conn = struct {
         }
         const fd = c.stream.socket.handle;
         _ = std.posix.system.shutdown(fd, std.posix.SHUT.WR);
-        const deadline = nowMsMonotonic(c.io) + if (c.length_framed) linger_ms else CLOSE_WAIT_MS;
-        const wake = server_state.shutdownWakeReadFd();
-        var fds = [_]std.posix.pollfd{
-            .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
-            .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
-        };
-        const nfds: usize = if (wake >= 0) 2 else 1;
-        const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
-        var sink: [256]u8 = undefined;
-        while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
-            const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
-            if (n == 0) continue;
-            if (server_state.shutdown_requested.load(.acquire)) break;
-            if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
-            if (fds[0].revents == 0) continue;
-            // EOF or reset ends the wait; discard any pipelined request bytes.
-            if (std.c.recv(fd, &sink, sink.len, std.posix.MSG.DONTWAIT) <= 0) break;
+        const wait_ms: i64 = if (c.write_state.err != null or c.peer_gone)
+            0
+        else if (c.sse_headers_sent and !c.length_framed)
+            CLOSE_WAIT_MS
+        else if (c.length_framed or c.ws_mode != null)
+            linger_ms
+        else
+            0;
+        if (wait_ms > 0) {
+            const deadline = nowMsMonotonic(c.io) + wait_ms;
+            const wake = server_state.shutdownWakeReadFd();
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const nfds: usize = if (wake >= 0) 2 else 1;
+            const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
+            var sink: [256]u8 = undefined;
+            while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
+                const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
+                if (n == 0) continue;
+                if (server_state.shutdown_requested.load(.acquire)) break;
+                if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
+                if (fds[0].revents == 0) continue;
+                // EOF or reset ends the wait; discard any pipelined request bytes.
+                if (std.c.recv(fd, &sink, sink.len, std.posix.MSG.DONTWAIT) <= 0) break;
+            }
         }
         c.stream.close(c.io);
     }
@@ -718,6 +741,10 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
         cors,
     }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
+    if (status.len > 0 and status[0] == '2') if (stream.ablation_selected) |sel| {
+        var buf: [160]u8 = undefined;
+        try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
+    };
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
@@ -1260,11 +1287,13 @@ pub fn readHeadWithin(allocator: std.mem.Allocator, stream: *Conn, hdr_buf: *[MA
 /// from a validated `req_head`, enforces `max_request_bytes`, answers `Expect: 100-continue`, and
 /// reads the complete request body within `limit_ms`.
 pub fn readBodyWithin(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64) !ReadOutcome {
+    return readBodyWithinLimit(allocator, stream, req_head, limit_ms, server_state.max_request_bytes.load(.monotonic));
+}
+
+pub fn readBodyWithinLimit(allocator: std.mem.Allocator, stream: *Conn, req_head: RequestHead, limit_ms: i64, max_request_bytes: usize) !ReadOutcome {
     const head = req_head.head();
     const header_end_pos = req_head.header_end;
     const total_read = req_head.total_read;
-    const max_request_bytes = server_state.max_request_bytes.load(.monotonic);
-
     const length = switch (http_head.framing(head) catch |err| switch (err) {
         error.BadFraming => {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "The request body's framing is ambiguous: a Content-Length that is not one number, or Transfer-Encoding twice or beside Content-Length", 400);
@@ -1352,6 +1381,10 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
         try stream.writeAllNoFlush(allow_headers);
         try stream.writeAllNoFlush("\r\n");
     }
+    if (stream.ablation_selected) |sel| {
+        var buf: [160]u8 = undefined;
+        try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
+    }
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
@@ -1373,6 +1406,10 @@ pub fn sendChunkedJsonHeaders(stream: *Conn, kind: []const u8, allow_headers: []
             "Access-Control-Allow-Headers: ");
         try stream.writeAllNoFlush(allow_headers);
         try stream.writeAllNoFlush("\r\n");
+    }
+    if (stream.ablation_selected) |sel| {
+        var buf: [160]u8 = undefined;
+        try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
     }
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
@@ -1442,13 +1479,14 @@ fn constTimeEql(a: []const u8, b: []const u8) bool {
 }
 
 /// Extract a query-string parameter from the RAW (un-stripped) request path,
-/// e.g. `queryParamValue("/metrics?api_key=abc", "api_key") == "abc"`.
+/// decoding percent-escapes (`%XX`) and `+` in parameter names,
+/// e.g. `queryParamValue("/metrics?api%5Fkey=abc", "api_key") == "abc"`.
 fn queryParamValue(raw_path: []const u8, name: []const u8) ?[]const u8 {
     const qpos = std.mem.indexOfScalar(u8, raw_path, '?') orelse return null;
     var it = std.mem.splitScalar(u8, raw_path[qpos + 1 ..], '&');
     while (it.next()) |pair| {
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        if (std.mem.eql(u8, pair[0..eq], name)) return pair[eq + 1 ..];
+        if (http.queryNameEql(pair[0..eq], name)) return pair[eq + 1 ..];
     }
     return null;
 }
@@ -1514,9 +1552,14 @@ test "apiKeyAuthorized accepts Bearer, x-api-key, Basic, and query param" {
     try std.testing.expect(apiKeyAuthorized("X-Goog-Api-Key: s3cret\r\n", "/v1beta/models/m:streamGenerateContent?alt=sse"));
     // Basic — base64("user:s3cret") = "dXNlcjpzM2NyZXQ="
     try std.testing.expect(apiKeyAuthorized("Authorization: Basic dXNlcjpzM2NyZXQ=\r\n", "/"));
-    // Query param (browser fallback)
+    // Query param (browser fallback), including percent-encoded parameter names
     try std.testing.expect(apiKeyAuthorized("", "/metrics.json?api_key=s3cret"));
     try std.testing.expect(apiKeyAuthorized("", "/metrics?key=s3cret"));
+    try std.testing.expectEqualStrings("s3cret", queryParamValue("/metrics?api%5Fkey=s3cret", "api_key").?);
+    try std.testing.expectEqualStrings("s3cret", queryParamValue("/metrics?%6bey=s3cret", "key").?);
+    try std.testing.expect(apiKeyAuthorized("", "/metrics.json?api%5Fkey=s3cret"));
+    try std.testing.expect(apiKeyAuthorized("", "/metrics?%6bey=s3cret"));
+    try std.testing.expect(!apiKeyAuthorized("", "/metrics.json?api%5Fkey=wrong"));
 
     // Wrong / missing key is rejected
     try std.testing.expect(!apiKeyAuthorized("Authorization: Bearer wrong\r\n", "/"));
@@ -2121,6 +2164,10 @@ test "cross-origin policy: a foreign Origin is refused on the state-changing rou
         .{ .method = "GET", .path = "/v1/downloads", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/downloads", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "POST", .path = "/v1/downloads/cancel", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "POST", .path = "/v1/models/loop/download", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "POST", .path = "/v1/models/loop/check", .headers = "Origin: http://evil.test\r\n", .refused = true },
+        .{ .method = "POST", .path = "/v1/models/loop/download", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
+        .{ .method = "POST", .path = "/v1/models/loop/check", .headers = "Origin: http://localhost:12345\r\n", .refused = false },
         .{ .method = "POST", .path = "/v1/slots/cancel", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "GET", .path = "/v1/responses/resp_abc", .headers = "Origin: http://evil.test\r\n", .refused = true },
         .{ .method = "DELETE", .path = "/v1/responses/resp_abc", .headers = "Origin: http://evil.test\r\n", .refused = true },
@@ -2465,7 +2512,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
 }
 
 /// A masked client frame with a zero mask.
-fn clientFrame(comptime b0: u8, comptime payload: []const u8) []const u8 {
+pub fn clientFrame(comptime b0: u8, comptime payload: []const u8) []const u8 {
     if (payload.len < 126) return &[_]u8{ b0, 0x80 | @as(u8, payload.len), 0, 0, 0, 0 } ++ payload;
     return &[_]u8{ b0, 0x80 | 126, @as(u8, payload.len >> 8), @as(u8, payload.len & 0xff), 0, 0, 0, 0 } ++ payload;
 }
@@ -2947,7 +2994,7 @@ test "read: RFC 9112 framing statuses: chunked not last is a 400, Transfer-Encod
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
-fn fillSocketNonBlocking(fd: std.posix.fd_t) void {
+pub fn fillSocketNonBlocking(fd: std.posix.fd_t) void {
     const fl = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
     if (fl < 0) return;
     const nonblock: usize = @as(u32, @bitCast(std.c.O{ .NONBLOCK = true }));
@@ -2956,6 +3003,10 @@ fn fillSocketNonBlocking(fd: std.posix.fd_t) void {
     var fill: [1024]u8 = @splat('x');
     for (0..256) |_| {
         if (std.c.send(fd, &fill, fill.len, 0) <= 0) break;
+    }
+    var one: [1]u8 = .{'x'};
+    for (0..2048) |_| {
+        if (std.c.send(fd, &one, 1, 0) <= 0) break;
     }
 }
 
@@ -3249,4 +3300,207 @@ test "ChunkDecoder rejects bare LF in Transfer-Encoding: chunked (RFC 9112 §7.1
         if (out == .request) t.allocator.free(out.request.buf);
         try t.expectEqual(std.meta.Tag(ReadOutcome).refused, std.meta.activeTag(out));
     }
+}
+
+test "import reader enforces its reserved length independently of the general request limit" {
+    var wire: TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+    var buf: [MAX_HEAD_BYTES]u8 = undefined;
+    const header = "POST /v1/cache/import HTTP/1.1\r\nContent-Length: 4\r\n\r\n";
+    @memcpy(buf[0..header.len], header);
+    @memcpy(buf[header.len..][0..4], "snap");
+    const req: RequestHead = .{ .buf = &buf, .header_end = header.len, .total_read = header.len + 4 };
+    try std.testing.expect(try readBodyWithinLimit(std.testing.allocator, &wire.conn, req, 50, header.len + 3) == .refused);
+    const ok = try readBodyWithinLimit(std.testing.allocator, &wire.conn, req, 50, header.len + 4);
+    try std.testing.expect(ok == .request);
+    defer std.testing.allocator.free(ok.request.buf);
+    try std.testing.expectEqualStrings("snap", ok.request.buf[ok.request.header_end..ok.request.end]);
+}
+
+test "Conn.close closes immediately for silent/stalled sockets and errored streams, and lingers briefly on WebSocket sessions" {
+    const t = std.testing;
+    const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    defer {
+        server_state.shutdown_requested.store(was_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
+
+    const Watch = struct {
+        io: std.Io,
+        peer: std.posix.fd_t,
+        timeout_ms: i64,
+        done: std.Io.Event = .unset,
+        fired: std.atomic.Value(bool) = .init(false),
+        fn run(w: *@This()) void {
+            w.done.waitTimeout(w.io, .{ .duration = .{ .raw = .fromMilliseconds(w.timeout_ms), .clock = .awake } }) catch {
+                w.fired.store(true, .release);
+                _ = std.c.shutdown(w.peer, std.posix.SHUT.RDWR);
+            };
+        }
+    };
+
+    // (a) Silent/stalled socket with no response started (`!length_framed and !sse_headers_sent and ws_mode == null`)
+    //     skips poll completely (does not even wait out `linger_ms`, let alone `CLOSE_WAIT_MS`).
+    {
+        const prev_linger = Conn.linger_ms;
+        Conn.linger_ms = 5_000;
+        defer Conn.linger_ms = prev_linger;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
+        const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+        conn.close();
+        watch.done.set(t.io);
+        wd.join();
+        try t.expect(!watch.fired.load(.acquire));
+    }
+
+    // (b) Active SSE stream (`sse_headers_sent == true, length_framed == false`) with a real write failure
+    //     (`write_state.err == error.SendTimedOut`) or `peer_gone == true` closes immediately while peer stays open.
+    for ([_]bool{ false, true }) |via_peer_gone| {
+        const prev_limit = send_limit_ms;
+        send_limit_ms = 50;
+        defer send_limit_ms = prev_limit;
+        const prev_linger = Conn.linger_ms;
+        Conn.linger_ms = 5_000;
+        defer Conn.linger_ms = prev_linger;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.sse_headers_sent = true;
+        if (via_peer_gone) {
+            conn.peer_gone = true;
+        } else {
+            const small: c_int = 2048;
+            _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+            _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+            fillSocketNonBlocking(sv[0]);
+            var chunk: [4096]u8 = @splat('y');
+            try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+            try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+        }
+        var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
+        const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+        conn.close();
+        watch.done.set(t.io);
+        wd.join();
+        try t.expect(!watch.fired.load(.acquire));
+    }
+
+    // (c) WebSocket session (`ws_mode != null`, `length_framed == false`) uses `linger_ms`, not `CLOSE_WAIT_MS`.
+    {
+        const prev_linger = Conn.linger_ms;
+        Conn.linger_ms = 20;
+        defer Conn.linger_ms = prev_linger;
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+
+        var dummy: u8 = 0;
+        var bridge: WsBridge = .{
+            .impl = &dummy,
+            .sendTextFn = struct {
+                fn send(_: *anyopaque, _: []const u8) anyerror!void {}
+            }.send,
+        };
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        conn.ws_mode = &bridge;
+        var watch: Watch = .{ .io = t.io, .peer = sv[1], .timeout_ms = 1_500 };
+        const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+        conn.close();
+        watch.done.set(t.io);
+        wd.join();
+        try t.expect(!watch.fired.load(.acquire));
+    }
+}
+
+test "noteRequestLine: early errors (431, 400, 503) on /v1/internal/* and /v1/cache/* omit wildcard CORS" {
+    const a = std.testing.allocator;
+    const t = std.testing;
+    for ([_][]const u8{ "/v1/internal/foo", "/v1/internal/mode?x=1", "/v1/cache/bar", "/v1/cache/export?id=1" }) |target| {
+        const line_431 = try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\n", .{target});
+        defer a.free(line_431);
+        const big = try headOfSize(a, line_431, "", 17_000);
+        defer a.free(big);
+        const bad_head = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nBad Header : 1\r\n\r\n", .{target});
+        defer a.free(bad_head);
+        const shut_req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{target});
+        defer a.free(shut_req);
+
+        for ([_]struct { prefix: []const u8, o: ReadOpts }{
+            .{ .prefix = "HTTP/1.1 431 ", .o = .{ .sent = big, .limit_ms = 1000 } },
+            .{ .prefix = "HTTP/1.1 400 ", .o = .{ .sent = bad_head, .limit_ms = 1000 } },
+            .{ .prefix = "HTTP/1.1 503 ", .o = .{ .sent = shut_req, .limit_ms = 1000, .shutdown_first = true } },
+        }) |case| {
+            const r = try readAgainst(case.o);
+            defer freeRead(r);
+            try t.expect(std.mem.startsWith(u8, r.reply, case.prefix));
+            try t.expect(std.mem.indexOf(u8, r.reply, "Access-Control-Allow-Origin:") == null);
+        }
+    }
+
+    // Contrast: an open route still receives wildcard CORS on early errors.
+    const open_bad = try readAgainst(.{ .sent = "POST /v1/chat/completions HTTP/1.1\r\nBad Header : 1\r\n\r\n", .limit_ms = 1000 });
+    defer freeRead(open_bad);
+    try t.expect(std.mem.startsWith(u8, open_bad.reply, "HTTP/1.1 400 "));
+    try t.expect(std.mem.indexOf(u8, open_bad.reply, "Access-Control-Allow-Origin: *\r\n") != null);
+}
+
+test "SocketWriter.drain short-circuits immediately when w.err is latched without writing or stalling" {
+    const t = std.testing;
+    const prev_limit = send_limit_ms;
+    send_limit_ms = 30;
+    defer send_limit_ms = prev_limit;
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[1]);
+
+    const small: c_int = 2048;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    fillSocketNonBlocking(sv[0]);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    defer _ = std.c.close(sv[0]);
+
+    var chunk: [4096]u8 = @splat('y');
+    try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+
+    // Simulate a slow peer resuming reads so the socket buffer becomes writable again.
+    {
+        const fl = std.posix.system.fcntl(sv[1], std.posix.F.GETFL, @as(usize, 0));
+        try t.expect(fl >= 0);
+        const nonblock: usize = @as(u32, @bitCast(std.c.O{ .NONBLOCK = true }));
+        _ = std.posix.system.fcntl(sv[1], std.posix.F.SETFL, @as(usize, @intCast(fl)) | nonblock);
+        defer _ = std.posix.system.fcntl(sv[1], std.posix.F.SETFL, @as(usize, @intCast(fl)));
+        var drain_buf: [4096]u8 = undefined;
+        while (std.c.recv(sv[1], &drain_buf, drain_buf.len, 0) > 0) {}
+    }
+
+    // Even with a large send limit and a writable socket, follow-up writes must fail immediately
+    // with zero bytes written and preserve the original latched error.
+    send_limit_ms = 5_000;
+    const t0 = nowMsMonotonic(t.io);
+    try t.expectError(error.WriteFailed, conn.writeAll("SHOULD_NOT_APPEAR"));
+    const elapsed_ms = nowMsMonotonic(t.io) - t0;
+    try t.expect(elapsed_ms < 500);
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+
+    // Confirm zero bytes reached the peer after the drain.
+    _ = std.c.shutdown(sv[0], std.posix.SHUT.WR);
+    var after: [256]u8 = undefined;
+    try t.expectEqual(@as(usize, 0), readAllFromPair(sv[1], &after).len);
 }

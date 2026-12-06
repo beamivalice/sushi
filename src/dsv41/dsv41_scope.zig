@@ -292,6 +292,28 @@ pub fn hostResultI32(a: A, below: ?u32) ![]const i32 {
     return mlx.hostResult(i32, a, below);
 }
 
+/// Like `hostResultF32`, but on Sushi Cooler waits only for the pass that last wrote `a` (`waitWritten`), skipping
+/// `evalPoint()` / `syncState()` so later submitted GPU passes stay in flight alongside host reads and SSD fills.
+pub fn hostResultF32Async(a: A) ![]const f32 {
+    if (mlx.engine.isOurs(a)) {
+        try mlx.engine.waitWritten(a);
+    } else {
+        try mlx.check(mlx.mlx_array_eval(a));
+    }
+    return mlx.hostResult(f32, a, null);
+}
+
+/// Like `hostResultI32`, but on Sushi Cooler waits only for the pass that last wrote `a` (`waitWritten`), skipping
+/// `evalPoint()` / `syncState()` so later submitted GPU passes stay in flight alongside host reads and SSD fills.
+pub fn hostResultI32Async(a: A, below: ?u32) ![]const i32 {
+    if (mlx.engine.isOurs(a)) {
+        try mlx.engine.waitWritten(a);
+    } else {
+        try mlx.check(mlx.mlx_array_eval(a));
+    }
+    return mlx.hostResult(i32, a, below);
+}
+
 test "a scope's concat of one part and astype to the same dtype give a handle of the scope's own: the input freed and its box reused, the result keeps its bytes" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
@@ -324,4 +346,58 @@ test "a scope's top-k indices read back on the host: the op chain's slice of the
         const row = ids[r * 2 ..][0..2];
         try std.testing.expect((row[0] == want[0] and row[1] == want[1]) or (row[0] == want[1] and row[1] == want[0]));
     }
+}
+
+test "dsv41 scope: hostResultF32Async and hostResultI32Async return exact values without triggering evalPoint syncState" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+
+    const s = mlx.engine.stream();
+    const want_f = [_]f32{ 1.25, -2.5, 3.75, 0.5 };
+    const want_i = [_]i32{ 3, 1, 4, 2 };
+    var prep = Scope.plain(std.testing.allocator, s);
+    defer prep.deinit();
+    const xf = prep.out(try prep.floats(&want_f, &.{4}));
+    defer _ = mlx.mlx_array_free(xf);
+    const xi = prep.out(try prep.floats(&.{ 3.0, 1.0, 4.0, 2.0 }, &.{4}));
+    defer _ = mlx.mlx_array_free(xi);
+    const yf = prep.out(try prep.add(xf, try prep.f(0.0)));
+    defer _ = mlx.mlx_array_free(yf);
+    const yi = prep.out(try prep.astype(try prep.add(xi, try prep.f(0.0)), .int32));
+    defer _ = mlx.mlx_array_free(yi);
+    try mlx.check(mlx.mlx_array_eval(yf));
+    try mlx.check(mlx.mlx_array_eval(yi));
+
+    const na = try core.narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    defer core.narrowArenaDestroy(na) catch {};
+    try core.beginNarrowOn(na);
+    var ended = false;
+    defer if (!ended) core.abortNarrow();
+
+    // Queue an unrelated op into the active narrow arena pass before reading yf/yi.
+    var later = mlx.mlx_array_new();
+    defer if (later.ctx != null) {
+        _ = mlx.mlx_array_free(later);
+    };
+    try mlx.check(mlx.mlx_multiply(&later, xf, xf, s));
+    try std.testing.expect(mlx.engine.openDispatches() > 0);
+
+    // Regression check: mlx_array_eval inside an active arena calls evalPoint() -> syncState(),
+    // draining `later` (openDispatches() == 0). waitWritten keeps `later` open across both reads.
+    const got_f = try hostResultF32Async(yf);
+    try std.testing.expect(mlx.engine.openDispatches() > 0);
+    const got_i = try hostResultI32Async(yi, null);
+    try std.testing.expect(mlx.engine.openDispatches() > 0);
+
+    try std.testing.expectEqualSlices(f32, &want_f, got_f);
+    try std.testing.expectEqualSlices(i32, &want_i, got_i);
+
+    try mlx.check(mlx.mlx_array_eval(later));
+    _ = mlx.mlx_array_free(later);
+    later = .{ .ctx = null };
+    try core.endNarrow();
+    ended = true;
 }

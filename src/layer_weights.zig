@@ -1021,10 +1021,17 @@ pub fn layerProj(
             .s = getLayerWeightOpt(weights, buf, prefix, layer, base ++ ".scales") orelse mlx.mlx_array_new(),
             .b = getLayerWeightOpt(weights, buf, prefix, layer, base ++ ".biases") orelse mlx.mlx_array_new(),
         },
-        .by_config => .{
-            .w = try getLayerWeight(weights, buf, prefix, layer, base ++ ".weight"),
-            .s = try getLayerScaleOrEmpty(weights, buf, prefix, layer, base ++ ".scales", config.quant_bits),
-            .b = try getLayerBias(weights, buf, prefix, layer, base ++ ".biases", config),
+        .by_config => blk: {
+            const w = try getLayerWeight(weights, buf, prefix, layer, base ++ ".weight");
+            const dt = mlx.mlx_array_dtype(w);
+            if (dt == .bfloat16 or dt == .float16 or dt == .float32) {
+                break :blk .{ .w = w, .s = mlx.mlx_array_new(), .b = mlx.mlx_array_new() };
+            }
+            break :blk .{
+                .w = w,
+                .s = try getLayerScaleOrEmpty(weights, buf, prefix, layer, base ++ ".scales", config.quant_bits),
+                .b = try getLayerBias(weights, buf, prefix, layer, base ++ ".biases", config),
+            };
         },
         .absent_ok => .{
             .w = getLayerWeightOpt(weights, buf, prefix, layer, base ++ ".weight") orelse mlx.mlx_array_new(),

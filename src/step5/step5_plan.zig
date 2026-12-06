@@ -809,7 +809,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| return cached;
     const t0 = @import("../load_clock.zig").now();
     const span = @min(@as(usize, @import("../prefill_plan.zig").final_span_rows), rows);
-    var widths_buf: [7]usize = undefined;
+    var widths_buf: [8]usize = undefined;
     const widths = plan.cliffs.wideCliffWidths(.{
         .rows = rows,
         .span_lm = span,
@@ -1526,7 +1526,7 @@ pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const Model.Grou
 
 // ── Plan Envelope Caching ────────────────────────────────────────────────────────────────────────
 
-pub const envelope_arch = "step5";
+pub const envelope_arch = "step5-v2";
 
 pub const EnvelopeKeyInput = struct {
     manifest_key: manifest.Key,
@@ -1760,14 +1760,15 @@ pub fn saveEnvelope(p: *Plans) void {
     cooler_pipelines.saveCachedEnvelope(p.gpa, envelope_arch, p.envelope_key, p.narrow, p.encode, &p.wide_cache, &.{}, &p.envelope_dirty);
 }
 
-test "step5 plan: streamedRowsCap requires at least 2 * top_k slots per layer" {
+test "step5 plan: streamedRowsCap requires working-set headroom per row" {
     const t = std.testing;
     try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 0, 32));
-    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 15, 32));
-    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 16, 32));
-    try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 64, 32));
-    try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 128, 32));
-    try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 256, 32));
+    try t.expectEqual(@as(usize, 1), streamedRowsCap(352, 8, 53, 32));
+    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 54, 32));
+    try t.expectEqual(@as(usize, 2), streamedRowsCap(352, 8, 64, 32));
+    try t.expectEqual(@as(usize, 5), streamedRowsCap(352, 8, 128, 32));
+    try t.expectEqual(@as(usize, 18), streamedRowsCap(352, 8, 256, 32));
+    try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 320, 32));
     try t.expectEqual(@as(usize, 32), streamedRowsCap(352, 8, 512, 32));
     try t.expectEqual(@as(usize, 16), streamedRowsCap(352, 8, 256, 16));
     try t.expectEqual(@as(usize, 8), streamedRowsCap(352, 8, 256, 8));

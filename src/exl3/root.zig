@@ -7,7 +7,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
 /// The sushi version this copy of the module was cut at; the sushi tests check it against build.zig.zon.
-pub const version: []const u8 = "1.9.0";
+pub const version: []const u8 = "1.9.3-dev1";
 pub const device = @import("device.zig");
 pub const policy = @import("policy.zig");
 pub const format = @import("expert_exl3.zig");
@@ -34,7 +34,13 @@ pub const synth = @import("synth.zig");
 
 /// One projection's bank, expert e on axis 0: `trellis` U16 [E, in/16, out/16, n],
 /// `suh` F16 [E, in], `svh` F16 [E, out].
-pub const Proj = struct { trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array };
+pub const Proj = struct {
+    trellis: mlx.mlx_array,
+    suh: mlx.mlx_array,
+    svh: mlx.mlx_array,
+    /// The full trellis stays resident. The output scale handle covers just these columns.
+    columns: ?kernels.TileView = null,
+};
 pub const group_layout = @import("layout.zig");
 pub const GroupLayout = group_layout.Layout;
 pub const rate_groups = @import("rate_groups.zig");
@@ -60,12 +66,31 @@ pub fn moe(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array,
     return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), null, null);
 }
 
+fn sharedMatchesRows(shared: mlx.mlx_array, xsh: []const c_int, rows: c_int, d: c_int) bool {
+    const vsh = mlx.getShape(shared);
+    if (std.mem.eql(c_int, vsh, xsh)) return true;
+    return vsh.len == 2 and vsh[0] == rows and vsh[1] == d;
+}
+
+fn sharedGateMatchesRows(gate: mlx.mlx_array, xsh: []const c_int, rows: c_int) bool {
+    if (mlx.mlx_array_size(gate) != @as(usize, @intCast(rows))) return false;
+    const gsh = mlx.getShape(gate);
+    if (rows == 1 and gsh.len == 0) return true;
+    if (gsh.len == 1 and gsh[0] == rows) return true;
+    if (gsh.len == 2 and gsh[0] == rows and gsh[1] == 1) return true;
+    return gsh.len == xsh.len and std.mem.eql(c_int, gsh[0 .. xsh.len - 1], xsh[0 .. xsh.len - 1]) and gsh[gsh.len - 1] == 1;
+}
+
 /// Add an already gated shared expert, preserving the routed output's rounding.
 pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: mlx.mlx_array) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
-    if (xsh[0] * xsh[1] == 1 and mlx.mlx_array_dtype(shared) == mlx.mlx_array_dtype(x) and
-        mlx.mlx_array_size(shared) == mlx.mlx_array_size(x) and mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
+    const d = xsh[xsh.len - 1];
+    const rows = xsh[0] * xsh[1];
+    if (rows >= 1 and rows <= kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(shared) == mlx.mlx_array_dtype(x) and
+        sharedMatchesRows(shared, xsh, rows, d) and mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
+    {
         return moeOutput(s, x, bank, inds, scores, dec, verify_rows, mlx.mlx_array_dtype(x), shared, null);
+    }
     const routed = try moe(s, x, bank, inds, scores, dec, verify_rows);
     defer _ = mlx.mlx_array_free(routed);
     var out = mlx.mlx_array_new();
@@ -74,14 +99,19 @@ pub fn moeWithShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.
     return out;
 }
 
-/// A decode row adds `sigmoid(gate) * down` (the shared expert, bf16) in the finish reduce, bit-identical to
-/// the Sigmoid, Multiply and Add ops it replaces; any other shape or dtype runs those ops.
+/// Decode rows (`1..DECODE_ROWS_MAX`) add `sigmoid(gate) * down` (the shared expert, bf16) in the finish reduce,
+/// bit-identical to the Sigmoid, Multiply and Add ops it replaces; any other shape (including scalar-broadcast gate on
+/// multi-row inputs) or dtype runs those ops.
 pub fn moeWithGatedShared(s: mlx.mlx_stream, x: mlx.mlx_array, bank: Bank, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, down: mlx.mlx_array, gate: mlx.mlx_array) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
-    if (xsh[0] * xsh[1] == 1 and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(down) == .bfloat16 and
-        mlx.mlx_array_dtype(gate) == .bfloat16 and mlx.mlx_array_size(down) == mlx.mlx_array_size(x) and mlx.mlx_array_size(gate) == 1 and
+    const d = xsh[xsh.len - 1];
+    const rows = xsh[0] * xsh[1];
+    if (rows >= 1 and rows <= kernels.DECODE_ROWS_MAX and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(down) == .bfloat16 and
+        mlx.mlx_array_dtype(gate) == .bfloat16 and sharedMatchesRows(down, xsh, rows, d) and sharedGateMatchesRows(gate, xsh, rows) and
         mlx.getShape(bank.gate.trellis)[3] == mlx.getShape(bank.up.trellis)[3])
+    {
         return moeOutput(s, x, bank, inds, scores, dec, verify_rows, .bfloat16, down, gate);
+    }
     const routed = try moe(s, x, bank, inds, scores, dec, verify_rows);
     defer _ = mlx.mlx_array_free(routed);
     if (try mlx.engine.fusedChain(mlx.engine.chains.sigmoid_gated_add, s, &.{ routed, gate, down })) |out| return out;
@@ -671,7 +701,7 @@ test "sushi coder layouts refuse malformed missing mixed and unsupported groups"
 
 /// Routed SwiGLU of a rate-grouped layer, in `moe`'s shapes and dtype. Decode and verify rows fold
 /// `shared` (with `shared_gate`: the bf16 `sigmoid(gate) * shared`) into the finish reduce where the
-/// uniform chain does (one row); otherwise the tail runs as separate ops.
+/// uniform chain does (`1..DECODE_ROWS_MAX` rows); otherwise the tail runs as separate ops.
 pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.mlx_array, scores: mlx.mlx_array, dec: format.Decode, verify_rows: bool, shared: ?mlx.mlx_array, shared_gate: ?mlx.mlx_array) !mlx.mlx_array {
     try dec.requireTable();
     kernels.setDecodeParams(dec);
@@ -693,11 +723,11 @@ pub fn moeRagged(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: m
     defer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_reshape(&sc, scores, &[_]c_int{rows * K}, 1, s));
     const decode = rows <= kernels.DECODE_ROWS_MAX or verify_rows;
-    const one = decode and rows == 1 and if (shared) |v| mlx.mlx_array_size(v) == mlx.mlx_array_size(x) else false;
-    const fold = if (shared_gate) |g| one and xd == .bfloat16 and mlx.mlx_array_dtype(shared.?) == .bfloat16 and
-        mlx.mlx_array_dtype(g) == .bfloat16 and mlx.mlx_array_size(g) == 1 else one and mlx.mlx_array_dtype(shared.?) == xd;
+    const shared_fits = decode and rows >= 1 and rows <= kernels.DECODE_ROWS_MAX and if (shared) |v| sharedMatchesRows(v, xsh, rows, D) else false;
+    const fold = if (shared_gate) |g| shared_fits and xd == .bfloat16 and mlx.mlx_array_dtype(shared.?) == .bfloat16 and
+        mlx.mlx_array_dtype(g) == .bfloat16 and sharedGateMatchesRows(g, xsh, rows) else shared_fits and mlx.mlx_array_dtype(shared.?) == xd;
     const y = if (decode)
-        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared else null, if (fold) shared_gate else null, 0, .{ .routed_nax_off = true })
+        try rate_groups.moeDecodeClampedWith(s, x2, rb, slots, sc, K, xd, if (fold) shared.? else null, if (fold) shared_gate else null, 0, .{ .routed_nax_off = true })
     else
         try rate_groups.moePrefill(s, x2, rb, slots, sc, K);
     defer _ = mlx.mlx_array_free(y);
@@ -872,7 +902,9 @@ test "GLM clamped EXL3 rejects malformed banks before kernel dispatch" {
     }
 }
 
-test { _ = coop_rows2; }
+test {
+    _ = coop_rows2;
+}
 
 test {
     _ = rate_groups;
@@ -915,5 +947,48 @@ test "a host Decode that names std1 without its table is refused by name" {
         const host: format.Decode = .{ .codebook = cb, .window = .w15 };
         try std.testing.expectError(error.Exl3CodebookTableUnknown, moe(s, x, bank, ids, sc, host, false));
         try std.testing.expectError(error.Exl3CodebookTableUnknown, moeClamped(s, x, bank, ids, sc, host, 10));
+    }
+}
+
+test "adaptive expert offsets preserve padding and use each projection's rate" {
+    const original = [_]u32{ 32, 48, 64, 0, 100, 200, 300, 0, 96, 80, 32, 1, 10000, 20000, 30000, 0 };
+    var pm = original;
+    var packed_meta = original;
+    try rate_groups.shiftExpertMeta(&pm, true, 16, 8);
+    try rate_groups.shiftExpertMeta(&packed_meta, false, 16, 8);
+    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 2148, 3272, 300, 0, 96, 80, 32, 1, 16144, 25120, 30000, 0 }, &pm);
+    try std.testing.expectEqualSlices(u32, &.{ 32, 48, 64, 0, 100, 200, 4396, 0, 96, 80, 32, 1, 10000, 20000, 32048, 0 }, &packed_meta);
+}
+
+test "adaptive resident source requires each address component for its layout" {
+    const Rule = rate_groups_kernels.ResidentRules;
+    const cases = .{
+        .{ Rule{ .pack_pair = true }, "(size_t)OT + ot; SGS * OT * PACKED_W", "(size_t)OT_STRIDE + OT_LO + ot; SGS * OT_STRIDE * PACKED_W" },
+        .{ Rule{ .shared_nax_pair = true }, "(size_t)tk0 * OT + ot0; - tk0) * OT * PACKED_W", "(size_t)tk0 * OT_STRIDE + OT_LO + ot0; - tk0) * OT_STRIDE * PACKED_W" },
+        .{ Rule{ .down = true, .pm_down = .grouped }, "(size_t)IT + sg", "(size_t)OT_STRIDE + OT_LO + sg" },
+        .{ Rule{ .down = true, .pm_down = .ungrouped }, "(size_t)IT + (tk0 + sg)", "(size_t)OT_STRIDE + OT_LO + (tk0 + sg)" },
+        .{ Rule{ .down = true, .mid = true }, "(size_t)eid * (size_t)(IDIM) + base", "(size_t)eid * (size_t)(OT_STRIDE * 16u) + OT_LO * 16u + base" },
+    };
+    inline for (cases) |case| {
+        const src = try rate_groups_kernels.residentBody(std.testing.allocator, case[1], case[0]);
+        defer std.testing.allocator.free(src);
+        try std.testing.expectEqualStrings(case[2], src);
+        try std.testing.expectError(error.RateGroupSourceAnchor, rate_groups_kernels.residentBody(std.testing.allocator, case[1][1..], case[0]));
+    }
+}
+
+test "adaptive mixed GEMV sources validate pack and pair-major anchors" {
+    const rg = rate_groups_kernels;
+    for ([_]bool{ false, true }) |pm| {
+        for ([_]rg.Kind{ .pair, .down, .pair_prepared, .down_prepared }) |kind| {
+            for ([_]c_int{ 0, 2 }) |group| {
+                if (group != 0 and (kind == .pair or kind == .down)) continue;
+                const classes = [_]rg.RateClass{.{ .gate = 64, .up = if (kind.isDown()) 0 else 64 }};
+                const body = try rg.mixedText(std.testing.allocator, kind, &classes, 0, group, pm);
+                defer std.testing.allocator.free(body);
+                const shifted = try rg.residentBody(std.testing.allocator, body, .mixed(kind, group, !pm, pm));
+                defer std.testing.allocator.free(shifted);
+            }
+        }
     }
 }

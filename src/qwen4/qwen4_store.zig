@@ -65,8 +65,11 @@ pub fn ensureQsaLayerFixed(
                     src_view = tail;
                 }
                 var updated = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(updated);
+                errdefer if (updated.ctx != null) {
+                    _ = mlx.mlx_array_free(updated);
+                };
                 const next = try new_ring.write(&updated, src_view, &.{ 0, 0, 0 }, &.{ batch, keep, idx_hd }, s);
+                updated = .{ .ctx = null };
                 new_ring.deinit();
                 new_ring = next;
                 new_view = mlx.mlx_array_new();
@@ -74,6 +77,7 @@ pub fn ensureQsaLayerFixed(
                 keep_rows = keep;
             }
         }
+        const had_old_ring = entry.aux_state.ctx != null or qa.key_buf.array.ctx != null;
         try mlx.check(mlx.mlx_array_eval(new_ring.array));
         if (new_view.ctx != null) try mlx.check(mlx.mlx_array_eval(new_view));
         if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
@@ -83,6 +87,7 @@ pub fn ensureQsaLayerFixed(
         qa.key_buf.deinit();
         qa.key_buf = new_ring;
         new_ring = .none;
+        if (had_old_ring) try mlx_pages.settleGrown(s);
     } else if (entry.aux_state.ctx == null) {
         qa.key_rows = 0;
     }
@@ -94,10 +99,12 @@ pub fn ensureQsaLayerFixed(
             break :blk mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[1] < ring_rows or sh[2] != idx_hd;
         } else true;
         if (need_key_alt) {
+            const had_old_alt = qa.key_alt.array.ctx != null;
+            qa.key_alt.deinit();
+            if (had_old_alt) try mlx_pages.settleGrown(s);
             var alt = try mlx_pages.ringBuffer(&.{ batch, ring_rows, idx_hd }, .bfloat16, s);
             errdefer alt.deinit();
             try mlx.check(mlx.mlx_array_eval(alt.array));
-            qa.key_alt.deinit();
             qa.key_alt = alt;
             alt = .none;
         }
@@ -118,24 +125,19 @@ pub fn ensureQsaLayerFixed(
     } else 0;
     var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and (!mlx.engine.isOurs(entry.qsa_pooled) or qa.pooled_blocks != ci(nb_cur)));
     // Detach externally-shared `pooled_buf` (e.g. from a RAM prefix-cache snapshot) upfront under `widePhase()`,
-    // so in-place appends always own a sole buffer without pre-allocating a second full-reach `pooled_alt`.
+    // so in-place appends always own a sole buffer without pre-allocating a second full-reach `pooled_alt`,
+    // and without freeing live `entry.qsa_pooled` or zeroing `qa.pooled_blocks` before a replacement succeeds.
     if (!need_pooled_sync and qa.pooled_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(qa.pooled_buf.array)) {
-        if (entry.qsa_pooled.ctx != null and nb_cur > 0) {
-            _ = mlx.mlx_array_free(entry.qsa_pooled);
-            entry.qsa_pooled = .{ .ctx = null };
-            qa.pooled_blocks = 0;
-            const is_sole = try mlx.engine.sole(qa.pooled_buf.array);
-            var restored = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(restored);
-            try mlx.check(mlx.mlx_slice(&restored, qa.pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, ci(nb_cur), idx_hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            entry.qsa_pooled = restored;
-            qa.pooled_blocks = ci(nb_cur);
-            if (!is_sole) need_pooled_sync = true;
-        } else if (!(try mlx.engine.sole(qa.pooled_buf.array))) {
+        if (!(try mlx.engine.soleWithView(qa.pooled_buf.array, entry.qsa_pooled))) {
             need_pooled_sync = true;
         }
     }
+    if (qa.pooled_alt.array.ctx != null) {
+        qa.pooled_alt.deinit();
+        try mlx_pages.settleGrown(s);
+    }
     if (need_pooled_sync) {
+        const had_old_pooled = entry.qsa_pooled.ctx != null or qa.pooled_buf.array.ctx != null;
         const target_pooled_cap = @max(cur_pooled_cap, blocks_cap);
         var new_pooled = try mlx_pages.inPlaceBuffer(&.{ batch, target_pooled_cap, idx_hd }, .bfloat16, s);
         errdefer new_pooled.deinit();
@@ -146,8 +148,11 @@ pub fn ensureQsaLayerFixed(
         var keep_blocks: c_int = 0;
         if (entry.qsa_pooled.ctx != null and nb_cur > 0) {
             var updated = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(updated);
+            errdefer if (updated.ctx != null) {
+                _ = mlx.mlx_array_free(updated);
+            };
             const next = try new_pooled.write(&updated, entry.qsa_pooled, &.{ 0, 0, 0 }, &.{ batch, ci(nb_cur), idx_hd }, s);
+            updated = .{ .ctx = null };
             new_pooled.deinit();
             new_pooled = next;
             new_view = mlx.mlx_array_new();
@@ -163,10 +168,10 @@ pub fn ensureQsaLayerFixed(
         qa.pooled_buf.deinit();
         qa.pooled_buf = new_pooled;
         new_pooled = .none;
+        if (had_old_pooled) try mlx_pages.settleGrown(s);
     } else if (entry.qsa_pooled.ctx == null) {
         qa.pooled_blocks = 0;
     }
-    if (qa.pooled_alt.array.ctx != null) qa.pooled_alt.deinit();
 
     // 3. Score bank [batch, 1, idx_hd, blocks_cap] float32 (only when composed score arm runs)
     _ = cfg;
@@ -178,13 +183,16 @@ pub fn ensureQsaLayerFixed(
             break :blk sh[3];
         } else 0;
         if (cur_score_cap < blocks_cap) {
-            var sb = try mlx_pages.inPlaceBuffer(&.{ batch, 1, idx_hd, blocks_cap }, .float32, s);
-            errdefer sb.deinit();
-            try mlx.check(mlx.mlx_array_eval(sb.array));
+            // Release old score buffer before allocating the replacement (rebuilt from `qsa_pooled`, never copied).
+            const had_old_score = qa.score_bank.ctx != null or qa.score_buf.array.ctx != null;
             if (qa.score_bank.ctx != null) _ = mlx.mlx_array_free(qa.score_bank);
             qa.score_bank = .{ .ctx = null };
             qa.score_blocks = 0;
             qa.score_buf.deinit();
+            if (had_old_score) try mlx_pages.settleGrown(s);
+            var sb = try mlx_pages.inPlaceBuffer(&.{ batch, 1, idx_hd, blocks_cap }, .float32, s);
+            errdefer sb.deinit();
+            try mlx.check(mlx.mlx_array_eval(sb.array));
             qa.score_buf = sb;
             sb = .none;
         }
@@ -202,6 +210,7 @@ pub fn reserveFor(
 ) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
+    defer if (mlx.engine.isStream(xfm.s)) mlx.engine.trim();
 
     const cfg = &xfm.config;
     const s = xfm.s;
@@ -464,6 +473,7 @@ pub fn reserveGroupFor(xfm: *Trunk, merged: []SSMCacheEntry, batch_n: usize) !vo
 pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usize) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
+    defer if (mlx.engine.isStream(xfm.s)) mlx.engine.trim();
 
     const cfg = &xfm.config;
     const m = &(xfm.arch_state.qwen4.mtp orelse return);

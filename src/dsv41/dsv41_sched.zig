@@ -41,6 +41,10 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
     return .{ .always_write_through = true };
 }
 
+/// Single-request streamed DSv4.1 loads (`--max-concurrent 1`) stay 1-row (`serves_rows = false`) so they avoid
+/// exact-arm overhead on 1-row SIMD GEMV, grouped-DSpark warmup, and extra host-ring arena.
+pub const single_request_streamed_one_row: bool = true;
+
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
     const c = config.dsv41;
     return sched.joinedCoolerRows(.{
@@ -52,7 +56,7 @@ pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
         .width_exact = if (c) |d| d.widthExactLayout() else true,
         .width_exact_why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows",
         .resident_note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn",
-        .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = "its routed experts stream from SSD (the expert cache is one request's working set)",
         .mlx_why = "its decode runs on MLX",
     });
@@ -134,13 +138,37 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
 const max_rows: usize = group_policy.max_rows;
 
 const cost_policy: group_policy.CostPolicy = .{
-    .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
-    .plain_row_drift = 0.0,
-    .require_measured_plain = false,
-    .guard_sparse_verify = false,
-    .row_alpha = .{ .fast = .{ .fast_steps = 4, .steady_alpha = 0.15 } },
+    // Post-#543/#544 resident DSv4.1 stays on decode kernels through 32 joined rows (cliff_rows = 0);
+    // streamed DSv4.1 with roomy partial caches (> 16 rows) still crosses DECODE_ROWS_MAX cliffs, so keep
+    // cliff_rows = DECODE_ROWS_MAX on `.streamed`. `base_ms = 24.0, row_ms = 2.0` matches resident Stock 40L
+    // without cold-start over-pruning while `GroupCost.plainAt` extrapolates from any measured `plain_ms[k]`.
+    // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
+    // `require_measured_plain` does not lock out high-hit streamed loads at `q_min > 0.93`; slower SSD-bound
+    // loads converge upward within 2 dense verify rounds.
+    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
+    .plain_row_drift = 0.02,
+    .require_measured_plain = true,
+    .guard_sparse_verify = true,
+    .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
 };
+
+/// Total draft-token budget across `n_drafting` drafting slots inside a `cap`-row joined forward over `n` active
+/// slots: delegates to `group_policy.dsparkDraftCapWithCopy` with zero sibling copy slots.
+fn groupDraftCap(cap: usize, n: usize, n_drafting: usize) usize {
+    return group_policy.dsparkDraftCapWithCopy(cap, n, n_drafting, &.{});
+}
+
+/// Feeds one verified grouped DSpark slot's raw confidence logits and accepted count into the model-wide `gs.calib`.
+fn observeGroupCalib(gs: *group_policy.GroupSchedState, conf_logits: []const f32, verified_drafts: usize, accepted: u32) void {
+    const n_conf = @min(verified_drafts, @min(conf_logits.len, max_rows));
+    if (n_conf == 0) return;
+    var probs: [max_rows]f32 = undefined;
+    for (conf_logits[0..n_conf], probs[0..n_conf]) |c, *p| {
+        p.* = group_policy.unitProbF32(group_policy.sigmoidF32(c));
+    }
+    gs.calib.observeRound(probs[0..n_conf], @intCast(n_conf), accepted);
+}
 
 /// Per-drafting-slot verify row budget (including `t1`) when `n_drafting` of `n_slots` slots draft inside `cap` total
 /// joined rows: plain slots reserve 1 row each, and remaining rows divide evenly across drafting slots up to `block + 1`.
@@ -154,9 +182,16 @@ fn clampGroupPrior(p: f32) f64 {
     return if (!std.math.isFinite(p)) 0.75 else std.math.clamp(@as(f64, p), 0.05, 0.98);
 }
 
+/// Minimum acceptance prior for a slot to participate in the fair-share draft-depth pass (`cap / n_drafting`)
+/// before surplus drafts spill greedily to the highest-prior slots. Includes cold-start turns (`0.75`) and
+/// high-acceptance streams after a single miss while letting genuinely weak (`< 0.70`) slots cede budget.
+const fair_draft_min_prior: f64 = 0.70;
+
 /// Confidence-weighted greedy draft width allocator across `n_drafting` slots (`sum(out_widths) <= cap`):
-/// reserves at least `min_d[i]` (>= 1, clamped so remaining slots keep >= 1) per slot, then iteratively assigns +1
-/// draft token to the slot maximizing marginal survival probability `prior^width`, breaking ties with `rr_offset`.
+/// reserves at least `min_d[i]` (>= 1, clamped so remaining slots keep >= 1) per slot, fills healthy slots
+/// (`prior >= fair_draft_min_prior`) up to the fair share `cap / n_drafting` (when `>= 2`) so noisy EMA
+/// priors cannot hoard 5 drafts and starve peers to 1 draft / extra Markov steps, then spills any remaining
+/// budget greedily by marginal survival probability `prior^width`, breaking ties with `rr_offset`.
 fn allocateDraftWidths(
     n_drafting: usize,
     cap: usize,
@@ -176,6 +211,7 @@ fn allocateDraftWidths(
     };
     var used: usize = 0;
     var surv: [max_rows]f64 = @splat(0.0);
+    var clamped: [max_rows]f64 = @splat(0.0);
     for (0..n_drafting) |i| {
         const rem_slots = n_drafting - 1 - i;
         const cap_here = @max(@as(usize, 1), cap -| used -| rem_slots);
@@ -183,7 +219,29 @@ fn allocateDraftWidths(
         out_widths[i] = @intCast(lo);
         used += lo;
         const p = clampGroupPrior(priors[i]);
+        clamped[i] = p;
         surv[i] = std.math.pow(f64, p, @floatFromInt(lo));
+    }
+    const fair_d = cap / n_drafting;
+    if (fair_d >= 2) {
+        while (used < cap) {
+            var best_i: ?usize = null;
+            var best_surv: f64 = -1.0;
+            for (0..n_drafting) |k| {
+                const idx = (rr_offset + k) % n_drafting;
+                if (clamped[idx] < fair_draft_min_prior) continue;
+                const lim = @min(max_d[idx], fair_d);
+                if (out_widths[idx] >= lim) continue;
+                if (surv[idx] > best_surv) {
+                    best_surv = surv[idx];
+                    best_i = idx;
+                }
+            }
+            const bi = best_i orelse break;
+            out_widths[bi] += 1;
+            used += 1;
+            surv[bi] *= clamped[bi];
+        }
     }
     while (used < cap) {
         var best_i: ?usize = null;
@@ -199,8 +257,39 @@ fn allocateDraftWidths(
         const bi = best_i orelse break;
         out_widths[bi] += 1;
         used += 1;
-        surv[bi] *= clampGroupPrior(priors[bi]);
+        surv[bi] *= clamped[bi];
     }
+}
+
+/// Widest verify row count allowed for a single grouped copy slot on `m`, honoring `ring_slack`,
+/// `exactVerifyRows`, narrow plan `groupVerifyMax`, suspended narrow verify cap, `drafter_copy_rows`,
+/// and any lowered `--mtp-max-depth` (`range.max_rows < block + 1`).
+fn slotCopyVerifyMax(
+    xfm: *Trunk,
+    m: *const dsv41_model.Model,
+    gen: *const Generator,
+    arm: @import("../drafter_round.zig").CopyArm,
+    planned: bool,
+) usize {
+    const dsv41_dspark = @import("dsv41_dspark.zig");
+    var v_max: usize = @min(@as(usize, dsv41_config.ring_slack), arm.exact_rows);
+    if (planned) v_max = @min(v_max, dsv41_plan.groupVerifyMax(m));
+    if (mlx.engine.isSuspended()) {
+        if (dsv41_dspark.Hooks.narrowVerifyMax(xfm)) |nv| v_max = @min(v_max, nv);
+    }
+    if (gen.drafter_copy_rows) |cr| v_max = @min(v_max, cr);
+    if (gen.drafter_policy.range.max_rows < arm.block + 1) v_max = @min(v_max, gen.drafter_policy.range.max_rows);
+    return v_max;
+}
+
+/// Whether `gen` may use `mtp_lookup` prompt-lookup copy-drafting in a grouped tick: mirrors solo
+/// `drafter_round.zig`'s exactness and adaptive rules (`widthExact`, `!lookup_disabled`, `.off`/`.log`
+/// diagnostics, `drafterFixedRows == null`, and at least `NGRAM - 1` context tokens).
+fn slotCopyEligible(gen: *const Generator, stream_exact: bool, layout_exact: bool) bool {
+    if (!layout_exact or !gen.drafter_copy or gen.opts.lookup_disabled) return false;
+    if (gen.drafter_diag != .off and gen.drafter_diag != .log) return false;
+    if (@import("dsv41_dspark.zig").drafterFixedRows(gen.sampling, gen.drafter_policy.range, stream_exact, layout_exact) != null) return false;
+    return gen.prompt_ids_owned.len + gen.generated_ids.items.len >= @import("../mtp_lookup.zig").NGRAM - 1;
 }
 
 const GroupTraits = struct {
@@ -209,7 +298,7 @@ const GroupTraits = struct {
     pub const Rounds = @import("dsv41_dspark.zig");
     pub const cost_policy = dsv41_cost_policy;
     pub const joined_rows_min: usize = 1;
-    pub const deferred_tick_obs: bool = false;
+    pub const deferred_tick_obs: bool = true;
     pub const uniform_widths_in_test: bool = false;
     pub const NoModelErr = error.Dsv41NoModel;
     pub const NoRequestErr = error.Dsv41NoRequest;
@@ -218,7 +307,15 @@ const GroupTraits = struct {
 
     pub const DraftScope = struct {
         blocks: [max_rows]dsv41_forward.Draft = undefined,
-        widths: [max_rows]u32 = undefined,
+        n_dspark_blocks: usize = 0,
+        ids_buf: [max_rows][@import("../drafter_rows.zig").max_drafts + 1]u32 = undefined,
+        ids_len: [max_rows]usize = @splat(0),
+        /// Number of DSpark-generated drafts at the start of `ids_buf[d][1..]` (0 for pure copy slots;
+        /// `< ids_len[d] - 1` when a DSpark block was extended by context copy).
+        dspark_drafts: [max_rows]usize = @splat(0),
+        block_idx: [max_rows]?usize = @splat(null),
+        is_copy: [max_rows]bool = @splat(false),
+        copy_strong: [max_rows]bool = @splat(false),
         slot_draft_idx: [max_rows]?usize = @splat(null),
         n_drafting: usize = 0,
         draft_ns: u64 = 0,
@@ -227,17 +324,28 @@ const GroupTraits = struct {
 
         pub fn deinit(self: *DraftScope) void {
             if (self.wide) |w| w.end();
-            for (self.blocks[0..self.n_drafting]) |*b| b.deinit();
+            for (self.blocks[0..self.n_dspark_blocks]) |*b| b.deinit();
             self.wide = null;
+            self.n_dspark_blocks = 0;
             self.n_drafting = 0;
         }
 
         pub fn idsFor(self: *const DraftScope, d: usize) []const u32 {
-            return self.blocks[d].ids[0 .. 1 + self.widths[d]];
+            return self.ids_buf[d][0..self.ids_len[d]];
         }
 
         pub fn confFor(self: *const DraftScope, d: usize) []const f32 {
-            return self.blocks[d].conf;
+            const bi = self.block_idx[d] orelse return &.{};
+            const full = self.blocks[bi].conf;
+            return full[0..@min(self.dspark_drafts[d], full.len)];
+        }
+
+        pub fn isCopy(self: *const DraftScope, d: usize) bool {
+            return self.is_copy[d];
+        }
+
+        pub fn allCopy(self: *const DraftScope) bool {
+            return self.n_drafting > 0 and self.n_dspark_blocks == 0;
         }
     };
 
@@ -329,7 +437,7 @@ const GroupTraits = struct {
         next_tokens: []const u32,
         reqs: []const Request,
         nax_ok: bool,
-        eval_timer: ?*@import("../io_util.zig").Stopwatch,
+        _: ?*@import("../io_util.zig").Stopwatch,
         forwarded: *bool,
     ) !group_sched.PlainForwardRaw {
         const n = reqs.len;
@@ -351,17 +459,12 @@ const GroupTraits = struct {
                 defer if (push_nax) |p| p.end();
                 try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, raw_views[0..n]);
             }
-            var eval_ns: u64 = 0;
-            if (eval_timer) |t| {
-                try mlx.check(mlx.mlx_array_eval(raw_views[0]));
-                eval_ns = t.read();
-            }
             const out = try allocator.alloc(mlx.mlx_array, n);
             for (raw_views[0..n], 0..) |v, i| {
                 out[i] = v;
                 raw_views[i] = mlx.mlx_array_new();
             }
-            return .{ .out = out, .eval_ns = eval_ns };
+            return .{ .out = out, .eval_ns = 0 };
         }
         forwarded.* = true;
         const joined = blk: {
@@ -370,17 +473,13 @@ const GroupTraits = struct {
             break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
         };
         defer _ = mlx.mlx_array_free(joined);
-        var eval_ns: u64 = 0;
-        if (eval_timer) |t| {
-            try mlx.check(mlx.mlx_array_eval(joined));
-            eval_ns = t.read();
-        }
         const out = try group_sched.rowsOf(allocator, joined, n, dsv41_serving.verdictStream(xfm, xfm.s));
-        return .{ .out = out, .eval_ns = eval_ns };
+        return .{ .out = out, .eval_ns = 0 };
     }
 
-    pub fn draftGroup(
+    pub fn draftGroupWithCopy(
         sch: *Scheduler,
+        allocator: std.mem.Allocator,
         xfm: *Trunk,
         m: Model,
         gs: *group_policy.GroupSchedState,
@@ -389,17 +488,29 @@ const GroupTraits = struct {
         reqs: []const Request,
         wants_draft: []const bool,
         cap: usize,
+        copy_only: bool,
         scope: *DraftScope,
     ) !?group_policy.PlainReason {
         const io_util = @import("../io_util.zig");
+        const drafter_rows = @import("../drafter_rows.zig");
         const n = batch.len;
-        var draft_slot_idx: [max_rows]usize = undefined;
+        const planned = dsv41_plan.groupPlanned(m);
+        const copy_arm = Rounds.Hooks.copyArm(xfm);
+        const layout_exact = copy_arm != null;
+        const stream_exact = mlx.engine.isStream(xfm.outStream()) and layout_exact;
+
+        var copy_draft_lens: [max_rows]usize = undefined;
+        var n_copy: usize = 0;
+
+        var dspark_slot_idx: [max_rows]usize = undefined;
         var draft_reqs: [max_rows]Request = undefined;
         var draft_t1s: [max_rows]u32 = undefined;
         var slot_min_d: [max_rows]usize = undefined;
         var slot_max_d: [max_rows]usize = undefined;
         var slot_priors: [max_rows]f32 = undefined;
-        var di: usize = 0;
+        var dspark_copy_elig: [max_rows]bool = @splat(false);
+        var n_dspark: usize = 0;
+
         for (batch, reqs, 0..) |slot, req, i| {
             if (!wants_draft[i]) continue;
             const gen = &slot.legacy_gen.?;
@@ -411,30 +522,60 @@ const GroupTraits = struct {
                 .sweep => {},
             }
             if (max_d == 0) continue;
-            draft_slot_idx[di] = i;
-            draft_reqs[di] = req;
-            draft_t1s[di] = gen.next_token_id;
-            slot_min_d[di] = min_d;
-            slot_max_d[di] = max_d;
-            slot_priors[di] = gen.drafter_policy.group_accept_prior;
-            di += 1;
-        }
-        if (di == 0) return .ineligible;
 
-        allocateDraftWidths(
-            di,
-            cap,
-            slot_min_d[0..di],
-            slot_max_d[0..di],
-            slot_priors[0..di],
-            gs.draft_rr,
-            scope.widths[0..di],
-        );
-        gs.draft_rr +%= 1;
+            const copy_elig = slotCopyEligible(gen, stream_exact, layout_exact);
+            if (copy_elig) {
+                const arm = copy_arm.?;
+                const copy_v_max = slotCopyVerifyMax(xfm, m, gen, arm, planned);
+                const idx = try gen.ensureLookupIndex(allocator);
+                const res = group_policy.probeGroupCopy(
+                    idx,
+                    gen.next_token_id,
+                    &gen.drafter_copy_backoff,
+                    .{
+                        .verify_rows_cap = copy_v_max,
+                        .rem_tokens = gen.max_tokens -| gen.completion_tokens,
+                        .cap = cap,
+                        .n = n,
+                        .stage_max_d = max_d,
+                        .min_d = min_d,
+                        .copy_narrow = Rounds.Hooks.copy_narrow,
+                        .max_drafts_cap = drafter_rows.max_drafts,
+                        .copy_only = copy_only,
+                    },
+                    scope.ids_buf[n_copy][1..],
+                );
+                if (res.len > 0) {
+                    scope.ids_buf[n_copy][0] = gen.next_token_id;
+                    scope.ids_len[n_copy] = 1 + res.len;
+                    scope.dspark_drafts[n_copy] = 0;
+                    scope.block_idx[n_copy] = null;
+                    scope.is_copy[n_copy] = true;
+                    scope.copy_strong[n_copy] = res.strong;
+                    scope.slot_draft_idx[i] = n_copy;
+                    copy_draft_lens[n_copy] = res.len;
+                    n_copy += 1;
+                    continue;
+                }
+            }
+            if (copy_only) continue;
+
+            dspark_slot_idx[n_dspark] = i;
+            draft_reqs[n_dspark] = req;
+            draft_t1s[n_dspark] = gen.next_token_id;
+            slot_min_d[n_dspark] = min_d;
+            slot_max_d[n_dspark] = max_d;
+            slot_priors[n_dspark] = gen.drafter_policy.group_accept_prior;
+            dspark_copy_elig[n_dspark] = copy_elig;
+            n_dspark += 1;
+        }
+        if (n_copy == 0 and n_dspark == 0) return if (copy_only) .gate else .ineligible;
+
+        const dspark_cap = group_policy.dsparkDraftCapWithCopy(cap, n, n_dspark, copy_draft_lens[0..n_copy]);
+        if (n_copy == 0 and dspark_cap == 0) return .cap;
 
         // A load whose plans hold the tick runs its draft, verify rows, verdicts, and finish as narrow
         // executions on the arena. Any other planned load takes the wide region only once grouped DSpark runs.
-        const planned = dsv41_plan.groupPlanned(m);
         scope.planned = planned;
         if (m.plans) |p| if (!planned) {
             scope.wide = @import("../tensor/core.zig").widePhase();
@@ -442,17 +583,76 @@ const GroupTraits = struct {
             try p.releaseAliasLease();
         };
 
+        // Every eligible slot was satisfied by free context copy (or no DSpark cap remained): skip `dsv41DraftBatch` completely.
+        if (n_dspark == 0 or dspark_cap == 0) {
+            scope.n_drafting = n_copy;
+            scope.n_dspark_blocks = 0;
+            scope.draft_ns = 0;
+            return null;
+        }
+
+        var dspark_widths: [max_rows]u32 = undefined;
+        allocateDraftWidths(
+            n_dspark,
+            dspark_cap,
+            slot_min_d[0..n_dspark],
+            slot_max_d[0..n_dspark],
+            slot_priors[0..n_dspark],
+            gs.draft_rr,
+            dspark_widths[0..n_dspark],
+        );
+        gs.draft_rr +%= 1;
+
         var draft_timer = io_util.Stopwatch.init(sch.io);
-        try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..di], draft_t1s[0..di], scope.widths[0..di], scope.blocks[0..di], planned);
-        scope.n_drafting = di;
+        try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..n_dspark], draft_t1s[0..n_dspark], dspark_widths[0..n_dspark], scope.blocks[0..n_dspark], planned);
+        scope.n_dspark_blocks = n_dspark;
         scope.draft_ns = draft_timer.read();
-        for (0..di) |d| scope.slot_draft_idx[draft_slot_idx[d]] = d;
+
+        const explicit_depth = @import("../mtp_depth_bounds.zig").active.explicit();
+        for (0..n_dspark) |k| {
+            const d = n_copy + k;
+            const slot_i = dspark_slot_idx[k];
+            const w: usize = dspark_widths[k];
+            const src_ids = scope.blocks[k].ids[0 .. 1 + w];
+            @memcpy(scope.ids_buf[d][0 .. 1 + w], src_ids);
+            scope.ids_len[d] = 1 + w;
+            scope.dspark_drafts[d] = w;
+            scope.block_idx[d] = k;
+            scope.is_copy[d] = false;
+            scope.copy_strong[d] = false;
+            scope.slot_draft_idx[slot_i] = d;
+
+            if (dspark_copy_elig[k] and !explicit_depth) {
+                const gen = &batch[slot_i].legacy_gen.?;
+                const arm = copy_arm.?;
+                const ext_v_max = slotCopyVerifyMax(xfm, m, gen, arm, planned);
+                if (ext_v_max > 1 + w) {
+                    const idx = try gen.ensureLookupIndex(allocator);
+                    const ext = group_policy.probeGroupCopyExtend(
+                        idx,
+                        scope.ids_buf[d][0 .. 1 + w],
+                        arm.block,
+                        ext_v_max,
+                        gen.max_tokens -| gen.completion_tokens,
+                        cap,
+                        n,
+                        drafter_rows.max_drafts,
+                        scope.ids_buf[d][1 + w ..],
+                    );
+                    if (ext.len > 0) {
+                        scope.ids_len[d] = 1 + w + ext.len;
+                        scope.copy_strong[d] = ext.strong;
+                    }
+                }
+            }
+        }
+        scope.n_drafting = n_copy + n_dspark;
         return null;
     }
 
     pub fn fillSlotBounds(
         m: Model,
-        _: *const group_policy.GroupSchedState,
+        gs: *const group_policy.GroupSchedState,
         batch: []const *Slot,
         scope: *const DraftScope,
         cap: usize,
@@ -468,16 +668,69 @@ const GroupTraits = struct {
             const d = scope.slot_draft_idx[i] orelse continue;
             const gen = &slot.legacy_gen.?;
             const ids = scope.idsFor(d);
-            const cut = Rounds.roundRows(gen, ids, ids.len);
+            var cut = Rounds.roundRows(gen, ids, ids.len);
+            cut = @import("../mtp_plan.zig").rowsThroughId(ids[0..cut], gen.drafter_round_ends_at);
             max_rows_slot[i] = cut;
             min_rows_slot[i] = group_sched.minRowsForDiag(gen, cut, fair_budget);
-            const conf = scope.confFor(d);
-            const n_conf = @min(cut -| 1, conf.len);
-            for (0..n_conf) |j| {
-                prob_buf[i][j] = gen.drafter_policy.calib.probability(group_policy.unitProbF32(group_policy.sigmoidF32(conf[j])));
+            const n_drafts = cut -| 1;
+            if (scope.is_copy[d]) {
+                const p_copy = gs.copy_accept.probability(scope.copy_strong[d]);
+                @memset(prob_buf[i][0..n_drafts], p_copy);
+            } else {
+                const conf = scope.confFor(d);
+                const n_conf = @min(n_drafts, conf.len);
+                for (0..n_conf) |j| {
+                    prob_buf[i][j] = gs.calib.probability(group_policy.unitProbF32(group_policy.sigmoidF32(conf[j])));
+                }
+                if (n_drafts > n_conf) {
+                    const p_copy = gs.copy_accept.probability(scope.copy_strong[d]);
+                    @memset(prob_buf[i][n_conf..n_drafts], p_copy);
+                }
             }
-            prob_slices[i] = prob_buf[i][0..n_conf];
+            prob_slices[i] = prob_buf[i][0..n_drafts];
         }
+    }
+
+    pub fn finalizeWidths(
+        m: Model,
+        gs: *group_policy.GroupSchedState,
+        n: usize,
+        cap: usize,
+        any_forced: bool,
+        min_rows_slot: []const usize,
+        max_rows_slot: []const usize,
+        prob_slices: []const []const f32,
+        _: []const usize,
+        _: []usize,
+        final_rows: []usize,
+    ) group_sched.FinalizeWidthsDecision {
+        group_policy.allocateGroupWidthsPiecewise(
+            &gs.cost,
+            n,
+            cap,
+            min_rows_slot,
+            max_rows_slot,
+            prob_slices,
+            final_rows,
+        );
+        for (final_rows[0..n]) |w| {
+            if (w >= 2) {
+                gs.resetPlainGain();
+                return .proceed;
+            }
+        }
+        if (comptime !@import("builtin").is_test) {
+            if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
+                return .proceed;
+            }
+        }
+        if (m.plans == null or dsv41_plan.groupPlanned(m)) {
+            return .{ .plain_fallback = .{
+                .allow_plain = !@import("builtin").is_test and !any_forced,
+                .template_cap_blocked = false,
+            } };
+        }
+        return .proceed;
     }
 
     pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
@@ -573,19 +826,34 @@ const GroupTraits = struct {
     }
 
     pub fn afterPublishVerifySlot(
-        _: *group_policy.GroupSchedState,
+        gs: *group_policy.GroupSchedState,
         slot: *Slot,
         gen: *Generator,
         tokens: []const u32,
-        _: []const f32,
+        conf_slice: []const f32,
         ids: []const u32,
         verdict: Rounds.Verdict,
     ) void {
         afterSpecBlock(slot, gen, tokens);
         const verified_drafts = ids.len -| 1;
-        if (verified_drafts > 0) {
-            const trials = @min(verdict.accepted + 1, verified_drafts);
-            gen.drafter_policy.observeGroupPrior(@floatFromInt(verdict.accepted), @floatFromInt(trials));
+        if (verified_drafts == 0) return;
+        if (conf_slice.len == 0) {
+            // Pure context-copy slot: track empirical copy acceptance without touching DSpark `calib` or `group_accept_prior`.
+            gs.copy_accept.observe(verified_drafts, verdict.accepted);
+            return;
+        }
+        const dspark_verified = @min(verified_drafts, conf_slice.len);
+        const dspark_accepted: u32 = @min(verdict.accepted, @as(u32, @intCast(dspark_verified)));
+        const trials = @min(dspark_accepted + 1, dspark_verified);
+        gen.drafter_policy.observeGroupPrior(@floatFromInt(dspark_accepted), @floatFromInt(trials));
+        if (comptime !@import("builtin").is_test) {
+            if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
+                observeGroupCalib(gs, conf_slice, dspark_verified, dspark_accepted);
+            }
+        }
+        if (verified_drafts > dspark_verified and verdict.accepted >= dspark_verified) {
+            // Verification reached the copy-extended tail past the DSpark prefix.
+            gs.copy_accept.observe(verified_drafts - dspark_verified, verdict.accepted - @as(u32, @intCast(dspark_verified)));
         }
     }
 };
@@ -616,6 +884,10 @@ pub fn evalGroupVerdicts(
         verify_ids[vi] = segs[si].ids;
     }
     return group_rt.evalGroupVerdicts(xfm, batch, verify_slot_idx, verify_logits[0..n_verifying], verify_ids[0..n_verifying], planned, verdicts_out, accepteds_out);
+}
+
+pub fn observeBatchedTick(xfm: *Trunk, tick_ns: u64) void {
+    group_rt.observeBatchedTick(xfm, tick_ns);
 }
 
 /// One decode forward over the group's requests: runs grouped DSpark (`group_sched.Runtime.groupForward`) whenever any
@@ -662,7 +934,11 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     const m = xfm.arch_state.dsv41.model orelse return;
     if (m.serves_rows) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits) > 0) {
+        const freed = if (@import("../bills_policy.zig").pricing_ablation)
+            dsv41_prefix.releaseSeatsForVariant(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits)
+        else
+            dsv41_prefix.releaseSeatsFor(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, null);
+        if (freed > 0) {
             if (m.onEngine()) group_sched.syncAndTrim();
         }
         return;
@@ -712,7 +988,7 @@ pub fn commitOwn(
     _: usize,
 ) bool {
     const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
-    if (!skipLoopCdPrefix(dsv, slot)) return false;
+    if (!skipLoopCdPrefix(dsv, slot) and (if (slotRequest(slot)) |r| r.ablation == null else true)) return false;
     _ = hc.takeCommitMeta();
     if (cps) |all| {
         const alloc = if (gen) |g| (g.ssm_checkpoint_alloc orelse hc.allocator) else hc.allocator;
@@ -732,8 +1008,10 @@ pub fn cancelledNeedsCheckpoints() bool {
 /// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
+    dsv.lookup_ablation = if (slotRequest(slot)) |r| r.ablation else null;
     if (slotRequest(slot)) |r| r.thinking = slot.enable_thinking;
     if (skipLoopCdPrefix(dsv, slot)) {
+        dsv.lookup_ablation = null;
         if (!dsv.serves_rows) if (slot.model.prefix_cache) |*hc| dsv41_prefix.handover(hc, dsv, xfm.s);
         if (slot.exec_phase == .prefilling) slot.exec_phase.prefilling.skip_prefix_cache = true;
         return null;
@@ -868,6 +1146,9 @@ const RestoreHooks = struct {
 /// `syncParked` lets `.parked` drop it; on a hit (`slot.cache.step > 0`) on Cooler, shrinks or resizes the stores to the
 /// incoming request's own bill, or drops an unshrinkable oversized state back to cold prefill.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
+    defer if (xfm.arch_state.dsv41.model) |dsv| {
+        dsv.lookup_ablation = null;
+    };
     group_sched.restoreEnd(RestoreHooks, slot, xfm);
 }
 
@@ -1088,30 +1369,45 @@ test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and tw
     try std.testing.expectEqual(@as(usize, 5), groupBudget(5, 16, 4, 3));
 }
 
-test "streamed DeepSeek coolerRows joins rows when the expert cache holds at least 2 * top_k slots per layer" {
+test "streamed DeepSeek coolerRows joins rows with working-set headroom and reports single-request streamed line" {
     try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 0, 16));
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 15, 16));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 16, 16));
-    try std.testing.expectEqual(@as(usize, 8), sched.streamedRowsCap(384, 8, 64, 16));
-    try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(384, 8, 128, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(384, 8, 55, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 56, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(384, 8, 64, 16));
+    try std.testing.expectEqual(@as(usize, 5), sched.streamedRowsCap(384, 8, 128, 16));
     try std.testing.expectEqual(@as(usize, 16), sched.streamedRowsCap(384, 8, 262, 16));
-    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 2, 4, 16));
+    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 3, 5, 16));
+    try std.testing.expectEqual(@as(usize, 2), sched.streamedRowsCap(8, 3, 6, 16));
     try std.testing.expectEqual(@as(usize, 3), sched.streamedRowsCap(8, 2, 6, 16));
-    try std.testing.expectEqual(@as(usize, 1), sched.streamedRowsCap(8, 2, 3, 16));
     var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true } };
     cfg.dsv41 = try dsv41_config.releaseStqForTest();
-    // Unset or tight streamed cache (< 2 * top_k; release top_k == 6) stays exclusive (1 row).
+    // Unset or tight streamed cache stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
-    cfg.expert_cache_slots = 11;
+    cfg.expert_cache_slots = 34;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
-    // >= 2 * top_k slots unlocks joined rows capped at min(hwJoinedRowsMax, slots / top_k) on Cooler, still refused on MLX.
+    // Roomy streamed cache unlocks joined rows capped by working-set headroom on Cooler, still refused on MLX.
     cfg.expert_cache_slots = 48;
-    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 8)), coolerRows(&cfg).rows);
-    cfg.expert_cache_slots = 96;
-    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 16)), coolerRows(&cfg).rows);
-    cfg.expert_cache_slots = 192;
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 2)), coolerRows(&cfg).rows);
+    cfg.expert_cache_slots = 113;
+    try std.testing.expectEqual(@min(sched.hwJoinedRowsMax(), @as(usize, 6)), coolerRows(&cfg).rows);
+    cfg.expert_cache_slots = 320;
     try std.testing.expectEqual(sched.hwJoinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
+    // Single-request streamed load (`max_concurrent == 1`) logs 1-row line; `max_concurrent > 1` logs joined rows.
+    var line_buf: [256]u8 = undefined;
+    cfg.expert_cache_slots = 113;
+    cfg.max_concurrent = 1;
+    try std.testing.expectEqualStrings(
+        "[cooler] one forward carries one row: single-request streamed load (--max-concurrent 1)",
+        sched.coolerRowsLine(&line_buf, &cfg).?,
+    );
+    cfg.max_concurrent = 4;
+    try std.testing.expect(std.mem.startsWith(u8, sched.coolerRowsLine(&line_buf, &cfg).?, "[cooler] one forward carries 6 rows"));
+    // Resident load at `max_concurrent == 1` keeps joined rows (seat retention).
+    cfg.expert_resident = true;
+    cfg.max_concurrent = 1;
+    try std.testing.expect(std.mem.indexOf(u8, sched.coolerRowsLine(&line_buf, &cfg).?, "single-request streamed load") == null);
+    cfg.expert_resident = false;
     cfg.cooler.for_test = false;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
 }
@@ -1416,12 +1712,14 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
 
     var gs: group_policy.GroupSchedState = .{};
     gs.ensure(cost_policy, true);
+    gs.cost.observePlain(2, 18.0);
     gs.gates[2].serial_ms = 10.0;
     gs.observeVerify(2, 6, 4.0, 20.0, 2.0, 5, false, group_sched.anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), gs.cost.row_samples);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
     const row_ms_before = gs.cost.row_ms;
     const gate_ms_before = gs.gates[2].ms;
+    const plain_ms_before = gs.cost.plain_ms[2];
 
     // One slot moves epoch: both group verify and group plain must skip updates.
     slot1.legacy_gen.?.enterEpoch(2);
@@ -1433,11 +1731,11 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     try testing.expectEqual(gate_ms_before, gs.gates[2].ms);
 
     gs.observePlain(2, 500.0, null, group_sched.anyEpochMoved(&batch));
-    try testing.expectEqual(@as(f64, 0), gs.cost.plain_ms[2]);
+    try testing.expectEqual(plain_ms_before, gs.cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 0), gs.gates[2].plain_tokens);
 
     gs.observePlain(2, 500.0, 10.0, group_sched.anyEpochMoved(&batch));
-    try testing.expectEqual(@as(f64, 0), gs.cost.plain_ms[2]);
+    try testing.expectEqual(plain_ms_before, gs.cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 1), gs.gates[2].window);
 }
 
@@ -1532,12 +1830,21 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     st_resident.group_sched.ensure(cost_policy, true);
     st_streamed.group_sched.ensure(cost_policy, false);
 
-    try std.testing.expectApproxEqAbs(@as(f64, 12.5), st_resident.group_sched.cost.base_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 3.8), st_resident.group_sched.cost.row_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 4.0), st_resident.group_sched.cost.draft_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 24.0), st_resident.group_sched.cost.base_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), st_resident.group_sched.cost.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.5), st_resident.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 35.0), st_streamed.group_sched.cost.base_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 14.0), st_streamed.group_sched.cost.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
+    try std.testing.expect(cost_policy.require_measured_plain);
+    try std.testing.expect(cost_policy.guard_sparse_verify);
+    try std.testing.expectEqual(@as(usize, 0), cost_policy.resident.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), cost_policy.streamed.cliff_rows);
+    try std.testing.expectEqual(@as(usize, 0), st_resident.group_sched.cost.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), st_streamed.group_sched.cost.cliff_rows);
+    try std.testing.expectEqual(group_policy.RowAlpha{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } }, cost_policy.row_alpha);
+    try std.testing.expect(GroupTraits.deferred_tick_obs);
     try std.testing.expectEqual(@as(u32, 1), st_resident.group_sched.gates[0].reprobe_scale);
     for (1..max_rows + 1) |n| {
         try std.testing.expectEqual(@as(u32, @intCast(n)), st_resident.group_sched.gates[n].reprobe_scale);
@@ -1552,7 +1859,8 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectEqual(@as(f64, 0), st_streamed.group_sched.cost.plain_ms[8]);
     try std.testing.expectEqual(@TypeOf(st_streamed.group_sched.gates[8].mode).rounds, st_streamed.group_sched.gates[8].mode);
 
-    // Zero-token verify rounds never corrupt the cost gate.
+    // Zero-token verify rounds never corrupt the cost gate (with measured plain_ms[2], row_samples still updates).
+    st_streamed.group_sched.cost.observePlain(2, 20.0);
     st_streamed.group_sched.observeVerify(2, 6, 4.0, 28.0, 1.0, 0, false, false);
     try std.testing.expectEqual(@as(u32, 1), st_streamed.group_sched.cost.row_samples);
     try std.testing.expectEqual(@as(u32, 0), st_streamed.group_sched.gates[2].window);
@@ -1899,19 +2207,21 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to 32 rows while rowCap caps
         try testing.expectEqual(@as(usize, 16), store_mod.max_joined_slots);
     }
 
-    // c = 8 grouped DSpark with cap = 32 and block = 5 allocates 4 verify rows/slot (32 total, > 16).
+    // c = 8 grouped DSpark with cap = 32 and block = 5 allocates 4 verify rows/slot (32 total, > 16)
+    // and caps total draft tokens at cap - n = 24 (3 drafts/slot, eliminating 8 guaranteed-discarded drafts).
     try testing.expectEqual(@as(usize, 4), groupBudget(5, 32, 8, 8));
+    try testing.expectEqual(@as(usize, 24), groupDraftCap(32, 8, 8));
     var draft_w: [8]u32 = undefined;
     const min_d: [8]usize = @splat(1);
     const max_d: [8]usize = @splat(5);
     const priors: [8]f32 = @splat(0.85);
-    allocateDraftWidths(8, 32, &min_d, &max_d, &priors, 0, &draft_w);
+    allocateDraftWidths(8, groupDraftCap(32, 8, 8), &min_d, &max_d, &priors, 0, &draft_w);
     var sum_draft: usize = 0;
     for (draft_w) |w| {
-        try testing.expectEqual(@as(u32, 4), w);
+        try testing.expectEqual(@as(u32, 3), w);
         sum_draft += w;
     }
-    try testing.expectEqual(@as(usize, 32), sum_draft);
+    try testing.expectEqual(@as(usize, 24), sum_draft);
 
     // Verify-row allocator (`group_policy.allocateGroupWidths`) schedules > 16 (full 32) rows for c = 8
     // under realistic M5 NAX 32-row tile cost slope (fixed weight-stream base, low marginal row cost).
@@ -1927,4 +2237,560 @@ test "dsv41 rows: c = 8 grouped DSpark allocates up to 32 rows while rowCap caps
         total_v += w;
     }
     try testing.expectEqual(@as(usize, 32), total_v);
+}
+
+test "dsv41 groupDraftCap avoids wasted drafts at cap - n and preserves non-zero widths when cap - n < n_drafting" {
+    const testing = std.testing;
+
+    // Standard cases where cap - n >= n_drafting: exact cap - n budget (0 guaranteed-discarded drafts).
+    try testing.expectEqual(@as(usize, 24), groupDraftCap(32, 8, 8));
+    try testing.expectEqual(@as(usize, 25), groupDraftCap(32, 7, 7));
+    try testing.expectEqual(@as(usize, 16), groupDraftCap(32, 16, 16));
+    try testing.expectEqual(@as(usize, 8), groupDraftCap(16, 8, 8));
+    try testing.expectEqual(@as(usize, 24), groupDraftCap(32, 8, 4));
+
+    // Tight cap case (e.g. cap=16, n=10, n_drafting=10): floors at n_drafting=10 so allocateDraftWidths gives
+    // every drafting slot width 1 (never 0, avoiding Dsv41RowsWidth in dsv41DraftBatch).
+    try testing.expectEqual(@as(usize, 10), groupDraftCap(16, 10, 10));
+    var tight_w: [10]u32 = undefined;
+    const tight_min: [10]usize = @splat(1);
+    const tight_max: [10]usize = @splat(5);
+    const tight_priors: [10]f32 = @splat(0.85);
+    allocateDraftWidths(10, groupDraftCap(16, 10, 10), &tight_min, &tight_max, &tight_priors, 0, &tight_w);
+    for (tight_w) |w| try testing.expectEqual(@as(u32, 1), w);
+
+    // Exhausted cap or zero drafting slots returns 0.
+    try testing.expectEqual(@as(usize, 0), groupDraftCap(32, 32, 8));
+    try testing.expectEqual(@as(usize, 0), groupDraftCap(32, 8, 0));
+}
+
+test "dsv41 shared gs.calib learns from raw confidence logits via observeGroupCalib across turns" {
+    const testing = std.testing;
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+
+    // Raw logit 0.944 -> sigmoid ≈ 0.72; when DSpark actually accepts 3/3 drafts repeatedly, shared gs.calib
+    // lifts the calibrated probability for subsequent short turns far above the cold identity prior.
+    const logit: f32 = 0.944;
+    const raw_p = group_policy.unitProbF32(group_policy.sigmoidF32(logit));
+    const cold_p = gs.calib.probability(raw_p);
+    try testing.expectApproxEqAbs(raw_p, cold_p, 1e-5);
+
+    const conf_logits = [_]f32{ logit, logit, logit };
+    for (0..20) |_| {
+        observeGroupCalib(&gs, &conf_logits, 3, 3);
+    }
+    const warm_p = gs.calib.probability(raw_p);
+    try testing.expect(warm_p > cold_p + 0.12);
+    try testing.expect(warm_p > 0.85);
+
+    // Partial rejection (accepted = 1 of 3): draft 0 (accepted) lifts its bin, draft 1 (first rejection)
+    // lowers its bin, and draft 2 (unreached past first rejection) leaves its bin untouched.
+    var gs_part: group_policy.GroupSchedState = .{};
+    gs_part.ensure(cost_policy, true);
+    const l0: f32 = 0.0; // sigmoid = 0.50
+    const l1: f32 = 1.5; // sigmoid ≈ 0.818
+    const l2: f32 = 3.0; // sigmoid ≈ 0.953
+    const p0 = group_policy.unitProbF32(group_policy.sigmoidF32(l0));
+    const p1 = group_policy.unitProbF32(group_policy.sigmoidF32(l1));
+    const p2 = group_policy.unitProbF32(group_policy.sigmoidF32(l2));
+    const before0 = gs_part.calib.probability(p0);
+    const before1 = gs_part.calib.probability(p1);
+    const before2 = gs_part.calib.probability(p2);
+    observeGroupCalib(&gs_part, &.{ l0, l1, l2 }, 3, 1);
+    try testing.expect(gs_part.calib.probability(p0) > before0);
+    try testing.expect(gs_part.calib.probability(p1) < before1);
+    try testing.expectEqual(before2, gs_part.calib.probability(p2));
+}
+
+test "dsv41 8x post-cliff policy: n=6..8 at 92-96% sustains full 32-row d>=3 allocation with 0 plain_cap while pruning <40% slots" {
+    const testing = std.testing;
+    const sched_policy = @import("../sched_policy.zig");
+
+    // 1. 1x single-stream bypasses grouped policy completely (rows_company_min == 2).
+    try testing.expectEqual(@as(usize, 2), rows_company_min);
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var solo = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    try testing.expect(!sched.rowsInCompany(&solo, &.{&solo}, &.{}));
+    try testing.expectEqual(sched_policy.TickBucket.serial, sched_policy.bucketOf(.spec_active, .none, .{}));
+
+    // 2. Fair draft-width allocation at n=6, 7, 8 inside cap=32 (draft_cap = 26, 25, 24) with realistic noisy
+    //    92-96% + cold-start 0.75 priors: no lucky 0.98 slot hoards width=5 while starving peers to width=1.
+    const noisy_priors8 = [8]f32{ 0.98, 0.96, 0.95, 0.94, 0.90, 0.86, 0.82, 0.75 };
+    const min_d8: [8]usize = @splat(1);
+    const max_d8: [8]usize = @splat(5);
+    {
+        var dw8: [8]u32 = undefined;
+        allocateDraftWidths(8, groupDraftCap(32, 8, 8), &min_d8, &max_d8, &noisy_priors8, 0, &dw8);
+        try testing.expectEqual([8]u32{ 3, 3, 3, 3, 3, 3, 3, 3 }, dw8);
+    }
+    {
+        var dw7: [7]u32 = undefined;
+        allocateDraftWidths(7, groupDraftCap(32, 7, 7), min_d8[0..7], max_d8[0..7], noisy_priors8[0..7], 0, &dw7);
+        // Pass 1 gives all 7 healthy slots fair_d=3; Pass 2 spills 4 remaining drafts by p^w (0.98^4=0.922 > 0.94^3=0.831).
+        try testing.expectEqual([7]u32{ 5, 4, 4, 3, 3, 3, 3 }, dw7);
+    }
+    {
+        var dw6: [6]u32 = undefined;
+        allocateDraftWidths(6, groupDraftCap(32, 6, 6), min_d8[0..6], max_d8[0..6], noisy_priors8[0..6], 0, &dw6);
+        try testing.expectEqual([6]u32{ 5, 5, 4, 4, 4, 4 }, dw6);
+    }
+
+    // Genuinely weak (<40%) priors at n=8, draft_cap=24 still cede budget to high-prior peers (rows=6).
+    {
+        const mixed_priors = [8]f32{ 0.95, 0.95, 0.95, 0.95, 0.35, 0.35, 0.35, 0.35 };
+        var dw_mix: [8]u32 = undefined;
+        allocateDraftWidths(8, groupDraftCap(32, 8, 8), &min_d8, &max_d8, &mixed_priors, 0, &dw_mix);
+        try testing.expectEqual([8]u32{ 5, 5, 5, 5, 1, 1, 1, 1 }, dw_mix);
+    }
+
+    // 3. End-to-end Loop3 64L simulation across n=6, 7, 8 (plain_ms measured only at n=7, flat 3.45 ms/row curve):
+    //    proves 0 plain_cap, 0 plain_gain oscillation at 92-96% acceptance, and clean pruning at <40%.
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+    gs.cost.observePlain(7, 36.0 + 7.0 * 3.45);
+
+    const p94 = [_]f32{ 0.94, 0.94, 0.94, 0.94, 0.94 };
+    const p92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
+    const p35 = [_]f32{ 0.35, 0.30, 0.25, 0.20, 0.15 };
+    const probs_hi = [8][]const f32{ &p94, &p94, &p94, &p94, &p92, &p92, &p92, &p92 };
+    const ns = [_]usize{ 8, 7, 6, 8, 7, 8 };
+
+    for (0..60) |tick| {
+        const n = ns[tick % ns.len];
+        var dw: [8]u32 = @splat(0);
+        allocateDraftWidths(n, groupDraftCap(32, n, n), min_d8[0..n], max_d8[0..n], noisy_priors8[0..n], tick % n, dw[0..n]);
+
+        var min_r: [8]usize = @splat(1);
+        var max_r: [8]usize = @splat(1);
+        var p_slices: [8][]const f32 = @splat(&.{});
+        for (0..n) |i| {
+            max_r[i] = 1 + dw[i];
+            p_slices[i] = probs_hi[i][0..dw[i]];
+        }
+
+        var desired: [8]usize = @splat(1);
+        var final_r: [8]usize = @splat(1);
+        var census: group_policy.AllocCensus = .{};
+        group_policy.allocateGroupWidthsWithCensus(n, 32, gs.cost.plainAt(n), gs.cost.row_ms, min_r[0..n], max_r[0..n], p_slices[0..n], desired[0..n], &census);
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, n, 32, min_r[0..n], max_r[0..n], p_slices[0..n], final_r[0..n]);
+
+        // With cliff_rows == 0, piecewise matches desired identically (0 plain_cap overrides).
+        try testing.expectEqualSlices(usize, desired[0..n], final_r[0..n]);
+        var total_rows: usize = 0;
+        for (0..n) |i| {
+            try testing.expect(!census.cap_blocked_first_draft[i]);
+            try testing.expect(final_r[i] >= 4); // sustained d>=3 across n=6,7,8 with 0 plain_gain
+            total_rows += final_r[i];
+        }
+        try testing.expectEqual(@as(usize, 32), total_rows);
+
+        const sim_verify_ms = 36.0 + @as(f64, @floatFromInt(total_rows)) * 3.45;
+        gs.cost.observeVerify(n, total_rows, sim_verify_ms, 0.5, 4.9);
+    }
+    try testing.expectApproxEqAbs(@as(f64, 3.45), gs.cost.row_ms, 0.35);
+
+    // Genuinely low-acceptance (<40%) slots under the converged Loop3 cost model are pruned cleanly to 1 row.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs_mixed = [8][]const f32{ &p94, &p94, &p94, &p94, &p35, &p35, &p35, &p35 };
+        var out_mix: [8]usize = undefined;
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs_mixed, &out_mix);
+        try testing.expectEqual([8]usize{ 6, 6, 6, 6, 1, 1, 1, 1 }, out_mix);
+
+        const probs_all_low: [8][]const f32 = @splat(&p35);
+        var out_low: [8]usize = undefined;
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs_all_low, &out_low);
+        try testing.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out_low);
+    }
+}
+
+test "dsv41 streamed c=4 M5 Max 114GB workload keeps DSpark engaged under SSD jitter while slow 14ms/row <40% prunes safely" {
+    const testing = std.testing;
+    const spec_cost_gate = @import("../spec_cost_gate.zig");
+
+    const mins4: [4]usize = @splat(1);
+    const maxs4_16: [4]usize = @splat(4);
+    const maxs4_32: [4]usize = @splat(6);
+    const p93 = [_]f32{ 0.93, 0.92, 0.91, 0.90, 0.89 };
+    const p90 = [_]f32{ 0.90, 0.90, 0.89, 0.88, 0.87 };
+    const probs_hi = [4][]const f32{ &p93, &p93, &p90, &p90 };
+
+    // 1. M5 Max 114GB streamed c=4 (273/384 resident experts: plain_ms[4] ≈ 55ms, real row_ms ≈ 4ms,
+    //    draft_ms = 5ms, 90-95% acceptance, periodic SSD expert-miss jitter spikes) across both cap=16 and cap=32.
+    const plain_jitter = [_]f64{ 0.0, -5.0, 8.0, -3.0, 15.0, -4.0, 4.0, 22.0 };
+    const verify_jitter = [_]f64{ 0.0, 6.0, -4.0, 12.0, -3.0, 5.0, 45.0, -2.0, 8.0, 75.0 };
+    for ([_]struct { cap: usize, maxs: [4]usize }{
+        .{ .cap = 16, .maxs = maxs4_16 },
+        .{ .cap = 32, .maxs = maxs4_32 },
+    }) |cfg| {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+
+        var spec_rounds: usize = 0;
+        var plain_gain: usize = 0;
+        var plain_gate: usize = 0;
+        for (0..120) |tick| {
+            const p_ms = 55.0 + plain_jitter[tick % plain_jitter.len];
+            if (gs.gates[4].next() == .plain) {
+                plain_gate += 1;
+                gs.observePlain(4, p_ms, null, false);
+                continue;
+            }
+            var p_slices: [4][]const f32 = undefined;
+            for (0..4) |i| p_slices[i] = probs_hi[i][0 .. cfg.maxs[i] - 1];
+
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, cfg.cap, &mins4, &cfg.maxs, &p_slices, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (gs.maybeProbePlainGain(4, cfg.cap, &cfg.maxs, &p_slices, &final_r)) {
+                    any_verify = true;
+                } else {
+                    plain_gain += 1;
+                    gs.observePlain(4, p_ms, 5.0, false);
+                    continue;
+                }
+            }
+            gs.plain_gain_streak = 0;
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            var expected_tok: f64 = 0.0;
+            for (final_r, 0..) |w, i| {
+                total_rows += w;
+                expected_tok += 1.0;
+                var surv: f64 = 1.0;
+                for (0..w -| 1) |j| {
+                    surv *= @as(f64, p_slices[i][j]);
+                    expected_tok += surv;
+                }
+            }
+            const extra: f64 = @floatFromInt(total_rows - 4);
+            const cliff_add: f64 = if (total_rows > 16) 14.0 else 0.0;
+            const verify_ms = 55.0 + cliff_add + extra * 4.0 + verify_jitter[tick % verify_jitter.len];
+            const emitted: u32 = @intFromFloat(@round(expected_tok));
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+        }
+        try testing.expect(spec_rounds >= 105);
+        try testing.expectEqual(@as(usize, 0), plain_gain);
+        try testing.expect(plain_gate <= 6);
+        try testing.expect(gs.gates[4].mode != .plain);
+        try testing.expect(gs.cost.row_ms < 6.5);
+    }
+
+    // 2. Even if an extreme outlier stall spikes row_ms to 14.0 after plain_ms[4] is measured, downward-only
+    //    drift plus dense maybeProbePlainGain recovers full DSpark engagement without locking gates[4] to .plain.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        gs.cost.observePlain(4, 55.0);
+        gs.gates[4].serial_ms = 55.0 / 4.0;
+        gs.cost.row_ms = 14.0;
+        var p_slices: [4][]const f32 = undefined;
+        for (0..4) |i| p_slices[i] = probs_hi[i][0..3];
+
+        var full_spec_after_recovery: usize = 0;
+        for (0..40) |tick| {
+            try testing.expect(gs.gates[4].mode != .plain);
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4_16, &p_slices, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (!gs.maybeProbePlainGain(4, 16, &maxs4_16, &p_slices, &final_r)) {
+                    gs.observePlain(4, 55.0, 5.0, false);
+                    continue;
+                }
+            } else {
+                gs.plain_gain_streak = 0;
+                if (tick >= 12) full_spec_after_recovery += 1;
+            }
+            var total_rows: usize = 0;
+            for (final_r) |w| total_rows += w;
+            const extra = total_rows - 4;
+            const verify_ms = 55.0 + @as(f64, @floatFromInt(extra)) * 4.0;
+            const emitted: u32 = @intCast(4 + (extra * 9) / 10);
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+        }
+        try testing.expect(full_spec_after_recovery >= 20);
+        try testing.expect(gs.cost.row_ms < 7.5);
+    }
+
+    // 3. Truly slow SSD-bound 14 ms/row + low-acceptance (<40%) streamed load still converges upward, prunes
+    //    safely to plain_gain, and trips EpisodeGate into .plain to avoid wasting draft_ms.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        const p32 = [_]f32{ 0.32, 0.25, 0.20 };
+        const probs_lo: [4][]const f32 = @splat(&p32);
+
+        var spec_rounds: usize = 0;
+        var plain_gain: usize = 0;
+        var plain_gate: usize = 0;
+        var entered_plain_gate = false;
+        for (0..100) |_| {
+            if (gs.gates[4].next() == .plain) {
+                plain_gate += 1;
+                if (gs.gates[4].mode == .plain) entered_plain_gate = true;
+                gs.observePlain(4, 60.0, null, false);
+                continue;
+            }
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4_16, &probs_lo, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (!gs.maybeProbePlainGain(4, 16, &maxs4_16, &probs_lo, &final_r)) {
+                    plain_gain += 1;
+                    gs.observePlain(4, 60.0, 5.0, false);
+                    continue;
+                }
+            }
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            for (final_r) |w| total_rows += w;
+            const extra = total_rows - 4;
+            const verify_ms = 60.0 + @as(f64, @floatFromInt(extra)) * 14.0;
+            const emitted: u32 = @intCast(4 + extra / 3);
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+        }
+        try testing.expect(entered_plain_gate);
+        try testing.expect(plain_gain > 0);
+        try testing.expect(plain_gate > 20);
+        try testing.expect(spec_rounds < 15);
+        try testing.expectEqual(spec_cost_gate.Action.plain, gs.gates[4].next());
+    }
+
+    // 4. Slow 14 ms/row streamed load at 38% acceptance (>= plain_gain_probe_min_prob, clearing initial
+    //    row_ms = 5.0 cutoff at plain_ms = 60ms): dense verify measures 14 ms/row upward cleanly, then
+    //    prunes to plain_gain and trips EpisodeGate into .plain.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        const p38 = [_]f32{ 0.38, 0.32, 0.28 };
+        const probs_38: [4][]const f32 = @splat(&p38);
+
+        var spec_rounds: usize = 0;
+        var plain_gain: usize = 0;
+        var peak_row_ms: f64 = 0.0;
+        var entered_plain_gate = false;
+        for (0..100) |_| {
+            if (gs.gates[4].next() == .plain) {
+                if (gs.gates[4].mode == .plain) entered_plain_gate = true;
+                gs.observePlain(4, 60.0, null, false);
+                continue;
+            }
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4_16, &probs_38, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (!gs.maybeProbePlainGain(4, 16, &maxs4_16, &probs_38, &final_r)) {
+                    plain_gain += 1;
+                    gs.observePlain(4, 60.0, 5.0, false);
+                    continue;
+                }
+            }
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            for (final_r) |w| total_rows += w;
+            const extra = total_rows - 4;
+            const verify_ms = 60.0 + @as(f64, @floatFromInt(extra)) * 14.0;
+            const emitted: u32 = @intCast(4 + (extra * 38) / 100);
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+            peak_row_ms = @max(peak_row_ms, gs.cost.row_ms);
+        }
+        try testing.expect(gs.cost.row_samples >= 1);
+        try testing.expect(peak_row_ms > 7.0);
+        try testing.expect(entered_plain_gate);
+        try testing.expect(plain_gain > 0);
+        try testing.expect(spec_rounds < 20);
+    }
+}
+
+test "dsv41 streamed cost_policy adapts wide_row_ms upward on flat wide curve and keeps 8x4 width" {
+    const testing = std.testing;
+    const mins8: [8]usize = @splat(1);
+    const maxs8: [8]usize = @splat(4);
+    const p90 = [_]f32{ 0.90, 0.90, 0.90 };
+    const probs8: [8][]const f32 = @splat(&p90);
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, false);
+    gs.cost.observePlain(8, 60.0);
+    for (0..50) |_| {
+        gs.observeVerify(8, 32, 5.0, 60.0 + 24.0 * 7.5, 1.0, 26, false, false);
+    }
+    try testing.expect(gs.cost.wide_row_ms > 6.5);
+    try testing.expect(gs.cost.cliff_ms < 10.0);
+
+    var gs_wide: group_policy.GroupSchedState = .{};
+    gs_wide.ensure(cost_policy, false);
+    gs_wide.cost.observePlain(8, 110.0);
+    for (0..50) |_| {
+        gs_wide.observeVerify(8, 32, 5.0, 110.0 + 24.0 * 7.5, 1.0, 26, false, false);
+    }
+    try testing.expect(gs_wide.cost.wide_row_ms > 6.5);
+    try testing.expect(gs_wide.cost.cliff_ms < 10.0);
+    var out_pw: [8]usize = undefined;
+    group_policy.allocateGroupWidthsPiecewise(&gs_wide.cost, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+    var sum: usize = 0;
+    for (out_pw) |w| sum += w;
+    try testing.expectEqual(@as(usize, 32), sum);
+}
+
+test "dsv41 streamed plain_gain ticks with prior strike/window do not trip EpisodeGate lockout before tick-8 probe" {
+    const testing = std.testing;
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    const p95 = [_]f32{ 0.95, 0.95, 0.95 };
+    const probs95: [4][]const f32 = @splat(&p95);
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.gates[4].serial_ms = 55.0 / 4.0;
+    gs.gates[4].strike = true;
+    gs.gates[4].window = 2;
+    gs.cost.row_ms = 14.0;
+    for (0..12) |_| {
+        try testing.expect(gs.gates[4].next() != .plain);
+        var out4: [4]usize = @splat(1);
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4, &probs95, &out4);
+        var any_v = false;
+        for (out4) |w| if (w >= 2) {
+            any_v = true;
+            break;
+        };
+        if (!any_v) {
+            if (!gs.maybeProbePlainGain(4, 16, &maxs4, &probs95, &out4)) {
+                gs.observePlain(4, 55.0, 5.0, false);
+                continue;
+            }
+        }
+        var total_rows: usize = 0;
+        for (out4) |w| total_rows += w;
+        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, 7, false, false);
+    }
+    try testing.expect(gs.cost.row_ms < 8.0);
+}
+
+test "dsv41 grouped copy: slotCopyEligible, slotCopyVerifyMax, DraftScope, calib isolation, and penalty/constraint guards" {
+    const testing = std.testing;
+    const dsv41_dspark = @import("dsv41_dspark.zig");
+    const decode_constraints = @import("../text/decode_constraints.zig");
+
+    // 1. slotCopyEligible mirrors solo drafter_round exactness & adaptive rules across greedy/seeded/sampled modes.
+    var gen: Generator = undefined;
+    gen.drafter_on = true;
+    gen.done = false;
+    gen.spec_disabled_runtime = false;
+    gen.drafter_copy = true;
+    gen.drafter_copy_rows = null;
+    gen.drafter_round_ends_at = null;
+    gen.opts = .{};
+    gen.drafter_diag = .off;
+    gen.drafter_policy = .{};
+    gen.sampling = .{ .temperature = 0.0, .seed = null };
+    gen.max_tokens = 64;
+    gen.completion_tokens = 0;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    var prompt_toks = [_]u32{ 1, 2, 3, 4 };
+    gen.prompt_ids_owned = &prompt_toks;
+
+    // Greedy on widthExact layout is eligible; non-widthExact disables copy.
+    try testing.expect(slotCopyEligible(&gen, true, true));
+    try testing.expect(slotCopyEligible(&gen, false, true)); // greedy depends on layout_exact
+    try testing.expect(!slotCopyEligible(&gen, true, false));
+
+    // Seeded sampled requires stream_exact (engine stream + widthExact); unseeded sampled is always adaptive on widthExact.
+    gen.sampling = .{ .temperature = 0.7, .seed = 42 };
+    try testing.expect(slotCopyEligible(&gen, true, true));
+    try testing.expect(!slotCopyEligible(&gen, false, true));
+    gen.sampling = .{ .temperature = 0.7, .seed = null };
+    try testing.expect(slotCopyEligible(&gen, false, true));
+
+    // Explicit disables: drafter_copy=false, --no-mtp-lookup, diagnostic .rows/.sweep, and < NGRAM-1 context.
+    gen.drafter_copy = false;
+    try testing.expect(!slotCopyEligible(&gen, true, true));
+    gen.drafter_copy = true;
+    gen.opts.lookup_disabled = true;
+    try testing.expect(!slotCopyEligible(&gen, true, true));
+    gen.opts.lookup_disabled = false;
+    gen.drafter_diag = .{ .rows = 4 };
+    try testing.expect(!slotCopyEligible(&gen, true, true));
+    gen.drafter_diag = .sweep;
+    try testing.expect(!slotCopyEligible(&gen, true, true));
+    gen.drafter_diag = .off;
+    gen.prompt_ids_owned = prompt_toks[0..2];
+    try testing.expect(!slotCopyEligible(&gen, true, true));
+    gen.prompt_ids_owned = &prompt_toks;
+
+    // 2. groupEligible rejects penalties, grammar constraints, think_bound, and call_force.
+    gen.sampling = .{ .temperature = 0.7, .repeat_penalty = 1.1 };
+    try testing.expect(!dsv41_dspark.groupEligible(&gen));
+    var dummy_constraint: decode_constraints.Constraint = undefined;
+    gen.sampling = .{ .temperature = 0.0, .constraint = &dummy_constraint };
+    try testing.expect(!dsv41_dspark.groupEligible(&gen));
+    gen.sampling = .{ .temperature = 0.0 };
+
+    // 3. slotCopyVerifyMax caps at groupVerifyMax(m) on planned loads and exactVerifyRows on unplanned loads.
+    var xfm = testTrunk("deepseek_v41");
+    var m: dsv41_model.Model = undefined;
+    m.cfg = .{ .dspark = .{ .block = 5 } };
+    m.plans = null;
+    const arm = @import("../drafter_round.zig").CopyArm{ .exact_rows = 16, .block = 5 };
+    try testing.expectEqual(@as(usize, 6), slotCopyVerifyMax(&xfm, &m, &gen, arm, true));
+    try testing.expectEqual(@as(usize, 16), slotCopyVerifyMax(&xfm, &m, &gen, arm, false));
+    gen.drafter_copy_rows = 10;
+    try testing.expectEqual(@as(usize, 6), slotCopyVerifyMax(&xfm, &m, &gen, arm, true));
+    try testing.expectEqual(@as(usize, 10), slotCopyVerifyMax(&xfm, &m, &gen, arm, false));
+    gen.drafter_copy_rows = null;
+    gen.drafter_policy.range.max_rows = 4; // lowered --mtp-max-depth 3
+    try testing.expectEqual(@as(usize, 4), slotCopyVerifyMax(&xfm, &m, &gen, arm, true));
+    try testing.expectEqual(@as(usize, 4), slotCopyVerifyMax(&xfm, &m, &gen, arm, false));
+
+    // 4. DraftScope distinguishes all-copy vs mixed ticks cleanly and keeps confFor empty on copy slots.
+    var scope: GroupTraits.DraftScope = .{};
+    defer scope.deinit();
+    scope.ids_buf[0][0] = 10;
+    scope.ids_buf[0][1] = 11;
+    scope.ids_buf[0][2] = 12;
+    scope.ids_len[0] = 3;
+    scope.is_copy[0] = true;
+    scope.block_idx[0] = null;
+    scope.n_drafting = 1;
+    scope.n_dspark_blocks = 0;
+    try testing.expect(scope.allCopy());
+    try testing.expect(scope.isCopy(0));
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12 }, scope.idsFor(0));
+    try testing.expectEqual(@as(usize, 0), scope.confFor(0).len);
+
+    // 5. Pure copy outcomes update gs.copy_accept without touching gs.calib or gen.drafter_policy.group_accept_prior.
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+    const prior_before = gen.drafter_policy.group_accept_prior;
+    const calib_before = gs.calib.seen;
+    const copy_p_before = gs.copy_accept.probability(false);
+    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    GroupTraits.afterPublishVerifySlot(&gs, &slot, &gen, &.{ 10, 11, 12, 13 }, &.{}, &.{ 10, 11, 12, 13 }, .{ .accepted = 3, .pending = 14 });
+    try testing.expectEqual(prior_before, gen.drafter_policy.group_accept_prior);
+    try testing.expectEqual(calib_before, gs.calib.seen);
+    try testing.expect(gs.copy_accept.probability(false) > copy_p_before);
 }

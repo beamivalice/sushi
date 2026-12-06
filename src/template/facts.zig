@@ -176,8 +176,11 @@ const Walker = struct {
 
     fn args(self: *Walker, a: ast.Args, out: bool) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
-        for (a.positional) |e| try self.expr(e, out);
-        for (a.keywords) |k| try self.expr(k.value, out);
+        for (a.positional) |e| try self.expr(e.expr, out);
+        for (a.keywords) |k| switch (k) {
+            .named => |kw| try self.expr(kw.value, out),
+            .star => |e| try self.expr(e, out),
+        };
     }
 
     /// `out`: the value may reach output, so a string literal here counts as emitted.
@@ -211,7 +214,7 @@ const Walker = struct {
             .call => |c| {
                 // A call's arguments count wherever it sits: a method may store them (`l.append(x)`), a macro print them.
                 const raise = !self.raise_shadowed and c.callee.kind == .name and std.mem.eql(u8, c.callee.kind.name, "raise_exception");
-                if (raise) for (c.args.positional) |a| if (a.kind == .string) try self.raises.append(self.arena, a.kind.string);
+                if (raise) for (c.args.positional) |a| if (!a.star and a.expr.kind == .string) try self.raises.append(self.arena, a.expr.kind.string);
                 try self.expr(c.callee, out);
                 try self.args(c.args, !raise);
             },
@@ -250,8 +253,11 @@ const Walker = struct {
 
     fn compared_args(self: *Walker, a: ast.Args) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
-        for (a.positional) |e| try self.comparedOperand(e);
-        for (a.keywords) |k| try self.comparedOperand(k.value);
+        for (a.positional) |e| try self.comparedOperand(e.expr);
+        for (a.keywords) |k| switch (k) {
+            .named => |kw| try self.comparedOperand(kw.value),
+            .star => |e| try self.comparedOperand(e),
+        };
     }
 
     /// An operand of a comparison: a literal here, or one in a list or tuple here, is compared and never output.

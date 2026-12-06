@@ -290,6 +290,52 @@ pub const Ring = struct {
         try writeFixed(&arr, src, &.{ ci(self.cap), ci(self.width) }, s);
     }
 
+    /// Copies rows for positions `[p0, p0 + n)` from `src` into `self` (modulo each ring's capacity)
+    /// using in-place slice updates. Lands eagerly on Cooler so both `src` and `self` stay `sole`.
+    pub fn copyRowsFrom(self: *Ring, src: *const Ring, p0: usize, n: usize, s: S) !void {
+        if (n == 0 or self == src) return;
+        if (self.width != src.width) return error.Dsv41RingBounds;
+        const keep_n = @min(n, @min(self.cap, src.cap));
+        const first = p0 + n - keep_n;
+        var done: usize = 0;
+        while (done < keep_n) {
+            const src_slot = (first + done) % src.cap;
+            const dst_slot = (first + done) % self.cap;
+            const run = @min(keep_n - done, @min(src.cap - src_slot, self.cap - dst_slot));
+            var part = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(part);
+            try mlx.check(mlx.mlx_slice(
+                &part,
+                src.buf.array,
+                &[_]c_int{ ci(src_slot), 0 },
+                2,
+                &[_]c_int{ ci(src_slot + run), ci(src.width) },
+                2,
+                &[_]c_int{ 1, 1 },
+                2,
+                s,
+            ));
+            var src_rows = part;
+            var cast = mlx.mlx_array_new();
+            defer if (cast.ctx != null) {
+                _ = mlx.mlx_array_free(cast);
+            };
+            if (src.dt != self.dt) {
+                try mlx.check(mlx.mlx_astype(&cast, part, self.dt, s));
+                src_rows = cast;
+            }
+            const next = blk: {
+                var up = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(up);
+                break :blk try self.buf.write(&up, src_rows, &.{ ci(dst_slot), 0 }, &.{ ci(dst_slot + run), ci(self.width) }, s);
+            };
+            _ = mlx.mlx_array_free(self.buf.array);
+            self.buf = next;
+            try next.landed(s);
+            done += run;
+        }
+    }
+
     /// Rows for positions [lo, hi) in order; `hi - lo <= cap`.
     pub fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
         if (lo > hi or hi - lo > self.cap) return error.Dsv41RingBounds;
@@ -404,6 +450,8 @@ pub const Points = struct {
 
 pub const SpecUndo = struct {
     win: Ring = .{ .buf = .none, .cap = 0, .width = 0, .dt = .bfloat16 },
+    /// Scratch ring for capped `extra_rings` when `SUSHI_LOOP_RING_WINDOW < cfg.window` (empty otherwise).
+    win_extra: Ring = .{ .buf = .none, .cap = 0, .width = 0, .dt = .bfloat16 },
     pend_kv_buf: ?A = null,
     pend_gate_buf: ?A = null,
     verify_kv_buf: ?A = null,
@@ -412,6 +460,7 @@ pub const SpecUndo = struct {
 
     pub fn deinit(self: *SpecUndo) void {
         self.win.deinit();
+        self.win_extra.deinit();
         fixed_ring.freeOne(&self.pend_kv_buf);
         fixed_ring.freeOne(&self.pend_gate_buf);
         fixed_ring.freeOne(&self.verify_kv_buf);
@@ -421,6 +470,7 @@ pub const SpecUndo = struct {
 };
 
 pub const State = struct {
+    ablation: ?@import("../ablation.zig").Active = null,
     gpa: std.mem.Allocator,
     /// Which state this is, for a record of it (`dsv41_prefix.Live`): a made state takes a new one, and the state keeps
     /// it as it rolls back or moves between its model and a request.
@@ -779,6 +829,7 @@ pub fn heldBytes(st: *const State) u64 {
     if (st.verify_mh) |a| bytes += held(a);
     for (st.verify_extra_rings) |r| bytes += held(r.buf.array);
     bytes += held(st.spec_undo.win.buf.array);
+    bytes += held(st.spec_undo.win_extra.buf.array);
     for ([_]?A{ st.spec_undo.pend_kv_buf, st.spec_undo.pend_gate_buf, st.spec_undo.verify_kv_buf, st.spec_undo.verify_gate_buf }) |x| if (x) |a| {
         bytes += held(a);
     };
@@ -893,6 +944,63 @@ pub fn storeFixed(buf: *?A, value: A, cap_elems: c_int, s: S) !A {
     };
 }
 
+/// Whether `view` shares its backing Cooler store and dtype with fixed ring owner `owner`.
+pub fn isViewOf(view: A, owner: ?A) bool {
+    const b = owner orelse return false;
+    if (view.ctx == null or !mlx.engine.isOurs(view) or !mlx.engine.isOurs(b)) return false;
+    return mlx.mlx_array_dtype(view) == mlx.mlx_array_dtype(b) and
+        mlx.engine.storeKey(view) == mlx.engine.storeKey(b);
+}
+
+/// Returns a zero-copy view of the first `prod(shape)` elements of flat `[>= n, 1]` fixed ring owner `owner`,
+/// reshaped to `shape`. Used after writing directly into `owner` via `metal_def.launchInPlace`.
+pub fn viewFixed(owner: A, shape: []const c_int, s: S) !A {
+    if (owner.ctx == null) return error.Dsv41CheckpointMismatch;
+    var n: usize = 1;
+    for (shape) |d| {
+        if (d < 0) return error.Dsv41FixedOverflow;
+        n = std.math.mul(usize, n, @intCast(d)) catch return error.Dsv41FixedOverflow;
+    }
+    const osh = mlx.getShape(owner);
+    if (osh.len != 2 or osh[1] != 1 or osh[0] < 0 or n > @as(usize, @intCast(osh[0]))) return error.Dsv41FixedOverflow;
+    const head = blk: {
+        var h = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(h);
+        try mlx.check(mlx.mlx_slice(&h, owner, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        break :blk h;
+    };
+    if (shape.len == 2 and shape[1] == 1) return head;
+    defer _ = mlx.mlx_array_free(head);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, head, shape.ptr, shape.len, s));
+    return out;
+}
+
+/// Pins `live_view` into `pin_slot` with zero GPU copy when `live_view` is already backed by `live_slot` and
+/// `pin_slot` holds a matching-shape, matching-dtype sole fixed ring owner: swaps the two backing owners so
+/// `pin_slot` retains `live_view`'s immutable bytes and `live_slot` immediately receives a fresh sole owner.
+/// Falls back to `storeFixed(pin_slot, live_view, cap, s)` whenever zero-copy pinning does not apply.
+pub fn pinFixedSlot(live_slot: *?A, pin_slot: *?A, live_view: A, cap: c_int, s: S) !A {
+    if (live_view.ctx == null) return error.Dsv41CheckpointMismatch;
+    if (mlx.engine.isStream(s)) {
+        if (pin_slot.*) |pb| if (live_slot.*) |lb| {
+            if (isViewOf(live_view, lb) and
+                mlx.mlx_array_dtype(pb) == mlx.mlx_array_dtype(lb) and
+                std.mem.eql(c_int, mlx.getShape(pb), mlx.getShape(lb)) and
+                (mlx.engine.sole(pb) catch false))
+            {
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_array_set(&out, live_view));
+                std.mem.swap(?A, live_slot, pin_slot);
+                return out;
+            }
+        };
+    }
+    return storeFixed(pin_slot, live_view, cap, s);
+}
+
 /// Picks a sole slot from a 2-slot logits ring (`blocks`), preferring `turn_ptr.*` and falling back to `turn_ptr.* ^ 1`
 /// when `turn_ptr.*` is still referenced by a caller view (e.g. after `queuedHead` is discarded on a last-layer
 /// speculative rollback). Advances `turn_ptr.*` past the chosen slot.
@@ -998,6 +1106,14 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     if (st.spec_undo.win.cap != win_cap) {
         if (st.spec_undo.win.cap > 0) st.spec_undo.win.deinit();
         st.spec_undo.win = try Ring.init(win_cap, c.head_dim, act, s);
+    }
+    const extra_win_cap: usize = if (st.extra_rings.len > 0 and st.extra_rings[0].win.cap != win_cap) st.extra_rings[0].win.cap else 0;
+    if (st.spec_undo.win_extra.cap != extra_win_cap) {
+        if (st.spec_undo.win_extra.cap > 0) st.spec_undo.win_extra.deinit();
+        st.spec_undo.win_extra = if (extra_win_cap > 0)
+            try Ring.init(extra_win_cap, c.head_dim, act, s)
+        else
+            .{ .buf = .none, .cap = 0, .width = 0, .dt = act };
     }
     var max_r: usize = 1;
     for (0..c.layers) |li| if (c.isKvSource(li)) {
@@ -1457,6 +1573,32 @@ pub const PassFixed = struct {
     cand_i32_cap: c_int = 0,
     cand_bool_cap: c_int = 0,
 
+    /// Row capacity allocated per active joined slot in `PassFixed.urows`: every slot (`0..max_joined_slots`)
+    /// gets `slot_row_cap` rows so multi-row grouped verify keeps `cache_unpacked` enabled across all slots,
+    /// matching `topk`, `uids`, and `cand_*`.
+    pub fn urowsSlotRows() usize {
+        return slot_row_cap;
+    }
+
+    /// Element capacity of one `PassFixed.urows[slot]` buffer (`0` when `c.index_topk == 0`).
+    pub fn urowsSlotElems(c: *const cfg_mod.Config) usize {
+        if (c.index_topk == 0 or c.head_dim == 0) return 0;
+        return urowsSlotRows() *| @as(usize, c.index_topk) *| @as(usize, c.head_dim);
+    }
+
+    /// Whether `PassFixed` can cache `rows` rows of unpacked compressed-KV (`urows` + `uids`) for `slot`
+    /// without overflowing `urows_cap[slot]` or `topk_cap`.
+    pub fn canCacheUnpacked(self: *const PassFixed, c: *const cfg_mod.Config, slot: usize, rows: usize) bool {
+        if (rows == 0 or rows > slot_row_cap or slot >= max_joined_slots) return false;
+        if (c.index_topk == 0 or c.head_dim == 0) return false;
+        if (self.urows[slot] == null or self.uids[slot] == null) return false;
+        if (self.urows_cap[slot] <= 0 or self.topk_cap <= 0) return false;
+        const need_ids = rows *| @as(usize, c.index_topk);
+        const need_rows = need_ids *| @as(usize, c.head_dim);
+        return need_ids <= @as(usize, @intCast(self.topk_cap)) and
+            need_rows <= @as(usize, @intCast(self.urows_cap[slot]));
+    }
+
     pub fn init(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, serves_rows: bool, reach: usize, s: S) !PassFixed {
         const owned = mlx.engine.widePhase();
         defer owned.end();
@@ -1512,9 +1654,8 @@ pub const PassFixed = struct {
         const n_slots: usize = if (serves_rows) max_joined_slots else 1;
         if (c.index_topk > 0) {
             self.topk_cap = ci(slot_row_cap * c.index_topk);
+            const ur_cap = ci(urowsSlotElems(c));
             for (0..n_slots) |slot| {
-                const row_mul: usize = if (slot == 0) slot_row_cap else 1;
-                const ur_cap = ci(row_mul * c.index_topk * c.head_dim);
                 self.urows_cap[slot] = ur_cap;
                 try fixed_ring.ensureCap(&self.topk[slot], self.topk_cap, .int32, s);
                 try fixed_ring.ensureCap(&self.uids[slot], self.topk_cap, .int32, s);
@@ -1759,12 +1900,87 @@ test "dsv41 store: PassFixed decouples 16 joined slots from 32-row narrow buffer
     try testing.expectEqual(@as(usize, 32), narrow_cap);
     try testing.expectEqual(@as(usize, 17), spec_cap);
     try testing.expectEqual(@as(usize, 17), slot_row_cap);
+    try testing.expectEqual(slot_row_cap, PassFixed.urowsSlotRows());
     const pf: PassFixed = .{};
     try testing.expectEqual(@as(usize, 16), pf.topk.len);
     try testing.expectEqual(@as(usize, 16), pf.uids.len);
     try testing.expectEqual(@as(usize, 16), pf.urows.len);
     try testing.expectEqual(@as(usize, 16), pf.cand_i32.len);
     try testing.expectEqual(@as(usize, 16), pf.cand_bool.len);
+}
+
+test "dsv41 store: PassFixed.urows enables cache_unpacked on slots 1..15 at rows_slot=2..6 and rejects undersized slots" {
+    var c: cfg_mod.Config = .{ .index_topk = 512, .head_dim = 512 };
+    const want_elems = slot_row_cap * 512 * 512;
+    try testing.expectEqual(want_elems, PassFixed.urowsSlotElems(&c));
+
+    var sentinel: u8 = 0;
+    const dummy: A = .{ .ctx = @ptrCast(&sentinel) };
+    var pf: PassFixed = .{};
+    pf.topk_cap = ci(slot_row_cap * c.index_topk);
+    for (0..max_joined_slots) |slot| {
+        pf.urows[slot] = dummy;
+        pf.uids[slot] = dummy;
+        pf.urows_cap[slot] = ci(PassFixed.urowsSlotElems(&c));
+    }
+
+    // All active joined slots (including 1..7 during grouped DSpark verify) cache rows_slot = 1..6..slot_row_cap.
+    for (0..max_joined_slots) |slot| {
+        try testing.expect(!pf.canCacheUnpacked(&c, slot, 0));
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, slot_row_cap }) |rows| {
+            try testing.expect(pf.canCacheUnpacked(&c, slot, rows));
+        }
+        try testing.expect(!pf.canCacheUnpacked(&c, slot, slot_row_cap + 1));
+    }
+    try testing.expect(!pf.canCacheUnpacked(&c, max_joined_slots, 1));
+
+    // Legacy 1-row secondary cap only fits rows_slot == 1 and rejects rows_slot >= 2 without overflowing.
+    pf.urows_cap[3] = ci(1 * c.index_topk * c.head_dim);
+    try testing.expect(pf.canCacheUnpacked(&c, 3, 1));
+    for (2..7) |rows| try testing.expect(!pf.canCacheUnpacked(&c, 3, rows));
+
+    // Missing urows/uids backing disables caching safely (e.g. serves_rows = false on secondary slots).
+    pf.urows[2] = null;
+    try testing.expect(!pf.canCacheUnpacked(&c, 2, 1));
+    try testing.expect(!pf.canCacheUnpacked(&c, 2, 4));
+
+    c.index_topk = 0;
+    try testing.expectEqual(@as(usize, 0), PassFixed.urowsSlotElems(&c));
+}
+
+test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all joined slots" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+
+    const c: cfg_mod.Config = .{
+        .dim = 32,
+        .hc_mult = 4,
+        .head_dim = 16,
+        .index_topk = 8,
+    };
+    const want_cap = ci(PassFixed.urowsSlotElems(&c));
+
+    var pf_joined = try PassFixed.init(&c, .bfloat16, false, false, false, 0, true, 64, s);
+    defer pf_joined.deinit();
+    for (0..max_joined_slots) |slot| {
+        try testing.expect(pf_joined.urows[slot] != null);
+        try testing.expect(pf_joined.uids[slot] != null);
+        try testing.expectEqual(want_cap, pf_joined.urows_cap[slot]);
+        for (2..7) |rows| try testing.expect(pf_joined.canCacheUnpacked(&c, slot, rows));
+    }
+
+    var pf_solo = try PassFixed.init(&c, .bfloat16, false, false, false, 0, false, 64, s);
+    defer pf_solo.deinit();
+    try testing.expect(pf_solo.urows[0] != null);
+    try testing.expectEqual(want_cap, pf_solo.urows_cap[0]);
+    for (1..max_joined_slots) |slot| {
+        try testing.expect(pf_solo.urows[slot] == null);
+        try testing.expectEqual(@as(c_int, 0), pf_solo.urows_cap[slot]);
+        try testing.expect(!pf_solo.canCacheUnpacked(&c, slot, 2));
+    }
 }
 
 fn readRingF32(sc: *Scope, ring: *const Ring, out: []f32) !void {
@@ -1941,4 +2157,139 @@ test "dsv41 store: extra_rings init, swapPassRing, Verify rollback, Points snaps
     try testing.expectEqual(@as(usize, 3), st.n);
     st.reset();
     try testing.expectEqual(@as(usize, 0), st.n);
+}
+
+test "dsv41 store: Ring.copyRowsFrom copies contiguous and wrapped slots in place while keeping both rings sole" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    const cap: usize = 6;
+    const width: usize = 4;
+    var src = try Ring.init(cap, width, .float32, s);
+    defer src.deinit();
+    var dst = try Ring.init(cap, width, .float32, s);
+    defer dst.deinit();
+
+    var src_vals: [cap * width]f32 = undefined;
+    var dst_vals: [cap * width]f32 = undefined;
+    for (0..cap) |row| {
+        for (0..width) |col| {
+            src_vals[row * width + col] = @floatFromInt(100 + row * 10 + col);
+            dst_vals[row * width + col] = @floatFromInt(500 + row * 10 + col);
+        }
+    }
+    const src_a = try mlx.newData(src_vals[0..].ptr, &.{ ci(cap), ci(width) }, .float32);
+    defer _ = mlx.mlx_array_free(src_a);
+    const dst_a = try mlx.newData(dst_vals[0..].ptr, &.{ ci(cap), ci(width) }, .float32);
+    defer _ = mlx.mlx_array_free(dst_a);
+    try src.writeAll(src_a, s);
+    try dst.writeAll(dst_a, s);
+
+    // Copy 3 rows wrapping across boundary: positions 4, 5, 6 -> slots 4, 5, 0.
+    try dst.copyRowsFrom(&src, 4, 3, s);
+    try testing.expect(try mlx.engine.sole(src.buf.array));
+    try testing.expect(try mlx.engine.sole(dst.buf.array));
+
+    var got: [cap * width]f32 = undefined;
+    {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+        const flat = try sc.reshape(dst.buf.array, &.{ci(cap * width)});
+        const sl = try sc_mod.hostF32(flat);
+        @memcpy(&got, sl);
+    }
+    for (0..cap) |row| {
+        const copied = (row == 0 or row == 4 or row == 5);
+        for (0..width) |col| {
+            const want: f32 = if (copied) src_vals[row * width + col] else dst_vals[row * width + col];
+            try testing.expectEqual(want, got[row * width + col]);
+        }
+    }
+}
+
+test "dsv41 store: pinFixedSlot swaps matching sole owners zero-copy, viewFixed reshapes flat owners, and fallback copies safely" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var live_slot: ?A = null;
+    var pin_slot: ?A = null;
+    defer fixed_ring.freeOne(&live_slot);
+    defer fixed_ring.freeOne(&pin_slot);
+    try fixed_ring.ensureCap(&live_slot, 64, .float32, s);
+    try fixed_ring.ensureCap(&pin_slot, 64, .float32, s);
+
+    const orig_live = mlx.engine.storePointer(live_slot.?);
+    const orig_pin = mlx.engine.storePointer(pin_slot.?);
+    try testing.expect(orig_live != orig_pin);
+
+    var vals = [_]f32{ 1.5, -2.25, 3.75, 4.0, 5.5, -6.5, 7.25, 8.0 };
+    const src = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&vals, &[_]c_int{ 2, 4 }, .float32);
+    };
+    defer _ = mlx.mlx_array_free(src);
+
+    var live_view = try storeFixed(&live_slot, src, 64, s);
+    defer if (live_view.ctx != null) {
+        _ = mlx.mlx_array_free(live_view);
+    };
+    try testing.expect(isViewOf(live_view, live_slot));
+    try testing.expect(!isViewOf(live_view, pin_slot));
+
+    // Zero-copy pin swaps backing owners so live_slot immediately becomes sole for the next write.
+    var pinned = try pinFixedSlot(&live_slot, &pin_slot, live_view, 64, s);
+    defer if (pinned.ctx != null) {
+        _ = mlx.mlx_array_free(pinned);
+    };
+    try testing.expectEqual(orig_live, mlx.engine.storePointer(pin_slot.?));
+    try testing.expectEqual(orig_pin, mlx.engine.storePointer(live_slot.?));
+    try testing.expectEqual(orig_live, mlx.engine.storePointer(pinned));
+    try testing.expect(try mlx.engine.sole(live_slot.?));
+
+    // viewFixed reshapes flat owner without copying, handles 0-element shapes, and rejects overflow.
+    {
+        const reshaped = try viewFixed(pin_slot.?, &.{ 2, 4 }, s);
+        defer _ = mlx.mlx_array_free(reshaped);
+        try testing.expectEqual(orig_live, mlx.engine.storePointer(reshaped));
+        try mlx.check(mlx.mlx_array_eval(reshaped));
+        try testing.expectEqualSlices(f32, &vals, (mlx.mlx_array_data_float32(reshaped) orelse return error.HostRead)[0..vals.len]);
+    }
+
+    {
+        const empty_v = try viewFixed(live_slot.?, &.{ 0, 4 }, s);
+        defer _ = mlx.mlx_array_free(empty_v);
+        try testing.expectEqualSlices(c_int, &.{ 0, 4 }, mlx.getShape(empty_v));
+    }
+    try testing.expectError(error.Dsv41FixedOverflow, viewFixed(live_slot.?, &.{ 17, 4 }, s));
+
+    // Releasing views restores sole ownership on pin_slot.
+    _ = mlx.mlx_array_free(live_view);
+    live_view = none;
+    _ = mlx.mlx_array_free(pinned);
+    pinned = none;
+    try testing.expect(try mlx.engine.sole(live_slot.?));
+    try testing.expect(try mlx.engine.sole(pin_slot.?));
+
+    // Fallback when live_view is not backed by live_slot: copies into pin_slot without swapping live_slot.
+    var fb_slot: ?A = null;
+    defer fixed_ring.freeOne(&fb_slot);
+    try fixed_ring.ensureCap(&fb_slot, 64, .float32, s);
+    const fb_ptr = mlx.engine.storePointer(fb_slot.?);
+    const cur_live = mlx.engine.storePointer(live_slot.?);
+    const fb_view = try pinFixedSlot(&live_slot, &fb_slot, src, 64, s);
+    defer _ = mlx.mlx_array_free(fb_view);
+    try testing.expectEqual(cur_live, mlx.engine.storePointer(live_slot.?));
+    try testing.expectEqual(fb_ptr, mlx.engine.storePointer(fb_slot.?));
+    try testing.expectEqual(fb_ptr, mlx.engine.storePointer(fb_view));
 }

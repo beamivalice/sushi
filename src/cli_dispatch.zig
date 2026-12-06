@@ -42,6 +42,7 @@ pub fn printVersion(io: std.Io, app_version: []const u8) void {
     _ = mlx.mlx_version(&mlx_ver);
     const info = version_mod.Info{
         .app = app_version,
+        .git = version_mod.git_describe,
         .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
         .mlx_c = build_options.mlx_c_version,
         .nax = trunk.naxStatus(),
@@ -108,6 +109,52 @@ pub const DispatchResult = union(enum) {
     proceed: DispatchState,
 };
 
+/// The argument `sushi pull` names when it refuses one: the extra one, or a flag where the model goes.
+fn pullOffender(rest: []const []const u8) []const u8 {
+    return if (rest.len > 1) rest[1] else rest[0];
+}
+
+/// Why `sushi run <model> [options]` (`rest` = everything after `run`) refuses before resolving anything: a
+/// flag where the model goes, or a `--model` naming a second checkpoint the positional one would silently
+/// win over. Null when the arguments are coherent.
+pub fn runArgsRefusal(buf: []u8, rest: []const []const u8) ?[]const u8 {
+    if (rest.len == 0) return null;
+    if (std.mem.startsWith(u8, rest[0], "-")) {
+        return std.fmt.bufPrint(buf, "sushi run: expected a model before any flag, got '{s}' (usage: sushi run <model> [options])", .{rest[0]}) catch "sushi run: expected a model before any flag (usage: sushi run <model> [options])";
+    }
+    var i: usize = 1;
+    while (i < rest.len) : (i += 1) {
+        if ((std.mem.eql(u8, rest[i], "--prompt") or std.mem.eql(u8, rest[i], "-p")) and flag_value.follows(rest, i)) {
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, rest[i], "--model") or std.mem.startsWith(u8, rest[i], "--model=")) {
+            return std.fmt.bufPrint(buf, "sushi run {s}: --model names a second model; pass one (sushi run <model>, or sushi serve --model <path>)", .{rest[0]}) catch "sushi run: --model names a second model; pass one";
+        }
+    }
+    return null;
+}
+
+test "cli dispatch: run refuses a flag in the model slot and a second model via --model" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    try t.expect(runArgsRefusal(&buf, &.{"m"}) == null);
+    try t.expect(runArgsRefusal(&buf, &.{ "m", "--prompt", "hi", "--port", "8080" }) == null);
+    try t.expect(runArgsRefusal(&buf, &.{ "m", "-p", "explain --model flag" }) == null);
+    try t.expectEqualStrings(
+        "sushi run m: --model names a second model; pass one (sushi run <model>, or sushi serve --model <path>)",
+        runArgsRefusal(&buf, &.{ "m", "--model", "/tmp/other" }).?,
+    );
+    try t.expect(runArgsRefusal(&buf, &.{ "m", "--model=/tmp/other" }) != null);
+    try t.expectEqualStrings(
+        "sushi run: expected a model before any flag, got '--model' (usage: sushi run <model> [options])",
+        runArgsRefusal(&buf, &.{ "--model", "x" }).?,
+    );
+    try t.expect(runArgsRefusal(&buf, &.{"--hf-cache"}) != null);
+    try t.expectEqualStrings("--hf-cache", pullOffender(&.{"--hf-cache"}));
+    try t.expectEqualStrings("extra", pullOffender(&.{ "m", "extra" }));
+}
+
 /// Handles standalone subcommands (`pull`, `list`, `launch`, `kld`, `convert`, `repack`,
 /// `memory-bill`, `update`, arch commands, and subcommand `--help`) or prepares fallthrough state
 /// for `run`, `serve`, `bench --model`, and bare launch flags.
@@ -138,7 +185,7 @@ pub fn dispatchSubcommand(
         const pull_model = cli_mod.parsePullArgs(initial_args[2..]) catch |err| {
             switch (err) {
                 error.MissingModel => log.err("usage: sushi pull <model>\n", .{}),
-                error.UnexpectedArgument => log.err("sushi pull: unexpected argument '{s}' (usage: sushi pull <model>)\n", .{initial_args[3]}),
+                error.UnexpectedArgument => log.err("sushi pull: unexpected argument '{s}' (usage: sushi pull <model>)\n", .{pullOffender(initial_args[2..])}),
             }
             std.process.exit(1);
         };
@@ -146,7 +193,7 @@ pub fn dispatchSubcommand(
         return .done;
     } else if (std.mem.eql(u8, cmd, "list")) {
         const list_opts = cli_mod.parseListArgs(initial_args[2..]) catch {
-            log.err("sushi list: unexpected argument (usage: sushi list [--hf-cache])\n", .{});
+            log.err("sushi list: unexpected argument (usage: sushi list [--hf-cache] [--include-fixtures])\n", .{});
             std.process.exit(1);
         };
         try cli_mod.cmdList(allocator, io, list_opts);
@@ -154,6 +201,11 @@ pub fn dispatchSubcommand(
     } else if (std.mem.eql(u8, cmd, "run")) {
         if (initial_args.len < 3) {
             log.err("usage: sushi run <model> [options]\n", .{});
+            std.process.exit(1);
+        }
+        var refusal_buf: [256]u8 = undefined;
+        if (runArgsRefusal(&refusal_buf, initial_args[2..])) |why| {
+            log.err("{s}\n", .{why});
             std.process.exit(1);
         }
         var run_hf_cache = false;

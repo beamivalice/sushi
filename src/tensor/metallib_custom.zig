@@ -102,6 +102,9 @@ pub const ParamSpec = struct {
     bools: []const bool = &.{ false, true },
     /// Allowed values for `ct_dtype` / `io_dtype` when `ct_tuples` is null.
     dtypes: []const Dtype = &.{},
+    /// Optional default value for `fc_int` when omitted from runtime `targs` (e.g. `0` for
+    /// folded resident stride/offset function constants that specialize away on TP1).
+    default_int: ?i32 = null,
 };
 
 pub const TypeRef = union(enum) {
@@ -568,7 +571,7 @@ pub fn resolveSpec(
                 if (out.n_ints >= max_fc_ints) return false;
                 fc_dt_vals[pi] = dt;
                 fc_dt_set[pi] = true;
-                out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @intFromEnum(dt) };
+                out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @backingInt(dt) };
                 out.n_ints += 1;
             },
             .ignored => {},
@@ -576,10 +579,20 @@ pub fn resolveSpec(
         }
     }
 
-    // Verify every non-io_dtype non-ignored param was provided.
+    // Verify every non-io_dtype non-ignored param was provided (or bind its default FC int).
     for (ks.params, 0..) |p, pi| {
         if (p.kind == .io_dtype or p.kind == .fc_io_dtype or p.kind == .ignored) continue;
-        if (!param_seen[pi]) return false;
+        if (!param_seen[pi]) {
+            if (p.kind == .fc_int) {
+                if (p.default_int) |dv| {
+                    if (out.n_ints >= max_fc_ints) return false;
+                    out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = dv };
+                    out.n_ints += 1;
+                    continue;
+                }
+            }
+            return false;
+        }
     }
 
     // Bind `.io_dtype` / `.fc_io_dtype` params and check all input/output dtypes.
@@ -612,7 +625,7 @@ pub fn resolveSpec(
                         if (out.n_ints >= max_fc_ints) return false;
                         fc_dt_vals[pi] = ri.dtype;
                         fc_dt_set[pi] = true;
-                        out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @intFromEnum(ri.dtype) };
+                        out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @backingInt(ri.dtype) };
                         out.n_ints += 1;
                     }
                 } else {
@@ -649,7 +662,7 @@ pub fn resolveSpec(
                         if (out.n_ints >= max_fc_ints) return false;
                         fc_dt_vals[pi] = od;
                         fc_dt_set[pi] = true;
-                        out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @intFromEnum(od) };
+                        out.ints[out.n_ints] = .{ .index = fc_slots[pi], .value = @backingInt(od) };
                         out.n_ints += 1;
                     }
                 } else {
@@ -732,7 +745,7 @@ pub fn writeUnitPreamble(out: *std.ArrayList(u8), a: std.mem.Allocator, is_nax: 
         \\static constexpr constant int SUSHI_DT_F32 = {d};
         \\static constexpr constant int SUSHI_DT_BF16 = {d};
         \\
-    , .{ @intFromEnum(Dtype.float16), @intFromEnum(Dtype.float32), @intFromEnum(Dtype.bfloat16) });
+    , .{ @backingInt(Dtype.float16), @backingInt(Dtype.float32), @backingInt(Dtype.bfloat16) });
     for (0..spec.fc_int_count) |i| {
         try out.print(a, "constant int FC_I{d} [[function_constant({d})]];\n", .{ i, spec.fc_int_base + i });
     }
@@ -842,7 +855,7 @@ fn ioSigKeyOf(ks: *const KernelSpec, in_dt: []const Dtype, out_dt: []const Dtype
             .fixed => false,
             .param => |pn| findParam(ks, pn).?.kind == .ct_dtype,
         };
-        k.in_sig[i] = if (is_ct) 0xFF else @intFromEnum(in_dt[i]);
+        k.in_sig[i] = if (is_ct) 0xFF else @backingInt(in_dt[i]);
     }
     for (ks.outputs, 0..) |o, i| {
         k.out_dt[i] = out_dt[i];
@@ -850,7 +863,7 @@ fn ioSigKeyOf(ks: *const KernelSpec, in_dt: []const Dtype, out_dt: []const Dtype
             .fixed => false,
             .param => |pn| findParam(ks, pn).?.kind == .ct_dtype,
         };
-        k.out_sig[i] = if (is_ct) 0xFF else @intFromEnum(out_dt[i]);
+        k.out_sig[i] = if (is_ct) 0xFF else @backingInt(out_dt[i]);
     }
     return k;
 }

@@ -25,8 +25,8 @@ const KEYS = [
   { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
-  { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['2', '4'] },
-  { name: 'expert_cache_bias', type: 'number', min: 0, max: 2 },
+  { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['1', '2', '4'] },
+  { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 },
   { name: 'prefill_chunk_max', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
   { name: 'prefill_chunk_min', type: 'choice', choices: ['512', '1024', '2048', '4096', '8192'] },
   { name: 'max_concurrent', type: 'int', min: 1, max: 32 }, { name: 'max_kv_tokens', type: 'int', min: 0, max: 4294967295 },
@@ -36,6 +36,7 @@ const KEYS = [
   { name: 'loop_depth', type: 'int', min: 1, max: 8 },
   { name: 'loop_cd_omega', type: 'number', min: 0, max: 4 },
   { name: 'loop_cd_ref', type: 'choice', choices: ['prev', 'first'] },
+  { name: 'loop_exit_cos', type: 'number', min: 0.95, max: 1, max_decimals: 3 },
 ];
 const keyState = (extra = {}) => ({ file: null, flag: null, source: 'default', locked: false, ...extra });
 const BASE_KEYS = ['ctx_size', 'kv_quant', 'mtp', 'preserve_thinking', 'max_tokens', 'max_concurrent'];
@@ -145,6 +146,20 @@ function makeServer(opts = {}) {
         if (root in state.denied) return route.fulfill(json({ error: { message: state.denied[root] } }, 400));
         if (!(root in state.folders)) return route.fulfill(json({ error: { message: 'no such folder' } }, 404));
         return route.fulfill(json({ root, parent: root.replace(/\/[^/]+$/, '') || '/', directories: state.folders[root], truncated: false }));
+      }
+      case '/v1/models/loop/download': {
+        if (method !== 'POST') return route.fulfill(json({}, 405));
+        const m = state.models.find((x) => x.id === body?.model);
+        if (!m) return route.fulfill(json({ error: { message: 'Unknown model id' } }, 404));
+        if (state.onLoopDownload) return route.fulfill(json(state.onLoopDownload(m, body), 202));
+        if (m.loop) { m.loop.download_state = 'downloading'; m.loop.download_bytes_done = 0; m.loop.download_error = null; }
+        return route.fulfill(json({ ok: true, started: true, update: !!body?.update, state: 'downloading', repo: m.loop?.download_repo ?? null, bytes: m.loop?.download_bytes ?? 0 }, 202));
+      }
+      case '/v1/models/loop/check': {
+        if (method !== 'POST') return route.fulfill(json({}, 405));
+        const m = body?.model ? state.models.find((x) => x.id === body.model) : null;
+        if (state.onLoopCheck) return route.fulfill(json(state.onLoopCheck(m, body), 200));
+        return route.fulfill(json({ ok: true, checked: true, update_available: !!m?.loop?.update_available, latest_version: m?.loop?.latest_version ?? null }, 200));
       }
       case '/metrics.json': case '/metrics': return route.fulfill(json({ error: { message: 'metrics off' } }, 503));
       default: return route.fulfill(json({}, 404));
@@ -1539,52 +1554,63 @@ async function main() {
       await page.fill('#portNum', '81');
       assert.equal(await page.textContent('.set[data-key="port"] .bad'), '', 'typing clears the refusal');
     });
-    await scenario('Expert cache bias is an enable toggle, off by default, whose slider starts at 0.2 and stops at 2, and turning it off saves 0', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 }; } }, async ({ page, server }) => {
-      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
-      await page.waitForSelector(toggle);
+    await scenario('Expert cache bias is a segmented Off/Low/Medium/High/Max control with no checkbox or slider, Off by default', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' }; } }, async ({ page, server }) => {
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
       assert.match(await page.textContent(`${row('expert_cache_bias')} .lab`), /Expert cache bias/);
       assert.match(await page.textContent(`${row('expert_cache_bias')}`), /Approximate routing for faster SSD streaming/);
-      assert.equal(await page.isChecked(toggle), false, 'off, so exact, until the person enables it');
-      assert.equal(await page.isVisible(slider), false, 'no slider while off');
-      await page.check(toggle);
-      assert.equal(await page.isVisible(slider), true);
-      assert.equal(await page.inputValue(slider), '0.2', 'enabling starts at 0.2');
-      assert.equal(await page.getAttribute(slider, 'max'), '2');
+      assert.equal(await page.locator(`${row('expert_cache_bias')} input[type="checkbox"]`).count(), 0, 'no checkbox');
+      assert.equal(await page.locator(`${row('expert_cache_bias')} input[type="range"]`).count(), 0, 'no slider');
+      assert.deepEqual(await page.locator(`${seg} button`).allTextContents(), ['Off', 'Low', 'Medium', 'High', 'Max']);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true', 'Off is pressed by default');
+      await page.click(`${seg} button:text-is("Medium")`);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');
+      // Rebuilding rows on a settings poll keeps the unset baseline, so clicking Off clears the dirty state.
+      server.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch', 'expert_cache_bias'];
+      await settle(page, 16_000);
+      await page.waitForSelector(row('ssd_prefetch'));
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');
+      await page.click(`${seg} button:text-is("Off")`);
+      assert.equal(await page.isVisible('.savebar'), false, 'reverting to Off on an unset model leaves 0 changes');
+      await page.click(`${seg} button:text-is("Medium")`);
       await page.click('.savebar button:text-is("Save")');
       await page.waitForSelector('.toast');
-      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0.2 } });
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 'medium' } });
     });
-    await scenario('a saved Expert cache bias value the server ignores shows on its row, with the toggle off', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
-        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'a number from 0 to 2' } }) }); } }, async ({ page }) => {
-      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`;
-      await page.waitForSelector(toggle);
-      assert.equal(await page.isChecked(toggle), false, 'an ignored saved value loads exact, so the toggle is off');
+    await scenario('a saved Expert cache bias value the server ignores shows on its row, with Off pressed', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' };
+        s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'one of off, low, medium, high, max, or a number from 0 to 2' } }) }); } }, async ({ page }) => {
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true', 'an ignored saved value loads exact, so Off is pressed');
       const bad = await page.textContent(`${row('expert_cache_bias')} .bad`);
       assert.match(bad, /3/);
-      assert.match(bad, /a number from 0 to 2/);
+      assert.match(bad, /one of off, low, medium, high, max, or a number from 0 to 2/);
       assert.match(bad, /ignored/);
     });
-    await scenario('turning Expert cache bias off saves 0 and hides its slider', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
+    await scenario('turning Expert cache bias off from a saved preset or legacy float saves "off"', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 'off' };
         s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ file: 0.6, source: 'file' }) }); } }, async ({ page, server }) => {
-      const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
-      await page.waitForSelector(toggle);
-      assert.equal(await page.isChecked(toggle), true);
-      assert.equal(await page.inputValue(slider), '0.6');
-      await page.uncheck(toggle);
-      assert.equal(await page.isVisible(slider), false);
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
+      assert.equal(await page.locator(`${seg} button[aria-pressed="true"]`).count(), 0, 'custom numeric value matches no preset button');
+      assert.match(await page.textContent(`${row('expert_cache_bias')} .hint`), /Custom value \(0\.6\)/);
+      await page.click(`${seg} button:text-is("Off")`);
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Off")`, 'aria-pressed'), 'true');
       await page.click('.savebar button:text-is("Save")');
       await page.waitForSelector('.toast');
-      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0 } });
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 'off' } });
     });
-    await scenario('--expert-cache-bias at launch locks Expert cache bias and names the flag', { path: '/models#Deep-C', open: { mode: 'advanced' },
-      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'expert_cache_bias']; s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ flag: '0.3', source: 'flag', locked: true }) }); } }, async ({ page }) => {
-      const box = `${row('expert_cache_bias')} input[type="checkbox"]`;
-      await page.waitForSelector(box);
-      assert.equal(await page.isDisabled(box), true);
-      assert.match(await page.textContent(row('expert_cache_bias')), /--expert-cache-bias 0\.3/);
+    await scenario('--expert-cache-bias at launch locks Expert cache bias, highlights a preset, and names the flag', { path: '/models#Deep-C', open: { mode: 'advanced' },
+      setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'expert_cache_bias']; s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ flag: 'medium', source: 'flag', locked: true }) }); } }, async ({ page }) => {
+      const seg = `${row('expert_cache_bias')} .seg`;
+      await page.waitForSelector(seg);
+      for (const name of ['Off', 'Low', 'Medium', 'High', 'Max']) {
+        assert.equal(await page.isDisabled(`${seg} button:text-is("${name}")`), true);
+      }
+      assert.equal(await page.getAttribute(`${seg} button:text-is("Medium")`, 'aria-pressed'), 'true');
+      assert.match(await page.textContent(row('expert_cache_bias')), /--expert-cache-bias medium/);
     });
     await scenario('a refused model setting names a label, not a key, and raises no toast', { serverOpts: { limits: true }, path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
       await page.waitForSelector(`${row('max_concurrent')} input`);
@@ -1789,13 +1815,16 @@ async function main() {
       assert.equal(server.count('/v1/settings', 'POST'), 0, 'a chat folder is not the models folder');
     });
 
-    const withYarn = (rope, file) => (s) => { Object.assign(s.state.models[0], { keys: [...BASE_KEYS, 'yarn_factor'], rope }); if (file) s.state.models[0].settings.yarn_factor = keyState({ file, source: 'file' }); };    await scenario('Context extension offers Model default, YaRN x2 and x4, and previews the resulting window before a load', { path: '/models#Qwen-A', setup: withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }) }, async ({ page, server }) => {
+    const withYarn = (rope, file) => (s) => { Object.assign(s.state.models[0], { keys: [...BASE_KEYS, 'yarn_factor'], rope }); if (file) s.state.models[0].settings.yarn_factor = keyState({ file, source: 'file' }); };
+    await scenario('Context extension offers Model default, Off (native), YaRN x2 and x4, and previews the resulting window before a load', { path: '/models#Qwen-A', setup: withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }) }, async ({ page, server }) => {
       server.state.models[0].state = 'unloaded';
       await page.waitForSelector(`${row('yarn_factor')} select`);
       assert.match(await page.textContent(`${row('yarn_factor')} .lab`), /Context extension/);
-      assert.deepEqual(await page.$$eval(`${row('yarn_factor')} select option`, (o) => o.map((n) => n.textContent)), ['Model default', 'YaRN ×2', 'YaRN ×4']);
+      assert.deepEqual(await page.$$eval(`${row('yarn_factor')} select option`, (o) => o.map((n) => n.textContent)), ['Model default', 'Off (native)', 'YaRN ×2', 'YaRN ×4']);
       assert.match(await page.textContent(`${row('yarn_factor')} .help`), /lower quality on short prompts.*more memory/);
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /Model default: no extension · up to 262,144 tokens/);
+      await page.selectOption(`${row('yarn_factor')} select`, '1');
+      assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /RoPE: native \(no extension\) · up to 262,144 tokens/);
       await page.selectOption(`${row('yarn_factor')} select`, '2');
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /RoPE: yarn, factor 2, original 262,144 · up to 524,288 tokens/);
       await page.selectOption(`${row('yarn_factor')} select`, '4');
@@ -1804,11 +1833,16 @@ async function main() {
       await page.waitForFunction(() => document.querySelector('.set[data-key="yarn_factor"] .badges')?.textContent.includes('Saved'));
       assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { yarn_factor: '4' } });
     });
-    await scenario('a pack that already ships YaRN previews the same window and says what the model default is', { path: '/models#Qwen-A', setup: withYarn({ method: 'yarn', factor: 4, native: 262144, window: 1048576 }) }, async ({ page }) => {
+    await scenario('a pack that already ships YaRN previews the same window, says what the model default is, and lets Off (native) disable YaRN', { path: '/models#Qwen-A', setup: withYarn({ method: 'yarn', factor: 4, native: 262144, window: 1048576 }) }, async ({ page, server }) => {
       await page.waitForSelector(`${row('yarn_factor')} select`);
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /Model default: yarn, factor 4, original 262,144 · up to 1,048,576 tokens/);
       await page.selectOption(`${row('yarn_factor')} select`, '2');
       assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /factor 2, original 262,144 · up to 524,288 tokens/);
+      await page.selectOption(`${row('yarn_factor')} select`, '1');
+      assert.match(await page.textContent(`${row('yarn_factor')} .hint`), /RoPE: native \(no extension\) · up to 262,144 tokens/);
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="yarn_factor"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { yarn_factor: '1' } });
     });
     await scenario('--config-overrides on the RoPE locks Context extension and says the flag outranks it', { path: '/models#Qwen-A', setup: (s) => { withYarn({ method: 'native', factor: 0, native: 262144, window: 262144 }, '2')(s); Object.assign(s.state.models[0].settings.yarn_factor, { flag: '--config-overrides', source: 'flag', locked: true }); } }, async ({ page }) => {
       await page.waitForSelector(`${row('yarn_factor')} select`);
@@ -2312,18 +2346,23 @@ async function main() {
       assert.equal(await page.isDisabled(`${row('prefix_cache_mem_gb')} input`), true);
       assert.equal(await page.inputValue(`${row('prefix_cache_mem_gb')} input`), '4 GB');
     });
-    await scenario('Looped reasoning section stays hidden for unsupported arches and models without a baked adapter (compact and advanced)', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
+    await scenario('Looped reasoning section stays hidden for unsupported arches and shows inline download panel when supported without /loop', { path: '/models#Qwen-A', mode: 'advanced', setup: (s) => {
       s.state.models[0].loop = { supported: false, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
       s.state.models[0].limits = { loop: { disabled: true, why: 'This model does not support looped reasoning.' } };
-      s.state.models[2].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
     } }, async ({ page }) => {
       await page.waitForSelector(`${row('ctx_size')} input`);
       assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on unsupported arch even in advanced mode');
       assert.equal(await page.locator(row('loop')).count(), 0);
       await page.goto(`${ORIGIN}/models#Deep-C`);
-      await page.waitForSelector(`${row('ctx_size')} input`);
-      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0, 'hidden on supported arch with no baked adapter and inactive');
-      assert.equal(await page.locator(row('loop')).count(), 0);
+      await page.waitForSelector('.grp[data-group="loop"] .loop-dl');
+      assert.equal(await page.locator(row('loop')).count(), 0, 'loop controls stay hidden until /loop is installed or active');
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /Looped-DeepSeek-V4\.1-Flash/);
+      assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
     });
     await scenario('Looped reasoning section appears when supported + baked/active, shows trained passes hint, and round-trips save and clear', { path: '/models#Qwen-A', setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
@@ -2388,25 +2427,152 @@ async function main() {
       assert.equal(await page.isDisabled(`${row('loop_cd_ref')} select`), true);
       assert.match(await page.textContent(`${row('loop')} .help`), /--loop at launch/);
     });
-    await scenario('unloading an active-only loop model hides Looped reasoning immediately and reloading refreshes props.settings.loop', { path: '/models#Qwen-A', setup: (s) => {
+    await scenario('unloading an active-only loop model replaces loop controls with the inline panel immediately and reloading refreshes props.settings.loop', { path: '/models#Qwen-A', setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
-      s.state.models[0].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[0].loop = { supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default', download_repo: 'sliderforthewin/Looped-Qwen4-35B-A3B', download_bytes: 23_924_759, download_state: 'idle' };
       s.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 4, trained_passes: 4, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
     } }, async ({ page, server }) => {
       await page.waitForSelector('.grp[data-group="loop"]');
       assert.match(await page.textContent(`${row('loop_depth')} .hint`), /Trained for 4 passes/);
 
-      // Unload: stale A.props must be cleared so Looped reasoning disappears on the unloaded adapterless model.
+      // Unload: stale A.props must be cleared so loop controls disappear and the download panel renders.
       await page.click('.d-actions button:text-is("Unload")');
-      await page.waitForFunction(() => !document.querySelector('.grp[data-group="loop"]'));
-      assert.equal(await page.locator('.grp[data-group="loop"]').count(), 0);
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="loop"]'));
+      assert.equal(await page.locator(row('loop')).count(), 0);
+      assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').count(), 1);
 
       // Update /props to report a different trained pass count on reload, then Load and confirm fresh /props renders.
       server.state.models[0].propsLoop = { supported: true, baked_available: false, active: true, depth: 6, trained_passes: 6, cd_omega: 0, cd_ref: 'prev', source: 'flag' };
       await page.click('.d-actions button:text-is("Load")');
-      await page.waitForSelector('.grp[data-group="loop"]');
+      await page.waitForSelector(`${row('loop_depth')} input`);
       await page.waitForFunction(() => document.querySelector('.set[data-key="loop_depth"] .hint')?.textContent.includes('Trained for 6 passes'));
       assert.equal(await page.getAttribute(`${row('loop_depth')} input`, 'placeholder'), 'Default (6 trained)');
+    });
+    await scenario('Looped reasoning download button handles HF cache block, live progress, auto-reveal of controls, failed retry, and update transition', { path: '/models#Deep-C', setup: (s) => {
+      s.state.models[1].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-Qwen4-35B-A3B', download_bytes: 23_924_759, download_blocked_reason: 'hf_cache',
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v1.0-t3', update_available: false,
+      };
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
+    } }, async ({ page, server }) => {
+      // 1. Missing /loop shows Download button; clicking starts download and polls live progress.
+      const dlBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await dlBtn.waitFor();
+      await dlBtn.click();
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/models/loop/download').map((c) => c.body).at(-1),
+        { model: 'Deep-C' },
+      );
+
+      // 2. Progress updates to Verifying SHA-256… then finishes and reveals loop controls without page reload!
+      server.state.models[2].loop.download_state = 'verifying';
+      server.state.models[2].loop.download_bytes_done = 125_976_981;
+      await settle(page, 900);
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Verifying SHA-256'));
+
+      server.state.models[2].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      Object.assign(server.state.models[2].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, download_error: null,
+        installed_version: 'v41-000060', latest_version: 'v41-000060', update_available: false,
+      });
+      await settle(page, 900);
+      await page.waitForSelector(`${row('loop')} button:text-is("On")`);
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /Adapter installed in \/loop · v41-000060/);
+
+      // 3. Clicking "Check for update" calls POST /v1/models/loop/check; if an update is found, shows "Update loop adapter" button while keeping controls usable!
+      server.state.onLoopCheck = (m) => {
+        m.loop.latest_version = 'v41-000120';
+        m.loop.update_available = true;
+        return { ok: true, checked: true, update_available: true, latest_version: 'v41-000120' };
+      };
+      await page.click('.grp[data-group="loop"] .loop-dl button:text-is("Check for update")');
+      await page.waitForSelector('.grp[data-group="loop"] .loop-dl.loop-dl-update button:text-is("Update loop adapter")');
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl'), /v41-000060 → v41-000120/);
+      assert.equal(await page.locator(row('loop')).count(), 1, 'loop controls stay usable while update is offered');
+
+      // Clicking "Update loop adapter" sends { model, update: true } and clears banner when finished.
+      await page.click('.grp[data-group="loop"] .loop-dl button:text-is("Update loop adapter")');
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Updating'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/models/loop/download').map((c) => c.body).at(-1),
+        { model: 'Deep-C', update: true },
+      );
+      Object.assign(server.state.models[2].loop, {
+        download_state: 'idle', download_bytes_done: 0, installed_version: 'v41-000120', latest_version: 'v41-000120', update_available: false,
+      });
+      await settle(page, 900);
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl')?.textContent.includes('Adapter installed in /loop · v41-000120'));
+
+      // 4. Read-only HF cache model disables the Download button with an explanation.
+      await page.goto(`${ORIGIN}/models#GLM-B`);
+      const blockedBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await blockedBtn.waitFor();
+      assert.equal(await blockedBtn.isDisabled(), true);
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl-hint'), /read-only Hugging Face Hub cache/);
+
+      // 5. Failed download shows error alert and Retry download button.
+      server.state.models[1].loop.download_blocked_reason = null;
+      server.state.models[1].loop.download_state = 'failed';
+      server.state.models[1].loop.download_error = 'SHA-256 verification failed';
+      await settle(page, 15100);
+      await page.waitForSelector('.grp[data-group="loop"] .loop-dl .why.err');
+      assert.match(await page.textContent('.grp[data-group="loop"] .loop-dl .why.err'), /SHA-256 verification failed/);
+      assert.equal(await page.locator('.grp[data-group="loop"] .loop-dl button:text-is("Retry download")').count(), 1);
+    });
+    await scenario('switching away from a loaded model during loop download stops 800ms polling on completion and prunes vanished watched models', { path: '/models#Qwen-A', setup: (s) => {
+      s.state.models[0].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-Qwen4-35B-A3B', download_bytes: 23_924_759, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v1.0-t3', update_available: false,
+      };
+      // Stale /props snapshot reports downloading even after /v1/settings finishes.
+      s.state.models[0].propsLoop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_state: 'downloading', download_bytes_done: 1024,
+      };
+    } }, async ({ page, server }) => {
+      const dlBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await dlBtn.waitFor();
+      await dlBtn.click();
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'));
+
+      // Switch to GLM-B while Qwen-A is downloading; complete Qwen-A in /v1/settings while Qwen-A's cached /props stays stale.
+      await page.click('.list [data-id="GLM-B"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'GLM-B');
+      Object.assign(server.state.models[0].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, installed_version: 'v1.0-t3', latest_version: 'v1.0-t3', update_available: false,
+      });
+      await settle(page, 900);
+      await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Loop adapter installed for Qwen-A'));
+
+      // After completion, 800ms loop polling must stop (no extra /v1/settings calls over the next 3.5s, well below the 15s base timer).
+      const before = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      await settle(page, 3500);
+      const after = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      assert.equal(after, before, '800ms loop poll must stop once /v1/settings reports idle even if cached /props is stale');
+
+      // Disappeared watched model must also be pruned and stop 800ms polling.
+      server.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
+      await page.click('.list [data-id="Deep-C"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Deep-C');
+      await page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")').click();
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'));
+      server.state.models = server.state.models.filter((m) => m.id !== 'Deep-C');
+      await settle(page, 16_000);
+      const beforeGone = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      await settle(page, 3500);
+      const afterGone = server.calls.filter((c) => c.method === 'GET' && c.path === '/v1/settings').length;
+      assert.equal(afterGone, beforeGone, '800ms loop poll must stop when watched model vanishes');
     });
     await scenario('dynamic limit update refreshes reused row spec.max, DOM bounds, and re-validates edited values', { path: '/models#Qwen-A', serverOpts: { limits: true }, open: { clock: false }, setup: (s) => {
       s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
@@ -2474,6 +2640,279 @@ async function main() {
       const after = await omega.evaluate((el) => ({ value: el.value, badInput: el.validity.badInput }));
       assert.equal(after.badInput, false, 'Discard must clear badInput on <input type="number">');
       assert.equal(after.value, '', 'Discard restores default empty value');
+    });
+    await scenario('Adaptive early exit (loop_exit_cos): gated by exit_supported, dynamic depth hint, save/clear, launch lock, and reload callout without non-dyadic drift', { path: '/models#Deep-C', serverOpts: { limits: true }, open: { clock: false }, setup: (s) => {
+      // Deep-C: ready DeepSeek-V4.1 with exit_supported: true.
+      s.state.models[2].state = 'ready';
+      s.state.models[2].bytes_resident = 96 * GiB;
+      s.state.models[2].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref', 'loop_exit_cos'];
+      s.state.models[2].limits = {};
+      s.state.models[2].loop = { supported: true, exit_supported: true, baked_available: true, active: true, depth: 3, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'model' };
+      s.state.models[2].propsLoop = { supported: true, exit_supported: true, baked_available: true, active: true, depth: 3, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'model' };
+      s.state.models[2].loaded_with = { ctx_size: null, loop: true, loop_depth: null, loop_cd_omega: null, loop_cd_ref: null, loop_exit_cos: null };
+      s.state.models[2].settings = allKeys({ loop: keyState({ file: true, source: 'file' }) });
+
+      // Qwen-A: loop-capable but exit_supported: false; hidden when unset.
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].limits = {};
+      s.state.models[0].loop = { supported: true, exit_supported: false, baked_available: true, active: false, depth: 1, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'default' };
+      s.state.models[0].propsLoop = { supported: true, exit_supported: false, baked_available: true, active: false, depth: 1, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'default' };
+    } }, async ({ page, server }) => {
+      // 1. Visible for Deep-C (`exit_supported: true`) inside Looped reasoning (experimental), 95–100%, step 0.1, Default (100% · Off).
+      await page.waitForSelector(`${row('loop_exit_cos')} input`);
+      const grpKeys = await page.evaluate(() => [...document.querySelectorAll('.grp[data-group="loop"] .set')].map((r) => r.dataset.key));
+      assert.deepEqual(grpKeys, ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref', 'loop_exit_cos']);
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'step'), '0.1');
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'min'), '95');
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'max'), '100');
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'placeholder'), 'Default (100% · Off)');
+
+      // 2. Dynamic hint & validation: rejects 94.9 / 100.1 / 99.95, shows Off at 100%, Active/Inactive by pass depth below 100%.
+      for (const badVal of ['94.9', '100.1', '99.95']) {
+        await page.fill(`${row('loop_exit_cos')} input`, badVal);
+        assert.match(await page.textContent(`${row('loop_exit_cos')} .bad`), /95 to 100/);
+      }
+      await page.fill(`${row('loop_exit_cos')} input`, '100');
+      assert.equal(await page.textContent(`${row('loop_exit_cos')} .bad`), '');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Off \(always runs all passes\)/);
+      await page.fill(`${row('loop_exit_cos')} input`, '99.9');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Active at pass depth ≥ 3/);
+      await page.fill(`${row('loop_depth')} input`, '2');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Inactive below pass depth 3/);
+      await page.fill(`${row('loop_depth')} input`, '');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Active at pass depth ≥ 3/);
+
+      // 3. Save 99.9 -> sends exact 0.999 and triggers Reload now callout (differs from loaded_with.loop_exit_cos === null).
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_exit_cos"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: 0.999 } },
+      );
+      await page.waitForSelector('.callout:not([hidden]) button:text-is("Reload now")');
+
+      // 4. Simulate reload stamped with non-dyadic 0.999: displays "99.9", hides Reload callout, and is NOT dirty.
+      server.state.models[2].loaded_with.loop_exit_cos = 0.999;
+      server.state.models[2].propsLoop.exit_cos = 0.999;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.callout')?.hidden === true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '99.9');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'non-dyadic 0.999 must not cause false dirty state');
+      assert.equal(await page.$eval(row('loop_exit_cos'), (n) => n.classList.contains('dirty')), false);
+
+      // Editing 99.9 -> 98 shows percentage in dirty `was ...` hint ("was 99.9%"), saves 0.98, and reloads cleanly without drift.
+      await page.fill(`${row('loop_exit_cos')} input`, '98');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /was 99\.9%/);
+      await page.click('.savebar button:text-is("Save")');
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: 0.98 } },
+      );
+      server.state.models[2].loaded_with.loop_exit_cos = 0.98;
+      server.state.models[2].propsLoop.exit_cos = 0.98;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.callout')?.hidden === true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '98');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'non-dyadic 0.98 must not cause false dirty state');
+
+      // Saving 100.0 sends exact 1 and shows Off without false dirty/reload.
+      await page.fill(`${row('loop_exit_cos')} input`, '100.0');
+      await page.click('.savebar button:text-is("Save")');
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: 1 } },
+      );
+      server.state.models[2].loaded_with.loop_exit_cos = 1;
+      server.state.models[2].propsLoop.exit_cos = 1;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.callout')?.hidden === true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '100');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Off \(always runs all passes\)/);
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true);
+
+      // 5. Clear back to default (null).
+      await page.fill(`${row('loop_exit_cos')} input`, '');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="loop_exit_cos"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: null } },
+      );
+
+      // 5b. Loaded at depth 2 with trained_passes 3 and saved loop_depth=2 + loop_exit_cos=0.98:
+      // shows "Inactive below pass depth 3", and clearing loop_depth to default flips live to "Active at pass depth ≥ 3".
+      server.state.models[2].loop.depth = 2;
+      server.state.models[2].propsLoop.depth = 2;
+      server.state.models[2].settings.loop_depth = keyState({ file: 2, source: 'file' });
+      server.state.models[2].settings.loop_exit_cos = keyState({ file: 0.98, source: 'file' });
+      server.state.models[2].loaded_with.loop_depth = 2;
+      server.state.models[2].loaded_with.loop_exit_cos = 0.98;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_depth"] input')?.value === '2');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Inactive below pass depth 3/);
+      await page.fill(`${row('loop_depth')} input`, '');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Active at pass depth ≥ 3/);
+      await page.click('.savebar button:text-is("Discard")');
+      server.state.models[2].loop.depth = 3;
+      server.state.models[2].propsLoop.depth = 3;
+      server.state.models[2].settings.loop_depth = keyState();
+      server.state.models[2].loaded_with.loop_depth = null;
+      server.state.models[2].loaded_with.loop_exit_cos = null;
+
+      // 6. Launch lock `--loop-exit-cos 0.999`: displays "99.9" in disabled input and names `--loop-exit-cos 0.999` in help.
+      server.state.models[2].settings.loop_exit_cos = keyState({ flag: '0.999', source: 'flag', locked: true });
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_exit_cos"] .badges')?.textContent.includes('Set at launch'));
+      assert.equal(await page.isDisabled(`${row('loop_exit_cos')} input`), true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '99.9');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .help`), /--loop-exit-cos 0\.999 at launch/);
+
+      // 7. Hidden on Qwen-A (`exit_supported: false`), unless a stray saved value exists (which shows disabled + Remove saved value).
+      await page.click('#modelsList .row[data-id="Qwen-A"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Qwen-A');
+      assert.equal(await page.locator(row('loop_exit_cos')).count(), 0, 'loop_exit_cos hidden when exit_supported is false');
+
+      server.state.models[0].settings.loop_exit_cos = keyState({ file: 0.98, source: 'file' });
+      server.state.models[0].limits = { loop_exit_cos: { disabled: true, why: 'This model does not support adaptive early exit.' } };
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForSelector(`${row('loop_exit_cos')} button:text-is("Remove saved value")`);
+      assert.equal(await page.isDisabled(`${row('loop_exit_cos')} input`), true);
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .help`), /does not support adaptive early exit/);
+    });
+    await scenario('Hunt3-3: loop download watch survives tab switch and transient /v1/settings refresh failure', { path: '/models#Deep-C', open: { clock: false }, setup: (s) => {
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
+    } }, async ({ page, server }) => {
+      // Part A: Start download, fail the very first post-start /v1/settings fetch transiently -> watch must stay alive and recover.
+      let releasePost;
+      const postGate = new Promise((r) => { releasePost = r; });
+      server.state.hooks['/v1/models/loop/download'] = async (body) => {
+        server.state.failSettings = 1;
+        await postGate;
+        const m = server.state.models.find((x) => x.id === body.model);
+        m.loop.download_state = 'downloading';
+        m.loop.download_bytes_done = 50_000_000;
+        return { status: 202, contentType: 'application/json', body: JSON.stringify({ ok: true, started: true, state: 'downloading' }) };
+      };
+      const dlBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await dlBtn.waitFor();
+      await dlBtn.click();
+      // Switch to Chat tab while download start is in flight so startLoopDownload's refresh() exits early.
+      await page.click('#navChat');
+      await page.waitForFunction(() => document.getElementById('modelsPanel').hidden === true);
+      releasePost();
+      await settle(page, 120);
+      // Switch back to Models: show("models") runs synchronous pre-refresh renderAll() with stale "idle",
+      // and the first post-return /v1/settings fails with 500 — watch must NOT be pruned!
+      await page.click('#navModels');
+      await page.waitForFunction(() => document.getElementById('modelsPanel').hidden === false);
+      // 800ms loop poll recovers on the subsequent /v1/settings fetch and shows Downloading progress.
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'), null, { timeout: 5000 });
+
+      // Finish download and verify completion toast still fires.
+      Object.assign(server.state.models[2].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, installed_version: 'v41-000060', latest_version: 'v41-000060', update_available: false,
+      });
+      await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Loop adapter installed for Deep-C'), null, { timeout: 5000 });
+
+      // Part B (review-hunt-cw #483): Overlapping pre-POST refresh holding "failed" + post-POST 500 on Retry download
+      // must NOT prune the watch against the stale "failed" snapshot when the pre-POST refresh resumes.
+      delete server.state.hooks['/v1/models/loop/download'];
+      Object.assign(server.state.models[2].loop, {
+        baked_available: false, download_state: 'failed', download_bytes_done: 0, download_error: 'transient network error',
+      });
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      const retryBtn = page.locator('.grp[data-group="loop"] .loop-dl button:text-is("Retry download")');
+      await retryBtn.waitFor();
+
+      // Hold /v1/models/load-preview on a pre-POST refresh() so its /v1/settings (mine=N, state="failed") succeeds
+      // while Promise.all stays suspended until after Retry download POST + a failing 500 /v1/settings (mine=N+1).
+      let releasePreview;
+      let previewHeld = false;
+      const previewGate = new Promise((r) => { releasePreview = r; });
+      server.state.hooks['/v1/models/load-preview'] = async () => {
+        if (!previewHeld) {
+          previewHeld = true;
+          await previewGate;
+        }
+        return { status: 200, contentType: 'application/json', body: JSON.stringify({ data: [] }) };
+      };
+      const preRefresh = page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => true);
+      await settle(page, 80);
+
+      // Fail the first post-POST /v1/settings (mine=N+1 advances Store.applied while leaving A.settings at "failed").
+      server.state.failSettings = 1;
+      await retryBtn.click();
+      await settle(page, 120);
+      // Now let the pre-POST refresh() finish Promise.all and call renderAll({ settingsSeq: N }):
+      // settingsSeq <= w.afterSeq (and A.stores.settings.error is set), so watch must stay alive!
+      releasePreview();
+      await preRefresh;
+
+      // Subsequent 800ms loop poll succeeds and shows Downloading progress, then completes with toast.
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'), null, { timeout: 5000 });
+      Object.assign(server.state.models[2].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, installed_version: 'v41-000060', latest_version: 'v41-000060', update_available: false,
+      });
+      await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Loop adapter installed for Deep-C'), null, { timeout: 5000 });
+    });
+    await scenario('Hunt3-4: removeSaved clears stale badInput and refused state so Save bar and refusal error do not linger', { serverOpts: { limits: true }, path: '/models#Deep-C', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.models[2].keys = [...s.state.models[2].keys, 'loop', 'loop_cd_omega'];
+      s.state.models[2].loop = { supported: true, baked_available: true, active: false, depth: 3, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[2].settings.loop_cd_omega = keyState({ file: 0.5, source: 'file' });
+      s.state.models[2].settings.ssd_budget_gb = keyState({ file: 32, source: 'file' });
+      s.state.models[2].limits = {
+        ...s.state.models[2].limits,
+        loop_cd_omega: { unset: ['memory_budget_gb'], why: 'Memory budget disables LoopCD override in this test.' },
+        ssd_budget_gb: { unset: ['memory_budget_gb'], why: 'Memory budget controls SSD spilling automatically.' },
+      };
+    } }, async ({ page, server }) => {
+      const omegaIn = `${row('loop_cd_omega')} input`;
+      const omegaRemove = `${row('loop_cd_omega')} button:text-is("Remove saved value")`;
+      const ssdIn = `${row('ssd_budget_gb')} input`;
+      const ssdRemove = `${row('ssd_budget_gb')} button:text-is("Remove saved value")`;
+      const memIn = `${row('memory_budget_gb')} input`;
+      await page.waitForSelector(omegaIn);
+
+      // Case 1: Enter invalid number (real DOM validity.badInput = true on type="number") on loop_cd_omega,
+      // disable via memory_budget_gb, click Remove saved value, then clear memory_budget_gb.
+      await page.click(omegaIn);
+      await page.keyboard.press('Meta+a');
+      await page.keyboard.type('1e');
+      assert.equal(await page.$eval(omegaIn, (n) => n.validity.badInput), true, 'type="number" input entered browser badInput state');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), false, 'savebar opens for badInput loop_cd_omega');
+      await page.fill(memIn, '40');
+      await page.waitForSelector(omegaRemove);
+      await page.click(omegaRemove);
+      await page.waitForFunction((sel) => document.querySelector(sel)?.hidden === true, `${row('loop_cd_omega')} button`);
+      await page.fill(memIn, '');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'savebar must close cleanly after removeSaved clears badInput');
+      assert.equal(await page.textContent(`${row('loop_cd_omega')} .bad`), '', 'no stale validation error after removeSaved');
+      assert.equal(await page.inputValue(omegaIn), '', 'input cleared after removeSaved');
+
+      // Case 2: Trigger a 400 refusal (P.refused['ssd_budget_gb']), disable via memory_budget_gb,
+      // click Remove saved value, then clear memory_budget_gb.
+      server.state.hooks['/v1/settings'] = (body, method) => {
+        if (method === 'POST' && body?.set && body.set.ssd_budget_gb != null) {
+          return { status: 400, contentType: 'application/json', body: JSON.stringify({ error: { message: 'ssd_budget_gb exceeds disk capacity' } }) };
+        }
+        return null;
+      };
+      await page.fill(ssdIn, '64');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction((sel) => document.querySelector(sel)?.textContent.includes('exceeds disk capacity'), `${row('ssd_budget_gb')} .bad`);
+      await page.fill(memIn, '40');
+      await page.waitForSelector(ssdRemove);
+      await page.click(ssdRemove);
+      await page.waitForFunction((sel) => document.querySelector(sel)?.hidden === true, `${row('ssd_budget_gb')} button`);
+      await page.fill(memIn, '');
+      assert.equal(await page.textContent(`${row('ssd_budget_gb')} .bad`), '', 'stale refused error must not reappear after removeSaved');
+      assert.equal(await page.$eval(row('ssd_budget_gb'), (n) => n.classList.contains('dirty')), false, 'row must not stay dirty after removeSaved');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'savebar closes cleanly after removeSaved clears refused');
     });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');

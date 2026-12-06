@@ -176,6 +176,12 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   the composed chain). A 16-lane variant with f32 scores passes the bar but is slower at every width on MiMo; parked.
 - 3-bit is a BYTE TRIPLE (`sushi_qpack`). MoE PREFILL uses `_gather_sort`.
 - The grouped-expert NAX tile at verify widths is a measured LOSS (parked upstream).
+- **Dense BF16 MoE (`src/expert_bf16_kernels.zig`, `src/trunk_moe.zig`, `src/moe_stream_compute.zig`):**
+  - Resident BF16 decode/verify (`rows = 1..16`, `silu` SwiGLU, zero-copy transposed `[E, in, out]` banks with `strides[1] == 1`) runs `residentMoeFused` via `moeDecodeResidentBf16` (`self.expert_bf16_kernels`, `switch_*_s.ctx == null`):
+    - `rows * topk < 40` (`rows = 1..4` at `K=8`, `rows = 1..3` at `K=10`): 2-dispatch direct path (`sushi_expert_bf16_res_gateup_swiglu` + `sushi_expert_bf16_down_reduce_reg`, 32-lane `vec<bfloat, 4>` coalesced loads with scalar FP32 accumulators; `SSG` splits top-k experts across simdgroups at `rows <= 2` and runs zero-barrier `SSG = 1` at `rows >= 3`).
+    - `rows * topk >= 40` (`rows = 5..16` at `K=8`, `rows = 4..16` at `K=10`): 4-dispatch GPU worklist path (`sushi_expert_bf16_route_pack` sorts `M <= 512` `(expert, slot)` pairs into max-4-token uniform chunks -> `sushi_expert_bf16_res_gateup_grouped` -> `sushi_expert_bf16_res_down_grouped` -> `sushi_expert_bf16_weighted_sum`) to share loaded expert weights across duplicate expert hits without per-TG straggler loops.
+  - Streamed BF16 (`src/moe_stream_compute.zig`): `DOWN_KERNEL_MIN_ROWS = 1` engages `downReduceStreamed` (`sushi_expert_bf16_down_reduce_reg` on contiguous `[U, H, I]` slabs with native `.bfloat16`/`.float32` weights, removing the `mlx_astype` dispatch and `rows = 1` `gather_mm` fallback; host-validated slots compile with `EXPERTS = 0` so normal `layer.slabs[1]` and overflow `union_slabs[1]` share one Cooler PSO).
+  - All BF16 MoE kernels are precompiled in `src/tensor/metallib_shared.zig` using `fc_int` function constants (0 late Cooler pipelines across NAX and non-NAX).
 - EXL3 expert kernels: [engine-exl3-experts](engine-exl3-experts.md).
 
 ## Prefill kernels
@@ -275,9 +281,39 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
     `transientReserve`, `fp8Scratch`). Benchmarked on `shared.int8_producer_fusion` and `glm5.kda_post_fusion`.
 - Qwen4 HC + GDN prefill fusions take the chunk WIDTH as a scalar INPUT.
 - GDN prefill (S >= 64) takes one of three recurrences (`GdnRoute`): stock, blocked-seq, or oMLX's software-pipelined
-  kernel (mlx-serve #641; 8 lanes per value row, 12-token blocks prefetched), the route of qwen4_exp on NAX GPUs;
-  MiMo, GLM and non-NAX GPUs take the blocked kernel. Not bit-identical to it (dot order); prefill +3.8% at 32K
-  ([qwen4-perf](qwen4-perf.md#gdn-pipelined), 9b3369a6, Sushi-4bpw kv8 `--no-mtp`).
+  kernel (mlx-serve #641; 8 lanes per value row, 12-token blocks prefetched, pure Metal SIMD), the route of `qwen4_exp`
+  on both NAX and non-NAX GPUs; MiMo and GLM take the blocked kernel. Not bit-identical to it (dot order); prefill
+  +3.8% at 32K on NAX ([qwen4-perf](qwen4-perf.md#gdn-pipelined), 9b3369a6, Sushi-4bpw kv8 `--no-mtp`) and -70 to
+  -110 ms/4k on non-NAX. GDN decode/verify prework and norm-gate fusions (`gdnPreworkFused`, `gdnNormGateFused`) cover
+  all `batch * seq <= 16` widths (`S=1..16`), pure-SIMD `verifySharedHardware()` serves all Apple GPUs off-NAX while
+  preserving the dual-die Ultra (`class == .d`) `rows >= 2` guard, and `sushi_qsa_idx_q_norm_rope` fuses QSA indexer Q
+  `slice + RMSNorm + transpose + partial RoPE + YaRN mscale` into one pure-SIMD metallib kernel (`HD in {128, 256}`,
+  `RD in {32, 64, 128, 256}`, `RD <= HD`) serving both `qwen4_exp` (`idx_hd=128`) and `qwen4_moe` (`idx_hd=256`) on NAX
+  and non-NAX.
+- Off-NAX QSA fused block scoring (`src/qwen4/qwen4_qsa_select.zig`, `sushi_qsa_score_simd`, precompiled in
+  `src/qwen4/metallib.zig` with `.fc_int` params `ARM`, `NHVAL`, `KDIMVAL in {128, 256}`) replaces the 4-dispatch FP32
+  `qsaScoreSheetComposed` chain on non-NAX Apple Silicon (M1–M4 / `SUSHI_FORCE_GPU_FAMILY_FALLBACK=1`) while keeping
+  `sushi_qsa_score` untouched on NAX: `ARM == 0` (`S = 1..15` decode/verify) uses 4 simdgroups (1 SG/block, single
+  coalesced `uint2`/`uint4` BF16 `POOL` load into FP32 regs, 0 barriers); `ARM == 1` (`S >= 16` prefill) uses 8
+  simdgroups (`4×2` over `32×64`, 9.0 KiB bank-conflict-free transposed BF16 `ktile[64*72]`, bitwise BF16→FP32 unpack
+  into `simdgroup_float8x8` FP32 MMA, zero TG epilogue scratch). Because `qsaScoreFusedActiveFor` now returns `true`
+  off-NAX after startup probe (`qsaScoreFusedArm` pre-warms all 4 `(ARM, KDIMVAL)` PSOs before Cooler seals), the FP32
+  `score_bank` allocation drops to `0 B/tok` (`-192 MiB/slot` @ 128k for `HD=128`, `-384 MiB/slot` for `HD=256`).
+- Off-NAX QSA prefill gather (`src/qwen4/qwen4_qsa_gather.zig`, `q_len >= 4`, `gqa in 1..16`, `head_dim == 256`, `32 % ratio == 0`)
+  pairs `sushi_qsa_tile_union` (64-thread pivot-partitioned 4-way deduplicated merge of up to 4 queries' sorted block lists
+  plus per-query partial causal tails into deterministic `U_max`-bounded `unique_blocks`, 4-bit `row_mask`, and `tile_counts`)
+  with `sushi_attn_qsa256_tiled` (dense BF16) and `sushi_attn_qsa256_tiled_packed` (packed KV2/3/4/6/8 TG unpack):
+  `4q × gqa` rows per threadgroup (`NSG = ceil(4*gqa/8)`: 0% MMA row padding at `gqa = 8, 12, 16`), 16.9 KiB shared K/V TG tile,
+  `vec<T, 2>` Q fragments, 4-way unrolled `dd`-outer QK MMA (`static_assert(KT == 4)` with unbranched `kt_active == 0xFu` fast path),
+  and per-`kt` active-query skipping (`kt_active`), leaving the native NAX kernels untouched when `use_nax`.
+- Multi-row BF16 router/gate verify (`src/mtp_dense_rows.zig`, `src/mtp_qmv.zig`): `mtp_dense_router_rows` shares each
+  weight load across up to 4 activation rows using explicit scalar/`float4` register accumulators (bit-exact to 1-row MLX
+  `bm4_bn1` `gemv` for general `16 <= N < 4096`, `N % 16 == 0`, `K >= 128`, `K % 128 == 0`, `K < 16 * N`, covering both
+  `qwen4_exp` `2560×512` and `qwen4_moe` `2048×256`), `mtp_dense_gate_rows` generalizes `dot_product` to any `K <= 16384`
+  (`K % 8 == 0`), and `mtp_qmv.denseMatmul` leaves `rows == 1` on native `gemv`/`dot_product`.
+- Dilated depthwise conv1d (`src/tensor/stock.zig`, `src/tensor/metallib/stock_small_a.metal`): `dilatedDepthwiseConv1d`
+  (Qwen4 PLE conv1d) runs `depthwise_conv_1d_{float32,float16,bfloat16}` with an explicit dilation step `strides[3] = stride_t * dilation`
+  instead of `implicit_gemm_conv_2d_*`, preserving MLX output bytes while dropping the 3 dead steel conv kernels from `sushi.metallib`.
 
 ### DeepSeek-V4.1 fused gather-attention (`dsv41_attn_fused`)
 
@@ -346,6 +382,16 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
     and scalarize `members[j]` (`mj`) + `#pragma clang loop unroll(full)` in `groupEpilogue`, lifting M1 Max PSO
     `maxThreads` on `rg_pair_prepared_g2_pair1_2_2` from 576 to 768 (+50% active TGs/core), `g2_1` from 704 to 1024,
     and `down_g2_2` from 640 to 832 with bit-exact outputs.
+  - Dense trunk scalar SIMD (`!nax and !smat`, `src/exl3/policy.zig` `SIMD_SCALAR_TUNED`, `src/exl3/project_rows.zig`,
+    `src/tensor/metallib_exl3_dense.zig`): replaces the generic `tgrp=1/2, kph=4` fallback (`32/64` cols/TG, `BT=4/2`)
+    with row-invariant `tgrp=4, kph=2` (`128` cols/TG, `256` threads/TG, `BT=1`) across `rows=1..8` on Qwen4-MoE
+    (`2048->12288` folded `nsplit=1`, `4096->2048` `nsplit=8`, `2048->9216` `nsplit=4`, `2048->640` `nsplit=16`) and
+    Qwen4-exp (`2560->16384/13312/640`, `6144->2560`) trunk shapes, guarded `if (c0 != tk0)` in `ROWS_CHUNK_OPEN`, and
+    extended `countedKernelFits` + `sushi.metallib` filters (`+382 KB`, `0` late pipelines) for `tgrp=4, kph=2`. On M1
+    Max 32 GB (`Qwen4-35B-A3B-Sushi-STQ-4bpw`, `--ctx-size 4096 --no-mtp --no-vision --temp 0 --max-tokens 128`, 3x
+    interleaved vs `3b9c992d8`): decode lifted `51.47 -> 53.37 tok/s` (`+3.69%`, GPU busy `2511 -> 2415 ms`, `-0.75
+    ms/tok`; `SUSHI_ENGINE_KERNEL_PROF=all` 4 trunk shapes `4.924 -> 4.133 ms/tok`, `-16.1%`; `--mtp` `49.5 -> 54.4
+    tok/s`). NAX (`M5`) paths are untouched.
 - `hy4_absorb` wide-span FP32 `simdgroup_float8x8` kernels (`sushi_hy4_absorb_q_sg`, `v_sg`, `v_sg_gated`,
   `v_sg_prepared_into`; `src/hy4flash/hy4_absorb.zig`, landed on `75a20f8b`) replace the composed wide-span
   absorb GEMMs and separate gate + Hadamard-128 `W_o` prepare launches while keeping exact FP32 accumulation (an earlier

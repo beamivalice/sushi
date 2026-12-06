@@ -33,7 +33,7 @@ pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
 
 test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no other format, and the opt-out outranks it" {
     const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }};
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.trunk_quant = .{ .codebook = .spec1 };
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
@@ -327,7 +327,7 @@ const layer_weights = @import("../layer_weights.zig");
 const model = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
 
-/// Every weight a Flash-Next load holds: the trunk's, the final mixer's and the MTP head's.
+/// Every weight a Flash-Next load holds: the trunk's, the final mixer's, the MTP head's, and the loop adapter's.
 pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
     try xfm.appendWeights(vec);
     const q = &xfm.arch_state.qwen4;
@@ -345,6 +345,7 @@ pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
             _ = mlx.mlx_vector_array_append_value(vec, arr);
         };
     }
+    if (q.loop) |lp| lp.appendWeights(vec);
 }
 
 /// On a Cooler load, every weight the init built with an op moves from the engine's pool into owned slab(s)
@@ -712,4 +713,222 @@ test "qwen4 plan_exec: 32-row joined decode decouples MTP/verify-only fixed ring
         }
         try t.expectEqual(asks0, core.stats().closed_asks);
     }
+}
+
+test "qwen4_store: ensureQsaLayerFixed trims replaced pooled and score buffers on Cooler stream" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const mlx_pages = @import("../mlx_pages.zig");
+    const trunk_mod = @import("../trunk.zig");
+    const qwen4_store = @import("qwen4_store.zig");
+    const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
+    const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const wide = core.widePhase();
+    defer wide.end();
+
+    // Force composed score bank path (non-NAX geometry) so score_buf replacement is also exercised.
+    const fused_was = qwen4_qsa_select.qsa_score_fused_override;
+    qwen4_qsa_select.qsa_score_fused_override = false;
+    defer qwen4_qsa_select.qsa_score_fused_override = fused_was;
+
+    const cfg: ModelConfig = .{ .model_type = "qwen4_exp", .indexer_head_dim = 128, .indexer_n_heads = 4, .indexer_compress_ratio = 4, .indexer_budget = 2048 };
+    var entries: [3]trunk_mod.SSMCacheEntry = undefined;
+    for (&entries) |*e| {
+        e.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4 };
+    }
+    defer for (&entries) |*e| qwen4_qsa_state.ssmFreeQsaState(e);
+
+    // Seed restored pooled history across layers, then reserve to a larger reach.
+    for (&entries) |*e| {
+        var pooled = try mlx_pages.inPlaceBuffer(&.{ 1, 1024, 128 }, .bfloat16, s);
+        errdefer pooled.deinit();
+        try mlx.check(mlx.mlx_array_eval(pooled.array));
+        e.qsa_pooled = pooled.array;
+        pooled = .none;
+        var aux = try mlx_pages.ringBuffer(&.{ 1, 4, 128 }, .bfloat16, s);
+        errdefer aux.deinit();
+        try mlx.check(mlx.mlx_array_eval(aux.array));
+        e.aux_state = aux.array;
+        aux = .none;
+    }
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    qwen4_qsa_state.reserveQsaHistory(&entries, .{ .reserve = 16384, .end = 16384 });
+    for (&entries) |*e| {
+        try qwen4_store.ensureQsaLayerFixed(e, 1, 128, 4, 4, 16384, &cfg, false, s);
+    }
+    try t.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+
+    // Growing again replaces both `pooled_buf` and `score_buf` and must leave zero free buffers stranded.
+    qwen4_qsa_state.reserveQsaHistory(&entries, .{ .reserve = 32768, .end = 32768 });
+    for (&entries) |*e| {
+        try qwen4_store.ensureQsaLayerFixed(e, 1, 128, 4, 4, 32768, &cfg, false, s);
+    }
+    try t.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+}
+
+test "issue #483: qwen4_cooler ownBuiltWeights moves loop adapter weights into mapped slabs and residentExtra bills them" {
+    const t = std.testing;
+    const io = std.testing.io;
+    const a = t.allocator;
+    const core = @import("../tensor/core.zig");
+    const qwen4_loop = @import("qwen4_loop.zig");
+    const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
+    const arch_admission = @import("../arch/admission.zig");
+    const load_settings = @import("../model_load/settings.zig");
+    try mlx.requireGpu();
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.allocator = a;
+    xfm.s = s;
+    xfm.emb = .{};
+    xfm.head = .{};
+    xfm.moe_layers = null;
+    xfm.config.num_hidden_layers = 8;
+    xfm.config.full_attention_interval = 4;
+    xfm.config.hidden_size = 64;
+    xfm.config.hc_count = 4;
+    xfm.config.num_attention_heads = 4;
+    xfm.config.num_key_value_heads = 2;
+    xfm.config.head_dim = 16;
+    xfm.config.linear_num_key_heads = 2;
+    xfm.config.linear_num_value_heads = 4;
+    xfm.config.linear_key_head_dim = 16;
+    xfm.config.linear_value_head_dim = 16;
+    xfm.config.num_experts = 4;
+    xfm.config.shared_expert_intermediate_size = 32;
+    xfm.config.expert_layout = .exl3_k4;
+    xfm.config.expert_quant_codebook = .spec1;
+    @import("../cooler_side.zig").forTest(&xfm.config, true);
+
+    const geom: qwen4_loop.Geometry = .{
+        .layers = xfm.config.num_hidden_layers,
+        .full_attention_interval = xfm.config.full_attention_interval,
+        .hidden_size = xfm.config.hidden_size,
+        .hc_count = xfm.config.hc_count,
+        .num_attention_heads = xfm.config.num_attention_heads,
+        .num_key_value_heads = xfm.config.num_key_value_heads,
+        .head_dim = xfm.config.head_dim,
+        .linear_num_key_heads = xfm.config.linear_num_key_heads,
+        .linear_num_value_heads = xfm.config.linear_num_value_heads,
+        .linear_key_head_dim = xfm.config.linear_key_head_dim,
+        .linear_value_head_dim = xfm.config.linear_value_head_dim,
+        .num_experts = xfm.config.num_experts,
+        .shared_expert_intermediate_size = xfm.config.shared_expert_intermediate_size,
+    };
+    const adapter_dir = try qwen4_loop.writeMinimalTestAdapter(a, io, tmp.dir, "loop", geom, .{
+        .num_passes = 2,
+        .core_start = 2,
+        .core_end = 6,
+        .wdt = .float16,
+        .delta_rms_match = true,
+        .sushi_compat = true,
+    });
+    defer a.free(adapter_dir);
+    var root_buf: [512]u8 = undefined;
+    const model_dir = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    // Pre-load probe via `stampLoopAvailability` must stamp residentExtra before `loadForConfig`.
+    xfm.config.loop.spec = .{ .enabled = true, .depth = 2 };
+    load_settings.stampLoopAvailability(io, &xfm.config, model_dir);
+    try t.expect(!xfm.config.loop.active);
+    try t.expect(xfm.config.loop.planned_active);
+    const preload_extra = arch_admission.residentExtra(&xfm.config);
+    try t.expect(preload_extra > 0);
+
+    const rt = (try qwen4_loop_rt.loadForConfig(io, a, &xfm.config, model_dir, s)).?;
+    xfm.arch_state.qwen4.loop = rt;
+    defer {
+        xfm.arch_state.qwen4.deinit(a);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    // Before ownBuiltWeights, uploaded loop tensors sit in dynamic `.pool`.
+    try t.expect(core.of(rt.entry.a_flat_t).store.origin == .pool);
+
+    try ownBuiltWeights(&xfm);
+
+    // After ownBuiltWeights, every loop weight tensor must live in owned `.mapped` slabs and `residentExtra` must cover them.
+    try t.expect(core.of(rt.entry.a_flat_t).store.origin == .mapped);
+    try t.expect(core.of(rt.entry.b_per_hc).store.origin == .mapped);
+    try t.expect(core.of(rt.entry.norm_s_w).store.origin == .mapped);
+    try t.expect(core.of(rt.entry.norm_a_w).store.origin == .mapped);
+    try t.expect(core.of(rt.entry.gs_tanh[0]).store.origin == .mapped);
+    try t.expect(core.of(rt.entry.gm[0]).store.origin == .mapped);
+    try t.expect(arch_admission.residentExtra(&xfm.config) >= rt.resident_bytes);
+    try t.expectEqual(rt.resident_bytes, preload_extra);
+
+    // `--loop --loop-depth 1` must bill 0 resident bytes and skip GPU upload (`loadForConfig` returns null).
+    var cfg_d1 = xfm.config;
+    cfg_d1.loop = .{ .spec = .{ .enabled = true, .depth = 1 } };
+    load_settings.stampLoopAvailability(io, &cfg_d1, model_dir);
+    try t.expect(cfg_d1.loop.probed);
+    try t.expect(!cfg_d1.loop.planned_active);
+    try t.expect(!cfg_d1.loop.billedActive());
+    try t.expectEqual(@as(u64, 0), arch_admission.residentExtra(&cfg_d1));
+    const pool_before_d1 = mlx.engine.poolTotal();
+    const mapped_before_d1 = mlx.engine.stats().mapped_bytes;
+    const rt_d1 = try qwen4_loop_rt.loadForConfig(io, a, &cfg_d1, model_dir, s);
+    try t.expect(rt_d1 == null);
+    try t.expect(!cfg_d1.loop.active);
+    try t.expectEqual(@as(u32, 1), cfg_d1.loop.depth);
+    try t.expectEqual(@as(u64, 0), arch_admission.residentExtra(&cfg_d1));
+    try t.expectEqual(pool_before_d1, mlx.engine.poolTotal());
+    try t.expectEqual(mapped_before_d1, mlx.engine.stats().mapped_bytes);
+
+    // Re-probing a missing/corrupt adapter dir must clear stale pre-load probe fields.
+    var cfg_reprobe = xfm.config;
+    cfg_reprobe.loop = .{ .spec = .{ .enabled = true, .depth = 2 } };
+    load_settings.stampLoopAvailability(io, &cfg_reprobe, model_dir);
+    try t.expect(cfg_reprobe.loop.planned_active);
+    try t.expect(cfg_reprobe.loop.resident_bytes > 0);
+    try t.expect(cfg_reprobe.loop.digest != 0);
+    cfg_reprobe.loop.spec = .{ .enabled = true, .dir = "/nonexistent/corrupt/loop", .depth = 2 };
+    load_settings.stampLoopAvailability(io, &cfg_reprobe, model_dir);
+    try t.expect(!cfg_reprobe.loop.planned_active);
+    try t.expect(!cfg_reprobe.loop.probed);
+    try t.expectEqual(@as(u64, 0), cfg_reprobe.loop.resident_bytes);
+    try t.expectEqual(@as(u64, 0), cfg_reprobe.loop.digest);
+    try t.expectEqual(@as(u32, 0), cfg_reprobe.loop.core_start);
+    try t.expectEqual(@as(u32, 0), cfg_reprobe.loop.core_end);
+
+    // Incompatible spec (--loopcd-omega != 0 with --loop-depth 1) must fail with LoopRefused BEFORE opening/hashing weights.
+    var cfg_bad_spec = xfm.config;
+    cfg_bad_spec.loop = .{ .spec = .{ .enabled = true, .dir = "/nonexistent/never/hashed", .depth = 1, .cd_omega = 0.25 } };
+    try t.expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_bad_spec, model_dir, s));
+
+    // Adapter whose core/coda exceeds model layers must fail with LoopRefused BEFORE hashing weights (even without weights file).
+    var bad_dir_tmp = t.tmpDir(.{});
+    defer bad_dir_tmp.cleanup();
+    const oob_manifest =
+        \\{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"0000000000000000000000000000000000000000000000000000000000000000","num_passes":3,"core_start":1,"core_end":99,"hc_count":1,"hidden_size":16,"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"mul_ref_rms","coda_lora_layers":0,"loop_cd_omega":0.0,"loop_cd_ref":"prev","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":1}
+    ;
+    try bad_dir_tmp.dir.writeFile(io, .{ .sub_path = "loop_adapter_mlx.json", .data = oob_manifest });
+    var oob_buf: [512]u8 = undefined;
+    const oob_dir = oob_buf[0..try bad_dir_tmp.dir.realPath(io, &oob_buf)];
+    var cfg_oob = xfm.config;
+    cfg_oob.loop = .{ .spec = .{ .enabled = true, .dir = oob_dir, .depth = 2 } };
+    try t.expectError(error.LoopRefused, qwen4_loop_rt.loadForConfig(io, a, &cfg_oob, model_dir, s));
 }

@@ -102,7 +102,7 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true }};
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
     cfg.dsv41 = .{ .dim = test_dim, .vision = vis };
 
     var w = try makeWeights(vis, test_dim);
@@ -207,7 +207,7 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
         .min_pixels = 256,
         .max_wh_ratio = 0,
     };
-    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true }};
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
     cfg.dsv41 = .{ .dim = test_dim, .vision = vis };
 
     var w = try makeWeights(vis, test_dim);
@@ -323,4 +323,41 @@ test "dsv41 media bill: Cooler returns Media + host input bytes while --ds41-mlx
     try testing.expect(request_media.pastPlanRefusal(&cfg, &images) == null);
     cfg.cooler.for_test = true;
     try testing.expect(request_media.pastPlanRefusal(&cfg, &images) != null);
+}
+
+test "dsv41 encode plan: huge max_image_tokens is rejected in parseVision and probeGrids without @intCast overflow" {
+    const a = testing.allocator;
+
+    // 1. parseVision refuses max_image_tokens / huge downsample_ratio without u64 overflow in maxPatches().
+    const needle = "\"max_image_tokens\": 1024";
+    const huge_json = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, needle, "\"max_image_tokens\": 4294967295");
+    defer a.free(huge_json);
+    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_json));
+
+    const ds_needle = "\"downsample_ratio\": 3";
+    const huge_ds_json = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, ds_needle, "\"downsample_ratio\": 2147483648");
+    defer a.free(huge_ds_json);
+    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(huge_ds_json));
+
+    const ds_max_tmp = try std.mem.replaceOwned(u8, a, cfg_mod.release_config, ds_needle, "\"downsample_ratio\": 4294967295");
+    defer a.free(ds_max_tmp);
+    const ds_max_json = try std.mem.replaceOwned(u8, a, ds_max_tmp, needle, "\"max_image_tokens\": 4");
+    defer a.free(ds_max_json);
+    try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(ds_max_json));
+
+    // 2. probeGrids refuses overflowing max_patches directly without panicking in ReleaseSafe or truncating in ReleaseFast.
+    const huge_vis: cfg_mod.Vision = .{
+        .layers = 2,
+        .hidden = 128,
+        .heads = 2,
+        .inter = 128,
+        .patch = 14,
+        .rope_theta = 10000,
+        .downsample = 3,
+        .max_tokens = std.math.maxInt(u32),
+        .min_pixels = 0,
+        .max_wh_ratio = 0,
+    };
+    try testing.expectError(error.InvalidPatchGrid, dsv41_encode_plan.probeGrids(a, huge_vis, test_dim, huge_vis.maxPatches()));
+    try testing.expectError(error.InvalidPatchGrid, dsv41_encode_plan.probeGrids(a, huge_vis, test_dim, @as(u64, std.math.maxInt(c_int)) + 1));
 }

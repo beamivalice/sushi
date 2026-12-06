@@ -523,6 +523,10 @@ pub const asks = struct {
     pub fn effort(f: *const Facts) bool {
         return f.reads("reasoning_effort");
     }
+    /// Qwen4's effort ladder: reads `reasoning_effort` with both 'xhigh' and 'off' (`xhigh | high | low | off`).
+    pub fn effortOffLadder(f: *const Facts) bool {
+        return f.reads("reasoning_effort") and f.hasLiteral("xhigh") and f.hasLiteral("off");
+    }
     /// Qwen3.8's effort ladder: the literal 'xhigh' among its accepted words.
     pub fn effortLadder(f: *const Facts) bool {
         return f.hasLiteral("xhigh");
@@ -662,15 +666,20 @@ fn specialTokenText(allocator: std.mem.Allocator, v: ?std.json.Value, key: []con
     return try allocator.dupe(u8, t);
 }
 
-/// The pack's `chat_template.jinja`, or null when it has none. Caller frees.
+/// The pack's `chat_template.jinja` (falling back to `tokenizer-compat/chat_template.jinja`
+/// for checkpoints such as Qwen4 that place their Jinja template in a compatibility subdir),
+/// or null when it has none. Caller frees.
 fn chatTemplateFile(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !?[]u8 {
-    const path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{model_dir});
-    defer allocator.free(path);
-    const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
-    defer f.close(io);
-    var buf: [4096]u8 = undefined;
-    var reader = f.reader(io, &buf);
-    return try reader.interface.allocRemaining(allocator, .limited(1 * 1024 * 1024));
+    for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |rel| {
+        const path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, rel });
+        defer allocator.free(path);
+        const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch continue;
+        defer f.close(io);
+        var buf: [4096]u8 = undefined;
+        var reader = f.reader(io, &buf);
+        return try reader.interface.allocRemaining(allocator, .limited(1 * 1024 * 1024));
+    }
+    return null;
 }
 
 /// `model_type` is the one the load parsed from config.json: it picks the arch's pinned template and its edits.
@@ -2049,6 +2058,14 @@ fn ladderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
     return "xhigh";
 }
 
+fn offLadderEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "off";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "minimal")) return "low";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max")) return "xhigh";
+    return "high";
+}
+
 /// `effort` is the client's raw `reasoning_effort` string (null when the
 /// request didn't send one). The scale, ladder and word dialects each map it into their template; any other
 /// template keeps a fixed vocabulary.
@@ -2068,6 +2085,9 @@ fn templateSettings(allocator: std.mem.Allocator, chat_config: *const ChatConfig
     else if (scale_style)
         // V4.1 renders a numeric budget for every thinking turn, on its own ladder.
         scaleEffort(scaleEffortFor(effort))
+    else if (asks.effortOffLadder(facts))
+        // Qwen4's vocabulary (`xhigh|high|low|off`): `enable_thinking=false` requires `off`, and default thinking is `high`.
+        .{ .word = offLadderEffortFor(effort, enable_thinking) }
     else if (asks.effortLadder(facts))
         // Qwen3.8's vocabulary, keyed on the literal 'xhigh': every 3.8 template raises on OpenAI's "high".
         .{ .word = ladderEffortFor(effort, enable_thinking) }

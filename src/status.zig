@@ -337,9 +337,13 @@ pub fn getCpuPct() u32 {
 // fetches only PerformanceStatistics instead of serializing the full IORegistry dictionary.
 var agx_state = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=ready, 3=unavailable
 var agx_entry = std.atomic.Value(u32).init(0);
+var agx_gpu_cores = std.atomic.Value(u32).init(0);
 var agx_key_perf = std.atomic.Value(?*const anyopaque).init(null);
 var agx_key_util = std.atomic.Value(?*const anyopaque).init(null);
 var agx_key_in_use = std.atomic.Value(?*const anyopaque).init(null);
+
+/// Test seam: forces `getGpuCoreCount()` to return a specific core count.
+pub var gpu_core_count_override: ?u32 = null;
 
 fn ensureAgx() u32 {
     if (comptime !is_macos) return 0;
@@ -380,6 +384,18 @@ fn ensureAgx() u32 {
                 agx_key_perf.store(k_perf, .release);
                 agx_key_util.store(k_util, .release);
                 agx_key_in_use.store(k_in_use, .release);
+                if (CFStringCreateWithCString(null, "gpu-core-count", utf8)) |k_cores| {
+                    defer CFRelease(k_cores);
+                    if (IORegistryEntryCreateCFProperty(entry, k_cores, null, 0)) |prop| {
+                        defer CFRelease(prop);
+                        if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+                            var cores_i64: i64 = 0;
+                            if (CFNumberGetValue(prop, 4, @ptrCast(&cores_i64)) != 0 and cores_i64 > 0 and cores_i64 <= 4096) {
+                                agx_gpu_cores.store(@intCast(cores_i64), .release);
+                            }
+                        }
+                    }
+                }
                 agx_entry.store(entry, .release);
                 agx_state.store(2, .release);
                 return entry;
@@ -422,6 +438,15 @@ pub fn getGpuInUseSystemMemBytes() u64 {
     return if (value > 0) @intCast(value) else 0;
 }
 
+/// Physical Apple Silicon GPU core count from `AGXAccelerator` (`gpu-core-count`), cached once on first
+/// query. Returns 0 when unavailable (e.g. non-macOS or unsupported driver).
+pub fn getGpuCoreCount() u32 {
+    if (gpu_core_count_override) |forced| return forced;
+    if (comptime !is_macos) return 0;
+    _ = ensureAgx();
+    return agx_gpu_cores.load(.acquire);
+}
+
 test "getAppMemFootprintMb returns a plausible nonzero footprint" {
     const fp = getAppMemFootprintMb();
     // The test process itself footprints several MB; a wrong flavor/offset
@@ -442,6 +467,14 @@ test "cached AGX property reads and total_mem_override remain valid across repea
     try std.testing.expectEqual(real_mem, getTotalMemBytes());
 
     if (comptime is_macos) {
+        const cores = getGpuCoreCount();
+        try std.testing.expect(cores <= 1024);
+        const prev_cores = gpu_core_count_override;
+        defer gpu_core_count_override = prev_cores;
+        gpu_core_count_override = 40;
+        try std.testing.expectEqual(@as(u32, 40), getGpuCoreCount());
+        gpu_core_count_override = null;
+        try std.testing.expectEqual(cores, getGpuCoreCount());
         for (0..4) |_| {
             try std.testing.expect(getGpuPct() <= 100);
             try std.testing.expect(getGpuInUseSystemMemBytes() <= real_mem);

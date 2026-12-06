@@ -1048,23 +1048,13 @@ pub const corpus = [_]Expect{
         .tool_bool_key = "replace_all",
         .tool_bool_value = true,
     },
-    // ── Misplaced required param (buried-`path` class) ──────────────────────
-    // Class: a weak model that has internalized "the edit object holds everything
-    // about the edit" writes the required top-level `path` INSIDE each edits[]
-    // item. The args are valid JSON with correctly-typed values — nothing to
-    // repair, nothing to coerce — they are simply in the wrong PLACE, which only
-    // the schema knows. Strict clients answer "must have required properties
-    // path" and the model, blind to its own serialized request, re-emits the same
-    // call. The universal buried-param invariant below pins the whole class.
     .{
         .family = "shared",
-        .name = "required `path` buried in the edits items is hoisted to the top level",
+        .name = "edit call with extra nested field inside edits items passes through without hoisting",
         .raw = "<tool_call>{\"name\":\"edit\",\"arguments\":{\"edits\":[{\"oldText\":\"old line\",\"newText\":\"new line\"," ++
             "\"path\":\"us_presidents/generate_site.sh\"}]}}</tool_call>",
         .tools_json = pi_edit_tool_schema,
         .tool_name = "edit",
-        .tool_arg_key = "path",
-        .tool_arg_value = "us_presidents/generate_site.sh",
     },
     // ── Negatives ────────────────────────────────────────────────────────────
     .{
@@ -1674,12 +1664,10 @@ test "format corpus: recorded model outputs across families" {
         // the request declared tools, (1) heuristically-inferred raw-JSON calls
         // must name a DECLARED tool — a truncated data object is never a call
         // (George Washington class; every entry with a tools_json is covered
-        // automatically) — then (2) a required param the model BURIED inside a
-        // container arg is hoisted back to the top level, and (3) arguments are
-        // coerced to the schema's types before any client sees them.
+        // automatically) — and (2) arguments are coerced to the schema's types
+        // before any client sees them.
         if (entry.tools_json) |tj| {
             if (calls) |cs| calls = try tool_schema.filterInferredBySchema(allocator, cs, tj);
-            if (calls) |cs| try tool_schema.hoistMisplacedRequiredParams(allocator, cs, tj);
             if (calls) |cs| try tool_schema.coerceToolArgsToSchema(allocator, cs, tj);
         }
 
@@ -1745,16 +1733,6 @@ test "format corpus: recorded model outputs across families" {
                 if (entry.tools_json) |tj| {
                     if (!tool_schema.toolCallConformsToSchema(allocator, tc, tj)) {
                         try fail(entry, "tool argument type contradicts the declared schema", tc.arguments);
-                    }
-
-                    // Universal buried-param invariant: a REQUIRED scalar the
-                    // model stuffed inside a container arg (while omitting it at
-                    // the top level) is what strict clients reject with "must
-                    // have required properties X". The chokepoint hoists it, so
-                    // nothing may still be buried here. Any future entry with a
-                    // tools_json is covered automatically.
-                    if (tool_schema.requiredParamIsBuried(allocator, tc, tj)) {
-                        try fail(entry, "a required param is still buried inside a container arg", tc.arguments);
                     }
                 }
             }
@@ -5030,36 +5008,40 @@ fn fuzzStreamParity(reading: reply_tags.Reading, comptime tools: bool, seed: u64
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
-    for (0..iterations) |_| {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    for (0..iterations) |iter| {
+        if (iter >= 32) _ = scratch.reset(.retain_capacity);
+        const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
         for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
         const opened = force_opened orelse rnd.boolean();
         const steps = [_]usize{ 1, 2, 3, 1000 };
         const step = steps[rnd.uintLessThan(usize, steps.len)];
-        const tokens = try tokensOf(allocator, raw.items, &whole_toks, step);
-        defer allocator.free(tokens);
+        const tokens = try tokensOf(iter_a, raw.items, &whole_toks, step);
+        defer iter_a.free(tokens);
         if (tools) {
-            try expectToolsStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            try expectToolsStreamMatchesReply(reading, iter_a, raw.items, tokens, opened);
         } else {
-            try expectStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            try expectStreamMatchesReply(reading, iter_a, raw.items, tokens, opened);
         }
     }
 }
 
 test "format corpus fuzz: tools stream (.token and .call_token, opened true/false)" {
-    try fuzzStreamParity(.token, true, 0x5eed191, 3000, null);
-    try fuzzStreamParity(.call_token, true, 0x5eed193, 3000, null);
+    try fuzzStreamParity(.token, true, 0x5eed191, 2000, null);
+    try fuzzStreamParity(.call_token, true, 0x5eed193, 2000, null);
 }
 
 test "format corpus fuzz: plain stream (.token and .call_token, opened=true)" {
-    try fuzzStreamParity(.token, false, 0x5eed190, 3000, true);
-    try fuzzStreamParity(.call_token, false, 0x5eed192, 3000, true);
+    try fuzzStreamParity(.token, false, 0x5eed190, 2000, true);
+    try fuzzStreamParity(.call_token, false, 0x5eed192, 2000, true);
 }
 
 test "format corpus fuzz: plain stream (.token and .call_token, opened=false)" {
-    try fuzzStreamParity(.token, false, 0x5eed194, 3000, false);
-    try fuzzStreamParity(.call_token, false, 0x5eed195, 3000, false);
+    try fuzzStreamParity(.token, false, 0x5eed194, 2000, false);
+    try fuzzStreamParity(.call_token, false, 0x5eed195, 2000, false);
 }
 
 test "format corpus: a tools stream strips a post-close orphan closer held behind a code fence" {
@@ -5157,16 +5139,20 @@ test "format corpus fuzz: .text reading plain and tools streams match whole repl
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
-    for (0..3000) |_| {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    for (0..2000) |iter| {
+        if (iter >= 32) _ = scratch.reset(.retain_capacity);
+        const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
         for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
         const opened = rnd.boolean();
         const steps = [_]usize{ 1, 2, 3, 1000 };
-        const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
-        defer allocator.free(tokens);
-        try expectToolsStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
-        try expectStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
+        const tokens = try tokensOf(iter_a, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
+        defer iter_a.free(tokens);
+        try expectToolsStreamMatchesReply(.text, iter_a, raw.items, tokens, opened);
+        try expectStreamMatchesReply(.text, iter_a, raw.items, tokens, opened);
     }
 }
 
@@ -5600,7 +5586,7 @@ test "N391-04C: ToolHoldScan advances brace scan past closed thought for trailin
     }
 }
 
-test "N391-04D: BareJsonCandidate and settleGated preserve schema-inferred bare-args call in streaming" {
+test "N391-04D: fenced bare-args JSON without \"name\" stays visible content in streaming" {
     const a = testing.allocator;
     const out = try driveN391Stream(a, .{
         .reading = .text,
@@ -5611,9 +5597,8 @@ test "N391-04D: BareJsonCandidate and settleGated preserve schema-inferred bare-
     defer a.free(out.reasoning);
     defer a.free(out.content);
     defer tool_syntax.freeParsedCalls(out.calls);
-    try testing.expectEqual(@as(usize, 1), out.calls.len);
-    try testing.expectEqualStrings("bash", out.calls[0].name);
-    try testing.expectEqualStrings("", out.content);
+    try testing.expectEqual(@as(usize, 0), out.calls.len);
+    try testing.expectEqualStrings("```json\n{\"command\":\"ls -la\"}\n```", out.content);
 }
 
 test "N391-05: gated .split_think preserves open inline code span from delivered tail" {

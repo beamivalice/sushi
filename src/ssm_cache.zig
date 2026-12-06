@@ -100,12 +100,17 @@ pub const AuxVTable = struct {
     zero_fixed: *const fn (*anyopaque) void,
     free_fixed: *const fn (*anyopaque) void,
     free_state: *const fn (*anyopaque) void,
+    free_spec_capture: ?*const fn (*anyopaque) void = null,
     entry_aux_bytes: *const fn (*const SSMCacheEntry) u64,
     key_rows: *const fn (*const anyopaque) c_int,
 };
 
 pub const AuxSlot = struct {
     raw: InlineSlot(192, 8, AuxVTable) = .{},
+
+    pub fn used(self: *const AuxSlot) bool {
+        return self.raw.vtable != null;
+    }
 
     pub fn keyRows(self: *const AuxSlot) c_int {
         const vt = self.raw.vtable orelse return 0;
@@ -130,6 +135,11 @@ pub const AuxSlot = struct {
     pub fn freeState(self: *AuxSlot) void {
         const vt = self.raw.vtable orelse return;
         vt.free_state(@ptrCast(&self.raw.storage));
+    }
+
+    pub fn freeSpecCapture(self: *AuxSlot) void {
+        const vt = self.raw.vtable orelse return;
+        if (vt.free_spec_capture) |f| f(@ptrCast(&self.raw.storage));
     }
 
     pub fn init(self: *AuxSlot, comptime T: type, vt: *const AuxVTable) *T {
@@ -476,6 +486,7 @@ pub fn ssmFreeSpecCapture(entry: *SSMCacheEntry) void {
         entry.spec_ple_input = .{ .ctx = null };
     }
     entry.spec_ple_len = 0;
+    entry.aux_ext.freeSpecCapture();
 }
 
 /// Clear Cooler fixed-buffer handles without releasing them (for non-owning struct copies).
@@ -601,7 +612,7 @@ pub fn ssmRollbackFromCaptureWith(entry: *SSMCacheEntry, accepted: u32, verify_l
         for (0..ctx_len) |i| entry.ple_prev[i] = entry.spec_ple_tokens[1 + accepted + i];
         entry.ple_prev_valid = true;
         patch_aux = true;
-    } else if ((entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null) and entry.conv_state.ctx == null) {
+    } else if ((entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null or entry.aux_ext.used()) and entry.conv_state.ctx == null) {
         if (hooks) |h| try h.rollback_aux(entry, accepted, verify_len, s);
     }
     const acc: c_int = @intCast(accepted);

@@ -97,8 +97,9 @@ pub const WideCliffOpts = struct {
 };
 
 /// Deduplicated wide prefill probe widths covering `{rows, span_lm, rows-1, extra}`, active INT8 NAX
-/// pre-thresholds (when `nax_avail`), and on non-NAX GPUs both sides of the `8 -> 9` EXL3 cliff.
-pub fn wideCliffWidths(opts: WideCliffOpts, out: *[7]usize) []usize {
+/// pre-thresholds (when `nax_avail`), and on non-NAX GPUs both sides of the `8 -> 9` EXL3 cliff
+/// plus the `ROWS_SMAT` 16-row ceiling (`bf16_nax_max`).
+pub fn wideCliffWidths(opts: WideCliffOpts, out: *[8]usize) []usize {
     if (opts.rows == 0) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, opts.rows, 1);
@@ -111,21 +112,27 @@ pub fn wideCliffWidths(opts: WideCliffOpts, out: *[7]usize) []usize {
         }
     } else {
         appendUnique(out, &len, @min(project_rows_max, opts.rows), 1);
-        if (opts.rows > project_rows_max) appendUnique(out, &len, @min(project_rows_max + 1, opts.rows), 1);
+        if (opts.rows > project_rows_max) {
+            appendUnique(out, &len, @min(project_rows_max + 1, opts.rows), 1);
+            appendUnique(out, &len, @min(bf16_nax_max, opts.rows), 1);
+        }
     }
     return out[0..len];
 }
 
 /// Deduplicated wide `skip_lm_head = false` span probe widths covering `{span_lm, extra}` and,
-/// on non-NAX GPUs, both sides of the `8 -> 9` EXL3 cliff.
-pub fn lmSpanCliffWidths(rows: usize, span_lm: usize, extra: usize, nax_avail: bool, out: *[4]usize) []usize {
+/// on non-NAX GPUs, both sides of the `8 -> 9` EXL3 cliff plus the `ROWS_SMAT` 16-row ceiling.
+pub fn lmSpanCliffWidths(rows: usize, span_lm: usize, extra: usize, nax_avail: bool, out: *[5]usize) []usize {
     if (rows == 0) return out[0..0];
     var len: usize = 0;
     appendUnique(out, &len, @min(span_lm, rows), 1);
     appendUnique(out, &len, @min(extra, rows), 1);
     if (!nax_avail) {
         appendUnique(out, &len, @min(project_rows_max, rows), 1);
-        if (rows > project_rows_max) appendUnique(out, &len, @min(project_rows_max + 1, rows), 1);
+        if (rows > project_rows_max) {
+            appendUnique(out, &len, @min(project_rows_max + 1, rows), 1);
+            appendUnique(out, &len, @min(bf16_nax_max, rows), 1);
+        }
     }
     return out[0..len];
 }
@@ -167,7 +174,7 @@ test "plan cliffs: narrowCliffWidths and verifyCliffWidths cover non-NAX 8->9 an
 
 test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidths cover NAX INT8 and non-NAX cliffs" {
     const t = std.testing;
-    var wbuf: [7]usize = undefined;
+    var wbuf: [8]usize = undefined;
     try t.expectEqualSlices(
         usize,
         &.{ 512, 17, 511, 31, 255, 128, 63 },
@@ -175,16 +182,16 @@ test "plan cliffs: wideCliffWidths, lmSpanCliffWidths, and draftBatchClampedWidt
     );
     try t.expectEqualSlices(
         usize,
-        &.{ 512, 17, 511, 31, 8, 9 },
+        &.{ 512, 17, 511, 31, 8, 9, 16 },
         wideCliffWidths(.{ .rows = 512, .span_lm = 17, .extra = 31, .nax_avail = false, .pre_thresholds = .{ 255, 128, 63 } }, &wbuf),
     );
     try t.expectEqualSlices(usize, &.{ 12, 11, 8, 9 }, wideCliffWidths(.{ .rows = 12, .span_lm = 12, .extra = 12, .nax_avail = false }, &wbuf));
     try t.expectEqualSlices(usize, &.{ 9, 8 }, wideCliffWidths(.{ .rows = 9, .span_lm = 9, .extra = 9, .nax_avail = false }, &wbuf));
     try t.expectEqualSlices(usize, &.{ 8, 7 }, wideCliffWidths(.{ .rows = 8, .span_lm = 8, .extra = 8, .nax_avail = false }, &wbuf));
 
-    var lbuf: [4]usize = undefined;
+    var lbuf: [5]usize = undefined;
     try t.expectEqualSlices(usize, &.{ 17, 31 }, lmSpanCliffWidths(512, 17, 31, true, &lbuf));
-    try t.expectEqualSlices(usize, &.{ 17, 31, 8, 9 }, lmSpanCliffWidths(512, 17, 31, false, &lbuf));
+    try t.expectEqualSlices(usize, &.{ 17, 31, 8, 9, 16 }, lmSpanCliffWidths(512, 17, 31, false, &lbuf));
     try t.expectEqualSlices(usize, &.{ 12, 8, 9 }, lmSpanCliffWidths(12, 12, 12, false, &lbuf));
     try t.expectEqualSlices(usize, &.{8}, lmSpanCliffWidths(8, 8, 8, false, &lbuf));
 

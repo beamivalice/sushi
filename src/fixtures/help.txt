@@ -26,15 +26,18 @@ Commands:
                       a newer release and restarts the chat.
   pull <model>        Download a Sushi pack from the Hugging Face org
                       beamster into ~/.sushi/models: a short name
-                      (qwen3.8-flash-next[:tag], mimo-v2.6-flash,
-                      glm-5.3-flash[:tag]) or beamster/<repo>. Warns
-                      when this Mac has less memory than the pack's
+                      (qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag],
+                      glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag],
+                      hy4-flash[:tag]) or beamster/<repo>. Warns when
+                      this Mac has less memory than the pack's
                       documented tier, then pulls anyway.
   list                Show the Sushi packs with their size, whether they
                       are downloaded and whether this Mac meets their
                       memory tier (the recommended one marked), then
-                      the other models on disk. Offline: the local
-                      models only.
+                      the other models on disk (hiding test-fixture
+                      folders unless --include-fixtures is given).
+                      Offline: the local models only.
+                      `sushi list --help` for options
   serve               Start the server over ~/.sushi/models
                       (every pulled model loads on demand by name)
   launch <agent>      Configure + launch a coding agent CLI against the
@@ -214,6 +217,10 @@ Options:
                       thinking rows.
   --loopcd-ref <r>    LoopCD-Hidden reference pass: first, or prev (the pass
                       before the last; default).
+  --loop-exit-cos <c> DeepSeek-V4.1 with --loop at depth >= 3: cosine threshold,
+                      0.95..1 in 0.001 steps (default 1, off). Skips pass 3 per
+                      decode step when passes 1 and 2 already agree (e.g. 0.999
+                      strictest, 0.98 balanced, 0.95 faster).
   --qwen-gdn <32|16>  Qwen only: bits of the GatedDeltaNet recurrent state
                       between tokens (default 32 = f32; the decay gate
                       is f32 either way). 16 (bf16) halves the state in
@@ -235,7 +242,7 @@ Options:
                         8, 6 or 4 — affine group quant; default 8 on
                           every model but DeepSeek-V4.1, which has no
                           KV cache and refuses the flag (GLM refuses
-                          4). 16 (or `off`)
+                          4). 16 (or `off` / 0)
                           keeps dense bf16 KV. It outranks a
                           model's model-settings.json `kv_quant`.
                           Per-request override via the `kv_quant`
@@ -303,16 +310,15 @@ Options:
                         is at least (1 - n) x the missed one's. 0..0.6;
                         0.3 is a mild setting. A sigmoid router (MiMo)
                         compares sigmoid probabilities.
-  --expert-cache-bias <n>
-                      LOSSY, DeepSeek-V4.1, Qwen3.8, Hy4-Flash and Step-5
-                        streamed packs only (default: 0 = off, exact routing). At
-                        decode widths the router scores an expert the layer's
-                        cache lacks n lower, so a cached expert within n of it
-                        wins the pick; the weights stay the unbiased scores. A
-                        bigger n is more lossy and, when streaming, faster.
-                        0..2, 0.2 suggested; each model reads n in its own
-                        router units, so a value does not carry from one to
-                        another. Ignored when --expert-pick-tolerance is set.
+  --expert-cache-bias <level|n>
+                      LOSSY, DeepSeek-V4.1, Qwen (3.8 and 35B-A3B),
+                        Hy4-Flash and Step-5 streamed packs only
+                        (default: off = exact routing).
+                        Accepts a calibrated preset (off, low, medium, high,
+                        max) or a raw router penalty (0..2). At decode widths
+                        the router scores an uncached expert lower so a cached
+                        near-tie wins; routing weights stay unbiased. Ignored
+                        when --expert-pick-tolerance is set.
   --memory-budget-gb <n[.d]>
                       Total RAM budget (GiB, up to 1 decimal digit, e.g. 46
                         or 45.5) for streaming routed experts from SSD
@@ -367,6 +373,11 @@ Options:
                         declared types (e.g. Python `False` -> JSON
                         `false`). Args then pass through as the model
                         emitted them (still valid JSON). Default: on.
+  --internal-key-file <path>       Mode control key (SUSHI_INTERNAL_KEY_FILE).
+  --cache-transfer-key-file <path> Cache transfer key (SUSHI_CACHE_TRANSFER_KEY_FILE).
+  --ablation-profiles-dir <path>   Profile directory (SUSHI_ABLATION_PROFILES_DIR).
+  --ablation-key-file <path>       Profile key (SUSHI_ABLATION_KEY_FILE).
+  --adaptive-tp       Prewarm resident DeepSeek STQ views for TP1, TP2 and TP4.
   --api-key <token>   Require this key on every request (OpenAI/
                         Anthropic/Gemini APIs + metrics; the chat page
                         is served open and asks for the key).
