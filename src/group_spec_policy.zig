@@ -4,6 +4,7 @@
 const std = @import("std");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const dflash_policy = @import("dflash_policy.zig");
+const mtp_lookup = @import("mtp_lookup.zig");
 
 /// Maximum concurrent joined decode rows supported by grouped speculation (`NAX_ROWS_MAX`).
 pub const max_rows: usize = 32;
@@ -783,6 +784,7 @@ pub const PendingTickObs = union(enum) {
     plain: struct {
         n: usize,
         round_draft_ms: ?f64,
+        lookup_plain: bool = false,
         epoch_moved: bool,
     },
     verify: struct {
@@ -794,6 +796,7 @@ pub const PendingTickObs = union(enum) {
         pre_ns: u64,
         total_tokens: u32,
         any_forced: bool,
+        lookup_only: bool = false,
         epoch_moved: bool,
     },
 };
@@ -814,9 +817,153 @@ pub fn identityCalibration() dflash_policy.Calibration {
     return .{ .identity_prior = true, .seen = @splat(30) };
 }
 
+/// Online empirical per-token acceptance tracker for grouped prompt-lookup copy drafts, using
+/// decayed censored trials (`min(accepted + 1, verified_drafts)`) completely isolated from
+/// DSpark's `calib` confidence curve.
+pub const CopyAcceptTracker = struct {
+    pub const prior_prob: f32 = 0.92;
+    pub const strong_bonus: f32 = 0.04;
+    pub const min_prob: f32 = 0.25;
+    pub const max_prob: f32 = 0.98;
+    const prior_weight: f32 = 8.0;
+    const decay: f32 = 0.90;
+
+    hits: f32 = prior_prob * prior_weight,
+    trials: f32 = prior_weight,
+
+    /// Calibrated per-token acceptance probability for a copied span (`strong` lifts `suffix >= STRONG_SUFFIX`).
+    pub fn probability(self: *const CopyAcceptTracker, strong: bool) f32 {
+        const base = if (self.trials > 0 and std.math.isFinite(self.hits) and std.math.isFinite(self.trials))
+            std.math.clamp(self.hits / self.trials, min_prob, max_prob)
+        else
+            prior_prob;
+        return if (strong) @min(max_prob, base + strong_bonus) else base;
+    }
+
+    /// Updates empirical copy acceptance from `verified_drafts` copy drafts of which `accepted` landed.
+    pub fn observe(self: *CopyAcceptTracker, verified_drafts: usize, accepted: u32) void {
+        if (verified_drafts == 0) return;
+        const acc = @min(@as(usize, accepted), verified_drafts);
+        const t = @min(acc + 1, verified_drafts);
+        self.hits = self.hits * decay + @as(f32, @floatFromInt(acc));
+        self.trials = self.trials * decay + @as(f32, @floatFromInt(t));
+    }
+};
+
+/// Result of a grouped prompt-lookup copy probe (`probeGroupCopy` or `probeGroupCopyExtend`).
+pub const GroupCopyResult = struct {
+    len: usize = 0,
+    strong: bool = false,
+};
+
+/// Bounds and policy inputs for probing a slot's `mtp_lookup.Index` before grouped stage drafting.
+pub const GroupCopyOpts = struct {
+    /// Widest verify row count allowed for a single copy slot on this load
+    /// (e.g., `min(ring_slack, exactVerifyRows, groupVerifyMax_if_planned, drafter_copy_rows)`).
+    verify_rows_cap: usize,
+    /// Remaining completion token budget (`max_tokens - completion_tokens`).
+    rem_tokens: usize,
+    /// Joined row capacity `cap` and active batch slot count `n`.
+    cap: usize,
+    n: usize,
+    /// DSpark stage block drafts (`stage_max_d`) for this slot.
+    stage_max_d: usize,
+    /// Minimum drafts required by slot policy (`min_rows -| 1`, >= 1).
+    min_d: usize,
+    /// Narrow copy draft threshold (`copy_narrow`, e.g. `route_spec_rows - 1`).
+    copy_narrow: usize,
+    /// Maximum drafts that fit in `out_drafts` (`drafter_rows.max_drafts`).
+    max_drafts_cap: usize,
+    /// True when the grouped cost gate is in `.plain` cooldown (no stage drafter running on this tick).
+    copy_only: bool = false,
+};
+
+/// Remaining DSpark draft-token budget across `n_dspark` stage-drafting slots when `copy_draft_lens.len`
+/// sibling slots in the same `n`-slot tick are already satisfied by free context copy inside `cap` total rows.
+/// Reduces identically to `groupDraftCap(cap, n, n_dspark)` when `copy_draft_lens.len == 0`.
+pub fn dsparkDraftCapWithCopy(cap: usize, n: usize, n_dspark: usize, copy_draft_lens: []const usize) usize {
+    const avail = cap -| n;
+    if (avail == 0 or n_dspark == 0) return 0;
+    if (copy_draft_lens.len == 0) return @min(cap, @max(n_dspark, avail));
+    const n_total = n_dspark + copy_draft_lens.len;
+    const fair_share = @max(@as(usize, 1), avail / n_total);
+    var copy_reserved: usize = 0;
+    for (copy_draft_lens) |cl| copy_reserved += @min(cl, fair_share);
+    return @min(cap, @max(n_dspark, avail -| copy_reserved));
+}
+
+/// Probes `idx` for a verified context-copy continuation after `t1` suitable for grouped speculation,
+/// writing copied draft tokens into `out_drafts` and honoring `CopyBackoff`, `copy_narrow`, and verify ceilings.
+pub fn probeGroupCopy(
+    idx: *const mtp_lookup.Index,
+    t1: u32,
+    backoff: *mtp_lookup.CopyBackoff,
+    opts: GroupCopyOpts,
+    out_drafts: []u32,
+) GroupCopyResult {
+    const copy_cap = @min(
+        @min(out_drafts.len, opts.max_drafts_cap),
+        @min(opts.rem_tokens -| 1, @min(opts.verify_rows_cap -| 1, opts.cap -| opts.n)),
+    );
+    if (copy_cap == 0) return .{};
+    const min_copy: usize = if (opts.copy_only)
+        @max(@min(copy_cap, 2), opts.min_d)
+    else
+        @max(@min(opts.stage_max_d, 3), opts.min_d);
+    if (min_copy == 0 or copy_cap < min_copy) return .{};
+
+    const match = idx.matchBest(t1, @intCast(copy_cap)) orelse return .{};
+    const available = idx.copyAvailable(t1, match, min_copy - 1);
+    if (available < min_copy) return .{};
+
+    const strong = match.suffix >= mtp_lookup.STRONG_SUFFIX;
+    const width_cap = if (strong) copy_cap else @min(copy_cap, opts.copy_narrow);
+    const n_copy = @min(available, backoff.width(width_cap, opts.copy_narrow));
+    const min_accept = @max(opts.min_d, @min(min_copy, 2));
+    if (n_copy < min_accept or !backoff.take()) return .{};
+
+    @memcpy(out_drafts[0..n_copy], match.draft[0..n_copy]);
+    return .{ .len = n_copy, .strong = strong };
+}
+
+/// Attempts to extend a stage-drafted block `tail_ids` (`[t1, drafts...]`) with free context-copied tokens
+/// when `verify_rows_cap` and `cap -| n` have headroom past `tail_ids.len`.
+pub fn probeGroupCopyExtend(
+    idx: *const mtp_lookup.Index,
+    tail_ids: []const u32,
+    block: usize,
+    verify_rows_cap: usize,
+    rem_tokens: usize,
+    cap: usize,
+    n: usize,
+    max_drafts_cap: usize,
+    out_extra: []u32,
+) GroupCopyResult {
+    const rows = tail_ids.len;
+    if (rows < mtp_lookup.NGRAM or out_extra.len == 0) return .{};
+    const max_total_rows = @min(
+        @min(max_drafts_cap + 1, rem_tokens),
+        @min(verify_rows_cap, (cap -| n) + 1),
+    );
+    if (max_total_rows <= rows) return .{};
+    const extra = @min(@min(max_total_rows - rows, rows - 1), out_extra.len);
+    if (extra == 0) return .{};
+
+    const match = idx.matchTail(tail_ids, @intCast(extra)) orelse return .{};
+    const min_suffix: u32 = if (rows - 1 >= block and rows > mtp_lookup.NGRAM)
+        @intCast(rows - 1)
+    else
+        @max(@as(u32, @intCast(rows - 1)), mtp_lookup.MIN_SUFFIX);
+    if (match.suffix < min_suffix or match.draft.len == 0) return .{};
+
+    @memcpy(out_extra[0..match.draft.len], match.draft);
+    return .{ .len = match.draft.len, .strong = match.suffix >= mtp_lookup.STRONG_SUFFIX };
+}
+
 /// Per-model grouped-speculation scheduler state: per-concurrency cost gates (carrying batch signature
-/// and `.plain` episode reprice state), online row-cost model, confidence calibration, round-robin draft
-/// tie-breaker, first-engagement log flags, and deferred post-sample tick observation.
+/// and `.plain` episode reprice state), online row-cost model, confidence calibration, empirical copy
+/// acceptance tracker, round-robin draft tie-breaker, first-engagement log flags, and deferred post-sample
+/// tick observation.
 pub const GroupSchedState = struct {
     /// Anti-starvation probe cadence when marginal-gain pruning collapses every slot to 1 row.
     /// Matches `EpisodeGate.window_rounds` so a transient `row_ms` spike is re-probed before a 2-strike `.plain` lockout.
@@ -828,6 +975,7 @@ pub const GroupSchedState = struct {
     gates: [max_rows + 1]spec_cost_gate.EpisodeGate = initGroupGates(),
     cost: GroupCost = .{},
     calib: dflash_policy.Calibration = identityCalibration(),
+    copy_accept: CopyAcceptTracker = .{},
     draft_rr: usize = 0,
     plain_gain_streak: u32 = 0,
     plain_gain_probed: bool = false,
@@ -843,6 +991,7 @@ pub const GroupSchedState = struct {
         self.gates = initGroupGates();
         self.cost = GroupCost.forLoad(policy, resident);
         self.calib = identityCalibration();
+        self.copy_accept = .{};
         self.draft_rr = 0;
         self.plain_gain_streak = 0;
         self.plain_gain_probed = false;
@@ -940,6 +1089,13 @@ pub const GroupSchedState = struct {
         if (was_plain and self.gates[n].mode != .plain) self.resetPlainGain();
     }
 
+    /// True when `gates[n]` is in `.plain` cooldown past its 3-tick `episode_reprice` window (`3 * n` plain tokens),
+    /// so free copy-only probing may run without disrupting `.probe` or `.plain` ticks 1..3 repricing.
+    pub fn copyOnlyAllowedDuringPlain(self: *const GroupSchedState, n: usize) bool {
+        if (n == 0 or n > max_rows) return false;
+        return self.gates[n].mode == .plain and self.gates[n].plain_tokens >= 3 *| @as(u32, @intCast(n));
+    }
+
     /// Feeds one verified grouped tick into `cost` and `gates[n]`. Skips both when `epoch_moved`, and guards
     /// `gates[n].observeRound` on `!any_forced`, `total_tokens > 0`, and finite non-negative timings with positive total
     /// so zero-token or non-finite rounds never corrupt the gate (`guard_sparse_verify` remains scoped to `cost.row_ms`).
@@ -954,6 +1110,25 @@ pub const GroupSchedState = struct {
         any_forced: bool,
         epoch_moved: bool,
     ) void {
+        self.observeVerifyWithLookup(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, false, epoch_moved);
+    }
+
+    /// Like `observeVerify`, with `lookup_only` distinguishing zero-draft context-copy ticks (`all_copy` or
+    /// `copy_only_gate`): updates `cost.row_ms` / `finish_ms` and advances gate clocks via `gates[n].observeLookup`
+    /// (so `.plain` cooldowns still count down to `.rounds` and `.rounds` `since_probe` advances) without distorting
+    /// DSpark's `EpisodeGate.ms` / `tokens` / `window` or `cost.draft_ms`.
+    pub fn observeVerifyWithLookup(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        epoch_moved: bool,
+    ) void {
         const was_probe = self.plain_gain_probed;
         self.plain_gain_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
@@ -963,8 +1138,14 @@ pub const GroupSchedState = struct {
         if (!was_probe) {
             self.plain_gain_streak = 0;
             self.plain_gain_probe_lost = false;
+        } else if (self.cost.row_ms < prev_row_ms - 1e-6) {
+            self.plain_gain_probe_lost = false;
         }
         if (!any_forced and total_tokens > 0) {
+            if (lookup_only) {
+                self.gates[n].observeLookup(total_tokens);
+                return;
+            }
             const round_ms = draft_ms + verify_only_ms + finish_overhead_ms;
             if (std.math.isFinite(draft_ms) and draft_ms >= 0 and
                 std.math.isFinite(verify_only_ms) and verify_only_ms >= 0 and
@@ -988,6 +1169,16 @@ pub const GroupSchedState = struct {
                 }
             }
         }
+    }
+
+    /// Feeds a post-draft plain fallback from a zero-draft copy tick (`all_copy` in `.rounds`) into `cost`
+    /// and advances gate clocks via `observeLookup`, preserving `plain_gain_streak` so tick-8
+    /// `maybeProbePlainGain` can fire and recover from a transient `row_ms` spike.
+    pub fn observePlainLookup(self: *GroupSchedState, n: usize, ms: f64, epoch_moved: bool) void {
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
+        self.cost.observePlain(n, ms);
+        self.gates[n].observeLookup(@intCast(n));
     }
 
     /// Feeds one plain joined tick into `cost` and `gates[n]`: counts `n` emitted tokens via `observePlainBatch`
@@ -1031,16 +1222,20 @@ pub const GroupSchedState = struct {
         switch (obs) {
             .plain => |p| {
                 if (tick_ns == 0) return;
+                const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
+                if (p.lookup_plain) {
+                    self.observePlainLookup(p.n, ms_total, p.epoch_moved);
+                    return;
+                }
                 if (p.round_draft_ms) |d| {
                     if (!std.math.isFinite(d) or d < 0) return;
                 }
-                const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
                 const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
                 self.observePlain(p.n, plain_only_ms, p.round_draft_ms, p.epoch_moved);
             },
             .verify => |v| {
                 const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
-                self.observeVerify(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.epoch_moved);
+                self.observeVerifyWithLookup(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
             },
         }
     }
@@ -2407,4 +2602,388 @@ test "group spec policy: GroupCost regime shift re-anchors last_wide_extra and l
     cost.observeVerify(4, 29, 435.0, 1.0, 5.0);
     try t.expect(cost.wide_row_ms > before_wide);
     try t.expect(cost.wide_row_ms < 16.0);
+}
+
+test "group spec policy: all-copy grouped tick skips GPU draft (draft_ms == 0), updates row_ms without poisoning cost.draft_ms or EpisodeGate" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // Build an index with a strong 34-token repeating span followed by 10 continuation tokens.
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var prefix: [44]u32 = undefined;
+    for (&prefix, 0..) |*v, i| v.* = @intCast(100 + i);
+    try idx.extend(&prefix, TestLines{});
+    // Append separator + matching 33-token prefix so t1 = prefix[33] yields suffix=34 >= STRONG_SUFFIX.
+    try idx.extend(&.{ 9999, 9998 }, TestLines{});
+    try idx.extend(prefix[0..33], TestLines{});
+    const t1 = prefix[33];
+
+    // 8 concurrent slots in cap=32, planned verify_rows_cap=6 (block=5): every slot hits copy.
+    var backoffs: [8]mtp_lookup.CopyBackoff = @splat(.{});
+    var drafts: [8][16]u32 = undefined;
+    var copy_lens: [8]usize = undefined;
+    var n_copy: usize = 0;
+    for (0..8) |i| {
+        const res = probeGroupCopy(&idx, t1, &backoffs[i], .{
+            .verify_rows_cap = 6,
+            .rem_tokens = 128,
+            .cap = 32,
+            .n = 8,
+            .stage_max_d = 5,
+            .min_d = 1,
+            .copy_narrow = 7,
+            .max_drafts_cap = 16,
+            .copy_only = false,
+        }, &drafts[i]);
+        try t.expectEqual(@as(usize, 5), res.len);
+        try t.expect(res.strong);
+        try t.expectEqualSlices(u32, prefix[34..39], drafts[i][0..5]);
+        copy_lens[n_copy] = res.len;
+        n_copy += 1;
+    }
+    try t.expectEqual(@as(usize, 8), n_copy);
+    // All 8 slots satisfied by copy -> n_dspark == 0 -> dsparkDraftCapWithCopy == 0 (draftBatch skipped, draft_ms = 0).
+    try t.expectEqual(@as(usize, 0), dsparkDraftCapWithCopy(32, 8, 0, copy_lens[0..n_copy]));
+
+    // Width allocation with strong copy probability gives all 8 slots 4 verify rows (total = 32).
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+    gs.cost.observePlain(8, 44.0);
+    gs.gates[8].serial_ms = 5.5;
+    const draft_ms_before = gs.cost.draft_ms;
+    const calib_seen_before = gs.calib.seen;
+
+    const p_strong = gs.copy_accept.probability(true);
+    try t.expectApproxEqAbs(@as(f32, 0.96), p_strong, 1e-5);
+    var p_buf: [8][5]f32 = @splat(@splat(p_strong));
+    var probs: [8][]const f32 = undefined;
+    for (0..8) |i| probs[i] = &p_buf[i];
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(6);
+    var out_rows: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs, &out_rows);
+    var sum_rows: usize = 0;
+    for (out_rows) |w| {
+        try t.expectEqual(@as(usize, 4), w);
+        sum_rows += w;
+    }
+    try t.expectEqual(@as(usize, 32), sum_rows);
+
+    // Observe all-copy verify tick with draft_ms = 0.0 and lookup_only = true:
+    // updates row_ms and finish_ms from real trunk verify and advances gate.since_probe via observeLookup,
+    // without poisoning draft_ms, EpisodeGate.ms/tokens/window, or calib.
+    gs.observeVerifyWithLookup(8, 32, 0.0, 44.0 + 24.0 * 3.5, 1.2, 30, false, true, false);
+    try t.expectEqual(@as(u32, 1), gs.cost.row_samples);
+    try t.expect(gs.cost.row_ms > 2.5);
+    try t.expectApproxEqAbs(@as(f64, 1.2), gs.cost.finish_ms, 1e-9);
+    try t.expectApproxEqAbs(draft_ms_before, gs.cost.draft_ms, 1e-12);
+    try t.expectEqual(@as(u32, 0), gs.gates[8].window);
+    try t.expectEqual(@as(f64, 0.0), gs.gates[8].ms);
+    try t.expectEqual(@as(u32, 30), gs.gates[8].since_probe);
+    try t.expectEqual(calib_seen_before, gs.calib.seen);
+
+    // CopyAcceptTracker updates smoothly on copy outcomes without touching gs.calib.
+    for (0..8) |_| gs.copy_accept.observe(3, 3);
+    try t.expect(gs.copy_accept.probability(false) > CopyAcceptTracker.prior_prob);
+    try t.expectEqual(calib_seen_before, gs.calib.seen);
+}
+
+test "group spec policy: mixed copy + DSpark shrinks DSpark draft cap, respects cap <= 32, and supports copy-extension" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // Mixed c=8, cap=32: 3 copy slots (5 drafts each) + 5 DSpark slots.
+    // Fair share across 8 slots is 24/8 = 3, so copy slots reserve 3*3 = 9 drafts, leaving 15 for DSpark (3 each).
+    try t.expectEqual(@as(usize, 15), dsparkDraftCapWithCopy(32, 8, 5, &.{ 5, 5, 5 }));
+    // When copy_draft_lens is empty, matches groupDraftCap identically.
+    try t.expectEqual(@as(usize, 24), dsparkDraftCapWithCopy(32, 8, 8, &.{}));
+    try t.expectEqual(@as(usize, 10), dsparkDraftCapWithCopy(16, 10, 10, &.{}));
+    // Mixed c=4, cap=32: 2 copy slots (5 drafts each) + 2 DSpark slots -> fair share = 7, copy reserves 10, DSpark gets 18.
+    try t.expectEqual(@as(usize, 18), dsparkDraftCapWithCopy(32, 4, 2, &.{ 5, 5 }));
+    // Tight cap=16, n=8, 4 copy + 4 DSpark -> floors at n_dspark = 4 so no DSpark slot gets width 0.
+    try t.expectEqual(@as(usize, 4), dsparkDraftCapWithCopy(16, 8, 4, &.{ 5, 5, 5, 5 }));
+
+    // Mixed verify allocation inside cap=32: 3 copy slots (p=0.96) + 5 DSpark slots (3 high @ 0.85, 2 low @ 0.30).
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+    gs.cost.observePlain(8, 50.0);
+    gs.cost.row_ms = 3.0;
+    const p_copy = [_]f32{ 0.96, 0.96, 0.96, 0.96, 0.96 };
+    const p_hi = [_]f32{ 0.85, 0.82, 0.80 };
+    const p_lo = [_]f32{ 0.30, 0.25, 0.20 };
+    const probs = [8][]const f32{ &p_copy, &p_copy, &p_copy, &p_hi, &p_hi, &p_hi, &p_lo, &p_lo };
+    const mins: [8]usize = @splat(1);
+    const maxs = [8]usize{ 6, 6, 6, 4, 4, 4, 4, 4 };
+    var out: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs, &out);
+    var total_rows: usize = 0;
+    for (out) |w| total_rows += w;
+    try t.expect(total_rows <= 32);
+    // Copy slots (q_5 = 0.96^5 = 0.815) get full 6 rows, high DSpark slots take 3 rows (q_3 = 0.558 < cutoff),
+    // and low DSpark slots prune to 1 row: 3*6 + 3*3 + 2*1 = 29 <= 32.
+    try t.expectEqual([8]usize{ 6, 6, 6, 3, 3, 3, 1, 1 }, out);
+
+    // Copy-extension (`probeGroupCopyExtend`):
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var span: [30]u32 = undefined;
+    for (&span, 0..) |*v, i| v.* = @intCast(500 + i);
+    try idx.extend(&span, TestLines{});
+    try idx.extend(&.{ 8888, 8887 }, TestLines{});
+    // Put 6 matching tokens into committed history before the DSpark block starts at span[6].
+    try idx.extend(span[0..6], TestLines{});
+
+    // 1. Planned load (verify_rows_cap=6): 3-draft DSpark block (4 rows = span[6..10]) agrees 10 tokens back (>= MIN_SUFFIX=8)
+    //    and extends by +2 free context tokens (span[10..12]) to reach verify_rows_cap = 6.
+    var ext_plan: [16]u32 = undefined;
+    const r_plan = probeGroupCopyExtend(&idx, span[6..10], 5, 6, 64, 32, 8, 16, &ext_plan);
+    try t.expectEqual(@as(usize, 2), r_plan.len);
+    try t.expectEqualSlices(u32, span[10..12], ext_plan[0..2]);
+
+    // 2. Unplanned load (verify_rows_cap=16, c=2, cap=32): full 5-draft DSpark block (6 rows = span[6..12]) extends past
+    //    block=5 by +5 free tokens (span[12..17]) up to 11 rows total.
+    var ext_unplan: [16]u32 = undefined;
+    const r_unplan = probeGroupCopyExtend(&idx, span[6..12], 5, 16, 64, 32, 2, 16, &ext_unplan);
+    try t.expectEqual(@as(usize, 5), r_unplan.len);
+    try t.expectEqualSlices(u32, span[12..17], ext_unplan[0..5]);
+
+    // 3. Respects remaining token budget (`rem_tokens = 8` -> at most 2 extra rows past 6).
+    const r_rem = probeGroupCopyExtend(&idx, span[6..12], 5, 16, 8, 32, 2, 16, &ext_unplan);
+    try t.expectEqual(@as(usize, 2), r_rem.len);
+    try t.expectEqualSlices(u32, span[12..14], ext_unplan[0..2]);
+}
+
+test "group spec policy: plain_gain does not starve high-confidence copy slots while bad copies decay and back off" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // High row_ms regime (e.g. streamed SSD jitter): plain_ms[4]=55, row_ms=9.5 -> cutoff q > (4/55)*9.5 = 0.691.
+    // Medium/low DSpark slots (p=0.55) get pruned to 1 row (plain_gain), while copy slots (p=0.92..0.96) keep speculating!
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.cost.row_ms = 9.5;
+    gs.cost.wide_row_ms = 9.5;
+
+    const p_copy_strong = gs.copy_accept.probability(true);
+    const p_copy_ord = gs.copy_accept.probability(false);
+    const copy_s = [_]f32{ p_copy_strong, p_copy_strong, p_copy_strong, p_copy_strong, p_copy_strong };
+    const copy_o = [_]f32{ p_copy_ord, p_copy_ord, p_copy_ord, p_copy_ord, p_copy_ord };
+    const dspark_med = [_]f32{ 0.55, 0.50, 0.45, 0.40, 0.35 };
+    const probs = [4][]const f32{ &copy_s, &copy_o, &dspark_med, &dspark_med };
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(6);
+    var out: [4]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 4, 32, &mins, &maxs, &probs, &out);
+    try t.expect(out[0] >= 4); // strong copy slot NOT starved by plain_gain
+    try t.expect(out[1] >= 3); // ordinary copy slot NOT starved by plain_gain
+    try t.expectEqual(@as(usize, 1), out[2]); // genuinely unprofitable DSpark slot still pruned
+    try t.expectEqual(@as(usize, 1), out[3]);
+
+    // Repeated bad copy misses decay CopyAcceptTracker toward min_prob AND trigger CopyBackoff skip.
+    var tracker: CopyAcceptTracker = .{};
+    for (0..30) |_| tracker.observe(5, 0);
+    try t.expect(tracker.probability(false) < 0.35);
+    try t.expect(tracker.probability(false) >= CopyAcceptTracker.min_prob);
+
+    // Non-finite / zero safety on CopyAcceptTracker.
+    var bad: CopyAcceptTracker = .{ .hits = std.math.nan(f32), .trials = 1.0 };
+    try t.expectEqual(CopyAcceptTracker.prior_prob, bad.probability(false));
+    bad.observe(0, 5); // no-op
+
+    // Backoff skip + copy_only during `.plain` cooldown + short/ambiguous match guards.
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var seq: [24]u32 = undefined;
+    for (&seq, 0..) |*v, i| v.* = @intCast(200 + i);
+    try idx.extend(&seq, TestLines{});
+    try idx.extend(&.{7777}, TestLines{});
+    // Match 18 tokens back (COPY_SUFFIX = 16), leaving 5 continuation tokens (seq[19..24]).
+    try idx.extend(seq[0..18], TestLines{});
+
+    var backoff: mtp_lookup.CopyBackoff = .{};
+    for (0..6) |_| backoff.observeStage(3, 9.0); // 3 ms/tok stage baseline
+    var buf: [16]u32 = undefined;
+    const hit = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expectEqual(@as(usize, 5), hit.len);
+    try t.expect(!hit.strong);
+
+    // Losing copy round triggers CopyBackoff (`owed = 1`): next probe skips without copying, then retries.
+    backoff.observeCopy(5, 0, 15.0, 7);
+    try t.expectEqual(@as(u32, 1), backoff.owed);
+    const skipped = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expectEqual(@as(usize, 0), skipped.len);
+    const retried = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expect(retried.len >= 2);
+
+    // Remaining budget of 3 tokens (2 drafts max): rejected when stage_max_d=5 (min_copy=3), accepted when copy_only=true (min_copy=2)!
+    const short_stage = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 3,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+        .copy_only = false,
+    }, &buf);
+    try t.expectEqual(@as(usize, 0), short_stage.len);
+    const short_copy_only = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 3,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+        .copy_only = true,
+    }, &buf);
+    try t.expectEqual(@as(usize, 2), short_copy_only.len);
+    try t.expectEqualSlices(u32, seq[19..21], buf[0..2]);
+}
+
+test "group spec policy: copy_only_gate respects 3-tick episode_reprice and advances .plain cooldown via observeLookup" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+
+    // Put gates[8] into `.plain` cooldown (`retrial = 64`).
+    gs.gates[8] = .{
+        .cfg = .{ .episode_reprice = true },
+        .mode = .plain,
+        .ms = 560.0,
+        .tokens = 80.0, // 7.0 ms/tok (loses to 5.0 ms/tok plain)
+        .serial_ms = 5.0,
+        .retrial = 64,
+        .reprobe_scale = 8,
+    };
+
+    // Ticks 1..3 of `.plain` (plain_tokens = 0, 8, 16 < 24 = 3 * 8): copyOnlyAllowedDuringPlain is FALSE
+    // so episode_reprice always runs 3 clean plain ticks first.
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 8
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 16 (captures reprice_first)
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 24 (completes reprice; still loses 7.0 > 5.0 * 1.05)
+    try t.expectEqual(@TypeOf(gs.gates[8].mode).plain, gs.gates[8].mode);
+    try t.expect(gs.copyOnlyAllowedDuringPlain(8));
+
+    // Continuous copy-only ticks during `.plain` advance `plain_tokens` via `observeLookup` without distorting
+    // `ms`/`tokens`, guaranteeing `.plain` exits cleanly to a `.rounds` trial instead of freezing forever.
+    const ms_before = gs.gates[8].ms;
+    const toks_before = gs.gates[8].tokens;
+    var exited = false;
+    for (0..10) |_| {
+        if (gs.gates[8].next() == .round) {
+            exited = true;
+            break;
+        }
+        gs.observeVerifyWithLookup(8, 12, 0.0, 52.0, 1.0, 12, false, true, false);
+    }
+    try t.expect(exited);
+    try t.expectEqual(@TypeOf(gs.gates[8].mode).rounds, gs.gates[8].mode);
+    try t.expect(gs.gates[8].trial);
+    try t.expectEqual(@as(f64, 0.0), gs.gates[8].ms); // reset for fresh trial
+    try t.expect(ms_before > 0 and toks_before > 0);
+
+    // Deferred PendingTickObs.verify preserves lookup_only through completePendingTick.
+    gs.pending_tick_obs = .{ .verify = .{
+        .n = 4,
+        .total_rows = 12,
+        .draft_ms = 0.0,
+        .verify_only_ms = 32.0,
+        .finish_overhead_ms = 1.0,
+        .pre_ns = 33_000_000,
+        .total_tokens = 11,
+        .any_forced = false,
+        .lookup_only = true,
+        .epoch_moved = false,
+    } };
+    gs.completePendingTick(34_000_000);
+    try t.expectEqual(@as(u32, 11), gs.gates[4].since_probe);
+    try t.expectEqual(@as(u32, 0), gs.gates[4].window);
+}
+
+test "group spec policy: pruned all-copy ticks preserve plain_gain_streak through tick-8 maybeProbePlainGain" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.gates[4].serial_ms = 55.0 / 4.0;
+    // Extreme transient row_ms spike so even copy probability 0.92 gets pruned (cutoff = (4/55)*15 = 1.09 > 0.92).
+    gs.cost.row_ms = 15.0;
+    gs.cost.wide_row_ms = 15.0;
+
+    const p92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
+    const probs: [4][]const f32 = @splat(&p92);
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(6);
+
+    var probed_tick: ?usize = null;
+    for (0..GroupSchedState.plain_gain_probe_interval) |tick| {
+        var out: [4]usize = @splat(1);
+        allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins, &maxs, &probs, &out);
+        for (out) |w| try t.expectEqual(@as(usize, 1), w);
+        if (gs.maybeProbePlainGain(4, 16, &maxs, &probs, &out)) {
+            probed_tick = tick;
+            var total_rows: usize = 0;
+            for (out) |w| total_rows += w;
+            try t.expect(total_rows >= 4 + GroupCost.minDenseExtraRows(4));
+            // Probe re-measures real 4.0 ms/row via observeVerifyWithLookup(lookup_only = true).
+            gs.observeVerifyWithLookup(4, total_rows, 0.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.0, @intCast(total_rows), false, true, false);
+            break;
+        }
+        // Deferred lookup_plain path preserves plain_gain_streak instead of resetting it to 0.
+        gs.pending_tick_obs = .{ .plain = .{ .n = 4, .round_draft_ms = null, .lookup_plain = true, .epoch_moved = false } };
+        gs.completePendingTick(55_000_000);
+        try t.expectEqual(@as(u32, @intCast(tick + 1)), gs.plain_gain_streak);
+    }
+    try t.expectEqual(@as(?usize, GroupSchedState.plain_gain_probe_interval - 1), probed_tick);
+    try t.expectEqual(@as(u32, 1), gs.cost.row_samples);
+    try t.expect(gs.cost.row_ms < 12.5); // real 4.0 ms/row probe pulled row_ms downward from 15.0 -> ~12.15 on sample 1
+    try t.expect(gs.gates[4].since_probe >= 4 * (GroupSchedState.plain_gain_probe_interval - 1));
+    try t.expectEqual(@as(u32, 0), gs.gates[4].window);
 }

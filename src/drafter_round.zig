@@ -475,9 +475,32 @@ pub fn Rounds(comptime A: type) type {
             return commitVerdict(self, allocator, ids, conf, verdict, draft_ns, verify_ns);
         }
 
+        /// Options for committing a grouped speculative verdict (`commitGroupedVerdict`).
+        pub const GroupCommitOpts = struct {
+            /// True when all verified drafts came from `mtp_lookup` context copy (no stage drafter forward).
+            is_copy: bool = false,
+            /// Total concurrent slots in the grouped tick (`>= 1`), used to amortize batch wall ms for `CopyBackoff`.
+            group_slots: usize = 1,
+        };
+
         /// Commits an already-evaluated `verdict` (after `A.finish` or a joined finish cut back the KV state) into `self`'s
         /// generator state, stats and adaptive policy, returning the tokens to publish.
         pub fn commitVerdict(self: *Generator, allocator: std.mem.Allocator, ids: []const u32, conf: []const f32, verdict: Verdict, draft_ns: u64, verify_ns: u64) !DrafterStepResult {
+            return commitGroupedVerdict(self, allocator, ids, conf, verdict, draft_ns, verify_ns, .{});
+        }
+
+        /// Commits a grouped speculative verdict, keeping copy-round telemetry (`copy_rounds`, `copy_drafted`,
+        /// `copy_accepted`) and `CopyBackoff` cleanly separated from stage-drafter confidence calibration.
+        pub fn commitGroupedVerdict(
+            self: *Generator,
+            allocator: std.mem.Allocator,
+            ids: []const u32,
+            conf: []const f32,
+            verdict: Verdict,
+            draft_ns: u64,
+            verify_ns: u64,
+            opts: GroupCommitOpts,
+        ) !DrafterStepResult {
             const diag = self.drafter_diag;
             const rows = ids.len;
             const t1 = ids[0];
@@ -495,6 +518,11 @@ pub fn Rounds(comptime A: type) type {
             st.rows_hist[rows] += 1;
             st.drafted += rows - 1;
             st.accepted += accepted;
+            if (opts.is_copy) {
+                st.copy_rounds += 1;
+                st.copy_drafted += rows - 1;
+                st.copy_accepted += accepted;
+            }
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
             const epoch_moved = self.epoch_moved;
@@ -505,12 +533,28 @@ pub fn Rounds(comptime A: type) type {
                         return @floatCast(@as(f64, @floatFromInt(ns)) / 1e6);
                     }
                 }.of;
-                if (!epoch_moved) {
-                    self.drafter_copy_backoff.observeStage(n_commit, ms(draft_ns) + ms(verify_ns));
+                const slot_share: f32 = @floatFromInt(@max(opts.group_slots, 1));
+                const slot_ms: f32 = (ms(draft_ns) + ms(verify_ns)) / slot_share;
+                if (opts.is_copy) {
+                    if (!epoch_moved and rows > 1) {
+                        self.drafter_copy_backoff.observeCopy(rows - 1, accepted, slot_ms, copy_narrow);
+                    }
+                } else {
+                    if (!epoch_moved) {
+                        self.drafter_copy_backoff.observeStage(n_commit, slot_ms);
+                    }
+                    if (conf.len > 0 and conf.len < rows -| 1) {
+                        // Copy-extended stage block: calibrate stage policy only on the stage-drafted prefix.
+                        const dspark_verified = conf.len;
+                        const dspark_accepted: u32 = @min(accepted, @as(u32, @intCast(dspark_verified)));
+                        self.drafter_policy.observeGroupedRound(conf[0..dspark_verified], @intCast(1 + dspark_verified), dspark_accepted);
+                    } else {
+                        self.drafter_policy.observeGroupedRound(conf, @intCast(rows), accepted);
+                    }
                 }
-                self.drafter_policy.observeGroupedRound(conf, @intCast(rows), accepted);
             }
-            if (diag != .off) log.info("  [drafter-round] grouped rows={d} accepted={d} draft_ms={d:.1} verify_ms={d:.1} t1={d} conf={any}\n", .{
+            if (diag != .off) log.info("  [drafter-round] grouped{s} rows={d} accepted={d} draft_ms={d:.1} verify_ms={d:.1} t1={d} conf={any}\n", .{
+                if (opts.is_copy) " copy" else "",
                 rows,
                 accepted,
                 @as(f64, @floatFromInt(draft_ns)) / 1e6,
@@ -1400,4 +1444,101 @@ test "drafter_round: non-exact fixed rows clamp draftMeasured to forced - 1 and 
         try testing.expect(A.verify_plain_calls > 0);
         try testing.expectEqual(@TypeOf(gen.drafter_policy.gate.mode).plain, gen.drafter_policy.gate.mode);
     }
+}
+
+test "drafter_round: commitGroupedVerdict accounts copy_rounds/drafted/accepted, amortizes CopyBackoff, and isolates stage calib" {
+    const StubA = struct {
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const max_verify_rows: u8 = 16;
+        pub const copy_narrow: usize = 7;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_ROWS";
+        pub fn copyArm(_: *Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn stageBlock(_: *Trunk) u32 {
+            return 5;
+        }
+        pub fn vocab(_: *Trunk) usize {
+            return 32;
+        }
+    };
+    const R = Rounds(StubA);
+
+    var gen: Generator = undefined;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.step = 0;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 64;
+    gen.done = false;
+    gen.finish_reason = "";
+    gen.next_token_id = 10;
+    gen.drafter_pending = false;
+    gen.drafter_diag = .off;
+    gen.drafter_stats = .{};
+    gen.drafter_copy_backoff = .{};
+    gen.drafter_policy = .{};
+    gen.epoch_moved = false;
+
+    const calib_seen_0 = gen.drafter_policy.calib.seen;
+    const calib_hit_0 = gen.drafter_policy.calib.hit;
+
+    // 1. Pure copy grouped round (4 rows = 3 drafts, 3 accepted, 8-slot batch, draft_ns = 0):
+    //    increments copy_rounds/copy_drafted/copy_accepted, updates CopyBackoff.observeCopy (whole=1),
+    //    and leaves drafter_policy.calib and low_stages untouched.
+    const copy_res = try R.commitGroupedVerdict(
+        &gen,
+        testing.allocator,
+        &.{ 10, 11, 12, 13 },
+        &.{},
+        .{ .accepted = 3, .pending = 14 },
+        0,
+        48_000_000,
+        .{ .is_copy = true, .group_slots = 8 },
+    );
+    defer testing.allocator.free(copy_res.tokens);
+    try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13 }, copy_res.tokens);
+    try testing.expectEqual(@as(u32, 14), gen.next_token_id);
+    try testing.expectEqual(@as(u64, 1), gen.drafter_stats.rounds);
+    try testing.expectEqual(@as(u64, 3), gen.drafter_stats.drafted);
+    try testing.expectEqual(@as(u64, 3), gen.drafter_stats.accepted);
+    try testing.expectEqual(@as(u64, 1), gen.drafter_stats.copy_rounds);
+    try testing.expectEqual(@as(u64, 3), gen.drafter_stats.copy_drafted);
+    try testing.expectEqual(@as(u64, 3), gen.drafter_stats.copy_accepted);
+    try testing.expectEqual(@as(u32, 1), gen.drafter_stats.rows_hist[4]);
+    try testing.expectEqual(@as(u64, 0), gen.drafter_stats.draft_ns);
+    try testing.expectEqual(@as(u8, 1), gen.drafter_copy_backoff.whole);
+    try testing.expectEqual(calib_seen_0, gen.drafter_policy.calib.seen);
+    try testing.expectEqual(calib_hit_0, gen.drafter_policy.calib.hit);
+    try testing.expectEqual(@as(u2, 0), gen.drafter_policy.low_stages);
+
+    // 2. Copy-extended stage round (6 rows = 3 DSpark drafts + 2 copy-extended drafts, 4 accepted):
+    //    does NOT increment copy_rounds, calibrates drafter_policy ONLY on the 3 DSpark drafts (3/3 accepted).
+    var ref_policy: drafter_rows.Policy = .{};
+    ref_policy.observeGroupedRound(&.{ 2.0, 2.0, 2.0 }, 4, 3);
+    const ext_res = try R.commitGroupedVerdict(
+        &gen,
+        testing.allocator,
+        &.{ 14, 15, 16, 17, 18, 19 },
+        &.{ 2.0, 2.0, 2.0 },
+        .{ .accepted = 4, .pending = 20 },
+        4_500_000,
+        56_000_000,
+        .{ .is_copy = false, .group_slots = 8 },
+    );
+    defer testing.allocator.free(ext_res.tokens);
+    try testing.expectEqualSlices(u32, &.{ 14, 15, 16, 17, 18 }, ext_res.tokens);
+    try testing.expectEqual(@as(u64, 2), gen.drafter_stats.rounds);
+    try testing.expectEqual(@as(u64, 8), gen.drafter_stats.drafted);
+    try testing.expectEqual(@as(u64, 7), gen.drafter_stats.accepted);
+    try testing.expectEqual(@as(u64, 1), gen.drafter_stats.copy_rounds);
+    try testing.expectEqual(@as(u64, 3), gen.drafter_stats.copy_drafted);
+    try testing.expectEqual(@as(u64, 3), gen.drafter_stats.copy_accepted);
+    try testing.expectEqual(ref_policy.calib.seen, gen.drafter_policy.calib.seen);
+    try testing.expectEqual(ref_policy.calib.hit, gen.drafter_policy.calib.hit);
 }
