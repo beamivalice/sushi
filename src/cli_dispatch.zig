@@ -37,36 +37,58 @@ pub fn printUsage(io: std.Io) void {
 /// (the macOS app spawns this and parses it — src/version.zig, Swift EngineVersions).
 /// MLX self-reports at runtime; mlx-c has no runtime API and rides build options.
 pub fn printVersion(io: std.Io, app_version: []const u8) void {
-    var mlx_ver = mlx.mlx_string_new();
-    defer _ = mlx.mlx_string_free(mlx_ver);
-    _ = mlx.mlx_version(&mlx_ver);
-    const info = version_mod.Info{
-        .app = app_version,
-        .git = version_mod.git_describe,
-        .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
-        .mlx_c = build_options.mlx_c_version,
-        .nax = trunk.naxStatus(),
-    };
     var ver_buf: [512]u8 = undefined;
     var ver_w = std.Io.File.stdout().writerStreaming(io, &ver_buf);
-    version_mod.writeReport(&ver_w.interface, info) catch {};
+    if (comptime mlx.enable_mlx) {
+        var mlx_ver = mlx.mlx_string_new();
+        defer _ = mlx.mlx_string_free(mlx_ver);
+        _ = mlx.mlx_version(&mlx_ver);
+        const info = version_mod.Info{
+            .app = app_version,
+            .git = version_mod.git_describe,
+            .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
+            .mlx_c = build_options.mlx_c_version,
+            .nax = trunk.naxStatus(),
+        };
+        version_mod.writeReport(&ver_w.interface, info) catch {};
+    } else {
+        const info = version_mod.Info{
+            .app = app_version,
+            .git = version_mod.git_describe,
+            .mlx = "none",
+            .mlx_c = "none",
+            .nax = trunk.naxStatus(),
+        };
+        version_mod.writeReport(&ver_w.interface, info) catch {};
+    }
     ver_w.interface.flush() catch {};
 }
 
 pub fn printGuestManifest(allocator: std.mem.Allocator, io: std.Io, app_version: []const u8) !void {
-    var mlx_ver = mlx.mlx_string_new();
-    defer _ = mlx.mlx_string_free(mlx_ver);
-    try mlx.check(mlx.mlx_version(&mlx_ver));
     var out_buf: [1024]u8 = undefined;
     var out_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
-    try version_mod.writeGuestManifest(&out_w.interface, allocator, .{
-        .version = app_version,
-        .commit = build_options.git_sha,
-        .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
-        .mlx_sha = build_options.mlx_sha,
-        .mlx_c_sha = build_options.mlx_c_version,
-        .min_macos = @import("builtin").os.version_range.semver.min,
-    });
+    if (comptime mlx.enable_mlx) {
+        var mlx_ver = mlx.mlx_string_new();
+        defer _ = mlx.mlx_string_free(mlx_ver);
+        try mlx.check(mlx.mlx_version(&mlx_ver));
+        try version_mod.writeGuestManifest(&out_w.interface, allocator, .{
+            .version = app_version,
+            .commit = build_options.git_sha,
+            .mlx = std.mem.span(mlx.mlx_string_data(mlx_ver)),
+            .mlx_sha = build_options.mlx_sha,
+            .mlx_c_sha = build_options.mlx_c_version,
+            .min_macos = @import("builtin").os.version_range.semver.min,
+        });
+    } else {
+        try version_mod.writeGuestManifest(&out_w.interface, allocator, .{
+            .version = app_version,
+            .commit = build_options.git_sha,
+            .mlx = "none",
+            .mlx_sha = "",
+            .mlx_c_sha = "none",
+            .min_macos = @import("builtin").os.version_range.semver.min,
+        });
+    }
     try out_w.interface.flush();
 }
 
@@ -78,6 +100,7 @@ pub fn commandUsesGpu(proc_args: std.process.Args) bool {
     while (it.next()) |a| {
         if (first and (std.mem.eql(u8, a, "pull") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "launch") or
             std.mem.eql(u8, a, "update") or std.mem.eql(u8, a, "repack") or std.mem.eql(u8, a, "memory-bill") or
+            (!mlx.enable_mlx and std.mem.eql(u8, a, "convert")) or
             arch_flags.commandSkipsGpu(a))) return false;
         first = false;
         if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--guest-manifest") or
@@ -269,6 +292,10 @@ pub fn dispatchSubcommand(
             },
         }
     } else if (std.mem.eql(u8, cmd, "convert")) {
+        if (comptime !mlx.enable_mlx) {
+            log.err("[sushi] convert requires MLX in this build (rebuild with -Dmlx=true)\n", .{});
+            std.process.exit(1);
+        }
         try encoder_cli.cmdConvert(allocator, io, initial_args[2..]);
         return .done;
     } else if (std.mem.eql(u8, cmd, "repack")) {

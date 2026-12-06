@@ -13,6 +13,7 @@ const pack = @import("pack.zig");
 const shard = @import("shard.zig");
 const trunk_from = @import("trunk_from.zig");
 
+const has_hy4flash = !@hasDecl(host, "has_hy4flash") or host.has_hy4flash;
 const hy4_config = host.hy4_config;
 const census = host.hy4_census;
 const has_step5 = !@hasDecl(host, "has_step5") or host.has_step5;
@@ -128,7 +129,7 @@ fn isStep5Vision(name: []const u8) bool {
 }
 
 const TowerKind = union(enum) {
-    hy4: hy4_config.Vision,
+    hy4: if (has_hy4flash) hy4_config.Vision else void,
     step5: if (has_step5) host.step5_config.VisionConfig else void,
 
     fn isVisionName(self: TowerKind, name: []const u8) bool {
@@ -140,21 +141,21 @@ const TowerKind = union(enum) {
 
     fn affineMatrix(self: TowerKind, name: []const u8) ?[2]u64 {
         return switch (self) {
-            .hy4 => |v| census.visionAffine(v, name),
+            .hy4 => |v| if (comptime has_hy4flash) census.visionAffine(v, name) else unreachable,
             .step5 => |v| if (comptime has_step5) host.step5_census.visionAffine(v, name) else unreachable,
         };
     }
 
     fn isKeptMatrix(self: TowerKind, name: []const u8) bool {
         return switch (self) {
-            .hy4 => |v| census.visionKept(v, name),
+            .hy4 => |v| if (comptime has_hy4flash) census.visionKept(v, name) else unreachable,
             .step5 => |v| if (comptime has_step5) host.step5_census.visionKept(v, name) else unreachable,
         };
     }
 
     fn keptInter(self: TowerKind) u32 {
         return switch (self) {
-            .hy4 => |v| v.inter,
+            .hy4 => |v| if (comptime has_hy4flash) v.inter else unreachable,
             .step5 => |v| if (comptime has_step5) v.mlp_inter else unreachable,
         };
     }
@@ -178,6 +179,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options) !Summary {
     var tower: TowerKind = undefined;
     var group: u32 = 0;
     if (arch == .hy_v4_flash) {
+        if (comptime !has_hy4flash) return error.ArchitectureNotConvertible;
         const text = config.object.get("text_config") orelse return error.SourceConfigInvalid;
         if (text != .object) return error.SourceConfigInvalid;
         const cfg = try hy4_config.parse(text.object, config.object);

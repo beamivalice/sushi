@@ -25,10 +25,13 @@ const source = @import("source.zig");
 const st = @import("safetensors.zig");
 const stages_mod = @import("stages.zig");
 
+const has_dsv41 = !@hasDecl(host, "has_dsv41") or host.has_dsv41;
 const dsv_cfg = host.dsv41_config;
 const dsv_model = host.dsv41_model;
-const dsv_loop = dsv_model.loop_mod;
-const dsv_lora = dsv_model.lora_mod;
+const dsv_loop = if (has_dsv41) dsv_model.loop_mod else struct {
+    pub const folded_default_rate_n: u32 = 80;
+};
+const dsv_lora = if (has_dsv41) dsv_model.lora_mod else struct {};
 const dsv_scope = host.dsv41_scope;
 const A = mlx.mlx_array;
 

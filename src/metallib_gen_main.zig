@@ -8,6 +8,12 @@
 const std = @import("std");
 const spec = @import("tensor/metallib_spec.zig");
 const catalog = @import("metallib_catalog.zig");
+const exl3_host = @import("metallib_exl3_host.zig");
+
+// pub: `sushi_exl3` reads `mlx`, `log`, and `io_util` through `mlx_host` (= this root module).
+pub const mlx = exl3_host.mlx;
+pub const log = exl3_host.log;
+pub const io_util = exl3_host.io_util;
 
 const Dtype = spec.Dtype;
 const OpsUnit = spec.OpsUnit;

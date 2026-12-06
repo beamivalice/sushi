@@ -25,7 +25,7 @@ pub fn activeBytes() usize {
     if (active_bytes_override) |bytes| return bytes;
     if (host_tier) return liveRead();
     var active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
+    if (comptime mlx.enable_mlx) _ = mlx.mlx_get_active_memory(&active);
     return active + engineInUse();
 }
 
@@ -49,7 +49,7 @@ pub fn cacheBytes() usize {
     if (cache_bytes_override) |bytes| return bytes;
     if (host_tier) return liveRead();
     var cache: usize = 0;
-    _ = mlx.mlx_get_cache_memory(&cache);
+    if (comptime mlx.enable_mlx) _ = mlx.mlx_get_cache_memory(&cache);
     return cache + mlx.engine.poolFree();
 }
 
@@ -59,13 +59,13 @@ pub fn cacheBytes() usize {
 pub fn peakBytes() usize {
     if (host_tier) return liveRead();
     var peak: usize = 0;
-    _ = mlx.mlx_get_peak_memory(&peak);
+    if (comptime mlx.enable_mlx) _ = mlx.mlx_get_peak_memory(&peak);
     return peak + mlx.engine.poolHeldPeak(.process) + mlx.engine.mappedTotal() + mlx.engine.arenaTotal();
 }
 
 pub fn resetPeak() void {
     if (host_tier) return liveRead();
-    _ = mlx.mlx_reset_peak_memory();
+    if (comptime mlx.enable_mlx) _ = mlx.mlx_reset_peak_memory();
     mlx.engine.resetPoolPeak(.process);
 }
 
@@ -100,9 +100,11 @@ pub fn metalAllocatedBytes() u64 {
 pub fn metalAllocated() struct { metal: u64, mlx: u64 } {
     if (host_tier) return liveRead();
     var active: usize = 0;
-    _ = mlx.mlx_get_active_memory(&active);
     var cache: usize = 0;
-    _ = mlx.mlx_get_cache_memory(&cache);
+    if (comptime mlx.enable_mlx) {
+        _ = mlx.mlx_get_active_memory(&active);
+        _ = mlx.mlx_get_cache_memory(&cache);
+    }
     return .{ .metal = @import("metal.zig").allocatedBytes(), .mlx = active + cache };
 }
 
@@ -134,7 +136,7 @@ pub fn getGpuWorkingSetLimit() u64 {
     const cached = working_set_at_start.load(.monotonic);
     if (cached > 0) return cached;
     if (host_tier) return liveRead();
-    const max_rec = mlx.maxRecommendedWorkingSet();
+    const max_rec = if (comptime mlx.enable_mlx) mlx.maxRecommendedWorkingSet() else @import("metal.zig").recommendedMaxWorkingSet();
     if (max_rec > 0) return @as(u64, max_rec);
     return bills_machine.getMetalBufferLimit();
 }
@@ -197,6 +199,9 @@ pub fn resolveMlxCadence() void {
     working_set_at_start.store(getGpuWorkingSetLimit(), .monotonic);
 }
 
+/// Tracks Cooler's active free-pool cap under `-Dmlx=false` (where MLX has no `mlx_set_cache_limit` prev value).
+var cooler_free_cap: u64 = std.math.maxInt(u64);
+
 /// Impure wrapper: apply the cap to the live MLX allocator. Called ONCE from
 /// `main()`, above every subcommand branch — not per serve path, because a
 /// hand-rolled per-path config is exactly how `runHeadlessServe` (the mode the
@@ -206,6 +211,21 @@ pub fn resolveMlxCadence() void {
 pub fn applyMlxCacheLimit() void {
     const cap = bills_machine.mlxCacheLimitBytes(metrics.getTotalMemBytes());
     if (cap == 0) return;
+    if (comptime !mlx.enable_mlx) {
+        if (cooler_free_cap < cap) {
+            mlx.engine.setFreeCap(cooler_free_cap);
+            return;
+        }
+        const prev = cooler_free_cap;
+        cooler_free_cap = cap;
+        mlx.engine.setFreeCap(cap);
+        if (prev == std.math.maxInt(u64)) {
+            log.info("[mem] Cooler buffer-pool cap {d} MB\n", .{cap >> 20});
+        } else {
+            log.info("[mem] Cooler buffer-pool cap {d} MB (was {d} MB)\n", .{ cap >> 20, prev >> 20 });
+        }
+        return;
+    }
     var prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev, @intCast(cap));
     if (prev < cap) {
@@ -222,6 +242,15 @@ pub fn applyMlxCacheLimit() void {
 /// True when it lowered them: the model's arch holds them from then (`arch_serve.poolCapped`), and its unload hook gives
 /// them back (`restoreMlxPool`), on a failed load as on an unload.
 pub fn capMlxPool(bytes: u64) bool {
+    if (comptime !mlx.enable_mlx) {
+        const prev = cooler_free_cap;
+        if (prev < bytes) return false;
+        cooler_free_cap = bytes;
+        mlx.engine.setFreeCap(bytes);
+        arch_serve.poolCapped(prev);
+        log.info("[mem] Cooler buffer-pool cap {d} MB from the ssd-budget ledger (was {d} MB)\n", .{ bytes >> 20, if (prev == std.math.maxInt(u64)) 0 else prev >> 20 });
+        return true;
+    }
     var prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev, @intCast(bytes));
     if (prev < bytes) {
@@ -237,6 +266,11 @@ pub fn capMlxPool(bytes: u64) bool {
 
 /// Gives MLX's buffer pool and the engine's free buffers the process-wide cap `bytes` back.
 pub fn restoreMlxPool(bytes: u64) void {
+    if (comptime !mlx.enable_mlx) {
+        cooler_free_cap = bytes;
+        mlx.engine.setFreeCap(bytes);
+        return;
+    }
     var prev: usize = 0;
     _ = mlx.mlx_set_cache_limit(&prev, @intCast(bytes));
     mlx.engine.setFreeCap(bytes);

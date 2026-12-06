@@ -914,7 +914,12 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
     }
     if (opts.subcommand == .vision_affine8) return convertVisionAffine(allocator, io, opts);
     if (opts.subcommand == .stq) return convertStq(allocator, io, opts);
-    if (opts.subcommand == .stq_fold_loop) return convertFoldLoop(allocator, io, opts);
+    if (opts.subcommand == .stq_fold_loop) {
+        if (comptime !@hasDecl(host, "has_dsv41") or host.has_dsv41) {
+            return convertFoldLoop(allocator, io, opts);
+        }
+        return error.ArchitectureNotConvertible;
+    }
     const cwd = std.Io.Dir.cwd();
     if (missingFile(io, cwd, opts)) |missing| {
         printOut("sushi convert: {s}: {s}\n", .{ missing.path, argMessage(missing.err) });
@@ -961,14 +966,24 @@ pub fn cmdConvert(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
         printOut("sushi convert: {s}\n", .{text});
         std.process.exit(1);
     }
-    if (arch == .hy_v4_flash) return convertHy4(allocator, io, opts, model_abs, if (plan) |*p| p else null);
+    if (arch == .hy_v4_flash) {
+        if (comptime !@hasDecl(host, "has_hy4flash") or host.has_hy4flash) {
+            return convertHy4(allocator, io, opts, model_abs, if (plan) |*p| p else null);
+        }
+        return error.ArchitectureNotConvertible;
+    }
     if (arch == .step5_vl) {
         if (comptime !@hasDecl(host, "has_step5") or host.has_step5) {
             return convertStep5(allocator, io, opts, model_abs, if (plan) |*p| p else null);
         }
         return error.ArchitectureNotConvertible;
     }
-    if (arch == .deepseek_v41) return convertDsv41(allocator, io, opts, model_abs, if (plan) |*p| p else null);
+    if (arch == .deepseek_v41) {
+        if (comptime !@hasDecl(host, "has_dsv41") or host.has_dsv41) {
+            return convertDsv41(allocator, io, opts, model_abs, if (plan) |*p| p else null);
+        }
+        return error.ArchitectureNotConvertible;
+    }
     if (opts.trunk == .stq) return convertStqTrunk(allocator, io, opts, model_abs, arch, trunk_abs);
 
     var windows: ?calib.Windows = null;

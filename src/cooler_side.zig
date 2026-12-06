@@ -4,6 +4,7 @@
 //! `cooler-side-query`). The answer is a pure function of the config, so a load's side is fixed for its life.
 const std = @import("std");
 const builtin = @import("builtin");
+const host_tier = @import("build_options").host_tier;
 const mlx = @import("mlx.zig");
 const model = @import("model.zig");
 const registry = @import("arch/registry.zig");
@@ -50,12 +51,18 @@ fn sideFor(comptime cooler: ?arch_config.Cooler, comptime M: type, config: *cons
     }
     if (M.coolerGap(config)) |why| return .{ .mlx_gap = why };
     // The tests written against MLX keep it; the engine's own tests name the engine.
-    if (comptime builtin.is_test) return if (config.cooler.for_test orelse false) .engine else .mlx_in_test;
+    // Under `-Dmlx=false` on non-host-tier (GPU/runtime) tests, default to `.engine` so Cooler-capable
+    // tests run natively without MLX; host-tier pure bill tests (`host_tier`) keep `.mlx_in_test` so
+    // both MLX-side and Cooler-side bill pin tests remain deterministic.
+    if (comptime builtin.is_test) {
+        if (config.cooler.for_test) |want| return if (want) .engine else .mlx_in_test;
+        return if (!mlx.enable_mlx and !host_tier) .engine else .mlx_in_test;
+    }
     return .engine;
 }
 
 /// Whether the load of `config` runs on the engine of our own. Every hook that differs by side asks here.
-pub fn onEngine(config: *const model.ModelConfig) bool {
+pub inline fn onEngine(config: *const model.ModelConfig) bool {
     return sideOf(config) == .engine;
 }
 
@@ -125,6 +132,6 @@ test "cooler side: an opt-out arch reads the asks, then its gap, then a test's s
     try std.testing.expectEqualStrings("no 4-bit packs", sideFor(opt, Gapped, &c).mlx_gap);
     c.quant_bits = 0;
     c.cooler.for_test = null;
-    try std.testing.expect(sideFor(opt, Gapped, &c) == .mlx_in_test);
+    try std.testing.expect(sideFor(opt, Gapped, &c) == if (mlx.enable_mlx or host_tier) .mlx_in_test else .engine);
     try std.testing.expect(sideFor(null, Gapped, &c) == .mlx_no_engine);
 }

@@ -6,6 +6,7 @@ const std = @import("std");
 const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const metal = @import("../metal.zig");
+const build_cfg = @import("build_cfg.zig");
 const core = @import("core.zig");
 const pool_class = @import("pool_class.zig");
 const storage = @import("storage.zig");
@@ -33,6 +34,14 @@ const gpa = std.heap.c_allocator;
 /// Read once: the engine exists in this process. Off, no call is ever routed here and no kernel is recorded. On from
 /// the first load that is the engine's (`enable`, `hold`), for the life of the process.
 pub var enabled: bool = false;
+
+pub inline fn on() bool {
+    return !build_cfg.enable_mlx or enabled;
+}
+
+pub inline fn makersOn() bool {
+    return !build_cfg.enable_mlx or active;
+}
 
 pub fn enable() void {
     enabled = true;
@@ -369,9 +378,9 @@ pub const Side = enum {
 /// Which side answers a call with these arguments. A stream decides: the engine's is the engine, MLX's is MLX
 /// (which takes a tensor of ours as an array over the same bytes). A call without a stream follows its handles.
 pub inline fn side(args: anytype) Side {
-    if (!enabled) return .mlx;
+    if (!on()) return .mlx;
     inline for (args) |arg| {
-        if (@TypeOf(arg) == S) return if (core.isStream(arg)) .engine else if (active) .leak else .mlx;
+        if (@TypeOf(arg) == S) return if (core.isStream(arg)) .engine else if (makersOn()) .leak else .mlx;
     }
     inline for (args) |arg| {
         switch (@TypeOf(arg)) {
@@ -515,6 +524,7 @@ fn op2(comptime what: []const u8, res: *A, a: A, b: A, f: anytype, extra: anytyp
 // ── Arrays ──
 
 pub fn mlx_array_free(a: A) c_int {
+    if (a.ctx == null) return 0;
     if (core.isOurs(a)) {
         core.release(core.of(a));
         return 0;
@@ -527,6 +537,10 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
         if (core.isOurs(dst.*)) {
             core.release(core.of(dst.*));
             dst.ctx = null;
+        }
+        if (comptime !build_cfg.enable_mlx) {
+            if (src.ctx == null) return 0;
+            return fail("array_set", error.TensorNull);
         }
         return mlx.raw.mlx_array_set(dst, src);
     }
@@ -860,10 +874,10 @@ pub const settleMlxAliases = core.settleMlxAliases;
 pub const nowNs = core.nowNs;
 
 /// A model's load has run every forward a request can (true), or a load begins (false).
-pub fn seal(on: bool) void {
-    core.sealed = on;
+pub fn seal(v: bool) void {
+    core.sealed = v;
     // A request's GPU time starts after the load's own forwards.
-    if (on) _ = core.gpuTimeTaken();
+    if (v) _ = core.gpuTimeTaken();
 }
 
 pub const gpuTimeTaken = core.gpuTimeTaken;

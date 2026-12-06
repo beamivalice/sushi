@@ -389,12 +389,14 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         });
     }
 
-    var metal_available: bool = false;
-    try mlx.check(mlx.mlx_metal_is_available(&metal_available));
-    if (metal_available) {
-        const gpu = mlx.mlx_device_new_type(.gpu, 0);
-        defer _ = mlx.mlx_device_free(gpu);
-        try mlx.check(mlx.mlx_set_default_device(gpu));
+    if (comptime mlx.enable_mlx) {
+        var metal_available: bool = false;
+        try mlx.check(mlx.mlx_metal_is_available(&metal_available));
+        if (metal_available) {
+            const gpu = mlx.mlx_device_new_type(.gpu, 0);
+            defer _ = mlx.mlx_device_free(gpu);
+            try mlx.check(mlx.mlx_set_default_device(gpu));
+        }
     }
 
     self.tok = try tokenizer_mod.loadTokenizer(io, allocator, opts.model_dir);
