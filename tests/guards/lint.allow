@@ -90,11 +90,13 @@ unchecked-mlx-eval src/trunk_ops.zig:specWarmEvalFree infallible warmup helper t
 unchecked-mlx-eval src/mlx.zig:gpuTouch best-effort GPU wake helper under dropLatchedErrorUnless
 unchecked-mlx-eval src/mlx.zig:printArray void debug-logging helper
 unchecked-mlx-eval src/model_load/warmup.zig:decodeFwdUbench optional load-time decode forward microbenchmark (SUSHI_DECODE_FWD_UBENCH)
+shared-arch-seam src/main.zig:has_dsv41 encoder converter arch-presence flag for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:dsv41_model encoder converter re-export for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:dsv41_config encoder converter re-export for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:dsv41_source encoder converter re-export for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:dsv41_scope encoder converter re-export for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:dsv41_kld_capture encoder converter re-export for legacy 1.x sushi convert
+shared-arch-seam src/main.zig:has_hy4flash encoder converter arch-presence flag for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:hy4_config encoder converter re-export for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:hy4_census encoder converter re-export for legacy 1.x sushi convert
 shared-arch-seam src/main.zig:has_step5 encoder converter arch-presence flag for legacy 1.x sushi convert

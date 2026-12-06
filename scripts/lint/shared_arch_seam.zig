@@ -35,6 +35,7 @@ const shared_subdirs = [_][]const u8{
     "expert_stream",
     "fixtures",
     "kernels",
+    "mlx",
     "model_load",
     "scheduler",
     "sushibar",

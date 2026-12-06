@@ -378,11 +378,15 @@ pub fn prepareServeEnv(
 /// Prints version/launch args, initializes Metal GPU default device and RNG seed, and settles
 /// the MLX allocator and SSD disk-writer permit before loading weights or entering headless serve.
 pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_version: []const u8) !void {
-    // Print MLX version
-    var ver = mlx.mlx_string_new();
-    defer _ = mlx.mlx_string_free(ver);
-    try mlx.check(mlx.mlx_version(&ver));
-    log.info("sushi {s} (MLX {s})\n", .{ app_version, mlx.mlx_string_data(ver) });
+    // Print MLX version (or native Cooler banner under -Dmlx=false)
+    if (comptime mlx.enable_mlx) {
+        var ver = mlx.mlx_string_new();
+        defer _ = mlx.mlx_string_free(ver);
+        try mlx.check(mlx.mlx_version(&ver));
+        log.info("sushi {s} (MLX {s})\n", .{ app_version, mlx.mlx_string_data(ver) });
+    } else {
+        log.info("sushi {s} (Cooler native, no MLX)\n", .{app_version});
+    }
 
     // Echo the resolved arguments — makes drafter/target mismatches obvious
     // from the log without having to scroll through the whole launch line in
@@ -410,22 +414,27 @@ pub fn initMetalAndLogBoot(io: std.Io, launch: *const cli_flags.LaunchArgs, app_
     }
 
     // Set GPU as default
-    var metal_avail: bool = false;
-    try mlx.check(mlx.mlx_metal_is_available(&metal_avail));
+    const metal_avail: bool = if (comptime mlx.enable_mlx) blk: {
+        var avail: bool = false;
+        try mlx.check(mlx.mlx_metal_is_available(&avail));
+        break :blk avail;
+    } else @import("metal.zig").isAvailable();
     log.info("Metal GPU: {}\n", .{metal_avail});
 
-    if (metal_avail) {
-        const gpu_dev = mlx.mlx_device_new_type(.gpu, 0);
-        defer _ = mlx.mlx_device_free(gpu_dev);
-        try mlx.check(mlx.mlx_set_default_device(gpu_dev));
-    }
+    if (comptime mlx.enable_mlx) {
+        if (metal_avail) {
+            const gpu_dev = mlx.mlx_device_new_type(.gpu, 0);
+            defer _ = mlx.mlx_device_free(gpu_dev);
+            try mlx.check(mlx.mlx_set_default_device(gpu_dev));
+        }
 
-    // Seed MLX RNG with current wall-clock time for non-deterministic sampling
-    _ = mlx.mlx_random_seed(@intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
-    // The process's MLX setup ends here: MLX's allocator is read, so a load that is the engine's finds it known and
-    // asks MLX nothing (the device was asked above every command, `settleDeviceReads`).
-    if (metal_avail) {
-        mlx.noteAllocator();
+        // Seed MLX RNG with current wall-clock time for non-deterministic sampling
+        _ = mlx.mlx_random_seed(@intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()));
+        // The process's MLX setup ends here: MLX's allocator is read, so a load that is the engine's finds it known and
+        // asks MLX nothing (the device was asked above every command, `settleDeviceReads`).
+        if (metal_avail) {
+            mlx.noteAllocator();
+        }
     }
     server_state.disk_writer_permit_bytes = @import("kv_disk_writer.zig").permitForRam(@import("status.zig").getTotalMemBytes());
 }

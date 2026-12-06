@@ -843,6 +843,8 @@ fn exePath(buf: []u8) ?[:0]const u8 {
 fn mixMlxArtifacts(h: *std.hash.Fnv1a_64) void {
     var sushi_buf: [std.fs.max_path_bytes]u8 = undefined;
     if (metallib_path.forThisProcess(&sushi_buf)) |p| mixFileStamp(h, p) else |_| {}
+    const bo = @import("build_options");
+    if (comptime @hasDecl(bo, "enable_mlx") and !bo.enable_mlx) return;
     var dylib_buf: [4096]u8 = undefined;
     const dylib = mlxDylibPath(&dylib_buf) orelse return;
     mixFileStamp(h, dylib);

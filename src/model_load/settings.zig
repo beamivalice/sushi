@@ -665,6 +665,7 @@ test "an explicit --ctx-size above the window is refused by name, under the yarn
 }
 
 test "a prefill chunk min the arch cannot run is a refusal the next load retries when the file names it, fixed when the flag does" {
+    try test_note.needArchs(&.{"mimo2"});
     const saved = settings_resolve.launch;
     defer settings_resolve.launch = saved;
     var cfg = @import("../bills_fixtures_test.zig").mimoV2BillConfig();

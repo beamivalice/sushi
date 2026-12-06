@@ -15,12 +15,12 @@ const opts = @import("build_options");
 // `arch_tests.zig` is imported directly by each arch's `src/tests_<arch>.zig` and `src/tests_host.zig` (never here)
 // so Zig's AstGen import scanner does not pull every arch's test files into unrelated domain binaries or `sushi`.
 const archs = struct {
-    pub const glm5 = struct { const name = "glm5"; const guest = true; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"glm5_next"}; const gate_rank = 2; const mod = @import("../glm5/arch.zig"); const chat = @import("../glm5/glm5_chat.zig"); }; // arch:glm5
-    pub const dsv41 = struct { const name = "dsv41"; const guest = true; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"deepseek_v41"}; const gate_rank = 3; const mod = @import("../dsv41/arch.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); pub const metallib = @import("../dsv41/metallib.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
-    pub const qwen4 = struct { const name = "qwen4"; const guest = true; const seam_terms = [_][]const u8{ "qsa", "gdn", "ple", "compiled_hc" }; const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; const gate_rank = 0; const mod = @import("../qwen4/arch.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); pub const metallib = @import("../qwen4/metallib.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
-    pub const hy4flash = struct { const name = "hy4flash"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"hy_v4_flash"}; const gate_rank = 4; const mod = @import("../hy4flash/arch.zig"); const chat = @import("../hy4flash/hy4_chat.zig"); pub const metallib = @import("../hy4flash/metallib.zig"); }; // arch:hy4flash
-    pub const mimo2 = struct { const name = "mimo2"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"mimo_v2"}; const gate_rank = 1; const mod = @import("../mimo2/arch.zig"); const chat = @import("../mimo2/mimo_chat.zig"); }; // arch:mimo2
-    pub const step5 = struct { const name = "step5"; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"step5_vl"}; const gate_rank = 5; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); pub const metallib = @import("../step5/metallib.zig"); }; // arch:step5
+    pub const glm5 = struct { const name = "glm5"; const requires_mlx = true; const guest = true; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"glm5_next"}; const gate_rank = 2; const mod = @import("../glm5/arch.zig"); const chat = @import("../glm5/glm5_chat.zig"); }; // arch:glm5
+    pub const dsv41 = struct { const name = "dsv41"; const requires_mlx = false; const guest = true; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"deepseek_v41"}; const gate_rank = 3; const mod = @import("../dsv41/arch.zig"); const chat = @import("../dsv41/dsv41_chat.zig"); pub const metallib = @import("../dsv41/metallib.zig"); pub const loop_catalog = @import("../dsv41/dsv41_loop.zig").catalog_entries; }; // arch:dsv41
+    pub const qwen4 = struct { const name = "qwen4"; const requires_mlx = false; const guest = true; const seam_terms = [_][]const u8{ "qsa", "gdn", "ple", "compiled_hc" }; const model_types = [_][]const u8{ "qwen4_exp", "qwen4_moe" }; const gate_rank = 0; const mod = @import("../qwen4/arch.zig"); const chat = @import("../qwen4/qwen4_chat.zig"); pub const metallib = @import("../qwen4/metallib.zig"); pub const loop_catalog = @import("../qwen4/qwen4_loop.zig").catalog_entries; }; // arch:qwen4
+    pub const hy4flash = struct { const name = "hy4flash"; const requires_mlx = false; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"hy_v4_flash"}; const gate_rank = 4; const mod = @import("../hy4flash/arch.zig"); const chat = @import("../hy4flash/hy4_chat.zig"); pub const metallib = @import("../hy4flash/metallib.zig"); }; // arch:hy4flash
+    pub const mimo2 = struct { const name = "mimo2"; const requires_mlx = true; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"mimo_v2"}; const gate_rank = 1; const mod = @import("../mimo2/arch.zig"); const chat = @import("../mimo2/mimo_chat.zig"); }; // arch:mimo2
+    pub const step5 = struct { const name = "step5"; const requires_mlx = false; const guest = false; const seam_terms = [_][]const u8{}; const model_types = [_][]const u8{"step5_vl"}; const gate_rank = 5; const mod = @import("../step5/arch.zig"); const chat = @import("../step5/step5_chat.zig"); pub const metallib = @import("../step5/metallib.zig"); }; // arch:step5
 };
 
 const all_names = blk: {
@@ -53,15 +53,32 @@ fn registered(name: []const u8) bool {
     return false;
 }
 
+const enable_mlx: bool = if (@hasDecl(opts, "enable_mlx")) opts.enable_mlx else true;
+
+fn requiresMlx(name: []const u8) bool {
+    inline for (std.meta.declarations(archs)) |d| {
+        const A = @field(archs, d);
+        if (std.mem.eql(u8, A.name, name)) return A.requires_mlx;
+    }
+    return false;
+}
+
 const enabled = blk: {
-    for (opts.archs) |w| if (!registered(w))
-        @compileError("-Darchs names \"" ++ w ++ "\", which src/arch/registry.zig does not register");
+    for (opts.archs) |w| {
+        if (!registered(w))
+            @compileError("-Darchs names \"" ++ w ++ "\", which src/arch/registry.zig does not register");
+        if (!enable_mlx and requiresMlx(w))
+            @compileError("-Darchs names \"" ++ w ++ "\", which requires MLX (rebuild with -Dmlx=true)");
+    }
     var buf: [all_names.len][:0]const u8 = undefined;
     var n: usize = 0;
-    for (all_names) |name| if (selected(opts.archs, name)) {
-        buf[n] = name;
-        n += 1;
-    };
+    for (all_names) |name| {
+        if (!enable_mlx and requiresMlx(name)) continue;
+        if (selected(opts.archs, name)) {
+            buf[n] = name;
+            n += 1;
+        }
+    }
     if (n == 0) @compileError("-Darchs leaves no architecture to build");
     const out = buf[0..n].*;
     break :blk out;

@@ -131,7 +131,9 @@ def shared(repo, tracked_lines=None):
     out = lambda *cmd: subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     h.update(f"macos {platform.mac_ver()[0]} {out('sw_vers', '-buildVersion').strip()}\n".encode())
     h.update(f"chip {out('sysctl', '-n', 'machdep.cpu.brand_string').strip()}\n".encode())
-    h.update(f"mlx {tree_sha(os.path.join(repo, 'lib', 'mlx', 'lib'))}\n".encode())
+    mlx_lib_dir = os.path.join(repo, "lib", "mlx", "lib")
+    mlx_hash = tree_sha(mlx_lib_dir) if os.path.isdir(mlx_lib_dir) else "mlx-disabled"
+    h.update(f"mlx {mlx_hash}\n".encode())
     lines = _tracked_files(repo) if tracked_lines is None else tracked_lines
     for line in lines:
         path = line.split("\t", 1)[1]

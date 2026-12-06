@@ -388,7 +388,7 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
         const engine0 = mlx.engine.stats();
         mlx.engine.resetKernelProfile();
         var buffers0: usize = 0;
-        _ = mlx.mlx_metal_command_buffer_count(&buffers0);
+        if (comptime mlx.enable_mlx) _ = mlx.mlx_metal_command_buffer_count(&buffers0);
         gpu_mem.resetPeak();
         const active0 = gpu_mem.activeBytes();
         for (0..n) |_| {
@@ -416,7 +416,7 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
         }
         const proc_cpu_ns = processCpuNs() - proc_cpu0;
         var buffers1: usize = 0;
-        _ = mlx.mlx_metal_command_buffer_count(&buffers1);
+        if (comptime mlx.enable_mlx) _ = mlx.mlx_metal_command_buffer_count(&buffers1);
         const peak1 = gpu_mem.peakBytes();
         const dn: f64 = @floatFromInt(@max(done, 1));
         const ms = @as(f64, @floatFromInt(sw.read())) / 1.0e6 / dn;
@@ -432,7 +432,7 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
             @as(f64, @floatFromInt(submit_cpu_ns)) / 1.0e6 / dn,
             @as(f64, @floatFromInt(ops_total)) / dn,
         });
-        if (mlx.engine.enabled) {
+        if (mlx.engine.on()) {
             const e = mlx.engine.stats();
             log.info("[fwd-ubench] engine: {d:.0} dispatches behind {d:.0} barriers, {d:.1} command buffers, {d:.1} waits, {d:.0} imports, {d:.1} lends per forward; slice updates {d} in place, {d} copied; pool {d} MB; GPU waits {d:.3} ms, commits {d:.3} ms per forward; GPU busy {d:.3} ms and idle between passes {d:.3} ms per forward ({d} buffers untimed); pauses per forward under 20 us / 100 us / 1 ms / longer: {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms) / {d:.1} ({d:.3} ms)\n", .{
                 @as(f64, @floatFromInt(e.dispatches - engine0.dispatches)) / dn,
@@ -460,21 +460,23 @@ pub fn decodeFwdUbench(allocator: std.mem.Allocator, xfm_ptr: *Trunk) !void {
             });
             mlx.engine.logKernelProfile(dn);
         }
-        if (std.c.getenv("SUSHI_DECODE_FWD_GRAPH")) |path| {
-            const ti = try mlx.newData(tok, &tsh, .int32);
-            defer _ = mlx.mlx_array_free(ti);
-            const lg = try xfm_ptr.forwardWith(&ctx, ti);
-            defer _ = mlx.mlx_array_free(lg);
-            if (std.c.fopen(path, "w")) |f| {
-                const outs = mlx.mlx_vector_array_new_value(lg);
-                defer _ = mlx.mlx_vector_array_free(outs);
-                const namer = mlx.mlx_node_namer_new();
-                defer _ = mlx.mlx_node_namer_free(namer);
-                _ = mlx.mlx_print_graph(f, namer, outs);
-                _ = std.c.fclose(f);
-                log.info("[fwd-ubench] graph written to {s}\n", .{std.mem.sliceTo(path, 0)});
+        if (comptime mlx.enable_mlx) {
+            if (std.c.getenv("SUSHI_DECODE_FWD_GRAPH")) |path| {
+                const ti = try mlx.newData(tok, &tsh, .int32);
+                defer _ = mlx.mlx_array_free(ti);
+                const lg = try xfm_ptr.forwardWith(&ctx, ti);
+                defer _ = mlx.mlx_array_free(lg);
+                if (std.c.fopen(path, "w")) |f| {
+                    const outs = mlx.mlx_vector_array_new_value(lg);
+                    defer _ = mlx.mlx_vector_array_free(outs);
+                    const namer = mlx.mlx_node_namer_new();
+                    defer _ = mlx.mlx_node_namer_free(namer);
+                    _ = mlx.mlx_print_graph(f, namer, outs);
+                    _ = std.c.fclose(f);
+                    log.info("[fwd-ubench] graph written to {s}\n", .{std.mem.sliceTo(path, 0)});
+                }
+                _ = mlx.mlx_array_eval(lg);
             }
-            _ = mlx.mlx_array_eval(lg);
         }
 
         ctx.skip_lm_head = true;

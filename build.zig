@@ -49,9 +49,11 @@ pub fn build(b: *std.Build) void {
     };
     const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
 
+    const enable_mlx = b.option(bool, "mlx", "Link MLX C++ backend (default: true)") orelse true;
+
     if (target.result.os.tag == .macos) {
         verifyBrewDeps(b);
-        verifyMlxStage(b);
+        verifyMlxStage(b, enable_mlx);
     }
 
     if (builtin.os.tag != .macos) return;
@@ -65,19 +67,22 @@ pub fn build(b: *std.Build) void {
     };
 
     // MLX reports its version at runtime; mlx-c and the guest manifest need build-time pins.
-    const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse readMlxPin(b, "mlxc=") orelse "unknown";
-    const mlx_sha = readMlxPin(b, "mlx=") orelse "";
+    const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse
+        if (enable_mlx) (readMlxPin(b, "mlxc=") orelse "unknown") else "none";
+    const mlx_sha = if (enable_mlx) (readMlxPin(b, "mlx=") orelse "") else "";
 
     const build_roots = archBuildRoots(b);
     const tool = toolRoot(b, build_roots);
     const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
-    const archs = archList(b);
+    const arch_choice = archList(b, enable_mlx);
+    const archs = arch_choice.archs;
     built_archs = archs;
     const opts_cfg: BuildOptionsConfig = .{
         .tool = tool orelse "",
         .mlx_c_version = mlx_c_version,
         .mlx_sha = mlx_sha,
         .git_sha = git_sha,
+        .enable_mlx = enable_mlx,
     };
     const build_options = addBuildOptions(b, opts_cfg, archs, false);
     const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse readGitDescribe(b);
@@ -119,7 +124,7 @@ pub fn build(b: *std.Build) void {
     mod.addIncludePath(b.path("lib"));
 
     // The staged MLX library path must precede Homebrew's.
-    addMlxLib(b, mod);
+    if (enable_mlx) addMlxLib(b, mod);
     const exl3_mod = addExl3Module(b, mod, target, optimize, strip);
     mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3_mod, target, optimize, strip));
     // webp include/lib paths (homebrew)
@@ -171,7 +176,6 @@ pub fn build(b: *std.Build) void {
         .webp_mod = webp_mod,
     };
     const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, null).exl3;
-    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true, null).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
     const test_model = b.option(TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
@@ -292,7 +296,7 @@ pub fn build(b: *std.Build) void {
     const domains: []const DomainBuild = if (test_model == .exl3 or test_model == .enc)
         &.{}
     else
-        addTestDomains(b, test_env, test_model, test_filter);
+        addTestDomains(b, test_env, test_model, test_filter, arch_choice.explicit);
     for (domains) |domain| {
         test_build.dependOn(&b.addInstallArtifact(domain.compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         var runs_any = false;
@@ -354,14 +358,15 @@ pub fn build(b: *std.Build) void {
         if (runs_any) count_guards.append(b.allocator, countGuard(b, count_guard, exl3.compile)) catch @panic("OOM");
     }
 
-    const encoder_tests = b.addTest(.{
-        .test_runner = testRunner(b),
-        .max_rss = 7 * gib,
-        .name = "test-encoder",
-        .root_module = encoder_mod,
-        .filters = test_filter orelse &.{},
-    });
-    if ((test_model == null or test_model == .enc) and encoderSelected(b, test_filter)) {
+    if (enable_mlx and (test_model == null or test_model == .enc) and encoderSelected(b, test_filter)) {
+        const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true, null).encoder.?;
+        const encoder_tests = b.addTest(.{
+            .test_runner = testRunner(b),
+            .max_rss = 7 * gib,
+            .name = "test-encoder",
+            .root_module = encoder_mod,
+            .filters = test_filter orelse &.{},
+        });
         test_build.dependOn(&b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, false, .gpu, .{ null, null, null })) |run_encoder| {
             run_encoder.addArg("--env=SUSHI_METALLIB=/dev/null");
@@ -408,12 +413,12 @@ pub fn build(b: *std.Build) void {
     guardBenchFiles(b, build_roots);
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, build_options, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, build_options, enable_mlx, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
 
     const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
     for (addExl3HostCheck(b, target, strip_opt, build_options)) |check| host_check_step.dependOn(&check.step);
 
-    addArchSlice(b, target, optimize, strip, build_options);
+    addArchSlice(b, target, optimize, strip, build_options, enable_mlx);
 }
 
 fn resolveStrip(explicit: ?bool, optimize: std.builtin.OptimizeMode) bool {
@@ -429,6 +434,7 @@ const BuildOptionsConfig = struct {
     mlx_c_version: []const u8,
     mlx_sha: []const u8,
     git_sha: []const u8,
+    enable_mlx: bool = true,
 };
 
 fn addBuildOptions(
@@ -444,6 +450,7 @@ fn addBuildOptions(
     opts.addOption([]const u8, "git_sha", cfg.git_sha);
     opts.addOption([]const []const u8, "archs", archs);
     opts.addOption(bool, "host_tier", host_tier);
+    opts.addOption(bool, "enable_mlx", cfg.enable_mlx);
     opts.addOption(bool, "metallib_codegen", false);
     return opts;
 }
@@ -466,12 +473,15 @@ fn archLeftOut(b: *std.Build, folder: []const u8) bool {
     return true;
 }
 
-fn archList(b: *std.Build) []const []const u8 {
-    const raw = b.option([]const u8, "archs", "Architectures to build, comma separated (default: every registered one)") orelse return &.{};
+const cooler_default_archs = [_][]const u8{ "dsv41", "qwen4", "hy4flash", "step5" };
+
+fn archList(b: *std.Build, enable_mlx: bool) struct { archs: []const []const u8, explicit: bool } {
+    const raw = b.option([]const u8, "archs", "Architectures to build, comma separated (default: every registered one; Cooler archs when -Dmlx=false)") orelse
+        return .{ .archs = if (enable_mlx) &.{} else &cooler_default_archs, .explicit = false };
     var out: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeScalar(u8, raw, ',');
     while (it.next()) |name| out.append(b.allocator, name) catch @panic("OOM");
-    return out.items;
+    return .{ .archs = out.items, .explicit = true };
 }
 
 /// `sushibar`: the menu bar app. It links no MLX or server module, only the Objective-C runtime and AppKit.
@@ -524,7 +534,7 @@ fn exl3PolicyHostFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []co
 
 /// `sushi-ubench`: the microbench harness and the bench bodies, a binary of its own. It stamps the commit it was
 /// built from so a stale or dirty binary refuses to take a number.
-fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, enable_mlx: bool, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
     const ubench_strip = resolveStrip(strip_opt, .ReleaseFast);
     // A run step that always runs: a configure-time read would stay cached across commits.
     const stamp_run = b.addSystemCommand(&.{ "sh", "-c", stamp_script });
@@ -541,13 +551,13 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.
         .target = target,
         .optimize = .ReleaseFast,
         .strip = ubench_strip,
-        .link_libcpp = true,
+        .link_libcpp = enable_mlx,
         .imports = &.{
             .{ .name = "build_options", .module = opts_mod },
             .{ .name = "ubench_stamp", .module = stamp },
         },
     });
-    addMlxLib(b, mod);
+    if (enable_mlx) addMlxLib(b, mod);
     const exl3 = addExl3Module(b, mod, target, .ReleaseFast, ubench_strip);
     mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, target, .ReleaseFast, ubench_strip));
     mod.addImport("sushi_exl3_ubench", b.createModule(.{
@@ -716,7 +726,7 @@ const test_domains = [_]TestDomain{
             // The manifest's cells warm whole loads: beside the load step, not after it.
             .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 4, .weight = 25 },
             // The fault sweeps, each family's longest cells, split in two and run beside their family's step.
-            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 40 },
+            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 40, .requires_mlx = true },
             .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 34 },
             .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 4, .weight = 18 },
             .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"}, .holds_cut = false, .run_gib = 2, .lane = .gpu, .weight = 2 },
@@ -786,8 +796,8 @@ const test_domains = [_]TestDomain{
             },
         },
     },
-    .{ .name = "glm", .root = "src/tests_glm.zig", .scoped_arch = "glm5", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 58 },
-    .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 14 },
+    .{ .name = "glm", .root = "src/tests_glm.zig", .scoped_arch = "glm5", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 58, .requires_mlx = true },
+    .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 14, .requires_mlx = true },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{
         .name = "hy4",
@@ -828,8 +838,8 @@ const test_domains = [_]TestDomain{
         },
         .steps = &.{
             .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 60 },
-            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 2, .weight = 16 },
-            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 2, .weight = 25 },
+            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 2, .weight = 16, .requires_mlx = true },
+            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 2, .weight = 25, .requires_mlx = true },
             .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 3, .weight = 22 },
         },
     },
@@ -862,13 +872,13 @@ const test_domains = [_]TestDomain{
 /// Tests that run alone, each in a process of its own (a step named `step`), left out of their file's step: what they
 /// prove holds only on state the process starts with. `name` is the test's name in `src/<file>.zig`.
 const alone_tests = [_]AloneTest{
-    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .run_gib = 2, .weight = 46, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
-    .{ .step = "cooler-late-qwen-cut", .weight = 16, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
-    .{ .step = "cooler-late-dsv41", .holds_cut = false, .weight = 26, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
-    .{ .step = "cooler-late-dsv41-group-dspark", .holds_cut = false, .weight = 14, .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them" },
-    .{ .step = "cooler-late-hy4", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
-    .{ .step = "cooler-late-step5", .holds_cut = false, .env = step5_tf32_off, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
-    .{ .step = "cooler-late-lend", .holds_cut = false, .weight = 14, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one whose served warm its manifest skipped, a prefill that lends decoder pools compiles no kernel" },
+    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .run_gib = 2, .weight = 46, .arch = "qwen4", .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
+    .{ .step = "cooler-late-qwen-cut", .weight = 16, .arch = "qwen4", .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
+    .{ .step = "cooler-late-dsv41", .holds_cut = false, .weight = 26, .arch = "dsv41", .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
+    .{ .step = "cooler-late-dsv41-group-dspark", .holds_cut = false, .weight = 14, .arch = "dsv41", .file = "cooler_requests_test", .name = "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them" },
+    .{ .step = "cooler-late-hy4", .holds_cut = false, .weight = 14, .arch = "hy4flash", .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
+    .{ .step = "cooler-late-step5", .holds_cut = false, .env = step5_tf32_off, .arch = "step5", .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5" },
+    .{ .step = "cooler-late-lend", .holds_cut = false, .weight = 14, .requires_mlx = true, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's warm, and after one whose served warm its manifest skipped, a prefill that lends decoder pools compiles no kernel" },
     .{ .step = "deepseek-late-new-row-count", .file = "dsv41/dsv41_kernels_test", .name = "dsv41 kernels: a new row count, pick count, split count or context width compiles no new Metal library" },
     .{ .step = "deepseek-late-group-dspark-plans", .weight = 8, .file = "dsv41/dsv41_close_test", .name = "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" },
     .{ .step = "deepseek-late-stq", .weight = 12, .file = "dsv41/dsv41_generate_test", .name = "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSpark, image splice, and streamed wide chunks compile nothing after warm (DSV41_STQ_TINY)" },
@@ -934,7 +944,7 @@ fn addLaneArgs(b: *std.Build, run: *std.Build.Step.Run, lane: Lane, caps: SlotCa
 /// What every `alone_tests` entry proves: no kernel compiles after a load's warm or seal, which only a process whose
 /// pipeline cache that load filled can show (an earlier test's compiles would hide a late one).
 /// `holds_cut`: false for a test of a cut domain that never loads the Qwen cut (its runner then refuses it).
-const AloneTest = struct { step: []const u8, holds_cut: ?bool = null, run_gib: ?u64 = null, lane: Lane = .pso, weight: ?u16 = null, file: []const u8, name: []const u8, env: ?[2][]const u8 = null };
+const AloneTest = struct { step: []const u8, holds_cut: ?bool = null, run_gib: ?u64 = null, lane: Lane = .pso, weight: ?u16 = null, requires_mlx: bool = false, arch: ?[]const u8 = null, file: []const u8, name: []const u8, env: ?[2][]const u8 = null };
 
 /// A single named test in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
 const TestRef = struct { file: []const u8, name: []const u8 };
@@ -970,6 +980,8 @@ const TestDomain = struct {
     lane: Lane = .gpu,
     /// Approximate wall-time weight (seconds) for longest-pole-first scheduling when `.steps` is empty.
     weight: u16 = 10,
+    /// True when the domain requires MLX linkage (`-Dmlx=true`) and is skipped under `-Dmlx=false`.
+    requires_mlx: bool = false,
     /// The run steps that share the binary, each a process of its own; none means one, `test-<name>`, over every file.
     steps: []const RunStep = &.{},
 };
@@ -995,6 +1007,8 @@ const RunStep = struct {
     /// Approximate wall-time weight (seconds) for longest-pole-first scheduling. Steps `>= long_pole_min_weight`
     /// start immediately at t=0 without waiting on `lint_step`.
     weight: u16 = 10,
+    /// True when this step requires MLX linkage (`-Dmlx=true`) and is skipped under `-Dmlx=false`.
+    requires_mlx: bool = false,
 };
 
 /// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
@@ -1309,7 +1323,7 @@ fn makeMlxTestModule(
         .target = env.target,
         .optimize = env.optimize,
         .strip = env.strip,
-        .link_libcpp = true,
+        .link_libcpp = env.opts_cfg.enable_mlx,
         .imports = &.{
             .{ .name = "build_options", .module = domain_opts_mod },
             .{ .name = "stb", .module = env.stb_mod },
@@ -1322,8 +1336,10 @@ fn makeMlxTestModule(
     m.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
     addVideoFrames(b, m);
     m.addIncludePath(b.path("lib"));
-    m.linkSystemLibrary("c++", .{});
-    addMlxLib(b, m);
+    if (env.opts_cfg.enable_mlx) {
+        m.linkSystemLibrary("c++", .{});
+        addMlxLib(b, m);
+    }
     const exl3 = addExl3Module(b, m, env.target, env.optimize, env.strip);
     const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
         const enc = addEncoderModule(b, m, exl3, env.target, env.optimize, env.strip);
@@ -1338,13 +1354,16 @@ fn makeMlxTestModule(
     return .{ .root = m, .exl3 = exl3, .encoder = encoder };
 }
 
-fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: ?[]const []const u8) []const DomainBuild {
+fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: ?[]const []const u8, archs_explicit: bool) []const DomainBuild {
+    const enable_mlx = test_env.opts_cfg.enable_mlx;
     const files = scanTestFiles(b, model);
     var all_names: std.ArrayList([]const u8) = .empty;
     for (files) |f| for (f.names) |n| all_names.append(b.allocator, n.full) catch @panic("OOM");
 
     var planned: std.ArrayList(struct { domain: usize, step: PlannedStep, again: bool }) = .empty;
+    var skipped_selects: std.ArrayList([]const u8) = .empty;
     for (test_domains, 0..) |d, di| {
+        if (!enable_mlx and d.requires_mlx) continue;
         const steps: []const RunStep = if (d.steps.len > 0) d.steps else &.{.{ .name = b.fmt("test-{s}", .{d.name}), .lane = d.lane, .weight = d.weight }};
         const domain_group: ?[]const u8 = if (d.steps.len > 0) b.fmt("test-{s}", .{d.name}) else null;
         var rest_count: usize = 0;
@@ -1381,6 +1400,10 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
                     };
                 }
             }
+            if (!enable_mlx and s.requires_mlx) {
+                if (select.items.len > 0) skipped_selects.append(b.allocator, select.items) catch @panic("OOM");
+                continue;
+            }
             // A step is made when it runs a test the user's filters select (any named test without filters).
             var runs_one = false;
             for (files) |f| {
@@ -1416,6 +1439,11 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
             var held: usize = 0;
             for (f.names) |n| held += @intFromBool(std.mem.startsWith(u8, n.full, full));
             if (held != 1) std.debug.panic("alone_tests' step {s} would run {d} tests, not one: {s}", .{ t.step, held, full });
+            const skip_alone = (!enable_mlx and t.requires_mlx) or (if (t.arch) |a| archLeftOut(b, a) else false);
+            if (skip_alone) {
+                skipped_selects.append(b.allocator, b.fmt("{s}\n", .{full})) catch @panic("OOM");
+                continue;
+            }
             if (!selectedByUser(user, full)) continue;
             planned.append(b.allocator, .{
                 .domain = di,
@@ -1443,11 +1471,18 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
     // Every test the steps can see runs in exactly one of them (a second backend's run aside).
     for (files) |f| {
         if (f.host or !f.in_scope) continue;
+        if (!enable_mlx and test_domains[f.domain].requires_mlx) continue;
         for (f.names) |n| {
             if (user != null and (n.anonymous or !selectedByUser(user, n.full))) continue;
             var runs: usize = 0;
             for (planned.items) |p| {
                 if (!p.again and selects(p.step.select, n.full)) runs += 1;
+            }
+            if (runs == 0) {
+                const intentionally_skipped = for (skipped_selects.items) |sk| {
+                    if (selects(sk, n.full)) break true;
+                } else false;
+                if (intentionally_skipped) continue;
             }
             if (runs != 1) std.debug.panic("the test '{s}' runs in {d} test steps, not one: check test_domains", .{ n.full, runs });
         }
@@ -1499,7 +1534,7 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
             d.root,
             d.needs_version,
             d.needs_encoder,
-            domainScopedArch(built_archs, d.scoped_arch),
+            domainScopedArch(if (archs_explicit) built_archs else &.{}, d.scoped_arch),
         ).root;
         const compile = b.addTest(.{ .name = b.fmt("test-{s}", .{d.name}), .root_module = domain_root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = d.compile_gib * gib });
         out.append(b.allocator, .{ .compile = compile, .domain = d, .steps = steps.items }) catch @panic("OOM");
@@ -2204,7 +2239,7 @@ fn countGuard(b: *std.Build, guard: *std.Build.Step.Compile, unit_test: *std.Bui
 /// `zig build arch-slice -Dslice-arch=<name>`: the arch's folder as a module of its own, rooted at its `arch.zig`, against
 /// `arch_host_stub.zig`. Zig refuses an import that leaves a module's folder, so every engine file the folder reaches
 /// other than through `arch_host` is a compile error; nothing links or runs.
-fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, build_options: *std.Build.Step.Options) void {
+fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool, build_options: *std.Build.Step.Options, enable_mlx: bool) void {
     const step = b.step("arch-slice", "Compile one arch's folder alone against the host stub (-Dslice-arch=<name>); nothing links or runs");
     const arch = b.option([]const u8, "slice-arch", "The architecture folder src/<name> that arch-slice builds") orelse {
         step.dependOn(&b.addFail("arch-slice needs -Dslice-arch=<name>, the folder under src/ that holds an arch.zig").step);
@@ -2227,7 +2262,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
         .strip = strip,
         .imports = &.{.{ .name = "build_options", .module = opts_mod }},
     });
-    addMlxLib(b, host);
+    if (enable_mlx) addMlxLib(b, host);
     const exl3 = addExl3Module(b, host, target, optimize, strip);
     const folder = b.createModule(.{
         .root_source_file = b.path(root),
@@ -2393,32 +2428,28 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         gen_units.append(b.allocator, b.fmt("arch_{s}_simd", .{folder})) catch @panic("OOM");
     }
 
-    const exl3_host_stub = b.createModule(.{
-        .root_source_file = b.path("src/metallib_exl3_host.zig"),
+    const gen_options = b.addOptions();
+    gen_options.addOption([]const []const u8, "archs", built_archs);
+    gen_options.addOption(bool, "host_tier", true);
+    gen_options.addOption(bool, "metallib_codegen", true);
+    const gen_root = b.createModule(.{
+        .root_source_file = b.path("src/metallib_gen_main.zig"),
         .target = target,
         .optimize = .Debug,
+        .imports = &.{
+            .{ .name = "build_options", .module = gen_options.createModule() },
+        },
     });
     const exl3_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
         .target = target,
         .optimize = .Debug,
-        .imports = &.{.{ .name = "mlx_host", .module = exl3_host_stub }},
+        .imports = &.{.{ .name = "mlx_host", .module = gen_root }},
     });
-    const gen_options = b.addOptions();
-    gen_options.addOption([]const []const u8, "archs", built_archs);
-    gen_options.addOption(bool, "host_tier", true);
-    gen_options.addOption(bool, "metallib_codegen", true);
+    gen_root.addImport("sushi_exl3", exl3_gen_mod);
     const gen_exe = b.addExecutable(.{
         .name = "gen-metallib",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/metallib_gen_main.zig"),
-            .target = target,
-            .optimize = .Debug,
-            .imports = &.{
-                .{ .name = "build_options", .module = gen_options.createModule() },
-                .{ .name = "sushi_exl3", .module = exl3_gen_mod },
-            },
-        }),
+        .root_module = gen_root,
     });
     const gen_run = b.addRunArtifact(gen_exe);
     gen_run.setName("generate sushi.metallib sources");
@@ -2470,12 +2501,24 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
 }
 
 /// Fail before linking if the local MLX stage or kernel headers are missing.
-fn verifyMlxStage(b: *std.Build) void {
+fn verifyMlxStage(b: *std.Build, enable_mlx: bool) void {
+    const headers_ok = if (buildRootHandle(b).access(b.graph.io, "lib/mlx-src/mlx/backend/metal/kernels/utils.h", .{})) |_| true else |_| false;
+    if (!enable_mlx) {
+        if (!headers_ok) {
+            std.debug.print(
+                "\n[sushi] lib/mlx-src Metal kernel headers are missing. Run:\n" ++
+                    "  git submodule update --init lib/mlx-src\n\n",
+                .{},
+            );
+            std.process.exit(1);
+        }
+        return;
+    }
     const stage_ok = blk: {
         buildRootHandle(b).access(b.graph.io, "lib/mlx/lib/libmlxc.dylib", .{}) catch break :blk false;
         buildRootHandle(b).access(b.graph.io, "lib/mlx/lib/mlx.metallib", .{}) catch break :blk false;
         buildRootHandle(b).access(b.graph.io, "lib/mlx/.version", .{}) catch break :blk false;
-        buildRootHandle(b).access(b.graph.io, "lib/mlx-src/mlx/backend/metal/kernels/utils.h", .{}) catch break :blk false;
+        if (!headers_ok) break :blk false;
         break :blk true;
     };
     if (!stage_ok) {

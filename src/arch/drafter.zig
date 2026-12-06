@@ -284,7 +284,9 @@ pub const Drafter = struct {
 
 /// The head's committed-history cache.
 pub const DraftCache = struct {
-    u: CacheUnion,
+    // Avoid uninhabited `union(enum) {}` inside a struct field when no enabled arch declares a Cache
+    // (Zig 0.17.1 emits invalid LLVM 22 bitcode for uninhabited union fields under Debug/ReleaseSafe).
+    u: if (no_caches) void else CacheUnion,
 
     pub fn of(comptime name: []const u8, payload: @FieldType(CacheUnion, name)) DraftCache {
         return .{ .u = @unionInit(CacheUnion, name, payload) };

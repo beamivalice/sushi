@@ -6,15 +6,33 @@ const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
+const metal = @import("metal.zig");
 const metal_minify = @import("metal_minify.zig");
+const build_cfg = @import("tensor/build_cfg.zig");
+const types = @import("tensor/types.zig");
+const fault_mod = @import("tensor/fault.zig");
+const error_latch = @import("tensor/error_latch.zig");
+const backend = if (build_cfg.enable_mlx) @import("mlx/ffi.zig") else @import("mlx/stub.zig");
 pub const kernel_keys = @import("mlx_kernel_keys.zig");
 
-// ── Opaque handle types ──
-pub const mlx_array = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_stream = extern struct { ctx: ?*anyopaque = null };
+/// Single comptime switch for optional MLX linkage (`-Dmlx=true|false`).
+pub const enable_mlx: bool = build_cfg.enable_mlx;
+
+/// Number of calls that reached the unlinked MLX stub under `-Dmlx=false` (always 0 when `enable_mlx` is true).
+pub fn stubHits() u64 {
+    return if (comptime enable_mlx) 0 else backend.hits();
+}
+
+pub fn resetStubHitsForTest() void {
+    if (comptime !enable_mlx) backend.resetHitsForTest();
+}
+
+// ── Opaque handle types (re-exported from `src/tensor/types.zig`) ──
+pub const mlx_array = types.Array;
+pub const mlx_stream = types.Stream;
 pub const mlx_device = extern struct { ctx: ?*anyopaque = null };
 pub const mlx_string = extern struct { ctx: ?*anyopaque = null };
-pub const mlx_vector_array = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_vector_array = types.VectorArray;
 
 /// The engine of our own (`src/tensor`): a call whose stream is its stream, or that takes a tensor of its, goes to
 /// the function of the same name there. Off (`engine.enabled`), every call is mlx-c's.
@@ -142,11 +160,7 @@ inline fn tally(comptime name: []const u8) void {
 }
 
 /// The tally's own reads of an array: not calls of the process it describes.
-const untallied = struct {
-    const ndim = @extern(*const fn (mlx_array) callconv(.c) usize, .{ .name = "mlx_array_ndim" });
-    const shape = @extern(*const fn (mlx_array) callconv(.c) [*]const c_int, .{ .name = "mlx_array_shape" });
-    const dtype = @extern(*const fn (mlx_array) callconv(.c) mlx_dtype, .{ .name = "mlx_array_dtype" });
-};
+const untallied = backend.untallied;
 
 /// An attention call MLX runs, tallied as `sdpa <route> ...` (`attention.tallyKey`), for the arms a load reaches.
 fn noteAttention(q: mlx_array, k: mlx_array, v: mlx_array, mode: [*:0]const u8, mask: mlx_array, force_fused: bool) void {
@@ -297,9 +311,11 @@ fn emptyHandle(comptime T: type) fn () T {
 fn Counted(comptime name: [:0]const u8, comptime F: type) type {
     return struct {
         inline fn go(args: std.meta.ArgsTuple(F)) @typeInfo(F).@"fn".return_type.? {
-            tally(name);
-            if (comptime std.mem.eql(u8, name, "mlx_fast_scaled_dot_product_attention")) noteAttention(args[1], args[2], args[3], args[5], args[6], args[8]);
-            return @call(.auto, @extern(*const F, .{ .name = name }), args);
+            if (comptime enable_mlx) {
+                tally(name);
+                if (comptime std.mem.eql(u8, name, "mlx_fast_scaled_dot_product_attention")) noteAttention(args[1], args[2], args[3], args[5], args[6], args[8]);
+            }
+            return backend.call(name, F, args);
         }
     };
 }
@@ -320,7 +336,7 @@ fn Routed(comptime name: [:0]const u8, comptime F: type) type {
 
         inline fn go(args: Args) R {
             if (comptime faultable(name, F)) if (faultAtEntry()) return 1;
-            if (!engine.enabled) {
+            if (!engine.on()) {
                 // A handle of the engine's can outlive the switch in a cache; MLX's free would read memory MLX never made.
                 if (comptime std.mem.eql(u8, name, "mlx_array_free")) if (engine.isOurs(args[0])) return engine.mlx_array_free(args[0]);
                 return viaMlx(args);
@@ -336,6 +352,11 @@ fn Routed(comptime name: [:0]const u8, comptime F: type) type {
                     break :blk engine.refuse(name, "an MLX stream inside a forward of the engine");
                 } else unreachable,
                 .mlx => {
+                    if (comptime !enable_mlx) {
+                        if (comptime std.mem.eql(u8, name, "mlx_array_free")) if (args[0].ctx == null) return 0;
+                        if (comptime std.mem.eql(u8, name, "mlx_vector_array_free")) if (args[0].ctx == null) return 0;
+                        return viaMlx(args);
+                    }
                     // An op carries a stream; a free or a read of a handle does not.
                     if (comptime carriesStream()) {
                         engine.mlx_ops += 1;
@@ -465,50 +486,14 @@ fn Spread(comptime F: type, comptime go: anytype) type {
 
 pub const mlx_closure = extern struct { ctx: ?*anyopaque = null };
 
-// ── Enums ──
-pub const mlx_dtype = enum(c_int) {
-    bool_ = 0,
-    uint8 = 1,
-    uint16 = 2,
-    uint32 = 3,
-    uint64 = 4,
-    int8 = 5,
-    int16 = 6,
-    int32 = 7,
-    int64 = 8,
-    float16 = 9,
-    float32 = 10,
-    float64 = 11,
-    bfloat16 = 12,
-    complex64 = 13,
-};
+// ── Enums (re-exported from `src/tensor/types.zig`) ──
+pub const mlx_dtype = types.DType;
 
 pub const mlx_device_type = enum(c_int) { cpu = 0, gpu = 1 };
 
-// ── Optional types ──
-pub const mlx_optional_int = extern struct {
-    value: c_int = 0,
-    has_value: bool = false,
-
-    pub fn none() mlx_optional_int {
-        return .{ .value = 0, .has_value = false };
-    }
-    pub fn some(v: c_int) mlx_optional_int {
-        return .{ .value = v, .has_value = true };
-    }
-};
-
-pub const mlx_optional_float = extern struct {
-    value: f32 = 0,
-    has_value: bool = false,
-
-    pub fn none() mlx_optional_float {
-        return .{ .value = 0, .has_value = false };
-    }
-    pub fn some(v: f32) mlx_optional_float {
-        return .{ .value = v, .has_value = true };
-    }
-};
+// ── Optional types (re-exported from `src/tensor/types.zig`) ──
+pub const mlx_optional_int = types.OptionalInt;
+pub const mlx_optional_float = types.OptionalFloat;
 
 // ── Extern declarations ──
 pub const mlx_version = counted("mlx_version", fn (str: *mlx_string) callconv(.c) c_int);
@@ -531,7 +516,8 @@ pub const mlx_stream_set = counted("mlx_stream_set", fn (stream: *mlx_stream, sr
 pub const mlx_stream_equal = counted("mlx_stream_equal", fn (lhs: mlx_stream, rhs: mlx_stream) callconv(.c) bool);
 pub const mlx_stream_new_device = counted("mlx_stream_new_device", fn (dev: mlx_device) callconv(.c) mlx_stream);
 pub fn mlx_stream_free(s: mlx_stream) c_int {
-    if (engine.enabled and engine.isStream(s)) return 0;
+    if (engine.on() and engine.isStream(s)) return 0;
+    if (comptime !enable_mlx) return if (s.ctx == null) 0 else raw.mlx_stream_free(s);
     return raw.mlx_stream_free(s);
 }
 pub const mlx_default_cpu_stream_new = counted("mlx_default_cpu_stream_new", fn () callconv(.c) mlx_stream);
@@ -541,7 +527,8 @@ pub const mlx_device_get_type = counted("mlx_device_get_type", fn (dtype: *mlx_d
 
 /// True when the stream targets the GPU (custom Metal kernels require it).
 pub fn streamIsGpu(s: mlx_stream) bool {
-    if (engine.enabled and engine.isStream(s)) return true;
+    if (engine.on() and engine.isStream(s)) return true;
+    if (comptime !enable_mlx) return false;
     var dev = mlx_device{ .ctx = null };
     if (mlx_stream_get_device(&dev, s) != 0) return false;
     defer _ = mlx_device_free(dev);
@@ -550,7 +537,7 @@ pub fn streamIsGpu(s: mlx_stream) bool {
     return dt == .gpu;
 }
 pub fn mlx_synchronize(s: mlx_stream) c_int {
-    if (engine.enabled and engine.isStream(s)) return engine.mlx_synchronize(s);
+    if (engine.on() and engine.isStream(s)) return engine.mlx_synchronize(s);
     return raw.mlx_synchronize(s);
 }
 
@@ -561,16 +548,16 @@ pub const _mlx_array_is_available = routed("_mlx_array_is_available", fn (res: *
 // Array creation
 pub const mlx_array_new = emptyHandle(mlx_array);
 pub fn mlx_array_new_int(val: c_int) mlx_array {
-    return if (engine.active) engine.mlx_array_new_int(val) else raw.mlx_array_new_int(val);
+    return if (engine.makersOn()) engine.mlx_array_new_int(val) else raw.mlx_array_new_int(val);
 }
 pub fn mlx_array_new_float(val: f32) mlx_array {
-    return if (engine.active) engine.mlx_array_new_float(val) else raw.mlx_array_new_float(val);
+    return if (engine.makersOn()) engine.mlx_array_new_float(val) else raw.mlx_array_new_float(val);
 }
 pub fn mlx_array_new_bool(val: bool) mlx_array {
-    return if (engine.active) engine.mlx_array_new_bool(val) else raw.mlx_array_new_bool(val);
+    return if (engine.makersOn()) engine.mlx_array_new_bool(val) else raw.mlx_array_new_bool(val);
 }
 pub fn mlx_array_new_data(data: ?*const anyopaque, shape: [*]const c_int, dim: c_int, dtype: mlx_dtype) mlx_array {
-    return if (engine.active) engine.mlx_array_new_data(data, shape, dim, dtype) else raw.mlx_array_new_data(data, shape, dim, dtype);
+    return if (engine.makersOn()) engine.mlx_array_new_data(data, shape, dim, dtype) else raw.mlx_array_new_data(data, shape, dim, dtype);
 }
 /// MLX's makers never fail; an engine's may (its pool refuses the buffer and hands back an empty handle), so a host
 /// array a request or a cache makes comes from these.
@@ -602,7 +589,8 @@ pub fn mlx_array_free(arr: mlx_array) c_int {
     return if (arr.ctx == null) 0 else routed("mlx_array_free", fn (arr: mlx_array) callconv(.c) c_int)(arr);
 }
 pub fn mlx_array_set(arr: *mlx_array, src: mlx_array) c_int {
-    if (engine.enabled and (engine.isOurs(src) or engine.isOurs(arr.*))) return engine.mlx_array_set(arr, src);
+    if (engine.on() and (engine.isOurs(src) or engine.isOurs(arr.*))) return engine.mlx_array_set(arr, src);
+    if (comptime !enable_mlx) return if (src.ctx == null) 0 else raw.mlx_array_set(arr, src);
     return raw.mlx_array_set(arr, src);
 }
 
@@ -620,22 +608,22 @@ pub var query_count: u64 = 0;
 
 pub inline fn mlx_array_ndim(arr: mlx_array) usize {
     if (comptime builtin.is_test) query_count += 1;
-    if (engine.enabled and engine.isOurs(arr)) return engine.ndim(arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.ndim(arr);
     return array_info.mlx_array_ndim(arr);
 }
 pub inline fn mlx_array_shape(arr: mlx_array) [*]const c_int {
     if (comptime builtin.is_test) query_count += 1;
-    if (engine.enabled and engine.isOurs(arr)) return engine.shape(arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.shape(arr);
     return array_info.mlx_array_shape(arr);
 }
 pub inline fn mlx_array_size(arr: mlx_array) usize {
     if (comptime builtin.is_test) query_count += 1;
-    if (engine.enabled and engine.isOurs(arr)) return engine.size(arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.size(arr);
     return array_info.mlx_array_size(arr);
 }
 pub inline fn mlx_array_dtype(arr: mlx_array) mlx_dtype {
     if (comptime builtin.is_test) query_count += 1;
-    if (engine.enabled and engine.isOurs(arr)) return engine.dtypeOf(arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.dtypeOf(arr);
     return array_info.mlx_array_dtype(arr);
 }
 pub const mlx_array_strides = routed("mlx_array_strides", fn (arr: mlx_array) callconv(.c) [*]const usize);
@@ -646,18 +634,18 @@ pub fn mlx_array_eval(arr: mlx_array) c_int {
         latchError("[mlx] eval: an empty handle, the result of an op that failed");
         return 1;
     }
-    if (engine.enabled and engine.isOurs(arr)) return engine.mlx_array_eval(arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.mlx_array_eval(arr);
     return eval_raw.mlx_array_eval(arr);
 }
 pub const mlx_array_itemsize = routed("mlx_array_itemsize", fn (arr: mlx_array) callconv(.c) usize);
 
 // Scalar access
 pub fn mlx_array_item_float32(res: *f32, arr: mlx_array) c_int {
-    if (engine.enabled and engine.isOurs(arr)) return engine.item(f32, res, arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.item(f32, res, arr);
     return eval_raw.mlx_array_item_float32(res, arr);
 }
 pub fn mlx_array_item_int32(res: *i32, arr: mlx_array) c_int {
-    if (engine.enabled and engine.isOurs(arr)) return engine.item(i32, res, arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.item(i32, res, arr);
     return eval_raw.mlx_array_item_int32(res, arr);
 }
 
@@ -674,7 +662,7 @@ pub const mlx_array_data_uint8 = routed("mlx_array_data_uint8", fn (arr: mlx_arr
 /// `arr`'s evaluated elements for a readback that steers no shape (docs/bill_redesign.md#recorder): in a dry recording
 /// on the engine, made-up ones, each word below `below` when given (`engine.hostResult`); elsewhere its bytes.
 pub fn hostResult(comptime T: type, arr: mlx_array, below: ?u32) ![]const T {
-    if (engine.enabled and engine.isOurs(arr)) return engine.hostResult(T, arr, below);
+    if (engine.on() and engine.isOurs(arr)) return engine.hostResult(T, arr, below);
     const n = mlx_array_size(arr);
     const p = switch (T) {
         i32 => mlx_array_data_int32(arr),
@@ -687,10 +675,10 @@ pub fn hostResult(comptime T: type, arr: mlx_array, below: ?u32) ![]const T {
 
 // Vector array
 pub fn mlx_vector_array_new() mlx_vector_array {
-    return if (engine.active) engine.mlx_vector_array_new() else raw.mlx_vector_array_new();
+    return if (engine.makersOn()) engine.mlx_vector_array_new() else raw.mlx_vector_array_new();
 }
 pub fn mlx_vector_array_new_data(data: [*]const mlx_array, size: usize) mlx_vector_array {
-    if (engine.active) return engine.mlx_vector_array_new_data(data, size);
+    if (engine.makersOn()) return engine.mlx_vector_array_new_data(data, size);
     if (engine.enabled) return engine.lentVector(data[0..size]);
     return raw.mlx_vector_array_new_data(data, size);
 }
@@ -698,11 +686,15 @@ pub const mlx_vector_array_free = routed("mlx_vector_array_free", fn (vec: mlx_v
 pub const mlx_vector_array_size = routed("mlx_vector_array_size", fn (vec: mlx_vector_array) callconv(.c) usize);
 pub const mlx_vector_array_get = routed("mlx_vector_array_get", fn (res: *mlx_array, vec: mlx_vector_array, idx: usize) callconv(.c) c_int);
 pub fn mlx_vector_array_new_value(val: mlx_array) mlx_vector_array {
-    if (engine.active) return engine.mlx_vector_array_new_value(val);
+    if (engine.makersOn()) return engine.mlx_vector_array_new_value(val);
     if (engine.enabled) return engine.lentVector(&.{val});
     return raw.mlx_vector_array_new_value(val);
 }
 pub fn mlx_vector_array_append_value(vec: mlx_vector_array, val: mlx_array) c_int {
+    if (comptime !enable_mlx) {
+        if (engine.isVec(vec)) return engine.mlx_vector_array_append_value(vec, val);
+        return raw.mlx_vector_array_append_value(vec, val);
+    }
     if (!engine.enabled) return raw.mlx_vector_array_append_value(vec, val);
     if (engine.isVec(vec)) return engine.mlx_vector_array_append_value(vec, val);
     if (!engine.isOurs(val)) return raw.mlx_vector_array_append_value(vec, val);
@@ -841,10 +833,7 @@ pub const mlx_logaddexp = routed("mlx_logaddexp", fn (res: *mlx_array, a: mlx_ar
 pub const mlx_stack_axis = routed("mlx_stack_axis", fn (res: *mlx_array, arrays: mlx_vector_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_split = routed("mlx_split", fn (res: *mlx_vector_array, a: mlx_array, num_splits: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
 
-pub const mlx_optional_dtype = extern struct {
-    value: mlx_dtype = .float32,
-    has_value: bool = false,
-};
+pub const mlx_optional_dtype = types.OptionalDType;
 
 // ── Fast ops ──
 pub const mlx_fast_rms_norm = routed("mlx_fast_rms_norm", fn (res: *mlx_array, x: mlx_array, weight: mlx_array, eps: f32, s: mlx_stream) callconv(.c) c_int);
@@ -856,14 +845,14 @@ pub const mlx_fast_rope_dynamic = routed("mlx_fast_rope_dynamic", fn (res: *mlx_
 pub const mlx_fast_scaled_dot_product_attention = routed("mlx_fast_scaled_dot_product_attention", fn (res: *mlx_array, queries: mlx_array, keys: mlx_array, values: mlx_array, scale: f32, mask_mode: [*:0]const u8, mask_arr: mlx_array, sinks: mlx_array, force_fused: bool, s: mlx_stream) callconv(.c) c_int);
 
 // ── Vector of strings (for custom metal kernels) ──
-pub const mlx_vector_string = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_vector_string = types.VectorString;
 /// A list of names made while the engine is on is the engine's (`engine.isStrings`); only a kernel's maker reads one.
 pub fn mlx_vector_string_new() mlx_vector_string {
-    if (engine.enabled) return engine.stringsNew(null, 0);
+    if (engine.on()) return engine.stringsNew(null, 0);
     return raw_kernel.mlx_vector_string_new();
 }
 pub fn mlx_vector_string_new_data(data: [*]const [*:0]const u8, size: usize) mlx_vector_string {
-    if (engine.enabled) return engine.stringsNew(data, size);
+    if (engine.on()) return engine.stringsNew(data, size);
     return raw_kernel.mlx_vector_string_new_data(data, size);
 }
 pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
@@ -871,6 +860,7 @@ pub fn mlx_vector_string_free(vec: mlx_vector_string) c_int {
         engine.stringsFree(vec);
         return 0;
     }
+    if (comptime !enable_mlx) return if (vec.ctx == null) 0 else raw_kernel.mlx_vector_string_free(vec);
     return raw_kernel.mlx_vector_string_free(vec);
 }
 pub fn mlx_vector_string_size(vec: mlx_vector_string) usize {
@@ -888,17 +878,18 @@ pub fn mlx_vector_string_get(res: *[*:0]u8, vec: mlx_vector_string, idx: usize) 
 }
 
 // ── Custom Metal kernels ──
-pub const mlx_fast_metal_kernel_config = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_fast_metal_kernel_config = types.MetalKernelConfig;
 /// With the engine on, a config of the engine's own (`engine.isConfig`): filling it calls nothing in MLX, and MLX's
 /// config of the same contents (its twin) is made when it first launches on MLX's side. With the engine off, MLX's
 /// config; a test process mirrors that one for the engine as it is filled.
 pub fn mlx_fast_metal_kernel_config_new() mlx_fast_metal_kernel_config {
-    if (engine.enabled) return engine.configNew();
+    if (engine.on()) return engine.configNew();
     return raw_kernel.mlx_fast_metal_kernel_config_new();
 }
 
 /// Frees the MLX twin of a config of the engine's own: its contents changed, or it is freed.
 fn dropConfigTwin(c: *engine.kernel.Config) void {
+    if (comptime !enable_mlx) return;
     const twin: mlx_fast_metal_kernel_config = .{ .ctx = c.twin orelse return };
     kernel_keys.configFree(twin);
     c.twin = null;
@@ -919,6 +910,7 @@ const owed = struct {
 
 /// Inference thread, MLX's allocator not at rest.
 pub fn payOwed() void {
+    if (comptime !enable_mlx) return;
     for (owed.configs.items) |twin| _ = raw_kernel.mlx_fast_metal_kernel_config_free(twin);
     owed.configs.clearRetainingCapacity();
     if (owed.cache_limit) |limit| {
@@ -937,6 +929,7 @@ pub fn payOwed() void {
 
 /// Whether MLX is owed work for its next turn.
 pub fn owes() bool {
+    if (comptime !enable_mlx) return false;
     return owed.wired or owed.cache_limit != null or owed.clear or owed.configs.items.len != 0;
 }
 
@@ -1007,6 +1000,7 @@ pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_in
         engine.configFree(cls);
         return 0;
     }
+    if (comptime !enable_mlx) return if (cls.ctx == null) 0 else raw_kernel.mlx_fast_metal_kernel_config_free(cls);
     engine.forgetConfig(cls);
     kernel_keys.configFree(cls);
     if (atRest() != null) if (owed.configs.append(std.heap.c_allocator, cls)) |_| return 0 else |_| {};
@@ -1017,6 +1011,7 @@ pub fn mlx_fast_metal_kernel_config_add_output_arg(cls: mlx_fast_metal_kernel_co
         dropConfigTwin(engine.configOf(cls));
         return engine.configOutput(cls, shape, size, dtype);
     }
+    if (comptime !enable_mlx) return raw_kernel.mlx_fast_metal_kernel_config_add_output_arg(cls, shape, size, dtype);
     engine.noteOutput(cls, shape, size, dtype);
     kernel_keys.configNote(cls, " ->{t}", .{dtype});
     return raw_kernel.mlx_fast_metal_kernel_config_add_output_arg(cls, shape, size, dtype);
@@ -1025,6 +1020,7 @@ pub fn mlx_fast_metal_kernel_config_set_grid(cls: mlx_fast_metal_kernel_config, 
     if (engine.isConfig(cls)) {
         const c = engine.configOf(cls);
         c.grid = .{ g1, g2, g3 };
+        if (comptime !enable_mlx) return 0;
         const twin = c.twin orelse return 0;
         // Inside the engine's scope MLX's twin waits for its next launch on MLX's side (`mlxConfig`).
         if (engine.active) {
@@ -1033,6 +1029,7 @@ pub fn mlx_fast_metal_kernel_config_set_grid(cls: mlx_fast_metal_kernel_config, 
         }
         return raw_kernel.mlx_fast_metal_kernel_config_set_grid(.{ .ctx = twin }, g1, g2, g3);
     }
+    if (comptime !enable_mlx) return raw_kernel.mlx_fast_metal_kernel_config_set_grid(cls, g1, g2, g3);
     engine.noteGrid(cls, g1, g2, g3);
     if (engine.keepsBehind(cls)) return 0;
     return raw_kernel.mlx_fast_metal_kernel_config_set_grid(cls, g1, g2, g3);
@@ -1041,6 +1038,7 @@ pub fn mlx_fast_metal_kernel_config_set_thread_group(cls: mlx_fast_metal_kernel_
     if (engine.isConfig(cls)) {
         const c = engine.configOf(cls);
         c.group = .{ t1, t2, t3 };
+        if (comptime !enable_mlx) return 0;
         const twin = c.twin orelse return 0;
         if (engine.active) {
             c.behind = true;
@@ -1048,6 +1046,7 @@ pub fn mlx_fast_metal_kernel_config_set_thread_group(cls: mlx_fast_metal_kernel_
         }
         return raw_kernel.mlx_fast_metal_kernel_config_set_thread_group(.{ .ctx = twin }, t1, t2, t3);
     }
+    if (comptime !enable_mlx) return raw_kernel.mlx_fast_metal_kernel_config_set_thread_group(cls, t1, t2, t3);
     engine.noteGroup(cls, t1, t2, t3);
     if (engine.keepsBehind(cls)) return 0;
     return raw_kernel.mlx_fast_metal_kernel_config_set_thread_group(cls, t1, t2, t3);
@@ -1057,6 +1056,7 @@ pub fn mlx_fast_metal_kernel_config_add_template_arg_dtype(cls: mlx_fast_metal_k
         dropConfigTwin(engine.configOf(cls));
         return engine.configTemplate(cls, name, .{ .dtype = dtype });
     }
+    if (comptime !enable_mlx) return raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_dtype(cls, name, dtype);
     engine.noteTemplate(cls, name, .{ .dtype = dtype });
     kernel_keys.configNote(cls, " {s}={t}", .{ name, dtype });
     return raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_dtype(cls, name, dtype);
@@ -1067,6 +1067,7 @@ pub fn mlx_fast_metal_kernel_config_add_template_arg_int(cls: mlx_fast_metal_ker
         dropConfigTwin(engine.configOf(cls));
         return engine.configTemplate(cls, name, .{ .int = value });
     }
+    if (comptime !enable_mlx) return raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_int(cls, name, value);
     engine.noteTemplate(cls, name, .{ .int = value });
     kernel_keys.configNote(cls, " {s}={d}", .{ name, value });
     return raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_int(cls, name, value);
@@ -1081,7 +1082,7 @@ pub fn mlx_fast_metal_kernel_config_add_template_arg_bool(cls: mlx_fast_metal_ke
     return raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_bool(cls, name, value);
 }
 
-pub const mlx_fast_metal_kernel = extern struct { ctx: ?*anyopaque = null };
+pub const mlx_fast_metal_kernel = types.MetalKernel;
 var raw_source_env: ?bool = null;
 
 /// Every custom kernel enters MLX here with its source and header minified once, the header without the helpers the
@@ -1108,7 +1109,7 @@ fn minifiedText(alloc: std.mem.Allocator, source: [*:0]const u8, header: [*:0]co
 /// The kernel exactly as given, its strings copied. With the engine on it is a kernel of the engine's own
 /// (`engine.isKernel`), and MLX's kernel of the same source (its twin) is made when it first launches on MLX's side.
 pub fn kernelNewSource(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
-    if (engine.enabled) return engine.kernelNative(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
+    if (engine.on()) return engine.kernelNative(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
     const ins = MlxStrings.of(input_names) orelse return .{};
     defer ins.deinit();
     const outs = MlxStrings.of(output_names) orelse return .{};
@@ -1179,12 +1180,14 @@ fn mlxKernel(cls: mlx_fast_metal_kernel) ?mlx_fast_metal_kernel {
 
 pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
     if (engine.isKernel(cls)) {
+        if (comptime !enable_mlx) return 0;
         const def = engine.kernelOf(cls);
         const twin: mlx_fast_metal_kernel = .{ .ctx = def.twin orelse return 0 };
         def.twin = null;
         kernel_keys.kernelFree(twin);
         return raw_kernel.mlx_fast_metal_kernel_free(twin);
     }
+    if (comptime !enable_mlx) return if (cls.ctx == null) 0 else raw_kernel.mlx_fast_metal_kernel_free(cls);
     engine.kernelFree(cls);
     kernel_keys.kernelFree(cls);
     return raw_kernel.mlx_fast_metal_kernel_free(cls);
@@ -1192,7 +1195,7 @@ pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
 /// A kernel's one output written over `into` on the engine's stream (`engine.kernelApplyInto`); null where the stream
 /// is MLX's, which writes only fresh outputs.
 pub fn kernelApplyInto(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream, into: mlx_array) ?c_int {
-    if (!engine.enabled) return null;
+    if (!engine.on()) return null;
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyInto(outputs, cls, inputs, config, into),
         else => null,
@@ -1202,7 +1205,7 @@ pub fn kernelApplyInto(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, i
 /// A custom kernel applied into `dsts` on the engine's stream (`engine.kernelApplyInPlace`); null when the call is
 /// not the engine's, so the caller takes MLX's path.
 pub fn kernelApplyInPlace(cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream, dsts: []const mlx_array) ?c_int {
-    if (!engine.enabled) return null;
+    if (!engine.on()) return null;
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyInPlace(cls, inputs, config, dsts),
         else => null,
@@ -1212,7 +1215,7 @@ pub fn kernelApplyInPlace(cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, 
 /// A kernel whose last output is the engine's counter page on the engine's stream (`engine.kernelApplyCounted`); null
 /// where the stream is MLX's, which has no such page.
 pub fn kernelApplyCounted(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream) ?c_int {
-    if (!engine.enabled) return null;
+    if (!engine.on()) return null;
     return switch (engine.side(.{ inputs, config, s })) {
         .engine => if (faultAtEntry()) 1 else engine.kernelApplyCounted(outputs, cls, inputs, config),
         else => null,
@@ -1220,12 +1223,16 @@ pub fn kernelApplyCounted(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel
 }
 
 pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_metal_kernel, inputs: mlx_vector_array, config: mlx_fast_metal_kernel_config, s: mlx_stream) c_int {
-    if (engine.enabled) switch (engine.side(.{ inputs, config, s })) {
+    if (engine.on()) switch (engine.side(.{ inputs, config, s })) {
         // The MLX path's entry is counted (`raw_kernel`); the engine's is this one.
         .engine => return if (faultAtEntry()) 1 else engine.mlx_fast_metal_kernel_apply(outputs, cls, inputs, config, s),
         .leak => return engine.refuse("mlx_fast_metal_kernel_apply", "an MLX stream inside a forward of the engine"),
-        .mlx => if (engine.isVec(inputs)) return engine.refuse("mlx_fast_metal_kernel_apply", "a vector of the engine on an MLX stream"),
+        .mlx => {
+            if (comptime !enable_mlx) return engine.refuse("mlx_fast_metal_kernel_apply", "an MLX stream in a build without MLX");
+            if (engine.isVec(inputs)) return engine.refuse("mlx_fast_metal_kernel_apply", "a vector of the engine on an MLX stream");
+        },
     };
+    if (comptime !enable_mlx) unreachable;
     const k = mlxKernel(cls) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the kernel");
     const c = mlxConfig(config) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the config");
     kernel_keys.apply(k, inputs, c);
@@ -1271,19 +1278,19 @@ pub const mlx_clip = routed("mlx_clip", fn (res: *mlx_array, a: mlx_array, a_min
 pub const mlx_contiguous = routed("mlx_contiguous", fn (res: *mlx_array, a: mlx_array, allow_col_major: bool, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_max = routed("mlx_max", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
 pub fn mlx_array_item_bool(res: *bool, arr: mlx_array) c_int {
-    if (engine.enabled and engine.isOurs(arr)) return engine.item(bool, res, arr);
+    if (engine.on() and engine.isOurs(arr)) return engine.item(bool, res, arr);
     return eval_raw.mlx_array_item_bool(res, arr);
 }
 
 // ── Batch eval ──
 pub fn mlx_eval(outputs: mlx_vector_array) c_int {
     if (faultAtEntry()) return 1;
-    if (engine.enabled and engine.isVec(outputs)) return engine.mlx_eval(outputs);
+    if (engine.on() and engine.isVec(outputs)) return engine.mlx_eval(outputs);
     return eval_raw.mlx_eval(outputs);
 }
 pub fn mlx_async_eval(outputs: mlx_vector_array) c_int {
     if (faultAtEntry()) return 1;
-    if (engine.enabled and engine.isVec(outputs)) return engine.mlx_async_eval(outputs);
+    if (engine.on() and engine.isVec(outputs)) return engine.mlx_async_eval(outputs);
     return eval_raw.mlx_async_eval(outputs);
 }
 const eval_raw = struct {
@@ -1342,6 +1349,7 @@ fn readAllocator(r: *engine.MlxAtRest, empty: bool) void {
 /// MLX's allocator goes to rest (inference thread): for the first hold with its pool emptied (`empty`), after a turn
 /// of a model on MLX as that model left it, since the pool is that model's to reuse at its next turn.
 pub fn restAllocator(r: *engine.MlxAtRest, empty: bool) void {
+    if (comptime !enable_mlx) return;
     engine.settleMlxAliases();
     readAllocator(r, empty);
     r.on.store(true, .release);
@@ -1350,27 +1358,41 @@ pub fn restAllocator(r: *engine.MlxAtRest, empty: bool) void {
 /// The end of a process's MLX setup, on the thread that loads: a load that is the engine's and finds MLX as it was
 /// left here asks it nothing.
 pub fn noteAllocator() void {
+    if (comptime !enable_mlx) return;
     readAllocator(&engine.mlx_at_rest, true);
 }
 
 /// At rest the clear is owed to MLX's next turn (`payOwed`): a pool a caller empties is never kept by a held scope.
 pub fn mlx_clear_cache() c_int {
+    if (comptime !enable_mlx) return 0;
     if (!swallowedAtRest("mlx_clear_cache")) return raw.mlx_clear_cache();
     owed.clear = true;
     return 0;
 }
 pub fn mlx_get_active_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_active_memory(res);
     res.* = r.active.load(.monotonic);
     return 0;
 }
 pub fn mlx_get_cache_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_cache_memory(res);
     res.* = r.cache.load(.monotonic);
     return 0;
 }
 /// MLX's reset starts its peak from zero, not from what is active: the high-water read here never sits under it.
 pub fn mlx_get_peak_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return livePeak(res);
     res.* = r.peak.load(.monotonic);
     return 0;
@@ -1383,22 +1405,32 @@ fn livePeak(res: *usize) c_int {
     return 0;
 }
 pub fn mlx_reset_peak_memory() c_int {
+    if (comptime !enable_mlx) return 0;
     const r = atRest() orelse return raw.mlx_reset_peak_memory();
     r.peak.store(r.active.load(.monotonic), .monotonic);
     return 0;
 }
 pub fn mlx_get_external_memory(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_external_memory(res);
     res.* = r.external.load(.monotonic);
     return 0;
 }
 /// High-water of MLX's own active bytes; at rest, what it holds.
 pub fn mlx_get_transient_peak(res: *usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = 0;
+        return 0;
+    }
     const r = atRest() orelse return raw.mlx_get_transient_peak(res);
     res.* = r.active.load(.monotonic) -| r.external.load(.monotonic);
     return 0;
 }
 pub fn mlx_reset_transient_peak() c_int {
+    if (comptime !enable_mlx) return 0;
     return if (swallowedAtRest("mlx_reset_transient_peak")) 0 else raw.mlx_reset_transient_peak();
 }
 fn limitAtRest(comptime name: []const u8, res: *usize, limit: usize) bool {
@@ -1407,21 +1439,41 @@ fn limitAtRest(comptime name: []const u8, res: *usize, limit: usize) bool {
     return true;
 }
 pub fn mlx_set_memory_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     return if (limitAtRest("mlx_set_memory_limit", res, limit)) 0 else raw.mlx_set_memory_limit(res, limit);
 }
 /// At rest the pool's cap is owed to MLX's next turn, the last one asked.
 pub fn mlx_set_cache_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     if (!limitAtRest("mlx_set_cache_limit", res, limit)) return raw.mlx_set_cache_limit(res, limit);
     owed.cache_limit = limit;
     return 0;
 }
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     return if (limitAtRest("mlx_set_wired_limit", res, limit)) 0 else raw.mlx_set_wired_limit(res, limit);
 }
 pub fn mlx_set_transient_limit(res: *usize, limit: usize) c_int {
+    if (comptime !enable_mlx) {
+        res.* = limit;
+        return 0;
+    }
     return if (limitAtRest("mlx_set_transient_limit", res, limit)) 0 else raw.mlx_set_transient_limit(res, limit);
 }
 pub fn mlx_metal_set_max_mb_per_buffer(prev: *c_int, mb: c_int) c_int {
+    if (comptime !enable_mlx) {
+        prev.* = mb;
+        return 0;
+    }
     if (!swallowedAtRest("mlx_metal_set_max_mb_per_buffer")) return raw.mlx_metal_set_max_mb_per_buffer(prev, mb);
     prev.* = mb;
     return 0;
@@ -1476,8 +1528,11 @@ var no_gpu_backend_cache: ?bool = null;
 /// GPU-only work (kernel-fusion JIT compilation). Always false on real hardware.
 pub fn noGpuBackend() bool {
     if (no_gpu_backend_cache == null) {
-        var avail: bool = false;
-        _ = mlx_metal_is_available(&avail);
+        const avail: bool = if (comptime enable_mlx) blk: {
+            var a: bool = false;
+            _ = mlx_metal_is_available(&a);
+            break :blk a;
+        } else metal.isAvailable();
         no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
     }
     return no_gpu_backend_cache.?;
@@ -1507,6 +1562,7 @@ pub fn gpuStream() mlx_stream {
 /// queue gets a pass too when it keeps weights resident, and it alone while MLX is at rest.
 pub fn gpuTouch() void {
     engine.touch();
+    if (comptime !enable_mlx) return;
     if (atRest() != null) return;
     const had_error = errorPending();
     defer dropLatchedErrorUnless(had_error);
@@ -1652,172 +1708,12 @@ pub const DtypeTrace = struct {
 /// this counts ops ISSUED (not kernels dispatched — MLX fuses some). Only read
 /// by the decode forward probe; the increment is a single relaxed add on a
 /// path that already does an FFI call, so it does not move any benchmark.
-pub var op_count: std.atomic.Value(u64) = .init(0);
+pub const op_count = &error_latch.op_count;
 
-/// TEST-ONLY fault injection: `fault.arm(k)` makes the k-th SUBSEQUENT op (a call that carries a stream and reports
-/// by its `c_int`) or eval fail at its entry, without running, so an ownership audit can walk every error path of a
-/// function without patching it. The result slot is left as a real failure leaves it: unassigned. Compiled only under
-/// `builtin.is_test`, so a release build carries neither the branch nor the symbols.
-/// TEST-ONLY: a fault's recording, for a sweep by site. While `list` is set, every call the fault counts appends its site
-/// in call order and fails none; between a `disarm` and the next `arm` it notes nothing, as an armed fault counts nothing. A site is the stack of the call, hashed over `frames` frames: from the call itself
-/// (`.leaf`), so each op under each caller is a site, or from the sweep's root down (`.root`), so a site is where in the
-/// swept code the call sits, `frames` calls deep, and the frames below are the units' own tests' to sweep.
-pub const FaultSites = struct {
-    list: ?*std.ArrayList(u64) = null,
-    gpa: std.mem.Allocator = undefined,
-    frames: usize = 4,
-    from: enum { leaf, root } = .leaf,
-    /// Each site's last call is armed too, not only its first: worth it where the run is short.
-    lasts: bool = true,
-    /// The return address of the sweep's root frame: a call's stack holds it just outside the swept code.
-    root_ret: usize = 0,
-    failed: bool = false,
-    paused: bool = false,
-    /// Armed by site (`armAt`): the call that fails is the target site's n-th, whatever order the run's calls come in.
-    target: ?SitePoint = null,
-    target_seen: u64 = 0,
-
-    /// A site and which of its calls (from 1): a sweep's point where a run's call order is not the same every time.
-    pub const SitePoint = struct {
-        site: u64,
-        n: u64,
-        /// Every run reaches it: a point that does not fire is a run that made other calls than recorded.
-        strict: bool = true,
-    };
-
-    pub fn armAt(self: *FaultSites, p: SitePoint) void {
-        self.target = p;
-        self.target_seen = 0;
-    }
-    /// What a fault does with a call: recording notes it; armed by site, the target's n-th call fails and any other
-    /// passes; otherwise the fault's own count decides. One entry for both, so a call's site is the same stack either way.
-    pub const Take = enum { count, noted, fail, pass };
-    pub noinline fn take(self: *FaultSites) Take {
-        if (self.list == null and self.target == null) return .count;
-        if (self.list != null and self.paused) return .noted;
-        // One walk, from one place in this frame, so recording and matching hash the same stack.
-        const site = self.siteHere();
-        if (self.list) |list| {
-            list.append(self.gpa, site) catch {
-                self.failed = true;
-            };
-            return .noted;
-        }
-        const t = self.target.?;
-        if (site != t.site) return .pass;
-        self.target_seen += 1;
-        if (self.target_seen != t.n) return .pass;
-        self.target = null;
-        return .fail;
-    }
-
-    noinline fn siteHere(self: *const FaultSites) u64 {
-        var addrs: [256]usize = undefined;
-        const all = std.debug.captureCurrentStackTrace(.{}, &addrs).return_addresses;
-        const st = switch (self.from) {
-            .leaf => all[0..@min(self.frames, all.len)],
-            .root => blk: {
-                // The trampoline's own frame sits just inside the root's return address; the swept code inside that.
-                const at = std.mem.indexOfScalar(usize, all, self.root_ret) orelse all.len;
-                const below = at -| 1;
-                break :blk all[below -| self.frames..below];
-            },
-        };
-        return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(st));
-    }
-    /// A fault's `arm` while recording: calls count from here, as the armed fault's do.
-    pub fn armed(self: *FaultSites) void {
-        if (self.list) |l| l.clearRetainingCapacity();
-        self.paused = false;
-    }
-    pub fn disarmed(self: *FaultSites) void {
-        self.paused = true;
-        self.target = null;
-    }
-};
-
-/// A fault sweep's points: the call number (from 1) of the first and the last call of each distinct site in `sites`,
-/// ascending. The first proves the site's unwinding; the last proves it again with all the run built before it held,
-/// as a later prefill chunk or layer holds more than the first.
-pub fn sweepPointsOf(gpa: std.mem.Allocator, sites: []const u64, lasts: bool) ![]u64 {
-    var span: std.AutoArrayHashMapUnmanaged(u64, [2]u64) = .empty;
-    defer span.deinit(gpa);
-    for (sites, 1..) |site, k| {
-        const g = try span.getOrPut(gpa, site);
-        if (!g.found_existing) g.value_ptr.* = .{ k, k } else g.value_ptr[1] = k;
-    }
-    var points: std.ArrayList(u64) = .empty;
-    errdefer points.deinit(gpa);
-    for (span.values()) |ends| {
-        try points.append(gpa, ends[0]);
-        if (lasts and ends[1] != ends[0]) try points.append(gpa, ends[1]);
-    }
-    std.mem.sort(u64, points.items, {}, std.sort.asc(u64));
-    return points.toOwnedSlice(gpa);
-}
-
-/// Records the calls `run(ctx)` makes through `rec` (from the leaf), none failed, twice, and returns each site's first
-/// call and, with `rec.lasts`, its last, as site points for `armAt`. A site whose count the two runs agree on is
-/// `strict`: its points must fire. One they do not (a speculative request's rounds follow its load's acceptance so far)
-/// has its last at the fewer, and that point, or the first of a site one run never reached, may not fire.
-pub fn sweepSites(gpa: std.mem.Allocator, rec: *FaultSites, ctx: anytype, comptime run: fn (@TypeOf(ctx)) anyerror!void) ![]FaultSites.SitePoint {
-    std.debug.assert(rec.from == .leaf);
-    var counts: [2]std.AutoArrayHashMapUnmanaged(u64, u64) = .{ .empty, .empty };
-    defer for (&counts) |*c| c.deinit(gpa);
-    for (&counts) |*count| {
-        var list: std.ArrayList(u64) = .empty;
-        defer list.deinit(gpa);
-        rec.* = .{ .list = &list, .gpa = gpa, .frames = rec.frames, .lasts = rec.lasts };
-        const r = run(ctx);
-        const failed = rec.failed;
-        rec.* = .{ .frames = rec.frames, .lasts = rec.lasts };
-        try r;
-        if (failed) return error.OutOfMemory;
-        for (list.items) |site| {
-            const g = try count.getOrPut(gpa, site);
-            g.value_ptr.* = if (g.found_existing) g.value_ptr.* + 1 else 1;
-        }
-    }
-    var points: std.ArrayList(FaultSites.SitePoint) = .empty;
-    errdefer points.deinit(gpa);
-    for (counts, 0..) |count, i| {
-        const other = counts[1 - i];
-        var it = count.iterator();
-        while (it.next()) |e| {
-            const site = e.key_ptr.*;
-            const theirs = other.get(site);
-            if (i == 1 and theirs != null) continue; // Both runs reached it: the first pass took it.
-            const n = @min(e.value_ptr.*, theirs orelse e.value_ptr.*);
-            const strict = theirs == e.value_ptr.*;
-            try points.append(gpa, .{ .site = site, .n = 1, .strict = theirs != null });
-            if (rec.lasts and n > 1) try points.append(gpa, .{ .site = site, .n = n, .strict = strict });
-        }
-    }
-    return points.toOwnedSlice(gpa);
-}
-
-/// Records the sites of the calls `run(ctx)` makes through `rec` (`mlx.fault.sites`, or the engine pool's
-/// `fault.sites`), none failed, and returns their `sweepPointsOf`. `run` must make the same calls in the same order each
-/// time; the sweep proves it, as every armed point must fire.
-pub fn sweepPoints(gpa: std.mem.Allocator, rec: *FaultSites, ctx: anytype, comptime run: fn (@TypeOf(ctx)) anyerror!void) ![]u64 {
-    var list: std.ArrayList(u64) = .empty;
-    defer list.deinit(gpa);
-    const Root = struct {
-        // A frame of its own whose return address marks, in every call's stack, where the swept code begins.
-        noinline fn go(r: *FaultSites, list_: *std.ArrayList(u64), gpa_: std.mem.Allocator, c: @TypeOf(ctx)) anyerror!void {
-            r.* = .{ .list = list_, .gpa = gpa_, .frames = r.frames, .from = r.from, .lasts = r.lasts, .root_ret = @returnAddress() };
-            // Work after the call keeps it from being a tail call, which would take this frame off the stack.
-            defer std.mem.doNotOptimizeAway(r.root_ret);
-            return @call(.never_inline, run, .{c});
-        }
-    };
-    const r = Root.go(rec, &list, gpa, ctx);
-    const failed = rec.failed;
-    rec.* = .{ .frames = rec.frames, .from = rec.from, .lasts = rec.lasts };
-    try r;
-    if (failed) return error.OutOfMemory;
-    return sweepPointsOf(gpa, list.items, rec.lasts);
-}
+pub const FaultSites = fault_mod.FaultSites;
+pub const sweepPointsOf = fault_mod.sweepPointsOf;
+pub const sweepSites = fault_mod.sweepSites;
+pub const sweepPoints = fault_mod.sweepPoints;
 
 test "a fault sweep arms each site's first call, and its last unless told not to, once each, in call order" {
     const a = std.testing.allocator;
@@ -1995,47 +1891,11 @@ pub const fault = struct {
     }
 };
 
-/// Test-only: like `fault`, but the injected failure also LATCHES the process-wide
-/// error — the state a real mlx-c raise leaves behind, which a best-effort caller
-/// must drop before returning.
-const LATCH_FAULT_MSG = "injected latching mlx-c raise (test only)";
-const LATCH_MEMORY_FAULT_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected latching raise, test only)";
-var latch_remaining: u64 = 0;
-var latch_msg: [*:0]const u8 = LATCH_FAULT_MSG.ptr;
-var latch_fired = false;
-
-fn latchFaultHit() bool {
-    if (latch_remaining == 0) return false;
-    latch_remaining -= 1;
-    if (latch_remaining != 0) return false;
-    latch_fired = true;
-    return true;
-}
-
-pub fn armLatchingFaultForTest(k: u64) void {
-    latch_remaining = k;
-    latch_fired = false;
-    latch_msg = LATCH_FAULT_MSG.ptr;
-}
-/// `armLatchingFaultForTest` whose raise is a Metal out-of-memory.
-pub fn armLatchingMemoryFaultForTest(k: u64) void {
-    armLatchingFaultForTest(k);
-    latch_msg = LATCH_MEMORY_FAULT_MSG.ptr;
-}
-pub fn latchingFaultFiredForTest() bool {
-    return latch_fired;
-}
-
-pub fn check(ret: c_int) !void {
-    _ = op_count.fetchAdd(1, .monotonic);
-    if (ret != 0) return error.MlxError;
-    if (comptime builtin.is_test) {
-        if (latchFaultHit()) {
-            latchMlxError(latch_msg, null);
-            return error.MlxError;
-        }
-    }
-}
+/// Test-only latching fault injection & `check` (re-exported from `src/tensor/error_latch.zig`).
+pub const armLatchingFaultForTest = error_latch.armLatchingFaultForTest;
+pub const armLatchingMemoryFaultForTest = error_latch.armLatchingMemoryFaultForTest;
+pub const latchingFaultFiredForTest = error_latch.latchingFaultFiredForTest;
+pub const check = error_latch.check;
 
 // ---------------------------------------------------------------------------
 // Wired-residency policy (mlxfast notes/47 class).
@@ -2075,6 +1935,7 @@ fn deviceFacts() ?*const DeviceFacts {
 }
 
 pub fn maxRecommendedWorkingSet() usize {
+    if (comptime !enable_mlx) return metal.recommendedMaxWorkingSet();
     return (deviceFacts() orelse return 0).working_set;
 }
 
@@ -2083,6 +1944,7 @@ pub fn maxRecommendedWorkingSet() usize {
 /// Returns the limit set, or null when there is no GPU or the device query
 /// failed. The caller logs the result.
 pub fn applyWiredPolicy() ?usize {
+    if (comptime !enable_mlx) return null;
     if (noGpuBackend()) return null;
     // Under a held scope MLX's limit is not set now: it is owed to MLX's next turn (`payOwed`), where a model on MLX
     // beside the engine's gets the limit less what the engine wraps. No limit is reported as set.
@@ -2100,32 +1962,11 @@ pub fn applyWiredPolicy() ?usize {
     return limit;
 }
 
-// mlx-c error latch. mlx-c's default error handler calls exit(-1) after the C boundary
-// already caught the exception, so a Metal working-set OOM killed the server (#353).
-// Our handler latches the message and returns; the engine raises a named error at its
-// next checkpoint and the process stays serviceable.
-var mlx_error_latched = std.atomic.Value(bool).init(false);
-var mlx_error_buf: [512]u8 = undefined;
-var mlx_error_len: usize = 0;
-/// pthread mutex: mlx-c calls the handler from whatever thread raised, none carry an `Io`.
-var mlx_error_mtx: std.c.pthread_mutex_t = .{};
-fn lockErrBuf() void {
-    _ = std.c.pthread_mutex_lock(&mlx_error_mtx);
-}
-fn unlockErrBuf() void {
-    _ = std.c.pthread_mutex_unlock(&mlx_error_mtx);
-}
-
-/// Opens the message of an allocation the transient cap refused.
-pub const transient_cap_tag = "[mlx-transient-cap]";
-
-/// In the message of an allocation the engine's pool refused under its cap (`engine.fail`).
-pub const pool_cap_tag = "PoolOverBudget";
-
-/// A refusal under a forward's cap, MLX's transient cap or the engine's pool cap: the bill did not cover the forward.
-pub fn mlxErrorIsTransientCap(msg: []const u8) bool {
-    return std.mem.startsWith(u8, msg, transient_cap_tag) or std.mem.indexOf(u8, msg, pool_cap_tag) != null;
-}
+// Error latch and classification helpers (re-exported from `src/tensor/error_latch.zig`).
+pub const transient_cap_tag = error_latch.transient_cap_tag;
+pub const pool_cap_tag = error_latch.pool_cap_tag;
+pub const mlxErrorIsTransientCap = error_latch.mlxErrorIsTransientCap;
+pub const mlxErrorIsMemory = error_latch.mlxErrorIsMemory;
 
 /// Cap on the bytes MLX allocates itself, imported buffers left out; 0 turns it off. Returns the previous cap.
 pub fn setTransientLimit(limit: usize) usize {
@@ -2152,261 +1993,66 @@ pub fn resetTransientPeak() void {
     _ = mlx_reset_transient_peak();
 }
 
-/// Memory-class latched messages become a memory 503 (`[METAL] ... Insufficient Memory`,
-/// `[malloc]`/`[metal::malloc]` failures, `Resource limit exceeded`).
-pub fn mlxErrorIsMemory(msg: []const u8) bool {
-    const needles = [_][]const u8{
-        "Insufficient Memory",
-        "insufficient memory",
-        "Unable to allocate",
-        "Resource limit",
-        "out of memory",
-        "Out of memory",
-        "maximum allowed buffer size",
-    };
-    for (needles) |n| {
-        if (std.mem.indexOf(u8, msg, n) != null) return true;
-    }
-    return false;
-}
-
-/// MLX raises of the memory class, counted whether or not they won the latch.
-var memory_raises = std.atomic.Value(u64).init(0);
-
 /// Refusals for memory so far, MLX's raises and the engine's pool both: a step that saw this move failed for room,
 /// whatever error it returned and whoever settled the latch since.
 pub fn memoryRefusals() u64 {
-    return memory_raises.load(.monotonic) + engine.poolRefusals();
-}
-
-fn latchMlxError(msg: [*:0]const u8, data: ?*anyopaque) callconv(.c) void {
-    _ = data;
-    const span = std.mem.span(msg);
-    if (mlxErrorIsTransientCap(span) or mlxErrorIsMemory(span)) _ = memory_raises.fetchAdd(1, .monotonic);
-    lockErrBuf();
-    defer unlockErrBuf();
-    // First error wins: follow-on noise from a poisoned stream must not hide the cause.
-    if (!mlx_error_latched.load(.acquire)) {
-        const n = @min(span.len, mlx_error_buf.len);
-        @memcpy(mlx_error_buf[0..n], span[0..n]);
-        mlx_error_len = n;
-        mlx_error_latched.store(true, .release);
-    }
-    log.atLevel(errorLogLevel(span), "[mlx] {s}\n", .{span});
+    return error_latch.memoryRaises() + engine.poolRefusals();
 }
 
 /// Text of the refusal a probe on this thread is about to provoke and will settle itself (it names its step in a
 /// line of its own): MLX's raise of it is logged at debug, not as an error.
 pub threadlocal var expected_refusal: ?[]const u8 = null;
 
+fn readExpectedRefusal() ?[]const u8 {
+    return expected_refusal;
+}
+
+inline fn ensureExpectedRefusalHook() void {
+    if (error_latch.expected_refusal_hook.load(.monotonic) == null) {
+        error_latch.setExpectedRefusalHook(readExpectedRefusal);
+    }
+}
+
 fn errorLogLevel(span: []const u8) log.Level {
-    const want = expected_refusal orelse return .err;
-    return if (std.mem.indexOf(u8, span, want) != null) .debug else .err;
+    ensureExpectedRefusalHook();
+    return error_latch.errorLogLevel(span);
 }
 
 /// Install the latching handler (mlx-c's default exits the process). Called once from `main()`.
 pub fn installErrorHandler() void {
-    mlx_set_error_handler(latchMlxError, null, null);
+    ensureExpectedRefusalHook();
+    if (comptime !enable_mlx) return;
+    mlx_set_error_handler(error_latch.latchCallback, null, null);
 }
 
-/// True when an MLX call has failed since the last `takeError`.
-pub fn errorPending() bool {
-    return mlx_error_latched.load(.acquire);
-}
-
-/// Peek the latch without consuming it: the name of the error `checkError` would raise, or
-/// null. A slot finish must not answer 200 over a failed forward, yet must leave the latch
-/// for the decode-tick wrapper that fails the rest of a batched group.
-pub fn peekErrorName() ?[]const u8 {
-    if (!mlx_error_latched.load(.acquire)) return null;
-    lockErrBuf();
-    defer unlockErrBuf();
-    const msg = mlx_error_buf[0..mlx_error_len];
-    if (mlxErrorIsTransientCap(msg)) return "TransientCapExceeded";
-    return if (mlxErrorIsMemory(msg)) "OutOfMemory" else "MlxFailure";
-}
-
-/// Consume the latched message into `buf` (copied), clearing the latch.
-pub fn takeError(buf: []u8) ?[]const u8 {
-    if (!mlx_error_latched.load(.acquire)) return null;
-    lockErrBuf();
-    defer unlockErrBuf();
-    const n = @min(mlx_error_len, buf.len);
-    @memcpy(buf[0..n], mlx_error_buf[0..n]);
-    mlx_error_len = 0;
-    mlx_error_latched.store(false, .release);
-    return buf[0..n];
-}
-
-/// Whether an error is latched, left for its reader.
-pub fn errorLatched() bool {
-    return mlx_error_latched.load(.acquire);
-}
-
-/// The latched message copied into `buf` without clearing it, for a log line that names the cause of a failure.
-pub fn peekErrorMessage(buf: []u8) ?[]const u8 {
-    if (!mlx_error_latched.load(.acquire)) return null;
-    lockErrBuf();
-    defer unlockErrBuf();
-    const n = @min(mlx_error_len, buf.len);
-    @memcpy(buf[0..n], mlx_error_buf[0..n]);
-    return buf[0..n];
-}
-
-/// The limit MLX names when it refuses a custom-kernel launch that asks for more threads per threadgroup than
-/// the compiled pipeline allows; it varies with the kernel's register and threadgroup-memory use.
-pub fn threadgroupLimit(msg: []const u8) ?u32 {
-    const marker = "maximum allowed threads per threadgroup (";
-    const at = std.mem.indexOf(u8, msg, marker) orelse return null;
-    const digits = msg[at + marker.len ..];
-    const end = std.mem.indexOfScalar(u8, digits, ')') orelse return null;
-    return std.fmt.parseInt(u32, digits[0..end], 10) catch null;
-}
-
-/// Consume the latch and return its limit when it is a threadgroup-size refusal; any other error stays latched.
-pub fn takeThreadgroupLimit() ?u32 {
-    if (!mlx_error_latched.load(.acquire)) return null;
-    lockErrBuf();
-    defer unlockErrBuf();
-    const limit = threadgroupLimit(mlx_error_buf[0..mlx_error_len]) orelse return null;
-    mlx_error_len = 0;
-    mlx_error_latched.store(false, .release);
-    return limit;
-}
-
-/// Consume the latch only when its message contains `needle`; any other error stays latched.
-pub fn takeErrorIf(needle: []const u8) bool {
-    if (!mlx_error_latched.load(.acquire)) return false;
-    lockErrBuf();
-    defer unlockErrBuf();
-    if (std.mem.indexOf(u8, mlx_error_buf[0..mlx_error_len], needle) == null) return false;
-    mlx_error_len = 0;
-    mlx_error_latched.store(false, .release);
-    return true;
-}
-
-/// Drop a latch a best-effort op raised and its caller already reported, so an
-/// optional write or a diagnostic can never become an unrelated request's
-/// `MlxFailure`. `had_error` is the caller's `errorPending()` from BEFORE the op:
-/// an error that was already latched belongs to someone else and stays.
-pub fn dropLatchedErrorUnless(had_error: bool) void {
-    if (!had_error and errorPending()) {
-        var buf: [512]u8 = undefined;
-        _ = takeError(&buf);
-    }
-}
-
-/// Release-build fault injection: `SUSHI_MLX_FAULT_CHUNK=<n>` latches a synthetic Metal
-/// OOM at the n-th `checkError` of the process, then disarms (`tests/test_mlx_error_recovery.sh`).
-const FAULT_CHUNK_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by SUSHI_MLX_FAULT_CHUNK). at transforms.cpp:15";
-const FAULT_STEP_MSG = "[METAL] Command buffer execution failed: Insufficient Memory (injected by SUSHI_MLX_FAULT_STEP). at transforms.cpp:15";
-
-/// One armed, self-disarming injector; prefill and decode checkpoints count separately.
-const FaultSite = struct {
-    env: [:0]const u8,
-    msg: [:0]const u8,
-    at: ?u64 = null,
-    seen: u64 = 0,
-
-    fn target(self: *FaultSite) u64 {
-        if (self.at) |v| return v;
-        var v: u64 = 0;
-        if (std.c.getenv(self.env.ptr)) |pz| {
-            v = std.fmt.parseInt(u64, std.mem.span(pz), 10) catch 0;
-        }
-        self.at = v;
-        if (v > 0) log.warn("[mlx] FAULT INJECTION armed: {s}=#{d}\n", .{ self.env, v });
-        return v;
-    }
-
-    fn maybeFire(self: *FaultSite) void {
-        const t = self.target();
-        if (t == 0) return;
-        self.seen += 1;
-        if (self.seen != t) return;
-        self.at = 0;
-        latchErrorForTest(self.msg);
-    }
-
-    fn reset(self: *FaultSite) void {
-        self.at = null;
-        self.seen = 0;
-    }
-};
-
-var fault_chunk = FaultSite{ .env = "SUSHI_MLX_FAULT_CHUNK", .msg = FAULT_CHUNK_MSG };
-var fault_step = FaultSite{ .env = "SUSHI_MLX_FAULT_STEP", .msg = FAULT_STEP_MSG };
-
-/// Consume a latched failure: `error.TransientCapExceeded` for a refused allocation, `error.OutOfMemory`
-/// for the memory class, else `error.MlxFailure`.
-fn consumeLatch() !void {
-    if (!mlx_error_latched.load(.acquire)) return;
-    var buf: [512]u8 = undefined;
-    const msg = takeError(&buf) orelse return;
-    if (mlxErrorIsTransientCap(msg)) return error.TransientCapExceeded;
-    if (mlxErrorIsMemory(msg)) return error.OutOfMemory;
-    return error.MlxFailure;
-}
-
-/// The error a caught failure is reported as, its latch settled whatever the error: on the inference thread a latch
-/// pending at a failure is that failure's cause (`check`'s `MlxError`, an engine maker's `HostArrayRefused`), and left
-/// set it fails the next request's first checkpoint. A refusal or a Metal out-of-memory behind it is that failure.
-pub fn settledError(err: anyerror) anyerror {
-    var buf: [512]u8 = undefined;
-    const msg = takeError(&buf);
-    // The engine's pool refused the buffer: the same refusal its latched message names.
-    if (err == error.PoolOverBudget) return error.TransientCapExceeded;
-    const m = msg orelse return err;
-    if (mlxErrorIsTransientCap(m)) return error.TransientCapExceeded;
-    return if (mlxErrorIsMemory(m)) error.OutOfMemory else err;
-}
-
-pub fn settledErrorName(err: anyerror) []const u8 {
-    return @errorName(settledError(err));
-}
-
-/// The end of a unit of a request's work that returned no error (a prefill, a decode tick): a latch a step of it left
-/// fails the unit here, not the next request.
-pub fn checkLatch() !void {
-    return consumeLatch();
-}
-
-/// The end of a step that handles its own failure (a commit or an SSD flush skipped): takes a latch it left, logged
-/// under `what`. Called only where no latch was pending as the step began, so the latch is the step's own.
-pub fn settleHandled(what: []const u8) void {
-    var buf: [512]u8 = undefined;
-    const msg = takeError(&buf) orelse return;
-    log.warn("{s} left an MLX error, settled: {s}\n", .{ what, msg });
-}
-
-/// Prefill checkpoint: once per chunk plus once after the last.
-pub fn checkError() !void {
-    fault_chunk.maybeFire();
-    return consumeLatch();
-}
-
-/// Decode checkpoint: once per decode tick, after the forward. Without it a failed decode
-/// forward finished 200 with garbage and handed the latch to the NEXT request's prefill.
-pub fn checkErrorDecode() !void {
-    fault_step.maybeFire();
-    return consumeLatch();
-}
+pub const errorPending = error_latch.errorPending;
+pub const peekErrorName = error_latch.peekErrorName;
+pub const takeError = error_latch.takeError;
+pub const errorLatched = error_latch.errorLatched;
+pub const peekErrorMessage = error_latch.peekErrorMessage;
+pub const threadgroupLimit = error_latch.threadgroupLimit;
+pub const takeThreadgroupLimit = error_latch.takeThreadgroupLimit;
+pub const takeErrorIf = error_latch.takeErrorIf;
+pub const dropLatchedErrorUnless = error_latch.dropLatchedErrorUnless;
+pub const settledError = error_latch.settledError;
+pub const settledErrorName = error_latch.settledErrorName;
+pub const checkLatch = error_latch.checkLatch;
+pub const settleHandled = error_latch.settleHandled;
+pub const checkError = error_latch.checkError;
+pub const checkErrorDecode = error_latch.checkErrorDecode;
 
 /// Latches an error of the engine's own as an mlx-c error is latched.
 pub fn latchError(msg: [:0]const u8) void {
-    latchMlxError(msg.ptr, null);
+    ensureExpectedRefusalHook();
+    error_latch.latchError(msg);
 }
 
 pub fn latchErrorForTest(msg: [:0]const u8) void {
-    latchMlxError(msg.ptr, null);
+    ensureExpectedRefusalHook();
+    error_latch.latchErrorForTest(msg);
 }
 
-pub fn resetFaultChunkForTest() void {
-    fault_chunk.reset();
-    fault_step.reset();
-    var buf: [512]u8 = undefined;
-    _ = takeError(&buf);
-}
+pub const resetFaultChunkForTest = error_latch.resetFaultChunkForTest;
 
 test "a refusal the thread's probe expects logs at debug, any other error and an unexpected one as errors" {
     const t = std.testing;
@@ -2466,6 +2112,7 @@ test "the latch turns an mlx-c error into a Zig error instead of exiting, once" 
 }
 
 test "the injected MLX error costs ONE checkError and the engine keeps working after it" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     const t = std.testing;
     resetFaultChunkForTest();
     defer resetFaultChunkForTest();
@@ -2532,6 +2179,7 @@ test "a DECODE-time MLX failure is attributed to the decoding request, not the n
 }
 
 test "a failure caught as MlxError settles the latch, so the next request's first checkpoint is clean" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     const t = std.testing;
     resetFaultChunkForTest();
     defer resetFaultChunkForTest();
@@ -2660,6 +2308,7 @@ fn capTestPool(mib: usize, s: mlx_stream) !void {
 }
 
 test "the transient cap trims the pool first, then refuses with the tagged error" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     if (noGpuBackend()) return error.SkipZigTest;
     const t = std.testing;
     var buf: [512]u8 = undefined;
@@ -2700,6 +2349,7 @@ test "the transient cap trims the pool first, then refuses with the tagged error
 }
 
 test "the transient peak is the high-water of MLX's own bytes and restarts on reset" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     if (noGpuBackend()) return error.SkipZigTest;
     const t = std.testing;
     const s = gpuStream();
@@ -2722,6 +2372,7 @@ test "the transient peak is the high-water of MLX's own bytes and restarts on re
 }
 
 test "an op after a refused allocation is correct once the stream is drained and the latch cleared" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     if (noGpuBackend()) return error.SkipZigTest;
     const t = std.testing;
     var buf: [512]u8 = undefined;
@@ -2773,6 +2424,7 @@ test "requireGpu skips a test when MLX has no GPU backend" {
 }
 
 test "a minified kernel gives the bytes of the same kernel as written" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     try requireGpu();
     const header =
         \\// a comment with an open /* and a // inside
@@ -2843,6 +2495,7 @@ test "a minified kernel gives the bytes of the same kernel as written" {
 }
 
 test "one kernel runs each instantiation on its own source: template values, input dtype, how an input is passed" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     const source =
         \\uint i = thread_position_in_grid.x;
         \\out[i] = float(x[i]) * float(SCALE) + float(w[i % uint(WN)]);
@@ -2911,6 +2564,7 @@ test "one kernel runs each instantiation on its own source: template values, inp
 }
 
 test "a decode tick's buffers commit on op count: an input past the size budget commits a buffer only outside it" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     const t = std.testing;
     const s = gpuStream();
     defer _ = mlx_stream_free(s);

@@ -303,7 +303,7 @@ expect_green "a zeroed array, every field written, a memset, a whole element, no
 # rule mlx-extern
 tree
 printf '%s\n' 'fn f() void {' '    const c = struct {' '        extern "c" fn mlx_matmul(a: u32) c_int;' '    };' '    _ = c;' '}' > "$TMP/t/src/p.zig"
-expect_red "an extern fn of mlx-c beside its user" "src/p.zig:3:[0-9]* \[mlx-extern\] mlx_matmul: extern fn 'mlx_matmul': declare it in src/mlx.zig"
+expect_red "an extern fn of mlx-c beside its user" "src/p.zig:3:[0-9]* \[mlx-extern\] mlx_matmul: extern fn 'mlx_matmul': declare it in src/mlx/ffi.zig"
 
 tree
 printf '%s\n' 'extern "c" fn _mlx_array_is_available(res: *bool) c_int;' > "$TMP/t/src/p.zig"
@@ -318,10 +318,15 @@ printf '%s\n' 'const F = fn () callconv(.c) c_int;' 'fn f() *const F {' '    ret
 expect_red "an @extern of an mlx-c name" "src/p.zig:3:[0-9]* \[mlx-extern\] mlx_eval: @extern of 'mlx_eval'"
 
 tree
+printf '%s\n' 'const F = fn () callconv(.c) c_int;' 'fn f() *const F {' '    return @extern(*const F, .{ .name = "mlx_eval" });' '}' > "$TMP/t/src/mlx.zig"
+expect_red "an @extern directly in src/mlx.zig outside src/mlx/ffi.zig" "src/mlx.zig:3:[0-9]* \[mlx-extern\] mlx_eval: @extern of 'mlx_eval': declare it in src/mlx/ffi.zig"
+
+tree
+mkdir -p "$TMP/t/src/mlx"
 printf '%s\n' 'extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;' 'fn mlx_helper() void {}' \
   'const Fn = fn () callconv(.c) c_int;' 'fn g() *const Fn { return @extern(*const Fn, .{ .name = "sysctlbyname" }); }' \
   'const label = "mlx_eval";' 'pub fn h() void { _ = label; mlx_helper(); }' > "$TMP/t/src/p.zig"
-printf '%s\n' 'extern "c" fn mlx_array_new() u32;' 'extern "c" var mlx_flag: c_int;' > "$TMP/t/src/mlx.zig"
+printf '%s\n' 'extern "c" fn mlx_array_new() u32;' 'extern "c" var mlx_flag: c_int;' > "$TMP/t/src/mlx/ffi.zig"
 expect_green "another extern, a Zig fn named mlx_, a string and the seam itself"
 
 tree
