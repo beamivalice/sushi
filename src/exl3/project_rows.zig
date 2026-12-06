@@ -111,7 +111,7 @@ const ROWS_CHUNK_OPEN: []const u8 =
     \\for (uint c0 = tk0; c0 < tk0 + KT; c0 += CT) {
     \\  const uint c1 = min(c0 + CT, tk0 + KT);
     \\  const uint nb = (c1 - c0) / 8u;
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  for (uint item = sg; item < uint(ROWS) * nb; item += SGS) {
     \\    const uint r = item / nb;
     \\    const uint b = (item - r * nb) * 128u;
@@ -1600,7 +1600,9 @@ pub fn countedKernelFits(l: RowsLaunch, g: RowsGeom, kind: CountedKind, cb: exl3
     } else if (g.smat) {
         if (g.tgrp != 4 or g.kph != 1) return false;
     } else {
-        if (g.kph != 4 or !((g.tgrp == 1 and l.rows == 1) or g.tgrp == 2)) return false;
+        const k4_ok = g.kph == 4 and ((g.tgrp == 1 and l.rows == 1) or g.tgrp == 2);
+        const k2_ok = g.kph == 2 and g.tgrp == 4;
+        if (!k4_ok and !k2_ok) return false;
     }
     const thru_ok = l.thru and l.xDt() == .float32 and !g.smat and kind != .f32_out;
     const direct_bf16_ok = !l.thru and l.xDt() == .bfloat16 and l.rows <= COUNTED_BF16_ROWS_MAX and
@@ -5427,9 +5429,15 @@ test "exl3 project_rows: countedFits BF16 + SB1..SB3 eliminates rows_finish and 
     // 1. Predicate checks: admits BF16 .stored at rows=1..3, groups=1 and grouped banks; rejects grouped through launches,
     //    tgrp>4, pair1, rows>PROJECT_ROWS_MAX.
     const g_smat: RowsGeom = .{ .tgrp = 4, .kph = 1, .nsplit = 5, .chunk = 512, .smat = true };
+    const g_simd42: RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 4, .chunk = 512 };
     const l_bf: RowsLaunch = .{ .in_dim = 2560, .out_dim = 16384, .rows = 3, .groups = 1, .n = 80, .out_dt = .bfloat16, .thru = false };
     try t.expect(countedFits(es, l_bf, g_smat, .stored));
     try t.expect(!countedFits(es, l_bf, g_smat, .thru));
+    const l_q4: RowsLaunch = .{ .in_dim = 4096, .out_dim = 2048, .rows = 3, .groups = 1, .n = 96, .out_dt = .bfloat16, .thru = false };
+    try t.expect(countedFits(es, l_q4, g_simd42, .stored));
+    var g_simd42_fold = g_simd42;
+    g_simd42_fold.nsplit = 1;
+    try t.expect(!countedFits(es, l_q4, g_simd42_fold, .stored));
     var bad_l = l_bf;
     bad_l.groups = 2;
     try t.expect(countedFits(es, bad_l, g_smat, .stored));
@@ -5456,6 +5464,8 @@ test "exl3 project_rows: countedFits BF16 + SB1..SB3 eliminates rows_finish and 
         .{ .in = 2560, .out = 16384, .n = 80, .segs = 2, .bounds = .{ 10240, 16384, 16384 } },
         .{ .in = 2560, .out = 13312, .n = 80, .segs = 3, .bounds = .{ 12288, 12800, 13312 } },
         .{ .in = 2048, .out = 9216, .n = 80, .segs = 3, .bounds = .{ 4096, 8192, 9216 } },
+        .{ .in = 4096, .out = 2048, .n = 96, .segs = 1, .bounds = .{ 2048, 2048, 2048 } },
+        .{ .in = 2048, .out = 640, .n = 96, .segs = 1, .bounds = .{ 640, 640, 640 } },
     };
     const arms: []const bool = if (kernels.gemmNaxOn()) &.{ false, true } else &.{false};
     for (arms) |want_nax| {
@@ -5520,6 +5530,100 @@ test "exl3 project_rows: countedFits BF16 + SB1..SB3 eliminates rows_finish and 
             }
         }
     }
+}
+
+test "exl3 project_rows: SIMD_SCALAR_TUNED 2048 trunk shapes hold folded single-dispatch, 1-vs-N bit identity, and F32 parity" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const simd_scope = device.forceMatrix(false);
+    defer simd_scope.end();
+
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const prev_dec = kernels.activeDecode();
+    defer kernels.setDecodeParams(prev_dec);
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    kernels.setDecodeParams(dec);
+
+    // 1. 1-vs-N bit identity across rows 1..8 on all four Qwen4-MoE trunk shapes (including folded 2048->12288).
+    const scalar_rows = [_]usize{ 2, 4, 8 };
+    try checkFlashNextParity(t.allocator, es, 2048, 12288, 96, .bfloat16, .{ 4096, 8192, 12288 }, 3, 0xb401, &scalar_rows, &.{});
+    try checkFlashNextParity(t.allocator, es, 4096, 2048, 96, .bfloat16, null, 1, 0xb402, &scalar_rows, &.{});
+    try checkFlashNextParity(t.allocator, es, 2048, 9216, 96, .bfloat16, .{ 4096, 8192, 9216 }, 3, 0xb403, &scalar_rows, &.{});
+    try checkFlashNextParity(t.allocator, es, 2048, 640, 96, .bfloat16, null, 1, 0xb404, &scalar_rows, &.{});
+
+    // 2. Folded 2048->12288 single-dispatch + F32 parity vs ROWS_SMAT reference across segmented SB1..SB3.
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xb410);
+    const rnd = prng.random();
+    const in_d: usize = 2048;
+    const out_d: usize = 12288;
+    const n: u32 = 96;
+    const bounds = [3]c_int{ 4096, 8192, 12288 };
+    const tr_h = try a.alloc(u16, (in_d / 16) * (out_d / 16) * n);
+    rnd.bytes(std.mem.sliceAsBytes(tr_h));
+    const su_h = try a.alloc(u16, 3 * in_d);
+    const sv_h = try a.alloc(u16, out_d);
+    for ([2][]u16{ su_h, sv_h }) |v| for (v) |*e| {
+        const mag = std.math.exp2(rnd.float(f32) * 4 - 2);
+        e.* = exl3.f32ToF16Bits(if (rnd.boolean()) mag else -mag);
+    };
+    const tr = try host_side.made(mlx.mlx_array_new_data(tr_h.ptr, &.{ 1, in_d / 16, out_d / 16, n }, 4, .uint16));
+    defer _ = mlx.mlx_array_free(tr);
+    const suh = try host_side.made(mlx.mlx_array_new_data(su_h.ptr, &.{ 3, in_d }, 2, .float16));
+    defer _ = mlx.mlx_array_free(suh);
+    const svh = try host_side.made(mlx.mlx_array_new_data(sv_h.ptr, &.{ 1, out_d }, 2, .float16));
+    defer _ = mlx.mlx_array_free(svh);
+
+    const x_h = try a.alloc(f32, 2 * in_d);
+    for (x_h) |*v| v.* = rnd.float(f32) * 2 - 1;
+    const xf = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ 2, in_d }, 2, .float32));
+    defer _ = mlx.mlx_array_free(xf);
+    var xb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xb);
+    try mlx.check(mlx.mlx_astype(&xb, xf, .bfloat16, es));
+
+    const g_fold = rowsGeometry(in_d, out_d, 2, 1, n, .{ .exact = true, .wide = true });
+    try t.expect(!g_fold.nax and !g_fold.smat and g_fold.tgrp == 4 and g_fold.kph == 2 and g_fold.nsplit == 1 and rowsFolds(g_fold));
+    const d0 = kernels.fusedDispatchCount();
+    const y_fold = try projectRowsSegmented(es, xb, tr, suh, svh, bounds, .{ .exact = true, .wide = true });
+    defer _ = mlx.mlx_array_free(y_fold);
+    try t.expectEqual(@as(u32, 1), kernels.fusedDispatchCount() - d0);
+
+    smat_force = true;
+    defer smat_force = null;
+    const y_ref = try projectRowsSegmented(es, xb, tr, suh, svh, bounds, .{ .exact = true, .wide = true });
+    defer _ = mlx.mlx_array_free(y_ref);
+
+    var y_fold_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_fold_f);
+    var y_ref_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(y_ref_f);
+    try mlx.check(mlx.mlx_astype(&y_fold_f, y_fold, .float32, es));
+    try mlx.check(mlx.mlx_astype(&y_ref_f, y_ref, .float32, es));
+    const ev = mlx.mlx_vector_array_new_data(&.{ y_fold_f, y_ref_f }, 2);
+    defer _ = mlx.mlx_vector_array_free(ev);
+    try mlx.check(mlx.mlx_eval(ev));
+    const got_f = (mlx.mlx_array_data_float32(y_fold_f) orelse return error.Unreadable)[0 .. 2 * out_d];
+    const ref_f = (mlx.mlx_array_data_float32(y_ref_f) orelse return error.Unreadable)[0 .. 2 * out_d];
+    var sum_sq_err: f64 = 0;
+    var sum_sq_ref: f64 = 0;
+    for (ref_f, got_f) |rf, gf| {
+        try t.expect(std.math.isFinite(gf));
+        const d: f64 = @as(f64, gf) - @as(f64, rf);
+        sum_sq_err += d * d;
+        sum_sq_ref += @as(f64, rf) * @as(f64, rf);
+    }
+    const rel_rmse = std.math.sqrt(sum_sq_err / @max(sum_sq_ref, 1e-12));
+    try t.expect(rel_rmse < 1e-2);
 }
 
 test "exl3 project_rows: ROWS_SMAT rows=1..16 holds <1e-2 F32 parity and 1-vs-N bit identity across 2560/2048 trunk shapes and N=80" {
