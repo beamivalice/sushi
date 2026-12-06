@@ -21,6 +21,8 @@ const log = @import("log.zig");
 const version_mod = @import("version.zig");
 const update_mod = @import("update.zig");
 const repack_mod = @import("repack.zig");
+const mcp_stdio = @import("mcp_stdio.zig");
+const svg_cli = @import("svg_cli.zig");
 
 pub fn printText(io: std.Io, text: []const u8) void {
     var stdout_buf: [4096]u8 = undefined;
@@ -78,6 +80,7 @@ pub fn commandUsesGpu(proc_args: std.process.Args) bool {
     while (it.next()) |a| {
         if (first and (std.mem.eql(u8, a, "pull") or std.mem.eql(u8, a, "list") or std.mem.eql(u8, a, "launch") or
             std.mem.eql(u8, a, "update") or std.mem.eql(u8, a, "repack") or std.mem.eql(u8, a, "memory-bill") or
+            std.mem.eql(u8, a, "mcp") or std.mem.eql(u8, a, "svg") or
             arch_flags.commandSkipsGpu(a))) return false;
         first = false;
         if (std.mem.eql(u8, a, "--version") or std.mem.eql(u8, a, "--guest-manifest") or
@@ -279,6 +282,12 @@ pub fn dispatchSubcommand(
         return .done;
     } else if (std.mem.eql(u8, cmd, "update")) {
         try update_mod.cmdUpdate(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "mcp")) {
+        try mcp_stdio.run(allocator, io, initial_args[2..]);
+        return .done;
+    } else if (std.mem.eql(u8, cmd, "svg")) {
+        try svg_cli.run(allocator, io, initial_args[2..]);
         return .done;
     } else if (try arch_flags.runCommand(allocator, io, cmd, initial_args[2..])) {
         return .done;

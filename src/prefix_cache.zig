@@ -304,6 +304,7 @@ pub const HotPrefixCache = struct {
         config: *const model_mod.ModelConfig,
         enable_ssm_checkpoints: bool,
     ) bool {
+        if (@import("arch/config.zig").fact(config, "disable_prefix_cache")) return false;
         // An arch whose request state is a checkpoint restores nothing without them.
         if (prefix_arch.checkpointsRequired(config)) return enable_ssm_checkpoints;
         const has_ssm_layers = config.full_attention_interval > 0;

@@ -584,8 +584,8 @@ function setChatBusy(busy) {
   $("stopButton").hidden = !busy;
   renderEditButton();
 }
-const WEB_FILE_TOOLS = new Set(["read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file"]);
-const WEB_WRITE_TOOLS = new Set(["write_file", "edit_file"]);
+const WEB_FILE_TOOLS = new Set(["read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file", "image_to_svg"]);
+const WEB_WRITE_TOOLS = new Set(["write_file", "edit_file", "image_to_svg"]);
 var toolSession = { alwaysScope: "", fileContentSeen: false };
 function resetToolSessionApproval() {
   toolSession.alwaysScope = "";
@@ -734,8 +734,9 @@ async function runTurn(chat) {
   let turnScroll = null;
   try {
     const vision = modelSeesImages(selectedModel());
+    const hasSvg = Boolean(typeof findSvgTraceModel === "function" && findSvgTraceModel());
     const prevDir = chat.directory || "";
-    const pack = toolsEnabled ? await callResearchTools({ vision, write: !!chat.edit, ...(chat.directory ? { directory: chat.directory } : {}) }, chatAbort.signal) : null;
+    const pack = toolsEnabled ? await callResearchTools({ vision, write: !!chat.edit, svg_trace: hasSvg, ...(chat.directory ? { directory: chat.directory } : {}) }, chatAbort.signal) : null;
     if (pack) {
       chat.directory = pack.root;
       if (!prevDir && toolSession.alwaysScope === toolApprovalScope("", !!chat.edit)) {
@@ -892,6 +893,7 @@ async function init() {
   $("favicon").href = LOGO;
   setupTips();
   setupThemeMode();
+  if (typeof setupSvgTraceWorkspace === "function") setupSvgTraceWorkspace();
   const phoneHint = matchMedia("(max-width: 880px)");
   const setPromptHint = () => { $("promptInput").placeholder = phoneHint.matches ? "Message sushi" : "Message sushi (Enter to send, Shift+Enter for a new line)"; };
   setPromptHint();

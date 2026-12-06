@@ -1258,6 +1258,7 @@ pub const PrefillJob = struct {
         g.ssm_checkpoints = self.ssm_checkpoints;
         g.ssm_cp_peak = self.ssm_cp_peak;
         g.ssm_checkpoint_alloc = self.allocator;
+        g.loop_guard.fuzzy_enabled = !arch_config.fact(&g.xfm.config, "relax_tail_guard_fuzzy");
         self.ssm_checkpoints = .empty;
         self.prompt_owned = null;
         self.phase = .finished;

@@ -135,7 +135,7 @@ pub const MediaEncode = struct {
         self.req.images = self.pix;
         self.req.videos = self.vids;
         self.req.order = self.order;
-        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (sch.services.vision.encode_bill) |bill| bill(cfg, self.images, self.videos, rows) else 0;
+        self.req.bill_bytes = if (cfg.qv_heads == 0 and !@import("arch/media.zig").claimed(cfg)) 0 else if (sch.services.vision.encode_bill) |bill| bill(cfg, self.images, self.videos, rows) else 0;
         self.run = EncodeRun.begin(sch, &self.req);
     }
 

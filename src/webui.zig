@@ -26,6 +26,8 @@ pub const parts = [_]Part{
     .{ .text = "\n" },
     .{ .file = "js/chat.js" },
     .{ .text = "\n" },
+    .{ .file = "js/svg_trace.js" },
+    .{ .text = "\n" },
     .{ .file = "js/stream.js" },
     .{ .text = "</script>\n<script id=\"adminScript\">\n" },
     .{ .file = "js/admin.js" },

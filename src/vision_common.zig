@@ -836,3 +836,46 @@ pub fn loadHouse(allocator: std.mem.Allocator, io: std.Io) !House {
     for (0..px) |i| @memcpy(rgb[i * 3 ..][0..3], rgba[i * 4 ..][0..3]);
     return .{ .rgb = rgb, .w = @intCast(w), .h = @intCast(h) };
 }
+
+/// Exact Pillow `ImageOps.pad(img, (canvas, canvas), BICUBIC, color=(127,127,127), centering=(0.5,0.5))`
+/// letterbox geometry shared by SVG trace preprocessing and `/v1/svg/trace` metadata.
+pub const CanvasGeometry = struct {
+    orig_w: u32,
+    orig_h: u32,
+    canvas: u32 = 2048,
+    content_w: u32,
+    content_h: u32,
+    pad_x: u32,
+    pad_y: u32,
+};
+
+pub fn computeCanvasGeometry(orig_w: u32, orig_h: u32, canvas: u32) CanvasGeometry {
+    if (orig_w == 0 or orig_h == 0 or canvas == 0) {
+        return .{ .orig_w = orig_w, .orig_h = orig_h, .canvas = canvas, .content_w = canvas, .content_h = canvas, .pad_x = 0, .pad_y = 0 };
+    }
+    const fw: f64 = @floatFromInt(orig_w);
+    const fh: f64 = @floatFromInt(orig_h);
+    const fc: f64 = @floatFromInt(canvas);
+    var new_w: u32 = canvas;
+    var new_h: u32 = canvas;
+    if (orig_w != orig_h) {
+        if (orig_w > orig_h) {
+            const h_f = roundHalfEven((fh / fw) * fc);
+            new_h = @intCast(std.math.clamp(@as(i64, @intFromFloat(h_f)), 1, @as(i64, canvas)));
+        } else {
+            const w_f = roundHalfEven((fw / fh) * fc);
+            new_w = @intCast(std.math.clamp(@as(i64, @intFromFloat(w_f)), 1, @as(i64, canvas)));
+        }
+    }
+    const pad_x: u32 = @intFromFloat(roundHalfEven(@as(f64, @floatFromInt(canvas - new_w)) * 0.5));
+    const pad_y: u32 = @intFromFloat(roundHalfEven(@as(f64, @floatFromInt(canvas - new_h)) * 0.5));
+    return .{
+        .orig_w = orig_w,
+        .orig_h = orig_h,
+        .canvas = canvas,
+        .content_w = new_w,
+        .content_h = new_h,
+        .pad_x = pad_x,
+        .pad_y = pad_y,
+    };
+}

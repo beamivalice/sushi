@@ -10,6 +10,27 @@ const http_head = @import("http_head.zig");
 const server_state = @import("server_state.zig");
 const update_mod = @import("update.zig");
 const repl_tools = @import("repl_tools.zig");
+const svg_http_client = @import("svg_http_client.zig");
+
+fn webSvgTraceCallback(
+    _: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    req: repl_tools.SvgTraceRequest,
+) anyerror![]u8 {
+    const base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{server_state.listen_port});
+    defer allocator.free(base_url);
+    return svg_http_client.traceImageToFile(allocator, io, .{
+        .base_url = base_url,
+        .api_key = server_state.g_api_key,
+        .image_path = req.image_path,
+        .output_path = req.output_path,
+        .model = req.model,
+        .max_tokens = req.max_tokens,
+        .temperature = req.temperature,
+        .seed = req.seed,
+    });
+}
 
 /// The browser orchestrates calls; this local-only bridge shares the REPL's restrictions.
 pub fn handleWebTools(allocator: std.mem.Allocator, stream: *http_conn.Conn, headers: []const u8, body: []const u8) !void {
@@ -51,9 +72,13 @@ pub fn handleWebTools(allocator: std.mem.Allocator, stream: *http_conn.Conn, hea
         if (w != .bool) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Write must be a boolean", 400);
     }
     const writable = if (parsed.value.object.get("write")) |w| w.bool else false;
+    const svg_trace = if (parsed.value.object.get("svg_trace")) |s| blk: {
+        if (s != .bool) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "svg_trace must be a boolean", 400);
+        break :blk s.bool;
+    } else false;
     const name = parsed.value.object.get("name");
     if (name == null) {
-        const defs = try std.json.parseFromSlice(std.json.Value, allocator, repl_tools.definitionsJson(vision, writable), .{});
+        const defs = try std.json.parseFromSlice(std.json.Value, allocator, repl_tools.definitionsJsonWithSvg(vision, writable, svg_trace), .{});
         defer defs.deinit();
         const json = try std.json.Stringify.valueAlloc(allocator, .{ .tools = defs.value, .root = root, .edit_default = server_state.g_web_edit }, .{});
         defer allocator.free(json);
@@ -62,7 +87,14 @@ pub fn handleWebTools(allocator: std.mem.Allocator, stream: *http_conn.Conn, hea
     const args = parsed.value.object.get("arguments");
     if (name.? != .string or args == null or args.? != .string)
         return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Tool name and arguments must be strings", 400);
-    const result = try repl_tools.run(.{ .allocator = allocator, .io = stream.io, .root = root, .vision = vision, .writable = writable }, name.?.string, args.?.string);
+    const result = try repl_tools.run(.{
+        .allocator = allocator,
+        .io = stream.io,
+        .root = root,
+        .vision = vision,
+        .writable = writable,
+        .svg_trace_fn = webSvgTraceCallback,
+    }, name.?.string, args.?.string);
     defer result.deinit(allocator);
     const json = try std.json.Stringify.valueAlloc(allocator, result, .{});
     defer allocator.free(json);

@@ -31,7 +31,7 @@ set -u
 cd "$(dirname "$0")/.." || exit 1
 ROOT=$(pwd -P)
 
-DROPPABLE=(mimo2 dsv41 glm5 qwen4 hy4flash step5)
+DROPPABLE=(mimo2 dsv41 glm5 qwen4 hy4flash step5 unlimited_svg)
 
 REGISTRY=src/arch/registry.zig
 ZIG=${ZIG:-$ROOT/.zig-toolchain/zig}

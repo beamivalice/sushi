@@ -247,8 +247,15 @@ window.matchMedia("(max-width: 880px)").addEventListener("change", applyChatAsid
    ------------------------------------------------------------ */
 let modelCatalog = [];
 let pickedModel = "";
+function isSvgTraceModel(model) {
+  const caps = model?.capabilities;
+  return Array.isArray(caps) && caps.includes("svg_trace") && !caps.includes("chat");
+}
 function isChatModel(model) {
-  return !Array.isArray(model.capabilities) || model.capabilities.includes("chat");
+  return !Array.isArray(model.capabilities) || model.capabilities.includes("chat") || model.capabilities.includes("svg_trace");
+}
+function findSvgTraceModel() {
+  return modelStore.list.find((m) => Array.isArray(m.capabilities) && m.capabilities.includes("svg_trace")) ?? null;
 }
 function modelSeesImages(model) {
   return Boolean(model && ((model.capabilities ?? []).includes("vision") || (model.input_modalities ?? []).includes("image")));
@@ -287,17 +294,26 @@ function renderModelOptions() {
     select.dataset.signature = signature;
     select.textContent = "";
     for (const model of modelCatalog) {
-      const option = el("option", null, model.loaded ? `${model.id} · loaded` : model.id);
+      const tag = isSvgTraceModel(model) ? " · SVG" : "";
+      const option = el("option", null, `${model.id}${tag}${model.loaded ? " · loaded" : ""}`);
       option.value = model.id;
       select.appendChild(option);
     }
   }
   const ids = modelCatalog.map((model) => model.id);
+  const chatIds = modelCatalog.filter((m) => !isSvgTraceModel(m)).map((m) => m.id);
   const isLoaded = (id) => { const m = modelCatalog.find((x) => x.id === id); return Boolean(m && (m.state ? m.state === "ready" || m.state === "loading" : m.loaded)); };
-  // A send to a model that is not loaded cold-loads it and evicts the loaded one, so the loaded model wins unless this session picked another.
+  // Co-resident: prefer a loaded chat model over an unloaded specialist unless picked; standalone SVG auto-selects itself.
   const wanted = [shown].filter((id) => id && ids.includes(id));
   const last = readStore(LAST_LOADED_KEY);
-  select.value = ids.includes(pickedModel) ? pickedModel : wanted.find(isLoaded) ?? ids.find(isLoaded) ?? (ids.includes(last) ? last : "");
+  const pool = chatIds.length ? chatIds : ids;
+  select.value = ids.includes(pickedModel)
+    ? pickedModel
+    : wanted.find(isLoaded)
+      ?? pool.find(isLoaded)
+      ?? ids.find(isLoaded)
+      ?? (ids.includes(last) ? last : "")
+      ?? (chatIds.length === 0 && ids.length === 1 ? ids[0] : "");
   select.querySelector('option[value=""]')?.remove();
   if (!select.value) {
     const choose = el("option", null, "Choose a model");
@@ -399,6 +415,9 @@ function renderModelStatus() {
   const tipped = (node, tip, term) => { node.tabIndex = 0; node.dataset.tip = tip; node.dataset.term = term; return node; };
   if (context > 0) host.appendChild(tipped(el("span", "badge", `${fmtTokens(context)}-token context`), "The most text one conversation can hold: messages, replies and attachments together, in tokens.", "ctx_size (context window, input and output tokens)"));
   if (vision) host.appendChild(tipped(el("span", "badge", "sees images"), "This model can read images you attach.", "vision (input_modalities: image)"));
+  if (isSvgTraceModel(model)) host.appendChild(tipped(el("span", "badge", "SVG trace"), "Traces a raster image directly into vector SVG.", "svg_trace specialist"));
+  if (typeof syncTraceModeUI === "function") syncTraceModeUI();
+  renderComposerAttachments();
 }
 $("modelSelect").addEventListener("change", () => {
   pickedModel = $("modelSelect").value;
@@ -551,10 +570,16 @@ function saveChats() {
     const keptIds = new Set(merged.map((chat) => chat.id));
     chats = chats.filter((chat) => keptIds.has(chat.id) || chat.id === currentChat?.id);
   }
-  // Images stay in memory only: a few photos would fill the browser's small storage quota.
+  // Images and giant >32 KB SVG payloads stay in memory only so browser storage quota is never blown.
   const slim = merged.map((chat) => ({
     ...chat,
-    messages: chat.messages.map(({ images, ...rest }) => (images?.length ? { ...rest, droppedImages: images.length } : rest)),
+    messages: chat.messages.map(({ images, ...rest }) => {
+      const out = images?.length ? { ...rest, droppedImages: images.length } : { ...rest };
+      if (typeof out.content === "string" && out.content.length > 32768 && out.content.includes("<svg")) {
+        out.content = `[SVG output (${Math.round(out.content.length / 1024)} KB) omitted from browser storage]`;
+      }
+      return out;
+    }),
   }));
   // A full store drops the oldest conversations from what is kept, never the newest.
   let kept = slim;
@@ -844,7 +869,7 @@ function toolCallLabel(call) {
   const name = call?.function?.name || "Tool result";
   try {
     const args = JSON.parse(call.function.arguments);
-    const key = { web_search: "query", fetch_url: "url", read_file: "path", write_file: "path", edit_file: "path", list_dir: "path", search_files: "pattern", view_image: "path_or_url" }[name];
+    const key = { web_search: "query", fetch_url: "url", read_file: "path", write_file: "path", edit_file: "path", list_dir: "path", search_files: "pattern", view_image: "path_or_url", image_to_svg: "image_path" }[name];
     const detail = typeof args?.[key] === "string" ? args[key].replace(/\s+/g, " ").trim() : "";
     return detail ? `${name} · ${detail}` : name;
   } catch {
@@ -855,7 +880,7 @@ function appendMessageNode(message, { last = false, toolCall = null } = {}) {
   if (message.toolImages) return;
   if (message.role === "tool") {
     const named = toolCall || { function: { name: message.name } };
-    const writing = named.function?.name === "write_file" || named.function?.name === "edit_file";
+    const writing = named.function?.name === "write_file" || named.function?.name === "edit_file" || named.function?.name === "image_to_svg";
     const details = el("details", `thinking tool-result${writing ? " tool-write" : ""}`);
     const label = toolCallLabel(named);
     const summary = el("summary");
@@ -1052,6 +1077,14 @@ function renderComposerAttachments() {
     img.src = url;
     img.alt = "image to send";
     chip.appendChild(img);
+    if (findSvgTraceModel() && typeof openTraceModeWithImage === "function") {
+      const trace = el("button", "attach-trace", "SVG");
+      trace.type = "button";
+      trace.title = "Trace this image to vector SVG with Unlimited-SVG";
+      trace.setAttribute("aria-label", "Trace image to SVG");
+      trace.onclick = () => openTraceModeWithImage(url, `image-${index + 1}.png`, true);
+      chip.appendChild(trace);
+    }
     const remove = el("button", "attach-remove");
     remove.type = "button";
     remove.setAttribute("aria-label", "Remove image");

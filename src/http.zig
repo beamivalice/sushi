@@ -359,6 +359,33 @@ pub const ErrorEnvelope = struct {
     }
 };
 
+/// JSON-RPC 2.0 error response line for `sushi mcp` stdio transport (single place for error envelopes).
+pub fn formatJsonRpcError(allocator: std.mem.Allocator, id_json: []const u8, code: i32, message: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":{f}}}}}", .{
+        id_json, code, json_text.Str{ .s = message },
+    });
+}
+
+/// 422 Unprocessable Entity JSON payload for `/v1/svg/trace` when `Accept: image/svg+xml` receives truncated/invalid XML.
+pub fn formatSvgValidationError(
+    allocator: std.mem.Allocator,
+    err_code: []const u8,
+    truncated: bool,
+    finish_reason: []const u8,
+    partial_svg: []const u8,
+) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "{{\"error\":{{\"type\":\"svg_validation_error\",\"code\":\"{s}\",\"message\":\"SVG output was truncated or not well-formed XML\"}},\"valid_xml\":false,\"truncated\":{s},\"finish_reason\":{f},\"partial_svg\":{f}}}",
+        .{
+            err_code,
+            if (truncated) "true" else "false",
+            json_text.Str{ .s = finish_reason },
+            json_text.Str{ .s = partial_svg },
+        },
+    );
+}
+
 /// A code as written in a body: its number, or `null`.
 fn codeText(buf: *[16]u8, code: ?u32) []const u8 {
     const c = code orelse return "null";

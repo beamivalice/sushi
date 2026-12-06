@@ -373,6 +373,7 @@ const ReadyCaps = struct {
     has_vision: bool = false,
     has_audio: bool = false,
     has_reasoning: bool = false,
+    svg_trace: bool = false,
 };
 
 /// `capabilities` JSON array for a ready model. Caller deinits.
@@ -390,13 +391,19 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
             n.* += 1;
         }
     }.call;
-    if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "chat");
-    if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "tool_use");
-    if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "streaming");
-    if (c.has_vision) try append_cap(allocator, &caps, &n_caps, "vision");
-    if (c.has_audio) try append_cap(allocator, &caps, &n_caps, "audio");
-    if (c.has_reasoning) try append_cap(allocator, &caps, &n_caps, "reasoning");
-    if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "json_schema");
+    if (c.svg_trace) {
+        try append_cap(allocator, &caps, &n_caps, "svg_trace");
+        try append_cap(allocator, &caps, &n_caps, "streaming");
+        if (c.has_vision) try append_cap(allocator, &caps, &n_caps, "vision");
+    } else {
+        if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "chat");
+        if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "tool_use");
+        if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "streaming");
+        if (c.has_vision) try append_cap(allocator, &caps, &n_caps, "vision");
+        if (c.has_audio) try append_cap(allocator, &caps, &n_caps, "audio");
+        if (c.has_reasoning) try append_cap(allocator, &caps, &n_caps, "reasoning");
+        if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "json_schema");
+    }
     try caps.append(allocator, ']');
     return caps;
 }
@@ -471,17 +478,23 @@ const ModelRowSnapshot = union(enum) {
 
             const has_chat = chat_config.chat_template.len > 0;
             const has_vision = entry.vision_encoder != null;
+            const is_svg = arch_config.fact(config, "svg_trace_specialist");
             var caps = try readyCapsJson(arena, .{
                 .has_chat = has_chat,
                 .has_vision = has_vision,
-                .has_reasoning = has_chat and chat_mod.templateSupportsThinking(chat_config),
+                .has_reasoning = has_chat and !is_svg and chat_mod.templateSupportsThinking(chat_config),
+                .svg_trace = is_svg,
             });
 
             var mods = std.ArrayList(u8).empty;
-            try mods.appendSlice(arena, "[\"text\"");
-            if (has_vision) try mods.appendSlice(arena, ",\"image\"");
-            if (has_vision and config.video_token_id != 0) try mods.appendSlice(arena, ",\"video\"");
-            try mods.append(arena, ']');
+            if (is_svg) {
+                try mods.appendSlice(arena, "[\"image\"]");
+            } else {
+                try mods.appendSlice(arena, "[\"text\"");
+                if (has_vision) try mods.appendSlice(arena, ",\"image\"");
+                if (has_vision and config.video_token_id != 0) try mods.appendSlice(arena, ",\"video\"");
+                try mods.append(arena, ']');
+            }
 
             const model_id = try arena.dupe(u8, if (entry.id.len > 0) entry.id else config.model_type);
             const efforts_part = try request_policy.reasoningEffortsJson(arena, config);
@@ -704,13 +717,20 @@ fn renderModelSnapshot(
                         cnt.* += 1;
                     }
                 }.call;
-                if (sm.has_chat) {
-                    try add(allocator, &b, &n, "chat");
-                    try add(allocator, &b, &n, "tool_use");
+                const stub_svg = if (arch_config.factsOfType(s.arch_hint)) |f| f.svg_trace_specialist else false;
+                if (stub_svg) {
+                    try add(allocator, &b, &n, "svg_trace");
                     try add(allocator, &b, &n, "streaming");
-                    try add(allocator, &b, &n, "json_schema");
+                    if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
+                } else {
+                    if (sm.has_chat) {
+                        try add(allocator, &b, &n, "chat");
+                        try add(allocator, &b, &n, "tool_use");
+                        try add(allocator, &b, &n, "streaming");
+                        try add(allocator, &b, &n, "json_schema");
+                    }
+                    if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
                 }
-                if (sm.has_vision and !strip_vision) try add(allocator, &b, &n, "vision");
                 try b.append(allocator, ']');
                 break :blk try b.toOwnedSlice(allocator);
             };
@@ -718,7 +738,10 @@ fn renderModelSnapshot(
             const efforts_part = try request_policy.reasoningEffortsJson(allocator, &.{ .model_type = s.arch_hint, .gen_enable_thinking = sm.enable_thinking });
             defer allocator.free(efforts_part);
 
-            const mods_part: []const u8 = if (strip_vision)
+            const stub_svg_mod = if (arch_config.factsOfType(s.arch_hint)) |f| f.svg_trace_specialist else false;
+            const mods_part: []const u8 = if (stub_svg_mod)
+                ",\"input_modalities\":[\"image\"]"
+            else if (strip_vision)
                 ",\"input_modalities\":[\"text\"]"
             else if (sm.found and sm.has_vision and sm.has_video)
                 ",\"input_modalities\":[\"text\",\"image\",\"video\"]"
