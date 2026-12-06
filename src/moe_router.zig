@@ -112,6 +112,214 @@ fn moeRouterSource(comptime mode: RouterMode) [:0]const u8 {
     const sigmoid = mode == .sigmoid_bias or mode == .sigmoid_bias_grouped;
     const grouped = mode == .sigmoid_bias_grouped;
     const gate = mode == .softmax_gate;
+    if (!sigmoid) {
+        return std.fmt.comptimePrint(
+            \\uint row = thread_position_in_grid.y;
+            \\uint tid = thread_position_in_threadgroup.x;
+            \\uint lane = thread_index_in_simdgroup;
+            \\
+            \\threadgroup float rk[2048];
+            \\threadgroup uint sel[32];
+            \\{s}
+            \\size_t rbase = (size_t)row * (size_t)NE;
+            \\if (NE <= 256) {{
+            \\{s}
+            \\  if (tid < 32) {{
+            \\    const uint e0 = lane * 4u;
+            \\    const uint e1 = (32u + lane) * 4u;
+            \\    float v0 = (e0 + 0u < uint(NE)) ? float(logits[rbase + e0 + 0u]) : -INFINITY;
+            \\    float v1 = (e0 + 1u < uint(NE)) ? float(logits[rbase + e0 + 1u]) : -INFINITY;
+            \\    float v2 = (e0 + 2u < uint(NE)) ? float(logits[rbase + e0 + 2u]) : -INFINITY;
+            \\    float v3 = (e0 + 3u < uint(NE)) ? float(logits[rbase + e0 + 3u]) : -INFINITY;
+            \\    float v4 = (e1 + 0u < uint(NE)) ? float(logits[rbase + e1 + 0u]) : -INFINITY;
+            \\    float v5 = (e1 + 1u < uint(NE)) ? float(logits[rbase + e1 + 1u]) : -INFINITY;
+            \\    float v6 = (e1 + 2u < uint(NE)) ? float(logits[rbase + e1 + 2u]) : -INFINITY;
+            \\    float v7 = (e1 + 3u < uint(NE)) ? float(logits[rbase + e1 + 3u]) : -INFINITY;
+            \\    float m0 = metal::max(metal::max(v0, v1), metal::max(v2, v3));
+            \\    const float mg0 = simd_max(m0);
+            \\    float smax = mg0;
+            \\    if (NE > 128) {{
+            \\      float m1 = metal::max(metal::max(v4, v5), metal::max(v6, v7));
+            \\      smax = metal::max(mg0, simd_max(m1));
+            \\    }}
+            \\    float acc0 = 0.0f;
+            \\    if (e0 + 0u < uint(NE)) acc0 += fast::exp(v0 - smax);
+            \\    if (e0 + 1u < uint(NE)) acc0 += fast::exp(v1 - smax);
+            \\    if (e0 + 2u < uint(NE)) acc0 += fast::exp(v2 - smax);
+            \\    if (e0 + 3u < uint(NE)) acc0 += fast::exp(v3 - smax);
+            \\    const float pg0 = simd_sum(acc0);
+            \\    float psum = pg0;
+            \\    if (NE > 128) {{
+            \\      float acc1 = 0.0f;
+            \\      if (e1 + 0u < uint(NE)) acc1 += fast::exp(v4 - smax);
+            \\      if (e1 + 1u < uint(NE)) acc1 += fast::exp(v5 - smax);
+            \\      if (e1 + 2u < uint(NE)) acc1 += fast::exp(v6 - smax);
+            \\      if (e1 + 3u < uint(NE)) acc1 += fast::exp(v7 - smax);
+            \\      psum = pg0 + simd_sum(acc1);
+            \\    }}
+            \\    const float snorm = 1.0f / psum;
+            \\    uint myidx = 0;
+            \\    for (uint r = 0; r < uint(NK); ++r) {{
+            \\      float best = -INFINITY;
+            \\      uint bidx = 0xFFFFFFFFu;
+            \\      if (v0 > best) {{ best = v0; bidx = e0 + 0u; }}
+            \\      if (v1 > best) {{ best = v1; bidx = e0 + 1u; }}
+            \\      if (v2 > best) {{ best = v2; bidx = e0 + 2u; }}
+            \\      if (v3 > best) {{ best = v3; bidx = e0 + 3u; }}
+            \\      if (v4 > best) {{ best = v4; bidx = e1 + 0u; }}
+            \\      if (v5 > best) {{ best = v5; bidx = e1 + 1u; }}
+            \\      if (v6 > best) {{ best = v6; bidx = e1 + 2u; }}
+            \\      if (v7 > best) {{ best = v7; bidx = e1 + 3u; }}
+            \\      const float gmax = simd_max(best);
+            \\      const uint cand = (best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\      const uint gidx = metal::min(simd_min(cand), uint(NE - 1));
+            \\      if (lane == r) myidx = gidx;
+            \\      if (e0 + 0u == gidx) v0 = -INFINITY;
+            \\      if (e0 + 1u == gidx) v1 = -INFINITY;
+            \\      if (e0 + 2u == gidx) v2 = -INFINITY;
+            \\      if (e0 + 3u == gidx) v3 = -INFINITY;
+            \\      if (e1 + 0u == gidx) v4 = -INFINITY;
+            \\      if (e1 + 1u == gidx) v5 = -INFINITY;
+            \\      if (e1 + 2u == gidx) v6 = -INFINITY;
+            \\      if (e1 + 3u == gidx) v7 = -INFINITY;
+            \\    }}
+            \\    float w = 0.0f;
+            \\    if (lane < uint(NK)) {{
+            \\      w = float(TOUT(fast::exp(float(logits[rbase + myidx]) - smax) * snorm));
+            \\    }}
+            \\    float tot = 0.0f;
+            \\    for (int j = 0; j < NK; ++j) tot = float(TOUT(simd_shuffle(w, ushort(j)) + tot));
+            \\    w = w / float(TOUT(tot));
+            \\    if (lane < uint(NK)) {{
+            \\      inds[(size_t)row * (size_t)NK + lane] = myidx;
+            \\      scores[(size_t)row * (size_t)NK + lane] = TOUT(w);
+            \\    }}
+            \\  }}
+            \\{s}
+            \\  return;
+            \\}}
+            \\for (uint e = tid; e < NE; e += TG) {{
+            \\  rk[e] = float(logits[rbase + e]);
+            \\}}
+            \\threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\{s}
+            \\if (tid < 32) {{
+            \\  const int VT = (NE + 3) / 4;
+            \\  const int SIMDS = (VT + 31) / 32;
+            \\  float lane_max = -INFINITY;
+            \\  for (int g = 0; g < SIMDS; ++g) {{
+            \\    int vt = g * 32 + int(lane);
+            \\    float m = -INFINITY;
+            \\    for (int i = 0; i < 4; ++i) {{
+            \\      int e = vt * 4 + i;
+            \\      if (e < NE) m = metal::max(m, rk[e]);
+            \\    }}
+            \\    float mg = simd_max(m);
+            \\    if (int(lane) == g) lane_max = mg;
+            \\  }}
+            \\  float smax = simd_max(lane_max);
+            \\  float lane_sum = 0.0f;
+            \\  for (int g = 0; g < SIMDS; ++g) {{
+            \\    int vt = g * 32 + int(lane);
+            \\    float acc = 0.0f;
+            \\    for (int i = 0; i < 4; ++i) {{
+            \\      int e = vt * 4 + i;
+            \\      acc += (e < NE) ? fast::exp(rk[e] - smax) : 0.0f;
+            \\    }}
+            \\    float pg = simd_sum(acc);
+            \\    if (int(lane) == g) lane_sum = pg;
+            \\  }}
+            \\  float snorm = 1.0f / simd_sum(lane_sum);
+            \\  for (uint r = 0; r < NK; ++r) {{
+            \\    float best = -INFINITY;
+            \\    uint bidx = 0xFFFFFFFFu;
+            \\    for (uint e = lane; e < NE; e += 32) {{
+            \\      float v = rk[e];
+            \\      if (v > best) {{ best = v; bidx = e; }}
+            \\    }}
+            \\    float gmax = simd_max(best);
+            \\    uint cand = (best == gmax) ? bidx : 0xFFFFFFFFu;
+            \\    uint gidx = metal::min(simd_min(cand), uint(NE - 1));
+            \\    if (lane == 0) {{ sel[r] = gidx; rk[gidx] = -INFINITY; }}
+            \\    simdgroup_barrier(mem_flags::mem_threadgroup);
+            \\  }}
+            \\  float w = 0.0f;
+            \\  uint myidx = 0;
+            \\  if (lane < NK) {{
+            \\    myidx = sel[lane];
+            \\    w = float(TOUT(fast::exp(float(logits[rbase + myidx]) - smax) * snorm));
+            \\  }}
+            \\  float tot = 0.0f;
+            \\  for (int j = 0; j < NK; ++j) tot = float(TOUT(simd_shuffle(w, ushort(j)) + tot));
+            \\  w = w / float(TOUT(tot));
+            \\  if (lane < NK) {{
+            \\    inds[(size_t)row * (size_t)NK + lane] = myidx;
+            \\    scores[(size_t)row * (size_t)NK + lane] = TOUT(w);
+            \\  }}
+            \\}}
+            \\{s}
+        , .{
+            if (gate) "threadgroup float gp[16];" else "",
+            if (gate)
+                \\  const uint GSG = (GK + 1023) / 1024;
+                \\  if (tid >= 32 && tid < 32 * (1 + GSG)) {
+                \\    const uint vs = tid / 32 - 1;
+                \\    float4 c = 0.0f;
+                \\    for (uint i = 0; i < 32; i += 8) {
+                \\      const uint idx = vs * 1024 + lane * 8 + i * 32;
+                \\      if (idx + 8 <= uint(GK)) {
+                \\        for (uint j = 0; j < 8; j += 4) {
+                \\          c += float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gx + (size_t)row * (size_t)GK + idx + j)) *
+                \\               float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gw + idx + j));
+                \\        }
+                \\      }
+                \\    }
+                \\    float ga = c[0] + c[1] + c[2] + c[3];
+                \\    ga = simd_sum(ga);
+                \\    if (lane == 0) gp[vs] = ga;
+                \\  }
+            else
+                "",
+            if (gate)
+                \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\  if (tid < 16) {
+                \\    float gt = (tid < GSG) ? gp[tid] : 0.0f;
+                \\    gt = simd_sum(gt);
+                \\    if (tid == 0) glogit[row] = TOUT(gt);
+                \\  }
+            else
+                "",
+            if (gate)
+                \\const uint GSG = (GK + 1023) / 1024;
+                \\if (tid >= 32 && tid < 32 * (1 + GSG)) {
+                \\  const uint vs = tid / 32 - 1;
+                \\  float4 c = 0.0f;
+                \\  for (uint i = 0; i < 32; i += 8) {
+                \\    const uint idx = vs * 1024 + lane * 8 + i * 32;
+                \\    if (idx + 8 <= uint(GK)) {
+                \\      for (uint j = 0; j < 8; j += 4) {
+                \\        c += float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gx + (size_t)row * (size_t)GK + idx + j)) *
+                \\             float4(*reinterpret_cast<const device metal::vec<TX, 4>*>(gw + idx + j));
+                \\      }
+                \\    }
+                \\  }
+                \\  float ga = c[0] + c[1] + c[2] + c[3];
+                \\  ga = simd_sum(ga);
+                \\  if (lane == 0) gp[vs] = ga;
+                \\}
+            else
+                "",
+            if (gate)
+                \\threadgroup_barrier(mem_flags::mem_threadgroup);
+                \\if (tid < 16) {
+                \\  float gt = (tid < GSG) ? gp[tid] : 0.0f;
+                \\  gt = simd_sum(gt);
+                \\  if (tid == 0) glogit[row] = TOUT(gt);
+                \\}
+            else
+                "",
+        });
+    }
     return std.fmt.comptimePrint(
         \\uint row = thread_position_in_grid.y;
         \\uint tid = thread_position_in_threadgroup.x;
@@ -499,18 +707,23 @@ pub fn moeRouterTopKGate(
     for (lsh[0 .. lsh.len - 1]) |d| rows *= d;
     if (rows < 1) return null;
 
-    const tg = moeRouterThreadGroup(num_experts);
+    const base_tg = moeRouterThreadGroup(num_experts);
     // Bit-equality holds per row with MLX's one-block 512-thread `dot_product` (`mtp_dense_rows`,
     // rows 1..32), and each 1024 elements of it needs a simdgroup besides the selecting one.
     var gate_k: c_int = 0;
     var gate_dtype: mlx.mlx_dtype = .bfloat16;
+    var tg: c_int = base_tg;
     if (gate) |gt| {
         const wn = mlx.mlx_array_size(gt.w);
         gate_dtype = mlx.mlx_array_dtype(gt.x);
         if (rows > 32 or wn == 0 or wn > 16384 or wn % 8 != 0 or mlx.mlx_array_size(gt.x) != @as(usize, @intCast(rows)) * wn) return null;
         if ((gate_dtype != .bfloat16 and gate_dtype != .float16) or mlx.mlx_array_dtype(gt.w) != gate_dtype or out_dtype != gate_dtype) return null;
-        if (@divTrunc(tg, 32) - 1 < @as(c_int, @intCast((wn + 1023) / 1024))) return null;
+        const gsg: c_int = @intCast((wn + 1023) / 1024);
+        if (@divTrunc(base_tg, 32) - 1 < gsg) return null;
         gate_k = @intCast(wn);
+        if (mode == .softmax_gate and num_experts <= 256) tg = @min(base_tg, 32 * (1 + gsg));
+    } else if (mode == .softmax and num_experts <= 256) {
+        tg = 32;
     }
 
     // The whole point of the kernel is to spend ONE dispatch where the chain
@@ -1101,6 +1314,193 @@ test "softmax_gate multi-row matches mtp_dense_rows and single-row routing bit-f
             try testReadF32(gated.norm_scores, gs, s);
             try testing.expectEqualSlices(f32, pi, gi);
             try testing.expectEqualSlices(f32, ps, gs);
+        }
+    }
+}
+
+test "register-resident softmax and softmax_gate (NE <= 256) match chain and gate matmul bit-for-bit" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    moe_router_fused_override = true;
+    defer moe_router_fused_override = null;
+
+    const allocator = testing.allocator;
+    const mtp_dense_rows = @import("mtp_dense_rows.zig");
+    var prng = std.Random.DefaultPrng.init(0x2560_BEEF);
+    const rnd = prng.random();
+
+    const castArr = struct {
+        fn f(buf: []const f32, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            const a32 = try mlx.newData(buf.ptr, shape, .float32);
+            defer _ = mlx.mlx_array_free(a32);
+            if (dt == .float32) {
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_astype(&out, a32, .float32, st));
+                return out;
+            }
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, a32, dt, st));
+            return out;
+        }
+    }.f;
+
+    // 1. Edge widths crossing the 128-expert boundary + odd widths + NE=256 on both MLX and Cooler.
+    const edge_cases = [_]struct { e: c_int, k: c_int }{
+        .{ .e = 1, .k = 1 },
+        .{ .e = 32, .k = 4 },
+        .{ .e = 100, .k = 8 },
+        .{ .e = 128, .k = 8 },
+        .{ .e = 129, .k = 8 },
+        .{ .e = 255, .k = 8 },
+        .{ .e = 256, .k = 8 },
+    };
+    for ([_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() }) |s| {
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+
+        for (edge_cases) |tc| {
+            const rows: c_int = 3;
+            const ne: usize = @intCast(tc.e);
+            const nk: usize = @intCast(tc.k);
+            const n: usize = @intCast(rows * tc.e);
+            const buf = try allocator.alloc(f32, n);
+            defer allocator.free(buf);
+            // Distinct keys so argpartition's top-K set is unambiguous.
+            for (buf, 0..) |*v, i| v.* = (rnd.float(f32) - 0.5) * 6.0 + @as(f32, @floatFromInt(i % 13)) * 0.017;
+
+            const lbf = try castArr(buf, &.{ rows, tc.e }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(lbf);
+
+            const fused = (try moeRouterTopK(s, lbf, .{ .ctx = null }, tc.k, .softmax, true, 1.0, .bfloat16, 0, 0)) orelse
+                return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(fused.inds);
+            defer _ = mlx.mlx_array_free(fused.norm_scores);
+            const chain = try moeRoutingChain(lbf, tc.k, s);
+            defer _ = mlx.mlx_array_free(chain.inds);
+            defer _ = mlx.mlx_array_free(chain.norm_scores);
+
+            const kn: usize = @intCast(rows * tc.k);
+            const f_ids = try allocator.alloc(f32, kn);
+            defer allocator.free(f_ids);
+            const c_ids = try allocator.alloc(f32, kn);
+            defer allocator.free(c_ids);
+            const f_w = try allocator.alloc(f32, kn);
+            defer allocator.free(f_w);
+            const c_w = try allocator.alloc(f32, kn);
+            defer allocator.free(c_w);
+            const host = try allocator.alloc(f32, n);
+            defer allocator.free(host);
+            try testReadF32(lbf, host, s);
+            try testReadF32(fused.inds, f_ids, s);
+            try testReadF32(chain.inds, c_ids, s);
+            try testReadF32(fused.norm_scores, f_w, s);
+            try testReadF32(chain.norm_scores, c_w, s);
+
+            const keys = try allocator.alloc(f64, ne);
+            defer allocator.free(keys);
+            const ref_ids = try allocator.alloc(usize, nk);
+            defer allocator.free(ref_ids);
+            for (0..@intCast(rows)) |r| {
+                for (host[r * ne ..][0..ne], 0..) |v, i| keys[i] = @floatCast(v);
+                routerRefRow(keys, nk, ref_ids);
+                for (0..nk) |j| {
+                    try testing.expectEqual(ref_ids[j], @as(usize, @intFromFloat(f_ids[r * nk + j])));
+                    var slot: usize = 0;
+                    while (slot < nk) : (slot += 1) {
+                        if (@as(usize, @intFromFloat(c_ids[r * nk + slot])) == ref_ids[j]) break;
+                    }
+                    try testing.expect(slot < nk);
+                    try testing.expectEqual(@as(u32, @bitCast(c_w[r * nk + slot])), @as(u32, @bitCast(f_w[r * nk + j])));
+                }
+            }
+        }
+
+        // 2. Ties across lanes and within 4-element chunks at NE = 128, 129, 256.
+        for ([_]c_int{ 128, 129, 256 }) |E| {
+            const ne: usize = @intCast(E);
+            const rows: c_int = 8;
+            const buf = try allocator.alloc(f32, @as(usize, @intCast(rows)) * ne);
+            defer allocator.free(buf);
+            for (buf) |*v| v.* = @floatFromInt(rnd.uintLessThan(u32, 4));
+            const l32 = try castArr(buf, &.{ rows, E }, .float32, s);
+            defer _ = mlx.mlx_array_free(l32);
+            const fused = (try moeRouterTopK(s, l32, .{ .ctx = null }, 8, .softmax, true, 1.0, .float32, 0, 0)) orelse
+                return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(fused.inds);
+            defer _ = mlx.mlx_array_free(fused.norm_scores);
+            const ids = try allocator.alloc(f32, @as(usize, @intCast(rows)) * 8);
+            defer allocator.free(ids);
+            try testReadF32(fused.inds, ids, s);
+            const keys = try allocator.alloc(f64, ne);
+            defer allocator.free(keys);
+            var ref_ids: [8]usize = undefined;
+            for (0..@intCast(rows)) |r| {
+                for (buf[r * ne ..][0..ne], 0..) |v, i| keys[i] = v;
+                routerRefRow(keys, 8, &ref_ids);
+                for (0..8) |j| try testing.expectEqual(ref_ids[j], @as(usize, @intFromFloat(ids[r * 8 + j])));
+            }
+        }
+
+        // 3. softmax_gate at NE=256, NK=8, GK=2048 (tg=96) across rows 1..16 with cancelling terms.
+        const E: c_int = 256;
+        const K: c_int = 8;
+        const GK: usize = 2048;
+        const wbuf = try allocator.alloc(f32, GK);
+        defer allocator.free(wbuf);
+        for (wbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 0.4;
+        const w_row = try castArr(wbuf, &.{ 1, @intCast(GK) }, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(w_row);
+        try mlx.check(mlx.mlx_array_eval(w_row));
+        const w_t = try transposeBf16Weight(w_row, s);
+        defer _ = mlx.mlx_array_free(w_t);
+        try mlx.check(mlx.mlx_array_eval(w_t));
+        var w_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_flat);
+        try mlx.check(mlx.mlx_reshape(&w_flat, w_t, &[_]c_int{@intCast(GK)}, 1, s));
+        var w_vec = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w_vec);
+        try mlx.check(mlx.mlx_contiguous(&w_vec, w_flat, false, s));
+
+        for ([_]c_int{ 1, 2, 4, 8, 16 }) |rows| {
+            const lbuf = try allocator.alloc(f32, @intCast(rows * E));
+            defer allocator.free(lbuf);
+            const xbuf = try allocator.alloc(f32, @as(usize, @intCast(rows)) * GK);
+            defer allocator.free(xbuf);
+            for (lbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 8.0;
+            for (xbuf) |*v| v.* = (rnd.float(f32) - 0.5) * 4.0;
+            xbuf[7] = 65536.0;
+            xbuf[1031] = -65536.0;
+            const logits = try castArr(lbuf, &.{ 1, rows, E }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(logits);
+            const x = try castArr(xbuf, &.{ 1, rows, @intCast(GK) }, .bfloat16, s);
+            defer _ = mlx.mlx_array_free(x);
+
+            const want_gate = (try mtp_dense_rows.matmul(s, x, w_t)) orelse return error.MtpDenseDeclined;
+            defer _ = mlx.mlx_array_free(want_gate);
+            const plain = (try moeRouterTopK(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0)) orelse
+                return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(plain.inds);
+            defer _ = mlx.mlx_array_free(plain.norm_scores);
+            const gated = (try moeRouterTopKGate(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = x, .w = w_vec })) orelse
+                return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(gated.inds);
+            defer _ = mlx.mlx_array_free(gated.norm_scores);
+            defer _ = mlx.mlx_array_free(gated.gate_logit);
+
+            const a = try allocator.alloc(f32, @intCast(rows));
+            defer allocator.free(a);
+            const b = try allocator.alloc(f32, @intCast(rows));
+            defer allocator.free(b);
+            try testReadF32(want_gate, a, s);
+            try testReadF32(gated.gate_logit, b, s);
+            for (a, b) |av, bv| try testing.expectEqual(@as(u32, @bitCast(av)), @as(u32, @bitCast(bv)));
+
+            try testing.expect(try test_support.qsaArraysAllEqual(plain.inds, gated.inds, s));
+            try testing.expect(try test_support.qsaArraysAllEqual(plain.norm_scores, gated.norm_scores, s));
         }
     }
 }
