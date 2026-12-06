@@ -113,10 +113,14 @@ pub threadlocal var expected_refusal: ?[]const u8 = null;
 
 /// Optional external reader so `src/mlx.zig` can keep its `1.x` `pub threadlocal var expected_refusal`
 /// facade variable while delegating latching to `error_latch.zig`.
-pub var expected_refusal_hook: ?*const fn () ?[]const u8 = null;
+pub var expected_refusal_hook: std.atomic.Value(?*const fn () ?[]const u8) = .init(null);
+
+pub fn setExpectedRefusalHook(hook: ?*const fn () ?[]const u8) void {
+    expected_refusal_hook.store(hook, .release);
+}
 
 pub fn errorLogLevel(span: []const u8) log.Level {
-    const want = expected_refusal orelse (if (expected_refusal_hook) |h| h() else null) orelse return .err;
+    const want = expected_refusal orelse (if (expected_refusal_hook.load(.acquire)) |h| h() else null) orelse return .err;
     return if (std.mem.indexOf(u8, span, want) != null) .debug else .err;
 }
 
@@ -153,6 +157,7 @@ pub fn peekErrorName() ?[]const u8 {
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
+    if (!mlx_error_latched.load(.monotonic)) return null;
     const msg = mlx_error_buf[0..mlx_error_len];
     if (mlxErrorIsTransientCap(msg)) return "TransientCapExceeded";
     return if (mlxErrorIsMemory(msg)) "OutOfMemory" else "MlxFailure";
@@ -163,6 +168,7 @@ pub fn takeError(buf: []u8) ?[]const u8 {
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
+    if (!mlx_error_latched.load(.monotonic)) return null;
     const n = @min(mlx_error_len, buf.len);
     @memcpy(buf[0..n], mlx_error_buf[0..n]);
     mlx_error_len = 0;
@@ -180,6 +186,7 @@ pub fn peekErrorMessage(buf: []u8) ?[]const u8 {
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
+    if (!mlx_error_latched.load(.monotonic)) return null;
     const n = @min(mlx_error_len, buf.len);
     @memcpy(buf[0..n], mlx_error_buf[0..n]);
     return buf[0..n];
@@ -200,6 +207,7 @@ pub fn takeThreadgroupLimit() ?u32 {
     if (!mlx_error_latched.load(.acquire)) return null;
     lockErrBuf();
     defer unlockErrBuf();
+    if (!mlx_error_latched.load(.monotonic)) return null;
     const limit = threadgroupLimit(mlx_error_buf[0..mlx_error_len]) orelse return null;
     mlx_error_len = 0;
     mlx_error_latched.store(false, .release);
@@ -211,6 +219,7 @@ pub fn takeErrorIf(needle: []const u8) bool {
     if (!mlx_error_latched.load(.acquire)) return false;
     lockErrBuf();
     defer unlockErrBuf();
+    if (!mlx_error_latched.load(.monotonic)) return false;
     if (std.mem.indexOf(u8, mlx_error_buf[0..mlx_error_len], needle) == null) return false;
     mlx_error_len = 0;
     mlx_error_latched.store(false, .release);

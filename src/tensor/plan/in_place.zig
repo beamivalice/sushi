@@ -178,7 +178,7 @@ pub fn reserveBufferWith(comptime Backend: type, shape: []const c_int, dtype: ty
     if (!Backend.isStream(s)) return inPlaceBufferWith(Backend, shape, dtype, s);
     Backend.roomFor(shape, dtype);
     var made: types.Array = .{};
-    errdefer Backend.arrayFree(made);
+    errdefer if (made.ctx != null) Backend.arrayFree(made);
     try Backend.reserve(&made, shape, dtype);
     return .{ .array = made, .capacity_bytes = shapeBytes(shape, dtype), .grid = .paged };
 }
@@ -201,7 +201,7 @@ pub fn withKeptWith(comptime Backend: type, made: InPlace, kept: types.Array, s:
         var start: [8]c_int = @splat(0);
         const next = blk: {
             var up: types.Array = .{};
-            errdefer Backend.arrayFree(up);
+            errdefer if (up.ctx != null) Backend.arrayFree(up);
             break :blk try fresh.writeWith(Backend, &up, kept, start[0..ksh.len], ksh, s);
         };
         Backend.arrayFree(fresh.array);
@@ -228,7 +228,7 @@ pub fn settleGrownWith(comptime Backend: type, s: types.Stream) !void {
 fn zerosWith(comptime Backend: type, shape: []const c_int, dtype: types.DType, s: types.Stream) !types.Array {
     Backend.roomFor(shape, dtype);
     var made: types.Array = .{};
-    errdefer Backend.arrayFree(made);
+    errdefer if (made.ctx != null) Backend.arrayFree(made);
     try Backend.zeros(&made, shape, dtype, s);
     return made;
 }

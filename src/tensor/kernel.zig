@@ -1078,9 +1078,23 @@ test "leaf primitives: build_cfg, fault, and error_latch" {
         try testing.expectEqual(error.TransientCapExceeded, latch.settledError(error.PoolOverBudget));
 
         latch.expected_refusal = "Thread group size";
-        defer latch.expected_refusal = null;
         try testing.expectEqual(log.Level.debug, latch.errorLogLevel(tg_msg));
         try testing.expectEqual(log.Level.err, latch.errorLogLevel("other error"));
+        latch.expected_refusal = null;
+
+        const Hook = struct {
+            fn get() ?[]const u8 {
+                return "hook needle";
+            }
+        };
+        latch.setExpectedRefusalHook(Hook.get);
+        defer latch.setExpectedRefusalHook(null);
+        try testing.expectEqual(log.Level.debug, latch.errorLogLevel("got hook needle here"));
+        try testing.expectEqual(log.Level.err, latch.errorLogLevel("other error"));
+        try testing.expect(!latch.takeErrorIf(""));
+        try testing.expect(latch.peekErrorName() == null);
+        try testing.expect(latch.peekErrorMessage(&msg_buf) == null);
+        try testing.expect(latch.takeError(&msg_buf) == null);
 
         const before_ops = latch.op_count.load(.monotonic);
         try latch.check(0);
