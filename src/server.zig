@@ -1264,11 +1264,7 @@ pub fn handleConnection(
     }
 }
 
-/// Live requests, then each hot-cache entry no live row restored from, each row stamped with its
-/// model's effective context limit. The connection-thread reader copies the inference thread's
-/// `queue_mu` and `digest_mu` snapshots under those same locks: a
-/// Session is POD with an inline model buffer, so the copy stays valid after
-/// its slot frees. Rows carry no pointers into scheduler or registry state.
+/// Aggregates incremental prompt tokenization cache counters across all ready models.
 fn promptTokCacheStats(registry: *ModelRegistry) prompt_tok_cache_mod.StatsSnapshot {
     var total: prompt_tok_cache_mod.StatsSnapshot = .{};
     registry.mutex.lockUncancelable(registry.io);
@@ -1284,6 +1280,11 @@ fn promptTokCacheStats(registry: *ModelRegistry) prompt_tok_cache_mod.StatsSnaps
     return total;
 }
 
+/// Live requests, then each hot-cache entry no live row restored from, each row stamped with its
+/// model's effective context limit. The connection-thread reader copies the inference thread's
+/// `queue_mu` and `digest_mu` snapshots under those same locks: a
+/// Session is POD with an inline model buffer, so the copy stays valid after
+/// its slot frees. Rows carry no pointers into scheduler or registry state.
 fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Session) []instr.Session {
     const sch = server_state.global_scheduler orelse return buf[0..0];
     sch.queue_mu.lockUncancelable(sch.io);
