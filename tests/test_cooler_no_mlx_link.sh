@@ -1,5 +1,6 @@
 #!/bin/bash
-# sushi-test: tier=hermetic
+# sushi-test: tier=tool
+. "$(dirname "$0")/private_cache.sh"
 # test_cooler_no_mlx_link.sh — Day-1 zero-MLX link gate for `-Dmlx=false` builds.
 #
 # Verifies on `zig-out/bin/sushi` (or `$1` if passed):
@@ -34,18 +35,18 @@ nm_out="$(nm -u "$BIN")"
 bad_syms="$(printf '%s\n' "$nm_out" | grep -E '(^|[[:space:]])_?_mlx_|(^|[[:space:]])_?mlx_' || true)"
 if [ -n "$bad_syms" ]; then
     echo "FAIL: $BIN has undefined MLX symbols:"
-    printf '%s\n' "$bad_syms" | head -20
+    printf '%s\n' "$bad_syms" | sed -n '1,20p'
     FAIL=1
 fi
 
 # 3. `--version` succeeds and emits `mlx none` and `mlx-c none`
 ver_out="$("$BIN" --version)"
-if ! printf '%s\n' "$ver_out" | grep -qx 'mlx none'; then
+if ! grep -qx 'mlx none' <<<"$ver_out"; then
     echo "FAIL: $BIN --version missing 'mlx none':"
     printf '%s\n' "$ver_out"
     FAIL=1
 fi
-if ! printf '%s\n' "$ver_out" | grep -qx 'mlx-c none'; then
+if ! grep -qx 'mlx-c none' <<<"$ver_out"; then
     echo "FAIL: $BIN --version missing 'mlx-c none':"
     printf '%s\n' "$ver_out"
     FAIL=1
@@ -67,13 +68,17 @@ assert "model_types" in doc and isinstance(doc["model_types"], list)
     FAIL=1
 fi
 
-# 5. `convert` refuses cleanly under `-Dmlx=false`
+# 5. `convert` refuses cleanly under `-Dmlx=false` without waking Metal
 convert_out=""
 if convert_out="$("$BIN" convert 2>&1)"; then
     echo "FAIL: $BIN convert succeeded unexpectedly under -Dmlx=false"
     FAIL=1
-elif ! printf '%s\n' "$convert_out" | grep -q 'convert requires MLX'; then
+elif ! grep -q 'convert requires MLX' <<<"$convert_out"; then
     echo "FAIL: $BIN convert did not print clean MLX refusal:"
+    printf '%s\n' "$convert_out"
+    FAIL=1
+elif grep -q '^\[mem\]' <<<"$convert_out"; then
+    echo "FAIL: $BIN convert woke Metal/mem before refusing:"
     printf '%s\n' "$convert_out"
     FAIL=1
 fi
