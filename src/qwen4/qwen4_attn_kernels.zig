@@ -10,6 +10,7 @@ const affine_int8 = @import("../affine_int8_nax.zig");
 const fp8_int8 = @import("../fp8_int8_nax.zig");
 const nax_gate = @import("../nax_gate.zig");
 const hc_prefill = @import("../hc_prefill.zig");
+const sdpa_split = @import("../sdpa_split.zig");
 
 const PreQuantPlan = linear_mod.PreQuantPlan;
 const PreQuantActivation = linear_mod.PreQuantActivation;
@@ -29,23 +30,23 @@ pub fn sdpaForceFusedFor(preferred: bool, q_len: c_int, k_len: c_int, head_dim: 
 }
 
 pub fn sdpaForceFused(q: mlx.mlx_array, k: mlx.mlx_array) bool {
-    if (!naxSdpaPreferred()) return false;
     if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4) return false;
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
-    const on = sdpaForceFusedFor(true, qs[2], ks[2], qs[3]);
-    if (on and !nax_sdpa_dispatch_logged) {
+    if (!sdpaForceFusedFor(true, qs[2], ks[2], qs[3])) return false;
+    if (!naxSdpaPreferred()) return false;
+    if (!nax_sdpa_dispatch_logged) {
         nax_sdpa_dispatch_logged = true;
         log.info("[nax-sdpa] force_fused dispatch engaged: qL={d} kL={d} Hq={d} Hkv={d} hd={d}\n", .{ qs[2], ks[2], qs[1], ks[1], qs[3] });
     }
-    return on;
+    return true;
 }
 var nax_sdpa_dispatch_logged = false;
 
-/// One engagement log per width (6..9): the first engagement is usually the
-/// warmup's own 8-token prefill (kL==qL==8) — a per-width line is what
-/// witnesses the split at REAL verify shapes in an A/B arm's log.
-var sdpa_split_logged: [4]bool = .{ false, false, false, false };
+/// One engagement log per verify width (2..9): the first engagement is usually the
+/// warmup's own short prefill (kL==qL) — a per-width line witnesses the split at
+/// REAL verify shapes in an A/B arm's log.
+var sdpa_split_logged: [8]bool = @splat(false);
 
 fn sdpaTickBoundary(length: c_int) bool {
     return switch (length) {
@@ -111,56 +112,60 @@ pub fn splitCausalSdpa(
     if (ks[1] > 0 and qs[1] == 12 * ks[1] and qs[2] >= 2 and qs[2] <= 9 and mlx.streamIsGpu(s)) {
         return try sdpaTickIdenticalGroups(s, q, k, v, scale);
     }
-    if (qs[2] < 6 or qs[2] > 9) return null;
+    const plan = sdpa_split.planCausalSplit(qs[0], qs[1], ks[1], qs[2], ks[2], qs[3]) orelse return null;
 
     const qL = qs[2];
     const kL = ks[2];
-    const split: c_int = 5;
-    const k_split: c_int = kL - (qL - split);
     const strides = [_]c_int{ 1, 1, 1, 1 };
-
-    // Chunk A: rows 0..<5 vs keys[0 .. kL-(qL-5)] — row i's bottom-right
-    // causal window is exactly the one a width-5 round at this offset gets.
-    var q_a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_a);
-    var k_a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k_a);
-    var v_a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(v_a);
-    const zero4 = [_]c_int{ 0, 0, 0, 0 };
-    const qa_stop = [_]c_int{ 1, qs[1], split, 256 };
-    const ka_stop = [_]c_int{ 1, ks[1], k_split, 256 };
-    try mlx.check(mlx.mlx_slice(&q_a, q, &zero4, 4, &qa_stop, 4, &strides, 4, s));
-    try mlx.check(mlx.mlx_slice(&k_a, k, &zero4, 4, &ka_stop, 4, &strides, 4, s));
-    try mlx.check(mlx.mlx_slice(&v_a, v, &zero4, 4, &ka_stop, 4, &strides, 4, s));
-
-    // Chunk B: rows 5.. vs the full keys — the follow-up width-(qL-5) round.
-    var q_b = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q_b);
-    const qb_start = [_]c_int{ 0, 0, split, 0 };
-    const qb_stop = [_]c_int{ 1, qs[1], qL, 256 };
-    try mlx.check(mlx.mlx_slice(&q_b, q, &qb_start, 4, &qb_stop, 4, &strides, 4, s));
-
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
-    var out_a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(out_a);
-    var out_b = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(out_b);
-    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_a, q_a, k_a, v_a, scale, "causal", none_mask, .{ .ctx = null }, false, s));
-    try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&out_b, q_b, k, v, scale, "causal", none_mask, .{ .ctx = null }, false, s));
 
-    const parts = [_]mlx.mlx_array{ out_a, out_b };
-    const vec = mlx.mlx_vector_array_new_data(&parts, parts.len);
+    var parts: [sdpa_split.SPLIT_MAX_Q_LEN]mlx.mlx_array = undefined;
+    var count: usize = 0;
+    defer for (parts[0..count]) |part| {
+        _ = mlx.mlx_array_free(part);
+    };
+
+    for (plan.slice()) |ch| {
+        var q_g = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_g);
+        try mlx.check(mlx.mlx_slice(&q_g, q, &[_]c_int{ 0, 0, ch.r0, 0 }, 4, &[_]c_int{ 1, qs[1], ch.r1, 256 }, 4, &strides, 4, s));
+
+        var k_g = mlx.mlx_array{ .ctx = null };
+        defer if (k_g.ctx != null) {
+            _ = mlx.mlx_array_free(k_g);
+        };
+        var v_g = mlx.mlx_array{ .ctx = null };
+        defer if (v_g.ctx != null) {
+            _ = mlx.mlx_array_free(v_g);
+        };
+        const k_use = if (ch.k_end < kL) blk: {
+            k_g = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&k_g, k, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, ks[1], ch.k_end, 256 }, 4, &strides, 4, s));
+            break :blk k_g;
+        } else k;
+        const v_use = if (ch.k_end < kL) blk: {
+            v_g = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&v_g, v, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, ks[1], ch.k_end, 256 }, 4, &strides, 4, s));
+            break :blk v_g;
+        } else v;
+
+        const mask_mode: [*:0]const u8 = if (ch.causal) "causal" else "";
+        parts[count] = mlx.mlx_array_new();
+        count += 1;
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&parts[count - 1], q_g, k_use, v_use, scale, mask_mode, none_mask, .{ .ctx = null }, false, s));
+    }
+
+    const vec = mlx.mlx_vector_array_new_data(&parts, count);
     defer _ = mlx.mlx_vector_array_free(vec);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
 
-    const log_idx: usize = @intCast(qL - 6);
+    const log_idx: usize = @intCast(qL - 2);
     if (!sdpa_split_logged[log_idx]) {
         sdpa_split_logged[log_idx] = true;
-        log.info("[sdpa-split] engaged: qL={d} kL={d} Hq={d} Hkv={d}\n", .{ qL, kL, qs[1], ks[1] });
+        log.info("[sdpa-split] engaged: qL={d} kL={d} Hq={d} Hkv={d} rows/group={d}\n", .{ qL, kL, qs[1], ks[1], plan.group });
     }
     return out;
 }

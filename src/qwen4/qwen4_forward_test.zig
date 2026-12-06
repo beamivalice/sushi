@@ -1470,35 +1470,41 @@ test "causal verify attention rows are bit-identical to decode at Qwen3.8 geomet
     }
 }
 
-test "splitCausalSdpa: parity vs single causal sdpa at every verify width (q 6..9)" {
+test "splitCausalSdpa: parity vs single causal sdpa at GQA=6 (q 6..9) and GQA=8 (q 5..9)" {
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5D9A);
     const rnd = prng.random();
 
-    // Qwen3.6-27B verify geometry: gqa 6 (24/4 scaled to 6/2 hd 256), long-ish
-    // KV so the chunk-A window (kL - (qL-5)) differs measurably from full kL.
+    // Verify both GQA=6 (Qwen3.6-27B: 12/2, group=5, q 6..9) and GQA=8 (Qwen4-35B-A3B: 16/2, group=4, q 5..9)
+    // over a long-ish KV so prefix key slices differ measurably from full kL.
     const kL: c_int = 193;
-    var qL: c_int = 6;
-    while (qL <= 9) : (qL += 1) {
-        const q_shape = [_]c_int{ 1, 6, qL, 256 };
-        const kv_shape = [_]c_int{ 1, 2, kL, 256 };
-        const q = try attn256RandBf16(rnd, &q_shape, s);
-        defer _ = mlx.mlx_array_free(q);
-        const k = try attn256RandBf16(rnd, &kv_shape, s);
-        defer _ = mlx.mlx_array_free(k);
-        const v = try attn256RandBf16(rnd, &kv_shape, s);
-        defer _ = mlx.mlx_array_free(v);
-        const scale: f32 = 1.0 / 16.0;
+    const cases = [_]struct { hq: c_int, min_q: c_int }{
+        .{ .hq = 12, .min_q = 6 },
+        .{ .hq = 16, .min_q = 5 },
+    };
+    for (cases) |c| {
+        var qL: c_int = c.min_q;
+        while (qL <= 9) : (qL += 1) {
+            const q_shape = [_]c_int{ 1, c.hq, qL, 256 };
+            const kv_shape = [_]c_int{ 1, 2, kL, 256 };
+            const q = try attn256RandBf16(rnd, &q_shape, s);
+            defer _ = mlx.mlx_array_free(q);
+            const k = try attn256RandBf16(rnd, &kv_shape, s);
+            defer _ = mlx.mlx_array_free(k);
+            const v = try attn256RandBf16(rnd, &kv_shape, s);
+            defer _ = mlx.mlx_array_free(v);
+            const scale: f32 = 1.0 / 16.0;
 
-        const split = (try splitCausalSdpa(s, q, k, v, scale)) orelse return error.SplitDeclined;
-        defer _ = mlx.mlx_array_free(split);
-        const ref = try attn256Reference(q, k, v, scale, "causal", .{ .ctx = null }, s);
-        defer _ = mlx.mlx_array_free(ref);
+            const split = (try splitCausalSdpa(s, q, k, v, scale)) orelse return error.SplitDeclined;
+            defer _ = mlx.mlx_array_free(split);
+            const ref = try attn256Reference(q, k, v, scale, "causal", .{ .ctx = null }, s);
+            defer _ = mlx.mlx_array_free(ref);
 
-        // Tolerance, not byte-identity: the split changes which sdpa kernel
-        // runs and therefore the reduction order (the verify-lane rule).
-        const max_diff = try attn256FiniteMaxDiff(split, ref, s);
-        try std.testing.expect(max_diff < 0.005);
+            // Tolerance, not byte-identity: the split changes which sdpa kernel
+            // runs and therefore the reduction order (the verify-lane rule).
+            const max_diff = try attn256FiniteMaxDiff(split, ref, s);
+            try std.testing.expect(max_diff < 0.005);
+        }
     }
 }
 
@@ -1511,18 +1517,22 @@ test "splitCausalSdpa: declines outside its envelope" {
     const k = try attn256RandBf16(rnd, &kv_shape, s);
     defer _ = mlx.mlx_array_free(k);
 
-    // q_len 5 (vector path already serves it) and 10 (above the split window).
-    const q5_shape = [_]c_int{ 1, 6, 5, 256 };
-    const q5 = try attn256RandBf16(rnd, &q5_shape, s);
-    defer _ = mlx.mlx_array_free(q5);
-    try std.testing.expect((try splitCausalSdpa(s, q5, k, k, 1.0)) == null);
-    const q10_shape = [_]c_int{ 1, 6, 10, 256 };
+    // q_len within vector envelope (GQA=6 q=5 -> 30<=32; GQA=8 q=4 -> 32<=32) and 10 (above split window).
+    const q5_gqa6_shape = [_]c_int{ 1, 12, 5, 256 };
+    const q5_gqa6 = try attn256RandBf16(rnd, &q5_gqa6_shape, s);
+    defer _ = mlx.mlx_array_free(q5_gqa6);
+    try std.testing.expect((try splitCausalSdpa(s, q5_gqa6, k, k, 1.0)) == null);
+    const q4_gqa8_shape = [_]c_int{ 1, 16, 4, 256 };
+    const q4_gqa8 = try attn256RandBf16(rnd, &q4_gqa8_shape, s);
+    defer _ = mlx.mlx_array_free(q4_gqa8);
+    try std.testing.expect((try splitCausalSdpa(s, q4_gqa8, k, k, 1.0)) == null);
+    const q10_shape = [_]c_int{ 1, 16, 10, 256 };
     const q10 = try attn256RandBf16(rnd, &q10_shape, s);
     defer _ = mlx.mlx_array_free(q10);
     try std.testing.expect((try splitCausalSdpa(s, q10, k, k, 1.0)) == null);
 
     // Batch 2 -> null (their gate; the exactness argument is B==1 only).
-    const qb_shape = [_]c_int{ 2, 6, 7, 256 };
+    const qb_shape = [_]c_int{ 2, 16, 7, 256 };
     const qb = try attn256RandBf16(rnd, &qb_shape, s);
     defer _ = mlx.mlx_array_free(qb);
     const kb_shape = [_]c_int{ 2, 2, 64, 256 };
@@ -1531,7 +1541,7 @@ test "splitCausalSdpa: declines outside its envelope" {
     try std.testing.expect((try splitCausalSdpa(s, qb, kb, kb, 1.0)) == null);
 
     // head_dim 128 -> null (MLX's own full kernel already covers it).
-    const q128_shape = [_]c_int{ 1, 6, 7, 128 };
+    const q128_shape = [_]c_int{ 1, 16, 7, 128 };
     const q128 = try attn256RandBf16(rnd, &q128_shape, s);
     defer _ = mlx.mlx_array_free(q128);
     const k128_shape = [_]c_int{ 1, 2, 64, 128 };
@@ -1543,7 +1553,7 @@ test "splitCausalSdpa: declines outside its envelope" {
     const kshort_shape = [_]c_int{ 1, 2, 5, 256 };
     const kshort = try attn256RandBf16(rnd, &kshort_shape, s);
     defer _ = mlx.mlx_array_free(kshort);
-    const q7_shape = [_]c_int{ 1, 6, 7, 256 };
+    const q7_shape = [_]c_int{ 1, 16, 7, 256 };
     const q7 = try attn256RandBf16(rnd, &q7_shape, s);
     defer _ = mlx.mlx_array_free(q7);
     try std.testing.expect((try splitCausalSdpa(s, q7, kshort, kshort, 1.0)) == null);
