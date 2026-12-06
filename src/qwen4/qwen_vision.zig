@@ -2503,7 +2503,7 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     eng.layers = &.{};
     eng.pending = @splat(null);
     eng.s = tower.s;
-    const plans: qwen4_plan.Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = &eng, .has_arena = true } };
+    const plans: qwen4_plan.Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = qwen4_plan.ArenaHost.Alias.of(&eng), .has_arena = true } };
     defer plans.releaseAliasLease() catch {};
 
     try std.testing.expect(core.arenaTail() != null);

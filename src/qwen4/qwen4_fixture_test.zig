@@ -3405,7 +3405,7 @@ test "qwen4 plan: abortExec on wide Exec and qwen4_sample_plan.begin both releas
     var plans: qwen4_plan.Plans = .{
         .gpa = a,
         .reach = 1,
-        .host = .{ .alias_engine = &eng, .has_arena = false },
+        .host = .{ .alias_engine = qwen4_plan.ArenaHost.Alias.of(&eng), .has_arena = false },
         .sample = .{ .planned = true },
     };
     defer plans.deinit();

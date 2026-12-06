@@ -6,7 +6,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
-const mlx = @import("../mlx.zig");
+const build_cfg = @import("build_cfg.zig");
+const legacy = if (build_cfg.enable_mlx) @import("../mlx/bridge.zig") else @import("legacy_none.zig");
 const core = @import("core.zig");
 const plan_api = @import("plan/plan_api.zig");
 const device = @import("sushi_exl3").device;
@@ -60,33 +61,38 @@ pub fn swapExactF32(on: bool) bool {
     return was;
 }
 
+/// Pure environment parse of `MLX_ENABLE_TF32` (defaults to `true` when unset).
+pub fn envTf32() bool {
+    return if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
+}
+
 /// The GPU as the profile gives it, so a withheld unit or a test's profile is the engine's too.
 pub fn gpu() Error!Gpu {
     const p = device.current();
     if (tf32_known == null) {
         // MLX's own override, read as MLX reads it.
-        var tf32 = if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
+        var tf32 = envTf32();
         if (comptime builtin.is_test) {
-            if (p.chip.contains(.matrix_g17)) tf32 = mlxTf32() catch tf32;
+            if (p.chip.contains(.matrix_g17)) tf32 = (probeTf32() catch null) orelse tf32;
         }
         tf32_known = tf32;
     }
     return .{ .class = p.class, .gen = p.generation, .nax = p.has(.matrix_g17), .tf32 = tf32_known.? and !exact_f32 };
 }
 
-/// In a test: what MLX's own reading answers (`mlxTf32`), and the engine's cached reading.
+/// In a test: what MLX's own reading answers (`probeTf32`), and the engine's cached reading.
 pub var mlx_tf32_for_test: ?bool = null;
 
 pub fn cacheTf32ForTest(v: ?bool) void {
     tf32_known = v;
 }
 
-/// Reads TF32 again, from MLX itself on a chip with the units: a process that changed the variable before MLX's first
-/// product gets the new value, one whose MLX already multiplied keeps MLX's first reading. True when f32 products run
-/// on TF32 tiles (only a chip with the units has them).
+/// Reads TF32 again, from MLX itself on a chip with the units (under `-Dmlx=true`) or from `MLX_ENABLE_TF32`:
+/// a process that changed the variable before MLX's first product gets the new value, one whose MLX already
+/// multiplied keeps MLX's first reading. True when f32 products run on TF32 tiles (only a chip with the units has them).
 pub fn rereadTf32() Error!bool {
     const p = device.current();
-    tf32_known = if (p.chip.contains(.matrix_g17)) try mlxTf32() else if (std.c.getenv("MLX_ENABLE_TF32")) |v| atoi(std.mem.span(v)) != 0 else true;
+    tf32_known = if (p.chip.contains(.matrix_g17)) (try probeTf32()) orelse envTf32() else envTf32();
     const g = try gpu();
     return g.nax and g.tf32;
 }
@@ -102,25 +108,10 @@ pub fn tf32Units() bool {
     return g.nax and g.tf32;
 }
 
-/// Whether MLX takes an f32 product on the NAX tiles, by what a product of its own gives: those keep 10 mantissa bits
-/// of an operand, so 1 + 2^-12 multiplies as 1. Tests only: MLX keeps its first reading of `MLX_ENABLE_TF32` for the
-/// process, so a test that changes the variable around an MLX product leaves MLX on a value the environment no
-/// longer shows, and every test after it that holds the engine to MLX's bytes would fail by the order they ran in.
-fn mlxTf32() !bool {
+fn probeTf32() Error!?bool {
     if (builtin.is_test) if (mlx_tf32_for_test) |v| return v;
-    const n = 64;
-    const values: [n * n]f32 = @splat(1.0 + 1.0 / 4096.0);
-    const x = mlx.raw.mlx_array_new_data(&values, &[_]c_int{ n, n }, 2, .float32);
-    defer _ = mlx.raw.mlx_array_free(x);
-    const gpu_stream = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(gpu_stream);
-    var squared = mlx.raw.mlx_array_new();
-    defer _ = mlx.raw.mlx_array_free(squared);
-    // The call under test may be the first to read this: the fault it is armed for is its own.
-    try mlx.check(mlx.past_fault.mlx_matmul(&squared, x, x, gpu_stream));
-    try mlx.check(mlx.raw.mlx_array_eval(squared));
-    const got = mlx.mlx_array_data_float32(squared) orelse return error.NotEvaluated;
-    return got[0] == n;
+    if (comptime build_cfg.enable_mlx) return legacy.probeMlxTf32();
+    return null;
 }
 
 pub const Operand = struct { t: *Tensor, transposed: bool, ld: i64 };

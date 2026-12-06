@@ -11,6 +11,8 @@ const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const fill_marks = @import("../fill_marks.zig");
 const log = @import("../log.zig");
+const build_cfg = @import("build_cfg.zig");
+const types = @import("types.zig");
 const storage = @import("storage.zig");
 
 const Error = storage.Error;
@@ -551,6 +553,7 @@ pub const ExecEnv = struct {
     retired: *std.ArrayList(*Store),
     mapped_counters: *storage.MappedCounters,
     take_back_fn: *const fn () void,
+    free_mlx_fn: if (build_cfg.enable_mlx) *const fn (types.Array) void else void = if (build_cfg.enable_mlx) undefined else {},
 };
 
 pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
@@ -1149,11 +1152,15 @@ pub const Scheduler = struct {
         var freed_any = false;
         const WriterRemover = struct {
             writers: *std.AutoHashMapUnmanaged(*Store, Flying),
+            free_mlx_fn: if (build_cfg.enable_mlx) *const fn (types.Array) void else void,
             pub fn removeWriter(r: @This(), st: *Store) void {
                 _ = r.writers.remove(st);
             }
+            pub fn freeMlx(r: @This(), a: types.Array) void {
+                if (comptime build_cfg.enable_mlx) r.free_mlx_fn(a);
+            }
         };
-        const remover: WriterRemover = .{ .writers = &self.writers };
+        const remover: WriterRemover = .{ .writers = &self.writers, .free_mlx_fn = env.free_mlx_fn };
         const rdma_done = RdmaState.doneCached(env.rdma_cfg);
         for (env.retired.items) |store| {
             const pending = store.rdma.get().last();

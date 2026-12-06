@@ -10,7 +10,7 @@ const builtin = @import("builtin");
 const metal = @import("../metal.zig");
 const io_util = @import("../io_util.zig");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
+const fault_mod = @import("fault.zig");
 const pool_class = @import("pool_class.zig");
 const storage = @import("storage.zig");
 const pass_mod = @import("pass.zig");
@@ -56,33 +56,33 @@ pub const FaultInjector = struct {
     every: bool = false,
     asked: u64 = 0,
 
-    pub fn arm(self: *FaultInjector, sites: *mlx.FaultSites, k: u64) void {
+    pub fn arm(self: *FaultInjector, sites: *fault_mod.FaultSites, k: u64) void {
         self.remaining = k;
         self.every = false;
         sites.target = null;
         sites.armed();
     }
 
-    pub fn armEvery(self: *FaultInjector, sites: *mlx.FaultSites) void {
+    pub fn armEvery(self: *FaultInjector, sites: *fault_mod.FaultSites) void {
         self.remaining = 0;
         self.every = true;
         sites.target = null;
         sites.armed();
     }
 
-    pub fn disarm(self: *FaultInjector, sites: *mlx.FaultSites) void {
+    pub fn disarm(self: *FaultInjector, sites: *fault_mod.FaultSites) void {
         self.remaining = 0;
         self.every = false;
         sites.disarmed();
     }
 
-    pub fn armAt(self: *FaultInjector, sites: *mlx.FaultSites, p: mlx.FaultSites.SitePoint) void {
+    pub fn armAt(self: *FaultInjector, sites: *fault_mod.FaultSites, p: fault_mod.FaultSites.SitePoint) void {
         self.remaining = 0;
         self.every = false;
         sites.armAt(p);
     }
 
-    pub fn armed(self: *const FaultInjector, sites: *const mlx.FaultSites) bool {
+    pub fn armed(self: *const FaultInjector, sites: *const fault_mod.FaultSites) bool {
         return self.remaining != 0 or self.every or sites.target != null;
     }
 
@@ -90,7 +90,7 @@ pub const FaultInjector = struct {
         return self.asked;
     }
 
-    pub fn hit(self: *FaultInjector, sites: *mlx.FaultSites) bool {
+    pub fn hit(self: *FaultInjector, sites: *fault_mod.FaultSites) bool {
         self.asked += 1;
         switch (sites.take()) {
             .noted, .pass => return false,
@@ -271,7 +271,7 @@ pub const Pool = struct {
         refused_budget: *RefusedBudget,
         pool_refusals: *u64,
         fault_inj: *FaultInjector,
-        fault_sites: *mlx.FaultSites,
+        fault_sites: *fault_mod.FaultSites,
         poison_byte: ?u8,
         poison_skipped: *u64,
     ) Error!*Store {

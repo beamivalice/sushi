@@ -6,13 +6,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
-const metal_mlx = @import("../metal_mlx.zig");
-const mlx = @import("../mlx.zig");
+const build_cfg = @import("build_cfg.zig");
+const types = @import("types.zig");
 const plan_trace = @import("plan/plan_trace.zig");
 const pool_class = @import("pool_class.zig");
 
 pub const max_dims = 8;
-pub const Dtype = mlx.mlx_dtype;
+pub const Dtype = types.DType;
 pub const phases = 6;
 pub const page_bytes = pool_class.page_bytes;
 
@@ -188,7 +188,7 @@ pub const Store = struct {
         /// A buffer of the pool, by size class.
         pool: u16,
         /// The memory of an MLX array, which this handle keeps alive.
-        mlx: mlx.mlx_array,
+        mlx: if (build_cfg.enable_mlx) types.Array else void,
         /// Memory its maker mapped and the engine wrapped (`wrapMapped`): `release(payload)` gives it back. `owned`: a
         /// state owner's buffer (`wrapOwned`), written in place while it is sole; else its maker's (a weight), never.
         /// When `slab` is non-null, `buffer` is owned by `slab` and released when the slab's last store dies.
@@ -223,7 +223,7 @@ pub const Tensor = struct {
     /// In elements, as MLX reports strides.
     strides: [max_dims]usize,
     /// An MLX array over the same bytes, made when an MLX op first takes this tensor (`lend`).
-    twin: mlx.mlx_array = .{},
+    twin: types.Array = .{},
     /// A slice update not yet written: `ops.settle` writes it before the bytes are first used.
     pending: ?*Pending = null,
     /// False once released: the box waits for its next tensor, and a second release of the same handle is refused.
@@ -709,7 +709,7 @@ pub const MappedStorage = struct {
         hooks.removeWriter(store);
         switch (store.origin) {
             .pool, .held, .dry, .arena => unreachable,
-            .mlx => |kept| _ = mlx.mlx_array_free(kept),
+            .mlx => |kept| if (comptime build_cfg.enable_mlx) hooks.freeMlx(kept) else unreachable,
             .mapped => |m| {
                 if (m.slab) |slab| {
                     releaseMappedSlab(slab, counters, stats);
@@ -747,34 +747,6 @@ pub const MappedStorage = struct {
     pub fn touchSync(stats: *const Stats) void {
         if (stats.mapped_bytes == 0 and stats.aliased_mapped_bytes == 0) return metal.commitResident();
         (metal.device() catch return).touchSync();
-    }
-
-    /// Imports an already-validated non-empty MLX array into an engine tensor without copying its Metal buffer.
-    pub fn importMlxArray(boxes: *BoxPool, stats: *Stats, a: mlx.mlx_array, dims: []const c_int) Error!*Tensor {
-        var available = false;
-        try mlx.check(mlx._mlx_array_is_available(&available, a));
-        if (!available) try mlx.check(mlx.rawArrayEval(a));
-        const ptr: [*]u8 = @constCast(mlx.mlx_array_data_uint8(a) orelse return error.NotEvaluated);
-        var raw: ?*anyopaque = null;
-        var at: usize = 0;
-        try mlx.check(mlx._mlx_array_metal_buffer(&raw, &at, a));
-        const dtype = mlx.mlx_array_dtype(a);
-        const t = try boxes.box();
-        errdefer boxes.unbox(t);
-        try t.setShape(dims);
-        const strides = mlx.mlx_array_strides(a);
-        for (0..t.ndim) |axis| t.strides[axis] = strides[axis];
-        t.dtype = dtype;
-        t.offset = 0;
-        var kept = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(kept);
-        try mlx.check(mlx.mlx_array_set(&kept, a));
-        const raw_buf = raw orelse return error.NotEvaluated;
-        const store = gpa.create(Store) catch return error.OutOfMemory;
-        store.* = .{ .buffer = .{ .raw = raw_buf }, .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };
-        t.store = store;
-        stats.imports += 1;
-        return t;
     }
 };
 
@@ -815,79 +787,15 @@ pub const LendQueue = struct {
     }
 };
 
-/// Whether `t` reads the whole of the MLX array `a` as `a` itself does.
-pub fn sameLayout(t: *const Tensor, a: mlx.mlx_array) bool {
-    if (t.dtype != mlx.mlx_array_dtype(a) or !std.mem.eql(c_int, t.dims(), mlx.getShape(a))) return false;
-    const strides = mlx.mlx_array_strides(a);
-    for (0..t.ndim) |axis| if (t.strides[axis] != strides[axis]) return false;
-    return true;
-}
-
-/// Whether a lend of `t` is made for one call and freed after it. MLX bills and wires every buffer it wraps for as
-/// long as it holds it: a twin kept with a weight would stand, billed and wired twice, until the unload.
-pub fn lendsOnce(t: *const Tensor) bool {
-    if (!t.live or t.store.origin != .mapped or t.twin.ctx != null) return false;
-    // `route.lendOf` adopts a pool copy for sliced or non-contiguous views, so the resulting lend owns `t.twin`.
-    if (t.offset != 0 or !t.rowContiguous()) return false;
-    if (t.pending != null) {
-        const mp = t.store.origin.mapped;
-        if (!mp.owned or t.repeats() or t.store.refs != 1) return false;
-    }
-    return true;
-}
-
-/// `t` as an MLX array over the same bytes, for an op on MLX's queue: ours is waited on first. The array is `t`'s
-/// and goes with it; MLX holds the bytes until its last reference to the array goes. `t` is row-contiguous at
-/// offset 0. A wrapped mapping keeps no such array (`lendsOnce`): the one returned is the caller's to free once MLX
-/// has taken it.
-pub fn lendTensor(
-    t: *Tensor,
-    stats: *Stats,
-    twin_gone_cb: *const fn (?*anyopaque) callconv(.c) void,
-) Error!mlx.mlx_array {
-    if (t.store.origin == .mlx and sameLayout(t, t.store.origin.mlx)) {
-        var twin = mlx.raw.mlx_array_new();
-        errdefer _ = mlx.raw.mlx_array_free(twin);
-        try mlx.check(mlx.raw.mlx_array_set(&twin, t.store.origin.mlx));
-        t.twin = twin;
-        return twin;
-    }
-    t.store.refs += 1;
-    _ = t.store.lent.fetchAdd(1, .monotonic);
-    const arr = mlx.raw.mlx_array_new_data_managed_payload(t.store.ptr, &t.shape, t.ndim, t.dtype, t.store, twin_gone_cb);
-    if (arr.ctx == null) {
-        _ = t.store.lent.fetchSub(1, .monotonic);
-        t.store.refs -= 1;
-        return error.MlxError;
-    }
-    stats.lends += 1;
-    if (t.store.origin == .mapped) {
-        stats.mapped_lends += 1;
-        return arr;
-    }
-    t.twin = arr;
-    return arr;
-}
-
-/// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees. For
-/// bytes MLX made this is MLX's own rule for writing in place: the kept handle is the array's and the buffer's only
-/// holder, a command buffer of MLX's still in flight counted.
-pub fn sole(store: *const Store) Error!bool {
-    return soleWith(store, 0);
-}
-
-/// Like `sole`, allowing `extra_refs` caller-owned alias handles (e.g. a live view slicing its own backing buffer).
-pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
+/// Pure local sole-ownership check for non-MLX stores, allowing `extra_refs` caller-owned alias handles.
+/// Returns `null` for `.mlx` stores so `core.soleWith` can consult `legacy.isDonatable`.
+pub fn soleLocal(store: *const Store, extra_refs: u32) ?bool {
     if (store.refs != 1 + extra_refs) return false;
-    switch (store.origin) {
-        .pool, .dry, .arena => return true,
-        .mlx => |kept| {
-            var only = false;
-            try mlx.check(mlx._mlx_array_is_donatable(&only, kept));
-            return only;
-        },
+    return switch (store.origin) {
+        .pool, .dry, .arena => true,
+        .mlx => null,
         // A wrapped mapping is its maker's (a weight), never written in place, but a state owner's own.
-        .mapped => |mp| return mp.owned,
-        .held => return false,
-    }
+        .mapped => |mp| mp.owned,
+        .held => false,
+    };
 }

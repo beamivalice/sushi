@@ -15,7 +15,11 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const metal = @import("../metal.zig");
-const mlx = @import("../mlx.zig");
+const build_cfg = @import("build_cfg.zig");
+const types = @import("types.zig");
+const fault_mod = @import("fault.zig");
+const error_latch = @import("error_latch.zig");
+const legacy = if (build_cfg.enable_mlx) @import("../mlx/bridge.zig") else @import("legacy_none.zig");
 const plan = @import("plan/plan_api.zig");
 const matmul = @import("matmul.zig");
 const storage = @import("storage.zig");
@@ -177,6 +181,7 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
         .retired = &s.mapped.retired,
         .mapped_counters = &mapped_counters,
         .take_back_fn = takeBack,
+        .free_mlx_fn = if (build_cfg.enable_mlx) legacy.freeArray else {},
     };
 }
 
@@ -267,39 +272,39 @@ pub fn logKernelProfile(per: f64) void {
 var stream_tag: u8 align(16) = 0;
 
 /// The stream that names the engine: an op given it, or given a tensor of ours, runs here.
-pub fn stream() mlx.mlx_stream {
+pub fn stream() types.Stream {
     return .{ .ctx = @ptrFromInt(@intFromPtr(&stream_tag) | 1) };
 }
 
-pub fn isStream(s: mlx.mlx_stream) bool {
+pub fn isStream(s: types.Stream) bool {
     return @intFromPtr(s.ctx) == @intFromPtr(&stream_tag) | 1;
 }
 
 /// MLX's handles are heap pointers, even; ours carry the low bit.
-pub fn isOurs(a: mlx.mlx_array) bool {
+pub fn isOurs(a: types.Array) bool {
     return @intFromPtr(a.ctx) & 1 != 0;
 }
 
 /// Where the memory `a`, a tensor of ours, lies in begins: its store's first byte, whatever view `a` is of it.
-pub fn storePointer(a: mlx.mlx_array) [*]const u8 {
+pub fn storePointer(a: types.Array) [*]const u8 {
     return of(a).store.ptr;
 }
 
 /// The store under `a` as a key, one a buffer: `storePointer` is its bytes, which every dry store shares (`dry_ptr`).
-pub fn storeKey(a: mlx.mlx_array) usize {
+pub fn storeKey(a: types.Array) usize {
     return @intFromPtr(of(a).store);
 }
 
 /// Whether `a`, a tensor of ours, lies over a mapping the engine wrapped (`wrapMapped`).
-pub fn isMapped(a: mlx.mlx_array) bool {
+pub fn isMapped(a: types.Array) bool {
     return of(a).store.origin == .mapped;
 }
 
-pub fn handle(t: *Tensor) mlx.mlx_array {
+pub fn handle(t: *Tensor) types.Array {
     return .{ .ctx = @ptrFromInt(@intFromPtr(t) | 1) };
 }
 
-pub fn of(a: mlx.mlx_array) *Tensor {
+pub fn of(a: types.Array) *Tensor {
     std.debug.assert(isOurs(a));
     return @ptrFromInt(@intFromPtr(a.ctx) & ~@as(usize, 1));
 }
@@ -310,8 +315,8 @@ pub fn of(a: mlx.mlx_array) *Tensor {
 /// `PoolOverBudget`, so a test walks every error path of a forward without patching it. Compiled only under test.
 pub const fault = struct {
     var inner: pool_mod.FaultInjector = .{};
-    /// Recording for a sweep by site (`mlx.sweepPoints`).
-    pub var sites: mlx.FaultSites = .{};
+    /// Recording for a sweep by site (`fault.sweepPoints`).
+    pub var sites: fault_mod.FaultSites = .{};
 
     pub fn arm(k: u64) void {
         inner.arm(&sites, k);
@@ -327,7 +332,7 @@ pub const fault = struct {
     }
 
     /// Refuses the buffer of the n-th ask at `p.site`, whatever order the asks come in.
-    pub fn armAt(p: mlx.FaultSites.SitePoint) void {
+    pub fn armAt(p: fault_mod.FaultSites.SitePoint) void {
         inner.armAt(&sites, p);
     }
 
@@ -444,6 +449,9 @@ fn freeAlias(s: *State, store: *Store) void {
         pub fn removeWriter(r: @This(), st_ptr: *Store) void {
             _ = r.writers.remove(st_ptr);
         }
+        pub fn freeMlx(_: @This(), a: types.Array) void {
+            legacy.freeArray(a);
+        }
     };
     storage.MappedStorage.freeAlias(&mapped_counters, &s.stats, store, Remover{ .writers = &s.sched.writers });
 }
@@ -451,6 +459,7 @@ fn freeAlias(s: *State, store: *Store) void {
 fn dropStore(store: *Store) void {
     store.refs -= 1;
     if (store.refs > 0) return;
+    std.debug.assert(store.lent.load(.acquire) == 0);
     const s = &state.?;
     if (recordingOn()) noteDeath(store);
     switch (store.origin) {
@@ -486,18 +495,25 @@ fn takeBack() void {
     lend_queue.drain(dropStore);
 }
 
+/// Called on final `unhold()` to drain and verify no lent stores remain queued.
+pub fn drainLendsOnUnhold() void {
+    takeBack();
+    std.debug.assert(lend_queue.count.load(.acquire) == 0);
+}
+
 /// `t` as an MLX array over the same bytes, for an op on MLX's queue: ours is waited on first.
-pub fn lend(t: *Tensor) Error!mlx.mlx_array {
+pub fn lend(t: *Tensor) Error!types.Array {
+    if (comptime !build_cfg.enable_mlx) return refusing("a tensor lent to MLX in a build without MLX", error.TensorUnsupported);
     if (t.twin.ctx != null) return t.twin;
     // A lent store dies on MLX's thread, at a time no recording can order.
     if (plan.session.mode != .off) return refusing("a tensor lent to MLX inside a recording", error.TensorUnsupported);
     if (t.store.escaped) return refusing("an arena store its execution left alive, lent to MLX", error.PlanEscape);
     if (t.store.origin == .arena) return refusing("an arena store lent to MLX: its bytes are an execution's", error.TensorUnsupported);
-    if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
+    if (legacy.isAtRest(&legacy.mlx_at_rest)) return error.MlxAtRest;
     if (t.offset != 0 or !t.rowContiguous() or t.pending != null) return error.NotRowContiguous;
     const s = try st();
     if (t.store.seq > s.sched.done) try s.sched.waitFor(t.store.seq, execEnv(s));
-    return storage.lendTensor(t, &s.stats, twinGone);
+    return legacy.lendTensor(t, &s.stats, twinGone);
 }
 
 // ── Tensor allocation & `into` ──
@@ -1162,38 +1178,40 @@ pub fn release(t: *Tensor) void {
     // give two owners one tensor, and its store would go back to the pool while in use.
     if (!t.live) {
         double_releases += 1;
-        return mlx.latchError("[engine] release: a tensor released twice");
+        return error_latch.latchError("[engine] release: a tensor released twice");
     }
-    if (t.twin.ctx != null) _ = mlx.mlx_array_free(t.twin);
+    legacy.dropTwin(t);
     if (t.pending) |p| freePending(p);
     dropStore(t.store);
     state.?.boxes.unbox(t);
 }
 
 /// A tensor over the memory of an MLX array, evaluated here if it was not; no copy.
-pub fn import(a: mlx.mlx_array) Error!*Tensor {
+pub fn import(a: types.Array) Error!*Tensor {
+    if (comptime !build_cfg.enable_mlx) return refusing("an MLX array imported in a build without MLX", error.TensorUnsupported);
     // At rest MLX is asked nothing: an array of its own that reaches an op of ours is a model on MLX's work outside
     // its turn, refused by name.
-    if (mlx.engine.mlx_at_rest.on.load(.monotonic)) return error.MlxAtRest;
+    if (legacy.isAtRest(&legacy.mlx_at_rest)) return error.MlxAtRest;
     // An array of no elements has no memory to share: its shape and dtype are all of it.
-    const dims = mlx.getShape(a);
-    for (dims) |d| if (d == 0) return fresh(mlx.mlx_array_dtype(a), dims);
+    const dims = legacy.getShape(a);
+    for (dims) |d| if (d == 0) return fresh(legacy.arrayDtype(a), dims);
     if (dryOn()) return refusing("an MLX array met by a dry recording: MLX's work is never dry", error.TensorUnsupported);
     if (plan.session.mode == .narrow) return refusing("an MLX array met by a narrow execution on the arena: MLX's memory is no part of the plan", error.TensorUnsupported);
     const s = try st();
-    return storage.MappedStorage.importMlxArray(&s.boxes, &s.stats, a, dims);
+    return legacy.importMlxArray(&s.boxes, &s.stats, a, dims);
 }
 
 /// `a` as a tensor the caller releases: ours with one more reference, or an import of an MLX array.
-pub fn take(a: mlx.mlx_array) Error!*Tensor {
+pub fn take(a: types.Array) Error!*Tensor {
     // An empty handle is what a maker that failed gave its caller: the op that takes it says so.
     if (a.ctx == null) return error.TensorNull;
+    if (comptime !build_cfg.enable_mlx) return share(try ready(a));
     if (isOurs(a)) return share(try ready(a));
     return import(a);
 }
 
 /// The tensor behind `a` with its bytes final: a slice update still pending is written first.
-pub fn ready(a: mlx.mlx_array) Error!*Tensor {
+pub fn ready(a: types.Array) Error!*Tensor {
     const t = of(a);
     // Its box waits for the next tensor, and its store may already be another's.
     if (!t.live) return refusing("a tensor used after its release", error.TensorUnsupported);
@@ -1203,10 +1221,7 @@ pub fn ready(a: mlx.mlx_array) Error!*Tensor {
 
 /// `t` now owns `from`'s bytes and layout; `from` is gone.
 pub fn adopt(t: *Tensor, from: *Tensor) void {
-    if (t.twin.ctx != null) {
-        _ = mlx.mlx_array_free(t.twin);
-        t.twin = .{};
-    }
+    legacy.dropTwin(t);
     dropStore(t.store);
     t.store = from.store;
     t.offset = from.offset;
@@ -1216,12 +1231,16 @@ pub fn adopt(t: *Tensor, from: *Tensor) void {
 
 /// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees.
 pub fn sole(store: *const Store) Error!bool {
-    return storage.sole(store);
+    return soleWith(store, 0);
 }
 
 /// Like `sole`, allowing `extra_refs` caller-owned alias handles on `store`.
 pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
-    return storage.soleWith(store, extra_refs);
+    if (storage.soleLocal(store, extra_refs)) |v| return v;
+    return switch (store.origin) {
+        .mlx => |kept| if (comptime build_cfg.enable_mlx) try legacy.isDonatable(kept) else unreachable,
+        else => unreachable,
+    };
 }
 
 pub fn countUpdate(in_place: bool) void {

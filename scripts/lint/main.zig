@@ -71,6 +71,8 @@ const rules = .{
     @import("chat_parse_layer.zig"),
     @import("generate_layer_import.zig"),
     @import("tensor_leaf_import.zig"),
+    @import("tensor_layer_import.zig"),
+    @import("cooler_no_mlx.zig"),
     @import("expert_stream_leaf_import.zig"),
     @import("qwen4_forward_leaf_import.zig"),
     @import("exl3_layer_import.zig"),

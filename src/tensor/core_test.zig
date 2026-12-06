@@ -10,6 +10,7 @@ const pool_class = @import("pool_class.zig");
 const storage = @import("storage.zig");
 const pass_mod = @import("pass.zig");
 const core = @import("core.zig");
+const route = @import("route.zig");
 
 const gpa = storage.gpa;
 
@@ -401,6 +402,7 @@ fn mlxFloats(vals: []const f32) mlx.mlx_array {
 }
 
 test "an MLX array imports fresh each time, and its store can still be written in place" {
+    if (comptime !mlx.enable_mlx) return error.SkipZigTest;
     const t = std.testing;
     try mlx.requireGpu();
     const a = mlxFloats(&.{ 1, 2, 3, 4 });
@@ -708,7 +710,7 @@ test "arena: a store alive when its narrow execution ends escapes, and a read of
     try (SmallForward{ .n = 8, .out = &out, .kept = &kept }).go();
     try t.expectError(error.PlanEscape, core.endNarrow());
     try t.expectError(error.PlanEscape, core.hostRead(kept.?));
-    try t.expectError(error.PlanEscape, core.lend(kept.?));
+    if (comptime mlx.enable_mlx) try t.expectError(error.PlanEscape, core.lend(kept.?));
     // A write owed from it to a tensor outside the execution is refused, never bound.
     const ops = @import("ops.zig");
     const zeros: [8]f32 = @splat(0);
@@ -1166,6 +1168,7 @@ test "core: resolveAxis and resolveInsertAxis reject out-of-range positive and n
 }
 
 test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped refuses actively lent stores" {
+    if (comptime !mlx.enable_mlx) return error.SkipZigTest;
     const t = std.testing;
     try mlx.requireGpu();
     const ops_mod = @import("ops.zig");
@@ -1179,17 +1182,17 @@ test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped re
     defer std.posix.munmap(map1);
     const base = try core.wrapMapped(map1.ptr, .float32, &.{ 4, 4 }, null, noop);
     defer core.release(base);
-    try t.expect(storage.lendsOnce(base));
+    try t.expect(route.lendsOnce(core.handle(base)));
 
     const sliced = try ops_mod.slice(base, &.{ 1, 0 }, &.{ 4, 4 }, &.{ 1, 1 });
     defer core.release(sliced);
     try t.expect(sliced.offset != 0);
-    try t.expect(!storage.lendsOnce(sliced));
+    try t.expect(!route.lendsOnce(core.handle(sliced)));
 
     const trans = try ops_mod.transpose(base, &.{ 1, 0 });
     defer core.release(trans);
     try t.expect(!trans.rowContiguous());
-    try t.expect(!storage.lendsOnce(trans));
+    try t.expect(!route.lendsOnce(core.handle(trans)));
 
     // 2. moveToMapped must refuse a pool store currently lent to MLX, and succeed once MLX drops the lend.
     const map2 = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
@@ -1266,23 +1269,27 @@ test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappe
         const pooled = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
         var pooled_held = true;
         defer if (pooled_held) core.release(pooled);
-        const lent = try core.lend(pooled);
-        var holder = mlx.raw.mlx_array_new();
-        try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
-        try t.expectError(error.TensorUnsupported, core.moveToMappedSlice(pooled, slab, 256, true));
-        _ = mlx.raw.mlx_array_free(holder);
-        _ = mlx.raw.mlx_array_free(pooled.twin);
-        pooled.twin = .{};
+        if (comptime mlx.enable_mlx) {
+            const lent = try core.lend(pooled);
+            var holder = mlx.raw.mlx_array_new();
+            try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
+            try t.expectError(error.TensorUnsupported, core.moveToMappedSlice(pooled, slab, 256, true));
+            _ = mlx.raw.mlx_array_free(holder);
+            _ = mlx.raw.mlx_array_free(pooled.twin);
+            pooled.twin = .{};
+        }
         try core.moveToMappedSlice(pooled, slab, 256, true);
         try t.expectEqual(@as(usize, 256), pooled.store.at);
         try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try core.hostRead(pooled))));
 
         // Lending a sub-allocated slab tensor at non-zero Store.at works cleanly.
-        try t.expect(storage.lendsOnce(pooled));
-        const slab_lent = try core.lend(pooled);
-        try mlx.check(mlx.raw.mlx_array_eval(slab_lent));
-        try t.expectEqualSlices(f32, &vals, mlx.mlx_array_data_float32(slab_lent).?[0..4]);
-        _ = mlx.raw.mlx_array_free(slab_lent);
+        if (comptime mlx.enable_mlx) {
+            try t.expect(route.lendsOnce(core.handle(pooled)));
+            const slab_lent = try core.lend(pooled);
+            try mlx.check(mlx.raw.mlx_array_eval(slab_lent));
+            try t.expectEqualSlices(f32, &vals, mlx.mlx_array_data_float32(slab_lent).?[0..4]);
+            _ = mlx.raw.mlx_array_free(slab_lent);
+        }
 
         // already_synced = true must STILL sync if a GPU op produced the tensor after caller's last sync.
         const produced = try ops_mod.unary(.negative, pooled);
@@ -3494,4 +3501,61 @@ test "Pool.poisonHandOut commits open RDMA pass before wait_fn under rdma_cb_str
     try t.expect(ctx.pass_closed_when_waited);
     try t.expectEqual(@as(u64, 0), skipped);
     try t.expect(std.mem.allEqual(u8, src.store.ptr[0..class_bytes], 0x5a));
+}
+
+test "core: process-scope makers outside hold() are engine-owned, leave no test state, and free to zero live bytes" {
+    const t = std.testing;
+    try metal.requireGpu();
+    // Outside any hold()/turnToModel(): pool gate is open, no hold is open.
+    try t.expect(!route.holding());
+    try t.expect(route.turnIdle());
+    try t.expectEqual(core.PoolGate.open, core.poolGate());
+
+    try core.sync();
+    const live_before = core.poolTotal() - core.poolFree();
+
+    // Under -Dmlx=false, stream-less makers route unconditionally to Cooler; under -Dmlx=true,
+    // test direct Cooler makers (and route.mlx_array_new_* under process scope) cleanly.
+    {
+        const vals = [_]f32{ 1.5, -2.5, 3.0, 4.25 };
+        const a = if (comptime !mlx.enable_mlx)
+            try mlx.newData(&vals, &[_]c_int{ 2, 2 }, .float32)
+        else blk: {
+            const h = route.mlx_array_new_data(&vals, &[_]c_int{ 2, 2 }, 2, .float32);
+            try t.expect(h.ctx != null);
+            break :blk h;
+        };
+        defer _ = route.mlx_array_free(a);
+        try t.expect(core.isOurs(a));
+
+        const sf = if (comptime !mlx.enable_mlx)
+            try mlx.newFloat(7.5)
+        else blk: {
+            const h = route.mlx_array_new_float(7.5);
+            try t.expect(h.ctx != null);
+            break :blk h;
+        };
+        defer _ = route.mlx_array_free(sf);
+        try t.expect(core.isOurs(sf));
+
+        const si = if (comptime !mlx.enable_mlx)
+            try mlx.newInt(42)
+        else blk: {
+            const h = route.mlx_array_new_int(42);
+            try t.expect(h.ctx != null);
+            break :blk h;
+        };
+        defer _ = route.mlx_array_free(si);
+        try t.expect(core.isOurs(si));
+
+        try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try core.hostRead(core.of(a)))));
+        try t.expect(!route.holding());
+        try t.expect(route.turnIdle());
+    }
+
+    try core.sync();
+    try t.expectEqual(live_before, core.poolTotal() - core.poolFree());
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try t.expect(!route.leftByTest(&w, 0, 0));
 }
