@@ -725,8 +725,16 @@ function renderConversationList() {
 }
 function openChat(id) {
   if (chatAbort) return;
+  const next = chats.find((chat) => chat.id === id) ?? null;
+  if (typeof editing !== "undefined" && editing && editing.chatId !== next?.id && typeof endEdit === "function") {
+    endEdit(false);
+    $("promptInput").value = "";
+    pendingImages = [];
+    renderComposerAttachments();
+    autosizePrompt();
+  }
   if (typeof toolSession !== "undefined" && toolSession) toolSession.fileContentSeen = false;
-  currentChat = chats.find((chat) => chat.id === id) ?? null;
+  currentChat = next;
   lastTurnError = null;
   renderTranscript(true);
   renderConversationList();
@@ -743,6 +751,13 @@ function deleteChat(id) {
 }
 function newChat() {
   if (chatAbort) chatAbort.abort();
+  if (typeof editing !== "undefined" && editing && typeof endEdit === "function") {
+    endEdit(false);
+    $("promptInput").value = "";
+    pendingImages = [];
+    renderComposerAttachments();
+    autosizePrompt();
+  }
   if (typeof toolSession !== "undefined" && toolSession) toolSession.fileContentSeen = false;
   currentChat = null;
   draftDirectory = "";

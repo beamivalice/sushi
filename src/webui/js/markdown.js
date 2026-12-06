@@ -236,32 +236,53 @@ function remoteImageNode(url, alt) {
   image.alt = alt || "Online image";
   image.hidden = true;
   host.append(image, anchor);
+  let retryBtn = null;
+  const showFailed = () => {
+    anchor.textContent = `${alt || "Image"} — preview unavailable (open source)`;
+    if (!retryBtn) {
+      retryBtn = el("button", "btn sm", "Retry preview");
+      retryBtn.type = "button";
+      retryBtn.onclick = () => {
+        retryBtn.remove?.();
+        retryBtn = null;
+        anchor.textContent = alt || "Image source";
+        if (imagePreviewCache.get(url)?.failed) imagePreviewCache.delete(url);
+        loadPreview();
+      };
+      host.append(retryBtn);
+    }
+  };
   // Fetch through the public-address-checked tool bridge, never a model-selected browser src.
   const loadPreview = () => {
-    let loading = imagePreviewCache.get(url);
-    if (loading) {
+    let entry = imagePreviewCache.get(url);
+    if (entry) {
       // Refresh LRU order on cache hit.
       imagePreviewCache.delete(url);
-      imagePreviewCache.set(url, loading);
+      imagePreviewCache.set(url, entry);
+      if (entry.failed) {
+        showFailed();
+        return;
+      }
     } else {
       while (imagePreviewCache.size >= IMAGE_PREVIEW_CACHE_MAX) {
         imagePreviewCache.delete(imagePreviewCache.keys().next().value);
       }
-      loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
+      const loading = callResearchTools({ name: "view_image", arguments: JSON.stringify({ path_or_url: url }), vision: true })
         .then((result) => {
           if (!/^data:image\/(png|jpeg|webp|gif|bmp);base64,/.test(result.image || "")) throw new Error(result.text || "Image unavailable");
           return result.image;
         })
         .catch((error) => {
-          if (imagePreviewCache.get(url) === loading) imagePreviewCache.delete(url);
+          if (imagePreviewCache.get(url) === loading) imagePreviewCache.set(url, { failed: true });
           throw error;
         });
-      imagePreviewCache.set(url, loading);
+      entry = loading;
+      imagePreviewCache.set(url, entry);
     }
-    loading.then((data) => {
+    entry.then((data) => {
       image.src = data;
       image.hidden = false;
-    }).catch(() => { anchor.textContent = `${alt || "Image"} — preview unavailable (open source)`; });
+    }).catch(showFailed);
   };
   if (typeof chatHasFileContent === "function" && chatHasFileContent() && webOutboundNeedsApproval(url)) {
     const btn = el("button", "btn sm", "Load preview");

@@ -552,6 +552,13 @@ pub const ExecEnv = struct {
     take_back_fn: *const fn () void,
 };
 
+pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence };
+pub var test_pass_events: if (builtin.is_test) ?*std.ArrayList(TestPassEvent) else void = if (builtin.is_test) null else {};
+
+fn noteTestEvent(ev: TestPassEvent) void {
+    if (comptime builtin.is_test) if (test_pass_events) |events| events.append(std.heap.c_allocator, ev) catch {};
+}
+
 pub const Scheduler = struct {
     pass: ?metal.Pass = null,
     /// Submitted and not yet waited on, oldest first.
@@ -591,6 +598,11 @@ pub const Scheduler = struct {
     /// The highest level of a dispatch in the open pass: with its number, the engine's mark (`markNow`).
     pass_level_hi: u32 = 0,
     rdma: RdmaState = .{},
+    /// Fences already waited on inside the open pass (across `flushPassForRdma` and `commitPassWithSignal`),
+    /// so `waitForFence:` is encoded before `replay()`/`encodeSignal()` without duplicate waits.
+    pass_waited_fences: bool = false,
+    pass_waited: [16]metal.Fence = undefined,
+    pass_waited_n: usize = 0,
 
     /// The engine's mark: the open pass and the highest level of its dispatches so far; with no pass open, the next pass
     /// at level 0, which orders nothing.
@@ -894,6 +906,8 @@ pub const Scheduler = struct {
         self.pass_level_hi = 0;
         self.pass_freed = 0;
         self.rdma.pass_rdma_ops = 0;
+        self.pass_waited_fences = false;
+        self.pass_waited_n = 0;
     }
 
     /// A pass that binds bytes a host fill is still writing is dropped unrun: the GPU would read them half written.
@@ -920,15 +934,51 @@ pub const Scheduler = struct {
         return self.commitPassWithSignal(open, env, null, 0);
     }
 
+    /// Encodes `waitForFence:` on the open pass for the previous flying pass (for strict pass ordering) and any
+    /// still-flying writer of a bound store. Must run AFTER `flushWait` (which requires `encoder == null` for
+    /// `waitSharedEvent`) and BEFORE `replay()` / `encodeSignal()`, because Metal's `waitForFence:` only stalls
+    /// commands encoded after it on the same encoder.
+    fn encodePassWaitFences(self: *Scheduler, open_pass: *metal.Pass) void {
+        if (!self.pass_waited_fences) {
+            self.pass_waited_fences = true;
+            if (self.flying.items.len > 0) {
+                const prev = self.flying.items[self.flying.items.len - 1].fence;
+                open_pass.ensureEncoder();
+                open_pass.waitFence(prev);
+                noteTestEvent(.wait_fence);
+                self.pass_waited[0] = prev;
+                self.pass_waited_n = 1;
+            }
+        }
+        var binds = self.pass_binds.keyIterator();
+        while (binds.next()) |store| {
+            const writer = self.writers.get(store.*) orelse continue;
+            if (writer.seq <= self.done) continue;
+            var seen = false;
+            for (self.pass_waited[0..self.pass_waited_n]) |w| seen = seen or w.raw == writer.fence.raw;
+            if (seen) continue;
+            open_pass.ensureEncoder();
+            open_pass.waitFence(writer.fence);
+            noteTestEvent(.wait_fence);
+            if (self.pass_waited_n < self.pass_waited.len) {
+                self.pass_waited[self.pass_waited_n] = writer.fence;
+                self.pass_waited_n += 1;
+            }
+        }
+    }
+
     fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
-        if (self.rdma.pass_rdma_ops == 0 and fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
+        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
         var open_pass = open;
         const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
+        self.encodePassWaitFences(&open_pass);
         env.stats.barriers += open_pass.replay();
+        noteTestEvent(.replay);
         const saved_rec = open_pass.rec;
         open_pass.rec = null;
         RdmaState.encodeSignal(&open_pass, env.rdma_cfg, env.use_input_coherent, rdma_src, rdma_sig, had_work);
+        if (env.rdma_cfg != null and rdma_sig != 0) noteTestEvent(.encode_signal);
         open_pass.memoryBarrier();
         open_pass.rec = saved_rec;
         self.rdma.pass_rdma_ops += 1;
@@ -936,7 +986,7 @@ pub const Scheduler = struct {
     }
 
     pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64) Error!void {
-        if (self.rdma.pass_rdma_ops == 0 and fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
+        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
         errdefer self.discardOpenPass(open);
         // At most `passes` committed and unfinished once this one is: the open pass is not one of them, so no wait commits it.
         // Keep flying command buffers strictly below `newCommandQueueWithMaxCommandBufferCount: 256` across all modes.
@@ -954,32 +1004,15 @@ pub const Scheduler = struct {
         var open_pass = open;
         const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
+        // Each pass waits for the one before it (and any still-flying writer of a bound store) BEFORE replaying
+        // dispatches or encoding RDMA signals, because Metal's `waitForFence:` only stalls commands encoded after it.
+        self.encodePassWaitFences(&open_pass);
         env.stats.barriers += open_pass.replay();
+        noteTestEvent(.replay);
         open_pass.rec = null;
         RdmaState.encodeSignal(&open_pass, env.rdma_cfg, env.use_input_coherent, rdma_src, rdma_sig, had_work);
+        if (env.rdma_cfg != null and rdma_sig != 0) noteTestEvent(.encode_signal);
         self.clearHazards();
-        // Each pass also waits for the one before it, so passes finish in the order of their numbers and the event's
-        // value says that every pass up to it has run.
-        var waited: [16]metal.Fence = undefined;
-        var n_waited: usize = 0;
-        if (self.flying.items.len > 0) {
-            waited[0] = self.flying.items[self.flying.items.len - 1].fence;
-            open_pass.waitFence(waited[0]);
-            n_waited = 1;
-        }
-        var binds = self.pass_binds.keyIterator();
-        while (binds.next()) |store| {
-            const writer = self.writers.get(store.*) orelse continue;
-            if (writer.seq <= self.done) continue;
-            var seen = false;
-            for (waited[0..n_waited]) |w| seen = seen or w.raw == writer.fence.raw;
-            if (seen) continue;
-            open_pass.waitFence(writer.fence);
-            if (n_waited < waited.len) {
-                waited[n_waited] = writer.fence;
-                n_waited += 1;
-            }
-        }
         const t0 = nowNs();
         const flying: Flying = .{ .cmd = undefined, .fence = fence, .seq = self.seq };
         const kernels = self.pass_kernels;
@@ -987,6 +1020,7 @@ pub const Scheduler = struct {
         var writes = self.pass_writes.keyIterator();
         while (writes.next()) |store| self.writers.putAssumeCapacity(store.*, flying);
         open_pass.updateFence(fence);
+        noteTestEvent(.update_fence);
         self.clearPassBinds();
         self.flying.appendAssumeCapacity(.{ .cmd = open_pass.commit(), .fence = fence, .seq = self.seq, .phase = env.phase, .kernels = kernels });
         env.stats.commit_ns += nowNs() - t0;
@@ -996,6 +1030,8 @@ pub const Scheduler = struct {
         self.pass_level_hi = 0;
         self.pass_freed = 0;
         self.rdma.pass_rdma_ops = 0;
+        self.pass_waited_fences = false;
+        self.pass_waited_n = 0;
         env.stats.submits += 1;
         env.stats.most_flying = @max(env.stats.most_flying, self.flying.items.len);
     }
