@@ -694,10 +694,11 @@ pub fn computeBaseTrunkSha256(
                 }
                 const fname = found_file orelse return error.BaseTrunkMissing;
                 if (!seen.contains(fname)) {
+                    try seen.ensureUnusedCapacity(1);
                     const owned = try gpa.dupe(u8, fname);
                     errdefer gpa.free(owned);
                     try shards.append(gpa, owned);
-                    try seen.put(owned, {});
+                    seen.putAssumeCapacity(owned, {});
                 }
             }
         }
@@ -1329,10 +1330,11 @@ pub fn computeBaseDsparkSha256(
                 }
                 const fname = found_file orelse return error.BaseDsparkMissing;
                 if (!seen.contains(fname)) {
+                    try seen.ensureUnusedCapacity(1);
                     const owned = try gpa.dupe(u8, fname);
                     errdefer gpa.free(owned);
                     try shards.append(gpa, owned);
-                    try seen.put(owned, {});
+                    seen.putAssumeCapacity(owned, {});
                 }
             }
         }
