@@ -10,14 +10,15 @@
 //!       `tokenizer_unicode.zig`, `tokenizer_nfc_tables.zig`
 //!     - host-only cache leaf (allows only `src/cache_stats.zig`):
 //!       `segment_cache.zig`
-//!   Rank 1 (pure `src/text/`-only leaves — forbid all `.zig` imports outside `src/text/`):
-//!     - `tokenizer_nfc.zig`, `tokenizer_deepseek.zig`, `json_schema.zig`
+//!   Rank 1 (pure `src/text/`-only leaves + host prompt-prefix cache):
+//!     - `tokenizer_nfc.zig`, `tokenizer_deepseek.zig`, `json_schema.zig` (pure `src/text/`-only)
+//!     - `prompt_tok_cache.zig` (host tier)
 //!   Rank 2:
 //!     - `json_grammar.zig` (pure `src/text/`-only leaf)
 //!     - `tokenizer.zig` (host tier; sole `src/text/` file allowed to import `src/arch/chat.zig`)
 //!   Rank 3:
 //!     - `token_mask.zig` (pure `src/text/`-only leaf)
-//!     - `json_text.zig`, `tokenize_cache.zig` (host tier)
+//!     - `json_text.zig`, `tokenize_cache.zig`, `prompt_tok_cache_test.zig` (host tier)
 //!   Rank 4:
 //!     - `decode_constraints.zig`, `row_grammar.zig` (host tier)
 //!
@@ -56,11 +57,13 @@ const layers = [_]Layer{
     .{ .path = "src/text/tokenizer_nfc.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/tokenizer_deepseek.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/json_schema.zig", .rank = 1, .kind = .text_only },
+    .{ .path = "src/text/prompt_tok_cache.zig", .rank = 1, .kind = .host_general },
     .{ .path = "src/text/json_grammar.zig", .rank = 2, .kind = .text_only },
     .{ .path = "src/text/tokenizer.zig", .rank = 2, .kind = .host_tokenizer },
     .{ .path = "src/text/token_mask.zig", .rank = 3, .kind = .text_only },
     .{ .path = "src/text/json_text.zig", .rank = 3, .kind = .host_general },
     .{ .path = "src/text/tokenize_cache.zig", .rank = 3, .kind = .host_general },
+    .{ .path = "src/text/prompt_tok_cache_test.zig", .rank = 3, .kind = .host_general },
     .{ .path = "src/text/decode_constraints.zig", .rank = 4, .kind = .host_general },
     .{ .path = "src/text/row_grammar.zig", .rank = 4, .kind = .host_general },
 };
