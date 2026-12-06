@@ -10,6 +10,7 @@ const dsv41_prefix = @import("dsv41_prefix.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const ledger = @import("../ledger.zig");
+const engram = @import("../engram.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const sched = @import("../arch/sched.zig");
 const Room = @import("../kv_cache.zig").Room;
@@ -24,6 +25,26 @@ comptime {
 /// Returns 0 when loop is OFF (`meta_resident_bytes == 0`).
 pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
     return meta_resident_bytes;
+}
+
+/// Minimum RAM headroom above the model bill required to keep DeepSeek Engram `e8m0` scale tables resident in RAM.
+pub const engram_resident_scales_min_headroom: u64 = engram.resident_scales_min_headroom;
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` from `1M` to `4M` rows/table.
+pub const engram_expanded_cache_min_headroom: u64 = engram.expanded_cache_min_headroom;
+
+/// Pure headroom-gated host memory plan (RowCaches + optional RAM-resident e8m0 scale tables) for DeepSeek Engram.
+pub fn engramHostPlan(e: dsv41_config.Engram, free_above_bill: u64) engram.HostPlan {
+    return engram.hostPlanForHeadroom(e, free_above_bill);
+}
+
+/// Total host bytes billed for DeepSeek Engram (RowCaches + optional RAM-resident e8m0 scales) given `free_above_bill`.
+pub fn engramResidentBytes(e: dsv41_config.Engram, free_above_bill: u64) u64 {
+    return engramHostPlan(e, free_above_bill).totalBytes();
+}
+
+/// Total host bytes currently billed by `arch.residentExtra` for `e` on this machine.
+pub fn engramBilledBytes(e: dsv41_config.Engram) u64 {
+    return engram.cacheBytes(e);
 }
 
 /// Extra SWA window-ring bytes held by one active request slot for `(depth - 1) * core_len`

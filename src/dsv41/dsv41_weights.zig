@@ -14,6 +14,8 @@ const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
 const engram = @import("dsv41_engram.zig");
+const engram_core = @import("../engram.zig");
+const status = @import("../status.zig");
 const source = @import("dsv41_source.zig");
 const owned_mod = @import("../owned_weights.zig");
 const model_mod = @import("../model.zig");
@@ -2263,6 +2265,11 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
         for (temps.items) |t| _ = mlx.mlx_array_free(t);
         temps.deinit(lc.gpa);
     }
+    const plan = engram_core.hostPlanForLoad(e, status.getAvailableMemBytes());
+    const env = engram_core.envOverrides();
+    var scales_resident_bytes: u64 = 0;
+    var row_cache_bytes: u64 = 0;
+    var tables_with_resident_scales: usize = 0;
     var b: NameBuf = undefined;
     var base: NameBuf = undefined;
     for (0..e.n) |i| {
@@ -2279,13 +2286,44 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
         const prod = try lc.res(mlx.mlx_multiply(&made, qw, kw, lc.s), &made);
         try lc.stageEval(prod);
         var table = try engram.openTable(lc.gpa, dir_path, l, e.rows[i], e.head_dim);
-        errdefer table.close();
-        const rows = @min(engram.cache_rows, e.rows[i]);
-        if (engram.RowCache.bytesFor(rows, e.head_dim, e.head_dim / 32) > 0) table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, e.head_dim / 32);
+        errdefer {
+            if (table.cache) |rc| {
+                rc.destroy();
+                table.cache = null;
+            }
+            table.close();
+        }
+        const rows = @min(plan.cache_rows_per_table, e.rows[i]);
+        const rc_bytes = engram.RowCache.bytesFor(rows, e.head_dim, e.head_dim / 32);
+        if (rc_bytes > 0) {
+            table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, e.head_dim / 32);
+            row_cache_bytes +|= rc_bytes;
+        }
+        if (plan.resident_scales) {
+            table.loadResidentScales(lc.gpa) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    if (env.resident_scales == true) return err;
+                    log.warn("[engram] layer {d}: OOM loading resident e8m0 scales; keeping disk-backed scales\n", .{l});
+                },
+                else => return err,
+            };
+            if (table.hasResidentScales()) {
+                scales_resident_bytes +|= table.residentScaleBytes();
+                tables_with_resident_scales += 1;
+            }
+        }
         table.pool = engram_pool;
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
+    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB), e8m0 scales={s} ({d:.2} GB, threads={d})\n", .{
+        e.n,
+        plan.cache_rows_per_table,
+        @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
+        if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
+        @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
+        engram_core.maxParThreads(),
+    });
     // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.
     if (lc.init_batch) |batch| try batch.flush();
     lc.token_map.* = token_map;
