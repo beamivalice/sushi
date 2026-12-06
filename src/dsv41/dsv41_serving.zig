@@ -318,7 +318,10 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
     }
     if (after.split) if (stq) |st| try st.warmSplit(mdl, dsv41_config.warm_width, false);
     if (scope == .all and mdl.onEngine()) if (stq) |st| {
-        const warm_rows = expert_exl3_kernels.DECODE_ROWS_MAX;
+        const warm_rows: usize = if (mdl.servedJoinedRows() > expert_exl3_kernels.DECODE_ROWS_MAX)
+            expert_exl3_kernels.DECODE_ROWS_MAX + 1
+        else
+            expert_exl3_kernels.DECODE_ROWS_MAX;
         if (!on_ledger) dsv41_borrow.enterWarmMlx(warm_rows, warm_rows, &mdl.cfg, true);
         try st.warmDecodeFallback(mdl);
     };

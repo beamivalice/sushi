@@ -2084,7 +2084,9 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
             break :blk (finish_dt == .bfloat16 or finish_dt == .float32) and
                 (e_dt == .bfloat16 or e_dt == .float32) and
                 (sh_dt == .bfloat16 or sh_dt == .float32) and
-                mlx.mlx_array_dtype(scores) == .float32;
+                mlx.mlx_array_dtype(scores) == .float32 and
+                mlx.mlx_array_dtype(e.post) == .float32 and
+                mlx.mlx_array_dtype(e.comb) == .float32;
         }
         break :blk sh_dt == finish_dt or sh_dt == .bfloat16;
     } else true;

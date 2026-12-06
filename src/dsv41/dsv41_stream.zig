@@ -324,13 +324,22 @@ pub const StqStream = struct {
                 seen[seen_n] = key;
                 seen_n += 1;
             }
-            const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX, 64 };
-            const extra_rows = [_]usize{exl3.kernels.DECODE_ROWS_MAX};
+            const warm_joined17 = m.servedJoinedRows() > exl3.kernels.DECODE_ROWS_MAX and
+                moe_mod.joinedDecodeMoeRow(exl3.kernels.DECODE_ROWS_MAX + 1, k, m.rowsOf(.rows));
+            const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
+            const extra_rows = [_]usize{ exl3.kernels.DECODE_ROWS_MAX, exl3.kernels.DECODE_ROWS_MAX + 1 };
             const adaptive_max = if (m.adaptive_tp) @min(@max(exl3.kernels.DECODE_ROWS_MAX, m.servedJoinedRows()), w_mod.JOINED_NARROW_ROWS) else exl3.kernels.DECODE_ROWS_MAX;
             var adaptive_rows: [w_mod.JOINED_NARROW_ROWS + 1]usize = undefined;
             for (adaptive_rows[0..adaptive_max], 1..) |*row, i| row.* = i;
             adaptive_rows[adaptive_max] = 64;
-            const widths: []const usize = if (m.adaptive_tp) adaptive_rows[0 .. adaptive_max + 1] else if (!warmed_first) first_rows[0..3] else &extra_rows;
+            const widths: []const usize = if (m.adaptive_tp)
+                adaptive_rows[0 .. adaptive_max + 1]
+            else if (!warmed_first)
+                (if (warm_joined17) first_rows[0..4] else first_rows[0..3])
+            else if (warm_joined17)
+                extra_rows[0..2]
+            else
+                extra_rows[0..1];
             warmed_first = true;
             for (widths) |rows| {
                 var sc = Scope.plain(engine.allocator, mlx.engine.stream());

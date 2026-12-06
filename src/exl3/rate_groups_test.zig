@@ -4613,7 +4613,6 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
     var tm = try rg.tileMajorCopy(e, &f.rb);
     defer tm.deinit();
 
-    var pipes_after_17: usize = 0;
     for ([_]usize{ 17, 24, 32 }) |rows| {
         try f.redraw(alloc, rows, 400, null, 0x9400 + rows);
         const xb = try rg.cast(e, f.x, .bfloat16);
@@ -4657,9 +4656,14 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
         const ref_sh_f = try toF32(e, ref_sh, &cr_sh);
         const ref_exp_f = try toF32(e, ref_exp, &cr_exp);
 
-        // 2. Default Sorted BF16 NAX path (shared-only and shared+expand).
+        // 2. Default Sorted BF16 NAX path (shared-only and shared+expand); rows 24 and 32 reuse
+        //    the exact pipelines compiled at rows=17 with 0 late PSOs under seal.
         kernels.int8_moe_force = false;
         kernels.setDecodeParams(dec);
+        const seal_nax = rows > 17;
+        if (seal_nax) mlx.engine.seal(true);
+        defer if (seal_nax) mlx.engine.seal(false);
+        const pipes_before_nax = mlx.engine.pipelinesMade().count;
         const calls0 = rg.routed_nax_calls;
         const got_sh = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{});
         defer _ = mlx.mlx_array_free(got_sh);
@@ -4668,17 +4672,51 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
         try mlx.check(mlx.mlx_array_eval(got_sh));
         try mlx.check(mlx.mlx_array_eval(got_exp));
         try t.expectEqual(calls0 + 2, rg.routed_nax_calls);
-        if (rows == 17) {
-            pipes_after_17 = mlx.engine.pipelinesMade().count;
-        } else {
-            // Rows 24 and 32 reuse the exact same sorted NAX + inverse reduce pipelines (0 late PSOs).
-            try t.expectEqual(pipes_after_17, mlx.engine.pipelinesMade().count);
-        }
+        if (seal_nax) try t.expectEqual(pipes_before_nax, mlx.engine.pipelinesMade().count);
         var cg_sh = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg_sh);
         var cg_exp = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg_exp);
         try t.expect(relRms(try toF32(e, got_sh, &cg_sh), ref_sh_f) < 0.005);
         try t.expect(relRms(try toF32(e, got_exp, &cg_exp), ref_exp_f) < 0.005);
+
+        // 3. Sorted INT8 NAX path when int8MoE serves this codec/rates (shared-only & shared+expand, 0 late PSOs).
+        kernels.int8_moe_force = true;
+        if (rg.rateGroupsInt8Serves(&tm, dec)) {
+            const pipes_before_i8 = mlx.engine.pipelinesMade().count;
+            const calls_i8 = rg.routed_nax_calls;
+            const i8_sh = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{});
+            defer _ = mlx.mlx_array_free(i8_sh);
+            const i8_exp = try rg.moeDecodeClampedWith(e, xb, &tm, f.slots, f.scores, f.topk(), .float32, sh, null, limit, .{ .expand = epi });
+            defer _ = mlx.mlx_array_free(i8_exp);
+            try mlx.check(mlx.mlx_array_eval(i8_sh));
+            try mlx.check(mlx.mlx_array_eval(i8_exp));
+            try t.expectEqual(calls_i8 + 2, rg.routed_nax_calls);
+            if (seal_nax) try t.expectEqual(pipes_before_i8, mlx.engine.pipelinesMade().count);
+            var ci_sh = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ci_sh);
+            var ci_exp = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ci_exp);
+            const err_i8_sh = relRms(try toF32(e, i8_sh, &ci_sh), ref_sh_f);
+            const err_i8_exp = relRms(try toF32(e, i8_exp, &ci_exp), ref_exp_f);
+            errdefer std.debug.print("int8 rows={d}: relRms sh={d} exp={d}\n", .{ rows, err_i8_sh, err_i8_exp });
+            // 2-stage int8 quantization (gate/up + SwiGLU + down) has ~6-7% synthetic relRms vs f16/bf16 SIMD,
+            // while matching `moePrefillClamped + sh` tightly on the routed plane.
+            try t.expect(err_i8_sh < 0.10);
+            try t.expect(err_i8_exp < 0.10);
+            if (!seal_nax) {
+                const i8_pref = try rg.moePrefillEarlyTo(e, xb, &tm, f.slots, f.scores, f.topk(), limit, null, .float32);
+                defer _ = mlx.mlx_array_free(i8_pref);
+                var sh_f32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sh_f32);
+                try mlx.check(mlx.mlx_astype(&sh_f32, sh, .float32, e));
+                var want_i8_sh = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(want_i8_sh);
+                try mlx.check(mlx.mlx_add(&want_i8_sh, i8_pref, sh_f32, e));
+                var cw_i8 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cw_i8);
+                try t.expect(relRms(try toF32(e, i8_sh, &ci_sh), try toF32(e, want_i8_sh, &cw_i8)) < 1e-5);
+            }
+        }
     }
 }
