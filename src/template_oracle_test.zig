@@ -1163,33 +1163,120 @@ test "served packs: client text in any field adds no special id, assistant text 
     defer for (toks.items) |t| tokenizer_mod.deinitTestTokenizer(t);
     const served = try servedTemplates(a, arena, &toks);
     var checked: usize = 0;
-    for (served) |s| {
-        if (s.tok == null) continue;
-        const pt = try tokenizer_mod.packTokenizerForTests(a, arena, s.id);
-        const tok = try arena.create(tokenizer_mod.Tokenizer);
-        tok.* = pt.tok;
-        try toks.append(arena, tok);
-        var cfg = s.config;
-        try cfg.compile();
-        defer cfg.dropCompiled();
-        try tok.bindTemplate(cfg.printedFacts(), pt.stops, &.{});
-        const x = try poisonSpecials(arena, tok, false);
-        const xb = try poisonSpecials(arena, tok, true);
-        for (std.enums.values(PoisonField)) |field| {
-            const clean = try poisonRender(a, arena, tok, &cfg, field, "x", "x");
-            defer a.free(clean.ids);
-            const got = try poisonRender(a, arena, tok, &cfg, field, x, xb);
-            defer a.free(got.ids);
-            const decoded = try tok.decode(a, got.ids);
-            defer a.free(decoded);
-            try testing.expectEqualStrings(got.text, decoded);
-            const want_sp = try specialIds(a, clean.ids);
-            defer a.free(want_sp);
-            const got_sp = try specialIds(a, got.ids);
-            defer a.free(got_sp);
-            try testing.expectEqualSlices(u32, want_sp, got_sp);
-            checked += 1;
+
+    if (served.len == 0) return error.SkipZigTest;
+
+    const Ctx = struct {
+        served: []const Served,
+        start: usize,
+        end: usize,
+        checked: usize = 0,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This(), use_gpa: bool) void {
+            var worker_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer worker_arena_state.deinit();
+            const worker_arena = worker_arena_state.allocator();
+            const worker_alloc = if (use_gpa) testing.allocator else worker_arena;
+            var idx = ctx.start;
+            while (idx < ctx.end) : (idx += 1) {
+                const s = ctx.served[idx];
+                if (s.tok == null) continue;
+                const pt = tokenizer_mod.packTokenizerForTests(worker_alloc, worker_arena, s.id) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                var tok = pt.tok;
+                defer tokenizer_mod.deinitTestTokenizer(&tok);
+                var cfg = s.config;
+                cfg.allocator = worker_alloc;
+                cfg.compile() catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                defer cfg.dropCompiled();
+                tok.bindTemplate(cfg.printedFacts(), pt.stops, &.{}) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                const x = poisonSpecials(worker_arena, &tok, false) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                const xb = poisonSpecials(worker_arena, &tok, true) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                for (std.enums.values(PoisonField)) |field| {
+                    const clean = poisonRender(worker_alloc, worker_arena, &tok, &cfg, field, "x", "x") catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(clean.ids);
+                    const got = poisonRender(worker_alloc, worker_arena, &tok, &cfg, field, x, xb) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(got.ids);
+                    const decoded = tok.decode(worker_alloc, got.ids) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(decoded);
+                    testing.expectEqualStrings(got.text, decoded) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    const want_sp = specialIds(worker_alloc, clean.ids) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(want_sp);
+                    const got_sp = specialIds(worker_alloc, got.ids) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(got_sp);
+                    testing.expectEqualSlices(u32, want_sp, got_sp) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    ctx.checked += 1;
+                }
+            }
         }
+    };
+
+    const n_active = @min(served.len, 8);
+    var ctxs: [8]Ctx = undefined;
+    for (0..n_active) |i| {
+        ctxs[i] = Ctx{
+            .served = served,
+            .start = (served.len * i) / n_active,
+            .end = (served.len * (i + 1)) / n_active,
+        };
+    }
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    if (n_active > 1) {
+        for (0..n_active - 1) |i| {
+            const use_gpa = i == 0;
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ &ctxs[i], use_gpa }) catch {
+                Ctx.run(&ctxs[i], use_gpa);
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    {
+        const i = n_active - 1;
+        const use_gpa = i == 0;
+        Ctx.run(&ctxs[i], use_gpa);
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (0..n_active) |i| {
+        if (ctxs[i].err) |e| return e;
+        checked += ctxs[i].checked;
     }
     if (checked == 0) return error.SkipZigTest;
 }
@@ -1205,21 +1292,20 @@ test "served packs: the fallbacks (ChatML after a raise, a template with no tool
         "{% for m in messages %}{% if m.role in ['system','user','assistant'] %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
         "",
     };
+    const pt = try tokenizer_mod.packTokenizerForTests(a, arena, "qwen38_flash_next");
+    var tok = pt.tok;
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
     for (cfgs) |text| {
-        const pt = try tokenizer_mod.packTokenizerForTests(a, arena, "qwen38_flash_next");
-        const tok = try arena.create(tokenizer_mod.Tokenizer);
-        tok.* = pt.tok;
-        defer tokenizer_mod.deinitTestTokenizer(tok);
         var cfg: chat.ChatConfig = .{ .chat_template = text, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .model_type = arch_fx.qwen_model_type };
         try cfg.compile();
         defer cfg.dropCompiled();
         try tok.bindTemplate(cfg.printedFacts(), pt.stops, &.{});
-        const x = try poisonSpecials(arena, tok, false);
-        const xb = try poisonSpecials(arena, tok, true);
+        const x = try poisonSpecials(arena, &tok, false);
+        const xb = try poisonSpecials(arena, &tok, true);
         for (std.enums.values(PoisonField)) |field| {
-            const clean = try poisonRender(a, arena, tok, &cfg, field, "x", "x");
+            const clean = try poisonRender(a, arena, &tok, &cfg, field, "x", "x");
             defer a.free(clean.ids);
-            const got = try poisonRender(a, arena, tok, &cfg, field, x, xb);
+            const got = try poisonRender(a, arena, &tok, &cfg, field, x, xb);
             defer a.free(got.ids);
             const want_sp = try specialIds(a, clean.ids);
             defer a.free(want_sp);
