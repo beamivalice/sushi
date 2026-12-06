@@ -162,7 +162,10 @@ pub const GuardCheck = struct {
         const ran = after >> 32 < sched.seq or @as(u32, @truncate(after)) == 0;
         if (ran and sched.flying.items.len > 0) try sched.waitFor(sched.seq - 1, env);
         const pending_rdma = @max(sched.rdma.rdma_pending_src_rdma_seq, ar.rdma.get().scratch);
-        if (ran and pending_rdma > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, pending_rdma);
+        if (ran and pending_rdma > 0) if (env.rdma_cfg) |rs| {
+            try sched.commitOpenRdmaPass(env);
+            try rs.wait_fn(rs.ctx, pending_rdma);
+        };
         var i: usize = 0;
         while (i < self.guards.items.len) {
             const g = self.guards.items[i];

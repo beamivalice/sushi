@@ -84,6 +84,7 @@ pub const RdmaSync = struct {
 pub const RdmaState = struct {
     /// Zero-host-drain RDMA overlap watermarks.
     gpu_waited_rdma: u64 = 0,
+    pass_start_gpu_waited_rdma: u64 = 0,
     rdma_seq_submitted: u64 = 0,
     pass_wait_rdma: u64 = 0,
     pass_rdma_ops: u32 = 0,
@@ -700,6 +701,7 @@ pub const Scheduler = struct {
                 try self.waitFor(self.flying.items[self.flying.items.len - 254].seq, env);
             }
             self.pass = env.dev.beginConcurrent(&self.rec);
+            self.rdma.pass_start_gpu_waited_rdma = self.rdma.gpu_waited_rdma;
         }
         return self.pass.?;
     }
@@ -880,7 +882,7 @@ pub const Scheduler = struct {
         self.rec.next_level += 1;
     }
 
-    pub fn discardOpenPass(self: *Scheduler, open: metal.Pass) void {
+    pub fn discardOpenPass(self: *Scheduler, open: metal.Pass, rdma_cfg: ?RdmaSync) void {
         open.discard();
         self.clearHazards();
         // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
@@ -905,13 +907,21 @@ pub const Scheduler = struct {
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
         self.pass_freed = 0;
-        self.rdma.pass_rdma_ops = 0;
+        if (self.rdma.pass_rdma_ops > 0) {
+            if (rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
+                const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
+                rs.gpu_done_ptr.store(tok, .release);
+                rs.rdma_done_ptr.store(tok, .release);
+            };
+            self.rdma.pass_rdma_ops = 0;
+        }
+        self.rdma.gpu_waited_rdma = self.rdma.pass_start_gpu_waited_rdma;
         self.pass_waited_fences = false;
         self.pass_waited_n = 0;
     }
 
     /// A pass that binds bytes a host fill is still writing is dropped unrun: the GPU would read them half written.
-    fn refuseFillingReads(self: *Scheduler, open: metal.Pass, refused_fill: *RefusedFill) Error!void {
+    fn refuseFillingReads(self: *Scheduler, open: metal.Pass, refused_fill: *RefusedFill, rdma_cfg: ?RdmaSync) Error!void {
         const marks = fill_marks.snapshot();
         var binds = self.pass_binds.keyIterator();
         const read: Range, const mark: [2]usize = blk: {
@@ -924,7 +934,7 @@ pub const Scheduler = struct {
             return;
         };
         refused_fill.* = .{ .read = read.ptr, .read_len = read.len, .fill = mark[0], .fill_len = mark[1] - mark[0], .dispatches = self.pass_dispatches };
-        self.discardOpenPass(open);
+        self.discardOpenPass(open, rdma_cfg);
         return error.ReadsFillingSlab;
     }
 
@@ -968,7 +978,7 @@ pub const Scheduler = struct {
     }
 
     fn flushPassForRdma(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: *const Tensor, rdma_sig: u64) Error!metal.Pass {
-        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
+        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg);
         var open_pass = open;
         const waited_rdma = self.rdma.flushWait(&open_pass, env.rdma_cfg);
         const had_work = self.rec.cmds.items.len > 0 or waited_rdma;
@@ -986,8 +996,8 @@ pub const Scheduler = struct {
     }
 
     pub fn commitPassWithSignal(self: *Scheduler, open: metal.Pass, env: ExecEnv, rdma_src: ?*const Tensor, rdma_sig: u64) Error!void {
-        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill);
-        errdefer self.discardOpenPass(open);
+        if (fill_marks.live.load(.acquire) != 0) try self.refuseFillingReads(open, env.refused_fill, env.rdma_cfg);
+        errdefer self.discardOpenPass(open, env.rdma_cfg);
         // At most `passes` committed and unfinished once this one is: the open pass is not one of them, so no wait commits it.
         // Keep flying command buffers strictly below `newCommandQueueWithMaxCommandBufferCount: 256` across all modes.
         const max_flying_cb: usize = 254;
@@ -1127,13 +1137,13 @@ pub const Scheduler = struct {
             }
         };
         const remover: WriterRemover = .{ .writers = &self.writers };
+        const rdma_done = RdmaState.doneCached(env.rdma_cfg);
         for (env.retired.items) |store| {
-            if (store.seq > self.done) {
+            const pending = store.rdma.get().last();
+            if (store.seq > self.done or (pending > 0 and pending > rdma_done)) {
                 env.retired.items[kept] = store;
                 kept += 1;
             } else {
-                const pending = store.rdma.get().last();
-                if (pending > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, pending) catch {};
                 storage.MappedStorage.freeAlias(env.mapped_counters, env.stats, store, remover);
                 freed_any = true;
             }
@@ -1228,6 +1238,16 @@ pub const Scheduler = struct {
         env.take_back_fn();
         if (commit_err) |e| return e;
         if (failed) |e| return e;
+    }
+
+    /// Hands over an open pass holding uncommitted RDMA fence signals (`rdma_cb_stride > 1`)
+    /// so a subsequent `rs.wait_fn(...)` on this thread cannot deadlock waiting on itself.
+    pub fn commitOpenRdmaPass(self: *Scheduler, env: ExecEnv) Error!void {
+        if (self.rdma.pass_rdma_ops == 0) return;
+        const open = self.pass orelse return;
+        self.pass = null;
+        try self.commitPass(open, env);
+        env.stats.handovers += 1;
     }
 
     pub fn waitRdmaForStore(self: *Scheduler, store: *const Store, env: ExecEnv) Error!void {
