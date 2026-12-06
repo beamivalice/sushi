@@ -433,27 +433,56 @@ test "encode: every code the search writes decodes to the values it scored" {
         .{ .dec = .{ .codebook = .mul1, .window = .w15 }, .n = 48 },
         .{ .dec = .{ .codebook = .mul1, .window = .w16 }, .n = 64 },
     };
-    var prng = std.Random.DefaultPrng.init(7);
-    for (cases) |c| {
-        const rate = format.Rate{ .n = c.n };
-        var enc = try Encoder.init(t.allocator, rate, c.dec);
-        defer enc.deinit();
-        var tile: [tile_len]f32 = undefined;
-        var packed_out: [64]u16 = undefined;
-        for (0..3) |_| {
-            testTile(&prng, &tile);
-            var recon: [tile_len]f32 = undefined;
-            const cost = try enc.encodeTile(&tile, packed_out[0..c.n], &recon);
-            var decoded: [tile_len]u16 = undefined;
-            format.decodeTile(packed_out[0..c.n], rate, c.dec, &decoded);
-            var sse: f64 = 0;
-            for (tile, recon, decoded) |x, r, d| {
-                try t.expectEqual(format.f32ToF16Bits(r), d);
-                const e = @as(f64, x) - @as(f64, format.f16BitsToF32(d));
-                sse += e * e;
+    var errs: [cases.len]?anyerror = @splat(null);
+    const Ctx = struct {
+        fn run(ci: usize, c: Case, err_out: *?anyerror) void {
+            var prng = std.Random.DefaultPrng.init(7 + ci);
+            const rate = format.Rate{ .n = c.n };
+            var enc = Encoder.init(t.allocator, rate, c.dec) catch |err| {
+                err_out.* = err;
+                return;
+            };
+            defer enc.deinit();
+            var tile: [tile_len]f32 = undefined;
+            var packed_out: [64]u16 = undefined;
+            for (0..3) |_| {
+                testTile(&prng, &tile);
+                var recon: [tile_len]f32 = undefined;
+                const cost = enc.encodeTile(&tile, packed_out[0..c.n], &recon) catch |err| {
+                    err_out.* = err;
+                    return;
+                };
+                var decoded: [tile_len]u16 = undefined;
+                format.decodeTile(packed_out[0..c.n], rate, c.dec, &decoded);
+                var sse: f64 = 0;
+                for (tile, recon, decoded) |x, r, d| {
+                    if (format.f32ToF16Bits(r) != d) {
+                        err_out.* = error.TestUnexpectedResult;
+                        return;
+                    }
+                    const e = @as(f64, x) - @as(f64, format.f16BitsToF32(d));
+                    sse += e * e;
+                }
+                if (!std.math.approxEqRel(f64, sse, cost, 1e-9)) {
+                    err_out.* = error.TestUnexpectedResult;
+                    return;
+                }
             }
-            try t.expectApproxEqRel(sse, cost, 1e-9);
         }
+    };
+    var threads: [cases.len]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (cases[0 .. cases.len - 1], 0..) |c, ci| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ ci, c, &errs[ci] }) catch {
+            Ctx.run(ci, c, &errs[ci]);
+            continue;
+        };
+        spawned += 1;
+    }
+    Ctx.run(cases.len - 1, cases[cases.len - 1], &errs[cases.len - 1]);
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |maybe_err| {
+        if (maybe_err) |err| return err;
     }
 }
 

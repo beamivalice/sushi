@@ -2828,10 +2828,36 @@ test "metal_search: parallel CPU reference helper matches quantize.quantizeNamed
     for (0..in) |i| h[i * in + i] = 1.0 + 0.01 * @as(f32, @floatFromInt(i % 7));
     const rate = format.Rate{ .n = 32 };
     const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
-    var serial = try quantize.quantizeNamed(t.allocator, w, h, in, out, 5, "parity", rate, dec, .auto);
-    defer serial.deinit(t.allocator);
+    const SerialJob = struct {
+        alloc: std.mem.Allocator,
+        w: []const f32,
+        h: []const f32,
+        result: ?quantize.Quantized = null,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.result = quantize.quantizeNamed(self.alloc, self.w, self.h, in, out, 5, "parity", rate, dec, .auto) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+    var serial_job: SerialJob = .{ .alloc = t.allocator, .w = w, .h = h };
+    const serial_thread: ?std.Thread = std.Thread.spawn(.{}, SerialJob.run, .{&serial_job}) catch null;
+    var serial_joined = false;
+    defer {
+        if (!serial_joined) if (serial_thread) |th| th.join();
+        if (serial_job.result) |*sr| sr.deinit(t.allocator);
+    }
+    if (serial_thread == null) SerialJob.run(&serial_job);
     var parallel = try cpuQuantizeNamedParallel(t.allocator, w, h, in, out, 5, "parity", rate, dec, .auto);
     defer parallel.deinit(t.allocator);
+    if (serial_thread) |th| {
+        th.join();
+        serial_joined = true;
+    }
+    if (serial_job.err) |e| return e;
+    const serial = serial_job.result.?;
     try t.expectEqualSlices(u16, serial.packed_out, parallel.packed_out);
     try t.expectEqualSlices(u16, serial.suh, parallel.suh);
     try t.expectEqualSlices(u16, serial.svh, parallel.svh);
