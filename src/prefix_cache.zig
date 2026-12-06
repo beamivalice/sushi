@@ -257,6 +257,8 @@ pub const HotPrefixCache = struct {
     session_floor: u32 = 1,
     /// The live-cache state of the most recent commit, flushed instead of the (possibly trimmed) RAM entry.
     pending_disk: ?PendingDiskFlush = null,
+    /// SSD entry id created or updated by the latest `disk_only` commit flush (when `entries` is empty).
+    disk_only_written_id: ?u64 = null,
     /// Lazy / on-eviction SSD persistence for RAM-backed entries (`ram_enabled and !ssd_first`).
     /// Armed at model load (`attachPrefixCache`) unless `SUSHI_PREFIX_DISK_WRITE_THROUGH=1`.
     lazy_disk_persist: bool = false,
@@ -404,6 +406,7 @@ pub const HotPrefixCache = struct {
         // Suspect state must die on both tiers.
         if (self.disk) |*d| d.invalidateAll();
         self.disk_dirty = false;
+        self.disk_only_written_id = null;
         if (self.pending_disk) |*p| {
             p.deinit(self.allocator);
             self.pending_disk = null;
@@ -464,6 +467,7 @@ pub const HotPrefixCache = struct {
         if (d.writer) |w| w.fence(null);
         d.invalidateAll();
         self.disk_dirty = false;
+        self.disk_only_written_id = null;
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
         for (self.deferred_evicts.items) |*e| {
@@ -473,9 +477,23 @@ pub const HotPrefixCache = struct {
         for (self.entries.items) |*e| {
             e.disk_dirty = false;
             e.disk_restored = null;
+            e.disk_written_id = null;
         }
         self.last_restored_disk_id = null;
         self.last_restored_held = false;
+    }
+
+    fn newestDiskEntryId(d: *const kv_disk_cache.DiskTier) ?u64 {
+        if (d.entries.items.len == 0) return null;
+        var newest_id: u64 = d.entries.items[0].id;
+        var newest_used: u64 = 0;
+        for (d.entries.items) |*e| {
+            if (e.last_used >= newest_used) {
+                newest_used = e.last_used;
+                newest_id = e.id;
+            }
+        }
+        return newest_id;
     }
 
     /// Drop the most recently committed entry — used after a pad-only
@@ -483,24 +501,39 @@ pub const HotPrefixCache = struct {
     /// generation in tail positions. Other entries from prior healthy
     /// requests remain untouched (improvement over the legacy nuke-everything).
     pub fn invalidateLatest(self: *HotPrefixCache, reason: []const u8) void {
-        var skip_disk_invalidate = false;
+        var invalidate_disk_id: ?u64 = null;
+        var dropped_ram_id: u64 = 0;
+        var dropped_ram_gen: u64 = 0;
+        var had_entries = false;
         if (self.entries.items.len > 0) {
+            had_entries = true;
             const newest_idx = prefix_policy.newestIndex(Entry, self.entries.items, .last).?;
             var evicted = self.entries.swapRemove(newest_idx);
-            // Under lazy persistence, if the bad latest RAM entry never landed on SSD, do not delete
-            // an unrelated healthy older SSD entry.
-            skip_disk_invalidate = self.lazyDiskPersist() and evicted.disk_dirty and self.pending_disk == null;
+            dropped_ram_id = evicted.id;
+            dropped_ram_gen = evicted.snapshot_gen;
+            invalidate_disk_id = evicted.disk_written_id;
             self.current_kv_bytes -|= evicted.kv_bytes;
             freeEntryOwnedState(self.allocator, &evicted);
             log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
+        } else {
+            invalidate_disk_id = self.disk_only_written_id;
+            self.disk_only_written_id = null;
         }
-        if (!skip_disk_invalidate) {
-            if (self.disk) |*d| d.invalidateNewest();
+        if (invalidate_disk_id) |target_id| {
+            if (self.disk) |*d| {
+                if (newestDiskEntryId(d) == target_id) {
+                    d.invalidateNewest();
+                }
+            }
         }
-        self.disk_dirty = false;
         if (self.pending_disk) |*p| {
-            p.deinit(self.allocator);
-            self.pending_disk = null;
+            if (!had_entries or (p.ram_entry_id == dropped_ram_id and p.ram_snapshot_gen == dropped_ram_gen)) {
+                p.deinit(self.allocator);
+                self.pending_disk = null;
+                self.disk_dirty = false;
+            }
+        } else {
+            self.disk_dirty = false;
         }
     }
 
