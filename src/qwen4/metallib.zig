@@ -161,6 +161,33 @@ fn hcReadUFilter(targs: []const custom.RuntimeTarg) bool {
     return @rem(r, vpw) == 0 and @rem(r, gs) == 0;
 }
 
+fn hcReadN8Filter(targs: []const custom.RuntimeTarg) bool {
+    const h = findIntTarg(targs, "H") orelse return false;
+    return h >= 512 and h <= 4096 and @rem(h, 512) == 0;
+}
+
+fn hcReadD8Filter(targs: []const custom.RuntimeTarg) bool {
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    const h = findIntTarg(targs, "H") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const nrows = findIntTarg(targs, "NROWS") orelse return false;
+    return gs >= 16 and @rem(gs, 16) == 0 and
+        h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
+        r >= 64 and @rem(r, 64) == 0 and @as(i64, r) * 16 >= @as(i64, h) and
+        nrows >= 1 and @rem(4 * h, gs) == 0;
+}
+
+fn hcReadU8Filter(targs: []const custom.RuntimeTarg) bool {
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    const h = findIntTarg(targs, "H") orelse return false;
+    const r = findIntTarg(targs, "R") orelse return false;
+    const nrows = findIntTarg(targs, "NROWS") orelse return false;
+    return gs >= 16 and @rem(gs, 16) == 0 and
+        h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
+        r >= 64 and @rem(r, 64) == 0 and @rem(r, gs) == 0 and
+        nrows >= 1;
+}
+
 fn int8QuantGsOk(targs: []const custom.RuntimeTarg) bool {
     const gs = findIntTarg(targs, "GS") orelse return false;
     const with_qsum = findIntTarg(targs, "WITH_QSUM") orelse return false;
@@ -920,7 +947,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = idxQNormRopeFcFilter,
     },
 
-    // ── qwen4_hc.zig (3 SIMD kernels) ──
+    // ── qwen4_hc.zig (7 SIMD kernels) ──
     .{
         .name = "sushi_hc_read_n",
         .source = qhc.HC_FUSED_N_SOURCE,
@@ -976,6 +1003,81 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "mixed_out", .ty = par("T") }},
         .params = &hc_du_params,
         .fc_filter = hcReadUFilter,
+    },
+    .{
+        .name = "sushi_hc_read_n8",
+        .header = qhc.HC_FUSED8_HEADER,
+        .source = qhc.HC_FUSED8_N_SOURCE,
+        .inputs = &.{
+            .{ .name = "x_in", .ty = par("T") },
+            .{ .name = "nw", .ty = par("T") },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "wo_in", .ty = par("T") },
+            .{ .name = "wi_in", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "xn_out", .ty = par("T") },
+            .{ .name = "xs_out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "WR", .kind = .fc_int, .ints = &.{ 0, 1 } },
+        },
+        .fc_filter = hcReadN8Filter,
+    },
+    .{
+        .name = "sushi_hc_read_d8",
+        .header = qhc.HC_FUSED8_HEADER,
+        .source = qhc.HC_FUSED8_D_SOURCE,
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "dw_q", .ty = fix(.uint32) },
+            .{ .name = "dw_s", .ty = par("T") },
+            .{ .name = "dw_b", .ty = par("T") },
+            .{ .name = "iw", .ty = par("T") },
+        },
+        .outputs = &.{
+            .{ .name = "act_out", .ty = par("T") },
+            .{ .name = "ipart_out", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "ROWS", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "NROWS", .kind = .fc_int },
+        },
+        .fc_filter = hcReadD8Filter,
+    },
+    .{
+        .name = "sushi_hc_read_u8",
+        .header = qhc.HC_FUSED8_HEADER,
+        .source = qhc.HC_FUSED8_U_SOURCE,
+        .inputs = &.{
+            .{ .name = "xn_in", .ty = par("T") },
+            .{ .name = "act_in", .ty = par("T") },
+            .{ .name = "uw_q", .ty = fix(.uint32) },
+            .{ .name = "uw_s", .ty = par("T") },
+            .{ .name = "uw_b", .ty = par("T") },
+            .{ .name = "ipart_in", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "mixed_out", .ty = par("T") },
+            .{ .name = "inj_out", .ty = par("T") },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "ROWS", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "NROWS", .kind = .fc_int },
+        },
+        .fc_filter = hcReadU8Filter,
     },
     .{
         .name = "sushi_qwen4_hc_mix_int8",
