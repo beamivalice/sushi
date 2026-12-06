@@ -246,8 +246,67 @@ fn dequantStacked(
     const packed_n = rate.halfwords();
     const tile_n = in_tiles * out_tiles * packed_n;
     const w = try alloc.alloc(u16, (stacked.len / tile_n) * in_dim * out_dim);
+    const n_experts = stacked.len / tile_n;
+    const total_rows = n_experts * in_tiles;
+    if (total_rows >= 16 and in_dim * out_dim >= 65536) {
+        const Ctx = struct {
+            stacked: []const u16,
+            in_dim: usize,
+            out_dim: usize,
+            in_tiles: usize,
+            out_tiles: usize,
+            packed_n: usize,
+            tile_n: usize,
+            rate: exl3.Rate,
+            dec: exl3.Decode,
+            w: []u16,
+            fn run(ctx: *const @This(), tr_start: usize, tr_end: usize) void {
+                var tile_w: [exl3.TILE_VALUES]u16 = undefined;
+                for (tr_start..tr_end) |tr_idx| {
+                    const e = tr_idx / ctx.in_tiles;
+                    const tk = tr_idx % ctx.in_tiles;
+                    const trellis = ctx.stacked[e * ctx.tile_n ..][0..ctx.tile_n];
+                    for (0..ctx.out_tiles) |tn| {
+                        exl3.decodeTile(trellis[(tk * ctx.out_tiles + tn) * ctx.packed_n ..][0..ctx.packed_n], ctx.rate, ctx.dec, &tile_w);
+                        for (0..16) |r| {
+                            const row = ctx.w[e * ctx.in_dim * ctx.out_dim + (tk * 16 + r) * ctx.out_dim ..];
+                            for (0..16) |c| row[tn * 16 + c] = tile_w[r * 16 + c];
+                        }
+                    }
+                }
+            }
+        };
+        const ctx = Ctx{
+            .stacked = stacked,
+            .in_dim = in_dim,
+            .out_dim = out_dim,
+            .in_tiles = in_tiles,
+            .out_tiles = out_tiles,
+            .packed_n = packed_n,
+            .tile_n = tile_n,
+            .rate = rate,
+            .dec = dec,
+            .w = w,
+        };
+        const n_active: usize = @min(@as(usize, 8), total_rows);
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_active - 1) |i| {
+            const start = (total_rows * i) / n_active;
+            const end = (total_rows * (i + 1)) / n_active;
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ &ctx, start, end }) catch {
+                Ctx.run(&ctx, start, end);
+                continue;
+            };
+            spawned += 1;
+        }
+        const blk_start = (total_rows * (n_active - 1)) / n_active;
+        Ctx.run(&ctx, blk_start, total_rows);
+        for (threads[0..spawned]) |th| th.join();
+        return w;
+    }
     var tile_w: [exl3.TILE_VALUES]u16 = undefined;
-    for (0..stacked.len / tile_n) |e| {
+    for (0..n_experts) |e| {
         const trellis = stacked[e * tile_n ..][0..tile_n];
         for (0..in_tiles) |tk| {
             for (0..out_tiles) |tn| {
@@ -1812,29 +1871,127 @@ fn moePrefillMatchesHost(c: kernels.MoeCase) !void {
     defer _ = mlx.mlx_array_free(cp);
     const got = try kernels.evalF16(s, pre, &cp);
     const want = try alloc.alloc(f16, c.rows * c.hidden);
-    for (0..c.rows) |r| {
-        const y = try kernels.moeSwigluHost(
-            alloc,
-            f.xf[r * c.hidden ..][0..c.hidden],
-            f.gate_t,
-            f.suh_h,
-            f.svh_i,
-            f.up_t,
-            f.suh_h,
-            f.svh_i,
-            f.down_t,
-            f.suh_i,
-            f.svh_h,
-            f.slots[r * c.topk ..][0..c.topk],
-            f.scores[r * c.topk ..][0..c.topk],
-            c.hidden,
-            c.inter,
-            c.rate.halfwords(),
-            c.hidden / 16,
-            c.inter / 16,
-            c.dec,
-        );
-        for (y, 0..) |v, i| want[r * c.hidden + i] = @floatCast(v);
+    if (c.rows >= 8) {
+        const n_active: usize = @min(c.rows, 8);
+        const Ctx = struct {
+            fx: []const f32,
+            gate_t: []const u16,
+            suh_h: []const u16,
+            svh_i: []const u16,
+            up_t: []const u16,
+            down_t: []const u16,
+            suh_i: []const u16,
+            svh_h: []const u16,
+            slots: []const u32,
+            scores: []const f32,
+            want: []f16,
+            topk: usize,
+            hidden: usize,
+            inter: usize,
+            halfwords: usize,
+            hidden_blocks: usize,
+            inter_blocks: usize,
+            dec: exl3.Decode,
+            fn run(ctx: *const @This(), start: usize, end: usize, err_out: *?anyerror) void {
+                var w_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer w_arena.deinit();
+                var r = start;
+                while (r < end) : (r += 1) {
+                    _ = w_arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+                    const y = kernels.moeSwigluHost(
+                        w_arena.allocator(),
+                        ctx.fx[r * ctx.hidden ..][0..ctx.hidden],
+                        ctx.gate_t,
+                        ctx.suh_h,
+                        ctx.svh_i,
+                        ctx.up_t,
+                        ctx.suh_h,
+                        ctx.svh_i,
+                        ctx.down_t,
+                        ctx.suh_i,
+                        ctx.svh_h,
+                        ctx.slots[r * ctx.topk ..][0..ctx.topk],
+                        ctx.scores[r * ctx.topk ..][0..ctx.topk],
+                        ctx.hidden,
+                        ctx.inter,
+                        ctx.halfwords,
+                        ctx.hidden_blocks,
+                        ctx.inter_blocks,
+                        ctx.dec,
+                    ) catch |e| {
+                        err_out.* = e;
+                        return;
+                    };
+                    for (y, 0..) |v, i| ctx.want[r * ctx.hidden + i] = @floatCast(v);
+                }
+            }
+        };
+        const ctx = Ctx{
+            .fx = f.xf,
+            .gate_t = f.gate_t,
+            .suh_h = f.suh_h,
+            .svh_i = f.svh_i,
+            .up_t = f.up_t,
+            .down_t = f.down_t,
+            .suh_i = f.suh_i,
+            .svh_h = f.svh_h,
+            .slots = f.slots,
+            .scores = f.scores,
+            .want = want,
+            .topk = c.topk,
+            .hidden = c.hidden,
+            .inter = c.inter,
+            .halfwords = c.rate.halfwords(),
+            .hidden_blocks = c.hidden / 16,
+            .inter_blocks = c.inter / 16,
+            .dec = c.dec,
+        };
+        var errs: [8]?anyerror = @splat(null);
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        var i: usize = 0;
+        while (i < n_active) : (i += 1) {
+            const start = (c.rows * i) / n_active;
+            const end = (c.rows * (i + 1)) / n_active;
+            if (end == c.rows) break;
+            const th = std.Thread.spawn(.{}, Ctx.run, .{ &ctx, start, end, &errs[i] }) catch {
+                Ctx.run(&ctx, start, end, &errs[i]);
+                continue;
+            };
+            threads[spawned] = th;
+            spawned += 1;
+        }
+        const final_start = (c.rows * (n_active - 1)) / n_active;
+        Ctx.run(&ctx, final_start, c.rows, &errs[n_active - 1]);
+        for (threads[0..spawned]) |th| th.join();
+        for (errs[0..n_active]) |maybe_err| {
+            if (maybe_err) |e| return e;
+        }
+    } else {
+        for (0..c.rows) |r| {
+            const y = try kernels.moeSwigluHost(
+                alloc,
+                f.xf[r * c.hidden ..][0..c.hidden],
+                f.gate_t,
+                f.suh_h,
+                f.svh_i,
+                f.up_t,
+                f.suh_h,
+                f.svh_i,
+                f.down_t,
+                f.suh_i,
+                f.svh_h,
+                f.slots[r * c.topk ..][0..c.topk],
+                f.scores[r * c.topk ..][0..c.topk],
+                c.hidden,
+                c.inter,
+                c.rate.halfwords(),
+                c.hidden / 16,
+                c.inter / 16,
+                c.dec,
+            );
+            for (y, 0..) |v, i| want[r * c.hidden + i] = @floatCast(v);
+        }
     }
     try expectRelRms(got[0 .. c.rows * c.hidden], want, 0.02);
 }
