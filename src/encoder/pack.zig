@@ -106,6 +106,7 @@ pub const ShardBuilder = struct {
         var tmp_buf: [160]u8 = undefined;
         const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
         var file = try dir.createFile(io, tmp_name, .{});
+        errdefer dir.deleteFile(io, tmp_name) catch {};
         {
             defer file.close(io);
             try file.writeStreamingAll(io, &len_buf);
@@ -113,7 +114,6 @@ pub const ShardBuilder = struct {
             try writeAllChunked(file, io, self.payload.items);
             try shard_mod.fullSync(file.handle);
         }
-        errdefer dir.deleteFile(io, tmp_name) catch {};
         try dir.rename(tmp_name, dir, file_name, io);
         try shard_mod.fullSyncDir(dir);
         self.header.clearRetainingCapacity();
@@ -495,6 +495,8 @@ const NgramShard = struct { key: []const u8, index: usize };
 
 fn ngramShardIndex(key: []const u8) !?struct { layer: usize, shard: usize } {
     const at = std.mem.indexOf(u8, key, ngram_marker) orelse return null;
+    // A key shorter than the prefix that holds the marker has no layer text: slicing it would run backwards.
+    if (at < "model.language_model.layers.".len) return error.UnknownSourceTensor;
     const layer_text = key["model.language_model.layers.".len..at];
     const rest = key[at + ngram_marker.len ..];
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.UnknownSourceTensor;
@@ -1269,4 +1271,36 @@ test "pack: cloneOrCopyShard stages through temp file so failures preserve exist
     defer t.allocator.free(replaced);
     try t.expectEqualStrings("NEW_CONTENT", replaced);
     try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
+}
+
+test "pack: an n-gram key shorter than the prefix is refused, not sliced backwards" {
+    const t = std.testing;
+    try t.expect((try ngramShardIndex("model.language_model.embed_tokens.weight")) == null);
+    try t.expect((try ngramShardIndex("ple.ple_embedding.ngram_embedding.shard_0.weight")) == null);
+    try t.expectError(error.UnknownSourceTensor, ngramShardIndex(".ple.ple_embedding.ngram_embedding.shard_0.weight"));
+    const parsed = (try ngramShardIndex("model.language_model.layers.7.ple.ple_embedding.ngram_embedding.shard_3.weight")).?;
+    try t.expectEqual(@as(usize, 7), parsed.layer);
+    try t.expectEqual(@as(usize, 3), parsed.shard);
+}
+
+test "pack: a shard write that fails removes its temp file" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var b = ShardBuilder.init(t.allocator);
+    defer b.deinit();
+    try b.add("x", "BF16", &.{1}, &.{ 0, 0 });
+
+    // A file-size limit makes the first write fail after the temp file exists.
+    const saved = try std.posix.getrlimit(.FSIZE);
+    defer std.posix.setrlimit(.FSIZE, saved) catch {};
+    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved_act: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.XFSZ, &ignore, &saved_act);
+    defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_act, null);
+    try std.posix.setrlimit(.FSIZE, .{ .cur = 4, .max = saved.max });
+
+    try t.expectError(error.FileTooBig, b.flush(io, tmp.dir, "model.safetensors", &.{}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, ".model.safetensors.tmp", .{}));
 }
