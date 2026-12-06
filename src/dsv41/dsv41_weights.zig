@@ -2293,12 +2293,6 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
             }
             table.close();
         }
-        const rows = @min(plan.cache_rows_per_table, e.rows[i]);
-        const rc_bytes = engram.RowCache.bytesFor(rows, e.head_dim, e.head_dim / 32);
-        if (rc_bytes > 0) {
-            table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, e.head_dim / 32);
-            row_cache_bytes +|= rc_bytes;
-        }
         if (plan.resident_scales) {
             table.loadResidentScales(lc.gpa) catch |err| switch (err) {
                 error.OutOfMemory => {
@@ -2312,16 +2306,25 @@ pub fn initEngram(lc: *LoadCtx, w: *model_weights.Weights, dir_path: []const u8)
                 tables_with_resident_scales += 1;
             }
         }
+        // Omit RowCache.s allocation when e8m0 scales are RAM-resident (saves 64-256 MiB RAM + skips per-hit scale memcpy).
+        const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
+        const rows = @min(plan.cache_rows_per_table, e.rows[i]);
+        const rc_bytes = engram.RowCache.bytesFor(rows, e.head_dim, cache_sdim);
+        if (rc_bytes > 0) {
+            table.cache = try engram.RowCache.create(lc.gpa, rows, e.head_dim, cache_sdim);
+            row_cache_bytes +|= rc_bytes;
+        }
         table.pool = engram_pool;
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
-    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB), e8m0 scales={s} ({d:.2} GB, threads={d})\n", .{
+    log.info("[engram] {d} table(s): row_cache={d} rows/table ({d:.0} MB, scan-resist=2hit), e8m0 scales={s} ({d:.2} GB, nocache={d}, threads={d})\n", .{
         e.n,
         plan.cache_rows_per_table,
         @as(f64, @floatFromInt(row_cache_bytes)) / 1e6,
         if (tables_with_resident_scales == e.n and e.n > 0) "RAM-resident" else if (tables_with_resident_scales > 0) "partial-RAM" else "disk",
         @as(f64, @floatFromInt(scales_resident_bytes)) / 1e9,
+        @as(u8, @intFromBool(engram_core.noCacheEnabled())),
         engram_core.maxParThreads(),
     });
     // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.
