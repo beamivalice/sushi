@@ -3147,8 +3147,7 @@ test "prefix_cache_commit: commit declines step > 0 cache whose shared views wer
 
 test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-exact on RAM eviction, writes through when ram_cap==0, and flushes on shutdown" {
     const io = std.testing.io;
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    const cpu = mlx.gpuStream();
     const saved_wt = pc.disk_write_through_override;
     defer pc.disk_write_through_override = saved_wt;
     pc.disk_write_through_override = false;
@@ -3168,19 +3167,17 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
     // 1. Multi-turn hot RAM session -> 0 SSD writes; RAM eviction spills dirty LRU entry bit-exact; shutdown flushes remaining dirty entries.
     {
         var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
-        hc.arrays_on = cpu;
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-life", 0, 128);
-        hc.disk.?.arrays_on = cpu;
         hc.disk.?.enableBackgroundWriter();
         hc.lazy_disk_persist = true;
         defer hc.deinit();
 
-        // Turn 1 (conv A, 384 tokens) -> hot in RAM, 0 SSD writes even after flushPendingDisk.
+        // Turn 1 (conv A, 512 tokens >= MIN_PERSIST_TOKENS) -> hot in RAM, 0 SSD writes even after flushPendingDisk.
         {
             var c = try KVCache.init(testing.allocator, 2);
             defer c.deinit();
-            try testFillCache(&c, cpu, 2, 384);
-            _ = try hc.commit(&c, toks_a[0..384], false);
+            try testFillCache(&c, cpu, 2, 512);
+            _ = try hc.commit(&c, toks_a[0..512], false);
             hc.flushPendingDisk(cpu);
         }
         try testing.expect(!hc.disk_dirty);
@@ -3237,9 +3234,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
     // Fresh "post-restart" cache verifies bit-exact restore of evicted conv A (640) and shutdown-flushed conv B & C (512).
     {
         var hc2 = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
-        hc2.arrays_on = cpu;
         hc2.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-life", 0, 128);
-        hc2.disk.?.arrays_on = cpu;
         defer hc2.deinit();
         try testing.expectEqual(@as(usize, 3), hc2.disk.?.entryCount());
 
@@ -3272,9 +3267,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
     // 2. ram_cap == 0 (`max_entries == 0`) still writes through immediately to SSD even if `lazy_disk_persist = true`.
     {
         var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
-        hc.arrays_on = cpu;
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-ram0", 0, 128);
-        hc.disk.?.arrays_on = cpu;
         hc.disk.?.enableBackgroundWriter();
         hc.lazy_disk_persist = true;
         defer hc.deinit();
@@ -3294,9 +3287,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
     {
         pc.disk_write_through_override = true;
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-        hc.arrays_on = cpu;
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-wt", 0, 128);
-        hc.disk.?.arrays_on = cpu;
         hc.disk.?.enableBackgroundWriter();
         hc.lazy_disk_persist = true;
         defer hc.deinit();
@@ -3316,9 +3307,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
     {
         pc.disk_write_through_override = false;
         var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
-        hc.arrays_on = cpu;
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-clear", 0, 128);
-        hc.disk.?.arrays_on = cpu;
         hc.lazy_disk_persist = true;
         defer hc.deinit();
 
@@ -3337,8 +3326,7 @@ test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-ex
 
 test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before truncation without UAF, deferred evicts spill cleanly, and unmodified SSD restores stay clean" {
     const io = std.testing.io;
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
+    const cpu = mlx.gpuStream();
     const saved_wt = pc.disk_write_through_override;
     defer pc.disk_write_through_override = saved_wt;
     pc.disk_write_through_override = false;
@@ -3357,9 +3345,7 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
     // BEFORE truncateCheckpointsCap frees e.ssm_checkpoints (zero UAF, upper checkpoint preserved on SSD).
     {
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-        hc.arrays_on = cpu;
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-trim-hyb", 0, 128);
-        hc.disk.?.arrays_on = cpu;
         hc.lazy_disk_persist = true;
         defer hc.deinit();
 
@@ -3396,9 +3382,7 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
     // unmodified vs extended SSD-restored commits, and `invalidateLatest` preserving healthy SSD entries.
     {
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-        hc.arrays_on = cpu;
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-defer", 0, 128);
-        hc.disk.?.arrays_on = cpu;
         hc.disk.?.enableBackgroundWriter();
         hc.lazy_disk_persist = true;
         defer hc.deinit();
@@ -3470,9 +3454,7 @@ test "HotPrefixCache: lazy hybrid trimVictim spills full checkpoints before trun
     // 3. P1 regression: consecutive oversized commits under lazy mode persist BOTH full untrimmed entries.
     {
         var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 16 * 1024);
-        hc.arrays_on = cpu;
         hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-oversized2", 0, 128);
-        hc.disk.?.arrays_on = cpu;
         hc.lazy_disk_persist = true;
         defer hc.deinit();
 
