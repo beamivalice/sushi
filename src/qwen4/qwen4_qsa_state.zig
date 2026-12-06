@@ -629,17 +629,15 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
             }
             if (ok) {
                 var c_cat = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(c_cat);
+                defer _ = mlx.mlx_array_free(c_cat);
                 try mlx.check(mlx.mlx_concatenate_axis(&c_cat, cvec, 0, s));
                 const c_own = try materializedOwnedCopy(s, c_cat);
-                _ = mlx.mlx_array_free(c_cat);
                 errdefer _ = mlx.mlx_array_free(c_own);
 
                 var s_cat = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(s_cat);
+                defer _ = mlx.mlx_array_free(s_cat);
                 try mlx.check(mlx.mlx_concatenate_axis(&s_cat, svec, 0, s));
                 const s_own = try materializedOwnedCopy(s, s_cat);
-                _ = mlx.mlx_array_free(s_cat);
 
                 if (dst.aux_state.ctx != null) _ = mlx.mlx_array_free(dst.aux_state);
                 if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);
