@@ -1,0 +1,6 @@
+.{
+    .benches = .{
+        "src/hy4flash/ubench.zig",
+        "src/hy4flash/ubench_joined.zig",
+    },
+}
