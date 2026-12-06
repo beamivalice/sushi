@@ -910,10 +910,27 @@ pub const Scheduler = struct {
         if (self.rdma.pass_rdma_ops > 0) {
             if (rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
                 const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
-                rs.gpu_done_ptr.store(tok, .release);
-                rs.rdma_done_ptr.store(tok, .release);
+                // Wait for already-flying passes oldest-first before signaling `gpu_done_ptr` so a
+                // flying `fence_update` cannot overwrite `gpu_done_ptr` backwards and the RDMA worker
+                // never reads a buffer still being written on GPU.
+                var flying_failed = false;
+                for (self.flying.items) |f| {
+                    f.cmd.waitDone();
+                    if (!flying_failed and f.cmd.failed()) {
+                        flying_failed = true;
+                        rs.gpu_done_ptr.store(tok, .release);
+                        rs.rdma_done_ptr.store(tok, .release);
+                    }
+                }
+                // On the healthy path, advance ONLY `gpu_done_ptr` so queued RDMA jobs from this
+                // discarded pass do not stall; leave `rdma_done_ptr` untouched so GPU `fence_wait`
+                // still synchronizes against real RDMA worker completions.
+                if (!flying_failed) rs.gpu_done_ptr.store(tok, .release);
             };
             self.rdma.pass_rdma_ops = 0;
+        }
+        if (self.rdma.gpu_waited_rdma > self.rdma.pass_start_gpu_waited_rdma) {
+            self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, self.rdma.gpu_waited_rdma);
         }
         self.rdma.gpu_waited_rdma = self.rdma.pass_start_gpu_waited_rdma;
         self.pass_waited_fences = false;
