@@ -4,6 +4,29 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
+## v1.9.3-dev1 — Faster Looped Reasoning, Adaptive Early Exit, 16 GB Qwen4 & Stability Hardening (2026-12-06)
+
+### Looped Reasoning & Performance
+- **Zero-copy loop pass transitions:** Zero-copy `PassFixed` loop transitions, direct-destination `loop_ops`, and zero-alloc `Selection` across pass boundaries (#511).
+- **Token-level adaptive early exit:** First-class CLI (`--loop-exit-cos`), per-model setting (`loop_exit_cos`, `0.95..1.0`), and Web UI (`95.0–100.0%`, recommending `98.0%`) convergence gating for DeepSeek-V4.1 looped decoding with synchronized skipped-pass KV rings (#509, #522).
+- **Loop KV ring windowing & wide batched `LoopCD-Hidden`:** Opt-in `SUSHI_LOOP_RING_WINDOW` capping extra loop passes (`q >= 1`) and safe `> 32`-row batched `LoopCD-Hidden` masking (#510).
+- **Fused loop & EXL3 STQ kernels:** 2-stage full-GPU `delta_rms_match`, zero-copy mid broadcast, NAX prefill, 1-dispatch counted split-K `loraDown`, multi-TG `loraUpAddRmsNorm`, grouped direct-BF16 counted launches (`groups >= 1`), stacked `shared_gu` STQ bank, fused `wq_b` LoRA tail-RoPE, fused shared-expand down-reduce, and shared-expert LoRA folded into fused `rate_groups` decode (#484, #490, #491, #493, #494, #499).
+- **Manifest-driven `delta_rms_match` on DeepSeek-V4.1:** Parses optional `delta_rms_match` from `loop.json` with backward-compatible pipeline and prefix-cache salting (#524).
+- **DeepSeek-V4.1 8-world voxel benchmark write-up:** Published stock vs. looped (`T = 3, ω = 0.15`) renders, per-world breakdown, and wall-time extrapolation chart ([blog/dsv41-8-world-voxel.md](https://github.com/beamivalice/sushi/blob/main/blog/dsv41-8-world-voxel.md)) (#512, #513, #515, #516).
+
+### Features & Performance
+- **16 GB Mac tier & streaming guide:** Recommends `Qwen4-35B-A3B-Sushi-STQ-2.25bpw` (streamed) on 16 GB Macs with a dedicated 16 GB streaming guide (#531).
+- **Streamlined tool-call auto-correct:** Removed weak-model heuristics for faster, leaner tool-schema normalization (#530).
+- **Qwen4 / QSA / stock kernel speedups:** `BN=64` padded `qsa_score` NAX slab and `float4` `qsa_select` walks (#514), plus 4-row dense router GEMV, 4-way unrolled QSA tiled gather, and dilated `depthwise_conv_1d` (#529).
+- **Adaptive TP1/TP2/TP4 serving, TB5 RDMA cache transfer & smaller metallib:** Adaptive tensor-parallel serving, Thunderbolt 5 RDMA cache transfer, and directional ablation (#500 — thanks @STRML / Samuel Reed), plus `-8.72 MB` `sushi.metallib` reduction by folding adaptive TP `_columns`/`_resident` kernels into base function constants (#503).
+- **`sushibar` looped-reasoning indicator:** Displays the active looped-reasoning mode badge beneath the model name (#501).
+- **Clean public model discovery:** Hides `tiny-models` and legacy `test-fixtures` from `sushi list`, model discovery, and the Web UI by default (`--include-fixtures` opt-in for development) (#528, #531).
+
+### Reliability & Bug Fixes
+- **Pre-release stability & audit hardening (#485–#489, #496–#498, #504, #506, #507, #525–#527, #532–#534):** Fixed looped Qwen4 prefix-cache GDN overwrite, `cache_rdma` `quiesce`/`handlePull` UAF, Metal `waitForFence` ordering and RDMA pass/pool sync deadlocks, `Conn.close()` 5-minute connection-slot exhaustion DoS, WebSocket `/v1/responses` stalled-turn thread leak, streaming broken-image `view_image` request storm, split-K LoRA late Metal PSO compiles, `Tokenizer.encodeRequest` NFC normalization and linear scan cursor, `ssmFreeSpecCapture` extra-pass GDN leak, `mimo2` pick-tolerance prefix salting, corrupt loop manifest handling, widthExact/TP early-exit gating, KV restore/truncate bounds, pre-load loop/drafter billing and Cooler pool-trim accounting, EXL3 dispatch predicate alignment, STQ encoder/CLI/launcher validation, and Web UI / settings edge cases.
+
+---
+
 ## v1.9.2 — Looped Qwen4-35B-A3B, 2× Faster DSv4.1 Loops & Cooler Reliability (2026-12-05)
 
 ### Headline: Looped Reasoning on `Qwen4-35B-A3B`
