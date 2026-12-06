@@ -31,9 +31,9 @@ pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
 pub const engram_resident_scales_min_headroom: u64 = engram.resident_scales_min_headroom;
 /// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` from `1M` to `4M` rows/table.
 pub const engram_expanded_cache_min_headroom: u64 = engram.expanded_cache_min_headroom;
-/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `8M` rows/table (256 GiB).
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `8M` rows/table (36–47 GiB headroom).
 pub const engram_large_cache_min_headroom: u64 = engram.large_cache_min_headroom;
-/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `16M` rows/table (512 GiB).
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `16M` rows/table (256/512 GiB Macs).
 pub const engram_max_cache_min_headroom: u64 = engram.max_cache_min_headroom;
 
 /// Effective RAM headroom above DeepSeek's conservative model bill, honoring `--memory-budget-gb` overrides.

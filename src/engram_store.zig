@@ -81,9 +81,9 @@ pub const ScaleBuf = struct {
 pub const cache_rows: u64 = 1 << 20;
 /// Expanded rows each table's cache holds when RAM headroom is moderate (`4M` rows/table).
 pub const expanded_cache_rows: u64 = 4 << 20;
-/// Large-tier rows each table's cache holds on 256 GiB class Macs (`8M` rows/table ≈ `4.4 GB` total without `RowCache.s`).
+/// Large-tier rows each table's cache holds when RAM headroom is 36–47 GiB (`8M` rows/table ≈ `4.4 GB` total without `RowCache.s`).
 pub const large_cache_rows: u64 = 8 << 20;
-/// Max-tier rows each table's cache holds on 512 GiB class Macs (`16M` rows/table ≈ `8.8 GB` total without `RowCache.s`).
+/// Max-tier rows each table's cache holds on 256/512 GiB class Macs (`16M` rows/table ≈ `8.9 GB` total without `RowCache.s`).
 pub const max_cache_rows: u64 = 16 << 20;
 /// Conservative full-model resident floor used when billing Engram host memory from machine RAM alone (`200 GiB`),
 /// ensuring 48–192 GiB Macs keep the baseline `1M` RowCache + disk scales while 256/512 GiB Macs enable upgrades.
@@ -92,10 +92,10 @@ pub const assumed_model_bill_bytes: u64 = 200 << 30;
 pub const expanded_cache_min_headroom: u64 = 12 << 30;
 /// Minimum RAM headroom above the model bill required to keep full `e8m0` scale tables resident in RAM.
 pub const resident_scales_min_headroom: u64 = 24 << 30;
-/// Minimum RAM headroom above the model bill required to expand `RowCache` to `8M` rows/table (256 GiB Macs: 56 GiB headroom).
+/// Minimum RAM headroom above the model bill required to expand `RowCache` to `8M` rows/table (e.g. `--memory-budget-gb 240`: 40 GiB headroom).
 pub const large_cache_min_headroom: u64 = 36 << 30;
-/// Minimum RAM headroom above the model bill required to expand `RowCache` to `16M` rows/table (512 GiB Macs: 312 GiB headroom).
-pub const max_cache_min_headroom: u64 = 96 << 30;
+/// Minimum RAM headroom above the model bill required to expand `RowCache` to `16M` rows/table (256 GiB Macs: 56 GiB headroom; 512 GiB: 312 GiB).
+pub const max_cache_min_headroom: u64 = 48 << 30;
 
 /// Optional A/B environment overrides (`SUSHI_ENGRAM_RESIDENT_SCALES=0|1`, `SUSHI_ENGRAM_CACHE_ROWS=<n>[K|M]`,
 /// `SUSHI_ENGRAM_NOCACHE=0|1`).
@@ -262,9 +262,20 @@ pub fn hostPlanForLoadWith(e: Geometry, free_above_bill: u64, live_avail: u64, e
     var plan = billed;
     if (live_avail == 0) return plan;
     if (plan.resident_scales and env.resident_scales == null) {
+        // Under moderate live RAM pressure, step RowCache down first to keep RAM-resident e8m0 scales
+        // alive (scales eliminate 50% of all SSD IOPS / 2048x read amplification).
+        if (env.cache_rows == null) {
+            while (plan.cache_rows_per_table > cache_rows and
+                live_avail < plan.scale_bytes +| plan.row_cache_bytes +| (12 << 30))
+            {
+                plan.cache_rows_per_table = nextLowerCacheRung(plan.cache_rows_per_table);
+                plan.row_cache_bytes = computeRowCacheBytes(e, plan.cache_rows_per_table, true);
+            }
+        }
         if (live_avail < plan.scale_bytes +| plan.row_cache_bytes +| (12 << 30)) {
             plan.resident_scales = false;
             plan.scale_bytes = 0;
+            if (env.cache_rows == null) plan.cache_rows_per_table = billed.cache_rows_per_table;
             plan.row_cache_bytes = computeRowCacheBytes(e, plan.cache_rows_per_table, false);
         }
     }
@@ -304,7 +315,7 @@ pub const RowCache = struct {
     pub const WAYS = 8;
     pub const EMPTY = std.math.maxInt(u32);
     pub const DOORKEEPER_MIN_BITS: u64 = 1024;
-    pub const DOORKEEPER_MAX_BITS: u64 = 32 << 20;
+    pub const DOORKEEPER_MAX_BITS: u64 = 64 << 20;
 
     gpa: std.mem.Allocator,
     mu: std.Io.Mutex = .init,
@@ -323,7 +334,7 @@ pub const RowCache = struct {
     hits: u64 = 0,
     misses: u64 = 0,
 
-    /// Power-of-two doorkeeper bit width scaled cleanly with `rows` (`4M–32M` bits = `0.5–4 MiB` for `1M–16M` rows).
+    /// Power-of-two doorkeeper bit width scaled cleanly with `rows` (`4M–64M` bits = `0.5–8 MiB` for `1M–16M` rows).
     pub fn doorkeeperBitsFor(rows: u64) u64 {
         const n = rows / WAYS * WAYS;
         if (n == 0) return 0;
