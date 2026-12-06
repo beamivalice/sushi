@@ -227,6 +227,22 @@ pub fn validateQwen4Config(config: *const ModelConfig) !void {
         if (config.indexer_compress_ratio == 0) return error.InvalidQwen4Indexer;
         if (config.indexer_budget < config.indexer_compress_ratio) return error.InvalidQwen4Indexer;
     }
+    // The vision tower divides by these, indexes its position table with them and `@divExact`s the head dim.
+    if (config.qwen_vision) {
+        if (config.qv_depth == 0 or config.qv_hidden == 0 or config.qv_heads == 0 or
+            config.qv_hidden % config.qv_heads != 0 or config.qv_intermediate == 0 or
+            config.qv_patch == 0 or config.qv_patch > 64 or
+            config.qv_temporal_patch == 0 or config.qv_temporal_patch > 8 or
+            config.qv_merge == 0 or config.qv_merge > 8 or
+            config.qv_num_pos_emb == 0 or config.qv_out_hidden != config.hidden_size)
+        {
+            return error.InvalidQwen4Geometry;
+        }
+        if (config.qv_head_dim % 4 != 0) return error.InvalidQwen4Geometry;
+        // `num_grid_per_side` is the table's square side; a table that is not one has no grid.
+        const side: u32 = @intFromFloat(@sqrt(@as(f64, @floatFromInt(config.qv_num_pos_emb))));
+        if (side * side != config.qv_num_pos_emb) return error.InvalidQwen4Geometry;
+    }
 }
 
 /// True when the layer loop installed the PLE on exactly the layer the config names. A negative
@@ -616,6 +632,35 @@ test "parseConfigFromJson: qwen4_exp with vision_config reads the Qwen3-VL tower
     try testing.expectEqual(@as(u32, 248057), c.video_token_id);
     try testing.expectEqual(@as(u32, 248053), c.vision_start_token_id);
     try testing.expectEqual(@as(u32, 248054), c.vision_end_token_id);
+}
+
+test "qwen4_exp config: a vision tower the encoder divides by or indexes with is a named error" {
+    const t = testing;
+    const good = ",\"vision_config\":{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304," ++
+        "\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}";
+    const c = try parseConfigFromJson(t.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS ++ good));
+    try t.expect(c.qwen_vision);
+    try t.expectEqual(@as(u32, 72), c.qv_head_dim);
+    for ([_][]const u8{
+        // `qv_num_pos_emb == 0`: `num_grid_per_side` 0 underflows the interpolation's `gside - 1`.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":0,\"out_hidden_size\":2560}",
+        // A position table that is not a square has no grid side.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2305,\"out_hidden_size\":2560}",
+        // `qv_merge == 0`: the rope, position and merger grids divide by it.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":0,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        // `qv_heads == 0`: the head dim divides by it.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":0,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        // `qv_hidden % qv_heads != 0`: the head dim would truncate.
+        "{\"depth\":27,\"hidden_size\":1150,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        // `(qv_hidden / qv_heads) % 4 != 0`: `rotateHalf` `@divExact`s the head dim and the rope tiles it by four.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":128,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        // The merger's output must splice into the trunk's hidden size.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":1024}",
+    }) |vc| {
+        const doc = try std.fmt.allocPrint(t.allocator, "{s},\"vision_config\":{s}}}", .{ qwen4CaseJson(QWEN4_GOOD_FIELDS)[0 .. qwen4CaseJson(QWEN4_GOOD_FIELDS).len - 1], vc });
+        defer t.allocator.free(doc);
+        try expectError(error.InvalidQwen4Geometry, parseConfigFromJson(t.allocator, doc));
+    }
 }
 
 test "parseConfigFromJson: the shipped (unscaled) qwen4_exp config is untouched" {
