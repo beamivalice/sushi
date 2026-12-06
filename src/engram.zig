@@ -2882,20 +2882,37 @@ test "engram: headroom gating keeps 64-192 GB Macs lean and scales smoothly to 8
     try testing.expectEqual(@as(u32, 0), p_gen.cacheSdim(256));
     try testing.expectEqual(expanded_ram_rc_bytes + full_scale_bytes, p_gen.totalBytes());
 
-    // 256 GiB class headroom (56 GiB >= 36 GiB): 8M RowCache (sl=0, ~4.43 GB) + 6.14 GB resident scales.
+    // Large headroom (36..47 GiB, e.g. --memory-budget-gb 240): 8M RowCache (sl=0, ~4.44 GB) + 6.14 GB resident scales.
+    const p_large = hostPlanWith(dsv41_geo, 40 * GiB, .{});
+    try testing.expectEqual(large_cache_rows, p_large.cache_rows_per_table);
+    try testing.expect(p_large.resident_scales);
+    try testing.expectEqual(@as(u32, 0), p_large.cacheSdim(256));
+    try testing.expectEqual(large_ram_rc_bytes + full_scale_bytes, p_large.totalBytes());
+
+    // 256 GiB class headroom (56 GiB >= 48 GiB): 16M RowCache (sl=0, ~8.87 GB) + 6.14 GB resident scales.
     const p_256 = hostPlanWith(dsv41_geo, 56 * GiB, .{});
-    try testing.expectEqual(large_cache_rows, p_256.cache_rows_per_table);
+    try testing.expectEqual(max_cache_rows, p_256.cache_rows_per_table);
     try testing.expect(p_256.resident_scales);
     try testing.expectEqual(@as(u32, 0), p_256.cacheSdim(256));
-    try testing.expectEqual(large_ram_rc_bytes + full_scale_bytes, p_256.totalBytes());
+    try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, p_256.totalBytes());
 
-    // 512 GiB class headroom (312 GiB >= 96 GiB): 16M RowCache (sl=0, ~8.86 GB) + 6.14 GB resident scales.
+    // 512 GiB class headroom (312 GiB >= 48 GiB): 16M RowCache (sl=0, ~8.87 GB) + 6.14 GB resident scales.
     const p_512 = hostPlanWith(dsv41_geo, 312 * GiB, .{});
     try testing.expectEqual(max_cache_rows, p_512.cache_rows_per_table);
     try testing.expect(p_512.resident_scales);
     try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, p_512.totalBytes());
 
-    // Load-time smooth downgrade when live free RAM is tight: allocated <= billed!
+    // Load-time smooth downgrade when live free RAM is tight: preserves resident scales first, allocated <= billed!
+    const p_live_scales_8m = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 24 * GiB, .{});
+    try testing.expect(p_live_scales_8m.resident_scales);
+    try testing.expectEqual(large_cache_rows, p_live_scales_8m.cache_rows_per_table);
+    try testing.expect(p_live_scales_8m.totalBytes() <= p_256.totalBytes());
+
+    const p_live_scales_4m = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 20 * GiB, .{});
+    try testing.expect(p_live_scales_4m.resident_scales);
+    try testing.expectEqual(expanded_cache_rows, p_live_scales_4m.cache_rows_per_table);
+    try testing.expect(p_live_scales_4m.totalBytes() <= p_256.totalBytes());
+
     const p_live_mid = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 14 * GiB, .{});
     try testing.expect(!p_live_mid.resident_scales);
     try testing.expectEqual(large_cache_rows, p_live_mid.cache_rows_per_table);
@@ -2942,7 +2959,7 @@ test "engram: headroom gating keeps 64-192 GB Macs lean and scales smoothly to 8
     try testing.expect(!p_tiny.resident_scales);
     try testing.expectEqual(2 * RowCache.bytesFor(4096, 64, 2), p_tiny.totalBytes());
 
-    // Machine-tier simulation via status.total_mem_override: 64-192 GiB keep baseline; 256 GiB -> 8M; 512 GiB -> 16M.
+    // Machine-tier simulation via status.total_mem_override: 64-192 GiB keep baseline; 256/512 GiB -> 16M + scales.
     const saved_total = status.total_mem_override;
     defer status.total_mem_override = saved_total;
     for ([_]u64{ 64 * GiB, 96 * GiB, 128 * GiB, 192 * GiB }) |ram| {
@@ -2950,7 +2967,7 @@ test "engram: headroom gating keeps 64-192 GB Macs lean and scales smoothly to 8
         try testing.expectEqual(base_rc_bytes, cacheBytes(dsv41_geo));
     }
     status.total_mem_override = 256 * GiB;
-    try testing.expectEqual(large_ram_rc_bytes + full_scale_bytes, cacheBytes(dsv41_geo));
+    try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, cacheBytes(dsv41_geo));
     status.total_mem_override = 512 * GiB;
     try testing.expectEqual(max_ram_rc_bytes + full_scale_bytes, cacheBytes(dsv41_geo));
 }
@@ -2964,7 +2981,7 @@ test "engram: scan-resistant RowCache doorkeeper blocks 1-hit bursts and ages cl
     try testing.expectEqual(@as(u64, 4 << 20), RowCache.doorkeeperBitsFor(1 << 20));
     try testing.expectEqual(@as(u64, 16 << 20), RowCache.doorkeeperBitsFor(4 << 20));
     try testing.expectEqual(@as(u64, 32 << 20), RowCache.doorkeeperBitsFor(8 << 20));
-    try testing.expectEqual(@as(u64, 32 << 20), RowCache.doorkeeperBitsFor(16 << 20));
+    try testing.expectEqual(@as(u64, 64 << 20), RowCache.doorkeeperBitsFor(16 << 20));
 
     var hot_ids: [64]u32 = undefined;
     var hot_w: [64 * 4]u8 = undefined;

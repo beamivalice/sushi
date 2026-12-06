@@ -1,6 +1,7 @@
 const std = @import("std");
 const trunk = @import("trunk.zig");
 const tokenizer_mod = @import("text/tokenizer.zig");
+const prompt_tok_cache_mod = @import("text/prompt_tok_cache.zig");
 const generate_mod = @import("generate.zig");
 const chat_mod = @import("chat.zig");
 const decode_constraints = @import("text/decode_constraints.zig");
@@ -992,6 +993,7 @@ pub fn handleConnection(
                 var out: std.Io.Writer.Allocating = .init(allocator);
                 defer out.deinit();
                 try instr.renderPrometheus(m, &out.writer);
+                try promptTokCacheStats(registry).writePrometheus(&out.writer);
                 // Quiet: don't dump the ~3 KB scrape body every 2 s at debug level.
                 try http_conn.sendResponseQuiet(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", out.written());
             } else {
@@ -1005,14 +1007,16 @@ pub fn handleConnection(
                 var out: std.Io.Writer.Allocating = .init(allocator);
                 defer out.deinit();
                 var sessions: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
-                var history: std.Io.Writer.Allocating = .init(allocator);
-                defer history.deinit();
+                var extra: std.Io.Writer.Allocating = .init(allocator);
+                defer extra.deinit();
+                try promptTokCacheStats(registry).writeJsonField(&extra.writer);
                 if (metrics_history.sinceParam(raw_path)) |since| {
-                    try metrics_history.process.writeSince(stream.io, since, &history.writer);
-                    try history.writer.writeAll(",");
-                    try m.finished.writeSince(stream.io, since, &history.writer);
+                    try extra.writer.writeAll(",");
+                    try metrics_history.process.writeSince(stream.io, since, &extra.writer);
+                    try extra.writer.writeAll(",");
+                    try m.finished.writeSince(stream.io, since, &extra.writer);
                 }
-                try instr.renderJsonWith(m, liveSessions(registry, &sessions), if (history.written().len > 0) history.written() else null, &out.writer);
+                try instr.renderJsonWith(m, liveSessions(registry, &sessions), extra.written(), &out.writer);
                 // Quiet: dashboards poll this ~1 Hz — don't log the body.
                 try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", out.written());
             } else {
@@ -1265,6 +1269,21 @@ pub fn handleConnection(
 /// `queue_mu` and `digest_mu` snapshots under those same locks: a
 /// Session is POD with an inline model buffer, so the copy stays valid after
 /// its slot frees. Rows carry no pointers into scheduler or registry state.
+fn promptTokCacheStats(registry: *ModelRegistry) prompt_tok_cache_mod.StatsSnapshot {
+    var total: prompt_tok_cache_mod.StatsSnapshot = .{};
+    registry.mutex.lockUncancelable(registry.io);
+    defer registry.mutex.unlock(registry.io);
+    var it = registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const entry = entry_ptr.*;
+        if (entry.state != .ready) continue;
+        if (entry.tokenizer) |tok| {
+            if (tok.prompt_tok_cache) |cache| total.add(cache.statsSnapshot());
+        }
+    }
+    return total;
+}
+
 fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Session) []instr.Session {
     const sch = server_state.global_scheduler orelse return buf[0..0];
     sch.queue_mu.lockUncancelable(sch.io);

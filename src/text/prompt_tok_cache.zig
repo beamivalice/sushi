@@ -33,9 +33,11 @@ pub const Str = template_value.Str;
 /// Default maximum resident entries across concurrent sessions/branches.
 pub const DEFAULT_CAPACITY: u32 = 32;
 /// Default maximum bytes for any single cached entry (prompt + runs + tokens + boundaries).
-pub const DEFAULT_MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
-/// Default aggregate host RAM budget across all resident entries.
-pub const DEFAULT_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// Sized at 16 MiB so 1M-token prompts (~8.5 MB of prompt text + token IDs + boundaries) stay cached.
+pub const DEFAULT_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+/// Default aggregate host RAM budget across all resident entries (matches `SegmentCache.default_budget`).
+/// Allocated lazily on demand; sized at 64 MiB so 8+ concurrent 200k–500k sessions never thrash.
+pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Minimum rendered prompt length before consulting or populating the cache.
 /// Ensures zero overhead on short single-turn prompts.
 pub const DEFAULT_MIN_PROMPT_BYTES: usize = 512;
@@ -72,6 +74,68 @@ pub const StatsSnapshot = struct {
     encoded_suffix_tokens: u64 = 0,
     entries: usize = 0,
     total_bytes: usize = 0,
+
+    pub fn add(self: *StatsSnapshot, other: StatsSnapshot) void {
+        self.exact_hits +|= other.exact_hits;
+        self.prefix_hits +|= other.prefix_hits;
+        self.misses +|= other.misses;
+        self.evictions +|= other.evictions;
+        self.in_place_updates +|= other.in_place_updates;
+        self.reused_tokens +|= other.reused_tokens;
+        self.encoded_suffix_tokens +|= other.encoded_suffix_tokens;
+        self.entries +|= other.entries;
+        self.total_bytes +|= other.total_bytes;
+    }
+
+    pub fn writeJsonField(self: StatsSnapshot, w: *std.Io.Writer) !void {
+        try w.print(
+            "\"prompt_tok_cache\":{{\"bytes\":{d},\"entries\":{d},\"exact_hits\":{d},\"prefix_hits\":{d},\"misses\":{d},\"evictions\":{d},\"in_place_updates\":{d},\"reused_tokens\":{d},\"encoded_suffix_tokens\":{d}}}",
+            .{
+                self.total_bytes,
+                self.entries,
+                self.exact_hits,
+                self.prefix_hits,
+                self.misses,
+                self.evictions,
+                self.in_place_updates,
+                self.reused_tokens,
+                self.encoded_suffix_tokens,
+            },
+        );
+    }
+
+    pub fn writePrometheus(self: StatsSnapshot, w: *std.Io.Writer) !void {
+        try w.print(
+            "# HELP sushi:prompt_tok_cache_bytes Bytes held by incremental prompt tokenization caches across loaded models\n" ++
+                "# TYPE sushi:prompt_tok_cache_bytes gauge\n" ++
+                "sushi:prompt_tok_cache_bytes {d}\n\n" ++
+                "# HELP sushi:prompt_tok_cache_entries Active entries in incremental prompt tokenization caches\n" ++
+                "# TYPE sushi:prompt_tok_cache_entries gauge\n" ++
+                "sushi:prompt_tok_cache_entries {d}\n\n" ++
+                "# HELP sushi:prompt_tok_cache_hits_total Incremental prompt tokenization hits (exact + prefix)\n" ++
+                "# TYPE sushi:prompt_tok_cache_hits_total counter\n" ++
+                "sushi:prompt_tok_cache_hits_total{{kind=\"exact\"}} {d}\n" ++
+                "sushi:prompt_tok_cache_hits_total{{kind=\"prefix\"}} {d}\n\n" ++
+                "# HELP sushi:prompt_tok_cache_misses_total Incremental prompt tokenization cache misses\n" ++
+                "# TYPE sushi:prompt_tok_cache_misses_total counter\n" ++
+                "sushi:prompt_tok_cache_misses_total {d}\n\n" ++
+                "# HELP sushi:prompt_tok_cache_reused_tokens_total Prompt tokens reused directly from PromptTokCache\n" ++
+                "# TYPE sushi:prompt_tok_cache_reused_tokens_total counter\n" ++
+                "sushi:prompt_tok_cache_reused_tokens_total {d}\n\n" ++
+                "# HELP sushi:prompt_tok_cache_encoded_suffix_tokens_total New suffix tokens encoded after PromptTokCache prefix hits\n" ++
+                "# TYPE sushi:prompt_tok_cache_encoded_suffix_tokens_total counter\n" ++
+                "sushi:prompt_tok_cache_encoded_suffix_tokens_total {d}\n\n",
+            .{
+                self.total_bytes,
+                self.entries,
+                self.exact_hits,
+                self.prefix_hits,
+                self.misses,
+                self.reused_tokens,
+                self.encoded_suffix_tokens,
+            },
+        );
+    }
 };
 
 pub const PrefixHit = struct {
@@ -833,4 +897,63 @@ test "prompt_tok_cache: allocation failures never leak or corrupt budget account
         }
         try testing.expect(cache.bytes() <= 4096);
     }
+}
+
+test "prompt_tok_cache: default budgets cover 1M-token entries and StatsSnapshot serializes cleanly" {
+    // 1M-token prompt (~4 MB text + 4 MB u32 tokens + ~0.5 MB runs/boundaries) must fit inside DEFAULT_MAX_ENTRY_BYTES.
+    const one_m_entry = PromptTokCache.entryBytes(4_500_000, 4096, 1_000_000, 4096);
+    try testing.expect(one_m_entry < DEFAULT_MAX_ENTRY_BYTES);
+    try testing.expect(DEFAULT_MAX_TOTAL_BYTES >= 64 * 1024 * 1024);
+
+    var acc: StatsSnapshot = .{};
+    acc.add(.{
+        .exact_hits = 2,
+        .prefix_hits = 10,
+        .misses = 3,
+        .evictions = 1,
+        .in_place_updates = 9,
+        .reused_tokens = 500_000,
+        .encoded_suffix_tokens = 4_000,
+        .entries = 4,
+        .total_bytes = 6_200_000,
+    });
+    acc.add(.{
+        .exact_hits = 1,
+        .prefix_hits = 5,
+        .misses = 2,
+        .evictions = 0,
+        .in_place_updates = 4,
+        .reused_tokens = 250_000,
+        .encoded_suffix_tokens = 1_500,
+        .entries = 2,
+        .total_bytes = 3_100_000,
+    });
+    var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buf.deinit();
+    try buf.writer.writeAll("{");
+    try acc.writeJsonField(&buf.writer);
+    try buf.writer.writeAll("}");
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, buf.written(), .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object.get("prompt_tok_cache").?.object;
+    try testing.expectEqual(@as(i64, 9_300_000), obj.get("bytes").?.integer);
+    try testing.expectEqual(@as(i64, 6), obj.get("entries").?.integer);
+    try testing.expectEqual(@as(i64, 3), obj.get("exact_hits").?.integer);
+    try testing.expectEqual(@as(i64, 15), obj.get("prefix_hits").?.integer);
+    try testing.expectEqual(@as(i64, 5), obj.get("misses").?.integer);
+    try testing.expectEqual(@as(i64, 1), obj.get("evictions").?.integer);
+    try testing.expectEqual(@as(i64, 13), obj.get("in_place_updates").?.integer);
+    try testing.expectEqual(@as(i64, 750_000), obj.get("reused_tokens").?.integer);
+    try testing.expectEqual(@as(i64, 5_500), obj.get("encoded_suffix_tokens").?.integer);
+
+    var prom: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer prom.deinit();
+    try acc.writePrometheus(&prom.writer);
+    try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_bytes 9300000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_entries 6\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_hits_total{kind=\"exact\"} 3\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_hits_total{kind=\"prefix\"} 15\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_misses_total 5\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_reused_tokens_total 750000\n") != null);
+    try testing.expect(std.mem.indexOf(u8, prom.written(), "sushi:prompt_tok_cache_encoded_suffix_tokens_total 5500\n") != null);
 }

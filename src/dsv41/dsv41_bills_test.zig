@@ -1815,3 +1815,68 @@ test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacke
     try t.expect(mla.canCacheUnpacked(&pf, &c, 4, 0, 1));
     for (2..7) |rows_slot| try t.expect(!mla.canCacheUnpacked(&pf, &c, 4, 0, rows_slot));
 }
+
+test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --memory-budget-gb stay exact, and live downgrade preserves scales first" {
+    const t = std.testing;
+    const status = @import("../status.zig");
+    const engram_store = @import("../engram_store.zig");
+    const gib: u64 = 1 << 30;
+    const own = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = own };
+
+    const saved_total = status.total_mem_override;
+    defer status.total_mem_override = saved_total;
+
+    // 64-192 GiB Macs (0 headroom above 200 GiB floor): 1M RowCache + disk scales, unchanged.
+    for ([_]u64{ 64 * gib, 96 * gib, 128 * gib, 192 * gib }) |ram| {
+        status.total_mem_override = ram;
+        const p = dsv41_bill.engramHostPlanForConfig(&cfg);
+        try t.expectEqual(engram_store.cache_rows, p.cache_rows_per_table);
+        try t.expect(!p.resident_scales);
+    }
+
+    // 256 GiB Mac (56 GiB headroom >= 48 GiB): unlocks 16M RowCache (sl=0, 64M-bit doorkeeper) + RAM-resident scales.
+    status.total_mem_override = 256 * gib;
+    const p_256 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.max_cache_rows, p_256.cache_rows_per_table);
+    try t.expect(p_256.resident_scales);
+    try t.expectEqual(@as(u32, 0), p_256.cacheSdim(own.engram.head_dim));
+    try t.expectEqual(@as(u64, 64 << 20), engram_store.RowCache.doorkeeperBitsFor(engram_store.max_cache_rows));
+
+    // --memory-budget-gb 240 -> 40 GiB headroom -> 8M + resident scales; --memory-budget-gb 114 -> 1M + disk scales.
+    cfg.expert_memory_budget_tenths = 2400;
+    const p_240 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.large_cache_rows, p_240.cache_rows_per_table);
+    try t.expect(p_240.resident_scales);
+
+    cfg.expert_memory_budget_tenths = 1140;
+    const p_114 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.cache_rows, p_114.cache_rows_per_table);
+    try t.expect(!p_114.resident_scales);
+    try t.expectEqual(
+        p_114.totalBytes(),
+        engram_store.hostPlanForLoadWith(own.engram, dsv41_bill.engramHeadroomBytes(&cfg), 240 * gib, .{}).totalBytes(),
+    );
+
+    // Live-RAM downgrade from 256 GiB (16M + scales) preserves scales first (8M+scales @ 24 GiB, 4M+scales @ 20 GiB)
+    // before falling back to disk scales (8M @ 14 GiB, 4M @ 11 GiB, 1M @ 6 GiB), never exceeding billed bytes.
+    const live_24 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 24 * gib, .{});
+    try t.expect(live_24.resident_scales);
+    try t.expectEqual(engram_store.large_cache_rows, live_24.cache_rows_per_table);
+    try t.expect(live_24.totalBytes() <= p_256.totalBytes());
+
+    const live_20 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 20 * gib, .{});
+    try t.expect(live_20.resident_scales);
+    try t.expectEqual(engram_store.expanded_cache_rows, live_20.cache_rows_per_table);
+    try t.expect(live_20.totalBytes() <= p_256.totalBytes());
+
+    const live_14 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 14 * gib, .{});
+    try t.expect(!live_14.resident_scales);
+    try t.expectEqual(engram_store.large_cache_rows, live_14.cache_rows_per_table);
+    try t.expect(live_14.totalBytes() <= p_256.totalBytes());
+
+    const live_6 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 6 * gib, .{});
+    try t.expect(!live_6.resident_scales);
+    try t.expectEqual(engram_store.cache_rows, live_6.cache_rows_per_table);
+    try t.expect(live_6.totalBytes() <= p_256.totalBytes());
+}
