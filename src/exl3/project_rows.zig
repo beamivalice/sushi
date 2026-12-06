@@ -4062,7 +4062,54 @@ const RowsRig = struct {
         const rnd = prng.random();
         const rate: exl3.Rate = .{ .n = n };
         const tr = try alloc.alloc(u16, groups * (in / 16) * (out / 16) * rate.halfwords());
-        rnd.bytes(std.mem.sliceAsBytes(tr));
+        if (tr.len >= (1 << 20)) {
+            const words = std.mem.sliceAsBytes(tr);
+            const n_threads: usize = 8;
+            const per = (words.len / n_threads) & ~@as(usize, 7);
+            const Fill = struct {
+                fn run(slice: []u8, start_byte: usize, s: u64) void {
+                    var state: u64 = s +% ((@as(u64, start_byte) / 8) *% 0x9e3779b97f4a7c15);
+                    var i: usize = 0;
+                    while (i + 8 <= slice.len) : (i += 8) {
+                        state +%= 0x9e3779b97f4a7c15;
+                        var z = state;
+                        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+                        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+                        z ^= z >> 31;
+                        std.mem.writeInt(u64, slice[i..][0..8], z, .little);
+                    }
+                    if (i < slice.len) {
+                        state +%= 0x9e3779b97f4a7c15;
+                        var z = state;
+                        z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+                        z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+                        z ^= z >> 31;
+                        var tmp: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &tmp, z, .little);
+                        const rem = slice.len - i;
+                        @memcpy(slice[i..], tmp[0..rem]);
+                    }
+                }
+            };
+            var threads: [n_threads]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..n_threads) |tid| {
+                const start = tid * per;
+                const end = if (tid == n_threads - 1) words.len else start + per;
+                if (tid == n_threads - 1) {
+                    Fill.run(words[start..end], start, seed);
+                    continue;
+                }
+                threads[spawned] = std.Thread.spawn(.{}, Fill.run, .{ words[start..end], start, seed }) catch {
+                    Fill.run(words[start..end], start, seed);
+                    continue;
+                };
+                spawned += 1;
+            }
+            for (threads[0..spawned]) |th| th.join();
+        } else {
+            rnd.bytes(std.mem.sliceAsBytes(tr));
+        }
         const suh = try alloc.alloc(u16, groups * in);
         const svh = try alloc.alloc(u16, groups * out);
         for ([2][]u16{ suh, svh }) |v| for (v) |*e| {
