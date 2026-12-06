@@ -2191,12 +2191,12 @@ fn loadFoldedDspark(
     defer m.gpa.free(new_stages);
 
     const owned_start = m.owned.items.len;
-    const stacks_before = m.built.stacks;
+    const built_before = m.built;
     errdefer {
         while (m.owned.items.len > owned_start) {
             _ = mlx.mlx_array_free(m.owned.pop().?);
         }
-        m.built.stacks = stacks_before;
+        m.built = built_before;
     }
 
     const s = stateStream(m);
@@ -2397,40 +2397,6 @@ pub fn attachLoopWithFolded(
         }
     }
 
-    // Try verified calibrated LDLQ folded DSpark (ONLY when --loop T > 1 and DSpark is resident).
-    // Stock T = 1 (--loop off) never calls attachLoopWithFolded and never touches folded_dspark.safetensors.
-    if (depth > 1 and m.dspark != null and c.trunk_dec != null and !tp.on()) {
-        if (loop_dir) |ldir| {
-            const pdir = pack_dir orelse "";
-            const io = std.Io.Threaded.global_single_threaded.io();
-            switch (loop_mod.verifyFoldedDspark(m.gpa, io, ldir, pdir, loop_mod.DsparkGeometry.of(c))) {
-                .absent => {},
-                .skipped_env => {
-                    log.info("[dsv41] loop: SUSHI_LOOP_LIVE/SUSHI_LOOP_DSPARK_OFF set, bypassing folded_dspark.safetensors (stock DSpark)\n", .{});
-                },
-                .mismatch => |why| {
-                    log.warn("[dsv41] loop: {s}; keeping stock DSpark\n", .{why});
-                },
-                .verified => |dmeta| {
-                    if (loadFoldedDspark(m, io, ldir, dmeta)) |loaded_bytes| {
-                        folded_dspark_active = true;
-                        folded_dspark_has_markov = dmeta.has_markov;
-                        folded_dspark_digest = dmeta.digest();
-                        folded_dspark_rate_n = dmeta.rate_n;
-                        log.info("[dsv41] loop: calibrated LDLQ folded_dspark.safetensors active (spec1-w15 rate_n={d}, {d} stage(s), markov={s}, {d:.1} MB)\n", .{
-                            dmeta.rate_n,
-                            dmeta.n_mtp,
-                            if (dmeta.has_markov) "merged" else "stock",
-                            @as(f64, @floatFromInt(loaded_bytes)) / (1024.0 * 1024.0),
-                        });
-                    } else |err| {
-                        log.warn("[dsv41] loop: failed loading folded_dspark.safetensors ({s}); keeping stock DSpark\n", .{@errorName(err)});
-                    }
-                },
-            }
-        }
-    }
-
     {
         const host = mlx.engine.enter(s);
         defer host.end();
@@ -2479,6 +2445,42 @@ pub fn attachLoopWithFolded(
         const upload_live = adapters_active and !folded_active;
         if (ex.core) |*a| try bindLoopAdapter(m, s, a, mt.core_start, core, mt.round, upload_live, &resident_bytes);
         if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, upload_live, &resident_bytes);
+    }
+
+    // Try verified calibrated LDLQ folded DSpark (ONLY when --loop T > 1 and DSpark is resident).
+    // Placed strictly after all fallible entry/LoRA uploads and outside `mlx.engine.enter` so nothing
+    // past this swap can fail and leave stock DSpark overwritten. Stock T = 1 (--loop off) never
+    // calls attachLoopWithFolded and never touches folded_dspark.safetensors.
+    if (depth > 1 and m.dspark != null and c.trunk_dec != null and !tp.on()) {
+        if (loop_dir) |ldir| {
+            const pdir = pack_dir orelse "";
+            const io = std.Io.Threaded.global_single_threaded.io();
+            switch (loop_mod.verifyFoldedDspark(m.gpa, io, ldir, pdir, loop_mod.DsparkGeometry.of(c))) {
+                .absent => {},
+                .skipped_env => {
+                    log.info("[dsv41] loop: SUSHI_LOOP_LIVE/SUSHI_LOOP_DSPARK_OFF set, bypassing folded_dspark.safetensors (stock DSpark)\n", .{});
+                },
+                .mismatch => |why| {
+                    log.warn("[dsv41] loop: {s}; keeping stock DSpark\n", .{why});
+                },
+                .verified => |dmeta| {
+                    if (loadFoldedDspark(m, io, ldir, dmeta)) |loaded_bytes| {
+                        folded_dspark_active = true;
+                        folded_dspark_has_markov = dmeta.has_markov;
+                        folded_dspark_digest = dmeta.digest();
+                        folded_dspark_rate_n = dmeta.rate_n;
+                        log.info("[dsv41] loop: calibrated LDLQ folded_dspark.safetensors active (spec1-w15 rate_n={d}, {d} stage(s), markov={s}, {d:.1} MB)\n", .{
+                            dmeta.rate_n,
+                            dmeta.n_mtp,
+                            if (dmeta.has_markov) "merged" else "stock",
+                            @as(f64, @floatFromInt(loaded_bytes)) / (1024.0 * 1024.0),
+                        });
+                    } else |err| {
+                        log.warn("[dsv41] loop: failed loading folded_dspark.safetensors ({s}); keeping stock DSpark\n", .{@errorName(err)});
+                    }
+                },
+            }
+        }
     }
 
     const early_exit_res = loop_mod.resolveEarlyExitCosDetailed(spec, loop_mod.rawEarlyExitCosEnv());

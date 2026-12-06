@@ -659,10 +659,11 @@ pub fn computeBaseTrunkSha256(
             var nb: [48]u8 = undefined;
             const name = std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
             if (!seen.contains(name)) {
+                try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, name);
                 errdefer gpa.free(owned);
                 try shards.append(gpa, owned);
-                try seen.put(owned, {});
+                seen.putAssumeCapacity(owned, {});
             }
         }
     } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
@@ -706,10 +707,11 @@ pub fn computeBaseTrunkSha256(
             if (e.kind != .file) continue;
             if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
             if (!seen.contains(e.name)) {
+                try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, e.name);
                 errdefer gpa.free(owned);
                 try shards.append(gpa, owned);
-                try seen.put(owned, {});
+                seen.putAssumeCapacity(owned, {});
             }
         }
     }
@@ -1279,10 +1281,11 @@ pub fn computeBaseDsparkSha256(
             var nb: [48]u8 = undefined;
             const name = std.fmt.bufPrint(&nb, "model-mtp-trunk-{d}.safetensors", .{si}) catch return error.BaseDsparkMissing;
             if (!seen.contains(name)) {
+                try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, name);
                 errdefer gpa.free(owned);
                 try shards.append(gpa, owned);
-                try seen.put(owned, {});
+                seen.putAssumeCapacity(owned, {});
             }
         }
     } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
@@ -1304,10 +1307,11 @@ pub fn computeBaseDsparkSha256(
             }
             const fname = found_file orelse return error.BaseDsparkMissing;
             if (!seen.contains(fname)) {
+                try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, fname);
                 errdefer gpa.free(owned);
                 try shards.append(gpa, owned);
-                try seen.put(owned, {});
+                seen.putAssumeCapacity(owned, {});
             }
         }
         // Per-stage 8 trunk linears
@@ -1338,10 +1342,11 @@ pub fn computeBaseDsparkSha256(
             if (e.kind != .file) continue;
             if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
             if (!seen.contains(e.name)) {
+                try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, e.name);
                 errdefer gpa.free(owned);
                 try shards.append(gpa, owned);
-                try seen.put(owned, {});
+                seen.putAssumeCapacity(owned, {});
             }
         }
     }
@@ -1507,6 +1512,8 @@ pub fn verifyFoldedDspark(
     if (!std.mem.eql(u8, fmt_s, folded_dspark_format)) return .{ .mismatch = "folded_dspark.safetensors format version mismatch" };
     const codec_s = parseMetaStr(md, "codec") orelse return .{ .mismatch = "folded_dspark.safetensors missing codec" };
     if (!std.mem.eql(u8, codec_s, folded_codec)) return .{ .mismatch = "folded_dspark.safetensors codec is not spec1-w15" };
+    const quant_s = parseMetaStr(md, "quantizer") orelse return .{ .mismatch = "folded_dspark.safetensors missing quantizer" };
+    if (!std.mem.eql(u8, quant_s, folded_quantizer)) return .{ .mismatch = "folded_dspark.safetensors quantizer is not ldlq" };
 
     const rate_n = parseMetaU32(md, "rate_n") orelse return .{ .mismatch = "folded_dspark.safetensors invalid rate_n" };
     if (!validStqRateN(rate_n)) return .{ .mismatch = "folded_dspark.safetensors unsupported rate_n" };
@@ -2586,6 +2593,7 @@ test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metada
             alloc: std.mem.Allocator,
             fmt: []const u8,
             codec: []const u8,
+            quantizer: []const u8,
             bsha: [32]u8,
             rate_n: u32,
             n_mtp: u32,
@@ -2599,8 +2607,8 @@ test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metada
             defer hdr.deinit(alloc);
             try hdr.print(
                 alloc,
-                "{{\"__metadata__\":{{\"format\":\"{s}\",\"codec\":\"{s}\",\"quantizer\":\"ldlq\",\"rate_n\":\"{d}\",\"n_mtp\":\"{d}\",\"base_dspark_sha256\":\"{s}\",\"adapter_sha256\":\"{s}\",\"has_markov\":\"{s}\",\"lora_scale\":\"2.0\",\"used_grams\":\"true\"}}",
-                .{ fmt, codec, rate_n, n_mtp, &b_hex, ad_hex, if (has_markov) "true" else "false" },
+                "{{\"__metadata__\":{{\"format\":\"{s}\",\"codec\":\"{s}\",\"quantizer\":\"{s}\",\"rate_n\":\"{d}\",\"n_mtp\":\"{d}\",\"base_dspark_sha256\":\"{s}\",\"adapter_sha256\":\"{s}\",\"has_markov\":\"{s}\",\"lora_scale\":\"2.0\",\"used_grams\":\"true\"}}",
+                .{ fmt, codec, quantizer, rate_n, n_mtp, &b_hex, ad_hex, if (has_markov) "true" else "false" },
             );
             var off: usize = 0;
             // main_proj: [256, 128] -> trellis [16, 8, rate_n]
@@ -2652,7 +2660,7 @@ test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metada
     }.build;
 
     // 3. Valid without markov & valid with merged BF16 markov.
-    const good_no_mk = try buildDspark(a, folded_dspark_format, folded_codec, sha_base, 80, 2, false, false, "BF16");
+    const good_no_mk = try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, false, false, "BF16");
     defer a.free(good_no_mk);
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = good_no_mk });
     switch (verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom)) {
@@ -2668,7 +2676,7 @@ test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metada
     const pr = probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 80), pr.rate_n);
 
-    const good_mk = try buildDspark(a, folded_dspark_format, folded_codec, sha_base, 80, 2, true, true, "BF16");
+    const good_mk = try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, true, true, "BF16");
     defer a.free(good_mk);
     try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = good_mk });
     var dm_mk_digest: u64 = 0;
@@ -2707,13 +2715,14 @@ test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metada
     var bad_sha = sha_base;
     bad_sha[0] ^= 0xFF;
     const bad_cases = [_][]u8{
-        try buildDspark(a, folded_dspark_format, folded_codec, bad_sha, 80, 2, false, false, "BF16"),
-        try buildDspark(a, "sushi-dsv41-folded-dspark-v0", folded_codec, sha_base, 80, 2, false, false, "BF16"),
-        try buildDspark(a, folded_dspark_format, "pair1-w16-v1", sha_base, 80, 2, false, false, "BF16"),
-        try buildDspark(a, folded_dspark_format, folded_codec, sha_base, 13, 2, false, false, "BF16"),
-        try buildDspark(a, folded_dspark_format, folded_codec, sha_base, 80, 1, false, false, "BF16"),
-        try buildDspark(a, folded_dspark_format, folded_codec, sha_base, 80, 2, true, false, "BF16"),
-        try buildDspark(a, folded_dspark_format, folded_codec, sha_base, 80, 2, true, true, "F16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, bad_sha, 80, 2, false, false, "BF16"),
+        try buildDspark(a, "sushi-dsv41-folded-dspark-v0", folded_codec, folded_quantizer, sha_base, 80, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, "pair1-w16-v1", folded_quantizer, sha_base, 80, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, "rtn", sha_base, 80, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 13, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 1, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, true, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, true, true, "F16"),
     };
     defer for (bad_cases) |bc| a.free(bc);
     for (bad_cases) |bc| {

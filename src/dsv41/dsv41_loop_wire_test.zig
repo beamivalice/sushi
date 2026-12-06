@@ -4550,11 +4550,19 @@ test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspa
         try testing.expectEqual(@as(usize, 0), audit.pool_arrays);
         try testing.expect(audit.owned_arrays > 0);
 
-        // Pre-load `probeLoop` stamps `folded_dspark_rate_n = 80` so pre-load & post-load `scopeKey`s match identically.
+        // Pre-load `probeLoop` runs BEFORE `stream_mtp_head` is resolved in production (`model_load.zig`,
+        // `memory_bill.zig`, `model_lifecycle.zig`, `cli_serve.zig`), so verify it still probes
+        // `folded_dspark_rate_n = 80` when `stream_mtp_head == false`, then matches post-load `scopeKey`
+        // once `stream_mtp_head` is enabled, and preserves `--no-mtp` parity when `stream_mtp_head == false`.
         var pre_cfg = srv.config;
+        pre_cfg.stream_mtp_head = false;
         pre_cfg.loop = .{ .spec = .{ .enabled = true, .dir = exp_path, .depth = 3 } };
         @import("dsv41_flags.zig").probeLoop(io, &pre_cfg, dir, true);
         try testing.expectEqual(@as(u32, 80), pre_cfg.loop.folded_dspark_rate_n);
+        var no_mtp_post = pre_cfg;
+        no_mtp_post.loop.folded_dspark_rate_n = 0;
+        try testing.expectEqualSlices(u8, &dsv41_pipelines.scopeKey(&pre_cfg), &dsv41_pipelines.scopeKey(&no_mtp_post));
+        pre_cfg.stream_mtp_head = true;
         try testing.expectEqualSlices(u8, &dsv41_pipelines.scopeKey(&pre_cfg), &dsv41_pipelines.scopeKey(&srv.config));
 
         // Prefix-cache key and sealed plan envelope key isolate folded DSpark from stock DSpark.

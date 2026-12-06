@@ -148,7 +148,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
                 c.trunk_dec != null,
             ) catch break :blk 0;
             folded_rate_n = est.folded_rate_n;
-            if (eff_depth > 1 and config.drafterOn() and c.trunk_dec != null and c.dspark.block > 0 and c.n_mtp > 0 and (config.tp.size orelse 1) <= 1) {
+            if (eff_depth > 1 and c.trunk_dec != null and c.dspark.block > 0 and c.n_mtp > 0 and (config.tp.size orelse 1) <= 1) {
                 if (dsv41_loop.probeFoldedDspark(gpa, io, dir, model_dir, dsv41_loop.DsparkGeometry.of(c))) |dp| {
                     folded_dspark_rate_n = dp.rate_n;
                 }

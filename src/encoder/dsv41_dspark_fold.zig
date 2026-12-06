@@ -151,7 +151,7 @@ pub const GramReader = struct {
         const data_start: u64 = 8 + hlen;
         const data_len: u64 = fst.size - data_start;
 
-        const parsed = std.json.parseFromSlice(std.json.Value, a, hdr, .{}) catch return error.FoldGramMalformed;
+        const parsed = std.json.parseFromSlice(std.json.Value, a, hdr, .{ .duplicate_field_behavior = .@"error" }) catch return error.FoldGramMalformed;
         defer parsed.deinit();
         if (parsed.value != .object) return error.FoldGramMalformed;
 
@@ -302,7 +302,7 @@ const PackDsparkReader = struct {
         defer dir.close(io);
         if (dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20))) |idx_raw| {
             defer a.free(idx_raw);
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, idx_raw, .{});
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, idx_raw, .{ .duplicate_field_behavior = .@"error" });
             defer parsed.deinit();
             if (parsed.value == .object) {
                 if (parsed.value.object.get("weight_map")) |wm_v| if (wm_v == .object) {
@@ -395,8 +395,16 @@ const PackDsparkReader = struct {
 
     fn decodeLinear(self: *PackDsparkReader, stage: usize, base: []const u8, in: usize, out: usize, dst: []f32) !void {
         const b = try self.resolveBank(stage, base);
+        if (!std.mem.eql(u8, b.tv.dtype, "U16") or !std.mem.eql(u8, b.uv.dtype, "F16") or !std.mem.eql(u8, b.vv.dtype, "F16"))
+            return error.BaseDsparkShapeMismatch;
         if (b.tv.shape.len != 3 or b.tv.shape[0] != in / 16 or b.tv.shape[1] != out / 16) return error.BaseDsparkShapeMismatch;
-        const n: u32 = @intCast(b.tv.shape[2]);
+        if (b.uv.shape.len != 1 or b.uv.shape[0] != in or b.vv.shape.len != 1 or b.vv.shape[0] != out)
+            return error.BaseDsparkShapeMismatch;
+        const n: u32 = std.math.cast(u32, b.tv.shape[2]) orelse return error.BaseDsparkShapeMismatch;
+        const tile_words = std.math.mul(usize, (in / 16) * (out / 16), @as(usize, n)) catch return error.BaseDsparkShapeMismatch;
+        const tw_bytes = std.math.mul(usize, tile_words, 2) catch return error.BaseDsparkShapeMismatch;
+        if (b.tv.bytes.len != tw_bytes or b.uv.bytes.len != in * 2 or b.vv.bytes.len != out * 2)
+            return error.BaseDsparkShapeMismatch;
         const words = try copyU16Slice(self.a, b.tv.bytes);
         defer self.a.free(words);
         const suh = try copyU16Slice(self.a, b.uv.bytes);
@@ -410,11 +418,16 @@ const PackDsparkReader = struct {
         var bb: [64]u8 = undefined;
         const base = try std.fmt.bufPrint(&bb, "mtp.{d}.attn.wo_a", .{stage});
         const b = try self.resolveBank(stage, base);
+        if (!std.mem.eql(u8, b.tv.dtype, "U16") or !std.mem.eql(u8, b.uv.dtype, "F16") or !std.mem.eql(u8, b.vv.dtype, "F16"))
+            return error.BaseDsparkShapeMismatch;
         if (b.tv.shape.len != 4 or b.tv.shape[0] != groups or b.tv.shape[1] != gin / 16 or b.tv.shape[2] != o_lora / 16)
             return error.BaseDsparkShapeMismatch;
-        const n: u32 = @intCast(b.tv.shape[3]);
-        const tile_words = (gin / 16) * (o_lora / 16) * @as(usize, n);
-        const tw_bytes = tile_words * 2;
+        if (b.uv.shape.len != 2 or b.uv.shape[0] != groups or b.uv.shape[1] != gin or
+            b.vv.shape.len != 2 or b.vv.shape[0] != groups or b.vv.shape[1] != o_lora)
+            return error.BaseDsparkShapeMismatch;
+        const n: u32 = std.math.cast(u32, b.tv.shape[3]) orelse return error.BaseDsparkShapeMismatch;
+        const tile_words = std.math.mul(usize, (gin / 16) * (o_lora / 16), @as(usize, n)) catch return error.BaseDsparkShapeMismatch;
+        const tw_bytes = std.math.mul(usize, tile_words, 2) catch return error.BaseDsparkShapeMismatch;
         const u_bytes = gin * 2;
         const v_bytes = o_lora * 2;
         if (b.tv.bytes.len != groups * tw_bytes or b.uv.bytes.len != groups * u_bytes or b.vv.bytes.len != groups * v_bytes)
@@ -428,6 +441,16 @@ const PackDsparkReader = struct {
         try api.linear.decodeDense(self.a, words, suh, svh, gin, o_lora, n, self.trunk_dec, dst);
     }
 };
+
+/// Validates that every little-endian BF16 element in `bytes` is finite (exponent bits != 0xFF).
+pub fn checkBf16Finite(bytes: []const u8) !void {
+    if (bytes.len % 2 != 0) return error.DsparkMarkovShape;
+    var i: usize = 0;
+    while (i < bytes.len) : (i += 2) {
+        const bits = std.mem.readInt(u16, bytes[i..][0..2], .little);
+        if ((bits & 0x7F80) == 0x7F80) return error.DsparkMarkovNonFinite;
+    }
+}
 
 /// Parses and validates `dspark_lora.safetensors` metadata (`format="sushi-dsv41-dspark-lora-v1"`, finite positive `scale`).
 pub fn parseAdapterScale(meta: *const std.StringHashMap([]const u8)) !f32 {
@@ -570,6 +593,11 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
                     e_t.shape[0] != dcfg.vocab or e_t.shape[1] != dcfg.dspark.rank or
                     h_t.shape[0] != dcfg.vocab or h_t.shape[1] != dcfg.dspark.rank)
                     return error.DsparkMarkovShape;
+                const want_elems = std.math.mul(usize, dcfg.vocab, dcfg.dspark.rank) catch return error.DsparkMarkovShape;
+                const want_bytes = std.math.mul(usize, want_elems, 2) catch return error.DsparkMarkovShape;
+                if (e_t.bytes.len != want_bytes or h_t.bytes.len != want_bytes) return error.DsparkMarkovShape;
+                try checkBf16Finite(e_t.bytes);
+                try checkBf16Finite(h_t.bytes);
                 markov_embed_view = e_t;
                 markov_head_view = h_t;
             }
@@ -790,7 +818,10 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         say(sink, "  folded mtp stage {d}/{d}", .{ si + 1, n_mtp });
     }
 
-    // 7. Copy optional merged BF16 Markov head weights.
+    // 7. Reject silent no-op folds where no LoRA pair matched and no Markov head was supplied.
+    if (lora_pairs_applied == 0 and !has_markov) return error.DsparkAdapterEmpty;
+
+    // 8. Copy optional merged BF16 Markov head weights.
     if (has_markov) {
         const last = n_mtp - 1;
         var eb: [96]u8 = undefined;
@@ -963,4 +994,13 @@ test "dspark fold: parseAdapterScale and applyLoraIfPresent validate metadata, s
     try testing.expectError(error.DsparkAdapterMalformed, applyLoraIfPresent(a, &sf, "mtp.0.half", &w, 1, 2, sc));
     try testing.expectError(error.DsparkAdapterShape, applyLoraIfPresent(a, &sf, "mtp.0.main_proj", &w, 2, 2, sc));
     try testing.expectError(error.DsparkAdapterNonFinite, applyLoraIfPresent(a, &sf, "mtp.0.nan", &w, 3, 2, sc));
+
+    // BF16 finiteness guard for merged Markov head tensors.
+    const ok_bf16 = [_]u16{ 0x0000, 0x3F80, 0xBF80, 0x7F7F }; // 0, 1, -1, max finite
+    const inf_bf16 = [_]u16{ 0x3F80, 0x7F80 }; // +Inf
+    const nan_bf16 = [_]u16{ 0x3F80, 0x7FC0 }; // qNaN
+    try checkBf16Finite(std.mem.sliceAsBytes(&ok_bf16));
+    try testing.expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&inf_bf16)));
+    try testing.expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&nan_bf16)));
+    try testing.expectError(error.DsparkMarkovShape, checkBf16Finite(&[_]u8{ 0x00, 0x3F, 0x80 }));
 }
