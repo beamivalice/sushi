@@ -138,13 +138,16 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
 const max_rows: usize = group_policy.max_rows;
 
 const cost_policy: group_policy.CostPolicy = .{
-    .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+    // Post-#543/#544 resident DSv4.1 stays on decode kernels through 32 joined rows (cliff_rows = 0);
+    // streamed DSv4.1 with roomy partial caches (> 16 rows) still crosses DECODE_ROWS_MAX cliffs, so keep
+    // cliff_rows = DECODE_ROWS_MAX on `.streamed`. `base_ms = 24.0, row_ms = 2.0` matches resident Stock 40L
+    // without cold-start over-pruning while `GroupCost.plainAt` extrapolates from any measured `plain_ms[k]`.
+    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
     .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
-    .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX,
 };
 
 /// Total draft-token budget across `n_drafting` drafting slots inside a `cap`-row joined forward over `n` active
@@ -179,9 +182,16 @@ fn clampGroupPrior(p: f32) f64 {
     return if (!std.math.isFinite(p)) 0.75 else std.math.clamp(@as(f64, p), 0.05, 0.98);
 }
 
+/// Minimum acceptance prior for a slot to participate in the fair-share draft-depth pass (`cap / n_drafting`)
+/// before surplus drafts spill greedily to the highest-prior slots. Includes cold-start turns (`0.75`) and
+/// high-acceptance streams after a single miss while letting genuinely weak (`< 0.70`) slots cede budget.
+const fair_draft_min_prior: f64 = 0.70;
+
 /// Confidence-weighted greedy draft width allocator across `n_drafting` slots (`sum(out_widths) <= cap`):
-/// reserves at least `min_d[i]` (>= 1, clamped so remaining slots keep >= 1) per slot, then iteratively assigns +1
-/// draft token to the slot maximizing marginal survival probability `prior^width`, breaking ties with `rr_offset`.
+/// reserves at least `min_d[i]` (>= 1, clamped so remaining slots keep >= 1) per slot, fills healthy slots
+/// (`prior >= fair_draft_min_prior`) up to the fair share `cap / n_drafting` (when `>= 2`) so noisy EMA
+/// priors cannot hoard 5 drafts and starve peers to 1 draft / extra Markov steps, then spills any remaining
+/// budget greedily by marginal survival probability `prior^width`, breaking ties with `rr_offset`.
 fn allocateDraftWidths(
     n_drafting: usize,
     cap: usize,
@@ -201,6 +211,7 @@ fn allocateDraftWidths(
     };
     var used: usize = 0;
     var surv: [max_rows]f64 = @splat(0.0);
+    var clamped: [max_rows]f64 = @splat(0.0);
     for (0..n_drafting) |i| {
         const rem_slots = n_drafting - 1 - i;
         const cap_here = @max(@as(usize, 1), cap -| used -| rem_slots);
@@ -208,7 +219,29 @@ fn allocateDraftWidths(
         out_widths[i] = @intCast(lo);
         used += lo;
         const p = clampGroupPrior(priors[i]);
+        clamped[i] = p;
         surv[i] = std.math.pow(f64, p, @floatFromInt(lo));
+    }
+    const fair_d = cap / n_drafting;
+    if (fair_d >= 2) {
+        while (used < cap) {
+            var best_i: ?usize = null;
+            var best_surv: f64 = -1.0;
+            for (0..n_drafting) |k| {
+                const idx = (rr_offset + k) % n_drafting;
+                if (clamped[idx] < fair_draft_min_prior) continue;
+                const lim = @min(max_d[idx], fair_d);
+                if (out_widths[idx] >= lim) continue;
+                if (surv[idx] > best_surv) {
+                    best_surv = surv[idx];
+                    best_i = idx;
+                }
+            }
+            const bi = best_i orelse break;
+            out_widths[bi] += 1;
+            used += 1;
+            surv[bi] *= clamped[bi];
+        }
     }
     while (used < cap) {
         var best_i: ?usize = null;
@@ -224,7 +257,7 @@ fn allocateDraftWidths(
         const bi = best_i orelse break;
         out_widths[bi] += 1;
         used += 1;
-        surv[bi] *= clampGroupPrior(priors[bi]);
+        surv[bi] *= clamped[bi];
     }
 }
 
@@ -1627,16 +1660,19 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     st_resident.group_sched.ensure(cost_policy, true);
     st_streamed.group_sched.ensure(cost_policy, false);
 
-    try std.testing.expectApproxEqAbs(@as(f64, 12.5), st_resident.group_sched.cost.base_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 3.8), st_resident.group_sched.cost.row_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 4.0), st_resident.group_sched.cost.draft_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 24.0), st_resident.group_sched.cost.base_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), st_resident.group_sched.cost.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.5), st_resident.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 35.0), st_streamed.group_sched.cost.base_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 14.0), st_streamed.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
     try std.testing.expect(cost_policy.require_measured_plain);
     try std.testing.expect(cost_policy.guard_sparse_verify);
-    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), cost_policy.cliff_rows);
+    try std.testing.expectEqual(@as(usize, 0), cost_policy.resident.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), cost_policy.streamed.cliff_rows);
+    try std.testing.expectEqual(@as(usize, 0), st_resident.group_sched.cost.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), st_streamed.group_sched.cost.cliff_rows);
     try std.testing.expectEqual(group_policy.RowAlpha{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } }, cost_policy.row_alpha);
     try std.testing.expect(GroupTraits.deferred_tick_obs);
     try std.testing.expectEqual(@as(u32, 1), st_resident.group_sched.gates[0].reprobe_scale);
@@ -2095,4 +2131,108 @@ test "dsv41 shared gs.calib learns from raw confidence logits via observeGroupCa
     try testing.expect(gs_part.calib.probability(p0) > before0);
     try testing.expect(gs_part.calib.probability(p1) < before1);
     try testing.expectEqual(before2, gs_part.calib.probability(p2));
+}
+
+test "dsv41 8x post-cliff policy: n=6..8 at 92-96% sustains full 32-row d>=3 allocation with 0 plain_cap while pruning <40% slots" {
+    const testing = std.testing;
+    const sched_policy = @import("../sched_policy.zig");
+
+    // 1. 1x single-stream bypasses grouped policy completely (rows_company_min == 2).
+    try testing.expectEqual(@as(usize, 2), rows_company_min);
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var solo = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    try testing.expect(!sched.rowsInCompany(&solo, &.{&solo}, &.{}));
+    try testing.expectEqual(sched_policy.TickBucket.serial, sched_policy.bucketOf(.spec_active, .none, .{}));
+
+    // 2. Fair draft-width allocation at n=6, 7, 8 inside cap=32 (draft_cap = 26, 25, 24) with realistic noisy
+    //    92-96% + cold-start 0.75 priors: no lucky 0.98 slot hoards width=5 while starving peers to width=1.
+    const noisy_priors8 = [8]f32{ 0.98, 0.96, 0.95, 0.94, 0.90, 0.86, 0.82, 0.75 };
+    const min_d8: [8]usize = @splat(1);
+    const max_d8: [8]usize = @splat(5);
+    {
+        var dw8: [8]u32 = undefined;
+        allocateDraftWidths(8, groupDraftCap(32, 8, 8), &min_d8, &max_d8, &noisy_priors8, 0, &dw8);
+        try testing.expectEqual([8]u32{ 3, 3, 3, 3, 3, 3, 3, 3 }, dw8);
+    }
+    {
+        var dw7: [7]u32 = undefined;
+        allocateDraftWidths(7, groupDraftCap(32, 7, 7), min_d8[0..7], max_d8[0..7], noisy_priors8[0..7], 0, &dw7);
+        // Pass 1 gives all 7 healthy slots fair_d=3; Pass 2 spills 4 remaining drafts by p^w (0.98^4=0.922 > 0.94^3=0.831).
+        try testing.expectEqual([7]u32{ 5, 4, 4, 3, 3, 3, 3 }, dw7);
+    }
+    {
+        var dw6: [6]u32 = undefined;
+        allocateDraftWidths(6, groupDraftCap(32, 6, 6), min_d8[0..6], max_d8[0..6], noisy_priors8[0..6], 0, &dw6);
+        try testing.expectEqual([6]u32{ 5, 5, 4, 4, 4, 4 }, dw6);
+    }
+
+    // Genuinely weak (<40%) priors at n=8, draft_cap=24 still cede budget to high-prior peers (rows=6).
+    {
+        const mixed_priors = [8]f32{ 0.95, 0.95, 0.95, 0.95, 0.35, 0.35, 0.35, 0.35 };
+        var dw_mix: [8]u32 = undefined;
+        allocateDraftWidths(8, groupDraftCap(32, 8, 8), &min_d8, &max_d8, &mixed_priors, 0, &dw_mix);
+        try testing.expectEqual([8]u32{ 5, 5, 5, 5, 1, 1, 1, 1 }, dw_mix);
+    }
+
+    // 3. End-to-end Loop3 64L simulation across n=6, 7, 8 (plain_ms measured only at n=7, flat 3.45 ms/row curve):
+    //    proves 0 plain_cap, 0 plain_gain oscillation at 92-96% acceptance, and clean pruning at <40%.
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, true);
+    gs.cost.observePlain(7, 36.0 + 7.0 * 3.45);
+
+    const p94 = [_]f32{ 0.94, 0.94, 0.94, 0.94, 0.94 };
+    const p92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
+    const p35 = [_]f32{ 0.35, 0.30, 0.25, 0.20, 0.15 };
+    const probs_hi = [8][]const f32{ &p94, &p94, &p94, &p94, &p92, &p92, &p92, &p92 };
+    const ns = [_]usize{ 8, 7, 6, 8, 7, 8 };
+
+    for (0..60) |tick| {
+        const n = ns[tick % ns.len];
+        var dw: [8]u32 = @splat(0);
+        allocateDraftWidths(n, groupDraftCap(32, n, n), min_d8[0..n], max_d8[0..n], noisy_priors8[0..n], tick % n, dw[0..n]);
+
+        var min_r: [8]usize = @splat(1);
+        var max_r: [8]usize = @splat(1);
+        var p_slices: [8][]const f32 = @splat(&.{});
+        for (0..n) |i| {
+            max_r[i] = 1 + dw[i];
+            p_slices[i] = probs_hi[i][0..dw[i]];
+        }
+
+        var desired: [8]usize = @splat(1);
+        var final_r: [8]usize = @splat(1);
+        var census: group_policy.AllocCensus = .{};
+        group_policy.allocateGroupWidthsWithCensus(n, 32, gs.cost.plainAt(n), gs.cost.row_ms, min_r[0..n], max_r[0..n], p_slices[0..n], desired[0..n], &census);
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, n, 32, min_r[0..n], max_r[0..n], p_slices[0..n], final_r[0..n]);
+
+        // With cliff_rows == 0, piecewise matches desired identically (0 plain_cap overrides).
+        try testing.expectEqualSlices(usize, desired[0..n], final_r[0..n]);
+        var total_rows: usize = 0;
+        for (0..n) |i| {
+            try testing.expect(!census.cap_blocked_first_draft[i]);
+            try testing.expect(final_r[i] >= 4); // sustained d>=3 across n=6,7,8 with 0 plain_gain
+            total_rows += final_r[i];
+        }
+        try testing.expectEqual(@as(usize, 32), total_rows);
+
+        const sim_verify_ms = 36.0 + @as(f64, @floatFromInt(total_rows)) * 3.45;
+        gs.cost.observeVerify(n, total_rows, sim_verify_ms, 0.5, 4.9);
+    }
+    try testing.expectApproxEqAbs(@as(f64, 3.45), gs.cost.row_ms, 0.35);
+
+    // Genuinely low-acceptance (<40%) slots under the converged Loop3 cost model are pruned cleanly to 1 row.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs_mixed = [8][]const f32{ &p94, &p94, &p94, &p94, &p35, &p35, &p35, &p35 };
+        var out_mix: [8]usize = undefined;
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs_mixed, &out_mix);
+        try testing.expectEqual([8]usize{ 6, 6, 6, 6, 1, 1, 1, 1 }, out_mix);
+
+        const probs_all_low: [8][]const f32 = @splat(&p35);
+        var out_low: [8]usize = undefined;
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs_all_low, &out_low);
+        try testing.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out_low);
+    }
 }
