@@ -734,37 +734,47 @@ pub const GroupCost = struct {
         if (n <= max_rows and std.math.isFinite(self.plain_ms[n]) and self.plain_ms[n] > 0) {
             return self.plain_ms[n];
         }
-        // When concurrency `n` has not yet run a full-batch plain tick, anchor on the nearest
-        // measured `plain_ms[k]` shifted linearly by `(n - k) * row_ms` so deeper trunks (e.g.
-        // Loop3) or fluctuating concurrencies never fall back to a stale cold `base_ms` prior
-        // and over-prune into `plain_gain`. Preserves monotonicity even when `plain_ms[k] < base_ms`.
+        // When concurrency `n` has not yet run a full-batch plain tick, anchor between the nearest measured
+        // `plain_ms[k]` below and above it: interpolate when both exist, extrapolate upward from `lo_k` by
+        // `row_ms`, and keep the proportional floor for a downward extrapolation from `hi_k`. Interpolating
+        // keeps `plainAt` monotone across the anchor switch on flat or sub-linear curves, where a single
+        // nearest anchor plus `row_ms` could price a wider batch below a narrower one.
         if (n > 0 and n <= max_rows and std.math.isFinite(self.row_ms) and self.row_ms >= 0) {
-            var best_k: ?usize = null;
-            var best_dist: usize = max_rows + 1;
+            var lo_k: ?usize = null;
+            var hi_k: ?usize = null;
             for (1..max_rows + 1) |k| {
                 const pk = self.plain_ms[k];
                 if (!std.math.isFinite(pk) or pk <= 0) continue;
-                const dist = if (k > n) k - n else n - k;
-                if (dist < best_dist) {
-                    best_dist = dist;
-                    best_k = k;
+                if (k < n) {
+                    if (lo_k == null or k > lo_k.?) lo_k = k;
+                } else if (k > n) {
+                    if (hi_k == null or k < hi_k.?) hi_k = k;
                 }
             }
-            if (best_k) |k| {
-                const pk = self.plain_ms[k];
-                const delta: f64 = @as(f64, @floatFromInt(n)) - @as(f64, @floatFromInt(k));
-                const est = pk + delta * self.row_ms;
-                if (n >= k) {
+            if (lo_k) |lk| {
+                const p_lo = self.plain_ms[lk];
+                if (hi_k) |hk| {
+                    const p_hi = self.plain_ms[hk];
+                    const frac = (@as(f64, @floatFromInt(n)) - @as(f64, @floatFromInt(lk))) /
+                        (@as(f64, @floatFromInt(hk)) - @as(f64, @floatFromInt(lk)));
+                    const est = p_lo + (p_hi - p_lo) * frac;
                     if (std.math.isFinite(est) and est > 0) return est;
                 } else {
-                    const proportional = pk * (@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(k)));
-                    const floor_ms = if (std.math.isFinite(self.base_ms) and self.base_ms > 0)
-                        @min(self.base_ms, proportional)
-                    else
-                        proportional;
-                    const clamped = if (std.math.isFinite(est)) @max(floor_ms, est) else floor_ms;
-                    if (std.math.isFinite(clamped) and clamped > 0) return clamped;
+                    const delta: f64 = @as(f64, @floatFromInt(n)) - @as(f64, @floatFromInt(lk));
+                    const est = p_lo + delta * self.row_ms;
+                    if (std.math.isFinite(est) and est > 0) return est;
                 }
+            } else if (hi_k) |hk| {
+                const pk = self.plain_ms[hk];
+                const delta: f64 = @as(f64, @floatFromInt(n)) - @as(f64, @floatFromInt(hk));
+                const est = pk + delta * self.row_ms;
+                const proportional = pk * (@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(hk)));
+                const floor_ms = if (std.math.isFinite(self.base_ms) and self.base_ms > 0)
+                    @min(self.base_ms, proportional)
+                else
+                    proportional;
+                const clamped = if (std.math.isFinite(est)) @max(floor_ms, est) else floor_ms;
+                if (std.math.isFinite(clamped) and clamped > 0) return clamped;
             }
         }
         return self.base_ms + self.row_ms * @as(f64, @floatFromInt(n));
@@ -2259,6 +2269,34 @@ test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and
         allocateGroupWidthsPiecewise(&const_m, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
         try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
     }
+}
+
+test "group spec policy: GroupCost.plainAt interpolates between measured anchors and stays monotone on a flat curve" {
+    const t = std.testing;
+    var cost = GroupCost.forLoad(fast_test_policy, true);
+    cost.observePlain(4, 55.0);
+    cost.observePlain(8, 60.0);
+    cost.row_ms = 5.0;
+
+    // Both anchors exist for 5..7: interpolate instead of extrapolating from the nearest one, which priced
+    // plainAt(6) = 65 above plainAt(7) = 55 on this flat curve.
+    try t.expectApproxEqAbs(@as(f64, 56.25), cost.plainAt(5), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 57.5), cost.plainAt(6), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 58.75), cost.plainAt(7), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 60.0), cost.plainAt(8), 1e-9);
+
+    // Only the upper anchor exists below 4: keep the downward extrapolation with its proportional floor.
+    try t.expectApproxEqAbs(@as(f64, 50.0), cost.plainAt(3), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 45.0), cost.plainAt(2), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 40.0), cost.plainAt(1), 1e-9);
+
+    var prev = cost.plainAt(1);
+    for (2..9) |n| {
+        const now = cost.plainAt(n);
+        try t.expect(now >= prev);
+        prev = now;
+    }
+    try t.expect(cost.plainAt(7) <= cost.plainAt(8));
 }
 
 test "group spec policy: CostPolicy.default streamed row_ms avoids cold-start c=4 plain_gain lockout" {
