@@ -720,13 +720,16 @@ pub const Manager = struct {
         }
         errdefer if (!for_host) self.giveScratch(ar, at, place_len, gap_mark);
         try ar.live.ensureUnusedCapacity(gpa, 1);
-        const store = ar.spare.pop() orelse (gpa.create(Store) catch return error.OutOfMemory);
+        const popped = ar.spare.pop();
+        const prev_bind_seq: u64 = if (popped) |s| s.bind_seq else 0;
+        const store = popped orelse (gpa.create(Store) catch return error.OutOfMemory);
         errdefer ar.spare.append(gpa, store) catch gpa.destroy(store);
         store.* = .{
             .buffer = ar.buffer,
             .at = at,
             .ptr = ar.base + at,
             .len = len,
+            .bind_seq = prev_bind_seq,
             .origin = .{ .arena = .{ .owner = ar.asHandle(), .at = at, .len = place_len, .host = for_host } },
             // Seed with the prior tenant's gap mark so dropping an undispatched store never regresses the gap's
             // ordering edge (or RDMA mark) back to 0.
@@ -795,7 +798,9 @@ pub const Manager = struct {
             }
         }
         ar.spare.append(gpa, store) catch {
-            if (store.seq > sched.done) sched.waitFor(store.seq, env) catch {};
+            if (store.seq > sched.done or store.bind_seq == sched.seq) {
+                sched.waitFor(@max(store.seq, store.bind_seq), env) catch {};
+            }
             _ = sched.writers.remove(store);
             gpa.destroy(store);
         };

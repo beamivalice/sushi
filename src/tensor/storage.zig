@@ -156,6 +156,9 @@ pub const Store = struct {
     lent: std.atomic.Value(u32) = .init(0),
     /// The last pass that binds it. The host touches the bytes only once that pass has run.
     seq: u64 = 0,
+    /// Pass sequence watermark tracking membership in `Scheduler.pass_binds` (preserved across
+    /// `ar.spare` store-struct reuse so recycled arena `*Store` pointers are never appended twice).
+    bind_seq: u64 = 0,
     origin: Origin,
     /// The recording that asked for it (`Recording.gen`, 0 for none) and its ask there.
     plan_gen: u32 = 0,
