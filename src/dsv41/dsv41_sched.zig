@@ -142,8 +142,11 @@ const cost_policy: group_policy.CostPolicy = .{
     // streamed DSv4.1 with roomy partial caches (> 16 rows) still crosses DECODE_ROWS_MAX cliffs, so keep
     // cliff_rows = DECODE_ROWS_MAX on `.streamed`. `base_ms = 24.0, row_ms = 2.0` matches resident Stock 40L
     // without cold-start over-pruning while `GroupCost.plainAt` extrapolates from any measured `plain_ms[k]`.
+    // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
+    // `require_measured_plain` does not lock out high-hit streamed loads at `q_min > 0.93`; slower SSD-bound
+    // loads converge upward within 2 dense verify rounds.
     .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
@@ -1664,7 +1667,7 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), st_resident.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 4.5), st_resident.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 35.0), st_streamed.group_sched.cost.base_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 14.0), st_streamed.group_sched.cost.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
     try std.testing.expect(cost_policy.require_measured_plain);
@@ -2234,5 +2237,221 @@ test "dsv41 8x post-cliff policy: n=6..8 at 92-96% sustains full 32-row d>=3 all
         var out_low: [8]usize = undefined;
         group_policy.allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs_all_low, &out_low);
         try testing.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out_low);
+    }
+}
+
+test "dsv41 streamed c=4 M5 Max 114GB workload keeps DSpark engaged under SSD jitter while slow 14ms/row <40% prunes safely" {
+    const testing = std.testing;
+    const spec_cost_gate = @import("../spec_cost_gate.zig");
+
+    const mins4: [4]usize = @splat(1);
+    const maxs4_16: [4]usize = @splat(4);
+    const maxs4_32: [4]usize = @splat(6);
+    const p93 = [_]f32{ 0.93, 0.92, 0.91, 0.90, 0.89 };
+    const p90 = [_]f32{ 0.90, 0.90, 0.89, 0.88, 0.87 };
+    const probs_hi = [4][]const f32{ &p93, &p93, &p90, &p90 };
+
+    // 1. M5 Max 114GB streamed c=4 (273/384 resident experts: plain_ms[4] ≈ 55ms, real row_ms ≈ 4ms,
+    //    draft_ms = 5ms, 90-95% acceptance, periodic SSD expert-miss jitter spikes) across both cap=16 and cap=32.
+    const plain_jitter = [_]f64{ 0.0, -5.0, 8.0, -3.0, 15.0, -4.0, 4.0, 22.0 };
+    const verify_jitter = [_]f64{ 0.0, 6.0, -4.0, 12.0, -3.0, 5.0, 45.0, -2.0, 8.0, 75.0 };
+    for ([_]struct { cap: usize, maxs: [4]usize }{
+        .{ .cap = 16, .maxs = maxs4_16 },
+        .{ .cap = 32, .maxs = maxs4_32 },
+    }) |cfg| {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+
+        var spec_rounds: usize = 0;
+        var plain_gain: usize = 0;
+        var plain_gate: usize = 0;
+        for (0..120) |tick| {
+            const p_ms = 55.0 + plain_jitter[tick % plain_jitter.len];
+            if (gs.gates[4].next() == .plain) {
+                plain_gate += 1;
+                gs.observePlain(4, p_ms, null, false);
+                continue;
+            }
+            var p_slices: [4][]const f32 = undefined;
+            for (0..4) |i| p_slices[i] = probs_hi[i][0 .. cfg.maxs[i] - 1];
+
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, cfg.cap, &mins4, &cfg.maxs, &p_slices, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (gs.maybeProbePlainGain(4, cfg.cap, &cfg.maxs, &p_slices, &final_r)) {
+                    any_verify = true;
+                } else {
+                    plain_gain += 1;
+                    gs.observePlain(4, p_ms, 5.0, false);
+                    continue;
+                }
+            }
+            gs.plain_gain_streak = 0;
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            var expected_tok: f64 = 0.0;
+            for (final_r, 0..) |w, i| {
+                total_rows += w;
+                expected_tok += 1.0;
+                var surv: f64 = 1.0;
+                for (0..w -| 1) |j| {
+                    surv *= @as(f64, p_slices[i][j]);
+                    expected_tok += surv;
+                }
+            }
+            const extra: f64 = @floatFromInt(total_rows - 4);
+            const cliff_add: f64 = if (total_rows > 16) 14.0 else 0.0;
+            const verify_ms = 55.0 + cliff_add + extra * 4.0 + verify_jitter[tick % verify_jitter.len];
+            const emitted: u32 = @intFromFloat(@round(expected_tok));
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+        }
+        try testing.expect(spec_rounds >= 105);
+        try testing.expectEqual(@as(usize, 0), plain_gain);
+        try testing.expect(plain_gate <= 6);
+        try testing.expect(gs.gates[4].mode != .plain);
+        try testing.expect(gs.cost.row_ms < 6.5);
+    }
+
+    // 2. Even if an extreme outlier stall spikes row_ms to 14.0 after plain_ms[4] is measured, downward-only
+    //    drift plus dense maybeProbePlainGain recovers full DSpark engagement without locking gates[4] to .plain.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        gs.cost.observePlain(4, 55.0);
+        gs.gates[4].serial_ms = 55.0 / 4.0;
+        gs.cost.row_ms = 14.0;
+        var p_slices: [4][]const f32 = undefined;
+        for (0..4) |i| p_slices[i] = probs_hi[i][0..3];
+
+        var full_spec_after_recovery: usize = 0;
+        for (0..40) |tick| {
+            try testing.expect(gs.gates[4].mode != .plain);
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4_16, &p_slices, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (!gs.maybeProbePlainGain(4, 16, &maxs4_16, &p_slices, &final_r)) {
+                    gs.observePlain(4, 55.0, 5.0, false);
+                    continue;
+                }
+            } else {
+                gs.plain_gain_streak = 0;
+                if (tick >= 12) full_spec_after_recovery += 1;
+            }
+            var total_rows: usize = 0;
+            for (final_r) |w| total_rows += w;
+            const extra = total_rows - 4;
+            const verify_ms = 55.0 + @as(f64, @floatFromInt(extra)) * 4.0;
+            const emitted: u32 = @intCast(4 + (extra * 9) / 10);
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+        }
+        try testing.expect(full_spec_after_recovery >= 20);
+        try testing.expect(gs.cost.row_ms < 7.5);
+    }
+
+    // 3. Truly slow SSD-bound 14 ms/row + low-acceptance (<40%) streamed load still converges upward, prunes
+    //    safely to plain_gain, and trips EpisodeGate into .plain to avoid wasting draft_ms.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        const p32 = [_]f32{ 0.32, 0.25, 0.20 };
+        const probs_lo: [4][]const f32 = @splat(&p32);
+
+        var spec_rounds: usize = 0;
+        var plain_gain: usize = 0;
+        var plain_gate: usize = 0;
+        var entered_plain_gate = false;
+        for (0..100) |_| {
+            if (gs.gates[4].next() == .plain) {
+                plain_gate += 1;
+                if (gs.gates[4].mode == .plain) entered_plain_gate = true;
+                gs.observePlain(4, 60.0, null, false);
+                continue;
+            }
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4_16, &probs_lo, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (!gs.maybeProbePlainGain(4, 16, &maxs4_16, &probs_lo, &final_r)) {
+                    plain_gain += 1;
+                    gs.observePlain(4, 60.0, 5.0, false);
+                    continue;
+                }
+            }
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            for (final_r) |w| total_rows += w;
+            const extra = total_rows - 4;
+            const verify_ms = 60.0 + @as(f64, @floatFromInt(extra)) * 14.0;
+            const emitted: u32 = @intCast(4 + extra / 3);
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+        }
+        try testing.expect(entered_plain_gate);
+        try testing.expect(plain_gain > 0);
+        try testing.expect(plain_gate > 20);
+        try testing.expect(spec_rounds < 15);
+        try testing.expectEqual(spec_cost_gate.Action.plain, gs.gates[4].next());
+    }
+
+    // 4. Slow 14 ms/row streamed load at 38% acceptance (>= plain_gain_probe_min_prob, clearing initial
+    //    row_ms = 5.0 cutoff at plain_ms = 60ms): dense verify measures 14 ms/row upward cleanly, then
+    //    prunes to plain_gain and trips EpisodeGate into .plain.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        const p38 = [_]f32{ 0.38, 0.32, 0.28 };
+        const probs_38: [4][]const f32 = @splat(&p38);
+
+        var spec_rounds: usize = 0;
+        var plain_gain: usize = 0;
+        var peak_row_ms: f64 = 0.0;
+        var entered_plain_gate = false;
+        for (0..100) |_| {
+            if (gs.gates[4].next() == .plain) {
+                if (gs.gates[4].mode == .plain) entered_plain_gate = true;
+                gs.observePlain(4, 60.0, null, false);
+                continue;
+            }
+            var final_r: [4]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4_16, &probs_38, &final_r);
+            var any_verify = false;
+            for (final_r) |w| if (w >= 2) {
+                any_verify = true;
+                break;
+            };
+            if (!any_verify) {
+                if (!gs.maybeProbePlainGain(4, 16, &maxs4_16, &probs_38, &final_r)) {
+                    plain_gain += 1;
+                    gs.observePlain(4, 60.0, 5.0, false);
+                    continue;
+                }
+            }
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            for (final_r) |w| total_rows += w;
+            const extra = total_rows - 4;
+            const verify_ms = 60.0 + @as(f64, @floatFromInt(extra)) * 14.0;
+            const emitted: u32 = @intCast(4 + (extra * 38) / 100);
+            gs.observeVerify(4, total_rows, 5.0, verify_ms, 1.5, emitted, false, false);
+            peak_row_ms = @max(peak_row_ms, gs.cost.row_ms);
+        }
+        try testing.expect(gs.cost.row_samples >= 1);
+        try testing.expect(peak_row_ms > 7.0);
+        try testing.expect(entered_plain_gate);
+        try testing.expect(plain_gain > 0);
+        try testing.expect(spec_rounds < 20);
     }
 }
