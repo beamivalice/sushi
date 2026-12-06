@@ -558,7 +558,7 @@ const GroupTraits = struct {
         );
         for (final_rows[0..n]) |w| {
             if (w >= 2) {
-                gs.plain_gain_streak = 0;
+                gs.resetPlainGain();
                 return .proceed;
             }
         }
@@ -2454,4 +2454,71 @@ test "dsv41 streamed c=4 M5 Max 114GB workload keeps DSpark engaged under SSD ji
         try testing.expect(plain_gain > 0);
         try testing.expect(spec_rounds < 20);
     }
+}
+
+test "dsv41 streamed cost_policy adapts wide_row_ms upward on flat wide curve and keeps 8x4 width" {
+    const testing = std.testing;
+    const mins8: [8]usize = @splat(1);
+    const maxs8: [8]usize = @splat(4);
+    const p90 = [_]f32{ 0.90, 0.90, 0.90 };
+    const probs8: [8][]const f32 = @splat(&p90);
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, false);
+    gs.cost.observePlain(8, 60.0);
+    for (0..50) |_| {
+        gs.observeVerify(8, 32, 5.0, 60.0 + 24.0 * 7.5, 1.0, 26, false, false);
+    }
+    try testing.expect(gs.cost.wide_row_ms > 6.5);
+    try testing.expect(gs.cost.cliff_ms < 10.0);
+
+    var gs_wide: group_policy.GroupSchedState = .{};
+    gs_wide.ensure(cost_policy, false);
+    gs_wide.cost.observePlain(8, 110.0);
+    for (0..50) |_| {
+        gs_wide.observeVerify(8, 32, 5.0, 110.0 + 24.0 * 7.5, 1.0, 26, false, false);
+    }
+    try testing.expect(gs_wide.cost.wide_row_ms > 6.5);
+    try testing.expect(gs_wide.cost.cliff_ms < 10.0);
+    var out_pw: [8]usize = undefined;
+    group_policy.allocateGroupWidthsPiecewise(&gs_wide.cost, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+    var sum: usize = 0;
+    for (out_pw) |w| sum += w;
+    try testing.expectEqual(@as(usize, 32), sum);
+}
+
+test "dsv41 streamed plain_gain ticks with prior strike/window do not trip EpisodeGate lockout before tick-8 probe" {
+    const testing = std.testing;
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    const p95 = [_]f32{ 0.95, 0.95, 0.95 };
+    const probs95: [4][]const f32 = @splat(&p95);
+
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.gates[4].serial_ms = 55.0 / 4.0;
+    gs.gates[4].strike = true;
+    gs.gates[4].window = 2;
+    gs.cost.row_ms = 14.0;
+    for (0..12) |_| {
+        try testing.expect(gs.gates[4].next() != .plain);
+        var out4: [4]usize = @splat(1);
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins4, &maxs4, &probs95, &out4);
+        var any_v = false;
+        for (out4) |w| if (w >= 2) {
+            any_v = true;
+            break;
+        };
+        if (!any_v) {
+            if (!gs.maybeProbePlainGain(4, 16, &maxs4, &probs95, &out4)) {
+                gs.observePlain(4, 55.0, 5.0, false);
+                continue;
+            }
+        }
+        var total_rows: usize = 0;
+        for (out4) |w| total_rows += w;
+        gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, 7, false, false);
+    }
+    try testing.expect(gs.cost.row_ms < 8.0);
 }

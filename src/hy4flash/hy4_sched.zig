@@ -428,7 +428,7 @@ const GroupTraits = struct {
 
     pub fn finalizeWidths(
         m: Model,
-        gs: *const group_policy.GroupSchedState,
+        gs: *group_policy.GroupSchedState,
         n: usize,
         cap: usize,
         any_forced: bool,
@@ -446,6 +446,7 @@ const GroupTraits = struct {
         return group_sched.finalizeTemplateWidths(
             gs,
             n,
+            cap,
             any_forced,
             use_narrow,
             narrow_templates[0..n_narrow_tpl],
@@ -1697,5 +1698,53 @@ test "hy4_sched: groupForward clamps draft_w before draftBatch for max depth, dr
         // slot1 was excluded from drafting and returned as a plain logit row.
         try testing.expectEqual(@as(usize, 1), out.len);
         try testing.expectEqual(@as(usize, 1), batch.len);
+    }
+}
+
+test "hy4 streamed c=4 recovers from transient row_ms spike via finalizeTemplateWidths plain_gain probe" {
+    const t = std.testing;
+    const hy4_plan = @import("hy4_plan.zig");
+    var narrow_templates: [hy4_plan.max_group_templates][max_rows]u16 = undefined;
+    const n_tpl = hy4_plan.groupWidthTemplates(4, 16, 4, &narrow_templates);
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(5);
+    const p65 = [_]f32{ 0.65, 0.65, 0.60, 0.55 };
+    const probs4: [4][]const f32 = @splat(&p65);
+    var desired_rows: [4]usize = @splat(1);
+    var perm: [4]usize = .{ 0, 1, 2, 3 };
+    var final_rows: [4]usize = @splat(1);
+
+    for ([_]bool{ false, true }) |use_narrow| {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        gs.cost.observePlain(4, 55.0);
+        gs.gates[4].serial_ms = 55.0 / 4.0;
+        gs.cost.row_ms = 14.0; // transient SSD spike above break-even
+
+        var spec_rounds: usize = 0;
+        for (0..40) |_| {
+            if (gs.gates[4].next() == .plain) {
+                gs.observePlain(4, 55.0, null, false);
+                continue;
+            }
+            desired_rows = @splat(1);
+            group_policy.allocateGroupWidthsWithCensus(4, 16, gs.cost.plainAt(4), gs.cost.row_ms, &mins4, &maxs4, &probs4, &desired_rows, null);
+            perm = .{ 0, 1, 2, 3 };
+            final_rows = desired_rows;
+            const dec = group_sched.finalizeTemplateWidths(&gs, 4, 16, false, use_narrow, narrow_templates[0..n_tpl], &mins4, &maxs4, &probs4, &desired_rows, &perm, &final_rows, null);
+            switch (dec) {
+                .plain_fallback => {
+                    gs.observePlain(4, 55.0, 5.0, false);
+                    continue;
+                },
+                .proceed => {},
+            }
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            for (final_rows) |w| total_rows += w;
+            gs.observeVerify(4, total_rows, 5.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.5, 7, false, false);
+        }
+        try t.expect(spec_rounds >= 10);
+        try t.expect(gs.cost.row_ms < 8.0);
     }
 }
