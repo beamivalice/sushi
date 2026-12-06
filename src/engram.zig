@@ -8,6 +8,7 @@ const log = @import("log.zig");
 const mlx = @import("mlx.zig");
 const expert_io = @import("expert_io.zig");
 const safetensors = @import("safetensors.zig");
+const status = @import("status.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
@@ -203,6 +204,35 @@ pub const Hash = struct {
     }
 };
 
+/// Ref-counted host buffer holding an Engram table's full `[rows, sdim]` e8m0 scales in RAM so
+/// quarantined/detached prefetch workers can safely outlive `Table.close()` without UAF.
+pub const ScaleBuf = struct {
+    gpa: std.mem.Allocator,
+    refs: std.atomic.Value(u32) = .init(1),
+    data: []u8,
+
+    pub fn create(gpa: std.mem.Allocator, len: usize) !*ScaleBuf {
+        const self = try gpa.create(ScaleBuf);
+        errdefer gpa.destroy(self);
+        const data = try gpa.alloc(u8, len);
+        self.* = .{ .gpa = gpa, .data = data };
+        return self;
+    }
+
+    pub fn retain(self: *ScaleBuf) void {
+        const prev = self.refs.fetchAdd(1, .monotonic);
+        std.debug.assert(prev > 0);
+    }
+
+    pub fn release(self: *ScaleBuf) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            const gpa = self.gpa;
+            gpa.free(self.data);
+            gpa.destroy(self);
+        }
+    }
+};
+
 /// One module's table, read per lookup from the shard that holds it: e4m3 code bytes `[rows, head_dim]`
 /// and one e8m0 scale byte per 32 columns `[rows, head_dim / 32]`.
 pub const Table = struct {
@@ -215,6 +245,8 @@ pub const Table = struct {
     sdim: u32,
     /// Bytes a row of `w`: `head_dim` FP8 codes, or twice that as BF16.
     w_row: u32,
+    /// Optional RAM-resident `[rows, sdim]` e8m0 scale table; null reads scales from `fd` at `s_off`.
+    scales_buf: ?*ScaleBuf = null,
     /// Hot rows held in RAM; null reads every row from the shard.
     cache: ?*RowCache = null,
     /// Persistent worker pool for multi-part reads; null spawns threads per read.
@@ -224,7 +256,46 @@ pub const Table = struct {
     /// A counter of the `F_RDADVISE` calls, for a test to point at its own cell.
     advised: ?*std.atomic.Value(u64) = null,
 
+    pub fn hasResidentScales(self: *const Table) bool {
+        return self.scales_buf != null;
+    }
+
+    pub fn residentScaleBytes(self: *const Table) u64 {
+        return if (self.scales_buf) |sb| sb.data.len else 0;
+    }
+
+    /// Reads the entire `[rows, sdim]` e8m0 scale tensor sequentially into RAM once at load time,
+    /// eliminating per-miss scale `pread` and `F_RDADVISE` syscalls at inference.
+    pub fn loadResidentScales(self: *Table, gpa: std.mem.Allocator) !void {
+        if (self.sdim == 0 or self.rows == 0 or self.scales_buf != null) return;
+        const total_u64 = std.math.mul(u64, self.rows, self.sdim) catch return error.OutOfMemory;
+        const total = std.math.cast(usize, total_u64) orelse return error.OutOfMemory;
+        const sb = try ScaleBuf.create(gpa, total);
+        errdefer sb.release();
+
+        // Temporarily enable sequential read-ahead on Darwin for full NVMe bandwidth, then restore off.
+        if (comptime builtin.os.tag.isDarwin()) {
+            _ = std.c.fcntl(self.fd, std.c.F.RDAHEAD, @as(c_int, 1));
+        }
+        defer if (comptime builtin.os.tag.isDarwin()) {
+            _ = std.c.fcntl(self.fd, std.c.F.RDAHEAD, @as(c_int, 0));
+        };
+
+        const chunk_max: usize = 16 << 20;
+        var off: usize = 0;
+        while (off < total) {
+            const n = @min(chunk_max, total - off);
+            try expert_io.readExact(self.fd, sb.data[off..][0..n], self.s_off + @as(u64, off));
+            off += n;
+        }
+        self.scales_buf = sb;
+    }
+
     pub fn close(self: *Table) void {
+        if (self.scales_buf) |sb| {
+            sb.release();
+            self.scales_buf = null;
+        }
         _ = std.c.close(self.fd);
     }
 
@@ -417,6 +488,7 @@ pub const Table = struct {
             s_off: u64,
             sdim: u32,
             w_row: u32,
+            scales_buf: ?*ScaleBuf,
             cache: ?*RowCache,
             pool: ?*ReadPool,
             rows_read: ?*std.atomic.Value(u64),
@@ -426,6 +498,8 @@ pub const Table = struct {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
             defer if (ctx.table_mu) |mu| mu.unlock(io);
             if (ctx.stop) |s| if (s.load(.acquire)) return error.EngramRead;
+            const sb = self.scales_buf;
+            if (sb) |b| b.retain();
             break :blk .{
                 .fd = self.fd,
                 .rows = self.rows,
@@ -433,12 +507,14 @@ pub const Table = struct {
                 .s_off = self.s_off,
                 .sdim = self.sdim,
                 .w_row = self.w_row,
+                .scales_buf = sb,
                 .cache = self.cache,
                 .pool = if (ctx.core != null or ctx.table_mu != null) null else self.pool,
                 .rows_read = self.rows_read,
                 .advised = if (ctx.table_mu != null) null else self.advised,
             };
         };
+        defer if (snap.scales_buf) |sb| sb.release();
 
         const n = ids.len;
         const w = try gpa.alignedAlloc(u8, .@"4", n * snap.w_row);
@@ -453,7 +529,17 @@ pub const Table = struct {
         const repeats = firstOccurrences(gpa, ids, first) catch 0;
         const cache = snap.cache orelse {
             if (repeats == 0) {
-                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.pool, snap.rows_read, snap.advised, ctx, ids, null, w, sc);
+                if (n <= 1) {
+                    try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, null, w, sc);
+                    return .{ .w = w, .s = sc };
+                }
+                var stack_only: [16 * MAX_COLS]u32 = undefined;
+                const heap_only = if (n > stack_only.len) try gpa.alloc(u32, n) else null;
+                defer if (heap_only) |h| gpa.free(h);
+                const only = heap_only orelse stack_only[0..n];
+                for (only, 0..) |*dst, i| dst.* = @intCast(i);
+                sortPositionsByRowId(ids, only);
+                try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, only, w, sc);
                 return .{ .w = w, .s = sc };
             }
             var stack_only: [16 * MAX_COLS]u32 = undefined;
@@ -465,7 +551,8 @@ pub const Table = struct {
                 only[k] = @intCast(i);
                 k += 1;
             };
-            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.pool, snap.rows_read, snap.advised, ctx, ids, only, w, sc);
+            sortPositionsByRowId(ids, only);
+            try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, only, w, sc);
             copyRepeatsScalars(snap.w_row, snap.sdim, first, w, sc);
             return .{ .w = w, .s = sc };
         };
@@ -488,7 +575,8 @@ pub const Table = struct {
             };
             k = kept;
         }
-        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.pool, snap.rows_read, snap.advised, ctx, ids, missed[0..k], w, sc);
+        sortPositionsByRowId(ids, missed[0..k]);
+        try readIntoSnap(snap.fd, snap.rows, snap.w_off, snap.s_off, snap.w_row, snap.sdim, snap.scales_buf, snap.pool, snap.rows_read, snap.advised, ctx, ids, missed[0..k], w, sc);
         {
             if (ctx.table_mu) |mu| mu.lockUncancelable(io);
             defer if (ctx.table_mu) |mu| mu.unlock(io);
@@ -497,6 +585,19 @@ pub const Table = struct {
         }
         if (repeats > 0) copyRepeatsScalars(snap.w_row, snap.sdim, first, w, sc);
         return .{ .w = w, .s = sc };
+    }
+
+    fn sortPositionsByRowId(ids: []const u32, pos: []u32) void {
+        if (pos.len <= 1) return;
+        const Ctx = struct {
+            ids: []const u32,
+            fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                const ra = ctx.ids[a];
+                const rb = ctx.ids[b];
+                return if (ra != rb) ra < rb else a < b;
+            }
+        };
+        std.mem.sortUnstable(u32, pos, Ctx{ .ids = ids }, Ctx.lessThan);
     }
 
     fn copyRepeatsScalars(wl: u32, sl: u32, first: []const u32, w: []u8, sc: []u8) void {
@@ -508,7 +609,7 @@ pub const Table = struct {
 
     /// Reads `ids[i]` into row i of `w` and `sc` for every i of `only` (all of them when null).
     fn readInto(self: *const Table, ids: []const u32, only: ?[]const u32, w: []u8, sc: []u8) !void {
-        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.pool, self.rows_read, self.advised, .{}, ids, only, w, sc);
+        return readIntoSnap(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf, self.pool, self.rows_read, self.advised, .{}, ids, only, w, sc);
     }
 
     fn readIntoSnap(
@@ -518,6 +619,7 @@ pub const Table = struct {
         s_off: u64,
         w_row: u32,
         sdim: u32,
+        scales_buf: ?*ScaleBuf,
         pool: ?*ReadPool,
         rows_read: ?*std.atomic.Value(u64),
         advised: ?*std.atomic.Value(u64),
@@ -542,6 +644,7 @@ pub const Table = struct {
             .s_off = s_off,
             .w_row = w_row,
             .sdim = sdim,
+            .scales_buf = scales_buf,
             .pool = pool,
             .core = ctx.core,
             .advised = advised,
@@ -614,13 +717,14 @@ pub const Table = struct {
         return self.dequantDryAs(gpa, n, .float32, s);
     }
 
-    /// Asks the kernel to read every `stride`-th of `ids` from `first` into the page cache now
+    /// Asks the kernel to read `[lo, hi)` of `ids` (or `only`) into the page cache now
     /// (`F_RDADVISE`: asynchronous, no copy), so the preads behind it find the rows cached or in
-    /// flight and a batch of random rows costs about one SSD latency, not one per row. An
-    /// out-of-range id is left for `read` to refuse. A batch wide enough to keep every thread busy is not advised:
-    /// its preads queue deep enough, and the advise calls cost several times the CPU of the preads.
-    fn advise(self: *const Table, ids: []const u32, only: ?[]const u32, first: usize, stride: usize) void {
-        adviseFields(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.advised, null, ids, only, first, stride);
+    /// flight and a small batch of random rows costs about one SSD latency, not one per row. An
+    /// out-of-range id is left for `read` to refuse. Larger batches (3+ threads or `>= ADVISE_BELOW` rows)
+    /// already queue deep enough via parallel `pread`s; advising them wastes kernel CPU in `fcntl`.
+    /// When scales are RAM-resident, scale `F_RDADVISE` is skipped completely.
+    fn advise(self: *const Table, ids: []const u32, only: ?[]const u32, lo: usize, hi: usize) void {
+        adviseFields(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf != null, self.advised, null, ids, only, lo, hi);
     }
 
     fn adviseFields(
@@ -630,24 +734,27 @@ pub const Table = struct {
         s_off: u64,
         w_row: u32,
         sdim: u32,
+        resident_scales: bool,
         advised: ?*std.atomic.Value(u64),
         stop: ?*const std.atomic.Value(bool),
         ids: []const u32,
         only: ?[]const u32,
-        first: usize,
-        stride: usize,
+        lo: usize,
+        hi: usize,
     ) void {
         if (comptime !builtin.os.tag.isDarwin()) return;
         const n = if (only) |o| o.len else ids.len;
         if (n >= ADVISE_BELOW) return;
-        var j = first;
-        while (j < n) : (j += stride) {
+        const advise_scales = sdim > 0 and !resident_scales;
+        const bound = @min(hi, n);
+        var j = lo;
+        while (j < bound) : (j += 1) {
             if (stop) |s| if (s.load(.acquire)) return;
             const r: u64 = ids[if (only) |o| o[j] else j];
             if (r >= rows) continue;
-            if (advised) |c| _ = c.fetchAdd(if (sdim > 0) 2 else 1, .monotonic);
+            if (advised) |c| _ = c.fetchAdd(if (advise_scales) 2 else 1, .monotonic);
             rdadvise(fd, w_off + r * w_row, w_row);
-            if (sdim > 0) {
+            if (advise_scales) {
                 if (stop) |s| if (s.load(.acquire)) return;
                 rdadvise(fd, s_off + r * sdim, sdim);
             }
@@ -662,6 +769,7 @@ pub const Table = struct {
         s_off: u64,
         w_row: u32,
         sdim: u32,
+        scales_buf: ?*ScaleBuf = null,
         pool: ?*ReadPool = null,
         core: ?*PoolCore = null,
         advised: ?*std.atomic.Value(u64) = null,
@@ -682,6 +790,7 @@ pub const Table = struct {
                 .s_off = t.s_off,
                 .w_row = t.w_row,
                 .sdim = t.sdim,
+                .scales_buf = t.scales_buf,
                 .pool = t.pool,
                 .advised = t.advised,
                 .ids = ids,
@@ -719,7 +828,7 @@ pub const Table = struct {
             if (comptime builtin.is_test) peak_readers_for_test = @max(peak_readers_for_test, parts);
             if (self.isStopped()) return error.EngramRead;
             if (parts == 1) {
-                if (!self.run(start, 1, end, 0)) return error.EngramRead;
+                if (!self.run(start, end, 1, 0)) return error.EngramRead;
                 return;
             }
             if (self.core) |core| {
@@ -732,16 +841,19 @@ pub const Table = struct {
                     return;
                 }
             }
-            const spawn_parts = @min(parts, PAR_THREADS);
-            var threads: [PAR_THREADS]?std.Thread = @splat(null);
+            const spawn_parts = @min(parts, PAR_THREADS_MAX);
+            var threads: [PAR_THREADS_MAX]?std.Thread = @splat(null);
             for (threads[1..spawn_parts], 1..) |*t, k| {
                 if (self.isStopped()) break;
-                t.* = std.Thread.spawn(.{}, runVoid, .{ self, start + k, spawn_parts, end, k }) catch null;
+                const b = partBounds(start, end, k, spawn_parts);
+                t.* = std.Thread.spawn(.{}, runVoid, .{ self, b.lo, b.hi, spawn_parts, k }) catch null;
             }
-            var failed = !self.run(start, spawn_parts, end, 0);
+            const b0 = partBounds(start, end, 0, spawn_parts);
+            var failed = !self.run(b0.lo, b0.hi, spawn_parts, 0);
             for (threads[1..spawn_parts], 1..) |t, k| {
                 if (t) |th| th.join() else if (!self.isStopped()) {
-                    failed = !self.run(start + k, spawn_parts, end, k) or failed;
+                    const bk = partBounds(start, end, k, spawn_parts);
+                    failed = !self.run(bk.lo, bk.hi, spawn_parts, k) or failed;
                 } else {
                     failed = true;
                 }
@@ -749,27 +861,32 @@ pub const Table = struct {
             if (failed or self.bad.load(.acquire) or self.isStopped()) return error.EngramRead;
         }
 
-        fn runVoid(self: *Job, first: usize, stride: usize, end: usize, slot_idx: usize) void {
-            _ = self.run(first, stride, end, slot_idx);
+        fn runVoid(self: *Job, lo: usize, hi: usize, parts: usize, slot_idx: usize) void {
+            _ = self.run(lo, hi, parts, slot_idx);
         }
 
-        fn preadTracked(self: *const Job, dst: []u8, off: u64, slot_idx: usize) bool {
+        fn preadTracked(self: *const Job, dst: []u8, off: u64, slot_idx: usize, op_idx: usize) bool {
             if (self.diag) |d| {
-                d.begin(slot_idx, self.layer, off, dst.len);
-                defer d.end(slot_idx);
-                return preadAll(self.fd, dst, off);
+                d.trackOp(slot_idx, off, dst.len, op_idx > 0 and (op_idx & 63) == 0);
             }
             return preadAll(self.fd, dst, off);
         }
 
-        /// Every `stride`-th row from `first`, asked of the kernel first.
-        fn run(self: *Job, first: usize, stride: usize, end: usize, slot_idx: usize) bool {
+        /// Contiguous `[lo, hi)` partition of rows (ascending file offsets when sorted by caller).
+        fn run(self: *Job, lo: usize, hi: usize, parts: usize, slot_idx: usize) bool {
             if (self.isStopped()) return false;
+            if (lo >= hi) return true;
             const wl = self.w_row;
             const sl = self.sdim;
-            adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, self.advised, self.stop, self.ids, self.only, first, stride);
-            var j = first;
-            while (j < end) : (j += stride) {
+            const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
+            if (parts <= ADVISE_MAX_PARTS) {
+                adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, scales_ram != null, self.advised, self.stop, self.ids, self.only, lo, hi);
+            }
+            if (self.diag) |d| d.beginBatch(slot_idx, self.layer);
+            defer if (self.diag) |d| d.end(slot_idx);
+            var op_idx: usize = 0;
+            var j = lo;
+            while (j < hi) : (j += 1) {
                 if (self.isStopped()) return false;
                 const i = if (self.only) |o| o[j] else j;
                 const r: u64 = self.ids[i];
@@ -777,14 +894,20 @@ pub const Table = struct {
                     self.bad.store(true, .release);
                     return false;
                 }
-                if (!self.preadTracked(self.w[i * wl ..][0..wl], self.w_off + r * wl, slot_idx) or self.isStopped()) {
+                if (!self.preadTracked(self.w[i * wl ..][0..wl], self.w_off + r * wl, slot_idx, op_idx) or self.isStopped()) {
                     self.bad.store(true, .release);
                     return false;
                 }
+                op_idx += 1;
                 if (sl > 0) {
-                    if (!self.preadTracked(self.s[i * sl ..][0..sl], self.s_off + r * sl, slot_idx) or self.isStopped()) {
-                        self.bad.store(true, .release);
-                        return false;
+                    if (scales_ram) |ram| {
+                        @memcpy(self.s[i * sl ..][0..sl], ram[@intCast(r * sl) ..][0..sl]);
+                    } else {
+                        if (!self.preadTracked(self.s[i * sl ..][0..sl], self.s_off + r * sl, slot_idx, op_idx) or self.isStopped()) {
+                            self.bad.store(true, .release);
+                            return false;
+                        }
+                        op_idx += 1;
                     }
                 }
             }
@@ -807,15 +930,176 @@ pub fn firstOccurrences(gpa: std.mem.Allocator, ids: []const u32, first: []u32) 
     return repeats;
 }
 
-/// Rows each table's cache holds. On 1M tokens of documents in turn the hit rate is 31% at
-/// 64k rows, 42% at 1M and 47% at 4M: past 1M a row buys little.
+/// Baseline rows each table's cache holds when RAM headroom is tight.
 pub const cache_rows: u64 = 1 << 20;
+/// Expanded rows each table's cache holds when RAM headroom is generous (`4M` rows/table ≈ `2.28 GB` for 2 DSV4.1 tables).
+pub const expanded_cache_rows: u64 = 4 << 20;
+/// Conservative full-model resident floor used when billing Engram host memory from machine RAM alone (`200 GiB`),
+/// ensuring 48–192 GiB Macs keep the baseline `1M` RowCache + disk scales while 256/512 GiB Macs enable upgrades.
+pub const assumed_model_bill_bytes: u64 = 200 << 30;
+/// Minimum RAM headroom above the model bill required to keep full `e8m0` scale tables resident in RAM.
+pub const resident_scales_min_headroom: u64 = 24 << 30;
+/// Minimum RAM headroom above the model bill required to expand `RowCache` from `1M` to `4M` rows/table.
+pub const expanded_cache_min_headroom: u64 = 12 << 30;
 
-/// Host bytes the row caches of `e`'s tables hold, which a load bills beside the trunk.
-pub fn cacheBytes(e: Geometry) u64 {
+/// Optional A/B environment overrides (`SUSHI_ENGRAM_RESIDENT_SCALES=0|1`, `SUSHI_ENGRAM_CACHE_ROWS=<n>[K|M]`).
+pub const EnvOverrides = struct {
+    resident_scales: ?bool = null,
+    cache_rows: ?u64 = null,
+};
+
+/// Planned host memory for a model's Engram tables (RowCaches + optional RAM-resident e8m0 scale tables).
+pub const HostPlan = struct {
+    cache_rows_per_table: u64 = cache_rows,
+    resident_scales: bool = false,
+    row_cache_bytes: u64 = 0,
+    scale_bytes: u64 = 0,
+
+    pub fn totalBytes(self: HostPlan) u64 {
+        return self.row_cache_bytes +| self.scale_bytes;
+    }
+};
+
+/// Total host bytes of all e8m0 scale tables across `e`'s modules (0 for tables without scales).
+pub fn scaleBytes(e: Geometry) u64 {
+    const sdim: u64 = e.head_dim / 32;
+    if (sdim == 0) return 0;
     var total: u64 = 0;
-    for (e.rows[0..e.n]) |rows| total += RowCache.bytesFor(@min(cache_rows, rows), e.head_dim, e.head_dim / 32);
+    for (e.rows[0..e.n]) |rows| total +|= rows *| sdim;
     return total;
+}
+
+pub fn parseEnvBool(raw: []const u8) ?bool {
+    if (std.ascii.eqlIgnoreCase(raw, "1") or std.ascii.eqlIgnoreCase(raw, "true") or
+        std.ascii.eqlIgnoreCase(raw, "on") or std.ascii.eqlIgnoreCase(raw, "yes")) return true;
+    if (std.ascii.eqlIgnoreCase(raw, "0") or std.ascii.eqlIgnoreCase(raw, "false") or
+        std.ascii.eqlIgnoreCase(raw, "off") or std.ascii.eqlIgnoreCase(raw, "no")) return false;
+    return null;
+}
+
+pub fn parseEnvRows(raw: []const u8) ?u64 {
+    if (raw.len == 0) return null;
+    var mult: u64 = 1;
+    var digits = raw;
+    const last = raw[raw.len - 1];
+    if (last == 'k' or last == 'K') {
+        mult = 1 << 10;
+        digits = raw[0 .. raw.len - 1];
+    } else if (last == 'm' or last == 'M') {
+        mult = 1 << 20;
+        digits = raw[0 .. raw.len - 1];
+    }
+    if (digits.len == 0) return null;
+    const base = std.fmt.parseInt(u64, digits, 10) catch return null;
+    const rows = std.math.mul(u64, base, mult) catch return null;
+    if (rows < RowCache.WAYS) return null;
+    return rows;
+}
+
+pub fn envOverrides() EnvOverrides {
+    var out: EnvOverrides = .{};
+    if (std.c.getenv("SUSHI_ENGRAM_RESIDENT_SCALES")) |p| {
+        out.resident_scales = parseEnvBool(std.mem.sliceTo(p, 0));
+    }
+    if (std.c.getenv("SUSHI_ENGRAM_CACHE_ROWS")) |p| {
+        out.cache_rows = parseEnvRows(std.mem.sliceTo(p, 0));
+    }
+    return out;
+}
+
+/// Estimated RAM headroom above a full Engram model's resident bill, derived from static total RAM so
+/// pre-flight billing (`cacheBytes`) and post-load checks stay invariant across load phases.
+pub fn defaultHeadroomBytes() u64 {
+    return status.getTotalMemBytes() -| assumed_model_bill_bytes;
+}
+
+/// Pure headroom-gated host memory plan for `e` given `free_above_bill` bytes above the model bill and `env`.
+/// Tables that fit entirely inside `RowCache` (`rows <= cache_rows`) never allocate a separate resident scale
+/// buffer automatically (since `RowCache` already holds every row).
+pub fn hostPlanWith(e: Geometry, free_above_bill: u64, env: EnvOverrides) HostPlan {
+    if (e.n == 0) return .{};
+    const sdim: u32 = e.head_dim / 32;
+    const s_bytes = scaleBytes(e);
+    var spills_base_cache = false;
+    for (e.rows[0..e.n]) |rows| {
+        if (rows > cache_rows) {
+            spills_base_cache = true;
+            break;
+        }
+    }
+    const chosen_cache_rows: u64 = env.cache_rows orelse
+        if (spills_base_cache and free_above_bill >= expanded_cache_min_headroom) expanded_cache_rows else cache_rows;
+
+    var spills_chosen_cache = false;
+    for (e.rows[0..e.n]) |rows| {
+        if (rows > chosen_cache_rows) {
+            spills_chosen_cache = true;
+            break;
+        }
+    }
+    const resident_scales: bool = if (sdim == 0 or s_bytes == 0)
+        false
+    else if (env.resident_scales) |forced|
+        forced
+    else
+        spills_chosen_cache and free_above_bill >= resident_scales_min_headroom and
+            free_above_bill >= s_bytes +| expanded_cache_min_headroom;
+
+    var row_cache_bytes: u64 = 0;
+    for (e.rows[0..e.n]) |rows| {
+        row_cache_bytes +|= RowCache.bytesFor(@min(chosen_cache_rows, rows), e.head_dim, sdim);
+    }
+    return .{
+        .cache_rows_per_table = chosen_cache_rows,
+        .resident_scales = resident_scales,
+        .row_cache_bytes = row_cache_bytes,
+        .scale_bytes = if (resident_scales) s_bytes else 0,
+    };
+}
+
+/// Pure headroom-gated host memory plan for `e` using current environment overrides.
+pub fn hostPlanForHeadroom(e: Geometry, free_above_bill: u64) HostPlan {
+    return hostPlanWith(e, free_above_bill, envOverrides());
+}
+
+/// Host memory plan for `e` on this machine (`defaultHeadroomBytes` + env overrides).
+pub fn hostPlan(e: Geometry) HostPlan {
+    return hostPlanWith(e, defaultHeadroomBytes(), envOverrides());
+}
+
+/// Load-time host plan: starts from `hostPlanWith` and conservatively downgrades unforced upgrades if
+/// live free RAM (`live_avail`, 0 = unknown) is too tight, guaranteeing allocated bytes never exceed billed bytes.
+pub fn hostPlanForLoadWith(e: Geometry, free_above_bill: u64, live_avail: u64, env: EnvOverrides) HostPlan {
+    var plan = hostPlanWith(e, free_above_bill, env);
+    if (live_avail == 0) return plan;
+    const sdim: u32 = e.head_dim / 32;
+    if (plan.resident_scales and env.resident_scales == null) {
+        if (live_avail < plan.scale_bytes +| plan.row_cache_bytes +| (12 << 30)) {
+            plan.resident_scales = false;
+            plan.scale_bytes = 0;
+        }
+    }
+    if (plan.cache_rows_per_table > cache_rows and env.cache_rows == null) {
+        if (live_avail < plan.row_cache_bytes +| (8 << 30)) {
+            plan.cache_rows_per_table = cache_rows;
+            var rc_bytes: u64 = 0;
+            for (e.rows[0..e.n]) |rows| {
+                rc_bytes +|= RowCache.bytesFor(@min(cache_rows, rows), e.head_dim, sdim);
+            }
+            plan.row_cache_bytes = rc_bytes;
+        }
+    }
+    return plan;
+}
+
+pub fn hostPlanForLoad(e: Geometry, live_avail: u64) HostPlan {
+    return hostPlanForLoadWith(e, defaultHeadroomBytes(), live_avail, envOverrides());
+}
+
+/// Host bytes the row caches (and optional RAM-resident e8m0 scale tables) of `e`'s tables hold,
+/// which a load bills beside the trunk.
+pub fn cacheBytes(e: Geometry) u64 {
+    return hostPlan(e).totalBytes();
 }
 
 /// Engram rows held in RAM by row id: 8-way set-associative, least recent out of a set. A frequent n-gram's row is
@@ -1000,20 +1284,30 @@ const InFlightDiag = struct {
         start_ns: std.atomic.Value(u64) = .init(0),
     };
 
-    slots: [PAR_THREADS]Slot = @splat(.{}),
+    slots: [PAR_THREADS_MAX]Slot = @splat(.{}),
 
-    fn begin(self: *InFlightDiag, slot_idx: usize, layer: usize, off: u64, len: usize) void {
-        const slot = &self.slots[slot_idx % PAR_THREADS];
+    fn beginBatch(self: *InFlightDiag, slot_idx: usize, layer: usize) void {
+        const slot = &self.slots[slot_idx % PAR_THREADS_MAX];
         const io = std.Io.Threaded.global_single_threaded.io();
         slot.layer.store(@intCast(layer), .monotonic);
-        slot.offset.store(off, .monotonic);
-        slot.len.store(@intCast(@min(len, std.math.maxInt(u32))), .monotonic);
+        slot.offset.store(0, .monotonic);
+        slot.len.store(0, .monotonic);
         slot.start_ns.store(awakeNowNs(io), .monotonic);
         slot.active.store(true, .release);
     }
 
+    fn trackOp(self: *InFlightDiag, slot_idx: usize, off: u64, len: usize, refresh_clock: bool) void {
+        const slot = &self.slots[slot_idx % PAR_THREADS_MAX];
+        slot.offset.store(off, .monotonic);
+        slot.len.store(@intCast(@min(len, std.math.maxInt(u32))), .monotonic);
+        if (refresh_clock) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            slot.start_ns.store(awakeNowNs(io), .monotonic);
+        }
+    }
+
     fn end(self: *InFlightDiag, slot_idx: usize) void {
-        self.slots[slot_idx % PAR_THREADS].active.store(false, .release);
+        self.slots[slot_idx % PAR_THREADS_MAX].active.store(false, .release);
     }
 
     fn snapshot(self: *const InFlightDiag, fallback_layer: usize, wait_elapsed_ns: u64, for_timeout: bool) DiagSnap {
@@ -1079,8 +1373,10 @@ const PoolCore = struct {
     batch_seq: u64 = 0,
     part_busy: bool = false,
     part_stop: bool = false,
-    workers: [PAR_THREADS - 1]?std.Thread = @splat(null),
+    workers: [PAR_THREADS_MAX - 1]?std.Thread = @splat(null),
     n_workers: usize = 0,
+    /// Tests: total worker entries into batches on this core (asserts exact-count wakeups).
+    workers_entered_for_test: std.atomic.Value(u64) = .init(0),
 
     const PartBatch = struct {
         job: *Table.Job,
@@ -1088,6 +1384,7 @@ const PoolCore = struct {
         end: usize,
         parts: usize,
         next_part: std.atomic.Value(usize) = .init(1),
+        wake_budget: usize = 0,
         active_workers: usize = 0,
     };
 
@@ -1151,7 +1448,7 @@ const PoolCore = struct {
         releaseDrained(drained);
         if (pf_t) |t| t.join();
 
-        var to_join: [PAR_THREADS - 1]?std.Thread = @splat(null);
+        var to_join: [PAR_THREADS_MAX - 1]?std.Thread = @splat(null);
         const n: usize = blk: {
             self.part_mu.lockUncancelable(io);
             defer self.part_mu.unlock(io);
@@ -1184,7 +1481,7 @@ const PoolCore = struct {
         releaseDrained(drained);
         if (pf_t) |t| t.detach();
 
-        var to_detach: [PAR_THREADS - 1]?std.Thread = @splat(null);
+        var to_detach: [PAR_THREADS_MAX - 1]?std.Thread = @splat(null);
         const n: usize = blk: {
             self.part_mu.lockUncancelable(io);
             defer self.part_mu.unlock(io);
@@ -1301,7 +1598,7 @@ const PoolCore = struct {
             if (self.part_stop) {
                 fallback_inline = true;
             } else {
-                const want_workers = @min(parts - 1, self.workers.len);
+                const want_workers = @min(parts -| 1, self.workers.len);
                 while (self.n_workers < want_workers) : (self.n_workers += 1) {
                     const slot_idx = self.n_workers + 1;
                     self.retain();
@@ -1310,25 +1607,30 @@ const PoolCore = struct {
                         break;
                     };
                 }
+                const wake_n = @min(want_workers, self.n_workers);
+                batch.wake_budget = wake_n;
                 self.batch = &batch;
                 self.batch_seq +%= 1;
                 self.part_busy = true;
-                self.part_cv.broadcast(io);
+                for (0..wake_n) |_| self.part_cv.signal(io);
             }
         }
         if (fallback_inline) {
             var ok = true;
             for (0..parts) |k| {
                 if (job.isStopped()) return false;
-                ok = job.run(start + k, parts, end, 0) and ok;
+                const b = partBounds(start, end, k, parts);
+                ok = job.run(b.lo, b.hi, parts, 0) and ok;
             }
             return ok and !job.bad.load(.acquire) and !job.isStopped();
         }
-        var failed = !job.run(start, parts, end, 0);
+        const b0 = partBounds(start, end, 0, parts);
+        var failed = !job.run(b0.lo, b0.hi, parts, 0);
         while (!job.isStopped()) {
             const k = batch.next_part.fetchAdd(1, .monotonic);
             if (k >= parts) break;
-            if (!job.run(start + k, parts, end, 0)) failed = true;
+            const bk = partBounds(start, end, k, parts);
+            if (!job.run(bk.lo, bk.hi, parts, 0)) failed = true;
         }
         self.part_mu.lockUncancelable(io);
         if (self.batch == &batch) self.batch = null;
@@ -1345,7 +1647,7 @@ const PoolCore = struct {
         var seen_seq: u64 = 0;
         while (true) {
             self.part_mu.lockUncancelable(io);
-            while (!self.part_stop and (self.batch == null or self.batch_seq == seen_seq)) {
+            while (!self.part_stop and (self.batch == null or self.batch_seq == seen_seq or self.batch.?.wake_budget == 0)) {
                 self.part_cv.wait(io, &self.part_mu) catch {};
             }
             if (self.part_stop) {
@@ -1354,13 +1656,16 @@ const PoolCore = struct {
             }
             seen_seq = self.batch_seq;
             const b = self.batch.?;
+            b.wake_budget -= 1;
             b.active_workers += 1;
+            if (comptime builtin.is_test) _ = self.workers_entered_for_test.fetchAdd(1, .monotonic);
             self.part_mu.unlock(io);
 
             while (!b.job.isStopped()) {
                 const k = b.next_part.fetchAdd(1, .monotonic);
                 if (k >= b.parts) break;
-                _ = b.job.run(b.start + k, b.parts, b.end, slot_idx);
+                const bk = partBounds(b.start, b.end, k, b.parts);
+                _ = b.job.run(bk.lo, bk.hi, b.parts, slot_idx);
             }
 
             self.part_mu.lockUncancelable(io);
@@ -1460,7 +1765,10 @@ pub const ReadPool = struct {
         if (parts == 0) return true;
         if (self.runRangeIfActive(job, start, end, parts)) |ok| return ok;
         var ok = true;
-        for (0..parts) |k| ok = job.run(start + k, parts, end, 0) and ok;
+        for (0..parts) |k| {
+            const b = partBounds(start, end, k, parts);
+            ok = job.run(b.lo, b.hi, parts, 0) and ok;
+        }
         return ok and !job.bad.load(.acquire);
     }
 };
@@ -1846,15 +2154,50 @@ pub const Prefetch = struct {
 
 const WIDE_READ_ROWS = 4096;
 const PAR_ROWS_PER_THREAD = 16;
-const PAR_THREADS = 64;
+const PAR_THREADS_MAX = 64;
+const DEFAULT_PAR_THREADS = 32;
+var cached_par_threads: std.atomic.Value(u8) = .init(0);
+/// Tests only: override `maxParThreads()` without mutating process environment.
+var par_threads_override: ?usize = null;
 threadlocal var peak_readers_for_test: usize = 0;
-/// Rows of one read from which it is not advised: its threads' preads already queue deep enough.
-const ADVISE_BELOW = 256;
+/// Rows below which a narrow 1–2 thread read issues `F_RDADVISE` async read-ahead; wider batches
+/// already saturate NVMe via parallel `pread`s without burning kernel CPU in `fcntl`.
+const ADVISE_BELOW = 48;
+const ADVISE_MAX_PARTS = 2;
 
-/// Threads a read of `n` rows takes, this one included: one per 16 rows (a verify's rows wait at the first Engram
-/// layer), up to the queue depth past which the SSD answers random rows no sooner.
+fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo: usize, hi: usize } {
+    const total = end - start;
+    const base = total / parts;
+    const rem = total % parts;
+    const lo = start + k * base + @min(k, rem);
+    const hi = lo + base + @intFromBool(k < rem);
+    return .{ .lo = lo, .hi = hi };
+}
+
+pub fn parseParThreads(raw: []const u8) ?usize {
+    const n = std.fmt.parseInt(usize, raw, 10) catch return null;
+    if (n == 0) return null;
+    return std.math.clamp(n, 1, PAR_THREADS_MAX);
+}
+
+/// Active thread cap for multi-part Engram reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `32`).
+pub fn maxParThreads() usize {
+    if (comptime builtin.is_test) {
+        if (par_threads_override) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
+    }
+    const cached = cached_par_threads.load(.monotonic);
+    if (cached != 0) return cached;
+    const val: usize = if (std.c.getenv("SUSHI_ENGRAM_THREADS")) |p|
+        parseParThreads(std.mem.sliceTo(p, 0)) orelse DEFAULT_PAR_THREADS
+    else
+        DEFAULT_PAR_THREADS;
+    cached_par_threads.store(@intCast(val), .monotonic);
+    return val;
+}
+
+/// Threads a read of `n` rows takes, this one included: one per 16 rows, up to `maxParThreads()`.
 fn readParts(n: usize) usize {
-    return std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, PAR_THREADS);
+    return std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, maxParThreads());
 }
 
 const TestHooks = struct {
@@ -1965,7 +2308,7 @@ test "engram: an id past the table is refused by a plain read and by one split o
     var buf: [512]u8 = undefined;
     var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, 4, 64);
     defer t.close();
-    t.advise(&.{ 3, 7 }, null, 0, 1);
+    t.advise(&.{ 3, 7 }, null, 0, 2);
     try testing.expectError(error.EngramRead, t.read(testing.allocator, &.{ 3, 1, 7 }));
     var ids: [144]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 7 + i / 5) % 4);
@@ -2048,12 +2391,29 @@ test "engram: rows read together equal rows read one at a time, in any order, wi
     }
 }
 
-test "engram: a read takes one thread per 16 rows, up to 64" {
-    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 192, 12 }, .{ 512, 32 }, .{ 1024, 64 }, .{ 49152, 64 } }) |c|
+test "engram: a read takes one thread per 16 rows, up to maxParThreads (default 32, tunable 1..64)" {
+    const saved = par_threads_override;
+    defer par_threads_override = saved;
+
+    par_threads_override = DEFAULT_PAR_THREADS;
+    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 192, 12 }, .{ 512, 32 }, .{ 1024, 32 }, .{ 49152, 32 } }) |c|
         try testing.expectEqual(c[1], readParts(c[0]));
+
+    par_threads_override = 64;
+    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 512, 32 }, .{ 1024, 64 }, .{ 49152, 64 } }) |c|
+        try testing.expectEqual(c[1], readParts(c[0]));
+
+    par_threads_override = 16;
+    try testing.expectEqual(@as(usize, 16), readParts(1024));
+    try testing.expectEqual(@as(usize, 1), parseParThreads("1").?);
+    try testing.expectEqual(@as(usize, 24), parseParThreads("24").?);
+    try testing.expectEqual(@as(usize, 64), parseParThreads("128").?);
+    try testing.expectEqual(@as(?usize, null), parseParThreads("0"));
+    try testing.expectEqual(@as(?usize, null), parseParThreads("abc"));
 }
 
-test "engram: a batch of 256 rows or more is read without advise calls, a narrower one with two a row" {
+test "engram: smart F_RDADVISE fires only below ADVISE_BELOW (<= 2 parts) and skips scales when RAM-resident" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
     defer td.cleanup();
@@ -2066,9 +2426,25 @@ test "engram: a batch of 256 rows or more is read without advise calls, a narrow
     t.advised = &advised;
     var ids: [ADVISE_BELOW + 40]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 389) % rows);
+    // Disk-backed scales: 2 advises per row below ADVISE_BELOW, 0 at or above ADVISE_BELOW.
     for ([_]struct { n: usize, advises: u64 }{
         .{ .n = 24, .advises = 48 },
         .{ .n = ADVISE_BELOW - 1, .advises = 2 * (ADVISE_BELOW - 1) },
+        .{ .n = ADVISE_BELOW, .advises = 0 },
+        .{ .n = ids.len, .advises = 0 },
+    }) |c| {
+        const before = advised.load(.monotonic);
+        const raw = try t.read(testing.allocator, ids[0..c.n]);
+        defer raw.deinit(testing.allocator);
+        try testing.expectEqual(c.advises, advised.load(.monotonic) - before);
+        try expectPatternRows(raw, ids[0..c.n]);
+    }
+    // RAM-resident scales: 1 advise per row (weight only) below ADVISE_BELOW, 0 at or above.
+    try t.loadResidentScales(testing.allocator);
+    try testing.expect(t.hasResidentScales());
+    for ([_]struct { n: usize, advises: u64 }{
+        .{ .n = 24, .advises = 24 },
+        .{ .n = ADVISE_BELOW - 1, .advises = ADVISE_BELOW - 1 },
         .{ .n = ADVISE_BELOW, .advises = 0 },
         .{ .n = ids.len, .advises = 0 },
     }) |c| {
@@ -2316,7 +2692,7 @@ test "engram reads a page-cached wide shard without fanning out to the SSD queue
     MixedPages.samples = 0;
     var job = Table.Job.fromTable(&table, &ids, null, raw.w, raw.s);
     try job.readWide(ids.len, MixedPages.bytes);
-    try testing.expectEqual(@as(usize, 64), peak_readers_for_test);
+    try testing.expectEqual(maxParThreads(), peak_readers_for_test);
     try testing.expectEqual(@as(usize, 3), MixedPages.samples);
     try expectPatternRows(raw, &ids);
 }
@@ -2520,7 +2896,7 @@ test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitt
     const ids = [_]u32{ 0, 1, 2, 3 };
     var job = Table.Job.fromTable(&table, &ids, null, &w, &sc);
     try testing.expect(active_pool.runRange(&job, 0, 4, 0));
-    try testing.expect(active_pool.runRange(&job, 0, 4, PAR_THREADS + 4));
+    try testing.expect(active_pool.runRange(&job, 0, 4, PAR_THREADS_MAX + 4));
     try expectPatternRows(.{ .w = &w, .s = &sc }, &ids);
 }
 
@@ -2876,10 +3252,10 @@ test "engram: multi-part stuck partWorkerMain quarantines cleanly and recovers w
     FaultHarness.install();
     defer FaultHarness.uninstall();
 
-    // 32 distinct rows => readParts(32) == 2. Part 1 (partWorkerMain) reads odd indices, including index 1 => row 1.
+    // 32 distinct rows => readParts(32) == 2. Part 1 (partWorkerMain) reads [16..32), including row 17.
     var ids32: [32]u32 = undefined;
     for (&ids32, 0..) |*id, i| id.* = @intCast(i);
-    const stuck_row: u32 = 1;
+    const stuck_row: u32 = 17;
     const expected_off = heap_table.w_off + @as(u64, stuck_row) * heap_table.w_row;
     FaultHarness.block_off = expected_off;
     FaultHarness.block_len = heap_table.w_row;
@@ -3044,4 +3420,303 @@ test "engram: Prefetch.finish without take bounds wait on stuck pread and quaran
     FaultHarness.unblockAll();
     try FaultHarness.waitDestroyed(2, 2, 1);
     try testing.expectEqual(@as(u32, 0), FaultHarness.preads_after_release);
+}
+
+test "engram: RAM-resident e8m0 scales match disk bit-for-bit, issue zero scale preads, and survive quarantine UAF-free" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 256;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+
+    var disk_t = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    defer disk_t.close();
+    var ram_t = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    defer ram_t.close();
+    try ram_t.loadResidentScales(testing.allocator);
+    try testing.expect(ram_t.hasResidentScales());
+    try testing.expectEqual(@as(u64, rows * 2), ram_t.residentScaleBytes());
+
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+    ram_t.pool = pool;
+    const cache = try RowCache.create(testing.allocator, 64, ram_t.w_row, ram_t.sdim);
+    defer cache.destroy();
+
+    // Count scale-region preads via test_hooks.pread_fn: must be 0 when scales are RAM-resident.
+    const ScaleWatch = struct {
+        var s_off: u64 = 0;
+        var w_preads: std.atomic.Value(u64) = .init(0);
+        var s_preads: std.atomic.Value(u64) = .init(0);
+
+        fn hook(fd: c_int, dst: []u8, off: u64) bool {
+            if (off >= s_off) {
+                _ = s_preads.fetchAdd(1, .monotonic);
+            } else {
+                _ = w_preads.fetchAdd(1, .monotonic);
+            }
+            expert_io.readExact(fd, dst, off) catch return false;
+            return true;
+        }
+    };
+    ScaleWatch.s_off = ram_t.s_off;
+    ScaleWatch.w_preads.store(0, .monotonic);
+    ScaleWatch.s_preads.store(0, .monotonic);
+
+    var prng = std.Random.DefaultPrng.init(42);
+    const rnd = prng.random();
+    var ids: [180]u32 = undefined;
+    for (&ids) |*id| id.* = rnd.uintLessThan(u32, rows);
+    ids[0] = rows - 1;
+    ids[1] = 0;
+    ids[2] = rows - 1;
+
+    // 1. Uncached + cached bit-exact parity vs disk table, with zero scale preads.
+    for ([_]?*RowCache{ null, cache }) |c_opt| {
+        ram_t.cache = c_opt;
+        const want = try disk_t.read(testing.allocator, &ids);
+        defer want.deinit(testing.allocator);
+
+        test_hooks = .{ .pread_fn = ScaleWatch.hook };
+        defer test_hooks = .{};
+        ScaleWatch.w_preads.store(0, .monotonic);
+        ScaleWatch.s_preads.store(0, .monotonic);
+        const got = try ram_t.read(testing.allocator, &ids);
+        defer got.deinit(testing.allocator);
+
+        try testing.expectEqualSlices(u8, want.w, got.w);
+        try testing.expectEqualSlices(u8, want.s, got.s);
+        try testing.expect(ScaleWatch.w_preads.load(.monotonic) > 0);
+        try testing.expectEqual(@as(u64, 0), ScaleWatch.s_preads.load(.monotonic));
+    }
+
+    // 2. Quarantine + Table.close() before late unblock: ScaleBuf ref-count prevents UAF and leaks.
+    const heap_table = try testing.allocator.create(Table);
+    var heap_alive = true;
+    heap_table.* = try Table.open(testing.allocator, dir, layer1, rows, 64);
+    errdefer if (heap_alive) {
+        heap_table.close();
+        testing.allocator.destroy(heap_table);
+    };
+    try heap_table.loadResidentScales(testing.allocator);
+
+    FaultHarness.install();
+    defer FaultHarness.uninstall();
+    const stuck_row: u32 = 9;
+    FaultHarness.block_off = heap_table.w_off + @as(u64, stuck_row) * heap_table.w_row;
+    FaultHarness.block_len = heap_table.w_row;
+    FaultHarness.max_blocks = 1;
+    FaultHarness.simulate_late_success = true;
+
+    const qpool = try ReadPool.create(testing.allocator);
+    var qpool_alive = true;
+    defer {
+        FaultHarness.unblockAll();
+        if (qpool_alive) qpool.destroy();
+    }
+    qpool.heartbeat_ns = 5 * std.time.ns_per_ms;
+    qpool.timeout_ns = 20 * std.time.ns_per_ms;
+
+    var pf_ids = [_]u32{ stuck_row, 10 };
+    const tables = [_]*const Table{heap_table};
+    const pf = try Prefetch.startWithPool(qpool, testing.allocator, &tables, &.{.{ .at = 0, .len = 1, .ids = &pf_ids }}, 2, 1);
+    try FaultHarness.waitBlocked(1);
+    try testing.expectError(error.EngramReadTimeout, pf.take(0, 0, 0));
+    pf.finish();
+    qpool.destroy();
+    qpool_alive = false;
+    heap_table.close();
+    testing.allocator.destroy(heap_table);
+    heap_alive = false;
+    FaultHarness.unblockAll();
+    try FaultHarness.waitDestroyed(1, 1, 1);
+}
+
+test "engram: missed row IDs are read in strictly ascending file-offset order and scattered bit-identically" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 512;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
+    defer table.close();
+    try table.loadResidentScales(testing.allocator);
+
+    const saved_par = par_threads_override;
+    defer par_threads_override = saved_par;
+    // Pin to 1 thread so every single weight pread in the batch is serialized and strictly ascending.
+    par_threads_override = 1;
+
+    const OrderWatch = struct {
+        var prev_off: u64 = 0;
+        var count: usize = 0;
+        var monotonic: bool = true;
+
+        fn hook(fd: c_int, dst: []u8, off: u64) bool {
+            if (count > 0 and off <= prev_off) monotonic = false;
+            prev_off = off;
+            count += 1;
+            expert_io.readExact(fd, dst, off) catch return false;
+            return true;
+        }
+    };
+
+    // Unsorted with repeats and boundary rows; must read ascending and scatter back to exact input positions.
+    const ids = [_]u32{ 511, 3, 250, 12, 511, 0, 400, 12, 77, 1, 300, 250, 499, 2 };
+    OrderWatch.prev_off = 0;
+    OrderWatch.count = 0;
+    OrderWatch.monotonic = true;
+    test_hooks = .{ .pread_fn = OrderWatch.hook };
+    defer test_hooks = .{};
+
+    const raw = try table.read(testing.allocator, &ids);
+    defer raw.deinit(testing.allocator);
+    try testing.expect(OrderWatch.monotonic);
+    try testing.expectEqual(@as(usize, 11), OrderWatch.count); // 11 distinct IDs in `ids`
+    try expectPatternRows(raw, &ids);
+
+    // Also verify multi-part scatter bit-exactness with 8 threads over unsorted IDs + RowCache.
+    par_threads_override = 8;
+    test_hooks = .{};
+    const cache = try RowCache.create(testing.allocator, 64, table.w_row, table.sdim);
+    defer cache.destroy();
+    table.cache = cache;
+    var big: [300]u32 = undefined;
+    for (&big, 0..) |*id, i| id.* = @intCast((rows - 1 - (i * 37) % rows));
+    const raw_big = try table.read(testing.allocator, &big);
+    defer raw_big.deinit(testing.allocator);
+    try expectPatternRows(raw_big, &big);
+}
+
+test "engram: ReadPool exact-count wakeup avoids 63-thread broadcast herd across parts=1,2,4,32,64" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 256;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
+    defer table.close();
+    try table.loadResidentScales(testing.allocator);
+
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+    const core = pool.core.?;
+
+    var ids: [rows]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((rows - 1) - i);
+    var w: [rows * 64]u8 align(4) = undefined;
+    var sc: [rows * 2]u8 align(4) = undefined;
+
+    // Warm the pool up to all 63 worker threads (parts = 64).
+    {
+        var warm_job = Table.Job.fromTable(&table, &ids, null, &w, &sc);
+        try testing.expect(pool.runRange(&warm_job, 0, rows, PAR_THREADS_MAX));
+        try testing.expectEqual(@as(usize, PAR_THREADS_MAX - 1), core.n_workers);
+        try expectPatternRows(.{ .w = &w, .s = &sc }, &ids);
+    }
+
+    // Repeated runs across parts = 1, 2, 4, 32, 64: each run must wake AT MOST (parts - 1) workers,
+    // never all 63, and complete bit-identically with zero hangs or deadlocks.
+    for ([_]usize{ 1, 2, 4, 32, 64 }) |parts| {
+        for (0..8) |_| {
+            @memset(&w, 0);
+            @memset(&sc, 0);
+            const before = core.workers_entered_for_test.load(.monotonic);
+            var job = Table.Job.fromTable(&table, &ids, null, &w, &sc);
+            try testing.expect(pool.runRange(&job, 0, rows, parts));
+            const entered = core.workers_entered_for_test.load(.monotonic) - before;
+            try testing.expect(entered <= parts - 1);
+            try expectPatternRows(.{ .w = &w, .s = &sc }, &ids);
+        }
+    }
+}
+
+test "engram: headroom gating keeps 64-192 GB Macs lean and enables 4M RowCache + resident scales on >= 256 GB" {
+    const GiB: u64 = 1 << 30;
+    const dsv41_geo: Geometry = .{
+        .n = 2,
+        .layers = .{ 1, 14, 0, 0 },
+        .hash_ids = .{ 1, 14, 0, 0 },
+        .rows = .{ 384_006_168, 384_016_682, 0, 0 },
+        .max_ngram = 4,
+        .vocab_size = 16_000_000,
+        .heads = 8,
+        .head_dim = 256,
+        .pad_id = 2,
+        .compressed_vocab = 99_092,
+    };
+    const base_rc_bytes = 2 * RowCache.bytesFor(cache_rows, 256, 8);
+    const expanded_rc_bytes = 2 * RowCache.bytesFor(expanded_cache_rows, 256, 8);
+    const full_scale_bytes: u64 = (384_006_168 + 384_016_682) * 8;
+    try testing.expectEqual(full_scale_bytes, scaleBytes(dsv41_geo));
+
+    // Tight headroom (< 12 GiB): baseline 1M RowCache, disk scales (zero RAM regression).
+    const p_tight = hostPlanWith(dsv41_geo, 11 * GiB, .{});
+    try testing.expectEqual(cache_rows, p_tight.cache_rows_per_table);
+    try testing.expect(!p_tight.resident_scales);
+    try testing.expectEqual(base_rc_bytes, p_tight.totalBytes());
+
+    // Medium headroom (12..23 GiB): 4M RowCache, disk scales.
+    const p_med = hostPlanWith(dsv41_geo, 16 * GiB, .{});
+    try testing.expectEqual(expanded_cache_rows, p_med.cache_rows_per_table);
+    try testing.expect(!p_med.resident_scales);
+    try testing.expectEqual(expanded_rc_bytes, p_med.totalBytes());
+
+    // Generous headroom (>= 24 GiB): 4M RowCache + 6.14 GB RAM-resident e8m0 scales.
+    const p_gen = hostPlanWith(dsv41_geo, 24 * GiB, .{});
+    try testing.expectEqual(expanded_cache_rows, p_gen.cache_rows_per_table);
+    try testing.expect(p_gen.resident_scales);
+    try testing.expectEqual(expanded_rc_bytes + full_scale_bytes, p_gen.totalBytes());
+
+    // Load-time downgrade when live free RAM is tight: allocated <= billed!
+    const p_live_tight = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 14 * GiB, .{});
+    try testing.expect(!p_live_tight.resident_scales);
+    try testing.expectEqual(expanded_cache_rows, p_live_tight.cache_rows_per_table);
+    try testing.expect(p_live_tight.totalBytes() <= p_gen.totalBytes());
+
+    const p_live_very_tight = hostPlanForLoadWith(dsv41_geo, 56 * GiB, 6 * GiB, .{});
+    try testing.expect(!p_live_very_tight.resident_scales);
+    try testing.expectEqual(cache_rows, p_live_very_tight.cache_rows_per_table);
+
+    // Env overrides (for A/B testing).
+    const p_off = hostPlanWith(dsv41_geo, 56 * GiB, .{ .resident_scales = false, .cache_rows = cache_rows });
+    try testing.expect(!p_off.resident_scales);
+    try testing.expectEqual(base_rc_bytes, p_off.totalBytes());
+    try testing.expectEqual(@as(?bool, true), parseEnvBool("1"));
+    try testing.expectEqual(@as(?bool, false), parseEnvBool("0"));
+    try testing.expectEqual(@as(?u64, 4 << 20), parseEnvRows("4M"));
+    try testing.expectEqual(@as(?u64, 1 << 20), parseEnvRows("1048576"));
+
+    // Tiny table (rows <= cache_rows, e.g. DSV41_TINY): never allocates redundant resident scales automatically.
+    const tiny_geo: Geometry = .{
+        .n = 2,
+        .layers = .{ 1, 2, 0, 0 },
+        .hash_ids = .{ 1, 2, 0, 0 },
+        .rows = .{ 4096, 4096, 0, 0 },
+        .max_ngram = 3,
+        .vocab_size = 512,
+        .heads = 4,
+        .head_dim = 64,
+        .pad_id = 0,
+        .compressed_vocab = 256,
+    };
+    const p_tiny = hostPlanWith(tiny_geo, 200 * GiB, .{});
+    try testing.expect(!p_tiny.resident_scales);
+    try testing.expectEqual(2 * RowCache.bytesFor(4096, 64, 2), p_tiny.totalBytes());
+
+    // Machine-tier simulation via status.total_mem_override: 64/128/192 GiB keep baseline; 256/512 GiB upgrade.
+    const saved_total = status.total_mem_override;
+    defer status.total_mem_override = saved_total;
+    for ([_]u64{ 64 * GiB, 96 * GiB, 128 * GiB, 192 * GiB }) |ram| {
+        status.total_mem_override = ram;
+        try testing.expectEqual(base_rc_bytes, cacheBytes(dsv41_geo));
+    }
+    for ([_]u64{ 256 * GiB, 512 * GiB }) |ram| {
+        status.total_mem_override = ram;
+        try testing.expectEqual(expanded_rc_bytes + full_scale_bytes, cacheBytes(dsv41_geo));
+    }
 }
