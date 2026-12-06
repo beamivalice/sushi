@@ -184,6 +184,9 @@ pub const Str = struct {
 pub const Builder = struct {
     bytes: std.ArrayListUnmanaged(u8) = .empty,
     runs: std.ArrayListUnmanaged(Run) = .empty,
+    /// The leading runs a string already handed out references (`Renderer.textAfter`): they are never extended,
+    /// so a byte appended with the last one's origin starts a run of its own.
+    sealed: usize = 0,
 
     pub fn append(self: *Builder, gpa: Allocator, piece: Str) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
@@ -248,7 +251,7 @@ pub const Builder = struct {
     fn markTo(self: *Builder, gpa: Allocator, end: usize, origin: Origin) error{OutOfMemory}!void {
         @setRuntimeSafety(true);
         const runs = self.runs.items;
-        if (runs.len > 0 and runs[runs.len - 1].origin == origin) {
+        if (runs.len > self.sealed and runs[runs.len - 1].origin == origin) {
             runs[runs.len - 1].end = end;
             return;
         }
@@ -415,7 +418,7 @@ pub const Macro = struct {
     is_caller: bool = false,
 };
 
-pub const Global = enum { range, namespace, raise_exception, strftime_now };
+pub const Global = enum { range, namespace, raise_exception, strftime_now, dict };
 
 pub const Method = enum {
     // str
@@ -757,8 +760,13 @@ fn floatDigits(f: f64, buf: *[320]u8) []const u8 {
         var carry: u8 = 0;
         for (buf[0..n]) |*d| {
             const v = d.* * 2 + carry;
-            d.* = v % 10;
-            carry = v / 10;
+            if (v >= 10) {
+                d.* = v - 10;
+                carry = 1;
+            } else {
+                d.* = v;
+                carry = 0;
+            }
         }
         if (carry > 0) {
             buf[n] = carry;

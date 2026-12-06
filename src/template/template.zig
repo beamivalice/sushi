@@ -112,6 +112,8 @@ pub const Inputs = struct {
     limits: Limits = .{},
     /// When set, gets the work the render took against its limits, whether it succeeded or not.
     usage: ?*Usage = null,
+    /// When set, `strftime_now` formats this UTC Unix timestamp instead of the local wall clock.
+    now_unix: ?i64 = null,
 };
 
 /// The variables a render reads: `messages`, `tools` when there are any, and a dict whose keys join last (bos and
@@ -158,6 +160,8 @@ pub const Input = struct {
     limits: Limits = .{},
     /// When set, gets the work the render took against its limits, whether it succeeded or not.
     usage: ?*Usage = null,
+    /// When set, `strftime_now` formats this UTC Unix timestamp instead of the local wall clock.
+    now_unix: ?i64 = null,
 };
 
 /// The work a render took, in the units of its limits.
@@ -184,6 +188,7 @@ pub fn renderJson(arena: std.mem.Allocator, in: Input, diag: *Diagnostic) Error!
         .add_generation_prompt = in.add_generation_prompt,
         .limits = in.limits,
         .usage = in.usage,
+        .now_unix = in.now_unix,
     }, diag, in.template)).bytes;
 }
 
@@ -244,7 +249,7 @@ fn renderBudgeted(arena: std.mem.Allocator, given: ?Tree, in: Inputs, diag: *Dia
     for (vars.extra.dict.entries.items) |e| try globals.vars.put(arena, e.key.string.bytes, e.value);
 
     var out: value.Builder = .{};
-    var r = render.Renderer{ .arena = arena, .limits = in.limits, .out = &out, .meter = .{ .max = in.limits.max_steps }, .stack_base = @frameAddress() };
+    var r = render.Renderer{ .arena = arena, .limits = in.limits, .out = &out, .meter = .{ .max = in.limits.max_steps }, .stack_base = @frameAddress(), .now_unix = in.now_unix };
     defer if (in.usage) |u| {
         u.steps = r.meter.used;
         u.largest_string = @max(r.largest_string, out.bytes.items.len);
@@ -556,6 +561,30 @@ test "template: a loop's iterations reuse their scope, so memory follows what th
     var diag = Diagnostic{};
     const out = try renderForTest(arena.allocator(), "{% for i in range(10000) %}{% for j in range(100) %}{% set k = j %}{% endfor %}{% endfor %}ok", "[]", "{}", .{ .max_memory = 64 << 20 }, &diag);
     try testing.expectEqualStrings("ok", out);
+}
+
+test "template: a loop that grows a list or a string by concatenation uses memory linear in its length" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag = Diagnostic{};
+    const limits: Limits = .{ .max_memory = 16 << 20 };
+    try testing.expectEqualStrings("20000 19999", try renderForTest(arena.allocator(), "{% set ns = namespace(xs=[]) %}{% for i in range(20000) %}{% set ns.xs = ns.xs + [i] %}{% endfor %}{{ ns.xs|length }} {{ ns.xs[-1] }}", "[]", "{}", limits, &diag));
+    try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s ~ 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
+    try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s + 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
+}
+
+test "template: a value another concatenation grew keeps its own items and text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag = Diagnostic{};
+    const cases = [_][2][]const u8{
+        .{ "{% set a = [1, 2] %}{% set b = a + [3] %}{% set c = a + [4] %}{{ a }} {{ b }} {{ c }}", "[1, 2] [1, 2, 3] [1, 2, 4]" },
+        .{ "{% set a = [1, 2] %}{% set b = a + [3] %}{% set _ = a.append(9) %}{% set c = b + [5] %}{{ a }} {{ b }} {{ c }}", "[1, 2, 9] [1, 2, 3] [1, 2, 3, 5]" },
+        .{ "{% set a = [1] %}{% set b = a + a %}{% set c = b + b %}{{ a }} {{ b }} {{ c }}", "[1] [1, 1] [1, 1, 1, 1]" },
+        .{ "{% set a = 'x' ~ 'y' %}{% set b = a ~ '1' %}{% set c = a ~ '2' %}{{ a }} {{ b }} {{ c }}", "xy xy1 xy2" },
+        .{ "{% set a = 'x' ~ 'y' %}{% set b = a ~ (a ~ '1') %}{{ a }} {{ b }}", "xy xyxy1" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], try renderForTest(arena.allocator(), c[0], "[]", "{}", .{}, &diag));
 }
 
 test "template: a macro kept past the scope that defined it renders, never reads a dead frame" {
@@ -902,6 +931,9 @@ test "template: every string builtin keeps each byte's origin, the template's an
         .{ .tpl = "<{{ c }}>", .want = "<«xy»>" },
         .{ .tpl = "{{ '<' ~ c ~ '>' }}", .want = "<«xy»>", .covers = &.{"~"} },
         .{ .tpl = "{{ '<' + c + '>' }}", .want = "<«xy»>", .covers = &.{"+"} },
+        .{ .tpl = "{% set ns = namespace(s='<') %}{% for i in range(3) %}{% set ns.s = ns.s ~ c ~ '-' %}{% endfor %}{{ ns.s }}", .want = "<«xy»-«xy»-«xy»-" },
+        .{ .tpl = "{% set a = '<' ~ c %}{% set b = a ~ c %}{% set d = a ~ '>' %}{{ a }}|{{ b }}|{{ d }}", .want = "<«xy»|<«xyxy»|<«xy»>" },
+        .{ .tpl = "{% set a = c ~ '<' %}{% set b = a + '>' %}{% set d = a + c %}{{ a }}|{{ b }}|{{ d }}", .want = "«xy»<|«xy»<>|«xy»<«xy»" },
         .{ .tpl = "{{ c * 2 }}", .want = "«xyxy»", .covers = &.{"*"} },
         .{ .tpl = "{{ '<%s>' % c }}", .want = "<«xy»>", .covers = &.{"%"} },
         .{ .tpl = "{{ '<%s>'|format(c) }}", .want = "<«xy»>", .covers = &.{"format"} },
@@ -938,9 +970,9 @@ test "template: every string builtin keeps each byte's origin, the template's an
     };
     // Builtins that make no new string: they return an item they were given, a number, a bool, or a list.
     const no_string = [_][]const u8{
-        "abs",          "float",        "int",        "items",      "length",     "list",      "sum",       "wordcount",
-        "select",       "reject",       "selectattr", "rejectattr", "sort",       "unique",    "max",       "min",
-        "str.startswith", "str.endswith", "str.get", "str.keys",  "str.values", "str.items", "str.append",
+        "abs",       "dictsort",       "float",        "int",        "items",      "length",     "list",      "sum",
+        "wordcount", "select",         "reject",       "selectattr", "rejectattr", "sort",       "unique",    "max",
+        "min",       "str.startswith", "str.endswith", "str.get",    "str.keys",   "str.values", "str.items", "str.append",
     };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

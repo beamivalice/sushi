@@ -4,6 +4,7 @@
 //! Apache-2.0, see NOTICE), and the names only it has (the `strip` filter, `str.indent`, `list.append`) follow its
 //! routines in its `value.cpp`.
 const std = @import("std");
+const builtin = @import("builtin");
 const utf8_seq = @import("../text/utf8_seq.zig");
 const value = @import("value.zig");
 const tojson = @import("tojson.zig");
@@ -20,6 +21,7 @@ pub const Filter = enum {
     abs,
     capitalize,
     default,
+    dictsort,
     first,
     float,
     format,
@@ -75,6 +77,7 @@ pub const Test = enum {
     in,
     integer,
     iterable,
+    le,
     lower,
     lt,
     lessthan,
@@ -113,7 +116,7 @@ const jinja2_tests = [_][]const u8{
 /// A test as `select` and friends name it, operator spellings included.
 fn testByName(name: []const u8) ?Test {
     @setRuntimeSafety(true);
-    const aliases = [_]struct { []const u8, Test }{ .{ "==", .eq }, .{ "!=", .ne }, .{ ">", .gt }, .{ ">=", .ge }, .{ "<", .lt } };
+    const aliases = [_]struct { []const u8, Test }{ .{ "==", .eq }, .{ "!=", .ne }, .{ ">", .gt }, .{ ">=", .ge }, .{ "<", .lt }, .{ "<=", .le } };
     for (aliases) |a| if (std.mem.eql(u8, a[0], name)) return a[1];
     return std.meta.stringToEnum(Test, name);
 }
@@ -774,12 +777,14 @@ pub fn binary(r: *Renderer, op: ast.BinOp, a: Value, b: Value) Failure!Value {
                     const rt = try markupOperand(r, b);
                     return .{ .markup = try joined(r, &.{ l, rt }) };
                 }
-                return .{ .string = try joined(r, &.{ a.string, b.string }) };
+                try r.charge(a.string.bytes.len + b.string.bytes.len);
+                var out = try r.textAfter(a.string);
+                try out.append(r.arena, b.string);
+                r.tail = out;
+                return .{ .string = out.str() };
             }
-            if (a == .list and b == .list and a.list.kind == b.list.kind and (a.list.kind == .list or a.list.kind == .tuple)) {
-                const items = try std.mem.concat(r.arena, Value, &.{ a.list.items.items, b.list.items.items });
-                return r.newList(items, a.list.kind);
-            }
+            if (a == .list and b == .list and a.list.kind == b.list.kind and (a.list.kind == .list or a.list.kind == .tuple))
+                return concatLists(r, a.list, b.list.items.items);
         },
         .mul => {
             const seq, const n_v = if (asInt(b) != null) .{ a, b } else .{ b, a };
@@ -811,6 +816,30 @@ fn joined(r: *Renderer, parts: []const Str) Failure!Str {
     var out: value.Builder = .{};
     for (parts) |p| try out.append(r.arena, p);
     return out.str();
+}
+
+/// `a + tail` as a new list. The render arena frees nothing, so copying `a` on every `x = x + [y]` of a loop would
+/// make the render's memory quadratic in the loop's length (a chat template collecting its messages). When `a`
+/// owns spare room past its items, the new list takes that room and `a` gives it up: `a` keeps seeing only its own
+/// items, and a later `a.append` or `a + ...` copies, because `a` no longer has room.
+fn concatLists(r: *Renderer, a: *value.List, tail: []const Value) Failure!Value {
+    @setRuntimeSafety(true);
+    const n = a.items.items.len;
+    const len = n + tail.len;
+    var items: std.ArrayListUnmanaged(Value) = .empty;
+    if (a.items.capacity - n >= tail.len) {
+        items.items = a.items.items.ptr[0..len];
+        items.capacity = a.items.capacity;
+        a.items.capacity = n;
+    } else {
+        items = try .initCapacity(r.arena, len + len / 2);
+        items.appendSliceAssumeCapacity(a.items.items);
+        items.items.len = len;
+    }
+    @memcpy(items.items[n..], tail);
+    const l = try r.arena.create(value.List);
+    l.* = .{ .kind = a.kind, .items = items };
+    return .{ .list = l };
 }
 
 // ── Generators ──
@@ -1140,6 +1169,39 @@ pub fn applyFilter(r: *Renderer, f: Filter, input: Value, args: []const Value, k
             const boolean = if (p[1]) |b| value.truthy(b) else false;
             if (input == .undefined or (boolean and !value.truthy(input))) return p[0] orelse .plain("");
             return input;
+        },
+        .dictsort => {
+            const p = try bind(r, "dictsort", &.{ "case_sensitive", "by", "reverse" }, args, kws);
+            const cs = if (p[0]) |c| value.truthy(c) else false;
+            const by_str = if (p[1]) |b| try strArg(r, b, "dictsort") else "key";
+            const by_value = if (std.mem.eql(u8, by_str, "key"))
+                false
+            else if (std.mem.eql(u8, by_str, "value"))
+                true
+            else
+                return r.fail("You can only sort by either \"key\" or \"value\"", .{});
+            const reverse = if (p[2]) |b| value.truthy(b) else false;
+            if (input == .undefined) return r.newList(&.{}, .list);
+            if (input != .dict) return r.fail("dictsort: expected a mapping, got '{s}'", .{value.typeName(input)});
+            const entries = input.dict.entries.items;
+            try r.tick(entries.len);
+            const Keyed = struct { entry: value.Entry, key: Value };
+            const keyed = try r.arena.alloc(Keyed, entries.len);
+            for (entries, keyed) |e, *k| {
+                const raw = if (by_value) e.value else e.key;
+                k.* = .{ .entry = e, .key = try caseKey(r, raw, cs) };
+            }
+            const Ctx = struct { sort: value.SortContext, reverse: bool };
+            var ctx = Ctx{ .sort = .{ .meter = &r.meter }, .reverse = reverse };
+            value.stableSort(Keyed, keyed, try r.arena.alloc(Keyed, keyed.len), &ctx, struct {
+                fn lt(c: *Ctx, a: Keyed, b: Keyed) Failure!bool {
+                    @setRuntimeSafety(true);
+                    return if (c.reverse) c.sort.less(b.key, a.key) else c.sort.less(a.key, b.key);
+                }
+            }.lt) catch |e| return r.named(e);
+            const items = try r.arena.alloc(Value, keyed.len);
+            for (keyed, items) |k, *v| v.* = try r.newList(&.{ k.entry.key, k.entry.value }, .tuple);
+            return r.newList(items, .list);
         },
         .first => {
             _ = try bind(r, "first", &.{}, args, kws);
@@ -1703,7 +1765,7 @@ fn dictView(r: *Renderer, d: *const value.Dict, kind: value.List.Kind) Failure!V
 pub fn applyTest(r: *Renderer, t: Test, v: Value, args: []const Value, kws: []const Kw) Failure!bool {
     @setRuntimeSafety(true);
     switch (t) {
-        .divisibleby, .eq, .equalto, .ne, .ge, .gt, .greaterthan, .lt, .lessthan, .in, .sameas => {
+        .divisibleby, .eq, .equalto, .ne, .ge, .gt, .greaterthan, .le, .lt, .lessthan, .in, .sameas => {
             const p = try bind(r, @tagName(t), &.{"other"}, args, kws);
             const other = try required(r, @tagName(t), p[0]);
             return switch (t) {
@@ -1711,6 +1773,7 @@ pub fn applyTest(r: *Renderer, t: Test, v: Value, args: []const Value, kws: []co
                 .eq, .equalto => value.eql(&r.meter, v, other, 0) catch |e| r.named(e),
                 .ne => !(value.eql(&r.meter, v, other, 0) catch |e| return r.named(e)),
                 .lt, .lessthan => lessThan(r, v, other),
+                .le => if (try compare(r, v, other)) |o| o != .gt else false,
                 .gt, .greaterthan => lessThan(r, other, v),
                 .ge => if (try compare(r, v, other)) |o| o != .lt else false,
                 .in => contains(r, other, v),
@@ -1980,10 +2043,29 @@ fn callGlobal(r: *Renderer, g: value.Global, args: []const Value, kws: []const K
             const fmt = given.strOf() orelse return r.fail("strftime_now: expected a string, got '{s}'", .{value.typeName(given)});
             return .{ .string = fmt.derive(try strftimeNow(r, fmt.bytes)) };
         },
+        .dict => {
+            if (args.len > 1) return r.fail("dict expected at most 1 argument, got {d}", .{args.len});
+            const d = try r.arena.create(value.Dict);
+            d.* = .{};
+            if (args.len == 1) switch (args[0]) {
+                .dict => |src| {
+                    try r.tick(src.entries.items.len);
+                    for (src.entries.items) |e| try d.put(&r.meter, r.arena, e.key, e.value);
+                },
+                else => for (try r.iterate(args[0])) |pair| {
+                    const kv = try r.iterate(pair);
+                    if (kv.len != 2) return r.fail("dict: each item must be a key and a value", .{});
+                    try r.hashable(kv[0]);
+                    try d.put(&r.meter, r.arena, kv[0], kv[1]);
+                },
+            };
+            for (kws) |kw| try d.put(&r.meter, r.arena, .plain(kw.name), kw.value);
+            return .{ .dict = d };
+        },
     }
 }
 
-const Tm = extern struct {
+const PosixTm = extern struct {
     sec: c_int,
     min: c_int,
     hour: c_int,
@@ -1996,30 +2078,63 @@ const Tm = extern struct {
     gmtoff: c_long,
     zone: ?[*:0]const u8,
 };
-extern "c" fn time(t: ?*c_long) c_long;
-extern "c" fn localtime_r(t: *const c_long, out: *Tm) ?*Tm;
-extern "c" fn strftime(buf: [*]u8, max: usize, fmt: [*:0]const u8, tm: *const Tm) usize;
+const WinTm = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+};
+const Tm = if (builtin.os.tag == .windows) WinTm else PosixTm;
+const TimeT = if (builtin.os.tag == .windows) i64 else c_long;
+const c_time = if (builtin.os.tag == .windows) struct {
+    extern "c" fn _time64(t: ?*i64) i64;
+    extern "c" fn _localtime64_s(out: *WinTm, t: *const i64) c_int;
+    extern "c" fn _gmtime64_s(out: *WinTm, t: *const i64) c_int;
+    extern "c" fn strftime(buf: [*]u8, max: usize, fmt: [*:0]const u8, tm: *const WinTm) usize;
+} else struct {
+    extern "c" fn time(t: ?*c_long) c_long;
+    extern "c" fn localtime_r(t: *const c_long, out: *PosixTm) ?*PosixTm;
+    extern "c" fn gmtime_r(t: *const c_long, out: *PosixTm) ?*PosixTm;
+    extern "c" fn strftime(buf: [*]u8, max: usize, fmt: [*:0]const u8, tm: *const PosixTm) usize;
+};
 
 /// `datetime.now().strftime(fmt)` through the C library Python's own `strftime` calls.
+/// When `r.now_unix` is set, formats that Unix timestamp in UTC.
 fn strftimeNow(r: *Renderer, fmt: []const u8) Failure![]const u8 {
     @setRuntimeSafety(true);
     if (fmt.len == 0) return "";
     if (std.mem.indexOfScalar(u8, fmt, 0) != null) return r.fail("strftime_now: embedded null character", .{});
-    var now = time(null);
     var tm: Tm = undefined;
-    if (localtime_r(&now, &tm) == null) return r.fail("strftime_now: the local time is unknown", .{});
+    if (r.now_unix) |ts| {
+        const t: TimeT = std.math.cast(TimeT, ts) orelse return r.fail("strftime_now: timestamp out of range", .{});
+        const ok = if (builtin.os.tag == .windows) c_time._gmtime64_s(&tm, &t) == 0 else c_time.gmtime_r(&t, &tm) != null;
+        if (!ok) return r.fail("strftime_now: the UTC time is unknown", .{});
+    } else {
+        var now: TimeT = if (builtin.os.tag == .windows) c_time._time64(null) else c_time.time(null);
+        const ok = if (builtin.os.tag == .windows) c_time._localtime64_s(&tm, &now) == 0 else c_time.localtime_r(&now, &tm) != null;
+        if (!ok) return r.fail("strftime_now: the local time is unknown", .{});
+    }
     const fmt_z = try r.arena.dupeSentinel(u8, fmt, 0);
     const max_buf: usize = r.limits.max_string +| 1;
-    var size: usize = @min(256 +| fmt.len *| 8, max_buf);
+    // C's 0 means "did not fit" and also "the time formats to nothing" (`%p` where the locale has no AM/PM).
+    // CPython tells them apart the same way: a buffer of 256 bytes per format byte that still yields 0 is ''.
+    const python_cap = 256 *| fmt.len;
+    var size: usize = @min(1024, max_buf);
     while (true) {
         const buf = try r.arena.alloc(u8, size);
-        const n = strftime(buf.ptr, buf.len, fmt_z.ptr, &tm);
+        const n = c_time.strftime(buf.ptr, buf.len, fmt_z.ptr, &tm);
         if (n > 0) {
             try r.charge(n);
             return buf[0..n];
         }
+        if (size >= python_cap) return "";
         if (size >= max_buf) break;
-        size = @min(size *| 4, max_buf);
+        size = @min(size *| 2, max_buf);
     }
     return r.fail("strftime_now: the formatted time exceeds the render's limit", .{});
 }
@@ -2199,4 +2314,60 @@ test "strftime_now succeeds for short formats when 256 + fmt.len * 8 exceeds max
     const out = try renderWithLimits(testing.allocator, "{{ strftime_now('aaaaaaaaaaaaaaaaaaaa') }}", .{ .max_string = 100 }, null);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaa", out);
+}
+
+test "dict(), *args, **kwargs, is le, dictsort, and pinned UTC strftime_now" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var diag = template.Diagnostic{};
+
+    try testing.expectEqualStrings(
+        "{\"a\": 1, \"b\": 2, \"c\": 3}",
+        try renderForTest(a, "{% set d = {'a': 1} %}{% set k = 'b' %}{{ dict(d, **{k: 2}, c=3) | tojson }}", "[]", null, "{}", false, &diag),
+    );
+    try testing.expectEqualStrings(
+        "{\"a\": 2}",
+        try renderForTest(a, "{{ dict({'a': 1}, **{'a': 2}) | tojson }}", "[]", null, "{}", false, &diag),
+    );
+    try testing.expectEqualStrings(
+        "{\"x\": 1, \"y\": 2}",
+        try renderForTest(a, "{{ dict([('x', 1), ('y', 2)]) | tojson }}", "[]", null, "{}", false, &diag),
+    );
+    try testing.expectEqualStrings(
+        "1-2-3",
+        try renderForTest(a, "{% macro f(a, b, c) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ f(*[1, 2], **{'c': 3}) }}", "[]", null, "{}", false, &diag),
+    );
+    try testing.expectEqualStrings(
+        "True|True|False|[1, 2]",
+        try renderForTest(a, "{{ 1 is le 2 }}|{{ 2 is le 2 }}|{{ 3 is le 2 }}|{{ [1, 2, 3] | select('<=', 2) | list }}", "[]", null, "{}", false, &diag),
+    );
+    try testing.expectEqualStrings(
+        "a=2,B=1|B=1,a=2|b=1,a=2",
+        try renderForTest(
+            a,
+            "{% for k, v in {'B': 1, 'a': 2} | dictsort %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}|" ++
+                "{% for k, v in {'a': 2, 'B': 1} | dictsort(case_sensitive=true) %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}|" ++
+                "{% for k, v in {'a': 2, 'b': 1} | dictsort(by='value') %}{{ k }}={{ v }}{% if not loop.last %},{% endif %}{% endfor %}",
+            "[]",
+            null,
+            "{}",
+            false,
+            &diag,
+        ),
+    );
+    try testing.expectError(
+        error.TemplateRuntime,
+        renderForTest(a, "{{ dict(a=1, **{'a': 2}) }}", "[]", null, "{}", false, &diag),
+    );
+
+    const pinned = try template.renderJson(a, .{
+        .template = "{{ strftime_now('%Y-%m-%d %H:%M:%S') }}",
+        .messages_json = "[]",
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+        .now_unix = 1768478400,
+    }, &diag);
+    try testing.expectEqualStrings("2026-01-15 12:00:00", pinned);
 }
