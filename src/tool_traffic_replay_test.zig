@@ -240,18 +240,79 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
 }
 
 test "tool traffic replay: the incremental stream gates agree with the full rescan on captured replies" {
-    var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena_state.deinit();
+    var parse_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer parse_arena.deinit();
+
+    var strings_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer strings_arena.deinit();
+
+    const Item = struct { raw: []const u8, idx: usize };
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(std.heap.page_allocator);
+
     var line_it = std.mem.splitScalar(u8, fixture, '\n');
     var idx: usize = 0;
     while (line_it.next()) |line| {
         if (std.mem.trim(u8, line, " \t\r").len == 0) continue;
-        _ = arena_state.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
-        const rec = try std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), line, .{});
+        _ = parse_arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const rec = try std.json.parseFromSliceLeaky(std.json.Value, parse_arena.allocator(), line, .{});
         if (rec != .object) continue;
         const raw = rec.object.get("raw") orelse continue;
         idx += 1;
-        try think_tags.expectIncrementalGatesAgreeWith(raw.string, idx, 8);
+        const dup = try strings_arena.allocator().dupe(u8, raw.string);
+        try items.append(std.heap.page_allocator, .{ .raw = dup, .idx = idx });
     }
-    try testing.expect(idx > 0);
+    try testing.expect(items.items.len > 0);
+
+    const total = items.items.len;
+    if (total == 0) return error.TestUnexpectedResult;
+    const n_threads: usize = @min(@as(usize, 8), total);
+
+    const Ctx = struct {
+        items: []const Item,
+        start: usize,
+        end: usize,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            var i = ctx.start;
+            while (i < ctx.end) : (i += 1) {
+                const it = ctx.items[i];
+                think_tags.expectIncrementalGatesAgreeWith(it.raw, it.idx, 8) catch |err| {
+                    ctx.err = err;
+                    return;
+                };
+            }
+        }
+    };
+
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+
+    var ti: usize = 0;
+    while (ti < n_threads - 1) : (ti += 1) {
+        const start = (total * ti) / n_threads;
+        const end = (total * (ti + 1)) / n_threads;
+        ctxs[ti] = .{ .items = items.items, .start = start, .end = end };
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[ti]}) catch {
+            Ctx.run(&ctxs[ti]);
+            continue;
+        };
+        spawned += 1;
+    }
+
+    {
+        const last = n_threads - 1;
+        const start = (total * last) / n_threads;
+        const end = (total * (last + 1)) / n_threads;
+        ctxs[last] = .{ .items = items.items, .start = start, .end = end };
+        Ctx.run(&ctxs[last]);
+    }
+
+    for (threads[0..spawned]) |th| th.join();
+
+    for (ctxs[0..n_threads]) |c| {
+        if (c.err) |err| return err;
+    }
 }
