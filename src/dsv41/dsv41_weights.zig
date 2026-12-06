@@ -2187,9 +2187,11 @@ pub fn fuseSharedNonDestructive(
 
 /// `x` through the stacked bank `sh`: `outs[s]` is linear s's `[rows, width]` in x's dtype, owned by `sc`.
 pub fn sharedApply(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
-    const dt = mlx.mlx_array_dtype(x);
-    const rows: c_int = @intCast(dim(x, 0));
-    if (!(dt == .bfloat16 and try exl3.linear.linearSharedGeo(sc.s, x, rows, sh, dec, outs, .{ .rows = sc.rows }))) {
+    const used_geo = if (sh.geo != null and mlx.mlx_array_dtype(x) == .bfloat16)
+        try exl3.linear.linearSharedGeo(sc.s, x, @intCast(dim(x, 0)), sh, dec, outs, .{ .rows = sc.rows })
+    else
+        false;
+    if (!used_geo) {
         try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = sc.rows });
     }
     for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
@@ -2202,9 +2204,11 @@ pub fn sharedApply(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, 
 pub fn sharedApplyF32Out(sc: *Scope, sh: exl3.linear.Shared, dec: exl3.format.Decode, x: A, outs: []A) !void {
     var rmode = sc.rows;
     rmode.out_f32 = true;
-    const dt = mlx.mlx_array_dtype(x);
-    const rows: c_int = @intCast(dim(x, 0));
-    if (!(dt == .bfloat16 and try exl3.linear.linearSharedGeo(sc.s, x, rows, sh, dec, outs, .{ .rows = rmode }))) {
+    const used_geo = if (sh.geo != null and mlx.mlx_array_dtype(x) == .bfloat16)
+        try exl3.linear.linearSharedGeo(sc.s, x, @intCast(dim(x, 0)), sh, dec, outs, .{ .rows = rmode })
+    else
+        false;
+    if (!used_geo) {
         try exl3.linear.linearSharedWith(sc.s, x, sh, dec, outs, .{ .rows = rmode });
     }
     for (outs, 0..) |o, i| _ = sc.keep(o) catch |e| {
