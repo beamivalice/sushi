@@ -7,11 +7,11 @@
 //!   Rank 0 (pure leaves — zero `src/text/*` imports):
 //!     - std-only / zero-import leaves (forbid ALL `.zig` imports):
 //!       `utf8_seq.zig`, `regex.zig`, `pretok_json.zig`,
-//!       `tokenizer_unicode.zig`, `tokenizer_nfc_tables.zig`
+//!       `tokenizer_unicode.zig`, `tokenizer_case.zig`, `tokenizer_nfc_tables.zig`
 //!     - host-only cache leaf (allows only `src/cache_stats.zig`):
 //!       `segment_cache.zig`
 //!   Rank 1 (pure `src/text/`-only leaves + host prompt-prefix cache):
-//!     - `tokenizer_nfc.zig`, `tokenizer_deepseek.zig`, `json_schema.zig` (pure `src/text/`-only)
+//!     - `tokenizer_nfc.zig`, `tokenizer_deepseek.zig`, `tokenizer_o200k.zig`, `json_schema.zig` (pure `src/text/`-only)
 //!     - `prompt_tok_cache.zig` (host tier)
 //!   Rank 2:
 //!     - `json_grammar.zig` (pure `src/text/`-only leaf)
@@ -52,10 +52,12 @@ const layers = [_]Layer{
     .{ .path = "src/text/regex.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/pretok_json.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/tokenizer_unicode.zig", .rank = 0, .kind = .std_only },
+    .{ .path = "src/text/tokenizer_case.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/tokenizer_nfc_tables.zig", .rank = 0, .kind = .std_only },
     .{ .path = "src/text/segment_cache.zig", .rank = 0, .kind = .segment_cache },
     .{ .path = "src/text/tokenizer_nfc.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/tokenizer_deepseek.zig", .rank = 1, .kind = .text_only },
+    .{ .path = "src/text/tokenizer_o200k.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/json_schema.zig", .rank = 1, .kind = .text_only },
     .{ .path = "src/text/prompt_tok_cache.zig", .rank = 1, .kind = .host_general },
     .{ .path = "src/text/json_grammar.zig", .rank = 2, .kind = .text_only },
