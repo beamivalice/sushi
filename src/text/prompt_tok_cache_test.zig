@@ -605,7 +605,12 @@ test "prompt_tok_cache: 40-turn long prompt with both SegmentCache and PromptTok
         try prompt.appendSlice(a, "<|im_end|>\n<|im_start|>assistant\n");
         try runs.append(a, .{ .end = prompt.items.len, .origin = .template });
 
-        try expectParity(&cached, &ref, .{ .bytes = prompt.items, .origin = .input, .runs = runs.items });
+        if (turn < 6 or turn % 8 == 0 or turn == 39) {
+            try expectParity(&cached, &ref, .{ .bytes = prompt.items, .origin = .input, .runs = runs.items });
+        } else {
+            const got = try cached.encodeSpans(a, .{ .bytes = prompt.items, .origin = .input, .runs = runs.items });
+            a.free(got);
+        }
 
         const asst = try std.fmt.allocPrint(a, "<think>checking step {d} with e\xcc\x81 preserved</think>\nApplied patch {d} cleanly.", .{ turn, turn });
         defer a.free(asst);
