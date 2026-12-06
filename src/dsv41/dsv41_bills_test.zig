@@ -1757,3 +1757,61 @@ test "DeepSeek ablation keeps active requests off plain arena probes" {
     try std.testing.expectEqual(m.plans, plans.groupForwardPlans(&m, &mixed));
     try std.testing.expectEqual(m.plans, plans.forwardPlans(&m));
 }
+
+test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacked on slots 1..7 at rows_slot=2..6" {
+    const t = std.testing;
+    const pool_class = @import("../tensor/pool_class.zig");
+    const store = @import("dsv41_store.zig");
+    const mla = @import("dsv41_mla.zig");
+    const c = try dsv41_config.parseText(dsv41_config.release_config);
+
+    // Release geometry: index_topk=512, head_dim=512, act_bytes=2, slot_row_cap=17, max_joined_slots=16.
+    const raw_slot: usize = store.slot_row_cap * @as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes;
+    const want_slot = pool_class.poolBytes(raw_slot);
+    const want_one_row = pool_class.poolBytes(@as(usize, c.index_topk) * @as(usize, c.head_dim) * dsv41_config.act_bytes);
+    try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsSlotBytes(&c));
+    try t.expectEqual(want_slot, dsv41_bill.passFixedUrowsBytes(&c, false));
+    try t.expectEqual(@as(u64, store.max_joined_slots) * want_slot, dsv41_bill.passFixedUrowsBytes(&c, true));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsDeltaBytes(&c, false));
+    try t.expectEqual(
+        (@as(u64, store.max_joined_slots) - 1) * (want_slot - want_one_row),
+        dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
+    );
+    try t.expectEqual(
+        dsv41_bill.passFixedUrowsBytes(&c, true),
+        want_slot + (@as(u64, store.max_joined_slots) - 1) * want_one_row + dsv41_bill.passFixedUrowsDeltaBytes(&c, true),
+    );
+
+    // Zero when compressed-KV indexing is disabled.
+    var no_idx = c;
+    no_idx.index_topk = 0;
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsSlotBytes(&no_idx));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsBytes(&no_idx, true));
+    try t.expectEqual(@as(u64, 0), dsv41_bill.passFixedUrowsDeltaBytes(&no_idx, true));
+
+    // Host-side PassFixed + MLA canCacheUnpacked checks on slots 0..15 (specifically slots 1..7 at rows_slot=2..6).
+    var sentinel: u8 = 0;
+    const dummy: store.A = .{ .ctx = @ptrCast(&sentinel) };
+    var pf: store.PassFixed = .{};
+    pf.topk_cap = @intCast(store.slot_row_cap * c.index_topk);
+    for (0..store.max_joined_slots) |slot| {
+        pf.urows[slot] = dummy;
+        pf.uids[slot] = dummy;
+        pf.urows_cap[slot] = @intCast(store.PassFixed.urowsSlotElems(&c));
+    }
+    for (0..store.max_joined_slots) |slot| {
+        for (1..7) |rows_slot| {
+            try t.expect(mla.canCacheUnpacked(&pf, &c, slot, 0, rows_slot));
+            try t.expect(mla.canCacheUnpacked(null, &c, slot, 0, rows_slot));
+        }
+        try t.expect(mla.canCacheUnpacked(&pf, &c, slot, 0, store.slot_row_cap));
+        try t.expect(!mla.canCacheUnpacked(&pf, &c, slot, 0, store.slot_row_cap + 1));
+    }
+    try t.expect(!mla.canCacheUnpacked(&pf, &c, store.max_joined_slots, 0, 2));
+    try t.expect(!mla.canCacheUnpacked(&pf, &c, 1, 0, 0));
+
+    // Undersized legacy 1-row secondary slot rejects rows_slot >= 2 cleanly without overflow.
+    pf.urows_cap[4] = @intCast(1 * c.index_topk * c.head_dim);
+    try t.expect(mla.canCacheUnpacked(&pf, &c, 4, 0, 1));
+    for (2..7) |rows_slot| try t.expect(!mla.canCacheUnpacked(&pf, &c, 4, 0, rows_slot));
+}

@@ -94,6 +94,33 @@ pub fn loopExtraRingBytes(c: *const dsv41_config.Config, extra_layers: usize) u6
     return loopExtraRingBytesWith(c, extra_layers, c.dspark.block > 0);
 }
 
+/// Pool-classed GPU bytes held by one `PassFixed.urows[slot]` unpacked compressed-KV cache buffer
+/// (`slot_row_cap * index_topk * head_dim * act_bytes` rounded up to Cooler's pool size class).
+/// Returns 0 when compressed-KV indexing is disabled (`c.index_topk == 0`).
+pub fn passFixedUrowsSlotBytes(c: *const dsv41_config.Config) u64 {
+    const elems: u64 = @import("dsv41_store.zig").PassFixed.urowsSlotElems(c);
+    if (elems == 0) return 0;
+    return pool_class.poolBytes(@intCast(elems *| dsv41_config.act_bytes));
+}
+
+/// Total pool-classed GPU bytes held by `PassFixed.urows[0..n_slots]` (`max_joined_slots` when
+/// `serves_rows` is true, else 1).
+pub fn passFixedUrowsBytes(c: *const dsv41_config.Config, serves_rows: bool) u64 {
+    const n_slots: u64 = if (serves_rows) @import("dsv41_store.zig").max_joined_slots else 1;
+    return n_slots *| passFixedUrowsSlotBytes(c);
+}
+
+/// Exact pool-classed GPU byte delta of sizing `PassFixed.urows[1..n_slots]` for full `slot_row_cap`
+/// rows instead of 1 row per secondary slot (0 when `!serves_rows` or `c.index_topk == 0`).
+pub fn passFixedUrowsDeltaBytes(c: *const dsv41_config.Config, serves_rows: bool) u64 {
+    if (!serves_rows or c.index_topk == 0 or c.head_dim == 0) return 0;
+    const store = @import("dsv41_store.zig");
+    if (store.max_joined_slots <= 1) return 0;
+    const full_slot = passFixedUrowsSlotBytes(c);
+    const one_row_slot = pool_class.poolBytes(@intCast(@as(u64, c.index_topk) *| @as(u64, c.head_dim) *| dsv41_config.act_bytes));
+    return (@as(u64, store.max_joined_slots) - 1) *| (full_slot -| one_row_slot);
+}
+
 fn activeExtraLayers(config: *const model_mod.ModelConfig, c: *const dsv41_config.Config) usize {
     if (!config.loop.billedActive()) return 0;
     const stamped = c.loopExtraLayers();

@@ -1573,6 +1573,32 @@ pub const PassFixed = struct {
     cand_i32_cap: c_int = 0,
     cand_bool_cap: c_int = 0,
 
+    /// Row capacity allocated per active joined slot in `PassFixed.urows`: every slot (`0..max_joined_slots`)
+    /// gets `slot_row_cap` rows so multi-row grouped verify keeps `cache_unpacked` enabled across all slots,
+    /// matching `topk`, `uids`, and `cand_*`.
+    pub fn urowsSlotRows() usize {
+        return slot_row_cap;
+    }
+
+    /// Element capacity of one `PassFixed.urows[slot]` buffer (`0` when `c.index_topk == 0`).
+    pub fn urowsSlotElems(c: *const cfg_mod.Config) usize {
+        if (c.index_topk == 0 or c.head_dim == 0) return 0;
+        return urowsSlotRows() *| @as(usize, c.index_topk) *| @as(usize, c.head_dim);
+    }
+
+    /// Whether `PassFixed` can cache `rows` rows of unpacked compressed-KV (`urows` + `uids`) for `slot`
+    /// without overflowing `urows_cap[slot]` or `topk_cap`.
+    pub fn canCacheUnpacked(self: *const PassFixed, c: *const cfg_mod.Config, slot: usize, rows: usize) bool {
+        if (rows == 0 or rows > slot_row_cap or slot >= max_joined_slots) return false;
+        if (c.index_topk == 0 or c.head_dim == 0) return false;
+        if (self.urows[slot] == null or self.uids[slot] == null) return false;
+        if (self.urows_cap[slot] <= 0 or self.topk_cap <= 0) return false;
+        const need_ids = rows *| @as(usize, c.index_topk);
+        const need_rows = need_ids *| @as(usize, c.head_dim);
+        return need_ids <= @as(usize, @intCast(self.topk_cap)) and
+            need_rows <= @as(usize, @intCast(self.urows_cap[slot]));
+    }
+
     pub fn init(c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, has_spec: bool, has_engram: bool, engram_cols: usize, serves_rows: bool, reach: usize, s: S) !PassFixed {
         const owned = mlx.engine.widePhase();
         defer owned.end();
@@ -1628,9 +1654,8 @@ pub const PassFixed = struct {
         const n_slots: usize = if (serves_rows) max_joined_slots else 1;
         if (c.index_topk > 0) {
             self.topk_cap = ci(slot_row_cap * c.index_topk);
+            const ur_cap = ci(urowsSlotElems(c));
             for (0..n_slots) |slot| {
-                const row_mul: usize = if (slot == 0) slot_row_cap else 1;
-                const ur_cap = ci(row_mul * c.index_topk * c.head_dim);
                 self.urows_cap[slot] = ur_cap;
                 try fixed_ring.ensureCap(&self.topk[slot], self.topk_cap, .int32, s);
                 try fixed_ring.ensureCap(&self.uids[slot], self.topk_cap, .int32, s);
@@ -1875,12 +1900,87 @@ test "dsv41 store: PassFixed decouples 16 joined slots from 32-row narrow buffer
     try testing.expectEqual(@as(usize, 32), narrow_cap);
     try testing.expectEqual(@as(usize, 17), spec_cap);
     try testing.expectEqual(@as(usize, 17), slot_row_cap);
+    try testing.expectEqual(slot_row_cap, PassFixed.urowsSlotRows());
     const pf: PassFixed = .{};
     try testing.expectEqual(@as(usize, 16), pf.topk.len);
     try testing.expectEqual(@as(usize, 16), pf.uids.len);
     try testing.expectEqual(@as(usize, 16), pf.urows.len);
     try testing.expectEqual(@as(usize, 16), pf.cand_i32.len);
     try testing.expectEqual(@as(usize, 16), pf.cand_bool.len);
+}
+
+test "dsv41 store: PassFixed.urows enables cache_unpacked on slots 1..15 at rows_slot=2..6 and rejects undersized slots" {
+    var c: cfg_mod.Config = .{ .index_topk = 512, .head_dim = 512 };
+    const want_elems = slot_row_cap * 512 * 512;
+    try testing.expectEqual(want_elems, PassFixed.urowsSlotElems(&c));
+
+    var sentinel: u8 = 0;
+    const dummy: A = .{ .ctx = @ptrCast(&sentinel) };
+    var pf: PassFixed = .{};
+    pf.topk_cap = ci(slot_row_cap * c.index_topk);
+    for (0..max_joined_slots) |slot| {
+        pf.urows[slot] = dummy;
+        pf.uids[slot] = dummy;
+        pf.urows_cap[slot] = ci(PassFixed.urowsSlotElems(&c));
+    }
+
+    // All active joined slots (including 1..7 during grouped DSpark verify) cache rows_slot = 1..6..slot_row_cap.
+    for (0..max_joined_slots) |slot| {
+        try testing.expect(!pf.canCacheUnpacked(&c, slot, 0));
+        for ([_]usize{ 1, 2, 3, 4, 5, 6, slot_row_cap }) |rows| {
+            try testing.expect(pf.canCacheUnpacked(&c, slot, rows));
+        }
+        try testing.expect(!pf.canCacheUnpacked(&c, slot, slot_row_cap + 1));
+    }
+    try testing.expect(!pf.canCacheUnpacked(&c, max_joined_slots, 1));
+
+    // Legacy 1-row secondary cap only fits rows_slot == 1 and rejects rows_slot >= 2 without overflowing.
+    pf.urows_cap[3] = ci(1 * c.index_topk * c.head_dim);
+    try testing.expect(pf.canCacheUnpacked(&c, 3, 1));
+    for (2..7) |rows| try testing.expect(!pf.canCacheUnpacked(&c, 3, rows));
+
+    // Missing urows/uids backing disables caching safely (e.g. serves_rows = false on secondary slots).
+    pf.urows[2] = null;
+    try testing.expect(!pf.canCacheUnpacked(&c, 2, 1));
+    try testing.expect(!pf.canCacheUnpacked(&c, 2, 4));
+
+    c.index_topk = 0;
+    try testing.expectEqual(@as(usize, 0), PassFixed.urowsSlotElems(&c));
+}
+
+test "dsv41 store: PassFixed.init allocates full slot_row_cap urows across all joined slots" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+
+    const c: cfg_mod.Config = .{
+        .dim = 32,
+        .hc_mult = 4,
+        .head_dim = 16,
+        .index_topk = 8,
+    };
+    const want_cap = ci(PassFixed.urowsSlotElems(&c));
+
+    var pf_joined = try PassFixed.init(&c, .bfloat16, false, false, false, 0, true, 64, s);
+    defer pf_joined.deinit();
+    for (0..max_joined_slots) |slot| {
+        try testing.expect(pf_joined.urows[slot] != null);
+        try testing.expect(pf_joined.uids[slot] != null);
+        try testing.expectEqual(want_cap, pf_joined.urows_cap[slot]);
+        for (2..7) |rows| try testing.expect(pf_joined.canCacheUnpacked(&c, slot, rows));
+    }
+
+    var pf_solo = try PassFixed.init(&c, .bfloat16, false, false, false, 0, false, 64, s);
+    defer pf_solo.deinit();
+    try testing.expect(pf_solo.urows[0] != null);
+    try testing.expectEqual(want_cap, pf_solo.urows_cap[0]);
+    for (1..max_joined_slots) |slot| {
+        try testing.expect(pf_solo.urows[slot] == null);
+        try testing.expectEqual(@as(c_int, 0), pf_solo.urows_cap[slot]);
+        try testing.expect(!pf_solo.canCacheUnpacked(&c, slot, 2));
+    }
 }
 
 fn readRingF32(sc: *Scope, ring: *const Ring, out: []f32) !void {
