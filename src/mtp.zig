@@ -180,7 +180,12 @@ fn headTrellisDecode(target: *const Trunk) ?sushi_exl3.format.Decode {
 /// null and the caller keeps its full-readout path; on the engine's a failed
 /// build is the load's error.
 pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankCoarse {
+    return buildRerankCoarseWithGroup(s, target, bits, RERANK_COARSE_GROUP);
+}
+
+pub fn buildRerankCoarseWithGroup(s: mlx.mlx_stream, target: *Trunk, bits: u32, group_size: u32) !?RerankCoarse {
     if (!isValidCoarseBits(bits) or target.head.w.ctx == null) return null;
+    if (group_size != 32 and group_size != 64 and group_size != 128) return null;
     const w_shape = mlx.getShape(target.head.w);
 
     var eff_bits: u32 = bits;
@@ -202,7 +207,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankC
             target.head.s,
             target.head.b,
             dec,
-            RERANK_COARSE_GROUP,
+            group_size,
             eff_bits,
             16384,
         ) catch |err| {
@@ -214,7 +219,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankC
         if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
         const hidden_c: c_int = std.math.cast(c_int, target.config.hidden_size) orelse return null;
         if (w_shape[1] <= 0 or (hidden_c > 0 and w_shape[1] != hidden_c)) return null;
-        if (@rem(w_shape[1], @as(c_int, @intCast(RERANK_COARSE_GROUP))) != 0) return null;
+        if (@rem(w_shape[1], @as(c_int, @intCast(group_size))) != 0) return null;
         switch (mlx.mlx_array_dtype(target.head.w)) {
             .bfloat16, .float16, .float32 => {},
             else => return null,
@@ -230,7 +235,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankC
             0,
             16,
             "affine",
-            RERANK_COARSE_GROUP,
+            group_size,
             eff_bits,
             32768,
         ) catch |err| {
@@ -252,7 +257,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankC
             head_qp.group_size,
             head_qp.bits,
             head_qp.mode.cstr(),
-            RERANK_COARSE_GROUP,
+            group_size,
             bits,
             32768,
         ) catch |err| {
@@ -274,7 +279,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankC
         log.warn("[mtp] draft rerank coarse eval failed - keeping the full-readout path\n", .{});
         return null;
     };
-    return .{ .q = rc, .bits = eff_bits, .group_size = RERANK_COARSE_GROUP, .rows = rows };
+    return .{ .q = rc, .bits = eff_bits, .group_size = group_size, .rows = rows };
 }
 
 /// Resident bytes of a coarse head over `rows` x `hidden` at `bits`/gs64:

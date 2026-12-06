@@ -1060,6 +1060,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
                     .n = deep -| vr,
                     .capture_hidden = true,
                     .capture_hidden_all = true,
+                    .capture_layers = cfg.dflash.loaded,
                 });
                 probes += 1;
             }
@@ -1403,7 +1404,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
                 try measureProbe(xfm, p, &most, .{
                     .kind = .wide,
                     .rows = dflash_rows,
-                    .n = 0,
+                    .n = 1,
                     .skip_lm_head = false,
                     .capture_layers = true,
                     .capture_ssm_seq = true,

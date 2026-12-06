@@ -11,7 +11,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 
 ## Where the bills live
 
-Every Cooler load on `hy4flash`, `dsv41`, and `qwen4` STQ/BF16 serves on **Sushi Cooler's exact static ledger** (`src/static_bill.zig`, `src/ledger.zig`, `src/bills_ledger.zig` `ledgerArch`; see [The ledger](#the-ledger-a-load-on-the-static-bill)) paired with unified D97 measured arenas (`src/tensor/plan/`). Dynamic MLX pool formulas (`glm5`, `mimo2`, and MLX-side opt-outs or gaps via `--qwen-mlx-engine`, `--ds41-mlx-engine`, affine/MXFP4 Qwen, or Qwen DFlash2 `--drafter`, until MLX is cut off in 2.0) are isolated in `src/bills_mlx.zig` so Sushi 2.0 can drop them cleanly without touching the static-bill ledger planner (`src/bills_ledger.zig`) or shared policy (`src/bills_policy.zig`).
+Every Cooler load on `hy4flash`, `dsv41`, and `qwen4` STQ/BF16 (including Qwen4 DFlash2 `--drafter`) serves on **Sushi Cooler's exact static ledger** (`src/static_bill.zig`, `src/ledger.zig`, `src/bills_ledger.zig` `ledgerArch`; see [The ledger](#the-ledger-a-load-on-the-static-bill)) paired with unified D97 measured arenas (`src/tensor/plan/`). Dynamic MLX pool formulas (`glm5`, `mimo2`, and MLX-side opt-outs or gaps via `--qwen-mlx-engine`, `--ds41-mlx-engine`, or affine/MXFP4 Qwen, until MLX is cut off in 2.0) are isolated in `src/bills_mlx.zig` so Sushi 2.0 can drop them cleanly without touching the static-bill ledger planner (`src/bills_ledger.zig`) or shared policy (`src/bills_policy.zig`).
 
 The billing subsystem forms a strict acyclic DAG locked by `scripts/lint/bills_leaf_import.zig` (which also forbids live Cooler modules from importing `bills_mlx.zig` and forbids forwarder shims in `bills.zig`), with all seven leaf modules and the top coordinator running in `zig build test-host` (zero MLX link):
 - Rank 0 — `src/bills_machine.zig`: machine limits, wired ceiling, GPU floor, `Ceiling`, `FitReadings`, cadence, per-GPU `billMarginBytes()`, available bytes, and settle waits.
@@ -422,7 +422,7 @@ Other expert layouts of these archs bill the same terms; their warmup is not mea
 - **A term is proven from the buffers alive at the peak**: `SUSHI_ENGINE_POOL_PEAK_TRACE=1` with `--log-level debug` logs
   the engine pool's asks in use at its fullest, by call site, after each request.
 
-- For dynamic MLX / off-ledger bills (`--qwen-mlx-engine`, affine/MXFP4 Qwen, or DFlash2), `prefillMemoryNeeded` sums its terms and adds a net: a quarter (`uplift_16ths` 20) for every arch, none (16) for
+- For dynamic MLX / off-ledger bills (`--qwen-mlx-engine`, affine/MXFP4 Qwen, or GLM DFlash2), `prefillMemoryNeeded` sums its terms and adds a net: a quarter (`uplift_16ths` 20) for every arch, none (16) for
   Flash-Next up to `MEASURED_NET_MAX_TOKENS` (86,016), where its summed terms alone measured at least 1.1x the live
   peak (the bracket test's floor). On Cooler (`cooler_side.onEngine`), `bills.billUplift16ths` returns `16` unconditionally, and served `ledgerArch` loads price requests via `ledgerTerms` (`qwen4_bill.ledgerTerms`, `dsv41_bill.ledgerTerms`, `hy4_ledger.ledgerTerms`). Past 86,016 tokens on MLX, the terms were fitted at 300k+ against measured
   steps (`the deployed pack's 8192 step...` and the 364k and 64 GB recipe tests), so the quarter stays; the README

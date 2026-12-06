@@ -115,8 +115,23 @@ pub fn dflashRowBounds(min: ?u32, max: ?u32, config_block: u32) !?u32 {
     return bounds.max;
 }
 
+/// Default DFlash2 quantization on Qwen4: affine 4-bit, group size 128 (`affine4gs128`).
+pub const DEFAULT_DFLASH_BITS: u32 = 4;
+pub const DEFAULT_DFLASH_GROUP: u32 = dflash_mod.QUANT_GROUP_128;
+
+pub fn dflashQuantSpec() dflash_mod.QuantSpec {
+    return .{
+        .bits = dflash_mod.quantBitsFromEnvOr(DEFAULT_DFLASH_BITS),
+        .group_size = dflash_mod.quantGroupFromEnvOr(DEFAULT_DFLASH_GROUP),
+    };
+}
+
+pub fn loadDflash(io: std.Io, allocator: std.mem.Allocator, xfm: *Trunk, dir: []const u8) !dflash_mod.DflashModel {
+    const spec = dflashQuantSpec();
+    return dflash_mod.loadDflashQuantGroup(io, allocator, xfm.s, dir, spec.bits, spec.group_size);
+}
+
 pub fn bindDflash(_: std.mem.Allocator, xfm: *Trunk, d: *dflash_mod.DflashModel, _: KVQuantConfig, _: *tokenizer_mod.Tokenizer) !bool {
-    if (@import("../cooler_side.zig").onEngine(&xfm.config)) return error.DflashUnsupportedOnCooler;
     d.sliding_serving = true;
     try d.bind(xfm);
     return true;

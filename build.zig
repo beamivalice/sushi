@@ -822,7 +822,7 @@ const test_domains = [_]TestDomain{
         .run_gib = 4,
         .lane = .pso,
         .files = &.{
-            "affine_int8_nax", "attn_kernels",       "dflash_conv",    "dflash_qmv", "expert_bf16_kernels", "fp8_block",    "fp8_int8_nax", "hc_kernels",
+            "affine_int8_nax", "attn_kernels",       "dflash_conv",    "dflash_qmv", "dflash_select", "expert_bf16_kernels", "fp8_block", "fp8_int8_nax", "hc_kernels",
             "linear",          "metal",              "metal_mlx",      "mlx",        "mlx_kernel_keys",     "mlx_pages",    "mlx_util",     "moe_gqmv",
             "moe_router",      "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",    "nax_gate",            "sampler_draw", "verify_moe",   "verify_qmm",
         },

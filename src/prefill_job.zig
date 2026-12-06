@@ -321,8 +321,11 @@ pub const PrefillJob = struct {
             break :blk null;
         } else if (dflash_given) |restored| blk: {
             std.debug.assert(restored.absLen() == ssm_cp_offset);
+            var owned_restored = restored;
+            errdefer owned_restored.deinit();
             dflash_given = null;
-            break :blk restored;
+            try owned_restored.ensureCoolerCapacity(options.dflash.?);
+            break :blk owned_restored;
         } else try dflash_mod.DflashCtx.init(allocator, options.dflash.?, ssm_cp_offset);
         errdefer if (dflash_ctx) |*dc| dc.deinit();
         var dfl_out_buf: []mlx.mlx_array = &.{};
@@ -630,7 +633,10 @@ pub const PrefillJob = struct {
         _ = mlx.mlx_array_free(chunk_logits);
         if (self.dflash_active) {
             ctx.capture_layers = null;
+            const wglue = try arch_cooler.beginWideGlue(xfm);
+            errdefer wglue.abort();
             try dflash_mod.appendContext(options.dflash.?, &self.dflash_ctx.?, self.dfl_out_buf, self.ssm_cp_offset + self.pos);
+            try wglue.end();
             for (self.dfl_out_buf) |*a| {
                 _ = mlx.mlx_array_free(a.*);
                 a.* = .{ .ctx = null };
@@ -940,7 +946,10 @@ pub const PrefillJob = struct {
         }
         if (self.dflash_active) {
             ctx.capture_layers = null;
+            const wglue = try arch_cooler.beginWideGlue(xfm);
+            errdefer wglue.abort();
             try dflash_mod.appendContext(options.dflash.?, &self.dflash_ctx.?, self.dfl_out_buf, self.ssm_cp_offset + self.final_start);
+            try wglue.end();
             for (self.dfl_out_buf) |*a| {
                 _ = mlx.mlx_array_free(a.*);
                 a.* = .{ .ctx = null };

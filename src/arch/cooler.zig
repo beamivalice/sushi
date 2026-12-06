@@ -201,6 +201,35 @@ pub fn beginGlue(xfm: *Trunk) !Glue {
     return .{ .xfm = xfm, .on = false };
 }
 
+/// Wide arena scope for chunk-sized DFlash2 prefill context appends on planned Cooler loads.
+pub const WideGlue = struct {
+    xfm: *Trunk,
+    on: bool,
+
+    pub fn end(g: WideGlue) !void {
+        if (!g.on) return;
+        switch (registry.handleOf(g.xfm)) {
+            inline else => |m, t| if (comptime @hasDecl(registry.Mod(t), "glueEndWide")) return registry.Mod(t).glueEndWide(m),
+        }
+    }
+
+    pub fn abort(g: WideGlue) void {
+        if (!g.on) return;
+        switch (registry.handleOf(g.xfm)) {
+            inline else => |m, t| if (comptime @hasDecl(registry.Mod(t), "glueAbortWide")) registry.Mod(t).glueAbortWide(m),
+        }
+    }
+};
+
+pub fn beginWideGlue(xfm: *Trunk) !WideGlue {
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| if (comptime @hasDecl(registry.Mod(t), "glueBeginWide")) {
+            return .{ .xfm = xfm, .on = try registry.Mod(t).glueBeginWide(m) };
+        },
+    }
+    return .{ .xfm = xfm, .on = false };
+}
+
 /// Default warm logit dtypes for architectures that do not pin a single output logit dtype.
 pub const default_warm_logits_dtypes: []const mlx.mlx_dtype = &.{ .float32, .bfloat16 };
 

@@ -285,8 +285,12 @@ const cooler_refused = [_]struct { field: []const u8, flag: []const u8, why: []c
 
 fn coolerRefusal(comptime t: registry.Tag, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
     if (!@import("../cooler_side.zig").onEngine(config)) return null;
+    const M = registry.Mod(t);
     const back = comptime if (arch_config.coolerOptOut(t)) |o| ", or pass " ++ o.flag else "";
-    inline for (cooler_refused) |r| if (@field(use, r.field)) return r.flag ++ " is not served on Sushi Cooler: " ++ r.why ++ "; drop the flag" ++ back;
+    inline for (cooler_refused) |r| {
+        if (comptime std.mem.eql(u8, r.field, "drafter") and @hasDecl(M, "cooler_dflash") and M.cooler_dflash) continue;
+        if (@field(use, r.field)) return r.flag ++ " is not served on Sushi Cooler: " ++ r.why ++ "; drop the flag" ++ back;
+    }
     return null;
 }
 

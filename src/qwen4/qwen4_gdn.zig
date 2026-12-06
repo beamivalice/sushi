@@ -559,11 +559,17 @@ pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
     return seq_len >= 2 and seq_len <= gdn_decode.MAX_SEQ and (gdn_verify_fold_override orelse false);
 }
 
-/// Maximum speculative verify width for a Qwen4 config (`mtp.MAX_DEPTH + 1`, or `sampler_draw.max_rows`
-/// when DFlash2 is loaded, which verifies up to 16 tokens per round).
+/// Maximum speculative verify width for a Qwen4 config (`mtp.MAX_DEPTH + 1`, or the drafter's
+/// `block_size` when stamped, falling back to `sampler_draw.max_rows` when `dflash.loaded` is
+/// set without a stamped block size). A `block_size <= gdn_decode.MAX_SEQ` (e.g. 8) stays inside
+/// the zero-slot `stepFoldNocap` + `Replay` verify path instead of allocating 16 FP32 GDN states per slot.
 pub fn maxSpecVerifyRowsFor(cfg: *const @import("../model.zig").ModelConfig) usize {
     const mtp_rows: usize = @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
-    const dflash_rows: usize = if (cfg.dflash.loaded) @import("../sampler_draw.zig").max_rows else 0;
+    const max_draw: usize = @import("../sampler_draw.zig").max_rows;
+    const dflash_rows: usize = if (cfg.dflash.loaded)
+        (if (cfg.dflash.block_size > 0) @min(@as(usize, cfg.dflash.block_size), max_draw) else max_draw)
+    else
+        0;
     return @max(mtp_rows, dflash_rows);
 }
 

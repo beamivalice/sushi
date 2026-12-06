@@ -394,6 +394,14 @@ pub fn sushiAssistantLoadBytes(io: std.Io, allocator: std.mem.Allocator, directo
     return (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).resident;
 }
 
+pub fn sushiAssistantLoadBytesFor(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, directory: []const u8) !u64 {
+    if (directory.len == 0) return 0;
+    const catalog = load_clock.beginCatalog();
+    defer catalog.end();
+    const spec = arch_load.dflashQuantSpec(config);
+    return (try dflash_mod.assistantLoadBytesWith(io, allocator, directory, spec.bits, spec.group_size)).resident;
+}
+
 pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
     const split = try model_weights.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, cooler_side.onEngine(config));
     return split.trunk +| split.mtp +| bills_policy.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
@@ -433,7 +441,7 @@ pub fn streamedAssistantBytes(io: std.Io, allocator: std.mem.Allocator, config: 
     if (!arch_config.fact(config, "dflash_by_flag")) return 0;
     const found = LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
     defer found.deinit(allocator);
-    return sushiAssistantLoadBytes(io, allocator, found.dir);
+    return sushiAssistantLoadBytesFor(io, allocator, config, found.dir);
 }
 
 /// Computes per-request DFlash2 window and capture byte bills using saturating arithmetic.
@@ -455,7 +463,9 @@ pub fn stampDflashRequestTerms(io: std.Io, allocator: std.mem.Allocator, config:
     if (!cfg.isDflash2() or cfg.hidden_size != config.hidden_size or cfg.sliding_window < 2) return error.DflashTargetMismatch;
     for (cfg.layer_types) |kind| if (kind != .sliding_attention) return error.DflashWindowUnsupported;
     config.dflash.loaded = true;
-    if (arch_config.fact(config, "dflash_by_flag")) config.dflash.load_transient_bytes = (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).transient;
+    config.dflash.block_size = cfg.block_size;
+    const spec = arch_load.dflashQuantSpec(config);
+    if (arch_config.fact(config, "dflash_by_flag")) config.dflash.load_transient_bytes = (try dflash_mod.assistantLoadBytesWith(io, allocator, directory, spec.bits, spec.group_size)).transient;
     const terms = dflashRequestTerms(&cfg);
     config.dflash.window_bytes = terms.window_bytes;
     config.dflash.capture_bytes_per_token = terms.capture_bytes_per_token;
@@ -483,7 +493,7 @@ pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, confi
     if (has_flag_drafter) stampDflashRequestTerms(io, allocator, &stamped, drafter.dir) catch {};
     var context: u64 = 0;
     if (is_sushi_quant or has_flag_drafter) {
-        weights +|= try sushiAssistantLoadBytes(io, allocator, drafter.dir);
+        weights +|= try sushiAssistantLoadBytesFor(io, allocator, config, drafter.dir);
         context = coldServingBillBytes(io, allocator, &stamped, drafter.dir, bill_fn);
     }
     return bills_mlx.loadRequirementBytes(&stamped, weights, mtp_on, context);
@@ -1455,7 +1465,7 @@ test "issue #483: residentColdLoadBillBytes includes drafter assistant weights o
     try testing.expect(!model_weights.usesSushiQuantMemoryBill(&cfg));
     try testing.expect(arch_config.fact(&cfg, "dflash_by_flag"));
 
-    const assistant_bytes = try sushiAssistantLoadBytes(io, a, drafter_dir);
+    const assistant_bytes = try sushiAssistantLoadBytesFor(io, a, &cfg, drafter_dir);
     try testing.expect(assistant_bytes > 0);
     const bill_no_drafter = try residentColdLoadBillBytes(io, a, &cfg, model_dir, false, false, true, "", null);
     const bill_with_drafter = try residentColdLoadBillBytes(io, a, &cfg, model_dir, false, false, false, drafter_dir, null);

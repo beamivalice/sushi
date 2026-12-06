@@ -357,6 +357,8 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
     return qwen4_plan.idsInput(xfm, ids);
 }
 
+pub const cooler_dflash = true;
+
 pub fn glueBegin(xfm: Model) !bool {
     const p = xfm.arch_state.qwen4.plans orelse return false;
     if (@import("../tensor/plan/plan_api.zig").session.mode != .off) return false;
@@ -374,6 +376,27 @@ pub fn glueEnd(xfm: Model) !void {
 
 pub fn glueAbort(xfm: Model) void {
     if (xfm.arch_state.qwen4.plans) |p| p.glue_guard.deinit();
+}
+
+pub fn glueBeginWide(xfm: Model) !bool {
+    const p = xfm.arch_state.qwen4.plans orelse return false;
+    if (@import("../tensor/plan/plan_api.zig").session.mode != .off) return false;
+    p.wide_glue_guard = try p.host.beginWide();
+    return true;
+}
+
+pub fn glueEndWide(xfm: Model) !void {
+    if (xfm.arch_state.qwen4.plans) |p| if (p.wide_glue_guard) |*g| {
+        defer p.wide_glue_guard = null;
+        try g.finish();
+    };
+}
+
+pub fn glueAbortWide(xfm: Model) void {
+    if (xfm.arch_state.qwen4.plans) |p| if (p.wide_glue_guard) |*g| {
+        g.deinit();
+        p.wide_glue_guard = null;
+    };
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {

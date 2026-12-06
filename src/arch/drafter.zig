@@ -439,7 +439,9 @@ pub const shipped_subdirs = blk: {
 /// The sparse-target verify-cost ladder an arch's DFlash2 rounds use, or `dflash_policy.CostLadder.neutral`.
 pub fn dflashCostLadder(model: *const Trunk) dflash_policy.CostLadder {
     return switch (model.arch) {
-        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "dflash_cost_ladder"))
+        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "dflashCostLadderFor"))
+            registry.Mod(t).drafter.dflashCostLadderFor(model)
+        else if (comptime @hasDecl(registry.Mod(t).drafter, "dflash_cost_ladder"))
             registry.Mod(t).drafter.dflash_cost_ladder
         else
             dflash_policy.CostLadder.neutral,

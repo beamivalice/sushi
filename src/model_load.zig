@@ -509,7 +509,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (drafter.owned != null) log.info("[dflash] auto-detected assistant: {s}\n", .{drafter_dir});
     if (dflash_mod.drafterDepthExplicit() and drafter_dir.len == 0) log.warn("[dflash] --drafter-min-depth/--drafter-max-depth ignored: no drafter is loaded for this model\n", .{});
     if (drafter_dir.len > 0 and !streamed and (model_weights.usesSushiQuantMemoryBill(params.config) or arch_config.fact(params.config, "dflash_by_flag"))) {
-        const assistant_bytes = try streaming.sushiAssistantLoadBytes(sch.io, sch.allocator, drafter_dir);
+        const assistant_bytes = try streaming.sushiAssistantLoadBytesFor(sch.io, sch.allocator, params.config, drafter_dir);
         streaming_resident_bytes = (streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir)) +| assistant_bytes;
     }
     try arch_load.drafterChosen(sch.io, sch.allocator, params.config, drafter_dir, params.no_drafter, settings.mtpChoiceFor(params.mtp, params.config).on);
@@ -734,6 +734,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     if (params.warmup_eager) {
+        if (txn.dflash_ptr) |d| if (mlx.engine.isStream(xfm_ptr.s)) try d.warmCoolerPipelines(xfm_ptr);
         const verify_cap: ?u32 = if (mtp_enabled) mtp_policy.mtpWarmVerifyCap(
             params.config,
             mtp_policy.resolveMtpDepthCapForSurface(params.mtp_depth, mtp_cost_surface),

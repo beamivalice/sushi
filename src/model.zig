@@ -97,6 +97,8 @@ pub const ServeDefaults = struct {
 /// assistant's config before load. Its stored weights are in the resident load bill.
 pub const DFlashLoad = struct {
     loaded: bool = false,
+    /// Drafter block size (`0` = unspecified, conservatively bounded by `sampler_draw.max_rows`).
+    block_size: u32 = 0,
     window_bytes: u64 = 0,
     load_transient_bytes: u64 = 0,
     capture_bytes_per_token: u64 = 0,

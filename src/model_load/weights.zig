@@ -268,11 +268,15 @@ pub fn loadAndBindDflash(
         return error.DrafterUnsupported;
     }
     const d = try allocator.create(DflashModel);
-    d.* = arch_load.loadDflash(io, allocator, xfm, drafter_dir) catch |err| {
-        allocator.destroy(d);
-        log.err("Failed to load DFlash assistant at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
-        return err;
-    };
+    {
+        const load_scope = try @import("../arch/cooler.zig").LoadScope.weights(config);
+        defer load_scope.end();
+        d.* = arch_load.loadDflash(io, allocator, xfm, drafter_dir) catch |err| {
+            allocator.destroy(d);
+            log.err("Failed to load DFlash assistant at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
+            return err;
+        };
+    }
     errdefer {
         d.deinit();
         allocator.destroy(d);

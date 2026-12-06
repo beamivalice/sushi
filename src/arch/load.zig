@@ -181,6 +181,17 @@ pub fn drafterChosen(io: std.Io, allocator: std.mem.Allocator, config: *ModelCon
     }
 }
 
+/// The arch's default DFlash2 load-time quantization spec (bits + group_size).
+pub fn dflashQuantSpec(config: *const ModelConfig) dflash_mod.QuantSpec {
+    const tag = arch_config.tagOf(config) orelse return .{ .bits = dflash_mod.quantBitsFromEnv(), .group_size = dflash_mod.quantGroupFromEnvOr(dflash_mod.QUANT_GROUP) };
+    switch (tag) {
+        inline else => |t| {
+            if (comptime has(t, "dflashQuantSpec")) return L(t).dflashQuantSpec();
+        },
+    }
+    return .{ .bits = dflash_mod.quantBitsFromEnv(), .group_size = dflash_mod.quantGroupFromEnvOr(dflash_mod.QUANT_GROUP) };
+}
+
 /// The drafter read from `dir`: the arch's own form when it has one, else the generic block drafter.
 pub fn loadDflash(io: std.Io, allocator: std.mem.Allocator, xfm: *Trunk, dir: []const u8) !dflash_mod.DflashModel {
     switch (xfm.arch) {

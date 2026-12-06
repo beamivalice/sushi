@@ -1887,6 +1887,63 @@ pub const KVCache = struct {
         return entry.offset;
     }
 
+    /// Reset logical sequence length to 0 while keeping pre-allocated dense capacity buffers intact.
+    pub fn resetOffsetsInPlace(self: *KVCache) void {
+        for (self.entries) |*entry| {
+            _ = mlx.mlx_array_free(entry.key_view);
+            _ = mlx.mlx_array_free(entry.value_view);
+            entry.key_view = mlx.mlx_array_new();
+            entry.value_view = mlx.mlx_array_new();
+            entry.offset = 0;
+        }
+        self.step = 0;
+    }
+
+    /// Keep the last `keep` rows of a dense KV cache by copying `[step - keep .. step]` back
+    /// to `[0 .. keep]` in place inside the existing capacity buffers (zero new pool allocations,
+    /// zero Cooler arena escapes). Returns the number of dropped prefix rows.
+    pub fn compactTailInPlace(self: *KVCache, keep: usize, s: mlx.mlx_stream) !usize {
+        if (self.step <= keep) return 0;
+        if (keep == 0) {
+            const dropped = self.step;
+            self.resetOffsetsInPlace();
+            return dropped;
+        }
+        const drop = self.step - keep;
+        for (self.entries) |*entry| {
+            if (!entry.initialized) continue;
+            _ = mlx.mlx_array_free(entry.key_view);
+            _ = mlx.mlx_array_free(entry.value_view);
+            entry.key_view = mlx.mlx_array_new();
+            entry.value_view = mlx.mlx_array_new();
+
+            inline for (.{ &entry.keys, &entry.values }) |buf| {
+                const bsh = mlx.getShape(buf.array);
+                var tail = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(tail);
+                try mlx.check(mlx.mlx_slice(
+                    &tail,
+                    buf.array,
+                    &[_]c_int{ 0, 0, @intCast(drop), 0 },
+                    4,
+                    &[_]c_int{ bsh[0], bsh[1], @intCast(self.step), bsh[3] },
+                    4,
+                    &[_]c_int{ 1, 1, 1, 1 },
+                    4,
+                    s,
+                ));
+                var copy = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(copy);
+                try mlx.check(mlx.mlx_contiguous(&copy, tail, false, s));
+                _ = mlx.mlx_array_free(tail);
+                try writeAtOffset(s, buf, 0, copy);
+            }
+            entry.offset = keep;
+        }
+        self.step = keep;
+        return drop;
+    }
+
     pub fn appendEvalArrays(self: *const KVCache, vec: mlx.mlx_vector_array) void {
         const affine = self.config.scheme != .off;
         for (self.entries) |*entry| {

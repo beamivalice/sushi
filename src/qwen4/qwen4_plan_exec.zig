@@ -63,6 +63,7 @@ pub const Plans = struct {
     sample: SampleState = .{},
     host: ArenaHost = .{},
     glue_guard: ArenaHost.NarrowGuard = .{},
+    wide_glue_guard: ?ArenaHost.WideGuard = null,
     envelope_key: ?[32]u8 = null,
     envelope_dirty: bool = false,
 
@@ -439,18 +440,20 @@ pub const Plans = struct {
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
         try fixed_ring.ensureSlice(&p.glue_u32, small_cap, .uint32, s);
-        if (p.has_mtp) {
+        if (p.has_mtp or cfg.dflash.loaded) {
             const mtp_head_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 2, 18));
-            const mtp_rows: usize = @max(@min(@max(mtp_joined, @as(usize, cfg.max_concurrent)), MAX_BATCH_ROWS), 8);
-            for (0..mtp_rows) |ri| {
-                try fixed_ring.ensureSlice(&p.mtp_logits_fixed[ri], vocab, .bfloat16, s);
-                try fixed_ring.ensureSlice(&p.mtp_stream_fixed[ri], mtp_head_max * hc_hidden, .bfloat16, s);
-                try fixed_ring.ensureSlice(&p.mtp_mixed_fixed[ri], @intCast(cfg.hidden_size), .bfloat16, s);
+            if (p.has_mtp) {
+                const mtp_rows: usize = @max(@min(@max(mtp_joined, @as(usize, cfg.max_concurrent)), MAX_BATCH_ROWS), 8);
+                for (0..mtp_rows) |ri| {
+                    try fixed_ring.ensureSlice(&p.mtp_logits_fixed[ri], vocab, .bfloat16, s);
+                    try fixed_ring.ensureSlice(&p.mtp_stream_fixed[ri], mtp_head_max * hc_hidden, .bfloat16, s);
+                    try fixed_ring.ensureSlice(&p.mtp_mixed_fixed[ri], @intCast(cfg.hidden_size), .bfloat16, s);
+                }
+                try fixed_ring.ensureSlice(&p.draft_tok_fixed, @intCast(MAX_BATCH_ROWS), .int32, s);
+                const sl_k: c_int = 32;
+                try fixed_ring.ensureSlice(&p.shortlist_idx_fixed, sl_k, .uint32, s);
+                try fixed_ring.ensureSlice(&p.shortlist_lp_fixed, sl_k, .bfloat16, s);
             }
-            try fixed_ring.ensureSlice(&p.draft_tok_fixed, @intCast(MAX_BATCH_ROWS), .int32, s);
-            const sl_k: c_int = 32;
-            try fixed_ring.ensureSlice(&p.shortlist_idx_fixed, sl_k, .uint32, s);
-            try fixed_ring.ensureSlice(&p.shortlist_lp_fixed, sl_k, .bfloat16, s);
             try fixed_ring.ensureSlice(&p.glue_i32, small_cap, .int32, s);
             try fixed_ring.ensureSlice(&p.glue_i64, small_cap, .int64, s);
             try fixed_ring.ensureSlice(&p.glue_f32_small, small_cap, .float32, s);

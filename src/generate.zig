@@ -585,6 +585,8 @@ pub const Generator = struct {
         /// Drafts the verifies of this request carried, and the selector-confidence calibration that picks rows.
         drafts_verified: u64 = 0,
         calib: dflash_policy.Calibration = .{},
+        /// Online acceptance EMA and width probe for zero-sync lazy GPU selector rounds.
+        lazy: dflash_policy.LazyWidthState = .{},
         /// Drafts this round ran (0 = serial), read by the table feed.
         round_width: u32 = 0,
         /// Stats: count of nextDflash calls that ran a verify forward.

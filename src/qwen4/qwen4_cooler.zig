@@ -23,11 +23,9 @@ pub fn formatOf(config: *const ModelConfig) ?Format {
     return null;
 }
 
-/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.sideOf` asks): any but its formats,
-/// or a load carrying a DFlash2 sidecar (`--drafter`, which runs on MLX until DFlash2 rounds run on Cooler plans).
+/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.sideOf` asks): any but its formats.
 pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
     if (formatOf(config) == null) return "Sushi Cooler runs Flash-Next's STQ packs and its BF16 checkpoint only";
-    if (config.dflash.loaded) return "Sushi Cooler does not support DFlash2 (--drafter) on Flash-Next yet";
     return null;
 }
 
@@ -68,10 +66,10 @@ test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no othe
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_in_test);
 }
 
-test "qwen4 cooler: DFlash2 (--drafter) routes off Sushi Cooler cleanly via coolerGap" {
+test "qwen4 cooler: DFlash2 (--drafter) runs on Sushi Cooler" {
     const cooler_side = @import("../cooler_side.zig");
     var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }, .dflash = .{ .loaded = true } };
-    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
 }
 
 test "qwen4 sample plan: kept refuses when all token slots are held instead of escaping onto arena, and preserves lazy shape" {

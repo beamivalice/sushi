@@ -27,6 +27,19 @@ pub const dflash_cost_ladder: dflash_policy.CostLadder = .{
     .fixed_ms = dflash_fixed_ms,
 };
 
+/// Non-NAX (M1-M4) verify forward ms by rows on Qwen4-35B-A3B STQ 4bpw, kv8 (measured on M1 Max).
+pub const dflash_verify_ms_non_nax = [_]f32{ 0, 16.0, 21.5, 28.0, 34.4, 41.0, 49.5, 59.5, 70.0 };
+pub const dflash_fixed_ms_non_nax: f32 = 5.5;
+pub const dflash_cost_ladder_non_nax: dflash_policy.CostLadder = .{
+    .verify_ms = &dflash_verify_ms_non_nax,
+    .fixed_ms = dflash_fixed_ms_non_nax,
+};
+
+pub fn dflashCostLadderFor(_: *const Trunk) dflash_policy.CostLadder {
+    if (!trunk_mod.verifyQmmNaxAvailable()) return dflash_cost_ladder_non_nax;
+    return dflash_cost_ladder;
+}
+
 /// Chains of several requests build in one head forward.
 pub const batches_head_rows = true;
 

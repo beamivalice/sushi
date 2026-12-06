@@ -221,6 +221,86 @@ pub fn pickRows(calib: *const Calibration, conf: []const f32, min: u32, max: u32
     return pickRowsFor(calib, conf, min, max, &costs);
 }
 
+/// Initial per-position acceptance prior for zero-sync lazy rounds: sits between
+/// prose and structured code so round 0 starts mid-block and adapts within 2-3 rounds.
+pub const LAZY_PRIOR: f32 = 0.78;
+/// Exponential forgetting factor per reached position in lazy acceptance EMA.
+pub const LAZY_KEEP: f32 = 0.85;
+/// Pseudo-count weight pulling empty positions toward `LAZY_PRIOR`.
+pub const LAZY_PRIOR_WEIGHT: f32 = 1.5;
+/// Consecutive full-block accepts needed before probing a wider draft width.
+pub const LAZY_PROBE_STREAK: u8 = 2;
+/// Minimum current draft width and overall acceptance EMA to jump straight to `m_max`.
+pub const LAZY_WIDE_JUMP_MIN_M: u32 = 3;
+pub const LAZY_WIDE_JUMP_MIN_ACC: f32 = 0.70;
+
+/// Online per-position acceptance tracker + width planner for zero-sync lazy GPU
+/// selector rounds (no mid-round sync to read per-token confidences; ported from
+/// mlx-serve#1537).
+pub const LazyWidthState = struct {
+    hit: [MAX_DRAFTS]f32 = @splat(0),
+    seen: [MAX_DRAFTS]f32 = @splat(0),
+    overall_hit: f32 = 0,
+    overall_seen: f32 = 0,
+    probe_m: u32 = 0,
+    full_streak: u8 = 0,
+
+    pub fn posProb(self: *const LazyWidthState, k: usize) f32 {
+        return (self.hit[k] + LAZY_PRIOR_WEIGHT * LAZY_PRIOR) / (self.seen[k] + LAZY_PRIOR_WEIGHT);
+    }
+
+    pub fn overall(self: *const LazyWidthState) f32 {
+        return (self.overall_hit + LAZY_PRIOR_WEIGHT * LAZY_PRIOR) / (self.overall_seen + LAZY_PRIOR_WEIGHT);
+    }
+
+    /// Choose draft count `m` inside `[min_rows - 1, max_rows - 1]` from online EMA + cost ladder.
+    pub fn planWidth(self: *LazyWidthState, min_rows: u32, max_rows: u32, costs: *const Costs) u32 {
+        const min_m: u32 = @max(min_rows, 2) - 1;
+        const max_m: u32 = @max(max_rows, @max(min_rows, 2)) - 1;
+        if (min_m >= max_m) {
+            self.probe_m = 0;
+            return max_m;
+        }
+        var p_acc: [MAX_DRAFTS]f32 = undefined;
+        const n: usize = @min(@as(usize, max_m), MAX_DRAFTS);
+        for (0..n) |k| p_acc[k] = self.posProb(k);
+        var c = costs.*;
+        // Once drafting is committed for this round, verify at least one draft row (R >= 2).
+        c[1] = std.math.inf(f32);
+        var chosen = chooseRows(p_acc[0..n], &c).rows;
+        if (self.probe_m > 0) {
+            chosen = @max(chosen, @min(self.probe_m, max_m) + 1);
+            self.probe_m = 0;
+        }
+        return std.math.clamp(chosen - 1, min_m, max_m);
+    }
+
+    /// Record a lazy round's outcome (`accepted` out of `m` verified drafts) and arm a
+    /// width probe after `LAZY_PROBE_STREAK` consecutive full-block accepts.
+    pub fn observe(self: *LazyWidthState, m: u32, max_m: u32, accepted: u32) void {
+        const limit: usize = @min(@as(usize, m), MAX_DRAFTS);
+        for (0..limit) |k| {
+            if (k > accepted) break;
+            const ok: f32 = if (k < accepted) 1.0 else 0.0;
+            self.hit[k] = self.hit[k] * LAZY_KEEP + ok;
+            self.seen[k] = self.seen[k] * LAZY_KEEP + 1.0;
+            self.overall_hit = self.overall_hit * LAZY_KEEP + ok;
+            self.overall_seen = self.overall_seen * LAZY_KEEP + 1.0;
+        }
+        if (accepted == m and m < max_m) {
+            self.full_streak +|= 1;
+            if (self.full_streak >= LAZY_PROBE_STREAK) {
+                self.probe_m = if (m >= LAZY_WIDE_JUMP_MIN_M and self.overall() >= LAZY_WIDE_JUMP_MIN_ACC)
+                    max_m
+                else
+                    @min(max_m, m + 1);
+            }
+        } else {
+            self.full_streak = 0;
+        }
+    }
+};
+
 const testing = std.testing;
 
 pub const DFLASH_GATE_WARMUP: u64 = 8;
@@ -436,4 +516,36 @@ test "CostLadder.verifyMs: len == 3 extrapolates cleanly without 0/0 NaN" {
     const ms3 = short3.verifyMs(3);
     try testing.expect(std.math.isFinite(ms3) and ms3 > 0);
     try testing.expectApproxEqAbs(@as(f32, 1.4), ms3, 1e-5);
+}
+
+test "LazyWidthState: probes wider on full-accept streak, jumps to max on high EMA, resets on reject" {
+    var st = LazyWidthState{};
+    const costs = ladder();
+    const min_r: u32 = 2;
+    const max_r: u32 = 8; // max_m = 7
+
+    // One full accept at m=2 does not arm a probe yet.
+    st.observe(2, 7, 2);
+    try testing.expectEqual(@as(u8, 1), st.full_streak);
+    try testing.expectEqual(@as(u32, 0), st.probe_m);
+
+    // Second consecutive full accept at m=2 (< LAZY_WIDE_JUMP_MIN_M) steps probe to 3.
+    st.observe(2, 7, 2);
+    try testing.expectEqual(@as(u8, 2), st.full_streak);
+    try testing.expectEqual(@as(u32, 3), st.probe_m);
+    const planned = st.planWidth(min_r, max_r, &costs);
+    try testing.expect(planned >= 3);
+    try testing.expectEqual(@as(u32, 0), st.probe_m);
+
+    // Two consecutive full accepts at m >= 3 with high overall EMA jump straight to max_m=7.
+    st.full_streak = 0;
+    st.observe(3, 7, 3);
+    st.observe(3, 7, 3);
+    try testing.expectEqual(@as(u32, 7), st.probe_m);
+    try testing.expectEqual(@as(u32, 7), st.planWidth(min_r, max_r, &costs));
+
+    // Any partial accept resets streak and clears probe.
+    st.observe(7, 7, 1);
+    try testing.expectEqual(@as(u8, 0), st.full_streak);
+    try testing.expectEqual(@as(u32, 0), st.probe_m);
 }

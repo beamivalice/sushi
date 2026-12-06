@@ -16,6 +16,7 @@ test {
     _ = @import("attn_kernels.zig");
     _ = @import("dflash_conv.zig");
     _ = @import("dflash_qmv.zig");
+    _ = @import("dflash_select.zig");
     _ = @import("expert_bf16_kernels.zig");
     _ = @import("fp8_block.zig");
     _ = @import("fp8_int8_nax.zig");

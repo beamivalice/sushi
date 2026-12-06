@@ -24,6 +24,7 @@ const verify_qmm = @import("../verify_qmm.zig");
 const affine_int8 = @import("../affine_int8_nax.zig");
 const dflash_conv = @import("../dflash_conv.zig");
 const dflash_qmv = @import("../dflash_qmv.zig");
+const dflash_select = @import("../dflash_select.zig");
 const kv_quant = @import("../kv_quant.zig");
 const loop_ops = @import("loop_ops.zig");
 
@@ -1982,6 +1983,102 @@ const static_specs = [_]KernelSpec{
             .{ .name = "NV", .kind = .fc_int, .ints = &.{ 3, 8 } },
         },
         .fc_filter = dflashGateUpActFcFilter,
+    },
+    .{
+        .name = "sushi_dflash_a4_wide_any",
+        .source = dflash_qmv.WIDE_ANY_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = fix(.bfloat16) },
+            .{ .name = "w", .ty = fix(.uint32) },
+            .{ .name = "sc", .ty = fix(.bfloat16) },
+            .{ .name = "bi", .ty = fix(.bfloat16) },
+        },
+        .outputs = &.{.{ .name = "y", .ty = fix(.bfloat16) }},
+        .params = &.{
+            .{ .name = "M", .kind = .fc_int },
+            .{ .name = "N", .kind = .fc_int },
+            .{ .name = "K", .kind = .fc_int },
+            .{ .name = "GS", .kind = .fc_int },
+            .{ .name = "NV", .kind = .fc_int },
+        },
+    },
+
+    // ── src/dflash_select.zig (4 kernels) ──
+    .{
+        .name = "sushi_dflash_topk_partial",
+        .header = dflash_select.TOPK_ORDINAL_HEADER,
+        .source = dflash_select.TOPK_PARTIAL_SRC,
+        .inputs = &.{.{ .name = "logits", .ty = par("T") }},
+        .outputs = &.{
+            .{ .name = "cand_ord", .ty = fix(.uint32) },
+            .{ .name = "cand_idx", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{ .bfloat16, .float32, .float16 } },
+            .{ .name = "RC", .kind = .fc_int },
+            .{ .name = "K", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_dflash_topk_final",
+        .header = dflash_select.TOPK_ORDINAL_HEADER,
+        .source = dflash_select.TOPK_FINAL_SRC,
+        .inputs = &.{
+            .{ .name = "cand_ord", .ty = fix(.uint32) },
+            .{ .name = "cand_idx", .ty = fix(.uint32) },
+        },
+        .outputs = &.{
+            .{ .name = "out_ids", .ty = fix(.int32) },
+            .{ .name = "out_vals", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "K", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_dflash_select_gpu",
+        .source = dflash_select.SELECT_GPU_SRC,
+        .inputs = &.{
+            .{ .name = "cands", .ty = fix(.int32) },
+            .{ .name = "unary", .ty = fix(.float32) },
+            .{ .name = "hp", .ty = par("T") },
+            .{ .name = "pred_cb", .ty = par("T") },
+            .{ .name = "succ_cb", .ty = par("T") },
+            .{ .name = "anchor", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out_ids", .ty = fix(.int32) }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{ .bfloat16, .float16, .float32 } },
+            .{ .name = "M", .kind = .fc_int },
+            .{ .name = "K", .kind = .fc_int },
+            .{ .name = "RANK", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_dflash_rerank_select",
+        .source = dflash_select.RERANK_SELECT_SRC,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "hp", .ty = par("T") },
+            .{ .name = "cands", .ty = fix(.int32) },
+            .{ .name = "lm_w", .ty = fix(.uint32) },
+            .{ .name = "lm_s", .ty = par("T") },
+            .{ .name = "lm_b", .ty = par("T") },
+            .{ .name = "pred_cb", .ty = par("T") },
+            .{ .name = "succ_cb", .ty = par("T") },
+            .{ .name = "anchor", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out_ids", .ty = fix(.int32) }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{ .bfloat16, .float16, .float32 } },
+            .{ .name = "M", .kind = .fc_int },
+            .{ .name = "K", .kind = .fc_int },
+            .{ .name = "RK", .kind = .fc_int },
+            .{ .name = "H", .kind = .fc_int },
+            .{ .name = "RANK", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int },
+            .{ .name = "GS", .kind = .fc_int },
+        },
     },
 
     // ── Engine / Metal / Route contract self-test kernels (6 tiny contract-specific self-tests; all
