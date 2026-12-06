@@ -619,6 +619,9 @@ fn refuse(text: []const u8) error{PrefillDoesNotFit} {
     return error.PrefillDoesNotFit;
 }
 
+/// Test-only counter incremented whenever `requestEnded` fires the over-park drift alarm (`held > r.state() +| was`).
+pub var over_park_alarms_for_test: u64 = 0;
+
 /// The request in `slot` ended on the inference thread (finished, failed, cancelled), or its slot is cleaned up (a client
 /// that left mid-decode never reaches the first): its reservation and the state it took over give way to what the model
 /// now parks for the next one (`parkedBytes`), in one step. A slot that holds no reservation (never
@@ -638,10 +641,10 @@ pub fn requestEnded(slot: *scheduler_mod.Slot) void {
     else
         @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
     const held = arch_parked +| hotCacheParkedBytes(slot.model);
-    // A request also leaves the restore points its commit kept in the hot cache, which its `points` term does not
-    // price: the arch bills them (`parkedPoints`) beside the state it took over.
-    const parked_points = bills_policy.archHook("parkedPoints", u64, config, .{slot.full_prompt.len +| slot.completion_tokens}) orelse 0;
-    if (held > r.state() +| was +| parked_points) log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was +| parked_points) / mb });
+    if (held > r.state() +| was) {
+        if (@import("builtin").is_test) over_park_alarms_for_test += 1;
+        log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
+    }
     l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
     const committed = l.snapshot().committed;
     l.publish();
@@ -980,27 +983,77 @@ test "static bill: holdBillProtecting subtracts live-protected parked entries fr
     try testing.expectEqual(@as(u64, 2 * gib), protected.available);
 }
 
-test "static bill: a request's parked restore points are the arch's own bound, so a RAM commit's checkpoints are not drift" {
+test "static bill: DSV4.1 RAM checkpoint counts clamp 0 and 16 to 4 across lazy-disk and RAM-only modes, and ledgerTerms stays unchanged when RAM tier is off" {
+    const dsv41_bill = @import("dsv41/dsv41_bill.zig");
     const dsv41_config = @import("dsv41/dsv41_config.zig");
+    const dsv41_prefix = @import("dsv41/dsv41_prefix.zig");
+    const server_state = @import("server_state.zig");
+
+    const saved_cp_max = server_state.ssm_checkpoint_max;
+    const saved_cp_stride = server_state.ssm_checkpoint_stride;
+    const saved_wt = pc.disk_write_through_override;
+    defer {
+        server_state.ssm_checkpoint_max = saved_cp_max;
+        server_state.ssm_checkpoint_stride = saved_cp_stride;
+        pc.disk_write_through_override = saved_wt;
+    }
+    server_state.ssm_checkpoint_stride = 4096;
+    pc.disk_write_through_override = false;
+
     var config = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    const tokens: u64 = 136_000;
-
-    // Off the RAM tier a commit keeps no restore points: nothing is parked beside the state.
-    try testing.expectEqual(@as(u64, 0), bills_policy.archHook("parkedPoints", u64, &config, .{tokens}) orelse 0);
-
-    // On it, the newest checkpoints its commit keeps, each a copy of the state at the request's tokens.
-    config.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    @import("cooler_side.zig").forTest(&config, true);
+    defer @import("cooler_side.zig").forTest(&config, false);
     config.prefix_cache.stamped = true;
-    const points = bills_policy.archHook("parkedPoints", u64, &config, .{tokens}).?;
-    try testing.expect(points > 0);
-    const deeper = bills_policy.archHook("parkedPoints", u64, &config, .{2 * tokens}).?;
-    try testing.expect(deeper > points);
-    // A load with no arch bill of its own parks none.
-    var other = ModelConfig{ .model_type = "qwen4_exp" };
-    try testing.expectEqual(@as(?u64, null), bills_policy.archHook("parkedPoints", u64, &other, .{tokens}));
+
+    // 1. RAM tier OFF (SSD-first default): zero RAM checkpoint copies; disk writer permit on copy_cap.
+    config.prefix_cache.plan.ram = .{ .enabled = false, .bytes = 0, .source = .default };
+    config.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    try testing.expectEqual(@as(u64, 0), dsv41_bill.ramCheckpointCount(&config, 2048));
+    try testing.expectEqual(@as(u64, 0), dsv41_bill.hotEntryCheckpointsKept(&config, 2048));
+    const base_terms = dsv41_bill.ledgerTerms(&config, 16, 2048).?;
+    try testing.expectEqual(server_state.disk_writer_permit_bytes, base_terms.copy_cap);
+
+    // 2. RAM tier ON: both default lazy-disk-persist RAM+SSD AND RAM-only keep `checkpointMax` (4) checkpoints
+    //    for both `ssm_checkpoint_max = 0` and `16`, and honor smaller explicit caps like `2`.
+    config.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 16 << 30, .source = .flag };
+    for ([_]bool{ true, false }) |disk_on| {
+        config.prefix_cache.plan.disk = if (disk_on)
+            .{ .mode = .cap, .bytes = 20 << 30, .source = .flag }
+        else
+            .{ .mode = .off, .bytes = 0, .source = .flag };
+
+        for ([_]u32{ 0, 16 }) |raw_max| {
+            server_state.ssm_checkpoint_max = raw_max;
+            const want: u64 = dsv41_prefix.checkpointMax(raw_max);
+            try testing.expectEqual(@as(u64, 4), want);
+            try testing.expectEqual(want, dsv41_bill.ramCheckpointCount(&config, 2048));
+            try testing.expectEqual(want, dsv41_bill.hotEntryCheckpointsKept(&config, 2048));
+            const ram_terms = dsv41_bill.ledgerTerms(&config, 16, 2048).?;
+            try testing.expectEqual((1 + want) * base_terms.per_token, ram_terms.per_token);
+            try testing.expect(ram_terms.points > base_terms.points);
+            try testing.expectEqual(@as(u64, 0), ram_terms.copy_cap);
+        }
+
+        server_state.ssm_checkpoint_max = 2;
+        try testing.expectEqual(@as(u64, 2), dsv41_bill.ramCheckpointCount(&config, 2048));
+        try testing.expectEqual(@as(u64, 2), dsv41_bill.hotEntryCheckpointsKept(&config, 2048));
+    }
+
+    // 3. Explicit eager write-through (`lazy_disk_persist == false`) on RAM+SSD: prefill still holds `checkpointMax`
+    //    (4) copies while `hot_keeps_newest` trims the committed hot entry to `CHECKPOINT_HOT_KEPT` (2).
+    config.prefix_cache.plan.disk = .{ .mode = .cap, .bytes = 20 << 30, .source = .flag };
+    pc.disk_write_through_override = true;
+    server_state.ssm_checkpoint_max = 16;
+    try testing.expectEqual(@as(u64, 4), dsv41_bill.ramCheckpointCount(&config, 2048));
+    try testing.expectEqual(@as(u64, pc.CHECKPOINT_HOT_KEPT), dsv41_bill.hotEntryCheckpointsKept(&config, 2048));
+
+    // 4. Stride disabled (`0`): zero checkpoints billed even when RAM tier is on.
+    server_state.ssm_checkpoint_stride = 0;
+    try testing.expectEqual(@as(u64, 0), dsv41_bill.ramCheckpointCount(&config, 2048));
+    try testing.expectEqual(@as(u64, 0), dsv41_bill.hotEntryCheckpointsKept(&config, 2048));
 }
 
 test "static bill: sealContext keeps serve_defaults.context for auto, admits explicit --ctx-size up to window, and preserves donor cede invariants" {

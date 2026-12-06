@@ -41,13 +41,9 @@ pub const CacheAttach = struct {
 
 pub const AttachMode = enum { load, rearm };
 
-/// The conversations a RAM-backed hot cache keeps. A byte budget (`max_kv_bytes > 0`) is the RAM ceiling, so the
-/// count cap stays well above the load's `max_concurrent`: at a count cap of `max_concurrent` every commit at full
-/// concurrency evicts the least recently used conversation (and lazily spills it to SSD) while the byte budget sits
-/// idle. Without a byte budget the count is the only ceiling, so it is the load's `max_concurrent`.
+/// The conversations a RAM-backed hot cache keeps (`control_plane.hotCacheMaxEntries`).
 pub fn hotCacheMaxEntries(config: *const ModelConfig, max_kv_bytes: u64) u32 {
-    if (max_kv_bytes == 0) return config.max_concurrent;
-    return @max(32, config.max_concurrent *| 4);
+    return control_plane.hotCacheMaxEntries(max_kv_bytes, config.max_concurrent);
 }
 
 /// The stored-state layout the SSD namespace is keyed by: the loaded arch's own key, else the config's tag.

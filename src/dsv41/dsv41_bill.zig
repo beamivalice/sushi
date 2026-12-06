@@ -346,19 +346,34 @@ fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
     return sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
 }
 
-/// The restore points a RAM commit keeps for a request that ended at `tokens`: the newest checkpoints its hot entry
-/// holds, each a copy of the state at its position. The request's `points` term prices the state's own point slots,
-/// not these copies, so a request leaves them parked on the ledger's `.parked` line beside the state it took over.
-/// `static_bill.requestEnded` reads this as the arch's own bound of what a request may leave behind.
-pub fn parkedPoints(config: *const model_mod.ModelConfig, tokens: u64) u64 {
-    const c = config.dsv41 orelse return 0;
+/// Full-state `SSMCheckpoint` copies a DeepSeek-V4.1 request holds in GPU RAM while its prefill runs and may park
+/// in `HotPrefixCache.entries` when the RAM prefix tier is active.
+/// DeepSeek-V4.1 has `ssdFirstCapable() == false`, so enabling the RAM tier disables SSD-first write-through
+/// (`ssdFirstActive == false`): prefill captures full-state copies (`dsv41_prefix.captureCheckpoint(..., false)`)
+/// up to `dsv41_prefix.checkpointMax(ssm_checkpoint_max)` (clamping both `0` and `16` to `4`). In both RAM-only
+/// mode and default RAM+SSD mode (`lazy_disk_persist == true` -> `pending_disk == null` -> `hot_keeps_newest == false`),
+/// `commitImpl` retains up to `checkpointMax` copies on the hot entry; under explicit eager write-through
+/// (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`), prefill still holds `checkpointMax` copies before `commitImpl` trims the
+/// hot entry to `CHECKPOINT_HOT_KEPT` (`2`).
+pub fn ramCheckpointCount(config: *const model_mod.ModelConfig, chunk: u64) u64 {
+    if (config.dsv41 == null) return 0;
     if (!bills_policy.ramTierOn(config)) return 0;
-    const kept: u64 = if (bills_policy.diskTierOn(config))
-        prefix_cache_mod.CHECKPOINT_HOT_KEPT
-    else
-        bills_server_state.ssm_checkpoint_max;
-    const fixed = fixedWithLoop(config, &c);
-    return kept *| (fixed +| tokens *| c.stateBytesPerToken());
+    const base = bills_policy.launchCheckpointStride(config);
+    if (bills_ledger.walkStride(config, base, chunk) == 0) return 0;
+    return dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max);
+}
+
+/// Full-state `SSMCheckpoint` copies retained on a committed hot-cache entry after `commitImpl`:
+/// `checkpointMax` (`4`) in both RAM-only and default lazy-disk-persist RAM+SSD modes (`hot_keeps_newest == false`),
+/// or `@min(checkpointMax, CHECKPOINT_HOT_KEPT)` (`2`) when eager write-through (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`)
+/// arms `pending_disk` on a RAM+SSD load. Always `<= ramCheckpointCount(config, chunk)`.
+pub fn hotEntryCheckpointsKept(config: *const model_mod.ModelConfig, chunk: u64) u64 {
+    const cap = ramCheckpointCount(config, chunk);
+    if (cap == 0) return 0;
+    if (bills_policy.diskTierOn(config) and !prefix_cache_mod.lazyDiskPersistActive(true, true, false)) {
+        return @min(cap, prefix_cache_mod.CHECKPOINT_HOT_KEPT);
+    }
+    return cap;
 }
 
 /// Request terms on the static ledger for DeepSeek-V4.1 (`bills.ledgerArch`).
@@ -416,12 +431,17 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     // `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.
     const point_slots: u64 = @import("dsv41_store.zig").point_slots;
     const point_slot_bytes = live_rings +| pend_slot_bytes;
-    const points = point_slots *| point_slot_bytes;
+    // When the RAM tier is active, reserve the `ram_cps` full-state `SSMCheckpoint` copies directly on the ledger so
+    // `held <= r.state() + was` and `l.committed <= l.budget()` stay invariant across `admit` and `requestEnded`
+    // even as `HotPrefixCache` retains up to `max_entries` entries beside parked seats.
+    const ram_cps = ramCheckpointCount(config, chunk);
+    const cp_fixed = point_slot_bytes +| store_bufs *| pool_class.page_bytes;
+    const points = point_slots *| point_slot_bytes +| ram_cps *| cp_fixed;
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const copy_cap: u64 = if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
     return .{
-        .per_token = rate,
+        .per_token = (1 +| ram_cps) *| rate,
         .fixed = live_rings +| floors +| logits_fixed +| owners_fixed,
         .points = points,
         .copy_cap = copy_cap,
