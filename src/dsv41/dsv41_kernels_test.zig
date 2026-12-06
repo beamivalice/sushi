@@ -3470,7 +3470,7 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
     var map_h: [384]i32 = undefined;
     for (&map_h, 0..) |*v, i| v.* = @intCast(i);
     const map = try sc.ints(&map_h, &.{384});
-    const bias = try randn(&sc, &.{ 1, 384 }, .float32, 392, 0.2);
+    const bias = try trialValues(&sc, &.{ 1, 384 }, .float32, 392, 0.2);
 
     for ([_]usize{ 17, 24, 32 }) |L| {
         const x = try sc.slice(x32, 0, 0, L);
@@ -3508,7 +3508,7 @@ test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallba
         try expectBitEqual("hcStageFastEx L=17..32 z prefix vs L=8", got_z[0 .. 8 * 125], base_ex_z);
 
         const ex_sp = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
-        const logits = try randn(&sc, &.{ ci(L), 384 }, .float32, 391 + L, 1.0);
+        const logits = try trialValues(&sc, &.{ ci(L), 384 }, .float32, 391 + L, 1.0);
         const rs = try routeSplitSlots(&sc, logits, bias, 6, true, 1.0, st_got.z, HC, 20, eps, map);
         try expectBitEqual("hcStageFastEx ride pre", try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(ex_sp.pre));
         try expectBitEqual("hcStageFastEx ride post", try sc_mod.hostF32(rs.split.post), try sc_mod.hostF32(ex_sp.post));
