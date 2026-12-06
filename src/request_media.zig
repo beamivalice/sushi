@@ -1456,9 +1456,151 @@ var media_decode_gate: DecodeGate = .{};
 var key_window_gate: KeyWindowGate = .{};
 
 const ImageCodec = enum { stb, webp };
-const ImageHeader = struct { codec: ImageCodec, w: u32, h: u32 };
+const ImageHeader = struct { codec: ImageCodec, w: u32, h: u32, orientation: u8 = 1 };
 const ImageHeaderResult = union(enum) { ok: ImageHeader, too_large, unreadable };
 const ImageUrlOutcome = union(enum) { ok: chat_mod.ImageData, too_large, unreadable };
+
+fn exifSwapsAxes(orient: u8) bool {
+    return orient >= 5 and orient <= 8;
+}
+
+fn parseTiffOrientation(tiff: []const u8) u8 {
+    if (tiff.len < 8) return 1;
+    const endian: std.builtin.Endian = if (tiff[0] == 'I' and tiff[1] == 'I')
+        .little
+    else if (tiff[0] == 'M' and tiff[1] == 'M')
+        .big
+    else
+        return 1;
+    if (std.mem.readInt(u16, tiff[2..4], endian) != 0x002A) return 1;
+    const ifd_off = std.mem.readInt(u32, tiff[4..8], endian);
+    if (ifd_off > tiff.len or tiff.len - ifd_off < 2) return 1;
+    const base: usize = @intCast(ifd_off);
+    const count = std.mem.readInt(u16, tiff[base..][0..2], endian);
+    var pos = base + 2;
+    for (0..count) |_| {
+        if (pos + 12 > tiff.len) break;
+        const tag = std.mem.readInt(u16, tiff[pos..][0..2], endian);
+        const typ = std.mem.readInt(u16, tiff[pos + 2 ..][0..2], endian);
+        const cnt = std.mem.readInt(u32, tiff[pos + 4 ..][0..4], endian);
+        if (tag == 0x0112 and typ == 3 and cnt == 1) {
+            const val = std.mem.readInt(u16, tiff[pos + 8 ..][0..2], endian);
+            if (val >= 1 and val <= 8) return @intCast(val);
+            return 1;
+        }
+        pos += 12;
+    }
+    return 1;
+}
+
+/// Pure-Zig EXIF orientation (tag `0x0112`, values `1..8`) parser for JPEG `APP1` and WebP `EXIF` chunks.
+/// Returns `1` (identity) when absent, malformed, or out of range.
+pub fn readExifOrientation(encoded: []const u8) u8 {
+    // JPEG: SOI (FF D8), scan APP1 (FF E1) before SOS (FF DA) / EOI (FF D9).
+    if (encoded.len >= 4 and encoded[0] == 0xff and encoded[1] == 0xd8) {
+        var i: usize = 2;
+        while (i + 4 <= encoded.len) {
+            if (encoded[i] != 0xff) break;
+            while (i < encoded.len and encoded[i] == 0xff) i += 1;
+            if (i >= encoded.len) break;
+            const marker = encoded[i];
+            i += 1;
+            if (marker == 0xd9 or marker == 0xda) break; // EOI / SOS
+            if (marker == 0x00 or marker == 0x01 or (marker >= 0xd0 and marker <= 0xd7)) continue;
+            if (i + 2 > encoded.len) break;
+            const seg_len = std.mem.readInt(u16, encoded[i..][0..2], .big);
+            if (seg_len < 2 or i + seg_len > encoded.len) break;
+            if (marker == 0xe1 and seg_len >= 16) {
+                const payload = encoded[i + 2 .. i + seg_len];
+                if (std.mem.startsWith(u8, payload, "Exif\x00\x00")) {
+                    return parseTiffOrientation(payload[6..]);
+                }
+            }
+            i += seg_len;
+        }
+        return 1;
+    }
+    // WebP RIFF container: scan top-level chunks for "EXIF".
+    if (encoded.len >= 12 and std.mem.eql(u8, encoded[0..4], "RIFF") and std.mem.eql(u8, encoded[8..12], "WEBP")) {
+        var i: usize = 12;
+        while (i + 8 <= encoded.len) {
+            const fourcc = encoded[i..][0..4];
+            const chunk_len = std.mem.readInt(u32, encoded[i + 4 ..][0..4], .little);
+            const payload_start = i + 8;
+            const payload_end = std.math.add(usize, payload_start, chunk_len) catch break;
+            if (payload_end > encoded.len) break;
+            if (std.mem.eql(u8, fourcc, "EXIF")) {
+                const payload = encoded[payload_start..payload_end];
+                if (payload.len >= 6 and std.mem.startsWith(u8, payload, "Exif\x00\x00")) {
+                    return parseTiffOrientation(payload[6..]);
+                }
+                return parseTiffOrientation(payload);
+            }
+            // RIFF chunks are padded to an even byte boundary.
+            const pad: usize = chunk_len & 1;
+            i = std.math.add(usize, payload_end, pad) catch break;
+        }
+    }
+    return 1;
+}
+
+/// Applies EXIF orientation `1..8` to interleaved RGB8 pixels (`w * h * 3`), matching `PIL.ImageOps.exif_transpose`.
+fn applyExifOrientationRgb(allocator: std.mem.Allocator, src: DecodedRgb, orient: u8) ?DecodedRgb {
+    if (orient <= 1 or orient > 8) return src;
+    const sw: usize = src.w;
+    const sh: usize = src.h;
+    const swap = exifSwapsAxes(orient);
+    const dw: usize = if (swap) sh else sw;
+    const dh: usize = if (swap) sw else sh;
+    const dst = allocator.alloc(u8, dw * dh * 3) catch {
+        src.deinit(allocator);
+        return null;
+    };
+    defer src.deinit(allocator);
+    for (0..sh) |y| {
+        for (0..sw) |x| {
+            var dx: usize = undefined;
+            var dy: usize = undefined;
+            switch (orient) {
+                2 => {
+                    dx = sw - 1 - x;
+                    dy = y;
+                },
+                3 => {
+                    dx = sw - 1 - x;
+                    dy = sh - 1 - y;
+                },
+                4 => {
+                    dx = x;
+                    dy = sh - 1 - y;
+                },
+                5 => {
+                    dx = y;
+                    dy = x;
+                },
+                6 => {
+                    dx = sh - 1 - y;
+                    dy = x;
+                },
+                7 => {
+                    dx = sh - 1 - y;
+                    dy = sw - 1 - x;
+                },
+                8 => {
+                    dx = y;
+                    dy = sw - 1 - x;
+                },
+                else => unreachable,
+            }
+            const si = (y * sw + x) * 3;
+            const di = (dy * dw + dx) * 3;
+            dst[di + 0] = src.rgb[si + 0];
+            dst[di + 1] = src.rgb[si + 1];
+            dst[di + 2] = src.rgb[si + 2];
+        }
+    }
+    return .{ .rgb = dst, .w = @intCast(dw), .h = @intCast(dh) };
+}
 
 fn imageDimsWithinCap(w: u32, h: u32) bool {
     if (w == 0 or h == 0 or w > MAX_IMAGE_EDGE or h > MAX_IMAGE_EDGE) return false;
@@ -1534,6 +1676,7 @@ fn headerExceedsImageCap(encoded: []const u8) bool {
 }
 
 /// Probe image header dimensions without allocating pixel buffers, enforcing edge and megapixel caps.
+/// Reports post-EXIF-transpose `(w, h)` so `probeImageHeader` and `decodeRgbOwned` always agree.
 fn probeImageHeader(encoded: []const u8) ImageHeaderResult {
     if (encoded.len == 0 or encoded.len > std.math.maxInt(c_int)) return .unreadable;
     var w: c_int = 0;
@@ -1541,17 +1684,19 @@ fn probeImageHeader(encoded: []const u8) ImageHeaderResult {
     var channels: c_int = 0;
     if (stb.stbi_info_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels) != 0) {
         if (w <= 0 or h <= 0) return .unreadable;
-        const uw: u32 = @intCast(w);
-        const uh: u32 = @intCast(h);
+        const orient = readExifOrientation(encoded);
+        const uw: u32 = @intCast(if (exifSwapsAxes(orient)) h else w);
+        const uh: u32 = @intCast(if (exifSwapsAxes(orient)) w else h);
         if (!imageDimsWithinCap(uw, uh)) return .too_large;
-        return .{ .ok = .{ .codec = .stb, .w = uw, .h = uh } };
+        return .{ .ok = .{ .codec = .stb, .w = uw, .h = uh, .orientation = orient } };
     }
     if (webp.WebPGetInfo(encoded.ptr, encoded.len, &w, &h) != 0) {
         if (w <= 0 or h <= 0) return .unreadable;
-        const uw: u32 = @intCast(w);
-        const uh: u32 = @intCast(h);
+        const orient = readExifOrientation(encoded);
+        const uw: u32 = @intCast(if (exifSwapsAxes(orient)) h else w);
+        const uh: u32 = @intCast(if (exifSwapsAxes(orient)) w else h);
         if (!imageDimsWithinCap(uw, uh)) return .too_large;
-        return .{ .ok = .{ .codec = .webp, .w = uw, .h = uh } };
+        return .{ .ok = .{ .codec = .webp, .w = uw, .h = uh, .orientation = orient } };
     }
     if (headerExceedsImageCap(encoded)) return .too_large;
     return .unreadable;
@@ -1640,7 +1785,7 @@ fn isDecodedImageMime(mime: []const u8) bool {
 
 /// The pixel size of a JPEG/PNG/GIF/BMP/WebP file, read from its header and bounded by
 /// `MAX_IMAGE_EDGE` and `MAX_IMAGE_PIXELS`: stb first, as the decode tries them.
-fn imageHeaderSize(encoded: []const u8) ?struct { w: u32, h: u32 } {
+pub fn imageHeaderSize(encoded: []const u8) ?struct { w: u32, h: u32 } {
     return switch (probeImageHeader(encoded)) {
         .ok => |hdr| .{ .w = hdr.w, .h = hdr.h },
         else => null,
@@ -2026,16 +2171,17 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
         else => return null,
     };
     const px_est: u64 = @as(u64, hdr.w) * @as(u64, hdr.h);
-    const working_bytes: u64 = px_est * (if (hdr.codec == .stb) @as(u64, 7) else @as(u64, 6));
+    // Both stb and libwebp decode RGBA (4 B/px) then composite onto white RGB (3 B/px); EXIF transpose adds 3 B/px transiently.
+    const working_bytes: u64 = px_est * (if (hdr.orientation > 1) @as(u64, 10) else @as(u64, 7));
     media_decode_gate.acquire(working_bytes);
     defer media_decode_gate.release(working_bytes);
 
-    switch (hdr.codec) {
-        .stb => {
+    const raw_rgb: DecodedRgb = switch (hdr.codec) {
+        .stb => blk: {
             var w: c_int = 0;
             var h: c_int = 0;
             var channels: c_int = 0;
-            // 4 channels so transparency composites onto white.
+            // 4 channels so transparency composites onto white (Pillow-compatible +127 rounding).
             const rgba = stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4) orelse return null;
             defer stb.stbi_image_free(rgba);
             if (w <= 0 or h <= 0) return null;
@@ -2047,27 +2193,35 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
             for (0..total_px) |i| {
                 const a = @as(u16, rgba[i * 4 + 3]);
                 const inv_a = 255 - a;
-                rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255) / 255);
-                rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255) / 255);
-                rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255) / 255);
+                rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255 + 127) / 255);
+                rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255 + 127) / 255);
+                rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255 + 127) / 255);
             }
-            return .{ .rgb = rgb, .w = uw, .h = uh };
+            break :blk .{ .rgb = rgb, .w = uw, .h = uh };
         },
-        .webp => {
+        .webp => blk: {
             var webp_w: c_int = 0;
             var webp_h: c_int = 0;
-            const decoded = webp.WebPDecodeRGB(encoded.ptr, encoded.len, &webp_w, &webp_h) orelse return null;
-            defer webp.WebPFree(decoded);
+            // Decode RGBA so transparent WebP pixels composite onto white instead of dropping alpha to black.
+            const rgba = webp.WebPDecodeRGBA(encoded.ptr, encoded.len, &webp_w, &webp_h) orelse return null;
+            defer webp.WebPFree(rgba);
             if (webp_w <= 0 or webp_h <= 0) return null;
             const uw: u32 = @intCast(webp_w);
             const uh: u32 = @intCast(webp_h);
             if (!imageDimsWithinCap(uw, uh)) return null;
-            const total: usize = @intCast(@as(u64, uw) * @as(u64, uh) * 3);
-            const rgb = allocator.alloc(u8, total) catch return null;
-            @memcpy(rgb, decoded[0..total]);
-            return .{ .rgb = rgb, .w = uw, .h = uh };
+            const total_px: usize = @intCast(@as(u64, uw) * @as(u64, uh));
+            const rgb = allocator.alloc(u8, total_px * 3) catch return null;
+            for (0..total_px) |i| {
+                const a = @as(u16, rgba[i * 4 + 3]);
+                const inv_a = 255 - a;
+                rgb[i * 3 + 0] = @intCast((a * @as(u16, rgba[i * 4 + 0]) + inv_a * 255 + 127) / 255);
+                rgb[i * 3 + 1] = @intCast((a * @as(u16, rgba[i * 4 + 1]) + inv_a * 255 + 127) / 255);
+                rgb[i * 3 + 2] = @intCast((a * @as(u16, rgba[i * 4 + 2]) + inv_a * 255 + 127) / 255);
+            }
+            break :blk .{ .rgb = rgb, .w = uw, .h = uh };
         },
-    }
+    };
+    return applyExifOrientationRgb(allocator, raw_rgb, hdr.orientation);
 }
 
 fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
@@ -3999,6 +4153,54 @@ test "R3A-07: x-mlx-pixels rejects non-multiple-of-4 trailing bytes" {
         try std.testing.expectEqual(@as(u32, 1), got.height);
         try std.testing.expectEqual(@as(usize, 12), got.pixels.len);
     }
+}
+
+test "EXIF orientation parser and RGB pixel transpose cover orientations 1..8" {
+    const a = std.testing.allocator;
+    // 2x3 image (w=2, h=3): pixels A(0,0), B(1,0), C(0,1), D(1,1), E(0,2), F(1,2)
+    const src = [_]u8{
+        1, 0, 0,  2, 0, 0,
+        3, 0, 0,  4, 0, 0,
+        5, 0, 0,  6, 0, 0,
+    };
+    // Orientation 6 (90 deg CW): output w=3, h=2 -> top row [E, C, A], bottom row [F, D, B]
+    {
+        const tr = applyExifOrientationRgb(a, .{ .rgb = try a.dupe(u8, &src), .w = 2, .h = 3 }, 6) orelse return error.TransposeFailed;
+        defer tr.deinit(a);
+        try std.testing.expectEqual(@as(u32, 3), tr.w);
+        try std.testing.expectEqual(@as(u32, 2), tr.h);
+        try std.testing.expectEqual(@as(u8, 5), tr.rgb[0]);
+        try std.testing.expectEqual(@as(u8, 3), tr.rgb[3]);
+        try std.testing.expectEqual(@as(u8, 1), tr.rgb[6]);
+        try std.testing.expectEqual(@as(u8, 6), tr.rgb[9]);
+        try std.testing.expectEqual(@as(u8, 4), tr.rgb[12]);
+        try std.testing.expectEqual(@as(u8, 2), tr.rgb[15]);
+    }
+    // Orientation 3 (180 deg): w=2, h=3 -> [F, E, D, C, B, A]
+    {
+        const tr = applyExifOrientationRgb(a, .{ .rgb = try a.dupe(u8, &src), .w = 2, .h = 3 }, 3) orelse return error.TransposeFailed;
+        defer tr.deinit(a);
+        try std.testing.expectEqual(@as(u32, 2), tr.w);
+        try std.testing.expectEqual(@as(u32, 3), tr.h);
+        try std.testing.expectEqual(@as(u8, 6), tr.rgb[0]);
+        try std.testing.expectEqual(@as(u8, 1), tr.rgb[15]);
+    }
+    // Minimal JPEG APP1 EXIF header (II little-endian, tag 0x0112 = 6)
+    const jpeg_exif = [_]u8{
+        0xFF, 0xD8, // SOI
+        0xFF, 0xE1, 0x00, 0x22, // APP1 len=34
+        'E', 'x', 'i', 'f', 0x00, 0x00,
+        'I', 'I', 0x2A, 0x00, 0x08, 0x00, 0x00, 0x00, // TIFF header
+        0x01, 0x00, // 1 IFD entry
+        0x12, 0x01, // tag 0x0112 (Orientation)
+        0x03, 0x00, // SHORT
+        0x01, 0x00, 0x00, 0x00, // count=1
+        0x06, 0x00, 0x00, 0x00, // value=6
+        0x00, 0x00, 0x00, 0x00, // next IFD
+    };
+    try std.testing.expectEqual(@as(u8, 6), readExifOrientation(&jpeg_exif));
+    try std.testing.expect(exifSwapsAxes(6));
+    try std.testing.expect(!exifSwapsAxes(3));
 }
 
 test {

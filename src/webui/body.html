@@ -102,6 +102,102 @@
       </div>
     </div>
 
+    <div id="svgTraceWorkspace" hidden aria-label="SVG Trace Mode">
+      <div class="svg-trace-inner">
+        <div class="svg-trace-head">
+          <div class="svg-trace-title">
+            <h2>Image to SVG</h2>
+            <span class="badge" id="svgTraceModelBadge">Unlimited-SVG</span>
+          </div>
+          <div class="svg-trace-controls">
+            <div class="seg" id="svgTraceModeSeg" role="group" aria-label="Trace mode">
+              <button type="button" data-svg-mode="exact" aria-pressed="true" title="Deterministic greedy (temp 0.0) — best for icons, logos, UI, charts, CAD">Exact</button>
+              <button type="button" data-svg-mode="photo" aria-pressed="false" title="Sampled (temp 0.6) — better for photos and painterly scenes">Photo</button>
+            </div>
+            <label class="svg-trace-budget" title="Maximum SVG completion tokens">
+              <span>Max tokens</span>
+              <select id="svgTraceMaxTokens" aria-label="Max SVG tokens">
+                <option value="4096">4,096</option>
+                <option value="8192">8,192</option>
+                <option value="16384" selected>16,384</option>
+                <option value="30000">30,000</option>
+              </select>
+            </label>
+            <button id="svgTraceRunBtn" class="btn primary" type="button" disabled>Trace to SVG</button>
+            <button id="svgTraceStopBtn" class="btn danger" type="button" hidden>Stop</button>
+          </div>
+        </div>
+
+        <div id="svgTraceDropzone" class="svg-trace-dropzone" tabindex="0" role="button" aria-label="Drop, paste, or pick an image to trace">
+          <input id="svgTraceFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden />
+          <div id="svgTraceEmptyPrompt" class="svg-trace-empty">
+            <svg width="28" height="28" aria-hidden="true"><use href="#i-image"/></svg>
+            <strong>Drop an image, paste from clipboard, or click to choose</strong>
+            <span>PNG, JPEG, WebP, GIF, or BMP — traced locally into clean vector SVG</span>
+          </div>
+          <div id="svgTraceSourceBar" class="svg-trace-source-bar" hidden>
+            <img id="svgTraceSourceThumb" alt="Source thumbnail" />
+            <div class="svg-trace-source-meta">
+              <strong id="svgTraceSourceName">image.png</strong>
+              <span id="svgTraceSourceInfo"></span>
+            </div>
+            <button id="svgTracePickAnother" class="btn sm" type="button">Change image</button>
+            <button id="svgTraceClearBtn" class="btn sm ghost" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div id="svgTraceProgress" class="svg-trace-progress" hidden role="status" aria-live="polite">
+          <div class="svg-trace-progress-row">
+            <span class="dot" id="svgTraceProgDot"></span>
+            <strong id="svgTraceProgLabel">Encoding image…</strong>
+            <span class="spacer"></span>
+            <span class="num" id="svgTraceProgStats">0 tokens · 0 paths · 0.0 s</span>
+          </div>
+        </div>
+
+        <div id="svgTraceError" class="svg-trace-error" hidden role="alert"></div>
+
+        <div id="svgTraceResult" class="svg-trace-result" hidden>
+          <div class="svg-trace-toolbar">
+            <div class="seg" id="svgTraceViewSeg" role="group" aria-label="Output view">
+              <button type="button" data-svg-view="split" aria-pressed="true">Split</button>
+              <button type="button" data-svg-view="svg" aria-pressed="false">SVG</button>
+              <button type="button" data-svg-view="xml" aria-pressed="false">Raw XML</button>
+            </div>
+            <div class="seg" id="svgTraceBgSeg" role="group" aria-label="Preview background">
+              <button type="button" data-svg-bg="checker" aria-pressed="true">Grid</button>
+              <button type="button" data-svg-bg="light" aria-pressed="false">Light</button>
+              <button type="button" data-svg-bg="dark" aria-pressed="false">Dark</button>
+            </div>
+            <div class="seg" id="svgTraceZoomSeg" role="group" aria-label="Zoom">
+              <button type="button" data-svg-zoom="fit" aria-pressed="true">Fit</button>
+              <button type="button" data-svg-zoom="1" aria-pressed="false">100%</button>
+              <button type="button" data-svg-zoom="2" aria-pressed="false">200%</button>
+            </div>
+            <span class="spacer"></span>
+            <span class="svg-trace-meta num" id="svgTraceMeta"></span>
+            <button id="svgTraceCopyBtn" class="btn sm" type="button"><svg width="13" height="13" aria-hidden="true"><use href="#i-copy"/></svg>Copy SVG</button>
+            <button id="svgTraceDownloadBtn" class="btn sm primary" type="button">Download .svg</button>
+          </div>
+
+          <div id="svgTraceCompare" class="svg-trace-compare" data-view="split" data-bg="checker" data-zoom="fit">
+            <figure class="svg-trace-pane" id="svgTraceOrigPane">
+              <figcaption>Original</figcaption>
+              <div class="svg-trace-stage"><img id="svgTraceOrigImg" alt="Original raster image" /></div>
+            </figure>
+            <figure class="svg-trace-pane" id="svgTraceOutPane">
+              <figcaption>Traced SVG</figcaption>
+              <div class="svg-trace-stage"><img id="svgTraceOutImg" alt="Traced SVG preview" /></div>
+            </figure>
+          </div>
+
+          <div id="svgTraceXmlWrap" class="svg-trace-xml-wrap" hidden>
+            <pre id="svgTraceXmlCode"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="composer-wrap">
       <div class="composer-column">
         <div id="composer">

@@ -816,6 +816,15 @@ const test_domains = [_]TestDomain{
         .weight = 10,
     },
     .{
+        .name = "unlimited_svg",
+        .root = "src/tests_unlimited_svg.zig",
+        .scoped_arch = "unlimited_svg",
+        .folders = &.{"unlimited_svg"},
+        .compile_gib = 4,
+        .run_gib = 2,
+        .weight = 5,
+    },
+    .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
         .folders = &.{ "tensor", "tensor/plan" },
@@ -1012,10 +1021,10 @@ const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5" };
+const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5", "src/unlimited_svg" };
 
 /// A test's model is its file's folder; the src root is shared.
-const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, exl3, enc };
+const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, unlimited_svg, exl3, enc };
 
 /// Zig keeps a test when its fully qualified name holds any filter, and filters OR, so a user's filter cannot narrow
 /// a domain's: the scan names each test in full and keeps those the user's filters select.
@@ -2714,6 +2723,8 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
             "hy4flash"
         else if (std.mem.eql(u8, d.name, "step5"))
             "step5"
+        else if (std.mem.eql(u8, d.name, "unlimited_svg"))
+            "unlimited_svg"
         else
             null;
         if (expected) |want| {

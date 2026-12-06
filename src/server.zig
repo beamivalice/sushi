@@ -1140,7 +1140,7 @@ pub fn handleConnection(
             }
         },
         // Model-backed routes proceed to model resolution below.
-        .props, .chat_completions, .completions, .messages, .messages_count_tokens, .gemini_models, .tokenize, .detokenize => {},
+        .props, .chat_completions, .completions, .svg_trace, .messages, .messages_count_tokens, .gemini_models, .tokenize, .detokenize => {},
     };
 
     // ── Resolve target model via scheduler (`ensureLoaded`).
@@ -1166,11 +1166,18 @@ pub fn handleConnection(
             return;
         };
     } else null;
+    const svg_trace_mod = @import("svg_trace.zig");
+    const svg_raw_body = matched.id == .svg_trace and (svg_trace_mod.isRawImageContentType(svg_trace_mod.findHeader(headers, "content-type")) or
+        svg_trace_mod.isMultipartContentType(svg_trace_mod.findHeader(headers, "content-type")));
+    if (matched.id == .svg_trace and svg_trace_mod.isMultipartContentType(svg_trace_mod.findHeader(headers, "content-type"))) {
+        try http_conn.sendErrorResponse(allocator, stream, "415 Unsupported Media Type", "invalid_request_error", "multipart/form-data is not supported; send raw Content-Type: image/* bytes or application/json", 415);
+        return;
+    }
     // Extract and decode the top-level `"model"` key via RFC-8259 JSON scanning
     // (decodes escaped keys like `"\u006dodel"` and escaped values like Swift's
     // `org\/repo` or `\u002f`, skips nested `"model"` keys, and rejects duplicate
     // top-level `"model"` keys with 400 before any model routing or cold-load).
-    var extracted_model = try request_model.extractTopLevelModel(allocator, request_body);
+    var extracted_model = try request_model.extractTopLevelModel(allocator, if (svg_raw_body) "" else request_body);
     defer extracted_model.deinit(allocator);
     const is_text_gen = matched.isTextGen(method);
     const is_tok_post = matched.isTokenizePost(method);
@@ -1211,7 +1218,12 @@ pub fn handleConnection(
             return;
         },
     } else null;
-    const target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse query_model_id orelse "");
+    var svg_auto_model_buf: [256]u8 = undefined;
+    const raw_target_model_id = if (gemini_route) |gr| gr.model else (body_model_id orelse query_model_id orelse "");
+    const target_model_id: []const u8 = if (matched.id == .svg_trace and raw_target_model_id.len == 0)
+        findSvgTraceModelId(registry, stream.io, &svg_auto_model_buf) orelse raw_target_model_id
+    else
+        raw_target_model_id;
     const requested_model_id = (try routeModel(allocator, stream, registry, target_model_id)) orelse return;
     if (needs_model) if (adaptive.current) |rt| if (!rt.servesModel(requested_model_id))
         return http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "unavailable", "The tensor parallel group serves a different model", 503);
@@ -1251,6 +1263,7 @@ pub fn handleConnection(
         },
         .chat_completions => try chat_completions.handleChatCompletions(allocator, stream, request_body, lm),
         .completions => try completions.handleCompletions(allocator, stream, request_body, lm),
+        .svg_trace => try svg_trace_mod.handleSvgTrace(allocator, stream, raw_path, headers, request_body, lm),
         .messages => try anthropic.handleAnthropicMessages(allocator, stream, request_body, lm),
         .messages_count_tokens => try anthropic.handleAnthropicCountTokens(allocator, stream, request_body, lm),
         .gemini_models => try gemini_api.handleGemini(allocator, stream, raw_path, request_body, lm, gemini_route.?.action),
@@ -1304,6 +1317,36 @@ fn liveSessions(registry: *ModelRegistry, buf: *[2 * instr.MAX_SESSIONS]instr.Se
         if (entry.config) |cfg| s.context_length = bills_mlx.getEffectiveContextLength(cfg);
     }
     return buf[0..n];
+}
+
+/// Auto-selects a registered `svg_trace_specialist` model when `POST /v1/svg/trace` omits `model`,
+/// preferring an already-ready model so co-resident Qwen4 + Unlimited-SVG works without specifying `model`.
+fn findSvgTraceModelId(registry: *ModelRegistry, io: std.Io, buf: *[256]u8) ?[]const u8 {
+    const arch_cfg = @import("arch/config.zig");
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    var fallback: ?[]const u8 = null;
+    var it = registry.entries.valueIterator();
+    while (it.next()) |entry_ptr| {
+        const e = entry_ptr.*;
+        const is_svg = if (e.config) |c|
+            arch_cfg.fact(c, "svg_trace_specialist")
+        else if (arch_cfg.factsOfType(e.archHint())) |f|
+            f.svg_trace_specialist
+        else
+            false;
+        if (!is_svg) continue;
+        if (e.state == .ready and e.id.len <= buf.len) {
+            @memcpy(buf[0..e.id.len], e.id);
+            return buf[0..e.id.len];
+        }
+        if (fallback == null and e.id.len <= buf.len) fallback = e.id;
+    }
+    if (fallback) |id| {
+        @memcpy(buf[0..id.len], id);
+        return buf[0..id.len];
+    }
+    return null;
 }
 
 /// A request's `model` routed (`routeRequestModel`): a registered id, "" for the default; null once the 404 is sent.

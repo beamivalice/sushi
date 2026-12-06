@@ -16,6 +16,7 @@ pub const RouteId = enum {
     detokenize,
     chat_completions,
     completions,
+    svg_trace,
     messages,
     messages_count_tokens,
     responses,
@@ -106,6 +107,7 @@ pub const table = [_]Spec{
     // Generative inference APIs.
     .{ .id = .chat_completions, .pattern = "/v1/chat/completions", .allow = "POST", .text_gen_post = true },
     .{ .id = .completions, .pattern = "/v1/completions", .allow = "POST", .text_gen_post = true },
+    .{ .id = .svg_trace, .pattern = "/v1/svg/trace", .allow = "POST", .text_gen_post = true },
     .{ .id = .messages, .pattern = "/v1/messages", .allow = "POST", .text_gen_post = true },
     .{ .id = .messages_count_tokens, .pattern = "/v1/messages/count_tokens", .allow = "POST", .text_gen_post = true },
     .{ .id = .responses, .pattern = "/v1/responses", .allow = "GET, POST", .cross_origin = .ws_upgrade, .text_gen_post = true, .text_gen_get = true },

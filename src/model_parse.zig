@@ -638,7 +638,7 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
         if (v == .integer and config.image_token_id == 0) config.image_token_id = try cfgInt(u32, v);
     }
 
-    if (arch_config.ofConfigType(model_type)) |tag| {
+    if (arch_config.tagOfConfigJson(root) orelse arch_config.ofConfigType(model_type)) |tag| {
         try arch_config.parseFamily(&config, tag, root, cfg_obj);
     } else {
         // Not served: the weight loader refuses it by name (`ArchitectureUnsupported`). A type this build left out keeps its own name.
