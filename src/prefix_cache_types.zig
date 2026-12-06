@@ -258,6 +258,10 @@ pub const Entry = struct {
     last_used: u64,
     quant_config: kv_quant.KVQuantConfig,
     spill_durable: bool = false,
+    /// True when this RAM entry has changes not yet persisted to the SSD tier (lazy/on-eviction persistence).
+    disk_dirty: bool = false,
+    /// The SSD entry and rows this entry's turn restored from, preserved for donor chunk linking on lazy spill.
+    disk_restored: ?kv_disk_types.RestoredRows = null,
     end_note: []const u8 = "",
     kv_bytes: u64,
     ssm_checkpoints: ?[]SSMCheckpoint = null,

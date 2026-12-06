@@ -633,7 +633,8 @@ pub fn gpuWarmTick(io: std.Io, registry: *ModelRegistry) void {
     mlx.gpuTouch();
 }
 
-/// Writes the live restore points of one resident model that keeps any (DeepSeek/Hy4). Inference thread.
+/// Writes the live restore points of one resident model that keeps any (DeepSeek/Hy4), and flushes any
+/// dirty lazy-persisted RAM prefix entries to SSD (idle timeout, model unload, graceful shutdown). Inference thread.
 pub fn flushLiveState(
     entry: *LoadedModel,
     why: []const u8,
@@ -643,6 +644,11 @@ pub fn flushLiveState(
     const turn = arch_handle.turnFor(entry.handle, entry.config);
     defer turn.end();
     flush_resident(entry, why);
+    if (entry.prefix_cache) |*hc| {
+        if (entry.handle) |h| {
+            hc.flushDirtyEntries(arch_handle.stream(h), why);
+        }
+    }
     sync_parked(entry);
 }
 

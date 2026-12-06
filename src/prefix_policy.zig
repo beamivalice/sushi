@@ -1148,3 +1148,267 @@ test "PrefixCacheState: atomic diskAsk, modelDiskGbOr, and snapshot stay torn-fr
     w2.join();
     try t.expectEqual(@as(u32, 0), torn.load(.acquire));
 }
+
+// ── Lazy / on-eviction SSD persistence policy ──
+
+/// Environment variable that forces eager write-through to the SSD prefix tier even when RAM caching is active.
+pub const DISK_WRITE_THROUGH_ENV = "SUSHI_PREFIX_DISK_WRITE_THROUGH";
+
+/// Parses a boolean-style env value (`"1"`, `"true"`, `"yes"`, `"on"`, case-insensitive -> true; else false).
+pub fn parseWriteThroughEnv(val: ?[]const u8) bool {
+    const raw = val orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    return std.mem.eql(u8, trimmed, "1") or
+        std.ascii.eqlIgnoreCase(trimmed, "true") or
+        std.ascii.eqlIgnoreCase(trimmed, "yes") or
+        std.ascii.eqlIgnoreCase(trimmed, "on");
+}
+
+/// Reads `SUSHI_PREFIX_DISK_WRITE_THROUGH` from the process environment.
+pub fn diskWriteThroughEnv() bool {
+    const raw: ?[]const u8 = if (std.c.getenv(DISK_WRITE_THROUGH_ENV)) |v| std.mem.span(v) else null;
+    return parseWriteThroughEnv(raw);
+}
+
+/// True when RAM-backed prefix entries should persist lazily to SSD (on RAM eviction, trim, idle timeout,
+/// model unload, or graceful shutdown) instead of writing every intermediate turn eagerly on `flushPendingDisk`.
+/// Disabled when:
+/// - no SSD tier is attached (`!has_disk`),
+/// - RAM prefix cache is disabled (`!ram_enabled`, e.g. `--prefix-cache-mem 0`, SSD-only write-through),
+/// - SSD-first mode is active (`ssd_first`, which manages its own held-points and idle-spill lifecycle), or
+/// - write-through was explicitly requested (`write_through`, e.g. `SUSHI_PREFIX_DISK_WRITE_THROUGH=1`).
+pub fn lazyDiskPersistActive(has_disk: bool, ram_enabled: bool, ssd_first: bool, write_through: bool) bool {
+    return has_disk and ram_enabled and !ssd_first and !write_through;
+}
+
+/// True when a RAM entry about to be evicted, trimmed, or declined should spill its dirty state to SSD first.
+pub fn shouldSpillDirtyOnEvict(
+    lazy_active: bool,
+    disk_dirty: bool,
+    checked_out: bool,
+    tokens_len: usize,
+    min_persist_tokens: usize,
+) bool {
+    return lazy_active and disk_dirty and !checked_out and tokens_len >= min_persist_tokens;
+}
+
+/// Collects indices of non-checked-out entries with `disk_dirty == true` into `out` sorted in ascending
+/// `last_used` order (oldest first, MRU last), so flushing them to SSD preserves RAM LRU order and keeps
+/// the newest conversations safest under a tight SSD byte cap.
+pub fn selectDirtyFlushOrder(comptime E: type, entries: []const E, out: []usize) usize {
+    var n: usize = 0;
+    for (entries, 0..) |*e, i| {
+        if (!e.disk_dirty or e.checkout != null) continue;
+        if (n >= out.len) break;
+        out[n] = i;
+        n += 1;
+    }
+    const Ctx = struct { items: []const E };
+    std.sort.insertion(usize, out[0..n], Ctx{ .items = entries }, struct {
+        fn lt(ctx: Ctx, a: usize, b: usize) bool {
+            return ctx.items[a].last_used < ctx.items[b].last_used;
+        }
+    }.lt);
+    return n;
+}
+
+test "prefix policy: parseWriteThroughEnv and lazyDiskPersistActive gate all modes" {
+    const t = std.testing;
+    try t.expect(!parseWriteThroughEnv(null));
+    try t.expect(!parseWriteThroughEnv(""));
+    try t.expect(!parseWriteThroughEnv("0"));
+    try t.expect(!parseWriteThroughEnv("false"));
+    try t.expect(!parseWriteThroughEnv("no"));
+    try t.expect(!parseWriteThroughEnv("off"));
+    for ([_][]const u8{ "1", "true", "TRUE", "True", "yes", "YES", "on", "ON", " 1 \n" }) |v| {
+        try t.expect(parseWriteThroughEnv(v));
+    }
+
+    // Active only for RAM + SSD, non-SSD-first, non-write-through.
+    try t.expect(lazyDiskPersistActive(true, true, false, false));
+    // Disabled when SSD tier is absent.
+    try t.expect(!lazyDiskPersistActive(false, true, false, false));
+    // Disabled when RAM cache is off (prefix_cache_mem_gb == 0): SSD is sole tier -> write-through.
+    try t.expect(!lazyDiskPersistActive(true, false, false, false));
+    // Disabled under SSD-first (manages held points & idle spill directly).
+    try t.expect(!lazyDiskPersistActive(true, true, true, false));
+    // Disabled when SUSHI_PREFIX_DISK_WRITE_THROUGH=1 forces eager write-through.
+    try t.expect(!lazyDiskPersistActive(true, true, false, true));
+
+    // Eviction spill predicate.
+    try t.expect(shouldSpillDirtyOnEvict(true, true, false, 512, 256));
+    try t.expect(!shouldSpillDirtyOnEvict(false, true, false, 512, 256));
+    try t.expect(!shouldSpillDirtyOnEvict(true, false, false, 512, 256));
+    try t.expect(!shouldSpillDirtyOnEvict(true, true, true, 512, 256));
+    try t.expect(!shouldSpillDirtyOnEvict(true, true, false, 128, 256));
+}
+
+test "prefix policy: lazy SSD lifecycle produces 0 writes while hot, spills bit-exact on eviction, writes through when ram_cap==0, and flushes dirty entries on shutdown" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    const MockEntry = struct {
+        key: u64,
+        cache_key: u64 = 0,
+        tokens: []u32,
+        payload: []u8,
+        last_used: u64,
+        disk_dirty: bool = false,
+        checkout: ?usize = null,
+    };
+    const DiskRec = struct {
+        key: u64,
+        tokens: []u32,
+        payload: []u8,
+    };
+
+    const Harness = struct {
+        ram: std.ArrayList(MockEntry) = .empty,
+        disk: std.ArrayList(DiskRec) = .empty,
+        ram_cap: usize,
+        write_through: bool = false,
+        counter: u64 = 0,
+        ssd_writes: usize = 0,
+        min_persist: usize = 256,
+
+        fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+            for (self.ram.items) |e| {
+                alloc.free(e.tokens);
+                alloc.free(e.payload);
+            }
+            self.ram.deinit(alloc);
+            for (self.disk.items) |d| {
+                alloc.free(d.tokens);
+                alloc.free(d.payload);
+            }
+            self.disk.deinit(alloc);
+        }
+
+        fn lazyActive(self: *const @This()) bool {
+            return lazyDiskPersistActive(true, self.ram_cap > 0, false, self.write_through);
+        }
+
+        fn writeDisk(self: *@This(), alloc: std.mem.Allocator, key: u64, tokens: []const u32, payload: []const u8) !void {
+            if (tokens.len < self.min_persist) return;
+            self.ssd_writes += 1;
+            for (self.disk.items) |*d| {
+                if (d.key == key) {
+                    alloc.free(d.tokens);
+                    alloc.free(d.payload);
+                    d.tokens = try alloc.dupe(u32, tokens);
+                    d.payload = try alloc.dupe(u8, payload);
+                    return;
+                }
+            }
+            try self.disk.append(alloc, .{
+                .key = key,
+                .tokens = try alloc.dupe(u32, tokens),
+                .payload = try alloc.dupe(u8, payload),
+            });
+        }
+
+        fn commit(self: *@This(), alloc: std.mem.Allocator, key: u64, tokens: []const u32, payload: []const u8) !void {
+            self.counter += 1;
+            const lazy = self.lazyActive();
+            if (self.ram_cap == 0) {
+                try self.writeDisk(alloc, key, tokens, payload);
+                return;
+            }
+            for (self.ram.items) |*e| {
+                if (e.key == key and e.tokens.len <= tokens.len and std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
+                    alloc.free(e.tokens);
+                    alloc.free(e.payload);
+                    e.tokens = try alloc.dupe(u32, tokens);
+                    e.payload = try alloc.dupe(u8, payload);
+                    e.last_used = self.counter;
+                    e.disk_dirty = lazy and tokens.len >= self.min_persist;
+                    if (!lazy) try self.writeDisk(alloc, key, tokens, payload);
+                    return;
+                }
+            }
+            if (self.ram.items.len >= self.ram_cap) {
+                const lru_idx = lruIndexExcluding(MockEntry, self.ram.items, null, null).?;
+                const evicted = self.ram.swapRemove(lru_idx);
+                if (shouldSpillDirtyOnEvict(lazy, evicted.disk_dirty, evicted.checkout != null, evicted.tokens.len, self.min_persist)) {
+                    try self.writeDisk(alloc, evicted.key, evicted.tokens, evicted.payload);
+                }
+                alloc.free(evicted.tokens);
+                alloc.free(evicted.payload);
+            }
+            try self.ram.append(alloc, .{
+                .key = key,
+                .tokens = try alloc.dupe(u32, tokens),
+                .payload = try alloc.dupe(u8, payload),
+                .last_used = self.counter,
+                .disk_dirty = lazy and tokens.len >= self.min_persist,
+            });
+            if (!lazy) try self.writeDisk(alloc, key, tokens, payload);
+        }
+
+        fn flushShutdown(self: *@This(), alloc: std.mem.Allocator) !usize {
+            var order_buf: [16]usize = undefined;
+            const n = selectDirtyFlushOrder(MockEntry, self.ram.items, &order_buf);
+            var flushed: usize = 0;
+            for (order_buf[0..n]) |idx| {
+                const e = &self.ram.items[idx];
+                if (e.tokens.len >= self.min_persist) {
+                    try self.writeDisk(alloc, e.key, e.tokens, e.payload);
+                    flushed += 1;
+                }
+                e.disk_dirty = false;
+            }
+            return flushed;
+        }
+
+        fn restoreDisk(self: *const @This(), key: u64) ?[]const u8 {
+            for (self.disk.items) |d| if (d.key == key) return d.payload;
+            return null;
+        }
+    };
+
+    var toks_a: [1024]u32 = undefined;
+    var toks_b: [1024]u32 = undefined;
+    var toks_c: [1024]u32 = undefined;
+    for (0..1024) |i| {
+        toks_a[i] = @intCast(100 + i);
+        toks_b[i] = @intCast(2000 + i);
+        toks_c[i] = @intCast(4000 + i);
+    }
+
+    // (1) Repeated turns extending the same prefix in RAM produce 0 redundant SSD writes while hot.
+    var h: Harness = .{ .ram_cap = 2 };
+    defer h.deinit(a);
+    try h.commit(a, 1, toks_a[0..300], "convA-turn1");
+    try h.commit(a, 1, toks_a[0..500], "convA-turn2");
+    try h.commit(a, 1, toks_a[0..800], "convA-turn3");
+    try h.commit(a, 2, toks_b[0..400], "convB-turn1");
+    try h.commit(a, 2, toks_b[0..700], "convB-turn2");
+    try t.expectEqual(@as(usize, 0), h.ssd_writes);
+    try t.expectEqual(@as(usize, 0), h.disk.items.len);
+
+    // (2) RAM eviction spills dirty LRU entry (convA at its latest turn3!) cleanly to SSD and restores bit-exact.
+    try h.commit(a, 3, toks_c[0..350], "convC-turn1");
+    try t.expectEqual(@as(usize, 1), h.ssd_writes);
+    try t.expectEqualStrings("convA-turn3", h.restoreDisk(1).?);
+    try t.expect(h.restoreDisk(2) == null);
+    try t.expect(h.restoreDisk(3) == null);
+
+    // (4) Shutdown flush persists remaining dirty hot entries in ascending last_used order (convB then convC).
+    const flushed = try h.flushShutdown(a);
+    try t.expectEqual(@as(usize, 2), flushed);
+    try t.expectEqual(@as(usize, 3), h.ssd_writes);
+    try t.expectEqualStrings("convB-turn2", h.restoreDisk(2).?);
+    try t.expectEqualStrings("convC-turn1", h.restoreDisk(3).?);
+    try t.expectEqual(@as(u64, 2), h.disk.items[1].key);
+    try t.expectEqual(@as(u64, 3), h.disk.items[2].key);
+    // Second shutdown flush is a no-op (entries are now clean).
+    try t.expectEqual(@as(usize, 0), try h.flushShutdown(a));
+
+    // (3) ram_cap == 0 still writes through immediately to SSD.
+    var h_ssd_only: Harness = .{ .ram_cap = 0 };
+    defer h_ssd_only.deinit(a);
+    try h_ssd_only.commit(a, 1, toks_a[0..300], "ssd-only-turn1");
+    try t.expectEqual(@as(usize, 1), h_ssd_only.ssd_writes);
+    try t.expectEqualStrings("ssd-only-turn1", h_ssd_only.restoreDisk(1).?);
+}

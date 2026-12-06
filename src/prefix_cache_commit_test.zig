@@ -3144,3 +3144,193 @@ test "prefix_cache_commit: commit declines step > 0 cache whose shared views wer
     try testing.expectEqual(orig_kv_bytes, hc.entries.items[0].kv_bytes);
     for (hc.entries.items[0].snapshot.entries) |le| try testing.expect(le.initialized);
 }
+
+test "HotPrefixCache: lazy SSD persistence skips writes while hot, spills bit-exact on RAM eviction, writes through when ram_cap==0, and flushes on shutdown" {
+    const io = std.testing.io;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const saved_wt = pc.disk_write_through_override;
+    defer pc.disk_write_through_override = saved_wt;
+    pc.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var toks_a: [640]u32 = undefined;
+    var toks_b: [512]u32 = undefined;
+    var toks_c: [512]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(1000 + i);
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(5000 + i);
+    for (&toks_c, 0..) |*t, i| t.* = @intCast(9000 + i);
+
+    // 1. Multi-turn hot RAM session -> 0 SSD writes; RAM eviction spills dirty LRU entry bit-exact; shutdown flushes remaining dirty entries.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+        hc.arrays_on = cpu;
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-life", 0, 128);
+        hc.disk.?.arrays_on = cpu;
+        hc.disk.?.enableBackgroundWriter();
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        // Turn 1 (conv A, 384 tokens) -> hot in RAM, 0 SSD writes even after flushPendingDisk.
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 384);
+            _ = try hc.commit(&c, toks_a[0..384], false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expect(!hc.disk_dirty);
+        try testing.expect(hc.pending_disk == null);
+        try testing.expect(hc.hasDirtyEntries());
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 1), hc.lazy_deferred_commits);
+
+        // Turn 2 (conv A extended to 640 tokens) -> replaces in RAM, STILL 0 SSD writes!
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 640);
+            _ = try hc.commit(&c, &toks_a, false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expectEqual(@as(usize, 1), hc.entryCount());
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 2), hc.lazy_deferred_commits);
+
+        // Turn 3 (conv B, 512 tokens) -> fills 2nd RAM slot, STILL 0 SSD writes!
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 512);
+            _ = try hc.commit(&c, &toks_b, false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expectEqual(@as(usize, 2), hc.entryCount());
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 3), hc.lazy_deferred_commits);
+
+        // Turn 4 (conv C, 512 tokens) -> evicts LRU conv A (640 tokens), spilling A cleanly to SSD!
+        {
+            var c = try KVCache.init(testing.allocator, 2);
+            defer c.deinit();
+            try testFillCache(&c, cpu, 2, 512);
+            _ = try hc.commit(&c, &toks_c, false);
+            hc.flushPendingDisk(cpu);
+        }
+        try testing.expectEqual(@as(usize, 2), hc.entryCount());
+        try testing.expectEqual(@as(u64, 1), hc.lazy_eviction_spills);
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u32, 640), hc.disk.?.entries.items[0].kv_len);
+
+        // Graceful shutdown flush persists conv B and conv C cleanly in ascending last_used order and drains writer.
+        hc.flushDirtyEntries(cpu, "shutdown");
+        try testing.expect(!hc.hasDirtyEntries());
+        try testing.expectEqual(@as(u64, 2), hc.lazy_flush_writes);
+        try testing.expectEqual(@as(usize, 3), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+    }
+
+    // Fresh "post-restart" cache verifies bit-exact restore of evicted conv A (640) and shutdown-flushed conv B & C (512).
+    {
+        var hc2 = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+        hc2.arrays_on = cpu;
+        hc2.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-life", 0, 128);
+        hc2.disk.?.arrays_on = cpu;
+        defer hc2.deinit();
+        try testing.expectEqual(@as(usize, 3), hc2.disk.?.entryCount());
+
+        var ref_a = try KVCache.init(testing.allocator, 2);
+        defer ref_a.deinit();
+        try testFillCache(&ref_a, cpu, 2, 640);
+
+        var restored_a = try KVCache.init(testing.allocator, 2);
+        defer restored_a.deinit();
+        var moe_off: usize = 0;
+        const hit_a = try hc2.lookupAndRestore(&restored_a, &moe_off, null, cpu, &toks_a, false, 0, null, null);
+        try testing.expectEqual(@as(usize, 639), hit_a.matched);
+        try testing.expectEqual(cache_stats.Source.ssd, hc2.lastRestoredTier());
+        for (0..2) |li| {
+            try pcExpectRowsEqual(cpu, restored_a.entries[li].keys.array, ref_a.entries[li].keys.array, 639);
+            try pcExpectRowsEqual(cpu, restored_a.entries[li].values.array, ref_a.entries[li].values.array, 639);
+        }
+
+        // Also verify shutdown-flushed conv B and conv C restore from SSD.
+        for ([_][]const u32{ &toks_b, &toks_c }) |toks| {
+            var restored = try KVCache.init(testing.allocator, 2);
+            defer restored.deinit();
+            var off: usize = 0;
+            const hit = try hc2.lookupAndRestore(&restored, &off, null, cpu, toks, false, 0, null, null);
+            try testing.expectEqual(@as(usize, 511), hit.matched);
+            try testing.expectEqual(cache_stats.Source.ssd, hc2.lastRestoredTier());
+        }
+    }
+
+    // 2. ram_cap == 0 (`max_entries == 0`) still writes through immediately to SSD even if `lazy_disk_persist = true`.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+        hc.arrays_on = cpu;
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-ram0", 0, 128);
+        hc.disk.?.arrays_on = cpu;
+        hc.disk.?.enableBackgroundWriter();
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        try testing.expect(!hc.lazyDiskPersist());
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        try testFillCache(&c, cpu, 2, 512);
+        const st = try hc.commit(&c, &toks_b, false);
+        try testing.expectEqual(CommitStatus{ .disk_only = 512 }, st);
+        hc.flushPendingDisk(cpu);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    }
+
+    // 3. Explicit write-through override forces immediate write-through even with `lazy_disk_persist = true` and RAM enabled.
+    {
+        pc.disk_write_through_override = true;
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.arrays_on = cpu;
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-wt", 0, 128);
+        hc.disk.?.arrays_on = cpu;
+        hc.disk.?.enableBackgroundWriter();
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        try testing.expect(!hc.lazyDiskPersist());
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        try testFillCache(&c, cpu, 2, 512);
+        _ = try hc.commit(&c, &toks_b, false);
+        hc.flushPendingDisk(cpu);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+        try testing.expectEqual(@as(u64, 0), hc.lazy_deferred_commits);
+    }
+
+    // 4. clearDisk clears dirty flags so cleared RAM entries do NOT resurrect on later eviction/shutdown.
+    {
+        pc.disk_write_through_override = false;
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 2, 0);
+        hc.arrays_on = cpu;
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-lazy-clear", 0, 128);
+        hc.disk.?.arrays_on = cpu;
+        hc.lazy_disk_persist = true;
+        defer hc.deinit();
+
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        try testFillCache(&c, cpu, 2, 512);
+        _ = try hc.commit(&c, &toks_b, false);
+        try testing.expect(hc.hasDirtyEntries());
+
+        hc.clearDisk();
+        try testing.expect(!hc.hasDirtyEntries());
+        hc.flushDirtyEntries(cpu, "shutdown");
+        try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+    }
+}
