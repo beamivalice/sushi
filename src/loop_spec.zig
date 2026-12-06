@@ -380,6 +380,21 @@ fn manifestParses(raw: []const u8) bool {
     };
 }
 
+/// True iff `<model_dir>/loop/<file_name>` exists as a non-empty regular file (regardless of JSON validity).
+/// Arch `resolveDir` checks this so absent or 0-byte manifests return `null`, while non-empty corrupt manifests
+/// proceed to `readMetaFromDir` and propagate `LoopMalformed` / `LoopFormat`.
+pub fn hasBakedManifestFile(io: std.Io, model_dir: []const u8, file_name: []const u8) bool {
+    if (model_dir.len == 0) return false;
+    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
+    defer root.close(io);
+    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
+    defer sub.close(io);
+    const f = sub.openFile(io, file_name, .{}) catch return false;
+    defer f.close(io);
+    const st = f.stat(io) catch return false;
+    return st.kind == .file and st.size > 0;
+}
+
 /// True iff `<model_dir>/loop/<file_name>` exists as a non-empty regular file holding a valid JSON object.
 pub fn hasBakedManifest(io: std.Io, model_dir: []const u8, file_name: []const u8) bool {
     if (model_dir.len == 0) return false;

@@ -296,7 +296,10 @@ pub fn ensureLoopLayerExtra(
                 if (le.extra_kv) |*kv| {
                     if (kv.entries.len == extra_passes and kv.config.scheme == cfg.scheme and kv.config.bits == cfg.bits and kv.config.group_size == cfg.group_size) return le;
                     kv.deinit();
-                    le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
+                    le.extra_kv = null;
+                    if (extra_passes > 0) {
+                        le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
+                    }
                     return le;
                 } else if (extra_passes > 0) {
                     le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
@@ -315,6 +318,10 @@ pub fn ensureLoopLayerExtra(
         le.pending_b = .{ .ctx = null };
         le.deinit();
         acc.loop_extra = null;
+        errdefer {
+            if (pa.ctx != null) _ = mlx.mlx_array_free(pa);
+            if (pb.ctx != null) _ = mlx.mlx_array_free(pb);
+        }
         const fresh = try allocLoopLayerExtra(gpa, extra_passes, kv_cfg_opt);
         fresh.pending_a = pa;
         fresh.pending_b = pb;
@@ -893,6 +900,12 @@ pub const qsa_accel_vtable: ssm_cache.AuxVTable = .{
         fn f(raw: *anyopaque) void {
             const acc: *QsaEntryAccel = @ptrCast(@alignCast(raw));
             acc.freeBuffers();
+        }
+    }.f,
+    .free_spec_capture = struct {
+        fn f(raw: *anyopaque) void {
+            const acc: *QsaEntryAccel = @ptrCast(@alignCast(raw));
+            if (acc.loop_extra) |le| le.freeSpecCaptures();
         }
     }.f,
     .entry_aux_bytes = qsaEntryAuxBytes,
@@ -5051,4 +5064,73 @@ test "lendQsaHistoryToLatest borrows reserved Cooler pooled bank zero-copy past 
     const apply_peak = mlx.engine.poolHeldPeak(.phase) -| before_apply;
     try testing.expectEqual(@as(c_int, 64), mlx.getShape(dst[0].qsa_pooled)[1]);
     try testing.expect(apply_peak < full_src_bytes);
+}
+
+test "ssmFreeSpecCapture frees Qwen4 loop extra-pass GDN spec capture handles via AuxVTable" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    defer ssmFreeQsaState(&entry);
+
+    const le = try ensureLoopLayerExtra(&entry, a, 2, null);
+    try testing.expectEqual(@as(usize, 2), le.extra_ssm.len);
+
+    // Populate both pass-0 and extra-pass spec capture handles.
+    try mlx.check(mlx.mlx_ones(&entry.spec_state_seq, &[_]c_int{ 2, 1, 2, 2 }, 4, .float32, s));
+    try mlx.check(mlx.mlx_ones(&entry.spec_conv_input, &[_]c_int{ 1, 3, 4 }, 3, .float32, s));
+    for (le.extra_ssm) |*xe| {
+        try mlx.check(mlx.mlx_ones(&xe.spec_state_seq, &[_]c_int{ 2, 1, 2, 2 }, 4, .float32, s));
+        try mlx.check(mlx.mlx_ones(&xe.spec_conv_input, &[_]c_int{ 1, 3, 4 }, 3, .float32, s));
+    }
+
+    ssmFreeSpecCapture(&entry);
+
+    try testing.expect(entry.spec_state_seq.ctx == null);
+    try testing.expect(entry.spec_conv_input.ctx == null);
+    for (le.extra_ssm) |*xe| {
+        try testing.expect(xe.spec_state_seq.ctx == null);
+        try testing.expect(xe.spec_conv_input.ctx == null);
+        try testing.expect(!xe.spec_replay.held());
+    }
+    // Second call must stay idempotent.
+    ssmFreeSpecCapture(&entry);
+}
+
+test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees pending handles on resize failure" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // 1. OOM when replacing mismatched extra_kv must null le.extra_kv before initWithConfig so teardown never double-frees.
+    {
+        var fa = testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+        const alloc = fa.allocator();
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        defer ssmFreeQsaState(&entry);
+
+        const cfg_a: trunk_mod.KVQuantConfig = .dense;
+        const cfg_b: trunk_mod.KVQuantConfig = .{ .scheme = .affine, .bits = 4, .group_size = 64 };
+        const le = try ensureLoopLayerExtra(&entry, alloc, 2, cfg_a);
+        try testing.expect(le.extra_kv != null);
+
+        // Fail the next allocation inside KVCache.initWithConfig.
+        fa.fail_index = fa.alloc_index;
+        try testing.expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, alloc, 2, cfg_b));
+        try testing.expect(le.extra_kv == null);
+    }
+
+    // 2. OOM when resizing LoopLayerExtra must free moved pending_a/pending_b handles via errdefer.
+    {
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        defer ssmFreeQsaState(&entry);
+
+        const le = try ensureLoopLayerExtra(&entry, a, 1, null);
+        try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 4 }, 2, .float32, s));
+        try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 4 }, 2, .float32, s));
+
+        try testing.expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, testing.failing_allocator, 2, null));
+        try testing.expect(loopExtraOf(&entry) == null);
+    }
 }
