@@ -2849,7 +2849,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
     };
     try checkPair(&pso_batch, "sushi_exl3_clamped_middle_down_pair1_w15", &cmd_ins, &.{.float16}, &cmd_targs, 1, &.{ 1, 4, 8 }, &.{ 0, 2, 3, 16 }, 640);
 
-    // 3. Mixed-rate rg_pair_prepared g2 (OTPT in {1, 2}); wider g4/g8/g16 buckets are trimmed from sushi.metallib.
+    // 3. Mixed-rate rg_pair_prepared g2 (OTPT in {1, 2}) and g4 (OTPT in {1}); wider g8/g16 buckets stay trimmed from sushi.metallib.
     const rg_pp_ins = [_]catalog.RuntimeInput{
         .{ .name = "prep", .dtype = .float16 }, .{ .name = "tg", .dtype = .uint16 },
         .{ .name = "tu", .dtype = .uint16 },    .{ .name = "slots", .dtype = .uint32 },
@@ -2862,9 +2862,11 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
         .{ .name = "FUNNEL", .value = .{ .int = 1 } },  .{ .name = "NSLOTS", .value = .{ .int = 36 } },
     };
     try checkPair(&pso_batch, "sushi_exl3_rg_pair_prepared_pair1_w15_g2_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g2_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    var rg_g4_targs = rg_g2_targs;
+    rg_g4_targs[0].value = .{ .int = 4 };
+    try checkPair(&pso_batch, "sushi_exl3_rg_pair_prepared_pair1_w15_g4_32x32_48x48_tm", &rg_pp_ins, &.{ .float32, .float32 }, &rg_g4_targs, 1, &.{1}, &.{ 0, 2, 3 }, 640);
 
     for ([_]struct { g: i32, name: []const u8 }{
-        .{ .g = 4, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g4_32x32_48x48_tm" },
         .{ .g = 8, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g8_32x32_48x48_tm" },
         .{ .g = 16, .name = "sushi_exl3_rg_pair_prepared_pair1_w15_g16_32x32_48x48_tm" },
     }) |trimmed| {

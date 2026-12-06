@@ -515,8 +515,10 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true, false);
 }
 
-/// Whether a `17..JOINED_NARROW_ROWS` joined `.rows` pass stays on the decode MoE chain
-/// (`moeDecodeClampedWith` + INT8 NAX row-32 `sharedExpert` + fused `hcExpand` epilogue) instead of
+/// Whether a `17..JOINED_NARROW_ROWS` joined `.rows` pass stays on the decode MoE entry
+/// (`moeDecodeClampedWith`, which redirects `17..32` NAX rows to sorted INT8/BF16 NAX MoE with
+/// `finishSortedInverseSharedExpand` / `finishSortedInverseShared`, and widens non-NAX SIMD fallback to
+/// `group = 4` + `downFinishReduceSharedExpand`) paired with INT8 NAX row-32 `sharedExpert`, instead of
 /// falling off the 16-row cliff into `moePrefillSharedFusedEarly`.
 /// Gated on `rows_mode.i8_row32` (`.rows` only, never solo `.prefill`) so solo prefill keeps its wide path
 /// and never triggers un-warmed `NSLOTS` PSOs on non-joined loads.
@@ -525,6 +527,37 @@ pub fn joinedDecodeMoeRow(rows: usize, top_k: usize, rows_mode: exl3.project_row
         rows <= JOINED_NARROW_ROWS and
         rows_mode.i8_row32 and
         rows * top_k <= @as(usize, @intCast(exl3.policy.DECODE_GROUP_MAX_SLOTS));
+}
+
+/// Host-testable resolution of the EXL3 ragged MoE decode policy and arm selected by `stqRouted`
+/// for a joined `17..32`-row pass (`joinedDecodeMoeRow == true`) given bank geometry, expand state,
+/// active device profile, and policy overrides.
+pub fn joinedDecodeMoeDispatch(
+    rows: usize,
+    top_k: usize,
+    experts: usize,
+    hidden: usize,
+    inter: usize,
+    tile_major: bool,
+    has_expand: bool,
+    rows_mode: exl3.project_rows.Mode,
+    profile: exl3.device.Profile,
+    overrides: exl3.policy.Overrides,
+) ?struct { dp: exl3.policy.DecodePolicy, arm: exl3.policy.RaggedDecodeArm } {
+    if (!joinedDecodeMoeRow(rows, top_k, rows_mode)) return null;
+    const r: c_int = @intCast(rows);
+    const k: c_int = @intCast(top_k);
+    const nslots = r * k;
+    const geo: exl3.policy.Geometry = .{
+        .hidden = @intCast(hidden),
+        .inter = @intCast(inter),
+        .experts = @intCast(experts),
+        .topk = k,
+        .tile_major = tile_major,
+    };
+    const dp = exl3.policy.decodePolicy(.none, geo, r, nslots, profile, false, overrides);
+    const arm = exl3.policy.raggedDecodeArm(dp, r, nslots, k, 7, true, false, has_expand, true, true, true);
+    return .{ .dp = dp, .arm = arm };
 }
 
 fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool, allow_joined_decode: bool) !A {
@@ -711,8 +744,9 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
-        // Joined 17..32-row resident passes keep the decode routed chain (`moeDecodeClampedWith`) paired with the
-        // INT8 NAX row-32 `sharedExpert` and folded `hcExpand` epilogue (`!wide`, `!rides`).
+        // Joined 17..32-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
+        // matrix-unit GPUs, `group = 4` SIMD fallback off-NAX) paired with INT8 NAX row-32 `sharedExpert` and
+        // folded `hcExpand` epilogue (`!wide`, `!rides`).
         const joined_decode = resident and joinedDecodeMoeRow(rows, ly.top_k, ctx.rows);
         const wide = !w_mod.sharedLora(ly) and ctx.tap == null and ctx.shared_fold and rows > exl3.kernels.DECODE_ROWS_MAX and !joined_decode and ly.shared[0].stq != null;
         const lora_rides = w_mod.sharedLora(ly) and rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.act == .bfloat16 and mlx.mlx_array_dtype(h) == .bfloat16;

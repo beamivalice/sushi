@@ -1720,7 +1720,7 @@ test "adaptive runtime names resolve to their emitted metallib signatures" {
         inline for (.{ "pair", "down" }) |stage| {
             const rate = if (comptime std.mem.eql(u8, stage, "pair")) "_64x64" else "_64x0";
             inline for (.{ "", "_tm" }) |order| {
-                inline for (.{ "", "_prepared" }) |prepared| inline for (.{ "", "_g2" }) |group| {
+                inline for (.{ "", "_prepared" }) |prepared| inline for (.{ "", "_g2", "_g4" }) |group| {
                     if (prepared.len > 0 or group.len == 0) {
                         const base = "sushi_exl3_rg_" ++ stage ++ prepared;
                         try check(base ++ group ++ (if (pair1) "_pair1" else "_scalar"), base ++ "_" ++ cb ++ group ++ digest ++ rate ++ order ++ "_resident");
@@ -1756,4 +1756,50 @@ test "adaptive Studio half-input column launches resolve for partial and folded 
             try std.testing.expect(resolve(name, &inputs, &.{if (fold) .float16 else .float32}, live_args, &emitted));
         }
     };
+}
+
+test "sorted inverse shared and shared-expand reduce kernels resolve cleanly in sushi.metallib" {
+    const t = std.testing;
+    // 1. sushi_exl3_sorted_inverse_reduce_shared (f32 out + bf16/f32 shared, bf16 out + bf16 shared)
+    for ([_]struct { out_dt: Dtype, sh_dt: Dtype }{
+        .{ .out_dt = .float32, .sh_dt = .bfloat16 },
+        .{ .out_dt = .float32, .sh_dt = .float32 },
+        .{ .out_dt = .bfloat16, .sh_dt = .bfloat16 },
+    }) |cs| {
+        const ins = [_]RuntimeInput{
+            .{ .name = "inner", .dtype = .float16 }, .{ .name = "inverse", .dtype = .uint32 },
+            .{ .name = "svh", .dtype = .float16 },   .{ .name = "slots", .dtype = .uint32 },
+            .{ .name = "sc", .dtype = .float32 },    .{ .name = "shared", .dtype = cs.sh_dt },
+        };
+        const targs = [_]RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = cs.out_dt } },
+            .{ .name = "ODIM", .value = .{ .int = 5120 } },
+            .{ .name = "TOPK", .value = .{ .int = 6 } },
+        };
+        var res: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared", &ins, &.{cs.out_dt}, &targs, &res));
+    }
+
+    // 2. sushi_exl3_sorted_inverse_reduce_shared_expand (T=f32, XT=bf16/f32, SH=bf16/f32)
+    for ([_]struct { t_dt: Dtype, x_dt: Dtype, sh_dt: Dtype }{
+        .{ .t_dt = .float32, .x_dt = .bfloat16, .sh_dt = .bfloat16 },
+        .{ .t_dt = .float32, .x_dt = .float32, .sh_dt = .float32 },
+        .{ .t_dt = .bfloat16, .x_dt = .bfloat16, .sh_dt = .bfloat16 },
+    }) |cs| {
+        const ins = [_]RuntimeInput{
+            .{ .name = "inner", .dtype = .float16 }, .{ .name = "inverse", .dtype = .uint32 },
+            .{ .name = "svh", .dtype = .float16 },   .{ .name = "slots", .dtype = .uint32 },
+            .{ .name = "sc", .dtype = .float32 },    .{ .name = "shared", .dtype = cs.sh_dt },
+            .{ .name = "x1", .dtype = cs.x_dt },     .{ .name = "post", .dtype = .float32 },
+            .{ .name = "comb", .dtype = .float32 },
+        };
+        const targs = [_]RuntimeTarg{
+            .{ .name = "T", .value = .{ .dtype = cs.t_dt } },
+            .{ .name = "XT", .value = .{ .dtype = cs.x_dt } },
+            .{ .name = "ODIM", .value = .{ .int = 5120 } },
+            .{ .name = "TOPK", .value = .{ .int = 6 } },
+        };
+        var res: Resolved = .{};
+        try t.expect(resolve("sushi_exl3_sorted_inverse_reduce_shared_expand", &ins, &.{cs.x_dt}, &targs, &res));
+    }
 }

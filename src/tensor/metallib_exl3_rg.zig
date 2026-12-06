@@ -24,10 +24,12 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: common.RgKind, group: u32, is_
     const raw_base: []const u8 = if (group > 0) switch (kind) {
         .pair_prepared => switch (group) {
             2 => comptime src_fused.pairPreparedGroupedSource(2),
+            4 => comptime src_fused.pairPreparedGroupedSource(4),
             else => unreachable,
         },
         .down_prepared => switch (group) {
             2 => comptime src_fused.downGroupedSource(2),
+            4 => comptime src_fused.downGroupedSource(4),
             else => unreachable,
         },
         else => unreachable,
@@ -669,7 +671,7 @@ fn rgDownSpec(comptime is_pair1: bool) KernelSpec {
 
 fn rgPrepPairSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
     const suffix = (if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group})) ++ (if (is_pair1) "_pair1" else "_scalar");
-    const otpts: []const i32 = &.{ 1, 2 };
+    const otpts: []const i32 = if (group > 2) &.{1} else &.{ 1, 2 };
     return .{
         .name = "sushi_exl3_rg_pair_prepared" ++ suffix,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
@@ -687,7 +689,7 @@ fn rgPrepPairSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
 
 fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
     const suffix = (if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group})) ++ (if (is_pair1) "_pair1" else "_scalar");
-    const otpts: []const i32 = &.{ 1, 2 };
+    const otpts: []const i32 = if (group > 2) &.{1} else &.{ 1, 2 };
     return .{
         .name = "sushi_exl3_rg_down_prepared" ++ suffix,
         .header_fn = custom.codegenFn(common.exl3HeaderFn),
@@ -703,15 +705,17 @@ fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
     };
 }
 
-// Live serving (`rate_groups.groupFor`) only dispatches g0 and g2; wider g4/g8/g16 buckets
-// remain available on legacy MLX ubench paths without shipping 4.74 MiB of unused AIR bitcode.
+// Live serving dispatches g0, g2 (`2..16` rows), and g4 (`17..32` non-NAX/SIMD fallback, `OTPT = 1`);
+// wider g8/g16 buckets remain available on legacy MLX ubench paths without shipping unused AIR bitcode.
 pub const rg_simd_specs = [_]KernelSpec{
     rgPairSpec(false),        rgPairSpec(true),
     rgDownSpec(false),        rgDownSpec(true),
     rgPrepPairSpec(0, false), rgPrepPairSpec(0, true),
     rgPrepPairSpec(2, false), rgPrepPairSpec(2, true),
+    rgPrepPairSpec(4, false), rgPrepPairSpec(4, true),
     rgPrepDownSpec(0, false), rgPrepDownSpec(0, true),
     rgPrepDownSpec(2, false), rgPrepDownSpec(2, true),
+    rgPrepDownSpec(4, false), rgPrepDownSpec(4, true),
 };
 
 const fz_grid_params = [_]ParamSpec{
