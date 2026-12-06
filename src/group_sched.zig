@@ -1057,6 +1057,12 @@ pub fn plainFusionAllowed(planned: bool, cap: usize, total_slots: usize) bool {
     return cap >= 4 and total_slots <= cap / 2;
 }
 
+/// Whether a grouped tick's verify observation can be fed now: only a tick that returns no plain slot can,
+/// since any kept plain row is emitted by `decode_tick` after the tick.
+pub fn verifyTickObsImmediate(kept: usize) bool {
+    return kept == 0;
+}
+
 /// Comptime-parameterized grouped-speculation runtime shared across block-drafter architectures.
 ///
 /// Required `Traits` declarations:
@@ -1646,11 +1652,22 @@ pub fn Runtime(comptime Traits: type) type {
                 const out = try allocator.alloc(mlx.mlx_array, n);
                 if (comptime !builtin.is_test) {
                     const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
-                    if (all_copy and !copy_only_gate) {
-                        gs.observePlainLookup(n, verify_ms, epoch_moved or anyEpochMoved(batch.*));
+                    const lookup_plain = all_copy and !copy_only_gate;
+                    const round_draft_opt: ?f64 = if (!any_forced and !copy_only_gate) draft_ms else null;
+                    const moved = epoch_moved or anyEpochMoved(batch.*);
+                    if (comptime Traits.deferred_tick_obs) {
+                        // Every slot is plain: defer through `pending_tick_obs` so the observation lands after
+                        // `decode_tick` samples and emits the rows.
+                        gs.pending_tick_obs = .{ .plain = .{
+                            .n = n,
+                            .round_draft_ms = round_draft_opt,
+                            .lookup_plain = lookup_plain,
+                            .epoch_moved = moved,
+                        } };
+                    } else if (lookup_plain) {
+                        gs.observePlainLookup(n, verify_ms, moved);
                     } else {
-                        const round_draft_opt: ?f64 = if (!any_forced and !copy_only_gate) draft_ms else null;
-                        gs.observePlain(n, verify_ms, round_draft_opt, epoch_moved or anyEpochMoved(batch.*));
+                        gs.observePlain(n, verify_ms, round_draft_opt, moved);
                     }
                 }
                 for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, i| {
@@ -1852,13 +1869,14 @@ pub fn Runtime(comptime Traits: type) type {
             if (comptime !builtin.is_test) {
                 const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_eval_ns)) / 1e6;
                 const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_ns -| verify_eval_ns)) / 1e6);
-                const unfused_plain_n = kept - n_plain_fused;
                 // All-copy (`draft_ms == 0`) and `.plain`-cooldown copy ticks update `GroupCost.row_ms` and
                 // `finish_ms` and advance `EpisodeGate` clocks via `observeLookup` (without distorting DSpark's
                 // `EpisodeGate.ms`/`tokens`/`window` or `cost.draft_ms`).
                 const lookup_only = all_copy or copy_only_gate;
                 if (comptime Traits.deferred_tick_obs) {
-                    if (unfused_plain_n == 0) {
+                    // Any kept plain slot emits its row in `decode_tick` after this tick: defer the observation
+                    // through `pending_tick_obs` so the whole-tick wall time includes that emit.
+                    if (verifyTickObsImmediate(kept)) {
                         gs.observeVerifyWithLookup(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
                     } else {
                         gs.pending_tick_obs = .{ .verify = .{
@@ -1975,6 +1993,55 @@ test "group_sched: allSlotsUnseededNonGreedy rejects NaN top_p, min_p, temperatu
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
     s0.sampling = .{ .temperature = std.math.nan(f32), .seed = null };
     try testing.expect(!allSlotsUnseededNonGreedy(&batch));
+}
+
+test "group_sched: a tick that keeps any plain slot defers its verify observation past decode_tick's emit" {
+    // A tick returning no plain slot can feed `observeVerify` now; any kept plain slot (fused or not) is
+    // emitted by `decode_tick` after the tick, so the observation must defer through `pending_tick_obs`.
+    try testing.expect(verifyTickObsImmediate(0));
+    try testing.expect(!verifyTickObsImmediate(1));
+    try testing.expect(!verifyTickObsImmediate(3));
+}
+
+test "group_sched: routed NAX pre-check refuses gated, clamped, and narrow shared calls before any dtype query" {
+    const exl3 = @import("sushi_exl3");
+    const dp: exl3.policy.DecodePolicy = .{
+        .eligible = true,
+        .prepared = false,
+        .pair_kind = .fused,
+        .down_kind = .fused,
+        .gated_mode = .fused,
+        .group = 0,
+        .pair_base_layout = .{ .funnel = true, .tiles = 1 },
+        .down_base_layout = .{ .funnel = true, .tiles = 1 },
+        .pair_layout = .{ .funnel = true, .tiles = 1 },
+        .down_layout = .{ .funnel = true, .tiles = 1 },
+        .pair_nsplit = 1,
+        .shared_nax = false,
+        .shared_pair_nsplit = 1,
+        .shared_down_nsplit = 1,
+        .shared_rows_span = 2,
+        .shared_first = false,
+        .routed_nax_prefill = true,
+    };
+    const pre = exl3.rate_groups.routedNaxPrecheck;
+    // 17..32 rows unlock the sorted NAX chain for standalone, shared, and shared + expand.
+    try testing.expect(pre(dp, 17, 17 * 6, 6, 7, false, false, false));
+    try testing.expect(pre(dp, 17, 17 * 6, 6, 7, true, false, false));
+    try testing.expect(pre(dp, 17, 17 * 6, 6, 7, true, false, true));
+    // 1..16 rows keep the original standalone-only guard.
+    try testing.expect(pre(dp, 16, 16 * 6, 6, 7, false, false, false));
+    try testing.expect(!pre(dp, 16, 16 * 6, 6, 7, true, false, false));
+    try testing.expect(!pre(dp, 16, 16 * 6, 6, 7, true, false, true));
+    // A gate, a negative clamp, a slot-count mismatch, and expand without shared all stay on SIMD decode.
+    try testing.expect(!pre(dp, 17, 17 * 6, 6, 7, true, true, true));
+    try testing.expect(!pre(dp, 17, 17 * 6, 6, -7, true, false, true));
+    try testing.expect(!pre(dp, 17, 17 * 6 - 1, 6, 7, true, false, true));
+    try testing.expect(!pre(dp, 17, 17 * 6, 6, 7, false, false, true));
+    // The policy's own routed-NAX gate still decides first.
+    var off = dp;
+    off.routed_nax_prefill = false;
+    try testing.expect(!pre(off, 17, 17 * 6, 6, 7, false, false, false));
 }
 
 test "group_sched: batchAllowsLmHeadNax gates on model eligibility, NAX profile, > PROJECT_ROWS_MAX, and unseeded non-greedy slots" {
