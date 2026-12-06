@@ -665,7 +665,7 @@ pub const Scheduler = struct {
     /// The stores the dispatch being encoded reads and writes, which give its level (`dispatchLevel`).
     next_in: InlineStoreSet = .empty,
     next_out: InlineStoreSet = .empty,
-    /// Every distinct store the open pass reads or writes (deduplicated in O(1) via `store.seq == self.seq`),
+    /// Every distinct store the open pass reads or writes (deduplicated in O(1) via `store.bind_seq == self.seq`),
     /// and those it writes. No buffer of ours is hazard-tracked, so a pass waits for the fence of each earlier
     /// pass, not yet run, that wrote a store it binds (MLX's rule).
     pass_binds: std.ArrayList(*Store) = .empty,
@@ -865,8 +865,9 @@ pub const Scheduler = struct {
         if (written > self.rdma.gpu_waited_rdma) {
             self.rdma.pass_wait_rdma = @max(self.rdma.pass_wait_rdma, written);
         }
-        if (t.store.seq != self.seq) {
-            t.store.seq = self.seq;
+        t.store.seq = self.seq;
+        if (t.store.bind_seq != self.seq) {
+            t.store.bind_seq = self.seq;
             self.pass_binds.append(gpa, t.store) catch @panic("engine: out of memory tracking a pass");
         }
         if (t.store.origin == .mapped) {
@@ -988,14 +989,10 @@ pub const Scheduler = struct {
         self.rec.next_level += 1;
     }
 
-    pub fn discardOpenPass(self: *Scheduler, open: metal.Pass, rdma_cfg: ?RdmaSync) void {
-        open.discard();
-        self.clearHazards();
-        // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
-        // until a later pass ran, and a request whose first buffer needs that room would be refused for good. Also clear
-        // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
+    fn resetDiscardedPassBinds(self: *Scheduler) void {
         for (self.pass_binds.items) |store| {
             if (store.seq == self.seq) store.seq = self.seq -| 1;
+            if (store.bind_seq == self.seq) store.bind_seq = 0;
             if (store.lev_seq == self.seq) {
                 store.lev_seq = 0;
                 store.lev_read = 0;
@@ -1008,6 +1005,15 @@ pub const Scheduler = struct {
             }
         }
         self.clearPassBinds();
+    }
+
+    pub fn discardOpenPass(self: *Scheduler, open: metal.Pass, rdma_cfg: ?RdmaSync) void {
+        open.discard();
+        self.clearHazards();
+        // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
+        // until a later pass ran, and a request whose first buffer needs that room would be refused for good. Also clear
+        // intra-pass dependency levels recorded at `self.seq`, since `self.seq` is reused by the next pass.
+        self.resetDiscardedPassBinds();
         self.pass_kernels = .{};
         self.pass_dispatches = 0;
         self.pass_level_hi = 0;
@@ -1181,7 +1187,7 @@ pub const Scheduler = struct {
         if (self.pass == null) _ = try self.openPass(env, kernel_prof_on);
         const open = self.pass.?;
         self.pass = null;
-        const src_gpu_seq = src.store.seq;
+        const src_gpu_seq = if (src.store.seq == self.seq or src.store.bind_seq == self.seq) self.seq else src.store.seq;
         if (env.rdma_cb_stride > 1 and self.rdma.pass_rdma_ops + 1 < env.rdma_cb_stride and self.pass_dispatches < env.pass_bounds.dispatches and self.pass_freed < pass_freed_cap) {
             self.pass = try self.flushPassForRdma(open, env, src, rdma_seq);
         } else {
@@ -1639,7 +1645,7 @@ test "pass Scheduler.dispatchLevel matches RAW, WAR, WAW, disjoint write, and sp
     sched.clearHazards();
 
     // Dispatch 5 (spill > 16 stores in next_in and > 16 stores in next_out):
-    // reads stores[0..20], whole-writes stores[1..18], disjoint-writes stores[18..22].
+    // reads stores[0..18], whole-writes stores[1..18], disjoint-writes stores[18..22].
     // Max incoming write level is 3 (from stores[1] and stores[2]), so level must be 4.
     for (0..18) |i| try sched.next_in.put(t.allocator, &stores[i], {});
     for (1..22) |i| try sched.next_out.put(t.allocator, &stores[i], {});
@@ -1731,4 +1737,104 @@ test "pass Scheduler bind/bindOut/beforeDispatch deduplicates pass_binds, tracks
     sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
     // RAW on stores[18] (lev 2) and WAR on stores[0] (read at lev 2) => lev 3 => next_level = 6.
     try t.expectEqual(@as(u32, 6), sched.rec.next_level);
+}
+
+test "pass Scheduler preserves bind_seq dedup across arena spare reuse, discardOpenPass rollback, and disjoint-to-whole upgrade" {
+    const t = std.testing;
+    var stores: [24]Store = undefined;
+    var tensors: [24]Tensor = undefined;
+    for (&stores, &tensors, 0..) |*s, *ten, i| {
+        s.* = makeTestStore(i, .held);
+        ten.* = .{
+            .store = s,
+            .offset = 0,
+            .dtype = .float32,
+            .ndim = 1,
+            .shape = .{ 16, 0, 0, 0, 0, 0, 0, 0 },
+            .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+        };
+    }
+
+    var sched: Scheduler = .{};
+    defer {
+        sched.next_in.deinit(gpa);
+        sched.next_out.deinit(gpa);
+        sched.pass_binds.deinit(gpa);
+        sched.pass_writes.deinit(gpa);
+    }
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var dry_rec: metal.Recorder = .{};
+    const p: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null, .rec = &sched.rec };
+
+    // (a) ar.spare-style reuse within one open pass: seq resets to 0 while bind_seq stays sched.seq.
+    sched.bind(p, &tensors[0], 0, false, false, null);
+    try t.expectEqual(@as(usize, 1), sched.pass_binds.items.len);
+    try t.expectEqual(sched.seq, stores[0].seq);
+    try t.expectEqual(sched.seq, stores[0].bind_seq);
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+
+    // Simulate arenaStore() popping stores[0] from ar.spare: seq resets to 0, bind_seq is preserved.
+    const saved_bind_seq = stores[0].bind_seq;
+    stores[0] = makeTestStore(0, .held);
+    stores[0].bind_seq = saved_bind_seq;
+    try t.expectEqual(@as(u64, 0), stores[0].seq);
+    try t.expectEqual(sched.seq, stores[0].bind_seq);
+
+    // Re-binding recycled stores[0] in the same pass updates seq without appending a duplicate to pass_binds.
+    sched.bind(p, &tensors[0], 0, false, false, null);
+    try t.expectEqual(sched.seq, stores[0].seq);
+    try t.expectEqual(@as(usize, 1), sched.pass_binds.items.len);
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+
+    // discardOpenPass rollback resets bind_seq=0, seq=seq-|1, and levels so re-binding on the same sched.seq re-adds cleanly.
+    sched.resetDiscardedPassBinds();
+    try t.expectEqual(@as(usize, 0), sched.pass_binds.items.len);
+    try t.expectEqual(@as(u64, 0), stores[0].seq);
+    try t.expectEqual(@as(u64, 0), stores[0].bind_seq);
+    try t.expectEqual(@as(u64, 0), stores[0].lev_seq);
+    sched.bind(p, &tensors[0], 0, false, false, null);
+    try t.expectEqual(@as(usize, 1), sched.pass_binds.items.len);
+    try t.expectEqual(sched.seq, stores[0].bind_seq);
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+
+    // (b) Same store bound bindOutDisjoint FIRST, then bindOut SECOND in the SAME dispatch:
+    // must upgrade to a whole write (lev_whole == lev, lev_read == 0) with no duplicate pass_binds/pass_writes.
+    sched.bindOutDisjoint(p, &tensors[1], 0, false, false, null);
+    try t.expectEqual(@as(usize, 0), sched.next_in.count());
+    try t.expectEqual(@as(usize, 1), sched.next_out.count());
+    try t.expect(sched.pass_writes.contains(&stores[1]));
+    sched.bindOut(p, &tensors[1], 1, false, false, null);
+    try t.expectEqual(@as(usize, 1), sched.next_in.count());
+    try t.expectEqual(@as(usize, 1), sched.next_out.count());
+    try t.expectEqual(@as(usize, 2), sched.pass_binds.items.len);
+    try t.expectEqual(@as(usize, 1), sched.pass_writes.count());
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try t.expectEqual(@as(u32, 1), stores[1].lev_write);
+    try t.expectEqual(@as(u32, 1), stores[1].lev_whole);
+    try t.expectEqual(@as(u32, 0), stores[1].lev_read);
+
+    // (c) Mixed interleaved whole/disjoint outputs across out_is_whole bits 0..15 AND spilled indices >= 16:
+    // even output indices (0, 2, ..., 20) are whole writes (bindOut); odd indices (1, 3, ..., 21) are disjoint (bindOutDisjoint).
+    for (0..22) |idx| {
+        const s_idx = idx + 2;
+        if ((idx & 1) == 0) {
+            sched.bindOut(p, &tensors[s_idx], idx, false, false, null);
+        } else {
+            sched.bindOutDisjoint(p, &tensors[s_idx], idx, false, false, null);
+        }
+    }
+    try t.expectEqual(@as(usize, 11), sched.next_in.count());
+    try t.expectEqual(@as(usize, 22), sched.next_out.count());
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    for (0..22) |idx| {
+        const s_idx = idx + 2;
+        try t.expectEqual(@as(u32, 1), stores[s_idx].lev_write);
+        if ((idx & 1) == 0) {
+            try t.expectEqual(@as(u32, 1), stores[s_idx].lev_whole);
+            try t.expectEqual(@as(u32, 0), stores[s_idx].lev_read);
+        } else {
+            try t.expectEqual(@as(u32, 0), stores[s_idx].lev_whole);
+        }
+    }
 }
