@@ -521,7 +521,7 @@ pub const CostPolicy = struct {
 
     pub const default: CostPolicy = .{
         .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
-        .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
     };
 };
 

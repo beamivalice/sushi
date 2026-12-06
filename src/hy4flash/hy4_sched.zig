@@ -148,7 +148,7 @@ comptime {
 
 const cost_policy: group_policy.CostPolicy = .{
     .resident = .{ .base_ms = 12.4, .row_ms = 2.5, .draft_ms = 4.5 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
@@ -1264,7 +1264,7 @@ test "hy4 cost_policy pins resident/streamed priors, measured-plain and sparse g
     try std.testing.expectApproxEqAbs(@as(f64, 4.5), cost.draft_ms, 1e-9);
     const streamed = group_policy.GroupCost.forLoad(cost_policy, false);
     try std.testing.expectApproxEqAbs(@as(f64, 35.0), streamed.base_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 14.0), streamed.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), streamed.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), streamed.draft_ms, 1e-9);
 
     const med_code = [_]f32{ 0.70, 0.68 };

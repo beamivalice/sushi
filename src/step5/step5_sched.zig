@@ -150,7 +150,7 @@ const max_rows: usize = group_policy.max_rows;
 /// Step-5 STQ pack; adapted online per model via `GroupSchedState`).
 const cost_policy: group_policy.CostPolicy = .{
     .resident = .{ .base_ms = 14.0, .row_ms = 2.8, .draft_ms = 4.5 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,

@@ -140,10 +140,12 @@ const max_rows: usize = group_policy.max_rows;
 const cost_policy: group_policy.CostPolicy = .{
     // Post-#543/#544 resident DSv4.1 stays on decode kernels through 32 joined rows (cliff_rows = 0);
     // streamed DSv4.1 with roomy partial caches (> 16 rows) still crosses DECODE_ROWS_MAX cliffs, so keep
-    // cliff_rows = DECODE_ROWS_MAX on `.streamed`. `base_ms = 24.0, row_ms = 2.0` matches resident Stock 40L
-    // without cold-start over-pruning while `GroupCost.plainAt` extrapolates from any measured `plain_ms[k]`.
+    // cliff_rows = DECODE_ROWS_MAX on `.streamed`. Keep `.streamed.row_ms = 5.0` (not 14.0): at n>=4 with
+    // ~38 ms plain latency, a 14 ms prior requires q > 1.3 > 1.0 (deadlocking every tick into plain_gain
+    // while plain_row_drift pulls row_ms back into the un-draftable zone); 5.0 ms admits healthy drafts at
+    // n=4..8 and converges online to the true streamed slope in either direction.
     .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
@@ -1664,7 +1666,7 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectApproxEqAbs(@as(f64, 2.0), st_resident.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 4.5), st_resident.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 35.0), st_streamed.group_sched.cost.base_ms, 1e-9);
-    try std.testing.expectApproxEqAbs(@as(f64, 14.0), st_streamed.group_sched.cost.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
     try std.testing.expect(cost_policy.require_measured_plain);
@@ -2235,4 +2237,40 @@ test "dsv41 8x post-cliff policy: n=6..8 at 92-96% sustains full 32-row d>=3 all
         group_policy.allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs_all_low, &out_low);
         try testing.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out_low);
     }
+}
+
+test "dsv41 streamed cost_policy admits n=4 drafts after plain_ms[4] measurement and recovers from outlier spikes" {
+    const testing = std.testing;
+    var gs: group_policy.GroupSchedState = .{};
+    gs.ensure(cost_policy, false);
+
+    // Measure realistic streamed c=4 plain latency (~38 ms on 114 GB partial expert cache).
+    gs.cost.observePlain(4, 38.0);
+    const p85 = [_]f32{ 0.85, 0.82, 0.78 };
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(4);
+    const probs: [4][]const f32 = @splat(&p85);
+    var out: [4]usize = undefined;
+
+    // Cold streamed prior must admit drafts at n=4 instead of collapsing every tick into plain_gain.
+    group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins, &maxs, &probs, &out);
+    for (out) |w| try testing.expect(w >= 2);
+
+    // Online verify ticks at true streamed slope (~3.5 ms/row) converge row_ms cleanly.
+    for (0..24) |_| {
+        group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins, &maxs, &probs, &out);
+        var total: usize = 0;
+        for (out) |w| total += w;
+        try testing.expect(total >= 8);
+        const verify_ms = 38.0 + @as(f64, @floatFromInt(total - 4)) * 3.5;
+        gs.cost.observeVerify(4, total, verify_ms, 0.5, 5.0);
+    }
+    try testing.expectApproxEqAbs(@as(f64, 3.5), gs.cost.row_ms, 0.4);
+
+    // After a transient SSD miss outlier spike locks out drafting, plain_row_drift must pull row_ms
+    // back into the draftable regime rather than drifting toward an un-draftable 14.0 ms attractor.
+    gs.cost.row_ms = 18.0;
+    for (0..80) |_| gs.cost.observePlain(4, 38.0);
+    group_policy.allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins, &maxs, &probs, &out);
+    for (out) |w| try testing.expect(w >= 2);
 }

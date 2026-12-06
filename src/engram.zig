@@ -720,7 +720,7 @@ pub const Table = struct {
     /// Asks the kernel to read `[lo, hi)` of `ids` (or `only`) into the page cache now
     /// (`F_RDADVISE`: asynchronous, no copy), so the preads behind it find the rows cached or in
     /// flight and a small batch of random rows costs about one SSD latency, not one per row. An
-    /// out-of-range id is left for `read` to refuse. Larger batches (3+ threads or `>= ADVISE_BELOW` rows)
+    /// out-of-range id is left for `read` to refuse. Larger batches (`>= ADVISE_BELOW` rows, 16+ threads)
     /// already queue deep enough via parallel `pread`s; advising them wastes kernel CPU in `fcntl`.
     /// When scales are RAM-resident, scale `F_RDADVISE` is skipped completely.
     fn advise(self: *const Table, ids: []const u32, only: ?[]const u32, lo: usize, hi: usize) void {
@@ -879,9 +879,8 @@ pub const Table = struct {
             const wl = self.w_row;
             const sl = self.sdim;
             const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
-            if (parts <= ADVISE_MAX_PARTS) {
-                adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, scales_ram != null, self.advised, self.stop, self.ids, self.only, lo, hi);
-            }
+            _ = parts;
+            adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, scales_ram != null, self.advised, self.stop, self.ids, self.only, lo, hi);
             if (self.diag) |d| d.beginBatch(slot_idx, self.layer);
             defer if (self.diag) |d| d.end(slot_idx);
             var op_idx: usize = 0;
@@ -2155,15 +2154,16 @@ pub const Prefetch = struct {
 const WIDE_READ_ROWS = 4096;
 const PAR_ROWS_PER_THREAD = 16;
 const PAR_THREADS_MAX = 64;
-const DEFAULT_PAR_THREADS = 32;
+const DEFAULT_PAR_THREADS = 64;
 var cached_par_threads: std.atomic.Value(u8) = .init(0);
 /// Tests only: override `maxParThreads()` without mutating process environment.
 var par_threads_override: ?usize = null;
 threadlocal var peak_readers_for_test: usize = 0;
-/// Rows below which a narrow 1–2 thread read issues `F_RDADVISE` async read-ahead; wider batches
-/// already saturate NVMe via parallel `pread`s without burning kernel CPU in `fcntl`.
-const ADVISE_BELOW = 48;
-const ADVISE_MAX_PARTS = 2;
+/// Rows below which a narrow read issues `F_RDADVISE` async read-ahead; batches at or above
+/// `ADVISE_BELOW` (`16+` parallel threads) already saturate NVMe via parallel `pread`s without
+/// burning kernel CPU in `fcntl`. Keeping `ADVISE_BELOW = 256` ensures 3..15-thread decode verify
+/// batches (48..255 misses) still pipeline async NVMe reads instead of serializing 16+ `pread`s/thread.
+const ADVISE_BELOW = 256;
 
 fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo: usize, hi: usize } {
     const total = end - start;
@@ -2180,7 +2180,7 @@ pub fn parseParThreads(raw: []const u8) ?usize {
     return std.math.clamp(n, 1, PAR_THREADS_MAX);
 }
 
-/// Active thread cap for multi-part Engram reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `32`).
+/// Active thread cap for multi-part Engram reads (`SUSHI_ENGRAM_THREADS` clamped `1..64`, default `64`).
 pub fn maxParThreads() usize {
     if (comptime builtin.is_test) {
         if (par_threads_override) |v| return std.math.clamp(v, 1, PAR_THREADS_MAX);
@@ -2391,16 +2391,16 @@ test "engram: rows read together equal rows read one at a time, in any order, wi
     }
 }
 
-test "engram: a read takes one thread per 16 rows, up to maxParThreads (default 32, tunable 1..64)" {
+test "engram: a read takes one thread per 16 rows, up to maxParThreads (default 64, tunable 1..64)" {
     const saved = par_threads_override;
     defer par_threads_override = saved;
 
     par_threads_override = DEFAULT_PAR_THREADS;
-    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 192, 12 }, .{ 512, 32 }, .{ 1024, 32 }, .{ 49152, 32 } }) |c|
+    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 192, 12 }, .{ 512, 32 }, .{ 1024, 64 }, .{ 49152, 64 } }) |c|
         try testing.expectEqual(c[1], readParts(c[0]));
 
-    par_threads_override = 64;
-    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 512, 32 }, .{ 1024, 64 }, .{ 49152, 64 } }) |c|
+    par_threads_override = 32;
+    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 512, 32 }, .{ 1024, 32 }, .{ 49152, 32 } }) |c|
         try testing.expectEqual(c[1], readParts(c[0]));
 
     par_threads_override = 16;
@@ -2412,7 +2412,7 @@ test "engram: a read takes one thread per 16 rows, up to maxParThreads (default 
     try testing.expectEqual(@as(?usize, null), parseParThreads("abc"));
 }
 
-test "engram: smart F_RDADVISE fires only below ADVISE_BELOW (<= 2 parts) and skips scales when RAM-resident" {
+test "engram: smart F_RDADVISE fires across multi-part batches below ADVISE_BELOW and skips scales when RAM-resident" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -2426,9 +2426,11 @@ test "engram: smart F_RDADVISE fires only below ADVISE_BELOW (<= 2 parts) and sk
     t.advised = &advised;
     var ids: [ADVISE_BELOW + 40]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 389) % rows);
-    // Disk-backed scales: 2 advises per row below ADVISE_BELOW, 0 at or above ADVISE_BELOW.
+    // Disk-backed scales: 2 advises per row below ADVISE_BELOW (including 3..15-part decode batches), 0 at or above.
     for ([_]struct { n: usize, advises: u64 }{
         .{ .n = 24, .advises = 48 },
+        .{ .n = 48, .advises = 96 },
+        .{ .n = 128, .advises = 256 },
         .{ .n = ADVISE_BELOW - 1, .advises = 2 * (ADVISE_BELOW - 1) },
         .{ .n = ADVISE_BELOW, .advises = 0 },
         .{ .n = ids.len, .advises = 0 },
@@ -2444,6 +2446,8 @@ test "engram: smart F_RDADVISE fires only below ADVISE_BELOW (<= 2 parts) and sk
     try testing.expect(t.hasResidentScales());
     for ([_]struct { n: usize, advises: u64 }{
         .{ .n = 24, .advises = 24 },
+        .{ .n = 48, .advises = 48 },
+        .{ .n = 128, .advises = 128 },
         .{ .n = ADVISE_BELOW - 1, .advises = ADVISE_BELOW - 1 },
         .{ .n = ADVISE_BELOW, .advises = 0 },
         .{ .n = ids.len, .advises = 0 },
