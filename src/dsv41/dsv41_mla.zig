@@ -731,6 +731,16 @@ pub const Picks = struct {
     }
 };
 
+/// Whether `compressedPicks` caches unpacked compressed-KV rows for span `si` (`rows` rows on `slot`).
+/// Without `PassFixed`, every narrow span `1..slot_row_cap` caches in `Shared`. With `PassFixed` on narrow
+/// span `si == 0`, caching requires the slot's fixed `urows` / `uids` buffers to cover `rows * index_topk * head_dim`.
+pub fn canCacheUnpacked(pf_opt: ?*const store_mod.PassFixed, c: *const Config, slot: usize, si: usize, rows: usize) bool {
+    if (rows == 0 or rows > store_mod.slot_row_cap) return false;
+    const pf = pf_opt orelse return true;
+    if (si != 0) return true;
+    return pf.canCacheUnpacked(c, slot, rows);
+}
+
 /// The compressed rows span `si` (chunk rows [a, b)) attends to and the groups it picked: the indexer's top-k
 /// when this layer owns one, else the one a layer above handed down (`sh`). `raw`: a packed store is handed over
 /// as it is, for the kernel that decodes the picks itself.
@@ -781,7 +791,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
     if (clen == 0 or sh.topk[si].ctx == null) return .{};
     const src = c.latest(li, Config.isKvSource);
     const comp = &st.layers[src].comp.?;
-    const cache_unpacked = b - a <= store_mod.slot_row_cap and (ctx.activePassFixed() == null or sh.slot == 0 or b - a == 1);
+    const cache_unpacked = canCacheUnpacked(ctx.activePassFixed(), c, sh.slot, si, b - a);
     var picks: Picks = if (comp.pack == null)
         .{ .topk = sh.topk[si], .comp_rows = try comp.rows(sc, clen) }
     else if (raw)
@@ -792,7 +802,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
         const p = try packedPicks(sc, comp, sh.topk[si], false);
         if (cache_unpacked) {
             sh.clearUnpacked(si);
-            if (ctx.activePassFixed()) |pf| if (si == 0 and pf.urows[sh.slot] != null and pf.uids[sh.slot] != null) {
+            if (ctx.activePassFixed()) |pf| if (si == 0 and sh.slot < store_mod.max_joined_slots and pf.urows[sh.slot] != null and pf.uids[sh.slot] != null) {
                 const ur = try store_mod.storeFixed(&pf.urows[sh.slot], p.comp_rows, pf.urows_cap[sh.slot], sc.s);
                 errdefer _ = mlx.mlx_array_free(ur);
                 const ui = try store_mod.storeFixed(&pf.uids[sh.slot], p.topk, pf.topk_cap, sc.s);
