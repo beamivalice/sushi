@@ -1792,9 +1792,6 @@ fn functionOpenerHoldsForTools(buf: []const u8) bool {
 pub const ToolHoldScan = struct {
     /// Which `<tool_call` opens a call: in `.call_token` only the model's token, behind its lead.
     reading: Reading,
-    /// Optional OpenAI-shape tools JSON so leading bare-args JSON matching a declared tool property
-    /// stays buffered in streaming identically to batch `inferBareJsonToolCalls`.
-    tools_json: ?[]const u8 = null,
     checked: usize = 0,
     held: bool = false,
     pending: bool = false,
@@ -1818,16 +1815,6 @@ pub const ToolHoldScan = struct {
         break :blk longest - 1;
     };
 
-    fn isLeadingContentForBrace(buf: []const u8, thought_end: usize, brace: usize) bool {
-        if (brace < thought_end) return false;
-        var trimmed = std.mem.trimStart(u8, buf[thought_end..brace], "\n \t\r");
-        if (std.mem.startsWith(u8, trimmed, "```")) {
-            const nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse return false;
-            trimmed = std.mem.trimStart(u8, trimmed[nl + 1 ..], "\n \t\r");
-        }
-        return trimmed.len == 0;
-    }
-
     fn nextThoughtCloseEnd(reading: Reading, buf: []const u8, from: usize) ?usize {
         if (from >= buf.len) return null;
         var best: ?usize = null;
@@ -1849,11 +1836,7 @@ pub const ToolHoldScan = struct {
             self.brace = std.mem.indexOfScalarPos(u8, buf, self.brace_scan, '{');
             self.brace_scan = buf.len;
         }
-        const leading_tools = if (self.tools_json) |tj|
-            (if (self.brace) |b| (if (isLeadingContentForBrace(buf, self.thought_end, b)) tj else null) else null)
-        else
-            null;
-        switch (self.bare_json.advanceWithTools(buf, self.brace, leading_tools)) {
+        switch (self.bare_json.advance(buf, self.brace)) {
             .call => return true,
             .wait => self.pending = true,
             .none => {},
@@ -1937,7 +1920,7 @@ pub const ToolHoldScan = struct {
     }
 
     pub fn reset(self: *ToolHoldScan) void {
-        self.* = .{ .reading = self.reading, .tools_json = self.tools_json };
+        self.* = .{ .reading = self.reading };
     }
 };
 

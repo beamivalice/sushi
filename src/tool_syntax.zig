@@ -28,8 +28,8 @@ pub const ParsedToolCall = struct {
     /// capture 2026-07-13). Explicit tag-format calls keep flowing even with
     /// unknown names — "tool not found" is feedback the model corrects from.
     inferred: bool = false,
-    /// True ONLY when the call came from untagged bare JSON (`appendBareJsonCalls` or
-    /// `inferBareJsonToolCalls`), distinct from cross-dialect tagged calls that also set `inferred`.
+    /// True ONLY when the call came from untagged bare JSON (`appendBareJsonCalls`),
+    /// distinct from cross-dialect tagged calls that also set `inferred`.
     bare_json: bool = false,
 };
 
@@ -98,15 +98,13 @@ pub fn balancedJsonObject(content: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Does the OpenAI-shaped tools array declare a function with this name?
+/// Does the parsed OpenAI-shaped tools array declare a function with this name?
 /// Accepts both the wrapped ({"type":"function","function":{…}}) and flat
-/// forms, mirroring `toolPropertiesFor`. An unparseable/odd `tools_json`
-/// returns TRUE — never drop a call because OUR schema parse failed.
-pub fn toolNameIsDeclared(allocator: std.mem.Allocator, tools_json: []const u8, name: []const u8) bool {
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
-    defer parsed.deinit();
-    if (parsed.value != .array) return true;
-    for (parsed.value.array.items) |tool_val| {
+/// forms, mirroring `toolParametersFor`. A non-array root returns TRUE so an
+/// odd schema never drops a call.
+pub fn toolNameIsDeclaredInValue(tools: std.json.Value, name: []const u8) bool {
+    if (tools != .array) return true;
+    for (tools.array.items) |tool_val| {
         if (tool_val != .object) continue;
         const func = blk: {
             if (tool_val.object.get("function")) |f| {
@@ -118,6 +116,16 @@ pub fn toolNameIsDeclared(allocator: std.mem.Allocator, tools_json: []const u8, 
         if (nv == .string and std.mem.eql(u8, nv.string, name)) return true;
     }
     return false;
+}
+
+/// Does the OpenAI-shaped tools array declare a function with this name?
+/// Accepts both the wrapped ({"type":"function","function":{…}}) and flat
+/// forms, mirroring `toolParametersFor`. An unparseable/odd `tools_json`
+/// returns TRUE — never drop a call because OUR schema parse failed.
+pub fn toolNameIsDeclared(allocator: std.mem.Allocator, tools_json: []const u8, name: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tools_json, .{}) catch return true;
+    defer parsed.deinit();
+    return toolNameIsDeclaredInValue(parsed.value, name);
 }
 
 /// JSON's number grammar; `parseFloat` is wider (`Infinity`, `0755`, `.5`) and the literal is spliced UNQUOTED.
