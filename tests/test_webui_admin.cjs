@@ -76,6 +76,7 @@ assert.equal(value(choice, '5').ok, false);
 const loopDepth = { name: 'loop_depth', type: 'int', min: 1, max: 8 };
 const loopOmega = { name: 'loop_cd_omega', type: 'number', min: 0, max: 4 };
 const loopRef = { name: 'loop_cd_ref', type: 'choice', choices: ['prev', 'first'] };
+const loopExitCos = { name: 'loop_exit_cos', type: 'number', min: 0.95, max: 1, max_decimals: 3 };
 assert.deepEqual(value(loopDepth, '4'), { ok: true, value: 4 });
 assert.equal(value(loopDepth, '0').ok, false);
 assert.equal(value(loopDepth, '9').ok, false);
@@ -84,6 +85,39 @@ assert.equal(value(loopOmega, '-0.1').ok, false);
 assert.equal(value(loopOmega, '4.1').ok, false);
 assert.deepEqual(value(loopRef, 'first'), { ok: true, value: 'first' });
 assert.equal(value(loopRef, 'last').ok, false);
+assert.deepEqual(value(loopExitCos, '95'), { ok: true, value: 0.95 });
+assert.deepEqual(value(loopExitCos, '95.0'), { ok: true, value: 0.95 });
+assert.deepEqual(value(loopExitCos, '98'), { ok: true, value: 0.98 });
+assert.deepEqual(value(loopExitCos, '98.5'), { ok: true, value: 0.985 });
+assert.deepEqual(value(loopExitCos, '99.9'), { ok: true, value: 0.999 });
+assert.equal(JSON.stringify(value(loopExitCos, '99.9').value), '0.999', 'zero IEEE-754 drift on 99.9% -> 0.999');
+assert.deepEqual(value(loopExitCos, '100'), { ok: true, value: 1 });
+assert.deepEqual(value(loopExitCos, '100.0'), { ok: true, value: 1 });
+assert.deepEqual(value(loopExitCos, ''), { ok: true, value: null });
+assert.equal(value(loopExitCos, '94.9').ok, false);
+assert.equal(value(loopExitCos, '100.1').ok, false);
+assert.equal(value(loopExitCos, '99.95').ok, false);
+assert.equal(value(loopExitCos, '0.98').ok, false);
+assert.equal(value(loopExitCos, '0').ok, false);
+assert.match(page.adminProblem(loopExitCos, '94.9'), /95 to 100/);
+assert.match(page.adminProblem(loopExitCos, '99.95'), /1 decimal digit/);
+assert.equal(page.adminFileText(0.999, 'loop_exit_cos'), '99.9');
+assert.equal(page.adminFileText(0.98, 'loop_exit_cos'), '98');
+assert.equal(page.adminFileText(0.95, 'loop_exit_cos'), '95');
+assert.equal(page.adminFileText(1, 'loop_exit_cos'), '100');
+assert.equal(page.adminFileText(null, 'loop_exit_cos'), '');
+assert.equal(page.adminFileText('', 'loop_exit_cos'), '');
+assert.equal(page.adminFileText('   ', 'loop_exit_cos'), '');
+assert.deepEqual(
+  JSON.parse(JSON.stringify(page.adminChanges([loopExitCos], { loop_exit_cos: { file: 0.999, locked: false } }, { loop_exit_cos: '99.9' }))),
+  { set: {}, bad: null },
+  '99.9 matches saved 0.999 with zero dirty drift',
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(page.adminChanges([loopExitCos], { loop_exit_cos: { file: 1, locked: false } }, { loop_exit_cos: '100.0' }))),
+  { set: {}, bad: null },
+  '100.0 matches saved 1 with zero dirty drift',
+);
 assert.equal(value(path, '/models').ok, true);
 
 // A Save sends only the keys whose control differs from the file, skips a flag-locked key, and removes a cleared one.

@@ -7,6 +7,14 @@ const flag_value = @import("flag_value.zig");
 pub const max_depth: u32 = 8;
 /// Maximum LoopCD-Hidden extrapolation weight (`--loopcd-omega`).
 pub const max_cd_omega: f32 = 4.0;
+/// Minimum token-level adaptive early-exit cosine similarity threshold (`--loop-exit-cos`).
+pub const min_exit_cos: f64 = 0.95;
+/// Maximum token-level adaptive early-exit cosine similarity threshold (`--loop-exit-cos`; `1` = off).
+pub const max_exit_cos: f64 = 1.0;
+/// Maximum decimal places accepted for `--loop-exit-cos` / `loop_exit_cos` (step `0.001`).
+pub const exit_cos_max_decimals: u8 = 3;
+/// Default token-level adaptive early-exit cosine threshold (`1.0` = off, never skips pass 3).
+pub const default_exit_cos: f32 = 1.0;
 /// Subdirectory inside a model pack that holds a baked looped-decoder adapter.
 pub const baked_subdir = "loop";
 /// Staging subdirectory used while downloading and verifying a loop adapter before atomic rename to `loop`.
@@ -161,6 +169,8 @@ pub const LoopSpec = struct {
     cd_omega_given: bool = false,
     cd_ref: CdRef = .prev,
     cd_ref_given: bool = false,
+    exit_cos: f32 = default_exit_cos,
+    exit_cos_given: bool = false,
     loop_flag_given: bool = false,
     no_loop: bool = false,
 
@@ -175,7 +185,7 @@ pub const LoopSpec = struct {
 
     /// True iff any `--loop*`, `--no-loop`, or `--loopcd-*` flag was supplied on the command line.
     pub fn anyFlagGiven(self: LoopSpec) bool {
-        return self.enabled or self.dir != null or self.loop_flag_given or self.depth != null or self.cd_omega != 0 or self.cd_omega_given or self.cd_ref_given or self.no_loop;
+        return self.enabled or self.dir != null or self.loop_flag_given or self.depth != null or self.cd_omega != 0 or self.cd_omega_given or self.cd_ref_given or self.exit_cos != default_exit_cos or self.exit_cos_given or self.no_loop;
     }
 
     /// First loop flag name set on `self`, for arch-refusal diagnostics; null when no loop flag was given.
@@ -185,6 +195,7 @@ pub const LoopSpec = struct {
         if (self.depth != null) return "--loop-depth";
         if (self.cd_omega != 0 or self.cd_omega_given) return "--loopcd-omega";
         if (self.cd_ref_given) return "--loopcd-ref";
+        if (self.exit_cos != default_exit_cos or self.exit_cos_given) return "--loop-exit-cos";
         return null;
     }
 
@@ -223,6 +234,17 @@ pub fn parseCdOmega(value: []const u8) ?f32 {
 /// Parses `--loopcd-ref` (`first` or `prev`).
 pub fn parseCdRef(value: []const u8) ?CdRef {
     return std.meta.stringToEnum(CdRef, value);
+}
+
+/// Parses `--loop-exit-cos` (`min_exit_cos..max_exit_cos`, i.e. `0.95..1` with up to 3 decimal digits; `1` = off).
+pub fn parseExitCos(value: []const u8) ?f32 {
+    const x = std.fmt.parseFloat(f64, value) catch return null;
+    if (!std.math.isFinite(x) or x < min_exit_cos or x > max_exit_cos) return null;
+    const scaled = x * 1000.0;
+    if (!std.math.isFinite(scaled)) return null;
+    const rounded = @round(scaled);
+    if (@abs(scaled - rounded) > 1e-9) return null;
+    return @floatCast(rounded / 1000.0);
 }
 
 /// Parses one loop launch flag at `args[i.*]` into `spec` and advances `i.*` past any consumed value.
@@ -299,6 +321,18 @@ pub fn parseOption(spec: *LoopSpec, args: []const []const u8, i: *usize) ?Parsed
             .got = val,
         } };
         spec.cd_ref_given = true;
+        return .applied;
+    }
+    if (std.mem.eql(u8, arg, "--loop-exit-cos")) {
+        if (!flag_value.follows(args, i.*)) return null;
+        i.* += 1;
+        const val = args[i.*];
+        spec.exit_cos = parseExitCos(val) orelse return .{ .refused = .{
+            .name = "--loop-exit-cos",
+            .expected = "expected an early-exit cosine threshold in 0.95..1 with at most 3 decimal digits (1 = off)",
+            .got = val,
+        } };
+        spec.exit_cos_given = true;
         return .applied;
     }
     return null;
@@ -1168,6 +1202,37 @@ test "loop spec: depth, omega, and ref flags parse valid bounds and refuse inval
     try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loopcd-ref", "first" }, &i).?);
     try testing.expectEqual(CdRef.first, spec.cd_ref);
     try testing.expect(spec.cd_ref_given);
+
+    for ([_][]const u8{ "0", "0.94", "0.9499", "0.9995", "0.9855", "0.999999999", "-0.01", "1.001", "1.01", "2", "nan", "inf", "x", "" }) |bad| {
+        i = 0;
+        const r = parseOption(&spec, &.{ "--loop-exit-cos", bad }, &i).?.refused;
+        try testing.expectEqualStrings("--loop-exit-cos", r.name);
+        try testing.expectEqualStrings(bad, r.got);
+    }
+    i = 0;
+    try testing.expect(parseOption(&spec, &.{"--loop-exit-cos"}, &i) == null);
+
+    // `--loop-exit-cos 1` records `exit_cos_given = true` (off) so non-loop arches and missing-`--loop` refusals see it.
+    spec = .{};
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "1" }, &i).?);
+    try testing.expectEqual(@as(f32, 1.0), spec.exit_cos);
+    try testing.expect(spec.exit_cos_given and spec.anyFlagGiven());
+    try testing.expectEqualStrings("--loop-exit-cos", spec.firstFlagName().?);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "0.999" }, &i).?);
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.999))), spec.exit_cos);
+    try testing.expect(spec.exit_cos_given and spec.anyFlagGiven());
+    try testing.expectEqualStrings("--loop-exit-cos", spec.firstFlagName().?);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "0.98" }, &i).?);
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.98))), spec.exit_cos);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "0.95" }, &i).?);
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.95))), spec.exit_cos);
 
     // Unrelated flags return null without advancing i.
     i = 0;

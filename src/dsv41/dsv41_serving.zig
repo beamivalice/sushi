@@ -156,7 +156,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
             return error.LoopRefused;
         }
         const eff_depth = config.loop.spec.effectiveDepth(ex.meta.passes, ex.meta.control);
-        try dsv41_model.attachLoopWithFolded(mdl, &ex, eff_depth, loop_dir, model_dir);
+        try dsv41_model.attachLoopWithFolded(mdl, &ex, eff_depth, loop_dir, model_dir, config.loop.spec);
         mdl.loop.?.cd_omega = config.loop.spec.cd_omega;
         mdl.loop.?.cd_ref = config.loop.spec.cd_ref;
         shell.config.loop.active = true;
@@ -171,6 +171,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.folded_rate_n = mdl.loop.?.folded_rate_n;
         shell.config.loop.cd_omega = config.loop.spec.cd_omega;
         shell.config.loop.cd_ref = config.loop.spec.cd_ref;
+        shell.config.loop.exit_cos = if (mdl.loop.?.earlyExitActive()) mdl.loop.?.early_exit_cos else @import("../loop_spec.zig").default_exit_cos;
         shell.config.dsv41.?.setLoopStats(mdl.cfg.loopExtraLayers(), mdl.cfg.loopResidentBytes());
         var loop_line_buf: [256]u8 = undefined;
         if (dsv41_flags.loopBootLine(&shell.config, .{ .loop = config.loop.spec }, ex.meta, &loop_line_buf)) |ln| {
@@ -186,6 +187,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     } else {
         shell.config.loop.active = false;
         shell.config.loop.depth = 1;
+        shell.config.loop.exit_cos = @import("../loop_spec.zig").default_exit_cos;
     }
     if (diagEnvOn("SUSHI_DSV41_NO_DECODE_ENGRAM_AHEAD")) mdl.decode_engram_ahead = false;
     dsv41_model.setDsparkExact(mdl, if (std.c.getenv("SUSHI_DSV41_DSPARK_EXACT")) |v| diagEnvValueOn(v) else true);

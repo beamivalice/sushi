@@ -64,9 +64,14 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.loop_depth = o.loop_depth;
     config.overrides.loop_cd_omega = o.loop_cd_omega;
     config.overrides.loop_cd_ref = o.loop_cd_ref;
+    config.overrides.loop_exit_cos = o.loop_exit_cos;
     settings_resolve.resolveConcurrency(config);
     settings_resolve.resolvePrefixCache(config);
     settings_resolve.resolveLoop(config, arch_flags.supportsLoop(config));
+    if (!arch_flags.supportsLoopExit(config)) {
+        config.loop.spec.exit_cos = loop_spec.default_exit_cos;
+        config.loop.spec.exit_cos_given = false;
+    }
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
     if (streaming_budget_mod.resolveBudget(0, 0, config.overrides.memory_budget_tenths, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored) {
         if (config.overrides.memory_budget_tenths > 0)
@@ -189,6 +194,7 @@ pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []cons
         config.loop.folded_rate_n = 0;
         config.loop.delta_rms_match = false;
         config.loop.w_dtype_tag = 0;
+        config.loop.exit_cos = loop_spec.default_exit_cos;
         arch_flags.probeLoop(io, config, model_dir, supported and config.loop.spec.isRequested());
     }
 }

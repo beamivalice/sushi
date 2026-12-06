@@ -31,7 +31,7 @@ pub const folded_matrix_tails = [8][]const u8{
 pub const max_depth = loop_spec.max_depth;
 pub const max_cd_omega = loop_spec.max_cd_omega;
 pub const baked_subdir = loop_spec.baked_subdir;
-/// Internal opt-in env var for token-level adaptive early exit (`(0.0, 1.0]`, unset/0 = disabled).
+/// Internal opt-in env var for token-level adaptive early exit (`(0.0, 1.0)` active; unset, `0`, or `1` = disabled).
 pub const early_exit_cos_env = "SUSHI_LOOP_EXIT_COS";
 /// Maximum row count eligible for unanimous token-level early exit (matches `loop_ops.joined_rows_cap`).
 pub const early_exit_max_rows: usize = 32;
@@ -42,23 +42,74 @@ pub const EarlyExitCosParse = union(enum) {
     invalid,
 };
 
-/// Parses `SUSHI_LOOP_EXIT_COS`: empty or `0` is `.off`, finite `(0.0, 1.0]` is `.active`,
+/// Parses `SUSHI_LOOP_EXIT_COS`: empty, `0`, or `1` (`1.0`) is `.off`, finite `(0.0, 1.0)` is `.active`,
 /// and negative, `> 1.0`, non-finite, or non-numeric values are `.invalid` (caller keeps disabled).
 pub fn parseEarlyExitCos(raw: []const u8) EarlyExitCosParse {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .off;
     const v = std.fmt.parseFloat(f64, trimmed) catch return .invalid;
     if (!std.math.isFinite(v)) return .invalid;
-    if (v == 0.0) return .off;
+    if (v == 0.0 or v == 1.0) return .off;
     if (v < 0.0 or v > 1.0) return .invalid;
     const f: f32 = @floatCast(v);
-    return if (f > 0.0 and f <= 1.0) .{ .active = f } else .off;
+    return if (f > 0.0 and f < 1.0) .{ .active = f } else .off;
+}
+
+/// Reads the raw `SUSHI_LOOP_EXIT_COS` environment variable slice, or null when unset.
+pub fn rawEarlyExitCosEnv() ?[]const u8 {
+    const raw = std.c.getenv(early_exit_cos_env) orelse return null;
+    return std.mem.span(raw);
 }
 
 /// Reads and parses `SUSHI_LOOP_EXIT_COS` from the process environment (`.off` when unset).
 pub fn readEarlyExitCosEnv() EarlyExitCosParse {
-    const raw = std.c.getenv(early_exit_cos_env) orelse return .off;
-    return parseEarlyExitCos(std.mem.span(raw));
+    const raw = rawEarlyExitCosEnv() orelse return .off;
+    return parseEarlyExitCos(raw);
+}
+
+pub const EarlyExitSource = enum {
+    none,
+    cli,
+    env,
+    env_invalid,
+    setting,
+};
+
+pub const EarlyExitResolution = struct {
+    cos: f32 = 0,
+    source: EarlyExitSource = .none,
+};
+
+/// Pure precedence resolver for DeepSeek-V4.1 adaptive early exit:
+///   1. CLI `--loop-exit-cos <v>` (`spec.exit_cos_given`) -> `spec.exit_cos` if in `(0, 1)`, else `0` (disabled; `1` forces off over env & settings).
+///   2. `SUSHI_LOOP_EXIT_COS` env var (when non-empty: valid `(0, 1)` enables, `0` or `1` forces off over settings, invalid disables).
+///   3. `model-settings.json` `loop_exit_cos` (`spec.exit_cos` in `(0, 1)` when `!spec.exit_cos_given`).
+///   4. Default `0` (disabled).
+pub fn resolveEarlyExitCosDetailed(spec: LoopSpec, env_raw: ?[]const u8) EarlyExitResolution {
+    if (spec.exit_cos_given) {
+        const f = if (std.math.isFinite(spec.exit_cos) and spec.exit_cos > 0.0 and spec.exit_cos < 1.0) spec.exit_cos else 0.0;
+        return .{ .cos = f, .source = .cli };
+    }
+    if (env_raw) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            return switch (parseEarlyExitCos(trimmed)) {
+                .active => |thr| .{ .cos = thr, .source = .env },
+                .off => .{ .cos = 0, .source = .env },
+                .invalid => .{ .cos = 0, .source = .env_invalid },
+            };
+        }
+    }
+    if (std.math.isFinite(spec.exit_cos) and spec.exit_cos > 0.0 and spec.exit_cos < 1.0) {
+        return .{ .cos = spec.exit_cos, .source = .setting };
+    }
+    return .{ .cos = 0, .source = .none };
+}
+
+/// Resolves the effective early-exit cosine threshold for `spec` against the process environment
+/// (`CLI --loop-exit-cos` > `SUSHI_LOOP_EXIT_COS` > `model-settings.json` `loop_exit_cos` > `0`).
+pub fn resolveEarlyExitCos(spec: LoopSpec) f32 {
+    return resolveEarlyExitCosDetailed(spec, rawEarlyExitCosEnv()).cos;
 }
 pub const CdRef = loop_spec.CdRef;
 pub const LoopSpec = loop_spec.LoopSpec;
@@ -229,10 +280,12 @@ pub fn refusal(spec: LoopSpec, meta_opt: ?Meta, layers: usize) ?[]const u8 {
     if (spec.no_loop) {
         if (spec.depth) |d| if (d >= 2) return "--loop-depth >= 2 cannot be combined with --no-loop or --loop off";
         if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref cannot be combined with --no-loop";
+        if (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) return "--loop-exit-cos cannot be combined with --no-loop";
         return null;
     }
     if (!spec.isRequested()) {
         if (spec.cd_omega != 0 or spec.cd_omega_given or spec.cd_ref_given) return "--loopcd-omega and --loopcd-ref need --loop";
+        if (spec.exit_cos != loop_spec.default_exit_cos or spec.exit_cos_given) return "--loop-exit-cos needs --loop";
         return null;
     }
     if (spec.cd_omega != 0) if (spec.depth) |d| if (d < 2) {
@@ -1518,10 +1571,63 @@ test "dsv41 loop: refusal validates LoopSpec against Meta and layers without glo
     try testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", refusal(.{ .enabled = true, .depth = 1, .cd_omega = 0.25 }, mt, 40).?);
     try testing.expect(refusal(.{ .enabled = true, .depth = 1, .cd_omega = 0, .cd_omega_given = true }, mt, 40) == null);
     try testing.expect(refusal(.{ .enabled = true, .depth = 2, .cd_omega = 0.25 }, mt, 40) == null);
+    try testing.expectEqualStrings("--loop-exit-cos needs --loop", refusal(.{ .exit_cos = 0.98 }, null, 40).?);
+    try testing.expectEqualStrings("--loop-exit-cos needs --loop", refusal(.{ .exit_cos = 1.0, .exit_cos_given = true }, null, 40).?);
+    try testing.expectEqualStrings("--loop-exit-cos cannot be combined with --no-loop", refusal(.{ .no_loop = true, .exit_cos = 0.98 }, null, 40).?);
+    try testing.expectEqualStrings("--loop-exit-cos cannot be combined with --no-loop", refusal(.{ .no_loop = true, .exit_cos = 1.0, .exit_cos_given = true }, null, 40).?);
+    // Saved `loop_exit_cos` with `loop_depth: 2` must NOT fail load in `dsv41_loop.refusal` (gracefully inactive at runtime).
+    try testing.expect(refusal(.{ .enabled = true, .depth = 2, .exit_cos = 0.98 }, mt, 40) == null);
+    try testing.expect(refusal(.{ .enabled = true, .depth = 3, .exit_cos = 0.98 }, mt, 40) == null);
 
     mt.control = true;
     try testing.expect(refusal(.{ .enabled = true }, mt, 40) == null);
     try testing.expect(refusal(.{ .enabled = true, .depth = 2 }, mt, 40) != null);
+}
+
+test "dsv41 loop: resolveEarlyExitCosDetailed enforces CLI > env > model-settings > 0 precedence" {
+    const r_none = resolveEarlyExitCosDetailed(.{}, null);
+    try testing.expectEqual(@as(f32, 0), r_none.cos);
+    try testing.expectEqual(EarlyExitSource.none, r_none.source);
+
+    const r_set = resolveEarlyExitCosDetailed(.{ .exit_cos = 0.98 }, null);
+    try testing.expectEqual(@as(f32, 0.98), r_set.cos);
+    try testing.expectEqual(EarlyExitSource.setting, r_set.source);
+
+    // Setting `1.0` is disabled (0 internally).
+    const r_set_one = resolveEarlyExitCosDetailed(.{ .exit_cos = 1.0 }, null);
+    try testing.expectEqual(@as(f32, 0), r_set_one.cos);
+    try testing.expectEqual(EarlyExitSource.none, r_set_one.source);
+
+    // Empty env falls through to model-settings.
+    const r_empty_env = resolveEarlyExitCosDetailed(.{ .exit_cos = 0.98 }, "   ");
+    try testing.expectEqual(@as(f32, 0.98), r_empty_env.cos);
+    try testing.expectEqual(EarlyExitSource.setting, r_empty_env.source);
+
+    // Non-empty env outranks model-settings, including explicit "0" or "1" forcing off.
+    const r_env = resolveEarlyExitCosDetailed(.{ .exit_cos = 0.98 }, "0.95");
+    try testing.expectEqual(@as(f32, 0.95), r_env.cos);
+    try testing.expectEqual(EarlyExitSource.env, r_env.source);
+
+    const r_env_zero = resolveEarlyExitCosDetailed(.{ .exit_cos = 0.98 }, "0");
+    try testing.expectEqual(@as(f32, 0), r_env_zero.cos);
+    try testing.expectEqual(EarlyExitSource.env, r_env_zero.source);
+
+    const r_env_one = resolveEarlyExitCosDetailed(.{ .exit_cos = 0.98 }, "1");
+    try testing.expectEqual(@as(f32, 0), r_env_one.cos);
+    try testing.expectEqual(EarlyExitSource.env, r_env_one.source);
+
+    const r_env_bad = resolveEarlyExitCosDetailed(.{ .exit_cos = 0.98 }, "1.5");
+    try testing.expectEqual(@as(f32, 0), r_env_bad.cos);
+    try testing.expectEqual(EarlyExitSource.env_invalid, r_env_bad.source);
+
+    // CLI flag (`exit_cos_given = true`) outranks both env and model-settings, including CLI 1 (off).
+    const r_cli = resolveEarlyExitCosDetailed(.{ .exit_cos = 0.99, .exit_cos_given = true }, "0.95");
+    try testing.expectEqual(@as(f32, 0.99), r_cli.cos);
+    try testing.expectEqual(EarlyExitSource.cli, r_cli.source);
+
+    const r_cli_one = resolveEarlyExitCosDetailed(.{ .exit_cos = 1.0, .exit_cos_given = true }, "0.95");
+    try testing.expectEqual(@as(f32, 0), r_cli_one.cos);
+    try testing.expectEqual(EarlyExitSource.cli, r_cli_one.source);
 }
 
 test "dsv41 loop: DSpark rounds that give rows back leave every pass's window ring as one-row steps leave it" {
@@ -1894,19 +2000,17 @@ test "dsv41 loop: computeBaseTrunkSha256 and inspectFoldedTrunk verify hashes, r
     try testing.expect(!std.mem.eql(u8, &idx_sha1, &idx_sha2));
 }
 
-test "dsv41 loop: parseEarlyExitCos validates default-off, (0, 1] active range, and invalid inputs" {
+test "dsv41 loop: parseEarlyExitCos validates default-off, (0, 1) active range, and invalid inputs" {
     try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos(""));
     try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("   \t\n"));
     try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("0"));
     try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("0.0"));
     try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("-0.0"));
+    try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos("1"));
+    try testing.expectEqual(EarlyExitCosParse.off, parseEarlyExitCos(" 1.0 "));
 
     switch (parseEarlyExitCos("0.985")) {
         .active => |v| try testing.expectApproxEqAbs(@as(f32, 0.985), v, 1e-6),
-        else => return error.TestUnexpectedResult,
-    }
-    switch (parseEarlyExitCos(" 1.0 ")) {
-        .active => |v| try testing.expectEqual(@as(f32, 1.0), v),
         else => return error.TestUnexpectedResult,
     }
     switch (parseEarlyExitCos("0.01")) {

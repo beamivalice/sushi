@@ -286,6 +286,9 @@ pub fn resolveLoopSpec(flag: loop_spec.LoopSpec, overrides: model_mod.LoadOverri
             spec.cd_ref = r;
             spec.cd_ref_given = true;
         };
+        if (!spec.exit_cos_given) if (overrides.loop_exit_cos) |e| {
+            spec.exit_cos = @floatCast(e);
+        };
         return .{ .spec = spec, .source = .flag };
     }
     // Launch `--loop-depth 1` without `--loop` pins single-pass execution: model-settings.json
@@ -311,6 +314,12 @@ pub fn resolveLoopSpec(flag: loop_spec.LoopSpec, overrides: model_mod.LoadOverri
             spec.cd_ref = r;
             spec.cd_ref_given = true;
         }
+        if (flag.exit_cos_given) {
+            spec.exit_cos = flag.exit_cos;
+            spec.exit_cos_given = true;
+        } else if (overrides.loop_exit_cos) |e| {
+            spec.exit_cos = @floatCast(e);
+        }
         return .{ .spec = spec, .source = .model };
     }
     return .{};
@@ -335,6 +344,7 @@ pub fn resolveLoop(config: *model_mod.ModelConfig, supported: bool) void {
         config.loop.w_dtype_tag = 0;
         config.loop.cd_omega = 0;
         config.loop.cd_ref = .prev;
+        config.loop.exit_cos = loop_spec.default_exit_cos;
     }
 }
 
@@ -638,14 +648,16 @@ test "settings precedence: loop obeys launch flag > model-settings.json > strict
     server_state.loop_flag = .{};
 
     // 1. Strict default OFF even when sub-knobs exist in model-settings.json without `loop: true`.
-    const def = resolveLoopSpec(.{}, .{ .loop_depth = 4, .loop_cd_omega = 0.5, .loop_cd_ref = .first }, true);
+    const def = resolveLoopSpec(.{}, .{ .loop_depth = 4, .loop_cd_omega = 0.5, .loop_cd_ref = .first, .loop_exit_cos = 0.98 }, true);
     try testing.expect(!def.spec.isRequested());
     try testing.expectEqual(model_mod.LoopConfig.Source.default, def.source);
     try testing.expectEqual(@as(?u32, null), def.spec.depth);
     try testing.expectEqual(@as(f32, 0), def.spec.cd_omega);
+    try testing.expectEqual(loop_spec.default_exit_cos, def.spec.exit_cos);
+    try testing.expect(!def.spec.exit_cos_given);
 
-    // 2. Model settings `loop: true` enables baked dir (`dir == null`) with model sub-knobs.
-    const model_on = resolveLoopSpec(.{}, .{ .loop = true, .loop_depth = 3, .loop_cd_omega = 0.25, .loop_cd_ref = .first }, true);
+    // 2. Model settings `loop: true` enables baked dir (`dir == null`) with model sub-knobs (`exit_cos_given` stays false so CLI > env > settings holds).
+    const model_on = resolveLoopSpec(.{}, .{ .loop = true, .loop_depth = 3, .loop_cd_omega = 0.25, .loop_cd_ref = .first, .loop_exit_cos = 0.98 }, true);
     try testing.expect(model_on.spec.isRequested());
     try testing.expect(model_on.spec.enabled);
     try testing.expect(model_on.spec.dir == null);
@@ -654,16 +666,20 @@ test "settings precedence: loop obeys launch flag > model-settings.json > strict
     try testing.expect(model_on.spec.cd_omega_given);
     try testing.expectEqual(loop_spec.CdRef.first, model_on.spec.cd_ref);
     try testing.expect(model_on.spec.cd_ref_given);
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.98))), model_on.spec.exit_cos);
+    try testing.expect(!model_on.spec.exit_cos_given);
     try testing.expectEqual(model_mod.LoopConfig.Source.model, model_on.source);
 
     // 3. Model settings `loop: false` keeps loop off with source `.model`.
-    const model_off = resolveLoopSpec(.{}, .{ .loop = false, .loop_depth = 4 }, true);
+    const model_off = resolveLoopSpec(.{}, .{ .loop = false, .loop_depth = 4, .loop_exit_cos = 0.98 }, true);
     try testing.expect(!model_off.spec.isRequested());
+    try testing.expectEqual(loop_spec.default_exit_cos, model_off.spec.exit_cos);
     try testing.expectEqual(model_mod.LoopConfig.Source.model, model_off.source);
 
     // 4. Unsupported arch stays default-off for both model-settings.json and launch flags (launch flags are refused separately by `archFlagRefusal`).
-    const unsup = resolveLoopSpec(.{}, .{ .loop = true, .loop_depth = 4 }, false);
+    const unsup = resolveLoopSpec(.{}, .{ .loop = true, .loop_depth = 4, .loop_exit_cos = 0.98 }, false);
     try testing.expect(!unsup.spec.isRequested());
+    try testing.expectEqual(loop_spec.default_exit_cos, unsup.spec.exit_cos);
     try testing.expectEqual(model_mod.LoopConfig.Source.default, unsup.source);
     const unsup_flag = resolveLoopSpec(.{ .enabled = true, .loop_flag_given = true }, .{ .loop = true }, false);
     try testing.expect(!unsup_flag.spec.isRequested());
@@ -673,26 +689,29 @@ test "settings precedence: loop obeys launch flag > model-settings.json > strict
     try testing.expect(!unsup_no_loop.spec.isRequested());
     try testing.expectEqual(model_mod.LoopConfig.Source.default, unsup_no_loop.source);
 
-    // 4b. Launch `--loop-depth 1` without `--loop` pins single-pass execution: model-settings.json cannot re-enable looping or inject `cd_omega`.
-    const flag_depth1 = resolveLoopSpec(.{ .depth = 1 }, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first }, true);
+    // 4b. Launch `--loop-depth 1` without `--loop` pins single-pass execution: model-settings.json cannot re-enable looping or inject `cd_omega`/`exit_cos`.
+    const flag_depth1 = resolveLoopSpec(.{ .depth = 1 }, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first, .loop_exit_cos = 0.98 }, true);
     try testing.expect(!flag_depth1.spec.isRequested());
     try testing.expect(!flag_depth1.spec.enabled);
     try testing.expectEqual(@as(?u32, 1), flag_depth1.spec.depth);
     try testing.expectEqual(@as(f32, 0), flag_depth1.spec.cd_omega);
     try testing.expect(!flag_depth1.spec.cd_omega_given);
     try testing.expect(!flag_depth1.spec.cd_ref_given);
+    try testing.expectEqual(loop_spec.default_exit_cos, flag_depth1.spec.exit_cos);
+    try testing.expect(!flag_depth1.spec.exit_cos_given);
     try testing.expectEqual(model_mod.LoopConfig.Source.flag, flag_depth1.source);
 
     // 5. Launch `--no-loop` / `--loop off` suppresses loop regardless of model-settings.json.
-    const flag_off = resolveLoopSpec(.{ .no_loop = true, .loop_flag_given = true }, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.5, .loop_cd_ref = .first }, true);
+    const flag_off = resolveLoopSpec(.{ .no_loop = true, .loop_flag_given = true }, .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.5, .loop_cd_ref = .first, .loop_exit_cos = 0.98 }, true);
     try testing.expect(!flag_off.spec.isRequested());
     try testing.expect(flag_off.spec.no_loop);
+    try testing.expectEqual(loop_spec.default_exit_cos, flag_off.spec.exit_cos);
     try testing.expectEqual(model_mod.LoopConfig.Source.flag, flag_off.source);
 
     // 6. Launch `--loop <dir>` outranks model `loop: false`, inheriting unset sub-knobs from model settings while explicit flag sub-knobs win.
     const flag_on = resolveLoopSpec(
-        .{ .enabled = true, .dir = "/tmp/custom-loop", .loop_flag_given = true, .cd_omega = 0, .cd_omega_given = true },
-        .{ .loop = false, .loop_depth = 5, .loop_cd_omega = 0.75, .loop_cd_ref = .first },
+        .{ .enabled = true, .dir = "/tmp/custom-loop", .loop_flag_given = true, .cd_omega = 0, .cd_omega_given = true, .exit_cos = 1.0, .exit_cos_given = true },
+        .{ .loop = false, .loop_depth = 5, .loop_cd_omega = 0.75, .loop_cd_ref = .first, .loop_exit_cos = 0.98 },
         true,
     );
     try testing.expect(flag_on.spec.isRequested());
@@ -700,7 +719,17 @@ test "settings precedence: loop obeys launch flag > model-settings.json > strict
     try testing.expectEqual(@as(?u32, 5), flag_on.spec.depth);
     try testing.expectEqual(@as(f32, 0), flag_on.spec.cd_omega);
     try testing.expectEqual(loop_spec.CdRef.first, flag_on.spec.cd_ref);
+    try testing.expectEqual(@as(f32, 1.0), flag_on.spec.exit_cos);
+    try testing.expect(flag_on.spec.exit_cos_given);
     try testing.expectEqual(model_mod.LoopConfig.Source.flag, flag_on.source);
+
+    const flag_inherit_exit = resolveLoopSpec(
+        .{ .enabled = true, .loop_flag_given = true },
+        .{ .loop = true, .loop_exit_cos = 0.95 },
+        true,
+    );
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.95))), flag_inherit_exit.spec.exit_cos);
+    try testing.expect(!flag_inherit_exit.spec.exit_cos_given);
 
     // 7. Launch `--loop-depth 3` overrides model `loop: false` and `loop_depth: 6`.
     const flag_depth = resolveLoopSpec(.{ .depth = 3 }, .{ .loop = false, .loop_depth = 6 }, true);

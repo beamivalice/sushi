@@ -113,7 +113,11 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         d.addInt("loop trained passes", config.loop.trained_passes);
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
-        if (eff_depth >= 3 and dsv41_loop.readEarlyExitCosEnv() == .active) d.addInt("loop early exit", 1);
+        const early_exit_active = if (config.loop.active)
+            (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)
+        else
+            dsv41_loop.resolveEarlyExitCos(config.loop.spec) > 0;
+        if (eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
         const rw = dsv41_loop.ringWindow();
         if (rw != 0) d.addInt("loop ring window", rw);
         if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
@@ -469,4 +473,35 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     var other_targets = base;
     other_targets.dsv41.?.dspark.targets[0] ^= 1;
     try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_targets)));
+
+    // Loop early-exit salting activates at depth >= 3 via spec (< 1.0) and matches pre-load vs active; `1.0` stays unsalted.
+    var loop_d3 = base;
+    loop_d3.loop.spec = .{ .enabled = true, .depth = 3 };
+    loop_d3.loop.probed = true;
+    loop_d3.loop.depth = 3;
+    const s_d3 = scopeKey(&loop_d3);
+
+    var loop_d3_one = loop_d3;
+    loop_d3_one.loop.spec.exit_cos = 1.0;
+    loop_d3_one.loop.spec.exit_cos_given = true;
+    try testing.expectEqualSlices(u8, &s_d3, &scopeKey(&loop_d3_one));
+
+    var loop_d3_exit = loop_d3;
+    loop_d3_exit.loop.spec.exit_cos = 0.98;
+    const s_d3_exit_pre = scopeKey(&loop_d3_exit);
+    try testing.expect(!std.mem.eql(u8, &s_d3, &s_d3_exit_pre));
+
+    var loop_d3_exit_active = loop_d3_exit;
+    loop_d3_exit_active.loop.active = true;
+    loop_d3_exit_active.loop.exit_cos = 0.98;
+    try testing.expectEqualSlices(u8, &s_d3_exit_pre, &scopeKey(&loop_d3_exit_active));
+
+    // At depth 2, exit_cos stays inactive and does not change the scope key.
+    var loop_d2 = base;
+    loop_d2.loop.spec = .{ .enabled = true, .depth = 2 };
+    loop_d2.loop.probed = true;
+    loop_d2.loop.depth = 2;
+    var loop_d2_exit = loop_d2;
+    loop_d2_exit.loop.spec.exit_cos = 0.98;
+    try testing.expectEqualSlices(u8, &scopeKey(&loop_d2), &scopeKey(&loop_d2_exit));
 }

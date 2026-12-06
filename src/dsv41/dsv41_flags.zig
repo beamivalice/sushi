@@ -15,6 +15,8 @@ const log = @import("../log.zig");
 
 /// DeepSeek-V4.1 accepts `--loop*` launch flags via the arch-flags capability seam.
 pub const supports_loop = true;
+/// DeepSeek-V4.1 supports token-level adaptive early exit (`--loop-exit-cos` / `loop_exit_cos`).
+pub const supports_loop_exit = true;
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --kv-quant", .text =
@@ -70,12 +72,22 @@ pub const serve = struct {
             log.info("[spec] DeepSeek-V4.1-Flash decodes with plain ticks ({s})\n", .{why});
         }
         if (config.loop.active) {
-            log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2})\n", .{
-                config.loop.depth,
-                config.loop.trained_passes,
-                c.loopExtraLayers(),
-                config.loop.cd_omega,
-            });
+            if (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos) {
+                log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2}, exit_cos={d:.3})\n", .{
+                    config.loop.depth,
+                    config.loop.trained_passes,
+                    c.loopExtraLayers(),
+                    config.loop.cd_omega,
+                    config.loop.exit_cos,
+                });
+            } else {
+                log.info("[dsv41] loop: active at depth {d} ({d} trained, {d} extra ring(s), cd_omega={d:.2})\n", .{
+                    config.loop.depth,
+                    config.loop.trained_passes,
+                    c.loopExtraLayers(),
+                    config.loop.cd_omega,
+                });
+            }
         }
     }
 };
@@ -143,6 +155,9 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";
     if (dsv41_loop.refusal(use.loop, null, if (config.dsv41) |c| c.layers else 0)) |why| return why;
+    if (use.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos) if (use.loop.depth) |d| if (d < 3) {
+        return "--loop-exit-cos acts after pass 1: it needs --loop-depth 3 or more";
+    };
     if (use.loop.isRequested()) {
         switch (@import("../cooler_side.zig").sideOf(config)) {
             .mlx_by_flag => return "--loop requires Sushi Cooler on deepseek_v41: drop --ds41-mlx-engine or drop --loop",

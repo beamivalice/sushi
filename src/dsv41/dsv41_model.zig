@@ -169,7 +169,7 @@ pub const Loop = struct {
     cd_ref: loop_mod.CdRef = .prev,
     /// Single-request forwards apply LoopCD-Hidden iff `cd_on` is true (stamped from request thinking state).
     cd_on: bool = true,
-    /// Opt-in internal token-level adaptive early exit (`SUSHI_LOOP_EXIT_COS` in `(0.0, 1.0]`, 0 = off).
+    /// Token-level adaptive early-exit threshold (`(0.0, 1.0)` active; `0` = disabled; `1` from CLI/settings/env resolves to `0`).
     early_exit_cos: f32 = 0,
     /// Fixed Cooler owner for previous pass hidden state when `use_fixed` is true and early exit is active.
     early_exit_prev_x: ?A = null,
@@ -2102,7 +2102,7 @@ fn loadFoldedLayers(
 /// Uploads pre-baked `tanh(gs)` (f32, `gs_is_tanh = true`), pre-transposed `a_t` (`loop_ops.prepareLoraAT`),
 /// and pre-stacked shared-input LoRA down-projections (`wq_a`+`wkv` and `shexp_w1`+`shexp_w3`).
 pub fn attachLoop(m: *Model, ex: *const loop_mod.Loaded, depth: usize) !void {
-    return attachLoopWithFolded(m, ex, depth, null, null);
+    return attachLoopWithFolded(m, ex, depth, null, null, .{});
 }
 
 /// `attachLoop` with optional `<loop_dir>/folded_trunk.safetensors` verification & loading against `pack_dir`.
@@ -2114,6 +2114,7 @@ pub fn attachLoopWithFolded(
     depth: usize,
     loop_dir: ?[]const u8,
     pack_dir: ?[]const u8,
+    spec: loop_mod.LoopSpec,
 ) !void {
     const mt = ex.meta;
     const c = &m.cfg;
@@ -2229,22 +2230,31 @@ pub fn attachLoopWithFolded(
         if (ex.coda) |*a| try bindLoopAdapter(m, s, a, mt.core_end, coda, mt.round, upload_live, &resident_bytes);
     }
 
-    const early_exit_cos: f32 = switch (loop_mod.readEarlyExitCosEnv()) {
-        .off => 0,
-        .active => |thr| blk: {
+    const early_exit_res = loop_mod.resolveEarlyExitCosDetailed(spec, loop_mod.rawEarlyExitCosEnv());
+    const early_exit_cos: f32 = switch (early_exit_res.source) {
+        .none => 0,
+        .cli, .env, .setting => blk: {
+            const thr = early_exit_res.cos;
+            if (thr <= 0.0) break :blk 0;
+            const label: []const u8 = switch (early_exit_res.source) {
+                .cli => "--loop-exit-cos",
+                .env => loop_mod.early_exit_cos_env,
+                .setting => "loop_exit_cos",
+                else => unreachable,
+            };
             if (depth >= 3) {
                 log.info("[dsv41] loop: early exit active ({s}={d:.4}, depth={d}, max_rows={d})\n", .{
-                    loop_mod.early_exit_cos_env, thr, depth, loop_mod.early_exit_max_rows,
+                    label, thr, depth, loop_mod.early_exit_max_rows,
                 });
-            } else {
-                log.info("[dsv41] loop: {s}={d:.4} ignored at depth={d} (requires depth >= 3)\n", .{
-                    loop_mod.early_exit_cos_env, thr, depth,
-                });
+                break :blk thr;
             }
-            break :blk thr;
+            log.info("[dsv41] loop: {s}={d:.4} ignored at depth={d} (requires depth >= 3)\n", .{
+                label, thr, depth,
+            });
+            break :blk 0;
         },
-        .invalid => blk: {
-            log.warn("[dsv41] loop: invalid {s} (expected float in (0.0, 1.0] or 0); early exit disabled\n", .{
+        .env_invalid => blk: {
+            log.warn("[dsv41] loop: invalid {s} (expected float in (0.0, 1.0), or 0/1 for off); early exit disabled\n", .{
                 loop_mod.early_exit_cos_env,
             });
             break :blk 0;
