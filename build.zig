@@ -1563,8 +1563,6 @@ const host_buckets = [_]HostBucket{
     .{ .name = "test-host-text", .root = "src/tests_host_text.zig", .needs_engine_deps = false, .compile_gib = 3 },
     .{ .name = "test-host-bills", .root = "src/tests_host_bills.zig", .has_arch_bills = true, .compile_gib = 4 },
     .{ .name = "test-host-core", .root = "src/tests_host_core.zig", .needs_version = true, .compile_gib = 3 },
-    // Inkling-2 host tier, until the arch joins `arch/registry.zig` and its `host_tests` ride `test-host-bills`.
-    .{ .name = "test-host-inkling2", .root = "src/tests_inkling2.zig", .needs_engine_deps = false, .compile_gib = 3 },
 };
 
 /// The `src/`-relative paths without `.zig` listed inside `test { ... }` of one host bucket root,
