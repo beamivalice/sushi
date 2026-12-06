@@ -7,6 +7,7 @@ const template_engine = @import("../template/template.zig");
 const prefix_policy = @import("../prefix_policy.zig");
 const pretok_json = @import("pretok_json.zig");
 const segment_cache_mod = @import("segment_cache.zig");
+const prompt_tok_cache_mod = @import("prompt_tok_cache.zig");
 const utf8_seq = @import("utf8_seq.zig");
 const nfc = @import("tokenizer_nfc.zig");
 
@@ -72,6 +73,8 @@ const SpecialScan = struct {
     cands: []Cand,
     /// The length of the allocation `cands` is the front of.
     all_len: usize,
+    /// Maximum byte length across all indexed special tokens (0 when empty).
+    max_len: usize,
     bucket_start: [257]u32,
 
     fn init(tok: *const Tokenizer, allocator: std.mem.Allocator) !SpecialScan {
@@ -79,9 +82,11 @@ const SpecialScan = struct {
         const all = try allocator.alloc(Cand, tok.special_tokens.count());
         errdefer allocator.free(all);
         var i: usize = 0;
+        var max_len: usize = 0;
         var sit = tok.special_tokens.iterator();
         while (sit.next()) |entry| if (entry.key_ptr.len > 0) {
             all[i] = .{ .bytes = entry.key_ptr.*, .id = entry.value_ptr.* };
+            max_len = @max(max_len, entry.key_ptr.len);
             i += 1;
         };
         const cands = all[0..i];
@@ -101,7 +106,7 @@ const SpecialScan = struct {
             while (ci < cands.len and cands[ci].bytes.len > 0 and cands[ci].bytes[0] == b) ci += 1;
         }
         bucket_start[256] = @intCast(cands.len);
-        return .{ .cands = cands, .all_len = all.len, .bucket_start = bucket_start };
+        return .{ .cands = cands, .all_len = all.len, .max_len = max_len, .bucket_start = bucket_start };
     }
 
     fn deinit(self: *SpecialScan, allocator: std.mem.Allocator) void {
@@ -177,6 +182,9 @@ pub const Tokenizer = struct {
     /// The ids of segments already encoded, shared by every thread that encodes with this tokenizer
     /// (`enableSegmentCache`); owned, dropped with the tokenizer at unload.
     segment_cache: ?*segment_cache_mod.SegmentCache = null,
+    /// Incremental prefix tokenization LRU cache (`enablePromptTokCache`), reusing verified
+    /// special-token boundaries across growing multi-turn prompts; owned, dropped at unload.
+    prompt_tok_cache: ?*prompt_tok_cache_mod.PromptTokCache = null,
 
     const MergePair = struct {
         left: []const u8,
@@ -280,6 +288,11 @@ pub const Tokenizer = struct {
             self.allocator.destroy(c);
         }
         self.segment_cache = null;
+        if (self.prompt_tok_cache) |c| {
+            c.deinit();
+            self.allocator.destroy(c);
+        }
+        self.prompt_tok_cache = null;
     }
 
     /// Keeps the ids of every segment encoded from here on, up to `budget` bytes (`segment_cache.zig`).
@@ -291,6 +304,28 @@ pub const Tokenizer = struct {
             self.allocator.destroy(old);
         }
         self.segment_cache = c;
+    }
+
+    /// Enables incremental prefix prompt tokenization up to `max_total_bytes` (`prompt_tok_cache.zig`).
+    pub fn enablePromptTokCache(self: *Tokenizer, max_total_bytes: usize) !void {
+        const c = try self.allocator.create(prompt_tok_cache_mod.PromptTokCache);
+        c.* = prompt_tok_cache_mod.PromptTokCache.init(self.allocator, max_total_bytes);
+        if (self.prompt_tok_cache) |old| {
+            old.deinit();
+            self.allocator.destroy(old);
+        }
+        self.prompt_tok_cache = c;
+    }
+
+    /// Enables incremental prefix prompt tokenization with explicit configuration (`prompt_tok_cache.zig`).
+    pub fn enablePromptTokCacheWithConfig(self: *Tokenizer, cfg: prompt_tok_cache_mod.Config) !void {
+        const c = try self.allocator.create(prompt_tok_cache_mod.PromptTokCache);
+        c.* = prompt_tok_cache_mod.PromptTokCache.initWithConfig(self.allocator, cfg);
+        if (self.prompt_tok_cache) |old| {
+            old.deinit();
+            self.allocator.destroy(old);
+        }
+        self.prompt_tok_cache = c;
     }
 
     /// Ids of `segment`, text with no recognised special in it: a function of its bytes alone, so the cache
@@ -310,6 +345,7 @@ pub const Tokenizer = struct {
         const scan = try SpecialScan.init(self, self.allocator);
         if (self.specials_index) |*old| old.deinit(self.allocator);
         self.specials_index = scan;
+        if (self.prompt_tok_cache) |c| c.clear();
     }
 
     /// The matcher built at load, or when the specials changed since, one built into `temp` for this call.
@@ -352,6 +388,7 @@ pub const Tokenizer = struct {
         if (self.assistant_blocked.len > 0) self.allocator.free(self.assistant_blocked);
         self.reserved_ids = reserved_owned;
         self.assistant_blocked = owned;
+        if (self.prompt_tok_cache) |c| c.clear();
     }
 
     /// The added tokens the template prints only outside an assistant turn (its framing, as `<|im_start|>`): a
@@ -418,13 +455,183 @@ pub const Tokenizer = struct {
         var temp: ?SpecialScan = null;
         defer if (temp) |*t| t.deinit(allocator);
         const scan = try self.specialScan(allocator, &temp);
-        const bytes = text.bytes;
+        if (self.prompt_tok_cache) |cache| {
+            if (temp == null and text.bytes.len >= cache.min_prompt_bytes) {
+                return self.encodeSpansIncremental(allocator, scan, cache, text);
+            }
+        }
         var result = std.ArrayList(u32).empty;
         errdefer result.deinit(allocator);
-        var run: usize = 0;
-        var seg_run: usize = 0;
-        var pos: usize = 0;
-        var seg_start: usize = 0;
+        try self.encodeSpansRange(allocator, scan, text, 0, &result, null);
+        return result.toOwnedSlice(allocator);
+    }
+
+    const SpecialCrossCtx = struct {
+        tok: *const Tokenizer,
+        scan: *const SpecialScan,
+        text: template_engine.Str,
+
+        /// Returns true iff no recognised special token in `self.text` starting at any
+        /// `pos <= byte_start` can extend past `lcp`.
+        fn isSafeBoundary(raw_ctx: *const anyopaque, byte_start: usize, lcp: usize) bool {
+            const self: *const SpecialCrossCtx = @ptrCast(@alignCast(raw_ctx));
+            const max_len = self.scan.max_len;
+            if (max_len == 0 or byte_start +| max_len <= lcp) return true;
+            const check_from = lcp -| (max_len - 1);
+            const bytes = self.text.bytes;
+            var run = findRunIndex(self.text.runs, check_from);
+            var pos = check_from;
+            while (pos <= byte_start) : (pos += 1) {
+                for (self.scan.startingWith(bytes[pos])) |c| {
+                    const end = pos + c.bytes.len;
+                    // Candidates in each first-byte bucket are sorted longest-first.
+                    if (end <= lcp) break;
+                    if (end <= bytes.len and std.mem.startsWith(u8, bytes[pos..], c.bytes) and
+                        self.tok.recognised(originOf(self.text, &run, pos, end), c.id))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+    };
+
+    fn promptTokCacheSig(self: *const Tokenizer) u64 {
+        var h = std.hash.Wyhash.init(0x50544348);
+        const counts = [_]usize{ self.vocab.count(), self.merge_ranks.count(), self.special_tokens.count(), self.assistant_blocked.len };
+        h.update(std.mem.sliceAsBytes(&counts));
+        const flags = [_]u8{
+            self.digit_group,
+            @intFromEnum(self.pretok_style),
+            @intFromEnum(self.word_rules),
+            @intFromBool(self.ignore_merges),
+            @intFromBool(self.nfc_input),
+        };
+        h.update(&flags);
+        h.update(std.mem.sliceAsBytes(self.assistant_blocked));
+        return h.final();
+    }
+
+    fn encodeSpansIncremental(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scan: *const SpecialScan,
+        cache: *prompt_tok_cache_mod.PromptTokCache,
+        text: template_engine.Str,
+    ) ![]u32 {
+        const tok_sig = self.promptTokCacheSig();
+        const can_store = text.bytes.len <= std.math.maxInt(u32) and
+            text.bytes.len < cache.max_entry_bytes and
+            text.bytes.len < cache.max_total_bytes;
+        const safety_ctx = SpecialCrossCtx{
+            .tok = self,
+            .scan = scan,
+            .text = text,
+        };
+        const lookup = try cache.lookup(
+            allocator,
+            tok_sig,
+            text,
+            scan.max_len,
+            can_store,
+            &safety_ctx,
+            SpecialCrossCtx.isSafeBoundary,
+        );
+        switch (lookup) {
+            .exact => |tokens| {
+                log.debug("[prompt-tok-cache] hit=exact reused_tokens={d} encoded_suffix_tokens=0 split_byte={d}/{d}\n", .{
+                    tokens.len,
+                    text.bytes.len,
+                    text.bytes.len,
+                });
+                return tokens;
+            },
+            .prefix => |hit| {
+                var result = std.ArrayList(u32).fromOwnedSlice(hit.prefix_tokens);
+                errdefer result.deinit(allocator);
+                var boundaries = std.ArrayList(prompt_tok_cache_mod.Boundary).fromOwnedSlice(hit.prefix_boundaries);
+                defer boundaries.deinit(allocator);
+
+                const reused_tokens = result.items.len;
+                try self.encodeSpansRange(
+                    allocator,
+                    scan,
+                    text,
+                    hit.split_byte,
+                    &result,
+                    if (can_store) &boundaries else null,
+                );
+                const suffix_tokens = result.items.len - reused_tokens;
+                cache.recordSuffixTokens(suffix_tokens);
+                log.debug("[prompt-tok-cache] hit=prefix reused_tokens={d} encoded_suffix_tokens={d} split_byte={d}/{d}\n", .{
+                    reused_tokens,
+                    suffix_tokens,
+                    hit.split_byte,
+                    text.bytes.len,
+                });
+                if (can_store) {
+                    cache.put(
+                        tok_sig,
+                        text,
+                        result.items,
+                        boundaries.items,
+                        if (hit.strict_extension) hit.entry_id else null,
+                    ) catch {};
+                }
+                return result.toOwnedSlice(allocator);
+            },
+            .miss => {
+                var result = std.ArrayList(u32).empty;
+                errdefer result.deinit(allocator);
+                var boundaries = std.ArrayList(prompt_tok_cache_mod.Boundary).empty;
+                defer boundaries.deinit(allocator);
+
+                try self.encodeSpansRange(
+                    allocator,
+                    scan,
+                    text,
+                    0,
+                    &result,
+                    if (can_store) &boundaries else null,
+                );
+                if (can_store) {
+                    cache.put(tok_sig, text, result.items, boundaries.items, null) catch {};
+                }
+                return result.toOwnedSlice(allocator);
+            },
+        }
+    }
+
+    fn findRunIndex(runs: []const template_engine.Run, pos: usize) usize {
+        if (runs.len == 0 or pos == 0) return 0;
+        var lo: usize = 0;
+        var hi: usize = runs.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (runs[mid].end <= pos) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn encodeSpansRange(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scan: *const SpecialScan,
+        text: template_engine.Str,
+        start_pos: usize,
+        result: *std.ArrayList(u32),
+        boundaries: ?*std.ArrayList(prompt_tok_cache_mod.Boundary),
+    ) !void {
+        const bytes = text.bytes;
+        var run: usize = findRunIndex(text.runs, start_pos);
+        var seg_run: usize = run;
+        var pos: usize = start_pos;
+        var seg_start: usize = start_pos;
         while (pos < bytes.len) {
             // The longest special at `pos` that is recognised there: a longer one that is not (it straddles an
             // origin) hides neither a shorter one at the same start nor one that starts inside it.
@@ -437,13 +644,21 @@ pub const Tokenizer = struct {
                 continue;
             };
             const end = pos + m.bytes.len;
-            if (pos > seg_start) try self.appendSpanSegment(allocator, &result, text, &seg_run, seg_start, pos);
+            if (pos > seg_start) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, pos);
             try result.append(allocator, m.id);
+            if (boundaries) |b_list| {
+                if (end <= std.math.maxInt(u32) and result.items.len <= std.math.maxInt(u32)) {
+                    try b_list.append(allocator, .{
+                        .byte_start = @intCast(pos),
+                        .byte_end = @intCast(end),
+                        .tok_end = @intCast(result.items.len),
+                    });
+                }
+            }
             pos = end;
             seg_start = pos;
         }
-        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, &result, text, &seg_run, seg_start, bytes.len);
-        return result.toOwnedSlice(allocator);
+        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, bytes.len);
     }
 
     /// `text`'s bytes `from..to` as one segment, each request-origin run of it in NFC when the tokenizer declares it.
@@ -1308,7 +1523,7 @@ fn copyPool(pool: []u8, cursor: *usize, src: []const u8) []const u8 {
 /// by `std.heap.page_allocator` and unmapped immediately before returning; all
 /// retained string bytes live in a single compact `string_pool` owned by `allocator`.
 /// The tokenizer owns every part from the start, so a failed load is its one `deinit`.
-fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
     var sw = io_util.Stopwatch.init(io);
     var tok = Tokenizer.initEmpty(allocator);
     errdefer tok.deinit();

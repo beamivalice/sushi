@@ -33,6 +33,8 @@ test {
     _ = @import("tool_traffic_replay_test.zig");
     _ = @import("text/tokenize_cache.zig");
     _ = @import("text/segment_cache.zig");
+    _ = @import("text/prompt_tok_cache.zig");
+    _ = @import("text/prompt_tok_cache_test.zig");
     _ = @import("effort.zig");
     _ = @import("reasoning_protocol.zig");
     _ = @import("stop_sequences.zig");

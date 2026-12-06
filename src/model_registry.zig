@@ -567,7 +567,10 @@ pub const LoadedModel = struct {
         self.bytes_resident = 0;
         // The tokenizer stays for listing and for requests still formatting; the prompt segments it kept are a
         // resident model's working memory, and the next load builds a tokenizer of its own.
-        if (self.tokenizer) |t| if (t.segment_cache) |c| c.clear();
+        if (self.tokenizer) |t| {
+            if (t.segment_cache) |c| c.clear();
+            if (t.prompt_tok_cache) |c| c.clear();
+        }
         // The prefill-chunk pin was resolved from LIVE memory at load, so it
         // can be stale-narrow (pinned while a since-evicted model was
         // resident). Widening a RESIDENT model's pin would let a prefill run
@@ -4251,11 +4254,15 @@ test "LoadedModel: an unload drops the kept tokenizer's segment cache, and the t
     const before = cache_stats.process.snapshot().token_bytes;
     try entry.tokenizer.?.enableSegmentCache(64 << 20);
     try entry.tokenizer.?.segment_cache.?.put("a segment long enough to be kept by the cache", &.{ 1, 2, 3 });
+    try entry.tokenizer.?.enablePromptTokCache(4 << 20);
+    try entry.tokenizer.?.prompt_tok_cache.?.put(1, .{ .bytes = "a cached prompt long enough to be stored" }, &.{ 1, 2, 3 }, &.{}, null);
+    try testing.expect(entry.tokenizer.?.prompt_tok_cache.?.bytes() > 0);
     try testing.expect(cache_stats.process.snapshot().token_bytes > before);
     entry.unloadResident();
     // The tokenizer stays for listing and reload; what it remembered of prompts does not.
     try testing.expect(entry.tokenizer != null);
     try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.segment_cache.?.bytes());
+    try testing.expectEqual(@as(usize, 0), entry.tokenizer.?.prompt_tok_cache.?.bytes());
     try testing.expectEqual(before, cache_stats.process.snapshot().token_bytes);
 }
 
