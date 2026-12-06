@@ -4,9 +4,10 @@
 //! - Never attempts partial/regex HTML/SVG sanitization on the backend (the browser owns
 //!   DOMParser + TreeWalker visual sanitization and `<img src="blob:...">` isolation).
 //! - Refuses `<!DOCTYPE` and `<!ENTITY` (XXE / billion-laughs prevention).
-//! - Verifies balanced element tags, properly quoted attributes, well-formed comments/CDATA/PIs,
-//!   and a single balanced `<svg ...>...</svg>` root so truncated or malformed XML is never
-//!   reported as valid.
+//! - Verifies UTF-8 validity, legal XML 1.0 characters, valid entity/char references, unique
+//!   attributes per element, balanced element tags, properly quoted attributes, well-formed
+//!   comments/CDATA/PIs, and a single balanced `<svg ...>...</svg>` (or self-closing `<svg .../>`)
+//!   root so truncated or malformed XML is never reported as valid.
 const std = @import("std");
 
 pub const ElementCounts = struct {
@@ -36,11 +37,11 @@ pub const ErrorKind = enum {
 };
 
 pub const Analysis = struct {
-    /// Slice into the caller's input buffer holding `<svg ...>...</svg>`, or null if missing/truncated.
+    /// Slice into the caller's input buffer holding `<svg ...>...</svg>` or `<svg .../>`, or null if missing/truncated.
     svg: ?[]const u8 = null,
     /// True iff `svg != null`, no `<!DOCTYPE`/`<!ENTITY`, and strict XML well-formedness passed.
     valid_xml: bool = false,
-    /// True if generation hit length limit or no closing `</svg>` was found.
+    /// True if generation hit length limit or no closing `</svg>` (or self-closing `/>`) was found.
     truncated: bool = false,
     /// Specific failure reason when `!valid_xml`.
     err: ErrorKind = .none,
@@ -60,6 +61,43 @@ fn isXmlNameChar(c: u8) bool {
 
 fn isXmlSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn isIllegalXmlControl(c: u8) bool {
+    return c < 0x20 and c != '\t' and c != '\r' and c != '\n';
+}
+
+fn isValidXml10Codepoint(cp: u32) bool {
+    return cp == 0x09 or cp == 0x0A or cp == 0x0D or
+        (cp >= 0x20 and cp <= 0xD7FF) or
+        (cp >= 0xE000 and cp <= 0xFFFD) or
+        (cp >= 0x10000 and cp <= 0x10FFFF);
+}
+
+/// Validates an XML entity or character reference starting at `s[pos] == '&'`.
+/// Returns index immediately after `;` if valid, or `null` if malformed/unknown.
+fn scanEntityRef(s: []const u8, pos: usize) ?usize {
+    const semi = std.mem.indexOfScalarPos(u8, s, pos + 1, ';') orelse return null;
+    const body = s[pos + 1 .. semi];
+    if (body.len == 0 or body.len > 16) return null;
+    if (body[0] == '#') {
+        if (body.len < 2) return null;
+        if (body[1] == 'x') {
+            if (body.len < 3) return null;
+            const cp = std.fmt.parseInt(u32, body[2..], 16) catch return null;
+            if (!isValidXml10Codepoint(cp)) return null;
+            return semi + 1;
+        }
+        const cp = std.fmt.parseInt(u32, body[1..], 10) catch return null;
+        if (!isValidXml10Codepoint(cp)) return null;
+        return semi + 1;
+    }
+    if (std.mem.eql(u8, body, "amp") or std.mem.eql(u8, body, "lt") or std.mem.eql(u8, body, "gt") or
+        std.mem.eql(u8, body, "quot") or std.mem.eql(u8, body, "apos"))
+    {
+        return semi + 1;
+    }
+    return null;
 }
 
 fn asciiStartsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -93,7 +131,23 @@ fn findSvgStart(raw: []const u8) ?usize {
 }
 
 fn findSvgEnd(raw: []const u8, start: usize) ?usize {
-    // Find matching closing `</svg>` (last occurrence handles nested `<svg>`).
+    // Handle self-closing root `<svg .../>` first by scanning past quoted attributes.
+    var k: usize = start + 4;
+    var quote: u8 = 0;
+    while (k < raw.len) : (k += 1) {
+        const c = raw[k];
+        if (quote != 0) {
+            if (c == quote) quote = 0;
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            if (k > start + 4 and raw[k - 1] == '/') return k + 1;
+            break;
+        }
+    }
+    // Otherwise find matching closing `</svg>` (last occurrence handles nested `<svg>`).
     var last: ?usize = null;
     var i: usize = start;
     while (std.mem.indexOfPos(u8, raw, i, "</svg")) |pos| {
@@ -135,8 +189,8 @@ fn countElement(counts: *ElementCounts, name: []const u8) void {
     }
 }
 
-/// Extracts `<svg ...>...</svg>` from `raw`, refuses XXE declarations, validates XML well-formedness,
-/// parses root `viewBox`, and counts SVG primitives. Zero heap allocations (fixed 128-deep tag stack).
+/// Extracts `<svg ...>...</svg>` (or `<svg .../>`) from `raw`, refuses XXE declarations, validates
+/// XML 1.0 well-formedness, parses root `viewBox`, and counts SVG primitives. Zero heap allocations.
 pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
     var out: Analysis = .{ .truncated = hit_length_limit };
     if (containsForbiddenDecl(raw)) {
@@ -156,6 +210,18 @@ pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
     const svg = raw[start..end];
     out.svg = svg;
 
+    // XML 1.0 requires valid UTF-8 and forbids ASCII control bytes outside TAB/LF/CR.
+    if (!std.unicode.utf8ValidateSlice(svg)) {
+        out.err = .malformed_xml;
+        return out;
+    }
+    for (svg) |c| {
+        if (isIllegalXmlControl(c)) {
+            out.err = .malformed_xml;
+            return out;
+        }
+    }
+
     // Strict single-pass XML well-formedness check over `svg`.
     var stack: [128][]const u8 = undefined;
     var depth: usize = 0;
@@ -174,6 +240,14 @@ pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
                 out.err = .malformed_xml;
                 return out;
             }
+            if (svg[i] == '&') {
+                const next_pos = scanEntityRef(svg, i) orelse {
+                    out.err = .malformed_xml;
+                    return out;
+                };
+                i = next_pos;
+                continue;
+            }
             i += 1;
             continue;
         }
@@ -189,8 +263,9 @@ pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
                     out.err = .malformed_xml;
                     return out;
                 };
-                // XML forbids `--` inside comment body.
-                if (std.mem.indexOf(u8, svg[i + 4 .. close], "--") != null) {
+                // XML forbids `--` inside comment body and trailing `-` immediately before `-->`.
+                const body = svg[i + 4 .. close];
+                if (std.mem.indexOf(u8, body, "--") != null or (body.len > 0 and body[body.len - 1] == '-')) {
                     out.err = .malformed_xml;
                     return out;
                 }
@@ -212,12 +287,28 @@ pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
             out.err = .malformed_xml;
             return out;
         }
-        // Processing instruction `<?...?>`
+        // Processing instruction `<?target ...?>` (forbid empty target and mid-document `<?xml ...?>`).
         if (next == '?') {
             const close = std.mem.indexOfPos(u8, svg, i + 2, "?>") orelse {
                 out.err = .malformed_xml;
                 return out;
             };
+            const target_start = i + 2;
+            if (target_start >= close or !isXmlNameStart(svg[target_start])) {
+                out.err = .malformed_xml;
+                return out;
+            }
+            var t_end = target_start + 1;
+            while (t_end < close and isXmlNameChar(svg[t_end])) t_end += 1;
+            const target = svg[target_start..t_end];
+            if (std.ascii.eqlIgnoreCase(target, "xml")) {
+                out.err = .malformed_xml;
+                return out;
+            }
+            if (t_end < close and !isXmlSpace(svg[t_end])) {
+                out.err = .malformed_xml;
+                return out;
+            }
             i = close + 2;
             continue;
         }
@@ -261,6 +352,8 @@ pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
         const is_root = !seen_root;
         seen_root = true;
 
+        var seen_attrs: [64][]const u8 = undefined;
+        var seen_attr_count: usize = 0;
         var self_closing = false;
         while (j < svg.len) {
             const ws_start = j;
@@ -295,6 +388,16 @@ pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
             j += 1;
             while (j < svg.len and isXmlNameChar(svg[j])) j += 1;
             const attr_name = svg[attr_start..j];
+            for (seen_attrs[0..seen_attr_count]) |prev| {
+                if (std.mem.eql(u8, prev, attr_name)) {
+                    out.err = .malformed_xml;
+                    return out;
+                }
+            }
+            if (seen_attr_count < seen_attrs.len) {
+                seen_attrs[seen_attr_count] = attr_name;
+                seen_attr_count += 1;
+            }
             while (j < svg.len and isXmlSpace(svg[j])) j += 1;
             if (j >= svg.len or svg[j] != '=') {
                 out.err = .malformed_xml;
@@ -313,6 +416,18 @@ pub fn analyze(raw: []const u8, hit_length_limit: bool) Analysis {
                 if (svg[j] == '<') {
                     out.err = .malformed_xml;
                     return out;
+                }
+                if (svg[j] == '&') {
+                    const next_pos = scanEntityRef(svg, j) orelse {
+                        out.err = .malformed_xml;
+                        return out;
+                    };
+                    if (next_pos > svg.len) {
+                        out.err = .malformed_xml;
+                        return out;
+                    }
+                    j = next_pos;
+                    continue;
                 }
                 j += 1;
             }
@@ -356,6 +471,7 @@ test "svg_validate: valid oracle SVG parses viewBox and counts primitives" {
         \\  <g id="bg"><path fill="#fff" d="M0 0H1024V1024H0Z"/></g>
         \\  <rect x="10" y="20" width="100" height="50"/>
         \\  <circle cx="50" cy="50" r="20"/>
+        \\  <text x="1" y="2">A &amp; B &#x20;&#65;</text>
         \\</svg>
     ;
     const res = analyze(sample, false);
@@ -367,9 +483,16 @@ test "svg_validate: valid oracle SVG parses viewBox and counts primitives" {
     try std.testing.expectEqual(@as(u32, 1), res.elements.path);
     try std.testing.expectEqual(@as(u32, 1), res.elements.rect);
     try std.testing.expectEqual(@as(u32, 1), res.elements.circle);
+    try std.testing.expectEqual(@as(u32, 1), res.elements.text);
+
+    // Self-closing root `<svg .../>` is valid XML
+    const empty_root = "<svg viewBox=\"0 0 1024 1024\"/>";
+    const r_empty = analyze(empty_root, false);
+    try std.testing.expect(r_empty.valid_xml);
+    try std.testing.expectEqualStrings("0 0 1024 1024", r_empty.view_box.?);
 }
 
-test "svg_validate: refuses XXE DOCTYPE/ENTITY, truncated XML, and mismatched tags" {
+test "svg_validate: refuses XXE, truncated XML, bad entities, duplicate attrs, control bytes, and invalid PIs" {
     const xxe = "<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg viewBox=\"0 0 10 10\"></svg>";
     const r_xxe = analyze(xxe, false);
     try std.testing.expect(!r_xxe.valid_xml);
@@ -386,6 +509,10 @@ test "svg_validate: refuses XXE DOCTYPE/ENTITY, truncated XML, and mismatched ta
     try std.testing.expect(!r_bad.valid_xml);
     try std.testing.expectEqual(ErrorKind.malformed_xml, r_bad.err);
 
-    const unquoted = "<svg viewBox=0><path d=\"M0 0\"/></svg>";
-    try std.testing.expect(!analyze(unquoted, false).valid_xml);
+    try std.testing.expect(!analyze("<svg viewBox=0><path d=\"M0 0\"/></svg>", false).valid_xml);
+    try std.testing.expect(!analyze("<svg viewBox=\"0 0 10 10\"><text>A & B</text></svg>", false).valid_xml);
+    try std.testing.expect(!analyze("<svg viewBox=\"0 0 10 10\"><path d=\"M0 0\" d=\"M1 1\"/></svg>", false).valid_xml);
+    try std.testing.expect(!analyze("<svg viewBox=\"0 0 10 10\"><text>a\x00b</text></svg>", false).valid_xml);
+    try std.testing.expect(!analyze("<svg viewBox=\"0 0 10 10\"><?xml version=\"1.0\"?></svg>", false).valid_xml);
+    try std.testing.expect(!analyze("<svg viewBox=\"0 0 10 10\"><??></svg>", false).valid_xml);
 }

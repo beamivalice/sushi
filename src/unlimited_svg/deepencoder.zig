@@ -117,12 +117,11 @@ fn quickGeluBody(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, _: ?*a
 fn retainConvOhwi(weights: *const model_weights.Weights, key: []const u8, s: mlx.mlx_stream) !Arr {
     const src = weights.get(key) orelse return error.MissingVisionWeights;
     var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
+    defer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_transpose_axes(&out, src, &[_]c_int{ 0, 2, 3, 1 }, 4, s));
     var cont = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(cont);
     try mlx.check(mlx.mlx_contiguous(&cont, out, false, s));
-    _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_array_eval(cont));
     return cont;
 }
@@ -537,21 +536,24 @@ pub const DeepEncoder = struct {
     }
 
     fn exactGelu(o: *Ops, x: Arr) !Arr {
-        if (exact_gelu_compiled == null) {
-            const raw = mlx.mlx_closure_new_func_payload(&exactGeluBody, null, null);
-            defer _ = mlx.mlx_closure_free(raw);
-            var comp = mlx.mlx_closure{ .ctx = null };
-            if (mlx.mlx_compile(&comp, raw, true) == 0 and comp.ctx != null) exact_gelu_compiled = comp;
-        }
-        if (exact_gelu_compiled) |c| {
-            const iv = mlx.mlx_vector_array_new_data(&[_]Arr{x}, 1);
-            defer _ = mlx.mlx_vector_array_free(iv);
-            var ov = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(ov);
-            if (mlx.mlx_closure_apply(&ov, c, iv) == 0) {
-                var out = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-                return o.own(out);
+        if (mlx.streamIsGpu(o.s)) {
+            if (exact_gelu_compiled == null) {
+                const raw = mlx.mlx_closure_new_func_payload(&exactGeluBody, null, null);
+                defer _ = mlx.mlx_closure_free(raw);
+                var comp = mlx.mlx_closure{ .ctx = null };
+                if (mlx.mlx_compile(&comp, raw, true) == 0 and comp.ctx != null) exact_gelu_compiled = comp;
+            }
+            if (exact_gelu_compiled) |c| {
+                const iv = mlx.mlx_vector_array_new_data(&[_]Arr{x}, 1);
+                defer _ = mlx.mlx_vector_array_free(iv);
+                var ov = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(ov);
+                if (mlx.mlx_closure_apply(&ov, c, iv) == 0) {
+                    var out = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+                    return o.own(out);
+                }
             }
         }
         const dt = mlx.mlx_array_dtype(x);
@@ -566,21 +568,24 @@ pub const DeepEncoder = struct {
     }
 
     fn quickGelu(o: *Ops, x: Arr) !Arr {
-        if (quick_gelu_compiled == null) {
-            const raw = mlx.mlx_closure_new_func_payload(&quickGeluBody, null, null);
-            defer _ = mlx.mlx_closure_free(raw);
-            var comp = mlx.mlx_closure{ .ctx = null };
-            if (mlx.mlx_compile(&comp, raw, true) == 0 and comp.ctx != null) quick_gelu_compiled = comp;
-        }
-        if (quick_gelu_compiled) |c| {
-            const iv = mlx.mlx_vector_array_new_data(&[_]Arr{x}, 1);
-            defer _ = mlx.mlx_vector_array_free(iv);
-            var ov = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(ov);
-            if (mlx.mlx_closure_apply(&ov, c, iv) == 0) {
-                var out = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-                return o.own(out);
+        if (mlx.streamIsGpu(o.s)) {
+            if (quick_gelu_compiled == null) {
+                const raw = mlx.mlx_closure_new_func_payload(&quickGeluBody, null, null);
+                defer _ = mlx.mlx_closure_free(raw);
+                var comp = mlx.mlx_closure{ .ctx = null };
+                if (mlx.mlx_compile(&comp, raw, true) == 0 and comp.ctx != null) quick_gelu_compiled = comp;
+            }
+            if (quick_gelu_compiled) |c| {
+                const iv = mlx.mlx_vector_array_new_data(&[_]Arr{x}, 1);
+                defer _ = mlx.mlx_vector_array_free(iv);
+                var ov = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(ov);
+                if (mlx.mlx_closure_apply(&ov, c, iv) == 0) {
+                    var out = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+                    return o.own(out);
+                }
             }
         }
         const dt = mlx.mlx_array_dtype(x);

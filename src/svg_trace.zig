@@ -162,10 +162,15 @@ pub fn handleSvgTrace(
             temp_override = t;
         }
         if (queryParam(raw_path, "max_tokens")) |ms| {
-            max_tokens_req = std.fmt.parseInt(u32, ms, 10) catch {
+            const parsed_mt = std.fmt.parseInt(u32, ms, 10) catch {
                 try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid max_tokens query parameter", 400);
                 return;
             };
+            if (parsed_mt == 0) {
+                try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'max_tokens' must be a positive integer", 400);
+                return;
+            }
+            max_tokens_req = parsed_mt;
         }
         if (queryParam(raw_path, "seed")) |ss| {
             seed_opt = std.fmt.parseInt(u64, ss, 10) catch {
@@ -272,7 +277,7 @@ pub fn handleSvgTrace(
     @memset(prompt_ids[1 .. 1 + n_img_toks], config.image_token_id);
     @memcpy(prompt_ids[1 + n_img_toks ..], suffix_ids);
 
-    const ctx_cap = @max(config.max_position_embeddings, @as(u32, 32768));
+    const ctx_cap: u32 = if (config.max_position_embeddings > 0) config.max_position_embeddings else 32768;
     const room: u32 = if (ctx_cap > prompt_ids.len) ctx_cap - @as(u32, @intCast(prompt_ids.len)) else 1;
     const effective_max_tokens: u32 = @max(@as(u32, 1), @min(max_tokens_req, room));
 
@@ -288,39 +293,46 @@ pub fn handleSvgTrace(
     };
 
     // Build DeferredMedia holding compressed bytes (`undecoded = true`) decoded on the inference thread.
-    // Ownership of `img_copy` and `dm` transfers to `nonStreamingViaScheduler`.
+    // `img_copy` stays owned by this handler (freed via `defer` after `nonStreamingViaScheduler` finishes);
+    // `dm` ownership transfers unconditionally to `Scheduler.submit` via `nonStreamingViaScheduler`.
     const img_copy = if (raw_img_owned) |owned| blk: {
         raw_img_owned = null;
         break :blk owned;
     } else try allocator.dupe(u8, raw_img);
-    errdefer allocator.free(img_copy);
-    const dm = try allocator.create(vision_queue.DeferredMedia);
-    errdefer allocator.destroy(dm);
-    const imgs = try allocator.alloc(chat_mod.ImageData, 1);
-    errdefer allocator.free(imgs);
-    const vids = try allocator.alloc(chat_mod.VideoData, 0);
-    errdefer allocator.free(vids);
-    const blks = try allocator.alloc(vision_queue.MediaBlock, 1);
-    errdefer allocator.free(blks);
-    imgs[0] = .{
-        .pixels = img_copy,
-        .width = canvas_side,
-        .height = canvas_side,
-        .grid_h = grid_side,
-        .grid_w = grid_side,
-        .undecoded = true,
+    defer allocator.free(img_copy);
+    var dm_owned: ?*vision_queue.DeferredMedia = blk: {
+        const dm = try allocator.create(vision_queue.DeferredMedia);
+        errdefer allocator.destroy(dm);
+        const imgs = try allocator.alloc(chat_mod.ImageData, 1);
+        errdefer allocator.free(imgs);
+        const vids = try allocator.alloc(chat_mod.VideoData, 0);
+        errdefer allocator.free(vids);
+        const blks = try allocator.alloc(vision_queue.MediaBlock, 1);
+        errdefer allocator.free(blks);
+        imgs[0] = .{
+            .pixels = img_copy,
+            .width = canvas_side,
+            .height = canvas_side,
+            .grid_h = grid_side,
+            .grid_w = grid_side,
+            .undecoded = true,
+        };
+        blks[0] = .{ .kind = .image, .rows = n_img_toks };
+        dm.* = .{
+            .allocator = allocator,
+            .images = imgs,
+            .videos = vids,
+            .blocks = blks,
+        };
+        break :blk dm;
     };
-    blks[0] = .{ .kind = .image, .rows = n_img_toks };
-    dm.* = .{
-        .allocator = allocator,
-        .images = imgs,
-        .videos = vids,
-        .blocks = blks,
-    };
+    defer if (dm_owned) |d| d.deinit();
 
     const req_id = request_admission.takeRequestId();
     const eos_slice = config.eos_token_ids[0..@max(config.num_eos_tokens, 1)];
     const sw = io_util.Stopwatch.init(stream.io);
+    const dm_hand = dm_owned;
+    dm_owned = null;
     const res = generation_stream.nonStreamingViaScheduler(
         allocator,
         server_state.global_scheduler.?,
@@ -338,7 +350,7 @@ pub fn handleSvgTrace(
         false,
         false,
         request_admission.getTimeoutNs(),
-        dm,
+        dm_hand,
         &.{},
         0,
         .{},
@@ -351,8 +363,8 @@ pub fn handleSvgTrace(
         error.Cancelled => return,
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            log.warn("POST /v1/svg/trace -> 500 ({s})\n", .{@errorName(err)});
-            try http_conn.sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", @errorName(err), 500);
+            log.warn("POST /v1/svg/trace -> error ({s})\n", .{@errorName(err)});
+            try generation_stream.sendGenerationError(allocator, stream, err, .openai);
             return;
         },
     };

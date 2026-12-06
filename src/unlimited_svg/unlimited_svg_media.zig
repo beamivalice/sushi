@@ -113,11 +113,14 @@ pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, sr
 
     const n_elems: usize = @as(usize, side) * side * 3;
     const out_bytes = allocator.alloc(u8, n_elems * @sizeOf(f32)) catch return null;
-    const out_f32: []f32 = @alignCast(std.mem.bytesAsSlice(f32, out_bytes));
 
     // Fill background with gray 127 normalized: (127 / 255.0 - 0.5) / 0.5 = 127.0 / 127.5 - 1.0
+    // Write via unaligned-safe 4-byte copies so `out_bytes` keeps `[]u8` alignment for `allocator.free`.
     const bg_val: f32 = @as(f32, 127.0) / 127.5 - 1.0;
-    @memset(out_f32, bg_val);
+    const bg_bytes: [4]u8 = @bitCast(bg_val);
+    for (0..n_elems) |k| {
+        out_bytes[k * 4 ..][0..4].* = bg_bytes;
+    }
 
     // Paste resized content centered at (pad_x, pad_y) in NHWC float32 layout.
     const cw: usize = geom.content_w;
@@ -127,9 +130,10 @@ pub fn decodeImage(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, sr
     const s_u: usize = side;
     for (0..ch) |y| {
         const src_row = resized[y * cw * 3 ..][0 .. cw * 3];
-        const dst_row = out_f32[((py + y) * s_u + px) * 3 ..][0 .. cw * 3];
+        const dst_off = ((py + y) * s_u + px) * 3;
         for (0 .. cw * 3) |i| {
-            dst_row[i] = @as(f32, @floatFromInt(src_row[i])) / 127.5 - 1.0;
+            const v: f32 = @as(f32, @floatFromInt(src_row[i])) / 127.5 - 1.0;
+            out_bytes[(dst_off + i) * 4 ..][0..4].* = @bitCast(v);
         }
     }
 

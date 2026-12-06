@@ -48,4 +48,13 @@ assert.equal(ctx.isChatModel(ctx.modelStore.list[0]), true);
 assert.equal(ctx.isSvgTraceModel(ctx.modelStore.list[0]), true);
 assert.equal(ctx.findSvgTraceModel().id, 'Unlimited-SVG');
 
+// 3. Static security assertions on sanitizeSvgForPreview
+const svgTraceJs = fs.readFileSync(path.join(root, 'src/webui/js/svg_trace.js'), 'utf8');
+for (const tag of ['"script"', '"foreignobject"', '"style"', '"image"', '"feimage"', '"a"', '"base"', '"link"', '"meta"', '"discard"']) {
+  assert.ok(svgTraceJs.includes(tag), `SVG_FORBIDDEN_TAGS missing ${tag}`);
+}
+assert.ok(svgTraceJs.includes('localName === "href"'), 'sanitizeSvgForPreview must check attr.localName for href');
+assert.ok(svgTraceJs.includes('val.includes("\\\\")'), 'sanitizeSvgForPreview must reject CSS backslash escapes');
+assert.ok(svgTraceJs.includes('svgTraceState.abort === controller'), 'runSvgTrace must guard against stale abort races');
+
 console.log('Web UI SVG Trace Mode: passed');

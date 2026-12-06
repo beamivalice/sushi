@@ -232,23 +232,26 @@ fn swigluBody(res: *mlx.mlx_vector_array, input: mlx.mlx_vector_array, _: ?*anyo
 }
 
 fn compiledSwiGlu(o: *Ops, gate: Arr, up: Arr) !Arr {
-    if (swiglu_compiled == null) {
-        const raw = mlx.mlx_closure_new_func_payload(&swigluBody, null, null);
-        defer _ = mlx.mlx_closure_free(raw);
-        var comp = mlx.mlx_closure{ .ctx = null };
-        if (mlx.mlx_compile(&comp, raw, true) == 0 and comp.ctx != null) {
-            swiglu_compiled = comp;
+    if (mlx.streamIsGpu(o.s)) {
+        if (swiglu_compiled == null) {
+            const raw = mlx.mlx_closure_new_func_payload(&swigluBody, null, null);
+            defer _ = mlx.mlx_closure_free(raw);
+            var comp = mlx.mlx_closure{ .ctx = null };
+            if (mlx.mlx_compile(&comp, raw, true) == 0 and comp.ctx != null) {
+                swiglu_compiled = comp;
+            }
         }
-    }
-    if (swiglu_compiled) |c| {
-        const iv = mlx.mlx_vector_array_new_data(&[_]Arr{ gate, up }, 2);
-        defer _ = mlx.mlx_vector_array_free(iv);
-        var ov = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(ov);
-        if (mlx.mlx_closure_apply(&ov, c, iv) == 0) {
-            var out = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
-            return o.own(out);
+        if (swiglu_compiled) |c| {
+            const iv = mlx.mlx_vector_array_new_data(&[_]Arr{ gate, up }, 2);
+            defer _ = mlx.mlx_vector_array_free(iv);
+            var ov = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(ov);
+            if (mlx.mlx_closure_apply(&ov, c, iv) == 0) {
+                var out = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(out);
+                try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+                return o.own(out);
+            }
         }
     }
     return o.binary(.mul, try o.silu(gate), up);
@@ -378,6 +381,7 @@ pub const Decoder = struct {
                     const v_gu = mlx.mlx_vector_array_new_data(&[_]Arr{ eg, eu }, 2);
                     defer _ = mlx.mlx_vector_array_free(v_gu);
                     var cat = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(cat);
                     try mlx.check(mlx.mlx_concatenate_axis(&cat, v_gu, 0, s));
                     gu_list[e] = cat;
                     dn_list[e] = try Ops.share(ed);

@@ -37,7 +37,31 @@ const ServerCtx = struct {
     stdout_mu: std.Io.Mutex = .init,
     calls_mu: std.Io.Mutex = .init,
     active_calls: std.ArrayList(ActiveCall) = .empty,
-    workers: std.ArrayList(std.Thread) = .empty,
+    workers_mu: std.Io.Mutex = .init,
+    workers_done: std.Io.Condition = .init,
+    active_workers: usize = 0,
+
+    fn workerEnter(self: *ServerCtx) void {
+        self.workers_mu.lockUncancelable(self.io);
+        defer self.workers_mu.unlock(self.io);
+        self.active_workers += 1;
+    }
+
+    fn workerLeave(self: *ServerCtx) void {
+        self.workers_mu.lockUncancelable(self.io);
+        self.active_workers -= 1;
+        const done = self.active_workers == 0;
+        self.workers_mu.unlock(self.io);
+        if (done) self.workers_done.broadcast(self.io);
+    }
+
+    fn waitAllWorkers(self: *ServerCtx) void {
+        self.workers_mu.lockUncancelable(self.io);
+        defer self.workers_mu.unlock(self.io);
+        while (self.active_workers > 0) {
+            self.workers_done.waitUncancelable(self.io, &self.workers_mu);
+        }
+    }
 
     fn writeLine(self: *ServerCtx, line: []const u8) void {
         self.stdout_mu.lockUncancelable(self.io);
@@ -74,7 +98,7 @@ const ServerCtx = struct {
         defer self.calls_mu.unlock(self.io);
         for (self.active_calls.items) |c| {
             if (std.mem.eql(u8, c.id_key, id_key)) {
-                c.slot.cancel();
+                c.slot.cancel(self.io);
                 return;
             }
         }
@@ -83,7 +107,7 @@ const ServerCtx = struct {
     fn cancelAll(self: *ServerCtx) void {
         self.calls_mu.lockUncancelable(self.io);
         defer self.calls_mu.unlock(self.io);
-        for (self.active_calls.items) |c| c.slot.cancel();
+        for (self.active_calls.items) |c| c.slot.cancel(self.io);
     }
 };
 
@@ -136,6 +160,7 @@ const WorkerJob = struct {
             a.free(job.id_json);
             a.free(job.raw_line);
             a.destroy(job);
+            ctx.workerLeave();
         }
         var cancel_slot: svg_client.CancelSlot = .{};
         ctx.registerCall(job.id_json, &cancel_slot) catch {};
@@ -182,7 +207,7 @@ const WorkerJob = struct {
 
 fn handleListSvgModels(ctx: *ServerCtx, id_json: []const u8, cancel_slot: *svg_client.CancelSlot) void {
     const a = ctx.allocator;
-    const resp = svg_client.request(a, ctx.url, "GET", "/v1/models", null, "application/json", ctx.api_key, &.{}, cancel_slot) catch |err| {
+    const resp = svg_client.request(a, ctx.io, ctx.url, "GET", "/v1/models", null, "application/json", ctx.api_key, &.{}, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "Failed to query Sushi server at {s}: {s}", .{ ctx.url, @errorName(err) }) catch return;
         defer a.free(msg);
         sendToolText(ctx, id_json, msg, true);
@@ -293,7 +318,16 @@ fn handleImageToSvg(ctx: *ServerCtx, id_json: []const u8, args_opt: ?std.json.Ob
     };
     defer a.free(img_bytes);
 
-    const mode: []const u8 = if (args.get("mode")) |v| (if (v == .string) v.string else "exact") else "exact";
+    const mode: []const u8 = if (args.get("mode")) |v| blk: {
+        if (v != .string) {
+            sendToolText(ctx, id_json, "'mode' must be 'exact' or 'photo'", true);
+            return;
+        }
+        if (std.ascii.eqlIgnoreCase(v.string, "exact")) break :blk "exact";
+        if (std.ascii.eqlIgnoreCase(v.string, "photo")) break :blk "photo";
+        sendToolText(ctx, id_json, "'mode' must be 'exact' or 'photo'", true);
+        return;
+    } else "exact";
     const return_svg: bool = if (args.get("return_svg")) |v| (if (v == .bool) v.bool else false) else false;
     const max_tokens: u32 = if (args.get("max_tokens")) |v| (if (v == .integer and v.integer > 0) std.math.cast(u32, v.integer) orelse 30000 else 30000) else 30000;
 
@@ -306,14 +340,21 @@ fn handleImageToSvg(ctx: *ServerCtx, id_json: []const u8, args_opt: ?std.json.Ob
             .integer => |i| @floatFromInt(i),
             else => null,
         };
-        if (tf) |t| path_q.print(a, "&temperature={d:.4}", .{t}) catch return;
+        if (tf) |t| {
+            if (!std.math.isFinite(t) or t < 0.0 or t > 2.0) {
+                sendToolText(ctx, id_json, "'temperature' must be between 0.0 and 2.0", true);
+                return;
+            }
+            path_q.print(a, "&temperature={d:.4}", .{t}) catch return;
+        }
     }
     if (args.get("model")) |mv| if (mv == .string and mv.string.len > 0) {
-        path_q.print(a, "&model={s}", .{mv.string}) catch return;
+        path_q.appendSlice(a, "&model=") catch return;
+        svg_client.appendPercentEncoded(a, &path_q, mv.string) catch return;
     };
 
     const mime = svg_client.sniffImageMime(img_bytes);
-    const resp = svg_client.request(a, ctx.url, "POST", path_q.items, mime, "application/json", ctx.api_key, img_bytes, cancel_slot) catch |err| {
+    const resp = svg_client.request(a, ctx.io, ctx.url, "POST", path_q.items, mime, "application/json", ctx.api_key, img_bytes, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "Sushi server request failed ({s}): {s}", .{ ctx.url, @errorName(err) }) catch return;
         defer a.free(msg);
         sendToolText(ctx, id_json, msg, true);
@@ -368,10 +409,12 @@ fn handleImageToSvg(ctx: *ServerCtx, id_json: []const u8, args_opt: ?std.json.Ob
     if (obj.get("viewBox")) |vb| if (vb == .string) {
         summary.print(a, ",\"viewBox\":{f}", .{json_text.Str{ .s = vb.string }}) catch return;
     };
+    const ems: i64 = if (obj.get("elapsed_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
     if (obj.get("usage")) |uv| if (uv == .object) {
         const comp: i64 = if (uv.object.get("completion_tokens")) |v| (if (v == .integer) v.integer else 0) else 0;
-        const ems: i64 = if (uv.object.get("elapsed_ms")) |v| (if (v == .integer) v.integer else 0) else 0;
         summary.print(a, ",\"completion_tokens\":{d},\"elapsed_ms\":{d}", .{ comp, ems }) catch return;
+    } else {
+        summary.print(a, ",\"elapsed_ms\":{d}", .{ems}) catch return;
     };
     if (obj.get("elements")) |ev| if (ev == .object) {
         const paths: i64 = if (ev.object.get("path")) |v| (if (v == .integer) v.integer else 0) else 0;
@@ -417,7 +460,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
         var ebuf: [2048]u8 = undefined;
         var ew = std.Io.File.stderr().writerStreaming(io, &ebuf);
         ew.interface.writeAll(
-            \\Usage: sushi mcp [--url http://127.0.0.1:8080] [--root <workspace_dir>] [--api-key <key>]
+            \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <workspace_dir>] [--api-key <key>]
             \\
             \\Runs a workspace-confined stdio JSON-RPC 2.0 MCP server exposing `image_to_svg`
             \\and `list_svg_models` backed by a running `sushi serve` instance.
@@ -445,8 +488,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     };
     defer {
         ctx.cancelAll();
-        for (ctx.workers.items) |t| t.join();
-        ctx.workers.deinit(allocator);
+        ctx.waitAllWorkers();
         for (ctx.active_calls.items) |c| allocator.free(c.id_key);
         ctx.active_calls.deinit(allocator);
     }
@@ -459,6 +501,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     while (true) {
         line_buf.clearRetainingCapacity();
         var got_eof = false;
+        var oversized = false;
         while (true) {
             const byte = stdin_r.interface.takeByte() catch |err| switch (err) {
                 error.EndOfStream => {
@@ -468,8 +511,18 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
                 else => return,
             };
             if (byte == '\n') break;
-            if (byte != '\r') try line_buf.append(allocator, byte);
-            if (line_buf.items.len > 4 * 1024 * 1024) break;
+            if (oversized) continue;
+            if (byte != '\r') {
+                if (line_buf.items.len >= 4 * 1024 * 1024) {
+                    oversized = true;
+                } else {
+                    try line_buf.append(allocator, byte);
+                }
+            }
+        }
+        if (oversized) {
+            sendError(&ctx, "null", -32600, "Request exceeds 4 MiB line limit");
+            continue;
         }
         if (got_eof and line_buf.items.len == 0) break;
 
@@ -517,20 +570,29 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             defer allocator.free(id_json);
             sendResult(&ctx, id_json, tools_list_result);
         } else if (std.mem.eql(u8, method, "tools/call")) {
+            var id_owned: ?[]u8 = id_json;
+            errdefer if (id_owned) |p| allocator.free(p);
+            const raw_line = try allocator.dupe(u8, line);
+            errdefer allocator.free(raw_line);
             const job = try allocator.create(WorkerJob);
+            errdefer allocator.destroy(job);
             job.* = .{
                 .ctx = &ctx,
-                .id_json = id_json,
-                .raw_line = try allocator.dupe(u8, line),
+                .id_json = id_owned.?,
+                .raw_line = raw_line,
             };
+            ctx.workerEnter();
             const t = std.Thread.spawn(.{}, WorkerJob.run, .{job}) catch {
+                ctx.workerLeave();
                 sendError(&ctx, job.id_json, -32603, "Failed to spawn tool worker thread");
                 allocator.free(job.id_json);
+                id_owned = null;
                 allocator.free(job.raw_line);
                 allocator.destroy(job);
                 continue;
             };
-            try ctx.workers.append(allocator, t);
+            id_owned = null;
+            t.detach();
         } else {
             defer allocator.free(id_json);
             if (id_val != null) sendError(&ctx, id_json, -32601, "Method not found");

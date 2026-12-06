@@ -2,65 +2,82 @@
    Standalone SVG Trace Mode & safe SVG preview (Unlimited-SVG)
    ------------------------------------------------------------ */
 const SVG_FORBIDDEN_TAGS = new Set([
-  "script", "foreignobject", "iframe", "object", "embed",
+  "script", "foreignobject", "iframe", "object", "embed", "style",
+  "image", "feimage", "a", "base", "link", "meta", "discard",
   "audio", "video", "animate", "animatemotion", "animatetransform", "set", "handler",
 ]);
 
 /**
- * Single-pass DOMParser + TreeWalker sanitizer for previewing model-generated SVG inside a
- * sandboxed `<img src="blob:...">`. Strips active/external vectors while preserving safe inline
- * `style="..."` presentation attributes.
+ * Single-pass DOMParser + recursive sanitizer for previewing model-generated SVG inside a
+ * sandboxed `<img src="blob:...">`. Strips active, external, and CSS-injection vectors while
+ * preserving safe inline presentation attributes and `#id` fragment references.
  */
 function sanitizeSvgForPreview(svgText) {
   const raw = String(svgText ?? "").trim();
   const start = raw.indexOf("<svg");
-  const end = raw.lastIndexOf("</svg>");
-  if (start < 0 || end < start) return { ok: false, error: "Output does not contain a complete <svg>…</svg> document", svg: "" };
-  const slice = raw.slice(start, end + 6);
+  if (start < 0) return { ok: false, error: "Output does not contain a complete <svg>…</svg> document", svg: "" };
+  const closeIdx = raw.lastIndexOf("</svg>");
+  let slice = "";
+  if (closeIdx >= start) {
+    slice = raw.slice(start, closeIdx + 6);
+  } else {
+    // Allow self-closing `<svg .../>`
+    const gt = raw.indexOf(">", start);
+    if (gt > start && raw[gt - 1] === "/") {
+      slice = raw.slice(start, gt + 1);
+    } else {
+      return { ok: false, error: "Output does not contain a complete <svg>…</svg> document", svg: "" };
+    }
+  }
   if (/<!DOCTYPE|<!ENTITY/i.test(slice)) return { ok: false, error: "DOCTYPE/ENTITY declarations are forbidden", svg: "" };
 
   const parser = new DOMParser();
   const doc = parser.parseFromString(slice, "image/svg+xml");
   if (doc.querySelector("parsererror")) return { ok: false, error: "SVG XML is not well-formed", svg: "" };
   const root = doc.documentElement;
-  if (!root || root.localName.toLowerCase() !== "svg") return { ok: false, error: "Root element is not <svg>", svg: "" };
+  if (!root || (root.localName || "").toLowerCase() !== "svg") return { ok: false, error: "Root element is not <svg>", svg: "" };
   if (!root.getAttribute("xmlns")) root.setAttribute("xmlns", "http://www.w3.org/2000/svg");
 
-  const toRemove = [];
   let elementCount = 0;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-  for (let node = root; node; node = walker.nextNode()) {
+  const unsafeValueRe = /expression\s*\(|javascript\s*:|vbscript\s*:|data\s*:|\x40import|url\s*\(\s*['"]?(?!#)/i;
+
+  function sanitizeNode(node) {
     const tag = (node.localName || node.nodeName || "").toLowerCase();
     if (SVG_FORBIDDEN_TAGS.has(tag)) {
-      toRemove.push(node);
-      continue;
+      node.remove();
+      return;
     }
     elementCount += 1;
     const attrs = [...node.attributes];
     for (const attr of attrs) {
-      const name = attr.name.toLowerCase();
+      const fullName = attr.name.toLowerCase();
+      const localName = (attr.localName || attr.name).toLowerCase();
       const val = attr.value || "";
-      if (name.startsWith("on")) {
+      if (fullName.startsWith("on") || localName.startsWith("on")) {
         node.removeAttribute(attr.name);
         continue;
       }
-      if (name === "href" || name === "xlink:href") {
+      if (localName === "href" || fullName === "href" || fullName.endsWith(":href")) {
         // Allow only local `#id` fragment references (e.g. gradients/clipPaths).
         if (!val.trim().startsWith("#")) node.removeAttribute(attr.name);
         continue;
       }
-      if (name === "style") {
-        if (/expression\s*\(|javascript:|url\s*\(\s*['"]?(?!#)/i.test(val)) {
+      if (localName === "style") {
+        // Reject CSS backslash escapes (which can hide `url(...)`/`expression(...)`) and unsafe rules.
+        if (val.includes("\\") || unsafeValueRe.test(val)) {
           node.removeAttribute(attr.name);
         }
         continue;
       }
-      if (/javascript:|url\s*\(\s*['"]?(?!#)/i.test(val)) {
+      if (unsafeValueRe.test(val)) {
         node.removeAttribute(attr.name);
       }
     }
+    for (const child of [...node.children]) {
+      sanitizeNode(child);
+    }
   }
-  for (const bad of toRemove) bad.remove();
+  sanitizeNode(root);
 
   const viewBox = root.getAttribute("viewBox") || "";
   const cleanSvg = new XMLSerializer().serializeToString(root);
@@ -72,6 +89,7 @@ const svgTraceState = {
   sourceName: "image.png",
   sourceWidth: 0,
   sourceHeight: 0,
+  sourceGen: 0,
   mode: "exact",
   view: "split",
   bg: "checker",
@@ -88,11 +106,26 @@ function revokeSvgBlob() {
     URL.revokeObjectURL(svgTraceState.blobUrl);
     svgTraceState.blobUrl = "";
   }
+  if ($("svgTraceOutImg")) $("svgTraceOutImg").removeAttribute("src");
+}
+
+function abortActiveSvgTrace() {
+  const prev = svgTraceState.abort;
+  if (!prev) return;
+  svgTraceState.abort = null;
+  prev.abort();
+  $("svgTraceProgress").hidden = true;
+  $("svgTraceRunBtn").hidden = false;
+  $("svgTraceStopBtn").hidden = true;
+  $("svgTraceRunBtn").disabled = !svgTraceState.sourceDataUrl;
 }
 
 function syncTraceModeUI() {
   const model = selectedModel();
   const traceActive = isSvgTraceModel(model);
+  if (!traceActive && svgTraceState.abort) {
+    abortActiveSvgTrace();
+  }
   $("chatPanel").classList.toggle("trace-mode", traceActive);
   $("svgTraceWorkspace").hidden = !traceActive;
   if (traceActive && model) {
@@ -104,30 +137,48 @@ function syncTraceModeUI() {
 }
 
 function setSvgTraceSource(dataUrl, name = "image.png") {
+  abortActiveSvgTrace();
+  const gen = ++svgTraceState.sourceGen;
   svgTraceState.sourceDataUrl = dataUrl;
   svgTraceState.sourceName = name || "image.png";
+  svgTraceState.sourceWidth = 0;
+  svgTraceState.sourceHeight = 0;
+  svgTraceState.lastRawSvg = "";
+  svgTraceState.lastCleanSvg = "";
+  svgTraceState.xmlRendered = false;
+  revokeSvgBlob();
   $("svgTraceEmptyPrompt").hidden = true;
   $("svgTraceSourceBar").hidden = false;
   $("svgTraceSourceThumb").src = dataUrl;
   $("svgTraceSourceName").textContent = svgTraceState.sourceName;
   $("svgTraceSourceInfo").textContent = "Loading dimensions…";
   $("svgTraceOrigImg").src = dataUrl;
-  $("svgTraceRunBtn").disabled = Boolean(svgTraceState.abort);
+  $("svgTraceResult").hidden = true;
+  $("svgTraceXmlCode").textContent = "";
+  $("svgTraceRunBtn").disabled = false;
   $("svgTraceError").hidden = true;
 
   const probe = new Image();
   probe.onload = () => {
+    if (svgTraceState.sourceGen !== gen) return;
     svgTraceState.sourceWidth = probe.naturalWidth;
     svgTraceState.sourceHeight = probe.naturalHeight;
     $("svgTraceSourceInfo").textContent = `${probe.naturalWidth} × ${probe.naturalHeight} px`;
+  };
+  probe.onerror = () => {
+    if (svgTraceState.sourceGen !== gen) return;
+    $("svgTraceSourceInfo").textContent = "Unable to decode image preview";
   };
   probe.src = dataUrl;
 }
 
 function clearSvgTraceSource() {
-  if (svgTraceState.abort) svgTraceState.abort.abort();
+  abortActiveSvgTrace();
+  svgTraceState.sourceGen += 1;
   svgTraceState.sourceDataUrl = "";
   svgTraceState.sourceName = "image.png";
+  svgTraceState.sourceWidth = 0;
+  svgTraceState.sourceHeight = 0;
   svgTraceState.lastRawSvg = "";
   svgTraceState.lastCleanSvg = "";
   svgTraceState.xmlRendered = false;
@@ -188,10 +239,12 @@ async function runSvgTrace() {
   if (!svgTraceState.sourceDataUrl || svgTraceState.abort) return;
 
   const controller = new AbortController();
+  const isCurrent = () => svgTraceState.abort === controller;
   svgTraceState.abort = controller;
   svgTraceState.lastRawSvg = "";
   svgTraceState.lastCleanSvg = "";
   svgTraceState.xmlRendered = false;
+  revokeSvgBlob();
   $("svgTraceXmlCode").textContent = "";
   $("svgTraceError").hidden = true;
   $("svgTraceResult").hidden = true;
@@ -216,13 +269,14 @@ async function runSvgTrace() {
 
   const paintProgress = () => {
     rafId = 0;
+    if (!isCurrent()) return;
     const elapsed = ((performance.now() - startedAt) / 1000).toFixed(1);
     const rate = firstAt && deltas > 1 ? ` · ${(deltas / ((performance.now() - firstAt) / 1000)).toFixed(1)} tok/s` : "";
     $("svgTraceProgLabel").textContent = firstAt ? "Tracing SVG paths…" : "Encoding image (DeepEncoder)…";
     $("svgTraceProgStats").textContent = `${fmtInt(deltas)} tokens · ${fmtInt(pathCount)} paths · ${elapsed} s${rate}`;
   };
   const scheduleProgress = () => {
-    if (!rafId) rafId = requestAnimationFrame(paintProgress);
+    if (!rafId && isCurrent()) rafId = requestAnimationFrame(paintProgress);
   };
   const liveTimer = setInterval(paintProgress, 250);
 
@@ -263,6 +317,7 @@ async function runSvgTrace() {
     let done = false;
     while (!done) {
       const chunk = await reader.read();
+      if (!isCurrent()) return;
       done = chunk.done;
       buffer += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !done });
       buffer = readSsePayloads(buffer, (payload) => {
@@ -288,9 +343,9 @@ async function runSvgTrace() {
         }
       }, done);
     }
+    if (!isCurrent()) return;
 
     const rawOut = chunks.join("");
-    svgTraceState.lastRawSvg = rawOut;
     const check = sanitizeSvgForPreview(rawOut);
     perfMon.finish(usage, timings, false);
     const totalSec = ((performance.now() - startedAt) / 1000).toFixed(2);
@@ -298,6 +353,7 @@ async function runSvgTrace() {
     const tokSec = Number(timings?.predicted_per_second ?? 0) || (firstAt && outToks > 1 ? outToks / ((performance.now() - firstAt) / 1000) : 0);
 
     if (check.ok) {
+      svgTraceState.lastRawSvg = check.rawSvg;
       svgTraceState.lastCleanSvg = check.svg;
       revokeSvgBlob();
       const blob = new Blob([check.svg], { type: "image/svg+xml;charset=utf-8" });
@@ -311,6 +367,9 @@ async function runSvgTrace() {
         $("svgTraceError").hidden = false;
       }
     } else {
+      svgTraceState.lastRawSvg = rawOut;
+      svgTraceState.lastCleanSvg = "";
+      revokeSvgBlob();
       $("svgTraceMeta").textContent = `${fmtInt(outToks)} tok · ${totalSec} s · incomplete XML`;
       $("svgTraceError").textContent = finishReason === "length"
         ? `SVG was truncated at max_tokens=${maxTokens}. Increase Max tokens and re-trace.`
@@ -321,6 +380,7 @@ async function runSvgTrace() {
       applySvgTraceView();
     }
   } catch (error) {
+    if (!isCurrent()) return;
     perfMon.finish(usage, timings, true);
     if (controller.signal.aborted) {
       toast("SVG trace stopped", "ok");
@@ -331,12 +391,14 @@ async function runSvgTrace() {
   } finally {
     clearInterval(liveTimer);
     if (rafId) cancelAnimationFrame(rafId);
-    svgTraceState.abort = null;
-    $("svgTraceProgress").hidden = true;
-    $("svgTraceRunBtn").hidden = false;
-    $("svgTraceStopBtn").hidden = true;
-    $("svgTraceRunBtn").disabled = !svgTraceState.sourceDataUrl;
-    refreshModels();
+    if (isCurrent()) {
+      svgTraceState.abort = null;
+      $("svgTraceProgress").hidden = true;
+      $("svgTraceRunBtn").hidden = false;
+      $("svgTraceStopBtn").hidden = true;
+      $("svgTraceRunBtn").disabled = !svgTraceState.sourceDataUrl;
+      refreshModels();
+    }
   }
 }
 
@@ -350,6 +412,7 @@ function openTraceModeWithImage(dataUrl, name = "attached.png", autoStart = true
     toast("No SVG trace model (Unlimited-SVG) is available on this server.", "err");
     return;
   }
+  abortActiveSvgTrace();
   pickedModel = svgModel.id;
   $("modelSelect").value = svgModel.id;
   renderEffortOptions();

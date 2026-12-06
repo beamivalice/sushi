@@ -25,7 +25,10 @@ pub fn parseArgs(args: []const []const u8) !CliOptions {
             opts.output_path = args[i];
         } else if (std.mem.eql(u8, a, "--mode") and i + 1 < args.len) {
             i += 1;
-            opts.mode = args[i];
+            if (!std.ascii.eqlIgnoreCase(args[i], "exact") and !std.ascii.eqlIgnoreCase(args[i], "photo")) {
+                return error.InvalidArgument;
+            }
+            opts.mode = if (std.ascii.eqlIgnoreCase(args[i], "photo")) "photo" else "exact";
         } else if ((std.mem.eql(u8, a, "--temp") or std.mem.eql(u8, a, "--temperature")) and i + 1 < args.len) {
             i += 1;
             opts.temperature = std.fmt.parseFloat(f32, args[i]) catch return error.InvalidArgument;
@@ -62,7 +65,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     const opts = parseArgs(args) catch |err| {
         ew.interface.writeAll(
             \\Usage: sushi svg <image_path> [-o out.svg] [--mode exact|photo] [--temp <f>]
-            \\                 [--max-tokens 30000] [--url http://127.0.0.1:8080] [--model <id>]
+            \\                 [--max-tokens 30000] [--url http://127.0.0.1:12345] [--model <id>]
             \\
             \\Traces a raster image (PNG, JPEG, WebP, GIF, BMP) into a validated SVG via `sushi serve`.
             \\Use `-o -` (or omit `-o`) to print the SVG to stdout.
@@ -95,11 +98,14 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     defer path_q.deinit(allocator);
     try path_q.print(allocator, "/v1/svg/trace?mode={s}&max_tokens={d}", .{ opts.mode, opts.max_tokens });
     if (opts.temperature) |t| try path_q.print(allocator, "&temperature={d:.4}", .{t});
-    if (opts.model) |m| try path_q.print(allocator, "&model={s}", .{m});
+    if (opts.model) |m| {
+        try path_q.appendSlice(allocator, "&model=");
+        try svg_client.appendPercentEncoded(allocator, &path_q, m);
+    }
     if (opts.allow_partial) try path_q.appendSlice(allocator, "&allow_partial=1");
 
     const mime = svg_client.sniffImageMime(img_bytes);
-    const resp = svg_client.request(allocator, opts.url, "POST", path_q.items, mime, "application/json", api_key, img_bytes, null) catch |err| {
+    const resp = svg_client.request(allocator, io, opts.url, "POST", path_q.items, mime, "application/json", api_key, img_bytes, null) catch |err| {
         ew.interface.print("sushi svg: failed to reach {s}: {s}\nHint: start `sushi serve --model /path/to/Unlimited-SVG` first.\n", .{ opts.url, @errorName(err) }) catch {};
         ew.interface.flush() catch {};
         return err;
@@ -143,12 +149,12 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !
             try svg_client.writeFileAtomic(allocator, io, abs_out, svg);
             var comp: i64 = 0;
             var ems: i64 = 0;
+            if (obj.get("elapsed_ms")) |v| if (v == .integer) {
+                ems = v.integer;
+            };
             if (obj.get("usage")) |uv| if (uv == .object) {
                 if (uv.object.get("completion_tokens")) |v| if (v == .integer) {
                     comp = v.integer;
-                };
-                if (uv.object.get("elapsed_ms")) |v| if (v == .integer) {
-                    ems = v.integer;
                 };
             };
             ew.interface.print("Wrote {s} ({d} bytes, {d} tokens, {d} ms)\n", .{ out_p, svg.len, comp, ems }) catch {};

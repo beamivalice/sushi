@@ -1,28 +1,43 @@
 //! Pure-Zig MLX-free loopback HTTP/1.1 client & atomic file helper shared by `sushi mcp`,
 //! `sushi svg`, and `repl_tools.image_to_svg`.
 //!
-//! Exposes an optional `CancelSlot` (`std.atomic.Value(i32)` storing the live socket fd) so
-//! callers like `sushi mcp`'s `notifications/cancelled` handler can `std.posix.shutdown(fd, .both)`
-//! from the reader thread to abort an in-flight GPU trace within milliseconds.
+//! Exposes an optional `CancelSlot` (mutex-protected `{ fd, cancelled }` state) so callers like
+//! `sushi mcp`'s `notifications/cancelled` handler can `shutdown(fd, SHUT.RDWR)` without FD-reuse
+//! or lost-cancellation TOCTOU races.
 const std = @import("std");
 const posix = std.posix;
 
 pub const CancelSlot = struct {
-    fd: std.atomic.Value(i32) = .init(-1),
+    mu: std.Io.Mutex = .init,
+    fd: i32 = -1,
+    cancelled: bool = false,
 
-    pub fn bind(self: *CancelSlot, sock: posix.socket_t) void {
-        self.fd.store(@intCast(sock), .release);
+    pub fn bind(self: *CancelSlot, io: std.Io, sock: posix.socket_t) !void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.cancelled) return error.Cancelled;
+        self.fd = @intCast(sock);
     }
 
-    pub fn clear(self: *CancelSlot) void {
-        self.fd.store(-1, .release);
+    pub fn clear(self: *CancelSlot, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.fd = -1;
     }
 
-    pub fn cancel(self: *CancelSlot) void {
-        const fd = self.fd.load(.acquire);
-        if (fd >= 0) {
-            _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
+    pub fn cancel(self: *CancelSlot, io: std.Io) void {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        self.cancelled = true;
+        if (self.fd >= 0) {
+            _ = std.c.shutdown(self.fd, std.c.SHUT.RDWR);
         }
+    }
+
+    pub fn isCancelled(self: *CancelSlot, io: std.Io) bool {
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        return self.cancelled;
     }
 };
 
@@ -48,6 +63,34 @@ pub fn parseHttpUrl(url: []const u8) !ParsedUrl {
         port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return error.InvalidUrl;
     }
     return .{ .host = host, .port = port, .base_path = base_path };
+}
+
+/// Percent-encodes a query parameter value per RFC 3986 (leaves unreserved `A-Za-z0-9-_.~` bare).
+pub fn appendPercentEncoded(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8) !void {
+    const hex = "0123456789ABCDEF";
+    for (value) |c| {
+        if ((c >= 'A' and c <= 'Z') or (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or
+            c == '-' or c == '_' or c == '.' or c == '~')
+        {
+            try out.append(allocator, c);
+        } else {
+            try out.appendSlice(allocator, &.{ '%', hex[c >> 4], hex[c & 0x0f] });
+        }
+    }
+}
+
+fn hasRequestTokenUnsafe(s: []const u8) bool {
+    for (s) |c| {
+        if (c <= 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+fn hasHeaderValueUnsafe(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '\r' or c == '\n' or c == 0) return true;
+    }
+    return false;
 }
 
 /// Sniffs raster image MIME type from magic bytes (falls back to `image/png` if unknown).
@@ -86,34 +129,61 @@ fn writeAllFd(fd: posix.socket_t, data: []const u8) !void {
     var off: usize = 0;
     while (off < data.len) {
         const n = std.c.write(fd, data[off..].ptr, data.len - off);
-        if (n < 0) return error.ConnectionClosed;
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return error.ConnectionClosed;
+        }
         if (n == 0) return error.ConnectionClosed;
         off += @intCast(n);
     }
 }
 
-fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+pub fn decodeChunked(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     var pos: usize = 0;
+    var saw_terminator = false;
     while (pos < raw.len) {
-        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse break;
+        const crlf = std.mem.indexOfPos(u8, raw, pos, "\r\n") orelse return error.BadHttpResponse;
         const size_line = std.mem.trim(u8, raw[pos..crlf], " \t");
         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
-        const sz = std.fmt.parseInt(usize, size_line[0..semi], 16) catch return error.BadHttpResponse;
+        const sz_str = std.mem.trim(u8, size_line[0..semi], " \t");
+        if (sz_str.len == 0) return error.BadHttpResponse;
+        const sz = std.fmt.parseInt(usize, sz_str, 16) catch return error.BadHttpResponse;
         pos = crlf + 2;
-        if (sz == 0) break;
-        if (pos + sz > raw.len) return error.BadHttpResponse;
+        if (sz == 0) {
+            saw_terminator = true;
+            break;
+        }
+        // Overflow-safe bounds check plus mandatory trailing CRLF.
+        if (sz > raw.len - pos) return error.BadHttpResponse;
         try out.appendSlice(allocator, raw[pos .. pos + sz]);
         pos += sz;
-        if (pos + 2 <= raw.len and raw[pos] == '\r' and raw[pos + 1] == '\n') pos += 2;
+        if (raw.len - pos < 2 or raw[pos] != '\r' or raw[pos + 1] != '\n') return error.BadHttpResponse;
+        pos += 2;
     }
+    if (!saw_terminator) return error.BadHttpResponse;
     return out.toOwnedSlice(allocator);
+}
+
+fn parseContentLength(head: []const u8) !?usize {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    _ = lines.next(); // status line
+    while (lines.next()) |line| {
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            return std.fmt.parseInt(usize, val, 10) catch return error.BadHttpResponse;
+        }
+    }
+    return null;
 }
 
 /// Sends a single HTTP/1.1 request (`Connection: close`) over TCP to `base_url` + `path_and_query`.
 pub fn request(
     allocator: std.mem.Allocator,
+    io: std.Io,
     base_url: []const u8,
     method: []const u8,
     path_and_query: []const u8,
@@ -124,6 +194,15 @@ pub fn request(
     cancel_slot: ?*CancelSlot,
 ) !HttpResponse {
     const u = try parseHttpUrl(base_url);
+    if (method.len == 0 or hasRequestTokenUnsafe(method) or hasRequestTokenUnsafe(u.host) or
+        hasRequestTokenUnsafe(u.base_path) or hasRequestTokenUnsafe(path_and_query) or
+        hasHeaderValueUnsafe(accept))
+    {
+        return error.InvalidRequestHeader;
+    }
+    if (content_type) |ct| if (hasHeaderValueUnsafe(ct)) return error.InvalidRequestHeader;
+    if (api_key) |k| if (hasHeaderValueUnsafe(k)) return error.InvalidRequestHeader;
+
     const ip4 = parseIp4(u.host) orelse return error.UnsupportedHost;
 
     const sock_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
@@ -131,8 +210,16 @@ pub fn request(
     const sock: posix.socket_t = @intCast(sock_raw);
     defer _ = std.c.close(sock);
 
-    if (cancel_slot) |cs| cs.bind(sock);
-    defer if (cancel_slot) |cs| cs.clear();
+    // Avoid SIGPIPE on peer close; bound stalled loopback sockets.
+    const one: c_int = 1;
+    _ = std.c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
+    const snd_tv: posix.timeval = .{ .sec = 30, .usec = 0 };
+    _ = std.c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.SNDTIMEO, @ptrCast(&snd_tv), @sizeOf(posix.timeval));
+    const rcv_tv: posix.timeval = .{ .sec = 600, .usec = 0 };
+    _ = std.c.setsockopt(sock, posix.SOL.SOCKET, posix.SO.RCVTIMEO, @ptrCast(&rcv_tv), @sizeOf(posix.timeval));
+
+    if (cancel_slot) |cs| try cs.bind(io, sock);
+    defer if (cancel_slot) |cs| cs.clear(io);
 
     var addr: posix.sockaddr.in = .{
         .family = posix.AF.INET,
@@ -140,6 +227,7 @@ pub fn request(
         .addr = @bitCast(ip4),
     };
     if (std.c.connect(sock, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) {
+        if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
         return error.ConnectionRefused;
     }
 
@@ -159,8 +247,16 @@ pub fn request(
     }
     try hdr.appendSlice(allocator, "\r\n");
 
-    try writeAllFd(sock, hdr.items);
-    if (body.len > 0) try writeAllFd(sock, body);
+    writeAllFd(sock, hdr.items) catch |err| {
+        if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+        return err;
+    };
+    if (body.len > 0) {
+        writeAllFd(sock, body) catch |err| {
+            if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+            return err;
+        };
+    }
 
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(allocator);
@@ -168,11 +264,17 @@ pub fn request(
     const max_resp_bytes: usize = 64 * 1024 * 1024;
     while (true) {
         const n = std.c.read(sock, &buf, buf.len);
-        if (n < 0) return error.ConnectionClosed;
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
+            return error.ConnectionClosed;
+        }
         if (n == 0) break;
-        if (raw.items.len + @as(usize, @intCast(n)) > max_resp_bytes) return error.ResponseTooLarge;
-        try raw.appendSlice(allocator, buf[0..@intCast(n)]);
+        const nu: usize = @intCast(n);
+        if (nu > max_resp_bytes - raw.items.len) return error.ResponseTooLarge;
+        try raw.appendSlice(allocator, buf[0..nu]);
     }
+    if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
 
     const sep = std.mem.indexOf(u8, raw.items, "\r\n\r\n") orelse return error.BadHttpResponse;
     const head = raw.items[0..sep];
@@ -187,28 +289,51 @@ pub fn request(
     const status = std.fmt.parseInt(u16, after_sp1[0..sp2], 10) catch return error.BadHttpResponse;
 
     const is_chunked = std.ascii.findIgnoreCase(head, "transfer-encoding: chunked") != null;
-    const body_out = if (is_chunked)
-        try decodeChunked(allocator, resp_body_raw)
-    else
-        try allocator.dupe(u8, resp_body_raw);
+    if (is_chunked) {
+        const body_out = try decodeChunked(allocator, resp_body_raw);
+        return .{ .status = status, .body = body_out };
+    }
+    if (try parseContentLength(head)) |cl| {
+        if (resp_body_raw.len < cl) return error.TruncatedResponse;
+        const body_out = try allocator.dupe(u8, resp_body_raw[0..cl]);
+        return .{ .status = status, .body = body_out };
+    }
+    const body_out = try allocator.dupe(u8, resp_body_raw);
     return .{ .status = status, .body = body_out };
 }
 
-/// Writes `content` atomically to `abs_path` via sibling `.tmp` + `rename`, creating parent directories if needed.
-pub fn writeFileAtomic(allocator: std.mem.Allocator, io: std.Io, abs_path: []const u8, content: []const u8) !void {
-    if (std.fs.path.dirname(abs_path)) |dir_name| {
-        if (dir_name.len > 0) {
-            std.Io.Dir.createDirAbsolute(io, dir_name, .default_dir) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                else => {},
-            };
+fn ensureParentDirsAbsolute(io: std.Io, abs_dir: []const u8) void {
+    if (abs_dir.len <= 1 or abs_dir[0] != '/') return;
+    var i: usize = 1;
+    while (i <= abs_dir.len) : (i += 1) {
+        if (i == abs_dir.len or abs_dir[i] == '/') {
+            const sub = abs_dir[0..i];
+            if (sub.len > 1) {
+                std.Io.Dir.createDirAbsolute(io, sub, .default_dir) catch {};
+            }
         }
     }
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.sushi-tmp.{d}", .{ abs_path, std.Io.Timestamp.now(io, .real).toNanoseconds() });
+}
+
+var tmp_file_seq: std.atomic.Value(u64) = .init(0);
+
+/// Writes `content` atomically to `abs_path` via unique sibling `.tmp` + `rename`, creating parent directories if needed.
+pub fn writeFileAtomic(allocator: std.mem.Allocator, io: std.Io, abs_path: []const u8, content: []const u8) !void {
+    if (std.fs.path.dirname(abs_path)) |dir_name| {
+        ensureParentDirsAbsolute(io, dir_name);
+    }
+    const seq = tmp_file_seq.fetchAdd(1, .monotonic);
+    const pid = std.c.getpid();
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.sushi-tmp.{d}.{d}.{d}", .{
+        abs_path,
+        pid,
+        std.Io.Timestamp.now(io, .real).toNanoseconds(),
+        seq,
+    });
     defer allocator.free(tmp_path);
 
     {
-        var f = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .truncate = true });
+        var f = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{ .exclusive = true, .truncate = true });
         errdefer {
             f.close(io);
             std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
@@ -260,7 +385,8 @@ pub fn traceImageToFile(allocator: std.mem.Allocator, io: std.Io, opts: TraceOpt
     try path_q.appendSlice(allocator, "/v1/svg/trace");
     var sep: u8 = '?';
     if (opts.model) |m| if (m.len > 0) {
-        try path_q.print(allocator, "{c}model={s}", .{ sep, m });
+        try path_q.print(allocator, "{c}model=", .{sep});
+        try appendPercentEncoded(allocator, &path_q, m);
         sep = '&';
     };
     if (opts.max_tokens) |mt| {
@@ -277,6 +403,7 @@ pub fn traceImageToFile(allocator: std.mem.Allocator, io: std.Io, opts: TraceOpt
 
     const resp = try request(
         allocator,
+        io,
         opts.base_url,
         "POST",
         path_q.items,
@@ -316,7 +443,8 @@ pub fn traceImageToFile(allocator: std.mem.Allocator, io: std.Io, opts: TraceOpt
     );
 }
 
-test "svg_http_client: parseHttpUrl and sniffImageMime" {
+test "svg_http_client: parseHttpUrl, sniffImageMime, percent-encode, and chunked guards" {
+    const a = std.testing.allocator;
     const u = try parseHttpUrl("http://127.0.0.1:8080/");
     try std.testing.expectEqualStrings("127.0.0.1", u.host);
     try std.testing.expectEqual(@as(u16, 8080), u.port);
@@ -325,4 +453,28 @@ test "svg_http_client: parseHttpUrl and sniffImageMime" {
     try std.testing.expectEqualStrings("image/png", sniffImageMime(&.{ 0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a }));
     try std.testing.expectEqualStrings("image/jpeg", sniffImageMime(&.{ 0xff, 0xd8, 0xff, 0xe0 }));
     try std.testing.expectEqualStrings("image/webp", sniffImageMime("RIFF\x00\x00\x00\x00WEBP"));
+
+    var enc: std.ArrayList(u8) = .empty;
+    defer enc.deinit(a);
+    try appendPercentEncoded(a, &enc, "org/model name\r\n&x=1");
+    try std.testing.expectEqualStrings("org%2Fmodel%20name%0D%0A%26x%3D1", enc.items);
+
+    // Valid chunked body
+    const ok_body = try decodeChunked(a, "5\r\nhello\r\n0\r\n\r\n");
+    defer a.free(ok_body);
+    try std.testing.expectEqualStrings("hello", ok_body);
+
+    // Overflowing chunk size and missing terminator must both fail
+    try std.testing.expectError(error.BadHttpResponse, decodeChunked(a, "ffffffffffffffff\r\nabc\r\n0\r\n\r\n"));
+    try std.testing.expectError(error.BadHttpResponse, decodeChunked(a, "5\r\nhello\r\n"));
+
+    // CRLF header/request-line smuggling rejected before socket creation
+    try std.testing.expectError(
+        error.InvalidRequestHeader,
+        request(a, std.testing.io, "http://127.0.0.1:12345", "POST", "/v1/svg/trace?m=a\r\nX-Evil: 1", null, "application/json", null, &.{}, null),
+    );
+    try std.testing.expectError(
+        error.InvalidRequestHeader,
+        request(a, std.testing.io, "http://127.0.0.1:12345", "POST", "/v1/svg/trace", null, "application/json", "tok\r\nX-Evil: 1", &.{}, null),
+    );
 }
