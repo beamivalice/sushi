@@ -2739,6 +2739,26 @@ async function main() {
         { model: 'Deep-C', set: { loop_exit_cos: null } },
       );
 
+      // 5b. Loaded at depth 2 with trained_passes 3 and saved loop_depth=2 + loop_exit_cos=0.98:
+      // shows "Inactive below pass depth 3", and clearing loop_depth to default flips live to "Active at pass depth ≥ 3".
+      server.state.models[2].loop.depth = 2;
+      server.state.models[2].propsLoop.depth = 2;
+      server.state.models[2].settings.loop_depth = keyState({ file: 2, source: 'file' });
+      server.state.models[2].settings.loop_exit_cos = keyState({ file: 0.98, source: 'file' });
+      server.state.models[2].loaded_with.loop_depth = 2;
+      server.state.models[2].loaded_with.loop_exit_cos = 0.98;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_depth"] input')?.value === '2');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Inactive below pass depth 3/);
+      await page.fill(`${row('loop_depth')} input`, '');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Active at pass depth ≥ 3/);
+      await page.click('.savebar button:text-is("Discard")');
+      server.state.models[2].loop.depth = 3;
+      server.state.models[2].propsLoop.depth = 3;
+      server.state.models[2].settings.loop_depth = keyState();
+      server.state.models[2].loaded_with.loop_depth = null;
+      server.state.models[2].loaded_with.loop_exit_cos = null;
+
       // 6. Launch lock `--loop-exit-cos 0.999`: displays "99.9" in disabled input and names `--loop-exit-cos 0.999` in help.
       server.state.models[2].settings.loop_exit_cos = keyState({ flag: '0.999', source: 'flag', locked: true });
       await page.evaluate(() => window.sushiAdmin.refresh());

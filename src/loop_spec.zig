@@ -241,8 +241,9 @@ pub fn parseExitCos(value: []const u8) ?f32 {
     const x = std.fmt.parseFloat(f64, value) catch return null;
     if (!std.math.isFinite(x) or x < min_exit_cos or x > max_exit_cos) return null;
     const scaled = x * 1000.0;
+    if (!std.math.isFinite(scaled)) return null;
     const rounded = @round(scaled);
-    if (@abs(scaled - rounded) > 1e-6) return null;
+    if (@abs(scaled - rounded) > 1e-9) return null;
     return @floatCast(rounded / 1000.0);
 }
 
@@ -1202,7 +1203,7 @@ test "loop spec: depth, omega, and ref flags parse valid bounds and refuse inval
     try testing.expectEqual(CdRef.first, spec.cd_ref);
     try testing.expect(spec.cd_ref_given);
 
-    for ([_][]const u8{ "0", "0.94", "0.9499", "0.9995", "0.9855", "-0.01", "1.001", "1.01", "2", "nan", "inf", "x", "" }) |bad| {
+    for ([_][]const u8{ "0", "0.94", "0.9499", "0.9995", "0.9855", "0.999999999", "-0.01", "1.001", "1.01", "2", "nan", "inf", "x", "" }) |bad| {
         i = 0;
         const r = parseOption(&spec, &.{ "--loop-exit-cos", bad }, &i).?.refused;
         try testing.expectEqualStrings("--loop-exit-cos", r.name);

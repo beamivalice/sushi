@@ -169,7 +169,7 @@ pub const Loop = struct {
     cd_ref: loop_mod.CdRef = .prev,
     /// Single-request forwards apply LoopCD-Hidden iff `cd_on` is true (stamped from request thinking state).
     cd_on: bool = true,
-    /// Opt-in internal token-level adaptive early exit (`SUSHI_LOOP_EXIT_COS` in `(0.0, 1.0]`, 0 = off).
+    /// Token-level adaptive early-exit threshold (`(0.0, 1.0)` active; `0` = disabled; `1` from CLI/settings/env resolves to `0`).
     early_exit_cos: f32 = 0,
     /// Fixed Cooler owner for previous pass hidden state when `use_fixed` is true and early exit is active.
     early_exit_prev_x: ?A = null,

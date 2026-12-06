@@ -190,7 +190,7 @@ function adminProblem(spec, text) {
 }
 // A file value as its control shows it. When `key` is a percentage-scaled key, converts stored fraction (0.95..1) to display % (95..100).
 function adminFileText(value, key) {
-  if (value == null) return "";
+  if (value == null || (typeof value === "string" && value.trim() === "")) return "";
   if (key && PCT_KEYS[key]) {
     const n = Number(value);
     return Number.isFinite(n) ? String(Math.round(n * 1000) / 10) : String(value);
@@ -930,8 +930,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         const depthText = "loop_depth" in P.texts ? P.texts.loop_depth : m.settings.loop_depth?.locked ? m.settings.loop_depth.flag : adminFileText(m.settings.loop_depth?.file);
         const l = loopMeta(m);
         const effDepth = depthText !== "" && Number(depthText) > 0 ? Number(depthText)
-          : l?.active && l?.depth > 0 ? Number(l.depth)
           : l?.trained_passes > 1 ? Number(l.trained_passes)
+          : l?.active && l?.depth > 0 ? Number(l.depth)
           : null;
         hint = effDepth != null && effDepth < 3 ? "Inactive below pass depth 3" : "Active at pass depth ≥ 3";
       }

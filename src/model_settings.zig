@@ -452,12 +452,8 @@ fn fromValue(v: std.json.Value) Override {
     if (obj.get("loop_cd_ref")) |r| if (accepts("loop_cd_ref", r)) {
         o.loop_cd_ref = loop_spec.parseCdRef(r.string);
     };
-    if (obj.get("loop_exit_cos")) |e| if (accepts("loop_exit_cos", e)) {
-        o.loop_exit_cos = switch (e) {
-            .float => |f| if (f == 0) 0 else f,
-            .integer => |i| @as(f64, @floatFromInt(i)),
-            else => unreachable,
-        };
+    if (obj.get("loop_exit_cos")) |e| if (parseExitCosJson(e)) |cos| {
+        o.loop_exit_cos = cos;
     };
     return o;
 }
@@ -1155,6 +1151,12 @@ pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
     return v;
 }
 
+/// Parse a JSON number for `loop_exit_cos` (`0.95..1.0` with at most 3 decimal digits) into exact f64.
+pub fn parseExitCosJson(v: std.json.Value) ?f64 {
+    const scaled = parseScaledDecimalJson(v, 950, 1000, loop_spec.exit_cos_max_decimals) orelse return null;
+    return @as(f64, @floatFromInt(scaled)) / 1000.0;
+}
+
 /// Parse a non-negative JSON number with at most `decimals` fractional digits (`1..6`) into exact
 /// fixed-point units within `[min_scaled, max_scaled]`; returns null on invalid type, out-of-range,
 /// or more than `decimals` fractional digits.
@@ -1172,8 +1174,9 @@ fn parseScaledDecimalJson(v: std.json.Value, min_scaled: u64, max_scaled: u64, d
         .float => |f| {
             if (!std.math.isFinite(f) or f < 0) return null;
             const scaled = f * scale_f;
+            if (!std.math.isFinite(scaled)) return null;
             const rounded = @round(scaled);
-            if (@abs(scaled - rounded) > 1e-6) return null;
+            if (@abs(scaled - rounded) > 1e-9) return null;
             if (rounded < @as(f64, @floatFromInt(min_scaled)) or rounded > @as(f64, @floatFromInt(max_scaled))) return null;
             const u: u64 = @intFromFloat(rounded);
             if (u < min_scaled or u > max_scaled) return null;
@@ -2706,4 +2709,42 @@ test "model_settings: max_tokens is bounded by the window the saved yarn_factor 
     const line = ctxAboveWindowLine(&line_buf, 300000, 262144, 1, .model_settings).?;
     try t.expect(std.mem.indexOf(u8, line, "or yarn_factor") == null);
     try t.expect(std.mem.endsWith(u8, line, "lower ctx_size or raise yarn_factor"));
+}
+
+test "model_settings: loop_exit_cos accepts number_string and rejects extreme or over-precise floats without panicking" {
+    const t = std.testing;
+    const k = findKey(&model_keys, "loop_exit_cos").?;
+
+    // Valid representations: integer 1, float 0.999, number_string "0.98" / "0.999" / "1.000".
+    try t.expectEqual(@as(?f64, 1.0), parseExitCosJson(.{ .integer = 1 }));
+    try t.expectEqual(@as(?f64, 0.999), parseExitCosJson(.{ .float = 0.999 }));
+    try t.expectEqual(@as(?f64, 0.98), parseExitCosJson(.{ .number_string = "0.98" }));
+    try t.expectEqual(@as(?f64, 0.999), parseExitCosJson(.{ .number_string = "0.999" }));
+    try t.expectEqual(@as(?f64, 1.0), parseExitCosJson(.{ .number_string = "1.000" }));
+    try validate(k, .{ .number_string = "0.98" });
+    try validate(k, .{ .integer = 1 });
+
+    // Invalid representations: overflow float 1e308, near-boundary over-precise 0.999999999, 4-decimal number_string, out-of-range.
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .float = 1e308 }));
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .float = 0.999999999 }));
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .number_string = "0.9995" }));
+    try t.expectEqual(@as(?f64, null), parseExitCosJson(.{ .number_string = "0.94" }));
+    try t.expectError(error.InvalidSetting, validate(k, .{ .float = 1e308 }));
+    try t.expectError(error.InvalidSetting, validate(k, .{ .float = 0.999999999 }));
+    try t.expectError(error.InvalidSetting, validate(k, .{ .number_string = "0.9995" }));
+
+    // fromValue parses number_string without panicking and ignores invalid floats cleanly.
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    var num_str_obj: std.json.ObjectMap = .empty;
+    try num_str_obj.put(a, "loop_exit_cos", .{ .number_string = "0.98" });
+    const parsed_str = fromValue(.{ .object = num_str_obj });
+    try t.expectEqual(@as(?f64, 0.98), parsed_str.loop_exit_cos);
+
+    var bad_float_obj: std.json.ObjectMap = .empty;
+    try bad_float_obj.put(a, "loop_exit_cos", .{ .float = 1e308 });
+    const parsed_bad = fromValue(.{ .object = bad_float_obj });
+    try t.expectEqual(@as(?f64, null), parsed_bad.loop_exit_cos);
 }

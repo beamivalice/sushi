@@ -106,6 +106,8 @@ assert.equal(page.adminFileText(0.98, 'loop_exit_cos'), '98');
 assert.equal(page.adminFileText(0.95, 'loop_exit_cos'), '95');
 assert.equal(page.adminFileText(1, 'loop_exit_cos'), '100');
 assert.equal(page.adminFileText(null, 'loop_exit_cos'), '');
+assert.equal(page.adminFileText('', 'loop_exit_cos'), '');
+assert.equal(page.adminFileText('   ', 'loop_exit_cos'), '');
 assert.deepEqual(
   JSON.parse(JSON.stringify(page.adminChanges([loopExitCos], { loop_exit_cos: { file: 0.999, locked: false } }, { loop_exit_cos: '99.9' }))),
   { set: {}, bad: null },

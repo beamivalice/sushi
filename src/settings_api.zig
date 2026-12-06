@@ -890,6 +890,15 @@ fn refusalMessage(arena: std.mem.Allocator, fit: model_settings.Fit, existing: ?
     return std.fmt.allocPrint(arena, "\"{s}\" cannot be set for this model: {s}", .{ r.key, r.why }) catch "a setting this model cannot honour";
 }
 
+fn promoteLoadedLoopFit(fit: *model_settings.Fit, c: *const model_mod.ModelConfig, current: model_settings.Override, edits: []const Edit) void {
+    const cooler_edited = editsCooler(edits);
+    const post_edit = withCoolerEdits(current, edits);
+    fit.supports_loop = fit.supports_loop or supportsLoopUnder(c, current) or
+        (cooler_edited and supportsLoopUnder(c, post_edit));
+    fit.supports_loop_exit = fit.supports_loop_exit or
+        (fit.supports_loop and arch_flags.archDeclaresLoopExit(c.model_type));
+}
+
 pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request_body: []const u8) !void {
     const sch = server_state.global_scheduler orelse {
         try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", http.not_ready_message, 503);
@@ -944,8 +953,7 @@ pub fn handlePost(allocator: std.mem.Allocator, stream: *http_conn.Conn, request
         var row = heldRow(entry);
         // A loaded model's Fit is the Cooler state it loaded with; the file (and the save) may since have turned it on.
         if (plan.model_edits.len > 0) if (entry.config) |c| if (model_loaded) {
-            row.fit.supports_loop = row.fit.supports_loop or supportsLoopUnder(c, current) or
-                (cooler_edited and supportsLoopUnder(c, post_edit));
+            promoteLoadedLoopFit(&row.fit, c, current, plan.model_edits);
         };
         sch.registry.mutex.unlock(sch.io);
         if (plan.model_edits.len > 0) {
@@ -3409,7 +3417,7 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expectEqualStrings(file_str, loaded_str);
     }
 
-    for ([_][]const u8{ "0.999", "0.98", "0.95", "0.985" }) |exit_text| {
+    for ([_][]const u8{ "0.999", "0.98", "0.95", "0.985", "1", "1.0" }) |exit_text| {
         const json_doc = try std.fmt.allocPrint(a, "{{\"/m/exit\":{{\"loop\":true,\"loop_exit_cos\":{s}}}}}", .{exit_text});
         defer a.free(json_doc);
         var exit_file = try model_settings.parse(a, json_doc);
@@ -3431,14 +3439,70 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         var exit_parsed = try std.json.parseFromSlice(std.json.Value, a, exit_body, .{});
         defer exit_parsed.deinit();
         const sm = exit_parsed.value.object.get("models").?.array.items[0].object;
-        const loaded_e = sm.get("loaded_with").?.object.get("loop_exit_cos").?.float;
-        const file_e = sm.get("settings").?.object.get("loop_exit_cos").?.object.get("file").?.float;
-        try testing.expectEqual(file_e, loaded_e);
-        const loaded_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = loaded_e }, .{});
+        const loaded_v = sm.get("loaded_with").?.object.get("loop_exit_cos").?;
+        const file_v = sm.get("settings").?.object.get("loop_exit_cos").?.object.get("file").?;
+        const loaded_str = try std.json.Stringify.valueAlloc(a, loaded_v, .{});
         defer a.free(loaded_str);
-        const file_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = file_e }, .{});
+        const file_str = try std.json.Stringify.valueAlloc(a, file_v, .{});
         defer a.free(file_str);
         try testing.expectEqualStrings(file_str, loaded_str);
+    }
+
+    // 5b. `refuseEdits` enforces `ds41_cooler: false` alongside `loop_exit_cos`:
+    //     refuses setting `loop_exit_cos` when `ds41_cooler` is false (unless `loop: false`),
+    //     while allowing `ds41_cooler: false` alone when `loop_exit_cos` is already saved without `loop: true`.
+    {
+        const ds_fit: model_settings.Fit = .{ .arch = "deepseek_v41", .streams_experts = true, .has_vision = false, .cooler_setting = "ds41_cooler", .supports_loop = true, .supports_loop_exit = true, .loop_available = true };
+        var rbuf: [160]u8 = undefined;
+        const refused_pair = model_settings.refuseEdits(ds_fit, null, &.{
+            .{ .key = "ds41_cooler", .value = .{ .bool = false } },
+            .{ .key = "loop_exit_cos", .value = .{ .float = 0.98 } },
+        }, &rbuf);
+        try testing.expect(refused_pair != null);
+        try testing.expectEqualStrings("loop_exit_cos", refused_pair.?.key);
+
+        var ex_file = try model_settings.parse(a, "{\"loop_exit_cos\": 0.98}");
+        defer ex_file.deinit();
+        try testing.expect(model_settings.refuseEdits(ds_fit, ex_file.parsed.?.value.object, &.{
+            .{ .key = "ds41_cooler", .value = .{ .bool = false } },
+        }, &rbuf) == null);
+
+        try testing.expect(model_settings.refuseEdits(ds_fit, null, &.{
+            .{ .key = "ds41_cooler", .value = .{ .bool = false } },
+            .{ .key = "loop", .value = .{ .bool = false } },
+            .{ .key = "loop_exit_cos", .value = .{ .float = 0.98 } },
+        }, &rbuf) == null);
+    }
+
+    // 5c. Loaded MLX DeepSeek-V4.1 re-enabling `ds41_cooler` promotes both `supports_loop` and `supports_loop_exit`,
+    //     so saving `{ds41_cooler: true, loop: true, loop_exit_cos: 0.98}` succeeds; Qwen stays `supports_loop_exit = false`.
+    if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
+        var ds_mlx = model_mod.ModelConfig{ .model_type = "deepseek_v41" };
+        ds_mlx.overrides.cooler = false;
+        ds_mlx.stampCooler();
+        var ds_fit = arch_flags.settingsFit(&ds_mlx);
+        try testing.expect(!ds_fit.supports_loop and !ds_fit.supports_loop_exit);
+        const reenable = parseRequest(arena, "{\"model\":\"ds\",\"set\":{\"ds41_cooler\":true,\"loop\":true,\"loop_exit_cos\":0.98}}").ok;
+        promoteLoadedLoopFit(&ds_fit, &ds_mlx, .{ .ds41_cooler = false }, reenable.model_edits);
+        try testing.expect(ds_fit.supports_loop and ds_fit.supports_loop_exit);
+        ds_fit.loop_available = true;
+        try testing.expect(model_settings.applies("loop_exit_cos", ds_fit));
+        const ds_saved = try save(&host, arena, io, spath, reenable, "/m/ds-mlx", ds_fit);
+        try testing.expect(ds_saved == .saved);
+    }
+    if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        var qw_mlx = model_mod.ModelConfig{
+            .model_type = "qwen4_exp",
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .spec1,
+        };
+        qw_mlx.overrides.cooler = false;
+        qw_mlx.stampCooler();
+        var qw_fit = arch_flags.settingsFit(&qw_mlx);
+        const qw_reenable = parseRequest(arena, "{\"model\":\"qw\",\"set\":{\"qwen_cooler\":true,\"loop\":true}}").ok;
+        promoteLoadedLoopFit(&qw_fit, &qw_mlx, .{ .qwen_cooler = false }, qw_reenable.model_edits);
+        try testing.expect(qw_fit.supports_loop);
+        try testing.expect(!qw_fit.supports_loop_exit);
     }
 
     // 6. Unloaded Qwen3.8 affine-EXL3 pack with a leftover `loop/` folder is gated off (supported=false, baked_available=false, save refused),

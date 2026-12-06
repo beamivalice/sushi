@@ -31,7 +31,7 @@ pub const folded_matrix_tails = [8][]const u8{
 pub const max_depth = loop_spec.max_depth;
 pub const max_cd_omega = loop_spec.max_cd_omega;
 pub const baked_subdir = loop_spec.baked_subdir;
-/// Internal opt-in env var for token-level adaptive early exit (`(0.0, 1.0]`, unset/0 = disabled).
+/// Internal opt-in env var for token-level adaptive early exit (`(0.0, 1.0)` active; unset, `0`, or `1` = disabled).
 pub const early_exit_cos_env = "SUSHI_LOOP_EXIT_COS";
 /// Maximum row count eligible for unanimous token-level early exit (matches `loop_ops.joined_rows_cap`).
 pub const early_exit_max_rows: usize = 32;
