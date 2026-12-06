@@ -65,6 +65,8 @@ pub const setFdNoCache = engram_store.setFdNoCache;
 pub const setFdReadahead = engram_store.setFdReadahead;
 pub const rdadvise = engram_store.rdadvise;
 pub const readParts = engram_store.readParts;
+pub const readPartsFor = engram_store.readPartsFor;
+pub const shouldAdvise = engram_store.shouldAdvise;
 
 /// numpy's `default_rng(seed)`: SeedSequence entropy mixing feeding PCG64 (XSL-RR), and `integers()`'s
 /// Lemire draw. The hash multipliers come from it; any other generator rehashes the whole table.
@@ -659,8 +661,9 @@ pub const Table = struct {
             .s = sc,
         };
         if (n == 0) return;
+        const disk_scales = sdim > 0 and scales_buf == null;
         if (n >= WIDE_READ_ROWS and builtin.os.tag.isDarwin()) return job.readWide(n, expert_io.processDiskBytesRead);
-        return job.readRange(0, n, readParts(n));
+        return job.readRange(0, n, readPartsFor(n, disk_scales));
     }
 
     /// The first `n` rows of `raw` dequantized to `dt`: `[n, head_dim]` (the caller frees).
@@ -727,6 +730,9 @@ pub const Table = struct {
     /// When scales are RAM-resident, scale `F_RDADVISE` is skipped completely.
     fn advise(self: *const Table, ids: []const u32, only: ?[]const u32, lo: usize, hi: usize) void {
         if (self.nocache) return;
+        const n = if (only) |o| o.len else ids.len;
+        const disk_scales = self.sdim > 0 and self.scales_buf == null;
+        if (!shouldAdvise(n, 1, disk_scales)) return;
         adviseFields(self.fd, self.rows, self.w_off, self.s_off, self.w_row, self.sdim, self.scales_buf != null, self.advised, null, ids, only, lo, hi);
     }
 
@@ -747,7 +753,6 @@ pub const Table = struct {
     ) void {
         if (comptime !builtin.os.tag.isDarwin()) return;
         const n = if (only) |o| o.len else ids.len;
-        if (n >= ADVISE_BELOW) return;
         const advise_scales = sdim > 0 and !resident_scales;
         const bound = @min(hi, n);
         var j = lo;
@@ -839,7 +844,8 @@ pub const Table = struct {
                 if (end == n) return;
                 if (self.isStopped()) return error.EngramRead;
                 const current = diskBytes();
-                if (current > previous) return self.readRange(end, n, readParts(n - end));
+                const disk_scales = self.sdim > 0 and self.scales_buf == null;
+                if (current > previous) return self.readRange(end, n, readPartsFor(n - end, disk_scales));
                 previous = current;
                 start = end;
                 end = @min(n, start + WIDE_READ_ROWS);
@@ -908,7 +914,9 @@ pub const Table = struct {
             const wl = self.w_row;
             const sl = self.sdim;
             const scales_ram: ?[]const u8 = if (self.scales_buf) |sb| sb.data else null;
-            if (!self.nocache and parts <= ADVISE_MAX_PARTS) {
+            const n_total = if (self.only) |o| o.len else self.ids.len;
+            const disk_scales = sl > 0 and scales_ram == null;
+            if (!self.nocache and shouldAdvise(n_total, parts, disk_scales)) {
                 adviseFields(self.fd, self.rows, self.w_off, self.s_off, wl, sl, scales_ram != null, self.advised, self.stop, self.ids, self.only, lo, hi);
             }
             if (self.diag) |d| d.beginBatch(slot_idx, self.layer);
@@ -1367,7 +1375,7 @@ const WIDE_READ_ROWS = engram_store.WIDE_READ_ROWS;
 const PAR_THREADS_MAX = engram_store.PAR_THREADS_MAX;
 const DEFAULT_PAR_THREADS = engram_store.DEFAULT_PAR_THREADS;
 const ADVISE_BELOW = engram_store.ADVISE_BELOW;
-const ADVISE_MAX_PARTS = engram_store.ADVISE_MAX_PARTS;
+const ADVISE_BELOW_DISK = engram_store.ADVISE_BELOW_DISK;
 const partBounds = engram_store.partBounds;
 const elapsedSince = engram_store.elapsedSince;
 threadlocal var peak_readers_for_test: usize = 0;
@@ -1545,20 +1553,29 @@ test "engram: rows read together equal rows read one at a time, in any order, wi
     }
 }
 
-test "engram: a read takes one thread per 16 rows, up to maxParThreads (default 32, tunable 1..64)" {
+test "engram: readPartsFor keeps decode/verify batches at <= 6 pread ops/thread for disk vs resident scales (tunable 1..64)" {
     const saved = engram_store.par_threads_override;
     defer engram_store.par_threads_override = saved;
 
     engram_store.par_threads_override = DEFAULT_PAR_THREADS;
-    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 192, 12 }, .{ 512, 32 }, .{ 1024, 32 }, .{ 49152, 32 } }) |c|
-        try testing.expectEqual(c[1], readParts(c[0]));
+    // Resident scales / BF16 (1 op/row): target <= 6 ops/thread up to maxParThreads (32).
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 4, 1 }, .{ 24, 4 }, .{ 32, 6 }, .{ 48, 8 }, .{ 64, 11 }, .{ 96, 16 }, .{ 144, 24 }, .{ 192, 32 }, .{ 512, 32 }, .{ 49152, 32 } }) |c|
+        try testing.expectEqual(c[1], readPartsFor(c[0], false));
+
+    // Disk-backed scales (2 ops/row): n=48..144 decode/verify wakes 16..32 threads (<= 6 ops/thread at n=48..96)
+    // instead of 3..6 threads executing 32 serial random SSD preads.
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 2, 1 }, .{ 4, 2 }, .{ 8, 3 }, .{ 16, 6 }, .{ 24, 8 }, .{ 48, 16 }, .{ 64, 22 }, .{ 96, 32 }, .{ 144, 32 }, .{ 512, 32 } }) |c|
+        try testing.expectEqual(c[1], readPartsFor(c[0], true));
 
     engram_store.par_threads_override = 64;
-    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 1 }, .{ 32, 2 }, .{ 512, 32 }, .{ 1024, 64 }, .{ 49152, 64 } }) |c|
+    for ([_][2]usize{ .{ 0, 1 }, .{ 24, 4 }, .{ 192, 32 }, .{ 384, 64 }, .{ 49152, 64 } }) |c|
         try testing.expectEqual(c[1], readParts(c[0]));
+    try testing.expectEqual(@as(usize, 48), readPartsFor(144, true));
+    try testing.expectEqual(@as(usize, 64), readPartsFor(192, true));
 
     engram_store.par_threads_override = 16;
     try testing.expectEqual(@as(usize, 16), readParts(1024));
+    try testing.expectEqual(@as(usize, 16), readPartsFor(64, true));
     try testing.expectEqual(@as(usize, 1), parseParThreads("1").?);
     try testing.expectEqual(@as(usize, 24), parseParThreads("24").?);
     try testing.expectEqual(@as(usize, 64), parseParThreads("128").?);
@@ -1566,7 +1583,7 @@ test "engram: a read takes one thread per 16 rows, up to maxParThreads (default 
     try testing.expectEqual(@as(?usize, null), parseParThreads("abc"));
 }
 
-test "engram: smart F_RDADVISE fires only below ADVISE_BELOW (<= 2 parts) and skips scales when RAM-resident" {
+test "engram: smart F_RDADVISE fires for narrow batches (<= 4 parts resident, <= 6 parts / < 96 rows disk) and skips wide parallel batches" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -1578,13 +1595,28 @@ test "engram: smart F_RDADVISE fires only below ADVISE_BELOW (<= 2 parts) and sk
     defer t.close();
     var advised: std.atomic.Value(u64) = .init(0);
     t.advised = &advised;
-    var ids: [ADVISE_BELOW + 40]u32 = undefined;
+    var ids: [ADVISE_BELOW_DISK + 40]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((i * 389) % rows);
-    // Disk-backed scales: 2 advises per row below ADVISE_BELOW, 0 at or above ADVISE_BELOW.
+
+    // Pure predicate checks across disk vs resident scales and narrow vs wide part counts.
+    try testing.expect(shouldAdvise(16, 6, true));
+    try testing.expect(shouldAdvise(64, 4, true));
+    try testing.expect(!shouldAdvise(64, 22, true));
+    try testing.expect(!shouldAdvise(96, 4, true));
+    try testing.expect(shouldAdvise(24, 4, false));
+    try testing.expect(!shouldAdvise(32, 6, false));
+    try testing.expect(!shouldAdvise(48, 4, false));
+
+    const saved_par = engram_store.par_threads_override;
+    defer engram_store.par_threads_override = saved_par;
+    engram_store.par_threads_override = DEFAULT_PAR_THREADS;
+
+    // Disk-backed scales at default 32 threads: n <= 16 (parts <= 6) fires 2 advises/row;
+    // n >= 24 (parts >= 8) already runs deep parallel preads -> 0 advises.
     for ([_]struct { n: usize, advises: u64 }{
-        .{ .n = 24, .advises = 48 },
-        .{ .n = ADVISE_BELOW - 1, .advises = 2 * (ADVISE_BELOW - 1) },
-        .{ .n = ADVISE_BELOW, .advises = 0 },
+        .{ .n = 16, .advises = 32 },
+        .{ .n = 24, .advises = 0 },
+        .{ .n = 64, .advises = 0 },
         .{ .n = ids.len, .advises = 0 },
     }) |c| {
         const before = advised.load(.monotonic);
@@ -1593,12 +1625,27 @@ test "engram: smart F_RDADVISE fires only below ADVISE_BELOW (<= 2 parts) and sk
         try testing.expectEqual(c.advises, advised.load(.monotonic) - before);
         try expectPatternRows(raw, ids[0..c.n]);
     }
-    // RAM-resident scales: 1 advise per row (weight only) below ADVISE_BELOW, 0 at or above.
+
+    // Disk-backed scales when thread cap is narrow (<= 6): F_RDADVISE stays active up to n < 96, 0 at >= 96.
+    engram_store.par_threads_override = 4;
+    for ([_]struct { n: usize, advises: u64 }{
+        .{ .n = 64, .advises = 128 },
+        .{ .n = ADVISE_BELOW_DISK - 1, .advises = 2 * (ADVISE_BELOW_DISK - 1) },
+        .{ .n = ADVISE_BELOW_DISK, .advises = 0 },
+    }) |c| {
+        const before = advised.load(.monotonic);
+        const raw = try t.read(testing.allocator, ids[0..c.n]);
+        defer raw.deinit(testing.allocator);
+        try testing.expectEqual(c.advises, advised.load(.monotonic) - before);
+        try expectPatternRows(raw, ids[0..c.n]);
+    }
+
+    // RAM-resident scales at default 32 threads: 1 advise/row (weight only) for n <= 24 (parts <= 4); 0 at >= 48.
+    engram_store.par_threads_override = DEFAULT_PAR_THREADS;
     try t.loadResidentScales(testing.allocator);
     try testing.expect(t.hasResidentScales());
     for ([_]struct { n: usize, advises: u64 }{
         .{ .n = 24, .advises = 24 },
-        .{ .n = ADVISE_BELOW - 1, .advises = ADVISE_BELOW - 1 },
         .{ .n = ADVISE_BELOW, .advises = 0 },
         .{ .n = ids.len, .advises = 0 },
     }) |c| {

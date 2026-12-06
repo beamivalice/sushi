@@ -1266,7 +1266,10 @@ pub const ReadPool = struct {
 };
 
 pub const WIDE_READ_ROWS = 4096;
-pub const PAR_ROWS_PER_THREAD = 16;
+/// Target max serial `pread` ops per worker thread on latency-critical batches (each disk-scale row = 2 ops,
+/// each resident-scale / BF16 row = 1 op). Keeps `n = 48..144` disk-scale decode/verify misses at `<= 6` ops/thread
+/// across 16–32 parallel workers instead of 3–6 threads doing 32 serial random SSD reads.
+pub const PAR_OPS_PER_THREAD = 6;
 pub const PAR_THREADS_MAX = 64;
 pub const DEFAULT_PAR_THREADS = 32;
 var cached_par_threads: std.atomic.Value(u8) = .init(0);
@@ -1275,10 +1278,13 @@ var cached_nocache: std.atomic.Value(u8) = .init(0);
 pub var par_threads_override: ?usize = null;
 /// Tests only: override `noCacheEnabled()` without mutating process environment.
 pub var nocache_override: ?bool = null;
-/// Rows below which a narrow 1–2 thread read issues `F_RDADVISE` async read-ahead; wider batches
-/// already saturate NVMe via parallel `pread`s without burning kernel CPU in `fcntl`.
+/// Smart `F_RDADVISE` cutoffs: fire async page-cache read-ahead only when thread parallelism is narrow enough
+/// (`<= 4` parts and `< 48` rows for 1-pread/row resident/BF16 tables; `<= 6` parts and `< 96` rows for
+/// 2-pread/row disk-scale tables); wider parallel batches (`>= 8` parts) already saturate NVMe queue depth.
 pub const ADVISE_BELOW = 48;
-pub const ADVISE_MAX_PARTS = 2;
+pub const ADVISE_BELOW_DISK = 96;
+pub const ADVISE_MAX_PARTS = 4;
+pub const ADVISE_MAX_PARTS_DISK = 6;
 
 pub fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo: usize, hi: usize } {
     const total = end - start;
@@ -1326,9 +1332,28 @@ pub fn noCacheEnabled() bool {
     return val;
 }
 
-/// Threads a read of `n` rows takes, this one included: one per 16 rows, up to `maxParThreads()`.
+/// Threads a read of `n` rows takes, caller included: targets `<= PAR_OPS_PER_THREAD` (6) `pread` ops/thread
+/// (`2` ops/row when `disk_scales` is true, `1` op/row when scales are RAM-resident or absent), capped at
+/// `@min(n, maxParThreads())`.
+pub fn readPartsFor(n: usize, disk_scales: bool) usize {
+    if (n <= 1) return 1;
+    const ops_per_row: usize = if (disk_scales) 2 else 1;
+    const total_ops = n *| ops_per_row;
+    const want = (total_ops + PAR_OPS_PER_THREAD - 1) / PAR_OPS_PER_THREAD;
+    return std.math.clamp(want, 1, @min(n, maxParThreads()));
+}
+
+/// Threads a 1-op/row read of `n` rows takes, caller included.
 pub fn readParts(n: usize) usize {
-    return std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, maxParThreads());
+    return readPartsFor(n, false);
+}
+
+/// Whether a read of `n` rows across `parts` threads should issue Darwin `F_RDADVISE` async read-ahead.
+pub fn shouldAdvise(n: usize, parts: usize, disk_scales: bool) bool {
+    if (disk_scales) {
+        return n < ADVISE_BELOW_DISK and parts <= ADVISE_MAX_PARTS_DISK;
+    }
+    return n < ADVISE_BELOW and parts <= ADVISE_MAX_PARTS;
 }
 
 /// Sets or clears `F_NOCACHE` on `fd` on Darwin (notifying `test_hooks.on_fcntl_nocache` in test builds).
