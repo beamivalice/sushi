@@ -518,41 +518,75 @@ test "a request's prefill phase and its decode phase less the decode transient n
     for ([_]bool{ false, true }) |tier| {
         const guard = fixtures.TierGuard.pin(false, if (tier) bills_policy.serverDiskAsk().bytes else 0);
         defer guard.restore();
-        for (cfgs) |*c| for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 8192 }) |chunk| for ([_]u64{ 16_383, 32_768, 70_001, 262_144 }) |ctx| {
-            const warm: bills_policy.WarmPrefix = .{ .mtp_on = mtp };
-            var probe = c.cfg;
-            probe.pinned_context = @intCast(ctx);
-            var prev_prefill: u64 = 0;
-            var prev_common: u64 = 0;
-            var prev_regrow: u64 = 0;
-            var pts_buf: [96]u64 = undefined;
-            const ring_floor = bills_policy.ringCompactionBytes(&probe, 8);
-            const prices_own = bills.archBillsRequest(&probe);
-            for (billSweepPoints(&pts_buf, ctx, chunk, edge)) |p| {
-                const terms = bills.prefillRequestTerms(&probe, p, ctx - p, 8, chunk, warm);
-                // A ringed arch bills its rings' compaction at every prompt, which no prompt's capacity holds: that floor is not the regrow.
-                const regrow = (terms.decode_regrow_bytes -| ring_floor) * terms.uplift_16ths / 16;
-                // An arch that prices its own request has one bill, and no regrow.
-                var prefill: u64 = undefined;
-                var common: u64 = undefined;
-                if (prices_own) {
-                    prefill = bills_mlx.prefillNeededAtChunk(&probe, p, @intCast(ctx - p), 8, chunk, warm);
-                    common = prefill;
-                } else {
-                    const phases = bills_mlx.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
-                    prefill = phases.prefill;
-                    // What the decode phase holds past the terms both phases hold: the cache's regrow.
-                    common = phases.decode - terms.decode_regrow_bytes * terms.uplift_16ths / 16;
+        const Ctx = struct {
+            cfgs: []const ArchCfg,
+            start: usize,
+            end: usize,
+            tier: bool,
+            edge: u64,
+            falls: u32 = 0,
+
+            fn run(ctx: *@This()) void {
+                for (ctx.cfgs[ctx.start..ctx.end]) |*c| {
+                    for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 8192 }) |chunk| for ([_]u64{ 16_383, 32_768, 70_001, 262_144 }) |ctx_tokens| {
+                        const warm: bills_policy.WarmPrefix = .{ .mtp_on = mtp };
+                        var probe = c.cfg;
+                        probe.pinned_context = @intCast(ctx_tokens);
+                        var prev_prefill: u64 = 0;
+                        var prev_common: u64 = 0;
+                        var prev_regrow: u64 = 0;
+                        var pts_buf: [96]u64 = undefined;
+                        const ring_floor = bills_policy.ringCompactionBytes(&probe, 8);
+                        const prices_own = bills.archBillsRequest(&probe);
+                        for (billSweepPoints(&pts_buf, ctx_tokens, chunk, ctx.edge)) |p| {
+                            const terms = bills.prefillRequestTerms(&probe, p, ctx_tokens - p, 8, chunk, warm);
+                            // A ringed arch bills its rings' compaction at every prompt, which no prompt's capacity holds: that floor is not the regrow.
+                            const regrow = (terms.decode_regrow_bytes -| ring_floor) * terms.uplift_16ths / 16;
+                            // An arch that prices its own request has one bill, and no regrow.
+                            var prefill: u64 = undefined;
+                            var common: u64 = undefined;
+                            if (prices_own) {
+                                prefill = bills_mlx.prefillNeededAtChunk(&probe, p, @intCast(ctx_tokens - p), 8, chunk, warm);
+                                common = prefill;
+                            } else {
+                                const phases = bills_mlx.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
+                                prefill = phases.prefill;
+                                // What the decode phase holds past the terms both phases hold: the cache's regrow.
+                                common = phases.decode - terms.decode_regrow_bytes * terms.uplift_16ths / 16;
+                            }
+                            if (prefill < prev_prefill or common < prev_common or (regrow < prev_regrow and regrow != 0)) {
+                                ctx.falls += 1;
+                                if (ctx.falls < 10) std.debug.print("{s} tier {} mtp {} chunk {d} ctx {d}: prompt {d} bills {d} B in the prefill and {d} B beside the decode transient, {d} and {d} B at the prompt before it, or its regrow falls from {d} to {d} B\n", .{ c.name, ctx.tier, mtp, chunk, ctx_tokens, p, prefill, common, prev_prefill, prev_common, prev_regrow, regrow });
+                            }
+                            prev_prefill = prefill;
+                            prev_common = common;
+                            prev_regrow = regrow;
+                        }
+                    };
                 }
-                if (prefill < prev_prefill or common < prev_common or (regrow < prev_regrow and regrow != 0)) {
-                    falls += 1;
-                    if (falls < 10) std.debug.print("{s} tier {} mtp {} chunk {d} ctx {d}: prompt {d} bills {d} B in the prefill and {d} B beside the decode transient, {d} and {d} B at the prompt before it, or its regrow falls from {d} to {d} B\n", .{ c.name, tier, mtp, chunk, ctx, p, prefill, common, prev_prefill, prev_common, prev_regrow, regrow });
-                }
-                prev_prefill = prefill;
-                prev_common = common;
-                prev_regrow = regrow;
             }
         };
+        const n_active = @min(@as(usize, 8), cfgs.len);
+        if (n_active == 0) continue;
+        var ctxs: [8]Ctx = undefined;
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_active) |i| {
+            const start = (cfgs.len * i) / n_active;
+            const end = (cfgs.len * (i + 1)) / n_active;
+            ctxs[i] = .{ .cfgs = cfgs, .start = start, .end = end, .tier = tier, .edge = edge };
+            if (i + 1 < n_active) {
+                if (std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]})) |th| {
+                    threads[spawned] = th;
+                    spawned += 1;
+                } else |_| {
+                    Ctx.run(&ctxs[i]);
+                }
+            }
+        }
+        ctxs[n_active - 1].run();
+        for (threads[0..spawned]) |th| th.join();
+        for (ctxs[0..n_active]) |c| falls += c.falls;
     }
     try testing.expectEqual(@as(u32, 0), falls);
 }

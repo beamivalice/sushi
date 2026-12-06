@@ -509,15 +509,20 @@ test "DeepSeek: the iogpu.wired_limit_mb a refused ssd budget names admits that 
 /// cap as free buffers at a chunk boundary (its free cap), trimmed to the next forward's cap as it begins, and starts
 /// with the decode pool parked as free buffers. The forward the borrow cannot cover, if one is, and by how much.
 fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?struct { rows: u64, end: u64, short: u64 } {
-    const c = &config.dsv41.?;
-    const cooler = @import("../cooler_side.zig").onEngine(config);
-    const bits = bills_policy.defaultKvBits(config);
-    const pool = config.expertPoolBytes();
     // `--prefill-chunk-max`, as admission reads it.
     const sr = @import("../settings_resolve.zig");
     const saved_chunk = sr.launch;
     defer sr.launch = saved_chunk;
     if (explicit > 0) sr.launch = .{ .prefill_chunk_max = explicit };
+    return borrowRefusalAtLaunch(config, seq, avail, explicit, max_tokens, free_pct);
+}
+
+/// Same as `borrowRefusal`, but assumes the caller has already set `sr.launch` for `explicit`.
+fn borrowRefusalAtLaunch(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?struct { rows: u64, end: u64, short: u64 } {
+    const c = &config.dsv41.?;
+    const cooler = @import("../cooler_side.zig").onEngine(config);
+    const bits = bills_policy.defaultKvBits(config);
+    const pool = config.expertPoolBytes();
     var free: u64 = if (cooler) pool else 0;
     const available = bills_policy.admissionAvailableFor(config, avail, 0, free);
     const billed = bills_mlx.chooseRequestPrefillChunk(config, seq, max_tokens, bits, available, 0, .{});
@@ -559,58 +564,166 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
     const MiB: u64 = 1 << 20;
     const min_avail: u64 = 256 * MiB;
     const max_avail: u64 = 8192 * MiB;
-    for ([_]bool{ true, false }) |cooler| {
+
+    // Parse the two base configs once on the main thread.
+    var base_configs: [2]model_mod.ModelConfig = undefined;
+    for ([_]bool{ true, false }, 0..) |cooler, ci| {
         var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
         config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
         config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
         config.max_position_embeddings = 1_048_576;
         config.pinned_context = 1_000_000;
         config.cooler.for_test = cooler;
-        const bits = bills_policy.defaultKvBits(&config);
-        const free = if (cooler) config.expertPoolBytes() else 0;
+        base_configs[ci] = config;
+    }
+
+    const Case = struct {
+        cooler_idx: u8,
+        borrowable: u64,
+        free_pct: u64,
+        max_tokens: u32,
+        seq: u64,
+    };
+    var cases: [144]Case = undefined;
+    var n_cases: usize = 0;
+    for ([_]bool{ true, false }, 0..) |cooler, ci| {
         // dsv41-memory, the 32 GB Mac at --ssd-budget-gb 18 holds about 2.1 GB of decoder pools; smaller budgets less.
         for ([_]u64{ 300_000_000, 1_000_000_000, 2_100_000_000 }) |borrowable| {
-            config.expert_borrow_bytes = borrowable;
             for ([_]u64{ 0, 50, 100 }) |free_pct| {
                 if (!cooler and free_pct > 0) continue;
                 for ([_]u32{ 16, 8192 }) |max_tokens| {
                     for ([_]u64{ 4096, 4097, 4600, 5100, 8400, 20_000 }) |seq| {
-                        var points: [16 + bills_policy.PREFILL_CHUNK_LADDER.len * 3]u64 = undefined;
-                        var n_pts: usize = 0;
-                        var grid = min_avail;
-                        while (grid <= max_avail) : (grid += 1024 * MiB) {
-                            points[n_pts] = grid;
-                            n_pts += 1;
-                        }
-                        for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
-                            const need = bills_mlx.prefillNeededAtChunk(&config, seq, max_tokens, bits, rung, .{});
-                            const bound = borrowAvailBoundary(&config, free, need, min_avail, max_avail);
-                            for ([_]u64{ @max(min_avail, bound -| MiB), bound, @min(max_avail, bound + MiB) }) |cand| {
-                                points[n_pts] = cand;
-                                n_pts += 1;
-                            }
-                        }
-                        std.mem.sort(u64, points[0..n_pts], {}, std.sort.asc(u64));
-                        var n_unique: usize = 0;
-                        for (points[0..n_pts]) |p| {
-                            if (n_unique == 0 or points[n_unique - 1] != p) {
-                                points[n_unique] = p;
-                                n_unique += 1;
-                            }
-                        }
-                        for (points[0..n_unique]) |avail| {
-                            for ([_]u32{ 0, 512 }) |explicit| {
-                                const r = borrowRefusal(&config, seq, avail, explicit, max_tokens, free_pct) orelse continue;
-                                std.debug.print("{s}, {d} MB of decoder pools, the engine keeping {d}% free: a {d}-token prompt (max_tokens {d}) admitted with {d} MB free at a {d}-row chunk has its {d}-row forward ending at {d} refused {d} MB short\n", .{
-                                    if (cooler) "Cooler" else "MLX", borrowable / 1_000_000, free_pct, seq, max_tokens, avail / MiB, explicit, r.rows, r.end, r.short / MiB,
-                                });
-                                return error.TestUnexpectedResult;
-                            }
-                        }
+                        cases[n_cases] = Case{
+                            .cooler_idx = @intCast(ci),
+                            .borrowable = borrowable,
+                            .free_pct = free_pct,
+                            .max_tokens = max_tokens,
+                            .seq = seq,
+                        };
+                        n_cases += 1;
                     }
                 }
             }
         }
+    }
+
+    const PointsCap = 16 + bills_policy.PREFILL_CHUNK_LADDER.len * 3;
+    const PreparedCase = struct {
+        points: [PointsCap]u64,
+        n_unique: usize,
+        cooler_idx: u8,
+        borrowable: u64,
+        free_pct: u64,
+        max_tokens: u32,
+        seq: u64,
+    };
+    var prepared: [144]PreparedCase = undefined;
+    // Precompute each case's points while `sr.launch` is untouched.
+    for (0..n_cases) |ci| {
+        const case = cases[ci];
+        var config = base_configs[case.cooler_idx];
+        config.expert_borrow_bytes = case.borrowable;
+        const bits = bills_policy.defaultKvBits(&config);
+        const free = if (config.cooler.for_test orelse false) config.expertPoolBytes() else 0;
+
+        var points: [PointsCap]u64 = undefined;
+        var n_pts: usize = 0;
+        var grid = min_avail;
+        while (grid <= max_avail) : (grid += 1024 * MiB) {
+            points[n_pts] = grid;
+            n_pts += 1;
+        }
+        for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
+            const need = bills_mlx.prefillNeededAtChunk(&config, case.seq, case.max_tokens, bits, rung, .{});
+            const bound = borrowAvailBoundary(&config, free, need, min_avail, max_avail);
+            for ([_]u64{ @max(min_avail, bound -| MiB), bound, @min(max_avail, bound + MiB) }) |cand| {
+                points[n_pts] = cand;
+                n_pts += 1;
+            }
+        }
+        std.mem.sort(u64, points[0..n_pts], {}, std.sort.asc(u64));
+        var n_unique: usize = 0;
+        for (points[0..n_pts]) |p| {
+            if (n_unique == 0 or points[n_unique - 1] != p) {
+                points[n_unique] = p;
+                n_unique += 1;
+            }
+        }
+        prepared[ci] = PreparedCase{
+            .points = points,
+            .n_unique = n_unique,
+            .cooler_idx = case.cooler_idx,
+            .borrowable = case.borrowable,
+            .free_pct = case.free_pct,
+            .max_tokens = case.max_tokens,
+            .seq = case.seq,
+        };
+    }
+
+    const N = 8;
+    const Ctx = struct {
+        base_configs: *const [2]model_mod.ModelConfig,
+        prepared: *const [144]PreparedCase,
+        start: usize,
+        end: usize,
+        explicit: u32,
+        failed: bool,
+
+        fn run(ctx: *@This()) void {
+            var i = ctx.start;
+            while (i < ctx.end) : (i += 1) {
+                const pc = ctx.prepared[i];
+                var config = ctx.base_configs[pc.cooler_idx];
+                config.expert_borrow_bytes = pc.borrowable;
+                const cooler_on = config.cooler.for_test orelse false;
+                for (pc.points[0..pc.n_unique]) |avail| {
+                    const r = borrowRefusalAtLaunch(&config, pc.seq, avail, ctx.explicit, pc.max_tokens, pc.free_pct) orelse continue;
+                    std.debug.print("{s}, {d} MB of decoder pools, the engine keeping {d}% free: a {d}-token prompt (max_tokens {d}) admitted with {d} MB free at a {d}-row chunk has its {d}-row forward ending at {d} refused {d} MB short\n", .{
+                        if (cooler_on) "Cooler" else "MLX", pc.borrowable / 1_000_000, pc.free_pct, pc.seq, pc.max_tokens, avail / MiB, ctx.explicit, r.rows, r.end, r.short / MiB,
+                    });
+                    ctx.failed = true;
+                    return;
+                }
+            }
+        }
+    };
+
+    var ctxs: [N]Ctx = undefined;
+    for ([_]u32{ 0, 512 }) |explicit| {
+        const sr = @import("../settings_resolve.zig");
+        const saved_chunk = sr.launch;
+        defer sr.launch = saved_chunk;
+        if (explicit > 0) sr.launch = .{ .prefill_chunk_max = explicit };
+
+        var threads: [N]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..N) |i| {
+            const start = (n_cases * i) / N;
+            const end = (n_cases * (i + 1)) / N;
+            ctxs[i] = Ctx{
+                .base_configs = &base_configs,
+                .prepared = &prepared,
+                .start = start,
+                .end = end,
+                .explicit = explicit,
+                .failed = false,
+            };
+            if (i == N - 1) break;
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                ctxs[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+        // Final chunk on the main thread.
+        ctxs[N - 1].run();
+        for (threads[0..spawned]) |th| th.join();
+
+        var any_failed = false;
+        for (ctxs) |c| {
+            if (c.failed) any_failed = true;
+        }
+        try std.testing.expect(!any_failed);
     }
 }
 
