@@ -3172,52 +3172,99 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
     const seqs = [_]u64{ 1, 16, 257, 2048, edge - 1, edge, edge + 1, 65_536 };
     const ctx: u32 = 131_072;
 
+    const n_threads: usize = 8;
+    const Ctx = struct {
+        bases: []const *const model_mod.ModelConfig,
+        start: usize,
+        end: usize,
+        err: ?anyerror = null,
+
+        fn run(c: *@This()) void {
+            for (c.start..c.end) |idx| {
+                const base = c.bases[idx / 2];
+                const on_engine = (idx % 2) == 1;
+                var cfg = base.*;
+                cfg.pinned_context = ctx;
+                cooler_side.forTest(&cfg, on_engine);
+                for ([_]u64{ 0, 4, 8, 16 }) |kv_bits| {
+                    for ([_]u64{ 0, 512, 2048 }) |chunk| {
+                        for (seqs) |seq| {
+                            const max_toks: u32 = @intCast(@min(@as(u64, ctx) - seq, @as(u64, 4096)));
+                            const warms = [_]bills_policy.WarmPrefix{
+                                .{},
+                                .{ .mtp_on = true },
+                                .{ .matched_tokens = @min(seq, 256), .capacity_tokens = 256, .will_donate = true },
+                                .{ .matched_tokens = @min(seq, 1024), .capacity_tokens = seq + 1024, .mtp_on = true, .thought = true },
+                            };
+                            for (warms) |warm| {
+                                const past = bills_policy.speculativeRowsPastEnd(&cfg, warm);
+                                if (c.err != null) return;
+                                if (Naive.capacity(&cfg, seq, max_toks, chunk, ctx, past, kv_bits) != bills_policy.cacheCapacityTokens(&cfg, seq, max_toks, chunk, ctx, past, kv_bits)) {
+                                    c.err = error.TestExpectedEqual;
+                                    return;
+                                }
+                                if (Naive.capacity(&cfg, seq, max_toks, chunk, ctx, past, null) != bills_policy.cacheCapacityTokens(&cfg, seq, max_toks, chunk, ctx, past, null)) {
+                                    c.err = error.TestExpectedEqual;
+                                    return;
+                                }
+                                if (Naive.regrow(&cfg, seq, max_toks, kv_bits, chunk, warm) != bills_mlx.decodeRegrowBytes(&cfg, seq, max_toks, kv_bits, chunk, warm)) {
+                                    c.err = error.TestExpectedEqual;
+                                    return;
+                                }
+                                if (Naive.trim(&cfg, seq, max_toks, kv_bits, chunk, warm) != bills_mlx.commitTrimBytes(&cfg, seq, max_toks, kv_bits, chunk, warm)) {
+                                    c.err = error.TestExpectedEqual;
+                                    return;
+                                }
+                                if (!std.meta.eql(Naive.storage(&cfg, seq, max_toks, kv_bits, chunk, warm), bills_mlx.cacheStorage(&cfg, seq, max_toks, kv_bits, chunk, warm))) {
+                                    c.err = error.TestExpectedEqual;
+                                    return;
+                                }
+                                const terms = bills.prefillRequestTerms(&cfg, seq, max_toks, kv_bits, chunk, warm);
+                                if (!std.meta.eql(bills_mlx.requestPhasesFor(&cfg, seq, max_toks, kv_bits, chunk, warm), bills_mlx.requestPhasesForTerms(&cfg, seq, kv_bits, chunk, warm, terms))) {
+                                    c.err = error.TestExpectedEqual;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const bases = fx.all();
+    const total = bases.len * 2;
+    var ctxs: [n_threads]Ctx = undefined;
+    var threads: [n_threads]std.Thread = undefined;
+    var spawned: usize = 0;
+    const n_active = @min(n_threads, total);
+    var i: usize = 0;
+    while (i < n_active) : (i += 1) {
+        const start = (total * i) / n_active;
+        const end = (total * (i + 1)) / n_active;
+        ctxs[i] = .{ .bases = &bases, .start = start, .end = end, .err = null };
+        if (i + 1 == n_active) break;
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    if (n_active > 0) Ctx.run(&ctxs[n_active - 1]);
+    for (threads[0..spawned]) |th| th.join();
+    var first_err: ?anyerror = null;
+    for (ctxs[0..n_active]) |c| {
+        if (c.err) |e| {
+            if (first_err == null) first_err = e;
+        }
+    }
+    if (first_err) |e| return e;
+
     for (fx.all()) |base| {
         for ([_]bool{ false, true }) |on_engine| {
             var cfg = base.*;
             cfg.pinned_context = ctx;
             cooler_side.forTest(&cfg, on_engine);
-            for ([_]u64{ 0, 4, 8, 16 }) |kv_bits| {
-                for ([_]u64{ 0, 512, 2048 }) |chunk| {
-                    for (seqs) |seq| {
-                        const max_toks: u32 = @intCast(@min(@as(u64, ctx) - seq, @as(u64, 4096)));
-                        const warms = [_]bills_policy.WarmPrefix{
-                            .{},
-                            .{ .mtp_on = true },
-                            .{ .matched_tokens = @min(seq, 256), .capacity_tokens = 256, .will_donate = true },
-                            .{ .matched_tokens = @min(seq, 1024), .capacity_tokens = seq + 1024, .mtp_on = true, .thought = true },
-                        };
-                        for (warms) |warm| {
-                            const past = bills_policy.speculativeRowsPastEnd(&cfg, warm);
-                            try t.expectEqual(
-                                Naive.capacity(&cfg, seq, max_toks, chunk, ctx, past, kv_bits),
-                                bills_policy.cacheCapacityTokens(&cfg, seq, max_toks, chunk, ctx, past, kv_bits),
-                            );
-                            try t.expectEqual(
-                                Naive.capacity(&cfg, seq, max_toks, chunk, ctx, past, null),
-                                bills_policy.cacheCapacityTokens(&cfg, seq, max_toks, chunk, ctx, past, null),
-                            );
-                            try t.expectEqual(
-                                Naive.regrow(&cfg, seq, max_toks, kv_bits, chunk, warm),
-                                bills_mlx.decodeRegrowBytes(&cfg, seq, max_toks, kv_bits, chunk, warm),
-                            );
-                            try t.expectEqual(
-                                Naive.trim(&cfg, seq, max_toks, kv_bits, chunk, warm),
-                                bills_mlx.commitTrimBytes(&cfg, seq, max_toks, kv_bits, chunk, warm),
-                            );
-                            try t.expectEqual(
-                                Naive.storage(&cfg, seq, max_toks, kv_bits, chunk, warm),
-                                bills_mlx.cacheStorage(&cfg, seq, max_toks, kv_bits, chunk, warm),
-                            );
-                            const terms = bills.prefillRequestTerms(&cfg, seq, max_toks, kv_bits, chunk, warm);
-                            try t.expectEqual(
-                                bills_mlx.requestPhasesFor(&cfg, seq, max_toks, kv_bits, chunk, warm),
-                                bills_mlx.requestPhasesForTerms(&cfg, seq, kv_bits, chunk, warm, terms),
-                            );
-                        }
-                    }
-                }
-            }
             // Randomized fuzz sweep across arbitrary prompt, reply, chunk, kv_bits, and restored capacities.
             for (0..40) |_| {
                 const seq: u64 = 1 + rnd.uintLessThan(u64, ctx);

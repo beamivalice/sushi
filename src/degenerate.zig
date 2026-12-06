@@ -778,6 +778,11 @@ fn expectGuardAgrees(guard: *TailGuard, ids: []const u32, start: usize) !void {
 
 /// Ticks `guard` over `ids` the way a decode loop does: `stride_seed` picks how many tokens each tick appended.
 fn guardTicksAgree(ids: []const u32, start: usize, stride_seed: u32) !void {
+    const al = testing.allocator;
+    const Check = struct { at: usize, got: ?DegenerateTail };
+    var checks = std.ArrayList(Check).empty;
+    defer checks.deinit(al);
+
     var guard: TailGuard = .{};
     var rng = stride_seed;
     var at: usize = start;
@@ -790,15 +795,70 @@ fn guardTicksAgree(ids: []const u32, start: usize, stride_seed: u32) !void {
         const got = guard.degenerateTail(ids[0..at], start);
         const hit = got != null;
         if (tick <= 4 or tick % 16 == 0 or at == ids.len or prev_hit != hit) {
-            const want = degenerateTail(ids[start..at]);
-            try testing.expectEqual(want == null, got == null);
-            if (want) |w| {
-                try testing.expectEqual(w.tier, got.?.tier);
-                try testing.expectEqual(w.start, got.?.start);
-            }
+            try checks.append(al, .{ .at = at, .got = got });
         }
         prev_hit = hit;
     }
+
+    const Ctx = struct {
+        ids: []const u32,
+        start: usize,
+        checks: []const Check,
+        lo: usize,
+        hi: usize,
+        err: *?anyerror,
+        fn run(ctx: *const @This()) void {
+            var i = ctx.lo;
+            while (i < ctx.hi) : (i += 1) {
+                const c = ctx.checks[i];
+                const want = degenerateTail(ctx.ids[ctx.start..c.at]);
+                if ((want == null) != (c.got == null)) {
+                    ctx.err.* = error.TailGuardMismatch;
+                    return;
+                }
+                if (want) |w| {
+                    if (c.got) |g| {
+                        if (w.tier != g.tier) {
+                            ctx.err.* = error.TailGuardMismatch;
+                            return;
+                        }
+                        if (w.start != g.start) {
+                            ctx.err.* = error.TailGuardMismatch;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const n_threads: usize = 8;
+    const total = checks.items.len;
+    var ctxs: [n_threads]Ctx = undefined;
+    var errs: [n_threads]?anyerror = @splat(null);
+    var threads: [n_threads]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_threads) |i| {
+        const lo = (total * i) / n_threads;
+        const hi = (total * (i + 1)) / n_threads;
+        ctxs[i] = .{
+            .ids = ids,
+            .start = start,
+            .checks = checks.items,
+            .lo = lo,
+            .hi = hi,
+            .err = &errs[i],
+        };
+        if (lo < hi) {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                Ctx.run(&ctxs[i]);
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |e| if (e) |err| return err;
 }
 
 test "TailGuard: every tick's verdict is degenerateTail's, through a healthy start, a convicting loop and a file that ends" {
