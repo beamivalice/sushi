@@ -3411,3 +3411,124 @@ test "dsv41_kernels: R3W-11 reduceGatheredMax all-NaN fallback, attnEpilogueFits
     try testing.expect(!kernels.moeDecodeFits(256, 0));
     try testing.expect(kernels.moeDecodeFits(256, 256));
 }
+
+test "dsv41 gateLogits: L=17, 24, 32 parity against gateLogitsWide and bit-exact width invariance" {
+    try mlx.requireGpu();
+    var sc = Scope.plain(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const E = 384;
+    const D = 5120;
+    const w = try sc.astype(try randn(&sc, &.{ E, D }, .float32, 311, 0.05), .bfloat16);
+    const x32 = try sc.astype(try randn(&sc, &.{ 32, D }, .float32, 312, 2.0), .bfloat16);
+    const ref_1 = try sc_mod.hostF32(try gateLogits(&sc, try sc.slice(x32, 0, 0, 1), w));
+    for ([_]usize{ 17, 24, 32 }) |L| {
+        const x = try sc.slice(x32, 0, 0, L);
+        const got = try sc_mod.hostF32(try gateLogits(&sc, x, w));
+        const wide = try sc_mod.hostF32(try moe_mod.gateLogitsWide(&sc, x, w));
+        try expectLe("gateLogits L=17..32 vs gateLogitsWide", relErrF(got, wide), 1e-4);
+        // Row 0 at L=17, 24, 32 must be bit-identical to L=1.
+        try expectBitEqual("gateLogits row 0 width invariance", got[0..E], ref_1);
+    }
+}
+
+test "dsv41 hcStageFast & hcStageFastEx: L=17, 24, 32 parity against wide fallbacks and bit-exact width invariance" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const D = 5120;
+    const HC = 4;
+    const MIX = 24;
+    const x32 = try sc.astype(try trialValues(&sc, &.{ 32, HC, D }, .float32, 0x910, 0.7), .bfloat16);
+    const y32 = try sc.astype(try trialValues(&sc, &.{ 32, D }, .float32, 0x920, 0.6), .bfloat16);
+    const pre32 = try trialValues(&sc, &.{ 32, HC }, .float32, 0x930, 0.3);
+    const post32 = try trialValues(&sc, &.{ 32, HC }, .float32, 0x940, 0.4);
+    const comb32 = try trialValues(&sc, &.{ 32, HC, HC }, .float32, 0x950, 0.25);
+    const norm_w = try sc.astype(try trialValues(&sc, &.{D}, .float32, 0x960, 0.5), .bfloat16);
+    const fn_w = try trialValues(&sc, &.{ MIX, HC * D }, .float32, 0x970, 0.02);
+    const scale = try f32Const(&sc, &.{ 0.3, 0.5, 0.7 });
+    const base = try trialValues(&sc, &.{MIX}, .float32, 0x980, 0.4);
+    const eps = try hcEps(&sc, 1e-6, 1e-6);
+    const hw: HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
+    try testing.expect(hcStageFastFits(x32, hw));
+
+    // Row 0..7 baseline at L=8 (RBLK=8) for bit-exact width invariance across L=17, 24, 32.
+    const base_st = try hcStageFast(&sc, try sc.slice(x32, 0, 0, 8), try sc.slice(pre32, 0, 0, 8), norm_w, hw, eps);
+    const base_h = try hostOf(&sc, base_st.h);
+    const base_z = try sc_mod.hostF32(base_st.z);
+    const base_ex = try hcStageFastEx(&sc, try sc.slice(x32, 0, 0, 8), try sc.slice(y32, 0, 0, 8), try sc.slice(post32, 0, 0, 8), try sc.slice(comb32, 0, 0, 8), try sc.slice(pre32, 0, 0, 8), norm_w, hw, eps);
+    const base_ex_x1 = try hostOf(&sc, base_ex.x1);
+    const base_ex_h = try hostOf(&sc, base_ex.h);
+    const base_ex_z = try sc_mod.hostF32(base_ex.z);
+
+    var map_h: [384]i32 = undefined;
+    for (&map_h, 0..) |*v, i| v.* = @intCast(i);
+    const map = try sc.ints(&map_h, &.{384});
+    const bias = try randn(&sc, &.{ 1, 384 }, .float32, 392, 0.2);
+
+    for ([_]usize{ 17, 24, 32 }) |L| {
+        const x = try sc.slice(x32, 0, 0, L);
+        const y = try sc.slice(y32, 0, 0, L);
+        const pre = try sc.slice(pre32, 0, 0, L);
+        const post = try sc.slice(post32, 0, 0, L);
+        const comb = try sc.slice(comb32, 0, 0, L);
+
+        // 1. Plain hcStageFast vs wide hcMix + hcNorm fallback.
+        const fast = try hcStageFast(&sc, x, pre, norm_w, hw, eps);
+        const fast_sp = try hcSplitZ(&sc, fast.z, HC, 20, eps);
+        const wide_z = try hcMix(&sc, x, hw, eps);
+        const wide_n = try hcNorm(&sc, wide_z, x, pre, norm_w, 20, eps);
+        const fh = try hostOf(&sc, fast.h);
+        const fz = try sc_mod.hostF32(fast.z);
+        try expectLe("hcStageFast L=17..32 h vs wide", relErrF(fh, try hostOf(&sc, wide_n.h)), 1e-2);
+        try expectLe("hcStageFast L=17..32 pre vs wide", relErrF(try sc_mod.hostF32(fast_sp.pre), try sc_mod.hostF32(wide_n.sp.pre)), 1e-5);
+        try expectLe("hcStageFast L=17..32 post vs wide", relErrF(try sc_mod.hostF32(fast_sp.post), try sc_mod.hostF32(wide_n.sp.post)), 1e-5);
+        try expectLe("hcStageFast L=17..32 comb vs wide", relErrF(try sc_mod.hostF32(fast_sp.comb), try sc_mod.hostF32(wide_n.sp.comb)), 1e-5);
+        try expectBitEqual("hcStageFast L=17..32 h prefix vs L=8", fh[0 .. 8 * D], base_h);
+        try expectBitEqual("hcStageFast L=17..32 z prefix vs L=8", fz[0 .. 8 * 125], base_z);
+
+        // 2. Expanded hcStageFastEx vs hcExpandFused(fp32) + hcStageFast, plus routeSplitSlots ride.
+        const x1_ref = try hcExpandFusedDef(&sc, x, y, post, comb, true);
+        const st_ref = try hcStageFast(&sc, x1_ref, pre, norm_w, hw, eps);
+        const st_got = try hcStageFastEx(&sc, x, y, post, comb, pre, norm_w, hw, eps);
+        const got_x1 = try hostOf(&sc, st_got.x1);
+        const got_h = try hostOf(&sc, st_got.h);
+        const got_z = try sc_mod.hostF32(st_got.z);
+        try testing.expect(bitsEqual(try hostOf(&sc, x1_ref), got_x1));
+        try testing.expect(bitsEqual(try hostOf(&sc, st_ref.h), got_h));
+        try testing.expect(bitsEqual(try sc_mod.hostF32(st_ref.z), got_z));
+        try expectBitEqual("hcStageFastEx L=17..32 x1 prefix vs L=8", got_x1[0 .. 8 * HC * D], base_ex_x1);
+        try expectBitEqual("hcStageFastEx L=17..32 h prefix vs L=8", got_h[0 .. 8 * D], base_ex_h);
+        try expectBitEqual("hcStageFastEx L=17..32 z prefix vs L=8", got_z[0 .. 8 * 125], base_ex_z);
+
+        const ex_sp = try hcSplitZ(&sc, st_got.z, HC, 20, eps);
+        const logits = try randn(&sc, &.{ ci(L), 384 }, .float32, 391 + L, 1.0);
+        const rs = try routeSplitSlots(&sc, logits, bias, 6, true, 1.0, st_got.z, HC, 20, eps, map);
+        try expectBitEqual("hcStageFastEx ride pre", try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(ex_sp.pre));
+        try expectBitEqual("hcStageFastEx ride post", try sc_mod.hostF32(rs.split.post), try sc_mod.hostF32(ex_sp.post));
+        try expectBitEqual("hcStageFastEx ride comb", try sc_mod.hostF32(rs.split.comb), try sc_mod.hostF32(ex_sp.comb));
+    }
+}
+
+test "dsv41 moe: joinedDecodeMoeRow gates 17..32 joined .rows cleanly without touching solo prefill" {
+    const prefill_mode: @import("sushi_exl3").project_rows.Mode = .{};
+    const rows_mode: @import("sushi_exl3").project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    // <= 16 and > 32 stay off joinedDecodeMoeRow.
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(1, 6, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(16, 6, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(33, 6, rows_mode));
+    // Solo prefill (i8_row32 == false) never enters joinedDecodeMoeRow.
+    for ([_]usize{ 17, 20, 24, 32 }) |r| {
+        try testing.expect(!moe_mod.joinedDecodeMoeRow(r, 6, prefill_mode));
+        try testing.expect(moe_mod.joinedDecodeMoeRow(r, 6, rows_mode));
+    }
+    // Slot ceiling guard (`DECODE_GROUP_MAX_SLOTS = 512`): 32 * 16 = 512 ok, 32 * 17 = 544 rejected.
+    try testing.expect(moe_mod.joinedDecodeMoeRow(32, 16, rows_mode));
+    try testing.expect(!moe_mod.joinedDecodeMoeRow(32, 17, rows_mode));
+}

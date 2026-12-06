@@ -408,7 +408,14 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
         const shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
         const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
         const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
-        const act = try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
+        const rows = dim(h, 0);
+        const act = if (sl.fused and mlx.streamIsGpu(sc.s) and sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS and (sl.act == .bfloat16 or sl.act == .float32) and mlx.mlx_array_dtype(g) == sl.act and mlx.mlx_array_dtype(u) == sl.act) blk: {
+            const N = dim(g, 1);
+            const ones_buf: [JOINED_NARROW_ROWS]f32 = @splat(1.0);
+            const ones = try sc.floats(ones_buf[0..rows], &.{ci(rows)});
+            const act3 = try kernels.moeAct(sc, try sc.reshape(g, &.{ ci(rows), 1, ci(N) }), try sc.reshape(u, &.{ ci(rows), 1, ci(N) }), ones, sl.swiglu_limit);
+            break :blk try sc.reshape(act3, &.{ ci(rows), ci(N) });
+        } else try sc.astype(try clampedSwiglu(sc, g, u, sl.swiglu_limit), sl.act);
         if (sl.tap) |t| try t.input(t.ctx, sl.li, .shared_act, act);
         return ly.shared[2].apply(sc, act);
     }
@@ -1593,17 +1600,21 @@ pub fn hcPre(sc: *Scope, c: *const Config, fused: bool, hc_mix_nax: bool, x: A, 
     if (fused and mlx.streamIsGpu(sc.s) and dim(hc.fn_w, 0) == (2 + c.hc_mult) * c.hc_mult and dim(x, 2) % 32 == 0) {
         const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
         const hw = kernels.HcWeights{ .fn_w = hc.fn_w, .scale = hc.scale, .base = hc.base };
-        if (dim(x, 0) <= NARROW_ROWS) {
-            if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and (ex == null or (tp.on() and kernels.hcExpandProbed()))) {
-                if (ex) |e| {
-                    const s = try e.prev.split(sc, c);
-                    const st = try kernels.hcStageFastEx(sc, x, e.y, s.post, s.comb, s.pre, norm_w, hw, eps);
-                    return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
-                } else {
-                    const st = try kernels.hcStageFast(sc, x, cpre, norm_w, hw, eps);
-                    return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
-                }
+        const rows = dim(x, 0);
+        const joined_fast = sc.rows.i8_row32 and rows > NARROW_ROWS and rows <= JOINED_NARROW_ROWS;
+        if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw) and
+            ((rows <= NARROW_ROWS and (ex == null or (tp.on() and kernels.hcExpandProbed()))) or joined_fast))
+        {
+            if (ex) |e| {
+                const s = try e.prev.split(sc, c);
+                const st = try kernels.hcStageFastEx(sc, x, e.y, s.post, s.comb, s.pre, norm_w, hw, eps);
+                return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
+            } else {
+                const st = try kernels.hcStageFast(sc, x, cpre, norm_w, hw, eps);
+                return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
             }
+        }
+        if (rows <= NARROW_ROWS) {
             const kex: ?kernels.HcExpand = if (ex) |e| blk: {
                 const s_opt = e.prev.sp orelse if (dim(e.prev.z, 1) != (2 + c.hc_mult) * c.hc_mult) try e.prev.split(sc, c) else null;
                 break :blk .{ .y = e.y, .prev = if (s_opt) |s| .{ .split = .{ .pre = s.pre, .post = s.post, .comb = s.comb } } else .{ .z = .{ .z = e.prev.z, .iters = c.hc_iters } } };

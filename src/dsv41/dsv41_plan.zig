@@ -727,6 +727,18 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
                             .route_spec = m.route_spec,
                         });
                         probes += 1;
+                        if (nrows > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and m.dspark_exact and exl3.kernels.gemmNaxOn()) {
+                            try measureProbe(m, p, .{
+                                .phase = .joined,
+                                .rows = nrows,
+                                .groups = vgroups[0..slots],
+                                .ns = vns[0..slots],
+                                .lazy_head = false,
+                                .route_spec = m.route_spec,
+                                .lm_head_nax = true,
+                            });
+                            probes += 1;
+                        }
                     }
                 }
             }
@@ -1969,7 +1981,7 @@ pub fn runJoined(m: *Model, segs: []const dsv41_forward.Seg, lazy_head: bool, ou
     try narrow.finish();
 }
 
-pub const envelope_arch = "dsv41-halves-v2";
+pub const envelope_arch = "dsv41-halves-v3";
 
 /// Exact inputs steering DeepSeek-V4.1's static-bill plan envelopes.
 pub const EnvelopeKeyInput = struct {

@@ -326,14 +326,21 @@ pub const StqStream = struct {
             }
             const first_rows = [_]usize{ 1, 3, exl3.kernels.DECODE_ROWS_MAX, 64 };
             const extra_rows = [_]usize{exl3.kernels.DECODE_ROWS_MAX};
-            var adaptive_rows: [exl3.kernels.DECODE_ROWS_MAX + 1]usize = undefined;
-            for (adaptive_rows[0..exl3.kernels.DECODE_ROWS_MAX], 1..) |*row, i| row.* = i;
-            adaptive_rows[exl3.kernels.DECODE_ROWS_MAX] = 64;
-            const widths: []const usize = if (m.adaptive_tp) &adaptive_rows else if (!warmed_first) first_rows[0..3] else &extra_rows;
+            const adaptive_max = if (m.adaptive_tp) @min(@max(exl3.kernels.DECODE_ROWS_MAX, m.servedJoinedRows()), w_mod.JOINED_NARROW_ROWS) else exl3.kernels.DECODE_ROWS_MAX;
+            var adaptive_rows: [w_mod.JOINED_NARROW_ROWS + 1]usize = undefined;
+            for (adaptive_rows[0..adaptive_max], 1..) |*row, i| row.* = i;
+            adaptive_rows[adaptive_max] = 64;
+            const widths: []const usize = if (m.adaptive_tp) adaptive_rows[0 .. adaptive_max + 1] else if (!warmed_first) first_rows[0..3] else &extra_rows;
             warmed_first = true;
             for (widths) |rows| {
                 var sc = Scope.plain(engine.allocator, mlx.engine.stream());
                 defer sc.deinit();
+                // Adaptive TP serves joined `.rows` passes at `17..servedJoinedRows()` via `joinedDecodeMoeRow`
+                // and `dsv41_moe_act(N)` on sharded TP2/TP4 views; set `.rows` so those sharded PSOs precompile
+                // before `core.seal()`. Keep `1..16` on `Scope.plain` (`exact = false`) so NAX shared warms too.
+                if (rows > exl3.kernels.DECODE_ROWS_MAX and rows <= w_mod.JOINED_NARROW_ROWS) {
+                    sc.rows = m.rowsOf(.rows);
+                }
                 const host = mlx.engine.enter(sc.s);
                 defer host.end();
                 const ids = try engine.allocator.alloc(i32, rows * k);

@@ -1160,3 +1160,29 @@ test "exl3 policy: routed NAX prefill gate enforces rows>=9, slots>=96, hardware
     try t.expect(!routedNaxPrefillOn(.ungated_fused, .{ .hidden = 5120, .inter = 2304, .experts = 256, .topk = 32 }, 16, 512, prof_m5_ultra, .{}));
     try t.expect(routedNaxPrefillOn(.none, .{ .hidden = 1536, .inter = 1536, .experts = 512, .topk = 32 }, 16, 512, prof_m5_ultra, .{}));
 }
+
+test "exl3 policy: 17..32 joined rows on standalone .none wide MoE stay on prepared group=2 decode without routed NAX prefill" {
+    const t = std.testing;
+    const g_dsv41: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .topk = 6, .tile_major = true };
+    for ([_]c_int{ 17, 20, 24, 32 }) |rows| {
+        const dp = decodePolicy(.none, g_dsv41, rows, rows * 6, prof_m5_ultra, false, .{});
+        try t.expect(dp.eligible);
+        try t.expect(dp.prepared);
+        try t.expectEqual(PairKind.prepared, dp.pair_kind);
+        try t.expectEqual(DownKind.prepared, dp.down_kind);
+        try t.expectEqual(@as(c_int, 2), dp.group);
+        try t.expect(!dp.routed_nax_prefill);
+    }
+    // 9..16 rows on .ungated_fused unlock shared_nax when shared_nax_off is false (stochastic joined serving),
+    // and lock it back off when shared_nax_off is true (exact/greedy serving).
+    for ([_]c_int{ 9, 12, 16 }) |rows| {
+        const dp_nax = decodePolicy(.ungated_fused, g_dsv41, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = false });
+        try t.expect(dp_nax.eligible);
+        try t.expect(dp_nax.shared_nax);
+        try t.expectEqual(rows == 16, dp_nax.routed_nax_prefill);
+        const dp_exact = decodePolicy(.ungated_fused, g_dsv41, rows, rows * 6, prof_m5_ultra, true, .{ .shared_nax_off = true });
+        try t.expect(dp_exact.eligible);
+        try t.expect(!dp_exact.shared_nax);
+        try t.expect(!dp_exact.routed_nax_prefill);
+    }
+}

@@ -159,7 +159,8 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, mix: ?*HcMix, qu
         .resident => {},
     };
     if (ctx.fusedOn(sc) and c.experts <= 1024) {
-        const logits = if (rows <= NARROW_ROWS and c.dim % 8 == 0)
+        const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
+        const logits = if (rows <= gate_rows and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
         else
             try gateLogitsWide(sc, h, ly.gate_w);
@@ -454,10 +455,14 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
         shared_lora = cfg;
     }
     // The multi-row shared NAX reduction has a different sum order from the one-row chain.
+    // Unlock NAX shared (and unfolded routed NAX) at 9..16 rows when the caller explicitly opted the joined
+    // batch into non-bit-exact NAX (`lm_head_nax`, i.e., unseeded non-greedy serving or `draftBatch`), keeping
+    // greedy/seeded/1..8-row passes strictly bit-exact.
+    const allow_shared_nax = sc.rows.lm_head_nax and dim(x, 0) > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX));
     const y = try exl3.rate_groups.moeDecodeClampedSharedFusedWith(sc.s, x, rb, flat, scores, k, out_dt, se, limit, .{
         .expand = epi,
         .keep = keep,
-        .shared_nax_off = sc.rows.exact,
+        .shared_nax_off = sc.rows.exact and !allow_shared_nax,
         .shared_lora = shared_lora,
     }) orelse return null;
     shared_rides += 1;
@@ -474,12 +479,12 @@ fn prefillWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3
 /// SwiGLU of each, summed, plus the shared expert's output (`[L, dim]`, f32). Decode-width chunks ride the
 /// one-dispatch-per-stage decode chain, whose reduce adds the shared expert, wider ones the grouped GEMM.
 pub fn stqRouted(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp) !A {
-    return stqRoutedEarly(sc, dec, limit, rb, x, slots, wts, shared, null, null);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, true, true);
 }
 
 /// `stqRouted` at decode width, keeping the down planes of the fused chain in `keep` where that chain runs.
 pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, keep: *exl3.rate_groups.Kept) !A {
-    return stqRoutedEarly(sc, dec, limit, rb, x, slots, wts, shared, null, keep);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, keep, true, false);
 }
 
 /// `stqRouted` over the slots `host_slots` (flat, as `slots`), reusing the planes `kept` holds for every pick not in `bad`
@@ -502,15 +507,27 @@ pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
 /// `stqRouted` with shared-folded LoRA disabled (used by speculative settle on streamed layers so
 /// `route_spec=true` matches `route_spec=false` bit-for-bit on adapted non-resident layers).
 pub fn stqRoutedNoLora(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, false);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, false, false);
 }
 
 /// `stqRouted`, a wide chunk keeping each pool's gate and up planes in `early` (`rate_groups.EarlyPlanes`).
 pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept) !A {
-    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true);
+    return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, early, keep, true, false);
 }
 
-fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool) !A {
+/// Whether a `17..JOINED_NARROW_ROWS` joined `.rows` pass stays on the decode MoE chain
+/// (`moeDecodeClampedWith` + INT8 NAX row-32 `sharedExpert` + fused `hcExpand` epilogue) instead of
+/// falling off the 16-row cliff into `moePrefillSharedFusedEarly`.
+/// Gated on `rows_mode.i8_row32` (`.rows` only, never solo `.prefill`) so solo prefill keeps its wide path
+/// and never triggers un-warmed `NSLOTS` PSOs on non-joined loads.
+pub fn joinedDecodeMoeRow(rows: usize, top_k: usize, rows_mode: exl3.project_rows.Mode) bool {
+    return rows > exl3.kernels.DECODE_ROWS_MAX and
+        rows <= JOINED_NARROW_ROWS and
+        rows_mode.i8_row32 and
+        rows * top_k <= @as(usize, @intCast(exl3.policy.DECODE_GROUP_MAX_SLOTS));
+}
+
+fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, early: ?*exl3.rate_groups.EarlyPlanes, keep: ?*exl3.rate_groups.Kept, allow_shared_lora: bool, allow_joined_decode: bool) !A {
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
     const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{ci(L) * k});
@@ -519,9 +536,10 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     exl3.kernels.setDecodeParams(dec);
     // `shared.expandOf()`: the new stream rather than the sum, written directly by the finish reduce.
     const expand: ?Expand = shared.expandOf();
+    const joined_decode = allow_joined_decode and early == null and !rb.prefill_only and joinedDecodeMoeRow(L, @intCast(k), sc.rows);
     // The decode reduce returns one row as `[dim]`.
-    if (L <= exl3.kernels.DECODE_ROWS_MAX) {
-        if (shared == .layer) {
+    if (L <= exl3.kernels.DECODE_ROWS_MAX or joined_decode) {
+        if (L <= exl3.kernels.DECODE_ROWS_MAX and shared == .layer) {
             const sl = shared.layer;
             const out_dt: mlx.mlx_dtype = if (tp.on()) sl.act else .float32;
             if (try routedWithShared(sc, sl, out_dt, limit, rb, x, flat, scores, k, expand, keep, allow_shared_lora)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
@@ -639,8 +657,9 @@ pub fn foldsExpand(ctx: MoeCtx, sh: *const Shared, li: usize, x1: A) bool {
         (sh.spec_on or (residentLayer(ctx, li) and ctx.layers[li].shared[0].stq != null)) and ctx.experts.* == .hook
     else
         ctx.dspark != null and ctx.layers[li].shared[0].stq != null;
+    const decode_rows = rows <= exl3.kernels.DECODE_ROWS_MAX or (!sh.spec_on and joinedDecodeMoeRow(rows, ctx.layers[li].top_k, ctx.rows));
     return !tp.on() and (!w_mod.sharedLora(&ctx.layers[li]) or !sh.spec_on) and ctx.fused and mlx.streamIsGpu(ctx.s) and resident_or_dspark and sh.img.ctx == null and ctx.cfg.expert_dec != null and
-        rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
+        decode_rows and ctx.trace == null and ctx.tap == null and ctx.prof(rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == ctx.act;
 }
 
@@ -685,14 +704,19 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
         // At decode widths the GPU runs the shared expert while the host reads the picks and fills the misses, and the
         // layer is only submitted: the next layer's picks depend on it, so their read is the one wait per layer.
         // On Cooler resident layers the host never reads the picks, so skip the per-layer CB split.
-        const early = !ctx.sync_layers and dim(h, 0) <= exl3.kernels.DECODE_ROWS_MAX;
-        const resident_engine = mlx.engine.isStream(ctx.s) and residentLayer(ctx, li);
+        const rows = dim(h, 0);
+        const early = !ctx.sync_layers and rows <= exl3.kernels.DECODE_ROWS_MAX;
+        const resident = residentLayer(ctx, li);
+        const resident_engine = mlx.engine.isStream(ctx.s) and resident;
         if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
-        const wide = !w_mod.sharedLora(ly) and ctx.tap == null and ctx.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
-        const lora_rides = w_mod.sharedLora(ly) and dim(h, 0) <= exl3.kernels.DECODE_ROWS_MAX and ctx.act == .bfloat16 and mlx.mlx_array_dtype(h) == .bfloat16;
-        const rides = (!w_mod.sharedLora(ly) or lora_rides) and !wide and ctx.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(ctx, li);
+        // Joined 17..32-row resident passes keep the decode routed chain (`moeDecodeClampedWith`) paired with the
+        // INT8 NAX row-32 `sharedExpert` and folded `hcExpand` epilogue (`!wide`, `!rides`).
+        const joined_decode = resident and joinedDecodeMoeRow(rows, ly.top_k, ctx.rows);
+        const wide = !w_mod.sharedLora(ly) and ctx.tap == null and ctx.shared_fold and rows > exl3.kernels.DECODE_ROWS_MAX and !joined_decode and ly.shared[0].stq != null;
+        const lora_rides = w_mod.sharedLora(ly) and rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.act == .bfloat16 and mlx.mlx_array_dtype(h) == .bfloat16;
+        const rides = (!w_mod.sharedLora(ly) or lora_rides) and !wide and rows <= exl3.kernels.DECODE_ROWS_MAX and ctx.tap == null and pf == null and ly.shared[0].stq != null and resident;
         const sy: SharedOp = if (wide)
             .{ .layer = ctx.sharedLayer(li, null) }
         else if (rides)

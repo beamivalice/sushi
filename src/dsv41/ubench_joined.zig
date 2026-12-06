@@ -24,13 +24,14 @@ pub const bench: report.Bench = .{
     .what = "resident decode with one prefilled state per request (rolled back per round), stage breakdown (trunk_shared includes dense EXL3 trunk/attn linears; moe_routed includes fused shared at decode width), and solo parity check",
     .unit = .ms,
     .steps = 100,
-    .axes = &.{.{ .name = "rows", .values = &.{ "1", "2", "4", "8", "16" } }},
+    .axes = &.{.{ .name = "rows", .values = &.{ "1", "2", "4", "8", "16", "20", "24", "32" } }},
     .arms = &.{"forward"},
     .ref = "forward",
     .opts = &.{
         .{ .name = "kv", .help = "tokens prefilled per request before each rung (default 4096, up to 32768+)" },
         .{ .name = "stage", .help = "run a post-rung kernelProf stage breakdown pass (1=on default, 0=off)" },
         .{ .name = "verify", .help = "solo parity check on step 0: bit-exact at <3 rows, NAX FP tolerance at >=3 rows (1=on default, 0=off)" },
+        .{ .name = "nax", .help = "opt >8-row joined forwards into lm_head_nax + shared_nax (0=exact default, 1=stochastic serving)" },
     },
     .run = runDecode,
 };
@@ -39,16 +40,17 @@ pub const shape_bench: report.Bench = .{
     .name = "dsv41.joined_shape",
     .scope = .dsv41,
     .kind = .pack,
-    .what = "16 total rows split as N requests x width rows (16x1 plain decode vs 8x2, 4x4, 2x8, 1x16 grouped verify) with per-round KV rollback, isolating per-request KV/attention setup vs per-row compute",
+    .what = "16..32 total rows split as N requests x width rows (16x1 plain decode vs 8x2, 4x4, 2x8, 1x16, 5x4, 8x3, 8x4 grouped verify) with per-round KV rollback, isolating per-request KV/attention setup vs per-row compute",
     .unit = .ms,
     .steps = 100,
-    .axes = &.{.{ .name = "shape", .values = &.{ "16x1", "8x2", "4x4", "2x8", "1x16" }, .numeric = false }},
+    .axes = &.{.{ .name = "shape", .values = &.{ "16x1", "8x2", "4x4", "2x8", "1x16", "5x4", "8x3", "8x4" }, .numeric = false }},
     .arms = &.{"forward"},
     .ref = "forward",
     .opts = &.{
         .{ .name = "kv", .help = "tokens prefilled per request before each rung (default 4096, up to 32768+)" },
         .{ .name = "stage", .help = "run a post-rung kernelProf stage breakdown pass (1=on default, 0=off)" },
         .{ .name = "verify", .help = "solo parity check on step 0: bit-exact at <3 rows, NAX FP tolerance at >=3 rows (1=on default, 0=off)" },
+        .{ .name = "nax", .help = "opt >8-row joined forwards into lm_head_nax + shared_nax (0=exact default, 1=stochastic serving)" },
     },
     .run = runShape,
 };
@@ -93,7 +95,7 @@ fn classifyKernel(k: core.KernelStat, prof_steps: usize, total_rows: usize) Stag
         "sushi_exl3_rows_finish_rms_ring",
         "sushi_exl3_rows_finish_rope",
     })) return .attn_kv;
-    const is_linear = hasAny(k.name, &.{ "sushi_exl3_rows_", "exl3_nax_rows", "dsv41_dense_f32x" });
+    const is_linear = hasAny(k.name, &.{ "sushi_exl3_rows_", "exl3_nax_rows", "dsv41_dense_f32x", "sushi_exl3_dense_row32_i8" });
     if (is_linear and !hasAny(k.name, &.{ "_ring", "_rope" })) {
         const disp = @max(@as(u64, 1), k.dispatches);
         const read_per_disp = k.read_bytes / disp;
@@ -130,6 +132,8 @@ fn solo(xfm: *Trunk, req: *dsv.Request, ids: []const u32) !mlx.mlx_array {
     return xfm.forwardWith(&ctx, input);
 }
 
+const max_total_rows: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+
 const Sample = struct {
     xfm: *Trunk,
     m: *dsv.Model,
@@ -144,6 +148,7 @@ const Sample = struct {
     kv: usize,
     steps: usize,
     verify_on: bool,
+    nax_on: bool = false,
     prng: std.Random.DefaultPrng = std.Random.DefaultPrng.init(0xd541),
     verified: usize = 0,
     checked: bool = false,
@@ -191,6 +196,8 @@ const Sample = struct {
         for (self.reqs[0..self.n_reqs], segs[0..self.n_reqs], 0..) |*req, *sg, i| {
             sg.* = .{ .request = req, .ids = ids[i * self.width ..][0..self.width] };
         }
+        const push_nax = if (self.nax_on and self.totalRows() > @as(usize, @intCast(@import("sushi_exl3").project_rows.PROJECT_ROWS_MAX))) self.m.pushRowsLmHeadNax(true) else null;
+        defer if (push_nax) |p| p.end();
         return serving.forwardRows(self.xfm, segs[0..self.n_reqs]);
     }
 
@@ -252,7 +259,7 @@ const Sample = struct {
 fn sampleForward(s: *Sample, _: usize) !f64 {
     try s.resetToKv();
     s.prng = std.Random.DefaultPrng.init(0xd541);
-    var ids: [16]u32 = undefined;
+    var ids: [max_total_rows]u32 = undefined;
     const total_rows = s.totalRows();
     const start = mlx.engine.stats();
     var clock = @import("../expert_stream/metrics.zig").Clock.init();
@@ -277,7 +284,7 @@ fn profileStages(s: *Sample, label: []const u8) !StageStats {
     try s.resetToKv();
     s.prng = std.Random.DefaultPrng.init(0xd541);
     const prof_steps = @min(s.steps, 10);
-    var ids: [16]u32 = undefined;
+    var ids: [max_total_rows]u32 = undefined;
     const total_rows = s.totalRows();
     try core.sync();
     const old_prof = core.kernel_prof_hook;
@@ -350,6 +357,7 @@ const RunOpts = struct {
     kv: usize,
     stage: bool,
     verify: bool,
+    nax: bool,
 };
 
 fn parseFlag(run: *const report.Run, key: []const u8, default: bool) !bool {
@@ -366,6 +374,7 @@ fn parseOpts(run: *const report.Run) !RunOpts {
         .kv = kv,
         .stage = try parseFlag(run, "stage", true),
         .verify = try parseFlag(run, "verify", true),
+        .nax = try parseFlag(run, "nax", false),
     };
 }
 
@@ -425,6 +434,7 @@ fn runRung(
         .kv = opts.kv,
         .steps = steps,
         .verify_on = opts.verify,
+        .nax_on = opts.nax,
     };
     try run.interleave(label, &sample, sampleForward);
     try run.metric("forward", "dispatches", "", sample.dispatches);
@@ -494,13 +504,33 @@ fn withLoadedModel(run: *report.Run, comptime body: fn (*report.Run, *Trunk, *ds
     try body(run, &xfm, m, opts);
 }
 
+fn decodeShapeForRows(rows: usize, slot_cap: usize) !struct { n: usize, w: usize } {
+    if (rows == 0) return error.Dsv41RowsWidth;
+    if (rows <= slot_cap) return .{ .n = rows, .w = 1 };
+    const pref_max = @min(@as(usize, 8), slot_cap);
+    var n: usize = pref_max;
+    while (n >= 2) : (n -= 1) {
+        if (rows % n == 0) return .{ .n = n, .w = rows / n };
+    }
+    var hi: usize = slot_cap;
+    while (hi > pref_max) : (hi -= 1) {
+        if (rows % hi == 0) return .{ .n = hi, .w = rows / hi };
+    }
+    return error.Dsv41RowsWidth;
+}
+
 fn runDecodeBody(run: *report.Run, xfm: *Trunk, m: *dsv.Model, opts: RunOpts) !void {
-    const slot_cap = @min(m.maxJoinedRows(), @import("dsv41_store.zig").max_joined_slots);
+    const max_rows = m.maxJoinedRows();
+    const slot_cap = @min(max_rows, @import("dsv41_store.zig").max_joined_slots);
     for (run.axis("rows")) |v| {
         const rows = try std.fmt.parseUnsigned(usize, v, 10);
-        if (rows == 0 or rows > slot_cap) return error.Dsv41RowsWidth;
-        const label = try std.fmt.allocPrint(run.a, "{d} requests, {d} keys", .{ rows, opts.kv });
-        try runRung(run, xfm, m, opts, rows, 1, true, label);
+        if (rows == 0 or rows > max_rows) return error.Dsv41RowsWidth;
+        const sh = try decodeShapeForRows(rows, slot_cap);
+        const label = if (sh.w == 1)
+            try std.fmt.allocPrint(run.a, "{d} requests, {d} keys", .{ sh.n, opts.kv })
+        else
+            try std.fmt.allocPrint(run.a, "{d} rows ({d}x{d}), {d} keys", .{ rows, sh.n, sh.w, opts.kv });
+        try runRung(run, xfm, m, opts, sh.n, sh.w, true, label);
     }
 }
 
