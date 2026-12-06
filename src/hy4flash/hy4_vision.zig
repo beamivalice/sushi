@@ -524,7 +524,7 @@ const Tap = struct { lo: u32, hi: u32, t: f32 };
 fn positionEdge(rows: u64) ?u32 {
     if (rows < 2) return null;
     const edge = std.math.sqrt(rows - 1);
-    if (edge * edge + 1 != rows) return null;
+    if (@as(u64, edge) * @as(u64, edge) + 1 != rows) return null;
     return @intCast(edge);
 }
 
@@ -757,6 +757,10 @@ test "hy4 vision: a position table of one row has no grid and is refused, and ax
     // A row count that is not one plus a square has no grid side.
     try t.expectEqual(@as(?u32, null), positionEdge(6));
     try t.expectEqual(@as(?u32, null), positionEdge(128 * 128 + 2));
+    // Large `u64` row counts widen `edge * edge` to `u64` instead of overflowing `u32`.
+    try t.expectEqual(@as(?u32, 65536), positionEdge((@as(u64, 1) << 32) + 1));
+    try t.expectEqual(@as(?u32, null), positionEdge((@as(u64, 1) << 32) + 2));
+    try t.expectEqual(@as(?u32, null), positionEdge(std.math.maxInt(u64)));
     // `edge == 0` would underflow `edge - 1`; the axis refuses it instead.
     try t.expectError(error.Hy4VisionPositionTable, axis(t.allocator, 4, 0));
     const taps = try axis(t.allocator, 4, 1);

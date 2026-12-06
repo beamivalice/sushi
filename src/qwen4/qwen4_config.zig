@@ -229,18 +229,35 @@ pub fn validateQwen4Config(config: *const ModelConfig) !void {
     }
     // The vision tower divides by these, indexes its position table with them and `@divExact`s the head dim.
     if (config.qwen_vision) {
-        if (config.qv_depth == 0 or config.qv_hidden == 0 or config.qv_heads == 0 or
-            config.qv_hidden % config.qv_heads != 0 or config.qv_intermediate == 0 or
+        const max_dim: u32 = std.math.maxInt(c_int);
+        if (config.qv_depth == 0 or config.qv_depth > max_dim or
+            config.qv_hidden == 0 or config.qv_hidden > max_dim or
+            config.qv_heads == 0 or config.qv_heads > max_dim or
+            config.qv_hidden % config.qv_heads != 0 or
+            config.qv_intermediate == 0 or config.qv_intermediate > max_dim or
             config.qv_patch == 0 or config.qv_patch > 64 or
             config.qv_temporal_patch == 0 or config.qv_temporal_patch > 8 or
             config.qv_merge == 0 or config.qv_merge > 8 or
-            config.qv_num_pos_emb == 0 or config.qv_out_hidden != config.hidden_size)
+            config.qv_num_pos_emb == 0 or config.qv_num_pos_emb > max_dim or
+            config.qv_out_hidden == 0 or config.qv_out_hidden > max_dim or
+            config.qv_out_hidden != config.hidden_size)
         {
             return error.InvalidQwen4Geometry;
         }
-        if (config.qv_head_dim % 4 != 0) return error.InvalidQwen4Geometry;
+        const head_dim = config.qv_hidden / config.qv_heads;
+        if (head_dim % 4 != 0) return error.InvalidQwen4Geometry;
+        if (config.qv_head_dim != 0 and config.qv_head_dim != head_dim) return error.InvalidQwen4Geometry;
+        // Merger reshapes `hidden * merge²` and QKV projects `3 * hidden` into signed `c_int` shapes.
+        const merge2: u32 = config.qv_merge * config.qv_merge;
+        for ([_][2]u32{
+            .{ config.qv_hidden, merge2 },
+            .{ config.qv_hidden, 3 },
+        }) |dims| {
+            const width = std.math.mul(u32, dims[0], dims[1]) catch return error.InvalidQwen4Geometry;
+            if (width > max_dim) return error.InvalidQwen4Geometry;
+        }
         // `num_grid_per_side` is the table's square side; a table that is not one has no grid.
-        const side: u32 = @intFromFloat(@sqrt(@as(f64, @floatFromInt(config.qv_num_pos_emb))));
+        const side: u32 = std.math.sqrt(config.qv_num_pos_emb);
         if (side * side != config.qv_num_pos_emb) return error.InvalidQwen4Geometry;
     }
 }
@@ -290,11 +307,15 @@ pub fn parseQwenVisionFields(config: *ModelConfig, root: std.json.ObjectMap, cfg
             if (vc.get("num_position_embeddings")) |v| {
                 if (v == .integer) config.qv_num_pos_emb = try cfgInt(u32, v);
             }
+            var has_out_hidden = false;
             if (vc.get("out_hidden_size")) |v| {
-                if (v == .integer) config.qv_out_hidden = try cfgInt(u32, v);
+                if (v == .integer) {
+                    config.qv_out_hidden = try cfgInt(u32, v);
+                    has_out_hidden = true;
+                }
             }
             if (config.qv_heads != 0) config.qv_head_dim = config.qv_hidden / config.qv_heads;
-            if (config.qv_out_hidden == 0) config.qv_out_hidden = config.hidden_size;
+            if (!has_out_hidden and config.qv_out_hidden == 0) config.qv_out_hidden = config.hidden_size;
         }
     }
     // Interleaved M-RoPE sections (text_config.rope_parameters). rope_theta /
@@ -654,13 +675,40 @@ test "qwen4_exp config: a vision tower the encoder divides by or indexes with is
         "{\"depth\":27,\"hidden_size\":1150,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
         // `(qv_hidden / qv_heads) % 4 != 0`: `rotateHalf` `@divExact`s the head dim and the rope tiles it by four.
         "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":128,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
-        // The merger's output must splice into the trunk's hidden size.
+        // The merger's output must splice into the trunk's hidden size; explicit 0 must not silently default to hidden_size.
         "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":1024}",
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":0}",
+        // `46341^2` is a perfect square in `u32` that overflows `i32` in `posEmbedInterpolate`.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2147488281,\"out_hidden_size\":2560}",
+        // `qv_hidden * qv_merge^2` overflows `c_int` (both in `u32` and past `maxInt(c_int)`).
+        "{\"depth\":27,\"hidden_size\":536870912,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        "{\"depth\":27,\"hidden_size\":1073741824,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        // `3 * qv_hidden` overflows `c_int` even when `qv_merge == 1`.
+        "{\"depth\":27,\"hidden_size\":1073741824,\"num_heads\":16,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":1,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        // `qv_intermediate` past `maxInt(c_int)`.
+        "{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":2147483648,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
+        // `qv_heads` past `maxInt(c_int)`.
+        "{\"depth\":27,\"hidden_size\":2147483648,\"num_heads\":2147483648,\"intermediate_size\":4304,\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304,\"out_hidden_size\":2560}",
     }) |vc| {
         const doc = try std.fmt.allocPrint(t.allocator, "{s},\"vision_config\":{s}}}", .{ qwen4CaseJson(QWEN4_GOOD_FIELDS)[0 .. qwen4CaseJson(QWEN4_GOOD_FIELDS).len - 1], vc });
         defer t.allocator.free(doc);
         try expectError(error.InvalidQwen4Geometry, parseConfigFromJson(t.allocator, doc));
     }
+    // Omitted `out_hidden_size` still defaults to the trunk's `hidden_size`.
+    const omitted_out = ",\"vision_config\":{\"depth\":27,\"hidden_size\":1152,\"num_heads\":16,\"intermediate_size\":4304," ++
+        "\"patch_size\":16,\"temporal_patch_size\":2,\"spatial_merge_size\":2,\"num_position_embeddings\":2304}";
+    const c_omitted = try parseConfigFromJson(t.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS ++ omitted_out));
+    try t.expectEqual(c_omitted.hidden_size, c_omitted.qv_out_hidden);
+    // Direct `validateQwen4Config` callers leaving `qv_head_dim == 0` still check `(qv_hidden / qv_heads) % 4`,
+    // and an inconsistent non-zero `qv_head_dim` is refused.
+    var direct = c;
+    direct.qv_head_dim = 0;
+    try validateQwen4Config(&direct);
+    direct.qv_heads = 128; // 1152 / 128 = 9, not divisible by 4
+    try expectError(error.InvalidQwen4Geometry, validateQwen4Config(&direct));
+    direct.qv_heads = 16;
+    direct.qv_head_dim = 64; // disagrees with 1152 / 16 = 72
+    try expectError(error.InvalidQwen4Geometry, validateQwen4Config(&direct));
 }
 
 test "parseConfigFromJson: the shipped (unscaled) qwen4_exp config is untouched" {

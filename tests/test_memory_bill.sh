@@ -112,6 +112,7 @@ with open(os.path.join(sb, "config.json"), "w") as f:
             "patch_size": 16,
             "spatial_merge_size": 2,
             "temporal_patch_size": 2,
+            "num_position_embeddings": 2304,
         },
     }, f)
 trunk_b = 16 * 1024 * 1024

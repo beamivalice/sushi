@@ -146,16 +146,48 @@ test "specWarmVerify frees only the rows specWarmIds made before a failure" {
             freed[r] = true;
         }
     };
-    const Ctx = struct {
-        fn make(_: *const @This(), i: usize) error{HostArrayRefused}!u32 {
-            if (i == 3) return error.HostArrayRefused;
+    const Warm = struct {
+        ids: *[MAX_BATCH_ROWS][MAX_WARM_SEQ]i32,
+        seq: usize,
+        fail_at: ?usize,
+        fn make(w: *const @This(), i: usize) mlx.HostArrayRefused!u32 {
+            if (w.fail_at) |k| if (i == k) return error.HostArrayRefused;
+            const buf: []i32 = w.ids[i][0..w.seq];
+            @memset(buf, @intCast(i));
             return @intCast(i);
         }
     };
+
+    var ids: [MAX_BATCH_ROWS][MAX_WARM_SEQ]i32 = undefined;
+
+    // Failure at index 0 frees nothing and leaves all rows untouched.
     Fake.freed = @splat(false);
-    var rows: [MAX_BATCH_ROWS]u32 = @splat(0xdead);
-    try testing.expectError(error.HostArrayRefused, fillWarmRows(u32, &rows, &Ctx{}, Ctx.make, Fake.free));
+    var rows0: [MAX_BATCH_ROWS]u32 = @splat(0xdead);
+    const warm0: Warm = .{ .ids = &ids, .seq = 4, .fail_at = 0 };
+    try testing.expectError(error.HostArrayRefused, fillWarmRows(u32, &rows0, &warm0, Warm.make, Fake.free));
+    for (Fake.freed) |was| try testing.expect(!was);
+    for (rows0) |r| try testing.expectEqual(@as(u32, 0xdead), r);
+
+    // Mid-way failure frees only the rows already created (0..3), never the uninitialized tail.
+    Fake.freed = @splat(false);
+    var rows3: [MAX_BATCH_ROWS]u32 = @splat(0xdead);
+    const warm3: Warm = .{ .ids = &ids, .seq = 4, .fail_at = 3 };
+    try testing.expectError(error.HostArrayRefused, fillWarmRows(u32, &rows3, &warm3, Warm.make, Fake.free));
     for (Fake.freed, 0..) |was, i| try testing.expectEqual(i < 3, was);
+    for (rows3[3..]) |r| try testing.expectEqual(@as(u32, 0xdead), r);
+
+    // Full success returns rows.len, frees nothing, and writes through `*const Warm`'s mutable `ids` pointer.
+    Fake.freed = @splat(false);
+    var rows_ok: [MAX_BATCH_ROWS]u32 = @splat(0xdead);
+    const warm_ok: Warm = .{ .ids = &ids, .seq = 4, .fail_at = null };
+    const filled = try fillWarmRows(u32, &rows_ok, &warm_ok, Warm.make, Fake.free);
+    try testing.expectEqual(rows_ok.len, filled);
+    for (Fake.freed) |was| try testing.expect(!was);
+    for (rows_ok, 0..) |r, i| {
+        try testing.expectEqual(@as(u32, @intCast(i)), r);
+        try testing.expectEqual(@as(i32, @intCast(i)), ids[i][0]);
+        try testing.expectEqual(@as(i32, @intCast(i)), ids[i][3]);
+    }
 }
 
 /// The binder places the PLE by exact equality and nothing downstream notices its absence: a PLE-less trunk emits
@@ -219,7 +251,7 @@ fn specWarmVerify(self: *Trunk, slots: []const *SpecWarmSlot, seq: usize) !void 
             return specWarmIds(w.ids[i][0..w.seq]);
         }
     };
-    var warm: Warm = .{ .ids = &ids, .seq = seq };
+    const warm: Warm = .{ .ids = &ids, .seq = seq };
     // `specWarmIds` can fail part-way: only the rows it made may be freed.
     var filled: usize = 0;
     defer for (rows[0..filled]) |r| freeWarmRow(r);
