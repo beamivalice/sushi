@@ -49,6 +49,8 @@ pub fn ngramKey(key: []const u8) !?NgramKey {
     if (!std.mem.endsWith(u8, key, suffix)) return null;
     for (ngram_prefixes) |prefix| {
         if (!std.mem.startsWith(u8, key, prefix)) continue;
+        // A key that is only the prefix plus the suffix shares its `.` with both: the body would run backwards.
+        if (key.len - suffix.len < prefix.len) return null;
         const body = key[prefix.len .. key.len - suffix.len];
         const split = std.mem.indexOf(u8, body, middle) orelse return null;
         const layer = std.fmt.parseInt(u16, body[0..split], 10) catch return error.InvalidNgramTensorKey;
@@ -284,4 +286,18 @@ test "bf16 ngram store gathers rows across safetensors shards" {
     var forced_nc = try Bf16NgramStore.openWithCacheLimit(t.allocator, path_buf[0..path_len], 16);
     defer forced_nc.deinit();
     try t.expect(forced_nc.nocache);
+}
+
+test "ngram: a prefix-only key is not an n-gram tensor" {
+    const t = std.testing;
+    // Both prefixes share the trailing `.` with `.weight`: the body would be a backwards slice.
+    try t.expect((try ngramKey("model.language_model.layers.weight")) == null);
+    try t.expect((try ngramKey("language_model.model.layers.weight")) == null);
+    try t.expect((try ngramKey("model.language_model.layers.")) == null);
+    try t.expect((try ngramKey("weight")) == null);
+
+    const key = (try ngramKey("model.language_model.layers.3.ple.ple_embedding.ngram_embedding.shard_2.weight")).?;
+    try t.expectEqualStrings("model.language_model.layers.", key.prefix);
+    try t.expectEqual(@as(u16, 3), key.layer);
+    try t.expectEqual(@as(u16, 2), key.shard);
 }

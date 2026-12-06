@@ -40,19 +40,29 @@ pub const PackMap = struct {
             if (try f.readPositionalAll(io, header, 8) != header_len) return error.TruncatedSafetensors;
             const parsed = try std.json.parseFromSlice(std.json.Value, allocator, header, .{});
             defer parsed.deinit();
+            if (parsed.value != .object) return error.BadSafetensorsHeader;
             var jt = parsed.value.object.iterator();
             while (jt.next()) |e| {
                 if (std.mem.eql(u8, e.key_ptr.*, "__metadata__")) continue;
-                const obj = e.value_ptr.object;
-                const offs = obj.get("data_offsets").?.array.items;
-                const shape_v = obj.get("shape").?.array.items;
-                const shape = try allocator.alloc(usize, shape_v.len);
+                if (e.value_ptr.* != .object) return error.BadSafetensorsHeader;
+                const obj = e.value_ptr.*.object;
+                const offs_v = obj.get("data_offsets") orelse return error.BadSafetensorsHeader;
+                const shape_v = obj.get("shape") orelse return error.BadSafetensorsHeader;
+                const dtype_v = obj.get("dtype") orelse return error.BadSafetensorsHeader;
+                if (offs_v != .array or offs_v.array.items.len != 2 or shape_v != .array or dtype_v != .string) return error.BadSafetensorsHeader;
+                const offs = offs_v.array.items;
+                const shape = try allocator.alloc(usize, shape_v.array.items.len);
                 errdefer allocator.free(shape);
-                for (shape_v, shape) |d, *o| o.* = @intCast(d.integer);
-                const dtype = try allocator.dupe(u8, obj.get("dtype").?.string);
+                for (shape_v.array.items, shape) |d, *o| {
+                    if (d != .integer) return error.BadSafetensorsHeader;
+                    o.* = @intCast(d.integer);
+                }
+                const dtype = try allocator.dupe(u8, dtype_v.string);
                 errdefer allocator.free(dtype);
+                if (offs[0] != .integer or offs[1] != .integer) return error.BadSafetensorsHeader;
                 const start: u64 = @intCast(offs[0].integer);
                 const end: u64 = @intCast(offs[1].integer);
+                if (end < start) return error.BadSafetensorsHeader;
                 const entry = PackTensor{ .file = fi, .at = 8 + header_len + start, .len = end - start, .dtype = dtype, .shape = shape };
                 try self.map.ensureUnusedCapacity(1);
                 const slot = self.map.getOrPutAssumeCapacity(e.key_ptr.*);
@@ -585,6 +595,29 @@ fn fixtureStage(fx: *const StageFixture, layer: u32, kind: Kind, experts: Stage.
         .ngram = .{ .bits = 16, .group = 0 },
         .eq = .{ .k_text = "2", .codebook = "mcg", .window = 12 },
     };
+}
+
+test "layer_stage: a pack shard whose header is not an object is refused" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const write = struct {
+        fn call(dir: std.Io.Dir, io_: std.Io, header: []const u8) !void {
+            var bytes: [8 + 256]u8 = undefined;
+            std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+            @memcpy(bytes[8 .. 8 + header.len], header);
+            try dir.writeFile(io_, .{ .sub_path = "model.safetensors", .data = bytes[0 .. 8 + header.len] });
+        }
+    }.call;
+    try write(tmp.dir, io, "[]");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try write(tmp.dir, io, "{\"a\":1}");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1]}}");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[8,0]}}");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
 }
 
 test "layer_stage: one layer of a pack becomes a one-layer model whose names, index and config say so" {

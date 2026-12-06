@@ -458,6 +458,7 @@ pub fn indexOfDir(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) ![]
         if (try f.readPositionalAll(io, header, 8) != header_len) return error.TruncatedSafetensors;
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, header, .{});
         defer parsed.deinit();
+        if (std.meta.activeTag(parsed.value) != .object) return error.BadSafetensorsHeader;
         var it = parsed.value.object.iterator();
         while (it.next()) |e| {
             if (std.mem.eql(u8, e.key_ptr.*, "__metadata__")) continue;
@@ -917,6 +918,19 @@ pub fn tmpPath(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, sub: []co
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const n = try tmp.dir.realPath(io, &buf);
     return std.fmt.allocPrint(allocator, "{s}/{s}", .{ buf[0..n], sub });
+}
+
+test "driver: an index over a shard whose header is not an object is refused" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const header = "[]";
+    var bytes: [8 + header.len]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+    @memcpy(bytes[8..], header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &bytes });
+    try t.expectError(error.BadSafetensorsHeader, indexOfDir(t.allocator, io, tmp.dir));
 }
 
 test "driver: a tiny Qwen source becomes a complete pack, and a second run into it is refused" {
