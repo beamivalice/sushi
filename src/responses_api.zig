@@ -4725,6 +4725,7 @@ pub fn handleResponsesWebSocket(
         },
         else => return err,
     };
+    stream.length_framed = true;
     log.info("WS /v1/responses connected\n", .{});
 
     var ws_conn = WsConnT.init(stream, &server_state.max_request_bytes);

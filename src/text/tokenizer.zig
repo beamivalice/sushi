@@ -422,6 +422,7 @@ pub const Tokenizer = struct {
         var result = std.ArrayList(u32).empty;
         errdefer result.deinit(allocator);
         var run: usize = 0;
+        var seg_run: usize = 0;
         var pos: usize = 0;
         var seg_start: usize = 0;
         while (pos < bytes.len) {
@@ -436,31 +437,32 @@ pub const Tokenizer = struct {
                 continue;
             };
             const end = pos + m.bytes.len;
-            if (pos > seg_start) try self.appendSpanSegment(allocator, &result, text, seg_start, pos);
+            if (pos > seg_start) try self.appendSpanSegment(allocator, &result, text, &seg_run, seg_start, pos);
             try result.append(allocator, m.id);
             pos = end;
             seg_start = pos;
         }
-        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, &result, text, seg_start, bytes.len);
+        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, &result, text, &seg_run, seg_start, bytes.len);
         return result.toOwnedSlice(allocator);
     }
 
     /// `text`'s bytes `from..to` as one segment, each request-origin run of it in NFC when the tokenizer declares it.
-    fn appendSpanSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: template_engine.Str, from: usize, to: usize) !void {
+    /// `seg_run` is a monotonic cursor into `text.runs` that advances with `from..to`.
+    fn appendSpanSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: template_engine.Str, seg_run: *usize, from: usize, to: usize) !void {
         const segment = text.bytes[from..to];
         if (!self.nfc_input) return self.appendSegment(allocator, out, segment);
         var composed = std.ArrayList(u8).empty;
         defer composed.deinit(allocator);
         var changed = false;
         var at = from;
-        var run: usize = 0;
+        if (text.runs.len > 0 and (seg_run.* >= text.runs.len or (seg_run.* > 0 and text.runs[seg_run.* - 1].end > at))) seg_run.* = 0;
         while (at < to) {
             var end = to;
             var origin = text.origin;
             if (text.runs.len > 0) {
-                while (text.runs[run].end <= at) run += 1;
-                end = @min(to, text.runs[run].end);
-                origin = text.runs[run].origin;
+                while (text.runs[seg_run.*].end <= at) seg_run.* += 1;
+                end = @min(to, text.runs[seg_run.*].end);
+                origin = text.runs[seg_run.*].origin;
             }
             const piece = text.bytes[at..end];
             const normal = if (origin == .input) try nfc.normalize(allocator, piece) else null;
@@ -2961,4 +2963,64 @@ test "Tokenizer.encodeRequest applies NFC normalization matching encodeSpans(.in
     const req_sp = try tok.encodeRequest(a, "<|im_end|>");
     defer a.free(req_sp);
     try testing.expect(!std.mem.eql(u32, &.{4}, req_sp));
+}
+
+test "encodeSpans with NFC advances origin-run cursor monotonically across many turns and preserves exact parity" {
+    const a = testing.allocator;
+    const Run = template_engine.Run;
+    const json =
+        \\{"normalizer":{"type":"NFC"},
+        \\ "pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "added_tokens":[{"id":7,"content":"<|im_start|>","special":true},{"id":8,"content":"<|im_end|>","special":true}],
+        \\ "model":{"type":"BPE",
+        \\   "vocab":{"e":0,"\u00c3":1,"\u00a9":2,"\u00c3\u00a9":3,"\u00cc":4,"\u0123":5,"a":6,"<|im_start|>":7,"<|im_end|>":8},
+        \\   "merges":["\u00c3 \u00a9"]}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    try testing.expect(tok.nfc_input);
+
+    // Byte-level UTF-8 of NFD "e\u{0301}" (0x65, 0xCC, 0x81 -> tokens 0, 4, 5) vs NFC "é" (0xC3, 0xA9 -> token 3).
+    const nfd = "e\u{0301}";
+    const input_only = try tok.encodeSpans(a, .{ .bytes = nfd, .origin = .input });
+    defer a.free(input_only);
+    try testing.expectEqualSlices(u32, &.{3}, input_only);
+    const assistant_only = try tok.encodeSpans(a, .{ .bytes = nfd, .origin = .assistant });
+    defer a.free(assistant_only);
+    try testing.expectEqualSlices(u32, &.{ 0, 4, 5 }, assistant_only);
+
+    // Build a 4096-turn prompt with ~16k origin runs alternating template specials, input NFD, and assistant NFD.
+    const n_turns: usize = 4096;
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    var runs: std.ArrayList(Run) = .empty;
+    defer runs.deinit(a);
+    var expected: std.ArrayList(u32) = .empty;
+    defer expected.deinit(a);
+
+    for (0..n_turns) |_| {
+        try bytes.appendSlice(a, "<|im_start|>");
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .template });
+        try expected.append(a, 7);
+
+        // Multi-run segment without an intervening special: template "a" + input NFD "e\u{0301}".
+        try bytes.appendSlice(a, "a");
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .template });
+        try bytes.appendSlice(a, nfd);
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .input });
+        try expected.appendSlice(a, &.{ 6, 3 });
+
+        try bytes.appendSlice(a, "<|im_end|>");
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .template });
+        try expected.append(a, 8);
+
+        // Assistant NFD must NOT be normalized to NFC.
+        try bytes.appendSlice(a, nfd);
+        try runs.append(a, .{ .end = bytes.items.len, .origin = .assistant });
+        try expected.appendSlice(a, &.{ 0, 4, 5 });
+    }
+
+    const got = try tok.encodeSpans(a, .{ .bytes = bytes.items, .origin = .template, .runs = runs.items });
+    defer a.free(got);
+    try testing.expectEqualSlices(u32, expected.items, got);
 }
