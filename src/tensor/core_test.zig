@@ -2854,3 +2854,117 @@ test "M-25 RdmaState.doneCached and fence epoch rollover stay monotonic past 2^3
     try t.expectEqualSlices(f32, &[_]f32{ 6, 8, 10, 12 }, w_f32);
     try core.sync();
 }
+
+test "pass.zig encodes waitForFence before replay/encodeSignal across normal & RDMA flushes and checks refuseFillingReads after flushPassForRdma" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    const stock = @import("stock.zig");
+    try core.sync();
+    core.trim();
+
+    const prev_stride = core.rdma_cb_stride;
+    defer {
+        core.setRdmaSync(null);
+        core.rdma_cb_stride = prev_stride;
+        pass_mod.test_pass_events = null;
+        core.sync() catch {};
+    }
+
+    var events: std.ArrayList(pass_mod.TestPassEvent) = .empty;
+    defer events.deinit(std.heap.c_allocator);
+
+    // 1. Two consecutive committed passes: Pass 2 MUST emit wait_fence BEFORE replay, and update_fence AFTER replay.
+    const a = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    defer core.release(a);
+    const x1 = try ops.binary(.add, a, a);
+    defer core.release(x1);
+    try core.submit(); // Pass 1 now in flying
+
+    pass_mod.test_pass_events = &events;
+    const x2 = try ops.binary(.add, x1, a);
+    defer core.release(x2);
+    try core.submit(); // Pass 2 waits on Pass 1's fence BEFORE replaying x2
+    pass_mod.test_pass_events = null;
+
+    try t.expectEqualSlices(pass_mod.TestPassEvent, &.{ .wait_fence, .replay, .update_fence }, events.items);
+    const x2_bytes = try core.hostRead(x2);
+    try t.expectEqualSlices(f32, &[_]f32{ 3, 6, 9, 12 }, @as(*const [4]f32, @ptrCast(@alignCast(x2_bytes.ptr))));
+    try core.sync();
+
+    // 2. RDMA flushPassForRdma (`rdma_cb_stride > 1`):
+    //    (a) encodes prior-pass wait_fence BEFORE replay and encode_signal on the first flush;
+    //    (b) commitPassWithSignal STILL runs refuseFillingReads even after pass_rdma_ops > 0.
+    const dev = try metal.device();
+    const gbuf = try dev.alloc(64);
+    defer gbuf.release();
+    @memset(gbuf.bytes(), 0);
+    const rbuf = try dev.alloc(64);
+    defer rbuf.release();
+    @memset(rbuf.bytes(), 0);
+    const gpu_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(gbuf.bytes().ptr));
+    const rdma_ptr: *std.atomic.Value(u32) = @ptrCast(@alignCast(rbuf.bytes().ptr));
+    const Ctx = struct {
+        fn waitFn(_: *anyopaque, _: u64) core.Error!void {}
+    };
+    var ctx: Ctx = .{};
+    core.setRdmaSync(.{
+        .gpu_done_buf = gbuf,
+        .rdma_done_buf = rbuf,
+        .gpu_done_ptr = gpu_ptr,
+        .rdma_done_ptr = rdma_ptr,
+        .fence_wait = try stock.kernel("fence_wait"),
+        .input_coherent = try stock.kernel("input_coherent"),
+        .fence_update = try stock.kernel("fence_update"),
+        .wait_fn = Ctx.waitFn,
+        .ctx = &ctx,
+    });
+    core.rdma_cb_stride = 4;
+
+    // Submit Pass A so flying.len > 0 when Pass B enters flushPassForRdma.
+    const p1 = try ops.binary(.add, a, a);
+    defer core.release(p1);
+    try core.submit();
+
+    const y = try core.freshHost(.float32, &.{4});
+    defer core.release(y);
+    const p2 = try ops.binary(.add, p1, a);
+    defer core.release(p2);
+
+    events.clearRetainingCapacity();
+    pass_mod.test_pass_events = &events;
+    try core.submitForRdma(p2, y, 1);
+    pass_mod.test_pass_events = null;
+
+    const s = try core.test_hooks.getState();
+    try t.expect(s.sched.pass != null);
+    try t.expectEqual(@as(u32, 1), s.sched.rdma.pass_rdma_ops);
+    try t.expect(s.sched.pass_waited_fences);
+    try t.expect(s.sched.pass_waited_n >= 1);
+    try t.expectEqualSlices(pass_mod.TestPassEvent, &.{ .wait_fence, .replay, .encode_signal }, events.items);
+
+    // Bind a mapped slab AFTER the RDMA flush while fill_marks marks it as actively filling:
+    // commitPassWithSignal must refuse the pass with ReadsFillingSlab instead of skipping refuseFillingReads.
+    const page: usize = std.heap.pageSize();
+    const mapped = try std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    defer std.posix.munmap(mapped);
+    const f32s: [*]f32 = @ptrCast(@alignCast(mapped.ptr));
+    for (0..4) |i| f32s[i] = @floatFromInt(i + 1);
+    const Rel = struct {
+        fn cb(_: ?*anyopaque) callconv(.c) void {}
+    };
+    var rel: Rel = .{};
+    const mt = try core.wrapMapped(mapped.ptr, .float32, &.{4}, &rel, Rel.cb);
+    defer core.release(mt);
+
+    const p3 = try ops.binary(.add, mt, a);
+    defer core.release(p3);
+    fill_marks.add(@intFromPtr(mapped.ptr), page);
+    defer fill_marks.remove(@intFromPtr(mapped.ptr));
+    try t.expectError(error.ReadsFillingSlab, core.submit());
+    try t.expect(s.sched.pass == null);
+    try t.expect(!s.sched.pass_waited_fences);
+    try t.expectEqual(@as(usize, 0), s.sched.pass_waited_n);
+    try t.expectEqual(@as(u32, 0), s.sched.rdma.pass_rdma_ops);
+    try core.sync();
+}

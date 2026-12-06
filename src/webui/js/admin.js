@@ -541,10 +541,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const wantCache = needCache();
     clearTimeout(A.retry);
     // Each store applies its own answer: one failing read never costs the other its good one.
-    const [, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
+    const [settingsRead, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
+    const freshSettings = !!(settingsRead && !settingsRead.stale && !settingsRead.error && A.settings);
     if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
     if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
-    renderAll();
+    renderAll({ freshSettings });
     // The selected model turned out loaded only now (the page opened on its link): its cache or props has not been asked for.
     if (!wantCache && needCache() && !A.cache && !A.error) refresh();
     else if (A.view === "models" && selLoaded() && A.sel && !A.props.has(A.sel)) refreshModelProps(A.sel);
@@ -740,11 +741,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", btn, on ? "Turning off…" : "Scanning…");
   });
 
-  function renderModels() {
+  function renderModels({ freshSettings = false } = {}) {
     if (!A.settings && !modelStore.list.length) return;
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
     pruneModelProps(rows);
-    syncLoopWatch(rows);
+    syncLoopWatch(rows, freshSettings);
     if (sel !== A.sel) { A.sel = sel; A.form = null; }
     const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
@@ -999,28 +1000,19 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     ? "This model is in the read-only Hugging Face Hub cache. Copy or pull it into your models folder to install a loop adapter."
     : "Loop adapter downloads are disabled for this model folder.";
   async function startLoopDownload(id, isUpdate, btn) {
-    let watch = null;
     await withBusy(btn, isUpdate ? "Starting update…" : "Starting…", async () => {
       try {
         const r = await postJson("/v1/models/loop/download", isUpdate ? { model: id, update: true } : { model: id });
         if (r?.already_installed) {
           toast("Loop adapter is already up to date.");
         } else {
-          watch = { update: !!isUpdate, pending: true };
-          A.loopWatching.set(id, watch);
+          A.loopWatching.set(id, { update: !!isUpdate, pending: true, afterSeq: A.stores.settings.seq, startedAt: Date.now() });
         }
       } catch (e) {
         failToast(isUpdate ? "Update loop adapter" : "Download loop adapter", e);
       }
     });
-    try {
-      await refresh();
-    } finally {
-      if (watch && watch.pending) {
-        watch.pending = false;
-        renderAll();
-      }
-    }
+    await refresh();
   }
   async function checkLoopUpdate(id, btn) {
     await withBusy(btn, "Checking…", async () => {
@@ -1115,11 +1107,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       }
     }
   }
-  function syncLoopWatch(rows) {
+  function syncLoopWatch(rows, freshSettings = false) {
     const rowIds = new Set(rows.map((m) => m.id));
-    for (const id of [...A.loopWatching.keys()]) {
-      if (!rowIds.has(id)) A.loopWatching.delete(id);
+    if (freshSettings) {
+      for (const id of [...A.loopWatching.keys()]) {
+        if (!rowIds.has(id)) A.loopWatching.delete(id);
+      }
     }
+    const now = Date.now();
     let anyActive = false;
     for (const m of rows) {
       const l = loopMeta(m);
@@ -1127,15 +1122,16 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       if (active) anyActive = true;
       const w = A.loopWatching.get(m.id);
       if (w && active) w.pending = false;
-      if (w && !active && !w.pending) {
+      if (w && !active && freshSettings && A.stores.settings.applied > w.afterSeq) {
+        const finished = !!l && l.download_state !== "failed" && (w.update ? (l.baked_available && !l.update_available) : !!l.baked_available);
+        const failed = l?.download_state === "failed";
+        if (w.pending && !finished && !failed && now - w.startedAt < 2500) continue;
+        w.pending = false;
         A.loopWatching.delete(m.id);
-        if (l && l.download_state !== "failed") {
-          const finished = w.update ? (l.baked_available && !l.update_available) : !!l.baked_available;
-          if (finished) {
-            toast(w.update ? `Loop adapter updated for ${m.id}.` : `Loop adapter installed for ${m.id}.`);
-            invalidate({ models: true, settings: true });
-            if (m.state === "ready") refreshModelProps(m.id);
-          }
+        if (finished) {
+          toast(w.update ? `Loop adapter updated for ${m.id}.` : `Loop adapter installed for ${m.id}.`);
+          invalidate({ models: true, settings: true });
+          if (m.state === "ready") refreshModelProps(m.id);
         }
       }
     }
@@ -1233,6 +1229,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         removed = true;
         noteSaved(F, { [key]: null });
         delete per(F.id).errors[key];
+        delete per(F.id).badInput[key];
+        delete per(F.id).refused[key];
+        F.sets.get(key)?.control?.node?.removeAttribute?.("aria-invalid");
         toast(`Removed the saved ${KEY[key][0].toLowerCase()}.`);
       } catch (e) { failToast("Remove", e); }
     });
@@ -1800,7 +1799,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(portWarn, !low);
   }
 
-  function renderAll() {
+  function renderAll({ freshSettings = false } = {}) {
     const msg = modelStore.online === false ? "Can't reach the sushi server. Retrying…" : modelStore.error ? `Couldn't load models: ${modelStore.error}` : A.error ? `Couldn't load: ${A.error}` : "";
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
@@ -1809,7 +1808,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }
-    if (A.view === "models") renderModels(); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
+    if (A.view === "models") renderModels({ freshSettings }); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
   }
   let lastReadySig = "";
   modelStore.subscribe(() => {

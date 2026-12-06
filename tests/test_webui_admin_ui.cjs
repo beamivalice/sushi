@@ -2779,6 +2779,99 @@ async function main() {
       assert.equal(await page.isDisabled(`${row('loop_exit_cos')} input`), true);
       assert.match(await page.textContent(`${row('loop_exit_cos')} .help`), /does not support adaptive early exit/);
     });
+    await scenario('Hunt3-3: loop download watch survives tab switch and transient /v1/settings refresh failure', { path: '/models#Deep-C', open: { clock: false }, setup: (s) => {
+      s.state.models[2].loop = {
+        supported: true, baked_available: false, active: false, depth: 1, trained_passes: 1, cd_omega: 0, cd_ref: 'prev', source: 'default',
+        download_repo: 'sliderforthewin/Looped-DeepSeek-V4.1-Flash', download_bytes: 125_976_981, download_blocked_reason: null,
+        download_state: 'idle', download_bytes_done: 0, download_error: null, latest_version: 'v41-000060', update_available: false,
+      };
+    } }, async ({ page, server }) => {
+      // Part A: Start download, fail the very first post-start /v1/settings fetch transiently -> watch must stay alive and recover.
+      let releasePost;
+      const postGate = new Promise((r) => { releasePost = r; });
+      server.state.hooks['/v1/models/loop/download'] = async (body) => {
+        server.state.failSettings = 1;
+        await postGate;
+        const m = server.state.models.find((x) => x.id === body.model);
+        m.loop.download_state = 'downloading';
+        m.loop.download_bytes_done = 50_000_000;
+        return { status: 202, contentType: 'application/json', body: JSON.stringify({ ok: true, started: true, state: 'downloading' }) };
+      };
+      const dlBtn = page.locator('.grp[data-group="loop"] .loop-dl button:has-text("Download loop adapter")');
+      await dlBtn.waitFor();
+      await dlBtn.click();
+      // Switch to Chat tab while download start is in flight so startLoopDownload's refresh() exits early.
+      await page.click('#navChat');
+      await page.waitForFunction(() => document.getElementById('modelsPanel').hidden === true);
+      releasePost();
+      await settle(page, 120);
+      // Switch back to Models: show("models") runs synchronous pre-refresh renderAll() with stale "idle",
+      // and the first post-return /v1/settings fails with 500 — watch must NOT be pruned!
+      await page.click('#navModels');
+      await page.waitForFunction(() => document.getElementById('modelsPanel').hidden === false);
+      // 800ms loop poll recovers on the subsequent /v1/settings fetch and shows Downloading progress.
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'), null, { timeout: 5000 });
+
+      // Finish download and verify completion toast still fires.
+      Object.assign(server.state.models[2].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, installed_version: 'v41-000060', latest_version: 'v41-000060', update_available: false,
+      });
+      await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Loop adapter installed for Deep-C'), null, { timeout: 5000 });
+    });
+    await scenario('Hunt3-4: removeSaved clears stale badInput and refused state so Save bar and refusal error do not linger', { serverOpts: { limits: true }, path: '/models#Deep-C', open: { mode: 'advanced' }, setup: (s) => {
+      s.state.models[2].keys = [...s.state.models[2].keys, 'loop', 'loop_cd_omega'];
+      s.state.models[2].loop = { supported: true, baked_available: true, active: false, depth: 3, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', source: 'default' };
+      s.state.models[2].settings.loop_cd_omega = keyState({ file: 0.5, source: 'file' });
+      s.state.models[2].settings.ssd_budget_gb = keyState({ file: 32, source: 'file' });
+      s.state.models[2].limits = {
+        ...s.state.models[2].limits,
+        loop_cd_omega: { unset: ['memory_budget_gb'], why: 'Memory budget disables LoopCD override in this test.' },
+        ssd_budget_gb: { unset: ['memory_budget_gb'], why: 'Memory budget controls SSD spilling automatically.' },
+      };
+    } }, async ({ page, server }) => {
+      const omegaIn = `${row('loop_cd_omega')} input`;
+      const omegaRemove = `${row('loop_cd_omega')} button:text-is("Remove saved value")`;
+      const ssdIn = `${row('ssd_budget_gb')} input`;
+      const ssdRemove = `${row('ssd_budget_gb')} button:text-is("Remove saved value")`;
+      const memIn = `${row('memory_budget_gb')} input`;
+      await page.waitForSelector(omegaIn);
+
+      // Case 1: Enter invalid number (real DOM validity.badInput = true on type="number") on loop_cd_omega,
+      // disable via memory_budget_gb, click Remove saved value, then clear memory_budget_gb.
+      await page.click(omegaIn);
+      await page.keyboard.press('Meta+a');
+      await page.keyboard.type('1e');
+      assert.equal(await page.$eval(omegaIn, (n) => n.validity.badInput), true, 'type="number" input entered browser badInput state');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), false, 'savebar opens for badInput loop_cd_omega');
+      await page.fill(memIn, '40');
+      await page.waitForSelector(omegaRemove);
+      await page.click(omegaRemove);
+      await page.waitForFunction((sel) => document.querySelector(sel)?.hidden === true, `${row('loop_cd_omega')} button`);
+      await page.fill(memIn, '');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'savebar must close cleanly after removeSaved clears badInput');
+      assert.equal(await page.textContent(`${row('loop_cd_omega')} .bad`), '', 'no stale validation error after removeSaved');
+      assert.equal(await page.inputValue(omegaIn), '', 'input cleared after removeSaved');
+
+      // Case 2: Trigger a 400 refusal (P.refused['ssd_budget_gb']), disable via memory_budget_gb,
+      // click Remove saved value, then clear memory_budget_gb.
+      server.state.hooks['/v1/settings'] = (body, method) => {
+        if (method === 'POST' && body?.set && body.set.ssd_budget_gb != null) {
+          return { status: 400, contentType: 'application/json', body: JSON.stringify({ error: { message: 'ssd_budget_gb exceeds disk capacity' } }) };
+        }
+        return null;
+      };
+      await page.fill(ssdIn, '64');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction((sel) => document.querySelector(sel)?.textContent.includes('exceeds disk capacity'), `${row('ssd_budget_gb')} .bad`);
+      await page.fill(memIn, '40');
+      await page.waitForSelector(ssdRemove);
+      await page.click(ssdRemove);
+      await page.waitForFunction((sel) => document.querySelector(sel)?.hidden === true, `${row('ssd_budget_gb')} button`);
+      await page.fill(memIn, '');
+      assert.equal(await page.textContent(`${row('ssd_budget_gb')} .bad`), '', 'stale refused error must not reappear after removeSaved');
+      assert.equal(await page.$eval(row('ssd_budget_gb'), (n) => n.classList.contains('dirty')), false, 'row must not stay dirty after removeSaved');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'savebar closes cleanly after removeSaved clears refused');
+    });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');
   } finally {

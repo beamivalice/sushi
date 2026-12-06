@@ -1307,10 +1307,20 @@ test('L-109: remote markdown image preview cache handles > 32 URLs and retries a
     host.appendChild(renderMarkdown('![Flaky](https://img.example/flaky.png)'));
     await new Promise((r) => setTimeout(r, 80));
     const afterFailText = host.querySelector('.image-source').textContent;
-    const cachedAfterFail = imagePreviewCache.has('https://img.example/flaky.png');
+    const cachedFailed = imagePreviewCache.get('https://img.example/flaky.png')?.failed === true;
 
-    host.textContent = '';
-    host.appendChild(renderMarkdown('![Flaky](https://img.example/flaky.png)'));
+    // Repeated streaming re-renders must NOT re-fetch a failed image URL.
+    for (let f = 0; f < 5; f++) {
+      host.textContent = '';
+      host.appendChild(renderMarkdown(`![Flaky](https://img.example/flaky.png)\n\nFrame ${f}`));
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    const afterRepeatText = host.querySelector('.image-source').textContent;
+
+    // Explicit Retry preview button clears the failed sentinel and succeeds.
+    const retryBtn = host.querySelector('.markdown-image button');
+    const hasRetryBtn = Boolean(retryBtn);
+    retryBtn.click();
     await new Promise((r) => setTimeout(r, 80));
     const retrySrc = host.querySelector('img.chat-image').src;
     const retryHidden = host.querySelector('img.chat-image').hidden;
@@ -1321,15 +1331,17 @@ test('L-109: remote markdown image preview cache handles > 32 URLs and retries a
     for (let i = 0; i < 40; i++) host.appendChild(renderMarkdown(`![N${i}](https://img.example/p-${i}.png)`));
     await new Promise((r) => setTimeout(r, 80));
     host.remove();
-    return { afterFailText, cachedAfterFail, retrySrc, retryHidden, afterFirst40 };
+    return { afterFailText, cachedFailed, afterRepeatText, hasRetryBtn, retrySrc, retryHidden, afterFirst40 };
   });
   assert.match(res.afterFailText, /preview unavailable/);
-  assert.equal(res.cachedAfterFail, false, 'failed preview is evicted from cache');
-  assert.equal(res.retrySrc, PNG_DATA, 'retry loads the image cleanly');
+  assert.equal(res.cachedFailed, true, 'failed preview caches failure sentinel to prevent streaming request storms');
+  assert.match(res.afterRepeatText, /preview unavailable/);
+  assert.equal(res.hasRetryBtn, true, 'failed preview offers explicit Retry preview button');
+  assert.equal(res.retrySrc, PNG_DATA, 'explicit retry loads the image cleanly');
   assert.equal(res.retryHidden, false, 'retried image is visible');
   assert.ok(res.afterFirst40 >= 41, `cache holds > 32 URLs without thrashing (size=${res.afterFirst40})`);
   assert.equal(seen.filter((u) => u.startsWith('https://img.example/p-')).length, 40, '40 distinct URLs fetched once each without cache thrash');
-  assert.equal(seen.filter((u) => u === 'https://img.example/flaky.png').length, 2, 'flaky URL retried once and succeeded');
+  assert.equal(seen.filter((u) => u === 'https://img.example/flaky.png').length, 2, 'flaky URL fetched once on initial failure and once on explicit retry');
   assert.deepEqual(errors, []);
   await context.close(); await stub.close();
 });
@@ -1634,6 +1646,86 @@ test('W5: mid-stream socket cut shows a page-owned sentence instead of raw brows
   assert.doesNotMatch(state.err, /Failed to fetch|Load failed/i);
   assert.match(state.content, /Partial reply before drop\./);
   assert.equal(state.retry, true);
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('Hunt3-2: streaming a reply with a broken remote image calls view_image only once across frames', async ({ browser }) => {
+  const viewCalls = [];
+  const stub = await startStub({
+    tools: (body) => {
+      if (body.name === 'view_image') {
+        viewCalls.push(JSON.parse(body.arguments).path_or_url);
+        return { text: '404 Not Found' };
+      }
+      return { edit_default: false };
+    },
+    chat: async (req, res) => {
+      head(res);
+      delta(res, '![Broken](https://broken.example/404.png)\n\n');
+      for (let i = 0; i < 10; i++) {
+        await sleep(30);
+        delta(res, `Streaming word ${i}. `);
+      }
+      finish(res);
+    },
+  });
+  const { page, context, errors } = await open(browser, stub);
+  await send(page, 'show image');
+  await page.waitForSelector('.msg.assistant .content .image-source');
+  await idle(page);
+  assert.equal(viewCalls.length, 1, `broken remote image must call view_image once during streaming (got ${viewCalls.length})`);
+  assert.equal(viewCalls[0], 'https://broken.example/404.png');
+  assert.match(await page.textContent('.msg.assistant .image-source'), /preview unavailable/);
+  assert.deepEqual(errors, []);
+  await context.close(); await stub.close();
+});
+
+test('Hunt3-5: openChat and newChat clear active message-edit state and composer without leaking across chats', async ({ browser }) => {
+  const stub = await startStub({ models: [model({ input_modalities: ['text', 'image'], capabilities: ['chat', 'vision'] })] });
+  const chatA = chatOf('chat-a', 'Chat A', [
+    { role: 'user', content: 'secret message in A' },
+    { role: 'assistant', content: 'answer in A' },
+  ]);
+  const chatB = chatOf('chat-b', 'Chat B', [
+    { role: 'user', content: 'hello in B' },
+    { role: 'assistant', content: 'answer in B' },
+  ]);
+  const { page, context, errors } = await open(browser, stub, { storage: seedChats(chatA, chatB) });
+
+  // Open Chat A, attach an image to the user message via a live turn or seed an image, type a pre-edit draft, then start editing.
+  await page.click('.conv-item[data-chat="chat-a"]');
+  await page.setInputFiles('#attachInput', { name: 'a.png', mimeType: 'image/png', buffer: PNG });
+  await page.waitForSelector('.attach-chip');
+  await send(page, 'chat A image message');
+  await page.waitForSelector('.msg.assistant .content');
+  await idle(page);
+
+  await page.fill('#promptInput', 'pre-edit draft in chat A');
+  await page.locator('.msg.user button[aria-label="Edit message"]').last().click();
+  await page.waitForSelector('#editBanner:not([hidden])');
+  assert.equal(await page.inputValue('#promptInput'), 'chat A image message');
+  assert.equal(await page.locator('.attach-chip').count(), 1);
+
+  // Switch to Chat B: edit banner, edited text, edited images, and Chat A's pre-edit draft must NOT leak into Chat B.
+  await page.click('.conv-item[data-chat="chat-b"]');
+  assert.equal(await page.isHidden('#editBanner'), true, 'openChat hides edit banner');
+  assert.equal(await page.inputValue('#promptInput'), '', 'openChat clears edited composer text and does not restore Chat A draft');
+  assert.equal(await page.locator('.attach-chip').count(), 0, 'openChat clears edited composer attachments');
+
+  // Switch back to Chat A, start editing again, then click New chat: edit state & composer must clear cleanly.
+  await page.click('.conv-item[data-chat="chat-a"]');
+  await page.fill('#promptInput', 'another draft in A');
+  await page.locator('.msg.user button[aria-label="Edit message"]').last().click();
+  await page.waitForSelector('#editBanner:not([hidden])');
+  assert.equal(await page.inputValue('#promptInput'), 'chat A image message');
+  assert.equal(await page.locator('.attach-chip').count(), 1);
+
+  await page.click('#newChatButton');
+  assert.equal(await page.isHidden('#editBanner'), true, 'newChat hides edit banner');
+  assert.equal(await page.inputValue('#promptInput'), '', 'newChat clears edited composer text and does not restore Chat A draft');
+  assert.equal(await page.locator('.attach-chip').count(), 0, 'newChat clears edited composer attachments');
+
   assert.deepEqual(errors, []);
   await context.close(); await stub.close();
 });
