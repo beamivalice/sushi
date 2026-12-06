@@ -450,6 +450,8 @@ pub const Points = struct {
 
 pub const SpecUndo = struct {
     win: Ring = .{ .buf = .none, .cap = 0, .width = 0, .dt = .bfloat16 },
+    /// Scratch ring for capped `extra_rings` when `SUSHI_LOOP_RING_WINDOW < cfg.window` (empty otherwise).
+    win_extra: Ring = .{ .buf = .none, .cap = 0, .width = 0, .dt = .bfloat16 },
     pend_kv_buf: ?A = null,
     pend_gate_buf: ?A = null,
     verify_kv_buf: ?A = null,
@@ -458,6 +460,7 @@ pub const SpecUndo = struct {
 
     pub fn deinit(self: *SpecUndo) void {
         self.win.deinit();
+        self.win_extra.deinit();
         fixed_ring.freeOne(&self.pend_kv_buf);
         fixed_ring.freeOne(&self.pend_gate_buf);
         fixed_ring.freeOne(&self.verify_kv_buf);
@@ -826,6 +829,7 @@ pub fn heldBytes(st: *const State) u64 {
     if (st.verify_mh) |a| bytes += held(a);
     for (st.verify_extra_rings) |r| bytes += held(r.buf.array);
     bytes += held(st.spec_undo.win.buf.array);
+    bytes += held(st.spec_undo.win_extra.buf.array);
     for ([_]?A{ st.spec_undo.pend_kv_buf, st.spec_undo.pend_gate_buf, st.spec_undo.verify_kv_buf, st.spec_undo.verify_gate_buf }) |x| if (x) |a| {
         bytes += held(a);
     };
@@ -1102,6 +1106,14 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     if (st.spec_undo.win.cap != win_cap) {
         if (st.spec_undo.win.cap > 0) st.spec_undo.win.deinit();
         st.spec_undo.win = try Ring.init(win_cap, c.head_dim, act, s);
+    }
+    const extra_win_cap: usize = if (st.extra_rings.len > 0 and st.extra_rings[0].win.cap != win_cap) st.extra_rings[0].win.cap else 0;
+    if (st.spec_undo.win_extra.cap != extra_win_cap) {
+        if (st.spec_undo.win_extra.cap > 0) st.spec_undo.win_extra.deinit();
+        st.spec_undo.win_extra = if (extra_win_cap > 0)
+            try Ring.init(extra_win_cap, c.head_dim, act, s)
+        else
+            .{ .buf = .none, .cap = 0, .width = 0, .dt = act };
     }
     var max_r: usize = 1;
     for (0..c.layers) |li| if (c.isKvSource(li)) {

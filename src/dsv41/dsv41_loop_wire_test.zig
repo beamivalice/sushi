@@ -3153,3 +3153,763 @@ test "dsv41 loop wire: use_fixed zero-copy loop transitions and zero-alloc Selec
         try testing.expectEqual(p_before, core.pipelines);
     }
 }
+
+test "dsv41 loop wire: applyLoopCdRows handles > 32 rows mixed loop_cd without silent drop or 0xFFFFFFFF aliasing" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_en);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    const L: usize = 36;
+    const hc: usize = 4;
+    const D: usize = 32;
+    const elems = L * hc * D;
+    const x_h = try gpa.alloc(f32, elems);
+    defer gpa.free(x_h);
+    const r_h = try gpa.alloc(f32, elems);
+    defer gpa.free(r_h);
+    fillDet(x_h, 0xC001, 1.5);
+    fillDet(r_h, 0xC002, 1.5);
+
+    var sc = dsv41_scope.Scope.plain(gpa, s);
+    defer sc.deinit();
+    const x_arr = try sc.astype(try sc.floats(x_h, &.{ @intCast(L), @intCast(hc), @intCast(D) }), .bfloat16);
+    const r_arr = try sc.astype(try sc.floats(r_h, &.{ @intCast(L), @intCast(hc), @intCast(D) }), .bfloat16);
+    const x_bf = try gpa.dupe(f32, try evalSlice(try sc.astype(x_arr, .float32)));
+    defer gpa.free(x_bf);
+
+    const omega: f32 = 0.45;
+    const all_cd_arr = try loop_ops.loopCdHidden(s, x_arr, r_arr, omega, 0xFFFF_FFFF);
+    defer _ = mlx.mlx_array_free(all_cd_arr);
+    const all_cd = try gpa.dupe(f32, try evalSlice(try sc.astype(all_cd_arr, .float32)));
+    defer gpa.free(all_cd);
+
+    var dummy_req: dsv41_model.Request = .{};
+    const ids36: [36]u32 = @splat(1);
+    const row_stride = hc * D;
+
+    const Case = struct {
+        lens: []const usize,
+        cds: []const bool,
+    };
+    const cases = [_]Case{
+        // 32 true + 4 false: previously aliased to 0xFFFF_FFFF and corrupted rows 32..35!
+        .{ .lens = &.{ 32, 4 }, .cds = &.{ true, false } },
+        // 32 false + 4 true: previously silently dropped rows 32..35!
+        .{ .lens = &.{ 32, 4 }, .cds = &.{ false, true } },
+        // Mixed segment straddling the 32-row boundary.
+        .{ .lens = &.{ 16, 17, 3 }, .cds = &.{ true, false, true } },
+        // All 36 rows true: single-dispatch 0xFFFF_FFFF fast path.
+        .{ .lens = &.{ 18, 18 }, .cds = &.{ true, true } },
+        // Zero-length segment inside (0, 32) must not flip chunk_any/chunk_all.
+        .{ .lens = &.{ 16, 0, 16, 4 }, .cds = &.{ true, false, true, false } },
+    };
+
+    for (cases) |cs| {
+        var segs_buf: [4]dsv41_forward.Seg = undefined;
+        var off: usize = 0;
+        for (cs.lens, cs.cds, 0..) |len, cd, i| {
+            segs_buf[i] = .{ .request = &dummy_req, .ids = ids36[off .. off + len], .loop_cd = cd };
+            off += len;
+        }
+        const segs = segs_buf[0..cs.lens.len];
+        const mask = dsv41_forward.classifyLoopCd(segs, omega);
+        try testing.expect(mask.any);
+        const got_arr = try dsv41_forward.applyLoopCdRows(gpa, s, x_arr, r_arr, omega, segs, L, mask);
+        defer _ = mlx.mlx_array_free(got_arr);
+        const got = try evalSlice(try sc.astype(got_arr, .float32));
+
+        var r_idx: usize = 0;
+        for (cs.lens, cs.cds) |len, cd| {
+            for (0..len) |_| {
+                const lo = r_idx * row_stride;
+                const hi = lo + row_stride;
+                const want = if (cd) all_cd[lo..hi] else x_bf[lo..hi];
+                try testing.expectEqualSlices(f32, want, got[lo..hi]);
+                r_idx += 1;
+            }
+        }
+    }
+}
+
+test "dsv41 loop wire: batched concurrency batch=2,4 folded-loop + mixed loop_cd + grouped DSpark verify matches solo bit-exact (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+    defer {
+        _ = unsetenv("SUSHI_LOOP_LIVE");
+        _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+    }
+
+    const dcfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_batch_fold", &dcfg, .{
+        .core = .{ 6, 7 },
+        .coda_layers = &.{7},
+        .passes = 3,
+        .lora_rank = 4,
+        .lora_alpha = 2.0,
+        .round = .trainer,
+        .seed = 0xB47C,
+    });
+    defer gpa.free(exp_dir);
+
+    const calib_w = [_]u32{ 2, 6, 10, 14, 18, 22, 26, 30, 34, 38, 42, 46, 50, 54, 58, 62 };
+    const calib_wins = [_][]const u32{&calib_w};
+    _ = try loop_fold.run(gpa, io, .{
+        .pack_dir = dir,
+        .loop_dir = exp_dir,
+        .calib_windows = &calib_wins,
+        .rate = .{ .n = 80 },
+        .min_rows = 8,
+        .expert_cache_bytes = 64 << 20,
+    }, null);
+
+    var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 3, .cd_omega = 0.35 }, true, true);
+    defer srv.deinit();
+    const m = srv.model();
+    try testing.expect(m.loop.?.folded_active);
+    m.serves_rows = true;
+    m.route_spec_rebuilds = std.math.maxInt(u32);
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+
+    const prompts = [4][]const u32{
+        &.{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39 },
+        &.{ 5, 9, 13, 17, 21, 25, 29, 33 },
+        &.{ 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48 },
+        &.{ 6, 10, 14, 18, 22, 26, 30 },
+    };
+    const steps_1 = [4]u32{ 41, 43, 47, 53 };
+    const steps_2 = [4]u32{ 59, 61, 67, 71 };
+    const cds = [4]bool{ true, false, true, false };
+    const V = m.cfg.vocab;
+
+    // 1. Solo references for all 4 slots across 2 decode steps.
+    var solo_1: [4][]f32 = undefined;
+    var solo_2: [4][]f32 = undefined;
+    var solo_made: usize = 0;
+    defer for (0..solo_made) |i| {
+        gpa.free(solo_1[i]);
+        gpa.free(solo_2[i]);
+    };
+    for (0..4) |i| {
+        var req: dsv41_model.Request = .{ .thinking = cds[i] };
+        defer req.deinit();
+        const sc = try dsv41_model.enterForward(m, &req);
+        defer sc.endForward();
+        m.loop.?.cd_on = cds[i];
+        const a_p = m.arm(.prefill);
+        const lp = try dsv41_model.extend(m, prompts[i], .last);
+        a_p.end();
+        _ = mlx.mlx_array_free(lp);
+        const a_s = m.arm(.step);
+        defer a_s.end();
+        const l1 = try dsv41_model.extend(m, &.{steps_1[i]}, .last);
+        defer _ = mlx.mlx_array_free(l1);
+        solo_1[i] = try gpa.dupe(f32, try evalSlice(l1));
+        errdefer gpa.free(solo_1[i]);
+        const l2 = try dsv41_model.extend(m, &.{steps_2[i]}, .last);
+        defer _ = mlx.mlx_array_free(l2);
+        solo_2[i] = try gpa.dupe(f32, try evalSlice(l2));
+        solo_made += 1;
+    }
+
+    // 2. Joined batch=2 and batch=4 folded+looped decode with mixed loop_cd matches solo 0-ULP bit-exact.
+    for ([_]usize{ 2, 4 }) |batch_n| {
+        var reqs: [4]dsv41_model.Request = .{
+            .{ .thinking = cds[0] },
+            .{ .thinking = cds[1] },
+            .{ .thinking = cds[2] },
+            .{ .thinking = cds[3] },
+        };
+        defer for (reqs[0..batch_n]) |*r| r.deinit();
+        for (0..batch_n) |i| {
+            const sc = try dsv41_model.enterForward(m, &reqs[i]);
+            defer sc.endForward();
+            m.loop.?.cd_on = cds[i];
+            const a_p = m.arm(.prefill);
+            const lp = try dsv41_model.extend(m, prompts[i], .last);
+            a_p.end();
+            _ = mlx.mlx_array_free(lp);
+        }
+        const a_r = m.arm(.rows);
+        defer a_r.end();
+        var segs1: [4]dsv41_forward.Seg = undefined;
+        var segs2: [4]dsv41_forward.Seg = undefined;
+        for (0..batch_n) |i| {
+            segs1[i] = .{ .request = &reqs[i], .ids = steps_1[i .. i + 1], .loop_cd = cds[i] };
+            segs2[i] = .{ .request = &reqs[i], .ids = steps_2[i .. i + 1], .loop_cd = cds[i] };
+        }
+        const j1 = try dsv41_forward.extendRows(m, segs1[0..batch_n]);
+        defer _ = mlx.mlx_array_free(j1);
+        const j1v = try evalSlice(j1);
+        for (0..batch_n) |i| try testing.expectEqualSlices(f32, solo_1[i], j1v[i * V .. (i + 1) * V]);
+
+        const j2 = try dsv41_forward.extendRows(m, segs2[0..batch_n]);
+        defer _ = mlx.mlx_array_free(j2);
+        const j2v = try evalSlice(j2);
+        for (0..batch_n) |i| try testing.expectEqualSlices(f32, solo_2[i], j2v[i * V .. (i + 1) * V]);
+    }
+
+    // 3. Multi-slot grouped DSpark verify (batch=2, mixed loop_cd, partial accept + abortVerifyReq rollback).
+    const v0_ids = [_]u32{ steps_1[0], steps_2[0], 73 };
+    const v1_ids = [_]u32{ steps_1[1], steps_2[1] };
+    var req_v: [2]dsv41_model.Request = .{ .{ .thinking = true }, .{ .thinking = false } };
+    defer for (&req_v) |*r| r.deinit();
+    for (0..2) |i| {
+        const sc = try dsv41_model.enterForward(m, &req_v[i]);
+        defer sc.endForward();
+        m.loop.?.cd_on = cds[i];
+        const a_p = m.arm(.prefill);
+        const lp = try dsv41_model.extend(m, prompts[i], .last);
+        a_p.end();
+        _ = mlx.mlx_array_free(lp);
+    }
+    try dsv41_forward.beginVerifyReq(m, &req_v[0], v0_ids.len);
+    try dsv41_forward.beginVerifyReq(m, &req_v[1], v1_ids.len);
+    {
+        const a_r = m.arm(.rows);
+        defer a_r.end();
+        const jv = try dsv41_forward.extendRows(m, &.{
+            .{ .request = &req_v[0], .ids = &v0_ids, .loop_cd = true },
+            .{ .request = &req_v[1], .ids = &v1_ids, .loop_cd = false },
+        });
+        defer _ = mlx.mlx_array_free(jv);
+        const jvv = try evalSlice(jv);
+        // Row 0 of slot 0 == solo_1[0], row 1 of slot 0 == solo_2[0]; row 0 of slot 1 == solo_1[1], row 1 of slot 1 == solo_2[1].
+        try testing.expectEqualSlices(f32, solo_1[0], jvv[0..V]);
+        try testing.expectEqualSlices(f32, solo_2[0], jvv[V .. 2 * V]);
+        try testing.expectEqualSlices(f32, solo_1[1], jvv[3 * V .. 4 * V]);
+        try testing.expectEqualSlices(f32, solo_2[1], jvv[4 * V .. 5 * V]);
+    }
+    // Partial accept slot 0 (accepted = 0 -> keep 1 token = steps_1[0]), abort slot 1 back to prompts[1].
+    try dsv41_forward.finishVerifyJoined(m, &.{&req_v[0]}, &.{0});
+    dsv41_forward.abortVerifyReq(m, &req_v[1]);
+    try testing.expectEqual(prompts[0].len + 1, req_v[0].state.?.n);
+    try testing.expectEqual(prompts[1].len, req_v[1].state.?.n);
+    {
+        const a_r = m.arm(.rows);
+        defer a_r.end();
+        const j_post = try dsv41_forward.extendRows(m, &.{
+            .{ .request = &req_v[0], .ids = steps_2[0..1], .loop_cd = true },
+            .{ .request = &req_v[1], .ids = steps_1[1..2], .loop_cd = false },
+        });
+        defer _ = mlx.mlx_array_free(j_post);
+        const jpv = try evalSlice(j_post);
+        try testing.expectEqualSlices(f32, solo_2[0], jpv[0..V]);
+        try testing.expectEqualSlices(f32, solo_1[1], jpv[V .. 2 * V]);
+    }
+}
+
+test "dsv41 loop wire: SUSHI_LOOP_RING_WINDOW caps q >= 1 (SWA & indexer), keeps q = 0 full-context, isolates prefix/plans, passes batch=2,4 folded+verify parity & seals D97 (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const loop_fold = @import("sushi_encoder").dsv41_loop_fold;
+
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+    defer {
+        _ = unsetenv("SUSHI_LOOP_LIVE");
+        _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+    }
+
+    const dcfg = try dsv41_config.readFile(io, gpa, dir);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Core = [6, 8): layer 6 has no indexer (inherits topk), layer 7 owns an indexer -> tests both paths!
+    const exp_dir = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_rw", &dcfg, .{
+        .core = .{ 6, 8 },
+        .coda_layers = &.{},
+        .passes = 3,
+        .lora_rank = 4,
+        .lora_alpha = 2.0,
+        .round = .trainer,
+        .seed = 0x51D3,
+    });
+    defer gpa.free(exp_dir);
+
+    const calib_w = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63 };
+    const calib_wins = [_][]const u32{&calib_w};
+    _ = try loop_fold.run(gpa, io, .{
+        .pack_dir = dir,
+        .loop_dir = exp_dir,
+        .calib_windows = &calib_wins,
+        .rate = .{ .n = 80 },
+        .min_rows = 8,
+        .expert_cache_bytes = 64 << 20,
+    }, null);
+
+    const prompt20 = [_]u32{ 3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43, 47, 51, 55, 59, 63, 67, 71, 75, 79 };
+    const step_tok = [_]u32{83};
+    const mk = @import("../pipeline_manifest.zig").Key{ .build = @splat('a'), .scope = @splat('b') };
+
+    // 1. Baseline (unset) vs explicit SUSHI_LOOP_RING_WINDOW=0: 100% bit-exact identical across logits, bytes, keys.
+    var base_logits: []f32 = undefined;
+    var base_state_bytes: u64 = 0;
+    var base_held_bytes: u64 = 0;
+    var base_prefix_key: []u8 = undefined;
+    var base_env_key: [32]u8 = undefined;
+    var base_cp: trunk_mod.SSMCheckpoint = undefined;
+    var base_cp_valid = false;
+    defer if (base_cp_valid) base_cp.deinit(gpa);
+    {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expectEqual(@as(u32, 0), m.loop.?.ring_window);
+        try testing.expect(m.loop.?.folded_active);
+        base_prefix_key = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+        base_env_key = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lp = try dsv41_model.extend(m, &prompt20, .last);
+        _ = mlx.mlx_array_free(lp);
+        const st = (try dsv41_model.currentState(m)).?;
+        base_state_bytes = dsv41_store.stateBytes(st);
+        base_held_bytes = dsv41_store.heldBytes(st);
+        base_cp = try dsv41_prefix.capture(gpa, m, prompt20.len);
+        base_cp_valid = true;
+        const ls = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(ls);
+        base_logits = try gpa.dupe(f32, try evalSlice(ls));
+    }
+    defer gpa.free(base_logits);
+    defer gpa.free(base_prefix_key);
+
+    {
+        try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "0", 1));
+        defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expectEqual(@as(u32, 0), m.loop.?.ring_window);
+        const pk0 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+        defer gpa.free(pk0);
+        try testing.expectEqualStrings(base_prefix_key, pk0);
+        const ek0 = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
+        try testing.expectEqualSlices(u8, &base_env_key, &ek0);
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lp = try dsv41_model.extend(m, &prompt20, .last);
+        _ = mlx.mlx_array_free(lp);
+        const ls = try dsv41_model.extend(m, &step_tok, .last);
+        defer _ = mlx.mlx_array_free(ls);
+        try testing.expectEqualSlices(f32, base_logits, try evalSlice(ls));
+    }
+
+    // 2. SUSHI_LOOP_RING_WINDOW=4 (< cfg.window=8): shrinks extra_rings + verify_extra_rings + Points,
+    //    keeps q=0 full-context, isolates prefix/plan keys, rejects incompatible W=0 checkpoint atomically,
+    //    matches batch=2,4 folded+mixed loop_cd + DSpark verify rollback bit-exact, and seals D97!
+    {
+        try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "4", 1));
+        defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        m.serves_rows = true;
+        m.route_spec_rebuilds = std.math.maxInt(u32);
+        try testing.expectEqual(@as(u32, 4), m.loop.?.ring_window);
+        try testing.expectEqual(@as(usize, 4), m.extraRingWindow());
+
+        // Prefix-cache & plan-envelope keys strictly isolated from W=0.
+        const pk4 = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+        defer gpa.free(pk4);
+        try testing.expect(std.mem.indexOf(u8, pk4, "-rw4") != null);
+        try testing.expect(!std.mem.eql(u8, base_prefix_key, pk4));
+        const ek4 = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
+        try testing.expect(!std.mem.eql(u8, &base_env_key, &ek4));
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+
+        // Solo prefill + verify ring dimensions, stateBytes shrinkage, prefix capture/restore, incompatible snapshot refusal.
+        var rw4_logits: []f32 = undefined;
+        {
+            const lent = dsv41_model.lendOwn(m);
+            defer lent.end();
+            {
+                const a_p = m.arm(.prefill);
+                defer a_p.end();
+                const lp = try dsv41_model.extend(m, &prompt20, .last);
+                _ = mlx.mlx_array_free(lp);
+            }
+            const st = (try dsv41_model.currentState(m)).?;
+            // q=0 backbone rings keep full cfg.window + ring_slack; extra_rings cap at 4 + ring_slack!
+            try testing.expectEqual(m.cfg.window + dsv41_config.ring_slack, st.layers[6].win.cap);
+            try testing.expectEqual(@as(usize, 4) + dsv41_config.ring_slack, st.extra_rings[0].win.cap);
+            try testing.expectEqual(@as(usize, 4) + dsv41_config.ring_slack, st.verify_extra_rings[0].cap);
+            const expected_drop = @as(u64, st.extra_rings.len) * (m.cfg.window - 4) * m.cfg.head_dim * dsv41_config.act_bytes;
+            try testing.expectEqual(base_state_bytes - expected_drop, dsv41_store.stateBytes(st));
+            try testing.expect(dsv41_store.heldBytes(st) <= base_held_bytes);
+
+            // Capture W=4 checkpoint, then verify incompatible W=0 checkpoint is refused atomically without corrupting state!
+            var cp4 = try dsv41_prefix.capture(gpa, m, prompt20.len);
+            defer cp4.deinit(gpa);
+            try testing.expectError(error.Dsv41CheckpointMismatch, dsv41_prefix.restore(m, &base_cp, &prompt20));
+            try testing.expectEqual(prompt20.len, st.n);
+
+            {
+                const a_s = m.arm(.step);
+                defer a_s.end();
+                const ls = try dsv41_model.extend(m, &step_tok, .last);
+                defer _ = mlx.mlx_array_free(ls);
+                rw4_logits = try gpa.dupe(f32, try evalSlice(ls));
+            }
+            try testing.expect(maxAbsDiff(base_logits, rw4_logits) > 1e-4);
+
+            // Restore W=4 checkpoint on fresh state and reproduce rw4_logits 0-ULP bit-exact!
+            dsv41_model.resetState(m);
+            try dsv41_prefix.restore(m, &cp4, &prompt20);
+            const a_s = m.arm(.step);
+            defer a_s.end();
+            const ls_restored = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(ls_restored);
+            try testing.expectEqualSlices(f32, rw4_logits, try evalSlice(ls_restored));
+        }
+        defer gpa.free(rw4_logits);
+
+        // Solo reference for cd_on=false + joined batch=2,4 mixed loop_cd parity + verify rollback.
+        const rw4_nocd = blk: {
+            var req: dsv41_model.Request = .{ .thinking = false };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = false;
+            const a_p = m.arm(.prefill);
+            const lp = try dsv41_model.extend(m, &prompt20, .last);
+            a_p.end();
+            _ = mlx.mlx_array_free(lp);
+            const a_s = m.arm(.step);
+            defer a_s.end();
+            const ls = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(ls);
+            break :blk try gpa.dupe(f32, try evalSlice(ls));
+        };
+        defer gpa.free(rw4_nocd);
+
+        const V = m.cfg.vocab;
+        var reqs: [4]dsv41_model.Request = .{
+            .{ .thinking = true },
+            .{ .thinking = false },
+            .{ .thinking = true },
+            .{ .thinking = false },
+        };
+        defer for (&reqs) |*r| r.deinit();
+        for (&reqs) |*r| {
+            const sc = try dsv41_model.enterForward(m, r);
+            defer sc.endForward();
+            m.loop.?.cd_on = r.thinking;
+            const a_p = m.arm(.prefill);
+            const lp = try dsv41_model.extend(m, &prompt20, .last);
+            a_p.end();
+            _ = mlx.mlx_array_free(lp);
+        }
+        // Test verify + abortVerifyReq on reqs[0] under W=4, then batch=4 joined decode matches solo 0-ULP!
+        try dsv41_forward.beginVerifyReq(m, &reqs[0], 3);
+        {
+            const a_r = m.arm(.rows);
+            defer a_r.end();
+            const jv = try dsv41_forward.extendRows(m, &.{.{ .request = &reqs[0], .ids = &.{ 83, 89, 97 }, .loop_cd = true }});
+            _ = mlx.mlx_array_free(jv);
+        }
+        dsv41_forward.abortVerifyReq(m, &reqs[0]);
+        try testing.expectEqual(prompt20.len, reqs[0].state.?.n);
+        {
+            const a_r = m.arm(.rows);
+            defer a_r.end();
+            const j4 = try dsv41_forward.extendRows(m, &.{
+                .{ .request = &reqs[0], .ids = &step_tok, .loop_cd = true },
+                .{ .request = &reqs[1], .ids = &step_tok, .loop_cd = false },
+                .{ .request = &reqs[2], .ids = &step_tok, .loop_cd = true },
+                .{ .request = &reqs[3], .ids = &step_tok, .loop_cd = false },
+            });
+            defer _ = mlx.mlx_array_free(j4);
+            const jv = try evalSlice(j4);
+            try testing.expectEqualSlices(f32, rw4_logits, jv[0..V]);
+            try testing.expectEqualSlices(f32, rw4_nocd, jv[V .. 2 * V]);
+            try testing.expectEqualSlices(f32, rw4_logits, jv[2 * V .. 3 * V]);
+            try testing.expectEqualSlices(f32, rw4_nocd, jv[3 * V .. 4 * V]);
+        }
+
+        // D97 sealed-pool plan execution under SUSHI_LOOP_RING_WINDOW=4: 0 late Metal pipelines, 0 PlanEscape!
+        const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const plans = try dsv41_plan.record(m, gpa, reach, 24, 0);
+        m.plans = plans;
+        try dsv41_plan.makeArena(m, plans);
+        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+        try dsv41_warm.warmKernelsFor(m, .all);
+
+        m.loop.?.cd_on = true;
+        dsv41_model.resetState(m);
+
+        const pool_was = core.poolGate();
+        const pipelines_sealed = core.pipelines;
+        try core.closePool(.refuse);
+        defer core.closePool(pool_was) catch {};
+
+        try dsv41_model.reserveNew(m, reach);
+        {
+            const wide_lg = try dsv41_plan.wide(m, &prompt20, .last, null);
+            _ = mlx.mlx_array_free(wide_lg);
+        }
+        {
+            const step_lg = try dsv41_plan.run(m, &step_tok, .last, null);
+            defer _ = mlx.mlx_array_free(step_lg);
+            try testing.expectEqualSlices(f32, rw4_logits, try evalSlice(step_lg));
+        }
+        {
+            const ver_lg = try dsv41_plan.runVerify(m, &.{ 11, 13, 15 });
+            defer _ = mlx.mlx_array_free(ver_lg);
+            _ = try evalSlice(ver_lg);
+            try dsv41_plan.runFinishVerify(m, 1);
+        }
+        try testing.expectEqual(pipelines_sealed, core.pipelines);
+    }
+
+    // 3. SUSHI_LOOP_RING_WINDOW=12 (> cfg.window=8, < seq=20): caps Lightning Indexer & inherited topk
+    //    on q >= 1 to tail 12 tokens while keeping SWA=8 and q=0 full context; batch=2,4 parity bit-exact!
+    {
+        try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "12", 1));
+        defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        m.serves_rows = true;
+        m.route_spec_rebuilds = std.math.maxInt(u32);
+        try testing.expectEqual(@as(u32, 12), m.loop.?.ring_window);
+        try testing.expectEqual(@as(usize, m.cfg.window), m.extraRingWindow());
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+
+        const rw12_think = blk: {
+            var req: dsv41_model.Request = .{ .thinking = true };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = true;
+            const a_p = m.arm(.prefill);
+            const lp = try dsv41_model.extend(m, &prompt20, .last);
+            a_p.end();
+            _ = mlx.mlx_array_free(lp);
+            const a_s = m.arm(.step);
+            defer a_s.end();
+            const ls = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(ls);
+            break :blk try gpa.dupe(f32, try evalSlice(ls));
+        };
+        defer gpa.free(rw12_think);
+        for (rw12_think) |v| try testing.expect(std.math.isFinite(v));
+
+        const rw12_direct = blk: {
+            var req: dsv41_model.Request = .{ .thinking = false };
+            defer req.deinit();
+            const sc = try dsv41_model.enterForward(m, &req);
+            defer sc.endForward();
+            m.loop.?.cd_on = false;
+            const a_p = m.arm(.prefill);
+            const lp = try dsv41_model.extend(m, &prompt20, .last);
+            a_p.end();
+            _ = mlx.mlx_array_free(lp);
+            const a_s = m.arm(.step);
+            defer a_s.end();
+            const ls = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(ls);
+            break :blk try gpa.dupe(f32, try evalSlice(ls));
+        };
+        defer gpa.free(rw12_direct);
+
+        // Multi-slot joined decode (batch=2) + multi-row verify parity under W=12 windowed indexer!
+        const V = m.cfg.vocab;
+        var reqs: [2]dsv41_model.Request = .{ .{ .thinking = true }, .{ .thinking = false } };
+        defer for (&reqs) |*r| r.deinit();
+        for (&reqs) |*r| {
+            const sc = try dsv41_model.enterForward(m, r);
+            defer sc.endForward();
+            m.loop.?.cd_on = r.thinking;
+            const a_p = m.arm(.prefill);
+            const lp = try dsv41_model.extend(m, &prompt20, .last);
+            a_p.end();
+            _ = mlx.mlx_array_free(lp);
+        }
+        try dsv41_forward.beginVerifyReq(m, &reqs[0], 2);
+        try dsv41_forward.beginVerifyReq(m, &reqs[1], 2);
+        const a_r = m.arm(.rows);
+        defer a_r.end();
+        const jv = try dsv41_forward.extendRows(m, &.{
+            .{ .request = &reqs[0], .ids = &.{ step_tok[0], 89 }, .loop_cd = true },
+            .{ .request = &reqs[1], .ids = &.{ step_tok[0], 89 }, .loop_cd = false },
+        });
+        defer _ = mlx.mlx_array_free(jv);
+        const jvv = try evalSlice(jv);
+        try testing.expectEqualSlices(f32, rw12_think, jvv[0..V]);
+        try testing.expectEqualSlices(f32, rw12_direct, jvv[2 * V .. 3 * V]);
+        try dsv41_forward.finishVerifyJoined(m, &.{ &reqs[0], &reqs[1] }, &.{ 0, 0 });
+    }
+
+    // 4. SUSHI_LOOP_RING_WINDOW=40 (> wide_ws warm context 32 on DSV41_STQ_TINY, < reach 128):
+    //    warmOwnLoopWindow compiles windowed-indexer + inherited-topk + streamed pipelines ahead of seal,
+    //    so crossing W=40 in sealed wide/decode/verify produces 0 late Metal pipelines and 0 PlanEscape!
+    {
+        try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_RING_WINDOW", "40", 1));
+        defer _ = unsetenv("SUSHI_LOOP_RING_WINDOW");
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_dir, .depth = 2, .cd_omega = 0.25 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        m.serves_rows = true;
+        m.route_spec_rebuilds = std.math.maxInt(u32);
+        try testing.expectEqual(@as(u32, 40), m.loop.?.ring_window);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+
+        const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+        var chunk_a: [24]u32 = undefined;
+        var chunk_b: [24]u32 = undefined;
+        for (&chunk_a, 0..) |*t, i| t.* = @intCast((i * 5 + 3) % m.cfg.vocab);
+        for (&chunk_b, 0..) |*t, i| t.* = @intCast((i * 7 + 11) % m.cfg.vocab);
+
+        // Pre-plan reference crossing W=40 (24 + 24 = 48 > 40) + decode step at p0=48.
+        const rw40_ref = blk: {
+            try dsv41_model.reserveNew(m, reach);
+            {
+                const a_p = m.arm(.prefill);
+                defer a_p.end();
+                const l1 = try dsv41_model.extendVision(m, &chunk_a, .last, dsv41_weights.SPAN, null);
+                _ = mlx.mlx_array_free(l1);
+                const l2 = try dsv41_model.extendVision(m, &chunk_b, .last, dsv41_weights.SPAN, null);
+                _ = mlx.mlx_array_free(l2);
+            }
+            const a_s = m.arm(.step);
+            defer a_s.end();
+            const ls = try dsv41_model.extend(m, &step_tok, .last);
+            defer _ = mlx.mlx_array_free(ls);
+            break :blk try gpa.dupe(f32, try evalSlice(ls));
+        };
+        defer gpa.free(rw40_ref);
+        dsv41_model.resetState(m);
+
+        const plans = try dsv41_plan.record(m, gpa, reach, 24, 0);
+        m.plans = plans;
+        try dsv41_plan.makeArena(m, plans);
+        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
+        try dsv41_warm.warmKernelsFor(m, .all);
+        // Verify warmOwnLoopWindow restored `lp.ring_window = 40`.
+        try testing.expectEqual(@as(u32, 40), m.loop.?.ring_window);
+        m.loop.?.cd_on = true;
+        dsv41_model.resetState(m);
+
+        const pool_was = core.poolGate();
+        const pipelines_sealed = core.pipelines;
+        try core.closePool(.refuse);
+        defer core.closePool(pool_was) catch {};
+
+        try dsv41_model.reserveNew(m, reach);
+        {
+            const w1 = try dsv41_plan.wide(m, &chunk_a, .last, null);
+            _ = mlx.mlx_array_free(w1);
+            const w2 = try dsv41_plan.wide(m, &chunk_b, .last, null);
+            _ = mlx.mlx_array_free(w2);
+        }
+        {
+            const step_lg = try dsv41_plan.run(m, &step_tok, .last, null);
+            defer _ = mlx.mlx_array_free(step_lg);
+            try testing.expectEqualSlices(f32, rw40_ref, try evalSlice(step_lg));
+        }
+        {
+            const ver_lg = try dsv41_plan.runVerify(m, &.{ 11, 13, 15 });
+            defer _ = mlx.mlx_array_free(ver_lg);
+            _ = try evalSlice(ver_lg);
+            try dsv41_plan.runFinishVerify(m, 1);
+        }
+        try testing.expectEqual(pipelines_sealed, core.pipelines);
+
+        // 5. Concurrent `.anchor` + `.coda` `Selection.takeFor` with `PassFixed` under sealed pool
+        //    (`core.closePool(.refuse)`): disjoint `coda_sel_*` owners prevent CoW / PoolClosed / PlanEscape!
+        {
+            const saved_ce = m.loop.?.meta.core_end;
+            const saved_is = m.cfg.index_sources;
+            defer {
+                m.loop.?.meta.core_end = saved_ce;
+                m.cfg.index_sources = saved_is;
+            }
+            m.loop.?.meta.core_end = 7;
+            m.cfg.index_sources &= ~(@as(u64, 1) << 7);
+            try testing.expect(m.loop.?.needsCodaSelection(&m.cfg));
+            try core.closePool(pool_was);
+            try m.makePassFixed(reach);
+            try testing.expect(m.loop.?.coda_sel_topk[0] != null);
+
+            const pf = m.pass_fixed.?;
+            const s = dsv41_model.stateStream(m);
+            var sh = try dsv41_weights.Shared.init(gpa, 1);
+            defer sh.deinit(gpa);
+            sh.slot = 0;
+            sh.topk_ratio[0] = 1;
+            const a_vals = [_]i32{ 1, 2, 3, 4 };
+            const c_vals = [_]i32{ 5, 6, 7, 8 };
+            const a_src = try mlx.newData(&a_vals, &.{ 1, 4 }, .int32);
+            defer _ = mlx.mlx_array_free(a_src);
+            const c_src = try mlx.newData(&c_vals, &.{ 1, 4 }, .int32);
+            defer _ = mlx.mlx_array_free(c_src);
+            const cand_a_vals = [_]i32{ 0, 1, 2 };
+            const cand_c_vals = [_]i32{ 2, 3, 4 };
+            const ca_src = try mlx.newData(&cand_a_vals, &.{ 1, 3 }, .int32);
+            defer _ = mlx.mlx_array_free(ca_src);
+            const cc_src = try mlx.newData(&cand_c_vals, &.{ 1, 3 }, .int32);
+            defer _ = mlx.mlx_array_free(cc_src);
+
+            try core.closePool(.refuse);
+            sh.topk[0] = try dsv41_store.storeFixed(&pf.topk[0], a_src, pf.topk_cap, s);
+            sh.cand[0] = try dsv41_store.storeFixed(&pf.cand_i32[0], ca_src, pf.cand_i32_cap, s);
+            var sel_anchor = try dsv41_model.Selection.takeFor(m, &sh, .anchor);
+            defer sel_anchor.deinit(gpa);
+
+            // Simulate q = 0 core updating `sh.topk[0]`/`sh.cand[0]`, then capture `.coda` while `.anchor` is still live!
+            _ = mlx.mlx_array_free(sh.topk[0]);
+            sh.topk[0] = .{ .ctx = null };
+            sh.topk[0] = try dsv41_store.storeFixed(&pf.topk[0], c_src, pf.topk_cap, s);
+            _ = mlx.mlx_array_free(sh.cand[0]);
+            sh.cand[0] = .{ .ctx = null };
+            sh.cand[0] = try dsv41_store.storeFixed(&pf.cand_i32[0], cc_src, pf.cand_i32_cap, s);
+            var sel_coda = try dsv41_model.Selection.takeFor(m, &sh, .coda);
+            defer sel_coda.deinit(gpa);
+
+            // Restore `.anchor` (q = 1) then `.coda` (post-core) under sealed pool with 0 pool allocations!
+            try sel_anchor.put(m, &sh);
+            try mlx.check(mlx.mlx_array_eval(sh.topk[0]));
+            const got_a = (mlx.mlx_array_data_int32(sh.topk[0]) orelse return error.InvalidDsv41Input)[0..4];
+            try testing.expectEqualSlices(i32, &a_vals, got_a);
+
+            try sel_coda.put(m, &sh);
+            try mlx.check(mlx.mlx_array_eval(sh.topk[0]));
+            const got_c = (mlx.mlx_array_data_int32(sh.topk[0]) orelse return error.InvalidDsv41Input)[0..4];
+            try testing.expectEqualSlices(i32, &c_vals, got_c);
+        }
+    }
+}

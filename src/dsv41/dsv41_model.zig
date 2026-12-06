@@ -176,6 +176,13 @@ pub const Loop = struct {
     /// Telemetry counters for eligible decode steps and early-exited steps.
     early_exit_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     early_exit_eligible_steps: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Internal opt-in sliding/capped KV window for extra loop passes (`q >= 1`); 0 = full context (default).
+    ring_window: u32 = 0,
+    /// Conditional Cooler owners for saving `q = 0`'s post-core `Selection` across `q >= 1` when
+    /// `needsCodaSelection` holds (`0` bytes on stock and real DSv4.1 where `core_end` is an index source).
+    coda_sel_topk: [store_mod.max_joined_slots]?A = @splat(null),
+    coda_sel_cand_i32: [store_mod.max_joined_slots]?A = @splat(null),
+    coda_sel_cand_bool: [store_mod.max_joined_slots]?A = @splat(null),
 
     pub const EarlyExitSummary = struct {
         exited: u64,
@@ -197,6 +204,10 @@ pub const Loop = struct {
     pub fn resetEarlyExitStats(self: *Loop) void {
         self.early_exit_steps.store(0, .monotonic);
         self.early_exit_eligible_steps.store(0, .monotonic);
+    }
+
+    pub fn needsCodaSelection(self: *const Loop, c: *const Config) bool {
+        return self.depth > 1 and self.ring_window > c.window and self.meta.core_end < c.layers and !c.isIndexSource(self.meta.core_end);
     }
 
     pub fn cdPass(self: *const Loop) ?usize {
@@ -629,6 +640,11 @@ pub const Model = struct {
         folded_active: bool,
     };
 
+    pub fn extraRingWindow(self: *const Model) usize {
+        const rw: u32 = if (self.loop) |lp| lp.ring_window else 0;
+        return loop_mod.extraRingWindow(self.cfg.window, rw);
+    }
+
     pub fn layerKey(self: *const Model, li: usize, p0: usize, L: usize, has_img: bool, has_tail: bool, has_verify: bool, has_dspark: bool) LayerKey {
         const c = &self.cfg;
         const r = self.layers[li].ratio;
@@ -819,11 +835,21 @@ pub const Model = struct {
         if (self.adaptive_modes) |modes| scratch_cfg.moe_inter = modes.full_inter;
         pf.* = try store_mod.PassFixed.init(&scratch_cfg, self.act, self.dspark != null, has_spec, self.hash != null, engram_cols, self.serves_rows, reach, stateStream(self));
         self.pass_fixed = pf;
-        if (self.loop) |lp| if (lp.earlyExitActive()) {
-            const wide = mlx.engine.widePhase();
-            defer wide.end();
-            try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, stateStream(self));
-        };
+        if (self.loop) |lp| {
+            const need_coda = lp.needsCodaSelection(&self.cfg);
+            if (lp.earlyExitActive() or need_coda) {
+                const wide = mlx.engine.widePhase();
+                defer wide.end();
+                const s = stateStream(self);
+                if (lp.earlyExitActive()) try fixed_ring.ensureCap(&lp.early_exit_prev_x, pf.x_cap, self.act, s);
+                if (need_coda) {
+                    const n_slots: usize = if (self.serves_rows) store_mod.max_joined_slots else 1;
+                    if (pf.topk_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_topk[0..n_slots], pf.topk_cap, .int32, s);
+                    if (pf.cand_i32_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_i32[0..n_slots], pf.cand_i32_cap, .int32, s);
+                    if (pf.cand_bool_cap > 0) try fixed_ring.ensureSlice(lp.coda_sel_cand_bool[0..n_slots], pf.cand_bool_cap, .bool_, s);
+                }
+            }
+        }
     }
 
     pub fn freePassFixed(self: *Model) void {
@@ -845,6 +871,9 @@ pub const Model = struct {
             }
         }
         fixed_ring.freeOne(&lp.early_exit_prev_x);
+        fixed_ring.freeSlice(&lp.coda_sel_topk);
+        fixed_ring.freeSlice(&lp.coda_sel_cand_i32);
+        fixed_ring.freeSlice(&lp.coda_sel_cand_bool);
         restoreLoopStock(self, lp);
         self.gpa.free(lp.entries);
         self.gpa.free(lp.core);
@@ -1071,7 +1100,7 @@ pub fn newState(m: *const Model) !State {
     errdefer st.deinit();
     if (m.loop) |lp| {
         const extra = lp.extraLayers();
-        if (extra > 0) try st.initExtraRings(extra, c.window + slack, c.head_dim, m.act, s);
+        if (extra > 0) try st.initExtraRings(extra, m.extraRingWindow() + slack, c.head_dim, m.act, s);
     }
     return st;
 }
@@ -2236,7 +2265,14 @@ pub fn attachLoopWithFolded(
         .digest = ex.digestWithFolded(depth, if (folded_active) folded_digest else null),
         .resident_bytes = resident_bytes,
         .early_exit_cos = early_exit_cos,
+        .ring_window = loop_mod.ringWindow(),
     };
+    if (lp.ring_window > 0) {
+        log.info("[dsv41] loop: SUSHI_LOOP_RING_WINDOW={d} active for extra passes q >= 1 (swa={d}, q=0 full context)\n", .{
+            lp.ring_window,
+            loop_mod.extraRingWindow(c.window, lp.ring_window),
+        });
+    }
     c.setLoopStats(@intCast(lp.extraLayers()), resident_bytes);
     m.loop = lp;
 }
@@ -2515,6 +2551,8 @@ pub fn visitOf(m: *const Model, q: usize, li: usize) usize {
 /// and swaps `PassFixed` backing slots in `take` so both `take` and `put` perform zero GPU copies even
 /// when core layers include `index_sources` that overwrite `sh.topk[0]`.
 pub const Selection = struct {
+    pub const Target = enum { anchor, coda };
+
     topk_inline: [1]A = .{none},
     cand_inline: [1]A = .{none},
     ratio_inline: [1]u8 = .{0},
@@ -2537,6 +2575,10 @@ pub const Selection = struct {
     }
 
     pub fn take(m: *const Model, sh: *const Shared) !Selection {
+        return takeFor(m, sh, .anchor);
+    }
+
+    pub fn takeFor(m: *const Model, sh: *const Shared, target: Target) !Selection {
         if (sh.topk.len <= 1 and sh.cand.len == sh.topk.len and sh.topk_ratio.len == sh.topk.len) {
             var sel: Selection = .{ .len = sh.topk.len, .heap = false };
             if (sh.topk.len == 0) return sel;
@@ -2545,12 +2587,24 @@ pub const Selection = struct {
             if (m.activePassFixed()) |pf| if (sh.slot < store_mod.max_joined_slots) {
                 const s = stateStream(m);
                 const slot = sh.slot;
+                const pin_topk: ?*?A = switch (target) {
+                    .anchor => &pf.sel_topk[slot],
+                    .coda => if (m.loop) |lp| &lp.coda_sel_topk[slot] else null,
+                };
+                const pin_ci32: ?*?A = switch (target) {
+                    .anchor => &pf.sel_cand_i32[slot],
+                    .coda => if (m.loop) |lp| &lp.coda_sel_cand_i32[slot] else null,
+                };
+                const pin_cbool: ?*?A = switch (target) {
+                    .anchor => &pf.sel_cand_bool[slot],
+                    .coda => if (m.loop) |lp| &lp.coda_sel_cand_bool[slot] else null,
+                };
                 if (sh.topk[0].ctx != null) {
-                    const fits_topk = pf.sel_topk[slot] != null and pf.topk_cap >= 0 and
+                    const fits_topk = pin_topk != null and pin_topk.?.* != null and pf.topk_cap >= 0 and
                         dim(sh.topk[0], 0) <= store_mod.slot_row_cap and
                         mlx.mlx_array_size(sh.topk[0]) <= @as(usize, @intCast(pf.topk_cap));
                     sel.topk_inline[0] = if (fits_topk)
-                        try store_mod.pinFixedSlot(&pf.topk[slot], &pf.sel_topk[slot], sh.topk[0], pf.topk_cap, s)
+                        try store_mod.pinFixedSlot(&pf.topk[slot], pin_topk.?, sh.topk[0], pf.topk_cap, s)
                     else
                         w_mod.handle(sh.topk[0]);
                 }
@@ -2558,10 +2612,10 @@ pub const Selection = struct {
                     const cdt = mlx.mlx_array_dtype(sh.cand[0]);
                     const cand_rows_ok = dim(sh.cand[0], 0) <= store_mod.slot_row_cap;
                     const cand_sz = mlx.mlx_array_size(sh.cand[0]);
-                    if (cdt == .int32 and cand_rows_ok and pf.sel_cand_i32[slot] != null and pf.cand_i32_cap >= 0 and cand_sz <= @as(usize, @intCast(pf.cand_i32_cap))) {
-                        sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_i32[slot], &pf.sel_cand_i32[slot], sh.cand[0], pf.cand_i32_cap, s);
-                    } else if (cdt == .bool_ and cand_rows_ok and pf.sel_cand_bool[slot] != null and pf.cand_bool_cap >= 0 and cand_sz <= @as(usize, @intCast(pf.cand_bool_cap))) {
-                        sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_bool[slot], &pf.sel_cand_bool[slot], sh.cand[0], pf.cand_bool_cap, s);
+                    if (cdt == .int32 and cand_rows_ok and pin_ci32 != null and pin_ci32.?.* != null and pf.cand_i32_cap >= 0 and cand_sz <= @as(usize, @intCast(pf.cand_i32_cap))) {
+                        sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_i32[slot], pin_ci32.?, sh.cand[0], pf.cand_i32_cap, s);
+                    } else if (cdt == .bool_ and cand_rows_ok and pin_cbool != null and pin_cbool.?.* != null and pf.cand_bool_cap >= 0 and cand_sz <= @as(usize, @intCast(pf.cand_bool_cap))) {
+                        sel.cand_inline[0] = try store_mod.pinFixedSlot(&pf.cand_bool[slot], pin_cbool.?, sh.cand[0], pf.cand_bool_cap, s);
                     } else {
                         sel.cand_inline[0] = w_mod.handle(sh.cand[0]);
                     }
@@ -2586,9 +2640,9 @@ pub const Selection = struct {
 
     pub fn put(self: *const Selection, m: *const Model, sh: *Shared) !void {
         _ = m;
-        // On the narrow `PassFixed` path, `take` already pinned the anchor selection into `pf.sel_*` (swapping
-        // a fresh sole owner into `pf.topk[slot]`/`pf.cand_*[slot]`). Re-aliasing `sh` to the immutable pinned
-        // view frees any prior pass's view of `pf.topk[slot]` (leaving it sole for core `index_source` writes)
+        // On the narrow `PassFixed` path, `takeFor` already pinned the selection into `pf.sel_*` / `lp.coda_sel_*`
+        // (swapping a fresh sole owner into `pf.topk[slot]`/`pf.cand_*[slot]`). Re-aliasing `sh` to the immutable
+        // pinned view frees any prior pass's view of `pf.topk[slot]` (leaving it sole for core `index_source` writes)
         // with zero GPU copies.
         for (sh.topk, self.topkSlice()) |*x, a| {
             if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
@@ -2600,6 +2654,7 @@ pub const Selection = struct {
         }
         @memcpy(sh.topk_ratio, self.ratioSlice());
         sh.clearUnpackedAll();
+        sh.clearTopkWindowed();
     }
 
     pub fn deinit(self: *Selection, gpa: std.mem.Allocator) void {
@@ -2661,6 +2716,12 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     }
     var sel: ?Selection = null;
     defer if (sel) |*sl| sl.deinit(m.gpa);
+    // When `0 < ring_window <= cfg.window`, `compressedPicks` returns empty on `q >= 1` without
+    // reading/mutating `sh.topk`/`sh.cand`, so skip `sel` take/put and keep `q = 0`'s post-core selection intact.
+    const skip_pass_sel = lp.ring_window > 0 and lp.ring_window <= m.cfg.window;
+    const save_coda_sel = lp.needsCodaSelection(&m.cfg) and ce < to;
+    var coda_sel: ?Selection = null;
+    defer if (coda_sel) |*sl| sl.deinit(m.gpa);
 
     const use_fixed = m.activePassFixed() != null and p.ids.len <= NARROW_ROWS;
     const pf_opt: ?*store_mod.PassFixed = if (use_fixed) m.pass_fixed else null;
@@ -2678,7 +2739,7 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
                 anchor_x = w_mod.handle(p.x);
                 anchor_pre = w_mod.handle(p.cpre);
             }
-            sel = try Selection.take(m, &p.sh);
+            if (!skip_pass_sel) sel = try Selection.takeFor(m, &p.sh, .anchor);
         } else if (q > 0) {
             const e = lp.entries[lp.meta.entryOf(q) - 1];
             try w_mod.applyEntryStream(pf_opt, &p.x_turn, &p.x, anchor_x, e, m.s, s_state);
@@ -2686,17 +2747,26 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             // copying `cpre` on every pass while leaving both `pf.cpre[0..1]` sole for layer `cs`.
             w_mod.freeHandle(&p.cpre);
             p.cpre = w_mod.handle(anchor_pre);
-            try sel.?.put(m, &p.sh);
+            if (sel) |*sl| try sl.put(m, &p.sh);
         }
         p.loop_q = q;
         m.loop_pass = q;
         bindCorePass(m, lp, q);
-        if (q > 0) swapPassRings(p.st, lp, q);
-        defer if (q > 0) swapPassRings(p.st, lp, q);
+        if (q > 0) {
+            swapPassRings(p.st, lp, q);
+            p.sh.loop_window = lp.ring_window;
+            p.sh.clearTopkWindowed();
+        }
+        defer if (q > 0) {
+            swapPassRings(p.st, lp, q);
+            p.sh.loop_window = 0;
+            p.sh.clearTopkWindowed();
+        };
         for (cs..ce) |li| try passLayer(m, p, li);
         // Settle core's last layer before `entryApply` / `cd_ref` capture / `loopCdHidden`; skip on the final pass
         // transitioning directly into coda with no LoopCD so coda layer `ce` overlaps route speculation cleanly.
         if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= to) _ = try settleLast(m, p);
+        if (q == 0 and save_coda_sel) coda_sel = try Selection.takeFor(m, &p.sh, .coda);
         if (early_exit_eligible and q >= 1 and q + 1 < lp.depth and prev_pass_x.ctx != null) {
             if (try convergedRows(p.x, prev_pass_x, lp.early_exit_cos, m.s)) {
                 try syncSkippedPassRings(p.st, lp, q, p.p0, p.ids.len, s_state);
@@ -2732,6 +2802,12 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         }
     }
     if (early_exit_eligible) recordEarlyExitStep(lp, early_exited);
+
+    if (coda_sel) |*sl| {
+        try sl.put(m, &p.sh);
+        sl.deinit(m.gpa);
+        coda_sel = null;
+    }
 
     if (cd_ref.ctx != null) {
         try w_mod.applyLoopCdStream(pf_opt, &p.x_turn, &p.x, cd_ref, lp.cd_omega, 0xFFFF_FFFF, m.s, s_state);

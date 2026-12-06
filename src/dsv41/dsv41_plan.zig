@@ -2043,6 +2043,7 @@ pub const EnvelopeKeyInput = struct {
     loop_folded: bool = false,
     loop_folded_rate_n: u32 = 0,
     loop_early_exit: bool = false,
+    loop_ring_window: u32 = 0,
 };
 
 fn modelFlagsMask(m: *const Model) u32 {
@@ -2147,6 +2148,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
             d.addInt("loop folded rate n", in.loop_folded_rate_n);
         }
         if (in.loop_early_exit) d.addInt("loop early exit", 1);
+        if (in.loop_ring_window != 0) d.addInt("loop ring window", in.loop_ring_window);
     }
     return d.final();
 }
@@ -2238,6 +2240,7 @@ pub fn envelopeKeyFor(
         .loop_folded = if (m.loop) |lp| lp.folded_active else false,
         .loop_folded_rate_n = if (m.loop) |lp| lp.folded_rate_n else 0,
         .loop_early_exit = if (m.loop) |lp| lp.earlyExitActive() else false,
+        .loop_ring_window = if (m.loop) |lp| lp.ring_window else 0,
     });
 }
 
@@ -2391,6 +2394,17 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_loop_ee = m_loop_live;
     m_loop_ee.loop_early_exit = true;
     try t.expect(!std.mem.eql(u8, &k_live, &envelopeKey(m_loop_ee)));
+
+    var m_loop_rw0 = m_loop_fold;
+    m_loop_rw0.loop_ring_window = 0;
+    try t.expectEqualSlices(u8, &k_fold, &envelopeKey(m_loop_rw0));
+    var m_loop_rw4k = m_loop_fold;
+    m_loop_rw4k.loop_ring_window = 4096;
+    const k_rw4k = envelopeKey(m_loop_rw4k);
+    try t.expect(!std.mem.eql(u8, &k_fold, &k_rw4k));
+    var m_loop_rw8k = m_loop_fold;
+    m_loop_rw8k.loop_ring_window = 8192;
+    try t.expect(!std.mem.eql(u8, &k_rw4k, &envelopeKey(m_loop_rw8k)));
 }
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {

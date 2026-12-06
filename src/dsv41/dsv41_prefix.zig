@@ -479,7 +479,9 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
     if (cp.layers.len < 2 * base_slots or cp.layers.len % 2 != 0) return error.Dsv41CheckpointMismatch;
     const total_slots = cp.layers.len / 2;
     const extra = total_slots - base_slots;
-    if (model.currentState(m) catch null) |cur| {
+    if (m.loop) |lp| {
+        if (extra != lp.extraLayers()) return error.Dsv41CheckpointMismatch;
+    } else if (model.currentState(m) catch null) |cur| {
         if (cur.extra_rings.len > 0 and extra != cur.extra_rings.len) return error.Dsv41CheckpointMismatch;
     }
     const slots = try m.gpa.alloc(store.Slot, total_slots);
@@ -489,7 +491,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const hi = cp.layers[2 * i + 1];
         sl.* = .{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state };
     }
-    const expected_cap = m.cfg.window + (if (m.dspark != null) cfg_mod.ring_slack else 0);
+    const expected_cap = m.extraRingWindow() + (if (m.dspark != null) cfg_mod.ring_slack else 0);
     for (slots[base_slots..]) |sl| {
         if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
@@ -842,7 +844,8 @@ pub fn diskBytesPerToken(c: *const @import("dsv41_config.zig").Config, dspark: b
 /// `diskBytesPerToken` including `extra_layers` pass window rings (bit-exact identical when `extra_layers == 0`).
 pub fn diskBytesPerTokenWithExtra(c: *const @import("dsv41_config.zig").Config, dspark: bool, extra_layers: usize) u64 {
     const slack: u64 = if (dspark) cfg_mod.ring_slack else 0;
-    const extra_fixed: u64 = @as(u64, extra_layers) *| (@as(u64, c.window) +| slack) *| @as(u64, c.head_dim) *| 2;
+    const extra_win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, @import("dsv41_loop.zig").ringWindow());
+    const extra_fixed: u64 = @as(u64, extra_layers) *| (extra_win +| slack) *| @as(u64, c.head_dim) *| 2;
     return c.stateBytesPerToken() +| (c.stateFixedBytes(dspark) +| extra_fixed +| row_span - 1) / row_span;
 }
 
@@ -872,6 +875,7 @@ pub const LoopKey = struct {
     cd_omega_bits: u32 = 0,
     cd_ref: u8 = 0,
     early_exit_cos_bits: u32 = 0,
+    ring_window: u32 = 0,
 
     pub fn active(self: LoopKey) bool {
         return self.depth > 1 or self.digest != 0;
@@ -890,6 +894,7 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
             .cd_omega_bits = @bitCast(lp.cd_omega),
             .cd_ref = @backingInt(lp.cd_ref),
             .early_exit_cos_bits = if (lp.earlyExitActive()) @bitCast(lp.early_exit_cos) else 0,
+            .ring_window = lp.ring_window,
         } else .{})
     else
         .{};
@@ -946,6 +951,9 @@ pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: b
         }
         if (loop_key.early_exit_cos_bits != 0) {
             try key.print(allocator, "-ee{x:0>8}", .{loop_key.early_exit_cos_bits});
+        }
+        if (loop_key.ring_window > 0) {
+            try key.print(allocator, "-rw{d}", .{loop_key.ring_window});
         }
     }
     return key.toOwnedSlice(allocator);
@@ -1694,6 +1702,8 @@ test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly d
         .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0x40000000, .cd_ref = 0 },
         .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0x3f800000, .cd_ref = 1 },
         .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0, .cd_ref = 1 },
+        .{ .digest = 0x1111, .depth = 2, .ring_window = 4096 },
+        .{ .digest = 0x1111, .depth = 2, .ring_window = 8192 },
     };
     var keys: [variants.len][]u8 = undefined;
     var made: usize = 0;

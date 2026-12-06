@@ -114,6 +114,8 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
         if (eff_depth >= 3 and dsv41_loop.readEarlyExitCosEnv() == .active) d.addInt("loop early exit", 1);
+        const rw = dsv41_loop.ringWindow();
+        if (rw != 0) d.addInt("loop ring window", rw);
         if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
     }
     shared.addRecipeEnv(&d);

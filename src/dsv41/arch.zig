@@ -313,6 +313,7 @@ pub fn archWarmMarker(
         d.addInt("loop cd armed", @intFromBool(lp.cdArmed()));
         d.addInt("loop digest", lp.digest);
         if (lp.earlyExitActive()) d.addInt("loop early exit", 1);
+        if (lp.ring_window != 0) d.addInt("loop ring window", lp.ring_window);
     }
     return d.hex();
 }
