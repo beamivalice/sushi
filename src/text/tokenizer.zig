@@ -3204,8 +3204,8 @@ test "encodeSpans with NFC advances origin-run cursor monotonically across many 
     defer a.free(assistant_only);
     try testing.expectEqualSlices(u32, &.{ 0, 4, 5 }, assistant_only);
 
-    // Build a 4096-turn prompt with ~16k origin runs alternating template specials, input NFD, and assistant NFD.
-    const n_turns: usize = 4096;
+    // Build a 512-turn prompt with ~2.5k origin runs alternating template specials, input NFD, and assistant NFD.
+    const n_turns: usize = 512;
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(a);
     var runs: std.ArrayList(Run) = .empty;

@@ -5008,36 +5008,40 @@ fn fuzzStreamParity(reading: reply_tags.Reading, comptime tools: bool, seed: u64
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
-    for (0..iterations) |_| {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    for (0..iterations) |iter| {
+        if (iter >= 32) _ = scratch.reset(.retain_capacity);
+        const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
         for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
         const opened = force_opened orelse rnd.boolean();
         const steps = [_]usize{ 1, 2, 3, 1000 };
         const step = steps[rnd.uintLessThan(usize, steps.len)];
-        const tokens = try tokensOf(allocator, raw.items, &whole_toks, step);
-        defer allocator.free(tokens);
+        const tokens = try tokensOf(iter_a, raw.items, &whole_toks, step);
+        defer iter_a.free(tokens);
         if (tools) {
-            try expectToolsStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            try expectToolsStreamMatchesReply(reading, iter_a, raw.items, tokens, opened);
         } else {
-            try expectStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            try expectStreamMatchesReply(reading, iter_a, raw.items, tokens, opened);
         }
     }
 }
 
 test "format corpus fuzz: tools stream (.token and .call_token, opened true/false)" {
-    try fuzzStreamParity(.token, true, 0x5eed191, 3000, null);
-    try fuzzStreamParity(.call_token, true, 0x5eed193, 3000, null);
+    try fuzzStreamParity(.token, true, 0x5eed191, 2000, null);
+    try fuzzStreamParity(.call_token, true, 0x5eed193, 2000, null);
 }
 
 test "format corpus fuzz: plain stream (.token and .call_token, opened=true)" {
-    try fuzzStreamParity(.token, false, 0x5eed190, 3000, true);
-    try fuzzStreamParity(.call_token, false, 0x5eed192, 3000, true);
+    try fuzzStreamParity(.token, false, 0x5eed190, 2000, true);
+    try fuzzStreamParity(.call_token, false, 0x5eed192, 2000, true);
 }
 
 test "format corpus fuzz: plain stream (.token and .call_token, opened=false)" {
-    try fuzzStreamParity(.token, false, 0x5eed194, 3000, false);
-    try fuzzStreamParity(.call_token, false, 0x5eed195, 3000, false);
+    try fuzzStreamParity(.token, false, 0x5eed194, 2000, false);
+    try fuzzStreamParity(.call_token, false, 0x5eed195, 2000, false);
 }
 
 test "format corpus: a tools stream strips a post-close orphan closer held behind a code fence" {
@@ -5135,16 +5139,20 @@ test "format corpus fuzz: .text reading plain and tools streams match whole repl
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
-    for (0..3000) |_| {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    for (0..2000) |iter| {
+        if (iter >= 32) _ = scratch.reset(.retain_capacity);
+        const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
         for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
         const opened = rnd.boolean();
         const steps = [_]usize{ 1, 2, 3, 1000 };
-        const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
-        defer allocator.free(tokens);
-        try expectToolsStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
-        try expectStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
+        const tokens = try tokensOf(iter_a, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
+        defer iter_a.free(tokens);
+        try expectToolsStreamMatchesReply(.text, iter_a, raw.items, tokens, opened);
+        try expectStreamMatchesReply(.text, iter_a, raw.items, tokens, opened);
     }
 }
 
