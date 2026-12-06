@@ -134,6 +134,12 @@ pub const Facts = struct {
     /// The widest prefill chunk beside a decoding request on Sushi Cooler (`ModelConfig.interleave_prefill_chunk`):
     /// one chunk is how long those streams wait. One fact per arch, never sized in flight. 0 = a chunk keeps its width.
     interleave_chunk: u32 = 0,
+    /// Single-turn image-to-SVG specialist: advertises `"svg_trace"` (omitting `"chat"`/`"tool_use"`/`"json_schema"`).
+    svg_trace_specialist: bool = false,
+    /// Disables prefix caching for unique one-shot media prefixes that never reuse KV state.
+    disable_prefix_cache: bool = false,
+    /// Relaxes `TailGuard`'s fuzzy Tier 3 diversity check (keeping exact-cycle aborts) for dense structured syntax like SVG paths.
+    relax_tail_guard_fuzzy: bool = false,
 };
 
 /// The config data only `name`'s arch reads, parsed once with the config: its `OwnConfig`, or an empty struct where the
@@ -290,6 +296,24 @@ pub fn discoveredType(model_type: []const u8) ?[]const u8 {
         inline for (registry.Mod(tag).discovery_types) |t| if (std.mem.eql(u8, t, model_type)) return t;
     }
     return null;
+}
+
+/// Composite config.json arch claim: lets an arch claim checkpoints whose top-level `model_type` is shared with
+/// another family (e.g. `deepseek_vl_v2` with `use_mla: false` + `deeplip_b_l`) via `Chat(tag).claimsConfigJson(root)`.
+pub fn tagOfConfigJson(root: std.json.ObjectMap) ?Tag {
+    inline for (comptime std.enums.values(Tag)) |tag| {
+        const face = registry.Chat(tag);
+        if (@hasDecl(face, "claimsConfigJson") and face.claimsConfigJson(root)) return tag;
+    }
+    return null;
+}
+
+/// Canonical static `model_type` for a config.json claimed via `tagOfConfigJson`, or null when none claims it.
+pub fn claimedTypeFromJson(root: std.json.ObjectMap) ?[]const u8 {
+    const tag = tagOfConfigJson(root) orelse return null;
+    return switch (tag) {
+        inline else => |t| registry.Mod(t).model_types[0],
+    };
 }
 
 /// What `sushi repack` needs of an arch whose STQ packs can be pair-major; the arch declares `repack` in its `arch.zig`.

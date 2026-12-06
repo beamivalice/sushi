@@ -91,11 +91,13 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // config-indistinguishable from its trunk family without this probe (one
     // predicate, shared with the loader's own detection).
     if (dflash.isDflashConfigJson(root)) return .drafter;
-    const mt_val = root.get("model_type") orelse return .missing_or_unparseable;
-    if (mt_val != .string) return .missing_or_unparseable;
-    const supported = arch_config.discoveredType(mt_val.string) orelse {
-        const dup = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable;
-        return .{ .unsupported_arch = dup };
+    const supported: []const u8 = arch_config.claimedTypeFromJson(root) orelse blk: {
+        const mt_val = root.get("model_type") orelse return .missing_or_unparseable;
+        if (mt_val != .string) return .missing_or_unparseable;
+        break :blk arch_config.discoveredType(mt_val.string) orelse {
+            const dup = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable;
+            return .{ .unsupported_arch = dup };
+        };
     };
     // Quantization gate: if a model declares a `quantization.mode`, accept
     // only the schemes the loader supports. Models without a quantization
@@ -1261,6 +1263,8 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     // unloaded model with a nested `text_config`.
     const text_cfg: ?std.json.ObjectMap = if (root.get("text_config")) |tc|
         (if (tc == .object) tc.object else null)
+    else if (root.get("language_config")) |lc|
+        (if (lc == .object) lc.object else null)
     else
         null;
     const cfgU32 = struct {
@@ -1311,7 +1315,7 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     if (meta.num_experts_per_tok == 0) meta.num_experts_per_tok = cfgU32(root, text_cfg, "moe_top_k");
     meta.expert_hidden = cfgU32(root, text_cfg, "routed_expert_hidden_size");
     meta.moe_intermediate_size = cfgU32(root, text_cfg, "moe_intermediate_size");
-    const mt: []const u8 = if (root.get("model_type")) |v|
+    const mt: []const u8 = arch_config.claimedTypeFromJson(root) orelse if (root.get("model_type")) |v|
         (if (v == .string) v.string else "")
     else
         "";

@@ -245,12 +245,12 @@ fn trailingCycleStart(tokens: []const u32, p: usize) usize {
 /// `slot_outcome.loopStopReason`: the exact tiers speak first, and the fuzzy
 /// near-repeat tier only ever judges spans they have already declined.
 pub fn degenerateTail(tokens: []const u32) ?DegenerateTail {
-    return degenerateTailWindowed(tokens, null);
+    return degenerateTailWindowed(tokens, null, true);
 }
 
 /// `degenerateTail`, with the number of distinct tokens in the last `near_repeat_window` of `tokens` when the caller
 /// already counts them: a window above the vocabulary ratio is acquitted without being rebuilt.
-fn degenerateTailWindowed(tokens: []const u32, window_distinct: ?usize) ?DegenerateTail {
+fn degenerateTailWindowed(tokens: []const u32, window_distinct: ?usize, allow_fuzzy: bool) ?DegenerateTail {
     if (exactCyclePeriod(tokens, 1, degenerate_loop_max_period, degenerate_loop_reps, degenerate_loop_min_span)) |p| {
         return .{ .tier = .exact_cycle, .start = trailingCycleStart(tokens, p) + p };
     }
@@ -263,6 +263,7 @@ fn degenerateTailWindowed(tokens: []const u32, window_distinct: ?usize) ?Degener
     )) |p| {
         return .{ .tier = .long_cycle, .start = trailingCycleStart(tokens, p) + p };
     }
+    if (!allow_fuzzy) return null;
     if (tokens.len < near_repeat_window) return null;
     if (window_distinct) |d| if (!tokenRatioPasses(d, near_repeat_window)) return null;
     if (!nearRepeatWindowIsDegenerate(tokens[tokens.len - near_repeat_window ..])) return null;
@@ -352,12 +353,16 @@ pub const TailGuard = struct {
     /// The end of `ids` the counts cover, and the token before it.
     seen: usize = 0,
     last: u32 = 0,
+    /// False disables the fuzzy Tier 3 near-repeat check (keeping exact Tier 1/2 cycle aborts)
+    /// for dense structured outputs such as SVG `<path>` coordinate streams.
+    fuzzy_enabled: bool = true,
 
     /// `ids[start..]` is the span to judge. A list that shrank, a moved `start`, or a changed last-seen token
     /// rebuilds the counts from the window.
     pub fn degenerateTail(self: *TailGuard, ids: []const u32, start: usize) ?DegenerateTail {
+        if (!self.fuzzy_enabled) return degenerateTailWindowed(ids[start..], null, false);
         self.sync(ids, start);
-        return degenerateTailWindowed(ids[start..], self.counts.distinct);
+        return degenerateTailWindowed(ids[start..], self.counts.distinct, true);
     }
 
     fn sync(self: *TailGuard, ids: []const u32, start: usize) void {

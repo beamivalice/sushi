@@ -26,6 +26,7 @@ const log = @import("log.zig");
 const dflash = @import("dflash.zig");
 const status = @import("status.zig");
 const repl_tools = @import("repl_tools.zig");
+const svg_http_client = @import("svg_http_client.zig");
 const repl_input = @import("repl_input.zig");
 const update = @import("update.zig");
 const hf_pull = @import("hf_pull.zig");
@@ -1506,6 +1507,10 @@ pub const ReplOptions = struct {
     pub fn toolsJson(o: ReplOptions, vision: bool) ?[]const u8 {
         return if (o.tools) repl_tools.definitionsJson(vision, o.edit) else null;
     }
+
+    pub fn toolsJsonWithSvg(o: ReplOptions, vision: bool, svg_trace: bool) ?[]const u8 {
+        return if (o.tools) repl_tools.definitionsJsonWithSvg(vision, o.edit, svg_trace) else null;
+    }
 };
 
 fn nonEmpty(s: ?[]const u8) ?[]const u8 {
@@ -1555,6 +1560,11 @@ pub fn parseEditCommand(line: []const u8) ?ToolCommand {
 /// `/image <path>`: the raw argument ("" when missing), null for other lines.
 pub fn parseImageCommand(line: []const u8) ?[]const u8 {
     return commandArg(line, "/image");
+}
+
+/// `/svg <image_path> [output_path]`: the raw argument ("" when missing), null for other lines.
+pub fn parseSvgCommand(line: []const u8) ?[]const u8 {
+    return commandArg(line, "/svg");
 }
 
 /// `/cd [folder]`: the raw argument ("" when missing), null for other lines.
@@ -1662,6 +1672,8 @@ pub const ModelEfforts = struct {
     arms: effort_mod.Arms = .{},
     /// The row lists the `vision` capability.
     vision: bool = false,
+    /// Any model served on this server lists the `svg_trace` capability.
+    svg_trace_available: bool = false,
 
     pub fn deinit(self: ModelEfforts, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -1692,9 +1704,22 @@ pub fn parseModelEfforts(allocator: std.mem.Allocator, body: []const u8) !ModelE
     if (row.get("capabilities")) |caps| if (caps == .array) for (caps.array.items) |v| {
         if (v == .string and std.mem.eql(u8, v.string, "vision")) vision = true;
     };
+    var svg_trace_available = false;
+    for (data.?.array.items) |item| {
+        if (item != .object) continue;
+        if (item.object.get("capabilities")) |caps| if (caps == .array) for (caps.array.items) |v| {
+            if (v == .string and std.mem.eql(u8, v.string, "svg_trace")) svg_trace_available = true;
+        };
+    }
     const efforts_owned = try efforts.toOwnedSlice(allocator);
     errdefer allocator.free(efforts_owned);
-    return .{ .id = try allocator.dupe(u8, id), .efforts = efforts_owned, .arms = effort_mod.armsForOffered(arch, efforts_owned), .vision = vision };
+    return .{
+        .id = try allocator.dupe(u8, id),
+        .efforts = efforts_owned,
+        .arms = effort_mod.armsForOffered(arch, efforts_owned),
+        .vision = vision,
+        .svg_trace_available = svg_trace_available,
+    };
 }
 
 /// /v1/chat/completions request body for the REPL conversation so far;
@@ -2094,10 +2119,14 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         try w.print("{s}\n", .{line});
     } else |_| {}
     const vision = if (models_info) |m| m.vision else false;
+    const svg_trace_avail = if (models_info) |m| m.svg_trace_available else false;
+    const base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{port});
+    defer allocator.free(base_url);
 
     var input: repl_input.Input = .{ .tty = std.Io.File.stdin().isTty(io) catch false };
     defer input.deinit(allocator);
 
+    var svg_cb_ctx: ReplSvgCtx = .{ .base_url = base_url, .api_key = api_key };
     // File tools start confined to the folder `sushi run` started in; `/cd` moves them.
     var driver: ReplDriver = .{
         .allocator = allocator,
@@ -2106,7 +2135,15 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         .api_key = api_key,
         .w = w,
         .input = &input,
-        .tools = .{ .allocator = allocator, .io = io, .root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator), .vision = vision, .writable = opts.tools and opts.edit },
+        .tools = .{
+            .allocator = allocator,
+            .io = io,
+            .root = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator),
+            .vision = vision,
+            .writable = opts.tools and opts.edit,
+            .svg_trace_fn = replSvgTraceCallback,
+            .svg_trace_ctx = &svg_cb_ctx,
+        },
     };
     defer allocator.free(driver.tools.root);
     var state_buf: [512]u8 = undefined;
@@ -2183,6 +2220,10 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
             try attachImage(allocator, w, driver.tools, arg, &pending_images);
             continue;
         }
+        if (parseSvgCommand(trimmed)) |arg| {
+            try traceSvgCommand(allocator, w, driver.tools, base_url, api_key, arg);
+            continue;
+        }
         if (std.mem.eql(u8, trimmed, "/update")) {
             if (try replUpdate(allocator, io, w)) break;
             continue;
@@ -2193,7 +2234,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16, launch: Repl
         try history.ensureUnusedCapacity(allocator, 1);
         history.appendAssumeCapacity(.{ .role = "user", .content = try allocator.dupe(u8, trimmed), .images = images });
         driver.requests = 0;
-        runToolTurn(allocator, &history, think, opts.toolsJson(vision), driver.turnDriver()) catch |err| {
+        runToolTurn(allocator, &history, think, opts.toolsJsonWithSvg(vision, svg_trace_avail), driver.turnDriver()) catch |err| {
             try w.print("\n[error: {s}]\n", .{@errorName(err)});
             try w.flush();
             while (history.items.len > mark) history.pop().?.deinit(allocator);
@@ -2299,6 +2340,68 @@ fn attachImage(allocator: std.mem.Allocator, w: *std.Io.Writer, tools: repl_tool
     errdefer allocator.free(url);
     try pending.append(allocator, url);
     try w.print("attached {s}; it goes with your next message\n", .{path});
+}
+
+const ReplSvgCtx = struct {
+    base_url: []const u8,
+    api_key: ?[]const u8 = null,
+};
+
+fn replSvgTraceCallback(
+    ctx_ptr: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    req: repl_tools.SvgTraceRequest,
+) anyerror![]u8 {
+    const ctx: *const ReplSvgCtx = @ptrCast(@alignCast(ctx_ptr orelse return error.MissingSvgContext));
+    return svg_http_client.traceImageToFile(allocator, io, .{
+        .base_url = ctx.base_url,
+        .api_key = ctx.api_key,
+        .image_path = req.image_path,
+        .output_path = req.output_path,
+        .model = req.model,
+        .max_tokens = req.max_tokens,
+        .temperature = req.temperature,
+        .seed = req.seed,
+    });
+}
+
+/// `/svg <image_path> [output_path]`: traces a raster image via local `/v1/svg/trace` into an SVG file.
+fn traceSvgCommand(allocator: std.mem.Allocator, w: *std.Io.Writer, tools: repl_tools.Context, base_url: []const u8, api_key: ?[]const u8, arg: []const u8) !void {
+    if (arg.len == 0) return w.writeAll("usage: /svg <image_path> [output_path]\n");
+    var it = std.mem.tokenizeScalar(u8, arg, ' ');
+    const raw_in = it.next() orelse return w.writeAll("usage: /svg <image_path> [output_path]\n");
+    const raw_out = it.next();
+    const in_path = try unquotePath(allocator, raw_in);
+    defer allocator.free(in_path);
+    const default_out = if (raw_out) |o| try unquotePath(allocator, o) else blk: {
+        const ext = std.fs.path.extension(in_path);
+        const stem = in_path[0 .. in_path.len - ext.len];
+        break :blk try std.fmt.allocPrint(allocator, "{s}.svg", .{stem});
+    };
+    defer allocator.free(default_out);
+
+    const real_in = switch (try repl_tools.confinePath(allocator, tools.io, tools.root, in_path)) {
+        .ok => |p| p,
+        .refused => |msg| return w.print("cannot trace {s}: {s}\n", .{ in_path, msg }),
+    };
+    defer allocator.free(real_in);
+    const real_out = switch (try repl_tools.confineWriteTarget(allocator, tools.io, tools.root, default_out)) {
+        .ok => |p| p,
+        .refused => |msg| return w.print("cannot write {s}: {s}\n", .{ default_out, msg }),
+    };
+    defer allocator.free(real_out);
+
+    try w.print("tracing {s} -> {s}...\n", .{ in_path, default_out });
+    try w.flush();
+    const summary = svg_http_client.traceImageToFile(allocator, tools.io, .{
+        .base_url = base_url,
+        .api_key = api_key,
+        .image_path = real_in,
+        .output_path = real_out,
+    }) catch |err| return w.print("svg trace failed: {s}\n", .{@errorName(err)});
+    defer allocator.free(summary);
+    try w.print("{s}\n", .{summary});
 }
 
 /// Upper bound on a single SSE line in terminal chat / one-shot prompt (16 MiB).

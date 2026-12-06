@@ -870,14 +870,33 @@ const max_search_hits = 100;
 const max_search_files = 5000;
 const max_search_file_bytes = 1024 * 1024;
 
+pub const SvgTraceRequest = struct {
+    image_path: []const u8,
+    output_path: []const u8,
+    model: ?[]const u8 = null,
+    max_tokens: ?u32 = null,
+    temperature: ?f32 = null,
+    seed: ?u64 = null,
+};
+
+pub const SvgTraceFn = *const fn (
+    ctx_ptr: ?*anyopaque,
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    req: SvgTraceRequest,
+) anyerror![]u8;
+
 pub const Context = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     /// Real path of the folder the file tools stay inside; `/cd` moves it.
     root: [:0]const u8,
     vision: bool,
-    /// The user has turned editing on: `write_file` and `edit_file` may change files under `root`.
+    /// The user has turned editing on: `write_file`, `edit_file`, and `image_to_svg` may change files under `root`.
     writable: bool = false,
+    /// Optional MLX-free callback for `image_to_svg` (wired to loopback `/v1/svg/trace` by REPL and web_tools).
+    svg_trace_fn: ?SvgTraceFn = null,
+    svg_trace_ctx: ?*anyopaque = null,
 };
 
 pub const Output = struct {
@@ -907,14 +926,31 @@ const image_tool = tool("view_image", "Look at an image: a file inside the curre
 const write_tools = tool("write_file", "Create a text file in the current folder, or replace one that is already there. Give the whole content at once, up to 262144 bytes.", "\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current folder\"},\"content\":{\"type\":\"string\",\"description\":\"The complete file content\"}", "\"path\",\"content\"") ++ "," ++
     tool("edit_file", "Change a text file in the current folder by replacing old_string with new_string. Read the file first, so old_string matches the stored text exactly. It refuses when old_string matches more than once, unless replace_all is true.", "\"path\":{\"type\":\"string\",\"description\":\"Path relative to the current folder\"},\"old_string\":{\"type\":\"string\",\"description\":\"Exact text to find\"},\"new_string\":{\"type\":\"string\",\"description\":\"Text to put in its place\"},\"replace_all\":{\"type\":\"boolean\",\"description\":\"Replace every match; default false\"}", "\"path\",\"old_string\",\"new_string\"");
 
+const svg_trace_tool = tool("image_to_svg", "Trace a local raster image (PNG, JPEG, WebP) into a clean vector SVG file using the local Unlimited-SVG specialist model. Writes the SVG to output_path inside the current folder and returns metadata.", "\"image_path\":{\"type\":\"string\",\"description\":\"Path to raster image inside the current folder\"},\"output_path\":{\"type\":\"string\",\"description\":\"Destination .svg path inside the current folder\"},\"model\":{\"type\":\"string\",\"description\":\"Optional svg_trace model ID\"},\"temperature\":{\"type\":\"number\",\"description\":\"Optional sampling temperature (default 0.0)\"},\"max_tokens\":{\"type\":\"integer\",\"description\":\"Optional token budget (default 16384)\"}", "\"image_path\",\"output_path\"");
+
 /// The OpenAI `tools` array; `view_image` only for a model that sees images, the write tools only
 /// when the user turned editing on, so a model never offers a call the bridge would refuse.
 pub fn definitionsJson(vision: bool, writable: bool) []const u8 {
-    if (vision) return if (writable)
-        "[" ++ text_tools ++ "," ++ image_tool ++ "," ++ write_tools ++ "]"
-    else
-        "[" ++ text_tools ++ "," ++ image_tool ++ "]";
-    return if (writable) "[" ++ text_tools ++ "," ++ write_tools ++ "]" else "[" ++ text_tools ++ "]";
+    return definitionsJsonWithSvg(vision, writable, false);
+}
+
+pub fn definitionsJsonWithSvg(vision: bool, writable: bool, svg_trace: bool) []const u8 {
+    if (vision) {
+        if (writable) {
+            return if (svg_trace)
+                "[" ++ text_tools ++ "," ++ image_tool ++ "," ++ write_tools ++ "," ++ svg_trace_tool ++ "]"
+            else
+                "[" ++ text_tools ++ "," ++ image_tool ++ "," ++ write_tools ++ "]";
+        }
+        return "[" ++ text_tools ++ "," ++ image_tool ++ "]";
+    }
+    if (writable) {
+        return if (svg_trace)
+            "[" ++ text_tools ++ "," ++ write_tools ++ "," ++ svg_trace_tool ++ "]"
+        else
+            "[" ++ text_tools ++ "," ++ write_tools ++ "]";
+    }
+    return "[" ++ text_tools ++ "]";
 }
 
 const tool_name_base = "web_search, fetch_url, read_file, list_dir, search_files";
@@ -1105,13 +1141,13 @@ pub fn fetchNeedingApproval(allocator: std.mem.Allocator, name: []const u8, args
 /// Tools whose result is local file content, or that put model content into a local file. Both
 /// mean content from this machine is in the session, which is what arms the `fetch_url` approval.
 pub fn isFileTool(name: []const u8) bool {
-    for ([_][]const u8{ "read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    for ([_][]const u8{ "read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file", "image_to_svg" }) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
 
 /// The tools that change files, and so need the user's editing switch on top of the file tools.
 pub fn isWriteTool(name: []const u8) bool {
-    for ([_][]const u8{ "write_file", "edit_file" }) |n| if (std.mem.eql(u8, n, name)) return true;
+    for ([_][]const u8{ "write_file", "edit_file", "image_to_svg" }) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
 }
 
@@ -1135,6 +1171,7 @@ fn traceLineRaw(allocator: std.mem.Allocator, name: []const u8, args_json: []con
         .{ .tool = "edit_file", .verb = "edit", .key = "path" },
         .{ .tool = "list_dir", .verb = "list", .key = "path" },
         .{ .tool = "view_image", .verb = "view", .key = "path_or_url" },
+        .{ .tool = "image_to_svg", .verb = "svg", .key = "image_path" },
     }) |l| if (std.mem.eql(u8, name, l.tool)) {
         const v = if (args) |a| stringArg(a, l.key) orelse "." else ".";
         return std.fmt.allocPrint(allocator, "{s}: {s}", .{ l.verb, v });
@@ -1158,7 +1195,7 @@ pub fn run(ctx: Context, name: []const u8, args_json: []const u8) !Output {
     const parsed = std.json.parseFromSlice(std.json.Value, a, args_json, .{}) catch null;
     defer if (parsed) |p| p.deinit();
     const args = if (parsed) |p| p.value else std.json.Value{ .null = {} };
-    const known = for ([_][]const u8{ "web_search", "fetch_url", "read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file" }) |n| {
+    const known = for ([_][]const u8{ "web_search", "fetch_url", "read_file", "list_dir", "search_files", "view_image", "write_file", "edit_file", "image_to_svg" }) |n| {
         if (std.mem.eql(u8, n, name)) break true;
     } else false;
     if (!known) return textOut(a, "error: unknown tool {s}", .{name});
@@ -1182,6 +1219,43 @@ pub fn run(ctx: Context, name: []const u8, args_json: []const u8) !Output {
             const path = stringArg(args, "path") orelse return textOut(a, "error: write_file needs a \"path\" string", .{});
             const content = stringArg(args, "content") orelse return textOut(a, "error: write_file needs a \"content\" string", .{});
             return writeFileTool(ctx, path, content);
+        }
+        if (std.mem.eql(u8, name, "image_to_svg")) {
+            const img_arg = stringArg(args, "image_path") orelse return textOut(a, "error: image_to_svg needs an \"image_path\" string", .{});
+            const out_arg = stringArg(args, "output_path") orelse return textOut(a, "error: image_to_svg needs an \"output_path\" string", .{});
+            const real_img = switch (try confinePath(a, ctx.io, ctx.root, img_arg)) {
+                .ok => |p| p,
+                .refused => |msg| return textOut(a, "{s}", .{msg}),
+            };
+            defer a.free(real_img);
+            const real_out = switch (try confineWriteTarget(a, ctx.io, ctx.root, out_arg)) {
+                .ok => |p| p,
+                .refused => |msg| return textOut(a, "{s}", .{msg}),
+            };
+            defer a.free(real_out);
+            const cb = ctx.svg_trace_fn orelse return textOut(a, "error: image_to_svg is unavailable (no svg_trace backend configured)", .{});
+            const max_tokens: ?u32 = if (args.object.get("max_tokens")) |v| switch (v) {
+                .integer => |n| if (n > 0 and n <= 131072) std.math.cast(u32, n) else null,
+                else => null,
+            } else null;
+            const temperature: ?f32 = if (args.object.get("temperature")) |v| switch (v) {
+                .float => |f| @floatCast(f),
+                .integer => |n| @floatFromInt(n),
+                else => null,
+            } else null;
+            const seed: ?u64 = if (args.object.get("seed")) |v| switch (v) {
+                .integer => |n| std.math.cast(u64, n),
+                else => null,
+            } else null;
+            const summary = cb(ctx.svg_trace_ctx, a, ctx.io, .{
+                .image_path = real_img,
+                .output_path = real_out,
+                .model = stringArg(args, "model"),
+                .max_tokens = max_tokens,
+                .temperature = temperature,
+                .seed = seed,
+            }) catch |err| return textOut(a, "error: image_to_svg failed ({s})", .{@errorName(err)});
+            return .{ .text = summary };
         }
         const path = stringArg(args, "path") orelse return textOut(a, "error: edit_file needs a \"path\" string", .{});
         const old_string = stringArg(args, "old_string") orelse return textOut(a, "error: edit_file needs an \"old_string\" string", .{});
@@ -2898,4 +2972,45 @@ test "utf8Floor, search_files, and read_file keep UTF-8 truncation aligned to co
     defer r_out.deinit(a);
     try std.testing.expect(std.unicode.utf8ValidateSlice(r_out.text));
     try std.testing.expect(std.mem.indexOf(u8, r_out.text, "[truncated: showing the first 262143 bytes of 262146]") != null);
+}
+
+test "image_to_svg enforces writable flag, path confinement, and callback dispatch" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "logo.png", .data = "fake-png" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    root_buf[root_len] = 0;
+    const root_z: [:0]const u8 = root_buf[0..root_len :0];
+
+    const Stub = struct {
+        fn call(_: ?*anyopaque, alloc: std.mem.Allocator, _: std.Io, req: SvgTraceRequest) anyerror![]u8 {
+            return std.fmt.allocPrint(alloc, "traced:{s}->{s}", .{ std.fs.path.basename(req.image_path), std.fs.path.basename(req.output_path) });
+        }
+    };
+
+    // 1. Writable off -> refused even with valid paths.
+    const ro_ctx: Context = .{ .allocator = a, .io = io, .root = root_z, .vision = true, .writable = false, .svg_trace_fn = Stub.call };
+    const ro_out = try run(ro_ctx, "image_to_svg", "{\"image_path\":\"logo.png\",\"output_path\":\"logo.svg\"}");
+    defer ro_out.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, ro_out.text, "writing files is off") != null);
+
+    // 2. Writable on + escape output_path -> refused by confinement.
+    const rw_ctx: Context = .{ .allocator = a, .io = io, .root = root_z, .vision = true, .writable = true, .svg_trace_fn = Stub.call };
+    const esc_out = try run(rw_ctx, "image_to_svg", "{\"image_path\":\"logo.png\",\"output_path\":\"../escape.svg\"}");
+    defer esc_out.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, esc_out.text, "outside the folder") != null);
+
+    // 3. Writable on + confined paths -> dispatches callback cleanly.
+    const ok_out = try run(rw_ctx, "image_to_svg", "{\"image_path\":\"logo.png\",\"output_path\":\"logo.svg\"}");
+    defer ok_out.deinit(a);
+    try std.testing.expectEqualStrings("traced:logo.png->logo.svg", ok_out.text);
+
+    // 4. definitionsJsonWithSvg includes image_to_svg only when writable && svg_trace.
+    try std.testing.expect(std.mem.indexOf(u8, definitionsJsonWithSvg(true, false, true), "image_to_svg") == null);
+    try std.testing.expect(std.mem.indexOf(u8, definitionsJsonWithSvg(true, true, false), "image_to_svg") == null);
+    try std.testing.expect(std.mem.indexOf(u8, definitionsJsonWithSvg(true, true, true), "image_to_svg") != null);
 }

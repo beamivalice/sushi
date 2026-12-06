@@ -55,6 +55,29 @@ const nextCompletionId = io_util.nextCompletionId;
 /// ignored rather than 400'd: the request is perfectly answerable as an
 /// ordinary turn, and refusing it would break the obvious client that sets the
 /// field once for the whole session.
+fn validateSvgChatRequest(messages: []const chat_mod.Message, has_tools: bool, has_json_schema: bool) ?[]const u8 {
+    if (has_tools) return "Unlimited-SVG is a single-turn image-to-SVG model and does not support tool calling.";
+    if (has_json_schema) return "Unlimited-SVG outputs SVG XML and does not support JSON response_format schemas.";
+    var user_turns: usize = 0;
+    var total_images: usize = 0;
+    for (messages) |m| {
+        if (std.mem.eql(u8, m.role, "assistant") or std.mem.eql(u8, m.role, "tool")) {
+            return "Unlimited-SVG is single-turn only and does not support multi-turn chat history.";
+        }
+        if (std.mem.eql(u8, m.role, "user")) user_turns += 1;
+        if (m.videos != null and m.videos.?.len > 0) {
+            return "Unlimited-SVG accepts a single image and does not support video inputs.";
+        }
+        if (m.audio != null and m.audio.?.len > 0) {
+            return "Unlimited-SVG accepts a single image and does not support audio inputs.";
+        }
+        if (m.images) |imgs| total_images += imgs.len;
+    }
+    if (user_turns != 1) return "Unlimited-SVG requires exactly one user message containing one image.";
+    if (total_images != 1) return "Unlimited-SVG requires exactly one image per request.";
+    return null;
+}
+
 fn continueFinalMessageRequested(req: request_fields.Checked(.chat), messages: []const chat_mod.Message) bool {
     if (!(req.flag("continue_final_message") orelse false)) return false;
     return chat_mod.continuationRequested(messages);
@@ -106,6 +129,22 @@ pub fn handleChatCompletions(
         log.warn("POST /v1/chat/completions -> 400 (no valid messages)\n", .{});
         try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "No valid messages found in request", 400);
         return;
+    }
+
+    // Strict single-turn image-to-SVG validation for specialist SVG models.
+    if (@import("arch/config.zig").fact(config, "svg_trace_specialist")) {
+        const has_req_tools = request_parse.toolsDeclared(root);
+        const has_rf = blk: {
+            const rf = root.get("response_format") orelse break :blk false;
+            if (rf != .object) break :blk false;
+            const rt = rf.object.get("type") orelse break :blk false;
+            break :blk rt == .string and !std.mem.eql(u8, rt.string, "text");
+        };
+        if (validateSvgChatRequest(messages.items, has_req_tools, has_rf)) |reason| {
+            log.warn("POST /v1/chat/completions -> 400 ({s})\n", .{reason});
+            try http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+            return;
+        }
     }
 
     // Support both max_tokens and max_completion_tokens (OpenAI alias). Absent
