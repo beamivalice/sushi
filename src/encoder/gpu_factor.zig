@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const quantize = @import("quantize.zig");
 const stages_mod = @import("stages.zig");
+const pool_mod = @import("pool.zig");
 
 pub const Error = error{
     ShapeMismatch,
@@ -642,8 +643,10 @@ test "gpu_factor: a Flash-Next sized bank stays within the float32 bound of the 
     var stats = Stats{};
     try factorBatch(t.allocator, mlx.gpuStream(), bank.view(), bank.means, n, .{}, &stats, bank.ls);
     try t.expectEqual(@as(usize, 0), stats.fallbacks);
+    const pool = try pool_mod.Pool.init(t.allocator, @min(std.Thread.getCpuCount() catch 4, 8));
+    defer pool.deinit();
     for (bank.raw, bank.ls) |raw, got| {
-        const want = try quantize.ldlFactor(t.allocator, raw, n);
+        const want = try quantize.ldlFactorOn(pool, t.allocator, raw, n);
         defer t.allocator.free(want);
         const c = compare(got, want);
         try t.expect(c.frob_rel < bound_frob_large);

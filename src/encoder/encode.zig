@@ -588,22 +588,61 @@ test "encode: packed codes match the reference search code for code" {
     var file = try st.parse(t.allocator, st.tiles);
     defer file.deinit(t.allocator);
     const map = file.tensors;
-    for ([_]usize{ 0, 2, 6, 8, 10 }) |ci| {
-        const c = tile_fixture_configs[ci];
-        var key: [64]u8 = undefined;
-        const xs = fixtureSlice(f32, map.get(try std.fmt.bufPrint(&key, "{s}.x", .{c.name})).?);
-        const want = fixtureSlice(u16, map.get(try std.fmt.bufPrint(&key, "{s}.packed", .{c.name})).?);
-        const costs = fixtureSlice(f64, map.get(try std.fmt.bufPrint(&key, "{s}.cost", .{c.name})).?);
-        const rate = format.Rate{ .n = c.n };
-        var enc = try Encoder.init(t.allocator, rate, c.dec);
-        defer enc.deinit();
-        for (costs, 0..) |want_cost, i| {
-            var packed_out: [64]u16 = undefined;
-            const cost = try enc.encodeTile(xs[i * tile_len ..][0..tile_len], packed_out[0..c.n], null);
-            try t.expectEqualSlices(u16, want[i * c.n ..][0..c.n], packed_out[0..c.n]);
-            try t.expectApproxEqRel(want_cost, cost, 1e-12);
+
+    const Worker = struct {
+        fn run(allocator: std.mem.Allocator, tensors_map: @TypeOf(map), ci: usize, err: *?anyerror) void {
+            const c = tile_fixture_configs[ci];
+            var key: [64]u8 = undefined;
+            const xs = fixtureSlice(f32, tensors_map.get(std.fmt.bufPrint(&key, "{s}.x", .{c.name}) catch |e| {
+                err.* = e;
+                return;
+            }).?);
+            const want = fixtureSlice(u16, tensors_map.get(std.fmt.bufPrint(&key, "{s}.packed", .{c.name}) catch |e| {
+                err.* = e;
+                return;
+            }).?);
+            const costs = fixtureSlice(f64, tensors_map.get(std.fmt.bufPrint(&key, "{s}.cost", .{c.name}) catch |e| {
+                err.* = e;
+                return;
+            }).?);
+            const rate = format.Rate{ .n = c.n };
+            var enc = Encoder.init(allocator, rate, c.dec) catch |e| {
+                err.* = e;
+                return;
+            };
+            defer enc.deinit();
+            for (costs, 0..) |want_cost, i| {
+                var packed_out: [64]u16 = undefined;
+                const cost = enc.encodeTile(xs[i * tile_len ..][0..tile_len], packed_out[0..c.n], null) catch |e| {
+                    err.* = e;
+                    return;
+                };
+                std.testing.expectEqualSlices(u16, want[i * c.n ..][0..c.n], packed_out[0..c.n]) catch |e| {
+                    err.* = e;
+                    return;
+                };
+                std.testing.expectApproxEqRel(want_cost, cost, 1e-12) catch |e| {
+                    err.* = e;
+                    return;
+                };
+            }
         }
+    };
+
+    const cases = [_]usize{ 0, 2, 6, 8, 10 };
+    var errs: [cases.len]?anyerror = @splat(null);
+    var threads: [cases.len - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (cases[1..], 1..) |ci, k| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ t.allocator, map, ci, &errs[k] }) catch {
+            Worker.run(t.allocator, map, ci, &errs[k]);
+            continue;
+        };
+        spawned += 1;
     }
+    Worker.run(t.allocator, map, cases[0], &errs[0]);
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |maybe_err| if (maybe_err) |e| return e;
 }
 
 pub const PinCase = struct { dec: format.Decode, n: u32, pin_pass: u32 };
@@ -669,29 +708,65 @@ test "encode: a shortened pin pass picks the reference search's codes, code for 
     const t = std.testing;
     var fx = try PinFixture.load(t.allocator);
     defer fx.deinit();
-    const n_tiles = fx.tiles.len / tile_len;
-    for ([_]usize{ 0, 9, 17, 18, 20 }) |ci| {
-        const c = pin_cases[ci];
-        var enc = try Encoder.initPinned(t.allocator, .{ .n = c.n }, c.dec, c.pin_pass);
-        defer enc.deinit();
-        var full = try Encoder.init(t.allocator, .{ .n = c.n }, c.dec);
-        defer full.deinit();
-        var differs: usize = 0;
-        for (0..n_tiles) |ti| {
-            var want: [64]u16 = undefined;
-            var got: [64]u16 = undefined;
-            var exact: [64]u16 = undefined;
-            fx.packedTile(c, ti, want[0..c.n]);
-            _ = try enc.encodeTile(fx.tiles[ti * tile_len ..][0..tile_len], got[0..c.n], null);
-            try t.expectEqualSlices(u16, want[0..c.n], got[0..c.n]);
-            if (differs == 0) {
-                _ = try full.encodeTile(fx.tiles[ti * tile_len ..][0..tile_len], exact[0..c.n], null);
-                if (!std.mem.eql(u16, got[0..c.n], exact[0..c.n])) differs += 1;
+
+    const Worker = struct {
+        fn run(allocator: std.mem.Allocator, pin_fx: *PinFixture, ci: usize, err: *?anyerror) void {
+            const c = pin_cases[ci];
+            const n_tiles = pin_fx.tiles.len / tile_len;
+            var enc = Encoder.initPinned(allocator, .{ .n = c.n }, c.dec, c.pin_pass) catch |e| {
+                err.* = e;
+                return;
+            };
+            defer enc.deinit();
+            var full = Encoder.init(allocator, .{ .n = c.n }, c.dec) catch |e| {
+                err.* = e;
+                return;
+            };
+            defer full.deinit();
+            var differs: usize = 0;
+            for (0..n_tiles) |ti| {
+                var want: [64]u16 = undefined;
+                var got: [64]u16 = undefined;
+                var exact: [64]u16 = undefined;
+                pin_fx.packedTile(c, ti, want[0..c.n]);
+                _ = enc.encodeTile(pin_fx.tiles[ti * tile_len ..][0..tile_len], got[0..c.n], null) catch |e| {
+                    err.* = e;
+                    return;
+                };
+                std.testing.expectEqualSlices(u16, want[0..c.n], got[0..c.n]) catch |e| {
+                    err.* = e;
+                    return;
+                };
+                if (differs == 0) {
+                    _ = full.encodeTile(pin_fx.tiles[ti * tile_len ..][0..tile_len], exact[0..c.n], null) catch |e| {
+                        err.* = e;
+                        return;
+                    };
+                    if (!std.mem.eql(u16, got[0..c.n], exact[0..c.n])) differs += 1;
+                }
             }
+            // A shortened pass that never moved a code would also pass the parity above.
+            std.testing.expect(differs > 0) catch |e| {
+                err.* = e;
+                return;
+            };
         }
-        // A shortened pass that never moved a code would also pass the parity above.
-        try t.expect(differs > 0);
+    };
+
+    const cases = [_]usize{ 0, 9, 17, 18, 20 };
+    var errs: [cases.len]?anyerror = @splat(null);
+    var threads: [cases.len - 1]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (cases[1..], 1..) |ci, k| {
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ t.allocator, &fx, ci, &errs[k] }) catch {
+            Worker.run(t.allocator, &fx, ci, &errs[k]);
+            continue;
+        };
+        spawned += 1;
     }
+    Worker.run(t.allocator, &fx, cases[0], &errs[0]);
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |maybe_err| if (maybe_err) |e| return e;
 }
 
 test "encode: a pin pass that is not a multiple of 16 in 16..128 is refused by name" {

@@ -464,21 +464,94 @@ test "hessians: a down Hessian at Flash-Next geometry over a ragged row count is
     const want = try t.allocator.alloc(f64, I * I);
     defer t.allocator.free(want);
     @memset(want, 0);
-    for (0..n_rows) |row| {
-        const xr = x[row * H ..][0..H];
-        var act: [I]f64 = undefined;
-        for (0..I) |j| {
-            var g: f64 = 0;
-            var u: f64 = 0;
-            for (0..H) |h| {
-                g += @as(f64, xr[h]) * wg[h * I + j];
-                u += @as(f64, xr[h]) * wu[h * I + j];
+    const n_workers: usize = 8;
+    const n_lanes: usize = 8;
+    comptime std.debug.assert(I % n_lanes == 0);
+    var want_locals: [n_workers]?[]f64 = @splat(null);
+    var locals_made: usize = 0;
+    defer for (want_locals[0..locals_made]) |wl| if (wl) |buf| std.heap.page_allocator.free(buf);
+    var threads: [n_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    const Worker = struct {
+        fn run(
+            comptime h_dim: usize,
+            comptime i_dim: usize,
+            x_in: []const f32,
+            wg_in: []const f32,
+            wu_in: []const f32,
+            want_local: []f64,
+            row_start: usize,
+            row_end: usize,
+        ) void {
+            for (row_start..row_end) |row| {
+                const xr = x_in[row * h_dim ..][0..h_dim];
+                var g_arr: [i_dim]f64 = @splat(0);
+                var u_arr: [i_dim]f64 = @splat(0);
+                for (0..h_dim) |h| {
+                    const xh: f64 = @as(f64, xr[h]);
+                    const xh_vec: @Vector(n_lanes, f64) = @splat(xh);
+                    const wg_row = wg_in[h * i_dim ..][0..i_dim];
+                    const wu_row = wu_in[h * i_dim ..][0..i_dim];
+                    var j: usize = 0;
+                    while (j < i_dim) : (j += n_lanes) {
+                        const gv: @Vector(n_lanes, f64) = g_arr[j..][0..n_lanes].*;
+                        const uv: @Vector(n_lanes, f64) = u_arr[j..][0..n_lanes].*;
+                        const wgv32: @Vector(n_lanes, f32) = wg_row[j..][0..n_lanes].*;
+                        const wuv32: @Vector(n_lanes, f32) = wu_row[j..][0..n_lanes].*;
+                        const wgv: @Vector(n_lanes, f64) = wgv32;
+                        const wuv: @Vector(n_lanes, f64) = wuv32;
+                        g_arr[j..][0..n_lanes].* = gv + xh_vec * wgv;
+                        u_arr[j..][0..n_lanes].* = uv + xh_vec * wuv;
+                    }
+                }
+                var act: [i_dim]f64 = undefined;
+                for (0..i_dim) |j| {
+                    const g = g_arr[j];
+                    act[j] = g / (1.0 + @exp(-g)) * u_arr[j];
+                }
+                for (0..i_dim) |i| {
+                    const ai: f64 = act[i];
+                    const ai_vec: @Vector(n_lanes, f64) = @splat(ai);
+                    var j: usize = 0;
+                    while (j < i_dim) : (j += n_lanes) {
+                        const wv: @Vector(n_lanes, f64) = want_local[i * i_dim + j ..][0..n_lanes].*;
+                        const av: @Vector(n_lanes, f64) = act[j..][0..n_lanes].*;
+                        want_local[i * i_dim + j ..][0..n_lanes].* = wv + ai_vec * av;
+                    }
+                }
             }
-            act[j] = g / (1.0 + @exp(-g)) * u;
         }
-        for (0..I) |i| for (0..I) |j| {
-            want[i * I + j] += act[i] * act[j];
+    };
+    for (0..n_workers) |w| {
+        const want_local = try std.heap.page_allocator.alloc(f64, I * I);
+        @memset(want_local, 0);
+        want_locals[w] = want_local;
+        locals_made += 1;
+    }
+    for (0..n_workers - 1) |w| {
+        const row_start = w * n_rows / n_workers;
+        const row_end = (w + 1) * n_rows / n_workers;
+        if (row_start == row_end) continue;
+        const want_local = want_locals[w].?;
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ H, I, x, wg, wu, want_local, row_start, row_end }) catch {
+            Worker.run(H, I, x, wg, wu, want_local, row_start, row_end);
+            continue;
         };
+        spawned += 1;
+    }
+    {
+        const w = n_workers - 1;
+        const row_start = w * n_rows / n_workers;
+        const row_end = (w + 1) * n_rows / n_workers;
+        if (row_start != row_end) {
+            Worker.run(H, I, x, wg, wu, want_locals[w].?, row_start, row_end);
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (0..n_workers) |w| {
+        if (want_locals[w]) |want_local| {
+            for (0..I * I) |k| want[k] += want_local[k];
+        }
     }
     const got = try t.allocator.alloc(f32, I * I);
     defer t.allocator.free(got);
