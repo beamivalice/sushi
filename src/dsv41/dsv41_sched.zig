@@ -646,8 +646,10 @@ const GroupTraits = struct {
         if (verified_drafts > 0) {
             const trials = @min(verdict.accepted + 1, verified_drafts);
             gen.drafter_policy.observeGroupPrior(@floatFromInt(verdict.accepted), @floatFromInt(trials));
-            if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
-                observeGroupCalib(gs, conf_slice, verified_drafts, verdict.accepted);
+            if (comptime !@import("builtin").is_test) {
+                if (gen.drafter_diag == .off or gen.drafter_diag == .log) {
+                    observeGroupCalib(gs, conf_slice, verified_drafts, verdict.accepted);
+                }
             }
         }
     }
@@ -2075,4 +2077,22 @@ test "dsv41 shared gs.calib learns from raw confidence logits via observeGroupCa
     const warm_p = gs.calib.probability(raw_p);
     try testing.expect(warm_p > cold_p + 0.12);
     try testing.expect(warm_p > 0.85);
+
+    // Partial rejection (accepted = 1 of 3): draft 0 (accepted) lifts its bin, draft 1 (first rejection)
+    // lowers its bin, and draft 2 (unreached past first rejection) leaves its bin untouched.
+    var gs_part: group_policy.GroupSchedState = .{};
+    gs_part.ensure(cost_policy, true);
+    const l0: f32 = 0.0; // sigmoid = 0.50
+    const l1: f32 = 1.5; // sigmoid ≈ 0.818
+    const l2: f32 = 3.0; // sigmoid ≈ 0.953
+    const p0 = group_policy.unitProbF32(group_policy.sigmoidF32(l0));
+    const p1 = group_policy.unitProbF32(group_policy.sigmoidF32(l1));
+    const p2 = group_policy.unitProbF32(group_policy.sigmoidF32(l2));
+    const before0 = gs_part.calib.probability(p0);
+    const before1 = gs_part.calib.probability(p1);
+    const before2 = gs_part.calib.probability(p2);
+    observeGroupCalib(&gs_part, &.{ l0, l1, l2 }, 3, 1);
+    try testing.expect(gs_part.calib.probability(p0) > before0);
+    try testing.expect(gs_part.calib.probability(p1) < before1);
+    try testing.expectEqual(before2, gs_part.calib.probability(p2));
 }

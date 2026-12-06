@@ -552,10 +552,11 @@ pub const GroupCost = struct {
         if (self.policy.plain_row_drift > 0) {
             // Gently drift `row_ms` toward its load prior during plain stretches so outlier verify batches never
             // lock out future speculative rounds indefinitely (mirroring `drafter_rows.Cost.tick`).
-            self.row_ms += self.policy.plain_row_drift * (self.prior_row_ms - self.row_ms);
+            const drift = @min(self.policy.plain_row_drift, 1.0);
+            self.row_ms += drift * (self.prior_row_ms - self.row_ms);
             if (self.policy.cliff_rows > 0) {
-                self.wide_row_ms += self.policy.plain_row_drift * (self.prior_row_ms - self.wide_row_ms);
-                self.cliff_ms *= (1.0 - self.policy.plain_row_drift);
+                self.wide_row_ms += drift * (self.prior_row_ms - self.wide_row_ms);
+                self.cliff_ms *= (1.0 - drift);
             }
         }
     }
