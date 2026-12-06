@@ -1194,7 +1194,8 @@ test "dsv41_mla_joined: comptime Metal source derivations contain expected span/
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_SPAN_MQ_SOURCE, "dsv41_head_at(meta[7] + ql, head, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_PACKED_SPAN_MQ_SOURCE, "dsv41_e2m1_half4") != null);
     try testing.expect(std.mem.indexOf(u8, TOPK_DEDUP_SOURCE, "simd_prefix_inclusive_sum") != null);
-    try testing.expect(std.mem.indexOf(u8, UNPACK_PICKS_UNIQUE_SOURCE, "if (r >= u_n) return;") != null);
+    try testing.expect(std.mem.indexOf(u8, UNPACK_PICKS_UNIQUE_SOURCE, "if (r >= u_n) {") != null);
+    try testing.expect(std.mem.indexOf(u8, UNPACK_PICKS_UNIQUE_SOURCE, "if (u_n == 0u && r == 0u)") != null);
     try testing.expect(std.mem.indexOf(u8, KV_ROW_RING_IP_BATCH_SOURCE, "const int seg = meta[l * 2];") != null);
     try testing.expect(std.mem.indexOf(u8, KV_ROW_RING_IP_BATCH_SOURCE, "case 7: rout = r7; break;") != null);
 }
@@ -1740,7 +1741,7 @@ test "dsv41_mla_joined: unpackPicksDedup matches qat.unpackPicks bit-identically
         const K: usize = 128;
         const host_ids = try sc.a.alloc(i32, L * K);
         defer sc.a.free(host_ids);
-        // Heavy cross-row overlap (~85%), plus holes (-1), an all-hole row when L==5, and intra-row duplicate.
+        // Heavy cross-row overlap (~85%), plus holes (-1) and an all-hole row when L==5.
         for (0..L) |l| {
             for (0..K) |k| {
                 if (L == 5 and l == 3) {
@@ -1777,6 +1778,33 @@ test "dsv41_mla_joined: unpackPicksDedup matches qat.unpackPicks bit-identically
         // Verify deduplication actually compacted unique rows well below L * K.
         try testing.expect(@as(usize, @intCast(max_u + 1)) < L * K);
     }
+
+    // Explicit OOB picks (`c >= nc`) must clamp to -1 without reading past `nc`, while valid ids stay exact.
+    const oob_host = [_]i32{ 0, @intCast(nc), -1, @intCast(nc - 1), @intCast(nc + 7), 0, @intCast(nc - 1), -5 };
+    const topk_oob = try sc.ints(&oob_host, &.{ 2, 4 });
+    const got_oob = try unpackPicksDedup(&sc, pk.codes, pk.scales, topk_oob, nc, .fp4_e4m3, 16, .bfloat16);
+    const oob_ids = try sc_mod.hostI32(got_oob.ids);
+    try testing.expectEqual(@as(i32, 0), oob_ids[0]);
+    try testing.expectEqual(@as(i32, -1), oob_ids[1]);
+    try testing.expectEqual(@as(i32, -1), oob_ids[2]);
+    try testing.expectEqual(@as(i32, 1), oob_ids[3]);
+    try testing.expectEqual(@as(i32, -1), oob_ids[4]);
+    try testing.expectEqual(@as(i32, 0), oob_ids[5]);
+    try testing.expectEqual(@as(i32, 1), oob_ids[6]);
+    try testing.expectEqual(@as(i32, -1), oob_ids[7]);
+    const raw_f = try sc_mod.hostF32(try sc.astype(raw, .float32));
+    const oob_rows = try sc_mod.hostF32(try sc.astype(got_oob.rows, .float32));
+    try testing.expectEqualSlices(f32, raw_f[0..D], oob_rows[0..D]);
+    try testing.expectEqualSlices(f32, raw_f[(nc - 1) * D ..][0..D], oob_rows[D .. 2 * D]);
+
+    // All-invalid (`U == 0`) tensor: every remapped id must be -1 and row 0 must be zeroed (finite 0.0).
+    const all_neg: [3 * 32]i32 = @splat(-1);
+    const topk_empty = try sc.ints(&all_neg, &.{ 3, 32 });
+    const got_empty = try unpackPicksDedup(&sc, pk.codes, pk.scales, topk_empty, nc, .fp4_e4m3, 16, .bfloat16);
+    const empty_ids = try sc_mod.hostI32(got_empty.ids);
+    for (empty_ids) |v| try testing.expectEqual(@as(i32, -1), v);
+    const empty_row0 = try sc_mod.hostF32(try sc.astype(try sc.slice(got_empty.rows, 0, 0, 1), .float32));
+    for (empty_row0) |v| try testing.expectEqual(@as(f32, 0.0), v);
 }
 
 test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode across L=1..6, causal tails, sink, RoPE, QAT, unpacked + packed FP4" {
@@ -1792,8 +1820,10 @@ test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode
     var prng = std.Random.DefaultPrng.init(0x9b20);
     const rnd = prng.random();
 
+    // Use H = 64 for both D = 256 (NSG = 8) and D = 512 (NSG = 16) so active_tgs = 21 * 4 = 84 >= 64
+    // guarantees `effectiveSplits == 1` and exercises every MQ branch (odd L=3/5, dup fallback, nc > 4096) on both NSG=8 and NSG=16.
     const Geos = [_]struct { H: usize, D: usize, og: usize }{
-        .{ .H = 32, .D = 256, .og = 4 },
+        .{ .H = 64, .D = 256, .og = 8 },
         .{ .H = 64, .D = 512, .og = 8 },
     };
     // Mixed slot lengths L = 1..6 -> total_rows = 21 > SOLO_SPLIT_ROWS_MAX (6) -> eff_splits == 1 -> MQ active for L >= 2!
@@ -1984,23 +2014,34 @@ test "dsv41_mla_joined: kvRowRingBatchInPlace handles n=9,10 multi-chunk writes 
         }
     }
 
-    // 2. Invalid chunk 1 (wrong ring dtype on segment 8, and non-contiguous segment order): must return false
-    //    AND leave all 8 chunk-0 rings bit-identically unmutated.
+    // 2. Invalid chunk 1 (wrong ring dtype on segment 9, and non-contiguous segment order on targets.len > 8):
+    //    both must return false AND leave all chunk-0 rings bit-identically unmutated.
     const kv10 = try makeBf16(&sc, rnd, &.{ 10, D }, 0.5);
     const pos10 = try sc.ints(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, &.{10});
-    var orig_rings: [9]A = undefined;
-    var test_rings: [9]A = undefined;
+    var orig_rings: [10]A = undefined;
+    var test_rings: [10]A = undefined;
     var bad_targets: [10]RingTarget = undefined;
-    for (0..9) |i| {
+    for (0..10) |i| {
         const init_r = try makeBf16(&sc, rnd, &.{ 16, D }, 0.5);
         orig_rings[i] = try sc.contiguous(init_r);
         test_rings[i] = try sc.contiguous(init_r);
         bad_targets[i] = .{ .ring = test_rings[i], .cap = 16, .row = i, .rows = 1 };
     }
-    // Segment 9 has wrong dtype (float32 vs bfloat16).
-    bad_targets[9] = .{ .ring = try makeF32(&sc, rnd, &.{ 16, D }, 0.5), .cap = 16, .row = 9, .rows = 1 };
-    try testing.expect(!try kvRowRingBatchInPlace(&sc, kv10, w, freqs, pos10, rd, eps, true, &bad_targets));
+    // 2a. Segment 9 has wrong dtype (float32 vs bfloat16).
+    var bad_dtype = bad_targets;
+    bad_dtype[9].ring = try makeF32(&sc, rnd, &.{ 16, D }, 0.5);
+    try testing.expect(!try kvRowRingBatchInPlace(&sc, kv10, w, freqs, pos10, rd, eps, true, &bad_dtype));
     for (0..9) |i| {
+        const of = try sc_mod.hostF32(try sc.astype(orig_rings[i], .float32));
+        const tf = try sc_mod.hostF32(try sc.astype(test_rings[i], .float32));
+        try testing.expectEqualSlices(f32, of, tf);
+    }
+    // 2b. Non-contiguous segment order in chunk 1 (swap segments 8 and 9).
+    var bad_order = bad_targets;
+    bad_order[8].row = 9;
+    bad_order[9].row = 8;
+    try testing.expect(!try kvRowRingBatchInPlace(&sc, kv10, w, freqs, pos10, rd, eps, true, &bad_order));
+    for (0..10) |i| {
         const of = try sc_mod.hostF32(try sc.astype(orig_rings[i], .float32));
         const tf = try sc_mod.hostF32(try sc.astype(test_rings[i], .float32));
         try testing.expectEqualSlices(f32, of, tf);

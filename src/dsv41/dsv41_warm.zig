@@ -509,7 +509,7 @@ fn warmOwnLoopWindow(m: *Model, t1: u32) !void {
 fn warmOwn(m: *Model, t1: u32, schedules: enum { both, queued }) !void {
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
-    if (m.fused and m.cfg.layers > 0) {
+    if (m.cfg.layers > 0) {
         try mla_joined.warmDedupPipelines(m.gpa, m.s, m.cfg.head_dim, m.act);
     }
     const queued = m.route_spec;
