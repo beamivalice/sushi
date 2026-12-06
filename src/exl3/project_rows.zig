@@ -226,12 +226,19 @@ fn columnRowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, n: c_int, mode
     return policy.rowsGeometry(in_dim, out_dim, rows, 1, n, mode, device.current(), nax_force, nax_geom_force, .{ .gemm_nax_failed = kernels.gemm_nax_failed, .smat_force = false });
 }
 
+/// Pure host-verifiable check that a column-slice `TileView` fits a `[1, it_stride, ot_stride, n]` bank for
+/// `sushi_exl3_dense_row32_i8_columns` (full input range, valid 128-col-aligned output slice within `ot_stride`).
+pub fn tileViewFitsRow32(tiles: kernels.TileView, it_stride: c_int, ot_stride: c_int) bool {
+    return tiles.fits(it_stride, ot_stride) and tiles.it_lo == 0 and tiles.it == it_stride;
+}
+
 fn projectColumnsI8Serves(x: mlx.mlx_array, trellis: mlx.mlx_array, suh: mlx.mlx_array, svh: mlx.mlx_array, tiles: kernels.TileView, mode: Mode) bool {
     if (!mode.i8_row32 or mode.thru_bf16 or dyn_rows or nax_geom_force != null) return false;
     if (nax_force) |f| if (!f) return false;
     const xs = mlx.getShape(x);
     const ts = mlx.getShape(trellis);
     if (xs.len != 2 or ts.len != 4 or ts[0] != 1) return false;
+    if (!tileViewFitsRow32(tiles, ts[1], ts[2])) return false;
     if (mlx.mlx_array_dtype(trellis) != .uint16) return false;
     switch (mlx.mlx_array_dtype(x)) {
         .float16, .bfloat16, .float32 => {},
@@ -1071,7 +1078,7 @@ const RowsFinishKey = struct { out_dim: c_int, rows: c_int, groups: c_int, nspli
 /// DeepSeek's trunk alone holds a dozen shapes at each of a decode and a verify width, so a smaller cache thrashes.
 var rows_cfgs: kernel_src.CfgCache(RowsKey, 64) = .{};
 
-var rows_finish_cfgs: kernel_src.CfgCache(RowsFinishKey, 64) = .{};
+var rows_finish_cfgs: kernel_src.CfgCache(RowsFinishKey, 256) = .{};
 
 var rows_kernel: kernel_src.KernelSlots = kernel_src.no_kernels;
 
@@ -3139,6 +3146,9 @@ fn launchDenseRow32I8(
     }
     const groups: c_int = if (ts.len == 4) ts[0] else 1;
     if (groups < 1 or @rem(xsh[0], groups) != 0) return error.BadExl3Shape;
+    if (columns) |col| {
+        if (groups != 1 or !tileViewFitsRow32(col, ts[ts.len - 3], ts[ts.len - 2])) return error.BadExl3Shape;
+    }
     const rows = @divExact(xsh[0], groups);
     const in_dim = xsh[1];
     const out_tiles = if (columns) |col| col.ot else ts[ts.len - 2];
@@ -6328,4 +6338,14 @@ test "exl3 project_rows: row-32 segmented dispatch selection and epilogue routin
         defer dyn_rows = false;
         try t.expectEqual(Row32Route.fallback, row32I8Route(5120, 1280, 24, 1, 80, .bfloat16, mode_on, dec, true));
     }
+
+    // 5. Column-slice TileView validation for sushi_exl3_dense_row32_i8_columns (bounds, alignment, full input range).
+    try t.expect(tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 0, .it = 320, .ot = 80 }, 320, 112));
+    try t.expect(tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 80, .it = 320, .ot = 32 }, 320, 112));
+    try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = -8, .it = 320, .ot = 32 }, 320, 112));
+    try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 88, .it = 320, .ot = 32 }, 320, 112));
+    try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 4, .it = 320, .ot = 32 }, 320, 112));
+    try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 0, .it = 320, .ot = 4 }, 320, 112));
+    try t.expect(!tileViewFitsRow32(.{ .it_lo = 8, .ot_lo = 0, .it = 312, .ot = 80 }, 320, 112));
+    try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 0, .it = 160, .ot = 80 }, 320, 112));
 }
