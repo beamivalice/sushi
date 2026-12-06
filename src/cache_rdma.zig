@@ -286,6 +286,7 @@ pub const Manager = struct {
     consumed_next: u8 = 0,
     draining: usize = 0,
     exporting: usize = 0,
+    pulling: usize = 0,
     receiving_peak: u64 = 0,
 
     pub fn init(a: Allocator, transport: Transport) Manager {
@@ -397,7 +398,7 @@ pub const Manager = struct {
         const result: Drain = .{ .qps_closed = m.links.items.len, .offers_cleared = m.offers.items.len };
         for (m.links.items) |l| l.stop.store(1, .release);
         for (m.offers.items) |o| o.stop.store(1, .release);
-        while (m.exporting > 0 or m.receiving_peak > 0) m.changed.waitUncancelable(io, &m.mu);
+        while (m.exporting > 0 or m.pulling > 0 or m.receiving_peak > 0) m.changed.waitUncancelable(io, &m.mu);
         while (m.offers.items.len > 0) m.release(m.offers.items[0], false);
         while (m.links.items.len > 0) m.close(m.links.items[0]);
         m.consumed = @splat(null);
@@ -672,6 +673,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
         };
         l.stop.store(0, .release);
         l.pulling_id = id;
+        m.pulling += 1;
         m.receiving_peak = sum;
         break :blk l;
     };
@@ -681,6 +683,7 @@ fn handlePull(m: *Manager, svc: *const Service, io: std.Io, a: Allocator, req: R
     defer {
         m.mu.lockUncancelable(io);
         l.pulling_id = null;
+        m.pulling -= 1;
         if (committed) {
             m.consumed[m.consumed_next] = .{ .id = id, .session = session };
             m.consumed_next +%= 1;

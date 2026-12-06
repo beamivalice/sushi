@@ -250,7 +250,10 @@ pub const Pool = struct {
         const b = byte orelse return;
         if (store.seq > sched.done and store.seq < sched.seq) try sched.waitFor(store.seq, env);
         const rseq = store.rdma.get().last();
-        if (rseq > 0) if (env.rdma_cfg) |rs| try rs.wait_fn(rs.ctx, rseq);
+        if (rseq > 0) if (env.rdma_cfg) |rs| {
+            try sched.commitOpenRdmaPass(env);
+            try rs.wait_fn(rs.ctx, rseq);
+        };
         if (store.seq <= sched.done) @memset(store.ptr[0..bytes], b) else skipped.* += 1;
     }
 
@@ -350,9 +353,20 @@ pub const Pool = struct {
         // Only the passes that free enough: the ones after them keep the GPU busy while the host goes on.
         try sched.waitFor(try self.pendingFrees(bytes, sched, env.stats) orelse sched.seq - 1, env);
         if (self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks)) return true;
-        if (sched.pass == null or sched.next_in.count() != 0 or sched.next_out.count() != 0) return false;
-        try sched.waitFor(sched.seq, env);
-        return self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks);
+        if (sched.pass != null and sched.next_in.count() == 0 and sched.next_out.count() == 0) {
+            try sched.waitFor(sched.seq, env);
+            if (self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks)) return true;
+        }
+        if (env.rdma_cfg) |rs| {
+            if (try self.pendingRdmaFrees(bytes, sched, env.rdma_cfg, env.stats)) |rseq| {
+                // If an open pass still holds uncommitted RDMA fence signals (only possible here
+                // when a dispatch is mid-bind with next_in/next_out != 0), refuse instead of deadlocking.
+                if (sched.rdma.pass_rdma_ops > 0 and sched.pass != null) return false;
+                try rs.wait_fn(rs.ctx, rseq);
+                return self.evict(bytes, sched, env.rdma_cfg, env.stats, peaks);
+            }
+        }
+        return false;
     }
 
     /// The committed pass whose end lets `evict` bring the pool to `bytes`, from the free buffers passes still bind.
@@ -362,6 +376,21 @@ pub const Pool = struct {
         for (self.free, 0..) |list, class| for (list.items) |store| {
             if (store.seq > sched.done and store.seq < sched.seq)
                 pending.append(gpa, .{ store.seq, classBytes(class) }) catch return error.OutOfMemory;
+        };
+        return passFreeing(pending.items, stats.pool_bytes, bytes);
+    }
+
+    /// The oldest in-flight RDMA op whose completion lets `evict` bring the pool to `bytes`, from free buffers
+    /// whose GPU pass has already ended (`store.seq <= sched.done`) and whose RDMA op is still running.
+    fn pendingRdmaFrees(self: *const Pool, bytes: u64, sched: *const Scheduler, rdma_cfg: ?RdmaSync, stats: *const Stats) Error!?u64 {
+        const rdma_done = RdmaState.doneCached(rdma_cfg);
+        var pending: std.ArrayList([2]u64) = .empty;
+        defer pending.deinit(gpa);
+        for (self.free, 0..) |list, class| for (list.items) |store| {
+            if (store.seq > sched.done) continue;
+            const rseq = store.rdma.get().last();
+            if (rseq > 0 and rseq > rdma_done)
+                pending.append(gpa, .{ rseq, classBytes(class) }) catch return error.OutOfMemory;
         };
         return passFreeing(pending.items, stats.pool_bytes, bytes);
     }
@@ -431,7 +460,10 @@ pub const Pool = struct {
             // No room to keep it: it goes once the passes that bind it have run.
             if (store.seq > sched.done) sched.waitFor(store.seq, env) catch {};
             const rseq = store.rdma.get().last();
-            if (rseq > 0) if (env.rdma_cfg) |rs| rs.wait_fn(rs.ctx, rseq) catch {};
+            if (rseq > 0) if (env.rdma_cfg) |rs| {
+                sched.commitOpenRdmaPass(env) catch {};
+                rs.wait_fn(rs.ctx, rseq) catch {};
+            };
             _ = sched.writers.remove(store);
             store.buffer.release();
             env.stats.pool_bytes -= classBytes(class);

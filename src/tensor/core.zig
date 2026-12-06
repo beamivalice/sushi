@@ -467,7 +467,10 @@ fn dropStore(store: *Store) void {
             if (store.seq > s.sched.done or pending > pass_mod.RdmaState.doneCached(rdma_sync)) {
                 s.mapped.retired.append(gpa, store) catch {
                     s.sched.waitFor(store.seq, execEnv(s)) catch {};
-                    if (pending > 0) if (rdma_sync) |rs| rs.wait_fn(rs.ctx, pending) catch {};
+                    if (pending > 0) if (rdma_sync) |rs| {
+                        s.sched.commitOpenRdmaPass(execEnv(s)) catch {};
+                        rs.wait_fn(rs.ctx, pending) catch {};
+                    };
                     freeAlias(s, store);
                 };
             } else freeAlias(s, store);

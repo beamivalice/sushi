@@ -22,6 +22,7 @@ const token_bytes = "\x01\x00\x00\x00\x40\x30\x20\x10\xff\xff\xff\xff";
 
 const Cache = struct {
     pause_capture: ?*CapturePause = null,
+    pause_attach: ?*CapturePause = null,
     readiness_error: ?anyerror = null,
     current: transfer.Identity = identity,
     captured: transfer.Identity = identity,
@@ -79,6 +80,10 @@ const Cache = struct {
 
     fn attach(ctx: *anyopaque, session_key: []const u8, decoded: transfer.Decoded, deadline: ?u64) anyerror!void {
         const self = from(ctx);
+        if (self.pause_attach) |pause| {
+            pause.started.set(t.io);
+            pause.resume_capture.waitUncancelable(t.io);
+        }
         try t.expectEqualStrings(session, session_key);
         try t.expectEqualSlices(u8, token_bytes, decoded.token_bytes);
         try t.expectEqualSlices(u8, payload, decoded.payload);
@@ -769,4 +774,208 @@ test "RDMA handleAccept reset reopen failure releases pinned offer instead of or
     try t.expectEqual(@as(u16, 503), reset_reply.status);
     try t.expectEqual(@as(usize, 0), mgr.activeOfferCount(t.io));
     try t.expectEqual(@as(u64, 0), cache.reserved);
+}
+
+test "cache_rdma quiesce waits for active handlePull after reserve drops receiving_peak to zero" {
+    var fabric = rdma.LoopbackFabric.init(a);
+    defer fabric.deinit();
+
+    const PullHook = struct {
+        var orig_pull: @TypeOf(fabric.transport().pull_offer) = undefined;
+        var orig_destroy: @TypeOf(fabric.transport().qp_destroy) = undefined;
+        var pause_pull: bool = false;
+        var entered_pull: std.Io.Event = .unset;
+        var resume_pull: std.Io.Event = .unset;
+        var destroyed_count: std.atomic.Value(usize) = .init(0);
+
+        fn pull(
+            ctx: *anyopaque,
+            qp: *anyopaque,
+            dst_buf: []u8,
+            tid_16: [16]u8,
+            stop_flag: *std.atomic.Value(c_int),
+            timeout_ms: u64,
+            err_buf: []u8,
+        ) rdma.ReadStatus {
+            if (pause_pull) {
+                entered_pull.set(t.io);
+                resume_pull.waitUncancelable(t.io);
+            }
+            return orig_pull(ctx, qp, dst_buf, tid_16, stop_flag, timeout_ms, err_buf);
+        }
+
+        fn destroy(ctx: *anyopaque, qp: *anyopaque) void {
+            _ = destroyed_count.fetchAdd(1, .acq_rel);
+            orig_destroy(ctx, qp);
+        }
+    };
+
+    var recv_transport = fabric.transport();
+    PullHook.orig_pull = recv_transport.pull_offer;
+    PullHook.orig_destroy = recv_transport.qp_destroy;
+    PullHook.pause_pull = false;
+    PullHook.entered_pull = .unset;
+    PullHook.resume_pull = .unset;
+    PullHook.destroyed_count = .init(0);
+    recv_transport.pull_offer = PullHook.pull;
+    recv_transport.qp_destroy = PullHook.destroy;
+
+    const PullWorker = struct {
+        status: u16 = 0,
+        fn run(self: *@This(), mgr: *rdma.Manager, svc: *const transfer.Service, offer: Offer) void {
+            const res = pullOffer(mgr, svc, offer) catch return;
+            defer res.deinit(a);
+            self.status = res.status;
+        }
+    };
+    const QuiesceWorker = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), mgr: *rdma.Manager) void {
+            _ = mgr.quiesce(t.io);
+            self.done.store(true, .release);
+        }
+    };
+
+    // Phase 1: Pause inside `pull_offer` after `svc.reserve` drops `receiving_peak` to 0
+    // (offer.import_peak == offer.byte_len). Quiesce sets stop=1 and MUST block until handlePull finishes;
+    // pull_offer then returns .timeout (broken=true) so handlePull closes the link cleanly without double-close.
+    {
+        var sender = rdma.Manager.init(a, fabric.transport());
+        defer sender.deinit(t.io);
+        var receiver = rdma.Manager.init(a, recv_transport);
+        defer receiver.deinit(t.io);
+        var src: Cache = .{};
+        var dst: Cache = .{};
+        const source = src.service();
+        const dest = dst.service();
+
+        const reply = try api(&sender, &source, "POST", "/v1/cache/rdma/offer", offer_request);
+        defer reply.deinit(a);
+        const parsed = try readReply(Offer, reply);
+        defer parsed.deinit();
+        try connectOffer(&sender, &source, &receiver, &dest, parsed.value);
+
+        var offer = parsed.value;
+        offer.import_peak = offer.byte_len;
+        PullHook.pause_pull = true;
+        PullHook.entered_pull = .unset;
+        PullHook.resume_pull = .unset;
+        PullHook.destroyed_count.store(0, .release);
+
+        var pw: PullWorker = .{};
+        var qw: QuiesceWorker = .{};
+        {
+            const pull_thr = try std.Thread.spawn(.{}, PullWorker.run, .{ &pw, &receiver, &dest, offer });
+            defer pull_thr.join();
+            errdefer PullHook.resume_pull.set(t.io);
+
+            try PullHook.entered_pull.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+
+            receiver.mu.lockUncancelable(t.io);
+            const peak_during_pull = receiver.receiving_peak;
+            const pulling_during_pull = receiver.pulling;
+            receiver.mu.unlock(t.io);
+            try t.expectEqual(@as(u64, 0), peak_during_pull);
+            try t.expectEqual(@as(usize, 1), pulling_during_pull);
+
+            const q_thr = try std.Thread.spawn(.{}, QuiesceWorker.run, .{ &qw, &receiver });
+            defer q_thr.join();
+            defer PullHook.resume_pull.set(t.io);
+
+            const limit = std.Io.Clock.awake.now(t.io).toMilliseconds() + 3000;
+            while (true) {
+                receiver.mu.lockUncancelable(t.io);
+                const draining = receiver.draining != 0;
+                receiver.mu.unlock(t.io);
+                if (draining) break;
+                if (std.Io.Clock.awake.now(t.io).toMilliseconds() >= limit) return error.DrainDidNotStart;
+                try std.Thread.yield();
+            }
+            for (0..32) |_| try std.Thread.yield();
+
+            // Quiesce must still be waiting on `receiver.pulling > 0` and must not have destroyed the QP.
+            try t.expect(!qw.done.load(.acquire));
+            try t.expectEqual(@as(usize, 0), PullHook.destroyed_count.load(.acquire));
+            try t.expectEqual(@as(usize, 1), receiver.activeQpCount(t.io));
+        }
+
+        try t.expect(qw.done.load(.acquire));
+        try t.expectEqual(@as(u16, 504), pw.status);
+        try t.expectEqual(@as(usize, 1), PullHook.destroyed_count.load(.acquire));
+        try t.expectEqual(@as(usize, 0), receiver.activeQpCount(t.io));
+        try t.expectEqual(@as(usize, 0), receiver.pulling);
+        try t.expectEqual(@as(u64, 0), dst.reserved);
+        try releaseOffer(&sender, &source, parsed.value);
+    }
+
+    // Phase 2: Pause inside `handleHttpImport` (`attach`) with `receiving_peak == 0`.
+    // Quiesce MUST wait until attach + handlePull finish before closing the QP.
+    {
+        PullHook.pause_pull = false;
+        PullHook.destroyed_count.store(0, .release);
+
+        var sender = rdma.Manager.init(a, fabric.transport());
+        defer sender.deinit(t.io);
+        var receiver = rdma.Manager.init(a, recv_transport);
+        defer receiver.deinit(t.io);
+        var pause_attach: CapturePause = .{};
+        var src: Cache = .{};
+        var dst: Cache = .{ .pause_attach = &pause_attach };
+        const source = src.service();
+        const dest = dst.service();
+
+        const reply = try api(&sender, &source, "POST", "/v1/cache/rdma/offer", offer_request);
+        defer reply.deinit(a);
+        const parsed = try readReply(Offer, reply);
+        defer parsed.deinit();
+        try connectOffer(&sender, &source, &receiver, &dest, parsed.value);
+
+        var offer = parsed.value;
+        offer.import_peak = offer.byte_len;
+
+        var pw: PullWorker = .{};
+        var qw: QuiesceWorker = .{};
+        {
+            const pull_thr = try std.Thread.spawn(.{}, PullWorker.run, .{ &pw, &receiver, &dest, offer });
+            defer pull_thr.join();
+            errdefer pause_attach.resume_capture.set(t.io);
+
+            try pause_attach.started.waitTimeout(t.io, .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } });
+
+            receiver.mu.lockUncancelable(t.io);
+            const peak_during_import = receiver.receiving_peak;
+            const pulling_during_import = receiver.pulling;
+            receiver.mu.unlock(t.io);
+            try t.expectEqual(@as(u64, 0), peak_during_import);
+            try t.expectEqual(@as(usize, 1), pulling_during_import);
+
+            const q_thr = try std.Thread.spawn(.{}, QuiesceWorker.run, .{ &qw, &receiver });
+            defer q_thr.join();
+            defer pause_attach.resume_capture.set(t.io);
+
+            const limit = std.Io.Clock.awake.now(t.io).toMilliseconds() + 3000;
+            while (true) {
+                receiver.mu.lockUncancelable(t.io);
+                const draining = receiver.draining != 0;
+                receiver.mu.unlock(t.io);
+                if (draining) break;
+                if (std.Io.Clock.awake.now(t.io).toMilliseconds() >= limit) return error.DrainDidNotStart;
+                try std.Thread.yield();
+            }
+            for (0..32) |_| try std.Thread.yield();
+
+            try t.expect(!qw.done.load(.acquire));
+            try t.expectEqual(@as(usize, 0), PullHook.destroyed_count.load(.acquire));
+            try t.expectEqual(@as(usize, 1), receiver.activeQpCount(t.io));
+        }
+
+        try t.expect(qw.done.load(.acquire));
+        try t.expectEqual(@as(u16, 200), pw.status);
+        try t.expectEqual(@as(usize, 1), dst.imported);
+        try t.expectEqual(@as(usize, 1), PullHook.destroyed_count.load(.acquire));
+        try t.expectEqual(@as(usize, 0), receiver.activeQpCount(t.io));
+        try t.expectEqual(@as(usize, 0), receiver.pulling);
+        try t.expectEqual(@as(u64, 0), dst.reserved);
+        try releaseOffer(&sender, &source, parsed.value);
+    }
 }
