@@ -9125,8 +9125,18 @@ test "stock loop_ops: v4 delta_rms_match wide-prefill keeps full f32 projection 
     }
 }
 
-fn stockReadRawBytes(alloc: std.mem.Allocator, a: @import("../mlx.zig").mlx_array) ![]u8 {
+fn stockReadRawBytes(alloc: std.mem.Allocator, a_in: @import("../mlx.zig").mlx_array) ![]u8 {
     const mlx = @import("../mlx.zig");
+    var owned_contig: mlx.mlx_array = .{};
+    defer if (owned_contig.ctx != null) {
+        _ = mlx.mlx_array_free(owned_contig);
+    };
+    const a = if (!mlx.engine.isOurs(a_in) and mlx.mlx_array_ndim(a_in) > 1) blk: {
+        const s = mlx.gpuStream();
+        defer _ = mlx.mlx_stream_free(s);
+        try mlx.check(mlx.mlx_contiguous(&owned_contig, a_in, false, s));
+        break :blk owned_contig;
+    } else a_in;
     try mlx.check(mlx.mlx_array_eval(a));
     const n = mlx.mlx_array_size(a);
     const item = mlx.mlx_array_itemsize(a);
@@ -9444,11 +9454,17 @@ test "stock cooler ops: mlx_clip parity with nullable bounds, broadcasting, dtyp
     const hi_s = mlx.mlx_array_new_float(2.0);
     defer _ = mlx.mlx_array_free(hi_s);
 
-    // Scalar bounds, nullable bounds, and inverted bounds (lo > hi).
+    // Scalar bounds, nullable bounds, inverted bounds (lo > hi), and NaN bounds.
     try stockExpectParity(Build.both, &.{ a_f32, lo_s, hi_s }, null);
     try stockExpectParity(Build.minOnly, &.{ a_f32, lo_s }, null);
     try stockExpectParity(Build.maxOnly, &.{ a_f32, hi_s }, null);
     try stockExpectParity(Build.both, &.{ a_f32, hi_s, lo_s }, null);
+    const nan_s = mlx.mlx_array_new_float(std.math.nan(f32));
+    defer _ = mlx.mlx_array_free(nan_s);
+    try stockExpectParity(Build.both, &.{ a_f32, nan_s, hi_s }, null);
+    try stockExpectParity(Build.both, &.{ a_f32, lo_s, nan_s }, null);
+    try stockExpectParity(Build.minOnly, &.{ a_f32, nan_s }, null);
+    try stockExpectParity(Build.maxOnly, &.{ a_f32, nan_s }, null);
 
     // Broadcasting [3, 1] and [1, 4] bounds onto [3, 4].
     const lo_col = mlx.mlx_array_new_data(&[_]f32{ -5.0, -1.0, 0.0 }, &[_]c_int{ 3, 1 }, 2, .float32);
@@ -9603,12 +9619,45 @@ test "stock cooler ops: mlx_round exhaustive f16/bf16 rint parity, f32 edge case
     try stockExpectParity(Build.roundDec(1), &.{a_dec_f16}, null);
     try stockExpectParity(Build.roundDec(-1), &.{a_dec_bf16}, null);
 
-    // 4. Integer & bool dtypes at decimals=0 and decimals=-1, plus empty tensor.
+    // 4. Integer & bool dtypes at decimals=0 and decimals=-1, 0-D scalars, non-contiguous/broadcast views, and empty tensor.
     const ints = [_]i32{ -15, -14, 0, 14, 15, 25 };
     const a_int = mlx.mlx_array_new_data(&ints, &[_]c_int{6}, 1, .int32);
     defer _ = mlx.mlx_array_free(a_int);
     try stockExpectParity(Build.roundDec(0), &.{a_int}, null);
     try stockExpectParity(Build.roundDec(-1), &.{a_int}, null);
+
+    const sc_half = mlx.mlx_array_new_float(-2.5);
+    defer _ = mlx.mlx_array_free(sc_half);
+    try stockExpectParity(Build.roundDec(0), &.{sc_half}, null);
+    try stockExpectParity(Build.roundDec(1), &.{sc_half}, null);
+    var sc_bf16: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_astype(&sc_bf16, sc_half, .bfloat16, ms));
+    defer _ = mlx.mlx_array_free(sc_bf16);
+    try stockExpectParity(Build.roundDec(0), &.{sc_bf16}, null);
+
+    const ViewBuild = struct {
+        fn roundTransposed(s: mlx.mlx_stream, in: []const mlx.mlx_array) !mlx.mlx_array {
+            var tr: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_transpose(&tr, in[0], s));
+            defer _ = mlx.mlx_array_free(tr);
+            var out: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_round(&out, tr, 0, s));
+            return out;
+        }
+        fn roundBroadcast(s: mlx.mlx_stream, in: []const mlx.mlx_array) !mlx.mlx_array {
+            var bc: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_broadcast_to(&bc, in[0], &[_]c_int{ 3, 4 }, 2, s));
+            defer _ = mlx.mlx_array_free(bc);
+            var out: mlx.mlx_array = .{};
+            try mlx.check(mlx.mlx_round(&out, bc, 0, s));
+            return out;
+        }
+    };
+    try stockExpectParity(ViewBuild.roundTransposed, &.{a_dec}, null);
+    const row_vals = [_]f32{ -2.5, -0.5, 0.5, 2.5 };
+    const a_row = mlx.mlx_array_new_data(&row_vals, &[_]c_int{ 1, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(a_row);
+    try stockExpectParity(ViewBuild.roundBroadcast, &.{a_row}, null);
 
     var empty: mlx.mlx_array = .{};
     try mlx.check(mlx.mlx_zeros(&empty, &[_]c_int{ 2, 0 }, 2, .float32, ms));
@@ -9719,10 +9768,12 @@ test "stock cooler ops: mlx_random_normal Box-Muller shapes, dtypes, loc/scale, 
         try testing.expect(@abs(std_dev - c.scale) < 0.08 * c.scale);
     }
 
-    // 5. Non-float dtype refused cleanly.
+    // 5. Non-float dtype and >2^31 element shape refused cleanly (no overflow/panic).
     var bad: mlx.mlx_array = .{};
     defer _ = mlx.mlx_array_free(bad);
     try testing.expect(mlx.mlx_random_normal(&bad, &[_]c_int{4}, 1, .int32, 0.0, 1.0, k1, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+    try testing.expect(mlx.mlx_random_normal(&bad, &[_]c_int{ 3, 5, 17, 257, 641, 65537, 6700417 }, 7, .float32, 0.0, 1.0, k1, es) != 0);
     try testing.expectError(error.MlxFailure, mlx.checkError());
 }
 
@@ -9767,20 +9818,57 @@ test "stock cooler ops: mlx_random_randint MLX parity across dtypes, broadcastin
     try stockExpectParity(Build.draw(&.{}, .int32), &.{ lo_neg, hi_pos, key }, null);
     try stockExpectParity(Build.draw(&.{ 0, 5 }, .int32), &.{ lo_neg, hi_pos, key }, null);
 
-    // 3. Broadcasting low ([3, 1]) and high ([1, 4]) into [3, 4].
+    // 3. Broadcasting low ([3, 1]) and high ([1, 4]) into [3, 4], plus degenerate low >= high parity.
     const lo_bc = mlx.mlx_array_new_data(&[_]i32{ -10, 0, 10 }, &[_]c_int{ 3, 1 }, 2, .int32);
     defer _ = mlx.mlx_array_free(lo_bc);
     const hi_bc = mlx.mlx_array_new_data(&[_]i32{ 20, 30, 40, 50 }, &[_]c_int{ 1, 4 }, 2, .int32);
     defer _ = mlx.mlx_array_free(hi_bc);
     try stockExpectParity(Build.draw(&.{ 3, 4 }, .int32), &.{ lo_bc, hi_bc, key }, null);
 
-    // 4. Default global key (null handle) works cleanly in Cooler hold and stays within [low, high).
+    const eq_b = mlx.mlx_array_new_int(5);
+    defer _ = mlx.mlx_array_free(eq_b);
+    const lo_gt = mlx.mlx_array_new_int(10);
+    defer _ = mlx.mlx_array_free(lo_gt);
+    const hi_lt = mlx.mlx_array_new_int(3);
+    defer _ = mlx.mlx_array_free(hi_lt);
+    try stockExpectParity(Build.draw(&.{8}, .int32), &.{ eq_b, eq_b, key }, null);
+    try stockExpectParity(Build.draw(&.{8}, .int32), &.{ lo_gt, hi_lt, key }, null);
+
+    // 4. Default global key (null handle), bool_ high bound, rank-mismatch refusals, and float refusal in Cooler hold.
     const was_enabled = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer mlx.engine.enabled = was_enabled;
     mlx.engine.hold();
     defer mlx.engine.unhold();
     const es = mlx.engine.stream();
+
+    // Bool bounds (`false`, `true`) work cleanly without hitting numeric-only subtract.
+    const lo_bool = mlx.mlx_array_new_bool(false);
+    defer _ = mlx.mlx_array_free(lo_bool);
+    const hi_bool = mlx.mlx_array_new_bool(true);
+    defer _ = mlx.mlx_array_free(hi_bool);
+    var db: mlx.mlx_array = .{};
+    try mlx.check(mlx.mlx_random_randint(&db, lo_bool, hi_bool, &[_]c_int{8}, 1, .int32, .{}, es));
+    defer _ = mlx.mlx_array_free(db);
+    try mlx.check(mlx.mlx_array_eval(db));
+    for (mlx.mlx_array_data_int32(db).?[0..8]) |v| try testing.expectEqual(@as(i32, 0), v);
+
+    // Rank-incompatible size-1 bounds (`[1, 1]` -> `[4]` and `[1]` -> `[]`) are refused matching MLX.
+    const lo_11 = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(lo_11);
+    const hi_11 = mlx.mlx_array_new_data(&[_]i32{10}, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(hi_11);
+    var bad_rank: mlx.mlx_array = .{};
+    defer _ = mlx.mlx_array_free(bad_rank);
+    try testing.expect(mlx.mlx_random_randint(&bad_rank, lo_11, hi_11, &[_]c_int{4}, 1, .int32, .{}, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
+
+    const lo_1 = mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(lo_1);
+    const hi_1 = mlx.mlx_array_new_data(&[_]i32{10}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(hi_1);
+    try testing.expect(mlx.mlx_random_randint(&bad_rank, lo_1, hi_1, &[_]c_int{}, 0, .int32, .{}, es) != 0);
+    try testing.expectError(error.MlxFailure, mlx.checkError());
 
     const lo_c = mlx.mlx_array_new_int(-5);
     defer _ = mlx.mlx_array_free(lo_c);

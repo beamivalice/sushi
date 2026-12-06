@@ -88,14 +88,17 @@ fn fill(value: f32, dtype: Dtype) Error!*Tensor {
     return ops.astype(as_f32, dtype);
 }
 
-/// Validates that `t` broadcasts into `shape`; collapses single-element inputs (including `[1, 1]` -> `[4]`) to 0-D
-/// scalars for the flat path, matching MLX's `random::uniform` / `random::randint`.
-fn broadcastOperand(t: *Tensor, shape: []const c_int) Error!*Tensor {
+/// Validates that `t` broadcasts into `shape`; collapses single-element inputs to 0-D scalars for the flat path.
+/// When `allow_scalar_rank_drop` is false (strict MLX parity for `randint`), rejects `t.ndim > shape.len` even for
+/// size-1 bounds; `uniform` passes `true` to preserve the pre-existing `route_test.zig` `[1, 1] -> [4]` contract.
+fn broadcastOperand(t: *Tensor, shape: []const c_int, allow_scalar_rank_drop: bool) Error!*Tensor {
+    if (shape.len > core.max_dims) return error.TensorShape;
     var empty = false;
     for (shape) |d| {
         if (d < 0) return error.TensorShape;
         if (d == 0) empty = true;
     }
+    if (!allow_scalar_rank_drop and shape.len < t.ndim) return error.TensorShape;
     if (t.size() == 1) {
         const s0 = if (t.ndim > 0) try ops.reshape(t, &.{}) else try core.share(t);
         if (!empty) return s0;
@@ -121,9 +124,9 @@ pub fn uniform(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, 
     defer core.release(lo);
     const hi = try ops.astype(high, dtype);
     defer core.release(hi);
-    const lo_b = try broadcastOperand(lo, shape);
+    const lo_b = try broadcastOperand(lo, shape, true);
     defer core.release(lo_b);
-    const hi_b = try broadcastOperand(hi, shape);
+    const hi_b = try broadcastOperand(hi, shape, true);
     defer core.release(hi_b);
     const range_b = try ops.binary(.subtract, hi_b, lo_b);
     defer core.release(range_b);
@@ -161,9 +164,9 @@ pub fn normal(shape: []const c_int, dtype: Dtype, loc: f32, scale: f32, key: *Te
     }
     if (total == 0) return core.fresh(dtype, shape);
 
-    const pairs = (total + 1) / 2;
-    const pairs_c = std.math.cast(c_int, pairs) orelse return error.TensorShape;
     const total_c = std.math.cast(c_int, total) orelse return error.TensorShape;
+    const pairs = (total + 1) / 2;
+    const pairs_c: c_int = @intCast(pairs);
     const raw = try bits(&.{ 2, pairs_c }, 4, key);
     defer core.release(raw);
 
@@ -253,6 +256,7 @@ pub fn randint(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, 
         .bool_, .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => {},
         else => return core.refusing("randint only accepts integer dtypes and bool", error.TensorDtype),
     }
+    if (shape.len > core.max_dims or shape.len < low.ndim or shape.len < high.ndim) return error.TensorShape;
     const u = try uniform(low, high, shape, .float32, key);
     defer core.release(u);
     const fl = try ops.unary(.floor, u);
@@ -271,12 +275,12 @@ pub fn randint(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, 
     defer core.release(hi_sub);
     const hi_cast = try ops.astype(hi_sub, dtype);
     defer core.release(hi_cast);
-    const hi_b = try broadcastOperand(hi_cast, shape);
+    const hi_b = try broadcastOperand(hi_cast, shape, false);
     defer core.release(hi_b);
 
     const lo_cast = try ops.astype(low, dtype);
     defer core.release(lo_cast);
-    const lo_b = try broadcastOperand(lo_cast, shape);
+    const lo_b = try broadcastOperand(lo_cast, shape, false);
     defer core.release(lo_b);
 
     const clamped_hi = try ops.binary(.minimum, out, hi_b);
