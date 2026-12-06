@@ -556,7 +556,7 @@ pub const TestPassEvent = enum { wait_fence, replay, encode_signal, update_fence
 pub var test_pass_events: if (builtin.is_test) ?*std.ArrayList(TestPassEvent) else void = if (builtin.is_test) null else {};
 
 fn noteTestEvent(ev: TestPassEvent) void {
-    if (comptime builtin.is_test) if (test_pass_events) |events| events.append(gpa, ev) catch {};
+    if (comptime builtin.is_test) if (test_pass_events) |events| events.append(std.heap.c_allocator, ev) catch {};
 }
 
 pub const Scheduler = struct {

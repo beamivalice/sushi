@@ -2817,6 +2817,48 @@ async function main() {
         baked_available: true, download_state: 'idle', download_bytes_done: 0, installed_version: 'v41-000060', latest_version: 'v41-000060', update_available: false,
       });
       await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Loop adapter installed for Deep-C'), null, { timeout: 5000 });
+
+      // Part B (review-hunt-cw #483): Overlapping pre-POST refresh holding "failed" + post-POST 500 on Retry download
+      // must NOT prune the watch against the stale "failed" snapshot when the pre-POST refresh resumes.
+      delete server.state.hooks['/v1/models/loop/download'];
+      Object.assign(server.state.models[2].loop, {
+        baked_available: false, download_state: 'failed', download_bytes_done: 0, download_error: 'transient network error',
+      });
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      const retryBtn = page.locator('.grp[data-group="loop"] .loop-dl button:text-is("Retry download")');
+      await retryBtn.waitFor();
+
+      // Hold /v1/models/load-preview on a pre-POST refresh() so its /v1/settings (mine=N, state="failed") succeeds
+      // while Promise.all stays suspended until after Retry download POST + a failing 500 /v1/settings (mine=N+1).
+      let releasePreview;
+      let previewHeld = false;
+      const previewGate = new Promise((r) => { releasePreview = r; });
+      server.state.hooks['/v1/models/load-preview'] = async () => {
+        if (!previewHeld) {
+          previewHeld = true;
+          await previewGate;
+        }
+        return { status: 200, contentType: 'application/json', body: JSON.stringify({ data: [] }) };
+      };
+      const preRefresh = page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => true);
+      await settle(page, 80);
+
+      // Fail the first post-POST /v1/settings (mine=N+1 advances Store.applied while leaving A.settings at "failed").
+      server.state.failSettings = 1;
+      await retryBtn.click();
+      await settle(page, 120);
+      // Now let the pre-POST refresh() finish Promise.all and call renderAll({ settingsSeq: N }):
+      // settingsSeq <= w.afterSeq (and A.stores.settings.error is set), so watch must stay alive!
+      releasePreview();
+      await preRefresh;
+
+      // Subsequent 800ms loop poll succeeds and shows Downloading progress, then completes with toast.
+      await page.waitForFunction(() => document.querySelector('.grp[data-group="loop"] .loop-dl-prog')?.textContent.includes('Downloading'), null, { timeout: 5000 });
+      Object.assign(server.state.models[2].loop, {
+        baked_available: true, download_state: 'idle', download_bytes_done: 0, installed_version: 'v41-000060', latest_version: 'v41-000060', update_available: false,
+      });
+      await page.waitForFunction(() => document.querySelector('.toast')?.textContent.includes('Loop adapter installed for Deep-C'), null, { timeout: 5000 });
     });
     await scenario('Hunt3-4: removeSaved clears stale badInput and refused state so Save bar and refusal error do not linger', { serverOpts: { limits: true }, path: '/models#Deep-C', open: { mode: 'advanced' }, setup: (s) => {
       s.state.models[2].keys = [...s.state.models[2].keys, 'loop', 'loop_cd_omega'];

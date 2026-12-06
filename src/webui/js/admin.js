@@ -542,10 +542,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     clearTimeout(A.retry);
     // Each store applies its own answer: one failing read never costs the other its good one.
     const [settingsRead, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
-    const freshSettings = !!(settingsRead && !settingsRead.stale && !settingsRead.error && A.settings);
+    const settingsSeq = settingsRead && !settingsRead.stale && !settingsRead.error && !A.stores.settings.error && A.settings ? settingsRead.mine : 0;
     if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
     if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
-    renderAll({ freshSettings });
+    renderAll({ settingsSeq });
     // The selected model turned out loaded only now (the page opened on its link): its cache or props has not been asked for.
     if (!wantCache && needCache() && !A.cache && !A.error) refresh();
     else if (A.view === "models" && selLoaded() && A.sel && !A.props.has(A.sel)) refreshModelProps(A.sel);
@@ -741,11 +741,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", btn, on ? "Turning off…" : "Scanning…");
   });
 
-  function renderModels({ freshSettings = false } = {}) {
+  function renderModels({ settingsSeq = 0 } = {}) {
     if (!A.settings && !modelStore.list.length) return;
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
     pruneModelProps(rows);
-    syncLoopWatch(rows, freshSettings);
+    syncLoopWatch(rows, settingsSeq);
     if (sel !== A.sel) { A.sel = sel; A.form = null; }
     const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
@@ -1107,9 +1107,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       }
     }
   }
-  function syncLoopWatch(rows, freshSettings = false) {
+  function syncLoopWatch(rows, settingsSeq = 0) {
     const rowIds = new Set(rows.map((m) => m.id));
-    if (freshSettings) {
+    if (settingsSeq > 0) {
       for (const id of [...A.loopWatching.keys()]) {
         if (!rowIds.has(id)) A.loopWatching.delete(id);
       }
@@ -1122,7 +1122,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       if (active) anyActive = true;
       const w = A.loopWatching.get(m.id);
       if (w && active) w.pending = false;
-      if (w && !active && freshSettings && A.stores.settings.applied > w.afterSeq) {
+      if (w && !active && settingsSeq > w.afterSeq) {
         const finished = !!l && l.download_state !== "failed" && (w.update ? (l.baked_available && !l.update_available) : !!l.baked_available);
         const failed = l?.download_state === "failed";
         if (w.pending && !finished && !failed && now - w.startedAt < 2500) continue;
@@ -1799,7 +1799,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(portWarn, !low);
   }
 
-  function renderAll({ freshSettings = false } = {}) {
+  function renderAll({ settingsSeq = 0 } = {}) {
     const msg = modelStore.online === false ? "Can't reach the sushi server. Retrying…" : modelStore.error ? `Couldn't load models: ${modelStore.error}` : A.error ? `Couldn't load: ${A.error}` : "";
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
@@ -1808,7 +1808,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }
-    if (A.view === "models") renderModels({ freshSettings }); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
+    if (A.view === "models") renderModels({ settingsSeq }); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
   }
   let lastReadySig = "";
   modelStore.subscribe(() => {
