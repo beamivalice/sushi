@@ -240,12 +240,11 @@ pub const Tower = struct {
         };
         const pos = try get(w, "vit.embeddings.position_embedding.weight", .{});
         const rows: u64 = @intCast(mlx.getShape(pos)[0]);
-        const edge = std.math.sqrt(rows - 1);
-        if (edge * edge + 1 != rows) return error.Hy4VisionPositionTable;
+        const edge = positionEdge(rows) orelse return error.Hy4VisionPositionTable;
         return .{
             .gpa = gpa,
             .v = v,
-            .edge = @intCast(edge),
+            .edge = edge,
             .patch = try matrix(v, w, "vit.embeddings.patch_embedding.weight", .{}),
             .patch_b = try get(w, "vit.embeddings.patch_embedding.bias", .{}),
             .pos = pos,
@@ -520,9 +519,19 @@ fn handOver() !void {
 
 const Tap = struct { lo: u32, hi: u32, t: f32 };
 
+/// The learned table's grid side from its row count: the class token's row plus `edge` x `edge` positions. A table of
+/// one row has no grid at all (`edge` 0), which `axis` and `positions` would index past.
+fn positionEdge(rows: u64) ?u32 {
+    if (rows < 2) return null;
+    const edge = std.math.sqrt(rows - 1);
+    if (@as(u64, edge) * @as(u64, edge) + 1 != rows) return null;
+    return @intCast(edge);
+}
+
 /// One axis of the resample: output `i` reads source `(i + 0.5) · edge / (len + 0.1) - 0.5`, clamped at 0, between
 /// its floor and the next row (the last row repeats).
 fn axis(a: std.mem.Allocator, len: u32, edge: u32) ![]Tap {
+    if (edge == 0) return error.Hy4VisionPositionTable;
     const taps = try a.alloc(Tap, len);
     const scale: f64 = (@as(f64, @floatFromInt(len)) + 0.1) / @as(f64, @floatFromInt(edge));
     for (taps, 0..) |*t, i| {
@@ -736,6 +745,27 @@ fn naiveEncodeHeldBytesForTest(v: hy4_config.Vision, attn_rows: u64, grid_h: u64
     r.make(4 * out, 1);
     r.make(4 * (grid_h / v.merge) * (grid_w / v.merge + 1) * out, 1);
     return r.held();
+}
+
+test "hy4 vision: a position table of one row has no grid and is refused, and axis never underflows edge 0" {
+    const t = std.testing;
+    // The class token's row plus an edge x edge grid.
+    try t.expectEqual(@as(?u32, null), positionEdge(0));
+    try t.expectEqual(@as(?u32, null), positionEdge(1));
+    try t.expectEqual(@as(?u32, 1), positionEdge(2));
+    try t.expectEqual(@as(?u32, 128), positionEdge(128 * 128 + 1));
+    // A row count that is not one plus a square has no grid side.
+    try t.expectEqual(@as(?u32, null), positionEdge(6));
+    try t.expectEqual(@as(?u32, null), positionEdge(128 * 128 + 2));
+    // Large `u64` row counts widen `edge * edge` to `u64` instead of overflowing `u32`.
+    try t.expectEqual(@as(?u32, 65536), positionEdge((@as(u64, 1) << 32) + 1));
+    try t.expectEqual(@as(?u32, null), positionEdge((@as(u64, 1) << 32) + 2));
+    try t.expectEqual(@as(?u32, null), positionEdge(std.math.maxInt(u64)));
+    // `edge == 0` would underflow `edge - 1`; the axis refuses it instead.
+    try t.expectError(error.Hy4VisionPositionTable, axis(t.allocator, 4, 0));
+    const taps = try axis(t.allocator, 4, 1);
+    defer t.allocator.free(taps);
+    for (taps) |tap| try t.expect(tap.lo == 0 and tap.hi == 0);
 }
 
 test "hy4 vision: encodeHeldBytes matches per-chunk replay and handles 32+ attention chunks without overflowing Replay.made" {
