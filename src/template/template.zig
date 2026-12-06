@@ -571,6 +571,8 @@ test "template: a loop that grows a list or a string by concatenation uses memor
     try testing.expectEqualStrings("20000 19999", try renderForTest(arena.allocator(), "{% set ns = namespace(xs=[]) %}{% for i in range(20000) %}{% set ns.xs = ns.xs + [i] %}{% endfor %}{{ ns.xs|length }} {{ ns.xs[-1] }}", "[]", "{}", limits, &diag));
     try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s ~ 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
     try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s + 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
+    // Mixed-origin loop concatenation must stay O(N) (Builder.str() is O(1) even as sealed runs grow).
+    try testing.expectEqualStrings("20003", try renderForTest(arena.allocator(), "{% set ns = namespace(s='<' ~ messages[0].content) %}{% for i in range(20000) %}{% set ns.s = ns.s + 'a' %}{% endfor %}{{ ns.s|length }}", "[{\"role\":\"user\",\"content\":\"xy\"}]", "{}", limits, &diag));
 }
 
 test "template: a value another concatenation grew keeps its own items and text" {
@@ -862,6 +864,60 @@ test "template: a render never frees or moves what it allocated, so a list appen
     var diag = Diagnostic{};
     const text = "{% set xs = [1, 2] %}{% for x in xs %}{{ x }}{% for i in range(40) %}{% set _ = xs.append(i) %}{% endfor %}{% endfor %}{{ xs|length }}";
     try testing.expectEqualStrings("1282", try renderForTest(poison.allocator(), text, "[]", "{}", .{}, &diag));
+}
+
+test "template: Builder growth after textAfter never frees or poisons live strings, self-concat operands, or runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var poison = PoisonOnFree{ .child = a };
+    var diag = Diagnostic{};
+
+    // Left string survives reallocation of tail builder past initial capacity (>200B).
+    try testing.expectEqualStrings(
+        "xy|202",
+        try renderForTest(poison.allocator(), "{% set a = 'x' ~ 'y' %}{% set pad = [1, 2, 3, 4] %}{% set b = a ~ ('z' * 200) %}{{ a }}|{{ b|length }}", "[]", "{}", .{}, &diag),
+    );
+
+    // Self-concat `a + a` and `a ~ a` across buffer growth keep both halves intact.
+    const half = @as([70]u8, @splat('x')) ++ @as([70]u8, @splat('y'));
+    const want_self: []const u8 = &(half ++ half);
+    try testing.expectEqualStrings(
+        want_self,
+        try renderForTest(poison.allocator(), "{% set a = ('x' * 70) ~ ('y' * 70) %}{% set pad = [1, 2, 3, 4] %}{% set b = a + a %}{{ b }}", "[]", "{}", .{}, &diag),
+    );
+    try testing.expectEqualStrings(
+        want_self,
+        try renderForTest(poison.allocator(), "{% set a = ('x' * 70) ~ ('y' * 70) %}{% set pad = [1, 2, 3, 4] %}{% set b = a ~ a %}{{ b }}", "[]", "{}", .{}, &diag),
+    );
+
+    // Multi-run growth past runs capacity keeps earlier handed-out Str's runs slice intact and unpoisoned.
+    const multi_run_tpl =
+        "{% set c = messages[0].content %}" ++
+        "{% set a = '<' ~ c ~ '>' %}" ++
+        "{% set ns = namespace(s=a) %}" ++
+        "{% for i in range(40) %}{% set ns.s = ns.s ~ c ~ '-' %}{% endfor %}" ++
+        "{{ a }}|{{ ns.s|length }}";
+    var compiled = try Template.compile(testing.allocator, multi_run_tpl, &diag);
+    defer compiled.deinit();
+    const json = JsonContext{ .messages = "[{\"role\":\"user\",\"content\":\"\u{e000}xy\"}]", .extra = "{}" };
+    const spans = try compiled.renderSpans(poison.allocator(), .{ .context = json.context(), .add_generation_prompt = false }, &diag);
+    try testing.expectEqualStrings("<\u{e000}xy>|165", spans.bytes);
+    try testing.expectEqual(@as(usize, 0), markerViolations(spans));
+}
+
+test "template: **kwargs key hashing is metered against Limits.max_steps" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var diag = Diagnostic{};
+    const src =
+        "{% set big = 'k' * 200000 %}" ++
+        "{% set m = {big: 1} %}" ++
+        "{% for i in range(100) %}{% set _ = dict(**m) %}{% endfor %}";
+    try testing.expectError(
+        error.TemplateRuntime,
+        renderForTest(arena_state.allocator(), src, "[]", "{}", .{ .max_steps = 50_000 }, &diag),
+    );
 }
 
 test "template: nesting inside every level of the call depth fails by name, never overflows a thread's stack" {
@@ -1326,6 +1382,7 @@ test "template: request text marked with private-use characters keeps the input'
         "t6.split()|join(',')",       "t6.split(none, 1)|last",      "d|tojson",                      "q|items|list|string",        "people|map(attribute='name')|join",
         "people|selectattr('age', 'gt', 26)|map(attribute='name')|first", "l|join", "l|string",       "d.b|first",                  "q[b]",
         "l|map('string')|first",      "ac.title()",                  "(t7|tojson)[1:-1]",             "t7|safe ~ t6",               "s|format",
+        "dict(**{t7: 1})|list|first", "dict(**{t7: 1})|tojson",        "namespace(**{t7: 1})|string",
     };
     const shapes = [_][2][]const u8{
         .{ "{{ ", " }}" },
@@ -1336,6 +1393,7 @@ test "template: request text marked with private-use characters keeps the input'
         .{ "{% filter upper %}{{ ", " }}{% endfilter %}" },
         .{ "{% set zz %}{{ ", " }}{% endset %}{{ zz|trim }}" },
         .{ "{% macro w() %}[{{ caller() }}]{% endmacro %}{% call w() %}{{ ", " }}{% endcall %}" },
+        .{ "{% macro kw() %}{{ kwargs|list|first }}{% endmacro %}{{ kw(**{(", "): 1}) }}" },
     };
     var rendered: usize = 0;
     var violations: usize = 0;

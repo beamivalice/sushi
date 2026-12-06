@@ -85,7 +85,22 @@ pub const Budget = struct {
     }
 };
 
-pub const Kw = struct { name: []const u8, value: Value };
+pub const Kw = struct {
+    name: []const u8,
+    value: Value,
+    /// Full string with byte origins for keyword names (`.template` for literal `k=v`, preserved from `**mapping`).
+    key: Str,
+
+    pub fn named(name: []const u8, v: Value) Kw {
+        @setRuntimeSafety(true);
+        return .{ .name = name, .value = v, .key = .{ .bytes = name } };
+    }
+
+    pub fn fromKey(key: Str, v: Value) Kw {
+        @setRuntimeSafety(true);
+        return .{ .name = key.bytes, .value = v, .key = key };
+    }
+};
 
 const Flow = enum { normal, break_, continue_ };
 
@@ -186,9 +201,10 @@ pub const Renderer = struct {
             var b = self.tail;
             self.tail = .{};
             b.sealed = head.runs.len;
+            b.keep_old = true;
             return b;
         }
-        var b: value.Builder = .{};
+        var b: value.Builder = .{ .keep_old = true };
         try b.append(self.arena, head);
         return b;
     }
@@ -604,7 +620,7 @@ pub const Renderer = struct {
                     const v = try self.eval(p, frame);
                     const s = try self.toText(v);
                     try self.scan(s.bytes.len);
-                    try self.charge(buf.bytes.items.len + s.bytes.len);
+                    try self.charge(buf.bytes.items.len +| s.bytes.len);
                     if (i == 0) buf = try self.textAfter(s) else try buf.append(self.arena, s);
                 }
                 self.tail = buf;
@@ -674,7 +690,7 @@ pub const Renderer = struct {
             const pos = try self.arena.alloc(Value, args.positional.len);
             for (args.positional, pos) |a, *v| v.* = try self.eval(a.expr, frame);
             const kws = try self.arena.alloc(Kw, args.keywords.len);
-            for (args.keywords, kws) |k, *v| v.* = .{ .name = k.named.name, .value = try self.eval(k.named.value, frame) };
+            for (args.keywords, kws) |k, *v| v.* = .named(k.named.name, try self.eval(k.named.value, frame));
             return .{ .positional = pos, .keywords = kws };
         }
         var pos = std.ArrayList(Value).empty;
@@ -692,20 +708,23 @@ pub const Renderer = struct {
             .named => |kw| {
                 const v = try self.eval(kw.value, frame);
                 if (has_kwstar) {
+                    try self.scan(kw.name.len);
                     const gop = try seen_kw.getOrPut(self.arena, kw.name);
                     if (gop.found_existing) return self.fail("got multiple values for keyword argument '{s}'", .{kw.name});
                 }
-                try kws.append(self.arena, .{ .name = kw.name, .value = v });
+                try kws.append(self.arena, .named(kw.name, v));
             },
             .star => |expr| {
                 const mapping = try self.eval(expr, frame);
                 if (mapping != .dict) return self.fail("argument after ** must be a mapping, not {s}", .{value.typeName(mapping)});
                 for (mapping.dict.entries.items) |e| {
                     try self.tick(1);
-                    const name = e.key.str() orelse return self.fail("keywords must be strings", .{});
+                    const key_str = e.key.strOf() orelse return self.fail("keywords must be strings", .{});
+                    const name = key_str.bytes;
+                    try self.scan(name.len);
                     const gop = try seen_kw.getOrPut(self.arena, name);
                     if (gop.found_existing) return self.fail("got multiple values for keyword argument '{s}'", .{name});
-                    try kws.append(self.arena, .{ .name = name, .value = e.value });
+                    try kws.append(self.arena, .fromKey(key_str, e.value));
                 }
             },
         };
@@ -732,7 +751,7 @@ pub const Renderer = struct {
         if (caller) |cv| {
             const kws = try self.arena.alloc(Kw, args.keywords.len + 1);
             @memcpy(kws[0..args.keywords.len], args.keywords);
-            kws[args.keywords.len] = .{ .name = "caller", .value = cv };
+            kws[args.keywords.len] = .named("caller", cv);
             args.keywords = kws;
         }
         return self.call(callee, args.positional, args.keywords);
@@ -772,7 +791,7 @@ pub const Renderer = struct {
             } else if (std.mem.eql(u8, kw.name, "caller") and !m.is_caller and reads.caller) {
                 try scope.vars.put(self.arena, "caller", kw.value);
             } else if (reads.kwargs) {
-                try extra.put(&self.meter, self.arena, .plain(kw.name), kw.value);
+                try extra.put(&self.meter, self.arena, .{ .string = kw.key }, kw.value);
             } else if (std.mem.eql(u8, kw.name, "caller") and !m.is_caller) {
                 return self.fail("macro '{s}' was invoked with two values for the special caller argument", .{node.name});
             } else return self.fail("macro '{s}' takes no keyword argument '{s}'", .{ node.name, kw.name });

@@ -777,7 +777,7 @@ pub fn binary(r: *Renderer, op: ast.BinOp, a: Value, b: Value) Failure!Value {
                     const rt = try markupOperand(r, b);
                     return .{ .markup = try joined(r, &.{ l, rt }) };
                 }
-                try r.charge(a.string.bytes.len + b.string.bytes.len);
+                try r.charge(a.string.bytes.len +| b.string.bytes.len);
                 var out = try r.textAfter(a.string);
                 try out.append(r.arena, b.string);
                 r.tail = out;
@@ -1262,7 +1262,7 @@ pub fn applyFilter(r: *Renderer, f: Filter, input: Value, args: []const Value, k
             const fmt_args: Value = if (kws.len > 0) blk: {
                 const d = try r.arena.create(value.Dict);
                 d.* = .{};
-                for (kws) |kw| try d.put(&r.meter, r.arena, .plain(kw.name), kw.value);
+                for (kws) |kw| try d.put(&r.meter, r.arena, .{ .string = kw.key }, kw.value);
                 break :blk .{ .dict = d };
             } else try r.newList(args, .tuple);
             return sameKind(input, try percentFormat(r, text, fmt_args, input == .markup));
@@ -2030,7 +2030,7 @@ fn callGlobal(r: *Renderer, g: value.Global, args: []const Value, kws: []const K
                     try d.put(&r.meter, r.arena, kv[0], kv[1]);
                 },
             };
-            for (kws) |kw| try d.put(&r.meter, r.arena, .plain(kw.name), kw.value);
+            for (kws) |kw| try d.put(&r.meter, r.arena, .{ .string = kw.key }, kw.value);
             return .{ .namespace = d };
         },
         .raise_exception => {
@@ -2059,7 +2059,7 @@ fn callGlobal(r: *Renderer, g: value.Global, args: []const Value, kws: []const K
                     try d.put(&r.meter, r.arena, kv[0], kv[1]);
                 },
             };
-            for (kws) |kw| try d.put(&r.meter, r.arena, .plain(kw.name), kw.value);
+            for (kws) |kw| try d.put(&r.meter, r.arena, .{ .string = kw.key }, kw.value);
             return .{ .dict = d };
         },
     }
