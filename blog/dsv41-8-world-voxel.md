@@ -102,26 +102,7 @@ To keep both arms strictly apples-to-apples, we used an identical automated 4-sl
 
 ---
 
-## 5. Speed Follow-Up: Calibrated LDLQ Folded Trunk (PR #505)
-
-While the voxel benchmark above ran on `v1.9.2` with live LoRA dispatches on passes `q >= 1`, we also landed **calibrated LDLQ trunk folding** for DeepSeek-V4.1 (`main`, PR [#505](https://github.com/beamivalice/sushi/pull/505)), which merges the 14 adapted layers' LoRA deltas directly into the unquantized base trunk and re-quantizes once to K6 `spec1-w15` (`loop/folded_trunk.safetensors`, `1,625.5 MB`, `+1.24 GB` wired RAM).
-
-Benchmarking `DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw` (`sushi bench --code-only --rungs 4k --tokens 256`, `max_concurrent = 1`, `1620 MHz` Nominal) shows the folded path already hits the **`64 / 40 = 1.60×`** layer-count hardware floor:
-
-| Arm | Mode | Decode (median) | Step / Verify Latency | Ratio vs Stock | Decode CPU mJ/t |
-|---|---|---:|---:|---:|---:|
-| **Stock (`--no-loop`)** | `--no-mtp` | **65.8 tok/s** | `15.20 ms/tok` | `1.00×` | `11.76` |
-| **3 Loops Live LoRA** | `--no-mtp` | **37.9 tok/s** | `26.39 ms/tok` | `1.74×` | `21.28` |
-| **3 Loops Folded K6** | `--no-mtp` | **41.7 tok/s** (**`+10.0%`**) | **`23.98 ms/tok`** (`-9.1%`) | **`1.58×`** | **`17.83`** (`-16.2%`) |
-| **Stock (`--no-loop`)** | `+MTP` (DSpark) | **143.0 tok/s** | `verify 29.2 ms` (`round 31.0 ms`) | `1.00×` | `3.23` |
-| **3 Loops Live LoRA** | `+MTP` (DSpark) | **102.1 tok/s**\* | `verify 54.0 ms` (`round 55.4 ms`) | `1.85×` | `4.61` |
-| **3 Loops Folded K6** | `+MTP` (DSpark) | **83.6 tok/s**\* | **`verify 45.1 ms`** (**`-16.5%`**, `round 46.9 ms`) | **`1.54×`** | `5.17` |
-
-*\*On `+MTP`, folded hardware verify latency dropped `8.9 ms/round` (`54.0 → 45.1 ms`, `+19.7%` faster verify step), while headline `tok/s` on that single greedy code prompt reflected different copy-drafting counts (`15–18` copy rounds / `avg_per_round = 4.69` on Live vs `12` copy rounds / `2.88` on Folded). KLD parity of Folded K6 vs Live LoRA on `standard4` (`256` positions): `mean KLD = 0.0150`, `top-1 = 95.3%`, `cosine = 0.9953`.*
-
----
-
-## 6. Reproducing This Test
+## 5. Reproducing This Test
 
 ```bash
 # 1. Pull DeepSeek-V4.1-Flash 2.7bpw (includes baked loop/ adapter)
