@@ -46,7 +46,10 @@ pub fn writeGuestManifest(w: *std.Io.Writer, allocator: std.mem.Allocator, pins:
         .version = pins.version,
         .commit = val(pins.commit),
         .guest_api = guest_api,
-        .mlx = try std.fmt.allocPrint(arena, "v{s} @{s}", .{ pins.mlx, shortSha(pins.mlx_sha) }),
+        .mlx = if (std.mem.eql(u8, pins.mlx, "none"))
+            "none"
+        else
+            try std.fmt.allocPrint(arena, "v{s} @{s}", .{ pins.mlx, shortSha(pins.mlx_sha) }),
         .mlx_c = shortSha(pins.mlx_c_sha),
         .min_macos = if (v.patch == 0)
             try std.fmt.allocPrint(arena, "{d}.{d}", .{ v.major, v.minor })
@@ -293,4 +296,48 @@ test "version: the guest manifest lists exactly the (format, codebook) pairs the
         };
         try t.expectEqual(admitted, in_manifest);
     };
+}
+
+test "version: report preserves exact name-value lines for none sentinel on mlx and mlx-c" {
+    const s = try report(std.testing.allocator, .{
+        .app = "1.9.2",
+        .git = "v1.9.2-0-gabcdef0",
+        .mlx = "none",
+        .mlx_c = "none",
+        .nax = "on (M5 neural accelerators)",
+    });
+    defer std.testing.allocator.free(s);
+    try std.testing.expectEqualStrings(
+        \\sushi 1.9.2
+        \\git v1.9.2-0-gabcdef0
+        \\mlx none
+        \\mlx-c none
+        \\nax on (M5 neural accelerators)
+        \\
+    , s);
+}
+
+test "version: guest manifest formats none sentinel cleanly for mlx and mlx_c" {
+    const t = std.testing;
+    for ([_][]const u8{ "", "none" }) |mlx_sha| {
+        const s = try guestManifestFor(.{
+            .version = "1.9.2",
+            .commit = "3ba7272a3c0d9e1f",
+            .mlx = "none",
+            .mlx_sha = mlx_sha,
+            .mlx_c_sha = "none",
+            .min_macos = .{ .major = 26, .minor = 2, .patch = 0 },
+        });
+        defer t.allocator.free(s);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, s, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try t.expectEqualStrings("1.9.2", obj.get("version").?.string);
+        try t.expectEqual(@as(i64, guest_api), obj.get("guest_api").?.integer);
+        try t.expectEqualStrings("none", obj.get("mlx").?.string);
+        try t.expectEqualStrings("none", obj.get("mlx_c").?.string);
+        try t.expectEqualStrings("26.2", obj.get("min_macos").?.string);
+        try t.expect(obj.get("model_types") != null);
+        try t.expect(obj.get("expert_quant") != null);
+    }
 }

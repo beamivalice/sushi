@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
+const safetensors_host = @import("../safetensors_host.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const step5_store = @import("step5_store.zig");
 
@@ -31,22 +32,18 @@ pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []cons
 
 /// The oracle prompt ids (allocated with `a`), read before any load; falls back to seeded ids when no oracle exists.
 pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/oracle.safetensors", .{dir}, 0);
+    const path = try std.fmt.allocPrint(a, "{s}/oracle.safetensors", .{dir});
     defer a.free(path);
     const io = std.Io.Threaded.global_single_threaded.io();
     std.Io.Dir.cwd().access(io, path, .{}) catch return seededPrompt(a, dir);
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var w = model_weights.Weights.init(a);
-    defer w.deinit();
-    try model_weights.loadSafetensorsFile(a, &w, path.ptr, cpu, true);
-    const ids = w.get("ids") orelse return error.Step5OracleIds;
-    if (mlx.mlx_array_dtype(ids) != .int32) return error.Step5OracleIds;
-    try mlx.check(mlx.mlx_array_eval(ids));
-    const n: usize = @intCast(mlx.mlx_array_size(ids));
-    const v = (mlx.mlx_array_data_int32(ids) orelse return error.HostRead)[0..n];
-    const out = try a.alloc(u32, n);
-    for (v, out) |x, *d| d.* = @intCast(x);
+    const ids = safetensors_host.readSlice(i32, a, io, path, "ids") catch |err| return switch (err) {
+        error.TensorNotFound, error.DtypeMismatch => error.Step5OracleIds,
+        else => err,
+    };
+    defer a.free(ids);
+    const out = try a.alloc(u32, ids.len);
+    errdefer a.free(out);
+    for (ids, out) |x, *d| d.* = std.math.cast(u32, x) orelse return error.Step5OracleIds;
     return out;
 }
 

@@ -11,7 +11,7 @@ const gpu_live = @import("gpu_clock_live.zig");
 const energy = @import("energy.zig");
 const box = @import("bench_box.zig");
 const completions = @import("completions.zig");
-const mlx = @import("mlx.zig");
+const tensor_route = @import("tensor/route.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const LoadedModel = @import("model_registry.zig").LoadedModel;
@@ -1430,7 +1430,7 @@ const LocalBackend = struct {
     fn request(ptr: *anyopaque, a: std.mem.Allocator, ids: []const u32, req: Request, arm: Arm, sampler: ?*gpu_clock.Sampler, meter: *Meter) anyerror!Sample {
         const self: *LocalBackend = @ptrCast(@alignCast(ptr));
         var span = Span.open(self.io, meter);
-        const late = mlx.engine.latePipelines();
+        const late = tensor_route.latePipelines();
         const r = completions.completeIds(a, self.lm, ids[0..req.prompt_len], req.max_tokens) catch |err| {
             log.err("sushi bench: the {s} {d}-token request failed: {s}\n", .{ @tagName(arm), req.prompt_len, @errorName(err) });
             if (err == error.PromptExceedsContext) log.err("sushi bench: the context is shorter than the ladder: pass --ctx-size, or fewer rungs\n", .{});
@@ -1467,7 +1467,7 @@ const LocalBackend = struct {
             .gpu_mhz = gpu.mhz,
             .gpu_pressure = gpu.pressure,
             .loop_stop = std.mem.eql(u8, r.finish_reason, "stop") and if (r.finish_details) |d| std.mem.eql(u8, d, "repetition_loop") else false,
-            .compiled = @intCast(mlx.engine.latePipelines() - late),
+            .compiled = @intCast(tensor_route.latePipelines() - late),
         };
         sample.energy = meter.attribute(spent, sample);
         return sample;
