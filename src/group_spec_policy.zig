@@ -659,8 +659,11 @@ pub const GroupCost = struct {
                         self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * @min(eff_slope, self.row_ms);
                         cliff_slope = self.wide_row_ms;
                     } else if (res > 60.0 and eff_slope > self.wide_row_ms * 1.5) {
-                        // Regime shift far exceeding any hardware kernel cliff invalidates stale pair slopes.
+                        // Regime shift far exceeding any hardware kernel cliff invalidates stale pair slopes
+                        // and re-anchors `last_wide_extra` / `last_wide_excess` to the new regime.
                         self.wide_pair_samples = 0;
+                        self.last_wide_extra = extra_rows;
+                        self.last_wide_excess = excess;
                         self.wide_slope_samples +|= 1;
                         const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                         self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
@@ -951,9 +954,9 @@ pub const GroupSchedState = struct {
         any_forced: bool,
         epoch_moved: bool,
     ) void {
-        if (epoch_moved or n == 0 or n > max_rows) return;
         const was_probe = self.plain_gain_probed;
         self.plain_gain_probed = false;
+        if (epoch_moved or n == 0 or n > max_rows) return;
         const prev_row_ms = self.cost.row_ms;
         const plain_ready = !self.cost.policy.require_measured_plain or self.cost.plain_ms[n] > 0;
         self.cost.observeVerify(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms);
@@ -2338,4 +2341,70 @@ test "group spec policy: plain_gain shields transient spikes and trials while ge
     }
     try t.expect(saw_plain);
     try t.expect(saw_trial);
+}
+
+test "group spec policy: observeVerify clears plain_gain_probed on epoch_moved early return" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0, .cliff_rows = 16 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+    };
+    var gs: GroupSchedState = .{};
+    gs.ensure(policy, false);
+    gs.cost.observePlain(4, 60.0);
+    gs.gates[4].serial_ms = 15.0;
+    gs.plain_gain_streak = GroupSchedState.plain_gain_probe_interval - 1;
+
+    const maxs4: [4]usize = @splat(4);
+    const p80 = [_]f32{ 0.80, 0.70, 0.60 };
+    const probs80: [4][]const f32 = @splat(&p80);
+    var out4: [4]usize = @splat(1);
+    try t.expect(gs.maybeProbePlainGain(4, 16, &maxs4, &probs80, &out4));
+    try t.expect(gs.plain_gain_probed);
+
+    // An epoch_moved verify tick skips cost/gate updates, but MUST still consume plain_gain_probed
+    // so a later unrelated normal verify tick cannot run with was_probe == true and latch probe_lost.
+    gs.observeVerify(4, 7, 5.0, 90.0, 1.0, 5, false, true);
+    try t.expect(!gs.plain_gain_probed);
+
+    gs.plain_gain_streak = 3;
+    gs.observeVerify(4, 7, 5.0, 110.0, 1.0, 4, false, false);
+    try t.expectEqual(@as(u32, 0), gs.plain_gain_streak);
+    try t.expect(!gs.plain_gain_probe_lost);
+}
+
+test "group spec policy: GroupCost regime shift re-anchors last_wide_extra and last_wide_excess" {
+    const t = std.testing;
+    const policy: CostPolicy = .{
+        .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0, .cliff_rows = 16 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+    var cost = GroupCost.forLoad(policy, false);
+    cost.observePlain(4, 60.0);
+
+    // Establish an initial wide anchor at extra_rows = 16 (total_rows = 20) in a 5 ms/row regime (excess = 80 ms).
+    cost.observeVerify(4, 20, 140.0, 1.0, 5.0);
+    // Add a pair sample at extra_rows = 20 (total_rows = 24, excess = 100 ms) so wide_pair_samples = 1.
+    cost.observeVerify(4, 24, 160.0, 1.0, 5.0);
+    try t.expectEqual(@as(u32, 1), cost.wide_pair_samples);
+    try t.expectEqual(@as(usize, 20), cost.last_wide_extra);
+
+    // Regime shift to 15 ms/row observed at extra_rows = 21 (|21 - 20| = 1 < 4, excess = 315 ms -> res > 60).
+    cost.observeVerify(4, 25, 375.0, 1.0, 5.0);
+    try t.expectEqual(@as(u32, 0), cost.wide_pair_samples);
+    try t.expectEqual(@as(usize, 21), cost.last_wide_extra);
+    try t.expectApproxEqAbs(@as(f64, 315.0), cost.last_wide_excess, 1e-6);
+
+    // Subsequent wide tick at extra_rows = 25 (|25 - 21| = 4 >= 4, excess = 375 ms in same 15 ms/row regime):
+    // must measure pair_slope = (375 - 315) / 4 = 15.0 ms/row, NOT (375 - 100) / 5 = 55.0 ms/row.
+    const before_wide = cost.wide_row_ms;
+    cost.observeVerify(4, 29, 435.0, 1.0, 5.0);
+    try t.expect(cost.wide_row_ms > before_wide);
+    try t.expect(cost.wide_row_ms < 16.0);
 }

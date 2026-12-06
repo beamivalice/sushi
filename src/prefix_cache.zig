@@ -257,8 +257,10 @@ pub const HotPrefixCache = struct {
     session_floor: u32 = 1,
     /// The live-cache state of the most recent commit, flushed instead of the (possibly trimmed) RAM entry.
     pending_disk: ?PendingDiskFlush = null,
-    /// SSD entry id created or updated by the latest `disk_only` commit flush (when `entries` is empty).
+    /// SSD entry id created or updated by the latest `disk_only` / RAM-declined commit flush.
     disk_only_written_id: ?u64 = null,
+    /// Monotonic `counter` sequence of the commit that produced `disk_only_written_id`.
+    disk_only_written_seq: u64 = 0,
     /// Lazy / on-eviction SSD persistence for RAM-backed entries (`ram_enabled and !ssd_first`).
     /// Armed at model load (`attachPrefixCache`) unless `SUSHI_PREFIX_DISK_WRITE_THROUGH=1`.
     lazy_disk_persist: bool = false,
@@ -407,6 +409,7 @@ pub const HotPrefixCache = struct {
         if (self.disk) |*d| d.invalidateAll();
         self.disk_dirty = false;
         self.disk_only_written_id = null;
+        self.disk_only_written_seq = 0;
         if (self.pending_disk) |*p| {
             p.deinit(self.allocator);
             self.pending_disk = null;
@@ -468,6 +471,7 @@ pub const HotPrefixCache = struct {
         d.invalidateAll();
         self.disk_dirty = false;
         self.disk_only_written_id = null;
+        self.disk_only_written_seq = 0;
         if (self.pending_disk) |*p| p.deinit(self.allocator);
         self.pending_disk = null;
         for (self.deferred_evicts.items) |*e| {
@@ -504,11 +508,23 @@ pub const HotPrefixCache = struct {
         var invalidate_disk_id: ?u64 = null;
         var dropped_ram_id: u64 = 0;
         var dropped_ram_gen: u64 = 0;
-        var had_entries = false;
-        if (self.entries.items.len > 0) {
-            had_entries = true;
-            const newest_idx = prefix_policy.newestIndex(Entry, self.entries.items, .last).?;
-            var evicted = self.entries.swapRemove(newest_idx);
+        const newest_idx_opt = if (self.entries.items.len > 0)
+            prefix_policy.newestIndex(Entry, self.entries.items, .last)
+        else
+            null;
+        const newest_ram_used: u64 = if (newest_idx_opt) |idx| self.entries.items[idx].last_used else 0;
+        // A disk-only or RAM-declined commit (`pending_disk.ram_entry_id == 0` or `disk_only_written_id != null`)
+        // may coexist with older healthy RAM entries; only treat it as the latest commit when it was captured
+        // strictly after the newest RAM entry (or when no RAM entries exist).
+        const pending_is_latest_disk_only = if (self.pending_disk) |p|
+            p.ram_entry_id == 0 and (newest_idx_opt == null or p.commit_seq > newest_ram_used)
+        else
+            false;
+        const flushed_is_latest_disk_only = self.disk_only_written_id != null and
+            (newest_idx_opt == null or self.disk_only_written_seq > newest_ram_used);
+        const latest_disk_only = pending_is_latest_disk_only or flushed_is_latest_disk_only;
+        if (!latest_disk_only and newest_idx_opt != null) {
+            var evicted = self.entries.swapRemove(newest_idx_opt.?);
             dropped_ram_id = evicted.id;
             dropped_ram_gen = evicted.snapshot_gen;
             invalidate_disk_id = evicted.disk_written_id;
@@ -516,8 +532,14 @@ pub const HotPrefixCache = struct {
             freeEntryOwnedState(self.allocator, &evicted);
             log.info("  [hot-cache] invalidated latest entry: {s}\n", .{reason});
         } else {
-            invalidate_disk_id = self.disk_only_written_id;
-            self.disk_only_written_id = null;
+            if (flushed_is_latest_disk_only) {
+                invalidate_disk_id = self.disk_only_written_id;
+                self.disk_only_written_id = null;
+                self.disk_only_written_seq = 0;
+            }
+            if (latest_disk_only) {
+                log.info("  [hot-cache] invalidated latest disk-only entry: {s}\n", .{reason});
+            }
         }
         if (invalidate_disk_id) |target_id| {
             if (self.disk) |*d| {
@@ -527,7 +549,9 @@ pub const HotPrefixCache = struct {
             }
         }
         if (self.pending_disk) |*p| {
-            if (!had_entries or (p.ram_entry_id == dropped_ram_id and p.ram_snapshot_gen == dropped_ram_gen)) {
+            if (pending_is_latest_disk_only or
+                (dropped_ram_id != 0 and p.ram_entry_id == dropped_ram_id and p.ram_snapshot_gen == dropped_ram_gen))
+            {
                 p.deinit(self.allocator);
                 self.pending_disk = null;
                 self.disk_dirty = false;

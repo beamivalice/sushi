@@ -77,6 +77,9 @@ fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfi
 fn loadOptions(opts: kld.Options, floor: u64) kld.Options {
     var load = opts;
     load.ssd_budget_bytes = floor;
+    load.engram_memory_budget_tenths = opts.memory_budget_tenths;
+    load.memory_budget_tenths = 0;
+    load.memory_budget_bytes = 0;
     return load;
 }
 
@@ -489,5 +492,13 @@ test "hy4 layer-major capture honors model-settings.json and preserves --memory-
     try testing.expectEqual(@as(u32, 320), cfg_try.expert_memory_budget_tenths);
     try testing.expectEqual(floor_runtime_cli, floor_cli);
     try testing.expectEqual(@as(u32, 640), asked_cli.tenths);
-    try testing.expectEqual(cli_opts.memory_budget_tenths, forwarded_load.memory_budget_tenths);
+    try testing.expectEqual(@as(u32, 0), forwarded_load.memory_budget_tenths);
+    try testing.expectEqual(@as(u64, 0), forwarded_load.memory_budget_bytes);
+    try testing.expectEqual(floor_cli, forwarded_load.ssd_budget_bytes);
+    try testing.expectEqual(cli_opts.memory_budget_tenths, forwarded_load.engram_memory_budget_tenths);
+    // The load must see the two-slot floor, not the 640-tenths total-memory budget the CLI flag names.
+    const resolved = try streaming_budget.resolveBudgetChecked(&cfg_cli, forwarded_load.memory_budget_tenths, forwarded_load.ssd_budget_bytes, null, null);
+    try testing.expectEqual(floor_cli, resolved.budget.bytes);
+    try testing.expectEqual(streaming_budget.BudgetMode.weights_only, resolved.budget.mode);
+    try testing.expectEqual(cli_opts.memory_budget_tenths, cfg_cli.expert_memory_budget_tenths);
 }

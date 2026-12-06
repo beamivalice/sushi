@@ -1067,6 +1067,7 @@ fn validateHooks(comptime HotPrefixCache: type) void {
         "session_floor",
         "pending_disk",
         "disk_only_written_id",
+        "disk_only_written_seq",
         "lazy_disk_persist",
         "lazy_deferred_commits",
         "lazy_eviction_spills",
@@ -1214,6 +1215,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             if (!self.ram_enabled or (tier_rows.disk != null and new_rows == null)) {
                 self.disk_only_written_id = null;
+                self.disk_only_written_seq = 0;
                 if (ssm_cps) |cps| {
                     for (cps) |*cp| cp.deinit(self.allocator);
                     self.allocator.free(cps);
@@ -1284,6 +1286,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     const tl = tl_opt orelse break :trim_blk;
                     if (replace_idx) |idx| {
                         if (self.entries.items[idx].checkout == null and self.entries.items[idx].tokens.len >= tl) {
+                            self.disk_only_written_id = null;
+                            self.disk_only_written_seq = 0;
                             if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
                             var discarded = new_snap;
                             discarded.deinit();
@@ -1380,6 +1384,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 }
                 if (!trimmed_ok) {
                     self.disk_only_written_id = null;
+                    self.disk_only_written_seq = 0;
                     if (!oversized_pending) spillDeclinedToDisk(self, &new_snap, tokens, diskTextLen(tokens.len, eff_vision_key, eff_media_start), has_tools, MediaStamp.of(eff_vision_key, eff_media_start), eff_cps, new_rings, if (new_rows) |*rows| rows else null);
                     var discarded_snap = new_snap;
                     discarded_snap.deinit();
@@ -1591,11 +1596,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 e.mtp_bytes = new_mtp_bytes;
                 endCheckout(e);
                 const replaced_used = types.bumpCounter(&self.counter);
+                const replaced_id = e.id;
+                const replaced_gen = e.snapshot_gen;
                 e.last_used = replaced_used;
-                if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
-                    p.ram_entry_id = e.id;
-                    p.ram_snapshot_gen = e.snapshot_gen;
-                };
+                self.disk_only_written_id = null;
+                self.disk_only_written_seq = 0;
                 self.current_kv_bytes += e.kv_bytes;
                 if (self.max_kv_bytes > 0) {
                     while (self.current_kv_bytes > self.max_kv_bytes and self.entries.items.len > 1) {
@@ -1606,6 +1611,12 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                         if (!evict.evictOneLruProgress(self, "byte budget", null)) break;
                     }
                 }
+                if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
+                    if (findEntryBySnapshot(self.entries.items, replaced_id, replaced_gen) != null) {
+                        p.ram_entry_id = replaced_id;
+                        p.ram_snapshot_gen = replaced_gen;
+                    }
+                };
                 if (self.disk != null and !lazy_disk) {
                     self.disk_dirty = true;
                 } else if (entry_dirty) {
@@ -1628,10 +1639,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const incoming_dirty = lazy_disk and !oversized_pending and !ssd_already_covers and diskTextLen(eff_tokens.len, eff_vision_key, eff_media_start) >= kv_disk_cache.MIN_PERSIST_TOKENS;
             const incoming_id = types.bumpCounter(&self.counter);
             const incoming_gen = types.bumpCounter(&self.counter);
-            if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
-                p.ram_entry_id = incoming_id;
-                p.ram_snapshot_gen = incoming_gen;
-            };
+            self.disk_only_written_id = null;
+            self.disk_only_written_seq = 0;
             const incoming: Entry = .{
                 .tokens = tokens_owned,
                 .has_tools = has_tools,
@@ -1660,6 +1669,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             new_rings = null;
             new_rows = null;
             if (!try evict.retainNewEntry(self, incoming)) return .declined;
+            if (record_taken or oversized_pending) if (self.pending_disk) |*p| {
+                p.ram_entry_id = incoming_id;
+                p.ram_snapshot_gen = incoming_gen;
+            };
             if (self.max_kv_bytes > 0) evict.shedCheckpointsToFit(self);
             if (self.disk != null and !lazy_disk) {
                 self.disk_dirty = true;
@@ -1695,6 +1708,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const saved_cap = d.max_flush_bytes;
             d.max_flush_bytes = @max(saved_cap, kv_disk_cache.DECLINE_SPILL_FLUSH_FLOOR);
             defer d.max_flush_bytes = saved_cap;
+            d.last_store_id = null;
             const outcome = (if (rows) |r| r.persist(d, tokens, has_tools, media, cps, null, false, types.arraysStream(self.arrays_on)) else d.appendCommitWith(.{
                 .kv_entries = snap.entries,
                 .step = snap.step,
@@ -1709,6 +1723,10 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 log.warn("  [disk-cache] declined-candidate spill failed: {s}\n", .{@errorName(err)});
                 return;
             };
+            if (d.last_store_id) |disk_id| {
+                self.disk_only_written_id = disk_id;
+                self.disk_only_written_seq = types.bumpCounter(&self.counter);
+            }
             const note: []const u8 = switch (outcome) {
                 .persisted => "complete",
                 .partial => "byte-capped, continues on later commits",
@@ -1752,6 +1770,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 self.pending_disk = null;
             }
             self.disk_only_written_id = null;
+            self.disk_only_written_seq = 0;
             self.pending_disk = buildPendingDiskRecord(
                 self.allocator,
                 self.arrays_on,
@@ -1771,6 +1790,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 ring_cps,
                 rows,
             );
+            if (self.pending_disk) |*p| p.commit_seq = types.bumpCounter(&self.counter);
         }
 
         pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
@@ -1853,7 +1873,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var pending = self.pending_disk orelse return;
             const ram_entry_id = pending.ram_entry_id;
             const ram_snapshot_gen = pending.ram_snapshot_gen;
+            const commit_seq = pending.commit_seq;
             self.pending_disk = null;
+            // Clear any prior entry's `last_store_id` before attempting persistence so a pre-commit
+            // error (e.g. OOM in `rows.persist` before `appendCommitWith`) never stamps a stale disk ID.
+            d.last_store_id = null;
             if (!flushPendingRecordImpl(self.allocator, &pending, d, s)) {
                 self.pending_disk = pending;
                 self.disk_dirty = true;
@@ -1863,6 +1887,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     e.disk_written_id = disk_id;
                 } else if (ram_entry_id == 0) {
                     self.disk_only_written_id = disk_id;
+                    self.disk_only_written_seq = commit_seq;
                 }
             }
         }
