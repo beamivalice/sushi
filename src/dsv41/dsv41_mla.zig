@@ -799,7 +799,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
     else if (cache_unpacked and sh.usrc[si] == src and sh.uclen[si] == clen and sh.urows[si].ctx != null)
         .{ .topk = sh.uids[si], .comp_rows = sh.urows[si] }
     else blk: {
-        const p = try packedPicks(sc, comp, sh.topk[si], false);
+        const p = try packedPicksWithNc(sc, comp, sh.topk[si], clen, false);
         if (cache_unpacked) {
             sh.clearUnpacked(si);
             if (ctx.activePassFixed()) |pf| if (si == 0 and sh.slot < store_mod.max_joined_slots and pf.urows[sh.slot] != null and pf.uids[sh.slot] != null) {
@@ -823,9 +823,23 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
 /// The picks `topk` of the packed store `comp`: handed over as they are when `raw`, else unpacked, and then the ids
 /// index the unpacked rows in order.
 pub fn packedPicks(sc: *Scope, comp: *const Rows, topk: A, raw: bool) !Picks {
+    return packedPicksWithNc(sc, comp, topk, comp.used, raw);
+}
+
+fn packedPicksWithNc(sc: *Scope, comp: *const Rows, topk: A, nc: usize, raw: bool) !Picks {
     if (raw) return .{ .topk = topk, .store = comp };
     const pk = comp.pack.?;
-    const u = try qat_mod.unpackPicks(sc, comp.buf.array, comp.sbuf.array, try sc.astype(topk, .int32), pk.mode, pk.group, comp.dtype);
+    const topk_i32 = try sc.astype(topk, .int32);
+    if (mlx.engine.isStream(sc.s)) {
+        const L = dim(topk_i32, 0);
+        const K = dim(topk_i32, 1);
+        const w = dim(comp.buf.array, 1) * 2;
+        if (mla_joined.unpackPicksDedupFits(L, K, nc, w, pk.group, comp.dtype)) {
+            const u = try mla_joined.unpackPicksDedup(sc, comp.buf.array, comp.sbuf.array, topk_i32, nc, pk.mode, pk.group, comp.dtype);
+            return .{ .topk = u.ids, .comp_rows = u.rows };
+        }
+    }
+    const u = try qat_mod.unpackPicks(sc, comp.buf.array, comp.sbuf.array, topk_i32, pk.mode, pk.group, comp.dtype);
     return .{ .topk = u.ids, .comp_rows = u.rows };
 }
 
