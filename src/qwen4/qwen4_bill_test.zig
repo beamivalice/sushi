@@ -3495,3 +3495,38 @@ test "issue #483: qwen4_bill loopExtraLayerCounts, ledgerTerms, and thoughtPoint
     // Must exceed GDN-only billing because extra-pass QSA K/V & history are now included.
     try t.expect(tp_stamped > base_cfg.ssmCheckpointBytes() + 2 * gdn_layer_bytes);
 }
+
+test "qwen4_bill: ledgerTerms bills dflash.window_bytes and dflashRerankCoarseBill covers BF16/affine without MTP" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const cooler_side = @import("../cooler_side.zig");
+    const pool_class = @import("../tensor/pool_class.zig");
+
+    var cfg = coolerFlashNext();
+    cfg.dflash.loaded = true;
+    cfg.dflash.window_bytes = 0;
+    const terms_no_win = qb.ledgerTerms(&cfg, 8, 4096).?;
+    const win_bytes: u64 = 5 * 2 * 128 * 4 * 2304; // ~11.8 MB DFlash2 KV window
+    cfg.dflash.window_bytes = win_bytes;
+    const terms_with_win = qb.ledgerTerms(&cfg, 8, 4096).?;
+    try t.expect(terms_with_win.fixed >= terms_no_win.fixed + win_bytes);
+    // Must cover per-layer pool-rounded K/V preallocations (10 buffers for 5 layers).
+    const per_buf_actual: u64 = 2 * 128 * 2 * 2304;
+    try t.expect(terms_with_win.fixed >= terms_no_win.fixed + 10 * pool_class.poolBytes(per_buf_actual));
+
+    // Cold-load DFlash2 rerank_coarse billing works even when MTP is off.
+    var bf16 = model_mod.ModelConfig{ .model_type = "qwen4_exp", .vocab_size = 248320, .hidden_size = 2560 };
+    bf16.dflash.loaded = false;
+    try t.expectEqual(@as(u64, 0), bills_policy.dflashRerankCoarseBill(&bf16));
+
+    bf16.dflash.loaded = true;
+    cooler_side.forTest(&bf16, false);
+    const raw4_gs128: u64 = @as(u64, 248320) * 2560 * 4 / 8 + 2 * (@as(u64, 248320) * (2560 / 128) * 2);
+    try t.expectEqual(raw4_gs128, bills_policy.dflashRerankCoarseBill(&bf16));
+
+    cooler_side.forTest(&bf16, true);
+    const pool4_gs128: u64 = pool_class.poolBytes(@as(u64, 248320) * 2560 * 4 / 8) +
+        2 * pool_class.poolBytes(@as(u64, 248320) * (2560 / 128) * 2);
+    try t.expectEqual(pool4_gs128, bills_policy.dflashRerankCoarseBill(&bf16));
+}

@@ -68,6 +68,8 @@ pub const State = struct {
     /// D97 static-bill arena plans (`qwen4_plan`): `recorded` between `planRecord` and `planBuild`; `plans` once live.
     recorded: ?*qwen4_plan.Plans = null,
     plans: ?*qwen4_plan.Plans = null,
+    /// Borrowed DFlash2 assistant bound onto this trunk (owned by registry entry / LoadTransaction).
+    dflash: ?*const @import("../dflash.zig").DflashModel = null,
     /// Cooler-native looped reasoning runtime (`qwen4_loop_rt`); null when loop is off (`T = 1` stock bypass).
     loop: ?*qwen4_loop_rt.LoopRuntime = null,
     /// Active layer's GPU LoRA bundle during a core pass >= 1 or coda visit (scoped per visit; null when off).

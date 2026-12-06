@@ -13,6 +13,8 @@ const kv_quant = @import("../kv_quant.zig");
 const expert_stream = @import("../expert_stream.zig");
 const log = @import("../log.zig");
 const mtp_mod = @import("../mtp.zig");
+const dflash_mod = @import("../dflash.zig");
+const dflash_select = @import("../dflash_select.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const sampler = @import("../sampler.zig");
 const spec_types = @import("../spec_types.zig");
@@ -310,6 +312,8 @@ const ProbeKind = enum {
     verify_rows,
     mtp_batch,
     glue_ops,
+    dflash_draft,
+    dflash_commit,
     wide,
 };
 
@@ -380,6 +384,13 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
     defer if (vision_emb.ctx != null) {
         _ = mlx.mlx_array_free(vision_emb);
     };
+    var dflash_ctx: ?dflash_mod.DflashCtx = null;
+    defer if (dflash_ctx) |*dc| dc.deinit();
+    var dflash_caps: []Arr = &.{};
+    defer {
+        for (dflash_caps) |a| _ = mlx.mlx_array_free(a);
+        gpa.free(dflash_caps);
+    }
 
     {
         var rec = plan.Recorder.begin(gpa);
@@ -440,6 +451,31 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
             const v_arr = try mlx.newData(verify_toks.ptr, &[_]c_int{ 1, @intCast(probe.rows) }, .int32);
             defer _ = mlx.mlx_array_free(v_arr);
             _ = mlx.mlx_array_free(try qwen4_forward.forwardQwen4With(xfm, &slots[0].ctx, v_arr));
+        }
+        if (probe.kind == .dflash_draft or probe.kind == .dflash_commit) {
+            const dfl = xfm.arch_state.qwen4.dflash.?;
+            var dc = try dflash_mod.DflashCtx.init(gpa, dfl, 0);
+            errdefer dc.deinit();
+            if (!dfl.sliding_serving) dc.cache.bound(@max(probe.n + probe.rows, 128));
+            if (dfl.sliding_serving and probe.n > 0) {
+                dc.cache.step = probe.n;
+                for (dc.cache.entries) |*e| e.offset = probe.n;
+            }
+            dflash_ctx = dc;
+            if (probe.kind == .dflash_commit) {
+                const caps = try gpa.alloc(Arr, dfl.config.target_layer_ids.len);
+                var built: usize = 0;
+                errdefer {
+                    for (caps[0..built]) |a| _ = mlx.mlx_array_free(a);
+                    gpa.free(caps);
+                }
+                for (caps) |*a| {
+                    a.* = mlx.mlx_array_new();
+                    built += 1;
+                    try mlx.check(mlx.engine.freshArray(a, &[_]c_int{ 1, @intCast(probe.rows), @intCast(dfl.config.hidden_size) }, .bfloat16));
+                }
+                dflash_caps = caps;
+            }
         }
     }
 
@@ -663,6 +699,41 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                 defer s_argm.deinit();
                 if (s_argm.present()) try keepGlue(xfm, &s_argm.arr);
             },
+            .dflash_draft => {
+                const dfl = xfm.arch_state.qwen4.dflash.?;
+                const dc = &dflash_ctx.?;
+                const noise_embeds = try xfm.rawEmbedding(tok_ids_arr);
+                defer _ = mlx.mlx_array_free(noise_embeds);
+                const blk_hidden = try dflash_mod.forwardBlock(dfl, dc, noise_embeds, dc.absLen());
+                defer _ = mlx.mlx_array_free(blk_hidden);
+                const m_drafts: u32 = @intCast(probe.rows -| 1);
+                if (dfl.selector != null and dfl.config.selector_top_k > 0 and dfl.config.selector_top_k <= dflash_select.TOPK_MAX_K and m_drafts > 0) {
+                    var lazy_ids = try dflash_mod.selectPathLazy(dfl, xfm, blk_hidden, m_drafts, 0, s);
+                    defer _ = mlx.mlx_array_free(lazy_ids);
+                    try keepGlue(xfm, &lazy_ids);
+                }
+                // Also cover non-lazy / stochastic draftLogits + topKRows inside `glue_draft`.
+                if (m_drafts > 0) {
+                    const bsh = mlx.getShape(blk_hidden);
+                    var blk_draft = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(blk_draft);
+                    try mlx.check(mlx.mlx_slice(&blk_draft, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m_drafts)), bsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                    const dl = try dfl.draftLogits(xfm, blk_draft);
+                    defer _ = mlx.mlx_array_free(dl);
+                    if (dfl.selector != null) {
+                        const k_sel: usize = @min(@as(usize, dfl.config.selector_top_k), dflash_select.TOPK_MAX_K);
+                        if (try dflash_select.topKRows(dl, k_sel, s)) |tk_in| {
+                            var tk = tk_in;
+                            tk.deinit();
+                        }
+                    }
+                }
+            },
+            .dflash_commit => {
+                const dfl = xfm.arch_state.qwen4.dflash.?;
+                const dc = &dflash_ctx.?;
+                try dflash_mod.appendContext(dfl, dc, dflash_caps, dc.absLen());
+            },
         }
     }
     return rec.end() catch |e| {
@@ -780,7 +851,7 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
         try lp.warmPipelines(s, if (xfm.arch_state.qwen4.stream_f32) .float32 else .bfloat16);
     };
     try @import("../moe_router.zig").prepareSharedCache(s, cfg.router_scaling_factor);
-    if (xfm.arch_state.qwen4.mtp != null) {
+    if (xfm.arch_state.qwen4.mtp != null or cfg.dflash.loaded) {
         const seen_penalty = @import("../seen_penalty.zig");
         const vocab: c_int = @intCast(cfg.vocab_size);
         var blk_w = mlx.mlx_array_new();
@@ -1095,6 +1166,32 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             if (dflash_v_max > 2) {
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .rollback, .rows = dflash_v_max, .n = deep -| dflash_v_max, .accepted = @intCast(dflash_v_max - 2) });
                 probes += 1;
+            }
+        }
+        if (!p.has_mtp) {
+            const glue_drafts: usize = @max(dflash_v_max -| 1, 1);
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .glue_ops, .rows = glue_drafts, .n = deep });
+            probes += 1;
+        }
+        if (xfm.arch_state.qwen4.dflash) |dfl| {
+            const bs: usize = @max(dfl.config.block_size, 2);
+            if (dfl.sliding_serving and dfl.config.sliding_window >= 2) {
+                const full_n: usize = dfl.config.sliding_window - 1;
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .dflash_draft, .rows = bs, .n = full_n });
+                probes += 1;
+                if (dfl.config.sliding_window > bs) {
+                    const unmasked_n: usize = @max(@min(@as(usize, 1024), dfl.config.sliding_window - bs), 1);
+                    if (unmasked_n != full_n) {
+                        try measureProbe(xfm, p, &p.narrow, .{ .kind = .dflash_draft, .rows = bs, .n = unmasked_n });
+                        probes += 1;
+                    }
+                }
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .dflash_commit, .rows = bs, .n = full_n });
+                probes += 1;
+            } else {
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .dflash_draft, .rows = bs, .n = 0 });
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .dflash_commit, .rows = bs, .n = 0 });
+                probes += 2;
             }
         }
     }
@@ -1540,6 +1637,8 @@ pub const EnvelopeKeyInput = struct {
     pick_tolerance_on: bool = false,
     borrow_from: usize = std.math.maxInt(usize),
     dflash_loaded: bool = false,
+    dflash_block_size: u32 = 0,
+    dflash_sliding_window: u32 = 0,
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
@@ -1632,7 +1731,11 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         .borrow_from = in.borrow_from,
     });
     d.addInt("dflash loaded", @intFromBool(in.dflash_loaded));
-    if (in.dflash_loaded) d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
+    if (in.dflash_loaded) {
+        d.addInt("dflash verify max", @import("../sampler_draw.zig").max_rows);
+        d.addInt("dflash block size", in.dflash_block_size);
+        d.addInt("dflash sliding window", in.dflash_sliding_window);
+    }
     d.addInt("stream f32", @intFromBool(in.stream_f32));
     d.addInt("decode ladder", in.decode_async_ladder);
     d.addInt("qsa gather flags", in.qsa_gather_flags);
@@ -1738,6 +1841,8 @@ pub fn envelopeKeyFor(
         .pick_tolerance_on = es.pick_tolerance_on,
         .borrow_from = es.borrow_from,
         .dflash_loaded = cfg.dflash.loaded,
+        .dflash_block_size = if (xfm.arch_state.qwen4.dflash) |dfl| dfl.config.block_size else cfg.dflash.block_size,
+        .dflash_sliding_window = if (xfm.arch_state.qwen4.dflash) |dfl| dfl.config.sliding_window else 0,
         .stream_f32 = xfm.arch_state.qwen4.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
         .qsa_gather_flags = @as(u8, @intFromBool(@import("qwen4_qsa_attn.zig").qsaBatchedGatherOn(1))) |

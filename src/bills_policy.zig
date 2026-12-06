@@ -744,6 +744,22 @@ pub fn streamedRerankCoarseBill(split: model_weights.ResidentSplit, config: *con
     return rerankCoarseBill(split, config, true, mtp_mod.rerankCoarseBits());
 }
 
+/// Coarse 4-bit `lm_head` copy `DflashModel.bind` allocates on BF16/affine trunks for the zero-sync GPU
+/// selector, even when `mtp_on == false`. Conservatively billed whenever DFlash2 is loaded and
+/// `dflashRerankCoarseBitsFor(false)` is enabled so cold-load billing is always `>= actual`.
+pub fn dflashRerankCoarseBill(config: *const model_mod.ModelConfig) u64 {
+    if (!config.dflash.loaded) return 0;
+    const coarse_bits = @import("dflash.zig").dflashRerankCoarseBitsFor(false) orelse return 0;
+    const rows: u64 = config.vocab_size;
+    const hidden: u64 = config.hidden_size;
+    if (rows < mtp_mod.TOP32_MIN_ROWS or hidden < 64) return 0;
+    const gs: u64 = if (hidden % 128 == 0) 128 else 64;
+    if (hidden % gs != 0) return 0;
+    if (!cooler_side.onEngine(config))
+        return rows * hidden * coarse_bits / 8 + 2 * (rows * (hidden / gs) * 2);
+    return pool_class.poolBytes(rows * hidden * coarse_bits / 8) + 2 * pool_class.poolBytes(rows * (hidden / gs) * 2);
+}
+
 /// What a load's warmup allocates above its billed weights: the measured peak over the billed bytes at
 /// each architecture's worst setting, rounded up (engine-memory-admission.md#load-warmup).
 pub fn loadWarmupBytes(config: *const model_mod.ModelConfig, mtp_on: bool) u64 {

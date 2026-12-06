@@ -560,9 +560,14 @@ pub const DflashLinear = struct {
     }
 
     pub fn deinit(self: *DflashLinear) void {
-        _ = mlx.mlx_array_free(self.w);
-        _ = mlx.mlx_array_free(self.scales);
-        _ = mlx.mlx_array_free(self.biases);
+        if (self.w.ctx != null) _ = mlx.mlx_array_free(self.w);
+        if (self.scales.ctx != null) _ = mlx.mlx_array_free(self.scales);
+        if (self.biases.ctx != null) _ = mlx.mlx_array_free(self.biases);
+        self.w = .{ .ctx = null };
+        self.scales = .{ .ctx = null };
+        self.biases = .{ .ctx = null };
+        self.bits = 0;
+        self.group_size = 0;
     }
 
     pub fn apply(self: *const DflashLinear, x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -849,6 +854,20 @@ pub const DflashModel = struct {
         return applyLogitTransforms(out, self.config.output_multiplier, self.config.logit_softcap, self.s);
     }
 
+    fn appendZeroContext(self: *const DflashModel, ctx: *DflashCtx, caps: []mlx.mlx_array, n_app: u32, hidden: c_int, pos: u32) !void {
+        const s = self.s;
+        var caps_inited: usize = 0;
+        defer for (caps[0..caps_inited]) |c| {
+            _ = mlx.mlx_array_free(c);
+        };
+        for (caps) |*c| {
+            c.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(c, &[_]c_int{ 1, @intCast(n_app), hidden }, 3, .bfloat16, s));
+            caps_inited += 1;
+        }
+        try appendContextNoTrim(self, ctx, caps, pos);
+    }
+
     /// Pre-warm all DFlash2 Cooler Metal pipelines before `sealLedger` so
     /// serving rounds compile `0` late pipelines.
     pub fn warmCoolerPipelines(self: *const DflashModel, target: *const Trunk) !void {
@@ -868,24 +887,29 @@ pub const DflashModel = struct {
         const n_caps = self.config.target_layer_ids.len;
         const caps = try self.allocator.alloc(mlx.mlx_array, n_caps);
         defer self.allocator.free(caps);
-        // Warm `appendContext` across 1 row (qmv), 2..bs (wide-GEMV `matmulAny`), and 1024 rows
-        // (prefill qmm + 2-pass SDPA `kv_len >= 1024`) so every specialization is cached before `core.seal()`.
-        const ctx_lens = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 1024 };
+        // Warm `appendContext` across 1 row (qmv), 2..min(bs, 8) (wide-GEMV `matmulAny`), and a wide
+        // chunk (up to 1024 rows, guarded against smaller sliding windows) so prefill qmm + 2-pass SDPA
+        // specializations are cached before `core.seal()`.
+        const has_sliding = self.sliding_serving and self.config.sliding_window >= 2;
+        const keep_win: usize = if (has_sliding) @as(usize, self.config.sliding_window) - 1 else 0;
         var pos: u32 = 0;
-        for (ctx_lens) |n_app| {
-            if (n_app > bs and n_app != 1024) continue;
-            if (!self.sliding_serving and n_app == 1024) continue;
-            var caps_inited: usize = 0;
-            defer for (caps[0..caps_inited]) |c| {
-                _ = mlx.mlx_array_free(c);
-            };
-            for (caps) |*c| {
-                c.* = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_zeros(c, &[_]c_int{ 1, @intCast(n_app), hidden }, 3, .bfloat16, s));
-                caps_inited += 1;
+        var small: u32 = 1;
+        while (small <= @min(bs, 8)) : (small += 1) {
+            if (has_sliding and ctx.cache.step + small > keep_win) {
+                ctx.cache.resetOffsetsInPlace();
+                ctx.base_pos = pos;
+                if (small > keep_win) break;
             }
-            try appendContextNoTrim(self, &ctx, caps, pos);
-            pos += n_app;
+            try self.appendZeroContext(&ctx, caps, small, hidden, pos);
+            pos += small;
+        }
+        if (has_sliding) {
+            const max_unmasked: usize = @as(usize, self.config.sliding_window) -| bs;
+            const wide_n: u32 = @intCast(@min(@as(usize, 1024), max_unmasked -| ctx.cache.step));
+            if (wide_n > 0) {
+                try self.appendZeroContext(&ctx, caps, wide_n, hidden, pos);
+                pos += wide_n;
+            }
         }
 
         // Warm widths 2..bs so every `M` specialization of `dflash_conv`, `dflash_qmv`,
@@ -895,7 +919,7 @@ pub const DflashModel = struct {
             var noise = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(noise);
             try mlx.check(mlx.mlx_zeros(&noise, &[_]c_int{ 1, @intCast(rows), hidden }, 3, .bfloat16, s));
-            const h_blk = try forwardBlock(self, &ctx, noise, pos);
+            const h_blk = try forwardBlock(self, &ctx, noise, ctx.absLen());
             defer _ = mlx.mlx_array_free(h_blk);
             if (self.selector != null and self.config.selector_top_k > 0 and self.config.selector_top_k <= dflash_select.TOPK_MAX_K) {
                 const ids = try selectPathLazy(self, target, h_blk, rows - 1, 0, s);
@@ -905,17 +929,25 @@ pub const DflashModel = struct {
                 try mlx.check(mlx.mlx_array_eval(h_blk));
             }
         }
-        // Warm masked sliding-window attention (`buildBlockMask` + `maskedSdpa`) for prompts >= sliding_window.
-        if (self.sliding_serving and self.config.sliding_window >= 2) {
+        // Warm masked sliding-window attention (`buildBlockMask` + `maskedSdpaCooler`) at a real
+        // full-window `kv_len` (`sliding_window - 1 + q_len`) with valid `anchor_pos == ctx.absLen()`.
+        if (has_sliding) {
+            if (ctx.cache.step < keep_win) {
+                const need: u32 = @intCast(keep_win - ctx.cache.step);
+                try self.appendZeroContext(&ctx, caps, need, hidden, pos);
+                pos += need;
+            }
             var noise = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(noise);
             try mlx.check(mlx.mlx_zeros(&noise, &[_]c_int{ 1, @intCast(@min(bs, 4)), hidden }, 3, .bfloat16, s));
-            const h_masked = try forwardBlock(self, &ctx, noise, pos + self.config.sliding_window);
+            const h_masked = try forwardBlock(self, &ctx, noise, ctx.absLen());
             defer _ = mlx.mlx_array_free(h_masked);
             try mlx.check(mlx.mlx_array_eval(h_masked));
         }
         // Warm in-place sliding-window compaction and stochastic `selectorQRow` (`put_along_axis` i32→f32).
-        if (self.sliding_serving) _ = try ctx.cache.compactTailInPlace(16, s);
+        if (self.sliding_serving and ctx.cache.step > 1) {
+            _ = try ctx.cache.compactTailInPlace(@min(ctx.cache.step - 1, 16), s);
+        }
         if (self.selector != null) {
             const vocab: c_int = @intCast(target.config.vocab_size);
             var zeros = mlx.mlx_array_new();
@@ -1190,26 +1222,40 @@ pub fn loadDflashQuantGroup(
         };
         layers_inited += 1;
         if (try DflashLinear.concatRows(&.{ &layers[li].q, &layers[li].k, &layers[li].v }, s)) |fused_qkv| {
+            var qkv = fused_qkv;
+            errdefer qkv.deinit();
             const q_rows = mlx.getShape(layers[li].q.w)[0];
             const k_rows = mlx.getShape(layers[li].k.w)[0];
             const v_rows = mlx.getShape(layers[li].v.w)[0];
-            layers[li].qkv = fused_qkv;
+            var q_view = try qkv.sliceRows(0, q_rows, s);
+            errdefer q_view.deinit();
+            var k_view = try qkv.sliceRows(q_rows, q_rows + k_rows, s);
+            errdefer k_view.deinit();
+            var v_view = try qkv.sliceRows(q_rows + k_rows, q_rows + k_rows + v_rows, s);
+            errdefer v_view.deinit();
+            const kv_view = try qkv.sliceRows(q_rows, q_rows + k_rows + v_rows, s);
             layers[li].q.deinit();
             layers[li].k.deinit();
             layers[li].v.deinit();
-            layers[li].q = try layers[li].qkv.?.sliceRows(0, q_rows, s);
-            layers[li].k = try layers[li].qkv.?.sliceRows(q_rows, q_rows + k_rows, s);
-            layers[li].v = try layers[li].qkv.?.sliceRows(q_rows + k_rows, q_rows + k_rows + v_rows, s);
-            layers[li].kv = try layers[li].qkv.?.sliceRows(q_rows, q_rows + k_rows + v_rows, s);
+            layers[li].qkv = qkv;
+            layers[li].q = q_view;
+            layers[li].k = k_view;
+            layers[li].v = v_view;
+            layers[li].kv = kv_view;
         }
         if (try DflashLinear.concatRows(&.{ &layers[li].gate, &layers[li].up }, s)) |fused_gu| {
+            var gu = fused_gu;
+            errdefer gu.deinit();
             const g_rows = mlx.getShape(layers[li].gate.w)[0];
             const u_rows = mlx.getShape(layers[li].up.w)[0];
-            layers[li].gate_up = fused_gu;
+            var g_view = try gu.sliceRows(0, g_rows, s);
+            errdefer g_view.deinit();
+            const u_view = try gu.sliceRows(g_rows, g_rows + u_rows, s);
             layers[li].gate.deinit();
             layers[li].up.deinit();
-            layers[li].gate = try layers[li].gate_up.?.sliceRows(0, g_rows, s);
-            layers[li].up = try layers[li].gate_up.?.sliceRows(g_rows, g_rows + u_rows, s);
+            layers[li].gate_up = gu;
+            layers[li].gate = g_view;
+            layers[li].up = u_view;
         }
         if (cfg.conv_kernel_size > 0) {
             layers[li].attention_conv = try loadDynConvWithGroup(&weights, li, "attention_conv", hidden, bits, preferred_group, s);
@@ -2182,23 +2228,43 @@ pub fn selectPathLazy(
     defer _ = mlx.mlx_array_free(aid_arr);
 
     // Path A: affine trunk lm_head with coarse 4-bit shortlist → 1-launch exact rescore + select.
+    // All T-bound inputs (`x`, `hp`, `lm_s`, `lm_b`, `pred_cb`, `succ_cb`) must share one supported
+    // float dtype; mismatched affine packs (e.g. float16 scales beside bfloat16 drafter) fall through to Path B.
+    const x_dt = mlx.mlx_array_dtype(hidden_rows);
     if (model.rerank_coarse) |*rc| {
         const neutral_scale = model.config.output_multiplier == 1.0 and model.config.logit_softcap <= 0;
         const affine_trunk = target.head.s.ctx != null and target.head.b.ctx != null and
             mlx.getShape(target.head.w).len == 2 and mlx.mlx_array_dtype(target.head.w) == .uint32;
-        if (neutral_scale and affine_trunk) {
+        const rerank_dtypes_ok = (x_dt == .bfloat16 or x_dt == .float16 or x_dt == .float32) and
+            mlx.mlx_array_dtype(hp) == x_dt and
+            affine_trunk and
+            mlx.mlx_array_dtype(target.head.s) == x_dt and
+            mlx.mlx_array_dtype(target.head.b) == x_dt and
+            mlx.mlx_array_dtype(sel.pred_codebook) == x_dt and
+            mlx.mlx_array_dtype(sel.succ_codebook) == x_dt;
+        if (neutral_scale and rerank_dtypes_ok) {
             if (trunk.affineParamsFromGeometry(target.head.w, target.head.s, @intCast(hidden))) |qp| {
                 if (qp.bits > rc.bits) {
                     var coarse_logits = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(coarse_logits);
-                    const fused_coarse = if (rc.bits == 4) try @import("dflash_qmv.zig").matmulAny(s, hidden_rows, rc.q.w, rc.q.s, rc.q.b, rc.group_size) else null;
+                    const rc_dt = mlx.mlx_array_dtype(rc.q.s);
+                    var x_rc_cast: mlx.mlx_array = .{ .ctx = null };
+                    defer if (x_rc_cast.ctx != null) {
+                        _ = mlx.mlx_array_free(x_rc_cast);
+                    };
+                    const x_rc = if (x_dt == rc_dt) hidden_rows else blk_c: {
+                        x_rc_cast = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_astype(&x_rc_cast, hidden_rows, rc_dt, s));
+                        break :blk_c x_rc_cast;
+                    };
+                    const fused_coarse = if (rc.bits == 4) try @import("dflash_qmv.zig").matmulAny(s, x_rc, rc.q.w, rc.q.s, rc.q.b, rc.group_size) else null;
                     if (fused_coarse) |fused| {
                         _ = mlx.mlx_array_free(coarse_logits);
                         coarse_logits = fused;
                     } else {
                         try mlx.check(mlx.mlx_quantized_matmul(
                             &coarse_logits,
-                            hidden_rows,
+                            x_rc,
                             rc.q.w,
                             rc.q.s,
                             rc.q.b,
@@ -2241,14 +2307,24 @@ pub fn selectPathLazy(
     var logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(logits);
     if (model.rerank_coarse) |*rc| {
-        const fused_coarse = if (rc.bits == 4) try @import("dflash_qmv.zig").matmulAny(s, hidden_rows, rc.q.w, rc.q.s, rc.q.b, rc.group_size) else null;
+        const rc_dt = mlx.mlx_array_dtype(rc.q.s);
+        var x_rc_cast: mlx.mlx_array = .{ .ctx = null };
+        defer if (x_rc_cast.ctx != null) {
+            _ = mlx.mlx_array_free(x_rc_cast);
+        };
+        const x_rc = if (x_dt == rc_dt) hidden_rows else blk_c: {
+            x_rc_cast = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&x_rc_cast, hidden_rows, rc_dt, s));
+            break :blk_c x_rc_cast;
+        };
+        const fused_coarse = if (rc.bits == 4) try @import("dflash_qmv.zig").matmulAny(s, x_rc, rc.q.w, rc.q.s, rc.q.b, rc.group_size) else null;
         if (fused_coarse) |fused| {
             _ = mlx.mlx_array_free(logits);
             logits = fused;
         } else {
             try mlx.check(mlx.mlx_quantized_matmul(
                 &logits,
-                hidden_rows,
+                x_rc,
                 rc.q.w,
                 rc.q.s,
                 rc.q.b,
@@ -2313,7 +2389,7 @@ pub fn appendContext(
     captures: []const mlx.mlx_array,
     first_pos: usize,
 ) !void {
-    if (model.sliding_serving and captures.len > 0) {
+    if (model.sliding_serving and mlx.engine.isStream(model.s) and model.config.sliding_window >= 2 and captures.len > 0) {
         const keep = @as(usize, model.config.sliding_window) - 1;
         const cap: usize = @intCast(contextRows(&model.config));
         const n_app: usize = @intCast(mlx.getShape(captures[0])[1]);
@@ -4340,4 +4416,38 @@ fn adoptCopy(a: mlx.mlx_array) !mlx_pages.InPlace {
     errdefer _ = mlx.mlx_array_free(h);
     try mlx.check(mlx.mlx_array_set(&h, a));
     return mlx_pages.InPlace.adopt(h, .paged);
+}
+
+test "dflash: DflashLinear.deinit zeroes handles and KVCache.compactTailInPlace guards quantized and shared views" {
+    var lin = DflashLinear{
+        .w = .{ .ctx = null },
+        .scales = .{ .ctx = null },
+        .biases = .{ .ctx = null },
+        .bits = 4,
+        .group_size = 128,
+    };
+    lin.deinit();
+    try testing.expect(lin.w.ctx == null and lin.scales.ctx == null and lin.biases.ctx == null);
+    try testing.expectEqual(@as(u32, 0), lin.bits);
+    try testing.expectEqual(@as(u32, 0), lin.group_size);
+    // Idempotent second deinit.
+    lin.deinit();
+
+    const kv_quant = @import("kv_quant.zig");
+    var qcache = try KVCache.initWithConfig(testing.allocator, 1, kv_quant.KVQuantConfig.affine(8));
+    defer qcache.deinit();
+    qcache.step = 32;
+    try testing.expectError(error.UnsupportedInPlaceCompact, qcache.compactTailInPlace(16, .{ .ctx = null }));
+    try testing.expectEqual(@as(usize, 32), qcache.step);
+
+    var dcache = try KVCache.init(testing.allocator, 1);
+    defer dcache.deinit();
+    dcache.step = 32;
+    dcache.entries[0].initialized = true;
+    dcache.entries[0].shared_view = true;
+    dcache.entries[0].offset = 32;
+    try testing.expectError(error.SharedViewInPlaceCompact, dcache.compactTailInPlace(16, .{ .ctx = null }));
+    try testing.expectEqual(@as(usize, 32), dcache.step);
+    try testing.expectEqual(@as(usize, 32), dcache.entries[0].offset);
+    dcache.entries[0].initialized = false;
 }

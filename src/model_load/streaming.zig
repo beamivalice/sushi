@@ -441,7 +441,10 @@ pub fn streamedAssistantBytes(io: std.Io, allocator: std.mem.Allocator, config: 
     if (!arch_config.fact(config, "dflash_by_flag")) return 0;
     const found = LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
     defer found.deinit(allocator);
-    return sushiAssistantLoadBytesFor(io, allocator, config, found.dir);
+    if (found.dir.len == 0) return 0;
+    var stamped = config.*;
+    stamped.dflash.loaded = true;
+    return (try sushiAssistantLoadBytesFor(io, allocator, config, found.dir)) +| bills_policy.dflashRerankCoarseBill(&stamped);
 }
 
 /// Computes per-request DFlash2 window and capture byte bills using saturating arithmetic.
@@ -494,6 +497,7 @@ pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, confi
     var context: u64 = 0;
     if (is_sushi_quant or has_flag_drafter) {
         weights +|= try sushiAssistantLoadBytesFor(io, allocator, config, drafter.dir);
+        weights +|= bills_policy.dflashRerankCoarseBill(&stamped);
         context = coldServingBillBytes(io, allocator, &stamped, drafter.dir, bill_fn);
     }
     return bills_mlx.loadRequirementBytes(&stamped, weights, mtp_on, context);

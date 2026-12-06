@@ -222,7 +222,7 @@ pub fn matmulAny(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &.{ 1, m, n }, 3, .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, @intCast(@divExact(n, 8) * 2), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 2, 1));
-    inline for (.{ "M", "N", "K", "GS", "NV" }, .{ m, n, k, gs, m }) |name, number| {
+    inline for (.{ "N", "K", "GS", "NV" }, .{ n, k, gs, m }) |name, number| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, name, number));
     }
     const iv = mlx.mlx_vector_array_new_data(&.{ x, w, sc, bi }, 4);

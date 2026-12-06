@@ -190,7 +190,8 @@ pub fn ledgerTermsWithCore(config: *const model_mod.ModelConfig, kv_bits: u64, c
     const ssm_bufs: u64 = linear_layers *| (4 + (if (has_spec) @as(u64, 3) + @intFromBool(spec_state_slots > 0) else @as(u64, 0))) +|
         (if (config.ple_layer_idx >= 0) @as(u64, if (has_spec) 3 else 2) else 0);
 
-    const fixed_raw = kv_floor +| qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| max_verify *| (trunk_kv +| trunk_qsa +| head_kv +| head_qsa);
+    const dflash_window: u64 = if (config.dflash.loaded) config.dflash.window_bytes else 0;
+    const fixed_raw = kv_floor +| qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| dflash_window +| max_verify *| (trunk_kv +| trunk_qsa +| head_kv +| head_qsa);
     const fixed = fixed_raw +| (std.math.divCeil(u64, fixed_raw, pool_class.steps) catch unreachable) +|
         (kv_bufs +| qsa_bufs +| ssm_bufs) *| pool_class.page_bytes;
 

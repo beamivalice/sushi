@@ -208,25 +208,27 @@ pub const TOPK_FINAL_SRC =
 /// 1-threadgroup DFlash2 greedy path selector over pre-extracted top-K candidates
 /// and unary logits: computes exact edge dot product against only the single chosen
 /// predecessor per step and emits `[1, M]` int32 draft ids with zero host sync.
+/// 1 threadgroup of `min(K, 16) * 32` threads (`K <= 32`).
 pub const SELECT_GPU_SRC =
     \\uint sg   = simdgroup_index_in_threadgroup;
     \\uint lane = thread_index_in_simdgroup;
+    \\const uint NSG = min((uint)K, 16u);
     \\threadgroup float sh_scores[32];
     \\threadgroup int shared_prev;
     \\
     \\for (uint t = 0; t < (uint)M; ++t) {
-    \\    if (sg < (uint)K) {
-    \\        int cand = cands[t * (uint)K + sg];
-    \\        int prev = (t == 0) ? anchor[0] : shared_prev;
-    \\        const device T* pc  = pred_cb + (size_t)prev * (uint)RANK;
+    \\    int prev = (t == 0) ? anchor[0] : shared_prev;
+    \\    const device T* pc  = pred_cb + (size_t)prev * (uint)RANK;
+    \\    const device T* hpt = hp      + (size_t)t    * (uint)RANK;
+    \\    for (uint j = sg; j < (uint)K; j += NSG) {
+    \\        int cand = cands[t * (uint)K + j];
     \\        const device T* scb = succ_cb + (size_t)cand * (uint)RANK;
-    \\        const device T* hpt = hp      + (size_t)t    * (uint)RANK;
     \\        float e_acc = 0.0f;
     \\        for (uint d = lane; d < (uint)RANK; d += 32) {
     \\            e_acc += float(pc[d]) * float(hpt[d]) * float(scb[d]);
     \\        }
     \\        float edge = simd_sum(e_acc);
-    \\        if (lane == 0) sh_scores[sg] = unary[t * (uint)K + sg] + edge;
+    \\        if (lane == 0) sh_scores[j] = unary[t * (uint)K + j] + edge;
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if (sg == 0 && lane == 0) {
@@ -251,10 +253,12 @@ pub const SELECT_GPU_SRC =
 
 /// Fused exact affine trunk `lm_head` rescore of `RK` coarse candidates + exact top-K
 /// + DFlash2 selector edge dot + greedy path trace (mlx-serve#1537).
-/// 1 threadgroup of `K * 32` threads (`K <= 32`, `RK <= 32`).
+/// 1 threadgroup of `min(K, 16) * 32` threads (`K <= 32`, `RK <= 32`) so register-heavy
+/// rescore stays well under Apple Silicon per-PSO `maxTotalThreadsPerThreadgroup`.
 pub const RERANK_SELECT_SRC =
     \\uint sg   = simdgroup_index_in_threadgroup;
     \\uint lane = thread_index_in_simdgroup;
+    \\const uint NSG = min((uint)K, 16u);
     \\threadgroup float sh_unary[32];
     \\threadgroup float sh_scores[32];
     \\threadgroup int sh_top[32];
@@ -266,7 +270,7 @@ pub const RERANK_SELECT_SRC =
     \\
     \\for (uint t = 0; t < (uint)M; ++t) {
     \\    const device T* xt = x + (size_t)t * (uint)H;
-    \\    for (uint cj = sg; cj < (uint)RK; cj += (uint)K) {
+    \\    for (uint cj = sg; cj < (uint)RK; cj += NSG) {
     \\        int cand = cands[t * (uint)RK + cj];
     \\        const device uint* lw = lm_w + (size_t)cand * W_WORDS;
     \\        const device T* ls    = lm_s + (size_t)cand * N_GRP;
@@ -318,18 +322,18 @@ pub const RERANK_SELECT_SRC =
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
-    \\    if (sg < (uint)K) {
-    \\        int cand = sh_top[sg];
-    \\        int prev = (t == 0) ? anchor[0] : shared_prev;
-    \\        const device T* pc  = pred_cb + (size_t)prev * (uint)RANK;
+    \\    int prev = (t == 0) ? anchor[0] : shared_prev;
+    \\    const device T* pc  = pred_cb + (size_t)prev * (uint)RANK;
+    \\    const device T* hpt = hp      + (size_t)t    * (uint)RANK;
+    \\    for (uint j = sg; j < (uint)K; j += NSG) {
+    \\        int cand = sh_top[j];
     \\        const device T* scb = succ_cb + (size_t)cand * (uint)RANK;
-    \\        const device T* hpt = hp      + (size_t)t    * (uint)RANK;
     \\        float e_acc = 0.0f;
     \\        for (uint d = lane; d < (uint)RANK; d += 32) {
     \\            e_acc += float(pc[d]) * float(hpt[d]) * float(scb[d]);
     \\        }
     \\        float edge = simd_sum(e_acc);
-    \\        if (lane == 0) sh_scores[sg] = sh_top_u[sg] + edge;
+    \\        if (lane == 0) sh_scores[j] = sh_top_u[j] + edge;
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\
@@ -471,6 +475,20 @@ pub fn selectGpuApply(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     std.debug.assert(k > 0 and k <= TOPK_MAX_K);
+    const cb_dt = mlx.mlx_array_dtype(pred_cb);
+    if (cb_dt != .bfloat16 and cb_dt != .float16 and cb_dt != .float32) return error.SelectDtypeMismatch;
+    if (mlx.mlx_array_dtype(succ_cb) != cb_dt) return error.SelectDtypeMismatch;
+    if (mlx.mlx_array_dtype(cands) != .int32 or mlx.mlx_array_dtype(unary) != .float32 or mlx.mlx_array_dtype(anchor) != .int32) return error.SelectDtypeMismatch;
+    var hp_cast: mlx.mlx_array = .{ .ctx = null };
+    defer if (hp_cast.ctx != null) {
+        _ = mlx.mlx_array_free(hp_cast);
+    };
+    const hp_in = if (mlx.mlx_array_dtype(hp) == cb_dt) hp else blk: {
+        hp_cast = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&hp_cast, hp, cb_dt, s));
+        break :blk hp_cast;
+    };
+
     const kern = select_gpu_kernel orelse blk: {
         const ins = [_][*:0]const u8{ "cands", "unary", "hp", "pred_cb", "succ_cb", "anchor" };
         const outs = [_][*:0]const u8{"out_ids"};
@@ -487,16 +505,16 @@ pub fn selectGpuApply(
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const m_c: c_int = @intCast(m);
     const k_c: c_int = @intCast(k);
-    const tg: c_int = k_c * 32;
+    const tg: c_int = @as(c_int, @min(k_c, 16)) * 32;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, m_c }, 2, .int32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(hp)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", cb_dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", m_c));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k_c));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RANK", rank));
 
-    const ins = [_]mlx.mlx_array{ cands, unary, hp, pred_cb, succ_cb, anchor };
+    const ins = [_]mlx.mlx_array{ cands, unary, hp_in, pred_cb, succ_cb, anchor };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -530,6 +548,19 @@ pub fn rerankSelectApply(
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
     std.debug.assert(k > 0 and k <= TOPK_MAX_K and rk >= k and rk <= RERANK_SHORTLIST_K);
+    const dt = mlx.mlx_array_dtype(x);
+    if (dt != .bfloat16 and dt != .float16 and dt != .float32) return error.RerankSelectDtypeMismatch;
+    if (mlx.mlx_array_dtype(hp) != dt or
+        mlx.mlx_array_dtype(lm_s) != dt or
+        mlx.mlx_array_dtype(lm_b) != dt or
+        mlx.mlx_array_dtype(pred_cb) != dt or
+        mlx.mlx_array_dtype(succ_cb) != dt or
+        mlx.mlx_array_dtype(cands) != .int32 or
+        mlx.mlx_array_dtype(lm_w) != .uint32 or
+        mlx.mlx_array_dtype(anchor) != .int32)
+    {
+        return error.RerankSelectDtypeMismatch;
+    }
     const kern = rerank_select_kernel orelse blk: {
         const ins = [_][*:0]const u8{ "x", "hp", "cands", "lm_w", "lm_s", "lm_b", "pred_cb", "succ_cb", "anchor" };
         const outs = [_][*:0]const u8{"out_ids"};
@@ -547,11 +578,11 @@ pub fn rerankSelectApply(
     const m_c: c_int = @intCast(m);
     const k_c: c_int = @intCast(k);
     const rk_c: c_int = @intCast(rk);
-    const tg: c_int = k_c * 32;
+    const tg: c_int = @as(c_int, @min(k_c, 16)) * 32;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, m_c }, 2, .int32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(x)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     inline for (.{ .{ "M", m_c }, .{ "K", k_c }, .{ "RK", rk_c }, .{ "H", hidden }, .{ "RANK", rank }, .{ "BITS", @as(c_int, @intCast(bits)) }, .{ "GS", @as(c_int, @intCast(gs)) } }) |kv| {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
     }

@@ -1942,7 +1942,7 @@ const static_specs = [_]KernelSpec{
         },
     },
 
-    // ── src/dflash_qmv.zig (2 kernels) ──
+    // ── src/dflash_qmv.zig (3 kernels) ──
     .{
         .name = "sushi_dflash_a4_wide",
         .source = dflash_qmv.SOURCE,
@@ -1995,7 +1995,6 @@ const static_specs = [_]KernelSpec{
         },
         .outputs = &.{.{ .name = "y", .ty = fix(.bfloat16) }},
         .params = &.{
-            .{ .name = "M", .kind = .fc_int },
             .{ .name = "N", .kind = .fc_int },
             .{ .name = "K", .kind = .fc_int },
             .{ .name = "GS", .kind = .fc_int },

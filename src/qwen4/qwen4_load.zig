@@ -134,6 +134,7 @@ pub fn loadDflash(io: std.Io, allocator: std.mem.Allocator, xfm: *Trunk, dir: []
 pub fn bindDflash(_: std.mem.Allocator, xfm: *Trunk, d: *dflash_mod.DflashModel, _: KVQuantConfig, _: *tokenizer_mod.Tokenizer) !bool {
     d.sliding_serving = true;
     try d.bind(xfm);
+    xfm.arch_state.qwen4.dflash = d;
     return true;
 }
 

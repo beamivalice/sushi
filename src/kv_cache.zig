@@ -1861,11 +1861,14 @@ pub const KVCache = struct {
         const off_end: c_int = off + new_len;
         const su_start = [_]c_int{ 0, 0, off, 0 };
         const su_stop = [_]c_int{ buf_shape[0], buf_shape[1], off_end, buf_shape[3] };
-        var updated = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(updated);
-        const next = try buf.write(&updated, new_chunk, &su_start, &su_stop, s);
-        _ = mlx.mlx_array_free(buf.array);
-        buf.* = next;
+        {
+            var updated = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(updated);
+            const next = try buf.write(&updated, new_chunk, &su_start, &su_stop, s);
+            _ = mlx.mlx_array_free(buf.array);
+            buf.* = next;
+        }
+        try buf.landed(s);
     }
 
     fn buildSliceView(s: mlx.mlx_stream, view: *mlx.mlx_array, buf: mlx.mlx_array, total: c_int, view_start: c_int) !void {
@@ -1894,6 +1897,16 @@ pub const KVCache = struct {
             _ = mlx.mlx_array_free(entry.value_view);
             entry.key_view = mlx.mlx_array_new();
             entry.value_view = mlx.mlx_array_new();
+            if (self.config.scheme != .off) {
+                _ = mlx.mlx_array_free(entry.key_scales_view);
+                _ = mlx.mlx_array_free(entry.key_biases_view);
+                _ = mlx.mlx_array_free(entry.value_scales_view);
+                _ = mlx.mlx_array_free(entry.value_biases_view);
+                entry.key_scales_view = mlx.mlx_array_new();
+                entry.key_biases_view = mlx.mlx_array_new();
+                entry.value_scales_view = mlx.mlx_array_new();
+                entry.value_biases_view = mlx.mlx_array_new();
+            }
             entry.offset = 0;
         }
         self.step = 0;
@@ -1903,11 +1916,15 @@ pub const KVCache = struct {
     /// to `[0 .. keep]` in place inside the existing capacity buffers (zero new pool allocations,
     /// zero Cooler arena escapes). Returns the number of dropped prefix rows.
     pub fn compactTailInPlace(self: *KVCache, keep: usize, s: mlx.mlx_stream) !usize {
+        if (self.config.scheme != .off) return error.UnsupportedInPlaceCompact;
         if (self.step <= keep) return 0;
         if (keep == 0) {
             const dropped = self.step;
             self.resetOffsetsInPlace();
             return dropped;
+        }
+        for (self.entries) |*entry| {
+            if (entry.initialized and entry.shared_view) return error.SharedViewInPlaceCompact;
         }
         const drop = self.step - keep;
         for (self.entries) |*entry| {
@@ -1919,23 +1936,24 @@ pub const KVCache = struct {
 
             inline for (.{ &entry.keys, &entry.values }) |buf| {
                 const bsh = mlx.getShape(buf.array);
-                var tail = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(tail);
-                try mlx.check(mlx.mlx_slice(
-                    &tail,
-                    buf.array,
-                    &[_]c_int{ 0, 0, @intCast(drop), 0 },
-                    4,
-                    &[_]c_int{ bsh[0], bsh[1], @intCast(self.step), bsh[3] },
-                    4,
-                    &[_]c_int{ 1, 1, 1, 1 },
-                    4,
-                    s,
-                ));
                 var copy = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(copy);
-                try mlx.check(mlx.mlx_contiguous(&copy, tail, false, s));
-                _ = mlx.mlx_array_free(tail);
+                {
+                    var tail = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(tail);
+                    try mlx.check(mlx.mlx_slice(
+                        &tail,
+                        buf.array,
+                        &[_]c_int{ 0, 0, @intCast(drop), 0 },
+                        4,
+                        &[_]c_int{ bsh[0], bsh[1], @intCast(self.step), bsh[3] },
+                        4,
+                        &[_]c_int{ 1, 1, 1, 1 },
+                        4,
+                        s,
+                    ));
+                    try mlx.check(mlx.mlx_contiguous(&copy, tail, false, s));
+                }
                 try writeAtOffset(s, buf, 0, copy);
             }
             entry.offset = keep;

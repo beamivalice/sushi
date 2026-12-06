@@ -513,6 +513,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         streaming_resident_bytes = (streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir)) +| assistant_bytes;
     }
     try arch_load.drafterChosen(sch.io, sch.allocator, params.config, drafter_dir, params.no_drafter, settings.mtpChoiceFor(params.mtp, params.config).on);
+    if (params.config.dflash.loaded and !streamed) {
+        streaming_resident_bytes = (streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir)) +| bills_policy.dflashRerankCoarseBill(params.config);
+    }
     if (blk: {
         const catalog = load_clock.beginCatalog();
         defer catalog.end();
