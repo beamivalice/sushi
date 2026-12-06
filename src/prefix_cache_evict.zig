@@ -658,8 +658,13 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn declineIncoming(self: *HotPrefixCache, incoming: *Entry, cap: []const u8) bool {
             if (entryNeedsLazySpill(self.lazyDiskPersist(), incoming)) {
                 if (self.disk) |*d| {
+                    d.last_store_id = null;
                     if (persistEntryToDisk(d, incoming, types.arraysStream(self.arrays_on), true) == .persisted) {
                         self.lazy_eviction_spills += 1;
+                        if (d.last_store_id) |sid| {
+                            self.disk_only_written_id = sid;
+                            self.disk_only_written_seq = types.bumpCounter(&self.counter);
+                        }
                     }
                 }
             }

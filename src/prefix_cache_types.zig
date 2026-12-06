@@ -325,6 +325,8 @@ pub const PendingDiskFlush = struct {
     /// RAM entry identity whose snapshot this pending record mirrors (`0` when `disk_only` or declined).
     ram_entry_id: u64 = 0,
     ram_snapshot_gen: u64 = 0,
+    /// Monotonic `HotPrefixCache.counter` value assigned when this pending record was captured.
+    commit_seq: u64 = 0,
 
     pub fn deinit(self: *PendingDiskFlush, allocator: std.mem.Allocator) void {
         self.snapshot.deinit();
