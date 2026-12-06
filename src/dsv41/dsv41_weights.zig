@@ -380,6 +380,21 @@ fn sharedGateUpBase(sc: *Scope, ly: *const Layer, h: A, p0: ?LoraPair, p1: ?Lora
         }
         return outs;
     };
+    if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
+        var rmode = sc.rows;
+        if (f0 or f1) rmode.out_f32 = true;
+        if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = rmode })) |raw| {
+            var outs: [2]A = .{ none, none };
+            outs[0] = sc.keep(raw[0]) catch |e| {
+                _ = mlx.mlx_array_free(raw[1]);
+                return e;
+            };
+            outs[1] = try sc.keep(raw[1]);
+            if ((f0 or f1) and !f0) outs[0] = try sc.astype(outs[0], dt);
+            if ((f0 or f1) and !f1) outs[1] = try sc.astype(outs[1], dt);
+            return outs;
+        }
+    };
     const need_hf = (f0 and ly.shared[0].stq == null) or (f1 and ly.shared[1].stq == null);
     const hf = if (need_hf) try sc.astype(h, .float32) else none;
     const base0 = if (f0)
@@ -407,7 +422,17 @@ pub fn sharedExpert(sc: *Scope, sl: SharedLayer, h: A) !A {
     if (ll == null) {
         if (try sharedFused(sc, sl, h)) |y| return y;
         var pair: [2]A = .{ none, none };
-        const shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
+        var shared = try Lin.applyShared(sc, h, &.{ &ly.shared[0], &ly.shared[1] }, &pair);
+        if (!shared) if (ly.shared[0].stq) |q0| if (ly.shared[1].stq) |q1| {
+            if (try exl3.linear.linearPairSharedI8(sc.s, h, q0.p, q1.p, q0.dec, q1.dec, .{ .rows = sc.rows })) |raw| {
+                pair[0] = sc.keep(raw[0]) catch |e| {
+                    _ = mlx.mlx_array_free(raw[1]);
+                    return e;
+                };
+                pair[1] = try sc.keep(raw[1]);
+                shared = true;
+            }
+        };
         const g = if (shared) pair[0] else try ly.shared[0].apply(sc, h);
         const u = if (shared) pair[1] else try ly.shared[1].apply(sc, h);
         const rows = dim(h, 0);
