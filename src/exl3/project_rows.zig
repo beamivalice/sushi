@@ -6317,20 +6317,20 @@ test "exl3 project_rows: grouped counted BF16 banks match launchRows + rows_fini
     const Arm = struct { nax: bool, smat: ?bool };
     const arms = [_]Arm{ .{ .nax = true, .smat = null }, .{ .nax = false, .smat = false }, .{ .nax = false, .smat = true } };
     var compared: usize = 0;
-    for (arms) |arm| {
-        if (arm.nax and !kernels.gemmNaxOn()) continue;
-        const ds = device.forceMatrix(arm.nax);
-        defer ds.end();
-        smat_force = arm.smat;
-        defer smat_force = null;
-        for (cases, 0..) |c, ci| {
-            var arena = std.heap.ArenaAllocator.init(t.allocator);
-            defer arena.deinit();
-            const a = arena.allocator();
-            const rig = try RowsRig.init(a, 0x6a00 + ci, c.in, c.out, c.groups, c.n);
-            const up = try RowsRig.Uploaded.init(rig);
-            defer up.deinit();
-            const gi: c_int = @intCast(c.groups);
+    for (cases, 0..) |c, ci| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rig = try RowsRig.init(a, 0x6a00 + ci, c.in, c.out, c.groups, c.n);
+        const up = try RowsRig.Uploaded.init(rig);
+        defer up.deinit();
+        const gi: c_int = @intCast(c.groups);
+        for (arms) |arm| {
+            if (arm.nax and !kernels.gemmNaxOn()) continue;
+            const ds = device.forceMatrix(arm.nax);
+            defer ds.end();
+            smat_force = arm.smat;
+            defer smat_force = null;
             for ([_]c_int{ 1, 2, 3, 4 }) |rows| {
                 const ru: usize = @intCast(rows);
                 const x_h = try a.alloc(u16, c.groups * ru * c.in);
