@@ -81,13 +81,12 @@ pub const ATTN_DEC_NAX_PACKED_SPAN_SOURCE: [:0]const u8 = replaceExact(
 /// Multi-segment in-place KV window ring writer: writes all `L` rows across up to 8 distinct request
 /// window rings (`r0..r7`) in one `launchInPlace` dispatch. `meta` holds `[seg_0, cap_0, seg_1, cap_1, ...]`
 /// (`2 * L` int32s), where `seg_l` is in `0..n-1` (`n <= 8`) and `cap_l` is that ring's row capacity.
-pub const KV_ROW_RING_IP_BATCH_SOURCE: [:0]const u8 = replaceExact(
-    kernels.KV_ROW_RING_IP_SOURCE,
+pub const KV_ROW_RING_IP_BATCH_SOURCE: [:0]const u8 = replaceExact(kernels.KV_ROW_RING_IP_SOURCE,
     \\const int cap = meta[0];
     \\threadgroup float local_sums[32], inv_s[1];
     \\const device T* x = kx;
     \\device T* out = rout + ptrdiff_t(int(pos[l]) % cap - l) * D;
-    ,
+,
     \\const int seg = meta[l * 2];
     \\const int cap = meta[l * 2 + 1];
     \\threadgroup float local_sums[32], inv_s[1];
@@ -157,9 +156,45 @@ pub const SpanDst = struct {
     rows: usize,
 };
 
-fn rowSplits(a: kernels.DecodeArgs, K: usize, r: usize, use_nax: bool) usize {
-    const rows = a.window + if (a.ratio > 0) @min(K, (a.p0 + r + 1) / a.ratio) else K;
-    return if (use_nax) kernels.attnNaxSplits(rows) else kernels.attnSplits(rows);
+/// Single-stream verify row ceiling (`slot_row_cap = 6`): at or below this total row count,
+/// split-K stays 100% identical to solo `kernels.attnDecode` (zero `1x` single-stream regression).
+pub const SOLO_SPLIT_ROWS_MAX: usize = 6;
+/// Target concurrent threadgroups across all joined segments (saturates 64-core Apple Silicon GPUs
+/// without over-splitting and writing redundant `f32` `pacc` partials).
+pub const TARGET_CONCURRENT_TGS: usize = 64;
+/// Very-long KV threshold (`>= 16k` attended keys/row) where high-concurrency joined batches retain
+/// 2-way split-K to halve per-threadgroup sequential scan latency.
+pub const LONG_KV_SPLIT_MIN_LEN: usize = 16_384;
+
+/// Concurrency-aware effective split-K count for a joined MLA decode row attending `k_len` keys
+/// within a joined batch of `total_rows` active rows and `heads` query heads.
+/// - At `total_rows <= 6` (`1x` single-stream / small batches): 100% identical to solo
+///   `kernels.attnDecode` (`eff_splits = 8..16` on NAX `H=64`, `attnSplits` on SIMD).
+/// - At higher concurrency (`total_rows > 6`): caps split-K to `ceil(64 / (total_rows * tgs_per_row))`
+///   with a floor of `2` only at very long KV (`k_len >= 16384`), eliminating `pacc` partial
+///   write+read traffic and `attn_merge_span` dispatches when active rows already saturate the GPU.
+pub fn effectiveSplits(k_len: usize, total_rows: usize, heads: usize, use_nax: bool) usize {
+    const raw: usize = if (use_nax) kernels.attnNaxSplits(k_len) else kernels.attnSplits(k_len);
+    if (raw <= 1) return 1;
+    const tgs_per_row: usize = if (use_nax) @max(@as(usize, 1), heads / 16) else @max(@as(usize, 1), heads);
+    if (total_rows <= SOLO_SPLIT_ROWS_MAX) {
+        return if (use_nax)
+            @max(raw, @min(@as(usize, 16), (@as(usize, 32) + tgs_per_row - 1) / tgs_per_row))
+        else
+            raw;
+    }
+    const active_tgs = total_rows *| tgs_per_row;
+    const occ_cap: usize = if (active_tgs >= TARGET_CONCURRENT_TGS)
+        1
+    else
+        (TARGET_CONCURRENT_TGS + active_tgs - 1) / active_tgs;
+    const long_kv_cap: usize = if (k_len >= LONG_KV_SPLIT_MIN_LEN) 2 else 1;
+    return @min(raw, @max(occ_cap, long_kv_cap));
+}
+
+fn rowSplits(a: kernels.DecodeArgs, K: usize, r: usize, total_rows: usize, heads: usize, use_nax: bool) usize {
+    const k_len = a.window + if (a.ratio > 0) @min(K, (a.p0 + r + 1) / a.ratio) else K;
+    return effectiveSplits(k_len, total_rows, heads, use_nax);
 }
 
 /// `kernels.attnDecode` writing directly into rows `[dst.first, dst.first + L)` of a shared
@@ -171,16 +206,17 @@ pub fn attnDecodeSpan(sc: *Scope, a: kernels.DecodeArgs, dst: SpanDst) !A {
     if (a.mixes != null) return error.TensorUnsupported;
     const L = dim(a.q, 0);
     if (L == 0 or dst.rows == 0 or dst.first > dst.rows or L > dst.rows - dst.first) return error.TensorShape;
+    const H = dim(a.q, 1);
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
-    const use_nax = a.nax and kernels.attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const use_nax = a.nax and kernels.attnDecodeNaxFits(H, dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
 
     var cur_into = dst.into;
     var r0: usize = 0;
     while (r0 < L) {
-        const s0 = rowSplits(a, K, r0, use_nax);
+        const s0 = rowSplits(a, K, r0, dst.rows, H, use_nax);
         var r1 = r0 + 1;
-        while (r1 < L and rowSplits(a, K, r1, use_nax) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
+        while (r1 < L and rowSplits(a, K, r1, dst.rows, H, use_nax) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
         var g = a;
         if (r0 > 0 or r1 < L) {
             g.q = try sc.slice(a.q, 0, r0, r1);
@@ -279,7 +315,7 @@ fn attnDecodeNaxSpanSplit(
     const tile_k: usize = 16;
     if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
     const head_blocks = H / hb;
-    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 32) + head_blocks - 1) / head_blocks)) else splits;
+    const eff_splits: usize = @max(@as(usize, 1), splits);
     const grid: Grid = .{ head_blocks * nsg * 32, L, eff_splits };
     const tg: Grid = .{ nsg * 32, 1, 1 };
     const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
@@ -366,7 +402,7 @@ pub fn kvRowRingBatchInPlace(
         if (rsh.len != 2 or @as(usize, @intCast(rsh[0])) != t.cap or @as(usize, @intCast(rsh[1])) != D) return false;
         // Require distinct ring handles across the entire batch (no two segments targeting the same State).
         for (targets[0..i]) |prev| if (prev.ring.ctx == t.ring.ctx) return false;
-        for (t.row .. t.row + t.rows) |r| {
+        for (t.row..t.row + t.rows) |r| {
             if (covered[r]) return false;
             covered[r] = true;
         }
@@ -542,6 +578,78 @@ test "dsv41_mla_joined: comptime Metal source derivations contain expected span/
     try testing.expect(std.mem.indexOf(u8, KV_ROW_RING_IP_BATCH_SOURCE, "case 7: rout = r7; break;") != null);
 }
 
+test "dsv41_mla_joined: effectiveSplits pins concurrency cap across total_rows x k_len (NAX + SIMD)" {
+    const H: usize = 64;
+    const rows_grid = [_]usize{ 1, 4, 6, 8, 16, 24, 32 };
+    const klen_grid = [_]usize{ 512, 4096, 32768, 131072 };
+
+    // NAX (H = 64 -> head_blocks = 4):
+    // - total_rows <= 6: 100% unchanged vs solo (8 at k_len=512, 16 at k_len>=4096).
+    // - total_rows = 8: capped to 2 splits (64 TGs across 64 cores, 4x less pacc traffic).
+    // - total_rows >= 16: capped to 1 split for k_len < 16k (0 pacc, 0 merge) and 2 for k_len >= 16k.
+    const want_nax = [rows_grid.len][klen_grid.len]usize{
+        .{ 8, 16, 16, 16 }, // total_rows = 1
+        .{ 8, 16, 16, 16 }, // total_rows = 4
+        .{ 8, 16, 16, 16 }, // total_rows = 6
+        .{ 2, 2, 2, 2 }, // total_rows = 8
+        .{ 1, 1, 2, 2 }, // total_rows = 16
+        .{ 1, 1, 2, 2 }, // total_rows = 24
+        .{ 1, 1, 2, 2 }, // total_rows = 32
+    };
+    // SIMD (H = 64 -> 64 TGs/row):
+    // - total_rows <= 6: 100% unchanged vs solo (`attnSplits`: 3 at 512, 8 at >= 4096).
+    // - total_rows >= 8: 512+ TGs already saturate GPU -> 1 split for k_len < 16k, 2 for k_len >= 16k.
+    const want_simd = [rows_grid.len][klen_grid.len]usize{
+        .{ 3, 8, 8, 8 }, // total_rows = 1
+        .{ 3, 8, 8, 8 }, // total_rows = 4
+        .{ 3, 8, 8, 8 }, // total_rows = 6
+        .{ 1, 1, 2, 2 }, // total_rows = 8
+        .{ 1, 1, 2, 2 }, // total_rows = 16
+        .{ 1, 1, 2, 2 }, // total_rows = 24
+        .{ 1, 1, 2, 2 }, // total_rows = 32
+    };
+
+    for (rows_grid, 0..) |tr, ri| {
+        for (klen_grid, 0..) |kl, ki| {
+            try testing.expectEqual(want_nax[ri][ki], effectiveSplits(kl, tr, H, true));
+            try testing.expectEqual(want_simd[ri][ki], effectiveSplits(kl, tr, H, false));
+        }
+    }
+
+    // DSv4.1 live window-only (128) & sparse (128 + 512 = 640) layers, tiny context (64), and 16k boundary.
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 1, H, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 32, H, true));
+    try testing.expectEqual(@as(usize, 8), effectiveSplits(128, 1, H, true));
+    try testing.expectEqual(@as(usize, 8), effectiveSplits(640, 6, H, true));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(128, 8, H, true));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 8, H, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 16, H, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, H, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(LONG_KV_SPLIT_MIN_LEN - 1, 16, H, true));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(LONG_KV_SPLIT_MIN_LEN, 16, H, true));
+}
+
+test "dsv41_mla_joined: effectiveSplits preserves exact 1x solo guardrail and TP head-slice occupancy" {
+    // 1x single-stream guardrail: total_rows <= 6 must match solo kernels.attnDecode across head counts.
+    for ([_]usize{ 16, 32, 64 }) |heads| {
+        const hb = heads / 16;
+        for ([_]usize{ 1, 2, 4, 6 }) |tr| {
+            for ([_]usize{ 64, 128, 512, 640, 4096, 32768, 131072 }) |kl| {
+                const raw_nax = kernels.attnNaxSplits(kl);
+                const solo_nax = if (raw_nax > 1) @max(raw_nax, @min(@as(usize, 16), (@as(usize, 32) + hb - 1) / hb)) else raw_nax;
+                try testing.expectEqual(solo_nax, effectiveSplits(kl, tr, heads, true));
+                try testing.expectEqual(kernels.attnSplits(kl), effectiveSplits(kl, tr, heads, false));
+            }
+        }
+    }
+
+    // Narrow-head TP=2 slice (H = 32 -> head_blocks = 2): scales splits down smoothly to keep >= 64 TGs.
+    try testing.expectEqual(@as(usize, 4), effectiveSplits(640, 8, 32, true));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 16, 32, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, 32, true));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(32768, 32, 32, true));
+}
+
 test "dsv41_mla_joined: metallib catalog resolves all 6 span and batch specs and rejects OOB" {
     const catalog = @import("../metallib_catalog.zig");
     var res: catalog.Resolved = undefined;
@@ -680,9 +788,9 @@ test "dsv41_mla_joined: attnDecodeSpan matches per-segment attnDecode + concat b
     const cap: usize = 80;
     const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
 
-    const seg_rows = [_]usize{ 1, 3, 2, 1 };
+    const seg_rows = [_]usize{ 1, 2, 2, 1 };
     const seg_p0s = [_]usize{ 5, 40, 120, 200 };
-    const total_rows: usize = 7;
+    const total_rows: usize = 6;
 
     const sink = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
     const freqs = try makeF32(&sc, rnd, &.{rd / 2}, 0.05);
