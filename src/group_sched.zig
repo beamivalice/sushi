@@ -405,12 +405,113 @@ pub fn fillTemplateSlotBounds(
     }
 }
 
-/// Shared `finalizeWidths` implementation for template-planned grouped block drafters: sorts `perm`
-/// descending by `(desired_rows, first_draft_prob)` and snaps narrow loads onto the best planned
-/// width template (or falls back to plain rows with counterfactual refusal accounting).
-pub fn finalizeTemplateWidths(
-    gs: *const group_policy.GroupSchedState,
+fn pickProbeTemplate(
     n: usize,
+    cap: usize,
+    templates: []const [max_rows]u16,
+    perm: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    base_ms: f64,
+    row_ms: f64,
+    probe_rows: []const usize,
+) ?usize {
+    var probe_extra: usize = 0;
+    for (probe_rows[0..n]) |w| probe_extra += w -| 1;
+    const min_dense_extra = @min(probe_extra, group_policy.GroupCost.minDenseExtraRows(n));
+
+    var best_ti: ?usize = null;
+    var best_tier: u8 = 3;
+    var best_extra_match: usize = 0;
+    var best_rate: f64 = 0.0;
+    for (templates, 0..) |tpl, ti| {
+        var sum: usize = 0;
+        var fits = true;
+        var covers_probe = true;
+        for (0..n) |k| {
+            const orig = perm[k];
+            const w: usize = tpl[k];
+            if (w == 0 or w > max_rows_slot[orig]) {
+                fits = false;
+                break;
+            }
+            if (w < probe_rows[orig]) covers_probe = false;
+            sum += w;
+        }
+        if (!fits or sum > cap or sum <= n) continue;
+        const tpl_extra = sum - n;
+        const tier: u8 = if (covers_probe)
+            0
+        else if (tpl_extra >= min_dense_extra)
+            1
+        else
+            2;
+        const extra_match = @min(tpl_extra, probe_extra);
+        const rate = group_policy.expectedTemplateRate(n, tpl[0..n], perm, probs, base_ms, row_ms);
+        const better = if (best_ti == null)
+            true
+        else if (tier != best_tier)
+            tier < best_tier
+        else if (tier == 2 and extra_match != best_extra_match)
+            extra_match > best_extra_match
+        else
+            rate > best_rate;
+        if (better) {
+            best_ti = ti;
+            best_tier = tier;
+            best_extra_match = extra_match;
+            best_rate = rate;
+        }
+    }
+    return best_ti;
+}
+
+fn tryProbeTemplateWidths(
+    gs: *group_policy.GroupSchedState,
+    n: usize,
+    cap: usize,
+    use_narrow: bool,
+    narrow_templates: []const [max_rows]u16,
+    max_rows_slot: []const usize,
+    prob_slices: []const []const f32,
+    desired_rows: []const usize,
+    perm: []usize,
+    final_rows: []usize,
+) enum { probed, skipped, no_template_fit } {
+    @memset(final_rows[0..n], 1);
+    if (!gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
+        @memcpy(final_rows[0..n], desired_rows[0..n]);
+        return .skipped;
+    }
+    group_policy.sortPermByDesired(n, final_rows, prob_slices, perm);
+    if (!use_narrow) return .probed;
+    if (pickProbeTemplate(
+        n,
+        cap,
+        narrow_templates,
+        perm,
+        max_rows_slot,
+        prob_slices,
+        gs.cost.plainAt(n),
+        gs.cost.row_ms,
+        final_rows,
+    )) |probe_ti| {
+        for (0..n) |k| final_rows[perm[k]] = narrow_templates[probe_ti][k];
+        return .probed;
+    }
+    gs.resetPlainGain();
+    @memcpy(final_rows[0..n], desired_rows[0..n]);
+    group_policy.sortPermByDesired(n, desired_rows, prob_slices, perm);
+    return .no_template_fit;
+}
+
+/// Shared `finalizeWidths` implementation for template-planned grouped block drafters: sorts `perm`
+/// descending by `(desired_rows, first_draft_prob)`, triggers anti-starvation `plain_gain` probes,
+/// and snaps narrow loads onto the best planned width template (or falls back to plain rows).
+pub fn finalizeTemplateWidths(
+    gs: *group_policy.GroupSchedState,
+    n: usize,
+    cap: usize,
     any_forced: bool,
     use_narrow: bool,
     narrow_templates: []const [max_rows]u16,
@@ -424,6 +525,16 @@ pub fn finalizeTemplateWidths(
 ) FinalizeWidthsDecision {
     group_policy.sortPermByDesired(n, desired_rows, prob_slices, perm);
     if (desired_rows[perm[0]] < 2) {
+        if (!any_forced) {
+            switch (tryProbeTemplateWidths(gs, n, cap, use_narrow, narrow_templates, max_rows_slot, prob_slices, desired_rows, perm, final_rows)) {
+                .probed => return .proceed,
+                .no_template_fit => return .{ .plain_fallback = .{
+                    .allow_plain = !builtin.is_test and !any_forced,
+                    .template_cap_blocked = true,
+                } },
+                .skipped => {},
+            }
+        }
         return .{ .plain_fallback = .{
             .allow_plain = !builtin.is_test and !any_forced,
             .template_cap_blocked = false,
@@ -445,6 +556,7 @@ pub fn finalizeTemplateWidths(
             allow_plain,
         )) |best_ti| {
             for (0..n) |k| final_rows[perm[k]] = narrow_templates[best_ti][k];
+            gs.resetPlainGain();
         } else {
             if (on_refused) |f| if (any_forced or builtin.is_test) {
                 var sorted_w: [max_rows]u16 = undefined;
@@ -463,11 +575,20 @@ pub fn finalizeTemplateWidths(
                 gs.cost.row_ms,
                 false,
             ) == null;
+            if (!no_template_fit and !any_forced) {
+                if (tryProbeTemplateWidths(gs, n, cap, true, narrow_templates, max_rows_slot, prob_slices, desired_rows, perm, final_rows) == .probed) {
+                    return .proceed;
+                }
+            } else {
+                gs.resetPlainGain();
+            }
             return .{ .plain_fallback = .{
                 .allow_plain = allow_plain,
                 .template_cap_blocked = no_template_fit,
             } };
         }
+    } else {
+        gs.resetPlainGain();
     }
     return .proceed;
 }
@@ -1652,6 +1773,7 @@ pub fn Runtime(comptime Traits: type) type {
             const gs = Traits.groupSched(xfm);
             gs.ensure(Traits.cost_policy, xfm.config.expert_resident);
             gs.pending_tick_obs = null;
+            gs.plain_gain_probed = false;
             const n = ctxs.len;
             if (n < Traits.joined_rows_min or n > max_rows) return Traits.RowsWidthErr;
             const epoch_moved = anyEpochMoved(batch.*);
@@ -1923,16 +2045,51 @@ test "group_sched: allowsHostedNarrow, slotMaxDrafts, and finalizeTemplateWidths
     const desired = [_]usize{ 2, 4 };
     var perm = [_]usize{ 0, 1 };
     var final_rows = [_]usize{ 2, 4 };
-    const dec = finalizeTemplateWidths(&gs, 2, false, true, &tpls, &.{ 1, 1 }, &.{ 4, 4 }, &probs, &desired, &perm, &final_rows, null);
+    const dec = finalizeTemplateWidths(&gs, 2, 16, false, true, &tpls, &.{ 1, 1 }, &.{ 4, 4 }, &probs, &desired, &perm, &final_rows, null);
     try testing.expect(dec == .proceed);
     try testing.expectEqualSlices(usize, &.{ 1, 0 }, &perm);
     try testing.expectEqualSlices(usize, &.{ 2, 4 }, &final_rows);
 
     var perm2 = [_]usize{ 0, 1 };
     var final2 = [_]usize{ 1, 1 };
-    const dec_plain = finalizeTemplateWidths(&gs, 2, false, true, &tpls, &.{ 1, 1 }, &.{ 4, 4 }, &probs, &.{ 1, 1 }, &perm2, &final2, null);
+    const dec_plain = finalizeTemplateWidths(&gs, 2, 16, false, true, &tpls, &.{ 1, 1 }, &.{ 4, 4 }, &probs, &.{ 1, 1 }, &perm2, &final2, null);
     try testing.expect(dec_plain == .plain_fallback);
     try testing.expect(!dec_plain.plain_fallback.template_cap_blocked);
+
+    // Narrow probe snapping honors narrow_templates and any_forced suppression.
+    var gs_probe: group_policy.GroupSchedState = .{};
+    gs_probe.cost.row_ms = 14.0;
+    var narrow_tpls: [2][max_rows]u16 = @splat(@splat(1));
+    narrow_tpls[0][0] = 3;
+    narrow_tpls[0][1] = 3;
+    narrow_tpls[0][2] = 1;
+    narrow_tpls[1][0] = 2;
+    narrow_tpls[1][1] = 1;
+    narrow_tpls[1][2] = 1;
+    const p_hi3 = [_]f32{ 0.75, 0.70, 0.65 };
+    const probs3 = [_][]const f32{ &p_hi3, &p_hi3, &p_hi3 };
+    const maxs3 = [_]usize{ 4, 4, 1 };
+    const desired3 = [_]usize{ 1, 1, 1 };
+    for (0..group_policy.GroupSchedState.plain_gain_probe_interval) |step| {
+        var perm3 = [_]usize{ 0, 1, 2 };
+        var final3 = [_]usize{ 1, 1, 1 };
+        const d3 = finalizeTemplateWidths(&gs_probe, 3, 16, false, true, &narrow_tpls, &.{ 1, 1, 1 }, &maxs3, &probs3, &desired3, &perm3, &final3, null);
+        if (step + 1 < group_policy.GroupSchedState.plain_gain_probe_interval) {
+            try testing.expect(d3 == .plain_fallback);
+            try testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &final3);
+        } else {
+            try testing.expect(d3 == .proceed);
+            // Raw probe gives {3, 2, 1}, which snaps onto legal narrow template {3, 3, 1} rather than sparse {2, 1, 1}.
+            try testing.expectEqualSlices(usize, &.{ 3, 3, 1 }, &final3);
+            try testing.expect(gs_probe.plain_gain_probed);
+        }
+    }
+    gs_probe.plain_gain_streak = group_policy.GroupSchedState.plain_gain_probe_interval - 1;
+    var perm_f = [_]usize{ 0, 1, 2 };
+    var final_f = [_]usize{ 1, 1, 1 };
+    const dec_forced = finalizeTemplateWidths(&gs_probe, 3, 16, true, true, &narrow_tpls, &.{ 1, 1, 1 }, &maxs3, &probs3, &desired3, &perm_f, &final_f, null);
+    try testing.expect(dec_forced == .plain_fallback);
+    try testing.expectEqualSlices(usize, &.{ 1, 1, 1 }, &final_f);
 }
 
 test "group_sched: canFusePlainSlot and plainFusionAllowed enforce D97 slot-count and constraint/penalty gates" {
