@@ -56,6 +56,8 @@ To keep both arms strictly apples-to-apples, we used an identical automated 4-sl
 
 ## 3. Quantitative Results
 
+![Token Generation & Wall-Time Extrapolation — DeepSeek-V4.1-Flash 2.7bpw](assets/dsv41-voxel-tokens-walltime.png)
+
 ### Headline Comparison
 
 | Metric | **3 Loops · `CD ω = 0.15`** | **Stock (`--no-loop`)** | Delta |
