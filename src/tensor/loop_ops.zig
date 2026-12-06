@@ -3313,6 +3313,24 @@ pub fn warmLoopPipelines(s: S, dtype: mlx.mlx_dtype) !void {
                 _ = mlx.mlx_array_free(d2);
                 const d3 = try loraDown(s, xg_1k, a3_1k);
                 _ = mlx.mlx_array_free(d3);
+                // `entryApply`/`entryApplyInto`/`crossMixImpl` keep normalized inputs in `wdt` (`.float32` on
+                // f32-weight adapters), so warm `T = .float32, WT = .float32` split-K even when `dtype != .float32`.
+                if (wdt == .float32 and dtype != .float32) {
+                    const x2_1k_f32 = try opZeros(s, &.{ 1, 1024 }, .float32);
+                    defer _ = mlx.mlx_array_free(x2_1k_f32);
+                    const xs_1k_f32 = try opZeros(s, &.{ 1, hc, 1024 }, .float32);
+                    defer _ = mlx.mlx_array_free(xs_1k_f32);
+                    const xg_1k_f32 = try opZeros(s, &.{ hc, 1, 1024 }, .float32);
+                    defer _ = mlx.mlx_array_free(xg_1k_f32);
+                    const df0 = try loraDown(s, x2_1k_f32, a2_1k);
+                    _ = mlx.mlx_array_free(df0);
+                    const df1 = try loraDownStream(s, xs_1k_f32, a2_1k);
+                    _ = mlx.mlx_array_free(df1);
+                    const df2 = try loraDownStream(s, xs_1k_f32, a3_1k);
+                    _ = mlx.mlx_array_free(df2);
+                    const df3 = try loraDown(s, xg_1k_f32, a3_1k);
+                    _ = mlx.mlx_array_free(df3);
+                }
             }
             // Fused LoRA up-add + RMSNorm (Opt #3 + multi-TG counted P2-B):
             // - N=16 warms 1-TG CAP=8;

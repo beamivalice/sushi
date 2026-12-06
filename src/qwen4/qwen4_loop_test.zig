@@ -18,6 +18,7 @@ const kv_disk_cache = @import("../kv_disk_cache.zig");
 const contract = @import("../cooler_contract_test.zig");
 const test_support = @import("../test_support.zig");
 const qwen4_loop = @import("qwen4_loop.zig");
+const qwen4_loop_rt = @import("qwen4_loop_rt.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_plan = @import("qwen4_plan.zig");
 const qwen4_prefix = @import("qwen4_prefix.zig");
@@ -655,6 +656,41 @@ fn refLoopCd(
         }
     }
     return out;
+}
+
+test "qwen4 loop ops: warmCrossDtypeLoopPsos warms split-K loraDown for (bf16,f16) and (f16,f16) with 0 late pipelines" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer arch_handle.engineHoldEnd();
+
+    const s = mlx.engine.stream();
+    try qwen4_loop_rt.warmCrossDtypeLoopPsos(s, .bfloat16, .float16);
+
+    const late_before = tensor_core.pipelines_late;
+    const was_sealed = tensor_core.sealed;
+    tensor_core.sealed = true;
+    defer tensor_core.sealed = was_sealed;
+
+    var x_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_bf16);
+    try mlx.check(mlx.mlx_zeros(&x_bf16, &[_]c_int{ 1, 1024 }, 2, .bfloat16, s));
+    var x_f16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_f16);
+    try mlx.check(mlx.mlx_zeros(&x_f16, &[_]c_int{ 1, 1024 }, 2, .float16, s));
+    var a_f16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_f16);
+    try mlx.check(mlx.mlx_zeros(&a_f16, &[_]c_int{ 4, 1024 }, 2, .float16, s));
+
+    const y_bf16 = try loop_ops.loraDown(s, x_bf16, a_f16);
+    defer _ = mlx.mlx_array_free(y_bf16);
+    const y_f16 = try loop_ops.loraDown(s, x_f16, a_f16);
+    defer _ = mlx.mlx_array_free(y_f16);
+    try mlx.check(mlx.mlx_array_eval(y_f16));
+
+    try testing.expectEqual(late_before, tensor_core.pipelines_late);
 }
 
 test "qwen4 loop ops: crossUpMix and crossUpMixInto match crossMix across bf16/f16 decode and wide prefill" {
@@ -1991,5 +2027,194 @@ test "ensureQsaLayerFixed preserves live entry.qsa_pooled and qa.pooled_blocks o
         defer _ = mlx.mlx_array_free(alias);
         try mlx.check(mlx.mlx_array_set(&alias, solo.array));
         try testing.expect(!try mlx.engine.soleWithView(solo.array, solo.array));
+    }
+}
+
+test "qwen4 loop checkpoint: lend/commit QSA history preserves captured core-GDN extra-pass states and populates handOverSsmCheckpoint end-point" {
+    const ssm_cache = @import("../ssm_cache.zig");
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer arch_handle.engineHoldEnd();
+
+    const a = testing.allocator;
+    const s = mlx.engine.stream();
+    const wp = mlx.engine.widePhase();
+    defer wp.end();
+
+    const pos_p: usize = 10;
+    const pos_pk: usize = 14;
+    const ratio: c_int = 4;
+    const extra_cnt: usize = 2;
+
+    var live: [2]trunk_mod.SSMCacheEntry = .{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = ratio, .qsa_hist_rows = @intCast(pos_p) },
+    };
+    defer for (&live) |*e| {
+        if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+        if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+        qwen4_qsa_state.ssmFreeQsaState(e);
+    };
+
+    // Layer 0: core GDN at pos = P with distinct pass-0 and extra-pass sentinel values.
+    const conv0_p: [24]f32 = @splat(1.0);
+    const ssm0_p: [32]f32 = @splat(10.0);
+    live[0].conv_state = try makeArrFromF32(s, &conv0_p, &.{ 1, 3, 8 }, .bfloat16);
+    live[0].ssm_state = try makeArrFromF32(s, &ssm0_p, &.{ 1, 2, 4, 4 }, .float32);
+    const le_gdn = try qwen4_qsa_state.ensureLoopLayerExtra(&live[0], a, extra_cnt, null);
+    for (le_gdn.extra_ssm, 0..) |*xs, i| {
+        xs.initialized = true;
+        const cv: [24]f32 = @splat(11.0 + @as(f32, @floatFromInt(i)));
+        const sv: [32]f32 = @splat(101.0 + @as(f32, @floatFromInt(i)));
+        xs.conv_state = try makeArrFromF32(s, &cv, &.{ 1, 3, 8 }, .bfloat16);
+        xs.ssm_state = try makeArrFromF32(s, &sv, &.{ 1, 2, 4, 4 }, .float32);
+    }
+
+    // Layer 1: core QSA at pos = P (non-block-aligned so leftover rows > 0) with pooled bank + extra-pass KV & history.
+    const qsa_aux_p: [1 * 10 * 16]f32 = @splat(3.0);
+    const qsa_pool_p: [1 * 2 * 16]f32 = @splat(4.0);
+    live[1].aux_state = try makeArrFromF32(s, &qsa_aux_p, &.{ 1, 10, 16 }, .float32);
+    live[1].qsa_pooled = try makeArrFromF32(s, &qsa_pool_p, &.{ 1, 2, 16 }, .float32);
+    const le_qsa = try qwen4_qsa_state.ensureLoopLayerExtra(&live[1], a, extra_cnt, .{ .scheme = .off, .bits = 8, .group_size = 64 });
+    le_qsa.extra_kv.?.bound(16);
+    for (le_qsa.extra_ssm, 0..) |*xs, i| {
+        xs.qsa_ratio = ratio;
+        xs.qsa_hist_rows = @intCast(pos_p);
+        const ex_aux: [1 * 10 * 16]f32 = @splat(30.0 + @as(f32, @floatFromInt(i)));
+        const ex_pool: [1 * 2 * 16]f32 = @splat(40.0 + @as(f32, @floatFromInt(i)));
+        xs.aux_state = try makeArrFromF32(s, &ex_aux, &.{ 1, 10, 16 }, .float32);
+        xs.qsa_pooled = try makeArrFromF32(s, &ex_pool, &.{ 1, 2, 16 }, .float32);
+        const kv_p: [1 * 2 * 10 * 16]f32 = @splat(50.0 + @as(f32, @floatFromInt(i)));
+        const k_arr = try makeArrFromF32(s, &kv_p, &.{ 1, 2, 10, 16 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(k_arr);
+        const v_arr = try makeArrFromF32(s, &kv_p, &.{ 1, 2, 10, 16 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(v_arr);
+        var vw = try le_qsa.extra_kv.?.update(@intCast(i), k_arr, v_arr, s, 0);
+        vw.deinit();
+    }
+
+    // 1. Capture checkpoint at pos = P (mirroring `qwen4_prefix.captureCheckpoint`).
+    var cps_p = [_]trunk_mod.SSMCheckpoint{
+        try ssm_cache.captureSsmCheckpointWith(a, &live, pos_p, s, &qwen4_qsa_state.ssm_hooks),
+    };
+    defer cps_p[0].deinit(a);
+    try qwen4_qsa_state.attachLoopExtraToCheckpoint(&cps_p[0], &live, s);
+
+    // Record captured QSA extra-pass KV handles so we verify they are not redundantly re-packed.
+    const saved_qsa_k_ctx = cps_p[0].layers[1].conv_state.ctx;
+    const saved_qsa_v_ctx = cps_p[0].layers[1].ssm_state.ctx;
+    try testing.expect(saved_qsa_k_ctx != null and saved_qsa_v_ctx != null);
+    try testing.expectEqual(@as(c_int, 1 + extra_cnt), mlx.getShape(cps_p[0].layers[1].aux_state)[0]);
+
+    // 2. Advance `live` from P = 10 to P + K = 14 with distinct future sentinel states!
+    const conv0_pk: [24]f32 = @splat(2.0);
+    const ssm0_pk: [32]f32 = @splat(20.0);
+    _ = mlx.mlx_array_free(live[0].conv_state);
+    _ = mlx.mlx_array_free(live[0].ssm_state);
+    live[0].conv_state = try makeArrFromF32(s, &conv0_pk, &.{ 1, 3, 8 }, .bfloat16);
+    live[0].ssm_state = try makeArrFromF32(s, &ssm0_pk, &.{ 1, 2, 4, 4 }, .float32);
+    for (le_gdn.extra_ssm, 0..) |*xs, i| {
+        _ = mlx.mlx_array_free(xs.conv_state);
+        _ = mlx.mlx_array_free(xs.ssm_state);
+        const cv: [24]f32 = @splat(21.0 + @as(f32, @floatFromInt(i)));
+        const sv: [32]f32 = @splat(201.0 + @as(f32, @floatFromInt(i)));
+        xs.conv_state = try makeArrFromF32(s, &cv, &.{ 1, 3, 8 }, .bfloat16);
+        xs.ssm_state = try makeArrFromF32(s, &sv, &.{ 1, 2, 4, 4 }, .float32);
+    }
+
+    const qsa_aux_pk: [1 * 14 * 16]f32 = @splat(5.0);
+    const qsa_pool_pk: [1 * 3 * 16]f32 = @splat(6.0);
+    _ = mlx.mlx_array_free(live[1].aux_state);
+    _ = mlx.mlx_array_free(live[1].qsa_pooled);
+    live[1].aux_state = try makeArrFromF32(s, &qsa_aux_pk, &.{ 1, 14, 16 }, .float32);
+    live[1].qsa_pooled = try makeArrFromF32(s, &qsa_pool_pk, &.{ 1, 3, 16 }, .float32);
+    live[1].qsa_hist_rows = @intCast(pos_pk);
+    for (le_qsa.extra_ssm, 0..) |*xs, i| {
+        _ = mlx.mlx_array_free(xs.aux_state);
+        _ = mlx.mlx_array_free(xs.qsa_pooled);
+        xs.qsa_hist_rows = @intCast(pos_pk);
+        const ex_aux: [1 * 14 * 16]f32 = @splat(35.0 + @as(f32, @floatFromInt(i)));
+        const ex_pool: [1 * 3 * 16]f32 = @splat(45.0 + @as(f32, @floatFromInt(i)));
+        xs.aux_state = try makeArrFromF32(s, &ex_aux, &.{ 1, 14, 16 }, .float32);
+        xs.qsa_pooled = try makeArrFromF32(s, &ex_pool, &.{ 1, 3, 16 }, .float32);
+        const kv_add: [1 * 2 * 4 * 16]f32 = @splat(60.0 + @as(f32, @floatFromInt(i)));
+        const k_arr = try makeArrFromF32(s, &kv_add, &.{ 1, 2, 4, 16 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(k_arr);
+        const v_arr = try makeArrFromF32(s, &kv_add, &.{ 1, 2, 4, 16 }, .bfloat16);
+        defer _ = mlx.mlx_array_free(v_arr);
+        var vw = try le_qsa.extra_kv.?.update(@intCast(i), k_arr, v_arr, s, 0);
+        vw.deinit();
+    }
+
+    // 3. `lendQsaHistoryToLatest` + `dropQsaHistory` must keep `cp@P`'s extra-pass GDN states untouched (11/12, 101/102)
+    //    and preserve packed QSA extra-pass KV handles while dropping only QSA pooled banks.
+    try qwen4_qsa_state.lendQsaHistoryToLatest(&cps_p, &live, s);
+    try testing.expectEqual(saved_qsa_k_ctx, cps_p[0].layers[1].conv_state.ctx);
+    try testing.expectEqual(saved_qsa_v_ctx, cps_p[0].layers[1].ssm_state.ctx);
+    qwen4_qsa_state.dropQsaHistory(&cps_p[0]);
+    try testing.expect(cps_p[0].layers[0].aux_state.ctx != null);
+    try testing.expect(cps_p[0].layers[0].qsa_pooled.ctx != null);
+    try testing.expect(cps_p[0].layers[1].qsa_pooled.ctx == null);
+    try testing.expectEqual(saved_qsa_k_ctx, cps_p[0].layers[1].conv_state.ctx);
+    try testing.expectEqual(saved_qsa_v_ctx, cps_p[0].layers[1].ssm_state.ctx);
+
+    {
+        const got_c = try readF32Owned(a, cps_p[0].layers[0].aux_state, s);
+        defer a.free(got_c);
+        const got_s = try readF32Owned(a, cps_p[0].layers[0].qsa_pooled, s);
+        defer a.free(got_s);
+        try testing.expect(@abs(got_c[0] - 11.0) < 1e-3);
+        try testing.expect(@abs(got_c[24] - 12.0) < 1e-3);
+        try testing.expect(@abs(got_s[0] - 101.0) < 1e-3);
+        try testing.expect(@abs(got_s[32] - 102.0) < 1e-3);
+    }
+
+    // 4. `commitQsaHistoryToLatest` on `cp@P` must ALSO preserve `cp@P`'s extra-pass GDN states (NOT P + K!).
+    try qwen4_qsa_state.commitQsaHistoryToLatest(&cps_p, &live, s);
+    try testing.expectEqual(saved_qsa_k_ctx, cps_p[0].layers[1].conv_state.ctx);
+    try testing.expectEqual(saved_qsa_v_ctx, cps_p[0].layers[1].ssm_state.ctx);
+    try testing.expect(cps_p[0].layers[1].qsa_pooled.ctx != null);
+    try testing.expectEqual(@as(c_int, 2), mlx.getShape(cps_p[0].layers[1].qsa_pooled)[1]);
+    {
+        const got_c = try readF32Owned(a, cps_p[0].layers[0].aux_state, s);
+        defer a.free(got_c);
+        const got_s = try readF32Owned(a, cps_p[0].layers[0].qsa_pooled, s);
+        defer a.free(got_s);
+        try testing.expect(@abs(got_c[0] - 11.0) < 1e-3);
+        try testing.expect(@abs(got_c[24] - 12.0) < 1e-3);
+        try testing.expect(@abs(got_s[0] - 101.0) < 1e-3);
+        try testing.expect(@abs(got_s[32] - 102.0) < 1e-3);
+    }
+
+    // 5. A fresh `handOverSsmCheckpoint` end-point at P + K (null extra-pass fields) MUST receive the P + K states!
+    var cps_end = [_]trunk_mod.SSMCheckpoint{
+        try ssm_cache.handOverSsmCheckpointWith(a, &live, pos_pk, s, &qwen4_qsa_state.ssm_hooks),
+    };
+    defer cps_end[0].deinit(a);
+    try testing.expect(cps_end[0].layers[0].aux_state.ctx == null);
+    try testing.expect(cps_end[0].layers[0].qsa_pooled.ctx == null);
+    try testing.expect(cps_end[0].layers[1].conv_state.ctx == null);
+    try testing.expect(cps_end[0].layers[1].ssm_state.ctx == null);
+    try testing.expectEqual(@as(c_int, 1), mlx.getShape(cps_end[0].layers[1].aux_state)[0]);
+
+    try qwen4_qsa_state.commitQsaHistoryToLatest(&cps_end, &live, s);
+    try testing.expect(cps_end[0].layers[0].aux_state.ctx != null);
+    try testing.expect(cps_end[0].layers[0].qsa_pooled.ctx != null);
+    try testing.expect(cps_end[0].layers[1].conv_state.ctx != null);
+    try testing.expect(cps_end[0].layers[1].ssm_state.ctx != null);
+    try testing.expectEqual(@as(c_int, 1 + extra_cnt), mlx.getShape(cps_end[0].layers[1].aux_state)[0]);
+    try testing.expectEqual(@as(c_int, 3), mlx.getShape(cps_end[0].layers[1].qsa_pooled)[1]);
+    {
+        const got_c = try readF32Owned(a, cps_end[0].layers[0].aux_state, s);
+        defer a.free(got_c);
+        const got_s = try readF32Owned(a, cps_end[0].layers[0].qsa_pooled, s);
+        defer a.free(got_s);
+        try testing.expect(@abs(got_c[0] - 21.0) < 1e-3);
+        try testing.expect(@abs(got_c[24] - 22.0) < 1e-3);
+        try testing.expect(@abs(got_s[0] - 201.0) < 1e-3);
+        try testing.expect(@abs(got_s[32] - 202.0) < 1e-3);
     }
 }

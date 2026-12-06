@@ -338,7 +338,7 @@ pub const LoopRuntime = struct {
     }
 };
 
-fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !void {
+pub fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !void {
     const l_one: c_int = 1;
     const l_dec: c_int = 2;
     const l_pf: c_int = 36;
@@ -440,6 +440,23 @@ fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !voi
     for ([_]A{ x1_2, xd2, xp2 }) |x2| {
         const y = try loop_ops.loraAdd(s, x2, x2, .{ .a_t = la, .b = lb, .scale = 1.0, .round = .sushi });
         _ = mlx.mlx_array_free(y);
+    }
+    // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= joined_rows_cap)
+    // for `(act_dt, w_dt)` (core/coda LoRAs) and `(w_dt, w_dt)` (`applyEntry` / `applyCrossMixInto`).
+    if (mlx.engine.enabled and mlx.engine.isStream(s)) {
+        var x_act_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_act_1k);
+        try mlx.check(mlx.mlx_zeros(&x_act_1k, &[_]c_int{ 1, 1024 }, 2, act_dt, s));
+        var x_w_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_w_1k);
+        try mlx.check(mlx.mlx_zeros(&x_w_1k, &[_]c_int{ 1, 1024 }, 2, w_dt, s));
+        var a_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_1k);
+        try mlx.check(mlx.mlx_zeros(&a_1k, &[_]c_int{ r, 1024 }, 2, w_dt, s));
+        const d_act = try loop_ops.loraDown(s, x_act_1k, a_1k);
+        _ = mlx.mlx_array_free(d_act);
+        const d_w = try loop_ops.loraDown(s, x_w_1k, a_1k);
+        _ = mlx.mlx_array_free(d_w);
     }
 }
 
