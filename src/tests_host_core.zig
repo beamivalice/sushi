@@ -50,6 +50,7 @@ test {
     _ = @import("metrics_history.zig");
     _ = @import("request_log.zig");
     _ = @import("disk_format.zig");
+    _ = @import("safetensors_host.zig");
     _ = @import("opencode_persist.zig");
     _ = @import("parent_watch.zig");
     _ = @import("boot_gate.zig");

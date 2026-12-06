@@ -4,6 +4,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const model_weights = @import("../model_weights.zig");
+const safetensors_host = @import("../safetensors_host.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const prefill_job = @import("../prefill_job.zig");
 const Tokenizer = @import("../text/tokenizer.zig").Tokenizer;
@@ -32,22 +33,19 @@ pub fn prepare(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []cons
 /// The oracle's 40 prompt ids (allocated with `a`), read before any load; a pack without an oracle (the STQ tiny), 40
 /// seeded ids under its vocabulary.
 pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
-    const path = try std.fmt.allocPrintSentinel(a, "{s}/oracle.safetensors", .{dir}, 0);
+    const path = try std.fmt.allocPrint(a, "{s}/oracle.safetensors", .{dir});
     defer a.free(path);
     const io = std.Io.Threaded.global_single_threaded.io();
     std.Io.Dir.cwd().access(io, path, .{}) catch return seededPrompt(a, dir);
-    const cpu = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(cpu);
-    var w = model_weights.Weights.init(a);
-    defer w.deinit();
-    try model_weights.loadSafetensorsFile(a, &w, path.ptr, cpu, true);
-    // Read as stored, with no op: the engine refuses an MLX stream while a test's held load stands.
-    const ids = w.get("ids") orelse return error.Hy4OracleIds;
-    if (mlx.mlx_array_dtype(ids) != .int32) return error.Hy4OracleIds;
-    try mlx.check(mlx.mlx_array_eval(ids));
-    const v = (mlx.mlx_array_data_int32(ids) orelse return error.HostRead)[0..40];
-    const out = try a.alloc(u32, v.len);
-    for (v, out) |x, *d| d.* = @intCast(x);
+    const ids = safetensors_host.readSlice(i32, a, io, path, "ids") catch |err| return switch (err) {
+        error.TensorNotFound, error.DtypeMismatch => error.Hy4OracleIds,
+        else => err,
+    };
+    defer a.free(ids);
+    if (ids.len < 40) return error.Hy4OracleIds;
+    const out = try a.alloc(u32, 40);
+    errdefer a.free(out);
+    for (ids[0..40], out) |x, *d| d.* = std.math.cast(u32, x) orelse return error.Hy4OracleIds;
     return out;
 }
 
