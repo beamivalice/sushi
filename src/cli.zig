@@ -3,7 +3,7 @@
 //!
 //!   sushi run qwen3.8-flash-next          # download if missing, serve, drop into a REPL
 //!   sushi pull qwen3.8-flash-next:2.75bpw # download only
-//!   sushi run qwen4-35b-a3b               # Qwen4-35B-A3B (32 GB; :3bpw for 24 GB)
+//!   sushi run qwen4-35b-a3b               # Qwen4-35B-A3B (32 GB; :3bpw for 24 GB; :2.25bpw for 16 GB streamed / 24 GB resident)
 //!   sushi run hy4-flash                   # Hy4-Flash (96 GB)
 //!   sushi list                            # the Sushi packs for this Mac, and what's on disk
 //!
@@ -231,14 +231,17 @@ pub fn parsePullArgs(rest: []const []const u8) error{ MissingModel, UnexpectedAr
 
 pub const ListOptions = struct {
     hf_cache: bool = false,
+    include_fixtures: bool = false,
 };
 
-/// `sushi list [--hf-cache]`
+/// `sushi list [--hf-cache] [--include-fixtures]`
 pub fn parseListArgs(rest: []const []const u8) error{UnexpectedArgument}!ListOptions {
     var opts: ListOptions = .{};
     for (rest) |arg| {
         if (std.mem.eql(u8, arg, "--hf-cache")) {
             opts.hf_cache = true;
+        } else if (std.mem.eql(u8, arg, "--include-fixtures")) {
+            opts.include_fixtures = true;
         } else {
             return error.UnexpectedArgument;
         }
@@ -1266,42 +1269,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
     var seen: std.StringHashMapUnmanaged(void) = .empty;
 
     var count: usize = 0;
-    var root_opened = false;
-    if (std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true })) |d| {
-        var dir = d;
-        defer dir.close(io);
-        root_opened = true;
-        var it = dir.iterate();
-        while (it.next(io) catch null) |entry| {
-            if (!treeEntryDescends(entry.kind)) continue;
-            if (entry.name.len == 0 or entry.name[0] == '.') continue;
-            var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
-            defer sub.close(io);
-            if (isModelDir(io, &sub)) {
-                try markSeen(sa, &seen, entry.name);
-                if (online and isCatalogName(entry.name)) continue;
-                try printLocalHeader(w, count);
-                try printModelRow(io, allocator, w, &sub, entry.name, root, check_packs);
-                count += 1;
-                continue;
-            }
-            // org/ level: one more hop down.
-            var sub_it = sub.iterate();
-            while (sub_it.next(io) catch null) |sub_entry| {
-                if (!treeEntryDescends(sub_entry.kind)) continue;
-                var leaf = sub.openDir(io, sub_entry.name, .{ .iterate = true }) catch continue;
-                defer leaf.close(io);
-                if (!isModelDir(io, &leaf)) continue;
-                var name_buf: [512]u8 = undefined;
-                const full = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
-                try markSeen(sa, &seen, full);
-                if (online and isCatalogName(full)) continue;
-                try printLocalHeader(w, count);
-                try printModelRow(io, allocator, w, &leaf, full, root, check_packs);
-                count += 1;
-            }
-        }
-    } else |_| {}
+    const root_opened = try listLocalRoot(io, allocator, sa, w, root, opts, online, check_packs, &seen, &count);
 
     if (hf_root) |hr| if (!std.mem.eql(u8, hr, root)) {
         // Quiet `[discovery] skip ...` info lines so non-MLX / partial repos in the HF cache don't spam stderr.
@@ -1335,6 +1303,56 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
             try w.writeAll("(none)\n");
         }
     }
+}
+
+fn listLocalRoot(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    sa: std.mem.Allocator,
+    w: *std.Io.Writer,
+    root: []const u8,
+    opts: ListOptions,
+    online: bool,
+    check_packs: bool,
+    seen: *std.StringHashMapUnmanaged(void),
+    count: *usize,
+) !bool {
+    var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (!treeEntryDescends(entry.kind)) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        if (!opts.include_fixtures and model_discovery.isFixturesDirName(entry.name)) continue;
+        var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+        defer sub.close(io);
+        if (isModelDir(io, &sub)) {
+            try markSeen(sa, seen, entry.name);
+            if (online and isCatalogName(entry.name)) continue;
+            try printLocalHeader(w, count.*);
+            try printModelRow(io, allocator, w, &sub, entry.name, root, check_packs);
+            count.* += 1;
+            continue;
+        }
+        // org/ level: one more hop down.
+        var sub_it = sub.iterate();
+        while (sub_it.next(io) catch null) |sub_entry| {
+            if (!treeEntryDescends(sub_entry.kind)) continue;
+            if (sub_entry.name.len == 0 or sub_entry.name[0] == '.') continue;
+            if (!opts.include_fixtures and model_discovery.isFixturesDirName(sub_entry.name)) continue;
+            var leaf = sub.openDir(io, sub_entry.name, .{ .iterate = true }) catch continue;
+            defer leaf.close(io);
+            if (!isModelDir(io, &leaf)) continue;
+            var name_buf: [512]u8 = undefined;
+            const full = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
+            try markSeen(sa, seen, full);
+            if (online and isCatalogName(full)) continue;
+            try printLocalHeader(w, count.*);
+            try printModelRow(io, allocator, w, &leaf, full, root, check_packs);
+            count.* += 1;
+        }
+    }
+    return true;
 }
 
 fn printLocalHeader(w: *std.Io.Writer, count: usize) !void {
@@ -2587,6 +2605,7 @@ pub const test_hooks = if (builtin.is_test) struct {
     pub const treeEntryDescends = self_mod.treeEntryDescends;
     pub const isModelDir = self_mod.isModelDir;
     pub const printModelRow = self_mod.printModelRow;
+    pub const listLocalRoot = self_mod.listLocalRoot;
     pub const dirBytesOneLevel = self_mod.dirBytesOneLevel;
     pub const resolveReplApiKeyWithEnv = self_mod.resolveReplApiKeyWithEnv;
     pub const changeToolFolder = self_mod.changeToolFolder;

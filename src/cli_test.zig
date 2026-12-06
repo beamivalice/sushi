@@ -103,6 +103,7 @@ const packChecksFor = hooks.packChecksFor;
 const treeEntryDescends = hooks.treeEntryDescends;
 const isModelDir = hooks.isModelDir;
 const printModelRow = hooks.printModelRow;
+const listLocalRoot = hooks.listLocalRoot;
 const dirBytesOneLevel = hooks.dirBytesOneLevel;
 const resolveReplApiKeyWithEnv = hooks.resolveReplApiKeyWithEnv;
 const changeToolFolder = hooks.changeToolFolder;
@@ -165,6 +166,8 @@ test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("qwen4-35b-a3b:latest").?.repo);
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("QWEN4-35B-A3B:4BPW").?.repo);
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", resolveShortName("qwen4-35b-a3b:3bpw").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", resolveShortName("qwen4-35b-a3b:2.25bpw").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", resolveShortName("QWEN4-35B-A3B:2.25BPW").?.repo);
     try testing.expect(resolveShortName("qwen4-35b-a3b:2bpw") == null);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("glm-5.3-flash").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2bpw", resolveShortName("glm-5.3-flash:2bpw").?.repo);
@@ -192,6 +195,7 @@ test "pull: only the beamster org, an alias or beamster/<repo>, before anything 
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", (try checkPullable("qwen3.8-flash-next:2.75bpw")).repo);
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", (try checkPullable("qwen4-35b-a3b")).repo);
     try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", (try checkPullable("qwen4-35b-a3b:3bpw")).repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", (try checkPullable("qwen4-35b-a3b:2.25bpw")).repo);
     try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("beamster/Some-Pack")).repo);
     try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", (try checkPullable("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw")).repo);
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", (try checkPullable("beamster/Qwen3.8-Flash-Next-Sushi-4bpw")).repo);
@@ -232,8 +236,10 @@ test "pull and list reject stray arguments" {
     try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
     // A flag where the model goes is refused as an argument, never looked up as a model name.
     try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{"--hf-cache"}));
-    try testing.expectEqual(ListOptions{ .hf_cache = false }, try parseListArgs(&.{}));
-    try testing.expectEqual(ListOptions{ .hf_cache = true }, try parseListArgs(&.{"--hf-cache"}));
+    try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = false }, try parseListArgs(&.{}));
+    try testing.expectEqual(ListOptions{ .hf_cache = true, .include_fixtures = false }, try parseListArgs(&.{"--hf-cache"}));
+    try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = true }, try parseListArgs(&.{"--include-fixtures"}));
+    try testing.expectEqual(ListOptions{ .hf_cache = true, .include_fixtures = true }, try parseListArgs(&.{ "--hf-cache", "--include-fixtures" }));
     try testing.expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
 }
 
@@ -268,8 +274,12 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
     try testing.expectEqual(Verdict.fits, verdictFor(a275, 64));
     try testing.expectEqual(Verdict.may_stream, verdictFor(a4, 95));
     try testing.expectEqual(Verdict.fits, verdictFor(a4, 96));
+    const q4_225 = aliasForRepo(resolveShortName("qwen4-35b-a3b:2.25bpw").?.repo).?;
     const q4_3 = aliasForRepo(resolveShortName("qwen4-35b-a3b:3bpw").?.repo).?;
     const q4_4 = aliasForRepo(resolveShortName("qwen4-35b-a3b:4bpw").?.repo).?;
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_225, 16));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_225, 23));
+    try testing.expectEqual(Verdict.fits, verdictFor(q4_225, 24));
     try testing.expectEqual(Verdict.may_stream, verdictFor(q4_3, 16));
     try testing.expectEqual(Verdict.may_stream, verdictFor(q4_3, 23));
     try testing.expectEqual(Verdict.fits, verdictFor(q4_3, 24));
@@ -301,8 +311,9 @@ test "list recommends one pack per family from the tier table" {
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 96).?.tag);
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 128).?.tag);
     const q4 = "qwen4-35b-a3b";
-    try testing.expect(recommendedAlias(q4, 16) == null);
-    try testing.expect(recommendedAlias(q4, 23) == null);
+    try testing.expect(recommendedAlias(q4, 15) == null);
+    try testing.expectEqualStrings("2.25bpw", recommendedAlias(q4, 16).?.tag);
+    try testing.expectEqualStrings("2.25bpw", recommendedAlias(q4, 23).?.tag);
     try testing.expectEqualStrings("3bpw", recommendedAlias(q4, 24).?.tag);
     try testing.expectEqualStrings("3bpw", recommendedAlias(q4, 31).?.tag);
     try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 32).?.tag);
@@ -332,6 +343,9 @@ test "pull warns only below the documented tier, naming --memory-budget-gb" {
     try testing.expect(std.mem.indexOf(u8, warn, "--memory-budget-gb") != null);
     const dsv41_warn = tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", 64).?;
     try testing.expect(std.mem.indexOf(u8, dsv41_warn, "documented 96 GB") != null);
+    try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", 24) == null);
+    const q4_225_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", 16).?;
+    try testing.expect(std.mem.indexOf(u8, q4_225_warn, "documented 24 GB") != null);
     try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", 24) == null);
     const q4_3_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", 16).?;
     try testing.expect(std.mem.indexOf(u8, q4_3_warn, "documented 24 GB") != null);
@@ -425,11 +439,26 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
 }
 
-test "list on 24 GB and 32 GB Macs: recommends one pack per family independently from the tier table" {
+test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family independently from the tier table" {
     try test_note.needArchs(&.{"qwen4"});
     var rows: [aliases.len]CatalogRow = undefined;
     for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
     var buf: [4096]u8 = undefined;
+    {
+        var w = std.Io.Writer.fixed(&buf);
+        try writeCatalog(&w, 16, &rows);
+        var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+        var recommended: usize = 0;
+        var qwen4_225bpw = false;
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
+            recommended += 1;
+            try testing.expect(std.mem.indexOf(u8, line, "may stream (--memory-budget-gb)") != null);
+            if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:2.25bpw")) qwen4_225bpw = true;
+        }
+        try testing.expect(qwen4_225bpw);
+        try testing.expectEqual(@as(usize, 1), recommended);
+    }
     {
         var w = std.Io.Writer.fixed(&buf);
         try writeCatalog(&w, 24, &rows);
@@ -492,6 +521,7 @@ test "cli: every short name is a published Sushi pack" {
     for (aliases) |a| {
         try testing.expect(isBeamsterRepo(a.repo));
         try testing.expect(!dp.isRetiredCatalogPack(a.repo));
+        try testing.expect(!dp.isTestFixtureRepo(a.repo));
         try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/Qwen4-35B-A3B-Sushi-STQ-") or
             std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
@@ -1151,6 +1181,103 @@ test "cli: an unparsed argument is classified, never silently ignored" {
         try testing.expect(r.hint().len > 0);
     }
     try testing.expect(std.mem.indexOf(u8, ArgReject.equals_form.hint(), "separate argument") != null);
+}
+
+test "cli: list skips tiny-models and test-fixtures by default and shows them with --include-fixtures" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    const root = try std.fmt.allocPrint(testing.allocator, "{s}/models", .{base});
+    defer testing.allocator.free(root);
+
+    for ([_][]const u8{
+        "models/tiny-models/qwen4-tiny",
+        "models/test-fixtures/legacy-tiny",
+        "models/org/tiny-models",
+        "models/org/test-fixtures",
+        "models/org/real-pack",
+        "models/flat-pack",
+        "external/ext-tiny-target/linked-tiny",
+        "external/ext-fixture-target",
+    }) |rel| {
+        try model_discovery.writePackStub(io, tmp.dir, rel);
+        var sb: [256]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sb, "{s}/model.safetensors", .{rel}), .data = "0123" });
+    }
+    // Also pin symlinked fixture directories at depth 1 and depth 2 (separate root so both real and symlinked dirs are tested).
+    const sym_root = try std.fmt.allocPrint(testing.allocator, "{s}/sym-models", .{base});
+    defer testing.allocator.free(sym_root);
+    try tmp.dir.createDirPath(io, "sym-models/org");
+    try model_discovery.writePackStub(io, tmp.dir, "sym-models/org/real-pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sym-models/org/real-pack/model.safetensors", .data = "0123" });
+    try tmp.dir.symLink(io, "../external/ext-tiny-target", "sym-models/tiny-models", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../external/ext-fixture-target", "sym-models/org/test-fixtures", .{ .is_directory = true });
+
+    // Default (`include_fixtures = false`): skips depth-1 and depth-2 fixture directories (real and symlinked).
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, root, .{}, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 2), count);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "flat-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models") == null);
+        try testing.expect(std.mem.indexOf(u8, text, "test-fixtures") == null);
+    }
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, sym_root, .{}, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 1), count);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models") == null);
+        try testing.expect(std.mem.indexOf(u8, text, "test-fixtures") == null);
+    }
+
+    // Opt-in (`--include-fixtures`): includes fixture directories at both depth 1 and depth 2 (real and symlinked).
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, root, .{ .include_fixtures = true }, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 6), count);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models/qwen4-tiny") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "test-fixtures/legacy-tiny") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/tiny-models") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/test-fixtures") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "flat-pack") != null);
+    }
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, sym_root, .{ .include_fixtures = true }, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 3), count);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models/linked-tiny") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/test-fixtures") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+    }
 }
 
 test "cli: list tree walk descends into symlinked model dirs" {

@@ -34,8 +34,10 @@ Commands:
   list                Show the Sushi packs with their size, whether they
                       are downloaded and whether this Mac meets their
                       memory tier (the recommended one marked), then
-                      the other models on disk. Offline: the local
-                      models only.
+                      the other models on disk (hiding test-fixture
+                      folders unless --include-fixtures is given).
+                      Offline: the local models only.
+                      `sushi list --help` for options
   serve               Start the server over ~/.sushi/models
                       (every pulled model loads on demand by name)
   launch <agent>      Configure + launch a coding agent CLI against the

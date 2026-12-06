@@ -831,6 +831,12 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
     const q4 = try row(arena, .{ .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .size = null, .installed = "/m/it's/Qwen3.8-Flash-Next-Sushi-STQ-4bpw" }, 64);
     try testing.expect(!q4.recommended and !q4.fits.? and q4.installed);
     try testing.expect(std.mem.startsWith(u8, q4.launch.?, "sushi serve --model '/m/it'\\''s/Qwen3.8-Flash-Next-Sushi-STQ-4bpw' --mtp --kv-quant 8"));
+    const q35_225_16 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", .size = 50 << 30, .installed = "/m/q35-225" }, 16);
+    try testing.expect(q35_225_16.recommended and !q35_225_16.fits.? and q35_225_16.tier_gb.? == 24);
+    try testing.expectEqualStrings("qwen4-35b-a3b", q35_225_16.name);
+    try testing.expect(std.mem.startsWith(u8, q35_225_16.launch.?, "sushi serve --model '/m/q35-225' --memory-budget-gb 10 --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 32768"));
+    const q35_225_24 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", .size = 50 << 30 }, 24);
+    try testing.expect(!q35_225_24.recommended and q35_225_24.fits.? and q35_225_24.tier_gb.? == 24);
     const q35_3 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", .size = 53 << 30, .installed = "/m/q35-3" }, 24);
     try testing.expect(q35_3.recommended and q35_3.fits.? and q35_3.tier_gb.? == 24);
     try testing.expectEqualStrings("qwen4-35b-a3b", q35_3.name);

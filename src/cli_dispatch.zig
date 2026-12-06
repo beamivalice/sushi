@@ -193,7 +193,7 @@ pub fn dispatchSubcommand(
         return .done;
     } else if (std.mem.eql(u8, cmd, "list")) {
         const list_opts = cli_mod.parseListArgs(initial_args[2..]) catch {
-            log.err("sushi list: unexpected argument (usage: sushi list [--hf-cache])\n", .{});
+            log.err("sushi list: unexpected argument (usage: sushi list [--hf-cache] [--include-fixtures])\n", .{});
             std.process.exit(1);
         };
         try cli_mod.cmdList(allocator, io, list_opts);
