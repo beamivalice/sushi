@@ -2472,23 +2472,29 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
         server_state.shutdown_requested.store(true, .release);
     }
     const t0 = nowMsMonotonic(t.io);
+    const use_arena = o.sent.len >= (2 << 20);
     const reader = try std.Thread.spawn(.{}, struct {
-        fn run(c: *Conn, lim: *std.atomic.Value(usize), frame_limit: ?i64, s: *State, start: i64) void {
+        fn run(c: *Conn, lim: *std.atomic.Value(usize), frame_limit: ?i64, s: *State, start: i64, fast_arena: bool) void {
             var ws = WsConnT.init(c, lim);
             ws.frame_limit_ms = frame_limit;
-            defer ws.deinit(t.allocator);
+            // Fast path: a >=2 MiB wire burst (e.g. 1 MiB message in 1-byte frames) would
+            // otherwise hit the Debug GPA's per-alloc stack-trace capture 1M+ times.
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            const ra = if (fast_arena) arena.allocator() else t.allocator;
+            defer ws.deinit(ra);
             while (true) {
-                const m = ws.readMessage(t.allocator) catch |e| {
+                const m = ws.readMessage(ra) catch |e| {
                     s.err = e;
                     break;
                 };
-                t.allocator.free(m.payload);
+                ra.free(m.payload);
                 s.messages += 1;
             }
             s.ms = nowMsMonotonic(t.io) - start;
             s.done.store(true, .release);
         }
-    }.run, .{ &conn, &limit, o.ws_frame_limit_ms, &st, t0 });
+    }.run, .{ &conn, &limit, o.ws_frame_limit_ms, &st, t0, use_arena });
     const sender = try std.Thread.spawn(.{}, FeedClient.run, .{&client});
     var shut_at: i64 = 0;
     var waited: u64 = 0;
@@ -2905,8 +2911,14 @@ test "read: a small chunked body in 1-byte chunks, far under the cap, is read" {
 }
 
 fn wsFragmentsOf(a: std.mem.Allocator, payload: usize, frag: usize) ![]u8 {
-    var sent: std.ArrayList(u8) = .empty;
-    errdefer sent.deinit(a);
+    const full = payload / frag;
+    const rem = payload % frag;
+    const full_hdr: usize = if (frag < 126) 6 else 8;
+    const rem_hdr: usize = if (rem == 0) 0 else if (rem < 126) 6 else 8;
+    const total = full * (full_hdr + frag) + rem_hdr + rem;
+    const buf = try a.alloc(u8, total);
+    errdefer a.free(buf);
+    var pos: usize = 0;
     var left = payload;
     var first = true;
     while (left > 0) {
@@ -2915,14 +2927,17 @@ fn wsFragmentsOf(a: std.mem.Allocator, payload: usize, frag: usize) ![]u8 {
         const op: u8 = if (first) 0x01 else 0x00;
         first = false;
         if (n < 126) {
-            try sent.appendSlice(a, &.{ fin | op, 0x80 | @as(u8, @intCast(n)), 0, 0, 0, 0 });
+            @memcpy(buf[pos..][0..6], &[_]u8{ fin | op, 0x80 | @as(u8, @intCast(n)), 0, 0, 0, 0 });
+            pos += 6;
         } else {
-            try sent.appendSlice(a, &.{ fin | op, 0x80 | 126, @as(u8, @intCast(n >> 8)), @as(u8, @intCast(n & 0xff)), 0, 0, 0, 0 });
+            @memcpy(buf[pos..][0..8], &[_]u8{ fin | op, 0x80 | 126, @as(u8, @intCast(n >> 8)), @as(u8, @intCast(n & 0xff)), 0, 0, 0, 0 });
+            pos += 8;
         }
-        try sent.appendNTimes(a, 'm', n);
+        @memset(buf[pos..][0..n], 'm');
+        pos += n;
         left -= n;
     }
-    return sent.toOwnedSlice(a);
+    return buf;
 }
 
 test "ws: a message of exactly the cap is read whatever its fragment size" {

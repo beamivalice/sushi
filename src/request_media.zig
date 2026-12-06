@@ -432,30 +432,102 @@ test "the plan read from an image's header is the grid and size its full decode 
     if (testVp("step5_vl")) |vp| try modes.append(a, vp);
     for (fx.vision_modes) |vp| if (arch_media.servesMode(vp.mode)) try modes.append(a, vp);
     const dsv_config = arch_media.testConfig("deepseek_v41");
-    for (sizes) |size| {
-        const url = try testPngUrl(a, size[0], size[1]);
-        defer a.free(url);
-        const b64 = url[std.mem.indexOf(u8, url, ";base64,").? + 8 ..];
-        for (modes.items) |vp| {
-            const eager = parseImageUrlContent(a, url, vp);
-            const lazy = planEncodedImage(a, b64, vp);
-            defer if (lazy) |img| a.free(img.pixels);
-            defer if (eager) |img| a.free(img.pixels);
-            try std.testing.expectEqual(eager == null, lazy == null);
-            const want = eager orelse continue;
-            const got = lazy.?;
-            try std.testing.expect(got.undecoded);
-            try std.testing.expectEqual(want.width, got.width);
-            try std.testing.expectEqual(want.height, got.height);
-            try std.testing.expectEqual(want.grid_h, got.grid_h);
-            try std.testing.expectEqual(want.grid_w, got.grid_w);
-            // The rows the prompt places for the plan are the rows the tower will produce.
-            if (arch_media.modeNamed("dsv41") == vp.mode) try std.testing.expectEqual(
-                arch_media.imageRows(&dsv_config.?, vp.merge, want.grid_h, want.grid_w),
-                arch_media.imageRows(&dsv_config.?, vp.merge, got.grid_h, got.grid_w),
-            );
+
+    const Ctx = struct {
+        a: std.mem.Allocator,
+        sizes: []const [2]u32,
+        modes: []const chat_mod.VisionPreproc,
+        dsv_config: @TypeOf(dsv_config),
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            for (ctx.sizes) |size| {
+                const big = @as(u64, size[0]) * @as(u64, size[1]) >= 640 * 480;
+                const alloc = if (big) arena.allocator() else ctx.a;
+                const url = testPngUrl(alloc, size[0], size[1]) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                defer if (!big) alloc.free(url);
+                const b64 = url[std.mem.indexOf(u8, url, ";base64,").? + 8 ..];
+                for (ctx.modes) |vp| {
+                    const eager = parseImageUrlContent(alloc, url, vp);
+                    const lazy = planEncodedImage(alloc, b64, vp);
+                    defer if (!big) {
+                        if (lazy) |img| alloc.free(img.pixels);
+                    };
+                    defer if (!big) {
+                        if (eager) |img| alloc.free(img.pixels);
+                    };
+                    std.testing.expectEqual(eager == null, lazy == null) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    const want = eager orelse continue;
+                    const got = lazy.?;
+                    std.testing.expect(got.undecoded) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    std.testing.expectEqual(want.width, got.width) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    std.testing.expectEqual(want.height, got.height) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    std.testing.expectEqual(want.grid_h, got.grid_h) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    std.testing.expectEqual(want.grid_w, got.grid_w) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    // The rows the prompt places for the plan are the rows the tower will produce.
+                    if (arch_media.modeNamed("dsv41") == vp.mode) {
+                        std.testing.expectEqual(
+                            arch_media.imageRows(&ctx.dsv_config.?, vp.merge, want.grid_h, want.grid_w),
+                            arch_media.imageRows(&ctx.dsv_config.?, vp.merge, got.grid_h, got.grid_w),
+                        ) catch |e| {
+                            ctx.err = e;
+                            return;
+                        };
+                    }
+                }
+                if (big) _ = arena.reset(.retain_capacity);
+            }
+        }
+    };
+
+    var ctxs: [8]Ctx = undefined;
+    const n_active = @min(sizes.len, 8);
+    var spawned: usize = 0;
+    var threads: [7]std.Thread = undefined;
+    var i: usize = 0;
+    while (i < n_active) : (i += 1) {
+        const start = (sizes.len * i) / n_active;
+        const end = (sizes.len * (i + 1)) / n_active;
+        ctxs[i] = .{
+            .a = a,
+            .sizes = sizes[start..end],
+            .modes = modes.items,
+            .dsv_config = dsv_config,
+        };
+        if (i < n_active - 1) {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                Ctx.run(&ctxs[i]);
+                continue;
+            };
+            spawned += 1;
         }
     }
+    Ctx.run(&ctxs[n_active - 1]);
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs[0..n_active]) |c| if (c.err) |e| return e;
 }
 
 test "decoding a held image later gives the patches an up-front decode gave" {
