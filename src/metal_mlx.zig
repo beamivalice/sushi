@@ -7,6 +7,7 @@
 const std = @import("std");
 const metal = @import("metal.zig");
 const mlx = @import("mlx.zig");
+const bridge = if (mlx.enable_mlx) @import("mlx/bridge.zig") else struct {};
 
 pub const Error = metal.Error || error{ MlxError, NotEvaluated, NotRowContiguous };
 
@@ -14,29 +15,19 @@ pub const Error = metal.Error || error{ MlxError, NotEvaluated, NotRowContiguous
 /// view. Not retained: the caller keeps `arr`, and with it the buffer, while a pass binds it. What a pass writes
 /// through the buffer is what MLX reads from `arr` afterwards.
 pub fn bufferOf(arr: mlx.mlx_array) Error!metal.Bound {
-    var available = false;
-    try mlx.check(mlx._mlx_array_is_available(&available, arr));
-    if (!available) return error.NotEvaluated;
-    var raw: ?*anyopaque = null;
-    var offset: usize = 0;
-    try mlx.check(mlx._mlx_array_metal_buffer(&raw, &offset, arr));
-    return .{ .buffer = .{ .raw = raw orelse return error.NotEvaluated }, .offset = offset };
+    if (comptime !mlx.enable_mlx) return error.MlxError;
+    return bridge.bufferOf(arr);
 }
 
 /// Elements from `arr`'s first to its last, as its strides lay them out.
 pub fn span(arr: mlx.mlx_array) usize {
-    const shape = mlx.getShape(arr);
-    const strides = mlx.mlx_array_strides(arr);
-    var last: usize = 0;
-    for (shape, 0..) |d, axis| {
-        if (d == 0) return 0;
-        last += @as(usize, @intCast(d - 1)) * strides[axis];
-    }
-    return last + 1;
+    if (comptime !mlx.enable_mlx) return 0;
+    return bridge.span(arr);
 }
 
 /// Waits until MLX's stream has run everything submitted to it.
 pub fn drain(s: mlx.mlx_stream) Error!void {
+    if (comptime !mlx.enable_mlx) return error.MlxError;
     try mlx.check(mlx.mlx_synchronize(s));
 }
 
@@ -65,6 +56,7 @@ fn mlxRamp(n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
 }
 
 test "a pass of ours reads an array MLX allocated and computed, whatever its size" {
+    if (comptime !mlx.enable_mlx) return error.SkipZigTest;
     try mlx.requireGpu();
     const t = std.testing;
     const dev = try metal.device();
@@ -97,6 +89,7 @@ test "a pass of ours reads an array MLX allocated and computed, whatever its siz
 }
 
 test "what a pass of ours writes into an MLX array is what MLX then computes on" {
+    if (comptime !mlx.enable_mlx) return error.SkipZigTest;
     try mlx.requireGpu();
     const t = std.testing;
     const dev = try metal.device();
@@ -131,6 +124,7 @@ test "what a pass of ours writes into an MLX array is what MLX then computes on"
 }
 
 test "an unevaluated array is refused by name, and a strided view is covered from its first element to its last" {
+    if (comptime !mlx.enable_mlx) return error.SkipZigTest;
     try mlx.requireGpu();
     const t = std.testing;
     const s = mlx.gpuStream();

@@ -5,8 +5,10 @@
 //! expressed as explicit comptime `TokenConfig` fields (`probe_grammar_off`, `flat_logits`, `settle_bf16`, `log_tag`)
 //! rather than drifting copy-paste.
 const std = @import("std");
-const mlx = @import("../../mlx.zig");
+const types = @import("../types.zig");
+const error_latch = @import("../error_latch.zig");
 const core = @import("../core.zig");
+const route = @import("../route.zig");
 const fixed_ring = @import("fixed_ring.zig");
 const log = @import("../../log.zig");
 const sampler = @import("../../sampler.zig");
@@ -18,7 +20,7 @@ const arena_host = @import("arena_host.zig");
 
 const ArenaHost = arena_host.ArenaHost;
 const Mix = sampler.Mix;
-const Arr = mlx.mlx_array;
+const Arr = types.Array;
 
 pub const token_slots = 32;
 
@@ -63,7 +65,7 @@ pub fn freeTokens(tokens: *[token_slots]?Arr) void {
 
 /// Begins a planned sample execution on the narrow arena (releasing any held wide-arena tail lease via `host`),
 /// or opens a pool `widePhase` when `mix.rows` exceeds the planned verify width.
-pub fn begin(st: *State, host: *const ArenaHost, s: mlx.mlx_stream, mix: Mix) !bool {
+pub fn begin(st: *State, host: *const ArenaHost, s: types.Stream, mix: Mix) !bool {
     if (!st.planned) return false;
     try remakeTokens(st, s);
     if (mix.rows > @max(st.rows_max, 1)) {
@@ -95,27 +97,27 @@ pub fn fail(st: *State) void {
 }
 
 /// Keeps a lazy sampled token `lazy` (owned) in the fixed token ring and ends the sample execution.
-pub fn token(st: *State, s: mlx.mlx_stream, lazy: Arr) !Arr {
+pub fn token(st: *State, s: types.Stream, lazy: Arr) !Arr {
     if (endWide(st)) return lazy;
     const view = kept(st, s, lazy) catch |e| {
         fail(st);
         return e;
     };
-    errdefer _ = mlx.mlx_array_free(view);
+    errdefer _ = route.mlx_array_free(view);
     try end(st);
     return view;
 }
 
 /// Writes a forced token `id` in place into a sole token ring slot without touching the closed pool.
-pub fn forced(st: *State, s: mlx.mlx_stream, id: u32) !?Arr {
+pub fn forced(st: *State, s: types.Stream, id: u32) !?Arr {
     if (!st.planned) return null;
     try remakeTokens(st, s);
     const turn = try freeToken(st);
-    const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(st.tokens[turn].?));
+    const host = std.mem.bytesAsSlice(u32, try route.hostWritable(st.tokens[turn].?));
     host[0] = id;
-    var view = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(view);
-    try mlx.check(mlx.mlx_reshape(&view, st.tokens[turn].?, &[_]c_int{1}, 1, s));
+    var view: Arr = .{};
+    errdefer _ = route.mlx_array_free(view);
+    try error_latch.check(route.mlx_reshape(&view, st.tokens[turn].?, &[_]c_int{1}, 1, s));
     return view;
 }
 
@@ -125,7 +127,7 @@ pub fn freeToken(st: *State) !usize {
     for (0..token_slots) |off| {
         const idx = (st.turn + off) % token_slots;
         const b = st.tokens[idx] orelse continue;
-        if (try mlx.engine.sole(b)) {
+        if (try route.sole(b)) {
             st.turn = (idx + 1) % token_slots;
             return idx;
         }
@@ -135,28 +137,28 @@ pub fn freeToken(st: *State) !usize {
 
 /// Copies `lazy` (owned, freed on every path) into a sole ring slot and returns a view outside the arena preserving
 /// `lazy`'s exact shape.
-pub fn kept(st: *State, s: mlx.mlx_stream, lazy: Arr) !Arr {
-    defer _ = mlx.mlx_array_free(lazy);
+pub fn kept(st: *State, s: types.Stream, lazy: Arr) !Arr {
+    defer _ = route.mlx_array_free(lazy);
     const turn = try freeToken(st);
     // A write that fails inside an execution may leave its block owing arena bytes, which the execution's end
     // reclaims: drop the slot and let `remakeTokens` rebuild it outside an execution.
     errdefer {
         st.turn = turn;
-        if (st.tokens[turn]) |b| _ = mlx.mlx_array_free(b);
+        if (st.tokens[turn]) |b| _ = route.mlx_array_free(b);
         st.tokens[turn] = null;
     }
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, lazy, &[_]c_int{1}, 1, s));
+    var flat: Arr = .{};
+    defer _ = route.mlx_array_free(flat);
+    try error_latch.check(route.mlx_reshape(&flat, lazy, &[_]c_int{1}, 1, s));
     try fixed_ring.writeFixed(&st.tokens[turn], flat, &.{1}, s);
-    var view = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(view);
-    const sh = mlx.getShape(lazy);
-    try mlx.check(mlx.mlx_reshape(&view, st.tokens[turn].?, sh.ptr, sh.len, s));
+    var view: Arr = .{};
+    errdefer _ = route.mlx_array_free(view);
+    const sh = route.getShape(lazy);
+    try error_latch.check(route.mlx_reshape(&view, st.tokens[turn].?, sh.ptr, sh.len, s));
     return view;
 }
 
-pub fn makeTokens(st: *State, s: mlx.mlx_stream) !void {
+pub fn makeTokens(st: *State, s: types.Stream) !void {
     freeTokens(&st.tokens);
     st.turn = 0;
     const wide = core.widePhase();
@@ -164,11 +166,11 @@ pub fn makeTokens(st: *State, s: mlx.mlx_stream) !void {
     try fillTokens(st, s);
 }
 
-fn fillTokens(st: *State, s: mlx.mlx_stream) !void {
+fn fillTokens(st: *State, s: types.Stream) !void {
     try fixed_ring.ensureShapeSlice(&st.tokens, &.{1}, .uint32, s);
 }
 
-fn remakeTokens(st: *State, s: mlx.mlx_stream) !void {
+fn remakeTokens(st: *State, s: types.Stream) !void {
     for (st.tokens) |b| if (b == null) {
         const wide = core.widePhase();
         defer wide.end();
@@ -279,7 +281,7 @@ pub fn Inputs(comptime max_verdict_rows: usize) type {
         ids: [max_verdict_rows]u32 = undefined,
 
         pub fn deinit(in: *@This()) void {
-            _ = mlx.mlx_array_free(in.logits);
+            _ = route.mlx_array_free(in.logits);
             if (in.masks) |b| in.gpa.free(b);
         }
     };
@@ -293,7 +295,7 @@ pub fn makeInputs(
     comptime flat_logits: bool,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     st: *const State,
     gpa: std.mem.Allocator,
     probe: Probe,
@@ -301,18 +303,18 @@ pub fn makeInputs(
     const mix = probe.mix;
     const vocab: c_int = @intCast(vocab_size);
     const rows: c_int = mix.rows;
-    var head = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(head);
+    var head: Arr = .{};
+    defer _ = route.mlx_array_free(head);
     const stop: [2]c_int = if (flat_logits) .{ rows * vocab, 1 } else .{ rows, vocab };
-    try mlx.check(mlx.mlx_slice(&head, logits_block, &[_]c_int{ 0, 0 }, 2, &stop, 2, &[_]c_int{ 1, 1 }, 2, s));
+    try error_latch.check(route.mlx_slice(&head, logits_block, &[_]c_int{ 0, 0 }, 2, &stop, 2, &[_]c_int{ 1, 1 }, 2, s));
     var in: Inputs(max_verdict_rows) = .{
         .gpa = gpa,
-        .logits = mlx.mlx_array_new(),
+        .logits = .{},
         .sampling = .{ .draw_root = 1 },
         .generated = if (probe.other) &many_ids else &few_ids,
     };
     errdefer in.deinit();
-    try mlx.check(mlx.mlx_reshape(&in.logits, head, &[_]c_int{ 1, rows, vocab }, 3, s));
+    try error_latch.check(route.mlx_reshape(&in.logits, head, &[_]c_int{ 1, rows, vocab }, 3, s));
     if (comptime max_verdict_rows > 0) {
         for (&in.ids, 0..) |*id, i| id.* = @intCast(i + 1);
     }
@@ -344,7 +346,7 @@ pub fn recordPass(
     st: *State,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     gpa: std.mem.Allocator,
     probe: Probe,
     fill: core.Fill,
@@ -401,7 +403,7 @@ pub fn recordChecked(
     st: *State,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     gpa: std.mem.Allocator,
     probe: Probe,
     ctx: anytype,
@@ -430,7 +432,7 @@ pub fn initState(
     comptime cfg: TokenConfig,
     st: *State,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     masks: Masks,
     rows_max: u8,
 ) !void {
@@ -452,7 +454,7 @@ pub fn recordEnvelopes(
     guard: u64,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     gpa: std.mem.Allocator,
     masks: Masks,
     rows_max: u8,
@@ -493,7 +495,7 @@ pub fn DrawnWith(comptime Verdict: type) type {
 
         pub fn deinit(d: @This()) void {
             switch (d) {
-                .step => |a| _ = mlx.mlx_array_free(a),
+                .step => |a| _ = route.mlx_array_free(a),
                 .sync, .verdict => {},
             }
         }
@@ -505,7 +507,7 @@ pub fn drawWith(
     comptime max_verdict_rows: usize,
     comptime Rounds: type,
     comptime mix_err: anyerror,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     st: *State,
     in: *const Inputs(max_verdict_rows),
     mix: Mix,
@@ -561,7 +563,7 @@ fn recordGroupedVerdictPass(
     comptime Rounds: type,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     cuts: []const usize,
     masks: Masks,
     gpa: std.mem.Allocator,
@@ -570,15 +572,15 @@ fn recordGroupedVerdictPass(
 ) !plan_trace.Trace {
     const vocab: c_int = @intCast(vocab_size);
     const n_slots = cuts.len;
-    var logits_views: [max_verdict_rows]Arr = @splat(mlx.mlx_array_new());
+    var logits_views: [max_verdict_rows]Arr = @splat(.{});
     defer for (logits_views[0..n_slots]) |a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(a);
+        _ = route.mlx_array_free(a);
     };
     for (cuts, 0..) |cut, vi| {
-        var head = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(head);
-        try mlx.check(mlx.mlx_slice(&head, logits_block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(cut), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        try mlx.check(mlx.mlx_reshape(&logits_views[vi], head, &[_]c_int{ 1, @intCast(cut), vocab }, 3, s));
+        var head: Arr = .{};
+        defer _ = route.mlx_array_free(head);
+        try error_latch.check(route.mlx_slice(&head, logits_block, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ @intCast(cut), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try error_latch.check(route.mlx_reshape(&logits_views[vi], head, &[_]c_int{ 1, @intCast(cut), vocab }, 3, s));
     }
     var ids_buf: [max_verdict_rows]u32 = undefined;
     for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
@@ -622,9 +624,9 @@ fn recordGroupedVerdictPass(
             lv_made = vi + 1;
             lazy_arrs[vi] = lvs[vi].lazy();
         }
-        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_slots);
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        try mlx.check(mlx.mlx_eval(eval_vec));
+        const eval_vec = route.mlx_vector_array_new_data(&lazy_arrs, n_slots);
+        defer _ = route.mlx_vector_array_free(eval_vec);
+        try error_latch.check(route.mlx_eval(eval_vec));
         for (cuts, 0..) |cut, vi| {
             _ = try lvs[vi].read(ids_buf[1..cut]);
         }
@@ -649,7 +651,7 @@ fn recordGroupedVerdictChecked(
     comptime Rounds: type,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     gpa: std.mem.Allocator,
     narrow_need: *plan.region.Need,
     alignment: u64,
@@ -707,7 +709,7 @@ fn recordJoinedSamplesPass(
     log_tag: []const u8,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     n_rows: usize,
     masks: Masks,
     gpa: std.mem.Allocator,
@@ -717,15 +719,15 @@ fn recordJoinedSamplesPass(
 ) !plan_trace.Trace {
     std.debug.assert(n_rows <= token_slots);
     const vocab: c_int = @intCast(vocab_size);
-    var logits_views: [token_slots]Arr = @splat(mlx.mlx_array_new());
+    var logits_views: [token_slots]Arr = @splat(.{});
     defer for (logits_views[0..n_rows]) |a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(a);
+        _ = route.mlx_array_free(a);
     };
     for (0..n_rows) |i| {
-        var row = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(row);
-        try mlx.check(mlx.mlx_slice(&row, logits_block, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(i + 1), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        try mlx.check(mlx.mlx_reshape(&logits_views[i], row, &[_]c_int{ 1, 1, vocab }, 3, s));
+        var row: Arr = .{};
+        defer _ = route.mlx_array_free(row);
+        try error_latch.check(route.mlx_slice(&row, logits_block, &[_]c_int{ @intCast(i), 0 }, 2, &[_]c_int{ @intCast(i + 1), vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try error_latch.check(route.mlx_reshape(&logits_views[i], row, &[_]c_int{ 1, 1, vocab }, 3, s));
     }
     var params: [token_slots]sampler.SamplingParams = undefined;
     for (params[0..n_rows], 0..) |*sp, i| {
@@ -753,22 +755,22 @@ fn recordJoinedSamplesPass(
         defer core.endRecording() catch {};
         if (batched) {
             const lazy = try sampler.sampleRowsLazy(logits_views[0..n_rows], params[0..n_rows], s);
-            defer _ = mlx.mlx_array_free(lazy);
-            try mlx.check(mlx.mlx_array_eval(lazy));
+            defer _ = route.mlx_array_free(lazy);
+            try error_latch.check(route.mlx_array_eval(lazy));
         } else {
-            var lazies: [token_slots]Arr = @splat(mlx.mlx_array_new());
+            var lazies: [token_slots]Arr = @splat(.{});
             var made: usize = 0;
             defer for (lazies[0..made]) |a| if (a.ctx != null) {
-                _ = mlx.mlx_array_free(a);
+                _ = route.mlx_array_free(a);
             };
             for (0..n_rows) |i| {
                 const step: sampler.Step = .{ .logits = logits_views[i], .sampling = params[i], .generated = &few_ids };
                 lazies[i] = try sampler.sampleStep(std.heap.page_allocator, step, s);
                 made = i + 1;
             }
-            const eval_vec = mlx.mlx_vector_array_new_data(&lazies, made);
-            defer _ = mlx.mlx_vector_array_free(eval_vec);
-            try mlx.check(mlx.mlx_eval(eval_vec));
+            const eval_vec = route.mlx_vector_array_new_data(&lazies, made);
+            defer _ = route.mlx_vector_array_free(eval_vec);
+            try error_latch.check(route.mlx_eval(eval_vec));
         }
     }
     return rec.end() catch |e| {
@@ -790,7 +792,7 @@ fn recordJoinedSamplesChecked(
     log_tag: []const u8,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     gpa: std.mem.Allocator,
     narrow_need: *plan.region.Need,
     alignment: u64,
@@ -823,7 +825,7 @@ pub fn recordJoinedSamples(
     log_tag: []const u8,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     gpa: std.mem.Allocator,
     narrow_need: *plan.region.Need,
     alignment: u64,
@@ -853,7 +855,7 @@ pub fn recordGroupedVerdicts(
     comptime Rounds: type,
     logits_block: Arr,
     vocab_size: usize,
-    s: mlx.mlx_stream,
+    s: types.Stream,
     gpa: std.mem.Allocator,
     narrow_need: *plan.region.Need,
     alignment: u64,

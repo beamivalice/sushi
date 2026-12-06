@@ -6,13 +6,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
-const metal = @import("metal.zig");
 const metal_minify = @import("metal_minify.zig");
 const build_cfg = @import("tensor/build_cfg.zig");
 const types = @import("tensor/types.zig");
 const fault_mod = @import("tensor/fault.zig");
 const error_latch = @import("tensor/error_latch.zig");
 const backend = if (build_cfg.enable_mlx) @import("mlx/ffi.zig") else @import("mlx/stub.zig");
+const bridge = if (build_cfg.enable_mlx) @import("mlx/bridge.zig") else @import("tensor/legacy_none.zig");
+const kernel_twins = if (build_cfg.enable_mlx) @import("mlx/kernel_twins.zig") else struct {};
 pub const kernel_keys = @import("mlx_kernel_keys.zig");
 
 /// Single comptime switch for optional MLX linkage (`-Dmlx=true|false`).
@@ -125,45 +126,21 @@ inline fn faultAtEntry() bool {
     return if (comptime builtin.is_test) fault.hit() else false;
 }
 
-/// Calls into mlx-c since the process started, from any thread (the gauge sampler and request threads call MLX
-/// beside the inference thread, hence atomic). A call the seam routes to the engine is not one.
-pub var calls: std.atomic.Value(u64) = .init(0);
+/// Calls into mlx-c since the process started, from any thread (re-exported from `src/mlx/bridge.zig`).
+pub const calls = &bridge.calls;
 
-/// Calls that may have changed what MLX holds: every call but a reading of its allocator or of the device.
-var changes: std.atomic.Value(u64) = .init(0);
+/// Calls that reached mlx-c while its allocator was at rest (`engine.hold`).
+pub const rest_breaks = &bridge.rest_breaks;
 
-fn readsOnly(comptime name: []const u8) bool {
-    const readings = [_][]const u8{
-        "mlx_get_active_memory",  "mlx_get_cache_memory",   "mlx_get_peak_memory",            "mlx_get_external_memory",
-        "mlx_get_transient_peak", "mlx_metal_is_available", "mlx_version",                    "mlx_string_data",
-        "mlx_get_default_device", "mlx_device_info_get",    "mlx_device_info_get_size",       "mlx_device_info_get_string",
-        "mlx_device_info_free",   "mlx_device_free",        "mlx_metal_command_buffer_count",
-    };
-    for (readings) |r| if (std.mem.eql(u8, r, name)) return true;
-    return false;
-}
-
-/// Calls that reached mlx-c while its allocator was at rest (`engine.hold`): work of a model on MLX done outside its
-/// turn, or of a model on the engine that still asks MLX. Zero in a process that keeps its turns.
-pub var rest_breaks: std.atomic.Value(u64) = .init(0);
-
-/// Settings of MLX's allocator asked while it was at rest: a model on MLX sets its own inside its turn, and a model on
-/// the engine has none to set. A pool clear and cap are owed to MLX's next turn; the rest reach nothing. Zero in a
-/// process that keeps its turns.
-pub var rest_swallows: std.atomic.Value(u64) = .init(0);
-
-inline fn tally(comptime name: []const u8) void {
-    _ = calls.fetchAdd(1, .monotonic);
-    if (engine.mlx_at_rest.on.load(.monotonic)) _ = rest_breaks.fetchAdd(1, .monotonic);
-    if (comptime !readsOnly(name)) _ = changes.fetchAdd(1, .monotonic);
-    if (comptime builtin.is_test) by_name.add(name) else if (callNamesTraced()) by_name.add(name);
-}
+/// Settings of MLX's allocator asked while it was at rest.
+pub const rest_swallows = &bridge.rest_swallows;
 
 /// The tally's own reads of an array: not calls of the process it describes.
 const untallied = backend.untallied;
 
 /// An attention call MLX runs, tallied as `sdpa <route> ...` (`attention.tallyKey`), for the arms a load reaches.
 fn noteAttention(q: mlx_array, k: mlx_array, v: mlx_array, mode: [*:0]const u8, mask: mlx_array, force_fused: bool) void {
+    if (comptime !enable_mlx) return;
     if (comptime !builtin.is_test) if (!callNamesTraced()) return;
     if (untallied.ndim(q) != 4 or untallied.ndim(k) != 4 or untallied.ndim(v) != 4) return;
     const qs = untallied.shape(q);
@@ -181,123 +158,42 @@ fn noteAttention(q: mlx_array, k: mlx_array, v: mlx_array, mode: [*:0]const u8, 
         .mask = kind,
         .force_fused = force_fused,
     }) catch return;
-    by_name.addJoined("sdpa ", key);
+    bridge.by_name.addJoined("sdpa ", key);
 }
-
-var call_names_env: ?bool = null;
 
 /// `SUSHI_MLX_CALLS_TRACE`: a served process tallies its calls by entry point too, for the request log.
-pub fn callNamesTraced() bool {
-    return io_util.diagEnvOnCached(&call_names_env, "SUSHI_MLX_CALLS_TRACE");
-}
-
-/// Tallies per entry point, to split a count by kind: in tests, and in a process that traces them. An op that took a wrapped mapping of the engine's (a
-/// weight) on MLX's side is also counted under `lend <op>`, which is no call.
-const Tally = struct {
-    const capacity = 1024;
-    /// Counts past a full table land here, so a census reads that it missed some instead of losing them.
-    const full = "(tally full)";
-    names: [capacity][]const u8 = undefined,
-    counts: [capacity]u64 = @splat(0),
-    used: usize = 0,
-    busy: std.atomic.Value(bool) = .init(false),
-
-    fn add(self: *Tally, name: []const u8) void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer self.busy.store(false, .release);
-        for (self.names[0..self.used], self.counts[0..self.used]) |n, *c| {
-            if (std.mem.eql(u8, n, name)) {
-                c.* += 1;
-                return;
-            }
-        }
-        self.insert(name);
-    }
-
-    fn insert(self: *Tally, name: []const u8) void {
-        if (self.used >= capacity - 1) {
-            for (self.names[0..self.used], self.counts[0..self.used]) |n, *c| if (n.ptr == full.ptr) {
-                c.* += 1;
-                return;
-            };
-            self.names[self.used] = full;
-            self.counts[self.used] = 1;
-            self.used += 1;
-            return;
-        }
-        self.names[self.used] = name;
-        self.counts[self.used] = 1;
-        self.used += 1;
-    }
-
-    /// `prefix ++ name` for a name known only at run time: copied for the process on its first count.
-    fn addJoined(self: *Tally, comptime prefix: []const u8, name: []const u8) void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer self.busy.store(false, .release);
-        for (self.names[0..self.used], self.counts[0..self.used]) |n, *c| {
-            if (n.len == prefix.len + name.len and std.mem.startsWith(u8, n, prefix) and std.mem.endsWith(u8, n, name)) {
-                c.* += 1;
-                return;
-            }
-        }
-        if (self.used >= capacity - 1) return self.insert(full);
-        self.insert(std.mem.concat(std.heap.page_allocator, u8, &.{ prefix, name }) catch full);
-    }
-
-    fn list(self: *Tally, out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) !void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
-        defer self.busy.store(false, .release);
-        for (self.names[0..self.used], self.counts[0..self.used]) |n, c| try out.append(gpa, .{ .name = n, .count = c });
-    }
-};
-var by_name: Tally = .{};
+pub const callNamesTraced = bridge.callNamesTraced;
 
 test "a full call tally counts what it cannot name under one entry, and writes nothing past its table" {
+    if (comptime !enable_mlx) return error.SkipZigTest;
     const t = std.testing;
-    const tally_box = try std.heap.page_allocator.create(Tally);
+    const tally_box = try std.heap.page_allocator.create(bridge.Tally);
     defer std.heap.page_allocator.destroy(tally_box);
     tally_box.* = .{};
     var buf: [16]u8 = undefined;
     const extra = 77;
-    for (0..Tally.capacity - 1 + extra) |i| tally_box.addJoined("n", try std.fmt.bufPrint(&buf, "{d}", .{i}));
+    for (0..bridge.Tally.capacity - 1 + extra) |i| tally_box.addJoined("n", try std.fmt.bufPrint(&buf, "{d}", .{i}));
     tally_box.add("one more");
-    try t.expectEqual(@as(usize, Tally.capacity), tally_box.used);
-    try t.expectEqualStrings(Tally.full, tally_box.names[Tally.capacity - 1]);
-    try t.expectEqual(@as(u64, extra + 1), tally_box.counts[Tally.capacity - 1]);
+    try t.expectEqual(@as(usize, bridge.Tally.capacity), tally_box.used);
+    try t.expectEqualStrings(bridge.Tally.full, tally_box.names[bridge.Tally.capacity - 1]);
+    try t.expectEqual(@as(u64, extra + 1), tally_box.counts[bridge.Tally.capacity - 1]);
 }
-var ops_by_name: Tally = .{};
 
 /// TEST-ONLY: counts `a` under `lend <where>` when it is a wrapped mapping of the engine's taken on MLX's side.
 pub inline fn noteWeightLend(comptime where: []const u8, a: mlx_array) void {
-    if (!engine.isMapped(a)) return;
-    if (comptime builtin.is_test) return by_name.add("lend " ++ where);
-    const Said = struct {
-        // One flag per op name: `where` is comptime, so each caller has its own.
-        var once: bool = false;
-        const op = where;
-    };
-    log.debug("[engine] weight lend: {s}\n", .{Said.op});
-    if (Said.once) return;
-    Said.once = true;
-    log.warn("[engine] {s} took a weight the engine wraps onto MLX, which wires and bills it a second time for as long as it uses it; said once an op\n", .{Said.op});
+    bridge.noteWeightLend(where, engine.isMapped(a));
 }
 
-pub const NameCount = struct { name: []const u8, count: u64 };
+pub const NameCount = bridge.NameCount;
 
 /// A custom kernel launched on MLX's side, counted under `kernel <name>`: which of a model's kernels a census reaches.
-pub fn noteKernelLaunch(name: []const u8) void {
-    if (comptime builtin.is_test) by_name.addJoined("kernel ", name) else if (callNamesTraced()) by_name.addJoined("kernel ", name);
-}
+pub const noteKernelLaunch = bridge.noteKernelLaunch;
 
 /// TEST-ONLY: the calls so far, per entry point.
-pub fn callsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) !void {
-    try by_name.list(out, gpa);
-}
+pub const callsByName = bridge.callsByName;
 
 /// TEST-ONLY: the ops the seam sent to MLX so far (`engine.mlx_ops`), per entry point.
-pub fn opsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) !void {
-    try ops_by_name.list(out, gpa);
-}
+pub const opsByName = bridge.opsByName;
 
 /// The `_new()` of a handle that mlx-c makes as a zero `ctx` and allocates nothing for: no call into mlx-c.
 fn emptyHandle(comptime T: type) fn () T {
@@ -312,7 +208,7 @@ fn Counted(comptime name: [:0]const u8, comptime F: type) type {
     return struct {
         inline fn go(args: std.meta.ArgsTuple(F)) @typeInfo(F).@"fn".return_type.? {
             if (comptime enable_mlx) {
-                tally(name);
+                bridge.tally(name);
                 if (comptime std.mem.eql(u8, name, "mlx_fast_scaled_dot_product_attention")) noteAttention(args[1], args[2], args[3], args[5], args[6], args[8]);
             }
             return backend.call(name, F, args);
@@ -360,7 +256,7 @@ fn Routed(comptime name: [:0]const u8, comptime F: type) type {
                     // An op carries a stream; a free or a read of a handle does not.
                     if (comptime carriesStream()) {
                         engine.mlx_ops += 1;
-                        if (comptime builtin.is_test) ops_by_name.add(name);
+                        bridge.noteOp(name);
                     }
                     // MLX takes a tensor of ours as an array over the same bytes; a result slot that still holds
                     // one is emptied before mlx-c assigns into it.
@@ -890,108 +786,17 @@ pub fn mlx_fast_metal_kernel_config_new() mlx_fast_metal_kernel_config {
 /// Frees the MLX twin of a config of the engine's own: its contents changed, or it is freed.
 fn dropConfigTwin(c: *engine.kernel.Config) void {
     if (comptime !enable_mlx) return;
-    const twin: mlx_fast_metal_kernel_config = .{ .ctx = c.twin orelse return };
-    kernel_keys.configFree(twin);
-    c.twin = null;
-    // A model on the engine drops a config a model on MLX launched: MLX frees its twin at its next turn.
-    if (atRest() != null) if (owed.configs.append(std.heap.c_allocator, twin)) |_| return else |_| {};
-    _ = raw_kernel.mlx_fast_metal_kernel_config_free(twin);
+    kernel_twins.dropConfigTwin(c);
 }
-
-/// MLX work asked for while its allocator is at rest, done when the inference thread next turns to a model on MLX or
-/// the last hold ends (`payOwed`): the free of a config of MLX's (a twin, or one a cache shared by both sides
-/// evicts), the wired limit a load or an unload moved, and the pool's cap and clear.
-const owed = struct {
-    var configs: std.ArrayList(mlx_fast_metal_kernel_config) = .empty;
-    var wired: bool = false;
-    var cache_limit: ?usize = null;
-    var clear: bool = false;
-};
 
 /// Inference thread, MLX's allocator not at rest.
 pub fn payOwed() void {
-    if (comptime !enable_mlx) return;
-    for (owed.configs.items) |twin| _ = raw_kernel.mlx_fast_metal_kernel_config_free(twin);
-    owed.configs.clearRetainingCapacity();
-    if (owed.cache_limit) |limit| {
-        owed.cache_limit = null;
-        var prev: usize = 0;
-        _ = raw.mlx_set_cache_limit(&prev, limit);
-    }
-    if (owed.clear) {
-        owed.clear = false;
-        _ = raw.mlx_clear_cache();
-    }
-    if (!owed.wired) return;
-    owed.wired = false;
-    _ = applyWiredPolicy();
+    bridge.payOwed(engine.mappedTotal);
 }
 
 /// Whether MLX is owed work for its next turn.
 pub fn owes() bool {
-    if (comptime !enable_mlx) return false;
-    return owed.wired or owed.cache_limit != null or owed.clear or owed.configs.items.len != 0;
-}
-
-/// MLX's config for a launch on MLX's side: `cls` itself, or the twin of a config of the engine's own, filled in the
-/// order its maker filled it.
-fn mlxConfig(cls: mlx_fast_metal_kernel_config) ?mlx_fast_metal_kernel_config {
-    if (!engine.isConfig(cls)) {
-        // A config of MLX's whose grid was last set inside the engine's scope gets it now.
-        if (engine.enabled) if (engine.caughtUp(cls)) |m| {
-            if (raw_kernel.mlx_fast_metal_kernel_config_set_grid(cls, m.grid[0], m.grid[1], m.grid[2]) != 0) return null;
-            if (raw_kernel.mlx_fast_metal_kernel_config_set_thread_group(cls, m.group[0], m.group[1], m.group[2]) != 0) return null;
-        };
-        return cls;
-    }
-    const c = engine.configOf(cls);
-    if (c.twin) |twin| {
-        if (c.behind) {
-            c.behind = false;
-            if (raw_kernel.mlx_fast_metal_kernel_config_set_grid(.{ .ctx = twin }, c.grid[0], c.grid[1], c.grid[2]) != 0) return null;
-            if (raw_kernel.mlx_fast_metal_kernel_config_set_thread_group(.{ .ctx = twin }, c.group[0], c.group[1], c.group[2]) != 0) return null;
-        }
-        return .{ .ctx = twin };
-    }
-    const twin = raw_kernel.mlx_fast_metal_kernel_config_new();
-    if (twin.ctx == null) return null;
-    var out: usize = 0;
-    var targ: usize = 0;
-    var failed = false;
-    for (c.order[0 .. c.n_out + c.n_targs]) |is_output| {
-        if (is_output) {
-            kernel_keys.configNote(twin, " ->{t}", .{c.out_dtypes[out]});
-            failed = failed or raw_kernel.mlx_fast_metal_kernel_config_add_output_arg(twin, &c.out_shapes[out], c.out_ndims[out], c.out_dtypes[out]) != 0;
-            out += 1;
-            continue;
-        }
-        const arg = &c.targs[targ];
-        targ += 1;
-        var name_buf: [arg.name.len + 1]u8 = undefined;
-        @memcpy(name_buf[0..arg.name_len], arg.name[0..arg.name_len]);
-        name_buf[arg.name_len] = 0;
-        const name: [*:0]const u8 = @ptrCast(&name_buf);
-        failed = failed or switch (arg.value) {
-            .int => |v| blk: {
-                kernel_keys.configNote(twin, " {s}={d}", .{ name, v });
-                break :blk raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_int(twin, name, v);
-            },
-            .dtype => |v| blk: {
-                kernel_keys.configNote(twin, " {s}={t}", .{ name, v });
-                break :blk raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_dtype(twin, name, v);
-            },
-            .boolean => |v| raw_kernel.mlx_fast_metal_kernel_config_add_template_arg_bool(twin, name, v),
-        } != 0;
-    }
-    failed = failed or raw_kernel.mlx_fast_metal_kernel_config_set_grid(twin, c.grid[0], c.grid[1], c.grid[2]) != 0;
-    failed = failed or raw_kernel.mlx_fast_metal_kernel_config_set_thread_group(twin, c.group[0], c.group[1], c.group[2]) != 0;
-    if (failed) {
-        kernel_keys.configFree(twin);
-        _ = raw_kernel.mlx_fast_metal_kernel_config_free(twin);
-        return null;
-    }
-    c.twin = twin.ctx;
-    return twin;
+    return bridge.owes();
 }
 
 pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_int {
@@ -1003,7 +808,7 @@ pub fn mlx_fast_metal_kernel_config_free(cls: mlx_fast_metal_kernel_config) c_in
     if (comptime !enable_mlx) return if (cls.ctx == null) 0 else raw_kernel.mlx_fast_metal_kernel_config_free(cls);
     engine.forgetConfig(cls);
     kernel_keys.configFree(cls);
-    if (atRest() != null) if (owed.configs.append(std.heap.c_allocator, cls)) |_| return 0 else |_| {};
+    if (bridge.atRest() != null) if (bridge.owed.configs.append(std.heap.c_allocator, cls)) |_| return 0 else |_| {};
     return raw_kernel.mlx_fast_metal_kernel_config_free(cls);
 }
 pub fn mlx_fast_metal_kernel_config_add_output_arg(cls: mlx_fast_metal_kernel_config, shape: [*]const c_int, size: usize, dtype: mlx_dtype) c_int {
@@ -1110,72 +915,15 @@ fn minifiedText(alloc: std.mem.Allocator, source: [*:0]const u8, header: [*:0]co
 /// (`engine.isKernel`), and MLX's kernel of the same source (its twin) is made when it first launches on MLX's side.
 pub fn kernelNewSource(name: [*:0]const u8, input_names: mlx_vector_string, output_names: mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx_fast_metal_kernel {
     if (engine.on()) return engine.kernelNative(name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
-    const ins = MlxStrings.of(input_names) orelse return .{};
+    if (comptime !enable_mlx) unreachable;
+    const ins = kernel_twins.MlxStrings.of(input_names) orelse return .{};
     defer ins.deinit();
-    const outs = MlxStrings.of(output_names) orelse return .{};
+    const outs = kernel_twins.MlxStrings.of(output_names) orelse return .{};
     defer outs.deinit();
     const k = raw_kernel.mlx_fast_metal_kernel_new(name, ins.vec, outs.vec, source, header, ensure_row_contiguous, atomic_outputs);
     engine.kernelNew(k, name, input_names, output_names, source, header, ensure_row_contiguous, atomic_outputs);
     kernel_keys.kernelNew(k, name, source, header, ensure_row_contiguous, atomic_outputs);
     return k;
-}
-
-/// A list of names as MLX's own vector: the list itself, or a copy of one the engine holds.
-const MlxStrings = struct {
-    vec: mlx_vector_string,
-    copied: bool,
-
-    fn of(v: mlx_vector_string) ?MlxStrings {
-        if (!engine.isStrings(v)) return .{ .vec = v, .copied = false };
-        return ofItems(engine.stringsItems(v));
-    }
-
-    fn ofItems(items: anytype) ?MlxStrings {
-        var ptrs: [engine.kernel.max_inputs][*:0]const u8 = undefined;
-        if (items.len > ptrs.len) return null;
-        for (items, 0..) |text, i| ptrs[i] = text.ptr;
-        const vec = raw_kernel.mlx_vector_string_new_data(&ptrs, items.len);
-        return if (vec.ctx == null) null else .{ .vec = vec, .copied = true };
-    }
-
-    fn deinit(m: MlxStrings) void {
-        if (m.copied) _ = raw_kernel.mlx_vector_string_free(m.vec);
-    }
-};
-
-/// MLX's kernel for a launch on MLX's side: `cls` itself, or the twin of a kernel of the engine's own.
-fn mlxKernel(cls: mlx_fast_metal_kernel) ?mlx_fast_metal_kernel {
-    if (!engine.isKernel(cls)) return cls;
-    const def = engine.kernelOf(cls);
-    if (def.twin) |twin| return .{ .ctx = twin };
-    const alloc = std.heap.page_allocator;
-    var texts: [3][:0]u8 = undefined;
-    for ([_][]const u8{ def.name, def.source, def.header }, 0..) |text, i| {
-        texts[i] = alloc.dupeSentinel(u8, text, 0) catch {
-            for (texts[0..i]) |held| alloc.free(held);
-            return null;
-        };
-    }
-    defer for (texts) |held| alloc.free(held);
-    var names: [2][engine.kernel.max_inputs][:0]u8 = undefined;
-    var counts = [2]usize{ 0, 0 };
-    defer for (names, counts) |list, n| for (list[0..n]) |held| alloc.free(held);
-    for ([_][]const []u8{ def.inputs, def.outputs }, 0..) |list, which| {
-        if (list.len > names[which].len) return null;
-        for (list) |text| {
-            names[which][counts[which]] = alloc.dupeSentinel(u8, text, 0) catch return null;
-            counts[which] += 1;
-        }
-    }
-    const ins = MlxStrings.ofItems(names[0][0..counts[0]]) orelse return null;
-    defer ins.deinit();
-    const outs = MlxStrings.ofItems(names[1][0..counts[1]]) orelse return null;
-    defer outs.deinit();
-    const twin = raw_kernel.mlx_fast_metal_kernel_new(texts[0].ptr, ins.vec, outs.vec, texts[1].ptr, texts[2].ptr, def.ensure_row_contiguous, def.atomic_outputs);
-    if (twin.ctx == null) return null;
-    kernel_keys.kernelNew(twin, texts[0].ptr, texts[1].ptr, texts[2].ptr, def.ensure_row_contiguous, def.atomic_outputs);
-    def.twin = twin.ctx;
-    return twin;
 }
 
 pub fn mlx_fast_metal_kernel_free(cls: mlx_fast_metal_kernel) c_int {
@@ -1233,8 +981,8 @@ pub fn mlx_fast_metal_kernel_apply(outputs: *mlx_vector_array, cls: mlx_fast_met
         },
     };
     if (comptime !enable_mlx) unreachable;
-    const k = mlxKernel(cls) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the kernel");
-    const c = mlxConfig(config) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the config");
+    const k = kernel_twins.mlxKernel(cls) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the kernel");
+    const c = kernel_twins.mlxConfig(config) orelse return engine.refuse("mlx_fast_metal_kernel_apply", "MLX could not make the config");
     kernel_keys.apply(k, inputs, c);
     return raw_kernel.mlx_fast_metal_kernel_apply(outputs, k, inputs, c, s);
 }
@@ -1308,65 +1056,23 @@ const eval_raw = struct {
 // clear and the pool's cap are owed to MLX's next turn (`payOwed`), and a peak reset and the other limits do nothing,
 // since MLX allocates nothing there (`rest_swallows` counts them all). A limit hands back the value given.
 
-fn atRest() ?*engine.MlxAtRest {
-    return if (engine.mlx_at_rest.on.load(.acquire)) &engine.mlx_at_rest else null;
-}
-
-/// A setting asked of MLX at rest: counted, and nothing else.
-fn swallowedAtRest(comptime name: []const u8) bool {
-    if (atRest() == null) return false;
-    _ = rest_swallows.fetchAdd(1, .monotonic);
-    if (comptime builtin.is_test) by_name.add("at rest: " ++ name);
-    return true;
-}
-
-var allocator_read_at: ?u64 = null;
-var pool_emptied_at: ?u64 = null;
-
-/// MLX's allocator read into `r`, its pool emptied first when `empty`, unless nothing has changed in MLX since the
-/// last time: then what `r` holds is still true and no call is made. A process that never called MLX has nothing
-/// there to read.
-fn readAllocator(r: *engine.MlxAtRest, empty: bool) void {
-    const at = changes.load(.monotonic);
-    if (allocator_read_at == at and (!empty or pool_emptied_at == at)) return;
-    var now: [4]usize = @splat(0);
-    if (calls.load(.monotonic) != 0) {
-        if (empty) _ = raw.mlx_clear_cache();
-        _ = raw.mlx_get_active_memory(&now[0]);
-        _ = raw.mlx_get_cache_memory(&now[1]);
-        _ = raw.mlx_get_peak_memory(&now[2]);
-        now[2] = @max(now[2], now[0]);
-        _ = raw.mlx_get_external_memory(&now[3]);
-    }
-    r.active.store(now[0], .monotonic);
-    r.cache.store(now[1], .monotonic);
-    r.peak.store(now[2], .monotonic);
-    r.external.store(now[3], .monotonic);
-    allocator_read_at = changes.load(.monotonic);
-    if (empty) pool_emptied_at = allocator_read_at;
-}
-
 /// MLX's allocator goes to rest (inference thread): for the first hold with its pool emptied (`empty`), after a turn
 /// of a model on MLX as that model left it, since the pool is that model's to reuse at its next turn.
 pub fn restAllocator(r: *engine.MlxAtRest, empty: bool) void {
-    if (comptime !enable_mlx) return;
-    engine.settleMlxAliases();
-    readAllocator(r, empty);
-    r.on.store(true, .release);
+    bridge.restAllocator(r, empty, engine.settleMlxAliases);
 }
 
 /// The end of a process's MLX setup, on the thread that loads: a load that is the engine's and finds MLX as it was
 /// left here asks it nothing.
 pub fn noteAllocator() void {
-    if (comptime !enable_mlx) return;
-    readAllocator(&engine.mlx_at_rest, true);
+    bridge.noteAllocator();
 }
 
 /// At rest the clear is owed to MLX's next turn (`payOwed`): a pool a caller empties is never kept by a held scope.
 pub fn mlx_clear_cache() c_int {
     if (comptime !enable_mlx) return 0;
-    if (!swallowedAtRest("mlx_clear_cache")) return raw.mlx_clear_cache();
-    owed.clear = true;
+    if (!bridge.swallowedAtRest("mlx_clear_cache")) return raw.mlx_clear_cache();
+    bridge.owed.clear = true;
     return 0;
 }
 pub fn mlx_get_active_memory(res: *usize) c_int {
@@ -1374,7 +1080,7 @@ pub fn mlx_get_active_memory(res: *usize) c_int {
         res.* = 0;
         return 0;
     }
-    const r = atRest() orelse return raw.mlx_get_active_memory(res);
+    const r = bridge.atRest() orelse return raw.mlx_get_active_memory(res);
     res.* = r.active.load(.monotonic);
     return 0;
 }
@@ -1383,7 +1089,7 @@ pub fn mlx_get_cache_memory(res: *usize) c_int {
         res.* = 0;
         return 0;
     }
-    const r = atRest() orelse return raw.mlx_get_cache_memory(res);
+    const r = bridge.atRest() orelse return raw.mlx_get_cache_memory(res);
     res.* = r.cache.load(.monotonic);
     return 0;
 }
@@ -1393,7 +1099,7 @@ pub fn mlx_get_peak_memory(res: *usize) c_int {
         res.* = 0;
         return 0;
     }
-    const r = atRest() orelse return livePeak(res);
+    const r = bridge.atRest() orelse return livePeak(res);
     res.* = r.peak.load(.monotonic);
     return 0;
 }
@@ -1406,7 +1112,7 @@ fn livePeak(res: *usize) c_int {
 }
 pub fn mlx_reset_peak_memory() c_int {
     if (comptime !enable_mlx) return 0;
-    const r = atRest() orelse return raw.mlx_reset_peak_memory();
+    const r = bridge.atRest() orelse return raw.mlx_reset_peak_memory();
     r.peak.store(r.active.load(.monotonic), .monotonic);
     return 0;
 }
@@ -1415,7 +1121,7 @@ pub fn mlx_get_external_memory(res: *usize) c_int {
         res.* = 0;
         return 0;
     }
-    const r = atRest() orelse return raw.mlx_get_external_memory(res);
+    const r = bridge.atRest() orelse return raw.mlx_get_external_memory(res);
     res.* = r.external.load(.monotonic);
     return 0;
 }
@@ -1425,16 +1131,16 @@ pub fn mlx_get_transient_peak(res: *usize) c_int {
         res.* = 0;
         return 0;
     }
-    const r = atRest() orelse return raw.mlx_get_transient_peak(res);
+    const r = bridge.atRest() orelse return raw.mlx_get_transient_peak(res);
     res.* = r.active.load(.monotonic) -| r.external.load(.monotonic);
     return 0;
 }
 pub fn mlx_reset_transient_peak() c_int {
     if (comptime !enable_mlx) return 0;
-    return if (swallowedAtRest("mlx_reset_transient_peak")) 0 else raw.mlx_reset_transient_peak();
+    return if (bridge.swallowedAtRest("mlx_reset_transient_peak")) 0 else raw.mlx_reset_transient_peak();
 }
 fn limitAtRest(comptime name: []const u8, res: *usize, limit: usize) bool {
-    if (!swallowedAtRest(name)) return false;
+    if (!bridge.swallowedAtRest(name)) return false;
     res.* = limit;
     return true;
 }
@@ -1452,7 +1158,7 @@ pub fn mlx_set_cache_limit(res: *usize, limit: usize) c_int {
         return 0;
     }
     if (!limitAtRest("mlx_set_cache_limit", res, limit)) return raw.mlx_set_cache_limit(res, limit);
-    owed.cache_limit = limit;
+    bridge.owed.cache_limit = limit;
     return 0;
 }
 pub fn mlx_set_wired_limit(res: *usize, limit: usize) c_int {
@@ -1474,7 +1180,7 @@ pub fn mlx_metal_set_max_mb_per_buffer(prev: *c_int, mb: c_int) c_int {
         prev.* = mb;
         return 0;
     }
-    if (!swallowedAtRest("mlx_metal_set_max_mb_per_buffer")) return raw.mlx_metal_set_max_mb_per_buffer(prev, mb);
+    if (!bridge.swallowedAtRest("mlx_metal_set_max_mb_per_buffer")) return raw.mlx_metal_set_max_mb_per_buffer(prev, mb);
     prev.* = mb;
     return 0;
 }
@@ -1515,34 +1221,10 @@ pub const mlx_set_error_handler = counted("mlx_set_error_handler", fn (handler: 
 
 // ── Zig helper wrappers ──
 
-/// Get the default compute stream. Normally the GPU (Metal) stream. When MLX
-/// was built without a Metal backend (e.g. the iOS Simulator slice, where MLX's
-/// Metal device can't be constructed), there is no GPU stream — fall back to the
-/// CPU stream so the engine runs on the Accelerate backend. The check is cached;
-/// on real hardware Metal is always available, so this is the GPU stream as
-/// before with no measurable overhead.
-var no_gpu_backend_cache: ?bool = null;
-
 /// True when MLX has no Metal/GPU backend (e.g. the iOS Simulator slice built
 /// with MLX_BUILD_METAL=OFF). Callers use this to take CPU-only paths and skip
 /// GPU-only work (kernel-fusion JIT compilation). Always false on real hardware.
-pub fn noGpuBackend() bool {
-    if (no_gpu_backend_cache == null) {
-        const avail: bool = if (comptime enable_mlx) blk: {
-            var a: bool = false;
-            _ = mlx_metal_is_available(&a);
-            break :blk a;
-        } else metal.isAvailable();
-        no_gpu_backend_cache = !avail or (builtin.is_test and testNoGpuEnv());
-    }
-    return no_gpu_backend_cache.?;
-}
-
-/// A test build reads `SUSHI_TEST_NO_GPU` (empty or a leading `0` is off) as a machine whose MLX has no Metal backend.
-fn testNoGpuEnv() bool {
-    const v = std.c.getenv("SUSHI_TEST_NO_GPU") orelse return false;
-    return v[0] != 0 and v[0] != '0';
-}
+pub const noGpuBackend = bridge.noGpuBackend;
 
 /// The first line of a test that needs Metal kernels: it skips where MLX has no GPU backend.
 pub fn requireGpu() !void {
@@ -1563,7 +1245,7 @@ pub fn gpuStream() mlx_stream {
 pub fn gpuTouch() void {
     engine.touch();
     if (comptime !enable_mlx) return;
-    if (atRest() != null) return;
+    if (bridge.atRest() != null) return;
     const had_error = errorPending();
     defer dropLatchedErrorUnless(had_error);
     const s = gpuStream();
@@ -1905,38 +1587,11 @@ pub const check = error_latch.check;
 // residency for the whole RAM-resident model on every command buffer; the
 // policy wires up to `max_recommended_working_set_size`.
 
-/// What the default device says of itself. It does not change, so MLX is asked once a process (a failed query is
-/// asked again).
-const DeviceFacts = struct {
-    working_set: usize = 0,
-};
-var device_facts: DeviceFacts = .{};
-var device_known: std.atomic.Value(bool) = .init(false);
-
 /// A test's process as one that has not asked the device yet.
-pub fn forgetDeviceForTest() void {
-    no_gpu_backend_cache = null;
-    device_known.store(false, .release);
-}
-
-fn deviceFacts() ?*const DeviceFacts {
-    if (device_known.load(.acquire)) return &device_facts;
-    var dev = mlx_device{ .ctx = null };
-    if (mlx_get_default_device(&dev) != 0) return null;
-    defer _ = mlx_device_free(dev);
-    var info = mlx_device_info_new();
-    defer _ = mlx_device_info_free(info);
-    if (mlx_device_info_get(&info, dev) != 0) return null;
-    var facts: DeviceFacts = .{};
-    if (mlx_device_info_get_size(&facts.working_set, info, "max_recommended_working_set_size") != 0) return null;
-    device_facts = facts;
-    device_known.store(true, .release);
-    return &device_facts;
-}
+pub const forgetDeviceForTest = bridge.forgetDeviceForTest;
 
 pub fn maxRecommendedWorkingSet() usize {
-    if (comptime !enable_mlx) return metal.recommendedMaxWorkingSet();
-    return (deviceFacts() orelse return 0).working_set;
+    return bridge.workingSetBytes();
 }
 
 /// Apply the wired-residency policy. Call on the inference thread AFTER a
@@ -1944,22 +1599,7 @@ pub fn maxRecommendedWorkingSet() usize {
 /// Returns the limit set, or null when there is no GPU or the device query
 /// failed. The caller logs the result.
 pub fn applyWiredPolicy() ?usize {
-    if (comptime !enable_mlx) return null;
-    if (noGpuBackend()) return null;
-    // Under a held scope MLX's limit is not set now: it is owed to MLX's next turn (`payOwed`), where a model on MLX
-    // beside the engine's gets the limit less what the engine wraps. No limit is reported as set.
-    if (atRest() != null) {
-        owed.wired = true;
-        return null;
-    }
-    const max_rec = maxRecommendedWorkingSet();
-    if (max_rec == 0) return null;
-    // A mapping the engine wraps is wired by the engine's sets: MLX's limit gives those bytes up, so the two together
-    // stay under the working set.
-    const limit = max_rec -| @as(usize, @intCast(engine.mappedTotal()));
-    var prev: usize = 0;
-    _ = mlx_set_wired_limit(&prev, limit);
-    return limit;
+    return bridge.applyWiredPolicy(engine.mappedTotal());
 }
 
 // Error latch and classification helpers (re-exported from `src/tensor/error_latch.zig`).
@@ -2415,11 +2055,11 @@ test "an op after a refused allocation is correct once the stream is drained and
 }
 
 test "requireGpu skips a test when MLX has no GPU backend" {
-    const saved = no_gpu_backend_cache;
-    defer no_gpu_backend_cache = saved;
-    no_gpu_backend_cache = true;
+    const saved = bridge.no_gpu_backend_cache;
+    defer bridge.no_gpu_backend_cache = saved;
+    bridge.no_gpu_backend_cache = true;
     try std.testing.expectError(error.SkipZigTest, requireGpu());
-    no_gpu_backend_cache = false;
+    bridge.no_gpu_backend_cache = false;
     try requireGpu();
 }
 

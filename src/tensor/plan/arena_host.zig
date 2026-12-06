@@ -16,11 +16,73 @@ const builtin = @import("builtin");
 const log = @import("../../log.zig");
 const core = @import("../core.zig");
 const pool_class = @import("../pool_class.zig");
-const expert_stream = @import("../../expert_stream.zig");
 const plan_api = @import("plan_api.zig");
 const region = @import("plan_region.zig");
 
 pub const BorrowMode = enum { all_from_borrow, within_wide };
+
+/// Type-erased wide-arena tail-aliasing owner interface so `src/tensor/plan/arena_host.zig` stays
+/// strictly decoupled from `src/expert_stream.zig` (and `src/mlx.zig`).
+pub const TailAlias = struct {
+    ptr: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        unalias_to_owned_pools: *const fn (*anyopaque) anyerror!void,
+        release_aliased_layers: *const fn (*anyopaque) void,
+        acquire_alias_lease: *const fn (*anyopaque) anyerror!void,
+        release_alias_lease: *const fn (*anyopaque) anyerror!void,
+    };
+
+    pub fn of(eng: anytype) TailAlias {
+        const T = std.meta.Child(@TypeOf(eng));
+        const Impl = struct {
+            fn unalias(p: *anyopaque) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(p));
+                try self.unaliasToOwnedPools();
+            }
+            fn release(p: *anyopaque) void {
+                const self: *T = @ptrCast(@alignCast(p));
+                self.releaseAliasedLayers();
+            }
+            fn acq(p: *anyopaque) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(p));
+                try self.acquireAliasLease();
+            }
+            fn rel(p: *anyopaque) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(p));
+                try self.releaseAliasLease();
+            }
+            const vt: VTable = .{
+                .unalias_to_owned_pools = unalias,
+                .release_aliased_layers = release,
+                .acquire_alias_lease = acq,
+                .release_alias_lease = rel,
+            };
+        };
+        return .{ .ptr = @ptrCast(eng), .vtable = &Impl.vt };
+    }
+
+    pub fn unaliasToOwnedPools(self: TailAlias) !void {
+        try self.vtable.unalias_to_owned_pools(self.ptr);
+    }
+
+    pub fn releaseAliasedLayers(self: TailAlias) void {
+        self.vtable.release_aliased_layers(self.ptr);
+    }
+
+    pub fn acquireAliasLease(self: TailAlias) !void {
+        try self.vtable.acquire_alias_lease(self.ptr);
+    }
+
+    pub fn releaseAliasLease(self: TailAlias) !void {
+        try self.vtable.release_alias_lease(self.ptr);
+    }
+
+    pub fn eql(a: TailAlias, b: TailAlias) bool {
+        return a.ptr == b.ptr;
+    }
+};
 
 /// Test hook: allow serving `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route paths without artificially forcing SSD streaming.
@@ -30,11 +92,6 @@ pub var force_alias_for_test: bool = false;
 /// A resident load holds every routed expert in RAM ("routes read no SSD") and already fits the full wide arena
 /// inside its static-bill budget; aliasing a resident layer's slabs into the wide arena tail forces SSD reads on
 /// wide prefill and a synchronous SSD refill on the next decode tick.
-pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
-    return aliasEngineForServingWith(expert_stream.Engine, engine, false);
-}
-
-/// Same as `aliasEngineForServing`, additionally honoring an arch-local `force_alias_for_test` flag in test builds.
 pub fn aliasEngineForServingWith(comptime AliasEngine: type, engine: ?*AliasEngine, extra_force: bool) ?*AliasEngine {
     const eng = engine orelse return null;
     if (!eng.plan.resident) return eng;
@@ -59,21 +116,28 @@ pub fn logArenaReady(log_tag: []const u8, layout: region.Layout, narrow_bytes: u
     });
 }
 
-/// Production `ArenaHost` wired to `tensor/core.zig`, `plan_api.zig`, and `expert_stream.Engine`.
-pub const ArenaHost = Host(core, plan_api, expert_stream.Engine);
+/// Production `ArenaHost` wired to `tensor/core.zig`, `plan_api.zig`, and type-erased `TailAlias`.
+pub const ArenaHost = Host(core, plan_api, TailAlias);
 
 /// Parameterized D97 arena host so host-tier unit tests can exercise every fault/rollback path with mock backends
 /// without linking MLX, while production code uses `ArenaHost`.
 pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type) type {
+    const is_erased = AliasEngine == TailAlias;
+    const AliasRef = if (is_erased) TailAlias else *AliasEngine;
     return struct {
         const Self = @This();
+        pub const Alias = AliasEngine;
         /// Process-wide active tail-alias borrower on the shared wide arena, if any. When a co-resident unaliased
         /// model shares a tail-aliased wide arena, its `beginWide` / `releaseAliasLease` automatically leases and
         /// returns this owner's aliased expert tail so cached expert slabs are never overwritten.
-        var shared_tail_owner: ?*AliasEngine = null;
+        var shared_tail_owner: ?AliasRef = null;
         /// The owning `Host` instance that bound `shared_tail_owner`, cleared if a co-resident load unaliases the
         /// shared wide arena to grow it.
         var shared_tail_host: ?*Self = null;
+
+        fn sameAlias(a: AliasRef, b: AliasRef) bool {
+            return if (comptime is_erased) a.eql(b) else a == b;
+        }
 
         fn unaliasSharedTail() !void {
             const owner_eng = shared_tail_owner orelse return;
@@ -94,7 +158,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         narrow_arena: ?*Core.NarrowArena = null,
         wide_baseline: ?region.Layout = null,
         wide_baseline_bytes: u64 = 0,
-        alias_engine: ?*AliasEngine = null,
+        alias_engine: ?AliasRef = null,
         keep_g: ?u64 = null,
         alias_bytes: u64 = 0,
 
@@ -187,7 +251,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             wide: region.Need,
             alignment: u64,
             guard: u64,
-            engine: ?*AliasEngine,
+            engine: anytype,
             mode: BorrowMode,
         ) !void {
             if (self.has_arena or self.narrow_arena != null or self.alias_engine != null) self.deinit();
@@ -215,51 +279,55 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             // (streamed or resident) beside an already-mounted wide arena falls back cleanly to unaliased sharing
             // (or unaliases the existing tail owner first if it needs to grow the shared wide arena).
             const allow_alias = self.wide_baseline == null;
-            if (allow_alias) if (engine) |eng| if (eng.borrow_from < eng.layers.len) {
-                const narrow_g = region.withNarrowHeadroom(narrow, alignment).scratch;
-                const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
-                const h_bytes = base_l.h * base_l.replicas;
-                const tail_off = std.mem.alignForward(u64, h_bytes + narrow_g, page);
-                const keep = tail_off - h_bytes;
-                const budget: ?u64 = switch (mode) {
-                    .all_from_borrow => null,
-                    .within_wide => base_l.g -| keep,
-                };
-                const ap = eng.aliasPlan(eng.borrow_from, budget);
-                if (ap.total_bytes > 0) {
-                    self.keep_g = keep;
-                    self.alias_bytes = ap.total_bytes;
-                    errdefer {
+            if (comptime @TypeOf(engine) != @TypeOf(null)) {
+                const eng_opt = if (comptime @typeInfo(@TypeOf(engine)) == .optional) engine else @as(?@TypeOf(engine), engine);
+                if (allow_alias) if (eng_opt) |eng| if (eng.borrow_from < eng.layers.len) {
+                    const narrow_g = region.withNarrowHeadroom(narrow, alignment).scratch;
+                    const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+                    const h_bytes = base_l.h * base_l.replicas;
+                    const tail_off = std.mem.alignForward(u64, h_bytes + narrow_g, page);
+                    const keep = tail_off - h_bytes;
+                    const budget: ?u64 = switch (mode) {
+                        .all_from_borrow => null,
+                        .within_wide => base_l.g -| keep,
+                    };
+                    const ap = eng.aliasPlan(eng.borrow_from, budget);
+                    if (ap.total_bytes > 0) {
+                        self.keep_g = keep;
+                        self.alias_bytes = ap.total_bytes;
+                        errdefer {
+                            self.keep_g = null;
+                            self.alias_bytes = 0;
+                        }
+                        try Core.arenaFor(self.layoutFor(narrow, wide, alignment, guard));
+                        self.has_arena = true;
+                        errdefer {
+                            Core.arenaRelease() catch {};
+                            self.has_arena = false;
+                        }
+                        const tail = try Core.arenaBindTail();
+                        errdefer Core.arenaUnbindTail();
+                        const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
+                            eng.releaseAliasedLayers();
+                            return e;
+                        };
+                        if (installed > 0) {
+                            const ref: AliasRef = if (comptime is_erased) TailAlias.of(eng) else eng;
+                            self.alias_engine = ref;
+                            shared_tail_owner = ref;
+                            shared_tail_host = self;
+                            return;
+                        }
+                        // No layer was aliased: unbind and drop the keep-mapped arena, then fall back to an unaliased
+                        // arena so `Layout.keep` is never left stranded without an alias owner to manage its lease.
+                        Core.arenaUnbindTail();
+                        Core.arenaRelease() catch {};
+                        self.has_arena = false;
                         self.keep_g = null;
                         self.alias_bytes = 0;
                     }
-                    try Core.arenaFor(self.layoutFor(narrow, wide, alignment, guard));
-                    self.has_arena = true;
-                    errdefer {
-                        Core.arenaRelease() catch {};
-                        self.has_arena = false;
-                    }
-                    const tail = try Core.arenaBindTail();
-                    errdefer Core.arenaUnbindTail();
-                    const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
-                        eng.releaseAliasedLayers();
-                        return e;
-                    };
-                    if (installed > 0) {
-                        self.alias_engine = eng;
-                        shared_tail_owner = eng;
-                        shared_tail_host = self;
-                        return;
-                    }
-                    // No layer was aliased: unbind and drop the keep-mapped arena, then fall back to an unaliased
-                    // arena so `Layout.keep` is never left stranded without an alias owner to manage its lease.
-                    Core.arenaUnbindTail();
-                    Core.arenaRelease() catch {};
-                    self.has_arena = false;
-                    self.keep_g = null;
-                    self.alias_bytes = 0;
-                }
-            };
+                };
+            }
             if (self.wide_baseline) |bw| {
                 if (bw.keep != null and (base_l.g > bw.g or base_l.h > bw.h)) {
                     try unaliasSharedTail();
@@ -274,7 +342,9 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         /// Safe to call on an unmounted host and idempotent.
         pub fn deinit(self: *Self) void {
             if (self.alias_engine) |eng| {
-                if (shared_tail_owner == eng) shared_tail_owner = null;
+                if (shared_tail_owner) |o| if (sameAlias(o, eng)) {
+                    shared_tail_owner = null;
+                };
                 if (shared_tail_host == self) shared_tail_host = null;
                 eng.releaseAliasedLayers();
                 Core.arenaUnbindTail();

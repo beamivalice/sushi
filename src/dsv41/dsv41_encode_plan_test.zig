@@ -281,7 +281,7 @@ test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease clean
     eng.layers = &.{};
     eng.pending = @splat(null);
     eng.s = mlx.engine.stream();
-    const plans: dsv41_plan.Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = &eng, .has_arena = true } };
+    const plans: dsv41_plan.Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = dsv41_plan.ArenaHost.Alias.of(&eng), .has_arena = true } };
     defer plans.releaseAliasLease() catch {};
 
     var media = blk: {

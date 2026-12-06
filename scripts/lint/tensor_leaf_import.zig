@@ -2,9 +2,9 @@
 //! (`pool_class.zig`, `storage.zig`, `pass.zig`, `pool.zig`, `arena.zig`) must remain strictly
 //! acyclic and layered:
 //!   Tier 0: `pool_class.zig` (pure host size-class math; no sibling/src `.zig` imports)
-//!   Tier 1: `storage.zig`    -> `pool_class.zig`, `plan/{plan_trace,plan_region}.zig`
+//!   Tier 1: `storage.zig`    -> `build_cfg.zig`, `types.zig`, `fault.zig`, `pool_class.zig`, `plan/{plan_trace,plan_region}.zig` (no `mlx.zig`)
 //!   Tier 2: `pass.zig`       -> Tier 0-1 (no `mlx.zig`)
-//!   Tier 3: `pool.zig`       -> Tier 0-2 (disjoint from `arena.zig`)
+//!   Tier 3: `pool.zig`       -> Tier 0-2 (disjoint from `arena.zig`, no `mlx.zig`)
 //!           `arena.zig`      -> Tier 0-2 (disjoint from `pool.zig`, no `mlx.zig`)
 //! None of these leaves may `@import` `core.zig`, `route.zig`, `ops.zig`, `kernel.zig`, `matmul.zig`,
 //! `plan/plan_api.zig`, scheduler/server/bill callers, or any concrete architecture folder, directly,
@@ -34,6 +34,9 @@ fn leafOf(file: []const u8) ?Leaf {
 }
 
 const allowed_tier1_tensor = [_][]const u8{
+    "src/tensor/build_cfg.zig",
+    "src/tensor/types.zig",
+    "src/tensor/fault.zig",
     "src/tensor/pool_class.zig",
     "src/tensor/plan/plan_trace.zig",
     "src/tensor/plan/plan_region.zig",
@@ -52,11 +55,6 @@ const allowed_host_src = [_][]const u8{
     "src/io_util.zig",
     "src/fill_marks.zig",
     "src/log.zig",
-};
-
-const allowed_host_src_with_mlx = allowed_host_src ++ [_][]const u8{
-    "src/metal_mlx.zig",
-    "src/mlx.zig",
 };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
@@ -87,9 +85,9 @@ fn isForbiddenImport(arena: std.mem.Allocator, leaf: Leaf, dir: []const u8, targ
     const resolved = try std.fs.path.resolvePosix(arena, &.{ dir, target });
     return switch (leaf) {
         .pool_class => true,
-        .storage => !contains(&allowed_tier1_tensor, resolved) and !contains(&allowed_host_src_with_mlx, resolved),
+        .storage => !contains(&allowed_tier1_tensor, resolved) and !contains(&allowed_host_src, resolved),
         .pass => !contains(&allowed_tier2_tensor, resolved) and !contains(&allowed_host_src, resolved),
-        .pool => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src_with_mlx, resolved),
+        .pool => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src, resolved),
         .arena => !contains(&allowed_tier3_tensor, resolved) and !contains(&allowed_host_src, resolved),
     };
 }

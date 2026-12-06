@@ -1422,10 +1422,25 @@ expect_red "tensor arena transitive MLX import of ../metal_mlx.zig" 'src/tensor/
 
 tree
 mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
+expect_red "tensor storage leaf import of ../mlx.zig" 'src/tensor/storage.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const mm = @import("../metal_mlx.zig");' 'pub fn f() void { _ = mm; }' > "$TMP/t/src/tensor/storage.zig"
+expect_red "tensor storage leaf import of ../metal_mlx.zig" 'src/tensor/storage.zig:1:12 \[tensor-leaf-import\] -: forbidden leaf @import("../metal_mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/pool.zig"
+expect_red "tensor pool leaf import of ../mlx.zig" 'src/tensor/pool.zig:1:13 \[tensor-leaf-import\] -: forbidden leaf @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
 printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(std.mem.Allocator); }' > "$TMP/t/src/tensor/pool_class.zig"
-printf '%s\n' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'const mm = @import("../metal_mlx.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pc; _ = pt; _ = mm; _ = mlx; }' > "$TMP/t/src/tensor/storage.zig"
+printf '%s\n' 'const pc = @import("pool_class.zig");' 'const pt = @import("plan/plan_trace.zig");' 'const types = @import("types.zig");' 'const build_cfg = @import("build_cfg.zig");' 'pub fn ok() void { _ = pc; _ = pt; _ = types; _ = build_cfg; }' > "$TMP/t/src/tensor/storage.zig"
 printf '%s\n' 'const storage = @import("storage.zig");' 'const metal = @import("../metal.zig");' 'pub fn ok() void { _ = storage; _ = metal; }' > "$TMP/t/src/tensor/pass.zig"
-printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = pass_mod; _ = mlx; }' > "$TMP/t/src/tensor/pool.zig"
+printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const fault = @import("fault.zig");' 'pub fn ok() void { _ = pass_mod; _ = fault; }' > "$TMP/t/src/tensor/pool.zig"
 printf '%s\n' 'const pass_mod = @import("pass.zig");' 'const pr = @import("plan/plan_region.zig");' 'pub fn ok() void { _ = pass_mod; _ = pr; }' > "$TMP/t/src/tensor/arena.zig"
 printf '%s\n' 'const core = @import("core.zig");' 'pub fn ok() void { _ = core; }' > "$TMP/t/src/tensor/ops.zig"
 expect_green "valid acyclic tensor core leaf imports and non-leaf tensor import of core.zig"
@@ -2564,6 +2579,71 @@ printf '%s\n' \
   'fn testHelper() []const u8 { return "hy_v4_flash"; }' \
   'test "arch tests allowed" { _ = testHelper(); _ = "qwen4_exp"; _ = .dsv41; }' > "$TMP/t/src/cooler_warm.zig"
 expect_green "arch-neutral shared code, generic @hasField(T, param/@tagName), registry, arch folders, tests, testOnly helpers, and encoder stay green"
+
+# rule tensor-layer-import
+tree
+mkdir -p "$TMP/t/src/tensor/plan"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn f() void { _ = mlx; }' > "$TMP/t/src/tensor/ops.zig"
+expect_red "tensor ops import of ../mlx.zig" 'src/tensor/ops.zig:1:13 \[tensor-layer-import\] -: forbidden @import("../mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const ffi = @import("../mlx/ffi.zig");' 'pub fn f() void { _ = ffi; }' > "$TMP/t/src/tensor/core.zig"
+expect_red "tensor core import of ../mlx/ffi.zig" 'src/tensor/core.zig:1:13 \[tensor-layer-import\] -: forbidden @import("../mlx/ffi.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const b = @import("../mlx/bridge.zig");' 'pub fn f() void { _ = b; }' > "$TMP/t/src/tensor/ops.zig"
+expect_red "tensor ops import of ../mlx/bridge.zig" 'src/tensor/ops.zig:1:11 \[tensor-layer-import\] -: forbidden @import("../mlx/bridge.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor/plan"
+printf '%s\n' 'const es = @import("../../expert_stream.zig");' 'pub fn f() void { _ = es; }' > "$TMP/t/src/tensor/plan/arena_host.zig"
+expect_red "tensor plan import of ../../expert_stream.zig" 'src/tensor/plan/arena_host.zig:1:12 \[tensor-layer-import\] -: forbidden @import("../../expert_stream.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' 'const b = @import("../mlx/bridge.zig");' 'pub fn ok() void { _ = b; }' > "$TMP/t/src/tensor/core.zig"
+printf '%s\n' 'const b = @import("../mlx/bridge.zig");' 'pub fn ok() void { _ = b; }' > "$TMP/t/src/tensor/route.zig"
+printf '%s\n' 'const b = @import("../mlx/bridge.zig");' 'pub fn ok() void { _ = b; }' > "$TMP/t/src/tensor/matmul.zig"
+printf '%s\n' 'const mlx = @import("../mlx.zig");' 'pub fn ok() void { _ = mlx; }' > "$TMP/t/src/tensor/core_test.zig"
+expect_green "tensor bridge seam in core/route/matmul and mlx import in *_test.zig stay green"
+
+# rule cooler-no-mlx
+tree
+printf '%s\n' 'const mm = @import("metal_mlx.zig");' 'pub fn f() void { _ = mm; }' > "$TMP/t/src/metal.zig"
+expect_red "metal.zig import of metal_mlx.zig" 'src/metal.zig:1:12 \[cooler-no-mlx\] -: forbidden Cooler @import("metal_mlx.zig")'
+
+tree
+printf '%s\n' 'const bm = @import("bills_mlx.zig");' 'pub fn f() void { _ = bm; }' > "$TMP/t/src/bills_ledger.zig"
+expect_red "bills_ledger.zig import of bills_mlx.zig" 'src/bills_ledger.zig:1:12 \[cooler-no-mlx\] -: forbidden Cooler @import("bills_mlx.zig")'
+
+tree
+mkdir -p "$TMP/t/src/tensor"
+printf '%s\n' \
+  'pub fn f(x: anytype) void {' \
+  '    _ = x.gpuStream();' \
+  '    _ = x.mlx_default_cpu_stream_new();' \
+  '    _ = x.mlx_default_gpu_stream_new();' \
+  '    _ = x.mlx_stream_new_device();' \
+  '    _ = x.mlx_compile();' \
+  '    _ = x.mlx_closure_apply();' \
+  '    _ = x.raw.mlx_array_new();' \
+  '}' > "$TMP/t/src/tensor/loop_ops.zig"
+expect_red "cooler-no-mlx gpuStream" 'src/tensor/loop_ops.zig:2:11 \[cooler-no-mlx\] f: forbidden MLX-only API `gpuStream`'
+expect_red "cooler-no-mlx mlx_default_cpu_stream_new" 'src/tensor/loop_ops.zig:3:11 \[cooler-no-mlx\] f: forbidden MLX-only API `mlx_default_cpu_stream_new`'
+expect_red "cooler-no-mlx mlx_default_gpu_stream_new" 'src/tensor/loop_ops.zig:4:11 \[cooler-no-mlx\] f: forbidden MLX-only API `mlx_default_gpu_stream_new`'
+expect_red "cooler-no-mlx mlx_stream_new_device" 'src/tensor/loop_ops.zig:5:11 \[cooler-no-mlx\] f: forbidden MLX-only API `mlx_stream_new_device`'
+expect_red "cooler-no-mlx mlx_compile" 'src/tensor/loop_ops.zig:6:11 \[cooler-no-mlx\] f: forbidden MLX-only API `mlx_compile`'
+expect_red "cooler-no-mlx mlx_closure_*" 'src/tensor/loop_ops.zig:7:11 \[cooler-no-mlx\] f: forbidden MLX-only API `mlx_closure_apply`'
+expect_red "cooler-no-mlx raw.mlx_*" 'src/tensor/loop_ops.zig:8:11 \[cooler-no-mlx\] f: forbidden raw MLX FFI reference `raw.mlx_array_new`'
+
+tree
+mkdir -p "$TMP/t/src/tensor/plan"
+printf '%s\n' 'pub fn f(raw: struct { scratch: u64 }) u64 { return raw.scratch; }' > "$TMP/t/src/tensor/plan/plan_region.zig"
+printf '%s\n' 'pub fn f() void {}' > "$TMP/t/src/metal.zig"
+printf '%s\n' 'pub fn f() void {}' > "$TMP/t/src/bills_ledger.zig"
+expect_green "cooler-no-mlx allows non-MLX raw struct fields and clean Cooler modules"
 
 # the allowlist
 tree

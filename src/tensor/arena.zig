@@ -853,6 +853,7 @@ test "arena: wide band refuses reach past aligned scratchCap without overlap or 
         .retired = &retired,
         .mapped_counters = &mapped_counters,
         .take_back_fn = noopTakeBack,
+        .free_mlx_fn = pass_mod.noop_free_mlx,
     };
     var sched: Scheduler = .{};
     var guards: GuardCheck = .{};
@@ -992,6 +993,7 @@ test "arena: dropping an undispatched scratch store preserves the prior tenant's
         .retired = &retired,
         .mapped_counters = &mapped_counters,
         .take_back_fn = noopTakeBack,
+        .free_mlx_fn = pass_mod.noop_free_mlx,
     };
     var sched: Scheduler = .{};
     sched.seq = 5;

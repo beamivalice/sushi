@@ -4,12 +4,13 @@
 
 const std = @import("std");
 const log = @import("../log.zig");
-const mlx = @import("../mlx.zig");
 const metal = @import("../metal.zig");
 const build_cfg = @import("build_cfg.zig");
+const types = @import("types.zig");
+const error_latch = @import("error_latch.zig");
+const legacy = if (build_cfg.enable_mlx) @import("../mlx/bridge.zig") else @import("legacy_none.zig");
 const core = @import("core.zig");
 const pool_class = @import("pool_class.zig");
-const storage = @import("storage.zig");
 const ops = @import("ops.zig");
 pub const kernel = @import("kernel.zig");
 const stock = @import("stock.zig");
@@ -21,9 +22,9 @@ const quantized = @import("quantized.zig");
 const gather_mm = @import("gather_mm.zig");
 pub const attention = @import("attention.zig");
 
-const A = mlx.mlx_array;
-const S = mlx.mlx_stream;
-const V = mlx.mlx_vector_array;
+const A = types.Array;
+const S = types.Stream;
+const V = types.VectorArray;
 const Tensor = core.Tensor;
 const gpa = std.heap.c_allocator;
 
@@ -94,23 +95,16 @@ pub const Scope = struct {
 
 var holds: u32 = 0;
 
-/// MLX's allocator as the first hold found it, its pool emptied. Nothing of MLX's is made or freed under a hold, so
-/// the readings stay true to the hold's end and the seam answers with them, on any thread, without a call.
-pub const MlxAtRest = struct {
-    on: std.atomic.Value(bool) = .init(false),
-    active: std.atomic.Value(usize) = .init(0),
-    cache: std.atomic.Value(usize) = .init(0),
-    peak: std.atomic.Value(usize) = .init(0),
-    external: std.atomic.Value(usize) = .init(0),
-};
-pub var mlx_at_rest: MlxAtRest = .{};
+/// MLX's allocator as the first hold found it, its pool emptied (owned by `legacy`).
+pub const MlxAtRest = legacy.MlxAtRest;
+pub const mlx_at_rest = &legacy.mlx_at_rest;
 
 /// A load that is the engine's alone holds the engine's scope open from its first tensor to its unload: every host
 /// array and vector made for it is the engine's, and an op on an MLX stream is refused by name.
 pub fn hold() void {
     // A hold is the engine's own load: the engine exists from the first one on.
     enabled = true;
-    if (holds == 0) mlx.restAllocator(&mlx_at_rest, true);
+    if (holds == 0) legacy.restAllocator(mlx_at_rest, true, settleMlxAliases);
     holds += 1;
     active = true;
 }
@@ -121,8 +115,9 @@ pub fn unhold() void {
     active = false;
     // A seal is a load's: with no load of the engine's left, the next one's pipelines are its own warm, not late.
     core.sealed = false;
-    mlx_at_rest.on.store(false, .release);
-    mlx.payOwed();
+    // Wake MLX's allocator before draining queued lends so freeing any `.mlx` origin alias on retirement does not count as a rest break.
+    legacy.wakeAllocator(mlx_at_rest, mappedTotal);
+    core.drainLendsOnUnhold();
 }
 
 pub fn holding() bool {
@@ -246,17 +241,16 @@ pub fn turnToModel(own: bool, slot: ?*BudgetSlot) Turn {
     if (depth == frames.len) @panic("engine: turns nested past 32");
     frames[depth] = .{ .turn = turn_slot, .found = budget_slot, .gate = core.poolGate() };
     depth += 1;
-    const was: Turn = .{ .took = true, .active = active, .rest = mlx_at_rest.on.load(.acquire) };
+    const was: Turn = .{ .took = true, .active = active, .rest = legacy.isAtRest(mlx_at_rest) };
     turn_slot = if (own) slot else null;
     installCap(turn_slot);
     core.gatePool(if (turn_slot) |t| t.gate else .open);
     active = own;
     if (own == was.rest) return was;
     if (own) {
-        mlx.restAllocator(&mlx_at_rest, false);
+        legacy.restAllocator(mlx_at_rest, false, settleMlxAliases);
     } else {
-        mlx_at_rest.on.store(false, .release);
-        mlx.payOwed();
+        legacy.wakeAllocator(mlx_at_rest, mappedTotal);
     }
     return was;
 }
@@ -310,10 +304,9 @@ pub const Turn = struct {
         core.gatePool(found.gate);
         if (depth > 0) installCap(found.found);
         active = self.active;
-        if (self.rest == mlx_at_rest.on.load(.acquire)) return;
-        if (self.rest) return mlx.restAllocator(&mlx_at_rest, false);
-        mlx_at_rest.on.store(false, .release);
-        mlx.payOwed();
+        if (self.rest == legacy.isAtRest(mlx_at_rest)) return;
+        if (self.rest) return legacy.restAllocator(mlx_at_rest, false, settleMlxAliases);
+        legacy.wakeAllocator(mlx_at_rest, mappedTotal);
     }
 };
 
@@ -323,7 +316,7 @@ pub var own_weights: bool = false;
 
 /// The mapping at `ptr` as a tensor of the engine's (`core.wrapMapped`); a null handle, the reason latched, when it
 /// cannot be wrapped.
-pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
+pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: types.DType, payload: ?*anyopaque, release: core.MappedRelease) A {
     const t = core.wrapMapped(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped", e);
         return .{};
@@ -333,7 +326,7 @@ pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload
 
 /// Like `wrapMapped`, for pages already backed by another Metal buffer (`core.wrapMappedAliased`); a null handle, the
 /// reason latched, when it cannot be wrapped.
-pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
+pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: types.DType, payload: ?*anyopaque, release: core.MappedRelease) A {
     const t = core.wrapMappedAliased(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped_aliased", e);
         return .{};
@@ -343,7 +336,7 @@ pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, 
 
 /// `core.wrapOwned`: a state owner's mapping, written in place while it is sole; a null handle, the reason latched, when
 /// it cannot be wrapped.
-pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
+pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: types.DType, payload: ?*anyopaque, release: core.MappedRelease) A {
     const t = core.wrapOwned(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_owned", e);
         return .{};
@@ -363,9 +356,9 @@ pub fn moveToMapped(a: A, ptr: [*]u8, len: usize, payload: ?*anyopaque, release:
 /// Ops that went to MLX while the engine is on: what a request still builds there.
 pub var mlx_ops: u64 = 0;
 
-/// Calls into mlx-c since the process started, whichever side asked (`mlx.calls`).
+/// Calls into mlx-c since the process started, whichever side asked (`legacy.calls`).
 pub fn mlxCalls() u64 {
-    return mlx.calls.load(.monotonic);
+    return legacy.calls.load(.monotonic);
 }
 
 pub const Side = enum {
@@ -398,7 +391,7 @@ pub var refusals: u64 = 0;
 /// A call the engine does not answer, by name.
 pub fn refuse(comptime name: []const u8, comptime why: []const u8) c_int {
     refusals += 1;
-    mlx.latchError("[engine] " ++ name ++ ": " ++ why);
+    error_latch.latchError("[engine] " ++ name ++ ": " ++ why);
     return 1;
 }
 
@@ -411,21 +404,22 @@ pub fn lend(a: A) ?A {
     };
 }
 
-/// Whether the array `lend(a)` gives is the caller's to free after the MLX call that takes it (`storage.lendsOnce`).
+/// Whether the array `lend(a)` gives is the caller's to free after the MLX call that takes it (`legacy.lendsOnce`).
 pub fn lendsOnce(a: A) bool {
-    return storage.lendsOnce(core.of(a));
+    return legacy.lendsOnce(core.of(a));
 }
 
 fn lendOf(a: A) core.Error!A {
-    const was_once = storage.lendsOnce(core.of(a));
+    const was_once = legacy.lendsOnce(core.of(a));
     const t = try core.ready(a);
     if (t.twin.ctx == null and (t.offset != 0 or !t.rowContiguous())) core.adopt(t, try ops.contiguousCopy(t));
-    std.debug.assert(was_once == (t.store.origin == .mapped and t.twin.ctx == null));
+    if (comptime build_cfg.enable_mlx) std.debug.assert(was_once == (t.store.origin == .mapped and t.twin.ctx == null));
     return core.lend(t);
 }
 
 /// An MLX vector of `items`, each tensor of ours lent.
 pub fn lentVector(items: []const A) V {
+    if (comptime !build_cfg.enable_mlx) return .{};
     var stack: [16]A = undefined;
     const lent = if (items.len <= stack.len) stack[0..items.len] else gpa.alloc(A, items.len) catch return .{};
     defer if (items.len > stack.len) gpa.free(lent);
@@ -435,19 +429,19 @@ pub fn lentVector(items: []const A) V {
     @memset(once, false);
     // The vector takes its own reference to each array: a lend made for it alone is freed once it has.
     defer for (lent, once) |a, mine| {
-        if (mine) _ = mlx.raw.mlx_array_free(a);
+        if (mine) legacy.freeArray(a);
     };
     for (items, lent, once) |a, *out, *mine| {
         if (!core.isOurs(a)) {
             out.* = a;
             continue;
         }
-        mlx.noteWeightLend("a vector for MLX", a);
+        legacy.noteWeightLend("a vector for MLX", core.isMapped(a));
         const made_once = lendsOnce(a);
         out.* = lend(a) orelse return .{};
         mine.* = made_once;
     }
-    return mlx.raw.mlx_vector_array_new_data(lent.ptr, lent.len);
+    return legacy.vectorArrayNewData(lent);
 }
 
 var refusal_trace_env: ?bool = null;
@@ -488,7 +482,7 @@ fn fail(what: []const u8, e: anyerror) c_int {
         },
         else => std.fmt.bufPrintSentinel(&buf, "[engine] {s}: {s}", .{ what, @errorName(e) }, 0),
     } catch "[engine] error";
-    mlx.latchError(msg);
+    error_latch.latchError(msg);
     return 1;
 }
 
@@ -497,7 +491,7 @@ fn negativeWidth(comptime what: []const u8) c_int {
 }
 
 /// An optional int of MLX's API as a width, or `default`; null for a negative one, which MLX refuses too.
-fn widthOf(o: mlx.mlx_optional_int, default: usize) ?usize {
+fn widthOf(o: types.OptionalInt, default: usize) ?usize {
     return if (o.has_value) std.math.cast(usize, o.value) else default;
 }
 
@@ -529,7 +523,8 @@ pub fn mlx_array_free(a: A) c_int {
         core.release(core.of(a));
         return 0;
     }
-    return mlx.raw.mlx_array_free(a);
+    if (comptime !build_cfg.enable_mlx) return 0;
+    return legacy.freeArrayRc(a);
 }
 
 pub fn mlx_array_set(dst: *A, src: A) c_int {
@@ -542,13 +537,13 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
             if (src.ctx == null) return 0;
             return fail("array_set", error.TensorNull);
         }
-        return mlx.raw.mlx_array_set(dst, src);
+        return legacy.setArrayRc(dst, src);
     }
     const from = core.ready(src) catch |e| return fail("array_set", e);
     return put(dst, core.share(from) catch |e| return fail("array_set", e));
 }
 
-pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_int, dtype: mlx.mlx_dtype) A {
+pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_int, dtype: types.DType) A {
     if (dim < 0 or dim > core.max_dims) {
         _ = fail("array_new_data", error.TensorShape);
         return .{};
@@ -580,7 +575,7 @@ pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_
 }
 
 /// An array of ours over a buffer no pass binds, and its bytes for the caller to fill before any op reads it.
-pub fn hostFilled(dtype: mlx.mlx_dtype, dims: []const c_int, bytes: *[]u8) ?A {
+pub fn hostFilled(dtype: types.DType, dims: []const c_int, bytes: *[]u8) ?A {
     const t = core.freshHost(dtype, dims) catch |e| {
         _ = fail("host_array", e);
         return null;
@@ -589,7 +584,7 @@ pub fn hostFilled(dtype: mlx.mlx_dtype, dims: []const c_int, bytes: *[]u8) ?A {
     return core.handle(t);
 }
 
-fn scalar(comptime T: type, value: T, dtype: mlx.mlx_dtype) A {
+fn scalar(comptime T: type, value: T, dtype: types.DType) A {
     const v = value;
     const t = core.fromHost(std.mem.asBytes(&v), dtype, &.{}) catch |e| {
         _ = fail("array_new_scalar", e);
@@ -622,8 +617,35 @@ pub fn size(a: A) usize {
     return core.of(a).size();
 }
 
-pub fn dtypeOf(a: A) mlx.mlx_dtype {
+pub fn dtypeOf(a: A) types.DType {
     return core.of(a).dtype;
+}
+
+/// Dual-side shape query: Cooler tensors directly, MLX arrays via `legacy` when `enable_mlx`.
+pub fn getShape(a: A) []const c_int {
+    if (a.ctx == null) return &.{};
+    if (core.isOurs(a)) return core.of(a).dims();
+    if (comptime build_cfg.enable_mlx) return legacy.getShape(a);
+    return &.{};
+}
+
+/// Dual-side dtype query: Cooler tensors directly, MLX arrays via `legacy` when `enable_mlx`.
+pub fn arrayDtype(a: A) types.DType {
+    if (core.isOurs(a)) return core.of(a).dtype;
+    if (comptime build_cfg.enable_mlx) return legacy.arrayDtype(a);
+    return .float32;
+}
+
+/// Dual-side element count query: Cooler tensors directly, MLX arrays via `legacy` when `enable_mlx`.
+pub fn arraySize(a: A) usize {
+    if (core.isOurs(a)) return core.of(a).size();
+    if (comptime build_cfg.enable_mlx) return legacy.arraySize(a);
+    return 0;
+}
+
+/// Dual-side element byte size query.
+pub fn arrayItemSize(a: A) usize {
+    return types.itemSize(arrayDtype(a));
 }
 
 pub fn mlx_array_strides(a: A) [*]const usize {
@@ -734,9 +756,8 @@ pub fn hostWritable(a: A) ![]u8 {
 /// its own arrays).
 pub fn sole(a: A) !bool {
     if (!core.isOurs(a)) {
-        var only = false;
-        try mlx.check(mlx._mlx_array_is_donatable(&only, a));
-        return only;
+        if (comptime !build_cfg.enable_mlx) return false;
+        return legacy.isDonatable(a);
     }
     return core.sole(core.of(a).store);
 }
@@ -850,7 +871,7 @@ pub fn room(lens: []const usize) void {
 }
 /// `room` for one tensor of `dims` and `dtype` about to be made: a request's cache buffer a forward grows, which
 /// admission bills as the request's commit, not the forward's cap as its scratch.
-pub fn roomFor(dims: []const c_int, dtype: mlx.mlx_dtype) void {
+pub fn roomFor(dims: []const c_int, dtype: types.DType) void {
     var bytes: usize = core.itemSize(dtype);
     for (dims) |d| bytes *= @intCast(d);
     room(&.{bytes});
@@ -992,7 +1013,10 @@ fn putVec(comptime what: []const u8, res: *V, tensors: []const *Tensor) c_int {
         return fail(what, error.OutOfMemory);
     };
     for (tensors) |t| v.items.appendAssumeCapacity(core.handle(t));
-    if (res.ctx != null) _ = if (isVec(res.*)) mlx_vector_array_free(res.*) else mlx.raw.mlx_vector_array_free(res.*);
+    if (res.ctx != null) _ = if (isVec(res.*)) mlx_vector_array_free(res.*) else if (comptime build_cfg.enable_mlx) blk: {
+        legacy.freeVectorArray(res.*);
+        break :blk 0;
+    } else 0;
     res.* = vecHandle(v);
     return 0;
 }
@@ -1027,6 +1051,7 @@ pub fn mlx_vector_array_new_value(a: A) V {
 }
 
 pub fn mlx_vector_array_free(v: V) c_int {
+    if (v.ctx == null) return 0;
     const vec = vecOf(v);
     for (vec.items.items) |a| _ = mlx_array_free(a);
     vec.items.deinit(gpa);
@@ -1050,7 +1075,7 @@ pub fn mlx_vector_array_append_value(v: V, a: A) c_int {
 
 /// The arrays of a vector of either kind as tensors, of any count as MLX takes: the caller gives them to `releaseAll`.
 fn takeAll(v: V) core.Error![]*Tensor {
-    const count = if (isVec(v)) vecOf(v).items.items.len else mlx.raw.mlx_vector_array_size(v);
+    const count = if (isVec(v)) vecOf(v).items.items.len else if (comptime build_cfg.enable_mlx) legacy.vectorArraySize(v) else return error.TensorNull;
     const out = try gpa.alloc(*Tensor, count);
     errdefer gpa.free(out);
     var n: usize = 0;
@@ -1060,15 +1085,15 @@ fn takeAll(v: V) core.Error![]*Tensor {
             out[n] = try core.take(a);
             n += 1;
         }
-    } else {
+    } else if (comptime build_cfg.enable_mlx) {
         for (0..count) |i| {
-            var a = mlx.raw.mlx_array_new();
-            defer _ = mlx.raw.mlx_array_free(a);
-            try mlx.check(mlx.raw.mlx_vector_array_get(&a, v, i));
+            var a: A = .{};
+            defer legacy.freeArray(a);
+            try error_latch.check(legacy.vectorArrayGet(&a, v, i));
             out[n] = try core.import(a);
             n += 1;
         }
-    }
+    } else unreachable;
     return out;
 }
 
@@ -1085,7 +1110,9 @@ pub fn mlx_eval(v: V) c_int {
         for (vecOf(v).items.items) |a| {
             if (core.isOurs(a)) {
                 _ = core.ready(a) catch |e| return fail("eval", e);
-            } else if (mlx.raw.mlx_array_eval(a) != 0) return 1;
+            } else if (comptime build_cfg.enable_mlx) {
+                if (legacy.evalArrayRc(a) != 0) return 1;
+            }
         }
     }
     core.sync() catch |e| return fail("eval", e);
@@ -1101,16 +1128,16 @@ pub fn mlx_async_eval(v: V) c_int {
         for (vecOf(v).items.items) |a| {
             if (core.isOurs(a)) {
                 _ = core.ready(a) catch |e| return fail("async_eval", e);
-            } else {
+            } else if (comptime build_cfg.enable_mlx) {
                 if (n == theirs.len) return fail("async_eval", error.TensorShape);
                 theirs[n] = a;
                 n += 1;
             }
         }
-        if (n > 0) {
-            const raw_vec = mlx.raw.mlx_vector_array_new_data(&theirs, n);
-            defer _ = mlx.raw.mlx_vector_array_free(raw_vec);
-            if (mlx.raw.mlx_async_eval(raw_vec) != 0) return 1;
+        if (comptime build_cfg.enable_mlx) {
+            if (n > 0) {
+                if (legacy.asyncEvalSlice(theirs[0..n]) != 0) return 1;
+            }
         }
     }
     core.submit() catch |e| return fail("async_eval", e);
@@ -1189,11 +1216,11 @@ pub fn mlx_broadcast_to(res: *A, a: A, dims: [*]const c_int, n: usize, _: S) c_i
     return op1("broadcast_to", res, a, ops.broadcastTo, .{dims[0..n]});
 }
 
-pub fn mlx_astype(res: *A, a: A, dtype: mlx.mlx_dtype, _: S) c_int {
+pub fn mlx_astype(res: *A, a: A, dtype: types.DType, _: S) c_int {
     return op1("astype", res, a, ops.astype, .{dtype});
 }
 
-pub fn mlx_view(res: *A, a: A, dtype: mlx.mlx_dtype, _: S) c_int {
+pub fn mlx_view(res: *A, a: A, dtype: types.DType, _: S) c_int {
     return op1("view", res, a, ops.reinterpret, .{dtype});
 }
 
@@ -1469,17 +1496,17 @@ pub fn mlx_conv1d(res: *A, input: A, weight: A, stride: c_int, padding: c_int, d
     return put(res, stock.dilatedDepthwiseConv1d(x, w, @intCast(dilation)) catch |e| return fail("conv1d", e));
 }
 
-pub fn mlx_fast_rope(res: *A, x: A, dims: c_int, traditional: bool, base: mlx.mlx_optional_float, scale: f32, offset: c_int, freqs: A, s: S) c_int {
+pub fn mlx_fast_rope(res: *A, x: A, dims: c_int, traditional: bool, base: types.OptionalFloat, scale: f32, offset: c_int, freqs: A, s: S) c_int {
     const at = core.fromHost(std.mem.asBytes(&offset), .int32, &.{}) catch |e| return fail("rope", e);
     defer core.release(at);
     return ropeOf(res, x, dims, traditional, base, scale, core.handle(at), freqs, s);
 }
 
-pub fn mlx_fast_rope_dynamic(res: *A, x: A, dims: c_int, traditional: bool, base: mlx.mlx_optional_float, scale: f32, offset: A, freqs: A, s: S) c_int {
+pub fn mlx_fast_rope_dynamic(res: *A, x: A, dims: c_int, traditional: bool, base: types.OptionalFloat, scale: f32, offset: A, freqs: A, s: S) c_int {
     return ropeOf(res, x, dims, traditional, base, scale, offset, freqs, s);
 }
 
-fn ropeOf(res: *A, x: A, dims: c_int, traditional: bool, base: mlx.mlx_optional_float, scale: f32, offset: A, freqs: A, _: S) c_int {
+fn ropeOf(res: *A, x: A, dims: c_int, traditional: bool, base: types.OptionalFloat, scale: f32, offset: A, freqs: A, _: S) c_int {
     if ((freqs.ctx != null) == base.has_value) return fail("rope", core.refusing("one of base and freqs, never both or neither", error.TensorUnsupported));
     if (dims <= 0) return fail("rope", error.TensorShape);
     const t = core.take(x) catch |e| return fail("rope", e);
@@ -1505,13 +1532,13 @@ pub fn mlx_split(res: *V, a: A, parts: c_int, axis: c_int, _: S) c_int {
     return putVec("split", res, got);
 }
 
-pub fn mlx_full(res: *A, dims: [*]const c_int, n: usize, val: A, dtype: mlx.mlx_dtype, _: S) c_int {
+pub fn mlx_full(res: *A, dims: [*]const c_int, n: usize, val: A, dtype: types.DType, _: S) c_int {
     const v = core.take(val) catch |e| return fail("full", e);
     defer core.release(v);
     return put(res, ops.full(dims[0..n], v, dtype) catch |e| return fail("full", e));
 }
 
-pub fn mlx_ones(res: *A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, _: S) c_int {
+pub fn mlx_ones(res: *A, dims: [*]const c_int, n: usize, dtype: types.DType, _: S) c_int {
     return put(res, ops.onesOf(dims[0..n], dtype) catch |e| return fail("ones", e));
 }
 
@@ -1576,7 +1603,7 @@ pub fn matmulGrouped(res: *A, a: A, b: A, transposed_b: bool) c_int {
 }
 
 /// A new engine buffer of `dims`, unwritten (no dispatch): the result a block's rows fill through `matmulInto`.
-pub fn freshArray(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
+pub fn freshArray(res: *A, dims: []const c_int, dtype: types.DType) c_int {
     return put(res, core.fresh(dtype, dims) catch |e| return fail("fresh", e));
 }
 
@@ -1685,7 +1712,7 @@ pub fn mlx_log1p(res: *A, a: A, _: S) c_int {
     return op1("log1p", res, a, onFloat(stock.log1p), .{});
 }
 
-pub fn mlx_quantized_matmul(res: *A, x: A, w: A, scales: A, biases: A, transpose_w: bool, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, _: S) c_int {
+pub fn mlx_quantized_matmul(res: *A, x: A, w: A, scales: A, biases: A, transpose_w: bool, group_size: types.OptionalInt, bits: types.OptionalInt, mode: [*:0]const u8, _: S) c_int {
     const what = std.meta.stringToEnum(quantized.Mode, std.mem.span(mode)) orelse return fail("quantized_matmul", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
     if (!transpose_w) return fail("quantized_matmul", core.refusing("a weight that is not transposed is not ported", error.TensorUnsupported));
     // `quantization_params_from_mode`: affine defaults to 64 and 4, the mx modes have their own.
@@ -1734,7 +1761,7 @@ fn quantizedOperands(mode: quantized.Mode, x: *Tensor, scales: *Tensor, biases: 
     return .{ .x = px, .scales = ps, .biases = pb };
 }
 
-pub fn mlx_gather_qmm(res: *A, x: A, w: A, scales: A, biases: A, lhs_indices: A, rhs_indices: A, transpose_w: bool, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, sorted_indices: bool, _: S) c_int {
+pub fn mlx_gather_qmm(res: *A, x: A, w: A, scales: A, biases: A, lhs_indices: A, rhs_indices: A, transpose_w: bool, group_size: types.OptionalInt, bits: types.OptionalInt, mode: [*:0]const u8, sorted_indices: bool, _: S) c_int {
     const what = std.meta.stringToEnum(quantized.Mode, std.mem.span(mode)) orelse return fail("gather_qmm", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
     if (!transpose_w) return fail("gather_qmm", core.refusing("a weight that is not transposed is not ported", error.TensorUnsupported));
     const group = widthOf(group_size, if (what == .affine) 64 else 32) orelse return negativeWidth("gather_qmm");
@@ -1800,7 +1827,7 @@ pub fn mlx_fast_scaled_dot_product_attention(res: *A, queries: A, keys: A, value
     switch (route) {
         .invalid => |why| return fail(what, core.refusing(why, error.TensorUnsupported)),
         .fallback => {
-            const mask_type: mlx.mlx_dtype = if (kind == .array) blk: {
+            const mask_type: types.DType = if (kind == .array) blk: {
                 const m = core.take(mask_arr) catch |e| return fail(what, e);
                 defer core.release(m);
                 break :blk m.dtype;
@@ -1814,7 +1841,7 @@ pub fn mlx_fast_scaled_dot_product_attention(res: *A, queries: A, keys: A, value
 
 /// `fast::scaled_dot_product_attention`'s `fallback` (mlx/fast.cpp) with the mask MLX hands it, op for op on the
 /// engine's own routes, so each step has the bytes and dtype it has under MLX. `dims`: B, H, qL, D, kv heads, kL, vD.
-fn attentionChain(res: *A, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: mlx.mlx_dtype, s: S) c_int {
+fn attentionChain(res: *A, qkv: [3]A, dims: [7]c_int, dtype: types.DType, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: types.DType, s: S) c_int {
     var held: [24]A = undefined;
     var n_held: usize = 0;
     defer for (held[0..n_held]) |a| {
@@ -1842,7 +1869,7 @@ fn attentionChain(res: *A, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scal
     return 0;
 }
 
-fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: mlx.mlx_dtype, s: S) error{Chain}!A {
+fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: types.DType, scale: f32, kind: attention.MaskKind, mask_in: A, mask_type: types.DType, s: S) error{Chain}!A {
     const b, const heads, const q_len, const q_dim, const kv_heads, const k_len, const v_dim = dims;
     const repeats = @divExact(heads, kv_heads);
     // fast.cpp before the fallback: an additive mask in the output dtype, broadcast to [B, H, qL, kL].
@@ -1851,8 +1878,9 @@ fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, s
         const typed = if (mask_type == .bool_) mask_in else try c.keep(mlx_astype(c.slot(), mask_in, dtype, s));
         mask = try c.keep(mlx_broadcast_to(c.slot(), typed, &[_]c_int{ b, heads, q_len, k_len }, 4, s));
     }
-    const scale_f = mlx.mlx_array_new_float(scale);
-    defer _ = mlx.mlx_array_free(scale_f);
+    const scale_f = mlx_array_new_float(scale);
+    if (scale_f.ctx == null) return error.Chain;
+    defer _ = mlx_array_free(scale_f);
     const scale_t = try c.keep(mlx_astype(c.slot(), scale_f, dtype, s));
     var q = try c.keep(mlx_multiply(c.slot(), scale_t, qkv[0], s));
     var k = qkv[1];
@@ -1882,8 +1910,9 @@ fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, s
             m = try c.keep(mlx_reshape(c.slot(), m, &[_]c_int{ b, kv_heads, repeats, q_len, k_len }, 5, s));
         }
         if (keep_rows) {
-            const low_f = mlx.mlx_array_new_float(lowest(dtype));
-            defer _ = mlx.mlx_array_free(low_f);
+            const low_f = mlx_array_new_float(lowest(dtype));
+            if (low_f.ctx == null) return error.Chain;
+            defer _ = mlx_array_free(low_f);
             const low = try c.keep(mlx_astype(c.slot(), low_f, dtype, s));
             scores = try c.keep(mlx_where(c.slot(), m, scores, low, s));
         } else {
@@ -1897,7 +1926,7 @@ fn attentionSteps(c: anytype, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, s
 }
 
 /// `finfo(dtype).min`: the lowest finite value.
-fn lowest(dtype: mlx.mlx_dtype) f32 {
+fn lowest(dtype: types.DType) f32 {
     return switch (dtype) {
         .float16 => -65504.0,
         .bfloat16 => -3.3895313892515355e38,
@@ -1905,7 +1934,7 @@ fn lowest(dtype: mlx.mlx_dtype) f32 {
     };
 }
 
-pub fn mlx_dequantize(res: *A, w: A, scales: A, biases: A, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, global_scale: A, dtype: mlx.mlx_optional_dtype, _: S) c_int {
+pub fn mlx_dequantize(res: *A, w: A, scales: A, biases: A, group_size: types.OptionalInt, bits: types.OptionalInt, mode: [*:0]const u8, global_scale: A, dtype: types.OptionalDType, _: S) c_int {
     const what = std.meta.stringToEnum(stock.QuantMode, std.mem.span(mode)) orelse return fail("dequantize", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
     const tw = core.take(w) catch |e| return fail("dequantize", e);
     defer core.release(tw);
@@ -1925,7 +1954,7 @@ pub fn mlx_dequantize(res: *A, w: A, scales: A, biases: A, group_size: mlx.mlx_o
 }
 
 /// Affine only: the float modes' quantizers are not the engine's.
-pub fn mlx_quantize(res: *V, w: A, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, global_scale: A, _: S) c_int {
+pub fn mlx_quantize(res: *V, w: A, group_size: types.OptionalInt, bits: types.OptionalInt, mode: [*:0]const u8, global_scale: A, _: S) c_int {
     const what = std.meta.stringToEnum(stock.QuantMode, std.mem.span(mode)) orelse return fail("quantize", core.refusing("a mode MLX does not name", error.TensorUnsupported));
     if (what != .affine or global_scale.ctx != null) return fail("quantize", core.refusing("only the affine quantizer is ported", error.TensorUnsupported));
     const tw = core.take(w) catch |e| return fail("quantize", e);
@@ -2023,21 +2052,21 @@ pub fn mlx_take_axis(res: *A, a: A, indices: A, axis: c_int, _: S) c_int {
     return op2("take", res, a, indices, ops.take, .{axis});
 }
 
-pub fn mlx_arange(res: *A, start: f64, stop: f64, step: f64, dtype: mlx.mlx_dtype, _: S) c_int {
+pub fn mlx_arange(res: *A, start: f64, stop: f64, step: f64, dtype: types.DType, _: S) c_int {
     return put(res, ops.arange(start, stop, step, dtype) catch |e| return fail("arange", e));
 }
 
-pub fn mlx_zeros(res: *A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, _: S) c_int {
+pub fn mlx_zeros(res: *A, dims: [*]const c_int, n: usize, dtype: types.DType, _: S) c_int {
     return put(res, ops.zeros(dims[0..n], dtype) catch |e| return fail("zeros", e));
 }
 
 /// A buffer whose rows the caller writes before it reads them (`ops.reserve`): `mlx_zeros` without the fill.
-pub fn reserve(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
+pub fn reserve(res: *A, dims: []const c_int, dtype: types.DType) c_int {
     return put(res, ops.reserve(dims, dtype) catch |e| return fail("reserve", e));
 }
 
 /// `mlx_zeros` written on the GPU (`ops.zerosOnGpu`), off the host ring.
-pub fn zerosOnGpu(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
+pub fn zerosOnGpu(res: *A, dims: []const c_int, dtype: types.DType) c_int {
     return put(res, ops.zerosOnGpu(dims, dtype) catch |e| return fail("zeros_gpu", e));
 }
 
@@ -2052,7 +2081,7 @@ pub fn mlx_random_bits(res: *A, dims: [*]const c_int, n: usize, width: c_int, ke
     return put(res, random.bits(dims[0..n], width, k) catch |e| return fail("random_bits", e));
 }
 
-pub fn mlx_random_uniform(res: *A, low: A, high: A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, key: A, _: S) c_int {
+pub fn mlx_random_uniform(res: *A, low: A, high: A, dims: [*]const c_int, n: usize, dtype: types.DType, key: A, _: S) c_int {
     if (key.ctx == null) return refuse("mlx_random_uniform", no_key);
     const k = core.take(key) catch |e| return fail("random_uniform", e);
     defer core.release(k);
@@ -2072,13 +2101,13 @@ pub fn mlx_random_categorical(res: *A, logits: A, axis: c_int, key: A, _: S) c_i
     return put(res, random.categorical(x, axis, k) catch |e| return fail("random_categorical", e));
 }
 
-pub fn mlx_random_normal(res: *A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, loc: f32, scale: f32, key: A, _: S) c_int {
+pub fn mlx_random_normal(res: *A, dims: [*]const c_int, n: usize, dtype: types.DType, loc: f32, scale: f32, key: A, _: S) c_int {
     const k = (if (key.ctx != null) core.take(key) else random.nextDefaultKey()) catch |e| return fail("random_normal", e);
     defer core.release(k);
     return put(res, random.normal(dims[0..n], dtype, loc, scale, k) catch |e| return fail("random_normal", e));
 }
 
-pub fn mlx_random_randint(res: *A, low: A, high: A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, key: A, _: S) c_int {
+pub fn mlx_random_randint(res: *A, low: A, high: A, dims: [*]const c_int, n: usize, dtype: types.DType, key: A, _: S) c_int {
     const k = (if (key.ctx != null) core.take(key) else random.nextDefaultKey()) catch |e| return fail("random_randint", e);
     defer core.release(k);
     const lo = core.take(low) catch |e| return fail("random_randint", e);
@@ -2093,34 +2122,34 @@ pub fn mlx_random_randint(res: *A, low: A, high: A, dims: [*]const c_int, n: usi
 /// A kernel, a config or a list of names made while the engine is on is an object of the engine's, its handle the
 /// pointer with the low bit as a tensor's is: making and filling one calls nothing in MLX. MLX's own object (the twin,
 /// `mlx.zig`) is made when one first launches on MLX's side.
-pub fn isKernel(k: mlx.mlx_fast_metal_kernel) bool {
+pub fn isKernel(k: types.MetalKernel) bool {
     return @intFromPtr(k.ctx) & 1 != 0;
 }
 
-pub fn isConfig(c: mlx.mlx_fast_metal_kernel_config) bool {
+pub fn isConfig(c: types.MetalKernelConfig) bool {
     return @intFromPtr(c.ctx) & 1 != 0;
 }
 
-pub fn isStrings(v: mlx.mlx_vector_string) bool {
+pub fn isStrings(v: types.VectorString) bool {
     return @intFromPtr(v.ctx) & 1 != 0;
 }
 
-pub fn kernelOf(k: mlx.mlx_fast_metal_kernel) *kernel.Def {
+pub fn kernelOf(k: types.MetalKernel) *kernel.Def {
     return @ptrFromInt(@intFromPtr(k.ctx) & ~@as(usize, 1));
 }
 
-pub fn configOf(c: mlx.mlx_fast_metal_kernel_config) *kernel.Config {
+pub fn configOf(c: types.MetalKernelConfig) *kernel.Config {
     return @ptrFromInt(@intFromPtr(c.ctx) & ~@as(usize, 1));
 }
 
 const Strings = struct { items: [][:0]u8 };
 
-fn stringsOf(v: mlx.mlx_vector_string) *Strings {
+fn stringsOf(v: types.VectorString) *Strings {
     return @ptrFromInt(@intFromPtr(v.ctx) & ~@as(usize, 1));
 }
 
 /// A list of `n` names of the engine's own, copied; a null handle when memory is short.
-pub fn stringsNew(texts: ?[*]const [*:0]const u8, n: usize) mlx.mlx_vector_string {
+pub fn stringsNew(texts: ?[*]const [*:0]const u8, n: usize) types.VectorString {
     const v = gpa.create(Strings) catch return .{};
     v.items = gpa.alloc([:0]u8, n) catch {
         gpa.destroy(v);
@@ -2135,19 +2164,19 @@ pub fn stringsNew(texts: ?[*]const [*:0]const u8, n: usize) mlx.mlx_vector_strin
     return .{ .ctx = @ptrFromInt(@intFromPtr(v) | 1) };
 }
 
-pub fn stringsFree(v: mlx.mlx_vector_string) void {
+pub fn stringsFree(v: types.VectorString) void {
     const held = stringsOf(v);
     for (held.items) |text| gpa.free(text);
     gpa.free(held.items);
     gpa.destroy(held);
 }
 
-pub fn stringsItems(v: mlx.mlx_vector_string) []const [:0]u8 {
+pub fn stringsItems(v: types.VectorString) []const [:0]u8 {
     return stringsOf(v).items;
 }
 
 /// A kernel of the engine's own, as its maker gave it; a null handle with the reason latched when it cannot be held.
-pub fn kernelNative(name: [*:0]const u8, input_names: mlx.mlx_vector_string, output_names: mlx.mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) mlx.mlx_fast_metal_kernel {
+pub fn kernelNative(name: [*:0]const u8, input_names: types.VectorString, output_names: types.VectorString, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) types.MetalKernel {
     var ins: [kernel.max_inputs][]const u8 = undefined;
     var outs: [kernel.max_outputs][]const u8 = undefined;
     const n_in = names(input_names, &ins) orelse return noKernel();
@@ -2156,29 +2185,29 @@ pub fn kernelNative(name: [*:0]const u8, input_names: mlx.mlx_vector_string, out
     return .{ .ctx = @ptrFromInt(@intFromPtr(def) | 1) };
 }
 
-fn noKernel() mlx.mlx_fast_metal_kernel {
+fn noKernel() types.MetalKernel {
     _ = refuse("mlx_fast_metal_kernel_new", "more inputs or outputs than a kernel of the engine holds, or no memory");
     return .{};
 }
 
 /// A config of the engine's own, empty; a null handle when memory is short.
-pub fn configNew() mlx.mlx_fast_metal_kernel_config {
+pub fn configNew() types.MetalKernelConfig {
     const c = spare_configs.pop() orelse (gpa.create(kernel.Config) catch return .{});
     c.* = .{};
     return .{ .ctx = @ptrFromInt(@intFromPtr(c) | 1) };
 }
 
-pub fn configFree(c: mlx.mlx_fast_metal_kernel_config) void {
+pub fn configFree(c: types.MetalKernelConfig) void {
     const held = configOf(c);
     spare_configs.append(gpa, held) catch gpa.destroy(held);
 }
 
-pub fn configOutput(c: mlx.mlx_fast_metal_kernel_config, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype) c_int {
+pub fn configOutput(c: types.MetalKernelConfig, dims: [*]const c_int, n: usize, dtype: types.DType) c_int {
     configOf(c).addOutput(dims[0..n], dtype) catch return refuse("mlx_fast_metal_kernel_config_add_output_arg", "more outputs or dimensions than a config of the engine holds");
     return 0;
 }
 
-pub fn configTemplate(c: mlx.mlx_fast_metal_kernel_config, name: [*:0]const u8, value: kernel.TemplateValue) c_int {
+pub fn configTemplate(c: types.MetalKernelConfig, name: [*:0]const u8, value: kernel.TemplateValue) c_int {
     configOf(c).addTemplate(std.mem.span(name), value) catch return refuse("mlx_fast_metal_kernel_config_add_template_arg", "more template arguments, or a longer name, than a config of the engine holds");
     return 0;
 }
@@ -2187,7 +2216,7 @@ pub fn configTemplate(c: mlx.mlx_fast_metal_kernel_config, name: [*:0]const u8, 
 var defs: std.AutoHashMapUnmanaged(usize, *kernel.Def) = .empty;
 
 /// Records a kernel as its maker gave it, under the MLX kernel object's address.
-pub fn kernelNew(k: mlx.mlx_fast_metal_kernel, name: [*:0]const u8, input_names: mlx.mlx_vector_string, output_names: mlx.mlx_vector_string, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) void {
+pub fn kernelNew(k: types.MetalKernel, name: [*:0]const u8, input_names: types.VectorString, output_names: types.VectorString, source: [*:0]const u8, header: [*:0]const u8, ensure_row_contiguous: bool, atomic_outputs: bool) void {
     var ins: [kernel.max_inputs][]const u8 = undefined;
     var outs: [kernel.max_outputs][]const u8 = undefined;
     const n_in = names(input_names, &ins) orelse return;
@@ -2200,24 +2229,25 @@ pub fn kernelNew(k: mlx.mlx_fast_metal_kernel, name: [*:0]const u8, input_names:
     if (prev) |kv| kv.value.destroy();
 }
 
-fn names(v: mlx.mlx_vector_string, out: [][]const u8) ?usize {
+fn names(v: types.VectorString, out: [][]const u8) ?usize {
     if (isStrings(v)) {
         const items = stringsItems(v);
         if (items.len > out.len) return null;
         for (items, 0..) |text, i| out[i] = text;
         return items.len;
     }
-    const n = mlx.mlx_vector_string_size(v);
+    if (comptime !build_cfg.enable_mlx) return null;
+    const n = legacy.vectorStringSize(v);
     if (n > out.len) return null;
     for (0..n) |i| {
         var text: [*:0]u8 = undefined;
-        if (mlx.mlx_vector_string_get(&text, v, i) != 0) return null;
+        if (legacy.vectorStringGet(&text, v, i) != 0) return null;
         out[i] = std.mem.span(text);
     }
     return n;
 }
 
-pub fn kernelFree(k: mlx.mlx_fast_metal_kernel) void {
+pub fn kernelFree(k: types.MetalKernel) void {
     if (defs.fetchRemove(@intFromPtr(k.ctx))) |kv| kv.value.destroy();
 }
 
@@ -2227,7 +2257,7 @@ var spare_configs: std.ArrayList(*kernel.Config) = .empty;
 /// the MLX side launches on the engine through its mirror.
 var mirrors: std.AutoHashMapUnmanaged(usize, *kernel.Config) = .empty;
 
-fn mirror(c: mlx.mlx_fast_metal_kernel_config) ?*kernel.Config {
+fn mirror(c: types.MetalKernelConfig) ?*kernel.Config {
     const slot = mirrors.getOrPut(gpa, @intFromPtr(c.ctx)) catch return null;
     if (!slot.found_existing) {
         slot.value_ptr.* = spare_configs.pop() orelse (gpa.create(kernel.Config) catch {
@@ -2239,23 +2269,23 @@ fn mirror(c: mlx.mlx_fast_metal_kernel_config) ?*kernel.Config {
     return slot.value_ptr.*;
 }
 
-pub fn noteOutput(c: mlx.mlx_fast_metal_kernel_config, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype) void {
+pub fn noteOutput(c: types.MetalKernelConfig, dims: [*]const c_int, n: usize, dtype: types.DType) void {
     if (mirror(c)) |m| m.addOutput(dims[0..n], dtype) catch {
         m.partial = true;
     };
 }
 
-pub fn noteGrid(c: mlx.mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) void {
+pub fn noteGrid(c: types.MetalKernelConfig, x: c_int, y: c_int, z: c_int) void {
     if (mirror(c)) |m| m.grid = .{ x, y, z };
 }
 
-pub fn noteGroup(c: mlx.mlx_fast_metal_kernel_config, x: c_int, y: c_int, z: c_int) void {
+pub fn noteGroup(c: types.MetalKernelConfig, x: c_int, y: c_int, z: c_int) void {
     if (mirror(c)) |m| m.group = .{ x, y, z };
 }
 
 /// Inside the engine's scope a grid or a thread group set on a config MLX made stays in its mirror, which is all a
 /// launch of the engine's reads: true when it did, and MLX's config is then behind until `caughtUp`.
-pub fn keepsBehind(c: mlx.mlx_fast_metal_kernel_config) bool {
+pub fn keepsBehind(c: types.MetalKernelConfig) bool {
     if (!active) return false;
     const m = mirrors.get(@intFromPtr(c.ctx)) orelse return false;
     m.behind = true;
@@ -2263,40 +2293,40 @@ pub fn keepsBehind(c: mlx.mlx_fast_metal_kernel_config) bool {
 }
 
 /// The grid and thread group MLX's config `c` was not given, for the launch on MLX's side that needs them now.
-pub fn caughtUp(c: mlx.mlx_fast_metal_kernel_config) ?*const kernel.Config {
+pub fn caughtUp(c: types.MetalKernelConfig) ?*const kernel.Config {
     const m = mirrors.get(@intFromPtr(c.ctx)) orelse return null;
     if (!m.behind) return null;
     m.behind = false;
     return m;
 }
 
-pub fn noteTemplate(c: mlx.mlx_fast_metal_kernel_config, name: [*:0]const u8, value: kernel.TemplateValue) void {
+pub fn noteTemplate(c: types.MetalKernelConfig, name: [*:0]const u8, value: kernel.TemplateValue) void {
     if (mirror(c)) |m| m.addTemplate(std.mem.span(name), value) catch {
         m.partial = true;
     };
 }
 
-pub fn forgetConfig(c: mlx.mlx_fast_metal_kernel_config) void {
+pub fn forgetConfig(c: types.MetalKernelConfig) void {
     if (mirrors.fetchRemove(@intFromPtr(c.ctx))) |kv| spare_configs.append(gpa, kv.value) catch gpa.destroy(kv.value);
 }
 
-pub fn mlx_fast_metal_kernel_apply(outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, _: S) c_int {
+pub fn mlx_fast_metal_kernel_apply(outputs: *V, k: types.MetalKernel, inputs: V, c: types.MetalKernelConfig, _: S) c_int {
     return applyAs("kernel_apply", outputs, k, inputs, c, .fresh);
 }
 
 /// `mlx_fast_metal_kernel_apply` with its one output written over `into`, a tensor of ours (`kernel.launchInto`); an
 /// empty `into` makes the output fresh, bound as the launches written into it are (`kernel.launchDisjoint`).
-pub fn kernelApplyInto(outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, into: A) c_int {
+pub fn kernelApplyInto(outputs: *V, k: types.MetalKernel, inputs: V, c: types.MetalKernelConfig, into: A) c_int {
     if (into.ctx != null and !core.isOurs(into)) return fail("kernel_apply_into", core.refusing("the output to write over is not the engine's", error.TensorUnsupported));
     return applyAs("kernel_apply_into", outputs, k, inputs, c, if (into.ctx == null) .disjoint else .{ .into = into });
 }
 
 /// `mlx_fast_metal_kernel_apply` whose last output is the engine's counter page (`kernel.launchCounted`).
-pub fn kernelApplyCounted(outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config) c_int {
+pub fn kernelApplyCounted(outputs: *V, k: types.MetalKernel, inputs: V, c: types.MetalKernelConfig) c_int {
     return applyAs("kernel_apply_counted", outputs, k, inputs, c, .counted);
 }
 
-fn applyAs(comptime what: []const u8, outputs: *V, k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, how: union(enum) { fresh, into: A, disjoint, counted }) c_int {
+fn applyAs(comptime what: []const u8, outputs: *V, k: types.MetalKernel, inputs: V, c: types.MetalKernelConfig, how: union(enum) { fresh, into: A, disjoint, counted }) c_int {
     const def = if (isKernel(k)) kernelOf(k) else defs.get(@intFromPtr(k.ctx)) orelse return fail(what, core.refusing("the kernel was made before the engine was on", error.TensorUnsupported));
     const cfg = if (isConfig(c)) configOf(c) else mirrors.get(@intFromPtr(c.ctx)) orelse return fail(what, core.refusing("the config was made before the engine was on", error.TensorUnsupported));
     if (cfg.partial) return fail(what, core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported));
@@ -2320,7 +2350,7 @@ fn applyAs(comptime what: []const u8, outputs: *V, k: mlx.mlx_fast_metal_kernel,
 }
 
 /// A custom kernel's outputs written into the engine tensors `dsts` (`kernel.launchInPlace`).
-pub fn kernelApplyInPlace(k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fast_metal_kernel_config, dsts: []const A) c_int {
+pub fn kernelApplyInPlace(k: types.MetalKernel, inputs: V, c: types.MetalKernelConfig, dsts: []const A) c_int {
     const def = if (isKernel(k)) kernelOf(k) else defs.get(@intFromPtr(k.ctx)) orelse return fail("kernel_apply_in_place", core.refusing("the kernel was made before the engine was on", error.TensorUnsupported));
     const cfg = if (isConfig(c)) configOf(c) else mirrors.get(@intFromPtr(c.ctx)) orelse return fail("kernel_apply_in_place", core.refusing("the config was made before the engine was on", error.TensorUnsupported));
     if (cfg.partial) return fail("kernel_apply_in_place", core.refusing("the config holds more outputs or template arguments than the engine mirrors", error.TensorUnsupported));
