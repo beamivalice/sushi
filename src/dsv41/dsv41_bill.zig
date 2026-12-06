@@ -346,6 +346,21 @@ fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
     return sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
 }
 
+/// The restore points a RAM commit keeps for a request that ended at `tokens`: the newest checkpoints its hot entry
+/// holds, each a copy of the state at its position. The request's `points` term prices the state's own point slots,
+/// not these copies, so a request leaves them parked on the ledger's `.parked` line beside the state it took over.
+/// `static_bill.requestEnded` reads this as the arch's own bound of what a request may leave behind.
+pub fn parkedPoints(config: *const model_mod.ModelConfig, tokens: u64) u64 {
+    const c = config.dsv41 orelse return 0;
+    if (!bills_policy.ramTierOn(config)) return 0;
+    const kept: u64 = if (bills_policy.diskTierOn(config))
+        prefix_cache_mod.CHECKPOINT_HOT_KEPT
+    else
+        bills_server_state.ssm_checkpoint_max;
+    const fixed = fixedWithLoop(config, &c);
+    return kept *| (fixed +| tokens *| c.stateBytesPerToken());
+}
+
 /// Request terms on the static ledger for DeepSeek-V4.1 (`bills.ledgerArch`).
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     _ = kv_bits;

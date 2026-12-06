@@ -41,6 +41,15 @@ pub const CacheAttach = struct {
 
 pub const AttachMode = enum { load, rearm };
 
+/// The conversations a RAM-backed hot cache keeps. A byte budget (`max_kv_bytes > 0`) is the RAM ceiling, so the
+/// count cap stays well above the load's `max_concurrent`: at a count cap of `max_concurrent` every commit at full
+/// concurrency evicts the least recently used conversation (and lazily spills it to SSD) while the byte budget sits
+/// idle. Without a byte budget the count is the only ceiling, so it is the load's `max_concurrent`.
+pub fn hotCacheMaxEntries(config: *const ModelConfig, max_kv_bytes: u64) u32 {
+    if (max_kv_bytes == 0) return config.max_concurrent;
+    return @max(32, config.max_concurrent *| 4);
+}
+
 /// The stored-state layout the SSD namespace is keyed by: the loaded arch's own key, else the config's tag.
 fn diskLayoutKey(allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, xfm: ?*trunk.Trunk) !?[]u8 {
     if (xfm) |x| if (try prefix_arch.diskLayoutKey(allocator, config, model_dir, x)) |key| return key;
@@ -161,7 +170,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
                 }
                 entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(
                     allocator,
-                    if (snapshots_ram) config.max_concurrent else 0,
+                    if (snapshots_ram) hotCacheMaxEntries(config, clamped_prefix_mem) else 0,
                     clamped_prefix_mem,
                 );
             }
@@ -189,7 +198,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             hc.cp_thin = traits.ram_cp_thin;
             static_bill.syncParked(entry);
         }
-        if (snapshots_ram) entry.prefix_cache.?.setMaxEntries(config.max_concurrent);
+        if (snapshots_ram) entry.prefix_cache.?.setMaxEntries(hotCacheMaxEntries(config, entry.prefix_cache.?.max_kv_bytes));
         // On the ledger a session a request stays in RAM for its next turn, as parked bytes admission takes back.
         entry.prefix_cache.?.session_floor = if (config.static_ledger != null) config.max_concurrent else 1;
         if (disk_tier) |tier| {
@@ -431,14 +440,14 @@ test "attachPrefixCache: RAM beside the tier keeps the RAM cache and the legacy 
     try testing.expect(!hc.ssd_first);
 }
 
-test "attachPrefixCache: the RAM cache keeps as many conversations as the model's max_concurrent, and a reload takes the new count" {
+test "attachPrefixCache: without a RAM byte budget the count cap is the model's max_concurrent, and a reload takes the new count" {
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
     var l: @import("../ledger.zig").Ledger = .{};
     f.config.static_ledger = &l;
     defer f.config.static_ledger = null;
-    f.setPlan(true, 1 << 30, 0);
+    f.setPlan(true, 0, 0);
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     try testing.expectEqual(@as(u32, 1), f.entry.prefix_cache.?.max_entries);
     try testing.expectEqual(@as(u32, 1), f.entry.prefix_cache.?.session_floor);
@@ -447,6 +456,35 @@ test "attachPrefixCache: the RAM cache keeps as many conversations as the model'
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     try testing.expectEqual(@as(u32, 3), f.entry.prefix_cache.?.max_entries);
     try testing.expectEqual(@as(u32, 3), f.entry.prefix_cache.?.session_floor);
+}
+
+test "attachPrefixCache: a RAM byte budget decouples the count cap from max_concurrent so the budget is the RAM ceiling" {
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.setPlan(true, 1 << 30, 0);
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+    const hc = &f.entry.prefix_cache.?;
+    try testing.expectEqual(@as(u64, 1 << 30), hc.max_kv_bytes);
+    try testing.expectEqual(@as(u32, 32), hc.max_entries);
+    try testing.expectEqual(@as(u32, 1), f.config.max_concurrent);
+
+    f.config.max_concurrent = 8;
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+    try testing.expectEqual(@as(u32, 32), hc.max_entries);
+
+    f.config.max_concurrent = 16;
+    attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
+    try testing.expectEqual(@as(u32, 64), hc.max_entries);
+}
+
+test "attachPrefixCache: hotCacheMaxEntries keeps a byte-budgeted cache above max_concurrent and a bare one at it" {
+    var config = ModelConfig{ .max_concurrent = 8 };
+    try testing.expectEqual(@as(u32, 8), hotCacheMaxEntries(&config, 0));
+    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(&config, 4 << 30));
+    config.max_concurrent = 1;
+    try testing.expectEqual(@as(u32, 1), hotCacheMaxEntries(&config, 0));
+    try testing.expectEqual(@as(u32, 32), hotCacheMaxEntries(&config, 4 << 30));
 }
 
 fn retainAttachConversation(cache: *prefix_cache_mod.HotPrefixCache, id: u32) !bool {
@@ -468,7 +506,7 @@ test "attachPrefixCache: a reload with a smaller max_concurrent drops conversati
     try f.init();
     defer f.deinit();
     f.config.max_concurrent = 4;
-    f.setPlan(true, 1 << 30, 0);
+    f.setPlan(true, 0, 0);
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     const hc = &f.entry.prefix_cache.?;
     for (1..5) |i| try testing.expect(try retainAttachConversation(hc, @intCast(i)));
@@ -485,7 +523,7 @@ test "attachPrefixCache: a shrink leaves a conversation a live slot has checked 
     try f.init();
     defer f.deinit();
     f.config.max_concurrent = 4;
-    f.setPlan(true, 1 << 30, 0);
+    f.setPlan(true, 0, 0);
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(), .load);
     const hc = &f.entry.prefix_cache.?;
     for (1..5) |i| try testing.expect(try retainAttachConversation(hc, @intCast(i)));

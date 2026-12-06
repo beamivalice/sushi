@@ -638,7 +638,10 @@ pub fn requestEnded(slot: *scheduler_mod.Slot) void {
     else
         @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
     const held = arch_parked +| hotCacheParkedBytes(slot.model);
-    if (held > r.state() +| was) log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
+    // A request also leaves the restore points its commit kept in the hot cache, which its `points` term does not
+    // price: the arch bills them (`parkedPoints`) beside the state it took over.
+    const parked_points = bills_policy.archHook("parkedPoints", u64, config, .{slot.full_prompt.len +| slot.completion_tokens}) orelse 0;
+    if (held > r.state() +| was +| parked_points) log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was +| parked_points) / mb });
     l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
     const committed = l.snapshot().committed;
     l.publish();
@@ -975,6 +978,29 @@ test "static bill: holdBillProtecting subtracts live-protected parked entries fr
     const protected = holdBillProtecting(&cfg, &lm, 1, 6143, null, &.{7}).?;
     try testing.expectEqual(@as(u64, 6 * gib), protected.needed);
     try testing.expectEqual(@as(u64, 2 * gib), protected.available);
+}
+
+test "static bill: a request's parked restore points are the arch's own bound, so a RAM commit's checkpoints are not drift" {
+    const dsv41_config = @import("dsv41/dsv41_config.zig");
+    var config = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
+    config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    config.max_position_embeddings = 1_048_576;
+    const tokens: u64 = 136_000;
+
+    // Off the RAM tier a commit keeps no restore points: nothing is parked beside the state.
+    try testing.expectEqual(@as(u64, 0), bills_policy.archHook("parkedPoints", u64, &config, .{tokens}) orelse 0);
+
+    // On it, the newest checkpoints its commit keeps, each a copy of the state at the request's tokens.
+    config.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 4 << 30, .source = .flag };
+    config.prefix_cache.stamped = true;
+    const points = bills_policy.archHook("parkedPoints", u64, &config, .{tokens}).?;
+    try testing.expect(points > 0);
+    const deeper = bills_policy.archHook("parkedPoints", u64, &config, .{2 * tokens}).?;
+    try testing.expect(deeper > points);
+    // A load with no arch bill of its own parks none.
+    var other = ModelConfig{ .model_type = "qwen4_exp" };
+    try testing.expectEqual(@as(?u64, null), bills_policy.archHook("parkedPoints", u64, &other, .{tokens}));
 }
 
 test "static bill: sealContext keeps serve_defaults.context for auto, admits explicit --ctx-size up to window, and preserves donor cede invariants" {
