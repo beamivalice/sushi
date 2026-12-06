@@ -343,6 +343,12 @@ pub const ErrorSurface = union(enum) {
 /// stream gets the same response its non-streaming twin would; past it the same `type` and
 /// `message` ride the surface's terminal `error` event.
 pub fn sendGenerationError(allocator: std.mem.Allocator, stream: *Conn, err: anyerror, surface: ErrorSurface) !void {
+    if (stream.write_state.err != null or stream.peer_gone or err == error.WriteFailed) {
+        server_state.slot_memory_context_refusal = null;
+        server_state.slot_media_refusal = null;
+        server_state.slot_forward_refusal = null;
+        return;
+    }
     const w = try mapGenerationError(allocator, err);
     defer w.deinit(allocator);
 
@@ -3297,4 +3303,38 @@ test "R3S-07: StreamingTokenStream.nextOrIdle preserves per-slot logprob alignme
     defer lp1.deinit(a);
     try std.testing.expectEqual(cont_toks[1], lp1.token_id);
     try std.testing.expectApproxEqAbs(@as(f32, -0.75), lp1.logprob, 1e-6);
+}
+
+test "sendGenerationError writes nothing on WriteFailed, write_state.err, or peer_gone" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Case = enum { write_failed, write_state_err, peer_gone };
+    var seq: u64 = 0;
+    const surfaces = [_]ErrorSurface{ .openai, .completions, .anthropic, .{ .responses = &seq }, .gemini };
+
+    for (surfaces) |surface| {
+        for ([_]bool{ false, true }) |streamed| {
+            for ([_]Case{ .write_failed, .write_state_err, .peer_gone }) |case| {
+                var sv: [2]std.posix.fd_t = undefined;
+                try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+                defer _ = std.c.close(sv[1]);
+                const conn = try a.create(Conn);
+                defer a.destroy(conn);
+                Conn.init(conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+                conn.sse_headers_sent = streamed;
+                if (case == .write_state_err) conn.write_state.err = error.SendTimedOut;
+                if (case == .peer_gone) conn.peer_gone = true;
+
+                // Seed threadlocal refusal latches to confirm early return also clears them cleanly.
+                server_state.slot_media_refusal = .{ .server_error = false };
+                const err: anyerror = if (case == .write_failed) error.WriteFailed else error.GenerationFailed;
+                try sendGenerationError(a, conn, err, surface);
+                try t.expectEqual(@as(?vision_queue.MediaRefusal, null), server_state.slot_media_refusal);
+
+                _ = std.c.close(sv[0]);
+                var buf: [1024]u8 = undefined;
+                try t.expectEqual(@as(usize, 0), http_conn.readAllFromPair(sv[1], &buf).len);
+            }
+        }
+    }
 }

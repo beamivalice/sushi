@@ -4694,7 +4694,7 @@ const WsEnd = struct { code: ?u16, reason: []const u8 = "" };
 
 fn wsEndOf(err: anyerror, message_limit: usize, reason_buf: *[123]u8) WsEnd {
     return switch (err) {
-        error.WsClosed => .{ .code = null },
+        error.WsClosed, error.WriteFailed => .{ .code = null },
         error.Shutdown => .{ .code = 1001, .reason = "server shutting down" },
         error.WsProtocol => .{ .code = 1002, .reason = "protocol error" },
         error.WsFraming => .{ .code = 1009, .reason = "empty fragments over the 8 KiB framing allowance" },
@@ -4746,6 +4746,7 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
     defer bridge.reset();
 
     while (true) {
+        if (stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
         if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
         const msg = try ws_conn.readMessage(allocator);
         defer allocator.free(msg.payload);
@@ -4863,10 +4864,14 @@ fn wsServeTurns(allocator: std.mem.Allocator, stream: *Conn, ws_conn: *WsConnT, 
         });
         if (kept) |sr| local_cache.put(sr) catch sr.deinit();
         turn_result catch |err| {
+            if (stream.write_state.err != null or stream.peer_gone or err == error.WriteFailed) return .{ .code = null };
             log.warn("WS handleResponses error: {s}\n", .{@errorName(err)});
-            wsGenerationErrorTurn(allocator, ws_conn, err) catch {};
+            wsGenerationErrorTurn(allocator, ws_conn, err) catch |write_err| {
+                if (write_err == error.WriteFailed or stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
+            };
             continue;
         };
+        if (stream.write_state.err != null or stream.peer_gone) return .{ .code = null };
 
         if (prev_in_local) {
             if (wsTurnShouldEvictPrev(bridge.captured_status)) local_cache.evict(prev_id_owned.?);
@@ -5389,4 +5394,199 @@ test "Responses WebSocket admits each turn independently and keeps answering aft
     const reply = wire.read(&buf);
     try t.expect(std.mem.indexOf(u8, reply, "{\"type\":\"error\",\"status\":503,\"error\":{\"code\":\"unavailable\",\"message\":\"Generation admission is closed\"}}") != null);
     try t.expect(std.mem.endsWith(u8, reply, "\x8a\x02ok"));
+}
+
+test "WS /v1/responses exits immediately with code=null and zero follow-up writes on start, mid-stream, finish, and error-turn WriteFailed" {
+    const t = std.testing;
+    const a = t.allocator;
+    const prev_limit = http_conn.send_limit_ms;
+    http_conn.send_limit_ms = 25;
+    defer http_conn.send_limit_ms = prev_limit;
+
+    // 0. wsEndOf maps error.WriteFailed directly to code=null (no close frame attempt).
+    var reason_buf: [123]u8 = undefined;
+    try t.expectEqual(@as(?u16, null), wsEndOf(error.WriteFailed, 1024, &reason_buf).code);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0, .pinned_context = 4096 };
+    cfg.addEosToken(eos_id);
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m.role }}:{{ m.content }}{% endfor %}",
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var lm: LoadedModel = undefined;
+    lm.id = "m";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.weights = null;
+    lm.handle = null;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.vision_encoder = null;
+    lm.dflash = null;
+    lm.drafter_path = "";
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.hot_gauge = .{};
+    lm.disk_stats = .{};
+    lm.tokenize_cache = null;
+    lm.token_bytes = null;
+    lm.token_bytes_mutex = .init;
+    lm.reasoning_markers = .empty;
+
+    const Backend = struct {
+        var model: *LoadedModel = undefined;
+        fn hold(_: std.mem.Allocator, _: *Conn, _: []const u8) !?*LoadedModel {
+            return model;
+        }
+        fn release(_: *LoadedModel) void {}
+    };
+    Backend.model = &lm;
+
+    initGlobalResponseStore(t.io, a);
+    defer deinitGlobalResponseStore();
+
+    const Scenario = enum { start_timeout, mid_stream_timeout, finish_timeout, error_turn_timeout };
+    const turn_frame = comptime http_conn.clientFrame(0x81, "{\"type\":\"response.create\",\"input\":\"hi\"}");
+
+    const Watch = struct {
+        io: std.Io,
+        peer: std.posix.fd_t,
+        done: std.Io.Event = .unset,
+        fired: std.atomic.Value(bool) = .init(false),
+        fn run(w: *@This()) void {
+            w.done.waitTimeout(w.io, .{ .duration = .{ .raw = .fromMilliseconds(2_000), .clock = .awake } }) catch {
+                w.fired.store(true, .release);
+                _ = std.c.shutdown(w.peer, std.posix.SHUT.RDWR);
+            };
+        }
+    };
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        eos: u32,
+        scenario: Scenario,
+        server_fd: std.posix.fd_t,
+        observed_cancel: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 8;
+
+            switch (self.scenario) {
+                .start_timeout => unreachable,
+                .mid_stream_timeout => {
+                    for (0..400) |_| {
+                        if (slot.cancelled.load(.acquire)) {
+                            self.observed_cancel.store(true, .release);
+                            break;
+                        }
+                        slot.pushToken('z');
+                        slot.completion_tokens += 1;
+                    }
+                    const t0 = io_util.nowMsMonotonic(self.sch.io);
+                    while (!slot.cancelled.load(.acquire) and io_util.nowMsMonotonic(self.sch.io) - t0 < 1_000) {
+                        self.sch.io.sleep(.fromMilliseconds(2), .awake) catch {};
+                    }
+                    if (slot.cancelled.load(.acquire)) self.observed_cancel.store(true, .release);
+                    slot.pushToken(self.eos);
+                    slot.markFinished("stop");
+                },
+                .finish_timeout => {
+                    // Fill socket buffer right before finishing so stream_pump exits cleanly and
+                    // finishResponsesTurn hits SendTimedOut on its terminal WS write.
+                    http_conn.fillSocketNonBlocking(self.server_fd);
+                    slot.markFinished("stop");
+                },
+                .error_turn_timeout => {
+                    // Fill socket buffer right before failing the slot so handleResponses raises
+                    // GenerationFailed (write_state.err == null) and wsGenerationErrorTurn hits SendTimedOut.
+                    http_conn.fillSocketNonBlocking(self.server_fd);
+                    slot.markError("GenerationFailed");
+                },
+            }
+        }
+    };
+
+    for ([_]Scenario{ .start_timeout, .mid_stream_timeout, .finish_timeout, .error_turn_timeout }) |scenario| {
+        var sch = scheduler_mod.submitTestScheduler(a, 2);
+        defer {
+            sch.deinitCleanupQueueForTest();
+            sch.pending.deinit(a);
+            sch.prefilling.deinit(a);
+            sch.decoding.deinit(a);
+        }
+        const prev_sch = server_state.global_scheduler;
+        server_state.global_scheduler = &sch;
+        defer server_state.global_scheduler = prev_sch;
+
+        var sv: [2]std.posix.fd_t = undefined;
+        try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+        defer _ = std.c.close(sv[1]);
+        const small: c_int = 2048;
+        _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+        _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+
+        if (scenario == .start_timeout) http_conn.fillSocketNonBlocking(sv[0]);
+
+        // Send a single response.create frame and keep sv[1] open with no close frame:
+        // any regression that loops back into ws_conn.readMessage blocks until the watchdog fires.
+        try t.expectEqual(@as(isize, turn_frame.len), std.c.send(sv[1], turn_frame.ptr, turn_frame.len, 0));
+
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+        var limit = std.atomic.Value(usize).init(1 << 20);
+        var ws = WsConnT.init(&conn, &limit);
+        defer ws.deinit(a);
+
+        var driver = Driver{ .sch = &sch, .eos = eos_id, .scenario = scenario, .server_fd = sv[0] };
+        const driver_th = if (scenario != .start_timeout) try std.Thread.spawn(.{}, Driver.run, .{&driver}) else null;
+        var watch: Watch = .{ .io = t.io, .peer = sv[1] };
+        const wd = try std.Thread.spawn(.{}, Watch.run, .{&watch});
+
+        const end = wsServeTurns(a, &conn, &ws, .{ .hold = Backend.hold, .release = Backend.release }) catch |err|
+            wsEndOf(err, ws.message_limit, &reason_buf);
+        watch.done.set(t.io);
+        wd.join();
+        if (driver_th) |th| th.join();
+        _ = std.c.close(sv[0]);
+
+        try t.expectEqual(false, watch.fired.load(.acquire));
+        try t.expectEqual(@as(?u16, null), end.code);
+        try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+        if (scenario == .mid_stream_timeout) try t.expectEqual(true, driver.observed_cancel.load(.acquire));
+
+        var wire_buf = std.ArrayList(u8).empty;
+        defer wire_buf.deinit(a);
+        var tmp: [2048]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &tmp, tmp.len);
+            if (n <= 0) break;
+            try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+        }
+        // Zero follow-up error frames or close frames may be written once WriteFailed/SendTimedOut latches.
+        try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, wire_buf.items, "\"type\":\"error\""));
+        if (scenario == .start_timeout) {
+            for (wire_buf.items) |b| try t.expectEqual(@as(u8, 'x'), b);
+        } else {
+            try t.expect(std.mem.indexOf(u8, wire_buf.items, "\"type\":\"response.created\"") != null);
+        }
+    }
 }

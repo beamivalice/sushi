@@ -177,6 +177,7 @@ pub const SocketWriter = struct {
 
     fn drain(io_w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const w: *SocketWriter = @alignCast(@fieldParentPtr("interface", io_w));
+        if (w.err != null) return error.WriteFailed;
         var iov: [16]std.posix.iovec_const = undefined;
         var n: usize = 0;
         const parts = .{ io_w.buffered(), data[0 .. data.len - 1] };
@@ -2993,7 +2994,7 @@ test "read: RFC 9112 framing statuses: chunked not last is a 400, Transfer-Encod
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
 
-fn fillSocketNonBlocking(fd: std.posix.fd_t) void {
+pub fn fillSocketNonBlocking(fd: std.posix.fd_t) void {
     const fl = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
     if (fl < 0) return;
     const nonblock: usize = @as(u32, @bitCast(std.c.O{ .NONBLOCK = true }));
@@ -3002,6 +3003,10 @@ fn fillSocketNonBlocking(fd: std.posix.fd_t) void {
     var fill: [1024]u8 = @splat('x');
     for (0..256) |_| {
         if (std.c.send(fd, &fill, fill.len, 0) <= 0) break;
+    }
+    var one: [1]u8 = .{'x'};
+    for (0..2048) |_| {
+        if (std.c.send(fd, &one, 1, 0) <= 0) break;
     }
 }
 
@@ -3449,4 +3454,53 @@ test "noteRequestLine: early errors (431, 400, 503) on /v1/internal/* and /v1/ca
     defer freeRead(open_bad);
     try t.expect(std.mem.startsWith(u8, open_bad.reply, "HTTP/1.1 400 "));
     try t.expect(std.mem.indexOf(u8, open_bad.reply, "Access-Control-Allow-Origin: *\r\n") != null);
+}
+
+test "SocketWriter.drain short-circuits immediately when w.err is latched without writing or stalling" {
+    const t = std.testing;
+    const prev_limit = send_limit_ms;
+    send_limit_ms = 30;
+    defer send_limit_ms = prev_limit;
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[1]);
+
+    const small: c_int = 2048;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    fillSocketNonBlocking(sv[0]);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    defer _ = std.c.close(sv[0]);
+
+    var chunk: [4096]u8 = @splat('y');
+    try t.expectError(error.WriteFailed, conn.writeAll(&chunk));
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+
+    // Simulate a slow peer resuming reads so the socket buffer becomes writable again.
+    {
+        const fl = std.posix.system.fcntl(sv[1], std.posix.F.GETFL, @as(usize, 0));
+        try t.expect(fl >= 0);
+        const nonblock: usize = @as(u32, @bitCast(std.c.O{ .NONBLOCK = true }));
+        _ = std.posix.system.fcntl(sv[1], std.posix.F.SETFL, @as(usize, @intCast(fl)) | nonblock);
+        defer _ = std.posix.system.fcntl(sv[1], std.posix.F.SETFL, @as(usize, @intCast(fl)));
+        var drain_buf: [4096]u8 = undefined;
+        while (std.c.recv(sv[1], &drain_buf, drain_buf.len, 0) > 0) {}
+    }
+
+    // Even with a large send limit and a writable socket, follow-up writes must fail immediately
+    // with zero bytes written and preserve the original latched error.
+    send_limit_ms = 5_000;
+    const t0 = nowMsMonotonic(t.io);
+    try t.expectError(error.WriteFailed, conn.writeAll("SHOULD_NOT_APPEAR"));
+    const elapsed_ms = nowMsMonotonic(t.io) - t0;
+    try t.expect(elapsed_ms < 500);
+    try t.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+
+    // Confirm zero bytes reached the peer after the drain.
+    _ = std.c.shutdown(sv[0], std.posix.SHUT.WR);
+    var after: [256]u8 = undefined;
+    try t.expectEqual(@as(usize, 0), readAllFromPair(sv[1], &after).len);
 }
