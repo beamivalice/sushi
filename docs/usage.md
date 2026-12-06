@@ -52,7 +52,7 @@ pull) counts when it has its `config.json`, every weights file its index names (
 of a file it needs. A pull or download fills the folder that already holds the repo, in either layout, even one that cannot load: the marker `.pull-incomplete` carries the repo being pulled, so a stopped update resumes where it began.
 
 `sushi list` shows each pack's size, whether it is downloaded and whether this Mac meets its tier, and marks the one it
-recommends. Supported models downloaded via `hf` into `$HF_HUB_CACHE` / `$HF_HOME/hub` / `$XDG_CACHE_HOME/huggingface/hub` / `~/.cache/huggingface/hub` are not scanned silently by default, and can be opted into read-only via `--hf-cache` (on `sushi serve`, `sushi list`, or `sushi run`), the **Hugging Face Hub cache** toggle in WebUI Settings / Models (`server.hf_cache` in `~/.sushi/model-settings.json`), or directly via `--model-dir <hf-hub-cache>` (`~/.sushi/models` takes precedence on a repeated repo id). A local folder that cannot load (a pull that did not finish, a sealed file since replaced) reads `partial`
+recommends. Local test-fixture folders (`tiny-models`, `test-fixtures`) are hidden by default; pass `--include-fixtures` to include them. Supported models downloaded via `hf` into `$HF_HUB_CACHE` / `$HF_HOME/hub` / `$XDG_CACHE_HOME/huggingface/hub` / `~/.cache/huggingface/hub` are not scanned silently by default, and can be opted into read-only via `--hf-cache` (on `sushi serve`, `sushi list`, or `sushi run`), the **Hugging Face Hub cache** toggle in WebUI Settings / Models (`server.hf_cache` in `~/.sushi/model-settings.json`), or directly via `--model-dir <hf-hub-cache>` (`~/.sushi/models` takes precedence on a repeated repo id). A local folder that cannot load (a pull that did not finish, a sealed file since replaced) reads `partial`
 or `changed` in the TYPE column, with the line that says what to do. A Mac's tier is its installed RAM in whole GB. Below a pack's tier it reads `may stream (--memory-budget-gb)`:
 it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)), with no promise.
 
@@ -61,6 +61,7 @@ it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)),
 | Qwen3.8-Flash-Next-Sushi-STQ-2bpw | 48 GB | 32 GB (streamed) |
 | Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw | 64 GB | 64 GB |
 | Qwen3.8-Flash-Next-Sushi-STQ-4bpw | 96 GB | 96 GB |
+| Qwen4-35B-A3B-Sushi-STQ-2.25bpw | 24 GB | 16 GB (streamed) |
 | Qwen4-35B-A3B-Sushi-STQ-3bpw | 24 GB | 24 GB |
 | Qwen4-35B-A3B-Sushi-STQ-4bpw | 32 GB | 32 GB |
 | GLM-5.3-Flash-Sushi-2bpw | 96 GB | 96 GB |
@@ -108,7 +109,18 @@ three reset at reboot:
 sudo sysctl iogpu.wired_limit_mb=<N> vm.global_user_wire_limit=<N × 1048576> vm.user_wire_limit=<N × 1048576>
 ```
 
-The standard N is the Mac's RAM in MB less 4096 (20480 on a 24 GB Mac, 28672 on 32 GB, 45056 on 48 GB, 61440 on 64 GB, 94208 on 96 GB, 126976 on 128 GB); the launch headings below use conservative ceilings (leaving extra macOS headroom) or higher DeepSeek/Hy4 ceilings. A model's page in the dashboard shows the three limits as they are now and this command with that N, ready to copy. sushi reads the GPU limit when it starts, so restart it after running the command; the page says so while the two differ.
+The standard N is the Mac's RAM in MB less 4096 (12288 on a 16 GB Mac, 20480 on 24 GB, 28672 on 32 GB, 45056 on 48 GB, 61440 on 64 GB, 94208 on 96 GB, 126976 on 128 GB); the launch headings below use conservative ceilings (leaving extra macOS headroom) or higher DeepSeek/Hy4 ceilings. A model's page in the dashboard shows the three limits as they are now and this command with that N, ready to copy. sushi reads the GPU limit when it starts, so restart it after running the command; the page says so while the two differ.
+
+**16 GB Mac, Qwen4-35B-A3B Sushi-STQ-2.25bpw, streamed** (limit 12288: `sudo sysctl iogpu.wired_limit_mb=12288 vm.global_user_wire_limit=12884901888 vm.user_wire_limit=12884901888`)
+
+```bash
+sushi pull qwen4-35b-a3b:2.25bpw
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw \
+  --memory-budget-gb 10 --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 \
+  --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
+```
+
+Pass `--no-vision` to free another ~576 MiB for extra expert cache or context, `--memory-budget-gb 9` if running other apps, or `--loop --loop-depth 2` for looped reasoning ([guide](usage-loop.md)). On a 24 GB Mac this pack fits fully resident (up to 425k context in 20 GiB without vision).
 
 **24 GB Mac, Qwen4-35B-A3B Sushi-STQ-3bpw** (limit 20000)
 
@@ -148,7 +160,7 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bp
 # or 4-bit KV for 1.8 times the context: --kv-quant 4 --ctx-size 450000 --max-tokens 64000
 ```
 
-The 24 GB Qwen4-35B-A3B and 32 to 64 GB Qwen3.8 recipes pass `--qwen-gdn 16`: a bf16 recurrent state halves every cache checkpoint (about 54 MB
+The 16 and 24 GB Qwen4-35B-A3B and 32 to 64 GB Qwen3.8 recipes pass `--qwen-gdn 16`: a bf16 recurrent state halves every cache checkpoint (about 54 MB
 each). Larger tiers keep the f32 default. Context is set explicitly because auto-context reads free memory.
 
 **96 GB+ Mac, Qwen Sushi-STQ-4bpw** (limit 90000 on 96 GB, 120000 on 128 GB)

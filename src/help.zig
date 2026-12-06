@@ -37,8 +37,10 @@ const shared =
     \\  list                Show the Sushi packs with their size, whether they
     \\                      are downloaded and whether this Mac meets their
     \\                      memory tier (the recommended one marked), then
-    \\                      the other models on disk. Offline: the local
-    \\                      models only.
+    \\                      the other models on disk (hiding test-fixture
+    \\                      folders unless --include-fixtures is given).
+    \\                      Offline: the local models only.
+    \\                      `sushi list --help` for options
     \\  serve               Start the server over ~/.sushi/models
     \\                      (every pulled model loads on demand by name)
     \\  launch <agent>      Configure + launch a coding agent CLI against the
@@ -469,9 +471,10 @@ pub const pull_usage = "usage: sushi pull <model>\n  " ++ wrapParagraph(
     74,
 ) ++ "\n";
 pub const list_usage =
-    \\usage: sushi list [--hf-cache]
+    \\usage: sushi list [--hf-cache] [--include-fixtures]
     \\  Show the Sushi packs and the other models on disk.
-    \\  --hf-cache  Also include models from the Hugging Face Hub cache.
+    \\  --hf-cache          Also include models from the Hugging Face Hub cache.
+    \\  --include-fixtures  Also include local test-fixture folders (tiny-models, test-fixtures).
     \\
 ;
 pub const memory_bill_usage =

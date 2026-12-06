@@ -134,6 +134,7 @@ test "the alias table lists every arch's packs, in the arch gate's order, with t
         .{ .name = "qwen3.8-flash-next", .tag = "2bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", .is_default = false, .tier_gb = 48, .recommend_gb = 32, .streams = false, .flags = qwen_flags ++ "131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen3.8-flash-next", .tag = "2.75bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .is_default = true, .tier_gb = 64, .recommend_gb = 64, .streams = false, .flags = qwen_flags ++ "250000 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen3.8-flash-next", .tag = "4bpw", .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 --max-tokens 64000 --prefix-cache-disk 20GB --temp 1" },
+        .{ .name = "qwen4-35b-a3b", .tag = "2.25bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", .is_default = false, .tier_gb = 24, .recommend_gb = 16, .streams = false, .flags = "--memory-budget-gb 10 " ++ qwen_flags ++ "32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen4-35b-a3b", .tag = "3bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", .is_default = false, .tier_gb = 24, .recommend_gb = 24, .streams = false, .flags = qwen_flags ++ "32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "qwen4-35b-a3b", .tag = "4bpw", .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", .is_default = true, .tier_gb = 32, .recommend_gb = 32, .streams = false, .flags = "--mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072 --max-tokens 32000 --prefix-cache-disk 20GB --temp 1" },
         .{ .name = "glm-5.3-flash", .tag = "2bpw", .repo = "beamster/GLM-5.3-Flash-Sushi-2bpw", .is_default = false, .tier_gb = 96, .recommend_gb = 96, .streams = false, .flags = "" },
@@ -178,7 +179,8 @@ test "a published pack knows whether a smaller pack of its model exists, and a p
     if (comptime @hasField(registry.Tag, "qwen4")) {
         try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Qwen3.8-Flash-Next-Sushi-STQ-2bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"));
-        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-3bpw"));
+        try std.testing.expectEqual(@as(?bool, false), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-2.25bpw"));
+        try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-3bpw"));
         try std.testing.expectEqual(@as(?bool, true), smallerPack("/models/Qwen4-35B-A3B-Sushi-STQ-4bpw"));
     }
     if (comptime @hasField(registry.Tag, "dsv41")) {

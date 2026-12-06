@@ -8,7 +8,8 @@ at each context see [README, Memory](../README.md#memory).
 
 | Your Mac | Pick | Also possible |
 |---|---|---|
-| 24 GB | Qwen4-35B-A3B Sushi-STQ-3bpw | |
+| 16 GB | Qwen4-35B-A3B Sushi-STQ-2.25bpw, streamed | |
+| 24 GB | Qwen4-35B-A3B Sushi-STQ-3bpw | Qwen4-35B-A3B Sushi-STQ-2.25bpw (resident, 425k context in 20 GiB without vision) |
 | 32 GB | **Qwen4-35B-A3B Sushi-STQ-4bpw** | Qwen3.8 Sushi-STQ-2bpw, streamed |
 | 48 GB | Qwen Sushi-STQ-2bpw | Qwen4-35B-A3B Sushi-STQ-4bpw (1M context); Hy4 Sushi-STQ-2.25bpw, streamed |
 | 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-STQ-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
@@ -40,7 +41,7 @@ faster, and further from the original.
 
 A Mac with Apple silicon shares one pool of memory between the CPU and the GPU. Two numbers matter:
 
-1. **Installed memory**: what the Mac has (32, 48, 64 GB and so on).
+1. **Installed memory**: what the Mac has (16, 24, 32, 48, 64 GB and so on).
 2. **GPU limit**: how much of that macOS lets the GPU hold at once. A model runs on the GPU, so this is the number that
    decides what fits. macOS keeps it well below the installed memory by default.
 
@@ -58,6 +59,7 @@ A Mac with Apple silicon shares one pool of memory between the CPU and the GPU. 
 
    | Installed | GPU limit (MB) | user-wire limits (bytes) |
    |---|---:|---:|
+   | 16 GB | 12,288 | 12884901888 |
    | 24 GB | 20,000 | 20971520000 |
    | 32 GB | 27,000 | 28311552000 |
    | 48 GB | 43,000 | 45088768000 |
@@ -96,6 +98,22 @@ Set the budget with `--memory-budget-gb N[.d]` on the command line, or per model
 model, and set "Memory budget (GiB)" in its Settings. It applies at the next load.
 
 ## Example setups
+
+### Streaming on a 16 GB Mac
+
+`Qwen4-35B-A3B-Sushi-STQ-2.25bpw` (11.85 GiB resident weights, 38.15 GiB SSD-only BF16 n-gram PLE shards at 0 GiB GPU RAM, KLD 0.1759) runs streamed on a 16 GB Mac:
+
+```bash
+sudo sysctl iogpu.wired_limit_mb=12288 vm.global_user_wire_limit=12884901888 vm.user_wire_limit=12884901888
+sushi pull qwen4-35b-a3b:2.25bpw
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw \
+  --memory-budget-gb 10 --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 \
+  --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
+```
+
+Pass `--no-vision` to free another ~576 MiB for extra expert cache or context, `--memory-budget-gb 9` if running other apps, or `--loop --loop-depth 2` for looped reasoning ([guide](usage-loop.md)).
+
+### Historical 1.5.1 measurements
 
 | Mac | Pack | Legacy `--ssd-budget-gb` (v1.5.1, weights-only) | GPU limit (MB) | Context | Generation speed at 4k tokens |
 |---|---|---:|---:|---|---|

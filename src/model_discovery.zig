@@ -797,15 +797,21 @@ pub fn discoverModelsWithHf(io: std.Io, allocator: std.mem.Allocator, roots: []c
 /// and the legacy `${SUSHI_MODELS_DIR}/test-fixtures/<name>` folder).
 const fixtures_dir_names = [_][]const u8{ "tiny-models", "test-fixtures" };
 
+/// True when `name` is one of the repo's test-fixture folder names (`tiny-models`, `test-fixtures`).
+pub fn isFixturesDirName(name: []const u8) bool {
+    for (fixtures_dir_names) |fixture_name| {
+        if (std.mem.eql(u8, name, fixture_name)) return true;
+    }
+    return false;
+}
+
 /// A folder met BELOW a root that discovery never lists: dot folders and the test fixtures.
 /// A root the user names is not asked, so `--model-dir .../tiny-models` and `--model-dir .../test-fixtures` still list them.
 fn skipsBelowRoot(name: []const u8, root: []const u8) bool {
     if (name.len == 0 or name[0] == '.') return true;
-    for (fixtures_dir_names) |fixture_name| {
-        if (std.mem.eql(u8, name, fixture_name)) {
-            log.debug("[discovery] skip {s} under {s}: tiny test models are not models to serve\n", .{ name, root });
-            return true;
-        }
+    if (isFixturesDirName(name)) {
+        log.debug("[discovery] skip {s} under {s}: tiny test models are not models to serve\n", .{ name, root });
+        return true;
     }
     return false;
 }
@@ -2238,6 +2244,10 @@ pub fn writeLoadablePackStub(io: std.Io, dir: std.Io.Dir, sub: []const u8) !void
 }
 
 test "discovery below a root skips tiny-models, test-fixtures and dot folders at every depth, but a named root is scanned" {
+    try std.testing.expect(isFixturesDirName("tiny-models"));
+    try std.testing.expect(isFixturesDirName("test-fixtures"));
+    try std.testing.expect(!isFixturesDirName("beamster"));
+    try std.testing.expect(!isFixturesDirName(""));
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
