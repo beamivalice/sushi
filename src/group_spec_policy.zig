@@ -303,6 +303,12 @@ pub fn allocateGroupWidths(
 
 /// Same greedy allocator as `allocateGroupWidths`, optionally recording counterfactual cap-refused
 /// gain-positive drafts when `total_rows >= cap`.
+///
+/// When `cap > 2 * n` (e.g. `n = 6..8` slots inside `cap = 32`), runs in two marginal-gain passes:
+/// first capping each slot at its fair share `cap / n` (so high-confidence slots cannot exhaust `cap`
+/// at `rows = 5..6` and force tail gain-positive slots into `plain_cap` at `rows = 1`), then spilling
+/// any remaining row budget up to `max_rows_slot[i]`. Both passes enforce the exact same marginal-gain
+/// cutoff `q * exp_ms > exp_tok * row_ms`, so genuinely low-acceptance slots are still pruned to 1 row.
 pub fn allocateGroupWidthsWithCensus(
     n: usize,
     cap: usize,
@@ -335,26 +341,37 @@ pub fn allocateGroupWidthsWithCensus(
     if (!std.math.isFinite(row_ms) or row_ms <= 0) return;
     const safe_base = if (std.math.isFinite(base_ms) and base_ms > 0) base_ms else 1e-3;
     var exp_ms: f64 = safe_base + row_ms * @as(f64, @floatFromInt(total_rows -| n));
-    while (total_rows < cap) {
-        var best_i: ?usize = null;
-        var best_q: f64 = 0;
-        for (0..n) |i| {
-            const next_j = out_rows[i] - 1;
-            if (out_rows[i] >= max_rows_slot[i] or next_j >= probs[i].len) continue;
-            const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
-            const q = surv[i] * pj;
-            if (q > best_q) {
-                best_q = q;
-                best_i = i;
+    var pass_caps: [2]usize = undefined;
+    var n_passes: usize = 0;
+    if (cap > 2 * n) {
+        pass_caps[n_passes] = cap / n;
+        n_passes += 1;
+    }
+    pass_caps[n_passes] = std.math.maxInt(usize);
+    n_passes += 1;
+    for (pass_caps[0..n_passes]) |slot_cap| {
+        while (total_rows < cap) {
+            var best_i: ?usize = null;
+            var best_q: f64 = 0;
+            for (0..n) |i| {
+                const next_j = out_rows[i] - 1;
+                const slot_lim = @min(max_rows_slot[i], slot_cap);
+                if (out_rows[i] >= slot_lim or next_j >= probs[i].len) continue;
+                const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
+                const q = surv[i] * pj;
+                if (q > best_q) {
+                    best_q = q;
+                    best_i = i;
+                }
             }
+            const bi = best_i orelse break;
+            if (best_q * exp_ms <= exp_tok * row_ms) break;
+            surv[bi] = best_q;
+            out_rows[bi] += 1;
+            total_rows += 1;
+            exp_tok += best_q;
+            exp_ms += row_ms;
         }
-        const bi = best_i orelse break;
-        if (best_q * exp_ms <= exp_tok * row_ms) break;
-        surv[bi] = best_q;
-        out_rows[bi] += 1;
-        total_rows += 1;
-        exp_tok += best_q;
-        exp_ms += row_ms;
     }
     if (census) |c| if (total_rows >= cap) {
         var sim_rows: [max_rows]usize = undefined;
@@ -603,7 +620,8 @@ pub const GroupCost = struct {
                     if (extra_rows == self.last_wide_extra) {
                         self.last_wide_excess = 0.7 * self.last_wide_excess + 0.3 * excess;
                     }
-                    if (avg_slope < self.wide_row_ms) {
+                    const track_up_flat = self.cliff_ms <= 1e-6 and self.row_samples > 0 and avg_slope <= self.row_ms * 1.15;
+                    if (avg_slope < self.wide_row_ms or (track_up_flat and avg_slope > self.wide_row_ms)) {
                         self.wide_slope_samples +|= 1;
                         const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                         self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * avg_slope;
@@ -613,14 +631,17 @@ pub const GroupCost = struct {
                 self.last_wide_n = n;
                 self.last_wide_extra = extra_rows;
                 self.last_wide_excess = excess;
-                if (avg_slope < self.wide_row_ms) {
+                const track_up_flat = self.cliff_ms <= 1e-6 and self.row_samples > 0 and avg_slope <= self.row_ms * 1.15;
+                if (avg_slope < self.wide_row_ms or (track_up_flat and avg_slope > self.wide_row_ms)) {
                     self.wide_slope_samples +|= 1;
                     const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                     self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * avg_slope;
                 }
             }
-            const cliff_sample = std.math.clamp(excess - self.wide_row_ms * extra, 0.0, 200.0);
-            self.cliff_ms = (1.0 - alpha) * self.cliff_ms + alpha * cliff_sample;
+            // Keep the signed residual inside the EMA before clamping at 0 so zero-mean tick jitter on a
+            // flat curve cannot accumulate into a phantom positive cliff via Jensen bias.
+            const raw_cliff = std.math.clamp(excess - self.wide_row_ms * extra, -200.0, 200.0);
+            self.cliff_ms = std.math.clamp((1.0 - alpha) * self.cliff_ms + alpha * raw_cliff, 0.0, 200.0);
             // Before any narrow verify round has been measured, allow a cheaper measured wide slope to lower
             // the linear prior (never spike it up) so linear census estimates stay realistic too.
             if (self.row_samples == 0 and self.wide_row_ms < self.row_ms) {
@@ -648,7 +669,32 @@ pub const GroupCost = struct {
     }
 
     pub fn plainAt(self: *const GroupCost, n: usize) f64 {
-        if (n <= max_rows and self.plain_ms[n] > 0) return self.plain_ms[n];
+        if (n <= max_rows and std.math.isFinite(self.plain_ms[n]) and self.plain_ms[n] > 0) {
+            return self.plain_ms[n];
+        }
+        // When concurrency `n` has not yet run a full-batch plain tick, anchor on the nearest
+        // measured `plain_ms[k]` shifted linearly by `(n - k) * row_ms` so deeper trunks (e.g.
+        // Loop3) or fluctuating concurrencies never fall back to a stale cold `base_ms` prior
+        // and over-prune into `plain_gain`.
+        if (n > 0 and n <= max_rows and std.math.isFinite(self.row_ms) and self.row_ms >= 0) {
+            var best_k: ?usize = null;
+            var best_dist: usize = max_rows + 1;
+            for (1..max_rows + 1) |k| {
+                const pk = self.plain_ms[k];
+                if (!std.math.isFinite(pk) or pk <= 0) continue;
+                const dist = if (k > n) k - n else n - k;
+                if (dist < best_dist) {
+                    best_dist = dist;
+                    best_k = k;
+                }
+            }
+            if (best_k) |k| {
+                const delta: f64 = @as(f64, @floatFromInt(n)) - @as(f64, @floatFromInt(k));
+                const est = self.plain_ms[k] + delta * self.row_ms;
+                const floor_ms = if (std.math.isFinite(self.base_ms) and self.base_ms > 0) self.base_ms else 1.0;
+                return @max(floor_ms, est);
+            }
+        }
         return self.base_ms + self.row_ms * @as(f64, @floatFromInt(n));
     }
 
@@ -1554,4 +1600,146 @@ test "group spec policy: maybeProbePlainGain breaks calibration starvation witho
     try t.expect(probes >= 1);
     try t.expect(resumed);
     try t.expect(gs.calib.probability(raw_p) > 0.80);
+}
+
+test "group spec policy: fair-cap verify allocation eliminates plain_cap at n=6..8, cap=32 while pruning <40% slots" {
+    const t = std.testing;
+    const hi96 = [_]f32{ 0.96, 0.96, 0.96, 0.96, 0.96 };
+    const hi92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
+    const med78 = [_]f32{ 0.78, 0.75, 0.72, 0.70, 0.68 };
+    const low35 = [_]f32{ 0.35, 0.30, 0.25, 0.20, 0.15 };
+
+    // 1. n=8, cap=32, max_rows=6 (sum requested = 48 > 32): 92-96% slots trim fairly to 8x4=32 (d=3/slot), 0 plain_cap.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &hi92, &hi92, &hi92, &hi92 };
+        var out: [8]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out);
+        for (0..8) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+    }
+
+    // 2. n=8, cap=32 with 7 very high (96%, q5=0.815) + 1 medium-good (78%) slot:
+    //    without fair first pass, slots 0..6 grab rows=5..6 and force slot 7 into plain_cap (rows=1).
+    //    With fair pass, slot 7 keeps rows >= 2 and cap_blocked_first_draft is false for all 8 slots.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &hi96, &hi96, &hi96, &med78 };
+        var out: [8]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        var sum: usize = 0;
+        for (out, 0..) |w, i| {
+            try t.expect(w >= 2);
+            try t.expect(!census.cap_blocked_first_draft[i]);
+            sum += w;
+        }
+        try t.expectEqual(@as(usize, 32), sum);
+    }
+
+    // 3. n=7, cap=32 at 92-96%: all 7 get >= 4 rows, top 4 spill to 5 (4x5 + 3x4 = 32), 0 plain_cap.
+    {
+        const mins: [7]usize = @splat(1);
+        const maxs: [7]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &hi92, &hi92, &hi92 };
+        var out: [7]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(7, 32, 60.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        try t.expectEqual([7]usize{ 5, 5, 5, 5, 4, 4, 4 }, out);
+        for (0..7) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+    }
+
+    // 4. n=6, cap=32 at 92-96%: all 6 get >= 5 rows, top 2 spill to 6 (2x6 + 4x5 = 32), 0 plain_cap.
+    {
+        const mins: [6]usize = @splat(1);
+        const maxs: [6]usize = @splat(6);
+        const probs = [_][]const f32{ &hi96, &hi96, &hi92, &hi92, &hi92, &hi92 };
+        var out: [6]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(6, 32, 56.0, 2.5, &mins, &maxs, &probs, &out, &census);
+        try t.expectEqual([6]usize{ 6, 6, 5, 5, 5, 5 }, out);
+        for (0..6) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+    }
+
+    // 5. Genuinely low-acceptance (<40%) slots are still pruned to 1 row:
+    //    mixed batch lets high slots spill all the way to rows=6 in Pass 2 while low slots stay 1.
+    {
+        const mins: [8]usize = @splat(1);
+        const maxs: [8]usize = @splat(6);
+        const probs_mixed = [_][]const f32{ &hi96, &hi96, &hi96, &hi96, &low35, &low35, &low35, &low35 };
+        var out: [8]usize = undefined;
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 3.0, &mins, &maxs, &probs_mixed, &out, &census);
+        try t.expectEqual([8]usize{ 6, 6, 6, 6, 1, 1, 1, 1 }, out);
+        for (4..8) |i| try t.expect(!census.cap_blocked_first_draft[i]);
+
+        // All-low batch (<40%) prunes every slot to 1 row.
+        const probs_low: [8][]const f32 = @splat(&low35);
+        allocateGroupWidthsWithCensus(8, 32, 64.0, 3.4, &mins, &maxs, &probs_low, &out, &census);
+        try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
+    }
+}
+
+test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and cliff_rows resists flat-curve noise" {
+    const t = std.testing;
+
+    // 1. Cross-concurrency plainAt extrapolation prevents cold-prior over-pruning on deeper trunks (e.g. Loop3 64L):
+    //    only plain_ms[7] is measured (60.15ms); n=6 and n=8 extrapolate cleanly instead of falling back to 24 + 2*n.
+    const flat_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+        .cliff_rows = 0,
+    };
+    var cost = GroupCost.forLoad(flat_policy, true);
+    cost.observePlain(7, 60.15);
+    // Train row_ms on n=7 flat Loop3 curve (36 + 3.45 * total_rows).
+    for (0..20) |_| {
+        cost.observeVerify(7, 32, 36.0 + 32.0 * 3.45, 0.5, 4.9);
+    }
+    try t.expectApproxEqAbs(@as(f64, 3.45), cost.row_ms, 0.25);
+    try t.expectApproxEqAbs(@as(f64, 60.15 + cost.row_ms), cost.plainAt(8), 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 60.15 - cost.row_ms), cost.plainAt(6), 1e-6);
+    try t.expect(cost.plainAt(8) > 62.0 and cost.plainAt(6) > 55.0);
+
+    // Sustained n=6, 7, 8 ticks at 92-96% acceptance sustain full 32-row allocation with 0 plain_gain and 0 plain_cap.
+    const p93 = [_]f32{ 0.93, 0.93, 0.93, 0.93, 0.93 };
+    const probs8: [8][]const f32 = @splat(&p93);
+    const mins8: [8]usize = @splat(1);
+    const maxs8: [8]usize = @splat(6);
+    for ([_]usize{ 6, 7, 8 }) |n| {
+        var out: [8]usize = @splat(0);
+        var census: AllocCensus = .{};
+        allocateGroupWidthsWithCensus(n, 32, cost.plainAt(n), cost.row_ms, mins8[0..n], maxs8[0..n], probs8[0..n], out[0..n], &census);
+        var sum: usize = 0;
+        for (0..n) |i| {
+            try t.expect(out[i] >= 4); // sustained d>=3 without plain_gain oscillation
+            try t.expect(!census.cap_blocked_first_draft[i]);
+            sum += out[i];
+        }
+        try t.expectEqual(@as(usize, 32), sum);
+    }
+
+    // 2. Even when cliff_rows = 16 is enabled, a flat 17..32 curve with zero-mean +/-6ms jitter does not
+    //    accumulate a phantom cliff or trap piecewise allocation in narrow_rows (cap=16).
+    var noisy = GroupCost.forLoad(cliff_test_policy, true);
+    noisy.observePlain(8, 64.0);
+    noisy.observeVerify(8, 16, 64.0 + 8.0 * 2.6, 0.5, 4.9);
+    const jitter = [_]f64{ 6.0, -6.0, 5.0, -5.0, 4.0, -4.0, 6.0, -6.0 };
+    const totals = [_]usize{ 24, 28, 32, 24, 30, 26, 32, 24 };
+    for (0..40) |step| {
+        const tot = totals[step % totals.len];
+        const j = jitter[step % jitter.len];
+        noisy.observeVerify(8, tot, 64.0 + @as(f64, @floatFromInt(tot - 8)) * 2.6 + j, 0.5, 4.9);
+    }
+    try t.expect(noisy.cliff_ms < 4.0);
+    var out_pw: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&noisy, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+    try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
 }
