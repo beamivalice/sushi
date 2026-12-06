@@ -25,6 +25,8 @@ test {
     if (comptime @hasField(registry.Tag, "mimo2")) { inline for (@import("mimo2/arch_tests.zig").host_tests) |file| _ = file; } // arch:mimo2
     if (comptime @hasField(registry.Tag, "qwen4")) { inline for (@import("qwen4/arch_tests.zig").host_tests) |file| _ = file; } // arch:qwen4
     if (comptime @hasField(registry.Tag, "step5")) { inline for (@import("step5/arch_tests.zig").host_tests) |file| _ = file; } // arch:step5
+    // Inkling-2 is not in `arch/registry.zig` yet: its host tier runs unguarded until it is.
+    inline for (@import("inkling2/arch_tests.zig").host_tests) |file| _ = file; // arch:inkling2
     _ = @import("metallib_path.zig");
     _ = @import("round_cost.zig");
     _ = @import("bills_test.zig");
