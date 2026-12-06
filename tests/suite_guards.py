@@ -21,6 +21,8 @@ MODELS = {
     "mimo2": re.compile(r"(?<![a-z])mimo", re.I),
     "glm5": re.compile(r"(?<![a-z])glm", re.I),
     "dsv41": re.compile(r"(?<![a-z])(dsv41|deepseek)", re.I),
+    "hy4flash": re.compile(r"(?<![a-z])hy4", re.I),
+    "step5": re.compile(r"(?<![a-z])step-?5", re.I),
 }
 ALLOW_DIR = "tests/guards"
 ARCH_ALLOW = f"{ALLOW_DIR}/arch-tests.allow"
@@ -97,7 +99,7 @@ def zig_files(root, dirs, recurse):
 
 
 def model_dirs(root):
-    return [m for m in ("qwen4", "mimo2", "glm5", "dsv41") if os.path.isdir(os.path.join(root, "src", m))]
+    return [m for m in ("qwen4", "mimo2", "glm5", "dsv41", "hy4flash", "step5") if os.path.isdir(os.path.join(root, "src", m))]
 
 
 def all_tests(root):
@@ -162,7 +164,9 @@ def arch_check(root, write):
 
 FOLDERS = [
     ("src", "shared (every model)"), ("src/exl3", "shared (the sushi_exl3 module)"), ("src/encoder", "shared (the encoder, `-Dmodel=enc`)"),
+    ("src/tensor", "shared (Sushi Cooler)"),
     ("src/qwen4", "qwen4"), ("src/mimo2", "mimo2"), ("src/glm5", "glm5"), ("src/dsv41", "dsv41"),
+    ("src/hy4flash", "hy4flash"), ("src/step5", "step5"),
 ]
 PACK_MARKS = ("SkipZigTest", "getenv", "packPath")
 

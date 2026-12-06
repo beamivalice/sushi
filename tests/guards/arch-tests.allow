@@ -36,8 +36,6 @@ GLM serving accepts native effort levels and thinks by default
 GLM serving memory bills one latent at the request's KV width and pooled index per token
 GLM serving template receives low high max without a derived reasoning budget
 GLM vision serving processor carries image and video token budgets without M-RoPE
-Hy4's template teaches GLM's arg_key calls under its :opensource spelling
-Hy4's tokenizer.json pre-tokenizer is read as DeepSeek's grammar
 MiMo EXL3 streaming CPU accepts budgets and preserves the resident default
 MiMo EXL3 streaming CPU geometry ledger and slab ids cross the dense prefix
 MiMo EXL3 streaming CPU slab capacities preserve resident kernel arms
@@ -47,8 +45,15 @@ ModelConfig.longCtxGated: the long-context blast radius is ONE predicate, qwen4_
 Qwen pack: request text in NFD encodes as transformers encodes it, and an NFD reply keeps the ids it was generated as
 Qwen's late-system edit engages on any revision with the branch, and one without it folds
 Qwen3.8-Flash-Next thinks at medium effort by default, under the launch flag and the checkpoint's own word
+R5B-04c: hy4flash ledgerTerms keeps copy_cap when RAM and SSD prefix tiers are both active
 Responses: a stored chain and an input replay render the same Qwen prompt
+Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, and enforce SSRF/caps
+Step-5 vision serving: crops + delimiters expand into lazy tiles, detail low/high/auto and invalid detail work cleanly
 a GLM raw FP8 config with another block size is refused by name
+a Hermes parameter value that spells Hy4 tags ships them byte for byte
+a Hy4 value that spells a call's close or tags in the :opensource spelling ships them byte for byte
+a Hy4 value that spells the wrapper's close ships it byte for byte
+a Hy4 wrapper around plain tags, and the call after a spelling value, read as the model wrote them
 a MiMo slot bills the decode rebuilds the other rows of its batched decode hold
 a Qwen request commits its whole cache at admission, as admission counts what it is still to grow; MiMo commits none
 a Qwen request commits the cache its admitted width reserves, not the default chunk's
@@ -62,10 +67,14 @@ a resident MiMo batches decode in groups of the FP8 GEMV's row-identical width; 
 a second GLM admission leaves free the cache growth the first was admitted to allocate
 a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs
 a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token
+a streamed Hy4-Flash load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only
+a streamed Step-5 load fills preallocated slabs in place: zero fill peak, loadStagingBytes bills workspace only
 an SSD tier bounds the checkpoints a Qwen prefill holds, at both GDN widths
+an added token spelled <tag:opensource> (Hy4) answers to and decodes as <tag> where the pack has no <tag>
 an unloaded qwen4 stub is text-only only when the checkpoint must stream
 applyFamilySamplingDefaults: qwen family gets top_k 20 / top_p 0.95 when the checkpoint ships no generation_config
 arch flags: uniform MTP depth cap validation across deepseek_v41, hy_v4_flash, and qwen4_exp
+attachPrefixCache: hy4flash keeps disk_checkpoint_cap 160, min_span_recency, and ssd_first under --prefix-cache-mem > 0
 bf16 slab kernels hold parity at the Qwen3.8-Flash-Next expert geometry
 bills: Qwen HC (K=10240) and grouped MoE +16 pad boundary billing on M5
 capture (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1 and SUSHI_MODELS_DIR): a re-rounded trunk writes every layer's and the head's linears, the pack it makes reproduces the streamed boundaries, and the taps see exactly the forward's inputs without changing it
@@ -80,6 +89,7 @@ chat: Qwen's late-system edit reaches only a Qwen-typed config, never another ar
 chat: the embedded V4.1 template renders through the template engine byte-exact with DeepSeek's encoder
 chat: the shared Qwen test config places a late system turn as a Qwen load does
 chat: tool results a client sends out of call order render byte-exact with DeepSeek's encoder once the messages are ordered
+cli: hy4-flash resolves to its 4bpw pack and hy4-flash:2.25bpw to the other, each recommended by RAM
 convert cli: --capture is refused on a source whose writer does not read it, and a calibration text where only Qwen builds one
 convert cli: a flag only the generic driver reads is refused on the Hy4-Flash and DeepSeek-V4.1 writers
 cooler contract: DeepSeek requests decoding together keep their stores whole and say their solo tokens
@@ -113,6 +123,7 @@ cooler contract: a held Qwen restore point restores the same tokens as its file 
 cooler contract: a regenerated Qwen turn restores from its own prompt end, live and after a flush
 cooler contract: a rewind past a Qwen conversation's held restore points restores from the grid point, the same tokens every time
 cooler contract: a second DeepSeek model's own lessee reading counts only its own lent pools free, not the first model's, on Sushi Cooler and on MLX
+cooler contract: a served Hy4 STQ request with DFly2 says its serial tokens greedy and seeded, and its adaptive rounds take more than one width
 cooler contract: a served Qwen conversation keeps its newest off-grid restore points in RAM, writes none while the next turn extends them, and a flush writes the held ones
 cooler contract: a served Qwen conversation of takeovers, partial, regenerated and diverging, says its share arm's tokens with the pool poisoned, under a roomy and a tight RAM budget
 cooler contract: a served Qwen partial takeover refused before it donates leaves no cut on the entry, so the next turn takes the entry whole and keeps its restore points
@@ -130,12 +141,15 @@ cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to a co-r
 cooler contract: a streamed Qwen Cooler load decodes one row per forward, so a restore while two requests decode patches no live group and the engine refuses nothing
 cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them
 cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek
+cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4
+cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Step5
 cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut
 cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies
 cooler contract: every exit of a DeepSeek pool's release, read-back and heal, one refused step or two included, and of an unload mid-lease, on Sushi Cooler and on MLX, publishes as lent what the pools left free in admission's reading and, at a stranded layer, the workspace its heal makes, and admission never reads more than at rest nor than a heal leaves
 cooler contract: held Qwen restore points are the load's own budget: a commit that fills the writer's permit writes none of them, and a point whose write fails as the cap sheds it is not listed
 cooler contract: the first served DeepSeek request after a Cooler load's warm starts from the state the second does, and a streamed load's first wide prefill is served through a late-unwiring borrow (issue 107)
 cooler contract: three DeepSeek DSpark requests decoding at once run grouped DSpark rounds, each its solo DSpark text greedy and seeded, and the one left alone drafts again
+cooler warm: archWarmDryPipelines returns false on non-hy4 trunks
 deepseek pre-tokenizer: a split that runs out of memory at any allocation frees all it made
 deepseek pre-tokenizer: digits, CJK and the punctuation grammar split as HF's Splits do
 deepseek_v41 refuses the launch flags it cannot act on, and ignores a model-settings kv_quant with one line
@@ -152,7 +166,10 @@ dsv41 geometry: the shared expert as a one-expert fused chain gives a row the sa
 effort off default: DeepSeek and GLM resolve and render as before
 effort off default: Qwen stays off on chat, Anthropic and Responses for a request naming no effort word or budget
 effort off default: a Qwen request naming an effort word or a budget still thinks, at that word or Qwen's unnamed level
+effort table: CLI effort selection matches resolve on edited Hy4 tables with on alias and unoffered words
+effort table: Step-5 refuses thinking off on every surface and names its 400 refusal message
 effort table: with off unoffered, chat, Anthropic and Responses refuse a request that turns thinking off, as GLM does
+engram: a module drawn with its own hash id and a seed, as Hy4-Flash's four are
 every model, GLM included, defaults to kv8 and 16 selects BF16
 exl3 GLM GPU windows match host metadata with zero padded windows
 exl3 GLM GPU windows preserve 288 expert bytes at each reader class's rate
@@ -171,6 +188,7 @@ exl3 linear: a pair whose second launch sums the first's partials gives the two 
 exl3 linear: with exact rows a row has the same bytes at widths 1 to 6 at DeepSeek's trunk shapes, and the lm_head keeps its serial launch's
 exl3 paired cooperative projections preserve GLM width and mixed rate fallback
 exl3 prepared mid keys on MiMo and multi-row Flash-Next geometry, never on the rate
+exl3 rate groups: Hy4 1536x1536 multi-row MoE engages prepared + group=2 and matches self-preparing byte for byte
 exl3 rate groups: the shared expert riding the decode launches at DeepSeek's geometry, 1 to 6 rows
 exl3 the served grouping stays the MiMo pair: prepared multi-row blocks only
 exl3 unsorted paired prepare preserves distinct scale planes at GLM widths
@@ -183,6 +201,24 @@ fusedSdpaPrefill: causal parity at Qwen 24q/4kv geometry (gqa 6, ragged 64-row t
 fusedSdpaPrefill: qk 192 / v 128 causal parity vs fp32 truth (MiMo global geometry)
 glm5 replay: what the next prompt shares with a generated turn (GLM-5.3 tokenizer.json, real template)
 grok config.toml for GLM: chat completions at the server, advertised budgets, only accepted efforts
+hc identity expand into the mix: one launch writes post·y + h and its mixes, the expand's and the mix's bytes, at Hy4's streams, by tile, on MLX's stream and the engine's
+hessians: post-SiLU clamping differs from pre-SiLU clamping and matches Step-5 min(silu(g), limit) * clamp(u, -limit, limit)
+hy4 convert: --resume across the two orders is refused by name, in both directions (HY4_BF16_TINY_STQ)
+hy4 convert: --resume into a missing, empty, or shardless --out refuses with ResumeNothingToResume and creates nothing
+hy4 convert: --resume keeps the shards of this revision and writes the rest to the uninterrupted pack's bytes (HY4_BF16_TINY_STQ)
+hy4 convert: a capture at f32 products (mlp-in-LL.f32) gives its BF16 twin's pack, and both forms are refused (HY4_BF16_TINY_STQ)
+hy4 convert: a capture missing a tapped sum or a layer's rows is refused before anything is written (HY4_BF16_TINY_STQ)
+hy4 convert: a capture of identity sums and starved experts gives the identity pack's banks (HY4_BF16_TINY_STQ)
+hy4 convert: a capture pack's banks beat the identity pack's under the captured Hessians (HY4_BF16_TINY_STQ)
+hy4 convert: a synthetic pack holds every census tensor in its stated form and round-trips its stamps (HY4_BF16_TINY_STQ)
+hy4 convert: a synthetic pack's routed experts are the pack order's tiles pair-major, every other file the same (HY4_BF16_TINY_STQ)
+hy4 convert: an identity-Hessian pack holds every census tensor and decodes near the source (HY4_BF16_TINY_STQ)
+hy4 convert: an identity-Hessian pack's routed experts are the pack order's tiles pair-major, every other file the same (HY4_BF16_TINY_STQ)
+hy4 convert: every BF16 linear of a layer maps to the capture sum of its input (HY4_BF16_TINY_STQ)
+hy4 convert: revisionId hashes pin_pass, expert_dec window/table, and per-layer capture inputs
+hy4 convert: the drafter's banks round at their own rate, the trunk's at its own (HY4_BF16_TINY_STQ)
+hy4 convert: the release-layout tiny's 32-wide experts are refused by name before anything is written (HY4_BF16_TINY)
+hy4 vision affine8: the tower moves into model-vision as affine-8 triples that decode to the source within their rounding, every other file and tensor byte for byte (HY4_STQ_TINY)
 issue #469: multi-slot Cooler (--max-concurrent > 1, pinned_context, --prefill-chunk-max) and Qwen4 MLX+MTP reserve slots before expert cache
 issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP and reserves Cooler ledger floor across 12-25 GiB
 kld: --qwen-gdn 16 stores the GDN state in bf16, 32 is the default width
@@ -192,6 +228,8 @@ layout resolution is qwen4_exp only: the same index declares nothing for another
 list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended per model, Qwen 2.75bpw and Hy4-Flash 2.25bpw
 loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/coda adapter_sha256
 loop spec: verifyStagedDir validates qwen4 SHA-256 and geometry, rejects corrupt files, and installStagedDir atomically enables hasBakedAdapter
+max_concurrent resolves where the streaming plan decides residency: a resident Hy4 load joins up to its rows, not one request at a time (HY4_STQ_TINY)
+memory-bill: streamed Hy4 fills slabs in place so analytical wide_arena_bytes matches resident at the same chunk
 mimo v2 fused qkv split keeps asymmetric value rows
 mimo_v2 EXL3 arms stay finite where the SwiGLU product passes the f16 ceiling
 mimo_v2 EXL3 beside an MXFP4 bank is a mixed pack and resolves to nothing
@@ -209,6 +247,7 @@ mimo_v2 streaming discovery validates MXFP4 headers without a PLE table
 mimo_v2 warm bill credits only the restored global rows, never the ring
 mimo_v2 with an SSD tier bills a restored global layer beside its first grow
 mimo_v2: a 64k prompt keeps 2048 rows at every chunk where its box has room
+model settings: Hy4-Flash answers max_concurrent by its load, held to its joined rows where it joins and fixed at 1 where it cannot
 mtpAdaptiveHeadEligible: the qwen4 head and MiMo's heads switch to serial, DSpark does not
 mtpLookupAllowed: the qwen4 and MiMo heads, also at a pinned depth, never a batched head or a planner-owned round
 ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got
@@ -222,6 +261,7 @@ parseConfig prefers processor_config and fills missing Qwen bounds from preproce
 parseStubMeta mimo_v2 reports routed count and image input without video
 parseToolCalls Qwen MoE double-nested name
 parseToolCalls Qwen3.6 MoE nested-name garbage (real capture)
+parseToolCalls arg_key: Hy4's :opensource spelling inside its <tool_calls:opensource> wrapper, two calls
 parseToolCalls flat Qwen MoE shape (no arguments wrapper)
 parseToolCalls qwen: a parameter value carrying </parameter> is not emptied
 parseToolCalls qwen: a parameter value carrying </tool_call> is not dropped
@@ -250,6 +290,7 @@ real mimo_v2 original checkpoint discovers complete streamed expert headers
 real qwen checkpoint is a complete streaming discovery candidate
 real qwen expert store spans and source bytes are exact
 real qwen streaming resident estimate is trunk plus MTP only
+reasoningEffortFromWord: Hy4-Flash aliases minimal and on follow their rows and refuse when unoffered
 renderChatSpans: GLM-5.3 continuing a reply that spells a think closer keeps the user's turn whole
 renderChatTemplate: preserve_thinking keeps or drops Qwen3.8's prior-turn thinking
 round_cost: a MiMo boot keeps each long-context rung's rounds in its own bucket
@@ -258,15 +299,37 @@ selectEffort: Qwen high and max re-route to xhigh; other unknowns stay refused
 selectEffortPick: only Qwen high and max carry a re-route; MiMo's on-fold stays quiet
 server: a served cell runs on every arch whose fixture is present and notes the one it skips (DSV41_TINY)
 slice (real Qwen checkpoint, SUSHI_ENCODER_REAL_MODEL=1, SUSHI_MODELS_DIR and ENCODER_SLICE_OUT): writes a layers-by-experts slice for conversion runs
+solveMemoryBudgetForPack: streamed Hy4 fills slabs in place with zero fill peak, matching resident warm floor, and billing capture workspace
 source: DeepSeek-V4.1 FP4 experts (I8 e2m1 pairs, F8_E8M0 per 32) read as numpy dequantizes them
 source: SafetensorsSource streams per-expert public weights for Qwen, GLM and MiMo and refuses GGUF
+source: Step-5 bf16_split 3D routed experts identify and read as public [in, out]
 source: a DeepSeek-V4.1 FP8 linear (E4M3 codes, one E8M0 scale per 32 x 32 block) and a BF16 one read as public [in, out]
 spliceVisionRows: video placeholders are scattered like image rows (Qwen video_token_id)
+step5 convert: --resume keeps matching revision shards and produces byte-identical pack (STEP5_BF16_TINY_STQ)
+step5 convert: --resume refuses a truncated shard whose payload is shorter than data_offsets (STEP5_BF16_TINY_STQ)
+step5 convert: --resume refuses missing, empty, or shardless --out without creating it (STEP5_BF16_TINY_STQ)
+step5 convert: MTP layers L>=num_hidden_layers encode STQ policy, support capture fallback+calibration, and honor include_mtp=false (STEP5_BF16_TINY_STQ)
+step5 convert: capture of identity sums and starved experts equals identity pack byte for byte (STEP5_BF16_TINY_STQ)
+step5 convert: capture pack beats identity pack under captured Hessians for trunk and routed experts (STEP5_BF16_TINY_STQ)
+step5 convert: capture-mode revisionId binds per-layer capture inputs beyond trunk-head.safetensors
+step5 convert: checkCapture verifies layer-major.json source hashes and progress.json completion (STEP5_BF16_TINY_STQ)
+step5 convert: custom --trunk-k 5 stamps trunk shards at K5, keeps lm_head/embed at K6 and k/v/indexers BF16 (STEP5_BF16_TINY_STQ)
+step5 convert: every 2D text-layer linear maps to a capture sum and missing sums/routes are refused (STEP5_BF16_TINY_STQ)
+step5 convert: f32 mlp-in matches bf16 twin and ambiguous both-forms capture is refused (STEP5_BF16_TINY_STQ)
+step5 convert: identity-Hessian pack decodes near source and matches single-bank quantizeDense (STEP5_BF16_TINY_STQ)
+step5 convert: non-128-aligned oracle tiny experts are refused before anything is written (STEP5_BF16_TINY)
+step5 convert: pair_major routed tiles match pack-order through tileMajor, and cross-order --resume is refused (STEP5_BF16_TINY_STQ)
+step5 convert: revisionId hashes pin_pass, expert_dec window/table, and include_mtp and --resume rejects mismatch
+step5 convert: synthetic pack with rate plan holds every census tensor, reorders router+bias, and preserves trailing dense layer (STEP5_BF16_TINY_STQ)
+step5 parseConfig refuses pack-order and mismatched tile orders and accepts pair_major
+step5 vision affine8: tower moves into model-vision as affine-8 triples validated by step5_config and step5_census (STEP5_BF16_TINY)
+step5 vision affine8: vision-only shard produces no orphan empty shard and preserves clean index
 stock Qwen adapter leaves prompts without late notes byte-identical, tools, thinking and media included
 stock Qwen adapter: a late note between media turns renders in place
 stock Qwen adapter: a second leading system turn stays a turn of its own
 stock Qwen late system notes render in place and keep tool rounds a prefix
 streaming layout refusal explains MiMo repacking without assuming Qwen
+streamingIndexComplete accepts Step-5 pair_major STQ pack without ngram_table.bin
 sushi coder GPU grouped binders cover qwen mimo and MTP
 sushi coder index recognizes grouped qwen4 and mimo layouts
 sushi coder uniform qwen4 and mimo banks preserve stored handles

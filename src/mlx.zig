@@ -116,10 +116,10 @@ var changes: std.atomic.Value(u64) = .init(0);
 
 fn readsOnly(comptime name: []const u8) bool {
     const readings = [_][]const u8{
-        "mlx_get_active_memory",       "mlx_get_cache_memory",     "mlx_get_peak_memory",        "mlx_get_external_memory",
-        "mlx_get_transient_peak",      "mlx_metal_is_available",   "mlx_version",                "mlx_string_data",
-        "mlx_get_default_device",      "mlx_device_info_get",      "mlx_device_info_get_size",   "mlx_device_info_get_string",
-        "mlx_device_info_free",        "mlx_device_free",          "mlx_metal_command_buffer_count",
+        "mlx_get_active_memory",  "mlx_get_cache_memory",   "mlx_get_peak_memory",            "mlx_get_external_memory",
+        "mlx_get_transient_peak", "mlx_metal_is_available", "mlx_version",                    "mlx_string_data",
+        "mlx_get_default_device", "mlx_device_info_get",    "mlx_device_info_get_size",       "mlx_device_info_get_string",
+        "mlx_device_info_free",   "mlx_device_free",        "mlx_metal_command_buffer_count",
     };
     for (readings) |r| if (std.mem.eql(u8, r, name)) return true;
     return false;
@@ -283,11 +283,6 @@ pub fn callsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) !void
 /// TEST-ONLY: the ops the seam sent to MLX so far (`engine.mlx_ops`), per entry point.
 pub fn opsByName(out: *std.ArrayList(NameCount), gpa: std.mem.Allocator) !void {
     try ops_by_name.list(out, gpa);
-}
-
-/// An address inside the mlx-c library, to find the files beside it. Naming a symbol is no call.
-pub fn libraryAnchor() *const anyopaque {
-    return @ptrCast(@extern(*const fn (*mlx_string) callconv(.c) c_int, .{ .name = "mlx_version" }));
 }
 
 /// The `_new()` of a handle that mlx-c makes as a zero `ctx` and allocates nothing for: no call into mlx-c.
@@ -597,7 +592,6 @@ pub fn newFloat(val: f32) HostArrayRefused!mlx_array {
 pub fn newBool(val: bool) HostArrayRefused!mlx_array {
     return made(mlx_array_new_bool(val));
 }
-pub const mlx_array_new_data_managed = counted("mlx_array_new_data_managed", fn (data: ?*anyopaque, shape: [*]const c_int, dim: c_int, dtype: mlx_dtype, dtor: ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) mlx_array);
 pub const mlx_array_new_data_managed_payload = counted("mlx_array_new_data_managed_payload", fn (data: ?*anyopaque, shape: [*]const c_int, dim: c_int, dtype: mlx_dtype, payload: ?*anyopaque, dtor: ?*const fn (?*anyopaque) callconv(.c) void) callconv(.c) mlx_array);
 /// The Metal buffer (`id<MTLBuffer>`, not retained) of an evaluated array and the byte offset of its data in it.
 pub const _mlx_array_metal_buffer = counted("_mlx_array_metal_buffer", fn (buffer: *?*anyopaque, offset: *usize, arr: mlx_array) callconv(.c) c_int);
@@ -736,7 +730,6 @@ pub const mlx_closure_new_func_payload = counted("mlx_closure_new_func_payload",
 pub const mlx_closure_free = counted("mlx_closure_free", fn (cls: mlx_closure) callconv(.c) c_int);
 pub const mlx_closure_apply = counted("mlx_closure_apply", fn (res: *mlx_vector_array, cls: mlx_closure, input: mlx_vector_array) callconv(.c) c_int);
 pub const mlx_compile = counted("mlx_compile", fn (res: *mlx_closure, fun: mlx_closure, shapeless: bool) callconv(.c) c_int);
-pub const mlx_detail_compile_clear_cache = counted("mlx_detail_compile_clear_cache", fn () callconv(.c) c_int);
 
 // ── Ops ──
 pub const mlx_add = routed("mlx_add", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
@@ -748,18 +741,8 @@ pub const mlx_negative = routed("mlx_negative", fn (res: *mlx_array, a: mlx_arra
 pub const mlx_maximum = routed("mlx_maximum", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
 // Kokoro's SineGen takes the fractional part of a phase ramp (`x - floor(x)`).
 pub const mlx_floor = routed("mlx_floor", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_ceil = routed("mlx_ceil", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_log2 = routed("mlx_log2", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_round = routed("mlx_round", fn (res: *mlx_array, a: mlx_array, decimals: c_int, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_sign = routed("mlx_sign", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-// Complex plumbing for Kokoro's iSTFTNet head. mlx-c has NO "build a complex
-// array from two real ones" op, so the spectrum is assembled as `re + im·i`
-// using a complex SCALAR from `mlx_array_new_complex` (float ⊕ complex
-// promotes to complex).
-pub const mlx_real = routed("mlx_real", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_imag = routed("mlx_imag", fn (res: *mlx_array, a: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_arctan2 = routed("mlx_arctan2", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_array_new_complex = counted("mlx_array_new_complex", fn (real_val: f32, imag_val: f32) callconv(.c) mlx_array);
 pub const mlx_minimum = routed("mlx_minimum", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_matmul = routed("mlx_matmul", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_block_masked_mm = routed("mlx_block_masked_mm", fn (res: *mlx_array, a: mlx_array, b: mlx_array, block_size: c_int, mask_out: mlx_array, mask_lhs: mlx_array, mask_rhs: mlx_array, s: mlx_stream) callconv(.c) c_int);
@@ -794,16 +777,10 @@ pub const mlx_copy = routed("mlx_copy", fn (res: *mlx_array, a: mlx_array, s: ml
 pub const mlx_view = routed("mlx_view", fn (res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_sort_axis = routed("mlx_sort_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_argsort_axis = routed("mlx_argsort_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_topk = routed("mlx_topk", fn (res: *mlx_array, a: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_topk_axis = routed("mlx_topk_axis", fn (res: *mlx_array, a: mlx_array, k: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_cumsum = routed("mlx_cumsum", fn (res: *mlx_array, a: mlx_array, axis: c_int, reverse: bool, inclusive: bool, s: mlx_stream) callconv(.c) c_int);
 
 pub const mlx_mean_axis = routed("mlx_mean_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
-// Variance along one axis — the InstanceNorm1d half of Kokoro's AdaIN1d
-// (`src/kokoro.zig`). `ddof` 0 = biased/population variance, which is what
-// torch's normalization layers use.
-pub const mlx_var_axis = routed("mlx_var_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, ddof: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_min_axis = routed("mlx_min_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
 
 pub const mlx_astype = routed("mlx_astype", fn (res: *mlx_array, a: mlx_array, dtype: mlx_dtype, s: mlx_stream) callconv(.c) c_int);
 
@@ -819,10 +796,8 @@ pub const mlx_ones = routed("mlx_ones", fn (res: *mlx_array, shape: [*]const c_i
 
 pub const mlx_slice = routed("mlx_slice", fn (res: *mlx_array, a: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_slice_update = routed("mlx_slice_update", fn (res: *mlx_array, src: mlx_array, update: mlx_array, start: [*]const c_int, start_num: usize, stop: [*]const c_int, stop_num: usize, strides: [*]const c_int, strides_num: usize, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_scatter_single = routed("mlx_scatter_single", fn (res: *mlx_array, a: mlx_array, indices: mlx_array, updates: mlx_array, axis: c_int, s: mlx_stream) callconv(.c) c_int);
 
 pub const mlx_triu = routed("mlx_triu", fn (res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_tril = routed("mlx_tril", fn (res: *mlx_array, x: mlx_array, k: c_int, s: mlx_stream) callconv(.c) c_int);
 
 pub const mlx_power = routed("mlx_power", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_less = routed("mlx_less", fn (res: *mlx_array, a: mlx_array, b: mlx_array, s: mlx_stream) callconv(.c) c_int);
@@ -852,22 +827,6 @@ pub const mlx_sum_axis = routed("mlx_sum_axis", fn (res: *mlx_array, a: mlx_arra
 pub const mlx_max_axis = routed("mlx_max_axis", fn (res: *mlx_array, a: mlx_array, axis: c_int, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_sum = routed("mlx_sum", fn (res: *mlx_array, a: mlx_array, keepdims: bool, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_conv1d = routed("mlx_conv1d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride: c_int, padding: c_int, dilation: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
-// FFT — real-input forward transform for the TTS speaker-encoder mel/STFT.
-// `mlx_fft_norm`: BACKWARD=0 (no scaling on forward; matches mx.fft.rfft default).
-pub const mlx_fft_norm = c_int;
-pub const MLX_FFT_NORM_BACKWARD: mlx_fft_norm = 0;
-pub const mlx_fft_rfft = routed("mlx_fft_rfft", fn (res: *mlx_array, a: mlx_array, n: c_int, axis: c_int, norm: mlx_fft_norm, s: mlx_stream) callconv(.c) c_int);
-// Real-output inverse transform — the iSTFT head of Kokoro's iSTFTNet generator
-// (`src/kokoro.zig`). `n` is the OUTPUT length in samples, so the caller states
-// the frame size (20) rather than inferring it from the 11-bin input.
-pub const mlx_fft_irfft = routed("mlx_fft_irfft", fn (res: *mlx_array, a: mlx_array, n: c_int, axis: c_int, norm: mlx_fft_norm, s: mlx_stream) callconv(.c) c_int);
-// 2D/3D conv + transposed conv for the media-generation decoders (VAE/vocoder).
-// MLX layout: input NHWC / NDHWC, weight OHWI / ODHWI (out-channels first, in-channels last).
-pub const mlx_conv2d = routed("mlx_conv2d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, padding_0: c_int, padding_1: c_int, dilation_0: c_int, dilation_1: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_conv3d = routed("mlx_conv3d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, stride_2: c_int, padding_0: c_int, padding_1: c_int, padding_2: c_int, dilation_0: c_int, dilation_1: c_int, dilation_2: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_conv_transpose1d = routed("mlx_conv_transpose1d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride: c_int, padding: c_int, dilation: c_int, output_padding: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_conv_transpose2d = routed("mlx_conv_transpose2d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, padding_0: c_int, padding_1: c_int, dilation_0: c_int, dilation_1: c_int, output_padding_0: c_int, output_padding_1: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
-pub const mlx_conv_transpose3d = routed("mlx_conv_transpose3d", fn (res: *mlx_array, input: mlx_array, weight: mlx_array, stride_0: c_int, stride_1: c_int, stride_2: c_int, padding_0: c_int, padding_1: c_int, padding_2: c_int, dilation_0: c_int, dilation_1: c_int, dilation_2: c_int, output_padding_0: c_int, output_padding_1: c_int, output_padding_2: c_int, groups: c_int, s: mlx_stream) callconv(.c) c_int);
 // Seed-exact normal noise: pair with mlx_random_key(seed).
 pub const mlx_random_normal = routed("mlx_random_normal", fn (res: *mlx_array, shape: [*]const c_int, shape_num: usize, dtype: mlx_dtype, loc: f32, scale: f32, key: mlx_array, s: mlx_stream) callconv(.c) c_int);
 pub const mlx_argpartition_axis = routed("mlx_argpartition_axis", fn (res: *mlx_array, a: mlx_array, kth: c_int, axis: c_int, s: mlx_stream) callconv(.c) c_int);
@@ -2572,7 +2531,6 @@ test "a DECODE-time MLX failure is attributed to the decoding request, not the n
     try t.expect(!errorPending());
 }
 
-
 test "a failure caught as MlxError settles the latch, so the next request's first checkpoint is clean" {
     const t = std.testing;
     resetFaultChunkForTest();
@@ -2665,11 +2623,6 @@ test "takeErrorIf leaves unrelated errors latched" {
 }
 
 const cap_test_mib: usize = 1 << 20;
-const cap_test_region_len: usize = 64 * 16384;
-
-fn capTestUnmap(data: ?*anyopaque) callconv(.c) void {
-    _ = std.c.munmap(@ptrCast(@alignCast(data.?)), cap_test_region_len);
-}
 
 fn capTestTransient() usize {
     var active: usize = 0;
@@ -2704,37 +2657,6 @@ fn capTestPool(mib: usize, s: mlx_stream) !void {
     const arr = try capTestOnes(mib, s);
     try check(mlx_array_eval(arr));
     capTestRelease(arr, s);
-}
-
-test "the transient cap: external bytes follow a no-copy import and nothing else" {
-    if (noGpuBackend()) return error.SkipZigTest;
-    const t = std.testing;
-    const before = externalMemory();
-
-    const mapped = std.c.mmap(null, cap_test_region_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    try t.expect(mapped != std.c.MAP_FAILED);
-    const shape = [_]c_int{@intCast(cap_test_region_len)};
-    const arr = mlx_array_new_data_managed(mapped, &shape, 1, .uint8, capTestUnmap);
-    try t.expect(arr.ctx != null);
-    try check(mlx_array_eval(arr));
-    try t.expect(mlx_array_data_uint8(arr) == @as(?[*]const u8, @ptrCast(mapped)));
-    try t.expectEqual(before + cap_test_region_len, externalMemory());
-
-    const s = gpuStream();
-    defer _ = mlx_stream_free(s);
-    const own = try capTestOnes(2, s);
-    try check(mlx_array_eval(own));
-    try t.expectEqual(before + cap_test_region_len, externalMemory());
-    capTestRelease(own, s);
-
-    _ = mlx_array_free(arr);
-    _ = mlx_synchronize(s);
-    var tries: usize = 0;
-    while (externalMemory() != before and tries < 100) : (tries += 1) {
-        var ts = std.c.timespec{ .sec = 0, .nsec = 20 * std.time.ns_per_ms };
-        _ = std.c.nanosleep(&ts, null);
-    }
-    try t.expectEqual(before, externalMemory());
 }
 
 test "the transient cap trims the pool first, then refuses with the tagged error" {

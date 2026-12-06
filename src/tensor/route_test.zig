@@ -1895,8 +1895,8 @@ test "an MLX stream inside a forward of the engine is refused by name" {
         try t_std.expect(std.mem.indexOf(u8, said, "mlx_add") != null);
         try t_std.expect(std.mem.indexOf(u8, said, "MLX stream inside a forward of the engine") != null);
         // An op the engine has no kernel for names itself.
-        try t_std.expectError(error.MlxError, mlx.check(mlx.mlx_log2(&o, a, core.stream())));
-        try t_std.expect(std.mem.indexOf(u8, mlx.takeError(&buf).?, "mlx_log2: the engine has no such op") != null);
+        try t_std.expectError(error.MlxError, mlx.check(mlx.mlx_triu(&o, a, 0, core.stream())));
+        try t_std.expect(std.mem.indexOf(u8, mlx.takeError(&buf).?, "mlx_triu: the engine has no such op") != null);
     }
     try mlx.check(mlx.mlx_add(&o, a, a, gpu));
     _ = mlx.mlx_array_free(o);
