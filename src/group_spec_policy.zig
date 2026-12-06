@@ -145,6 +145,7 @@ pub fn sortPermByDesired(n: usize, desired_rows: []const usize, prob_slices: []c
         }
         perm[j_sort] = key;
     }
+}
 
 /// Bounded deduplicating collector for descending multi-slot group verify width templates.
 pub const TemplateList = struct {
@@ -783,6 +784,7 @@ pub const PendingTickObs = union(enum) {
     plain: struct {
         n: usize,
         round_draft_ms: ?f64,
+        lookup_plain: bool = false,
         epoch_moved: bool,
     },
     verify: struct {
@@ -794,6 +796,7 @@ pub const PendingTickObs = union(enum) {
         pre_ns: u64,
         total_tokens: u32,
         any_forced: bool,
+        lookup_only: bool = false,
         epoch_moved: bool,
     },
 };
@@ -1086,6 +1089,13 @@ pub const GroupSchedState = struct {
         if (was_plain and self.gates[n].mode != .plain) self.resetPlainGain();
     }
 
+    /// True when `gates[n]` is in `.plain` cooldown past its 3-tick `episode_reprice` window (`3 * n` plain tokens),
+    /// so free copy-only probing may run without disrupting `.probe` or `.plain` ticks 1..3 repricing.
+    pub fn copyOnlyAllowedDuringPlain(self: *const GroupSchedState, n: usize) bool {
+        if (n == 0 or n > max_rows) return false;
+        return self.gates[n].mode == .plain and self.gates[n].plain_tokens >= 3 *| @as(u32, @intCast(n));
+    }
+
     /// Feeds one verified grouped tick into `cost` and `gates[n]`. Skips both when `epoch_moved`, and guards
     /// `gates[n].observeRound` on `!any_forced`, `total_tokens > 0`, and finite non-negative timings with positive total
     /// so zero-token or non-finite rounds never corrupt the gate (`guard_sparse_verify` remains scoped to `cost.row_ms`).
@@ -1098,6 +1108,25 @@ pub const GroupSchedState = struct {
         finish_overhead_ms: f64,
         total_tokens: u32,
         any_forced: bool,
+        epoch_moved: bool,
+    ) void {
+        self.observeVerifyWithLookup(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, false, epoch_moved);
+    }
+
+    /// Like `observeVerify`, with `lookup_only` distinguishing zero-draft context-copy ticks (`all_copy` or
+    /// `copy_only_gate`): updates `cost.row_ms` / `finish_ms` and advances gate clocks via `gates[n].observeLookup`
+    /// (so `.plain` cooldowns still count down to `.rounds` and `.rounds` `since_probe` advances) without distorting
+    /// DSpark's `EpisodeGate.ms` / `tokens` / `window` or `cost.draft_ms`.
+    pub fn observeVerifyWithLookup(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
         epoch_moved: bool,
     ) void {
         const was_probe = self.plain_gain_probed;
@@ -1113,6 +1142,10 @@ pub const GroupSchedState = struct {
             self.plain_gain_probe_lost = false;
         }
         if (!any_forced and total_tokens > 0) {
+            if (lookup_only) {
+                self.gates[n].observeLookup(total_tokens);
+                return;
+            }
             const round_ms = draft_ms + verify_only_ms + finish_overhead_ms;
             if (std.math.isFinite(draft_ms) and draft_ms >= 0 and
                 std.math.isFinite(verify_only_ms) and verify_only_ms >= 0 and
@@ -1136,6 +1169,16 @@ pub const GroupSchedState = struct {
                 }
             }
         }
+    }
+
+    /// Feeds a post-draft plain fallback from a zero-draft copy tick (`all_copy` in `.rounds`) into `cost`
+    /// and advances gate clocks via `observeLookup`, preserving `plain_gain_streak` so tick-8
+    /// `maybeProbePlainGain` can fire and recover from a transient `row_ms` spike.
+    pub fn observePlainLookup(self: *GroupSchedState, n: usize, ms: f64, epoch_moved: bool) void {
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
+        self.cost.observePlain(n, ms);
+        self.gates[n].observeLookup(@intCast(n));
     }
 
     /// Feeds one plain joined tick into `cost` and `gates[n]`: counts `n` emitted tokens via `observePlainBatch`
@@ -1179,16 +1222,20 @@ pub const GroupSchedState = struct {
         switch (obs) {
             .plain => |p| {
                 if (tick_ns == 0) return;
+                const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
+                if (p.lookup_plain) {
+                    self.observePlainLookup(p.n, ms_total, p.epoch_moved);
+                    return;
+                }
                 if (p.round_draft_ms) |d| {
                     if (!std.math.isFinite(d) or d < 0) return;
                 }
-                const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
                 const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
                 self.observePlain(p.n, plain_only_ms, p.round_draft_ms, p.epoch_moved);
             },
             .verify => |v| {
                 const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
-                self.observeVerify(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.epoch_moved);
+                self.observeVerifyWithLookup(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
             },
         }
     }
@@ -1316,6 +1363,7 @@ test "group spec policy: allocateGroupWidthsWithCensus distinguishes cap-refused
             try std.testing.expectEqual(@as(f64, 0.0), census.refused_exp_tok[i]);
         }
     }
+}
 
 test "group spec policy: GroupCost fast-convergence policy preserves resident/streamed priors and alpha schedule" {
     var resident = GroupCost.forLoad(fast_test_policy, true);
@@ -1414,6 +1462,7 @@ test "group spec policy: GroupCost.observeVerify isolates finish_overhead_ms fro
         try std.testing.expectApproxEqAbs(@as(f64, 4.0 + 28.0 + 50.0), gs.gates[2].ms, 1e-12);
         try std.testing.expectEqual(@as(u32, 5), gs.gates[2].since_probe);
     }
+}
 
 test "group spec policy: initGroupGates, ensure idempotency, per-instance isolation, and resetGateOnBatchChange" {
     const gates = initGroupGates();
@@ -1508,6 +1557,7 @@ test "group spec policy: observePlain counts batch tokens and cleanly reprices s
         try std.testing.expectEqual(gs.gates[8].retrial, gs.gates[8].plain_tokens);
         try std.testing.expectEqual(spec_cost_gate.Action.round, gs.gates[8].next());
     }
+}
 
 test "group spec policy: completePendingTick finalizes deferred plain and verify observations" {
     var gs: GroupSchedState = .{};
@@ -1667,6 +1717,7 @@ test "group spec policy: observeVerify, observePlain, and completePendingTick gu
         try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
         try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].ms);
     }
+}
 
 test "group_spec_policy: TemplateList, pickPlannedTemplate, sortPermByDesired, and selectGroupProbeTemplates" {
     const t = std.testing;
@@ -1826,6 +1877,7 @@ test "group spec policy: piecewise GroupCost prevents 8x 16-row cliff plain_gain
         try t.expect(cost.cliff_ms < 4.0);
         try t.expect(cost.wide_row_ms < 1.35);
     }
+}
 
 test "group spec policy: maybeProbePlainGain breaks calibration starvation without probing low-confidence prose" {
     const t = std.testing;
@@ -1928,6 +1980,7 @@ test "group spec policy: maybeProbePlainGain breaks calibration starvation witho
         try t.expectEqual(@as(u32, 1), gs_sparse.gates[4].window);
         try t.expectEqual(@TypeOf(gs_sparse.gates[4].mode).rounds, gs_sparse.gates[4].mode);
     }
+}
 
 test "group spec policy: plain_row_drift never inflates fast slopes, sparse verify protects row_ms while gate catches unprofitable sparse batches, and dense probe recovers row_ms" {
     const t = std.testing;
@@ -2021,6 +2074,7 @@ test "group spec policy: plain_row_drift never inflates fast slopes, sparse veri
         try t.expect(recovered);
         try t.expect(gs.gates[4].mode != .plain);
     }
+}
 
 test "group spec policy: fair-cap verify allocation eliminates plain_cap at n=6..8, cap=32 while pruning <40% slots" {
     const t = std.testing;
@@ -2101,6 +2155,7 @@ test "group spec policy: fair-cap verify allocation eliminates plain_cap at n=6.
         allocateGroupWidthsWithCensus(8, 32, 64.0, 3.4, &mins, &maxs, &probs_low, &out, &census);
         try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
     }
+}
 
 test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and cliff_rows resists flat-curve noise" {
     const t = std.testing;
@@ -2204,6 +2259,7 @@ test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and
         allocateGroupWidthsPiecewise(&const_m, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
         try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
     }
+}
 
 test "group spec policy: CostPolicy.default streamed row_ms avoids cold-start c=4 plain_gain lockout" {
     const t = std.testing;
@@ -2618,15 +2674,17 @@ test "group spec policy: all-copy grouped tick skips GPU draft (draft_ms == 0), 
     }
     try t.expectEqual(@as(usize, 32), sum_rows);
 
-    // Observe all-copy verify tick with draft_ms = 0.0 and skip_gate = true:
-    // updates row_ms and finish_ms from real trunk verify, without poisoning draft_ms, EpisodeGate, or calib.
-    gs.observeVerify(8, 32, 0.0, 44.0 + 24.0 * 3.5, 1.2, 30, true, false);
+    // Observe all-copy verify tick with draft_ms = 0.0 and lookup_only = true:
+    // updates row_ms and finish_ms from real trunk verify and advances gate.since_probe via observeLookup,
+    // without poisoning draft_ms, EpisodeGate.ms/tokens/window, or calib.
+    gs.observeVerifyWithLookup(8, 32, 0.0, 44.0 + 24.0 * 3.5, 1.2, 30, false, true, false);
     try t.expectEqual(@as(u32, 1), gs.cost.row_samples);
     try t.expect(gs.cost.row_ms > 2.5);
     try t.expectApproxEqAbs(@as(f64, 1.2), gs.cost.finish_ms, 1e-9);
     try t.expectApproxEqAbs(draft_ms_before, gs.cost.draft_ms, 1e-12);
     try t.expectEqual(@as(u32, 0), gs.gates[8].window);
     try t.expectEqual(@as(f64, 0.0), gs.gates[8].ms);
+    try t.expectEqual(@as(u32, 30), gs.gates[8].since_probe);
     try t.expectEqual(calib_seen_before, gs.calib.seen);
 
     // CopyAcceptTracker updates smoothly on copy outcomes without touching gs.calib.
@@ -2824,4 +2882,108 @@ test "group spec policy: plain_gain does not starve high-confidence copy slots w
     }, &buf);
     try t.expectEqual(@as(usize, 2), short_copy_only.len);
     try t.expectEqualSlices(u32, seq[19..21], buf[0..2]);
+}
+
+test "group spec policy: copy_only_gate respects 3-tick episode_reprice and advances .plain cooldown via observeLookup" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+
+    // Put gates[8] into `.plain` cooldown (`retrial = 64`).
+    gs.gates[8] = .{
+        .cfg = .{ .episode_reprice = true },
+        .mode = .plain,
+        .ms = 560.0,
+        .tokens = 80.0, // 7.0 ms/tok (loses to 5.0 ms/tok plain)
+        .serial_ms = 5.0,
+        .retrial = 64,
+        .reprobe_scale = 8,
+    };
+
+    // Ticks 1..3 of `.plain` (plain_tokens = 0, 8, 16 < 24 = 3 * 8): copyOnlyAllowedDuringPlain is FALSE
+    // so episode_reprice always runs 3 clean plain ticks first.
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 8
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 16 (captures reprice_first)
+    try t.expect(!gs.copyOnlyAllowedDuringPlain(8));
+    gs.observePlain(8, 40.0, null, false); // plain_tokens = 24 (completes reprice; still loses 7.0 > 5.0 * 1.05)
+    try t.expectEqual(@TypeOf(gs.gates[8].mode).plain, gs.gates[8].mode);
+    try t.expect(gs.copyOnlyAllowedDuringPlain(8));
+
+    // Continuous copy-only ticks during `.plain` advance `plain_tokens` via `observeLookup` without distorting
+    // `ms`/`tokens`, guaranteeing `.plain` exits cleanly to a `.rounds` trial instead of freezing forever.
+    const ms_before = gs.gates[8].ms;
+    const toks_before = gs.gates[8].tokens;
+    var exited = false;
+    for (0..10) |_| {
+        if (gs.gates[8].next() == .round) {
+            exited = true;
+            break;
+        }
+        gs.observeVerifyWithLookup(8, 12, 0.0, 52.0, 1.0, 12, false, true, false);
+    }
+    try t.expect(exited);
+    try t.expectEqual(@TypeOf(gs.gates[8].mode).rounds, gs.gates[8].mode);
+    try t.expect(gs.gates[8].trial);
+    try t.expectEqual(@as(f64, 0.0), gs.gates[8].ms); // reset for fresh trial
+    try t.expect(ms_before > 0 and toks_before > 0);
+
+    // Deferred PendingTickObs.verify preserves lookup_only through completePendingTick.
+    gs.pending_tick_obs = .{ .verify = .{
+        .n = 4,
+        .total_rows = 12,
+        .draft_ms = 0.0,
+        .verify_only_ms = 32.0,
+        .finish_overhead_ms = 1.0,
+        .pre_ns = 33_000_000,
+        .total_tokens = 11,
+        .any_forced = false,
+        .lookup_only = true,
+        .epoch_moved = false,
+    } };
+    gs.completePendingTick(34_000_000);
+    try t.expectEqual(@as(u32, 11), gs.gates[4].since_probe);
+    try t.expectEqual(@as(u32, 0), gs.gates[4].window);
+}
+
+test "group spec policy: pruned all-copy ticks preserve plain_gain_streak through tick-8 maybeProbePlainGain" {
+    const t = std.testing;
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.gates[4].serial_ms = 55.0 / 4.0;
+    // Extreme transient row_ms spike so even copy probability 0.92 gets pruned (cutoff = (4/55)*15 = 1.09 > 0.92).
+    gs.cost.row_ms = 15.0;
+    gs.cost.wide_row_ms = 15.0;
+
+    const p92 = [_]f32{ 0.92, 0.92, 0.92, 0.92, 0.92 };
+    const probs: [4][]const f32 = @splat(&p92);
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(6);
+
+    var probed_tick: ?usize = null;
+    for (0..GroupSchedState.plain_gain_probe_interval) |tick| {
+        var out: [4]usize = @splat(1);
+        allocateGroupWidthsPiecewise(&gs.cost, 4, 16, &mins, &maxs, &probs, &out);
+        for (out) |w| try t.expectEqual(@as(usize, 1), w);
+        if (gs.maybeProbePlainGain(4, 16, &maxs, &probs, &out)) {
+            probed_tick = tick;
+            var total_rows: usize = 0;
+            for (out) |w| total_rows += w;
+            try t.expect(total_rows >= 4 + GroupCost.minDenseExtraRows(4));
+            // Probe re-measures real 4.0 ms/row via observeVerifyWithLookup(lookup_only = true).
+            gs.observeVerifyWithLookup(4, total_rows, 0.0, 55.0 + @as(f64, @floatFromInt(total_rows - 4)) * 4.0, 1.0, @intCast(total_rows), false, true, false);
+            break;
+        }
+        // Deferred lookup_plain path preserves plain_gain_streak instead of resetting it to 0.
+        gs.pending_tick_obs = .{ .plain = .{ .n = 4, .round_draft_ms = null, .lookup_plain = true, .epoch_moved = false } };
+        gs.completePendingTick(55_000_000);
+        try t.expectEqual(@as(u32, @intCast(tick + 1)), gs.plain_gain_streak);
+    }
+    try t.expectEqual(@as(?usize, GroupSchedState.plain_gain_probe_interval - 1), probed_tick);
+    try t.expectEqual(@as(u32, 1), gs.cost.row_samples);
+    try t.expect(gs.cost.row_ms < 12.5); // real 4.0 ms/row probe pulled row_ms downward from 15.0 -> ~12.15 on sample 1
+    try t.expect(gs.gates[4].since_probe >= 4 * (GroupSchedState.plain_gain_probe_interval - 1));
+    try t.expectEqual(@as(u32, 0), gs.gates[4].window);
 }

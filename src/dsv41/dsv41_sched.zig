@@ -720,7 +720,7 @@ const GroupTraits = struct {
             }
         }
         if (comptime !@import("builtin").is_test) {
-            if (!any_forced and gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
+            if (!any_forced and n > 0 and n <= max_rows and gs.gates[n].mode != .plain and gs.maybeProbePlainGain(n, cap, max_rows_slot, prob_slices, final_rows)) {
                 return .proceed;
             }
         }
