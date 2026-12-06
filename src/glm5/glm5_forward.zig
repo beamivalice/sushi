@@ -1387,14 +1387,14 @@ test "GLM async decode settles graphs" {
     defer request.deinit();
     const ids = mlx.mlx_array_new_data(&[_]u32{1}, &[_]c_int{ 1, 1 }, 2, .uint32);
     defer _ = mlx.mlx_array_free(ids);
+    const settled = @import("../test_support.zig").mlxSettledActiveBytes;
     var baseline: usize = 0;
     for (0..80) |i| {
         const result = try net.forwardLast(&request, ids, true);
         _ = mlx.mlx_array_free(result);
-        if (i == 15) try mlx.check(mlx.mlx_get_active_memory(&baseline));
+        if (i == 15) baseline = settled(s);
     }
-    var active: usize = 0;
-    try mlx.check(mlx.mlx_get_active_memory(&active));
+    const active = settled(s);
     // Both snapshots end on a complete pool with the same reserved cache capacity.
     try std.testing.expect(active <= baseline + 64 * 1024);
     try std.testing.expectEqual(@as(usize, 80), request.offset);

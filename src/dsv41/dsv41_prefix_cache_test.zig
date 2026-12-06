@@ -2753,6 +2753,7 @@ test "Sushi transfer capture and attach install the parked Cooler KV and release
     lm.prefix_cache = pc.HotPrefixCache.initWithMem(testing.allocator, 0, 0);
     defer lm.prefix_cache.?.deinit();
     const ids = [_]u32{ 1, 2, 1 };
+    try dsv41_model.reserveFor(m, ids.len);
     const logits = try dsv41_model.extend(m, &ids, .last);
     defer _ = mlx.mlx_array_free(logits);
     const live = &dsv41_prefix.records(&lm.prefix_cache.?)[0];

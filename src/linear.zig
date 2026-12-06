@@ -951,11 +951,12 @@ test "linear: a decode projection of each kind costs its activation's queries an
             if (i == 1) old[1] = mlx.query_count - before;
         }
     }
-    // A trellis bank costs its activation's shape (two calls) and dtype; a dense, affine or FP8 weight the queries of its
-    // own matmul helpers. The shape-reading entry points cost 18 for one bank and 15 for a stacked pair; the old
-    // `qmatmul` added two dtype queries to a bank's 18.
+    // A trellis bank costs its activation's shape (two calls) and dtype; a dense single-row weight returns early
+    // from `mtp_qmv.denseMatmul` before `mtp_dense_rows.matmul` (5 queries); affine and FP8 weights cost the queries
+    // of their own matmul helpers. The shape-reading entry points cost 18 for one bank and 15 for a stacked pair; the
+    // old `qmatmul` added two dtype queries to a bank's 18.
     try testing.expectEqual([2]u64{ 15, 18 }, old);
-    try testing.expectEqual([5]u64{ 3, 3, 11, 8, 11 }, got);
+    try testing.expectEqual([5]u64{ 3, 3, 5, 8, 11 }, got);
     try testing.expect(old[0] > got[1] and old[1] > got[0]);
 }
 

@@ -1939,10 +1939,12 @@ pub const KVCache = struct {
     /// Truncate the KV cache to keep only the first `len` tokens on the sequence axis.
     pub fn truncate(self: *KVCache, len: usize, s: mlx.mlx_stream) !void {
         var stored: usize = 0;
+        var has_initialized = false;
         for (self.entries) |e| if (e.initialized) {
+            has_initialized = true;
             stored = @max(stored, e.base + e.offset);
         };
-        const clamped = @min(len, stored);
+        const clamped = @min(len, if (has_initialized) stored else self.step);
         // A ringed layer holds a window, not a prefix: a clamp below the rows it
         // kept cannot be served. Decide BEFORE mutating anything — a half-clamped
         // cache is a state no caller can hand back.
@@ -5059,4 +5061,29 @@ test "KVCache: truncate clamps to stored rows and dense V preserves its own dtyp
     try cache.truncate(500, s);
     try testing.expectEqual(@as(usize, 60), cache.kvLenForBatching());
     try testing.expectEqual(@as(usize, 60), cache.seqLen(0));
+}
+
+test "KVCache: truncate clamps to step on 0-layer and arch-owned uninitialized caches" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // 0-layer cache (e.g. mtpRoundFinish unit tests).
+    var zero_layers = try KVCache.initWithConfig(testing.allocator, 0, KVQuantConfig.dense);
+    defer zero_layers.deinit();
+    zero_layers.step = 10;
+    try zero_layers.truncate(7, s);
+    try testing.expectEqual(@as(usize, 7), zero_layers.step);
+    try zero_layers.truncate(50, s);
+    try testing.expectEqual(@as(usize, 7), zero_layers.step);
+
+    // Arch-owned cache (e.g. dsv41 / glm5) where KVCache entries are uninitialized and step tracks position.
+    var arch_owned = try KVCache.initWithConfig(testing.allocator, 4, KVQuantConfig.dense);
+    defer arch_owned.deinit();
+    arch_owned.step = 20;
+    try arch_owned.truncate(20, s);
+    try testing.expectEqual(@as(usize, 20), arch_owned.step);
+    try arch_owned.truncate(12, s);
+    try testing.expectEqual(@as(usize, 12), arch_owned.step);
+    try arch_owned.truncate(500, s);
+    try testing.expectEqual(@as(usize, 12), arch_owned.step);
 }

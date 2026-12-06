@@ -7424,7 +7424,10 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
     defer fx.deinit();
     const m = fx.model();
     try testing.expect(m.dspark != null);
-    try dsv41_serving.applyRows(m, 2, true);
+    // GroupTicks.blockMax requires joined >= 3 (one >=2-row verify block beside another request)
+    // so joined finish_verify_joined and draft_batch probes execute during plans.record.
+    const joined_rows: usize = 3;
+    try dsv41_serving.applyRows(m, joined_rows, true);
     const reach: usize = 32;
     {
         const own = dsv.ownBegin(m);
@@ -7435,7 +7438,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         if (adaptive) {
             m.adaptive_tp = false;
             defer m.adaptive_tp = true;
-            const single = try plans.record(m, m.gpa, reach, 18, 2);
+            const single = try plans.record(m, m.gpa, reach, 18, joined_rows);
             defer m.gpa.destroy(single);
             defer single.deinit();
             single_n = single.narrow;
@@ -7445,7 +7448,7 @@ fn checkPlannedAblation(dir: []const u8, adaptive: bool) !void {
         const full_inter = m.cfg.moe_inter;
         const greedy_heads = dsv.dry_greedy_heads_for_test;
         const previous = plans.sharded_probes_for_test;
-        const p = try plans.record(m, m.gpa, reach, 0, 2);
+        const p = try plans.record(m, m.gpa, reach, 0, joined_rows);
         m.recorded = p;
         const wide = try plans.regionAt(m, p, 18);
         if (adaptive) {
