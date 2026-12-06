@@ -73,7 +73,7 @@ To keep both arms strictly apples-to-apples, we used an identical automated 4-sl
 ### Per-World Breakdown
 
 | # | World | 3 Loops `CD ω = 0.15` | Stock (`--no-loop`) |
-|---|---|---|
+|---|---|---|---|
 | `01` | **Medieval Castle** | **40,735 vox** · `73 KB` · `82.8k` tok · `58m 02s` · **1st-shot OK** | **116,936 vox** · `135 KB` · `161.0k` tok · `61m 26s` · **1st-shot OK** |
 | `02` | **Mediterranean Harbor** | **85,409 vox** · `59 KB` · `104.7k` tok · `64m 59s` · **1st-shot OK** | **24,361 vox** · `144 KB` · `258.0k` tok · `94m 30s` · Repaired (`209` initial page errors) |
 | `03` | **Floating Sky Island** | **31,268 vox** · `56 KB` · `41.2k` tok · `26m 06s` · **1st-shot OK** | **41,956 vox** · `128 KB` · `157.8k` tok · `58m 54s` · **1st-shot OK** |
