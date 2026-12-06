@@ -661,8 +661,10 @@ pub fn computeBaseTrunkSha256(
             if (!seen.contains(name)) {
                 try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, name);
-                errdefer gpa.free(owned);
-                try shards.append(gpa, owned);
+                shards.append(gpa, owned) catch |e| {
+                    gpa.free(owned);
+                    return e;
+                };
                 seen.putAssumeCapacity(owned, {});
             }
         }
@@ -696,8 +698,10 @@ pub fn computeBaseTrunkSha256(
                 if (!seen.contains(fname)) {
                     try seen.ensureUnusedCapacity(1);
                     const owned = try gpa.dupe(u8, fname);
-                    errdefer gpa.free(owned);
-                    try shards.append(gpa, owned);
+                    shards.append(gpa, owned) catch |e| {
+                        gpa.free(owned);
+                        return e;
+                    };
                     seen.putAssumeCapacity(owned, {});
                 }
             }
@@ -1049,9 +1053,11 @@ fn readAdapterConfigHeader(gpa: std.mem.Allocator, io: std.Io, loop_dir: std.Io.
     const lv = o.get("adapter_layers") orelse return null;
     if (lv != .array or lv.array.items.len == 0) return null;
     const layers = gpa.alloc(u32, lv.array.items.len) catch return null;
-    errdefer gpa.free(layers);
     for (lv.array.items, 0..) |item, i| {
-        layers[i] = uint(item) orelse return null;
+        layers[i] = uint(item) orelse {
+            gpa.free(layers);
+            return null;
+        };
     }
     return .{ .sha256 = sha, .layers = layers };
 }
@@ -2731,5 +2737,53 @@ test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metada
         try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = bc });
         try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .mismatch);
         try testing.expect(probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == null);
+    }
+}
+
+test "dsv41 loop: readAdapterConfigHeader frees its layers slice when an adapter_layers entry is not an integer" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "core");
+    const sha_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+    const cfg = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\",\"adapter_layers\":[6,\"not-a-layer\"]}}", .{sha_hex});
+    defer a.free(cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter_config.json", .data = cfg });
+    // The allocator is the leak detector: the rejected entry must free the slice it filled.
+    try testing.expect(readAdapterConfigHeader(a, io, tmp.dir, "core") == null);
+}
+
+test "dsv41 loop: computeBaseTrunkSha256 frees every shard name exactly once on every OOM path" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "pack");
+    const mkSt = struct {
+        fn make(alloc: std.mem.Allocator, hdr: []const u8, body_len: usize) ![]u8 {
+            const out = try alloc.alloc(u8, 8 + hdr.len + body_len);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], 0);
+            return out;
+        }
+    }.make;
+    const t6 = try mkSt(testing.allocator, "{\"__metadata__\":{\"k\":\"4\",\"encoder\":\"t\"}}", 16);
+    defer testing.allocator.free(t6);
+    const t7 = try mkSt(testing.allocator, "{\"__metadata__\":{\"k\":\"4\",\"encoder\":\"t\"}}", 32);
+    defer testing.allocator.free(t7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-06.safetensors", .data = t6 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-07.safetensors", .data = t7 });
+    const pack_dir = try std.fs.path.join(testing.allocator, &.{ root, "pack" });
+    defer testing.allocator.free(pack_dir);
+
+    // Every allocation the hash makes can fail: each duped shard name must be freed exactly once
+    // (the backing testing allocator reports a leak or panics on a double free).
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        _ = computeBaseTrunkSha256(failing.allocator(), io, pack_dir, &.{ 6, 7 }) catch {};
     }
 }

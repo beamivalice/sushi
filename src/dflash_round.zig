@@ -362,7 +362,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         // roll every linear layer's recurrent state back to the
         // accepted position from the verify pass's capture, and
         // re-point moe_seq_offset at the committed length.
-        self.ctx.cache.step = kv_step_snap;
+        // An attention-first trunk's `step` IS its KV length, so it
+        // advances to the committed length instead of rewinding.
+        self.ctx.cache.step = self.partialAcceptCacheStep(kv_step_snap, anchor_pos + n_commit);
         if (self.ctx.ssm_entries) |entries| {
             const gdn_captured = entries.len > 0 and trunk.ssmHasSpecCapture(&entries[0]);
             if (!gdn_captured) return error.SpecRollbackUnavailable;
