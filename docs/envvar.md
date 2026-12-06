@@ -138,7 +138,7 @@ Inputs and hooks that real-pack tests and scripts use.
 | var | where | default → effect | read | documented |
 |---|---|---|---|---|
 | `MIMO_V2_MODEL`, `MIMO_V2_SOURCE`, `MIMO_V2_FIXTURE`, `MIMO_VISION_ORACLE`, `MIMO_STREAM_FIXTURE`, `MIMO_SLICED_REAL_FIXTURE`, `MIMO_SLICED_OUTPUT`, `MIMO_PACK_REFERENCE` | `mimo_fixture_test.zig`, `mimo_config.zig`, `mimo_generate_test.zig`, `mimo_template_test.zig`, `mimo_vision.zig` | MiMo pack, source checkpoint and oracle-fixture inputs for real-pack tests | test | yes: tests/CLAUDE, mimo2-arch |
-| `DSV41_TINY`, `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM`, `DSV41_EPI_TINY`, `DSV41_INDEX_SCANS` | `dsv41_contract.zig:275`, `cooler_pool_test.zig:332, 758`, `dsv41_model.zig:9237`, `dsv41_kernels.zig:5085` | tiny DeepSeek-V4.1 fixture packs (`BF16`, `STQ`, post-move, attention-epilogue) and long-context index scans for Cooler contract and kernel parity tests | test | yes: testsuite, dsv41-arch, tests/CLAUDE |
+| `DSV41_TINY`, `DSV41_STQ_TINY`, `DSV41_STQ_TINY_PM`, `DSV41_STQ_TINY_ADAPTIVE`, `DSV41_EPI_TINY`, `DSV41_INDEX_SCANS` | `dsv41_generate_test.zig`, `dsv41_contract.zig:275`, `cooler_pool_test.zig:332, 758`, `dsv41_model.zig:9237`, `dsv41_kernels.zig:5085` | tiny DeepSeek-V4.1 fixture packs (`BF16`, `STQ`, post-move, attention-epilogue) and long-context index scans for Cooler contract and kernel parity tests | test | yes: testsuite, dsv41-arch, tests/CLAUDE |
 | `DSV41_STQ_SRC`, `DSV41_RT_PACK`, `DSV41_RT_SRC`, `DSV41_RT_PLAN`, `DSV41_RT_CAPTURE`, `DSV41_RT_LAYER`, `SUSHI_DSV41_CONVERT_OUT`, `SUSHI_DSV41_REAL_USAGE` | `encoder/dsv41.zig:1377, 1433, 1527-1531`, `dsv41_exl3_real_test.zig:29`, `dsv41_stream.zig:2017` | DeepSeek-V4.1 encoder convert/round-trip fixtures, kept output dir (`CONVERT_OUT`), and real-pack expert usage dir (`REAL_USAGE`) | test | yes: engine-exl3-experts (`DSV41_RT_PACK`) |
 | `HY4_BF16_TINY`, `HY4_BF16_TINY_STQ`, `HY4_STQ_TINY` | `encoder/hy4.zig:1159, 1258`, `hy4_late_test.zig:45`, `cooler_load_test.zig:620`, `hy4_stq_test.zig:29-30` | tiny Hy4-Flash BF16, STQ-geometry BF16, and STQ fixture packs for parity, contract and encoder tests | test | yes: encoder, testsuite, hy4-parity |
 | `STEP5_BF16_TINY`, `STEP5_BF16_TINY_STQ`, `STEP5_BF16_TINY_MTP`, `STEP5_REAL_SHARDS` | `step5_oracle_test.zig`, `step5_mtp_test.zig`, `step5_contract.zig`, `step5_late_test.zig`, `step5_layer_major.zig`, `encoder/step5.zig`, `encoder/vision_affine.zig` | tiny Step-5 BF16+vision oracle fixture, 128-grid STQ-geometry fixture, MTP-3 fixture, and optional real checkpoint shard dir for partial-shard smoke checks | test | yes: step5-arch, encoder, tests/CLAUDE |
@@ -269,3 +269,14 @@ Read by `scripts/` and `tests/` (shell and Python), not by the engine. Engine va
 | `SUSHI_QSA_NAX_PRECISION` | `qsa_nax_precision.py` | verbose mode of the Python precision harness; not read by the engine |
 | `QWEN4_REF_DTYPE`, `QWEN4_TEACHER_FIXTURE`, `MIMO_V2_REF`, `MIMO_V2_FIXTURE_DEBUG`, `HF_HUB_OFFLINE`, `PYTHONPATH`, `KLD_JSON`, `QWEN_PREPROCESS_FIXTURE`-family (`QWEN_PREPROCESS_MIN_PIXELS`, `_MAX_PIXELS`, `_DOWNSCALE_*`) | `tests/dump_*_fixtures.py`, parity scripts | oracle dumpers and preprocessing parity inputs |
 | `MLX_SRC`, `MLX_SHA`, `MLXC_SRC`, `MLXC_SHA`, `MLXC_PATCH`, `MLX_DEPLOYMENT_TARGET`, `MLX_STAGE`, `ZIG`, `ZIG_VERSION`, `GH_REPO` | `scripts/build-mlx.sh`, `fetch-zig.sh`, `release.sh` | pinned build inputs and release plumbing |
+
+### Adaptive serving credentials
+
+An explicit CLI path takes precedence over its environment fallback.
+
+| Variable | Corresponding flag |
+| --- | --- |
+| `SUSHI_INTERNAL_KEY_FILE` | `--internal-key-file` |
+| `SUSHI_CACHE_TRANSFER_KEY_FILE` | `--cache-transfer-key-file` |
+| `SUSHI_ABLATION_PROFILES_DIR` | `--ablation-profiles-dir` |
+| `SUSHI_ABLATION_KEY_FILE` | `--ablation-key-file` |

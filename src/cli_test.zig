@@ -103,6 +103,7 @@ const packChecksFor = hooks.packChecksFor;
 const treeEntryDescends = hooks.treeEntryDescends;
 const isModelDir = hooks.isModelDir;
 const printModelRow = hooks.printModelRow;
+const listLocalRoot = hooks.listLocalRoot;
 const dirBytesOneLevel = hooks.dirBytesOneLevel;
 const resolveReplApiKeyWithEnv = hooks.resolveReplApiKeyWithEnv;
 const changeToolFolder = hooks.changeToolFolder;
@@ -122,6 +123,10 @@ test "launch flag values: a bad value is null, never a default" {
     try testing.expectEqual(@as(?i32, -1), parseFlagInt(i32, "-1", -1));
     try testing.expectEqual(@as(?i32, null), parseFlagInt(i32, "-2", -1));
     try testing.expectEqual(@as(?u16, null), parseFlagInt(u16, "70000", 0));
+    // Plain digits only: no `+` sign, no `_` separators.
+    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "+80", 0));
+    try testing.expectEqual(@as(?u32, null), parseFlagInt(u32, "8_0", 0));
+    try testing.expectEqual(@as(?i32, null), parseFlagInt(i32, "+1", -1));
     try testing.expectEqual(@as(?f32, 0.5), parseFlagFloat("0.5"));
     try testing.expectEqual(@as(?f32, null), parseFlagFloat("warm"));
     try testing.expectEqual(@as(?f32, null), parseFlagFloat("inf"));
@@ -141,21 +146,29 @@ test "cli: --no-mtp-lookup is its own flag, not --no-mtp" {
 }
 
 test "cli: resolveShortName aliases, tags, org/repo, hf.co, unknown" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     // Bare alias picks the family default.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next").?.repo);
     // Tagged alias, case-insensitive.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next:2.75bpw").?.repo);
-    // The packs the 2.75bpw one replaced are no longer short names.
+    // The packs the STQ series replaced are no longer short names.
     try testing.expect(resolveShortName("qwen3.8-flash-next:2.6bpw") == null);
     try testing.expect(resolveShortName("qwen3.8-flash-next:3bpw") == null);
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", resolveShortName("QWEN3.8-FLASH-NEXT:4BPW").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", resolveShortName("QWEN3.8-FLASH-NEXT:4BPW").?.repo);
     // :latest behaves like bare.
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", resolveShortName("qwen3.8-flash-next:latest").?.repo);
-    // MiMo's one published pack, bare or tagged.
-    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", resolveShortName("mimo-v2.6-flash").?.repo);
-    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", resolveShortName("MiMo-V2.6-Flash:2.3bpw").?.repo);
-    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-2bpw", resolveShortName("qwen3.8-flash-next:2bpw").?.repo);
+    // MiMo is unpublished: its short names no longer resolve.
+    try testing.expect(resolveShortName("mimo-v2.6-flash") == null);
+    try testing.expect(resolveShortName("MiMo-V2.6-Flash:2.3bpw") == null);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw", resolveShortName("qwen3.8-flash-next:2bpw").?.repo);
+    // Qwen4-35B-A3B family (separate from qwen3.8-flash-next).
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("qwen4-35b-a3b").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("qwen4-35b-a3b:latest").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", resolveShortName("QWEN4-35B-A3B:4BPW").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", resolveShortName("qwen4-35b-a3b:3bpw").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", resolveShortName("qwen4-35b-a3b:2.25bpw").?.repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", resolveShortName("QWEN4-35B-A3B:2.25BPW").?.repo);
+    try testing.expect(resolveShortName("qwen4-35b-a3b:2bpw") == null);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("glm-5.3-flash").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2bpw", resolveShortName("glm-5.3-flash:2bpw").?.repo);
     try testing.expectEqualStrings("beamster/GLM-5.3-Flash-Sushi-2.4bpw", resolveShortName("GLM-5.3-Flash:2.4bpw").?.repo);
@@ -180,9 +193,15 @@ test "pull: a listed path that leaves the pack folder is never downloaded" {
 test "pull: only the beamster org, an alias or beamster/<repo>, before anything downloads" {
     try test_note.needArchs(&.{"qwen4"});
     try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", (try checkPullable("qwen3.8-flash-next:2.75bpw")).repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", (try checkPullable("qwen4-35b-a3b")).repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", (try checkPullable("qwen4-35b-a3b:3bpw")).repo);
+    try testing.expectEqualStrings("beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", (try checkPullable("qwen4-35b-a3b:2.25bpw")).repo);
     try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("beamster/Some-Pack")).repo);
+    try testing.expectEqualStrings("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw", (try checkPullable("beamster/MiMo-V2.6-Flash-Sushi-2.3bpw")).repo);
+    try testing.expectEqualStrings("beamster/Qwen3.8-Flash-Next-Sushi-4bpw", (try checkPullable("beamster/Qwen3.8-Flash-Next-Sushi-4bpw")).repo);
     try testing.expectEqualStrings("beamster/Some-Pack", (try checkPullable("hf.co/beamster/Some-Pack:latest")).repo);
     try testing.expectEqualStrings("Beamster/Some-Pack", (try checkPullable("Beamster/Some-Pack")).repo);
+    try testing.expectError(error.UnknownModel, checkPullable("mimo-v2.6-flash"));
     try testing.expectError(error.NotBeamster, checkPullable("someone/else"));
     try testing.expectError(error.NotBeamster, checkPullable("https://huggingface.co/Qwen/Qwen3.8-Flash-Next"));
     try testing.expectError(error.NotBeamster, checkPullable("beamster-fake/pack"));
@@ -215,8 +234,12 @@ test "pull and list reject stray arguments" {
     try testing.expectEqualStrings("m", try parsePullArgs(&.{"m"}));
     try testing.expectError(error.MissingModel, parsePullArgs(&.{}));
     try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
-    try testing.expectEqual(ListOptions{ .hf_cache = false }, try parseListArgs(&.{}));
-    try testing.expectEqual(ListOptions{ .hf_cache = true }, try parseListArgs(&.{"--hf-cache"}));
+    // A flag where the model goes is refused as an argument, never looked up as a model name.
+    try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{"--hf-cache"}));
+    try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = false }, try parseListArgs(&.{}));
+    try testing.expectEqual(ListOptions{ .hf_cache = true, .include_fixtures = false }, try parseListArgs(&.{"--hf-cache"}));
+    try testing.expectEqual(ListOptions{ .hf_cache = false, .include_fixtures = true }, try parseListArgs(&.{"--include-fixtures"}));
+    try testing.expectEqual(ListOptions{ .hf_cache = true, .include_fixtures = true }, try parseListArgs(&.{ "--hf-cache", "--include-fixtures" }));
     try testing.expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
 }
 
@@ -234,7 +257,7 @@ test "cli: hy4-flash resolves to its 4bpw pack and hy4-flash:2.25bpw to the othe
 }
 
 test "memory tiers: installed RAM rounds down to whole GB and picks fits or may stream" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     const gb: u64 = 1 << 30;
     try testing.expectEqual(@as(u64, 64), installedGb(68_719_476_736));
     try testing.expectEqual(@as(u64, 63), installedGb(64 * gb - 1));
@@ -251,11 +274,21 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
     try testing.expectEqual(Verdict.fits, verdictFor(a275, 64));
     try testing.expectEqual(Verdict.may_stream, verdictFor(a4, 95));
     try testing.expectEqual(Verdict.fits, verdictFor(a4, 96));
-    for ([_][]const u8{ "mimo-v2.6-flash", "glm-5.3-flash" }) |name| {
-        const a = aliasForRepo(resolveShortName(name).?.repo).?;
-        try testing.expectEqual(Verdict.may_stream, verdictFor(a, 96));
-        try testing.expectEqual(Verdict.fits, verdictFor(a, 128));
-    }
+    const q4_225 = aliasForRepo(resolveShortName("qwen4-35b-a3b:2.25bpw").?.repo).?;
+    const q4_3 = aliasForRepo(resolveShortName("qwen4-35b-a3b:3bpw").?.repo).?;
+    const q4_4 = aliasForRepo(resolveShortName("qwen4-35b-a3b:4bpw").?.repo).?;
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_225, 16));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_225, 23));
+    try testing.expectEqual(Verdict.fits, verdictFor(q4_225, 24));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_3, 16));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_3, 23));
+    try testing.expectEqual(Verdict.fits, verdictFor(q4_3, 24));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_4, 24));
+    try testing.expectEqual(Verdict.may_stream, verdictFor(q4_4, 31));
+    try testing.expectEqual(Verdict.fits, verdictFor(q4_4, 32));
+    const glm = aliasForRepo(resolveShortName("glm-5.3-flash").?.repo).?;
+    try testing.expectEqual(Verdict.may_stream, verdictFor(glm, 96));
+    try testing.expectEqual(Verdict.fits, verdictFor(glm, 128));
     // The 80 GiB expert-cache launch fits a 96 GB Mac at a 93,000 MB GPU limit; below it the pack may stream.
     const dsv41 = aliasForRepo(resolveShortName("deepseek-v4.1-flash").?.repo).?;
     try testing.expectEqual(Verdict.may_stream, verdictFor(dsv41, 95));
@@ -266,17 +299,28 @@ test "memory tiers: installed RAM rounds down to whole GB and picks fits or may 
 }
 
 test "list recommends one pack per family from the tier table" {
-    try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
+    try test_note.needArchs(&.{ "qwen4", "glm5", "dsv41" });
     const q = "qwen3.8-flash-next";
     try testing.expect(recommendedAlias(q, 16) == null);
+    try testing.expect(recommendedAlias(q, 24) == null);
+    try testing.expect(recommendedAlias(q, 31) == null);
     try testing.expectEqualStrings("2bpw", recommendedAlias(q, 32).?.tag);
     try testing.expectEqualStrings("2bpw", recommendedAlias(q, 48).?.tag);
     try testing.expectEqualStrings("2.75bpw", recommendedAlias(q, 64).?.tag);
     try testing.expectEqualStrings("2.75bpw", recommendedAlias(q, 95).?.tag);
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 96).?.tag);
     try testing.expectEqualStrings("4bpw", recommendedAlias(q, 128).?.tag);
+    const q4 = "qwen4-35b-a3b";
+    try testing.expect(recommendedAlias(q4, 15) == null);
+    try testing.expectEqualStrings("2.25bpw", recommendedAlias(q4, 16).?.tag);
+    try testing.expectEqualStrings("2.25bpw", recommendedAlias(q4, 23).?.tag);
+    try testing.expectEqualStrings("3bpw", recommendedAlias(q4, 24).?.tag);
+    try testing.expectEqualStrings("3bpw", recommendedAlias(q4, 31).?.tag);
+    try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 32).?.tag);
+    try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 64).?.tag);
+    try testing.expectEqualStrings("4bpw", recommendedAlias(q4, 128).?.tag);
     try testing.expect(recommendedAlias("mimo-v2.6-flash", 96) == null);
-    try testing.expectEqualStrings("2.3bpw", recommendedAlias("mimo-v2.6-flash", 128).?.tag);
+    try testing.expect(recommendedAlias("mimo-v2.6-flash", 128) == null);
     try testing.expect(recommendedAlias("glm-5.3-flash", 95) == null);
     try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 96).?.tag);
     try testing.expectEqualStrings("2bpw", recommendedAlias("glm-5.3-flash", 127).?.tag);
@@ -299,6 +343,15 @@ test "pull warns only below the documented tier, naming --memory-budget-gb" {
     try testing.expect(std.mem.indexOf(u8, warn, "--memory-budget-gb") != null);
     const dsv41_warn = tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", 64).?;
     try testing.expect(std.mem.indexOf(u8, dsv41_warn, "documented 96 GB") != null);
+    try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", 24) == null);
+    const q4_225_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", 16).?;
+    try testing.expect(std.mem.indexOf(u8, q4_225_warn, "documented 24 GB") != null);
+    try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", 24) == null);
+    const q4_3_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", 16).?;
+    try testing.expect(std.mem.indexOf(u8, q4_3_warn, "documented 24 GB") != null);
+    try testing.expect(tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", 32) == null);
+    const q4_4_warn = tierWarning(&buf, "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", 24).?;
+    try testing.expect(std.mem.indexOf(u8, q4_4_warn, "documented 32 GB") != null);
 }
 
 const FakeFetch = struct {
@@ -359,7 +412,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     try test_note.needArchs(&.{"qwen4"});
     var rows: [aliases.len]CatalogRow = undefined;
     for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = i == 1 };
-    var buf: [2048]u8 = undefined;
+    var buf: [4096]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
     try writeCatalog(&w, installedGb(68_719_476_736), &rows);
     const out = w.buffered();
@@ -367,6 +420,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     var lines = std.mem.splitScalar(u8, out, '\n');
     var recommended: usize = 0;
     var qwen = false;
+    var qwen4_35b = false;
     var hy4 = false;
     while (lines.next()) |line| {
         if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
@@ -376,11 +430,71 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
             qwen = true;
             // The second row is the downloaded one.
             try testing.expect(std.mem.indexOf(u8, line, "yes") != null);
+        } else if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:4bpw")) {
+            qwen4_35b = true;
         } else if (std.mem.startsWith(u8, line, "hy4-flash:2.25bpw")) hy4 = true;
     }
-    try testing.expect(qwen and hy4);
-    try testing.expectEqual(@as(usize, 2), recommended);
+    try testing.expect(qwen and qwen4_35b and hy4);
+    try testing.expectEqual(@as(usize, 3), recommended);
     try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
+}
+
+test "list on 16 GB, 24 GB and 32 GB Macs: recommends one pack per family independently from the tier table" {
+    try test_note.needArchs(&.{"qwen4"});
+    var rows: [aliases.len]CatalogRow = undefined;
+    for (aliases, 0..) |a, i| rows[i] = .{ .alias = a, .size = (@as(u64, i) + 1) << 30, .downloaded = false };
+    var buf: [4096]u8 = undefined;
+    {
+        var w = std.Io.Writer.fixed(&buf);
+        try writeCatalog(&w, 16, &rows);
+        var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+        var recommended: usize = 0;
+        var qwen4_225bpw = false;
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
+            recommended += 1;
+            try testing.expect(std.mem.indexOf(u8, line, "may stream (--memory-budget-gb)") != null);
+            if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:2.25bpw")) qwen4_225bpw = true;
+        }
+        try testing.expect(qwen4_225bpw);
+        try testing.expectEqual(@as(usize, 1), recommended);
+    }
+    {
+        var w = std.Io.Writer.fixed(&buf);
+        try writeCatalog(&w, 24, &rows);
+        var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+        var recommended: usize = 0;
+        var qwen4_3bpw = false;
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
+            recommended += 1;
+            try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
+            if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:3bpw")) qwen4_3bpw = true;
+        }
+        try testing.expect(qwen4_3bpw);
+        try testing.expectEqual(@as(usize, 1), recommended);
+    }
+    {
+        var w = std.Io.Writer.fixed(&buf);
+        try writeCatalog(&w, 32, &rows);
+        var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+        var recommended: usize = 0;
+        var qwen38_2bpw = false;
+        var qwen4_4bpw = false;
+        while (lines.next()) |line| {
+            if (std.mem.indexOf(u8, line, "<- recommended") == null) continue;
+            recommended += 1;
+            if (std.mem.startsWith(u8, line, "qwen3.8-flash-next:2bpw")) {
+                qwen38_2bpw = true;
+                try testing.expect(std.mem.indexOf(u8, line, "may stream") != null);
+            } else if (std.mem.startsWith(u8, line, "qwen4-35b-a3b:4bpw")) {
+                qwen4_4bpw = true;
+                try testing.expect(std.mem.indexOf(u8, line, "fits") != null);
+            }
+        }
+        try testing.expect(qwen38_2bpw and qwen4_4bpw);
+        try testing.expectEqual(@as(usize, 2), recommended);
+    }
 }
 
 test "list: a pack size is the sum of its Hugging Face blob sizes" {
@@ -403,12 +517,17 @@ test "list: a pack size is the sum of its Hugging Face blob sizes" {
 }
 
 test "cli: every short name is a published Sushi pack" {
-    for (aliases) |a| try testing.expect(isBeamsterRepo(a.repo));
-    for (aliases) |a| try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/MiMo-V2.6-Flash-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
-        std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-") or
-        std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
+    const dp = @import("download_progress.zig");
+    for (aliases) |a| {
+        try testing.expect(isBeamsterRepo(a.repo));
+        try testing.expect(!dp.isRetiredCatalogPack(a.repo));
+        try testing.expect(!dp.isTestFixtureRepo(a.repo));
+        try testing.expect(std.mem.startsWith(u8, a.repo, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-") or
+            std.mem.startsWith(u8, a.repo, "beamster/Qwen4-35B-A3B-Sushi-STQ-") or
+            std.mem.startsWith(u8, a.repo, "beamster/GLM-5.3-Flash-Sushi-") or
+            std.mem.startsWith(u8, a.repo, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-") or
+            std.mem.startsWith(u8, a.repo, "beamster/Hy4-Flash-Sushi-STQ-"));
+    }
 }
 
 test "cli: modelDestPath layout" {
@@ -1038,22 +1157,23 @@ test "cli: an unparsed argument is classified, never silently ignored" {
     // it is a shape we have never accepted. It used to fall out of the loop in
     // silence — `--model=<path>` booted a healthy-looking headless server that
     // then auto-picked a different model and crashed on it.
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", false));
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--port=1234", false));
+    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", false, true));
+    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--port=1234", false, false));
     // Even in last position the '=' hint is the useful one.
-    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", true));
+    try testing.expectEqual(ArgReject.equals_form, classifyUnparsedArg("--model=/tmp/m", true, false));
 
-    // A flag in the LAST position fell out because its value is missing —
-    // the loop's `flag_value.follows` guard is the only way to reach here.
-    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("--model", true));
-    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("-h", true));
+    // A known value flag in the LAST position fell out because its value is
+    // missing — the loop's `flag_value.follows` guard is the only way to reach here.
+    try testing.expectEqual(ArgReject.missing_value, classifyUnparsedArg("--model", true, true));
+    // An unknown flag in the last position is unknown, not "missing its value".
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("--bogus", true, false));
 
     // Anything else is simply not a flag we know.
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("--frobnicate", false));
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("stray", false));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("--frobnicate", false, false));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("stray", false, false));
     // An '=' outside a flag is not the equals form.
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", false));
-    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", true));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", false, false));
+    try testing.expectEqual(ArgReject.unknown, classifyUnparsedArg("a=b", true, false));
 
     // Every reason carries actionable advice, and the equals-form one names
     // the shape that actually works.
@@ -1061,6 +1181,103 @@ test "cli: an unparsed argument is classified, never silently ignored" {
         try testing.expect(r.hint().len > 0);
     }
     try testing.expect(std.mem.indexOf(u8, ArgReject.equals_form.hint(), "separate argument") != null);
+}
+
+test "cli: list skips tiny-models and test-fixtures by default and shows them with --include-fixtures" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    const root = try std.fmt.allocPrint(testing.allocator, "{s}/models", .{base});
+    defer testing.allocator.free(root);
+
+    for ([_][]const u8{
+        "models/tiny-models/qwen4-tiny",
+        "models/test-fixtures/legacy-tiny",
+        "models/org/tiny-models",
+        "models/org/test-fixtures",
+        "models/org/real-pack",
+        "models/flat-pack",
+        "external/ext-tiny-target/linked-tiny",
+        "external/ext-fixture-target",
+    }) |rel| {
+        try model_discovery.writePackStub(io, tmp.dir, rel);
+        var sb: [256]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sb, "{s}/model.safetensors", .{rel}), .data = "0123" });
+    }
+    // Also pin symlinked fixture directories at depth 1 and depth 2 (separate root so both real and symlinked dirs are tested).
+    const sym_root = try std.fmt.allocPrint(testing.allocator, "{s}/sym-models", .{base});
+    defer testing.allocator.free(sym_root);
+    try tmp.dir.createDirPath(io, "sym-models/org");
+    try model_discovery.writePackStub(io, tmp.dir, "sym-models/org/real-pack");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sym-models/org/real-pack/model.safetensors", .data = "0123" });
+    try tmp.dir.symLink(io, "../external/ext-tiny-target", "sym-models/tiny-models", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../../external/ext-fixture-target", "sym-models/org/test-fixtures", .{ .is_directory = true });
+
+    // Default (`include_fixtures = false`): skips depth-1 and depth-2 fixture directories (real and symlinked).
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, root, .{}, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 2), count);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "flat-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models") == null);
+        try testing.expect(std.mem.indexOf(u8, text, "test-fixtures") == null);
+    }
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, sym_root, .{}, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 1), count);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models") == null);
+        try testing.expect(std.mem.indexOf(u8, text, "test-fixtures") == null);
+    }
+
+    // Opt-in (`--include-fixtures`): includes fixture directories at both depth 1 and depth 2 (real and symlinked).
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, root, .{ .include_fixtures = true }, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 6), count);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models/qwen4-tiny") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "test-fixtures/legacy-tiny") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/tiny-models") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/test-fixtures") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "flat-pack") != null);
+    }
+    {
+        var seen_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer seen_arena.deinit();
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var out = std.Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        var count: usize = 0;
+        try testing.expect(try listLocalRoot(io, testing.allocator, seen_arena.allocator(), &out.writer, sym_root, .{ .include_fixtures = true }, false, false, &seen, &count));
+        const text = out.written();
+        try testing.expectEqual(@as(usize, 3), count);
+        try testing.expect(std.mem.indexOf(u8, text, "tiny-models/linked-tiny") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/test-fixtures") != null);
+        try testing.expect(std.mem.indexOf(u8, text, "org/real-pack") != null);
+    }
 }
 
 test "cli: list tree walk descends into symlinked model dirs" {

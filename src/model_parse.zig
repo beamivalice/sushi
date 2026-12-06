@@ -16,7 +16,11 @@ const QuantMode = model.QuantMode;
 /// The config.json bytes of `model_dir` parsed under the per-model settings: the YaRN factor saved for it shapes the
 /// parse here, so a load and the discovery stub (the advertised context) cannot read different RoPEs.
 pub fn parseConfigText(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, content: []const u8) !ModelConfig {
-    return parseConfigFromJsonFor(allocator, content, model_settings_mod.yarnFactorOf(allocator, io, model_dir));
+    var config = try parseConfigFromJsonFor(allocator, content, model_settings_mod.yarnFactorOf(allocator, io, model_dir));
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(content, &digest, .{});
+    config.config_sha256 = digest;
+    return config;
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ModelConfig {
@@ -347,9 +351,11 @@ fn mergeObjects(a: std.mem.Allocator, dst: *std.json.ObjectMap, src: std.json.Ob
     }
 }
 
-/// The overlay a per-model `yarn_factor` puts on a config.json: YaRN of `factor` over the model's native window, and the
-/// window scaled to match. A config that already declares YaRN is extended from its own `original_max_position_embeddings`,
-/// so a factor never stacks on a factor. Caller frees.
+/// The overlay a per-model `yarn_factor` puts on a config.json: `1` resets YaRN back to native RoPE and the model's
+/// native window; `2` or `4` applies YaRN of `factor` over the native window with the window scaled to match. A config
+/// that already declares YaRN is resolved from its own `original_max_position_embeddings`, so a factor never stacks on
+/// a factor. A pinned `attention_factor`/`attn_factor` was calibrated for the config's own factor, so the overlay clears
+/// both and the loader computes the mscale for the new one. Caller frees.
 pub fn yarnOverrideDoc(allocator: std.mem.Allocator, content: []const u8, factor: u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -358,8 +364,13 @@ pub fn yarnOverrideDoc(allocator: std.mem.Allocator, content: []const u8, factor
     const cfg = if (nested) root.get("text_config").?.object else root;
     const native = model_discovery.ropeFacts(cfg).native;
     if (native == 0) return error.YarnNativeWindowUnknown;
-    const widened = std.math.mul(u32, native, factor) catch return error.YarnWindowTooLarge;
-    const body = try std.fmt.allocPrint(allocator, "\"max_position_embeddings\":{d},\"rope_parameters\":{{\"rope_type\":\"yarn\",\"factor\":{d}.0,\"original_max_position_embeddings\":{d}}}", .{ widened, factor, native });
+    if (factor == 0) return error.InvalidRopeScalingFactor;
+    const body = if (factor == 1)
+        try std.fmt.allocPrint(allocator, "\"max_position_embeddings\":{d},\"rope_parameters\":{{\"rope_type\":\"default\"}}", .{native})
+    else blk: {
+        const widened = std.math.mul(u32, native, factor) catch return error.YarnWindowTooLarge;
+        break :blk try std.fmt.allocPrint(allocator, "\"max_position_embeddings\":{d},\"rope_parameters\":{{\"rope_type\":\"yarn\",\"factor\":{d}.0,\"original_max_position_embeddings\":{d},\"attention_factor\":null,\"attn_factor\":null}}", .{ widened, factor, native });
+    };
     defer allocator.free(body);
     return if (nested)
         std.fmt.allocPrint(allocator, "{{\"text_config\":{{{s}}}}}", .{body})

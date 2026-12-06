@@ -29,6 +29,8 @@ const arch_media = @import("arch/media.zig");
 const arch_memory_bill = @import("arch/memory_bill.zig");
 const kv_quant = @import("kv_quant.zig");
 const model_settings = @import("model_settings.zig");
+const loop_spec = @import("loop_spec.zig");
+const load_settings = @import("model_load/settings.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const server_state = @import("server_state.zig");
@@ -67,6 +69,7 @@ pub const Options = struct {
     prefix_cache_mem: ?prefix_policy.RamCacheAsk = null,
     wired_margin_bytes: ?u64 = null,
     drop_expert: u16 = 0,
+    loop: loop_spec.LoopSpec = .{},
     arch: arch_memory_bill.Options = .{},
     plan_envelope_path: ?[]const u8 = null,
     json: bool = false,
@@ -90,6 +93,50 @@ pub const ParseError = error{
     BadValue,
     ConflictingFlags,
 };
+
+fn memoryBillFlagTakesValue(a: []const u8) bool {
+    const value_flags = [_][]const u8{
+        "--ctx-size",
+        "--memory-budget-gb",
+        "--ssd-budget-gb",
+        "--kv-quant",
+        "--prefill-chunk-max",
+        "--prefill-chunk-min",
+        "--max-concurrent",
+        "--prefix-cache-disk",
+        "--prefix-cache-mem",
+        "--wired-margin-gib",
+        "--drop-expert",
+        "--loop-depth",
+        "--plan-envelope",
+    };
+    for (value_flags) |vf| if (std.mem.eql(u8, a, vf)) return true;
+    return false;
+}
+
+/// Returns true iff `args[start..]` contains at least one positional (non-flag) argument
+/// after skipping all known flags and their values. Used so `--loop <pack> --json` never
+/// swallows `<pack>` as `opts.loop.dir` while `--loop <adapter> <pack>` still binds `<adapter>`.
+fn hasTrailingPositional(args: []const []const u8, start: usize) bool {
+    var dummy_arch: arch_memory_bill.Options = .{};
+    var j: usize = start;
+    while (j < args.len) : (j += 1) {
+        const tok = args[j];
+        if (flag_value.isHelp(tok)) return false;
+        if (memoryBillFlagTakesValue(tok)) {
+            if (flag_value.follows(args, j)) j += 1;
+        } else if (std.mem.eql(u8, tok, "--loop")) {
+            if (flag_value.follows(args, j) and std.mem.eql(u8, args[j + 1], "off")) j += 1;
+        } else if (arch_memory_bill.parseFlag(&dummy_arch, args, &j) != null) {
+            // `parseFlag` already advanced `j` past any arch-flag value.
+        } else if (tok.len > 0 and tok[0] == '-') {
+            // Boolean flag or unknown flag: skip token without treating it as a positional pack.
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
 
 pub fn parseArgs(args: []const []const u8) ParseResult {
     var opts: Options = .{};
@@ -119,7 +166,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--ctx-size")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer token count" } };
             i += 1;
-            opts.ctx_size = std.fmt.parseInt(u32, args[i], 10) catch
+            opts.ctx_size = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected non-negative integer" } };
         } else if (std.mem.eql(u8, a, "--memory-budget-gb")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected 0.1..512.0" } };
@@ -139,7 +186,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--prefill-chunk-max")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             i += 1;
-            const n = std.fmt.parseInt(u32, args[i], 10) catch
+            const n = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             if (!settings_resolve.isStaticChunkRung(n))
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
@@ -147,7 +194,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--prefill-chunk-min")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             i += 1;
-            const n = std.fmt.parseInt(u32, args[i], 10) catch
+            const n = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
             if (!settings_resolve.isStaticChunkRung(n))
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = settings_resolve.static_chunk_rungs_text } };
@@ -155,7 +202,7 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--max-concurrent")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 1..64" } };
             i += 1;
-            const n = std.fmt.parseInt(u32, args[i], 10) catch
+            const n = flag_value.parseDigits(u32, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..64" } };
             if (n == 0 or n > 64)
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..64" } };
@@ -188,11 +235,48 @@ pub fn parseArgs(args: []const []const u8) ParseResult {
         } else if (std.mem.eql(u8, a, "--drop-expert")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected positive multiple of 8" } };
             i += 1;
-            const n = std.fmt.parseInt(u16, args[i], 10) catch
+            const n = flag_value.parseDigits(u16, args[i]) orelse
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected positive multiple of 8" } };
             if (n == 0 or n % 8 != 0 or n >= 512)
                 return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected positive multiple of 8" } };
             opts.drop_expert = n;
+        } else if (std.mem.eql(u8, a, "--loop")) {
+            opts.loop.loop_flag_given = true;
+            if (flag_value.follows(args, i)) {
+                const next = args[i + 1];
+                // Consume `next` as `opts.loop.dir` only when it is `"off"`, when `<pack>` was already seen,
+                // or when another positional `<pack>` remains after it (so `--loop <pack> --json` never
+                // swallows `<pack>` as the loop adapter directory).
+                if (std.mem.eql(u8, next, "off")) {
+                    i += 1;
+                    opts.loop.no_loop = true;
+                    opts.loop.enabled = false;
+                    opts.loop.dir = null;
+                } else if (opts.pack.len > 0 or hasTrailingPositional(args, i + 2)) {
+                    i += 1;
+                    opts.loop.enabled = true;
+                    opts.loop.no_loop = false;
+                    opts.loop.dir = next;
+                } else {
+                    opts.loop.enabled = true;
+                    opts.loop.no_loop = false;
+                }
+            } else {
+                opts.loop.enabled = true;
+                opts.loop.no_loop = false;
+            }
+        } else if (std.mem.eql(u8, a, "--no-loop")) {
+            opts.loop.no_loop = true;
+            opts.loop.enabled = false;
+            opts.loop.dir = null;
+        } else if (std.mem.eql(u8, a, "--loop-depth")) {
+            if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected integer in 1..8" } };
+            i += 1;
+            const n = flag_value.parseDigits(u32, args[i]) orelse
+                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..8" } };
+            if (n < 1 or n > loop_spec.max_depth)
+                return .{ .err = .{ .code = error.BadValue, .flag = a, .detail = "expected integer in 1..8" } };
+            opts.loop.depth = n;
         } else if (std.mem.eql(u8, a, "--plan-envelope")) {
             if (!flag_value.follows(args, i)) return .{ .err = .{ .code = error.MissingValue, .flag = a, .detail = "expected path to .plan.bin" } };
             i += 1;
@@ -604,6 +688,7 @@ const ScopedGlobals = struct {
     max_conc: ?u32,
     kv: ?kv_quant.KVQuantConfig,
     mtp: ?bool,
+    loop_flag: loop_spec.LoopSpec,
     prefix_disk_flag: ?prefix_policy.DiskCacheAsk,
     prefix_mem_flag: ?prefix_policy.RamCacheAsk,
     server_disk_gb: ?u32,
@@ -628,6 +713,7 @@ const ScopedGlobals = struct {
             .max_conc = server_state.max_concurrent_flag,
             .kv = server_state.configured_kv_quant,
             .mtp = server_state.configured_mtp,
+            .loop_flag = server_state.loop_flag,
             .prefix_disk_flag = server_state.prefix_cache_disk_flag,
             .prefix_mem_flag = server_state.prefix_cache_mem_flag,
             .server_disk_gb = server_state.serverDiskCacheGb(),
@@ -663,6 +749,7 @@ const ScopedGlobals = struct {
         server_state.max_concurrent_flag = self.max_conc;
         server_state.configured_kv_quant = self.kv;
         server_state.configured_mtp = self.mtp;
+        server_state.loop_flag = self.loop_flag;
         server_state.prefix_cache_disk_flag = self.prefix_disk_flag;
         server_state.prefix_cache_mem_flag = self.prefix_mem_flag;
         server_state.setServerDiskCacheGb(self.server_disk_gb);
@@ -693,6 +780,7 @@ fn applyOptionGlobals(config: *ModelConfig, opts: Options, machine: MachineProfi
     server_state.max_concurrent_flag = opts.max_concurrent;
     server_state.configured_kv_quant = opts.kv_quant_flag;
     server_state.configured_mtp = opts.mtp_flag;
+    server_state.loop_flag = opts.loop;
     server_state.prefix_cache_disk_flag = opts.prefix_cache_disk;
     server_state.prefix_cache_mem_flag = opts.prefix_cache_mem;
     settings_resolve.launch.prefill_chunk_max = opts.prefill_chunk_max;
@@ -730,6 +818,8 @@ fn resolveEarlyRefusal(
     var flag_use: arch_flags.LaunchFlagUse = .{
         .kv_quant = opts.kv_quant_flag != null,
         .mtp_head_kv_quant = opts.mtp_head_kv_quant,
+        .drop_expert = opts.drop_expert != 0,
+        .loop = opts.loop,
     };
     arch_memory_bill.fillFlagUse(opts.arch, &flag_use);
     if (arch_flags.archFlagRefusal(config, flag_use)) |why| {
@@ -1336,6 +1426,8 @@ pub fn compute(
         config.expert_layout = lay;
         arch_config.adoptLayout(&config);
     }
+    settings_resolve.resolveLoop(&config, arch_flags.supportsLoop(&config));
+    load_settings.stampLoopAvailability(io, &config, abs_dir);
 
     // Resolve MTP / drafter, machine ceiling, budget, vision, and KV quant toggles.
     const mtp_choice = model_settings.MtpChoice.resolve(opts.mtp_flag, null, model_settings.default_mtp);
@@ -1361,6 +1453,7 @@ pub fn compute(
     const planning_ceiling = ceiling.planning();
 
     const given_mem_budget = streaming_budget.memoryBudgetTenthsToBytes(opts.memory_budget_tenths);
+    if (opts.memory_budget_tenths > 0) config.expert_memory_budget_tenths = opts.memory_budget_tenths;
     const effective_budget: u64 = if (given_mem_budget > 0)
         @min(planning_ceiling, given_mem_budget)
     else

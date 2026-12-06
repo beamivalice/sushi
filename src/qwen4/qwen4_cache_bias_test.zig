@@ -132,8 +132,11 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
                 ld.config.test_skip_warm = true;
                 ld.config.overrides.expert_cache_bias = null;
                 try testing.expectEqual(@as(f32, 0), ld.config.expertCacheBias());
-                ld.config.overrides.expert_cache_bias = 0;
+                ld.config.overrides.expert_cache_bias = .off;
                 try testing.expectEqual(@as(f32, 0), ld.config.expertCacheBias());
+                ld.config.overrides.expert_cache_bias = .{ .preset = .max };
+                try testing.expectEqual(@as(f32, 2.0), ld.config.expertCacheBias());
+                ld.config.overrides.expert_cache_bias = .off;
             }
             try ld.loadServed(dir);
             defer _ = ld.close();
@@ -143,7 +146,7 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
             try testing.expect(exact.key == null);
 
             ld.xfm.expert_stream.?.cache_bias = 8;
-            ld.config.overrides.expert_cache_bias = 8;
+            ld.config.overrides.expert_cache_bias = .{ .raw = 8 };
             resetEngineCaches(ld.xfm.expert_stream.?);
             try ld.xfm.expert_stream.?.fixSpecMaps();
             var biased = try runOnLoaded(&ld, dir, ids);

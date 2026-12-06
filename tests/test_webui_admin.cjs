@@ -11,6 +11,7 @@ const slice = script.slice(script.indexOf('function adminBytes('), script.indexO
 const page = vm.createContext({});
 vm.runInContext(slice, page);
 const main = source.match(/<script>([\s\S]*?)<\/script>/)[1];
+vm.runInContext(main.slice(main.indexOf('function fmtInt('), main.indexOf('function relativeTime(')), page);
 vm.runInContext(main.slice(main.indexOf('function forgetAnsweredLoads('), main.indexOf('const modelStore = {')), page);
 
 const GiB = 1024 ** 3;
@@ -37,7 +38,7 @@ assert.equal(page.adminAgo(now / 1000 - 3 * 86400, now), '3 days ago');
 
 const bool = { name: 'mtp', type: 'bool' };
 const int = { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 };
-const num = { name: 'expert_cache_bias', type: 'number', min: 0, max: 2 };
+const num = { name: 'expert_cache_bias', type: 'choice', choices: ['off', 'low', 'medium', 'high', 'max'], min: 0, max: 2 };
 const memBudget = { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 };
 const choice = { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] };
 const path = { name: 'models_dir', type: 'choice' };
@@ -51,6 +52,9 @@ assert.equal(value(int, '1.5').ok, false);
 assert.equal(value(int, '1e2').ok, false, 'exponent notation is not a whole number');
 assert.equal(value(int, '0x10').ok, false);
 assert.equal(value(num, '1e1').ok, false);
+assert.deepEqual(value(num, 'off'), { ok: true, value: 'off' });
+assert.deepEqual(value(num, 'medium'), { ok: true, value: 'medium' });
+assert.equal(value(num, 'med').ok, false);
 assert.equal(value(num, '.5').ok, true);
 assert.deepEqual(value(num, '1.5'), { ok: true, value: 1.5 });
 assert.equal(value(num, '2.5').ok, false);
@@ -72,6 +76,7 @@ assert.equal(value(choice, '5').ok, false);
 const loopDepth = { name: 'loop_depth', type: 'int', min: 1, max: 8 };
 const loopOmega = { name: 'loop_cd_omega', type: 'number', min: 0, max: 4 };
 const loopRef = { name: 'loop_cd_ref', type: 'choice', choices: ['prev', 'first'] };
+const loopExitCos = { name: 'loop_exit_cos', type: 'number', min: 0.95, max: 1, max_decimals: 3 };
 assert.deepEqual(value(loopDepth, '4'), { ok: true, value: 4 });
 assert.equal(value(loopDepth, '0').ok, false);
 assert.equal(value(loopDepth, '9').ok, false);
@@ -80,6 +85,39 @@ assert.equal(value(loopOmega, '-0.1').ok, false);
 assert.equal(value(loopOmega, '4.1').ok, false);
 assert.deepEqual(value(loopRef, 'first'), { ok: true, value: 'first' });
 assert.equal(value(loopRef, 'last').ok, false);
+assert.deepEqual(value(loopExitCos, '95'), { ok: true, value: 0.95 });
+assert.deepEqual(value(loopExitCos, '95.0'), { ok: true, value: 0.95 });
+assert.deepEqual(value(loopExitCos, '98'), { ok: true, value: 0.98 });
+assert.deepEqual(value(loopExitCos, '98.5'), { ok: true, value: 0.985 });
+assert.deepEqual(value(loopExitCos, '99.9'), { ok: true, value: 0.999 });
+assert.equal(JSON.stringify(value(loopExitCos, '99.9').value), '0.999', 'zero IEEE-754 drift on 99.9% -> 0.999');
+assert.deepEqual(value(loopExitCos, '100'), { ok: true, value: 1 });
+assert.deepEqual(value(loopExitCos, '100.0'), { ok: true, value: 1 });
+assert.deepEqual(value(loopExitCos, ''), { ok: true, value: null });
+assert.equal(value(loopExitCos, '94.9').ok, false);
+assert.equal(value(loopExitCos, '100.1').ok, false);
+assert.equal(value(loopExitCos, '99.95').ok, false);
+assert.equal(value(loopExitCos, '0.98').ok, false);
+assert.equal(value(loopExitCos, '0').ok, false);
+assert.match(page.adminProblem(loopExitCos, '94.9'), /95 to 100/);
+assert.match(page.adminProblem(loopExitCos, '99.95'), /1 decimal digit/);
+assert.equal(page.adminFileText(0.999, 'loop_exit_cos'), '99.9');
+assert.equal(page.adminFileText(0.98, 'loop_exit_cos'), '98');
+assert.equal(page.adminFileText(0.95, 'loop_exit_cos'), '95');
+assert.equal(page.adminFileText(1, 'loop_exit_cos'), '100');
+assert.equal(page.adminFileText(null, 'loop_exit_cos'), '');
+assert.equal(page.adminFileText('', 'loop_exit_cos'), '');
+assert.equal(page.adminFileText('   ', 'loop_exit_cos'), '');
+assert.deepEqual(
+  JSON.parse(JSON.stringify(page.adminChanges([loopExitCos], { loop_exit_cos: { file: 0.999, locked: false } }, { loop_exit_cos: '99.9' }))),
+  { set: {}, bad: null },
+  '99.9 matches saved 0.999 with zero dirty drift',
+);
+assert.deepEqual(
+  JSON.parse(JSON.stringify(page.adminChanges([loopExitCos], { loop_exit_cos: { file: 1, locked: false } }, { loop_exit_cos: '100.0' }))),
+  { set: {}, bad: null },
+  '100.0 matches saved 1 with zero dirty drift',
+);
 assert.equal(value(path, '/models').ok, true);
 
 // A Save sends only the keys whose control differs from the file, skips a flag-locked key, and removes a cleared one.
@@ -87,22 +125,35 @@ const specs = [bool, int, num, choice];
 const settings = {
   mtp: { file: false, locked: false },
   ssd_prefetch: { file: 40, locked: false },
-  expert_cache_bias: { file: null, locked: true, flag: '0.2' },
+  expert_cache_bias: { file: null, locked: true, flag: 'medium' },
   kv_quant: { file: '4', locked: false },
 };
 const changes = (texts) => JSON.parse(JSON.stringify(page.adminChanges(specs, settings, texts)));
-assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: '40', expert_cache_bias: '1', kv_quant: '4' }), { set: {}, bad: null });
-assert.deepEqual(changes({ mtp: 'true', ssd_prefetch: '', expert_cache_bias: '1', kv_quant: '8' }), { set: { mtp: true, ssd_prefetch: null, kv_quant: '8' }, bad: null });
+assert.deepEqual(changes({ mtp: 'false', ssd_prefetch: '40', expert_cache_bias: 'high', kv_quant: '4' }), { set: {}, bad: null });
+assert.deepEqual(changes({ mtp: 'true', ssd_prefetch: '', expert_cache_bias: 'high', kv_quant: '8' }), { set: { mtp: true, ssd_prefetch: null, kv_quant: '8' }, bad: null });
 assert.deepEqual(changes({ ssd_prefetch: '900' }), { set: {}, bad: 'ssd_prefetch' });
 assert.equal(page.adminBytes(1023.8 * 1024 ** 2), '1.00 GiB', 'no "1024 MiB"');
+assert.equal(page.adminBytes(1023.5 * 1024 ** 2), '1.00 GiB', 'W4: 1023.5 MiB promotes to 1.00 GiB');
+assert.equal(page.adminBytes(1023.4 * 1024 ** 2), '1023 MiB');
+assert.equal(page.adminBytes(1048575), '1.00 MiB', 'W4: no "1024 KiB"');
+assert.equal(page.adminBytes(1048064), '1.00 MiB', 'W4: 1023.5 KiB promotes to 1.00 MiB');
+assert.equal(page.adminBytes(1048063), '1023 KiB');
 assert.equal(page.adminBytes(110 * GiB), '110 GiB');
 assert.equal(page.adminBytes(1.72 * 1024 ** 2), '1.72 MiB', 'MiB keeps its decimals');
 assert.equal(page.adminBytes(12.5 * 1024 ** 2), '12.5 MiB');
 assert.equal(page.adminTokens(131072), '131.1k', 'thousands, as the chat badge reads it');
 assert.equal(page.adminTokens(974800), '974.8k');
+assert.equal(page.adminTokens(999949), '999.9k');
+assert.equal(page.adminTokens(999950), '1M', 'W4: 999,950 promotes to 1M instead of 1000k');
+assert.equal(page.adminTokens(999999), '1M', 'W4: 999,999 promotes to 1M instead of 1000k');
 assert.equal(page.adminTokens(1048576), '1M');
 assert.equal(page.adminTokens(8192), '8,192');
 assert.equal(page.adminTokens(1000), '1,000');
+// W4: fmtInt and fmtTokens agree at all boundaries and never emit 1000k / 1000.0k.
+for (const [val, expected] of [[0, '0'], [8192, '8,192'], [10000, '10k'], [10001, '10k'], [999949, '999.9k'], [999950, '1M'], [999999, '1M'], [1000000, '1M'], [1000001, '1M'], [1048576, '1M'], [1500000, '1.5M'], [-999999, '-1M'], [-1000001, '-1M']]) {
+  assert.equal(page.fmtInt(val), expected, `W4: fmtInt(${val})`);
+  assert.equal(page.fmtTokens(val), expected, `W4: fmtTokens(${val})`);
+}
 assert.equal(page.adminProblem(int, '1e'), 'Enter a whole number from 0 to 100');
 assert.equal(page.adminProblem(int, '5'), null);
 assert.equal(page.adminProblem({ name: 'ctx_size', type: 'int', min: 1, max: 4294967295 }, 'x'), 'Enter a whole number of 1 or more', 'a u32 bound is "or more"');

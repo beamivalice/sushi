@@ -225,6 +225,12 @@ pub fn headDigest(xfm: *trunk.Trunk, h: *std.crypto.hash.sha2.Sha256, st: mlx.ml
 
 /// A lookup may read the arch's state: an arch whose state is lent per request refuses one with none lent, before
 /// anything is touched.
+pub fn liveVariant(s: State) bool {
+    switch (s) {
+        inline else => |p, t| return if (comptime @hasDecl(P(t), "liveVariant")) P(t).liveVariant(p) else false,
+    }
+}
+
 pub fn checkLent(s: State) !void {
     switch (s) {
         inline else => |p, t| if (comptime isVoid(@TypeOf(p))) unreachable else if (comptime @hasDecl(P(t), "checkLent")) try P(t).checkLent(p),

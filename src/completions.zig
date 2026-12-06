@@ -113,6 +113,7 @@ pub fn handleCompletions(
     const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/completions", false)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
+    if (!try request_ingress.resolveAblation(allocator, stream, root.get("ablation"), config)) return;
     const cache_key = request_parse.requestCacheKey(root);
     const kv_quant_override = request_parse.parseKvQuantOverride(root);
 
@@ -178,7 +179,7 @@ pub fn handleCompletions(
     // Tokenize prompt directly (no chat template); token ids are taken as sent.
     var prompt_ids = switch (prompt) {
         .text => |s| blk: {
-            const piece = try tok.encode(allocator, s);
+            const piece = try tok.encodeRequest(allocator, s);
             defer allocator.free(piece);
             break :blk try withTextPromptBos(allocator, config, piece);
         },
@@ -565,12 +566,32 @@ fn formatLogprobsObject(
     for (tlps, 0..) |lp, i| {
         if (i > 0) try out.append(allocator, ',');
         try out.append(allocator, '{');
-        for (lp.top, 0..) |e, j| {
-            if (j > 0) try out.append(allocator, ',');
+        var seen_stack: [request_fields.MAX_COMPLETION_LOGPROBS][]const u8 = undefined;
+        const seen_heap = if (lp.top.len > seen_stack.len) try allocator.alloc([]const u8, lp.top.len) else null;
+        defer if (seen_heap) |h| allocator.free(h);
+        const seen_buf = seen_heap orelse seen_stack[0..lp.top.len];
+        var seen_len: usize = 0;
+        defer for (seen_buf[0..seen_len]) |k| allocator.free(k);
+        for (lp.top) |e| {
             const key = try tok.decodeTokenForLogprobs(allocator, e.token_id);
-            defer allocator.free(key);
-            const esc = try json_text.jsonEscape(allocator, key);
-            defer allocator.free(esc);
+            const esc = blk: {
+                defer allocator.free(key);
+                break :blk try json_text.jsonEscape(allocator, key);
+            };
+            var dup = false;
+            for (seen_buf[0..seen_len]) |prev| {
+                if (std.mem.eql(u8, prev, esc)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                allocator.free(esc);
+                continue;
+            }
+            seen_buf[seen_len] = esc;
+            seen_len += 1;
+            if (seen_len > 1) try out.append(allocator, ',');
             const v: f64 = if (std.math.isFinite(e.logprob)) (if (e.logprob == 0.0) 0.0 else e.logprob) else -1e9;
             try out.print(allocator, "{s}:{d}", .{ esc, v });
         }
@@ -591,6 +612,13 @@ fn completionTimingsField(allocator: std.mem.Allocator, prompt_tokens: u32, cach
     defer allocator.free(obj);
     if (obj.len == 0) return allocator.alloc(u8, 0);
     return std.fmt.allocPrint(allocator, ",\"timings\":{s}", .{obj});
+}
+
+fn writeCompletionSseChunk(stream: *Conn, chunk: []const u8) std.Io.Writer.Error!void {
+    try stream.writeAllNoFlush("data: ");
+    try stream.writeAllNoFlush(chunk);
+    try stream.writeAllNoFlush("\n\n");
+    try stream.flush();
 }
 
 fn handleStreamingCompletion(
@@ -653,6 +681,8 @@ fn handleStreamingCompletion(
         .mtp = if (stream_mode == .mtp) lm.mtp else null,
         .mtp_depth = lm.mtp_depth,
         .return_progress = return_progress,
+        .session_tag = stream.session_tag,
+        .ablation = stream.ablation,
         .cache_key = cache_key,
         .kv_quant_config = kv_quant_override,
         .top_logprobs = top_logprobs,
@@ -787,10 +817,14 @@ fn handleStreamingCompletion(
         defer allocator.free(chunk);
 
         http.logHttpSseData(chunk);
-        try stream.writeAllNoFlush("data: ");
-        try stream.writeAllNoFlush(chunk);
-        try stream.writeAllNoFlush("\n\n");
-        try stream.flush();
+        writeCompletionSseChunk(stream, chunk) catch |err| switch (err) {
+            error.WriteFailed => {
+                generation_stream.logClientCancel("stream write failed (client disconnected)", req_id);
+                slot_handle.?.cancel();
+                client_gone = true;
+                break;
+            },
+        };
     }
 
     // Final chunk with finish_reason
@@ -1323,4 +1357,163 @@ test "R3A-09: parseCompletionPrompt rejects nested prompt arrays beyond one oute
         };
         try std.testing.expect(got == .invalid);
     }
+}
+
+test "formatLogprobsObject deduplicates top_logprobs keys decoded to U+FFFD and keeps highest logprob" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    // Distinct single-byte UTF-8 lead/continuation tokens (0xE4, 0xE5, 0x80) all decode to U+FFFD.
+    var top_entries = [_]generate_mod.LogprobEntry{
+        .{ .token_id = 0xE4, .logprob = -0.32 },
+        .{ .token_id = 'a', .logprob = -0.50 },
+        .{ .token_id = 0xE5, .logprob = -1.14 },
+        .{ .token_id = 0x80, .logprob = -2.00 },
+        .{ .token_id = 'b', .logprob = -2.50 },
+    };
+    const tlps = [_]generate_mod.TokenLogprob{
+        .{ .token_id = 0xE4, .logprob = -0.32, .top = &top_entries },
+    };
+
+    const obj = try formatLogprobsObject(a, &tok, &tlps, 0);
+    defer a.free(obj);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, obj, .{ .duplicate_field_behavior = .@"error" });
+    defer parsed.deinit();
+
+    const top_arr = parsed.value.object.get("top_logprobs").?.array.items;
+    try testing.expectEqual(@as(usize, 1), top_arr.len);
+    const top_obj = top_arr[0].object;
+    try testing.expectEqual(@as(usize, 3), top_obj.count());
+    try testing.expectApproxEqAbs(@as(f64, -0.32), top_obj.get("\u{FFFD}").?.float, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, -0.50), top_obj.get("a").?.float, 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, -2.50), top_obj.get("b").?.float, 1e-6);
+
+    // Also exercise heap fallback when lp.top.len exceeds MAX_COMPLETION_LOGPROBS (20).
+    var many: [request_fields.MAX_COMPLETION_LOGPROBS + 4]generate_mod.LogprobEntry = undefined;
+    for (&many, 0..) |*slot, idx| {
+        slot.* = .{
+            .token_id = if (idx == 0) 0xE4 else if (idx == many.len - 1) 0xE5 else @intCast('a' + (idx % 20)),
+            .logprob = -0.1 * @as(f64, @floatFromInt(idx + 1)),
+        };
+    }
+    const big_tlps = [_]generate_mod.TokenLogprob{
+        .{ .token_id = 0xE4, .logprob = -0.1, .top = &many },
+    };
+    const big_obj = try formatLogprobsObject(a, &tok, &big_tlps, 0);
+    defer a.free(big_obj);
+    const big_parsed = try std.json.parseFromSlice(std.json.Value, a, big_obj, .{ .duplicate_field_behavior = .@"error" });
+    defer big_parsed.deinit();
+    const big_top = big_parsed.value.object.get("top_logprobs").?.array.items[0].object;
+    try testing.expectApproxEqAbs(@as(f64, -0.1), big_top.get("\u{FFFD}").?.float, 1e-6);
+}
+
+test "handleStreamingCompletion catches WriteFailed mid-stream, cancels slot, and skips terminal chunks" {
+    const a = testing.allocator;
+    const prev_limit = http_conn.send_limit_ms;
+    http_conn.send_limit_ms = 25;
+    defer http_conn.send_limit_ms = prev_limit;
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "m";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        eos: u32,
+        observed_cancel: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 4;
+            // Push enough single-byte tokens so SSE chunks saturate the small socket buffer mid-stream.
+            for (0..400) |_| {
+                if (slot.cancelled.load(.acquire)) {
+                    self.observed_cancel.store(true, .release);
+                    break;
+                }
+                slot.pushToken('z');
+                slot.completion_tokens += 1;
+            }
+            // Wait briefly for the consumer to hit SendTimedOut and cancel the slot.
+            const t0 = io_util.nowMsMonotonic(self.sch.io);
+            while (!slot.cancelled.load(.acquire) and io_util.nowMsMonotonic(self.sch.io) - t0 < 1000) {
+                self.sch.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+            if (slot.cancelled.load(.acquire)) self.observed_cancel.store(true, .release);
+            slot.pushToken(self.eos);
+            slot.markFinished("stop");
+        }
+    };
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    defer _ = std.c.close(sv[1]);
+    const small: c_int = 2048;
+    _ = std.c.setsockopt(sv[0], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+    _ = std.c.setsockopt(sv[1], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&small), @sizeOf(c_int));
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+
+    var driver = Driver{ .sch = &sch, .eos = eos_id };
+    const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    const prompt = [_]u32{ 'h', 'i', '!', '?' };
+    const eos = [_]u32{eos_id};
+    // Must return cleanly without propagating WriteFailed to sendGenerationError.
+    handleStreamingCompletion(a, &conn, &lm, &tok, &prompt, 512, .{}, &eos, true, &.{}, "m", true, false, false, false, false, 0, null, false, 77, null) catch |e| {
+        _ = std.c.close(sv[0]);
+        th.join();
+        return e;
+    };
+    _ = std.c.close(sv[0]);
+    th.join();
+
+    try testing.expectEqual(@as(?anyerror, error.SendTimedOut), conn.write_state.err);
+    try testing.expect(driver.observed_cancel.load(.acquire));
+
+    // Drain everything the peer received before timeout: must contain SSE headers, never 500 or [DONE].
+    var wire_buf = std.ArrayList(u8).empty;
+    defer wire_buf.deinit(a);
+    var tmp: [2048]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &tmp, tmp.len);
+        if (n <= 0) break;
+        try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+    }
+    try testing.expect(std.mem.startsWith(u8, wire_buf.items, "HTTP/1.1 200 OK\r\n"));
+    try testing.expect(std.mem.indexOf(u8, wire_buf.items, "Internal server error") == null);
+    try testing.expect(std.mem.indexOf(u8, wire_buf.items, "data: [DONE]") == null);
 }

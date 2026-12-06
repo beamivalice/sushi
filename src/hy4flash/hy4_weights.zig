@@ -11,7 +11,12 @@ const trunk_stq = @import("../trunk_stq.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_stq = @import("hy4_stq.zig");
+const status_mod = @import("../status.zig");
 const exl3 = @import("sushi_exl3");
+
+comptime {
+    std.debug.assert(hy4_config.engram_cache_ways == engram_mod.RowCache.WAYS);
+}
 
 const Arr = mlx.mlx_array;
 const max_layers = hy4_config.max_layers;
@@ -69,6 +74,8 @@ pub const EngramCtx = struct {
     token_map: *[]u32,
     engram_store: *[]EngramW,
     engram_pool: *?*engram_mod.ReadPool,
+    /// Optional per-table RowCache row cap override; null derives from physical RAM via `hy4_config.engramCacheRowsCap`.
+    engram_cache_rows: ?u64 = null,
 };
 
 pub fn get(w: *const model_weights.Weights, comptime fmt: []const u8, args: anytype) !Arr {
@@ -312,6 +319,11 @@ pub fn initEngram(ctx: EngramCtx, w: *const model_weights.Weights, dir: ?[]const
             store.disk = try engram_mod.Table.openBf16(ctx.gpa, from, table_name, e.rows[i], e.head_dim);
             if (ctx.engram_pool.* == null) ctx.engram_pool.* = engram_mod.ReadPool.create(ctx.gpa) catch null;
             store.disk.?.pool = ctx.engram_pool.*;
+            const cap_rows = ctx.engram_cache_rows orelse hy4_config.engramCacheRowsCap(status_mod.getTotalMemBytes());
+            const cache_rows = @min(cap_rows, e.rows[i]);
+            if (engram_mod.RowCache.bytesFor(cache_rows, store.disk.?.w_row, store.disk.?.sdim) > 0) {
+                store.disk.?.cache = engram_mod.RowCache.create(ctx.gpa, cache_rows, store.disk.?.w_row, store.disk.?.sdim) catch null;
+            }
         }
         store.tensors = .{
             .head_norms = store.norms[0..cols],
@@ -338,7 +350,11 @@ pub fn freeEngram(
     engram_pool.* = null;
     if (token_map.*.len > 0) gpa.free(token_map.*);
     token_map.* = &.{};
-    for (engram_store.*) |*e| if (e.disk) |*d| d.close();
+    for (engram_store.*) |*e| if (e.disk) |*d| {
+        if (d.cache) |c| c.destroy();
+        d.cache = null;
+        d.close();
+    };
     gpa.free(engram_store.*);
     engram_store.* = &.{};
 }

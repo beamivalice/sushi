@@ -1792,9 +1792,6 @@ fn functionOpenerHoldsForTools(buf: []const u8) bool {
 pub const ToolHoldScan = struct {
     /// Which `<tool_call` opens a call: in `.call_token` only the model's token, behind its lead.
     reading: Reading,
-    /// Optional OpenAI-shape tools JSON so leading bare-args JSON matching a declared tool property
-    /// stays buffered in streaming identically to batch `inferBareJsonToolCalls`.
-    tools_json: ?[]const u8 = null,
     checked: usize = 0,
     held: bool = false,
     pending: bool = false,
@@ -1818,16 +1815,6 @@ pub const ToolHoldScan = struct {
         break :blk longest - 1;
     };
 
-    fn isLeadingContentForBrace(buf: []const u8, thought_end: usize, brace: usize) bool {
-        if (brace < thought_end) return false;
-        var trimmed = std.mem.trimStart(u8, buf[thought_end..brace], "\n \t\r");
-        if (std.mem.startsWith(u8, trimmed, "```")) {
-            const nl = std.mem.indexOfScalar(u8, trimmed, '\n') orelse return false;
-            trimmed = std.mem.trimStart(u8, trimmed[nl + 1 ..], "\n \t\r");
-        }
-        return trimmed.len == 0;
-    }
-
     fn nextThoughtCloseEnd(reading: Reading, buf: []const u8, from: usize) ?usize {
         if (from >= buf.len) return null;
         var best: ?usize = null;
@@ -1849,11 +1836,7 @@ pub const ToolHoldScan = struct {
             self.brace = std.mem.indexOfScalarPos(u8, buf, self.brace_scan, '{');
             self.brace_scan = buf.len;
         }
-        const leading_tools = if (self.tools_json) |tj|
-            (if (self.brace) |b| (if (isLeadingContentForBrace(buf, self.thought_end, b)) tj else null) else null)
-        else
-            null;
-        switch (self.bare_json.advanceWithTools(buf, self.brace, leading_tools)) {
+        switch (self.bare_json.advance(buf, self.brace)) {
             .call => return true,
             .wait => self.pending = true,
             .none => {},
@@ -1937,7 +1920,7 @@ pub const ToolHoldScan = struct {
     }
 
     pub fn reset(self: *ToolHoldScan) void {
-        self.* = .{ .reading = self.reading, .tools_json = self.tools_json };
+        self.* = .{ .reading = self.reading };
     }
 };
 
@@ -2500,31 +2483,74 @@ pub fn unstreamedBudgetedReasoning(
 /// across arrivals at every offset; `delivered` models text the stream already shipped (the thought scan
 /// then covers only the undelivered rest, as the stream resets it).
 pub fn expectIncrementalGatesAgree(raw: []const u8, seed: usize) !void {
+    return expectIncrementalGatesAgreeWith(raw, seed, std.math.maxInt(usize));
+}
+
+pub fn expectIncrementalGatesAgreeWith(raw: []const u8, seed: usize, max_oracle_checks: usize) !void {
     const max_steps = 300;
+    const delivered_cases = [_]usize{ 0, raw.len / 3 };
+    const opens_cases = [_]bool{ false, true };
     for ([_]Reading{ .text, .call_token, .dsml }) |reading| {
-        for ([_]usize{ 0, raw.len / 3 }) |delivered| {
-            for ([_]bool{ false, true }) |opens_think| {
-                var hold: ToolHoldScan = .{ .reading = reading };
-                var thought: ThoughtScan = .{ .think = .{ .reading = reading } };
-                var rng = std.Random.DefaultPrng.init(seed);
-                var n: usize = 0;
-                while (n < raw.len) {
-                    n = @min(raw.len, n + @max(1 + rng.random().uintLessThan(usize, 9), raw.len / max_steps));
-                    const buf = raw[0..n];
-                    const want_hold = streamShouldBufferForTools(reading, buf);
-                    const got_hold = streamShouldBufferForToolsScan(buf, &hold);
-                    if (want_hold != got_hold) {
-                        std.debug.print("tool gate [{s}] at {d} of \"{s}\": {} != {}\n", .{ @tagName(reading), n, raw[0..@min(raw.len, 300)], got_hold, want_hold });
-                        return error.IncrementalGateDiverged;
-                    }
-                    if (want_hold or n < delivered) continue;
-                    const undelivered = buf[delivered..];
-                    const want = heldThoughtSoFar(reading, undelivered, opens_think, false);
-                    const got = heldThoughtSoFarScan(undelivered, opens_think, false, &hold, &thought);
-                    const same = if (want) |w| got != null and std.mem.eql(u8, w, got.?) else got == null;
-                    if (!same) {
-                        std.debug.print("held thought [{s}] at {d} (delivered {d}, opens {}) of \"{s}\": {?s} != {?s}\n", .{ @tagName(reading), n, delivered, opens_think, raw[0..@min(raw.len, 300)], got, want });
-                        return error.IncrementalGateDiverged;
+        var hold: ToolHoldScan = .{ .reading = reading };
+        var thoughts: [delivered_cases.len][opens_cases.len]ThoughtScan = undefined;
+        var prev_thought_nonnull: [delivered_cases.len][opens_cases.len]bool = .{ .{ false, false }, .{ false, false } };
+        for (&thoughts) |*row| for (row) |*th| {
+            th.* = .{ .think = .{ .reading = reading } };
+        };
+        var prev_hold = false;
+        var rng = std.Random.DefaultPrng.init(seed);
+        const step_floor = raw.len / max_steps;
+        const oracle_stride: usize = if (max_oracle_checks == std.math.maxInt(usize) or max_oracle_checks == 0)
+            0
+        else
+            @max(1, raw.len / max_oracle_checks);
+        var next_oracle_n: usize = oracle_stride;
+        var n: usize = 0;
+        while (n < raw.len) {
+            n = @min(raw.len, n + @max(1 + rng.random().uintLessThan(usize, 9), step_floor));
+            const buf = raw[0..n];
+            const got_hold = streamShouldBufferForToolsScan(buf, &hold);
+            const at_checkpoint = oracle_stride == 0 or n >= next_oracle_n or n == raw.len;
+            if (at_checkpoint and oracle_stride > 0) {
+                while (next_oracle_n <= n) next_oracle_n +|= oracle_stride;
+            }
+            const hold_changed = got_hold != prev_hold;
+            prev_hold = got_hold;
+
+            var want_hold: ?bool = null;
+            if (at_checkpoint or hold_changed) {
+                const wh = streamShouldBufferForTools(reading, buf);
+                if (wh != got_hold) {
+                    std.debug.print("tool gate [{s}] at {d} of \"{s}\": {} != {}\n", .{ @tagName(reading), n, raw[0..@min(raw.len, 300)], got_hold, wh });
+                    return error.IncrementalGateDiverged;
+                }
+                want_hold = wh;
+            }
+            if (got_hold) continue;
+
+            for (delivered_cases, 0..) |delivered, di| {
+                if (n < delivered) continue;
+                const undelivered = buf[delivered..];
+                for (opens_cases, 0..) |opens_think, oi| {
+                    const got = heldThoughtSoFarScan(undelivered, opens_think, false, &hold, &thoughts[di][oi]);
+                    const nonnull = got != null;
+                    const thought_changed = nonnull != prev_thought_nonnull[di][oi];
+                    prev_thought_nonnull[di][oi] = nonnull;
+                    if (at_checkpoint or hold_changed or thought_changed) {
+                        if (want_hold == null) {
+                            const wh = streamShouldBufferForTools(reading, buf);
+                            if (wh != got_hold) {
+                                std.debug.print("tool gate [{s}] at {d} of \"{s}\": {} != {}\n", .{ @tagName(reading), n, raw[0..@min(raw.len, 300)], got_hold, wh });
+                                return error.IncrementalGateDiverged;
+                            }
+                            want_hold = wh;
+                        }
+                        const want = heldThoughtSoFar(reading, undelivered, opens_think, false);
+                        const same = if (want) |w| got != null and std.mem.eql(u8, w, got.?) else got == null;
+                        if (!same) {
+                            std.debug.print("held thought [{s}] at {d} (delivered {d}, opens {}) of \"{s}\": {?s} != {?s}\n", .{ @tagName(reading), n, delivered, opens_think, raw[0..@min(raw.len, 300)], got, want });
+                            return error.IncrementalGateDiverged;
+                        }
                     }
                 }
             }

@@ -4,14 +4,94 @@ sushi began as a fork of [mlx-serve](https://github.com/ddalcu/mlx-serve) and wa
 mlx-serve commit `ef5e667` (two commits after mlx-serve v26.9.4). This file covers sushi's own changes since then;
 earlier history is mlx-serve's, in that project's changelog.
 
-## Unreleased
+## v1.9.3-dev1 — Faster Looped Reasoning, Adaptive Early Exit, 16 GB Qwen4 & Stability Hardening (2026-12-06)
 
-- STQ conversion supports per-tensor recipes and sharded Hessians. Encoder resume checks include per-layer calibration inputs on Hy4 and Step-5.
+### Looped Reasoning & Performance
+- **Zero-copy loop pass transitions:** Zero-copy `PassFixed` loop transitions, direct-destination `loop_ops`, and zero-alloc `Selection` across pass boundaries (#511).
+- **Token-level adaptive early exit:** First-class CLI (`--loop-exit-cos`), per-model setting (`loop_exit_cos`, `0.95..1.0`), and Web UI (`95.0–100.0%`, recommending `98.0%`) convergence gating for DeepSeek-V4.1 looped decoding with synchronized skipped-pass KV rings (#509, #522).
+- **Loop KV ring windowing & wide batched `LoopCD-Hidden`:** Opt-in `SUSHI_LOOP_RING_WINDOW` capping extra loop passes (`q >= 1`) and safe `> 32`-row batched `LoopCD-Hidden` masking (#510).
+- **Fused loop & EXL3 STQ kernels:** 2-stage full-GPU `delta_rms_match`, zero-copy mid broadcast, NAX prefill, 1-dispatch counted split-K `loraDown`, multi-TG `loraUpAddRmsNorm`, grouped direct-BF16 counted launches (`groups >= 1`), stacked `shared_gu` STQ bank, fused `wq_b` LoRA tail-RoPE, fused shared-expand down-reduce, and shared-expert LoRA folded into fused `rate_groups` decode (#484, #490, #491, #493, #494, #499).
+- **Manifest-driven `delta_rms_match` on DeepSeek-V4.1:** Parses optional `delta_rms_match` from `loop.json` with backward-compatible pipeline and prefix-cache salting (#524).
+- **DeepSeek-V4.1 8-world voxel benchmark write-up:** Published stock vs. looped (`T = 3, ω = 0.15`) renders, per-world breakdown, and wall-time extrapolation chart ([blog/dsv41-8-world-voxel.md](https://github.com/beamivalice/sushi/blob/main/blog/dsv41-8-world-voxel.md)) (#512, #513, #515, #516).
 
-- Sushi loads Qwen4 MoE checkpoints with optional PLE, indexed attention, and tokenizer files under `tokenizer-compat/`. The Qwen encoder preserves original BF16 n-gram shards.
+### Features & Performance
+- **16 GB Mac tier & streaming guide:** Recommends `Qwen4-35B-A3B-Sushi-STQ-2.25bpw` (streamed) on 16 GB Macs with a dedicated 16 GB streaming guide (#531).
+- **Streamlined tool-call auto-correct:** Removed weak-model heuristics for faster, leaner tool-schema normalization (#530).
+- **Qwen4 / QSA / stock kernel speedups:** `BN=64` padded `qsa_score` NAX slab and `float4` `qsa_select` walks (#514), plus 4-row dense router GEMV, 4-way unrolled QSA tiled gather, and dilated `depthwise_conv_1d` (#529).
+- **Adaptive TP1/TP2/TP4 serving, TB5 RDMA cache transfer & smaller metallib:** Adaptive tensor-parallel serving, Thunderbolt 5 RDMA cache transfer, and directional ablation (#500 — thanks @STRML / Samuel Reed), plus `-8.72 MB` `sushi.metallib` reduction by folding adaptive TP `_columns`/`_resident` kernels into base function constants (#503).
+- **`sushibar` looped-reasoning indicator:** Displays the active looped-reasoning mode badge beneath the model name (#501).
+- **Clean public model discovery:** Hides `tiny-models` and legacy `test-fixtures` from `sushi list`, model discovery, and the Web UI by default (`--include-fixtures` opt-in for development) (#528, #531).
 
-- Qwen looped reasoning uses a compatible decode path even when batched GDN is available.
-- The API and Web UI offer looped reasoning only for models using Sushi Cooler.
+### Reliability & Bug Fixes
+- **Pre-release stability & audit hardening (#485–#489, #496–#498, #504, #506, #507, #525–#527, #532–#534):** Fixed looped Qwen4 prefix-cache GDN overwrite, `cache_rdma` `quiesce`/`handlePull` UAF, Metal `waitForFence` ordering and RDMA pass/pool sync deadlocks, `Conn.close()` 5-minute connection-slot exhaustion DoS, WebSocket `/v1/responses` stalled-turn thread leak, streaming broken-image `view_image` request storm, split-K LoRA late Metal PSO compiles, `Tokenizer.encodeRequest` NFC normalization and linear scan cursor, `ssmFreeSpecCapture` extra-pass GDN leak, `mimo2` pick-tolerance prefix salting, corrupt loop manifest handling, widthExact/TP early-exit gating, KV restore/truncate bounds, pre-load loop/drafter billing and Cooler pool-trim accounting, EXL3 dispatch predicate alignment, STQ encoder/CLI/launcher validation, and Web UI / settings edge cases.
+
+---
+
+## v1.9.2 — Looped Qwen4-35B-A3B, 2× Faster DSv4.1 Loops & Cooler Reliability (2026-12-05)
+
+### Headline: Looped Reasoning on `Qwen4-35B-A3B`
+
+Sushi `v1.9.2` adds Cooler-native **Open-Channel `v4` (`delta_rms_match`) looped reasoning** for **`Qwen4-35B-A3B`** (`qwen4_moe`, layers `12..27` recurrent core, `*_tanh` safetensors keys, `sushi_compat` prefix-cache salting, bit-exact MLX parity, and `0` late Metal pipelines; #476 — thanks @sliderforthewin / Jason Titus for training and open-sourcing [`Looped-Qwen4-35B-A3B`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B)), alongside **one-click Web UI `/loop` adapter detection, download, and version-controlled updates** across `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, and `DeepSeek-V4.1-Flash` (#479).
+
+![Qwen4-35B-A3B Looped Reasoning on LiveCodeBench v6 (128k)](https://raw.githubusercontent.com/beamivalice/sushi/main/blog/assets/qwen4-35b-loop-lcb10.png)
+
+On a 10-problem LiveCodeBench v6 slice (`n = 10`: `5 Medium`, `5 Hard`, **`128k` token cap**, `Qwen4-35B-A3B-Sushi-STQ-4bpw`, M5 Ultra, `KV8 + MTP`, `1.05M` generated tokens, `0` cap hits, `0` late pipelines):
+
+| Arm | Effective Layers | Passed (`128k`, `n=10`) | Med / Hard | Total Tokens | vs Stock Tok | Wall Time | Eff. tok/s |
+| --- | :---: | :---: | :---: | ---: | :---: | ---: | ---: |
+| **`stock`** (`--no-loop`) | 40 | **6/10** | 4/5 · 2/5 | 180,919 | — | 17.6m | 171.4 |
+| **`loop_t2`** (`T = 2`) | 56 | **10/10** | 5/5 · 5/5 | 175,265 | **-3.1%** | 22.5m | 129.7 |
+| **`loop_t2_cd`** (`T = 2`, `ω = 0.15`) | 56 | **9/10** | 5/5 · 4/5 | 160,577 | **-11.2%** | 20.6m | 130.0 |
+| **`loop_t3`** (`T = 3`) | 72 | **9/10** | 5/5 · 4/5 | 193,784 | +7.1% | 31.8m | 101.5 |
+| **`loop_t3_cd`** (`T = 3`, `ω = 0.15`) | 72 | **10/10** | 5/5 · 5/5 | **156,553** | **-13.5%** | 25.3m | 103.1 |
+| **`loop_t3_cd03`** (`T = 3`, `ω = 0.30`) | 72 | **8/10** | 4/5 · 4/5 | 178,739 | -1.2% | 28.2m | 105.5 |
+
+- **Everyday Macs (`M1 Max 32 GB`, `STQ-4bpw`, `4k–16k`, MTP on):** `Loop T = 2` holds **`54.4 / 46.7 / 51.1 tok/s`** code decode (**`76–88%` of stock**) and **`35.3 / 36.6 / 32.3 tok/s`** prose decode at a steady `1296 MHz`.
+- **Quantization × depth (`M5 Max 40c`, `STQ-2.25bpw`, Hard `3770` @ `128k`):** Only **`T = 2`** (`99.1k` tok, `81.2 tok/s`) and **`T = 2, ω = 0.15`** (`105.9k` tok, `84.4 tok/s`) converged and passed strictly, while `stock`, `T = 3`, and `T = 3, ω = 0.15` hit the `128k` cap — making **`--loop --loop-depth 2`** the best general default across `2.25bpw` / `3bpw` / `4bpw`, and **`--loop --loop-depth 3 --loopcd-omega 0.15 --loopcd-ref first`** the lowest-token option on `4bpw`.
+- **Full write-up & charts:** [blog/qwen4-35b-loop.md](https://github.com/beamivalice/sushi/blob/main/blog/qwen4-35b-loop.md).
+
+![Qwen4-35B-A3B Everyday Macs & 2.25bpw Convergence](https://raw.githubusercontent.com/beamivalice/sushi/main/blog/assets/qwen4-35b-loop-apple-silicon.png)
+
+### Enhancements & Performance
+- **Halved DeepSeek-V4.1 loop LoRA overhead (`-50%`, `240 µs → 120 µs / adapted layer`):** Added fused Cooler Metal loop kernels (`loraUpPairSwiglu`, `loraUpAddRmsNorm`, `loraAddRowMajor`, `loraAddExpand`, fused `v4` `delta_rms_match`), bit-exact BF16-in → FP32-out STQ launches (killing `.trainer` FP32-input cascades and restoring counted + stacked `in_shared`), and safe final-pass `settleLast` skip (#475, #477, #478). On `DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw` (M5 Ultra, `0` late pipelines, bit-exact `.trainer` parity):
+  - **`T = 2`:** `45.2 → 49.0 tok/s` (`20.41 ms/tok`, `-18.5%` GPU energy)
+  - **`T = 3`:** `33.7 → 38.2 tok/s` (`26.18 ms/tok`, `+13.4%`, `-16%` CPU instructions)
+- **Web UI one-click `/loop` adapter manager:** Automatic `<model-dir>/loop/` folder detection, official catalog support (`Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `DeepSeek-V4.1-Flash`), content-addressed `.sushi-loop-meta.json` version checking (respecting `pack_update_check`), and atomic Download / Update buttons with rollback safety (#479).
+- **Adaptive QSA split-K `nsplit` by GPU core count:** Scales QSA split-K `nsplit` on `>= 32`-core Apple Silicon GPUs (targeting `128` threadgroups when `mtp == null`) to lift long-context Qwen4 attention utilization (#468, closes #417 — thanks @ostegmann).
+- **Disable pack YaRN back to native RoPE (`yarn_factor = 1`):** Accepts `--yarn-factor 1` / `"off"` / `"native"` (and Web UI / `model-settings.json` equivalent) to bypass pack YaRN overrides back to native RoPE (#471, fixes #470 — thanks @johnnyasantoss).
+
+### Bug Fixes
+- **Fixed Sushi Cooler memory solver vs. ledger admission mismatch:** Trims Cooler free-pool memory at `static_bill.open` (~1.9 GiB), releases transient stacked STQ trunk projections (~1.0 GiB), streams `rerankCoarseBill`, and aligns `bills_ledger` `pinned_context` / `max_given` accounting while preserving all multi-slot concurrency invariants (#473, fixes #469 — thanks @johnnyasantoss).
+- **Fixed `sushibar` 30–50% idle CPU loop:** Replaced the `NSTextField` status-bar readout with a custom `NSView` so macOS no longer spins `NSStatusItem` layout/redraw ticks (#480).
+- **Fixed DeepSeek-V4.1 trailing coda LoRA miss** during looped decode (#477).
+
+---
+
+## v1.9.1 — Qwen4-35B-A3B, DeepSeek-V4.1 Streamed Fix & Qwen4 Kernel Optimizations (2026-12-04)
+
+### Bug Fixes
+- Fixed streamed DeepSeek-V4.1 (STQ 2.7bpw) decode regression vs `1.8.1` by replacing mid-forward `mlx_array_eval` drains with Cooler `waitWritten` async readbacks, keeping solo copy rounds in the narrow verify arena, keeping single-request streamed DSv4.1 at one row (`--max-concurrent 1`), and adding working-set headroom to `streamedRowsCap` (#450, #457 — thanks @PominoBell).
+- Fixed `--memory-budget-gb` filling routed experts before reserving `--max-concurrent` slots (#418, #421 — thanks @nikolay-bratanov).
+- Fixed `sushibar` covering the clock on macOS 27 multi-display setups by falling back to `NSStatusItem` (#419, #426 — thanks @nikolay-bratanov).
+- Fixed Sushi Cooler refusing explicit `--ctx-size` above `serve_defaults.context` up to the model's window, e.g. `1048576` on DeepSeek-V4.1 (#420, #427 — thanks @nikolay-bratanov).
+- Fixed streamed Qwen3.8 looped reasoning (`--loop-depth >= 2`) crashing during warmup by guarding batched GDN decode (#424, #425 — thanks @theblackport and @seanryanjohnston).
+- Fixed `GenerationOutOfMemory` on long-context Sushi Cooler sessions by trimming Cooler `pool.free` across restore/reserve/write-through, borrowing QSA history zero-copy, and eagerly freeing slot GPU state (#428, #437 — thanks @balr0g).
+- Fixed `sushi convert stq` failing on tensors `> 2 GiB` on macOS by chunking `source.preadAll` at 1 GiB (#433, #434 — thanks @Cianidos).
+- Fixed Qwen4 BF16 checkpoints (`qwen4_moe` / `Qwen4-35B-A3B` and `qwen4_exp`) forcing SSD streaming and counting the 38.1 GiB PLE table in `bytes_on_disk`: BF16 now loads resident by default with PLE left on SSD, keeping vision, 32 Cooler rows, and MTP active (#452).
+- Hardened the STQ encoder (`hy4`/`step5` revision hashing, pre-flight input parity, Engram bounds, header validation, `errdefer` leaks, crash-durable publish, and capture loads opting out of Cooler) (#446, #451).
+- Gated Web UI / API loop availability on Sushi Cooler eligibility, clarified STQ-only `loop/` packs in docs, and fixed Qwen4 `tokenizer-compat/chat_template.jinja` fallback (#429, #432, #439).
+
+### Enhancements & Performance
+- Added day-1 `Qwen4-35B-A3B` (`qwen4_moe`) runtime & catalog support (`sushi pull qwen4-35b-a3b:3bpw` for 24 GB Macs and `qwen4-35b-a3b:4bpw` for 32 GB Macs), `128|256` QSA Metal kernels, GQA `8..16` NAX gather kernels, direct BF16 n-gram safetensors shards, and switched `qwen3.8-flash-next` catalog defaults to STQ while dropping legacy affine-EXL3 Qwen3.8 and MiMo from recommendations (#438, #441, #444, #448, #462).
+- Major Qwen4 & Qwen4-MoE kernel optimizations across NAX (M5) and non-NAX (M1–M4):
+  - Pure-SIMD `gdn_pipelined` & guarded `verifySharedHardware()`, fused Indexer Q (`HD=128|256`), fused batched KV quant append, and dynamic `blocks_shape[2]` in `qsa_nax` (`+74%` NAX `budget=4096` prefill) (#430, #436).
+  - `4q × gqa` tiled block-union exact QSA prefill gather (`+6.0–14.9%` non-NAX prefill) and fused off-NAX `sushi_qsa_score_simd` block scorer (`-35.9%` indexer ms @ 32k, `-192 MiB/slot @ 128k`) (#447, #453).
+  - Resident BF16 fused MoE decode/verify kernels (`rows=1..16`, `1.20–1.29×` on `qwen4_moe`) and streamed `rows=1` `down+reduce` (`1.26–1.51×`) (#455).
+  - BF16 & 4D STQ 3-bit/gs64 coarse MTP draft rerank + exact top-32 rescore and calibrated STQ MTP cost priors (`+11.6%` NAX `code 4k`, `+11.9%` `prose 16k`, `+5.0%` off-NAX, 100% exact acceptance) (#456).
+  - Pure-SIMD `shared_trellis` Part-B (`exl3_fz_simd`), BF16 `.stored` `countedFits`, register-lean `ROWS_SMAT`, and `hwJoinedRowsMax 8 -> 16` off-NAX (`+7.1–8.4%` decode, `+11.8%` batched `N=16` off-NAX) (#459).
+- Standardized expert cache bias presets (`off|low|medium|high|max`) across CLI, engine, and Web UI, including BF16 `qwen4_moe` (#449, #460).
+- Added mixed-precision `--k-rule`/`--recipe` and 3D/sharded `--hessians` to `sushi convert stq`, plus vectorized STQ encoder Metal search/PAIR1 kernels (#422 — thanks @STRML; #431).
+- Included build-time `git describe --tags --always --dirty` in `sushi --version` and updated bug/performance issue templates (#461).
 
 ## v1.9.0 — Cooler-Native Looped Reasoning, 32-Row NAX Decode, STQ Tensor Quantizer & 5x Faster Test Suite (2026-12-03)
 

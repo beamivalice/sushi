@@ -7,12 +7,154 @@ const flag_value = @import("flag_value.zig");
 pub const max_depth: u32 = 8;
 /// Maximum LoopCD-Hidden extrapolation weight (`--loopcd-omega`).
 pub const max_cd_omega: f32 = 4.0;
+/// Minimum token-level adaptive early-exit cosine similarity threshold (`--loop-exit-cos`).
+pub const min_exit_cos: f64 = 0.95;
+/// Maximum token-level adaptive early-exit cosine similarity threshold (`--loop-exit-cos`; `1` = off).
+pub const max_exit_cos: f64 = 1.0;
+/// Maximum decimal places accepted for `--loop-exit-cos` / `loop_exit_cos` (step `0.001`).
+pub const exit_cos_max_decimals: u8 = 3;
+/// Default token-level adaptive early-exit cosine threshold (`1.0` = off, never skips pass 3).
+pub const default_exit_cos: f32 = 1.0;
 /// Subdirectory inside a model pack that holds a baked looped-decoder adapter.
 pub const baked_subdir = "loop";
+/// Staging subdirectory used while downloading and verifying a loop adapter before atomic rename to `loop`.
+pub const staged_subdir = ".loop-download-tmp";
+/// Temporary backup subdirectory used during rollback-safe atomic update swaps (`loop` -> `.loop-prev` -> deleted).
+pub const prev_subdir = ".loop-prev";
+/// Local version metadata sidecar written inside `<model_dir>/loop/` when Sushi installs or updates an adapter.
+pub const meta_filename = ".sushi-loop-meta.json";
 /// Recognized manifest filenames inside a loop adapter directory (checked in order).
 pub const baked_manifests = [_][]const u8{ "loop.json", "loop_adapter_mlx.json" };
 /// Startup warning printed in yellow whenever looped reasoning is requested via CLI or settings.
 pub const experimental_warning = "warning: looped reasoning is an experimental feature";
+
+/// Download lifecycle state surfaced on `/v1/settings`, `/v1/models`, and `/props` `loop` metadata.
+pub const DownloadState = enum { idle, downloading, verifying, failed };
+
+/// Fixed-capacity inline text buffer so `LoopProps` stays a trivially copyable value type with zero heap ownership.
+pub fn SmallText(comptime cap: usize) type {
+    return struct {
+        buf: [cap]u8 = @splat(0),
+        len: u16 = 0,
+
+        pub fn from(text: []const u8) @This() {
+            var out: @This() = .{};
+            out.set(text);
+            return out;
+        }
+
+        pub fn set(self: *@This(), text: []const u8) void {
+            const n = @min(cap, text.len);
+            @memcpy(self.buf[0..n], text[0..n]);
+            self.len = @intCast(n);
+        }
+
+        pub fn clear(self: *@This()) void {
+            self.len = 0;
+        }
+
+        pub fn slice(self: *const @This()) ?[]const u8 {
+            return if (self.len > 0) self.buf[0..self.len] else null;
+        }
+    };
+}
+
+/// On-disk adapter bundle format for integrity verification prior to atomic installation.
+pub const AdapterFormat = enum {
+    /// Single manifest (`loop_adapter_mlx.json`) + single weights payload (`loop_adapter_mlx.safetensors`).
+    single_bundle,
+    /// Split manifest (`loop.json`) + `entry.safetensors` + `core/` and `coda/` adapter subdirs.
+    split_bundle,
+};
+
+/// One file mapping inside an official loop adapter repository.
+pub const CatalogFile = struct {
+    /// Relative path inside the Hugging Face repository (under `resolve/main/`).
+    remote_path: []const u8,
+    /// Relative path inside `<model_dir>/loop/`.
+    local_path: []const u8,
+    /// When true, HTTP 404 during download and absence in `staged_dir` are silently skipped.
+    optional: bool = false,
+};
+
+/// Computes the deterministic 64-hex content fingerprint for a split-bundle loop adapter
+/// from its canonical weight hashes (`entry_sha256`, `core.adapter_sha256`, `coda.adapter_sha256`).
+pub fn splitBundleFingerprint(entry_sha: []const u8, core_sha: []const u8, coda_sha: []const u8) [64]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("split-loop-v1\n");
+    updateLowerHex(&h, entry_sha);
+    h.update("\n");
+    updateLowerHex(&h, core_sha);
+    h.update("\n");
+    updateLowerHex(&h, coda_sha);
+    h.update("\n");
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn updateLowerHex(h: *std.crypto.hash.sha2.Sha256, s: []const u8) void {
+    var buf: [64]u8 = undefined;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = @min(buf.len, s.len - i);
+        for (0..n) |j| buf[j] = std.ascii.toLower(s[i + j]);
+        h.update(buf[0..n]);
+        i += n;
+    }
+}
+
+/// Official loop adapter catalog entry keyed by architecture + exact model geometry so an
+/// incompatible model (e.g. different layer count or hidden size) never receives the wrong adapter.
+pub const CatalogEntry = struct {
+    model_types: []const []const u8,
+    num_hidden_layers: u32,
+    hidden_size: u32,
+    repo: []const u8,
+    approx_bytes: u64,
+    format: AdapterFormat,
+    /// Expected `"format"` field inside the bundle's manifest JSON.
+    manifest_format: []const u8,
+    /// Remote path of the lightweight `< 2 KB` manifest JSON inside `repo` for upstream version checks.
+    manifest_remote_path: []const u8,
+    /// Built-in Tier 1 known latest version label (used offline or before a live HF check completes).
+    version: []const u8,
+    /// Built-in Tier 1 canonical 64-hex content fingerprint of the known latest adapter.
+    fingerprint: [64]u8,
+    files: []const CatalogFile,
+
+    pub fn matchesModelType(self: *const CatalogEntry, model_type: []const u8) bool {
+        for (self.model_types) |mt| {
+            if (std.mem.eql(u8, mt, model_type)) return true;
+        }
+        return false;
+    }
+};
+
+/// Static, auditable catalog of official loop adapters declared in `src/arch/registry.zig`.
+pub const official_catalog: []const CatalogEntry = @import("arch/registry.zig").loop_catalog;
+
+/// Returns the matching official loop adapter catalog entry for `(model_type, num_hidden_layers, hidden_size)`,
+/// or null if the architecture or geometry does not match any official adapter.
+pub fn catalogEntryFor(model_type: []const u8, num_hidden_layers: u32, hidden_size: u32) ?*const CatalogEntry {
+    for (official_catalog) |*entry| {
+        if (entry.matchesModelType(model_type) and
+            entry.num_hidden_layers == num_hidden_layers and
+            entry.hidden_size == hidden_size)
+        {
+            return entry;
+        }
+    }
+    return null;
+}
+
+/// Returns the index into `official_catalog` for `entry`, or null if `entry` is not in `official_catalog`.
+pub fn catalogIndexOf(entry: *const CatalogEntry) ?usize {
+    for (official_catalog, 0..) |*e, i| {
+        if (e == entry or std.mem.eql(u8, e.repo, entry.repo)) return i;
+    }
+    return null;
+}
 
 /// LoopCD-Hidden reference pass (`--loopcd-ref first|prev`).
 pub const CdRef = enum { first, prev };
@@ -27,6 +169,8 @@ pub const LoopSpec = struct {
     cd_omega_given: bool = false,
     cd_ref: CdRef = .prev,
     cd_ref_given: bool = false,
+    exit_cos: f32 = default_exit_cos,
+    exit_cos_given: bool = false,
     loop_flag_given: bool = false,
     no_loop: bool = false,
 
@@ -41,7 +185,7 @@ pub const LoopSpec = struct {
 
     /// True iff any `--loop*`, `--no-loop`, or `--loopcd-*` flag was supplied on the command line.
     pub fn anyFlagGiven(self: LoopSpec) bool {
-        return self.enabled or self.dir != null or self.loop_flag_given or self.depth != null or self.cd_omega != 0 or self.cd_omega_given or self.cd_ref_given or self.no_loop;
+        return self.enabled or self.dir != null or self.loop_flag_given or self.depth != null or self.cd_omega != 0 or self.cd_omega_given or self.cd_ref_given or self.exit_cos != default_exit_cos or self.exit_cos_given or self.no_loop;
     }
 
     /// First loop flag name set on `self`, for arch-refusal diagnostics; null when no loop flag was given.
@@ -51,6 +195,7 @@ pub const LoopSpec = struct {
         if (self.depth != null) return "--loop-depth";
         if (self.cd_omega != 0 or self.cd_omega_given) return "--loopcd-omega";
         if (self.cd_ref_given) return "--loopcd-ref";
+        if (self.exit_cos != default_exit_cos or self.exit_cos_given) return "--loop-exit-cos";
         return null;
     }
 
@@ -74,7 +219,7 @@ pub const Error = error{
 
 /// Parses `--loop-depth` (`1..max_depth`).
 pub fn parseDepth(value: []const u8) ?u32 {
-    const n = std.fmt.parseInt(u32, value, 10) catch return null;
+    const n = flag_value.parseDigits(u32, value) orelse return null;
     if (n < 1 or n > max_depth) return null;
     return n;
 }
@@ -89,6 +234,17 @@ pub fn parseCdOmega(value: []const u8) ?f32 {
 /// Parses `--loopcd-ref` (`first` or `prev`).
 pub fn parseCdRef(value: []const u8) ?CdRef {
     return std.meta.stringToEnum(CdRef, value);
+}
+
+/// Parses `--loop-exit-cos` (`min_exit_cos..max_exit_cos`, i.e. `0.95..1` with up to 3 decimal digits; `1` = off).
+pub fn parseExitCos(value: []const u8) ?f32 {
+    const x = std.fmt.parseFloat(f64, value) catch return null;
+    if (!std.math.isFinite(x) or x < min_exit_cos or x > max_exit_cos) return null;
+    const scaled = x * 1000.0;
+    if (!std.math.isFinite(scaled)) return null;
+    const rounded = @round(scaled);
+    if (@abs(scaled - rounded) > 1e-9) return null;
+    return @floatCast(rounded / 1000.0);
 }
 
 /// Parses one loop launch flag at `args[i.*]` into `spec` and advances `i.*` past any consumed value.
@@ -167,6 +323,18 @@ pub fn parseOption(spec: *LoopSpec, args: []const []const u8, i: *usize) ?Parsed
         spec.cd_ref_given = true;
         return .applied;
     }
+    if (std.mem.eql(u8, arg, "--loop-exit-cos")) {
+        if (!flag_value.follows(args, i.*)) return null;
+        i.* += 1;
+        const val = args[i.*];
+        spec.exit_cos = parseExitCos(val) orelse return .{ .refused = .{
+            .name = "--loop-exit-cos",
+            .expected = "expected an early-exit cosine threshold in 0.95..1 with at most 3 decimal digits (1 = off)",
+            .got = val,
+        } };
+        spec.exit_cos_given = true;
+        return .applied;
+    }
     return null;
 }
 
@@ -177,19 +345,79 @@ fn dirHasReadableFile(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
     return st.kind == .file;
 }
 
+/// The largest manifest `hasBakedAdapter` reads on the stack (zero heap allocations on normal manifests);
+/// larger manifests up to `max_manifest_bytes` are validated via a temporary allocation so oversized corrupt
+/// files never wedge Download/Update.
+const max_probe_manifest_bytes = 16 * 1024;
+const max_manifest_bytes = 1024 * 1024;
+
+/// True iff `name` in `dir` is a non-empty regular file (<= 1 MiB) holding a valid JSON object.
+/// A 0-byte, oversized, or unparseable manifest is no adapter, so Download can repair it instead of reporting it installed.
+pub fn dirHasManifest(io: std.Io, dir: std.Io.Dir, name: []const u8) bool {
+    const f = dir.openFile(io, name, .{}) catch return false;
+    defer f.close(io);
+    const st = f.stat(io) catch return false;
+    if (st.kind != .file or st.size == 0 or st.size > max_manifest_bytes) return false;
+    if (st.size <= max_probe_manifest_bytes) {
+        var buf: [max_probe_manifest_bytes]u8 = undefined;
+        const n = f.readPositionalAll(io, buf[0..@intCast(st.size)], 0) catch return false;
+        return manifestParses(buf[0..n]);
+    }
+    const alloc = std.heap.page_allocator;
+    const raw = alloc.alloc(u8, @intCast(st.size)) catch return false;
+    defer alloc.free(raw);
+    const n = f.readPositionalAll(io, raw, 0) catch return false;
+    return manifestParses(raw[0..n]);
+}
+
+fn manifestParses(raw: []const u8) bool {
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    if (text.len < 2 or text[0] != '{') return false;
+    var scratch: [4096]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&scratch);
+    return std.json.validate(fba.allocator(), text) catch |err| switch (err) {
+        error.OutOfMemory => std.json.validate(std.heap.page_allocator, text) catch false,
+    };
+}
+
+/// True iff `<model_dir>/loop/<file_name>` exists as a non-empty regular file (regardless of JSON validity).
+/// Arch `resolveDir` checks this so absent or 0-byte manifests return `null`, while non-empty corrupt manifests
+/// proceed to `readMetaFromDir` and propagate `LoopMalformed` / `LoopFormat`.
+pub fn hasBakedManifestFile(io: std.Io, model_dir: []const u8, file_name: []const u8) bool {
+    if (model_dir.len == 0) return false;
+    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
+    defer root.close(io);
+    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
+    defer sub.close(io);
+    const f = sub.openFile(io, file_name, .{}) catch return false;
+    defer f.close(io);
+    const st = f.stat(io) catch return false;
+    return st.kind == .file and st.size > 0;
+}
+
+/// True iff `<model_dir>/loop/<file_name>` exists as a non-empty regular file holding a valid JSON object.
+pub fn hasBakedManifest(io: std.Io, model_dir: []const u8, file_name: []const u8) bool {
+    if (model_dir.len == 0) return false;
+    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
+    defer root.close(io);
+    var sub = root.openDir(io, baked_subdir, .{}) catch return false;
+    defer sub.close(io);
+    return dirHasManifest(io, sub, file_name);
+}
+
 /// Returns the manifest filename (`loop.json` or `loop_adapter_mlx.json`) found in `dir_path`, or null.
 pub fn findManifest(io: std.Io, dir_path: []const u8) ?[]const u8 {
     if (dir_path.len == 0) return null;
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{}) catch return null;
     defer dir.close(io);
     for (baked_manifests) |name| {
-        if (dirHasReadableFile(io, dir, name)) return name;
+        if (dirHasManifest(io, dir, name)) return name;
     }
     return null;
 }
 
-/// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`).
-/// Zero heap allocations.
+/// True iff `<model_dir>/loop/` contains a recognized baked loop manifest (`loop.json` or `loop_adapter_mlx.json`)
+/// that is non-empty (<= 1 MiB) and parses as a valid JSON object (zero heap allocations for <= 16 KiB shallow manifests).
 pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     if (model_dir.len == 0) return false;
     var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return false;
@@ -197,7 +425,7 @@ pub fn hasBakedAdapter(io: std.Io, model_dir: []const u8) bool {
     var sub = root.openDir(io, baked_subdir, .{}) catch return false;
     defer sub.close(io);
     for (baked_manifests) |name| {
-        if (dirHasReadableFile(io, sub, name)) return true;
+        if (dirHasManifest(io, sub, name)) return true;
     }
     return false;
 }
@@ -260,6 +488,632 @@ pub fn cdReference(out: []f32, final: []const f32, ref: []const f32, omega: f32)
     }
     const scale = @sqrt(sf / n + 1e-6) / @sqrt(sh / n + 1e-6);
     for (out, final, ref) |*o, f, r| o.* = @floatCast((@as(f64, f) + @as(f64, omega) * (@as(f64, f) - @as(f64, r))) * scale);
+}
+
+/// True iff `path` is a safe relative path (no leading `/`, no empty segments, no `.` / `..`, no backslashes).
+pub fn safeRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path[0] == '/') return false;
+    if (std.mem.indexOfScalar(u8, path, '\\') != null) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
+pub const VerifyError = error{
+    MissingFile,
+    InvalidManifest,
+    GeometryMismatch,
+    InvalidSafetensors,
+    ChecksumMismatch,
+    OutOfMemory,
+};
+
+pub fn describeVerifyError(err: VerifyError) []const u8 {
+    return switch (err) {
+        error.MissingFile => "downloaded loop adapter is missing a required file",
+        error.InvalidManifest => "downloaded loop adapter manifest is invalid or corrupted",
+        error.GeometryMismatch => "downloaded loop adapter does not match this model's layer count or hidden size",
+        error.InvalidSafetensors => "downloaded loop adapter weights file is truncated or malformed",
+        error.ChecksumMismatch => "SHA-256 verification failed: downloaded loop adapter file is corrupted",
+        error.OutOfMemory => "out of memory while verifying loop adapter",
+    };
+}
+
+const max_verify_json_bytes: usize = 1 << 20;
+const max_safetensors_hdr_bytes: u64 = 16 << 20;
+
+fn parseHexSha256(val: ?std.json.Value) ?[32]u8 {
+    const v = val orelse return null;
+    if (v != .string or v.string.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, v.string) catch return null;
+    return out;
+}
+
+fn jsonPositiveU32(val: ?std.json.Value) ?u32 {
+    const v = val orelse return null;
+    return switch (v) {
+        .integer => |i| blk: {
+            const u = std.math.cast(u32, i) orelse return null;
+            break :blk if (u > 0) u else null;
+        },
+        else => null,
+    };
+}
+
+fn jsonU32(val: ?std.json.Value) ?u32 {
+    const v = val orelse return null;
+    return switch (v) {
+        .integer => |i| std.math.cast(u32, i),
+        else => null,
+    };
+}
+
+/// Validates safetensors header framing and computes the streaming SHA-256 digest of `sub_path` inside `dir`.
+fn verifySafetensorsSha256(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8, expected: [32]u8) VerifyError!void {
+    if (!safeRelativePath(sub_path)) return error.InvalidManifest;
+    const f = dir.openFile(io, sub_path, .{}) catch return error.MissingFile;
+    defer f.close(io);
+    const st = f.stat(io) catch return error.MissingFile;
+    if (st.kind != .file) return error.MissingFile;
+    if (st.size < 8) return error.InvalidSafetensors;
+
+    var hdr_len_bytes: [8]u8 = undefined;
+    const n_hdr = f.readPositionalAll(io, &hdr_len_bytes, 0) catch return error.InvalidSafetensors;
+    if (n_hdr != 8) return error.InvalidSafetensors;
+    const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
+    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return error.InvalidSafetensors;
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = f.reader(io, &rbuf);
+    const chunk = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(chunk);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    while (true) {
+        const n = reader.interface.readSliceShort(chunk) catch return error.InvalidSafetensors;
+        if (n == 0) break;
+        h.update(chunk[0..n]);
+    }
+    var got: [32]u8 = undefined;
+    h.final(&got);
+    if (!std.mem.eql(u8, &got, &expected)) return error.ChecksumMismatch;
+}
+
+fn verifySplitLoraDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: std.Io.Dir,
+    sub_name: []const u8,
+    manifest_adapter_val: std.json.Value,
+) VerifyError!void {
+    if (manifest_adapter_val != .object) return error.InvalidManifest;
+    const manifest_sha = parseHexSha256(manifest_adapter_val.object.get("adapter_sha256")) orelse return error.InvalidManifest;
+
+    var sub = root.openDir(io, sub_name, .{}) catch return error.MissingFile;
+    defer sub.close(io);
+    const raw = sub.readFileAlloc(io, "adapter_config.json", allocator, .limited(max_verify_json_bytes)) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.InvalidManifest,
+        else => error.MissingFile,
+    };
+    defer allocator.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidManifest,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidManifest;
+    const expected = parseHexSha256(parsed.value.object.get("adapter_sha256")) orelse return error.InvalidManifest;
+    if (!std.mem.eql(u8, &manifest_sha, &expected)) return error.ChecksumMismatch;
+    try verifySafetensorsSha256(allocator, io, sub, "adapter.safetensors", expected);
+}
+
+/// Validates safetensors header framing, JSON structure, and tensor `data_offsets` bounds
+/// of `sub_path` inside `dir` (without hashing the body).
+fn verifySafetensorsFraming(allocator: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, sub_path: []const u8) VerifyError!void {
+    if (!safeRelativePath(sub_path)) return error.InvalidManifest;
+    const f = dir.openFile(io, sub_path, .{}) catch return error.MissingFile;
+    defer f.close(io);
+    const st = f.stat(io) catch return error.MissingFile;
+    if (st.kind != .file) return error.MissingFile;
+    if (st.size < 8) return error.InvalidSafetensors;
+    var hdr_len_bytes: [8]u8 = undefined;
+    const n_hdr = f.readPositionalAll(io, &hdr_len_bytes, 0) catch return error.InvalidSafetensors;
+    if (n_hdr != 8) return error.InvalidSafetensors;
+    const hdr_len = std.mem.readInt(u64, &hdr_len_bytes, .little);
+    if (hdr_len == 0 or hdr_len > max_safetensors_hdr_bytes or hdr_len > st.size - 8) return error.InvalidSafetensors;
+
+    const hdr = try allocator.alloc(u8, @intCast(hdr_len));
+    defer allocator.free(hdr);
+    if ((f.readPositionalAll(io, hdr, 8) catch return error.InvalidSafetensors) != hdr.len) return error.InvalidSafetensors;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, hdr, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidSafetensors,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSafetensors;
+
+    const data_len: u64 = st.size - 8 - hdr_len;
+    var it = parsed.value.object.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) {
+            if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
+            continue;
+        }
+        if (kv.value_ptr.* != .object) return error.InvalidSafetensors;
+        const entry = kv.value_ptr.object;
+        const dt = entry.get("dtype") orelse return error.InvalidSafetensors;
+        if (dt != .string or dt.string.len == 0) return error.InvalidSafetensors;
+        const sh = entry.get("shape") orelse return error.InvalidSafetensors;
+        if (sh != .array) return error.InvalidSafetensors;
+        for (sh.array.items) |dim_v| {
+            if (dim_v != .integer or dim_v.integer < 0) return error.InvalidSafetensors;
+        }
+        const off = entry.get("data_offsets") orelse return error.InvalidSafetensors;
+        if (off != .array or off.array.items.len != 2) return error.InvalidSafetensors;
+        if (off.array.items[0] != .integer or off.array.items[1] != .integer) return error.InvalidSafetensors;
+        const lo = std.math.cast(u64, off.array.items[0].integer) orelse return error.InvalidSafetensors;
+        const hi = std.math.cast(u64, off.array.items[1].integer) orelse return error.InvalidSafetensors;
+        if (lo > hi or hi > data_len) return error.InvalidSafetensors;
+    }
+}
+
+/// Validates every downloaded file in `staged_dir` against `entry`'s expected format, model geometry,
+/// safetensors framing, and manifest SHA-256 digests (`sha256` for single-bundle; `entry_sha256` +
+/// cross-checked `adapter_sha256` for split-bundle) before the staging directory is atomically renamed
+/// to `<model_dir>/loop`.
+pub fn verifyStagedDir(allocator: std.mem.Allocator, io: std.Io, staged_dir: []const u8, entry: *const CatalogEntry) VerifyError!void {
+    if (staged_dir.len == 0 or !std.fs.path.isAbsolute(staged_dir)) return error.MissingFile;
+    var dir = std.Io.Dir.openDirAbsolute(io, staged_dir, .{}) catch return error.MissingFile;
+    defer dir.close(io);
+
+    for (entry.files) |f| {
+        if (!safeRelativePath(f.local_path)) return error.InvalidManifest;
+        if (!dirHasReadableFile(io, dir, f.local_path)) {
+            if (f.optional) continue;
+            return error.MissingFile;
+        }
+        if (f.optional and std.mem.endsWith(u8, f.local_path, ".safetensors")) {
+            try verifySafetensorsFraming(allocator, io, dir, f.local_path);
+        }
+    }
+
+    switch (entry.format) {
+        .single_bundle => {
+            const raw = dir.readFileAlloc(io, "loop_adapter_mlx.json", allocator, .limited(max_verify_json_bytes)) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.StreamTooLong => error.InvalidManifest,
+                else => error.MissingFile,
+            };
+            defer allocator.free(raw);
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidManifest,
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidManifest;
+            const o = parsed.value.object;
+            const fmt_v = o.get("format") orelse return error.InvalidManifest;
+            if (fmt_v != .string or !std.mem.eql(u8, fmt_v.string, entry.manifest_format)) return error.InvalidManifest;
+            const num_passes = jsonPositiveU32(o.get("num_passes")) orelse return error.InvalidManifest;
+            if (num_passes < 2 or num_passes > max_depth) return error.InvalidManifest;
+            const cs = jsonU32(o.get("core_start")) orelse return error.InvalidManifest;
+            const ce = jsonPositiveU32(o.get("core_end")) orelse return error.InvalidManifest;
+            const hidden = jsonPositiveU32(o.get("hidden_size")) orelse return error.InvalidManifest;
+            if (cs >= ce or ce > entry.num_hidden_layers or hidden != entry.hidden_size) return error.GeometryMismatch;
+            const sha = parseHexSha256(o.get("sha256")) orelse return error.InvalidManifest;
+            try verifySafetensorsSha256(allocator, io, dir, "loop_adapter_mlx.safetensors", sha);
+        },
+        .split_bundle => {
+            const raw = dir.readFileAlloc(io, "loop.json", allocator, .limited(max_verify_json_bytes)) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.StreamTooLong => error.InvalidManifest,
+                else => error.MissingFile,
+            };
+            defer allocator.free(raw);
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .duplicate_field_behavior = .@"error" }) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidManifest,
+            };
+            defer parsed.deinit();
+            if (parsed.value != .object) return error.InvalidManifest;
+            const o = parsed.value.object;
+            const fmt_v = o.get("format") orelse return error.InvalidManifest;
+            if (fmt_v != .string or !std.mem.eql(u8, fmt_v.string, entry.manifest_format)) return error.InvalidManifest;
+            const passes = jsonPositiveU32(o.get("passes")) orelse return error.InvalidManifest;
+            if (passes < 2 or passes > max_depth) return error.InvalidManifest;
+            const core = o.get("core") orelse return error.InvalidManifest;
+            if (core != .array or core.array.items.len != 2) return error.InvalidManifest;
+            const cs = jsonU32(core.array.items[0]) orelse return error.InvalidManifest;
+            const ce = jsonPositiveU32(core.array.items[1]) orelse return error.InvalidManifest;
+            const hidden = jsonPositiveU32(o.get("hidden")) orelse return error.InvalidManifest;
+            if (cs >= ce or ce > entry.num_hidden_layers or hidden != entry.hidden_size) return error.GeometryMismatch;
+            const entry_sha = parseHexSha256(o.get("entry_sha256")) orelse return error.InvalidManifest;
+            const adapters = o.get("adapters") orelse return error.InvalidManifest;
+            if (adapters != .object) return error.InvalidManifest;
+            try verifySafetensorsSha256(allocator, io, dir, "entry.safetensors", entry_sha);
+
+            // Require every downloaded split LoRA weight file in `entry.files` to be declared in `loop.json`
+            // and cross-checked against both `loop.json` and `<sub_name>/adapter_config.json`.
+            const suffix = "/adapter.safetensors";
+            var verified_any_file = false;
+            for (entry.files) |f| {
+                if (!std.mem.endsWith(u8, f.local_path, suffix)) continue;
+                const sub_name = f.local_path[0 .. f.local_path.len - suffix.len];
+                if (!safeRelativePath(sub_name)) return error.InvalidManifest;
+                const sub_meta = adapters.object.get(sub_name) orelse return error.InvalidManifest;
+                try verifySplitLoraDir(allocator, io, dir, sub_name, sub_meta);
+                verified_any_file = true;
+            }
+            if (!verified_any_file) {
+                for ([_][]const u8{ "core", "coda" }) |sub_name| {
+                    if (adapters.object.get(sub_name)) |sub_meta| {
+                        try verifySplitLoraDir(allocator, io, dir, sub_name, sub_meta);
+                    }
+                }
+            }
+        },
+    }
+}
+
+/// Removes `<model_dir>/.loop-download-tmp` if present; ignores missing directory.
+pub fn removeStagedDir(io: std.Io, model_dir: []const u8) void {
+    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return;
+    var root = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return;
+    defer root.close(io);
+    root.deleteTree(io, staged_subdir) catch {};
+}
+
+/// Deterministic content identity + human-readable version label extracted from a loop adapter manifest.
+pub const ManifestIdentity = struct {
+    fingerprint: [64]u8,
+    version_buf: [64]u8 = @splat(0),
+    version_len: u8 = 0,
+
+    pub fn version(self: *const ManifestIdentity) []const u8 {
+        return self.version_buf[0..self.version_len];
+    }
+
+    pub fn setVersion(self: *ManifestIdentity, text: []const u8) void {
+        const n = @min(self.version_buf.len, text.len);
+        @memcpy(self.version_buf[0..n], text[0..n]);
+        self.version_len = @intCast(n);
+    }
+};
+
+fn isHex64(s: []const u8) bool {
+    if (s.len != 64) return false;
+    for (s) |c| if (!std.ascii.isHex(c)) return false;
+    return true;
+}
+
+fn lowerHex64(s: []const u8) ?[64]u8 {
+    if (!isHex64(s)) return null;
+    var out: [64]u8 = undefined;
+    for (s, 0..) |c, i| out[i] = std.ascii.toLower(c);
+    return out;
+}
+
+fn extractSplitSourceVersion(buf: []u8, o: std.json.ObjectMap) ?[]const u8 {
+    const src_v = o.get("source") orelse return null;
+    if (src_v != .object) return null;
+    const src = src_v.object;
+    const step = jsonU32(src.get("step"));
+    if (src.get("run")) |rv| if (rv == .string and rv.string.len > 0) {
+        if (step) |st| return std.fmt.bufPrint(buf, "{s}-{d:0>6}", .{ rv.string, st }) catch null;
+        return std.fmt.bufPrint(buf, "{s}", .{rv.string}) catch null;
+    };
+    if (src.get("source")) |sv| if (sv == .string and sv.string.len > 0) {
+        const raw = sv.string;
+        // Extract e.g. "v41_graft_train/ckpt/step-000060/loop" -> "v41-000060"
+        // or "r5a/ckpt/step-000300" -> "r5a-000300".
+        var tag: []const u8 = "";
+        const trimmed = std.mem.trimStart(u8, raw, "/");
+        if (std.mem.indexOfAny(u8, trimmed, "_/")) |sep| {
+            const head = trimmed[0..sep];
+            if (head.len > 0 and head.len <= 16 and !std.mem.eql(u8, head, "workspace") and !std.mem.eql(u8, head, "ckpt")) {
+                tag = head;
+            }
+        }
+        if (std.mem.indexOf(u8, raw, "step-")) |idx| {
+            const rest = raw[idx + "step-".len ..];
+            var end: usize = 0;
+            while (end < rest.len and std.ascii.isDigit(rest[end])) : (end += 1) {}
+            if (end > 0) {
+                if (tag.len > 0) return std.fmt.bufPrint(buf, "{s}-{s}", .{ tag, rest[0..end] }) catch null;
+                return std.fmt.bufPrint(buf, "step-{s}", .{rest[0..end]}) catch null;
+            }
+        }
+    };
+    if (step) |st| return std.fmt.bufPrint(buf, "step-{d:0>6}", .{st}) catch null;
+    return null;
+}
+
+/// Computes the deterministic content fingerprint and a clean version label from a manifest JSON buffer
+/// (`loop_adapter_mlx.json` for `.qwen4_mlx`, `loop.json` for `.dsv41_loop`). Works identically on both
+/// local `/loop` folders (including manually placed folders with no sidecar) and remote HF manifests.
+pub fn manifestIdentityFromJson(
+    allocator: std.mem.Allocator,
+    format: AdapterFormat,
+    manifest_json: []const u8,
+    core_sha_fallback: ?[]const u8,
+    coda_sha_fallback: ?[]const u8,
+    catalog_hint: ?*const CatalogEntry,
+) ?ManifestIdentity {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, manifest_json, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const o = parsed.value.object;
+
+    var out: ManifestIdentity = .{ .fingerprint = @splat(0) };
+    var vbuf: [64]u8 = undefined;
+
+    switch (format) {
+        .single_bundle => {
+            const sha_v = o.get("sha256") orelse return null;
+            if (sha_v != .string) return null;
+            out.fingerprint = lowerHex64(sha_v.string) orelse return null;
+
+            if (o.get("version")) |vv| if (vv == .string and vv.string.len > 0) {
+                out.setVersion(vv.string);
+                return out;
+            };
+            if (catalog_hint) |cat| if (std.ascii.eqlIgnoreCase(&out.fingerprint, &cat.fingerprint)) {
+                out.setVersion(cat.version);
+                return out;
+            };
+            if (o.get("source_schema")) |sv| if (sv == .string and sv.string.len > 0) {
+                if (jsonPositiveU32(o.get("num_passes"))) |np| {
+                    if (std.fmt.bufPrint(&vbuf, "{s}-t{d}", .{ sv.string, np })) |lbl| {
+                        out.setVersion(lbl);
+                        return out;
+                    } else |_| {}
+                }
+            };
+            out.setVersion(out.fingerprint[0..8]);
+            return out;
+        },
+        .split_bundle => {
+            const entry_v = o.get("entry_sha256") orelse return null;
+            if (entry_v != .string or !isHex64(entry_v.string)) return null;
+
+            var core_sha: []const u8 = core_sha_fallback orelse "";
+            var coda_sha: []const u8 = coda_sha_fallback orelse "";
+            if (o.get("adapters")) |ad_v| if (ad_v == .object) {
+                if (ad_v.object.get("core")) |cv| if (cv == .object) {
+                    if (cv.object.get("adapter_sha256")) |sv| if (sv == .string and isHex64(sv.string)) {
+                        core_sha = sv.string;
+                    };
+                };
+                if (ad_v.object.get("coda")) |cv| if (cv == .object) {
+                    if (cv.object.get("adapter_sha256")) |sv| if (sv == .string and isHex64(sv.string)) {
+                        coda_sha = sv.string;
+                    };
+                };
+            };
+            out.fingerprint = splitBundleFingerprint(entry_v.string, core_sha, coda_sha);
+
+            if (o.get("version")) |vv| if (vv == .string and vv.string.len > 0) {
+                out.setVersion(vv.string);
+                return out;
+            };
+            if (catalog_hint) |cat| if (std.ascii.eqlIgnoreCase(&out.fingerprint, &cat.fingerprint)) {
+                out.setVersion(cat.version);
+                return out;
+            };
+            if (extractSplitSourceVersion(&vbuf, o)) |lbl| {
+                out.setVersion(lbl);
+                return out;
+            }
+            out.setVersion(out.fingerprint[0..8]);
+            return out;
+        },
+    }
+}
+
+fn readAdapterConfigSha(allocator: std.mem.Allocator, io: std.Io, loop_dir: std.Io.Dir, sub_name: []const u8, out: *[64]u8) ?[]const u8 {
+    var sub = loop_dir.openDir(io, sub_name, .{}) catch return null;
+    defer sub.close(io);
+    const raw = sub.readFileAlloc(io, "adapter_config.json", allocator, .limited(max_verify_json_bytes)) catch return null;
+    defer allocator.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const sv = parsed.value.object.get("adapter_sha256") orelse return null;
+    if (sv != .string) return null;
+    out.* = lowerHex64(sv.string) orelse return null;
+    return out[0..64];
+}
+
+/// Reads the installed `<model_dir>/loop/` adapter's deterministic content fingerprint and version label.
+/// Always derives the fingerprint directly from the installed manifest (`loop.json` or `loop_adapter_mlx.json`)
+/// so manually placed or pre-existing `/loop` folders without `.sushi-loop-meta.json` are fingerprinted too.
+/// When `.sushi-loop-meta.json` exists AND its stored fingerprint matches the manifest's fingerprint, prefers
+/// its recorded `version` (or short `revision`) label.
+pub fn readInstalledInfo(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    model_dir: []const u8,
+    catalog_hint: ?*const CatalogEntry,
+) ?ManifestIdentity {
+    if (model_dir.len == 0) return null;
+    var root = std.Io.Dir.cwd().openDir(io, model_dir, .{}) catch return null;
+    defer root.close(io);
+    var sub = root.openDir(io, baked_subdir, .{}) catch return null;
+    defer sub.close(io);
+
+    // The catalog's own format first, so a stray manifest of the other format never shadows the installed one.
+    const order: [2]AdapterFormat = if (catalog_hint) |cat| switch (cat.format) {
+        .single_bundle => .{ .single_bundle, .split_bundle },
+        .split_bundle => .{ .split_bundle, .single_bundle },
+    } else .{ .split_bundle, .single_bundle };
+    var id: ManifestIdentity = blk: {
+        for (order) |fmt| {
+            const name = switch (fmt) {
+                .split_bundle => "loop.json",
+                .single_bundle => "loop_adapter_mlx.json",
+            };
+            if (sub.readFileAlloc(io, name, allocator, .limited(max_verify_json_bytes))) |raw| {
+                defer allocator.free(raw);
+                var core_buf: [64]u8 = undefined;
+                var coda_buf: [64]u8 = undefined;
+                const core_fb = if (fmt == .split_bundle) readAdapterConfigSha(allocator, io, sub, "core", &core_buf) else null;
+                const coda_fb = if (fmt == .split_bundle) readAdapterConfigSha(allocator, io, sub, "coda", &coda_buf) else null;
+                // An unreadable manifest of one format leaves the other to answer.
+                if (manifestIdentityFromJson(allocator, fmt, raw, core_fb, coda_fb, catalog_hint)) |found| break :blk found;
+            } else |_| {}
+        }
+        return null;
+    };
+
+    // Enrich version label from `.sushi-loop-meta.json` ONLY if its stored fingerprint matches the actual manifest.
+    if (sub.readFileAlloc(io, meta_filename, allocator, .limited(64 * 1024))) |meta_raw| {
+        defer allocator.free(meta_raw);
+        if (std.json.parseFromSlice(std.json.Value, allocator, meta_raw, .{})) |mp| {
+            defer mp.deinit();
+            if (mp.value == .object) {
+                const mo = mp.value.object;
+                const fp_ok = if (mo.get("fingerprint")) |fv|
+                    (fv == .string and std.ascii.eqlIgnoreCase(fv.string, &id.fingerprint))
+                else
+                    false;
+                if (fp_ok) {
+                    if (mo.get("version")) |vv| if (vv == .string and vv.string.len > 0) {
+                        id.setVersion(vv.string);
+                        return id;
+                    };
+                    if (mo.get("revision")) |rv| if (rv == .string and rv.string.len > 0) {
+                        id.setVersion(rv.string[0..@min(8, rv.string.len)]);
+                        return id;
+                    };
+                }
+            }
+        } else |_| {}
+    } else |_| {}
+
+    return id;
+}
+
+/// Writes `<dir_path>/.sushi-loop-meta.json` atomically (`tmp` + rename).
+pub fn writeLoopMeta(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    dir_path: []const u8,
+    repo: []const u8,
+    revision: ?[]const u8,
+    fingerprint: []const u8,
+    version: []const u8,
+    installed_at: i64,
+) !void {
+    if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return error.InvalidModelPath;
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    try std.json.Stringify.value(.{
+        .repo = repo,
+        .revision = revision,
+        .fingerprint = fingerprint,
+        .version = version,
+        .installed_at = installed_at,
+    }, .{}, &out.writer);
+    try out.writer.writeByte('\n');
+
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{});
+    defer dir.close(io);
+    try dir.writeFile(io, .{ .sub_path = meta_filename ++ ".tmp", .data = out.written() });
+    errdefer dir.deleteFile(io, meta_filename ++ ".tmp") catch {};
+    try dir.rename(meta_filename ++ ".tmp", dir, meta_filename, io);
+}
+
+/// Extracts the `X-Repo-Commit` header value from the final HTTP response block in `headers`, or null.
+pub fn parseRepoCommitHeader(headers: []const u8) ?[]const u8 {
+    var block_start: usize = 0;
+    var pos: usize = 0;
+    while (pos < headers.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, headers, pos, '\n') orelse headers.len;
+        const line = std.mem.trimEnd(u8, headers[pos..line_end], "\r");
+        if (std.ascii.startsWithIgnoreCase(line, "HTTP/")) block_start = pos;
+        pos = if (line_end < headers.len) line_end + 1 else headers.len;
+    }
+    var lines = std.mem.splitScalar(u8, headers[block_start..], '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trimEnd(u8, raw_line, "\r");
+        const prefix = "x-repo-commit:";
+        if (!std.ascii.startsWithIgnoreCase(line, prefix)) continue;
+        const val = std.mem.trim(u8, line[prefix.len..], " \t");
+        if (val.len >= 7 and val.len <= 64) {
+            var ok = true;
+            for (val) |c| if (!std.ascii.isHex(c)) {
+                ok = false;
+                break;
+            };
+            if (ok) return val;
+        }
+    }
+    return null;
+}
+
+/// Whether every entry of `<root>/loop/` is macOS metadata (`.DS_Store`, `._*`) or a name an official adapter installs
+/// (its files' top-level names, a manifest, the meta sidecar): what a fresh install may replace.
+fn holdsOnlyAdapterFiles(io: std.Io, root: std.Io.Dir) bool {
+    var dir = root.openDir(io, baked_subdir, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch return false) |e| {
+        if (!isAdapterFileName(e.name)) return false;
+    }
+    return true;
+}
+
+fn isAdapterFileName(name: []const u8) bool {
+    if (std.mem.eql(u8, name, ".DS_Store") or std.mem.startsWith(u8, name, "._")) return true;
+    if (std.mem.eql(u8, name, meta_filename)) return true;
+    for (baked_manifests) |m| if (std.mem.eql(u8, name, m)) return true;
+    for (official_catalog) |*entry| for (entry.files) |f| {
+        const top = if (std.mem.indexOfScalar(u8, f.local_path, '/')) |i| f.local_path[0..i] else f.local_path;
+        if (std.mem.eql(u8, name, top)) return true;
+    };
+    return false;
+}
+
+/// Atomically installs a verified `<model_dir>/.loop-download-tmp` into `<model_dir>/loop`.
+/// - When `allow_replace == false` (fresh install): renames `.loop-download-tmp` -> `loop`,
+///   cleaning up `.loop-download-tmp` on any failure (and succeeding idempotently if `loop` appeared concurrently).
+///   A `loop` that holds no valid adapter and only adapter files or macOS metadata is replaced as an update is.
+/// - When `allow_replace == true` (update): performs a rollback-safe swap:
+///   `loop` -> `.loop-prev`, `.loop-download-tmp` -> `loop`, then removes `.loop-prev`.
+///   If installing `.loop-download-tmp` -> `loop` fails, `.loop-prev` is restored back to `loop`.
+pub fn installStagedDir(io: std.Io, model_dir: []const u8, allow_replace: bool) !void {
+    if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return error.InvalidModelPath;
+    var root = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
+    defer root.close(io);
+    errdefer root.deleteTree(io, staged_subdir) catch {};
+
+    if (!allow_replace) {
+        if (root.rename(staged_subdir, root, baked_subdir, io)) |_| return else |err| {
+            if (hasBakedAdapter(io, model_dir)) {
+                root.deleteTree(io, staged_subdir) catch {};
+                return;
+            }
+            // A `loop/` with no adapter in it (only `.DS_Store`, or a corrupt manifest beside adapter files) is replaced
+            // below; one holding anything else is the person's, and is left alone.
+            if (err != error.DirNotEmpty or !holdsOnlyAdapterFiles(io, root)) return err;
+        }
+    }
+
+    // Rollback-safe replacement of an existing `<model_dir>/loop`.
+    root.deleteTree(io, prev_subdir) catch {};
+    const moved_old = if (root.rename(baked_subdir, root, prev_subdir, io)) |_| true else |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
+    root.rename(staged_subdir, root, baked_subdir, io) catch |err| {
+        if (moved_old) root.rename(prev_subdir, root, baked_subdir, io) catch {};
+        return err;
+    };
+    if (moved_old) root.deleteTree(io, prev_subdir) catch {};
 }
 
 // ── tests ────────────────────────────────────────────────────────────────
@@ -364,6 +1218,37 @@ test "loop spec: depth, omega, and ref flags parse valid bounds and refuse inval
     try testing.expectEqual(CdRef.first, spec.cd_ref);
     try testing.expect(spec.cd_ref_given);
 
+    for ([_][]const u8{ "0", "0.94", "0.9499", "0.9995", "0.9855", "0.999999999", "-0.01", "1.001", "1.01", "2", "nan", "inf", "x", "" }) |bad| {
+        i = 0;
+        const r = parseOption(&spec, &.{ "--loop-exit-cos", bad }, &i).?.refused;
+        try testing.expectEqualStrings("--loop-exit-cos", r.name);
+        try testing.expectEqualStrings(bad, r.got);
+    }
+    i = 0;
+    try testing.expect(parseOption(&spec, &.{"--loop-exit-cos"}, &i) == null);
+
+    // `--loop-exit-cos 1` records `exit_cos_given = true` (off) so non-loop arches and missing-`--loop` refusals see it.
+    spec = .{};
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "1" }, &i).?);
+    try testing.expectEqual(@as(f32, 1.0), spec.exit_cos);
+    try testing.expect(spec.exit_cos_given and spec.anyFlagGiven());
+    try testing.expectEqualStrings("--loop-exit-cos", spec.firstFlagName().?);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "0.999" }, &i).?);
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.999))), spec.exit_cos);
+    try testing.expect(spec.exit_cos_given and spec.anyFlagGiven());
+    try testing.expectEqualStrings("--loop-exit-cos", spec.firstFlagName().?);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "0.98" }, &i).?);
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.98))), spec.exit_cos);
+
+    i = 0;
+    try testing.expectEqual(Parsed.applied, parseOption(&spec, &.{ "--loop-exit-cos", "0.95" }, &i).?);
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.95))), spec.exit_cos);
+
     // Unrelated flags return null without advancing i.
     i = 0;
     try testing.expect(parseOption(&spec, &.{ "--port", "8080" }, &i) == null);
@@ -453,4 +1338,512 @@ test "loop spec: LoopCD reference extrapolates past the last pass at its RMS and
     try testing.expectApproxEqRel(sf, so, 1e-5);
     const k = o[0] / (fv[0] + 0.25 * (fv[0] - rv[0]));
     for (o, fv, rv) |a, b, c| try testing.expectApproxEqRel(k * (b + 0.25 * (b - c)), a, 1e-4);
+}
+
+fn minimalSafetensors(allocator: std.mem.Allocator, body: []const u8) ![]u8 {
+    const hdr = "{}";
+    const buf = try allocator.alloc(u8, 8 + hdr.len + body.len);
+    std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+    @memcpy(buf[8 .. 8 + hdr.len], hdr);
+    @memcpy(buf[8 + hdr.len ..], body);
+    return buf;
+}
+
+fn sha256Hex(data: []const u8) [64]u8 {
+    var d: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &d, .{});
+    return std.fmt.bytesToHex(d, .lower);
+}
+
+test "loop spec: official catalog matches exact arch + layer + hidden geometry and rejects mismatches" {
+    if (catalogEntryFor("qwen4_moe", 40, 2048)) |qwen_moe| {
+        try testing.expectEqualStrings("sliderforthewin/Looped-Qwen4-35B-A3B", qwen_moe.repo);
+        try testing.expectEqual(@as(u64, 23_924_759), qwen_moe.approx_bytes);
+        try testing.expectEqual(@as(usize, 2), qwen_moe.files.len);
+        try testing.expectEqual(qwen_moe, catalogEntryFor("qwen4_moe_text", 40, 2048).?);
+    }
+    if (catalogEntryFor("qwen4_exp", 48, 2560)) |qwen_exp| {
+        try testing.expectEqualStrings("sliderforthewin/Looped-Qwen3.8-Flash-Next", qwen_exp.repo);
+        try testing.expectEqual(@as(u64, 157_095_622), qwen_exp.approx_bytes);
+        try testing.expectEqual(@as(usize, 2), qwen_exp.files.len);
+        try testing.expectEqual(qwen_exp, catalogEntryFor("qwen4_exp_text", 48, 2560).?);
+    }
+    if (catalogEntryFor("deepseek_v41", 40, 5120)) |dsv41| {
+        try testing.expectEqualStrings("sliderforthewin/Looped-DeepSeek-V4.1-Flash", dsv41.repo);
+        try testing.expectEqual(@as(u64, 125_976_981), dsv41.approx_bytes);
+        try testing.expectEqual(@as(usize, 7), dsv41.files.len);
+        try testing.expect(dsv41.files[6].optional);
+        try testing.expectEqualStrings("folded_trunk.safetensors", dsv41.files[6].local_path);
+        const computed = splitBundleFingerprint(
+            "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251",
+            "c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd",
+            "83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2",
+        );
+        try testing.expectEqualSlices(u8, &computed, &dsv41.fingerprint);
+    }
+
+    // Wrong layer count, wrong hidden size, or unsupported architecture must return null.
+    try testing.expect(catalogEntryFor("qwen4_moe", 48, 2048) == null);
+    try testing.expect(catalogEntryFor("qwen4_moe", 40, 2560) == null);
+    try testing.expect(catalogEntryFor("qwen4_exp", 48, 4096) == null);
+    try testing.expect(catalogEntryFor("qwen4_exp", 40, 2560) == null);
+    try testing.expect(catalogEntryFor("deepseek_v41", 40, 2560) == null);
+    try testing.expect(catalogEntryFor("deepseek_v41", 32, 5120) == null);
+    try testing.expect(catalogEntryFor("glm5_next", 45, 4096) == null);
+    try testing.expect(catalogEntryFor("", 0, 0) == null);
+
+    // Every catalog file path must be safe relative.
+    for (official_catalog) |e| {
+        for (e.files) |f| {
+            try testing.expect(safeRelativePath(f.remote_path));
+            try testing.expect(safeRelativePath(f.local_path));
+        }
+    }
+    try testing.expect(!safeRelativePath(""));
+    try testing.expect(!safeRelativePath("/etc/passwd"));
+    try testing.expect(!safeRelativePath("../escape"));
+    try testing.expect(!safeRelativePath("a/../b"));
+    try testing.expect(!safeRelativePath("a\\b"));
+}
+
+test "loop spec: verifyStagedDir validates qwen4 SHA-256 and geometry, rejects corrupt files, and installStagedDir atomically enables hasBakedAdapter" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const entry = catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const staged = try std.fs.path.join(a, &.{ root, staged_subdir });
+    defer a.free(staged);
+
+    const st_bytes = try minimalSafetensors(a, "weights-qwen4");
+    defer a.free(st_bytes);
+    const sha = sha256Hex(st_bytes);
+
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
+    const manifest = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2048}}", .{&sha});
+    defer a.free(manifest);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest });
+
+    // Valid staged bundle verifies cleanly, and hasBakedAdapter is still false until atomic install.
+    try verifyStagedDir(a, io, staged, entry);
+    try testing.expect(!hasBakedAdapter(io, root));
+
+    // Corrupt weights fail checksum verification; cleanup removes .loop-download-tmp and leaves hasBakedAdapter false.
+    var corrupt = try a.dupe(u8, st_bytes);
+    defer a.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 0xFF;
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = corrupt });
+    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
+
+    // Truncated safetensors fails InvalidSafetensors.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = "tiny" });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, entry));
+
+    // Geometry mismatch (wrong hidden_size) fails GeometryMismatch.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
+    const bad_geom = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2560}}", .{&sha});
+    defer a.free(bad_geom);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = bad_geom });
+    try testing.expectError(error.GeometryMismatch, verifyStagedDir(a, io, staged, entry));
+
+    // Cleanup removes staged dir without touching loop/.
+    removeStagedDir(io, root);
+    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
+    try testing.expect(!hasBakedAdapter(io, root));
+
+    // Re-stage valid bundle and atomically swap into place: hasBakedAdapter flips false -> true!
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = st_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest });
+    try verifyStagedDir(a, io, staged, entry);
+    try installStagedDir(io, root, false);
+    try testing.expect(hasBakedAdapter(io, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
+}
+
+test "loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/coda adapter_sha256" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const entry = catalogEntryFor("deepseek_v41", 40, 5120) orelse return error.SkipZigTest;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const staged = try std.fs.path.join(a, &.{ root, staged_subdir });
+    defer a.free(staged);
+
+    const entry_st = try minimalSafetensors(a, "entry-data");
+    defer a.free(entry_st);
+    const core_st = try minimalSafetensors(a, "core-data");
+    defer a.free(core_st);
+    const coda_st = try minimalSafetensors(a, "coda-data");
+    defer a.free(coda_st);
+    const entry_sha = sha256Hex(entry_st);
+    const core_sha = sha256Hex(core_st);
+    const coda_sha = sha256Hex(coda_st);
+
+    try tmp.dir.createDirPath(io, staged_subdir ++ "/core");
+    try tmp.dir.createDirPath(io, staged_subdir ++ "/coda");
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/entry.safetensors", .data = entry_st });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/core/adapter.safetensors", .data = core_st });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = coda_st });
+
+    const loop_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"{s}\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &core_sha, &coda_sha });
+    defer a.free(loop_json);
+    const core_cfg = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\"}}", .{&core_sha});
+    defer a.free(core_cfg);
+    const coda_cfg = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\"}}", .{&coda_sha});
+    defer a.free(coda_cfg);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = loop_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/core/adapter_config.json", .data = core_cfg });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter_config.json", .data = coda_cfg });
+
+    try verifyStagedDir(a, io, staged, entry);
+
+    // Mid-push HF version skew (loop.json expects a different core adapter_sha256 than core/adapter_config.json) fails ChecksumMismatch.
+    const skew_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
+    defer a.free(skew_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = skew_json });
+    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
+
+    // Malformed adapter_sha256 in loop.json fails InvalidManifest.
+    const bad_hex_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{\"core\":{{\"adapter_sha256\":\"not-hex\"}},\"coda\":{{\"adapter_sha256\":\"{s}\"}}}}}}", .{ &entry_sha, &coda_sha });
+    defer a.free(bad_hex_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = bad_hex_json });
+    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+
+    // Empty `"adapters": {}` must NOT silently skip downloaded core/coda LoRA files.
+    const empty_adapters_json = try std.fmt.allocPrint(a, "{{\"format\":\"sushi-dsv41-loop-v1\",\"core\":[24,32],\"passes\":3,\"hidden\":5120,\"entry_sha256\":\"{s}\",\"adapters\":{{}}}}", .{&entry_sha});
+    defer a.free(empty_adapters_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = empty_adapters_json });
+    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+
+    // Oversized loop.json (> max_verify_json_bytes) maps StreamTooLong -> InvalidManifest (not MissingFile).
+    const huge = try a.alloc(u8, max_verify_json_bytes + 16);
+    defer a.free(huge);
+    @memset(huge, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = huge });
+    try testing.expectError(error.InvalidManifest, verifyStagedDir(a, io, staged, entry));
+
+    // Restore valid loop.json; corrupting coda/adapter.safetensors must fail ChecksumMismatch!
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop.json", .data = loop_json });
+    var bad_coda = try a.dupe(u8, coda_st);
+    defer a.free(bad_coda);
+    bad_coda[bad_coda.len - 1] ^= 0x55;
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = bad_coda });
+    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged, entry));
+
+    // Restoring coda and installing makes hasBakedAdapter flip to true.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/coda/adapter.safetensors", .data = coda_st });
+    try verifyStagedDir(a, io, staged, entry);
+    try installStagedDir(io, root, false);
+    try testing.expect(hasBakedAdapter(io, root));
+}
+
+test "loop spec: fingerprint and version extraction detect older manual /loop installs and support rollback-safe atomic update swaps" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const ds_entry = catalogEntryFor("deepseek_v41", 40, 5120) orelse return error.SkipZigTest;
+    const qwen_entry = catalogEntryFor("qwen4_moe", 40, 2048) orelse return error.SkipZigTest;
+
+    // 1. DSv4.1: pre-existing manual r5a-000300 folder (no .sushi-loop-meta.json) has distinct fingerprint from v41-000060.
+    const old_ds_json =
+        \\{"format":"sushi-dsv41-loop-v1","core":[24,36],"passes":3,"hidden":5120,
+        \\"entry_sha256":"1111111111111111111111111111111111111111111111111111111111111111",
+        \\"adapters":{"core":{"adapter_sha256":"2222222222222222222222222222222222222222222222222222222222222222"},
+        \\"coda":{"adapter_sha256":"3333333333333333333333333333333333333333333333333333333333333333"}},
+        \\"source":{"run":"r5a","step":300}}
+    ;
+    const old_id = manifestIdentityFromJson(a, .split_bundle, old_ds_json, null, null, ds_entry).?;
+    try testing.expectEqualStrings("r5a-000300", old_id.version());
+    try testing.expect(!std.mem.eql(u8, &old_id.fingerprint, &ds_entry.fingerprint));
+
+    // Official v41-000060 manifest matches built-in Tier 1 catalog fingerprint and version.
+    const new_ds_json =
+        \\{"format":"sushi-dsv41-loop-v1","core":[24,36],"passes":3,"hidden":5120,
+        \\"entry_sha256":"43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251",
+        \\"adapters":{"core":{"adapter_sha256":"c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd"},
+        \\"coda":{"adapter_sha256":"83e16cf07321d0af1a066a51c054f05f4cdd4d52ac6a8dcf9422a08eb7227cd2"}},
+        \\"source":{"source":"v41_graft_train/ckpt/step-000060/loop","step":60}}
+    ;
+    const new_id = manifestIdentityFromJson(a, .split_bundle, new_ds_json, null, null, ds_entry).?;
+    try testing.expectEqualStrings("v41-000060", new_id.version());
+    try testing.expectEqualSlices(u8, &ds_entry.fingerprint, &new_id.fingerprint);
+
+    // 2. Qwen4: matching official sha256 yields built-in version; different sha256 yields distinct fingerprint.
+    const qwen_official =
+        \\{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"c589e2b94a15703f52f79410dc7d0029502c104d46b4e9c2e6e691ca350ac8fc","num_passes":3,"core_start":12,"core_end":28,"hidden_size":2048}
+    ;
+    const q_id = manifestIdentityFromJson(a, .single_bundle, qwen_official, null, null, qwen_entry).?;
+    try testing.expectEqualStrings("v1.0-t3", q_id.version());
+    try testing.expectEqualSlices(u8, &qwen_entry.fingerprint, &q_id.fingerprint);
+
+    // 3. Local folder with `.sushi-loop-meta.json` + rollback-safe atomic update swap.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const loop_dir = try std.fs.path.join(a, &.{ root, baked_subdir });
+    defer a.free(loop_dir);
+    const staged_dir = try std.fs.path.join(a, &.{ root, staged_subdir });
+    defer a.free(staged_dir);
+
+    // Plant old manual /loop (v1)
+    try tmp.dir.createDirPath(io, baked_subdir);
+    const old_st = try minimalSafetensors(a, "old-qwen-weights");
+    defer a.free(old_st);
+    const old_sha = sha256Hex(old_st);
+    const old_m = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2048}}", .{&old_sha});
+    defer a.free(old_m);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.json", .data = old_m });
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.safetensors", .data = old_st });
+
+    const info_before = readInstalledInfo(a, io, root, qwen_entry).?;
+    try testing.expectEqualSlices(u8, &old_sha, &info_before.fingerprint);
+    try testing.expectEqualStrings(old_sha[0..8], info_before.version());
+
+    // Write matching .sushi-loop-meta.json -> version label comes from sidecar.
+    try writeLoopMeta(a, io, loop_dir, qwen_entry.repo, "deadbeef1234", &old_sha, "v0.9-beta", 1_700_000_000);
+    const info_meta = readInstalledInfo(a, io, root, qwen_entry).?;
+    try testing.expectEqualStrings("v0.9-beta", info_meta.version());
+
+    // Corrupt staged update fails verification; existing /loop stays 100% untouched!
+    try tmp.dir.createDirPath(io, staged_subdir);
+    const new_st = try minimalSafetensors(a, "new-qwen-weights-v2");
+    defer a.free(new_st);
+    const new_sha = sha256Hex(new_st);
+    const new_m = try std.fmt.allocPrint(a, "{{\"format\":\"mlx_serve_looped_qwen4_exp_v1\",\"sha256\":\"{s}\",\"num_passes\":3,\"core_start\":12,\"core_end\":28,\"hidden_size\":2048}}", .{&new_sha});
+    defer a.free(new_m);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = new_m });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = old_st }); // wrong bytes!
+    try testing.expectError(error.ChecksumMismatch, verifyStagedDir(a, io, staged_dir, qwen_entry));
+    removeStagedDir(io, root);
+    // Old /loop is still intact with old_sha and v0.9-beta!
+    const still_old = readInstalledInfo(a, io, root, qwen_entry).?;
+    try testing.expectEqualSlices(u8, &old_sha, &still_old.fingerprint);
+    try testing.expectEqualStrings("v0.9-beta", still_old.version());
+
+    // Valid staged update + sidecar + rollback-safe swap replaces /loop cleanly and removes .loop-prev!
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = new_m });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = new_st });
+    try verifyStagedDir(a, io, staged_dir, qwen_entry);
+    try writeLoopMeta(a, io, staged_dir, qwen_entry.repo, "cafebabe9999", &new_sha, "v2.0-t3", 1_700_000_500);
+    try installStagedDir(io, root, true);
+    try testing.expect(hasBakedAdapter(io, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, staged_subdir, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, prev_subdir, .{}));
+    const after_swap = readInstalledInfo(a, io, root, qwen_entry).?;
+    try testing.expectEqualSlices(u8, &new_sha, &after_swap.fingerprint);
+    try testing.expectEqualStrings("v2.0-t3", after_swap.version());
+
+    // 4. parseRepoCommitHeader reads X-Repo-Commit from the final HTTP response block.
+    const hdrs = "HTTP/1.1 302 Found\r\nX-Repo-Commit: aaaaaaa\r\n\r\nHTTP/2 200\r\ncontent-type: application/json\r\nx-repo-commit: d5e365f06811171207f852a415678db3db4d2b28\r\n\r\n";
+    try testing.expectEqualStrings("d5e365f06811171207f852a415678db3db4d2b28", parseRepoCommitHeader(hdrs).?);
+    try testing.expect(parseRepoCommitHeader("HTTP/2 200\r\nx-repo-commit: not-hex!\r\n") == null);
+}
+
+test "loop spec: an empty, unparseable or adapter-less loop folder never wedges install, and the catalog's format is read first" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const loop_dir = try std.fs.path.join(a, &.{ root, baked_subdir });
+    defer a.free(loop_dir);
+    const sha = "abababababababababababababababababababababababababababababababab";
+    const valid = "{\"sha256\":\"" ++ sha ++ "\"}";
+
+    // (a) A 0-byte, unparseable or non-object manifest is no adapter.
+    try tmp.dir.createDirPath(io, baked_subdir);
+    for ([_][]const u8{ "", "  \n", "not json{", "{\"sha256\":", "[1]" }) |body| {
+        try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.json", .data = body });
+        try testing.expect(!hasBakedAdapter(io, root));
+        try testing.expect(findManifest(io, loop_dir) == null);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop_adapter_mlx.json", .data = "{}" });
+    try testing.expect(hasBakedAdapter(io, root));
+
+    // (b) A fresh install replaces a `loop/` holding no adapter (only macOS metadata) instead of failing DirNotEmpty;
+    // one holding a file no adapter installs is left alone.
+    try tmp.dir.deleteTree(io, baked_subdir);
+    try tmp.dir.createDirPath(io, baked_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/.DS_Store", .data = "x" });
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/notes.txt", .data = "mine" });
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
+    try testing.expectError(error.DirNotEmpty, installStagedDir(io, root, false));
+    _ = try tmp.dir.statFile(io, baked_subdir ++ "/notes.txt", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try tmp.dir.deleteFile(io, baked_subdir ++ "/notes.txt");
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
+    try installStagedDir(io, root, false);
+    try testing.expect(hasBakedAdapter(io, root));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, baked_subdir ++ "/.DS_Store", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, prev_subdir, .{}));
+    // A fresh install over an installed adapter keeps it and drops the staged copy.
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = "{\"sha256\":\"" ++ "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd" ++ "\"}" });
+    try installStagedDir(io, root, false);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, staged_subdir, .{}));
+
+    // (c) A stray `loop.json` beside the single-bundle manifest does not shadow it for a single-bundle catalog entry.
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = "{}" });
+    const entry: CatalogEntry = .{
+        .model_types = &.{"single_arch"},
+        .num_hidden_layers = 4,
+        .hidden_size = 64,
+        .repo = "org/adapter",
+        .approx_bytes = 1,
+        .format = .single_bundle,
+        .manifest_format = "single_v1",
+        .manifest_remote_path = "loop_adapter_mlx.json",
+        .version = "v1",
+        .fingerprint = "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef".*,
+        .files = &.{},
+    };
+    const info = readInstalledInfo(a, io, root, &entry) orelse return error.TestExpectedInstalledInfo;
+    try testing.expectEqualStrings(sha, &info.fingerprint);
+    // With no catalog hint, the unreadable stray `loop.json` leaves the single-bundle manifest to answer.
+    const unhinted = readInstalledInfo(a, io, root, null) orelse return error.TestExpectedInstalledInfo;
+    try testing.expectEqualStrings(sha, &unhinted.fingerprint);
+
+    // (d) Oversized (>16 KiB) corrupt manifests are rejected by hasBakedAdapter and repaired by installStagedDir,
+    // while oversized (>16 KiB, <=1 MiB) valid JSON manifests still parse as present.
+    const big_corrupt = try a.alloc(u8, max_probe_manifest_bytes + 512);
+    defer a.free(big_corrupt);
+    @memset(big_corrupt, 'x');
+    try tmp.dir.deleteTree(io, baked_subdir);
+    try tmp.dir.createDirPath(io, baked_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = big_corrupt });
+    try testing.expect(!hasBakedAdapter(io, root));
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = valid });
+    try installStagedDir(io, root, false);
+    try testing.expect(hasBakedAdapter(io, root));
+
+    // A >16 KiB valid JSON object is accepted; >1 MiB is rejected.
+    const big_valid = try a.alloc(u8, max_probe_manifest_bytes + 128);
+    defer a.free(big_valid);
+    @memset(big_valid, ' ');
+    big_valid[0] = '{';
+    big_valid[big_valid.len - 1] = '}';
+    try tmp.dir.deleteTree(io, baked_subdir);
+    try tmp.dir.createDirPath(io, baked_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = big_valid });
+    try testing.expect(hasBakedAdapter(io, root));
+
+    const over_cap = try a.alloc(u8, max_manifest_bytes + 16);
+    defer a.free(over_cap);
+    @memset(over_cap, ' ');
+    over_cap[0] = '{';
+    over_cap[over_cap.len - 1] = '}';
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = over_cap });
+    try testing.expect(!hasBakedAdapter(io, root));
+
+    // Deeply nested corrupt JSON (exhausting the 4 KiB stack validator scratch) is still rejected.
+    var deep: [5000]u8 = undefined;
+    @memset(&deep, '{');
+    try tmp.dir.writeFile(io, .{ .sub_path = baked_subdir ++ "/loop.json", .data = &deep });
+    try testing.expect(!hasBakedAdapter(io, root));
+
+    // Digit-only `--loop-depth` rejects `+N` and `N_N`.
+    try testing.expectEqual(@as(?u32, 3), parseDepth("3"));
+    try testing.expectEqual(@as(?u32, null), parseDepth("+3"));
+    try testing.expectEqual(@as(?u32, null), parseDepth("0_3"));
+}
+
+test "loop spec: optional CatalogFile is skipped when absent, validated when present, and rejected when truncated" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const opt_files = [_]CatalogFile{
+        .{ .remote_path = "loop_adapter_mlx.json", .local_path = "loop_adapter_mlx.json" },
+        .{ .remote_path = "loop_adapter_mlx.safetensors", .local_path = "loop_adapter_mlx.safetensors" },
+        .{ .remote_path = "folded_trunk.safetensors", .local_path = "folded_trunk.safetensors", .optional = true },
+    };
+    const st_hdr = "{}";
+    var st_buf: [8 + st_hdr.len]u8 = undefined;
+    std.mem.writeInt(u64, st_buf[0..8], st_hdr.len, .little);
+    @memcpy(st_buf[8..], st_hdr);
+    var sha: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&st_buf, &sha, .{});
+    const sha_hex = std.fmt.bytesToHex(sha, .lower);
+    const manifest = try std.fmt.allocPrint(
+        a,
+        "{{\"format\":\"opt-v1\",\"num_passes\":2,\"core_start\":2,\"core_end\":4,\"hidden_size\":64,\"sha256\":\"{s}\"}}",
+        .{&sha_hex},
+    );
+    defer a.free(manifest);
+
+    try tmp.dir.createDirPath(io, staged_subdir);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.json", .data = manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/loop_adapter_mlx.safetensors", .data = &st_buf });
+
+    const staged = try std.fs.path.join(a, &.{ root, staged_subdir });
+    defer a.free(staged);
+    const entry: CatalogEntry = .{
+        .model_types = &.{"opt_arch"},
+        .num_hidden_layers = 8,
+        .hidden_size = 64,
+        .repo = "org/opt",
+        .approx_bytes = 10,
+        .format = .single_bundle,
+        .manifest_format = "opt-v1",
+        .manifest_remote_path = "loop_adapter_mlx.json",
+        .version = "v1",
+        .fingerprint = sha_hex,
+        .files = &opt_files,
+    };
+
+    // Absent optional file passes cleanly.
+    try verifyStagedDir(a, io, staged, &entry);
+
+    // Valid optional safetensors file (both empty and with tensor payload) passes cleanly.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &st_buf });
+    try verifyStagedDir(a, io, staged, &entry);
+
+    const ten_hdr = "{\"w\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[0,4]}}";
+    var ten_ok: [8 + ten_hdr.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, ten_ok[0..8], ten_hdr.len, .little);
+    @memcpy(ten_ok[8 .. 8 + ten_hdr.len], ten_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &ten_ok });
+    try verifyStagedDir(a, io, staged, &entry);
+
+    // Body-truncated optional safetensors (valid header length, tensor data_offsets[1] past EOF) is refused.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = ten_ok[0 .. 8 + ten_hdr.len + 2] });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+
+    // Corrupt JSON header (valid 8-byte header length framing) is refused.
+    const bad_json = "{not-json";
+    var bad_json_buf: [8 + bad_json.len]u8 = undefined;
+    std.mem.writeInt(u64, bad_json_buf[0..8], bad_json.len, .little);
+    @memcpy(bad_json_buf[8..], bad_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &bad_json_buf });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+
+    // Inverted data_offsets is refused.
+    const inv_hdr = "{\"w\":{\"dtype\":\"U16\",\"shape\":[2],\"data_offsets\":[4,2]}}";
+    var inv_buf: [8 + inv_hdr.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, inv_buf[0..8], inv_hdr.len, .little);
+    @memcpy(inv_buf[8 .. 8 + inv_hdr.len], inv_hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = &inv_buf });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
+
+    // Truncated header-length optional safetensors file is refused before atomic install.
+    try tmp.dir.writeFile(io, .{ .sub_path = staged_subdir ++ "/folded_trunk.safetensors", .data = "tiny" });
+    try testing.expectError(error.InvalidSafetensors, verifyStagedDir(a, io, staged, &entry));
 }

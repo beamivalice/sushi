@@ -2861,3 +2861,117 @@ test "R2L-01: trimmedCheckpointBytes bills looped core QSA pooled transfer and s
     // Layer 0 transfers [2, 4, 8] bf16 = 128 B; layer 1 (initialized GDN) adds 0 B.
     try testing.expectEqual(base_bytes + 2 * 4 * 8 * 2, trimmed_bytes);
 }
+
+test "HotPrefixCache: a budget shrink under a sole checked-out entry settles once checkout releases" {
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    try pcCommitPlain(&hc, s, 1, 600);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    const slot: usize = 0x5151;
+    hc.ssd_first = true;
+    try testing.expect(hc.checkoutIfEligible(0, 600, slot, &.{}));
+    // Donate: the slot owns the buffers; the cache still bills them.
+    hc.donateCheckout(slot);
+    hc.setBudget(1024); // far under the entry
+    // Only a checked-out entry: nothing is evictable, so the cache stays over the new cap.
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expect(hc.current_kv_bytes > hc.max_kv_bytes);
+    try testing.expectEqual(@as(u64, 0), hc.evictableBytes());
+    // The slot ends without committing: the entry drops, and the bill returns to the sum of the survivors.
+    hc.releaseCheckout(slot, "test");
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+    try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
+}
+
+test "HotCacheGauge: reset clears counters, frees digests, and credits only evictable bytes for short prompts" {
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    try pcCommitPlain(&hc, s, 1, 600);
+    try pcCommitPlain(&hc, s, 9_000, 600);
+    HotPrefixCache.beginCheckout(&hc.entries.items[1], 0x777, .whole);
+    const evictable = hc.evictableBytes();
+    const resident = hc.residentBytes();
+    try testing.expect(evictable < resident);
+
+    var gauge: pc.HotCacheGauge = .{};
+    defer gauge.reset(testing.allocator);
+    gauge.publish(testing.allocator, testing.io, &hc);
+    try testing.expect(gauge.resident.load(.monotonic) > 0);
+    // The published digest residency excludes checked-out bytes; a short prompt (no fingerprint) may claim only that.
+    try testing.expectEqual(evictable, gauge.reclaimableFor(testing.io, &.{ 7, 8, 9 }));
+
+    gauge.reset(testing.allocator);
+    try testing.expectEqual(@as(u64, 0), gauge.resident.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), gauge.reclaimable.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), gauge.digests.len);
+    try testing.expectEqual(@as(u64, 0), gauge.digest_residency);
+    try testing.expectEqual(@as(u64, 0), gauge.reclaimableFor(testing.io, &.{ 7, 8, 9 }));
+}
+
+test "HotCacheGauge: reset waits for a live reader holding mu and never overwrites the mutex" {
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    try pcCommitPlain(&hc, s, 1, 400);
+
+    var gauge: pc.HotCacheGauge = .{};
+    defer gauge.reset(testing.allocator);
+    gauge.publish(testing.allocator, testing.io, &hc);
+    try testing.expect(gauge.digests.len > 0);
+
+    // Simulate a connection thread inside `reclaimableFor` holding `gauge.mu`.
+    gauge.mu.lockUncancelable(testing.io);
+    const Resetter = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        finished: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This(), g: *pc.HotCacheGauge) void {
+            self.started.store(true, .release);
+            g.reset(testing.allocator);
+            self.finished.store(true, .release);
+        }
+    };
+    var resetter: Resetter = .{};
+    var t = try std.Thread.spawn(.{}, Resetter.run, .{ &resetter, &gauge });
+
+    while (!resetter.started.load(.acquire)) std.atomic.spinLoopHint();
+    try testing.io.sleep(.fromMilliseconds(10), .awake);
+    // While the reader holds `mu`, `reset` must stay blocked, digests must remain intact,
+    // and no second lock may be admitted.
+    try testing.expect(!resetter.finished.load(.acquire));
+    try testing.expect(!gauge.mu.tryLock());
+    try testing.expect(gauge.digests.len > 0);
+
+    gauge.mu.unlock(testing.io);
+    t.join();
+    try testing.expect(resetter.finished.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), gauge.resident.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), gauge.reclaimable.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), gauge.digests.len);
+    try testing.expectEqual(@as(u64, 0), gauge.digest_residency);
+    try testing.expectEqual(@as(u64, 0), gauge.reclaimableFor(testing.io, &.{ 1, 2, 3 }));
+}
+
+test "HotCacheGauge: publishWithExtra clears stale digests and digest_residency on digestsAlloc OOM" {
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    try pcCommitPlain(&hc, s, 1, 600);
+    try pcCommitPlain(&hc, s, 9_000, 600);
+
+    var gauge: pc.HotCacheGauge = .{};
+    defer gauge.reset(testing.allocator);
+    gauge.publish(testing.allocator, testing.io, &hc);
+    try testing.expect(gauge.digests.len == 2);
+    try testing.expect(gauge.digest_residency > 0);
+    try testing.expect(gauge.reclaimableFor(testing.io, &.{ 7, 8, 9 }) > 0);
+
+    // On OOM inside `digestsAlloc`, the previous digests must be freed and cleared to zero
+    // so a shrink never leaves stale larger `digest_residency` behind.
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    gauge.publishWithExtra(failing.allocator(), testing.io, &hc, 0);
+    try testing.expectEqual(@as(usize, 0), gauge.digests.len);
+    try testing.expectEqual(@as(u64, 0), gauge.digest_residency);
+    try testing.expectEqual(@as(u64, 0), gauge.reclaimableFor(testing.io, &.{ 7, 8, 9 }));
+}

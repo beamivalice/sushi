@@ -14,6 +14,7 @@ const exl3 = @import("sushi_exl3");
 const store_mod = @import("dsv41_store.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
+const mla_joined = @import("dsv41_mla_joined.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_snapshot = @import("dsv41_snapshot.zig");
@@ -43,9 +44,25 @@ pub const WarmScope = enum { all, mlx };
 pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
     dsv41_model.resetState(m);
     defer dsv41_model.resetState(m);
-    if (m.loop != null and (scope == .all or !m.onEngine())) {
-        try loop_ops.warmLoopPipelines(dsv41_model.stateStream(m), m.act);
-    }
+    defer if (m.loop) |lp| lp.resetEarlyExitStats();
+    if (m.loop) |lp| if (scope == .all or !m.onEngine()) {
+        const s = dsv41_model.stateStream(m);
+        try loop_ops.warmLoopPipelines(s, m.act);
+        if (lp.earlyExitActive()) {
+            const host = mlx.engine.enter(s);
+            defer host.end();
+            for ([_]usize{ 1, 2, dsv41_model.loop_mod.early_exit_max_rows }) |rows| {
+                var a = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(a);
+                var b = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(b);
+                const sh = [_]c_int{ ci(rows), ci(m.cfg.hc_mult), ci(m.cfg.dim) };
+                try mlx.check(mlx.mlx_ones(&a, &sh, 3, m.act, s));
+                try mlx.check(mlx.mlx_ones(&b, &sh, 3, m.act, s));
+                _ = try dsv41_model.convergedRows(a, b, lp.early_exit_cos, s);
+            }
+        }
+    };
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
     // With decode on the engine, MLX runs no forward, so only the engine's decode widths are warmed.
@@ -108,6 +125,7 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
         try warmOwnCapture(m);
         try warmOwnImages(m);
         try warmOwnStream(m);
+        try warmOwnLoopWindow(m, ids[0]);
         try warmOwnRows(m, ids[0]);
     }
 }
@@ -146,6 +164,18 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
             dsv41_borrow.enterWarmRowsMlx(seqs[0..n], &m.cfg);
             try warmRun(try dsv41_forward.extendRows(m, segs[0..n]));
         }
+    }
+    if (m.fused and m.cfg.layers > 0) {
+        try mla_joined.warmSpanPipelines(m.gpa, m.s, .{
+            .heads = m.cfg.heads,
+            .head_dim = m.cfg.head_dim,
+            .rope_dim = m.cfg.rope_dim,
+            .o_groups = m.cfg.o_groups,
+            .act = m.act,
+            .sink_dt = mlx.mlx_array_dtype(m.layers[0].sink),
+            .qat_on = m.qat_on,
+            .attn_nax = m.attn_nax,
+        });
     }
     // A load whose plans hold its grouped DSpark ticks makes their pipelines from the plans' own probes, with no
     // forward.
@@ -402,6 +432,76 @@ fn warmOwnStream(m: *Model) !void {
     defer dsv41_model.ownEnd(m, was);
     try warmBudget(m, rows);
     try warmRun(try dsv41_model.extend(m, ctx, .last));
+}
+
+/// Warms the opt-in `SUSHI_LOOP_RING_WINDOW > cfg.window` windowed-indexer (`indexStreamWindowed`
+/// + non-streamed) and inherited-`topk` filter Metal pipelines (2D broadcasted `ge (i32,i32->bool)`
+/// and `where {.flat = 0b100}` / `0b111`) when the configured `ring_window` exceeds the warm
+/// context (`4096`/`8192` vs ~2k warm context), preventing late pipeline compiles after pool seal.
+fn warmOwnLoopWindow(m: *Model, t1: u32) !void {
+    const lp = m.loop orelse return;
+    if (!m.onEngine() or lp.depth < 2 or lp.ring_window <= m.cfg.window) return;
+    const c = &m.cfg;
+    const saved_rw = lp.ring_window;
+    defer lp.ring_window = saved_rw;
+
+    // Temporarily lower `ring_window` just above `c.window` so `compressedPicks` enters the
+    // windowed-indexer & inherited-`topk` paths (rather than skipping comp) and the short warm
+    // context triggers both `p0 + Ls > ring_window` and `key_lo > 0`.
+    const temp_rw: u32 = @intCast(c.window + 1);
+    const tile = mla.indexStreamTileMin(c, m.act);
+    const prefill_rows = @min(c.max_pos -| 4, @max(@as(usize, temp_rw) + 2, 2 * tile + 2));
+    if (prefill_rows <= temp_rw) return;
+
+    lp.ring_window = temp_rw;
+    const saved_tile = m.index_stream_tile;
+    defer m.index_stream_tile = saved_tile;
+    const saved_nax_keys = m.index_nax_keys;
+    defer m.index_nax_keys = saved_nax_keys;
+
+    dsv41_model.resetState(m);
+    defer dsv41_model.resetState(m);
+
+    const ctx = try m.gpa.alloc(u32, prefill_rows);
+    defer m.gpa.free(ctx);
+    for (ctx, 0..) |*t, i| t.* = @intCast((i * 7 + 3) % c.vocab);
+
+    const was = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, was);
+
+    // 1. Wide prefill chunk with smallest tile warms `indexStreamWindowed` (`Ls > 1`, `tail_nb > tile`)
+    //    and multi-row inherited-`topk` filtering.
+    {
+        m.index_stream_tile = tile;
+        const armed = m.arm(.prefill);
+        defer armed.end();
+        try warmBudget(m, prefill_rows);
+        try warmRun(try dsv41_model.extend(m, ctx, .last));
+    }
+
+    // 2. Restore `index_stream_tile` and run `Ls = 1` (both scalar & NAX) and `Ls = 2` at
+    //    `p0 = prefill_rows > temp_rw` (`key_lo > 0`) to warm non-streamed windowed `indexer`
+    //    (`key_lo > 0` shift + 2D `row_lo_local` masking) and narrow inherited-`topk` filtering.
+    m.index_stream_tile = saved_tile;
+    {
+        const armed = m.arm(.step);
+        defer armed.end();
+        try warmBudget(m, 1);
+        try warmRun(try dsv41_model.extend(m, &.{t1}, .last));
+        if (prefill_rows + 2 <= c.max_pos) {
+            m.index_nax_keys = 0;
+            try warmBudget(m, 1);
+            try warmRun(try dsv41_model.extend(m, &.{t1}, .last));
+            m.index_nax_keys = saved_nax_keys;
+        }
+    }
+    if (prefill_rows + 4 <= c.max_pos) {
+        const two = [2]u32{ t1, t1 };
+        const armed = m.arm(.verify);
+        defer armed.end();
+        try warmBudget(m, 2);
+        try warmRun(try dsv41_model.extend(m, &two, .last));
+    }
 }
 
 /// The forwards a request runs on the engine of our own, whose pipelines are its own to compile: a one-row step and,

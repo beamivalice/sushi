@@ -44,13 +44,14 @@ pub fn verifyQmmNaxAvailable() bool {
 
 var nax_sdpa_logged = false;
 
-/// mlx >= 0.32.2 serves hd-256 attention on NAX with a fused full-attention
-/// kernel (`sdpa_full_self_attention_nax`), auto only at >= 1024 causal rows
-/// and reachable below that through `force_fused`. Preferred wherever NAX is
-/// available; elsewhere sushi_attn_p256 and the split/vector path serve.
+/// mlx >= 0.32.2 and Cooler's steel_attention_dsplit serve hd-256 causal
+/// attention on NAX with a fused full-attention kernel, auto only at >= 1024
+/// causal rows and reachable below that through `force_fused`. Preferred
+/// wherever NAX is available; elsewhere sushi_attn_pd and the split/vector
+/// path serve.
 pub fn naxSdpaPreferred() bool {
     const on = verifyQmmNaxAvailable();
-    if (on and !nax_sdpa_logged) log.info("[nax-sdpa] engaged: stock fused sdpa (force_fused) serves hd-256 causal prefill and verify blocks > 8 rows; sushi_attn_p256 causal arm declined\n", .{});
+    if (on and !nax_sdpa_logged) log.info("[nax-sdpa] engaged: fused NAX steel_attention_dsplit (force_fused) selected for hd-256 causal blocks > 8 rows (preferred over sushi_attn_pd on M5)\n", .{});
     nax_sdpa_logged = on or nax_sdpa_logged;
     return on;
 }

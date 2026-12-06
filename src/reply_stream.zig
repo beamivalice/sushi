@@ -126,7 +126,7 @@ pub const ReplyStream = struct {
             .content = .{ .reading = cfg.reading, .mark = .{ .on = !gated }, .opens_thoughts = !gated },
             .thought_mark = .{ .on = !gated },
             .think_scan = .{ .reading = cfg.reading },
-            .tool_scan = .{ .reading = cfg.reading, .tools_json = cfg.tools_json },
+            .tool_scan = .{ .reading = cfg.reading },
             .thought_scan = .{ .think = .{ .reading = cfg.reading } },
         };
     }
@@ -198,33 +198,22 @@ pub const ReplyStream = struct {
         self.beginEvents();
         if (!self.gated_stream or self.delivery != null) return self.finishEvents(allocator);
         const origin = self.currentOrigin(false);
-        const was_open = self.tool_stream.opened != null;
-        if (was_open) {
-            if (try self.tool_stream.beat(allocator, io, self.text_buf.items, origin, self.cfg.tools_json, self.cfg.tool_progress_policy)) |b| {
-                try self.pending_events.append(allocator, .{ .tool_beat = b });
-            }
-            return self.finishEvents(allocator);
-        }
-
-        const pending = (try reply_mod.pendingCall(allocator, self.text_buf.items, origin, self.cfg.tools_json)) orelse {
+        const b = (try self.tool_stream.beatAt(allocator, io, self.text_buf.items, origin, self.cfg.tools_json, self.cfg.tool_progress_policy)) orelse {
             return self.finishEvents(allocator);
         };
-        defer pending.deinit(allocator);
-        if (pending.finished.len > 0) return self.finishEvents(allocator);
-
-        const b = (try self.tool_stream.beat(allocator, io, self.text_buf.items, origin, self.cfg.tools_json, self.cfg.tool_progress_policy)) orelse {
-            return self.finishEvents(allocator);
-        };
-        if (b == .open) {
-            try self.flushPendingPrefix(allocator, tok, self.text_buf.items[0..pending.start]);
-            self.text_delivered = @max(self.text_delivered, pending.start);
-            self.live_hold_tokens = 0;
-            self.token_lens.clearRetainingCapacity();
-            self.think_scan.reset();
-            self.tool_scan.reset();
-            self.thought_scan.reset();
+        switch (b) {
+            .open => |start| {
+                try self.flushPendingPrefix(allocator, tok, self.text_buf.items[0..start]);
+                self.text_delivered = @max(self.text_delivered, start);
+                self.live_hold_tokens = 0;
+                self.token_lens.clearRetainingCapacity();
+                self.think_scan.reset();
+                self.tool_scan.reset();
+                self.thought_scan.reset();
+            },
+            .tick => {},
         }
-        try self.pending_events.append(allocator, .{ .tool_beat = b });
+        try self.pending_events.append(allocator, .{ .tool_beat = b.beat() });
         return self.finishEvents(allocator);
     }
 
@@ -2138,8 +2127,8 @@ test "reply_stream Rule 3 (M-54): reversed-key 10 KiB bare JSON buffers cleanly 
         try testing.expectEqualStrings("tool_calls", gs.finish_reason);
     }
 
-    // 2. Leading bare-args JSON (`{"command":"ls"}`) matches declared `Bash` property in `tools_json`:
-    //    streaming holds it identically to batch `inferBareJsonToolCalls` instead of flushing as prose.
+    // 2. Leading bare-args JSON (`{"command":"ls"}`) without a `"name"` key is NOT inferred as a tool call;
+    //    streaming and batch settlement both keep it as visible content.
     {
         var rs = ReplyStream.init(.{
             .reading = .text,
@@ -2158,14 +2147,15 @@ test "reply_stream Rule 3 (M-54): reversed-key 10 KiB bare JSON buffers cleanly 
                 else => {},
             };
         }
-        try testing.expectEqual(@as(usize, 0), rs.text_delivered);
         var gs = try rs.settleGated(a, null, null, "stop", null);
         defer gs.deinit(a);
-        const tool_reply = gs.settled.?.reply orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(@as(usize, 1), tool_reply.calls.len);
-        try testing.expectEqualStrings("Bash", tool_reply.calls[0].name);
-        try testing.expectEqualStrings("tool_calls", gs.finish_reason);
-        try testing.expectEqualStrings("", streamed_content.items);
+        for (gs.events) |ev| switch (ev) {
+            .content_delta => |d| try streamed_content.appendSlice(a, d),
+            else => {},
+        };
+        try testing.expect(gs.settled.?.reply == null);
+        try testing.expectEqualStrings("stop", gs.finish_reason);
+        try testing.expectEqualStrings("{\"command\":\"ls\"}", streamed_content.items);
     }
 
     // 3. Defense-in-depth anti-double-emit lock: when earlier prose `{x}` caused `ToolHoldScan` to flush
@@ -2392,5 +2382,78 @@ test "R5C-08: settleGated must return settled.finish_reason (stop/tool_calls) wh
         var settled = try rs.settleGated(a, null, "STOP", "length", null);
         defer settled.deinit(a);
         try testing.expectEqualStrings("stop", settled.finish_reason);
+    }
+}
+
+test "reply_stream: onKeepalive opens once with flushed thought+preamble and then ticks" {
+    const a = testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"notes":{"type":"string"}},"required":["city"]}}}]
+    ;
+    const raw =
+        "<think>Check weather.</think>\nLet me check.\n" ++
+        "<tool_call>\n<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n<parameter=notes>\nstill writing";
+
+    // With closed_thought_first = false, closed thought blocks opening.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = true,
+            .has_tools = true,
+            .live_tool_gate = false,
+            .tools_json = tools,
+            .dialect = .function_tag,
+            .tool_progress_policy = .{ .closed_thought_first = false },
+        });
+        defer rs.deinit(a);
+        _ = try rs.pushChunk(a, null, raw, false);
+        const evs = try rs.onKeepalive(a, testing.io, null);
+        try testing.expectEqual(@as(usize, 0), evs.len);
+        try testing.expect(rs.tool_stream.opened == null);
+    }
+
+    // With closed_thought_first = true, first keepalive flushes thought + preamble then opens; second only ticks.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = true,
+            .has_tools = true,
+            .live_tool_gate = false,
+            .tools_json = tools,
+            .dialect = .function_tag,
+            .tool_progress_policy = .{ .closed_thought_first = true },
+        });
+        defer rs.deinit(a);
+        _ = try rs.pushChunk(a, null, raw, false);
+
+        var saw_reasoning = false;
+        var saw_close = false;
+        var saw_content = false;
+        var saw_open = false;
+        for (try rs.onKeepalive(a, testing.io, null)) |ev| switch (ev) {
+            .reasoning_delta => |r| {
+                try testing.expectEqualStrings("Check weather.", r);
+                saw_reasoning = true;
+            },
+            .reasoning_close => saw_close = true,
+            .content_delta => |c| {
+                try testing.expectEqualStrings("Let me check.", c);
+                saw_content = true;
+            },
+            .tool_beat => |tb| {
+                try testing.expectEqual(tool_progress.Beat.open, tb.beat);
+                try testing.expectEqualStrings("get_weather", tb.opened.name);
+                saw_open = true;
+            },
+            .budget_exhausted => return error.UnexpectedBudgetExhausted,
+        };
+        try testing.expect(saw_reasoning and saw_close and saw_content and saw_open);
+
+        const tick_evs = try rs.onKeepalive(a, testing.io, null);
+        try testing.expectEqual(@as(usize, 1), tick_evs.len);
+        try testing.expect(tick_evs[0] == .tool_beat);
+        try testing.expectEqual(tool_progress.Beat.tick, tick_evs[0].tool_beat.beat);
     }
 }

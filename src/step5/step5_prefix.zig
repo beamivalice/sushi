@@ -540,7 +540,7 @@ pub fn restoreEntry(hc: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap:
 
 pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const model.ModelConfig, model_dir: []const u8, xfm: *trunk.Trunk) !?[]u8 {
     _ = .{ model_dir, xfm };
-    const bias = config.expertCacheBias();
+    const bias = config.effectiveExpertCacheBias();
     if (!(bias > 0)) return null;
     const ns = config.cacheLayoutNamespace() orelse "";
     return try std.fmt.allocPrint(allocator, "{s}{s}cbias{x:0>8}", .{ ns, if (ns.len > 0) "-" else "", @as(u32, @bitCast(bias)) });

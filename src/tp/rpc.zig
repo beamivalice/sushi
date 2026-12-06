@@ -29,7 +29,7 @@ pub const Book = enum(u32) {
 };
 
 pub const wire_magic: [4]u8 = .{ 'S', 'T', 'P', '1' };
-pub const protocol_version: u32 = 1;
+pub const protocol_version: u32 = 2;
 pub const max_body_words: usize = 64 * 1024 * 1024;
 
 pub fn decodeOp(raw: u32) error{SushiTpInvalidOp}!Op {
@@ -673,4 +673,12 @@ test "rpc: R3W-14 StreamState.leadWith keeps self.seq intact when send_fn fails 
     const huge_slice: []const u32 = @as([*]const u32, @ptrFromInt(4))[0 .. max_body_words + 1];
     try t.expectError(error.SushiTpPayloadTooLarge, leader.leadWith(.{ .op = @backingInt(Op.end) }, huge_slice, Wire.send));
     try t.expectEqual(@as(u32, 1), leader.seq);
+}
+
+test "v1 peers cannot join a group using six-word adaptive forward rows" {
+    const current = Handshake.init(0, 2, @splat(0));
+    var legacy = current;
+    legacy.protocol_version = 1;
+    legacy.rank = 1;
+    try @import("std").testing.expectError(error.SushiTpVersionMismatch, current.verifyCluster(&(current.encode() ++ legacy.encode())));
 }

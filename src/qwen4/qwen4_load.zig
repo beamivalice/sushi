@@ -24,8 +24,9 @@ const specWarmIds = Trunk.specWarmIds;
 const specWarmEvalFree = Trunk.specWarmEvalFree;
 const verifyQmmNaxAvailable = trunk.verifyQmmNaxAvailable;
 
-/// Adds the loop adapter's resident weight bytes to the cold-load resident estimate when `--loop` is requested.
-/// Returns null when loop is off so the stock path stays 100% byte-identical.
+/// Computes exact PLE-excluded resident weight bytes for resident BF16 checkpoints (skipping SSD-only PLE shards,
+/// including mixed shards) and adds the loop adapter's resident bytes when `--loop` is requested.
+/// Returns null on quantized packs without `--loop` so their stock path stays 100% byte-identical.
 pub fn residentLoadBytes(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -34,12 +35,25 @@ pub fn residentLoadBytes(
     load_vision: bool,
     mtp_on: bool,
 ) !?u64 {
-    if (!config.loop.spec.isRequested()) return null;
-    const base = try model_load_streaming.sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on);
-    const dir_opt = qwen4_loop.resolveDirForSpec(allocator, io, model_dir, config.loop.spec) catch return base;
+    const wants_bf16_bill = !config.expert_streaming and config.quant_bits == 0 and config.expert_layout == .bf16_fused;
+    if (!config.loop.spec.isRequested() and !wants_bf16_bill) return null;
+    const base = model_load_streaming.sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on) catch |err| {
+        if (!config.loop.spec.isRequested() and (err == error.InvalidSafetensorsIndex or err == error.NoWeightFiles or err == error.FileNotFound)) return null;
+        return err;
+    };
+    // When loop is inactive (e.g. `--loop --loop-depth 1`) or `config.loop.resident_bytes` was already stamped
+    // (e.g. by `stampLoopAvailability`), `sushiResidentLoadBytes` already has the exact `residentExtra` — never double-count.
+    if (!config.loop.billedActive() or config.loop.resident_bytes > 0) return base;
+    const dir_opt = qwen4_loop.resolveDirForSpec(allocator, io, model_dir, config.loop.spec) catch |err| switch (err) {
+        error.LoopMissing => return base,
+        else => return err,
+    };
     const dir = dir_opt orelse return base;
     defer allocator.free(dir);
-    const extra = qwen4_loop.estimateResidentBytesFromDir(allocator, io, dir) catch 0;
+    const extra = qwen4_loop.estimateResidentBytesFromDir(allocator, io, dir) catch |err| switch (err) {
+        error.LoopMissing => 0,
+        else => return err,
+    };
     return base +| extra;
 }
 
@@ -300,4 +314,50 @@ test "spec warm-up covers exactly the group shapes the scheduler can build" {
     try testing.expectEqual(@as(usize, 3), specWarmGroupSeq(7, 2, 6));
     try testing.expectEqual(@as(usize, 2), specWarmGroupSeq(7, 3, 6));
     try testing.expectEqual(@as(usize, 3), specWarmGroupSeq(16, 2, 2));
+}
+
+test "qwen4 load: residentLoadBytes propagates malformed loop adapter errors instead of swallowing them as zero" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Minimal valid BF16 safetensors file + index so sushiResidentLoadBytes returns a non-zero base bill.
+    const hdr = "{\"language_model.model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}}";
+    var st_buf: [8 + hdr.len + 32]u8 = @splat(0);
+    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
+    @memcpy(st_buf[8 .. 8 + hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &st_buf });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"metadata\":{},\"weight_map\":{\"language_model.model.embed_tokens.weight\":\"model.safetensors\"}}",
+    });
+
+    var root_buf: [512]u8 = undefined;
+    const model_dir = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    var cfg: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .expert_layout = .bf16_fused,
+        .quant_bits = 0,
+        .expert_streaming = false,
+        .loop = .{ .spec = .{ .enabled = true, .dir = "/nonexistent/loop/dir" } },
+    };
+    // Missing loop adapter returns base cleanly (LoopMissing -> 0 extra).
+    const base_missing = (try residentLoadBytes(io, a, model_dir, &cfg, false, false)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 32), base_missing);
+
+    // Valid manifest + corrupt safetensors header must propagate error.LoopHeaderMalformed (never catch 0).
+    try tmp.dir.createDir(io, "loop", .default_dir);
+    const manifest =
+        \\{"format":"mlx_serve_looped_qwen4_exp_v1","sha256":"0000000000000000000000000000000000000000000000000000000000000000","num_passes":3,"core_start":1,"core_end":2,"hc_count":1,"hidden_size":4,"mixer_layers":[],"mixer_source":"core_exit","s_hat_mode":"mul_ref_rms","coda_lora_layers":0,"loop_cd_omega":0.0,"loop_cd_ref":"prev","loop_cd_rms_mode":"per_stream","dtype":"bfloat16","tensor_count":1}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.safetensors", .data = "bad" });
+    cfg.loop = .{ .spec = .{ .enabled = true } };
+    try testing.expectError(error.LoopHeaderMalformed, residentLoadBytes(io, a, model_dir, &cfg, false, false));
+
+    // Malformed manifest JSON must propagate error.LoopMalformed.
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{not json" });
+    try testing.expectError(error.LoopMalformed, residentLoadBytes(io, a, model_dir, &cfg, false, false));
 }

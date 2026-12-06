@@ -88,7 +88,7 @@ const shared_options = [_]Option{
 const chunk_expected = "expected " ++ settings_resolve.static_chunk_rungs_text;
 
 fn chunkRows(value: []const u8) ?u32 {
-    const n = std.fmt.parseInt(u32, value, 10) catch return null;
+    const n = @import("../flag_value.zig").parseDigits(u32, value) orelse return null;
     return if (settings_resolve.isStaticChunkRung(n)) n else null;
 }
 
@@ -178,12 +178,25 @@ fn archSupportsLoop(comptime t: registry.Tag) bool {
     return comptime hasDecl(t, "supports_loop") and flagsOf(t).supports_loop;
 }
 
+fn archSupportsLoopExit(comptime t: registry.Tag) bool {
+    return comptime archSupportsLoop(t) and hasDecl(t, "supports_loop_exit") and flagsOf(t).supports_loop_exit;
+}
+
 /// True iff the named architecture declares looped-decoder support (`supports_loop = true`),
 /// ignoring runtime pack/Cooler eligibility.
 pub fn archDeclaresLoop(model_type: []const u8) bool {
-    const tag = registry.ofModelType(model_type) orelse return false;
+    const tag = arch_config.tagOfType(model_type) orelse return false;
     return switch (tag) {
         inline else => |t| comptime archSupportsLoop(t),
+    };
+}
+
+/// True iff the named architecture declares token-level adaptive early exit (`supports_loop_exit = true`),
+/// ignoring runtime pack/Cooler eligibility.
+pub fn archDeclaresLoopExit(model_type: []const u8) bool {
+    const tag = arch_config.tagOfType(model_type) orelse return false;
+    return switch (tag) {
+        inline else => |t| comptime archSupportsLoopExit(t),
     };
 }
 
@@ -201,16 +214,50 @@ pub fn supportsLoop(config: *const model.ModelConfig) bool {
     };
 }
 
+/// True iff this model's architecture supports looped decoding on Sushi Cooler AND declares
+/// token-level adaptive early exit (`supports_loop_exit = true`).
+pub fn supportsLoopExit(config: *const model.ModelConfig) bool {
+    if (!supportsLoop(config)) return false;
+    const tag = arch_config.tagOf(config) orelse return false;
+    return switch (tag) {
+        inline else => |t| comptime archSupportsLoopExit(t),
+    };
+}
+
+/// Probes planned loop adapter geometry, resident bytes, and manifest digest from disk headers
+/// BEFORE streaming budget solving, Stage-1 eviction, preflight, and pipeline scope computation.
+/// When `enabled` is false (unsupported arch/non-Cooler or loop not requested), clears any stale
+/// arch-specific pre-load loop stats without touching the filesystem.
+/// Pure host-tier (MLX-free); no-op on architectures without a `probeLoop` hook.
+pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
+    const tag = arch_config.tagOf(config) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime hasDecl(t, "probeLoop")) flagsOf(t).probeLoop(io, config, model_dir, enabled),
+    }
+}
+
 threadlocal var loop_refusal_buf: [192]u8 = undefined;
 
-fn loopRefusal(comptime t: registry.Tag, use: LaunchFlagUse) ?[]const u8 {
-    if (comptime archSupportsLoop(t)) return null;
-    const flag = use.loop.firstFlagName() orelse return null;
-    return std.fmt.bufPrint(
-        &loop_refusal_buf,
-        "{s} has no effect on {s}: this model does not support looped decoding; drop the flag",
-        .{ flag, registry.Mod(t).model_types[0] },
-    ) catch "--loop has no effect on this model: it does not support looped decoding; drop the flag";
+fn loopRefusal(comptime t: registry.Tag, model_type: []const u8, use: LaunchFlagUse) ?[]const u8 {
+    if (comptime !archSupportsLoop(t)) {
+        const flag = use.loop.firstFlagName() orelse return null;
+        return std.fmt.bufPrint(
+            &loop_refusal_buf,
+            "{s} has no effect on {s}: this model does not support looped decoding; drop the flag",
+            .{ flag, registry.Mod(t).model_types[0] },
+        ) catch "--loop has no effect on this model: it does not support looped decoding; drop the flag";
+    }
+    if (comptime !archSupportsLoopExit(t)) {
+        if (use.loop.exit_cos != loop_spec.default_exit_cos or use.loop.exit_cos_given) {
+            const mt = if (model_type.len > 0) model_type else registry.Mod(t).model_types[0];
+            return std.fmt.bufPrint(
+                &loop_refusal_buf,
+                "--loop-exit-cos is not supported on {s}; drop the flag",
+                .{mt},
+            ) catch "--loop-exit-cos is not supported on this model; drop the flag";
+        }
+    }
+    return null;
 }
 
 /// A launch flag with nothing to act on in this arch, named with the reason; null when every flag given applies.
@@ -222,7 +269,7 @@ pub fn archFlagRefusal(config: *const model.ModelConfig, use: LaunchFlagUse) ?[]
     const tag = arch_config.tagOf(config) orelse return null;
     switch (tag) {
         inline else => |t| {
-            if (loopRefusal(t, use)) |r| return r;
+            if (loopRefusal(t, config.model_type, use)) |r| return r;
             if (comptime hasDecl(t, "refusal")) if (flagsOf(t).refusal(config, use)) |r| return r;
             if (mtpDepthRefusal(t, config, use)) |r| return r;
             return coolerRefusal(t, config, use);
@@ -307,6 +354,7 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
     const exclusive = if (stub) arch_config.fact(config, "exclusive_decode") else arch_config.exclusiveDecode(config);
     const row_cap = if (stub) arch_sched.staticRowCap(config) else arch_sched.rowCap(config);
     const supports_loop = supportsLoop(config);
+    const supports_loop_exit = supportsLoopExit(config);
     return .{
         .arch = config.model_type,
         .streams_experts = config.supportsExpertStreaming(),
@@ -325,6 +373,7 @@ fn settingsFitWith(config: *const model.ModelConfig, stub: bool) model_settings.
         .exclusive_decode = exclusive,
         .max_concurrent_cap = if (exclusive) 1 else @intCast(row_cap orelse sched_policy.MAX_BATCH_GROUP),
         .supports_loop = supports_loop,
+        .supports_loop_exit = supports_loop_exit,
         .loop_available = supports_loop and (config.loop.baked_available or config.loop.active),
     };
 }
@@ -357,7 +406,7 @@ pub fn settingsSsdPrefetchIgnoredLine(config: *const model.ModelConfig) ?[]const
 /// A non-zero `--expert-cache-bias` (flag or model setting) on an engine whose arch has no cache-favoring pick is ignored
 /// with this one line.
 pub fn expertCacheBiasIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (!(config.expertCacheBias() > 0) or admission.expertStream(config).cache_bias) return null;
+    if (!config.expertCacheBiasSetting().isActive() or admission.expertStream(config).cache_bias) return null;
     return "[expert-bias] ignored: this model has no cache-favoring pick";
 }
 
@@ -382,8 +431,13 @@ pub fn settingsKvQuantIgnoredLine(config: *const model.ModelConfig) ?[]const u8 
 
 /// Model-settings.json loop keys on a model or load that cannot run looped decoding are ignored with one line, never a refusal.
 pub fn settingsLoopIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (supportsLoop(config)) return null;
-    if (config.overrides.loop == null and config.overrides.loop_depth == null and config.overrides.loop_cd_omega == null and config.overrides.loop_cd_ref == null) return null;
+    if (supportsLoop(config)) {
+        if (!supportsLoopExit(config) and config.overrides.loop_exit_cos != null) {
+            return "model-settings.json loop_exit_cos is ignored: this model does not support adaptive early exit";
+        }
+        return null;
+    }
+    if (config.overrides.loop == null and config.overrides.loop_depth == null and config.overrides.loop_cd_omega == null and config.overrides.loop_cd_ref == null and config.overrides.loop_exit_cos == null) return null;
     if (arch_config.tagOf(config)) |tag| {
         const arch_ok = switch (tag) {
             inline else => |t| comptime archSupportsLoop(t),
@@ -576,21 +630,32 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
     const saved = model_settings.expert_cache_bias_flag;
     defer model_settings.expert_cache_bias_flag = saved;
     model_settings.expert_cache_bias_flag = null;
-    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
+    for ([_][]const u8{ "deepseek_v41", "qwen4_exp", "qwen4_moe", "hy_v4_flash", "step5_vl", "mimo_v2", "glm5_next" }) |arch| {
         if (!built(arch)) continue;
         var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
         try testing.expect(expertCacheBiasIgnoredLine(&cfg) == null);
-        cfg.overrides.expert_cache_bias = 0.5;
+        cfg.overrides.expert_cache_bias = .{ .raw = 0.5 };
         const applies = admission.expertStream(&cfg).cache_bias;
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         if (!applies) try testing.expectEqualStrings("[expert-bias] ignored: this model has no cache-favoring pick", expertCacheBiasIgnoredLine(&cfg).?);
         cfg.overrides.expert_cache_bias = null;
-        model_settings.expert_cache_bias_flag = 0.5;
+        model_settings.expert_cache_bias_flag = .{ .preset = .medium };
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         model_settings.expert_cache_bias_flag = null;
     }
-    var bf16 = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 } };
-    if (built("qwen4_exp")) try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
+    for ([_][]const u8{ "qwen4_exp", "qwen4_moe" }) |arch| {
+        if (!built(arch)) continue;
+        const bf16 = model.ModelConfig{ .model_type = arch, .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
+        try testing.expect(expertCacheBiasIgnoredLine(&bf16) == null);
+    }
+    if (built("deepseek_v41")) {
+        const mxfp4 = model.ModelConfig{ .model_type = "deepseek_v41", .expert_layout = .mxfp4_w123, .overrides = .{ .expert_cache_bias = .{ .preset = .medium } } };
+        try testing.expect(expertCacheBiasIgnoredLine(&mxfp4) != null);
+    }
+    if (built("hy_v4_flash")) {
+        const bf16 = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = .{ .raw = 0.5 } } };
+        try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
+    }
 }
 
 test "--drop-expert is refused on every pack but a quantized one whose experts stream, before the weights load" {
@@ -784,12 +849,17 @@ test "arch flags: --loop* flags are refused by name on architectures without sup
         .{ .spec = .{ .cd_omega = 0.25, .cd_omega_given = true }, .flag = "--loopcd-omega" },
         .{ .spec = .{ .cd_omega = 0, .cd_omega_given = true }, .flag = "--loopcd-omega" },
         .{ .spec = .{ .cd_ref = .first, .cd_ref_given = true }, .flag = "--loopcd-ref" },
+        .{ .spec = .{ .exit_cos = 0.98, .exit_cos_given = true }, .flag = "--loop-exit-cos" },
+        .{ .spec = .{ .exit_cos = 1.0, .exit_cos_given = true }, .flag = "--loop-exit-cos" },
     };
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         const mt = registry.Mod(t).model_types[0];
         const cfg = model.ModelConfig{ .model_type = mt };
         const supported = comptime archSupportsLoop(t);
+        const exit_supported = comptime archSupportsLoopExit(t);
         try testing.expectEqual(supported, supportsLoop(&cfg));
+        try testing.expectEqual(exit_supported, supportsLoopExit(&cfg));
+        try testing.expectEqual(exit_supported, archDeclaresLoopExit(mt));
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
         if (!supported) {
             for (loop_cases) |cs| {
@@ -801,6 +871,20 @@ test "arch flags: --loop* flags are refused by name on architectures without sup
             for (bootLines(&cfg, .{ .loop = .{ .enabled = true, .depth = 2 } }, &lines)) |line| {
                 if (line) |l| try testing.expect(std.mem.indexOf(u8, l, "loop:") == null);
             }
+        } else if (!exit_supported) {
+            const why = archFlagRefusal(&cfg, .{ .loop = .{ .enabled = true, .depth = 3, .exit_cos = 0.98, .exit_cos_given = true } }) orelse return error.TestExpectedRefusal;
+            try testing.expect(std.mem.indexOf(u8, why, "--loop-exit-cos is not supported on") != null);
+            try testing.expect(std.mem.indexOf(u8, why, mt) != null);
+            const why_one = archFlagRefusal(&cfg, .{ .loop = .{ .enabled = true, .exit_cos = 1.0, .exit_cos_given = true } }) orelse return error.TestExpectedRefusal;
+            try testing.expect(std.mem.indexOf(u8, why_one, "--loop-exit-cos is not supported on") != null);
         }
     }
+}
+
+test "arch flags: digit-only integer helpers reject +N and N_N" {
+    try testing.expectEqual(@as(?u32, 4096), chunkRows("4096"));
+    try testing.expectEqual(@as(?u32, null), chunkRows("+4096"));
+    try testing.expectEqual(@as(?u32, null), chunkRows("4_096"));
+    try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("+2"));
+    try testing.expectError(error.InvalidDrafterDepth, @import("../dflash.zig").parseDrafterDepth("0_2"));
 }

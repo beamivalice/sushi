@@ -360,13 +360,13 @@ pub fn denseMatmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array) !?mlx.
     const ws = mlx.getShape(w);
     if (xs.len < 2 or xs.len > 8 or ws.len != 2 or ws[0] <= 0 or ws[1] <= 0 or xs[xs.len - 1] != ws[0]) return null;
     const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(ws[0]));
-    if (rows < 1 or rows > 32) return null;
-    // One row takes the same kernel as a verify row where the kernel exists, else MLX's own matmul.
-    if (rows >= 2) if (try f32GemvRows(s, x, w)) |out| return out;
+    // Verify/multi-row launches share each weight load across rows bit-exact to 1-row MLX gemv;
+    // single-row forwards stay on MLX's native gemv/dot_product.
+    if (rows < 2 or rows > 32) return null;
+    if (try f32GemvRows(s, x, w)) |out| return out;
     if (dense_rows.enabled()) {
         if (try dense_rows.matmul(s, x, w)) |out| return out;
     }
-    if (rows == 1) return null;
     return try serialRows(s, x, w, .{}, .{}, null, @intCast(rows));
 }
 
@@ -676,4 +676,38 @@ test "the seven-row arm is the GPU's own: s1x4 where the matrix units are, the t
         try t.expectEqual(Arm.tile, rowsArm(n, 2560, 7, 64, false));
     }
     try t.expectEqual(Arm.p2x8, rowsArm(640, 2560, 7, 64, true));
+}
+
+test "denseMatmul declines rows==1 to native gemv/dot_product and serves multi-row verify bit-exact" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const a = std.testing.allocator;
+    const k: c_int = 2048;
+    const n: c_int = 256;
+    const wh = try a.alloc(u16, @intCast(n * k));
+    defer a.free(wh);
+    @memset(wh, 0x3c00);
+    const raw = mlx.mlx_array_new_data(wh.ptr, &.{ n, k }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(raw);
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_transpose_axes(&w, raw, &.{ 1, 0 }, 2, s));
+    try mlx.check(mlx.mlx_array_eval(w));
+
+    const x1h = try a.alloc(u16, @intCast(k));
+    defer a.free(x1h);
+    @memset(x1h, 0x3c00);
+    const x1 = mlx.mlx_array_new_data(x1h.ptr, &.{ 1, 1, k }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(x1);
+    try std.testing.expect((try denseMatmul(s, x1, w)) == null);
+
+    const x3h = try a.alloc(u16, @intCast(3 * k));
+    defer a.free(x3h);
+    @memset(x3h, 0x3c00);
+    const x3 = mlx.mlx_array_new_data(x3h.ptr, &.{ 1, 3, k }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(x3);
+    const out = (try denseMatmul(s, x3, w)) orelse return error.DenseMatmulDeclined;
+    defer _ = mlx.mlx_array_free(out);
+    try std.testing.expectEqual(@as(c_int, 3), mlx.getShape(out)[1]);
+    try std.testing.expectEqual(n, mlx.getShape(out)[2]);
 }

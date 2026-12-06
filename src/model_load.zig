@@ -352,6 +352,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer generate_mod.logMlxCalls();
     const had_error_at_start = mlx.errorPending();
     try model_mod.archGate(params.config);
+    params.config.adaptive_tp = @import("server_state.zig").adaptive_tp;
     _ = try params.config.tpSlicePlan();
     _ = try tp.validateConfig(.{
         .rank = params.config.tp.rank,
@@ -362,6 +363,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const job = cooler_lifecycle.JobTurn.begin(null, params.config);
     defer job.end();
     const own_load = job.own;
+    if (own_load) {
+        // Release idle Cooler free-pool buffers from prior turns/unloads before snapshotting `Before.now()`
+        // so dead pre-load pool buffers never skew `budgetFor`, `budgetShortfall`, or `cedeDonorsToFit`.
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
     var txn = cooler_lifecycle.LoadTransaction.init(sch.allocator, params.config, own_load);
     errdefer txn.rollback();
     var donor_protect = SchedulerDonorProtect{ .sch = sch };
@@ -501,8 +508,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     defer if (prepared_drafter_path) |path| sch.allocator.free(path);
     if (drafter.owned != null) log.info("[dflash] auto-detected assistant: {s}\n", .{drafter_dir});
     if (dflash_mod.drafterDepthExplicit() and drafter_dir.len == 0) log.warn("[dflash] --drafter-min-depth/--drafter-max-depth ignored: no drafter is loaded for this model\n", .{});
-    if (model_weights.usesSushiQuantMemoryBill(params.config) and drafter_dir.len > 0 and !streamed)
-        streaming_resident_bytes = streaming_resident_bytes.? +| try streaming.sushiAssistantLoadBytes(sch.io, sch.allocator, drafter_dir);
+    if (drafter_dir.len > 0 and !streamed and (model_weights.usesSushiQuantMemoryBill(params.config) or arch_config.fact(params.config, "dflash_by_flag"))) {
+        const assistant_bytes = try streaming.sushiAssistantLoadBytes(sch.io, sch.allocator, drafter_dir);
+        streaming_resident_bytes = (streaming_resident_bytes orelse streaming.modelDiskBytes(sch.io, params.model_dir)) +| assistant_bytes;
+    }
     try arch_load.drafterChosen(sch.io, sch.allocator, params.config, drafter_dir, params.no_drafter, settings.mtpChoiceFor(params.mtp, params.config).on);
     if (blk: {
         const catalog = load_clock.beginCatalog();
@@ -693,6 +702,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     try weights_mod.warmExpertStreamCache(sch.io, xfm_ptr);
 
     if (static_bill.onLedger(params.config, params.warmup_eager)) {
+        mlx.engine.close();
+        mlx.engine.trim();
         const target: u64 = if (params.config.expert_memory_budget_tenths > 0)
             streaming_budget_mod.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths)
         else
@@ -738,6 +749,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     const entry = params.entry;
+    @import("arch/adaptive.zig").stampIdentity(params.config, xfm_ptr, kv_quant_config);
     txn.commit(.{
         .entry = entry,
         .tok = params.tok,

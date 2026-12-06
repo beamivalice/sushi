@@ -37,7 +37,9 @@ pub const Expr = struct {
 
 pub const Pair = struct { key: *const Expr, value: *const Expr };
 pub const Keyword = struct { name: []const u8, value: *const Expr };
-pub const Args = struct { positional: []const *const Expr = &.{}, keywords: []const Keyword = &.{} };
+pub const PosArg = struct { expr: *const Expr, star: bool = false };
+pub const KwArg = union(enum) { named: Keyword, star: *const Expr };
+pub const Args = struct { positional: []const PosArg = &.{}, keywords: []const KwArg = &.{} };
 
 pub const BinOp = enum { add, sub, mul, div, mod };
 pub const CmpOp = enum { eq, ne, lt, lteq, gt, gteq, in, notin };

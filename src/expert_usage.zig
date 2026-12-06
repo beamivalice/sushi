@@ -1,6 +1,7 @@
 //! A pack's per-layer routed-expert usage (`expert_usage.json`) and the drop `--drop-expert n` ranks from it.
 const std = @import("std");
 const drop_set = @import("expert_drop.zig");
+const flag_value = @import("flag_value.zig");
 
 pub const file_name = "expert_usage.json";
 
@@ -32,7 +33,7 @@ pub fn checkRange(n: u32, experts: u32, top_k: u32) Error!void {
 
 /// The flag's own parse: a whole number of experts a layer that is a multiple of `granularity`, 0 = off.
 pub fn parseCount(raw: []const u8) ?u16 {
-    const n = std.fmt.parseInt(u16, raw, 10) catch return null;
+    const n = flag_value.parseDigits(u16, raw) orelse return null;
     return if (n % granularity == 0) n else null;
 }
 
@@ -208,6 +209,8 @@ test "expert usage: the flag value parses a multiple of the granularity and noth
     try testing.expectEqual(@as(?u16, null), parseCount("12"));
     try testing.expectEqual(@as(?u16, null), parseCount("-8"));
     try testing.expectEqual(@as(?u16, null), parseCount("eight"));
+    try testing.expectEqual(@as(?u16, null), parseCount("+16"));
+    try testing.expectEqual(@as(?u16, null), parseCount("1_6"));
     try testing.expectEqual(@as(?u16, null), parseCount("70000"));
 }
 

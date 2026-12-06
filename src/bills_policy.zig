@@ -725,16 +725,23 @@ pub fn expertStreamingGateBytes(resident_bytes: u64, cache_bytes: u64, fill_peak
     return resident_bytes +| cache_bytes +| fill_peak_bytes +| bounce_bytes;
 }
 
-/// The draft head's coarse lm_head copy: built only with MTP on, from an affine head (a trellis head has no packed rows to shrink).
-/// On a Cooler load each of its three buffers (packed rows, scales, biases) is billed at the size class the engine's pool
-/// takes for it: the Qwen STQ 2.75 cut's 227 MiB of rows take 232.
+/// The draft head's coarse lm_head copy: built with MTP on for affine/MXFP, dense BF16, and 4D STQ trellis heads.
+/// On a Cooler load each of its three buffers (packed rows, scales, biases) is billed at the pool size class that holds it.
 pub fn rerankCoarseBill(split: model_weights.ResidentSplit, config: *const model_mod.ModelConfig, mtp_on: bool, coarse_bits: u32) u64 {
-    if (!mtp_on or split.mtp == 0 or coarse_bits == 0 or split.stq_head) return 0;
-    if (!cooler_side.onEngine(config))
-        return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), coarse_bits);
+    if (!mtp_on or split.mtp == 0 or coarse_bits == 0) return 0;
     const rows: u64 = config.vocab_size;
     const hidden: u64 = config.hidden_size;
+    if (rows == 0 or hidden < 64) return 0;
+    if (!cooler_side.onEngine(config))
+        return mtp_mod.rerankCoarseBytes(@intCast(config.vocab_size), @intCast(config.hidden_size), coarse_bits);
     return pool_class.poolBytes(rows * hidden * coarse_bits / 8) + 2 * pool_class.poolBytes(rows * (hidden / 64) * 2);
+}
+
+/// Coarse draft-rerank `lm_head` resident bill for a streamed load whose arch builds `State.buildDraftRerank`
+/// and keeps its MTP head resident (`config.stream_mtp_head`); 0 for every other arch or when MTP is off.
+pub fn streamedRerankCoarseBill(split: model_weights.ResidentSplit, config: *const model_mod.ModelConfig) u64 {
+    if (!arch_config.hasDraftRerank(config) or !config.stream_mtp_head) return 0;
+    return rerankCoarseBill(split, config, true, mtp_mod.rerankCoarseBits());
 }
 
 /// What a load's warmup allocates above its billed weights: the measured peak over the billed bytes at
@@ -916,12 +923,23 @@ pub fn affineInt8ScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u6
     return bytes;
 }
 
+pub threadlocal var pricing_ablation: bool = false;
+
+/// Admission hooks run synchronously for one slot. Restore the previous selection
+/// after sibling pricing or a nested inference tick.
+pub fn priceAblation(active: bool) bool {
+    const previous = pricing_ablation;
+    pricing_ablation = active;
+    return previous;
+}
+
 /// What a warm turn already holds. A RAM hot-cache restore hands the slot the entry's KV
 /// buffers without allocating another copy, so `available` is already net of them and
 /// billing them again refused a 786k warm turn whose own entry was resident. KV only: the
 /// QSA history is privatised on restore. Credited only while the prefix fits the destination
 /// capacity (a grow allocates a fresh buffer beside the protected entry).
 pub const WarmPrefix = struct {
+    ablated: bool = false,
     /// Prompt rows the hot cache restored. 0 = cold.
     matched_tokens: u64 = 0,
     /// Tokens of capacity the restored buffers hold (`KVCache.residentCapacityTokens`). The
@@ -1330,9 +1348,11 @@ pub fn headroomFrom(config: *const model_mod.ModelConfig, ceiling: u64, active: 
 }
 
 /// `headroomFrom` over the live readings, the lent decoder pools held off (`promisedActive`).
+pub var transfer_bytes: std.atomic.Value(u64) = .init(0);
+
 pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host, gpu_mem.engineFree());
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config), staged_host +| transfer_bytes.load(.acquire), gpu_mem.engineFree());
 }
 
 /// The one reading that counts lent decoder pools free: their lessee's (DeepSeek's borrow, for its prefill's releases
@@ -1341,7 +1361,7 @@ pub fn headroomNow(config: *const model_mod.ModelConfig, staged_host: u64) Headr
 pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
     const active_mem: usize = gpu_mem.activeBytes();
     const own = @atomicLoad(u64, &config.expert_lent_bytes, .monotonic);
-    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, 0, gpu_mem.engineFree());
+    return headroomFrom(config, bills_machine.currentGpuMemoryCeiling(active_mem), bills_machine.promisedActive(active_mem, config) -| own, transfer_bytes.load(.acquire), gpu_mem.engineFree());
 }
 
 /// What admission compares a request's bill against: the live headroom, plus the parked bytes the bill holds itself
@@ -1350,7 +1370,7 @@ pub fn leaseHolderHeadroomNow(config: *const model_mod.ModelConfig) Headroom {
 pub fn admissionAvailableFor(config: *const model_mod.ModelConfig, ceiling: u64, active: u64, engine_free: u64) u64 {
     const billed = archHook("billedParkedBytes", u64, config, .{}) orelse 0;
     const reusable = archHook("reusableUnderCap", u64, config, .{engine_free}) orelse 0;
-    return admissionAvailable(ceiling, active) -| (parkedBytes(config, engine_free) -| billed -| reusable);
+    return admissionAvailable(ceiling, active) -| transfer_bytes.load(.acquire) -| (parkedBytes(config, engine_free) -| billed -| reusable);
 }
 
 /// What a context is priced against at a reading (`memoryContextAtChunk`, an arch's `requestBillContextUpper`): admission's

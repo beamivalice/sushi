@@ -159,6 +159,9 @@ pub const DecodingPhase = struct {
     was_pad_only: bool = true,
     /// `"spec"` or `"batch"` where the finishing tick knew; empty derives from slot mode.
     stop_path: []const u8 = "",
+    /// Plain-slot token pre-sampled inside `group_sched.evalGroupVerdictsWithPlain` so `decode_tick`
+    /// consumes it without a second `beginSample` scope or 3rd GPU wait.
+    fused_sample: ?i32 = null,
 };
 
 /// Phase-exclusive state once the slot has been finalized or terminated.
@@ -419,6 +422,8 @@ pub fn SubmitParamsFor(comptime Deps: type) type {
         /// Per media block of `full_prompt`, its start and chained key. Borrowed; duped into slot.
         media_chain: []const prefix_policy.MediaSpan = &.{},
         /// Workload key for hot-cache eviction (0 = anonymous).
+        session_tag: [32]u8 = @splat(0),
+        ablation: ?@import("../arch/adaptive.zig").ablation.Active = null,
         cache_key: u64 = 0,
         /// Client supplied token ids directly: never respelled by `respellPrompt`.
         keep_ids: bool = false,
@@ -610,6 +615,7 @@ pub fn SlotFor(comptime Deps: type) type {
             errdefer if (ssm_entries) |entries| Deps.freeSsmEntries(allocator, params.model, entries, false);
 
             var slot_request = try Deps.initRequest(allocator, config);
+            if (slot_request) |*req| @import("../arch/adaptive.zig").stamp(req, params.ablation, params.session_tag);
             errdefer if (slot_request) |*req| req.deinit();
 
             const full_prompt_src = params.full_prompt orelse params.prompt_ids;
@@ -1015,6 +1021,27 @@ pub fn SlotFor(comptime Deps: type) type {
                 },
                 .prefilling, .terminated => {},
             }
+        }
+
+        pub fn setFusedSample(self: *Self, token: ?i32) void {
+            switch (self.exec_phase) {
+                .decoding => |*d| d.fused_sample = token,
+                .pending => if (token) |tok| {
+                    self.ensureDecoding().fused_sample = tok;
+                },
+                .prefilling, .terminated => {},
+            }
+        }
+
+        pub fn takeFusedSample(self: *Self) ?i32 {
+            return switch (self.exec_phase) {
+                .decoding => |*d| blk: {
+                    const tok = d.fused_sample;
+                    d.fused_sample = null;
+                    break :blk tok;
+                },
+                else => null,
+            };
         }
 
         // ── Telemetry atomic helpers ──

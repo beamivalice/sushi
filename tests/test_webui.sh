@@ -128,6 +128,8 @@ PYDATA
         "$(curl -s -X POST "$BASE/v1/tools" -H "Origin: $BASE" -d '{}' | python3 -c 'import json,os,sys; assert json.load(sys.stdin)["root"] == os.path.realpath(".")' && echo 1 || echo 0)"
     check "missing selected directory is rejected with 404" \
         "$(is "$(code -X POST "$BASE/v1/tools" -H "Origin: $BASE" -d '{"directory":"/sushi-folder-does-not-exist"}')" 404)"
+    check "non-absolute selected directory is rejected with 400" \
+        "$(is "$(code -X POST "$BASE/v1/tools" -H "Origin: $BASE" -d '{"directory":"relative-folder"}')" 400)"
     check "without --edit a new chat starts with editing off" \
         "$(curl -s -X POST "$BASE/v1/tools" -H "Origin: $BASE" -H 'Content-Type: application/json' -d '{}' \
             | grep -q '"edit_default":false' && echo 1 || echo 0)"

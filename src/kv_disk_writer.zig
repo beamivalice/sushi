@@ -1865,3 +1865,84 @@ test "kv_disk_writer: fenceTicket racing in-flight .last part preserves publish-
     try testing.expectEqual(@as(u64, 1), writer.filesWritten());
     try testing.expectEqual(@as(u64, 0), writer.files_dropped);
 }
+
+test "kv_disk_writer: lazy eviction-time staged write survives immediate caller buffer free and shutdown drain lands bit-exact" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const prefix_vfs = @import("prefix_vfs.zig");
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const vfs = try prefix_vfs.Vfs.open(a, io, root, .{});
+    defer vfs.close();
+
+    var stats: write_stats.Stats = .{};
+    var writer = Writer.init(a, io);
+    writer.stats = &stats;
+    defer writer.deinit();
+    try writer.start();
+
+    // Pause the background writer so staged eviction writes remain queued AFTER the caller
+    // destroys its RAM entry buffers — catching any dangling pointer / UAF immediately.
+    writer.setPaused(true);
+
+    const sink: OpSink = .{
+        .ctx = vfs,
+        .hashBlocks = prefix_vfs.Vfs.opHashBlocks,
+        .appendBlocks = prefix_vfs.Vfs.opAppendBlocks,
+        .fillBlocks = prefix_vfs.Vfs.opFillBlocks,
+        .journalRecord = prefix_vfs.Vfs.opJournalRecord,
+        .publish = prefix_vfs.Vfs.opPublish,
+        .abort = prefix_vfs.Vfs.opAbort,
+    };
+
+    // Simulate staging two evicted/shutdown entries and IMMEDIATELY poisoning + freeing the caller's RAM buffers.
+    try vfs.mkdirp("e1");
+    try vfs.mkdirp("e2");
+    const paths = [_][]const u8{ "e1/c000000.safetensors", "e2/c000000.safetensors" };
+    var expected: [2][4096]u8 = undefined;
+    for (0..2) |idx| {
+        const ram_buf = try a.alloc(u8, expected[idx].len);
+        for (ram_buf, 0..) |*b, i| {
+            b.* = @truncate((idx + 1) * 73 + i * 17);
+        }
+        @memcpy(&expected[idx], ram_buf);
+
+        const seg_bytes = try a.dupe(u8, ram_buf);
+        errdefer a.free(seg_bytes);
+        const segs = try a.alloc(prefix_vfs.Segment, 1);
+        segs[0] = .{ .bytes = seg_bytes };
+        const ticket = try vfs.hold(paths[idx], .replace, .{ .kind = .kv, .segments = segs });
+
+        // Immediately overwrite and free the caller's RAM buffer (simulating `freeEntryOwnedState` on eviction).
+        @memset(ram_buf, 0xAA);
+        a.free(ram_buf);
+
+        writer.submitOp(
+            try std.fmt.allocPrint(a, "{s}/{s}", .{ root, paths[idx] }),
+            sink,
+            .{ .ticket = ticket.id, .host_bytes = ticket.size, .logical_bytes = ticket.size },
+            .kv,
+        );
+    }
+
+    try testing.expectEqual(@as(u64, 0), writer.filesWritten());
+    try testing.expect(writer.pendingBytes() > 0);
+
+    // Resume and drain (as on graceful server shutdown): both staged files must land bit-exact with 0 errors.
+    writer.setPaused(false);
+    writer.drain();
+
+    try testing.expectEqual(@as(u64, 2), writer.filesWritten());
+    try testing.expectEqual(@as(u64, 0), writer.writeErrorCount());
+    try testing.expectEqual(@as(u64, 0), writer.pendingBytes());
+
+    for (0..2) |idx| {
+        const got = try vfs.readBytes(a, paths[idx]);
+        defer a.free(got);
+        try testing.expectEqualSlices(u8, &expected[idx], got);
+    }
+}

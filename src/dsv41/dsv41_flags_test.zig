@@ -52,9 +52,10 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     var ds = model.ModelConfig{ .model_type = "deepseek_v41" };
     ds.dsv41 = .{ .layers = 40 };
     try std.testing.expect(flags.supportsLoop(&ds));
+    try std.testing.expect(flags.supportsLoopExit(&ds));
     try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{} }) == null);
     try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true } }) == null);
-    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .dir = "/tmp/loop", .depth = 3, .cd_omega = 0.25, .cd_ref = .first, .cd_ref_given = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .dir = "/tmp/loop", .depth = 3, .cd_omega = 0.25, .cd_ref = .first, .cd_ref_given = true, .exit_cos = 0.98, .exit_cos_given = true } }) == null);
     try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .depth = 2 } }) == null);
     try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true } }) == null);
 
@@ -64,6 +65,13 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .cd_ref = .first, .cd_ref_given = true } }).?);
     try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref cannot be combined with --no-loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .cd_omega = 0.25 } }).?);
     try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref cannot be combined with --no-loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .cd_omega = 0, .cd_omega_given = true } }).?);
+    try std.testing.expectEqualStrings("--loop-exit-cos needs --loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .exit_cos = 0.98, .exit_cos_given = true } }).?);
+    try std.testing.expectEqualStrings("--loop-exit-cos needs --loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .exit_cos = 1.0, .exit_cos_given = true } }).?);
+    try std.testing.expectEqualStrings("--loop-exit-cos cannot be combined with --no-loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .exit_cos = 0.98, .exit_cos_given = true } }).?);
+    try std.testing.expectEqualStrings("--loop-exit-cos cannot be combined with --no-loop", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .exit_cos = 1.0, .exit_cos_given = true } }).?);
+    try std.testing.expectEqualStrings("--loop-exit-cos acts after pass 1: it needs --loop-depth 3 or more", flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .depth = 2, .exit_cos = 0.98, .exit_cos_given = true } }).?);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .depth = 2, .exit_cos = 1.0, .exit_cos_given = true } }) == null);
+    try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .exit_cos = 0.98, .exit_cos_given = true } }) == null);
     try std.testing.expectEqualStrings("--loop-depth >= 2 cannot be combined with --no-loop or --loop off", flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .depth = 3 } }).?);
     try std.testing.expect(flags.archFlagRefusal(&ds, .{ .loop = .{ .no_loop = true, .depth = 1 } }) == null);
     try std.testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", flags.archFlagRefusal(&ds, .{ .loop = .{ .enabled = true, .depth = 1, .cd_omega = 0.25 } }).?);
@@ -88,6 +96,15 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     try std.testing.expect(dsv41_flags.loopBootLine(&ds, .{}, mt, &line_buf) == null);
     const active_line = dsv41_flags.loopBootLine(&ds, .{ .loop = .{ .enabled = true, .depth = 2 } }, mt, &line_buf).?;
     try std.testing.expectEqualStrings("[dsv41] loop: layers 24..35 run 2 pass(es) (3 trained, LoRA rounding trainer)", active_line);
+    try std.testing.expect(std.mem.indexOf(u8, active_line, "delta_rms_match") == null);
+
+    var mt_drm = mt;
+    mt_drm.delta_rms_match = true;
+    const drm_line = dsv41_flags.loopBootLine(&ds, .{ .loop = .{ .enabled = true, .depth = 2 } }, mt_drm, &line_buf).?;
+    try std.testing.expectEqualStrings("[dsv41] loop: layers 24..35 run 2 pass(es) (3 trained, LoRA rounding trainer, delta_rms_match)", drm_line);
+    mt_drm.control = true;
+    const drm_ctrl_line = dsv41_flags.loopBootLine(&ds, .{ .loop = .{ .enabled = true } }, mt_drm, &line_buf).?;
+    try std.testing.expectEqualStrings("[dsv41] loop: layers 24..35 run 1 pass(es) (3 trained, LoRA rounding trainer, delta_rms_match, control export)", drm_ctrl_line);
 
     // Non-DeepSeek models emit zero `[dsv41] loop:` lines; non-loop arches also refuse every --loop* flag by name.
     for ([_][]const u8{ "qwen4_exp", "hy_v4_flash", "step5_vl", "glm5_next", "mimo_v2" }) |other| {

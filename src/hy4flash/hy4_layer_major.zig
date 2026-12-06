@@ -367,7 +367,7 @@ pub const Capture = struct {
         var g = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(g);
         try mlx.check(mlx.mlx_matmul(&g, xt, xf, self.s));
-        const k = @intFromEnum(kind);
+        const k = @backingInt(kind);
         var total = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(total);
         if (self.acc[k].ctx != null) try mlx.check(mlx.mlx_add(&total, self.acc[k], g, self.s)) else try mlx.check(mlx.mlx_array_set(&total, g));
@@ -448,7 +448,7 @@ pub const Capture = struct {
         }
         const head = self.layer == self.cfg.layers;
         for (std.enums.values(Kind)) |kind| {
-            const k = @intFromEnum(kind);
+            const k = @backingInt(kind);
             const x = self.acc[k];
             if (x.ctx == null) continue;
             try mlx.check(mlx.mlx_array_eval(x));
@@ -578,7 +578,7 @@ pub fn runLoaded(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld.Opt
     var encoded: usize = 0;
     defer for (inputs[0..encoded]) |ids| a.free(ids);
     for (prompts.items, inputs) |p, *ids| {
-        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try l.tok.encode(a, p.text);
+        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try l.tok.encodeRequest(a, p.text);
         encoded += 1;
         if (ids.len == 0) return error.EmptyPrompt;
         for (ids.*) |id| if (id >= c.vocab) return error.InvalidHy4Prompt;

@@ -188,9 +188,10 @@ pub fn geometry(sh: Shared, hidden: c_int, rows: c_int) ?Geometry {
 }
 
 /// Whether `geo` was read for a shared expert of `sh`'s kind (the riders and the trellis banks each run only on their
-/// own), and for trellis banks whether the NAX arm it was read for is still on.
+/// own), and for trellis banks whether the NAX vs SIMD arm it was read for still matches `gemmNaxOn()`.
 pub fn geometryFits(geo: Geometry, sh: Shared) bool {
-    return (geo.tr != null) == (sh.trellis != null) and (geo.tr == null or kernels.gemmNaxOn());
+    return (geo.tr != null) == (sh.trellis != null) and
+        (geo.tr == null or geo.tr.?.gu.nax == kernels.gemmNaxOn());
 }
 
 /// The same logit as one more threadgroup along the trellis gate/up grid, past its `TILES` columns of blocks: row

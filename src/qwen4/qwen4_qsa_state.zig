@@ -296,7 +296,10 @@ pub fn ensureLoopLayerExtra(
                 if (le.extra_kv) |*kv| {
                     if (kv.entries.len == extra_passes and kv.config.scheme == cfg.scheme and kv.config.bits == cfg.bits and kv.config.group_size == cfg.group_size) return le;
                     kv.deinit();
-                    le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
+                    le.extra_kv = null;
+                    if (extra_passes > 0) {
+                        le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
+                    }
                     return le;
                 } else if (extra_passes > 0) {
                     le.extra_kv = try KVCache.initWithConfig(le.gpa, @intCast(extra_passes), cfg);
@@ -315,6 +318,10 @@ pub fn ensureLoopLayerExtra(
         le.pending_b = .{ .ctx = null };
         le.deinit();
         acc.loop_extra = null;
+        errdefer {
+            if (pa.ctx != null) _ = mlx.mlx_array_free(pa);
+            if (pb.ctx != null) _ = mlx.mlx_array_free(pb);
+        }
         const fresh = try allocLoopLayerExtra(gpa, extra_passes, kv_cfg_opt);
         fresh.pending_a = pa;
         fresh.pending_b = pb;
@@ -557,7 +564,7 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
         if (le.extra_kv) |*kv| {
             // Core QSA layer: pack extra-pass K/V into unused `dst.conv_state` / `dst.ssm_state`,
             // and stack axis-0 extra-pass QSA raw-key leftover onto `dst.aux_state` (and pooled onto `dst.qsa_pooled`).
-            if (cp.pos > 0 and kv.entries.len > 0 and kv.entries[0].initialized) {
+            if (dst.conv_state.ctx == null and dst.ssm_state.ctx == null and cp.pos > 0 and kv.entries.len > 0 and kv.entries[0].initialized) {
                 const pk = try packExtraKvSide(le.gpa, kv, true, cp.pos, s);
                 errdefer if (pk.ctx != null) {
                     _ = mlx.mlx_array_free(pk);
@@ -610,8 +617,10 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
                     any = true;
                 }
             }
-        } else if (le.extra_ssm[0].conv_state.ctx != null and le.extra_ssm[0].ssm_state.ctx != null) {
+        } else if (dst.aux_state.ctx == null and dst.qsa_pooled.ctx == null and le.extra_ssm[0].conv_state.ctx != null and le.extra_ssm[0].ssm_state.ctx != null) {
             // Core GDN layer: stack `[E, K-1, C]` conv into `dst.aux_state` and `[E, hv, dv, dk]` ssm into `dst.qsa_pooled`.
+            // Skip already-populated checkpoints so later `attachQsaHistoryToLatestMode` calls never overwrite
+            // a checkpoint captured at `cp.pos = P` with `live`'s future `P + K` extra-pass states.
             const cvec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(cvec);
             const svec = mlx.mlx_vector_array_new();
@@ -627,17 +636,15 @@ pub fn attachLoopExtraToCheckpoint(cp: *SSMCheckpoint, entries: []const SSMCache
             }
             if (ok) {
                 var c_cat = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(c_cat);
+                defer _ = mlx.mlx_array_free(c_cat);
                 try mlx.check(mlx.mlx_concatenate_axis(&c_cat, cvec, 0, s));
                 const c_own = try materializedOwnedCopy(s, c_cat);
-                _ = mlx.mlx_array_free(c_cat);
                 errdefer _ = mlx.mlx_array_free(c_own);
 
                 var s_cat = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(s_cat);
+                defer _ = mlx.mlx_array_free(s_cat);
                 try mlx.check(mlx.mlx_concatenate_axis(&s_cat, svec, 0, s));
                 const s_own = try materializedOwnedCopy(s, s_cat);
-                _ = mlx.mlx_array_free(s_cat);
 
                 if (dst.aux_state.ctx != null) _ = mlx.mlx_array_free(dst.aux_state);
                 if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);
@@ -895,6 +902,12 @@ pub const qsa_accel_vtable: ssm_cache.AuxVTable = .{
             acc.freeBuffers();
         }
     }.f,
+    .free_spec_capture = struct {
+        fn f(raw: *anyopaque) void {
+            const acc: *QsaEntryAccel = @ptrCast(@alignCast(raw));
+            if (acc.loop_extra) |le| le.freeSpecCaptures();
+        }
+    }.f,
     .entry_aux_bytes = qsaEntryAuxBytes,
     .key_rows = struct {
         fn f(raw: *const anyopaque) c_int {
@@ -975,49 +988,55 @@ fn restoreQsaAux(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot) void {
 }
 
 fn rollbackQsaAux(entry: *SSMCacheEntry, accepted: u32, verify_len: u32, s: mlx.mlx_stream) !void {
-    const hist = qsaHistoryRows(entry);
-    const keep: c_int = hist - @as(c_int, @intCast(verify_len)) + @as(c_int, @intCast(1 + accepted));
-    if (!try qsaResliceToKeep(entry, keep, s)) {
-        if (entry.aux_state.ctx == null) {
-            entry.qsa_hist_rows = keep;
-            try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
-        } else {
-            const ks = mlx.getShape(entry.aux_state);
-            const drop_tail = hist - keep;
-            // A slice past the ring's own start clamps to empty instead of failing, so
-            // the unservable rollback is named here.
-            if (drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
-            const new_held = ks[1] - drop_tail;
-            const start = [_]c_int{ 0, 0, 0 };
-            const stop = [_]c_int{ ks[0], new_held, ks[2] };
-            const strides = [_]c_int{ 1, 1, 1 };
-            var view = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
-            const owned = try materializedOwnedCopy(s, view);
-            const pooled = entry.qsa_pooled;
-            entry.qsa_pooled = .{ .ctx = null };
-            // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
-            const saved_loop = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
-                const le = acc.loop_extra;
-                acc.loop_extra = null;
-                break :blk le;
-            } else null;
-            ssmFreeQsaState(entry);
-            if (saved_loop) |le| qsaAccel(entry).loop_extra = le;
-            entry.qsa_pooled = pooled;
-            entry.aux_state = owned;
-            qsaAccel(entry).key_rows = new_held;
-            entry.qsa_hist_rows = keep;
-            try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+    const has_qsa = entry.aux_state.ctx != null or entry.qsa_pooled.ctx != null;
+    var qsa_keep: ?c_int = null;
+    if (has_qsa) {
+        const hist = qsaHistoryRows(entry);
+        const keep: c_int = hist - @as(c_int, @intCast(verify_len)) + @as(c_int, @intCast(1 + accepted));
+        qsa_keep = keep;
+        if (!try qsaResliceToKeep(entry, keep, s)) {
+            if (entry.aux_state.ctx == null) {
+                entry.qsa_hist_rows = keep;
+                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+            } else {
+                const ks = mlx.getShape(entry.aux_state);
+                const drop_tail = hist - keep;
+                // A slice past the ring's own start clamps to empty instead of failing, so
+                // the unservable rollback is named here.
+                if (drop_tail > ks[1]) return error.QsaRollbackBeyondRing;
+                const new_held = ks[1] - drop_tail;
+                const start = [_]c_int{ 0, 0, 0 };
+                const stop = [_]c_int{ ks[0], new_held, ks[2] };
+                const strides = [_]c_int{ 1, 1, 1 };
+                var view = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(view);
+                try mlx.check(mlx.mlx_slice(&view, entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
+                const owned = try materializedOwnedCopy(s, view);
+                const pooled = entry.qsa_pooled;
+                entry.qsa_pooled = .{ .ctx = null };
+                // Preserve `loop_extra` across ring reslice (only free pass-0 QSA buffers).
+                const saved_loop = if (entry.aux_ext.get(QsaEntryAccel, &qsa_accel_vtable)) |acc| blk: {
+                    const le = acc.loop_extra;
+                    acc.loop_extra = null;
+                    break :blk le;
+                } else null;
+                ssmFreeQsaState(entry);
+                if (saved_loop) |le| qsaAccel(entry).loop_extra = le;
+                entry.qsa_pooled = pooled;
+                entry.aux_state = owned;
+                qsaAccel(entry).key_rows = new_held;
+                entry.qsa_hist_rows = keep;
+                try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, true);
+            }
         }
     }
     // Roll back extra-pass QSA KV/history on this layer and any linked core GDN peers.
     if (loopExtraOf(entry)) |le| {
         if (le.extra_kv) |*kv| {
-            const keep_pos: usize = @intCast(@max(keep, 0));
             var max_off: usize = kv.step;
             for (kv.entries) |ke| max_off = @max(max_off, ke.offset);
+            const drop_tokens: usize = @as(usize, verify_len) -| (@as(usize, 1) + accepted);
+            const keep_pos: usize = if (qsa_keep) |k| @intCast(@max(k, 0)) else max_off -| drop_tokens;
             if (max_off > keep_pos) {
                 kv.step = max_off;
                 try kv.truncate(keep_pos, s);
@@ -5045,4 +5064,73 @@ test "lendQsaHistoryToLatest borrows reserved Cooler pooled bank zero-copy past 
     const apply_peak = mlx.engine.poolHeldPeak(.phase) -| before_apply;
     try testing.expectEqual(@as(c_int, 64), mlx.getShape(dst[0].qsa_pooled)[1]);
     try testing.expect(apply_peak < full_src_bytes);
+}
+
+test "ssmFreeSpecCapture frees Qwen4 loop extra-pass GDN spec capture handles via AuxVTable" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    defer ssmFreeQsaState(&entry);
+
+    const le = try ensureLoopLayerExtra(&entry, a, 2, null);
+    try testing.expectEqual(@as(usize, 2), le.extra_ssm.len);
+
+    // Populate both pass-0 and extra-pass spec capture handles.
+    try mlx.check(mlx.mlx_ones(&entry.spec_state_seq, &[_]c_int{ 2, 1, 2, 2 }, 4, .float32, s));
+    try mlx.check(mlx.mlx_ones(&entry.spec_conv_input, &[_]c_int{ 1, 3, 4 }, 3, .float32, s));
+    for (le.extra_ssm) |*xe| {
+        try mlx.check(mlx.mlx_ones(&xe.spec_state_seq, &[_]c_int{ 2, 1, 2, 2 }, 4, .float32, s));
+        try mlx.check(mlx.mlx_ones(&xe.spec_conv_input, &[_]c_int{ 1, 3, 4 }, 3, .float32, s));
+    }
+
+    ssmFreeSpecCapture(&entry);
+
+    try testing.expect(entry.spec_state_seq.ctx == null);
+    try testing.expect(entry.spec_conv_input.ctx == null);
+    for (le.extra_ssm) |*xe| {
+        try testing.expect(xe.spec_state_seq.ctx == null);
+        try testing.expect(xe.spec_conv_input.ctx == null);
+        try testing.expect(!xe.spec_replay.held());
+    }
+    // Second call must stay idempotent.
+    ssmFreeSpecCapture(&entry);
+}
+
+test "ensureLoopLayerExtra OOM leaves extra_kv null (no double-free) and frees pending handles on resize failure" {
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    // 1. OOM when replacing mismatched extra_kv must null le.extra_kv before initWithConfig so teardown never double-frees.
+    {
+        var fa = testing.FailingAllocator.init(a, .{ .fail_index = std.math.maxInt(usize) });
+        const alloc = fa.allocator();
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        defer ssmFreeQsaState(&entry);
+
+        const cfg_a: trunk_mod.KVQuantConfig = .dense;
+        const cfg_b: trunk_mod.KVQuantConfig = .{ .scheme = .affine, .bits = 4, .group_size = 64 };
+        const le = try ensureLoopLayerExtra(&entry, alloc, 2, cfg_a);
+        try testing.expect(le.extra_kv != null);
+
+        // Fail the next allocation inside KVCache.initWithConfig.
+        fa.fail_index = fa.alloc_index;
+        try testing.expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, alloc, 2, cfg_b));
+        try testing.expect(le.extra_kv == null);
+    }
+
+    // 2. OOM when resizing LoopLayerExtra must free moved pending_a/pending_b handles via errdefer.
+    {
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        defer ssmFreeQsaState(&entry);
+
+        const le = try ensureLoopLayerExtra(&entry, a, 1, null);
+        try mlx.check(mlx.mlx_ones(&le.pending_a, &[_]c_int{ 2, 4 }, 2, .float32, s));
+        try mlx.check(mlx.mlx_ones(&le.pending_b, &[_]c_int{ 2, 4 }, 2, .float32, s));
+
+        try testing.expectError(error.OutOfMemory, ensureLoopLayerExtra(&entry, testing.failing_allocator, 2, null));
+        try testing.expect(loopExtraOf(&entry) == null);
+    }
 }

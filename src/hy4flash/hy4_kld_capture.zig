@@ -112,7 +112,7 @@ pub fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelCon
     const expert_plan = @import("../expert_plan.zig");
     const layout = try expert_plan.quant.streamingLayoutOfDir(a, io, cfg.model_type, model_dir, @intCast(cfg.num_hidden_layers), cfg.expertGeometry().first_moe_layer);
     const per_expert = (try expert_plan.expertBillFor(a, model_dir, cfg.expertGeometry(), layout)).expert_bytes;
-    return layer_major.floorBudget(&c, split.trunk + cfg.expertPoolBytes(), per_expert);
+    return layer_major.floorBudget(&c, split.trunk +| @import("hy4_ledger.zig").engramCacheBytes(cfg) +| cfg.expertPoolBytes(), per_expert);
 }
 
 /// The latent widths the model stores (`arch.zig` `kvWidth`): BF16, or the engine's affine kv8 in groups of 64.
@@ -137,7 +137,7 @@ test "kld: hy_v4_flash takes its two latent widths and refuses by name what it c
     try testing.expectError(error.Hy4HiddenCaptureUnsupported, refuse(&config, .{ .hidden_out = "/x" }));
     try testing.expectError(error.Hy4ImatrixCaptureUnsupported, refuse(&config, .{ .imatrix_out = "/x.safetensors" }));
     try testing.expectError(error.Hy4ExpertPickToleranceUnsupported, refuse(&config, .{ .command = .compare, .pick_tolerance = 0.2 }));
-    try refuse(&config, .{ .command = .compare, .cache_bias = 0.5 });
+    try refuse(&config, .{ .command = .compare, .cache_bias = .{ .raw = 0.5 } });
     try testing.expectError(error.Hy4DropExpertUnsupported, refuse(&config, .{ .command = .compare, .drop_expert = 8 }));
 }
 

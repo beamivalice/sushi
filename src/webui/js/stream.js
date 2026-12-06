@@ -346,10 +346,14 @@ function readMeterText(reported, carried) {
 }
 function createStreamingView() {
   $("chatEmpty").hidden = true;
+  const scroller = $("chatScroll");
+  const followOnCreate = isChatAtBottom(scroller);
   const node = el("div", "msg assistant last");
   const state = { node, text: "", reasoning: "", thinkingEl: null, thinkingBody: null, contentEl: null, raf: 0, progress: null, anchor: null, bar: null, barFill: null, barMeter: null, barEta: null, barTimer: 0, barTick: 0 };
   const flush = () => {
     state.raf = 0;
+    // Measured before the DOM grows: a reader who scrolled up stays put, while one at the bottom keeps following.
+    const followChat = isChatAtBottom(scroller);
     // The first thinking or content token ends the read: the bar gives way to the streaming text.
     if (state.bar && (state.text || state.reasoning)) {
       if (state.barTimer) { clearTimeout(state.barTimer); state.barTimer = 0; }
@@ -386,7 +390,7 @@ function createStreamingView() {
         state.contentEl.textContent = String(state.text ?? "");
       }
     }
-    scrollChat();
+    if (followChat) scrollChat(true);
   };
   state.schedule = () => {
     if (!state.raf) state.raf = requestAnimationFrame(flush);
@@ -421,7 +425,11 @@ function createStreamingView() {
     if (!state.barTick) state.barTick = setInterval(drawRead, 250);
     if (!state.barTimer) state.barTimer = setTimeout(() => {
       state.barTimer = 0;
-      if (state.bar && state.progress.processed < state.progress.total && !state.text && !state.reasoning) state.bar.hidden = false;
+      if (state.bar && state.progress.processed < state.progress.total && !state.text && !state.reasoning) {
+        const follow = isChatAtBottom(scroller);
+        state.bar.hidden = false;
+        if (follow) scrollChat(true);
+      }
     }, 2000);
   };
   // The bar between reports: carried on at the read's rate, until the first token ends the read.
@@ -442,10 +450,12 @@ function createStreamingView() {
     if (state.raf) cancelAnimationFrame(state.raf);
     if (state.barTimer) clearTimeout(state.barTimer);
     if (state.barTick) clearInterval(state.barTick);
+    const scroll = node.isConnected ? captureChatScroll() : null;
     node.remove();
+    return scroll;
   };
   $("chatMessages").appendChild(node);
-  scrollChat();
+  if (followOnCreate) scrollChat(true);
   return state;
 }
 function replyMeta(usage, timings, finishReason, aborted, clientRate, effortNotice) {
@@ -487,6 +497,7 @@ async function streamReply(model, history, signal, tools = null) {
   let completed = false;
   let firstAt = 0;
   let deltas = 0;
+  let scroll = null;
   try {
     const response = await api("/v1/chat/completions", {
       method: "POST",
@@ -495,7 +506,10 @@ async function streamReply(model, history, signal, tools = null) {
       body: JSON.stringify(buildRequest(model, history, tools)),
     }).catch((error) => { throw error.name === "AbortError" ? error : new Error("Can't reach the sushi server. Check that it is running, then Retry."); });
     if (!response.ok) {
-      const raw = await response.text();
+      const raw = await response.text().catch((error) => {
+        if (signal.aborted && error?.name === "AbortError") throw error;
+        return "";
+      });
       let detail = raw.slice(0, 240);
       try {
         detail = JSON.parse(raw).error?.message ?? detail;
@@ -508,7 +522,10 @@ async function streamReply(model, history, signal, tools = null) {
     let buffer = "";
     let done = false;
     while (!done) {
-      const chunk = await reader.read();
+      const chunk = await reader.read().catch((error) => {
+        if (signal.aborted && error?.name === "AbortError") throw error;
+        throw new Error("Lost connection to the sushi server before the reply finished. Check that it is running, then Retry.");
+      });
       done = chunk.done;
       buffer += decoder.decode(chunk.value ?? new Uint8Array(), { stream: !done });
       buffer = readSsePayloads(buffer, (payload) => {
@@ -556,16 +573,22 @@ async function streamReply(model, history, signal, tools = null) {
     }
   } catch (error) {
     if (!(signal.aborted && error.name === "AbortError")) {
-      view.finalize();
+      scroll = view.finalize() ?? null;
       perfMon.finish(null, null, true);
-      throw interrupted(error, view);
+      const err = interrupted(error, view);
+      if (scroll) err.scroll = scroll;
+      throw err;
     }
   }
   perfMon.finish(usage, timings, !!streamError || (!completed && !signal.aborted));
   refreshPrefixCache();
-  view.finalize();
+  scroll = view.finalize() ?? null;
   if (!streamError && !completed && !signal.aborted) streamError = "The connection closed before the reply was finished";
-  if (streamError) throw interrupted(new Error(streamError), view);
+  if (streamError) {
+    const err = interrupted(new Error(streamError), view);
+    if (scroll) err.scroll = scroll;
+    throw err;
+  }
   const seconds = firstAt ? (performance.now() - firstAt) / 1000 : 0;
   const clientRate = deltas > 1 && seconds > 0.05 ? deltas / seconds : 0;
   return {
@@ -574,6 +597,7 @@ async function streamReply(model, history, signal, tools = null) {
     reasoning: view.reasoning,
     aborted: signal.aborted,
     meta: replyMeta(usage, timings, finishReason, signal.aborted, clientRate, effortNotice),
+    scroll,
   };
 }
 function setChatBusy(busy) {
@@ -648,8 +672,9 @@ async function approveToolCall(call, { directory, write, exfilUrl, signal } = {}
 }
 async function runResearchTurn(model, messages, signal, tools, vision, directory, edit) {
   const nudge = { role: "user", content: "You have used every tool round for this question. Answer now from the results above, without calling tools." };
+  let lastScroll = null;
   for (let round = 0; round <= 8; round++) {
-    if (signal.aborted) return;
+    if (signal.aborted) return lastScroll;
     const final = round === 8 && tools?.length;
     let result;
     try {
@@ -658,18 +683,22 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
       if (error.partial) messages.push({ role: "assistant", content: error.partial.text, reasoning: error.partial.reasoning || null, meta: "interrupted" });
       throw error;
     }
+    lastScroll = result.scroll ?? null;
     const calls = result.tool_calls ?? [];
     const unusable = calls.length && (!tools?.length || round === 8) ? "The model tried to use a tool while tools are off. Retry, or turn Tools on." : calls.some((call) => !call.id || !call.function?.name) ? "The model sent an incomplete tool request. Retry the reply." : "";
     if (unusable) {
       if (result.text || result.reasoning) messages.push({ role: "assistant", content: result.text, reasoning: result.reasoning || null, meta: "interrupted" });
-      throw new Error(unusable);
+      const err = new Error(unusable);
+      if (lastScroll) err.scroll = lastScroll;
+      throw err;
     }
     if (result.text || result.reasoning || calls.length) {
       messages.push({ role: "assistant", content: result.text, reasoning: result.reasoning || null, meta: result.meta,
         ...(calls.length ? { tool_calls: calls } : {}) });
     }
-    if (!calls.length || result.aborted) return;
-    renderTranscript();
+    if (!calls.length || result.aborted) return lastScroll;
+    renderTranscript(false, lastScroll);
+    lastScroll = null;
     const images = [];
     const approvalScope = typeof toolApprovalScope === "function" ? toolApprovalScope(directory, edit) : `${directory || ""}|${edit ? "w" : "r"}`;
     for (const call of calls) {
@@ -714,6 +743,7 @@ async function runResearchTurn(model, messages, signal, tools, vision, directory
     }
     if (images.length) messages.push({ role: "user", content: "Images returned by the tools:", images, toolImages: true });
   }
+  return lastScroll;
 }
 async function runTurn(chat) {
   const model = $("modelSelect").value;
@@ -725,6 +755,7 @@ async function runTurn(chat) {
   lastTurnError = null;
   setChatBusy(true);
   renderTranscript(true);
+  let turnScroll = null;
   try {
     const vision = modelSeesImages(selectedModel());
     const prevDir = chat.directory || "";
@@ -738,9 +769,10 @@ async function runTurn(chat) {
       $("toolsButton").title = `Web search, page fetching and files under ${pack.root}`;
     }
     const activeTools = activeToolPack(pack?.tools);
-    await runResearchTurn(model, chat.messages, chatAbort.signal, activeTools, vision, pack?.root, !!chat.edit);
+    turnScroll = (await runResearchTurn(model, chat.messages, chatAbort.signal, activeTools, vision, pack?.root, !!chat.edit)) ?? null;
     if (chatAbort.signal.aborted && chat.id === currentChat?.id && !deletedChatIds.has(chat.id)) toast("Stopped", "ok");
   } catch (error) {
+    turnScroll = error?.scroll ?? null;
     const active = chat.id === currentChat?.id && !deletedChatIds.has(chat.id);
     if (chatAbort.signal.aborted) {
       if (active) toast("Stopped", "ok");
@@ -755,7 +787,7 @@ async function runTurn(chat) {
     chatAbort = null;
     setChatBusy(false);
     if (!deletedChatIds.has(chat.id)) touchChat(chat);
-    if (chat.id === currentChat?.id) renderTranscript();
+    if (chat.id === currentChat?.id) renderTranscript(false, turnScroll);
     refreshModels();
   }
 }

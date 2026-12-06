@@ -143,11 +143,18 @@ pub const UnloadRequest = struct {
 
 /// Unified inference-thread control-plane command queued under `queue_mu`.
 /// Parameterized on `LoadReq` and `ClearReq` to preserve strict leaf acyclicity.
+pub const InferenceWork = struct {
+    ctx: *anyopaque,
+    run: *const fn (*anyopaque) void,
+    cancel: *const fn (*anyopaque) void,
+};
+
 pub fn AdminCmdFor(comptime LoadReq: type, comptime ClearReq: type) type {
     return union(enum) {
         load_model: *LoadReq,
         unload_model: *UnloadRequest,
         prefix_admin: *ClearReq,
+        inference_work: InferenceWork,
     };
 }
 
@@ -230,6 +237,7 @@ pub fn AdminQueueFor(comptime LoadReq: type, comptime ClearReq: type) type {
                 .load_model => |req| finishLoadShutdown(io, req),
                 .unload_model => |req| finishUnloadShutdown(io, req),
                 .prefix_admin => |req| finishClearShutdown(io, req),
+                .inference_work => |work| work.cancel(work.ctx),
             };
             self.items.clearRetainingCapacity();
         }
@@ -237,6 +245,10 @@ pub fn AdminQueueFor(comptime LoadReq: type, comptime ClearReq: type) type {
         /// Dispatches one popped `AdminCmd` to caller-provided inference-thread executors.
         pub fn runCommand(cmd: Cmd, handlers: Handlers) CommandResult {
             return switch (cmd) {
+                .inference_work => |work| blk: {
+                    work.run(work.ctx);
+                    break :blk .{};
+                },
                 .load_model => |req| .{
                     .worked = handlers.run_load(handlers.ctx, req),
                     .budget_changed = true,
@@ -319,19 +331,28 @@ pub const BudgetReviseTarget = struct {
 
 /// Re-clamps every resident model's hot-cache budget after residency changed, using each model's own
 /// resolved RAM ask and excluding its own resident snapshot or parked-seat bytes.
+/// Snapshots ready models under `registry.mutex` and releases the lock before running `setBudget`
+/// inside each model's `arch_handle.turnFor`, so lazy eviction spills never hold `registry.mutex`
+/// or execute outside the model's Cooler/MLX engine turn.
 pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
     defer _ = target.budget_revise_gen.fetchAdd(1, .release);
     const resolve = target.prefix_cache_mem_resolver orelse return;
-    target.residency.registry.mutex.lockUncancelable(target.residency.io);
+    var picked: ReadyModelList = .{};
+    defer picked.deinit();
+    {
+        target.residency.registry.mutex.lockUncancelable(target.residency.io);
+        defer target.residency.registry.mutex.unlock(target.residency.io);
+        picked.captureLocked(target.residency.registry, isReadyModel);
+    }
     for ([_]bool{ false, true }) |current_pass| {
-        var it = target.residency.registry.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
+        for (picked.items) |entry| {
             if ((entry == target.current_model) != current_pass) continue;
             if (entry.state != .ready) continue;
             const hc = if (entry.prefix_cache) |*h| h else continue;
             if (!hc.ram_enabled and !hc.seats_ram_enabled) continue;
             const config = entry.config orelse continue;
+            const turn = arch_handle.turnFor(entry.handle, entry.config);
+            defer turn.end();
             const ram_ask = config.prefix_cache.plan.ram.bytes;
             var idle: u64 = 0;
             if (hc.seats_ram_enabled) {
@@ -346,7 +367,6 @@ pub fn reviseHotCacheBudgets(target: BudgetReviseTarget) void {
             target.sync_parked(entry);
         }
     }
-    target.residency.registry.mutex.unlock(target.residency.io);
     publishHotCacheResidency(target.residency);
 }
 
@@ -621,7 +641,8 @@ pub fn gpuWarmTick(io: std.Io, registry: *ModelRegistry) void {
     mlx.gpuTouch();
 }
 
-/// Writes the live restore points of one resident model that keeps any (DeepSeek/Hy4). Inference thread.
+/// Writes the live restore points of one resident model that keeps any (DeepSeek/Hy4), and flushes any
+/// dirty lazy-persisted RAM prefix entries to SSD (idle timeout, model unload, graceful shutdown). Inference thread.
 pub fn flushLiveState(
     entry: *LoadedModel,
     why: []const u8,
@@ -631,6 +652,11 @@ pub fn flushLiveState(
     const turn = arch_handle.turnFor(entry.handle, entry.config);
     defer turn.end();
     flush_resident(entry, why);
+    if (entry.prefix_cache) |*hc| {
+        if (entry.handle) |h| {
+            hc.flushDirtyEntries(arch_handle.stream(h), why);
+        }
+    }
     sync_parked(entry);
 }
 

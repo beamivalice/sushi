@@ -112,7 +112,7 @@ pub fn mxfp4GeomFromShapes(
 }
 
 fn expertSourceOf(model_type: []const u8) arch_config.ExpertSource {
-    return (arch_config.factsOfType(model_type) orelse return .none).expert_source;
+    return (arch_config.servedFactsOfType(model_type) orelse return .none).expert_source;
 }
 
 pub fn isExpertStreamingArch(model_type: []const u8) bool {
@@ -235,7 +235,7 @@ pub fn streamingLayoutOfCatalog(catalog: *const CheckpointCatalog, model_type: [
 pub fn streamingLayoutOfCatalogRange(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16, last_moe_layer_excl: ?u16) !Layout {
     if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
     const wm = WeightMap.fromCatalog(&catalog.weight_map);
-    if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
+    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
         try rejectExl3RateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse
         error.ExpertStreamingUnsupportedLayout;
@@ -259,7 +259,7 @@ pub fn streamingLayoutOfDirRange(allocator: std.mem.Allocator, io: std.Io, model
     const map = parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
     if (map != .object) return error.InvalidSafetensorsIndex;
     const wm = WeightMap.fromJson(&map.object);
-    if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectExl3RateGroups(wm);
+    if (!(arch_config.servedFactsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups) try rejectExl3RateGroups(wm);
     return layoutOfWeightMapRange(model_type, wm, layers, first_moe_layer, last_moe_layer_excl) orelse error.ExpertStreamingUnsupportedLayout;
 }
 

@@ -20,7 +20,10 @@ const InputSlot = custom.InputSlot;
 
 fn srcRgMid(a: std.mem.Allocator, _: usize) ![]const u8 {
     const clean = try common.fcCleanSource(a, src_fused.DECODE_MID_SOURCE);
-    return common.addFcClamp(a, clean);
+    defer a.free(clean);
+    const clamped = try common.addFcClamp(a, clean);
+    defer a.free(clamped);
+    return rg_kernels.foldResidentBody(a, clamped, .{ .down = true, .mid = true });
 }
 
 fn srcTokenPairUnsorted(a: std.mem.Allocator, _: usize) ![]const u8 {
@@ -171,7 +174,7 @@ fn prefillReduceInputSlots() [rg_kernels.REDUCE_PLANES_INS.len]InputSlot {
 
 const prefill_reduce_ins = prefillReduceInputSlots();
 
-pub const static_simd_specs = [_]KernelSpec{
+const static_simd_specs_base = [_]KernelSpec{
     // 1. Prepare / Finish H128
     .{
         .name = "sushi_exl3_prepare_h128",
@@ -197,17 +200,17 @@ pub const static_simd_specs = [_]KernelSpec{
     // 2. SwiGLU mid + decode mid + rg_mid + down_lane_prepare
     .{
         .name = "sushi_exl3_mid_swiglu",
-        .source_fn = common.srcClean(src_f16.MID_MULTI_SOURCE),
+        .source_fn = common.srcClean(src_f16.foldResidentMid(src_f16.MID_MULTI_SOURCE)),
         .inputs = &.{ common.inSlot("ig", common.fix(.float16)), common.inSlot("iu", common.fix(.float16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{common.outSlot("yd", common.fix(.float16))},
-        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT") },
+        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
     },
     .{
         .name = "sushi_exl3_mid_swiglu_i8",
-        .source_fn = common.srcClean(src_i8.MID_MULTI_I8_SOURCE),
+        .source_fn = common.srcClean(src_f16.foldResidentMid(src_i8.MID_MULTI_I8_SOURCE)),
         .inputs = &.{ common.inSlot("ig", common.fix(.float16)), common.inSlot("iu", common.fix(.float16)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{ common.outSlot("yd", common.fix(.int8)), common.outSlot("yd_s", common.fix(.float32)) },
-        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT") },
+        .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
     },
     .{
         .name = "sushi_exl3_decode_mid",
@@ -221,7 +224,7 @@ pub const static_simd_specs = [_]KernelSpec{
         .source_fn = custom.codegenFn(srcRgMid),
         .inputs = &.{ common.inSlot("ig", common.fix(.float32)), common.inSlot("iu", common.fix(.float32)), common.inSlot("svhg", common.fix(.float16)), common.inSlot("svhu", common.fix(.float16)), common.inSlot("suhd", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{common.outSlot("prepared", common.fix(.float16))},
-        .params = &.{ common.fcInt("IDIM"), common.fcInt("NSPLIT") },
+        .params = &.{ common.fcInt("IDIM"), common.fcInt("NSPLIT"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
     },
     .{
         .name = "sushi_down_lane_prepare",
@@ -258,6 +261,14 @@ pub const static_simd_specs = [_]KernelSpec{
         .fc_filter = common.capTopk,
     },
     .{
+        .name = "sushi_exl3_down_reduce_shared_expand",
+        .source_fn = common.srcClean(src_f16.REDUCE_SHARED_EXPAND_SOURCE),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.fix(.float32)), common.inSlot("shared", common.par("SH")), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SH", .kind = .io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .fc_filter = common.capTopk,
+    },
+    .{
         .name = "sushi_exl3_down_reduce_gated_shared",
         .source_fn = common.srcClean(src_f16.REDUCE_GATED_SHARED_SOURCE),
         .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")), common.inSlot("shared", common.par("T")), common.inSlot("gate", common.par("T")) },
@@ -271,6 +282,23 @@ pub const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("inverse", common.fix(.uint32)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")) },
         .outputs = &.{common.outSlot("y", common.par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &common.floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .fc_filter = common.capTopk,
+    },
+    .{
+        .name = "sushi_exl3_sorted_inverse_reduce_shared",
+        .source_fn = common.srcClean(sorted_windows.SORTED_INVERSE_SHARED_SOURCE),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("inverse", common.fix(.uint32)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")), common.inSlot("shared", common.par("SH")) },
+        .outputs = &.{common.outSlot("y", common.par("T"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &common.floats }, .{ .name = "SH", .kind = .io_dtype, .dtypes = &common.floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .filter = common.sameOrBfFilter,
+        .fc_filter = common.capTopk,
+    },
+    .{
+        .name = "sushi_exl3_sorted_inverse_reduce_shared_expand",
+        .source_fn = common.srcClean(sorted_windows.SORTED_INVERSE_SHARED_EXPAND_SOURCE),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("inverse", common.fix(.uint32)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.fix(.float32)), common.inSlot("shared", common.par("SH")), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SH", .kind = .io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK") },
         .fc_filter = common.capTopk,
     },
     .{
@@ -304,6 +332,31 @@ pub const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("sc", common.fix(.float32)), common.inSlot("s_inner", common.par("SI")), common.inSlot("s_svh", common.fix(.float16)), common.inSlot("unit", common.fix(.float32)), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
         .outputs = &.{common.outSlot("y", common.par("XT"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .io_dtype, .dtypes = &.{ .float16, .float32 } }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = common.capTopkFused,
+    },
+    .{
+        .name = "sushi_exl3_down_reduce_fused_shared_lora",
+        .source_fn = common.srcClean(rg_kernels.REDUCE_FUSED_LORA_SOURCE),
+        .inputs = &.{
+            common.inSlot("inner", common.fix(.float16)), common.inSlot("svh", common.fix(.float16)),                         common.inSlot("slots", common.fix(.uint32)),                         common.inSlot("sc", common.fix(.float32)),
+            common.inSlot("s_inner", common.par("SI")),   common.inSlot("s_svh", common.fix(.float16)),                       common.inSlot("unit", common.fix(.float32)),                         common.inSlot("mid_d", common.fix(.float32)),
+            common.inSlot("b_d", common.par("WT")),       .{ .name = "scale_d", .ty = common.fix(.float32), .scalar = true }, .{ .name = "lora_flags", .ty = common.fix(.int32), .scalar = true }, .{ .name = "rd", .ty = common.fix(.int32), .scalar = true },
+        },
+        .outputs = &.{common.outSlot("y", common.par("OutT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = common.capTopkFused,
+    },
+    .{
+        .name = "sushi_exl3_down_reduce_fused_expand_lora",
+        .source_fn = common.srcClean(rg_kernels.REDUCE_EXPAND_LORA_SOURCE),
+        .inputs = &.{
+            common.inSlot("inner", common.fix(.float16)),                       common.inSlot("svh", common.fix(.float16)),                          common.inSlot("slots", common.fix(.uint32)),                 common.inSlot("sc", common.fix(.float32)),
+            common.inSlot("s_inner", common.par("SI")),                         common.inSlot("s_svh", common.fix(.float16)),                        common.inSlot("unit", common.fix(.float32)),                 common.inSlot("x1", common.par("XT")),
+            common.inSlot("post", common.fix(.float32)),                        common.inSlot("comb", common.fix(.float32)),                         common.inSlot("mid_d", common.fix(.float32)),                common.inSlot("b_d", common.par("WT")),
+            .{ .name = "scale_d", .ty = common.fix(.float32), .scalar = true }, .{ .name = "lora_flags", .ty = common.fix(.int32), .scalar = true }, .{ .name = "rd", .ty = common.fix(.int32), .scalar = true },
+        },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.float32} }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SI", .kind = .fc_io_dtype, .dtypes = &.{ .float16, .float32 } }, .{ .name = "WT", .kind = .fc_io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK"), common.fcInt("S_DOWN_NSPLIT") },
         .fc_filter = common.capTopkFused,
     },
     .{
@@ -428,9 +481,8 @@ pub const static_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_fz_prefill_prep",
         .source_fn = custom.codegenFn(srcFzPrefillPrep),
         .inputs = &.{
-            common.inSlot("x", common.fix(.bfloat16)), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("order", common.fix(.int32)),
-            common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)),
-            common.inSlot("fz_grid", common.fix(.uint32)),
+            common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suhg", common.fix(.float16)),   common.inSlot("suhu", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),   common.inSlot("order", common.fix(.int32)),
+            common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)), common.inSlot("fz_grid", common.fix(.uint32)),
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)), common.outSlot("s_yg", common.fix(.float16)), common.outSlot("s_yu", common.fix(.float16)) },
         .params = &.{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") },
@@ -446,9 +498,8 @@ pub const static_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_fz_prefill_prep_i8",
         .source_fn = custom.codegenFn(srcFzPrefillPrepI8),
         .inputs = &.{
-            common.inSlot("x", common.fix(.bfloat16)), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("order", common.fix(.int32)),
-            common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)),
-            common.inSlot("fz_grid", common.fix(.uint32)),
+            common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suhg", common.fix(.float16)),   common.inSlot("suhu", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),   common.inSlot("order", common.fix(.int32)),
+            common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)), common.inSlot("fz_grid", common.fix(.uint32)),
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.int8)), common.outSlot("yg_s", common.fix(.float32)), common.outSlot("yu", common.fix(.int8)), common.outSlot("yu_s", common.fix(.float32)), common.outSlot("s_yg", common.fix(.int8)), common.outSlot("s_yg_s", common.fix(.float32)), common.outSlot("s_yu", common.fix(.int8)), common.outSlot("s_yu_s", common.fix(.float32)) },
         .params = &.{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") },
@@ -464,9 +515,8 @@ pub const static_simd_specs = [_]KernelSpec{
         .name = "sushi_exl3_fz_prefill_prep_shared_i8",
         .source_fn = custom.codegenFn(srcFzPrefillPrepSharedI8),
         .inputs = &.{
-            common.inSlot("x", common.fix(.bfloat16)), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("order", common.fix(.int32)),
-            common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)),
-            common.inSlot("fz_grid", common.fix(.uint32)),
+            common.inSlot("x", common.fix(.bfloat16)),   common.inSlot("suhg", common.fix(.float16)),   common.inSlot("suhu", common.fix(.float16)),   common.inSlot("slots", common.fix(.uint32)),   common.inSlot("order", common.fix(.int32)),
+            common.inSlot("s_x", common.fix(.bfloat16)), common.inSlot("s_suhg", common.fix(.float16)), common.inSlot("s_suhu", common.fix(.float16)), common.inSlot("s_slots", common.fix(.uint32)), common.inSlot("fz_grid", common.fix(.uint32)),
         },
         .outputs = &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)), common.outSlot("s_yg", common.fix(.int8)), common.outSlot("s_yg_s", common.fix(.float32)), common.outSlot("s_yu", common.fix(.int8)), common.outSlot("s_yu_s", common.fix(.float32)) },
         .params = &.{ common.fcInt("IDIM"), common.fcInt("TOPK"), common.fcInt("S_IDIM"), common.fcInt("S_TOPK") },
@@ -569,3 +619,5 @@ pub const single_simd_specs =
     common.pairCodecSpecs("sushi_exl3_pair_group2", false, common.hdr_scalar, common.hdr_pair1, common.srcSingleClean(coop_rows2.PAIR_SOURCE), &.{ common.inSlot("xg", common.fix(.float16)), common.inSlot("xu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.idxSlot("slots") }, &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)) }, &coop_t1_p) ++
     common.pairCodecSpecs("sushi_exl3_pair_group2_tile2_lane", false, common.hdr_scalar, common.hdr_pair1, common.srcSingleClean(coop_rows2.LANE_TILED_PAIR_SOURCE), &.{ common.inSlot("xg", common.fix(.float16)), common.inSlot("xu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.idxSlot("slots") }, &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)) }, &coop_t2_p) ++
     common.pairCodecSpecs("sushi_exl3_pair_group3_tile2_lane", false, common.hdr_scalar, common.hdr_pair1, common.srcSingleClean(coop_rows2.LANE_THREE_PAIR_SOURCE), &.{ common.inSlot("xg", common.fix(.float16)), common.inSlot("xu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.idxSlot("slots") }, &.{ common.outSlot("yg", common.fix(.float16)), common.outSlot("yu", common.fix(.float16)) }, &coop_t2_p);
+
+pub const static_simd_specs = common.foldResidentFusedSpecs(&static_simd_specs_base, true);

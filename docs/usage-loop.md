@@ -1,19 +1,20 @@
-# Looped Reasoning on Apple Silicon (DeepSeek-V4.1 & Qwen3.8)
+# Looped Reasoning on Apple Silicon (Qwen4-35B-A3B, DeepSeek-V4.1 & Qwen3.8)
 
-[Back to the README](../README.md)
+[Back to the README](../README.md) · [Qwen4-35B-A3B Loop Report](../blog/qwen4-35b-loop.md) · [DeepSeek-V4.1 8-World Voxel Report](../blog/dsv41-8-world-voxel.md)
 
-Sushi `1.9.0-dev3` adds **Cooler-native looped reasoning** and **LoopCD-Hidden** for **DeepSeek-V4.1-Flash** and **Qwen3.8-Flash-Next**. Instead of running every transformer layer once per token, a looped model re-runs a trained middle block of recurrent **core** layers for `T` passes (`T = 2`, `T = 3`, or up to `8`) using compact entry/cross-pass mixers and LoRA adapters — trading extra compute per token for deeper iterative reasoning without changing the base pack or touching stock `T = 1` behavior.
+Sushi adds **Cooler-native looped reasoning** and **LoopCD-Hidden** for **Qwen4-35B-A3B**, **DeepSeek-V4.1-Flash**, and **Qwen3.8-Flash-Next**. Instead of running every transformer layer once per token, a looped model re-runs a trained middle block of recurrent **core** layers for `T` passes (`T = 2`, `T = 3`, or up to `8`) using compact entry/cross-pass mixers and LoRA adapters — trading extra compute per token for deeper iterative reasoning without changing the base pack or touching stock `T = 1` behavior.
 
-Everything runs inside **Sushi Cooler** with **`+0 B`** added to `sushi.metallib`, zero late Metal pipeline compilation, full **DSpark / MTP** speculative decoding, and isolated **SSD/RAM prefix caching**.
+Everything runs inside **Sushi Cooler** with precompiled fused Metal loop kernels in `sushi.metallib`, zero late Metal pipeline compilation, full **DSpark / MTP** speculative decoding, and isolated **SSD/RAM prefix caching**.
 
 ---
 
 ## Packs with Baked `loop/` Adapters
 
-All 5 published STQ packs for DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on Hugging Face ship a ready-to-use `<model-dir>/loop/` adapter bundle:
+All published STQ packs for Qwen4-35B-A3B, DeepSeek-V4.1-Flash, and Qwen3.8-Flash-Next on Hugging Face ship a ready-to-use `<model-dir>/loop/` adapter bundle (and the Sushi Web UI can also download or update official loop adapters on demand from the **Models** view):
 
 | Model Family | Published `beamster/` STQ Packs | Adapter Format | Recurrent Core | Coda LoRA | Trained Depth |
 |---|---|---|---:|---:|---:|
+| **Qwen4-35B-A3B** | `STQ-4bpw`, `STQ-3bpw`, `STQ-2.25bpw` | Open-Channel `v4` (`delta_rms_match`, `loop_adapter_mlx.json`) | Layers `12..27` (16) | Layers `28..39` (12) | `3` passes |
 | **DeepSeek-V4.1-Flash** | `STQ-2.7bpw`, `STQ-1.75bpw` | `sushi-dsv41-loop-v1` (`loop.json`) | Layers `24..35` (12) | Layers `36..39` (4) | `3` passes |
 | **Qwen3.8-Flash-Next** | `STQ-4bpw`, `STQ-2.75bpw`, `STQ-2bpw` | `mlx_serve_looped_qwen4_exp_v1` (`loop_adapter_mlx.json`) | Layers `16..31` (16) | `8` layers | `3` passes |
 
@@ -22,27 +23,31 @@ All 5 published STQ packs for DeepSeek-V4.1-Flash and Qwen3.8-Flash-Next on Hugg
 If you already have a pack downloaded locally, re-running `sushi pull` fetches **only the small `loop/` files** — every existing weight shard matches by LFS SHA-256 and is skipped automatically:
 
 ```bash
+# Qwen4-35B-A3B (fetches only loop/ into an existing pack)
+sushi pull qwen4-35b-a3b:4bpw
+
 # DeepSeek-V4.1-Flash (fetches only loop/ into an existing pack)
 sushi pull deepseek-v4.1-flash:2.7bpw
 
 # Qwen3.8-Flash-Next
-sushi pull qwen3.8-flash-next:stq-4bpw
+sushi pull qwen3.8-flash-next:4bpw
 ```
 
 ---
 
 ## Enabling Looped Reasoning in the Web UI
 
-Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any Cooler-supported DeepSeek-V4.1-Flash or Qwen3.8-Flash-Next STQ pack (or BF16 checkpoint) that has a baked `<model-dir>/loop/` folder. A dedicated **Looped reasoning (experimental)** section appears automatically in the model's settings (and stays hidden for unsupported architectures, legacy MLX packs such as affine-EXL3 Qwen3.8, or packs without `loop/`):
+Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and select any Cooler-supported Qwen4-35B-A3B, DeepSeek-V4.1-Flash, or Qwen3.8-Flash-Next STQ pack (or BF16 checkpoint). If `<model-dir>/loop/` is missing or an updated official adapter is available, click **Download** or **Update** directly in the **Looped reasoning (experimental)** card (adapters are tracked via content-addressed `.sushi-loop-meta.json` manifests with atomic rollback safety). Once installed, the loop controls appear automatically (and stay hidden for unsupported architectures or legacy MLX packs):
 
 <p align="center"><img src="assets/webui-loop-settings.png" alt="Sushi Web UI — Looped reasoning settings on DeepSeek-V4.1-Flash" width="717"></p>
 
-The four controls map directly to `model-settings.json` and CLI flags:
+The controls map directly to `model-settings.json` and CLI flags:
 
 - **Enable looped reasoning (`loop`):** `Default (Off)`, `On`, or `Off`. Turning it on auto-discovers `<model-dir>/loop/` at the next load.
 - **Pass depth (`loop_depth`):** `1` to `8`. Leave blank to use the adapter's trained depth (`Trained for 3 passes`), or set `2` for the fastest daily-driver trade-off.
-- **LoopCD ω (`loop_cd_omega`):** `0` to `4` (step `0.05`, default `0` = off). Applies **LoopCD-Hidden** contrastive extrapolation on thinking tokens by amplifying the residual delta between the final pass and the reference pass at the final pass's RMS.
+- **LoopCD ω (`loop_cd_omega`):** `0` to `4` (step `0.05`, default `0` = off). Applies **LoopCD-Hidden** contrastive extrapolation on thinking-enabled requests (`enable_thinking`) by amplifying the residual delta between the final pass and the reference pass at the final pass's RMS.
 - **Reference pass (`loop_cd_ref`):** `Previous pass (prev)` (pass `T - 2`, default) or `First pass (first)` (pass `0`).
+- **Adaptive early exit (%) (`loop_exit_cos`, DeepSeek-V4.1 only):** displayed as `95.0%` to `100.0%` (step `0.1%`, default `100%` = off; stored as `0.95` to `1.0` in `model-settings.json` with step `0.001`). Skips pass 3 on easy tokens once pass 2 already agrees with pass 1 (`depth >= 3`), while still giving harder tokens the full 3 passes and keeping extra-pass KV rings synchronized. Recommended starting value: `98.0%` (`0.98`); `99.9%` (`0.999`) is strictest and `95.0%` (`0.95`) is fastest.
 
 Changes save to `~/.sushi/model-settings.json` and display a **Next load** badge (with a **Reload now** button if the model is currently loaded). If any `--loop*` flag was passed on the command line, the corresponding row locks with a **Set at launch** badge showing the active flag.
 
@@ -53,6 +58,14 @@ Changes save to `~/.sushi/model-settings.json` and display a **Next load** badge
 ### Launch from the command line
 
 ```bash
+# Qwen4-35B-A3B: T = 2 daily driver (recommended across 2.25bpw, 3bpw, and 4bpw)
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
+  --loop --loop-depth 2
+
+# Qwen4-35B-A3B: T = 3 with LoopCD-Hidden (4bpw / BF16: 10/10 LCB v6 in fewer tokens than stock)
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
+  --loop --loop-depth 3 --loopcd-omega 0.15 --loopcd-ref first
+
 # DeepSeek-V4.1-Flash: baked loop/ at trained depth (T = 3)
 sushi serve --model ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw \
   --loop
@@ -79,8 +92,9 @@ sushi serve --model <pack> --no-loop
 | `--loop [<dir\|off>]` | off | Enable looped decoding using baked `<model-dir>/loop/` (when bare) or explicit `<dir>`; `--loop off` disables looping and overrides `model-settings.json` |
 | `--no-loop` | off | Disable looped decoding and override any per-model `loop: true` in `model-settings.json` |
 | `--loop-depth <1..8>` | adapter's trained passes | Recurrent pass count (`>= 2` requests baked `loop/` even without bare `--loop`, unless `--no-loop` / `--loop off` is set) |
-| `--loopcd-omega <0..4>` | `0` (off) | LoopCD-Hidden extrapolation weight applied during thinking tokens only |
+| `--loopcd-omega <0..4>` | `0` (off) | LoopCD-Hidden extrapolation weight applied to thinking-enabled requests (`enable_thinking`) |
 | `--loopcd-ref <prev\|first>` | `prev` | Earlier pass used as the LoopCD-Hidden reference (`prev` = pass `T - 2`, `first` = pass `0`) |
+| `--loop-exit-cos <0.95..1>` | `1` (off) | DeepSeek-V4.1 at `depth >= 3`: token-level adaptive early-exit cosine threshold in `0.001` steps (`0.999` strictest, `0.98` balanced, `0.95` fastest; `1` = off; shown as `95.0%–100.0%` in the Web UI) |
 
 ### Persistent per-model config (`~/.sushi/model-settings.json`)
 
@@ -90,9 +104,10 @@ The Web UI writes the same keys you can edit by hand in `~/.sushi/model-settings
 {
   "/path/to/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw": {
     "loop": true,
-    "loop_depth": 2,
+    "loop_depth": 3,
     "loop_cd_omega": 0.3,
-    "loop_cd_ref": "prev"
+    "loop_cd_ref": "prev",
+    "loop_exit_cos": 0.98
   }
 }
 ```
@@ -128,7 +143,7 @@ Measured on an **M5 Ultra (256 GB, quiet GPU, NAX on)** at **16k context** (`c=1
 Input tokens
   └─▶ Prelude layers (stock)
         └─▶ Core layers × T passes (pass 0 stock; passes 1..T-1 inject entry/cross-pass mixers + core LoRAs)
-              └─▶ LoopCD-Hidden (optional, ω > 0, thinking tokens only; single vectorized Metal dispatch)
+              └─▶ LoopCD-Hidden (optional, ω > 0, thinking-enabled requests; single vectorized Metal dispatch)
                     └─▶ Coda layers (coda LoRAs active when T > 1)
                           └─▶ Logits + DSpark / MTP speculative verify
 ```
@@ -136,10 +151,11 @@ Input tokens
 - **Bit-exact `T = 1` bypass:** When looping is off or `--loop-depth 1` is requested, Sushi skips all loop buffers and LoRA branches completely — `0 B` extra slot state and bit-exact stock outputs (verified on both DeepSeek-V4.1 and Qwen3.8).
 - **Per-pass KV and recurrent state:** Extra passes (`1..T-1`) maintain separate core KV rings (DeepSeek-V4.1) or GDN recurrent + QSA KV/history states (Qwen3.8). All extra state is accounted for in Sushi's memory bills (`sushi memory-bill`) and rolled back cleanly on partial DSpark/MTP speculative acceptance.
 - **Prefix-cache isolation:** Both SSD and RAM prompt caches salt their namespace keys with the adapter SHA-256 digest, pass depth `T`, and LoopCD parameters, so stock (`T = 1`), `T = 2`, `T = 3`, and different adapters never collide while preserving full multi-turn prefix reuse.
-- **Thinking-aware `LoopCD-Hidden`:** In joined multi-request decode, a per-row `thinking_mask` applies `LoopCD-Hidden` strictly to rows currently inside `<think>` reasoning and short-circuits with `0` dispatches when `ω == 0` or no row is thinking.
+- **Thinking-aware `LoopCD-Hidden`:** Armed per request via `enable_thinking` (rather than per-token `<think>` spans). In joined multi-request decode, a per-row `thinking_mask` applies `LoopCD-Hidden` strictly to rows belonging to thinking-enabled requests and short-circuits with `0` dispatches when `ω == 0` or no row has thinking enabled.
 - **Explicit refusals:** Looped reasoning is Cooler-only (STQ packs and BF16 checkpoints) and fails loudly at load if combined with legacy MLX (affine-EXL3 Qwen3.8 packs or `--ds41-mlx-engine` / `--qwen-mlx-engine`), tensor parallelism (`--tp`), an external `--drafter`, or an unsupported architecture.
 
 ### Further reading
 
-- Architecture internals: [DeepSeek-V4.1 arch](dsv41-arch.md) · [Qwen3.8 looped reasoning](qwen4-arch.md#looped-reasoning)
+- Benchmark deep dives: [Looped Reasoning on Qwen4-35B-A3B (128k LiveCodeBench v6, M1 Max & M5 Max)](../blog/qwen4-35b-loop.md) · [DeepSeek-V4.1-Flash 2.7bpw on the 8-World Voxel Benchmark (Stock vs Loop `T = 3`, `ω = 0.15`)](../blog/dsv41-8-world-voxel.md)
+- Architecture internals: [DeepSeek-V4.1 arch](dsv41-arch.md) · [Qwen3.8 / Qwen4 looped reasoning](qwen4-arch.md#looped-reasoning)
 - Flag & Web UI specs: [CLI flags](flags.md#looped-reasoning) · [Web UI settings](server-webui.md)

@@ -1642,6 +1642,10 @@ pub fn forwardMoeBatchedRows(
         try qwen4_store.reserveGroupFor(self, merged, ctxs.len);
     }
 
+    // A verify's captures live on the merged entries until split below (or freed on error).
+    defer if (capture_ssm) {
+        for (merged) |*m| ssmFreeSpecCapture(m);
+    };
     const logits = try forwardMoeBatchedBound(self, token_arr, ctxs, rope_offsets, capture_ssm, hidden_last, hidden_all, merged);
     errdefer _ = mlx.mlx_array_free(logits);
 
@@ -1698,10 +1702,6 @@ fn forwardMoeBatchedBound(
         .batch_slots = ctxs,
         .batch_rope_offsets = rope_offset_arr,
         .lazy_ids = self.arch_state.qwen4.model != null,
-    };
-    // A verify's captures live on the merged entries until split below.
-    defer if (capture_ssm) {
-        for (merged) |*m| ssmFreeSpecCapture(m);
     };
 
     // GDN + PLE window merged here, QSA key histories reached per slot through `batch_slots` (kv differs).

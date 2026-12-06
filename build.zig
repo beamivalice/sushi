@@ -80,11 +80,13 @@ pub fn build(b: *std.Build) void {
         .git_sha = git_sha,
     };
     const build_options = addBuildOptions(b, opts_cfg, archs, false);
-    // Keep `.version` in a dedicated 1-field options module imported only by `src/version.zig` (and attached
-    // only to targets that reach it: `sushi`, `test-host-core`, `test-server`), so bumping `.version` in
-    // `build.zig.zon` keeps all other test binaries cache-warm and `--continue`-reusable.
+    const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse readGitDescribe(b);
+    // Keep `.version` and `.git_describe` in a dedicated options module imported only by `src/version.zig`
+    // (and attached only to targets that reach it: `sushi`, `test-host-core`, `test-server`), so bumping
+    // `.version` or committing keeps all other test binaries cache-warm and `--continue`-reusable.
     const version_options = b.addOptions();
     version_options.addOption([]const u8, "version", version);
+    version_options.addOption([]const u8, "git_describe", git_describe);
     const version_options_mod = version_options.createModule();
     version_options_mod.strip = strip;
     // The host test roots link no MLX, so gpu_mem.zig refuses a live GPU read under them.
@@ -752,6 +754,7 @@ const test_domains = [_]TestDomain{
         .folders = &.{"dsv41"},
         .compile_gib = 10,
         .run_gib = 9,
+        .needs_encoder = true,
         .steps = &.{
             .{ .name = "test-deepseek-generate", .group = "test-deepseek-generate", .files = &.{"dsv41/dsv41_generate_test"}, .run_gib = 3, .weight = 62 },
             .{ .name = "test-deepseek-generate-kld", .group = "test-deepseek-generate", .files = &.{"dsv41/kld_capture"}, .run_gib = 3, .weight = 33 },
@@ -842,10 +845,10 @@ const test_domains = [_]TestDomain{
         "owned_weights",  "pack_index",      "tests",       "tp",            "transient_peak", "vision_common",         "repack_stamp_test",
     } },
     .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 12, .run_gib = 3, .weight = 32, .needs_version = true, .needs_encoder = true, .files = &.{
-        "anthropic",         "bench",             "byte_budget",   "chat_completions", "cli_test",     "cli_flags",     "cli_serve", "completions",    "downloads",
-        "gemini_api",        "generation_stream", "http_conn",     "http_head",        "launch",       "main",          "metrics",   "model_settings", "models_api",
-        "request_admission", "request_ingress",   "request_media", "request_policy",   "responses",    "responses_api", "server",    "server_test",    "settings_api",
-        "sleep_inhibit",     "status",            "stream_pump",   "version",          "vision_queue",
+        "adaptive_serving", "anthropic",     "bench",             "byte_budget",     "chat_completions", "cli_dispatch",   "cli_flags",     "cli_serve",     "cli_test", "completions",
+        "downloads",        "gemini_api",    "generation_stream", "http_conn",       "http_head",        "launch",         "loop_download", "main",          "metrics",  "model_settings",
+        "models_api",       "repack",        "request_admission", "request_ingress", "request_media",    "request_policy", "responses",     "responses_api", "server",   "server_test",
+        "settings_api",     "sleep_inhibit", "status",            "stream_pump",     "version",          "vision_queue",
     } },
     .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 24, .files = &.{
         "disk_placement",                "disk_placement_test",     "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test",
@@ -2483,6 +2486,20 @@ fn verifyMlxStage(b: *std.Build) void {
         );
         std.process.exit(1);
     }
+}
+
+/// Build-time `git describe --tags --always --dirty` output in the repo root.
+/// Returns `""` (rendered as `unknown` by `--version`) when `.git` or `git` is unavailable.
+fn readGitDescribe(b: *std.Build) []const u8 {
+    const root = b.root.root_dir.path orelse ".";
+    var code: u8 = undefined;
+    const stdout = b.runAllowFail(
+        &.{ "git", "-C", root, "describe", "--tags", "--always", "--dirty" },
+        &code,
+        .ignore,
+    ) catch return "";
+    const trimmed = std.mem.trim(u8, stdout, " \t\r\n");
+    return if (trimmed.len == 0) "" else b.dupe(trimmed);
 }
 
 /// A pinned revision (`key` "mlx=" or "mlxc=") from lib/mlx/.version, written

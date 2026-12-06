@@ -183,7 +183,7 @@ fn execEnv(s: *State) pass_mod.ExecEnv {
 pub fn setRdmaSync(cfg: ?RdmaSync) void {
     rdma_sync = cfg;
     if (state) |*s| s.sched.rdma.reset();
-    arena_mgr.resetRdmaSeqs();
+    storage.changeRdmaQueue();
 }
 
 pub fn stats() Stats {
@@ -462,13 +462,19 @@ fn dropStore(store: *Store) void {
         .held => {},
         .arena => |a| arena_mgr.dropArenaStore(store, a.owner, a.at, a.len, a.host, &s.sched, execEnv(s), &arena_check.inner),
         // The buffer aliases pages someone else keeps: the last pass that binds it runs before they may go.
-        .mlx, .mapped => if (store.seq > s.sched.done or (store.rdma_read_seq > 0 and rdma_sync != null and store.rdma_read_seq > pass_mod.RdmaState.doneCached(rdma_sync))) {
-            s.mapped.retired.append(gpa, store) catch {
-                s.sched.waitFor(store.seq, execEnv(s)) catch {};
-                if (store.rdma_read_seq > 0) if (rdma_sync) |rs| rs.wait_fn(rs.ctx, store.rdma_read_seq) catch {};
-                freeAlias(s, store);
-            };
-        } else freeAlias(s, store),
+        .mlx, .mapped => {
+            const pending = store.rdma.get().last();
+            if (store.seq > s.sched.done or pending > pass_mod.RdmaState.doneCached(rdma_sync)) {
+                s.mapped.retired.append(gpa, store) catch {
+                    s.sched.waitFor(store.seq, execEnv(s)) catch {};
+                    if (pending > 0) if (rdma_sync) |rs| {
+                        s.sched.commitOpenRdmaPass(execEnv(s)) catch {};
+                        rs.wait_fn(rs.ctx, pending) catch {};
+                    };
+                    freeAlias(s, store);
+                };
+            } else freeAlias(s, store);
+        },
     }
 }
 
@@ -1211,6 +1217,11 @@ pub fn adopt(t: *Tensor, from: *Tensor) void {
 /// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees.
 pub fn sole(store: *const Store) Error!bool {
     return storage.sole(store);
+}
+
+/// Like `sole`, allowing `extra_refs` caller-owned alias handles on `store`.
+pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
+    return storage.soleWith(store, extra_refs);
 }
 
 pub fn countUpdate(in_place: bool) void {

@@ -14,6 +14,7 @@ pub const dsv41_model = @import("dsv41/dsv41_model.zig");
 pub const dsv41_config = @import("dsv41/dsv41_config.zig");
 pub const dsv41_source = @import("dsv41/dsv41_source.zig");
 pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
+pub const cooler_side = @import("cooler_side.zig");
 pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
 pub const hy4_config = @import("hy4flash/hy4_config.zig");
 pub const hy4_census = @import("hy4flash/hy4_census.zig");
@@ -31,11 +32,13 @@ comptime {
 }
 
 test {
+    _ = @import("adaptive_serving.zig");
     _ = @import("anthropic.zig");
     _ = @import("bench.zig");
     _ = @import("byte_budget.zig");
     _ = @import("chat_completions.zig");
     _ = @import("cli_test.zig");
+    _ = @import("cli_dispatch.zig");
     _ = @import("cli_flags.zig");
     _ = @import("cli_serve.zig");
     _ = @import("completions.zig");
@@ -45,10 +48,12 @@ test {
     _ = @import("http_conn.zig");
     _ = @import("http_head.zig");
     _ = @import("launch.zig");
+    _ = @import("loop_download.zig");
     _ = @import("main.zig");
     _ = @import("metrics.zig");
     _ = @import("model_settings.zig");
     _ = @import("models_api.zig");
+    _ = @import("repack.zig");
     _ = @import("request_admission.zig");
     _ = @import("request_ingress.zig");
     _ = @import("request_media.zig");

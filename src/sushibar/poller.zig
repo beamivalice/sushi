@@ -61,6 +61,8 @@ pub const Shared = struct {
     pack_current: Str(32) = .{},
     pack_latest: Str(32) = .{},
     pack_repo: Str(logic.max_pack_repo) = .{},
+    /// The ready model's active `meta.loop`, when running in looped-reasoning mode.
+    loop: ?logic.LoopInfo = null,
     mem_mb: ?u64 = null,
     gpu_mhz: ?u64 = null,
     gpu_pct: ?u64 = null,
@@ -674,6 +676,7 @@ fn modelOpWorker(job: ModelOp) void {
         if (shared.port == job.port) {
             shared.model.set(if (job.unload) "" else job.model.get());
             shared.model_full_len = shared.model.len;
+            shared.loop = null;
         }
         if (logic.modelOpClearsNote(shared.note_kind, shared.note_port, job.port)) clearNote();
         unlock();
@@ -717,7 +720,7 @@ fn probeStarted(a: std.mem.Allocator, listings: []const Listing, watched: u16) v
 fn publishedSignature() u64 {
     var w = std.hash.Wyhash.init(0);
     w.update(std.mem.asBytes(&shared.port));
-    w.update(std.mem.asBytes(&@intFromEnum(shared.view.link)));
+    w.update(std.mem.asBytes(&@backingInt(shared.view.link)));
     w.update(std.mem.asBytes(&.{ @intFromBool(shared.view.decoding), @intFromBool(shared.view.prefilling), @intFromBool(shared.sushi_listening), @intFromBool(shared.port_taken), @intFromBool(shared.available), @intFromBool(shared.relaunch) }));
     var rb: [2 * logic.readout_max + 8]u8 = undefined;
     const ro = logic.readout(&rb, shared.view);
@@ -910,6 +913,7 @@ fn pollLoop() void {
                 shared.pack_current.set(pu.current);
                 shared.pack_latest.set(pu.latest);
                 shared.pack_repo.set(pu.repo);
+                shared.loop = models.loop;
             }
             if (shared.note_seq == note_seq_before and (!answers or models_fetched or !fetch_models)) {
                 if (logic.modelStateClearsNote(shared.note_kind, shared.note_port, p, shared.view.link, shared.model_loading.len > 0, shared.model.len > 0)) {

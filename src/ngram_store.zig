@@ -1,6 +1,7 @@
 //! BF16 safetensors n-gram embedding table store (`Bf16NgramStore`).
 const std = @import("std");
 const io_mod = @import("expert_io.zig");
+const engram_store = @import("engram_store.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const readExact = io_mod.readExact;
@@ -83,6 +84,8 @@ pub const Bf16NgramStore = struct {
     rows_per_shard: u64,
     rows: u64,
     dim: u32,
+    /// True when `F_NOCACHE` + `F_RDAHEAD=0` were set (oversized table bypassing OS page cache).
+    nocache: bool = false,
 
     pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !Bf16NgramStore {
         return openFromCatalogWithCacheLimit(allocator, catalog, 0);
@@ -159,12 +162,14 @@ pub const Bf16NgramStore = struct {
         }
         const total_rows = std.math.mul(u64, rows_per_shard, shard_count) catch return error.InvalidNgramTensor;
         const total_bytes = std.math.mul(u64, total_rows, @as(u64, dim) * 2) catch return error.InvalidNgramTensor;
-        if (cache_limit == 0 or total_bytes > cache_limit) {
+        const nocache = cache_limit == 0 or total_bytes > cache_limit or engram_store.noCacheEnabled();
+        if (nocache) {
             for (files_list.items) |file| {
-                _ = std.c.fcntl(file.fd, std.c.F.NOCACHE, @as(c_int, 1));
+                engram_store.setFdNoCache(file.fd, true);
+                engram_store.setFdReadahead(file.fd, false);
             }
         }
-        return .{ .allocator = allocator, .files = try files_list.toOwnedSlice(allocator), .shards = shards, .rows_per_shard = rows_per_shard, .rows = total_rows, .dim = dim };
+        return .{ .allocator = allocator, .files = try files_list.toOwnedSlice(allocator), .shards = shards, .rows_per_shard = rows_per_shard, .rows = total_rows, .dim = dim, .nocache = nocache };
     }
 
     pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !Bf16NgramStore {
@@ -258,9 +263,25 @@ test "bf16 ngram store gathers rows across safetensors shards" {
     const path_len = try tmp.dir.realPath(io, &path_buf);
     var store = try Bf16NgramStore.open(t.allocator, path_buf[0..path_len]);
     defer store.deinit();
+    try t.expect(store.nocache);
     try t.expectEqual(@as(u64, 4), store.rows);
     try t.expectEqual(@as(u32, 2), store.dim);
     var out: [4]f32 = undefined;
     try store.gather(&.{ 0, 3 }, &out);
     try t.expectEqualSlices(f32, &.{ 1.0, 2.0, 7.0, 8.0 }, &out);
+
+    // When cache_limit covers total_bytes, F_NOCACHE is not applied; when smaller or SUSHI_ENGRAM_NOCACHE=1, it is.
+    var cached = try Bf16NgramStore.openWithCacheLimit(t.allocator, path_buf[0..path_len], 16);
+    defer cached.deinit();
+    try t.expect(!cached.nocache);
+    var uncached = try Bf16NgramStore.openWithCacheLimit(t.allocator, path_buf[0..path_len], 15);
+    defer uncached.deinit();
+    try t.expect(uncached.nocache);
+
+    const saved_nc = engram_store.nocache_override;
+    defer engram_store.nocache_override = saved_nc;
+    engram_store.nocache_override = true;
+    var forced_nc = try Bf16NgramStore.openWithCacheLimit(t.allocator, path_buf[0..path_len], 16);
+    defer forced_nc.deinit();
+    try t.expect(forced_nc.nocache);
 }

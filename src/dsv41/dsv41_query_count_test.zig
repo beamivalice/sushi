@@ -62,8 +62,8 @@ test "dsv41 queries: a trellis trunk linear and a grouped one (DSV41_STQ_TINY)" 
         }
     }
     // A plain decode's one-bank launch is bound at load (`Stq.geo`, non-exact); the exact five rows and the grouped
-    // bank read their shapes.
-    try testing.expectEqual([4]u64{ 7, 22, 19, 19 }, got);
+    // bank read their shapes (`projectRowsKernel` reuses `x_dt`, -1 query per shape-reading launch).
+    try testing.expectEqual([4]u64{ 7, 21, 18, 18 }, got);
 }
 
 test "dsv41 queries: an mxfp8 trunk linear reads nothing off its weight (DSV41_TINY)" {
@@ -236,8 +236,10 @@ test "dsv41 queries: a decode token (DSV41_TINY, DSV41_STQ_TINY)" {
             try testing.expectEqual(folds, kernels.hcExpandProbed());
             // The two counts alternate with the compressed-attention cycle (shared unpacked-picks cache across non-owner
             // layers; fused STQ decode attention checks array metadata once per layer). The Engram gate reads no width,
-            // and `hcExpandFused` reads `getShape(x)` once (-4 queries/call, -32/token on `DSV41_STQ_TINY` `folds=true`).
-            const want: [6]u64 = if (is_tiny) .{ 1142, 1191, 1142, 1191, 1142, 1191 } else if (folds) .{ 2266, 2322, 2266, 2322, 2266, 2322 } else .{ 2186, 2242, 2186, 2242, 2186, 2242 };
+            // `downFinishReduceSharedExpand` folds `hcExpand` directly into the routed finish reduce (-5 queries/layer,
+            // -40/token on `DSV41_STQ_TINY` `folds=true`, #493), and `projectRowsKernel` reuses `x_dt` (-1 query/call,
+            // -2/token on `DSV41_STQ_TINY`).
+            const want: [6]u64 = if (is_tiny) .{ 1142, 1191, 1142, 1191, 1142, 1191 } else if (folds) .{ 2224, 2280, 2224, 2280, 2224, 2280 } else .{ 2184, 2240, 2184, 2240, 2184, 2240 };
             try testing.expectEqual(want, got);
         }
     }

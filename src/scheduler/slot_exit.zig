@@ -56,13 +56,14 @@ pub fn releaseStateOnce(slot: *const PrefixSlot, reason: []const u8, hooks: *con
     releaseRequestState(slot, reason, hooks);
 }
 
-fn flushCancelledDisk(slot: *const PrefixSlot, hooks: *const PrefixHooks) void {
+fn flushCancelledDisk(host_opt: ?PrefixHost, slot: *const PrefixSlot, hooks: *const PrefixHooks) void {
     if (slot.model.prefix_cache) |*hc| {
         if (slot.model.handle) |h| {
             const s = arch_handle.stream(h);
             const flushed = hc.disk_dirty;
             hc.flushPendingDisk(s);
             if (mlx.engine.isStream(s)) mlx.engine.trim();
+            if (hc.hasDirtyEntries()) if (host_opt) |host| hooks.mark_live_unflushed(host.raw);
             if (flushed) hooks.sync_parked(slot.model);
         }
     }
@@ -94,7 +95,7 @@ pub fn commitOrSpill(
         }
     }
     if (mode.flush_disk_on_commit) {
-        flushCancelledDisk(slot, hooks);
+        flushCancelledDisk(host_opt, slot, hooks);
     }
 }
 
@@ -165,7 +166,7 @@ const ExitBridge = struct {
     }
     fn flushDisk(_: ?*anyopaque, raw: *anyopaque) void {
         const b: *const @This() = @ptrCast(@alignCast(raw));
-        flushCancelledDisk(b.slot, b.hooks);
+        flushCancelledDisk(b.host, b.slot, b.hooks);
     }
     fn recordOutcomeCb(_: ?*anyopaque, raw: *anyopaque) void {
         const b: *const @This() = @ptrCast(@alignCast(raw));

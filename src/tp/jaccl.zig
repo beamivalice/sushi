@@ -27,6 +27,22 @@ pub const DEFAULT_COLLECTIVE_TIMEOUT_NS: i64 = 30 * std.time.ns_per_s;
 pub const DEFAULT_COORD_DEADLINE_MS: i64 = 1_200_000;
 pub const DEFAULT_CONNECT_INITIAL_WAIT_MS: i64 = 20;
 pub const DEFAULT_CONNECT_MAX_WAIT_MS: i64 = 1000;
+/// Budget of a live mode switch's formation; a launch-time formation keeps `DEFAULT_COORD_DEADLINE_MS`.
+pub const DEFAULT_FORMATION_DEADLINE_MS: i64 = 1900;
+/// An idle wait polls this long before it sleeps, then doubles its sleep from the minimum to the cap.
+pub const IDLE_SPIN_NS: i64 = std.time.ns_per_ms;
+pub const IDLE_SLEEP_MIN_NS: u32 = 50 * std.time.ns_per_us;
+pub const IDLE_SLEEP_MAX_NS: u32 = 2 * std.time.ns_per_ms;
+
+/// ibverbs releases (QP, CQ, PD, MR, device) the kernel refused. A rise across a teardown means leaked RDMA state.
+pub var release_failures: std.atomic.Value(u32) = .init(0);
+
+/// Bytes of registered buffers kept allocated because the device refused to release their regions.
+pub var pinned_bytes: std.atomic.Value(usize) = .init(0);
+
+fn noteRelease(rc: c_int) void {
+    if (rc != 0) _ = release_failures.fetchAdd(1, .monotonic);
+}
 
 pub fn resolvedCollectiveTimeoutNs() i64 {
     if (std.c.getenv("SUSHI_TP_COLLECTIVE_TIMEOUT_MS")) |raw| {
@@ -341,20 +357,51 @@ pub fn parseDevicesJson(allocator: std.mem.Allocator, raw: []const u8) !DeviceMa
     return .{ .allocator = allocator, .size = n, .cells = cells };
 }
 
+fn readRegularDevicesFile(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= path_buf.len) return error.JacclDevicesFileError;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+    const fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.JacclDevicesFileError;
+    defer _ = std.c.close(fd);
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0) return error.JacclDevicesFileError;
+    if ((@as(u32, @intCast(st.mode)) & std.posix.S.IFMT) != std.posix.S.IFREG) return error.JacclDevicesFileError;
+    const limit: usize = 1 << 20;
+    if (st.size < 0 or @as(u64, @intCast(st.size)) > limit) return error.JacclDevicesFileError;
+    const buf = try allocator.alloc(u8, @intCast(st.size));
+    errdefer allocator.free(buf);
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = std.c.read(fd, buf[len..].ptr, buf.len - len);
+        if (n < 0) {
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+            return error.JacclDevicesFileError;
+        }
+        if (n == 0) break;
+        len += @intCast(n);
+    }
+    if (len == buf.len) return buf;
+    const shrunk = try allocator.realloc(buf, len);
+    return shrunk;
+}
+
 pub fn loadDevicesJson(allocator: std.mem.Allocator, spec: []const u8) !DeviceMatrix {
     const trimmed = std.mem.trim(u8, spec, " \t\r\n");
     if (trimmed.len > 0 and trimmed[0] == '[') {
         return parseDevicesJson(allocator, trimmed);
     }
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const raw = std.Io.Dir.cwd().readFileAlloc(io, trimmed, allocator, .limited(1 << 20)) catch return error.JacclDevicesFileError;
+    const raw = try readRegularDevicesFile(allocator, trimmed);
     defer allocator.free(raw);
     return parseDevicesJson(allocator, raw);
 }
 
 // ── TCP Coordinator (SideChannel) ──────────────────────────────────────────
 
-fn monotonicMs() i64 {
+/// The clock every formation deadline is an instant on.
+pub fn monotonicMs() i64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
@@ -400,6 +447,12 @@ fn bindToSubnet(sock: c_int, dst: *const c.struct_sockaddr_in) void {
             return;
         }
     }
+}
+
+fn setNonBlocking(sock: c_int) !void {
+    const flags = std.c.fcntl(sock, std.c.F.GETFL);
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    if (flags < 0 or std.c.fcntl(sock, std.c.F.SETFL, flags | nonblock) < 0) return error.JacclTcpError;
 }
 
 fn pollFd(sock: c_int, events: c_short, deadline_ms: i64, cap_ms: ?i64, cancel: ?*const std.atomic.Value(bool)) !void {
@@ -449,10 +502,40 @@ fn finishConnect(sock: c_int, deadline_ms: i64, cancel: ?*const std.atomic.Value
     if (err_code != 0) return error.JacclTcpConnectFailed;
 }
 
+/// One non-blocking connect attempt: the connected socket, or null when the peer is not there yet or the wait
+/// for it ended (the caller's retry loop then reads the cancel and the deadline).
+fn connectOnce(dst: *const c.struct_sockaddr_in, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !?c_int {
+    const s = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (s < 0) return error.JacclTcpError;
+    errdefer _ = c.close(s);
+    // Never a blocking connect: a peer that drops the SYN would hold it past the deadline and a cancel.
+    try setNonBlocking(s);
+    bindToSubnet(s, dst);
+    if (c.connect(s, @ptrCast(dst), @sizeOf(c.struct_sockaddr_in)) == 0) return s;
+    const e = std.c._errno().*;
+    if (e == @backingInt(std.c.E.INPROGRESS) or e == @backingInt(std.c.E.INTR)) {
+        if (finishConnect(s, deadline_ms, cancel)) |_| return s else |_| {}
+    }
+    _ = c.close(s);
+    return null;
+}
+
+/// The next connection on a non-blocking listener; one that went away between the poll and the accept is skipped.
+fn acceptPeer(listen_sock: c_int, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !c_int {
+    while (true) {
+        try pollFd(listen_sock, c.POLLIN, deadline_ms, null, cancel);
+        const peer_sock = c.accept(listen_sock, null, null);
+        if (peer_sock >= 0) return peer_sock;
+        const e = std.c._errno().*;
+        if (e == @backingInt(std.c.E.INTR) or e == @backingInt(std.c.E.AGAIN) or e == @backingInt(std.c.E.CONNABORTED)) continue;
+        return error.JacclTcpAcceptFailed;
+    }
+}
+
 fn tcpSendAll(sock: c_int, buf: []const u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
     var sent: usize = 0;
     while (sent < buf.len) {
-        if (deadline_ms > 0 or cancel != null) try pollFd(sock, c.POLLOUT, deadline_ms, null, cancel);
+        try pollFd(sock, c.POLLOUT, deadline_ms, null, cancel);
         const n = c.send(sock, buf[sent..].ptr, buf.len - sent, 0);
         if (n < 0) {
             const e = std.c._errno().*;
@@ -467,7 +550,7 @@ fn tcpSendAll(sock: c_int, buf: []const u8, deadline_ms: i64, cancel: ?*const st
 fn tcpRecvAll(sock: c_int, buf: []u8, deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
     var got: usize = 0;
     while (got < buf.len) {
-        if (deadline_ms > 0 or cancel != null) try pollFd(sock, c.POLLIN, deadline_ms, null, cancel);
+        try pollFd(sock, c.POLLIN, deadline_ms, null, cancel);
         const n = c.recv(sock, buf[got..].ptr, buf.len - got, 0);
         if (n < 0) {
             const e = std.c._errno().*;
@@ -490,11 +573,32 @@ fn sleepCancelableMs(ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
     if (cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
 }
 
+/// `JacclCancelled` once the cancel is latched, `JacclCoordinatorTimeout` from `deadline_ms` on (0: no deadline).
+fn formationLive(deadline_ms: i64, cancel: ?*const std.atomic.Value(bool)) !void {
+    if (cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
+    if (deadline_ms > 0 and monotonicMs() >= deadline_ms) return error.JacclCoordinatorTimeout;
+}
+
+/// Rank 0 calls `ready` once its listener is open and before it waits for any other rank, on the forming
+/// thread, and never for a formation that is already cancelled or out of time.
+pub const Listening = struct {
+    ctx: *anyopaque,
+    ready: *const fn (ctx: *anyopaque) void,
+};
+
 pub const ConnectOptions = struct {
     initial_wait_ms: i64 = DEFAULT_CONNECT_INITIAL_WAIT_MS,
     max_wait_ms: i64 = DEFAULT_CONNECT_MAX_WAIT_MS,
     cancel: ?*const std.atomic.Value(bool) = null,
+    listening: ?Listening = null,
+    /// `monotonicMs` instant the connect or accept ends at, taken as given in place of a `timeout_ms` window.
+    deadline_at_ms: ?i64 = null,
 };
+
+fn reportListening(opts: ConnectOptions, deadline_ms: i64) !void {
+    try formationLive(deadline_ms, opts.cancel);
+    if (opts.listening) |l| l.ready(l.ctx);
+}
 
 pub const TcpSideChannel = struct {
     allocator: std.mem.Allocator,
@@ -503,6 +607,8 @@ pub const TcpSideChannel = struct {
     sockets: []c_int,
     timeout_ms: i64,
     io_timeout_ms: i64 = 0,
+    /// Monotonic instant every exchange ends at while a formation is in flight; 0 once the group is formed.
+    form_deadline_ms: i64 = 0,
     cancel: ?*const std.atomic.Value(bool) = null,
 
     pub fn init(allocator: std.mem.Allocator, rank: usize, size: usize, coord_addr: []const u8, timeout_ms: i64) !TcpSideChannel {
@@ -521,7 +627,8 @@ pub const TcpSideChannel = struct {
         const hp = try parseHostPort(allocator, coord_addr);
         defer allocator.free(hp.ip_z);
 
-        const deadline_ms: i64 = if (timeout_ms > 0) monotonicMs() + timeout_ms else 0;
+        const deadline_ms: i64 = opts.deadline_at_ms orelse if (timeout_ms > 0) monotonicMs() + timeout_ms else 0;
+        try formationLive(deadline_ms, opts.cancel);
         const sockets = try allocator.alloc(c_int, size - 1);
         @memset(sockets, -1);
         errdefer {
@@ -537,6 +644,8 @@ pub const TcpSideChannel = struct {
             if (listen_sock < 0) return error.JacclTcpError;
             defer _ = c.close(listen_sock);
 
+            // Accepted sockets inherit this: no exchange with a peer ever blocks past its deadline.
+            try setNonBlocking(listen_sock);
             _ = c.setsockopt(listen_sock, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
             _ = c.setsockopt(listen_sock, c.SOL_SOCKET, c.SO_REUSEPORT, &one, @sizeOf(c_int));
 
@@ -555,16 +664,10 @@ pub const TcpSideChannel = struct {
             if (c.listen(listen_sock, 16) != 0) {
                 return error.JacclTcpListenFailed;
             }
+            try reportListening(opts, deadline_ms);
 
             for (0..size - 1) |_| {
-                try pollFd(listen_sock, c.POLLIN, deadline_ms, null, opts.cancel);
-                var peer_sock: c_int = -1;
-                while (true) {
-                    peer_sock = c.accept(listen_sock, null, null);
-                    if (peer_sock >= 0) break;
-                    if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-                    return error.JacclTcpAcceptFailed;
-                }
+                const peer_sock = try acceptPeer(listen_sock, deadline_ms, opts.cancel);
                 errdefer _ = c.close(peer_sock);
                 _ = c.setsockopt(peer_sock, c.SOL_SOCKET, c.SO_KEEPALIVE, &one, @sizeOf(c_int));
                 var peer_rank_i32: i32 = -1;
@@ -585,31 +688,9 @@ pub const TcpSideChannel = struct {
 
             const max_wait = @max(@as(i64, 1), opts.max_wait_ms);
             var wait_ms: i64 = @min(@max(@as(i64, 1), opts.initial_wait_ms), max_wait);
-            var connected_sock: c_int = -1;
             // Retry across the full coordinator deadline window (aligned with rank 0's accept window).
-            while (true) {
-                if (opts.cancel) |flag| if (flag.load(.acquire)) return error.JacclCancelled;
-                if (deadline_ms > 0 and monotonicMs() >= deadline_ms) return error.JacclCoordinatorTimeout;
-                const s = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
-                if (s < 0) return error.JacclTcpError;
-                bindToSubnet(s, &dst);
-                const rc = c.connect(s, @ptrCast(&dst), @sizeOf(c.struct_sockaddr_in));
-                if (rc == 0) {
-                    connected_sock = s;
-                    break;
-                }
-                const e = std.c._errno().*;
-                if (e == @backingInt(std.c.E.INTR)) {
-                    if (finishConnect(s, deadline_ms, opts.cancel)) |_| {
-                        connected_sock = s;
-                        break;
-                    } else |err| {
-                        _ = c.close(s);
-                        if (err == error.JacclCancelled or err == error.JacclCoordinatorTimeout) return err;
-                    }
-                } else {
-                    _ = c.close(s);
-                }
+            const connected_sock = while (true) {
+                if (try connectOnce(&dst, deadline_ms, opts.cancel)) |s| break s;
                 if (deadline_ms > 0) {
                     const rem = deadline_ms - monotonicMs();
                     if (rem <= 0) return error.JacclCoordinatorTimeout;
@@ -618,8 +699,7 @@ pub const TcpSideChannel = struct {
                     try sleepCancelableMs(wait_ms, opts.cancel);
                 }
                 wait_ms = @min(wait_ms * 2, max_wait);
-            }
-            if (connected_sock < 0) return error.JacclTcpConnectFailed;
+            };
             _ = c.setsockopt(connected_sock, c.SOL_SOCKET, c.SO_KEEPALIVE, &one, @sizeOf(c_int));
             sockets[0] = connected_sock;
             const my_rank: i32 = @intCast(rank);
@@ -675,7 +755,9 @@ pub const TcpSideChannel = struct {
         const n = src.len;
         if (dst.len < self.size * n) return error.JacclBufferTooSmall;
         const eff_timeout = if (self.io_timeout_ms > 0) self.io_timeout_ms else self.timeout_ms;
-        const deadline_ms: i64 = if (eff_timeout > 0) monotonicMs() + eff_timeout else 0;
+        const own_ms: i64 = if (eff_timeout > 0) monotonicMs() + eff_timeout else 0;
+        const forming = self.form_deadline_ms > 0 and (own_ms == 0 or self.form_deadline_ms < own_ms);
+        const deadline_ms = if (forming) self.form_deadline_ms else own_ms;
         if (self.rank == 0) {
             @memcpy(dst[0..n], src);
             for (1..self.size) |r| {
@@ -690,6 +772,12 @@ pub const TcpSideChannel = struct {
         }
     }
 
+    /// Ends the formation window. An exchange that finished after a cancel or past the deadline formed nothing.
+    fn endFormation(self: *TcpSideChannel) !void {
+        try formationLive(self.form_deadline_ms, self.cancel);
+        self.form_deadline_ms = 0;
+    }
+
     pub fn barrier(self: *TcpSideChannel) !void {
         var in_v: u32 = 0;
         var out_buf: [MAX_PEERS * 4]u8 = undefined;
@@ -702,7 +790,7 @@ pub const TcpSideChannel = struct {
 
 const MrSlot = struct {
     pd: *c.ibv_shim_pd,
-    mr: *c.ibv_shim_mr,
+    mr: ?*c.ibv_shim_mr,
     lkey: u32,
 };
 
@@ -725,10 +813,14 @@ pub const SharedBuffer = struct {
     }
 
     pub fn deinit(self: *SharedBuffer) void {
+        var refused = false;
         for (self.mrs[0..self.mr_count]) |slot| {
-            _ = c.ibv_shim_dereg_mr(slot.mr);
+            const rc = c.ibv_shim_dereg_mr(slot.mr);
+            noteRelease(rc);
+            refused = refused or rc != 0;
         }
-        std.c.free(self.data);
+        // The device may still write into a region it did not release: those pages are kept, never reused.
+        if (refused) _ = pinned_bytes.fetchAdd(self.num_bytes, .monotonic) else std.c.free(self.data);
         self.* = undefined;
     }
 
@@ -776,6 +868,73 @@ pub const FailureState = struct {
         self.timed_out.store(true, .release);
         self.failed.store(true, .release);
     }
+
+    /// Drops a failure latched by an earlier group and keeps a pending cancel.
+    pub fn clearFailure(self: *FailureState) void {
+        self.failed.store(false, .release);
+        self.timed_out.store(false, .release);
+    }
+
+    /// For a caller-owned state between groups: also drops the cancel latch.
+    pub fn reset(self: *FailureState) void {
+        self.clearFailure();
+        self.cancelled.store(false, .seq_cst);
+    }
+};
+
+pub const FormOptions = struct {
+    /// Budget for the whole formation, counted from its start: connect or accept, the destination exchange
+    /// and the barriers.
+    deadline_ms: i64 = DEFAULT_FORMATION_DEADLINE_MS,
+    /// `monotonicMs` instant the formation ends at, in place of `deadline_ms`: a caller that spent part of its
+    /// own budget before forming hands over what is left and no new window.
+    deadline_at_ms: ?i64 = null,
+    /// Caller-owned, so another thread can `cancel()` the formation and later the group's waits.
+    /// A cancel pending at entry refuses the formation; the group never frees it.
+    failure: ?*FailureState = null,
+    listening: ?Listening = null,
+    /// The caller has exchanges of its own to fit inside the same deadline and ends the formation with
+    /// `JacclGroup.commit`; until then every side-channel exchange ends at that deadline.
+    commit_later: bool = false,
+};
+
+const Formation = struct {
+    failure: *FailureState,
+    owns_failure: bool,
+    deadline_ms: i64,
+    connect: ConnectOptions,
+
+    fn begin(allocator: std.mem.Allocator, opts: FormOptions) !Formation {
+        const failure = opts.failure orelse try allocator.create(FailureState);
+        if (opts.failure) |f| f.clearFailure() else failure.* = .{};
+        // A follower retries often enough to meet a leader that starts listening late in a short budget.
+        const now_ms = monotonicMs();
+        // Never 0 or less, which the waits read as no deadline at all.
+        const end_ms = @max(opts.deadline_at_ms orelse now_ms +| opts.deadline_ms, 1);
+        const max_wait = std.math.clamp(@divTrunc(end_ms - now_ms, 32), 5, DEFAULT_CONNECT_MAX_WAIT_MS);
+        return .{
+            .failure = failure,
+            .owns_failure = opts.failure == null,
+            .deadline_ms = end_ms,
+            .connect = .{
+                .initial_wait_ms = @min(DEFAULT_CONNECT_INITIAL_WAIT_MS, max_wait),
+                .max_wait_ms = max_wait,
+                .cancel = &failure.cancelled,
+                .listening = opts.listening,
+                .deadline_at_ms = end_ms,
+            },
+        };
+    }
+
+    fn abandon(self: Formation, allocator: std.mem.Allocator) void {
+        if (self.owns_failure) allocator.destroy(self.failure);
+    }
+
+    fn sideChannel(self: Formation, allocator: std.mem.Allocator, rank: usize, size: usize, coord_addr: []const u8) !TcpSideChannel {
+        var sc = try TcpSideChannel.initWithOptions(allocator, rank, size, coord_addr, 0, self.connect);
+        sc.form_deadline_ms = self.deadline_ms;
+        return sc;
+    }
 };
 
 pub const ArrivedRecv = struct {
@@ -800,6 +959,8 @@ pub const Connection = struct {
     empty_polls: u64 = 0,
     stall_start_ns: i64 = 0,
     last_query_ns: i64 = 0,
+    /// Current sleep of an idle wait; 0 while it still polls without sleeping.
+    idle_sleep_ns: u32 = 0,
     recv_pool: [RECV_POOL]SharedBuffer = undefined,
     recv_pool_len: usize = 0,
     arrived: [RECV_POOL]ArrivedRecv = undefined,
@@ -828,16 +989,16 @@ pub const Connection = struct {
     }
 
     fn releaseQueue(self: *Connection) void {
-        if (self.qp) |qp| _ = c.ibv_shim_destroy_qp(qp);
-        if (self.cq) |cq| _ = c.ibv_shim_destroy_cq(cq);
+        if (self.qp) |qp| noteRelease(c.ibv_shim_destroy_qp(qp));
+        if (self.cq) |cq| noteRelease(c.ibv_shim_destroy_cq(cq));
         for (self.recv_pool[0..self.recv_pool_len]) |*b| b.deinit();
         self.recv_pool_len = 0;
     }
 
     pub fn deinit(self: *Connection) void {
         self.releaseQueue();
-        if (self.pd) |pd| _ = c.ibv_shim_dealloc_pd(pd);
-        if (self.ctx) |ctx| _ = c.ibv_shim_close_device(ctx);
+        if (self.pd) |pd| noteRelease(c.ibv_shim_dealloc_pd(pd));
+        if (self.ctx) |ctx| noteRelease(c.ibv_shim_close_device(ctx));
         self.* = .{};
     }
 
@@ -872,6 +1033,7 @@ pub const Connection = struct {
     pub fn resetStall(self: *Connection) void {
         self.empty_polls = 0;
         self.stall_start_ns = 0;
+        self.idle_sleep_ns = 0;
     }
 
     fn checkFailureState(self: *const Connection) !void {
@@ -1059,17 +1221,23 @@ pub const Connection = struct {
             if (n_raw > 0) {
                 const n: usize = @intCast(n_raw);
                 for (wcs[0..n]) |wc| try self.applyWc(wc, send_buf_done);
-                self.empty_polls = 0;
-                self.stall_start_ns = 0;
+                self.resetStall();
                 return n;
             } else if (n_raw < 0) {
                 if (self.failure) |f| f.markFailed();
                 return error.JacclPollFailed;
             }
         }
+        try self.stalled(self.cq != null);
+        return 0;
+    }
+
+    /// One empty poll of a wait: its deadline, the peer checks and the pause before the next poll.
+    fn stalled(self: *Connection, has_cq: bool) !void {
         self.empty_polls += 1;
         const short_timeout = self.timeout_ns > 0 and self.timeout_ns < STALL_QUERY_NS;
-        const check_every: u64 = if (self.cq == null or short_timeout) 1 else STALL_CHECK_POLLS;
+        const idle_sleeping = self.allow_idle_wait and self.idle_sleep_ns != 0;
+        const check_every: u64 = if (!has_cq or short_timeout or idle_sleeping) 1 else STALL_CHECK_POLLS;
         if (self.empty_polls == check_every or (self.empty_polls > check_every and (self.empty_polls & (check_every - 1)) == 0)) {
             const now = nowNs();
             if (self.stall_start_ns == 0) {
@@ -1096,12 +1264,19 @@ pub const Connection = struct {
                     }
                 }
             }
-            if (self.cq == null or self.empty_polls >= STALL_CHECK_POLLS * 16) {
+            if (self.allow_idle_wait) {
+                // The shim has no completion channel to block on: an idle follower sleeps between polls instead,
+                // so a cancel or the leader's next message waits at most one sleep.
+                if (now - self.stall_start_ns >= IDLE_SPIN_NS) {
+                    self.idle_sleep_ns = if (self.idle_sleep_ns == 0) IDLE_SLEEP_MIN_NS else @min(self.idle_sleep_ns * 2, IDLE_SLEEP_MAX_NS);
+                    var req: std.c.timespec = .{ .sec = 0, .nsec = self.idle_sleep_ns };
+                    _ = std.c.nanosleep(&req, null);
+                }
+            } else if (!has_cq or self.empty_polls >= STALL_CHECK_POLLS * 16) {
                 var req: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
                 _ = std.c.nanosleep(&req, null);
             }
         }
-        return 0;
     }
 
     pub fn popArrived(self: *Connection) ?ArrivedRecv {
@@ -1416,6 +1591,7 @@ pub const MeshGroup = struct {
     ordered_rs: bool,
     side_channel: TcpSideChannel,
     failure: *FailureState,
+    owns_failure: bool = true,
     /// `[wire][peer]` (peer == rank has ctx == null).
     conns: [][]Connection,
     /// Four ranks only: a second queue per peer for fixed-size BF16 sums (`sumFourFixed`).
@@ -1430,12 +1606,15 @@ pub const MeshGroup = struct {
     two_rank_send_slot: [RING_MAX_CONNS]usize = @splat(0),
     two_rank_slot_busy: [RING_MAX_CONNS][PIPELINE]bool = @splat(@splat(false)),
 
-    pub fn init(allocator: std.mem.Allocator, rank: usize, matrix: *const DeviceMatrix, coord_addr: []const u8, ordered_rs: bool) !MeshGroup {
+    pub fn init(allocator: std.mem.Allocator, rank: usize, matrix: *const DeviceMatrix, coord_addr: []const u8, ordered_rs: bool, opts: FormOptions) !MeshGroup {
         if (!matrix.isValidMesh()) return error.JacclInvalidMesh;
         const size = matrix.size;
         const n_wires = matrix.meshWires();
 
-        var sc = try TcpSideChannel.init(allocator, rank, size, coord_addr, DEFAULT_COORD_DEADLINE_MS);
+        const formation = try Formation.begin(allocator, opts);
+        errdefer formation.abandon(allocator);
+        const failure_state = formation.failure;
+        var sc = try formation.sideChannel(allocator, rank, size, coord_addr);
         errdefer sc.deinit();
 
         const conns = try allocator.alloc([]Connection, n_wires);
@@ -1553,10 +1732,6 @@ pub const MeshGroup = struct {
 
         try sc.barrier();
 
-        const failure_state = try allocator.create(FailureState);
-        failure_state.* = .{};
-        errdefer allocator.destroy(failure_state);
-        sc.cancel = &failure_state.cancelled;
         const timeout_ns = resolvedCollectiveTimeoutNs();
 
         var self = MeshGroup{
@@ -1567,6 +1742,7 @@ pub const MeshGroup = struct {
             .ordered_rs = ordered_rs,
             .side_channel = sc,
             .failure = failure_state,
+            .owns_failure = formation.owns_failure,
             .conns = conns,
             .send_buffers = send_buffers,
             .scatter_send_buffers = scatter_send_buffers,
@@ -1579,6 +1755,8 @@ pub const MeshGroup = struct {
             }
         }
         if (size == 4) try self.openFixedSum();
+        errdefer if (self.fixed_sum_peers) |peers| self.closeFixedPeers(peers);
+        if (!opts.commit_later) try self.side_channel.endFormation();
         self.side_channel.io_timeout_ms = @max(@divTrunc(timeout_ns, std.time.ns_per_ms), 1);
         return self;
     }
@@ -1678,7 +1856,7 @@ pub const MeshGroup = struct {
             self.allocator.free(wire);
         }
         self.allocator.free(self.conns);
-        self.allocator.destroy(self.failure);
+        if (self.owns_failure) self.allocator.destroy(self.failure);
         self.side_channel.deinit();
         self.* = undefined;
     }
@@ -2167,19 +2345,23 @@ pub const RingGroup = struct {
     n_conns: usize,
     side_channel: TcpSideChannel,
     failure: *FailureState,
+    owns_failure: bool = true,
     left: []Connection,
     right: []Connection,
     /// `[buff * 2 * n_conns + dir * n_conns + wire]` (dir: 0=right/send_to_right, 1=left/send_to_left), each `MAX_BUFFER_SIZE`.
     send_buffers: []SharedBuffer,
 
-    pub fn init(allocator: std.mem.Allocator, rank: usize, matrix: *const DeviceMatrix, coord_addr: []const u8) !RingGroup {
+    pub fn init(allocator: std.mem.Allocator, rank: usize, matrix: *const DeviceMatrix, coord_addr: []const u8, opts: FormOptions) !RingGroup {
         if (!matrix.isValidRing(rank)) return error.JacclInvalidRing;
         const size = matrix.size;
         const left_rank = (rank + size - 1) % size;
         const right_rank = (rank + 1) % size;
         const n_conns = matrix.at(rank, right_rank).len;
 
-        var sc = try TcpSideChannel.init(allocator, rank, size, coord_addr, DEFAULT_COORD_DEADLINE_MS);
+        const formation = try Formation.begin(allocator, opts);
+        errdefer formation.abandon(allocator);
+        const failure_state = formation.failure;
+        var sc = try formation.sideChannel(allocator, rank, size, coord_addr);
         errdefer sc.deinit();
 
         const left = try allocator.alloc(Connection, n_conns);
@@ -2242,10 +2424,8 @@ pub const RingGroup = struct {
         }
         try sc.barrier();
 
-        const failure_state = try allocator.create(FailureState);
-        failure_state.* = .{};
-        sc.cancel = &failure_state.cancelled;
         const timeout_ns = resolvedCollectiveTimeoutNs();
+        if (!opts.commit_later) try sc.endFormation();
         sc.io_timeout_ms = @max(@divTrunc(timeout_ns, std.time.ns_per_ms), 1);
 
         const self = RingGroup{
@@ -2255,6 +2435,7 @@ pub const RingGroup = struct {
             .n_conns = n_conns,
             .side_channel = sc,
             .failure = failure_state,
+            .owns_failure = formation.owns_failure,
             .left = left,
             .right = right,
             .send_buffers = send_bufs,
@@ -2277,7 +2458,7 @@ pub const RingGroup = struct {
         self.allocator.free(self.right);
         for (self.left) |*cn| cn.deinit();
         self.allocator.free(self.left);
-        self.allocator.destroy(self.failure);
+        if (self.owns_failure) self.allocator.destroy(self.failure);
         self.side_channel.deinit();
         self.* = undefined;
     }
@@ -2402,6 +2583,7 @@ pub const JacclGroup = struct {
         ring: RingGroup,
     },
 
+    /// Launch-time formation: waits `DEFAULT_COORD_DEADLINE_MS` for ranks that are still loading.
     pub fn init(
         allocator: std.mem.Allocator,
         rank: u32,
@@ -2409,6 +2591,21 @@ pub const JacclGroup = struct {
         ibv_devices_json: []const u8,
         coord_addr: []const u8,
         ordered_rs: bool,
+    ) !JacclGroup {
+        return initWithOptions(allocator, rank, world_size, ibv_devices_json, coord_addr, ordered_rs, .{ .deadline_ms = DEFAULT_COORD_DEADLINE_MS });
+    }
+
+    /// Forms a group by `opts.deadline_at_ms`, else inside `opts.deadline_ms`, or fails with every socket,
+    /// queue and buffer released. `JacclCoordinatorTimeout` is the deadline, `JacclCancelled` a cancel
+    /// through `opts.failure`.
+    pub fn initWithOptions(
+        allocator: std.mem.Allocator,
+        rank: u32,
+        world_size: u32,
+        ibv_devices_json: []const u8,
+        coord_addr: []const u8,
+        ordered_rs: bool,
+        opts: FormOptions,
     ) !JacclGroup {
         var matrix = try loadDevicesJson(allocator, ibv_devices_json);
         defer matrix.deinit();
@@ -2423,7 +2620,7 @@ pub const JacclGroup = struct {
         };
 
         if (!force_ring and matrix.isValidMesh()) {
-            const m = try MeshGroup.init(allocator, rank, &matrix, coord_addr, ordered_rs);
+            const m = try MeshGroup.init(allocator, rank, &matrix, coord_addr, ordered_rs, opts);
             log.info("[jaccl] direct Zig mesh initialized: rank {d}/{d}, wires={d}, ordered_rs={}\n", .{ rank, matrix.size, m.n_wires, ordered_rs });
             return .{
                 .allocator = allocator,
@@ -2433,7 +2630,7 @@ pub const JacclGroup = struct {
             };
         }
         if (matrix.isValidRing(rank)) {
-            const r = try RingGroup.init(allocator, rank, &matrix, coord_addr);
+            const r = try RingGroup.init(allocator, rank, &matrix, coord_addr, opts);
             log.info("[jaccl] direct Zig ring initialized: rank {d}/{d}, conns={d}\n", .{ rank, matrix.size, r.n_conns });
             return .{
                 .allocator = allocator,
@@ -2528,11 +2725,21 @@ pub const JacclGroup = struct {
         return self.broadcast(buf, bytes, root);
     }
 
+    fn sideChannel(self: *JacclGroup) *TcpSideChannel {
+        return switch (self.backend) {
+            .mesh => |*m| &m.side_channel,
+            .ring => |*r| &r.side_channel,
+        };
+    }
+
+    /// Ends a formation begun with `commit_later`, after the caller's own exchanges. Refused when the formation
+    /// was cancelled or ran past its deadline meanwhile: the caller then tears the group down.
+    pub fn commit(self: *JacclGroup) !void {
+        try self.sideChannel().endFormation();
+    }
+
     pub fn sideAllGather(self: *JacclGroup, src: []const u8, dst: []u8) !void {
-        switch (self.backend) {
-            .mesh => |*m| try m.side_channel.allGather(src, dst),
-            .ring => |*r| try r.side_channel.allGather(src, dst),
-        }
+        try self.sideChannel().allGather(src, dst);
     }
 
     pub fn allSum(self: *JacclGroup, dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
@@ -3736,27 +3943,8 @@ test "jaccl: M-29 follower connect retries across full coordinator deadline past
     const t = std.testing;
     const a = t.allocator;
 
-    const pickPort = struct {
-        fn run() !u16 {
-            const probe = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
-            if (probe < 0) return error.JacclTcpError;
-            defer _ = c.close(probe);
-            const one: c_int = 1;
-            _ = c.setsockopt(probe, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
-            var sa: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
-            sa.sin_len = @sizeOf(c.struct_sockaddr_in);
-            sa.sin_family = c.AF_INET;
-            sa.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
-            sa.sin_port = 0;
-            if (c.bind(probe, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)) != 0) return error.JacclTcpBindFailed;
-            var slen: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
-            if (c.getsockname(probe, @ptrCast(&sa), &slen) != 0) return error.JacclTcpError;
-            return std.mem.bigToNative(u16, sa.sin_port);
-        }
-    }.run;
-
     // 1. Delayed leader (80ms) with 1..2ms backoff forces >30 retries (> old 20-attempt cap) and must succeed.
-    const port = try pickPort();
+    const port = try testFreePort();
     const addr = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port});
     defer a.free(addr);
 
@@ -3789,7 +3977,7 @@ test "jaccl: M-29 follower connect retries across full coordinator deadline past
     try t.expect(lctx.err == null);
 
     // 2. When leader never listens, follower retries until timeout_ms and returns JacclCoordinatorTimeout.
-    const dead_port = try pickPort();
+    const dead_port = try testFreePort();
     const dead_addr = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{dead_port});
     defer a.free(dead_addr);
     const t0 = monotonicMs();
@@ -3824,25 +4012,6 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
     const t = std.testing;
     const a = t.allocator;
 
-    const pickPort = struct {
-        fn run() !u16 {
-            const probe = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
-            if (probe < 0) return error.JacclTcpError;
-            defer _ = c.close(probe);
-            const one: c_int = 1;
-            _ = c.setsockopt(probe, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
-            var sa: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
-            sa.sin_len = @sizeOf(c.struct_sockaddr_in);
-            sa.sin_family = c.AF_INET;
-            sa.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
-            sa.sin_port = 0;
-            if (c.bind(probe, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)) != 0) return error.JacclTcpBindFailed;
-            var slen: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
-            if (c.getsockname(probe, @ptrCast(&sa), &slen) != 0) return error.JacclTcpError;
-            return std.mem.bigToNative(u16, sa.sin_port);
-        }
-    }.run;
-
     const cfg_a: [16]u8 = @splat(0x11);
     const cfg_b: [16]u8 = @splat(0x22);
 
@@ -3864,7 +4033,7 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
     };
 
     // Matching configs succeed.
-    const port1 = try pickPort();
+    const port1 = try testFreePort();
     const addr1 = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port1});
     defer a.free(addr1);
     var p1: Peer = .{ .addr = addr1, .digest = cfg_a };
@@ -3876,7 +4045,7 @@ test "jaccl: M-30 loopback TcpSideChannel startup Handshake passes on match and 
     try t.expect(p1.err == null);
 
     // Mismatched configs fail loudly on both ranks at connect time.
-    const port2 = try pickPort();
+    const port2 = try testFreePort();
     const addr2 = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{port2});
     defer a.free(addr2);
     var p2: Peer = .{ .addr = addr2, .digest = cfg_b };
@@ -3905,4 +4074,519 @@ test "jaccl: R3W-12 TcpSideChannel validates rank/size and u8 reduce slices acce
     var dst2 = [_]u8{ 0, 0, 0, 0, 99, 99, 99, 99 };
     reduceAddTwoSlice(.u8, &a, &b, &dst2);
     try t.expectEqualSlices(u8, &.{ 6, 8, 10, 12, 99, 99, 99, 99 }, &dst2);
+}
+
+fn testFreePort() !u16 {
+    const probe = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+    if (probe < 0) return error.JacclTcpError;
+    defer _ = c.close(probe);
+    const one: c_int = 1;
+    _ = c.setsockopt(probe, c.SOL_SOCKET, c.SO_REUSEADDR, &one, @sizeOf(c_int));
+    var sa: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+    sa.sin_len = @sizeOf(c.struct_sockaddr_in);
+    sa.sin_family = c.AF_INET;
+    sa.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+    sa.sin_port = 0;
+    if (c.bind(probe, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)) != 0) return error.JacclTcpBindFailed;
+    var slen: c.socklen_t = @sizeOf(c.struct_sockaddr_in);
+    if (c.getsockname(probe, @ptrCast(&sa), &slen) != 0) return error.JacclTcpError;
+    return std.mem.bigToNative(u16, sa.sin_port);
+}
+
+fn testLoopbackAddr(allocator: std.mem.Allocator) ![]u8 {
+    return std.fmt.allocPrint(allocator, "127.0.0.1:{d}", .{try testFreePort()});
+}
+
+fn testOpenFds() usize {
+    var open: usize = 0;
+    var fd: c_int = 0;
+    while (fd < 1024) : (fd += 1) {
+        if (std.c.fcntl(fd, std.c.F.GETFD) != -1) open += 1;
+    }
+    return open;
+}
+
+fn testThreadCpuNs() i64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.THREAD_CPUTIME_ID, &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
+const TestCancelLater = struct {
+    failure: *FailureState,
+    after_ms: i64,
+    cancelled_at_ns: i64 = 0,
+
+    fn run(self: *TestCancelLater) void {
+        sleepMs(self.after_ms);
+        self.cancelled_at_ns = Connection.nowNs();
+        self.failure.cancel();
+    }
+};
+
+// The side channel comes up before any device opens, so a host with no RDMA reaches every formation wait.
+const test_two_rank_mesh = "[[null, \"rdma_none\"], [\"rdma_none\", null]]";
+
+test "jaccl: a formation ends at its deadline on either rank and leaves no socket open" {
+    const t = std.testing;
+    const a = t.allocator;
+    const addr = try testLoopbackAddr(a);
+    defer a.free(addr);
+
+    const fds = testOpenFds();
+    // Rank 0 listens on the same port every round: a port a failed formation still held would refuse the bind.
+    for ([_]u32{ 1, 0, 0, 1, 0 }) |rank| {
+        const t0 = monotonicMs();
+        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60 }));
+        const took_ms = monotonicMs() - t0;
+        try t.expect(took_ms >= 50 and took_ms < 1500);
+    }
+    // No budget, a negative one, an instant from before the clock started: each ends at once, none waits forever.
+    for ([_]FormOptions{ .{ .deadline_ms = 0 }, .{ .deadline_ms = std.math.minInt(i64) }, .{ .deadline_at_ms = 0 }, .{ .deadline_at_ms = -1 } }) |spent| {
+        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, spent));
+    }
+    try t.expectEqual(fds, testOpenFds());
+
+    // A follower that starts before its leader listens still gets many tries inside a switch budget.
+    const live = try Formation.begin(a, .{});
+    defer live.abandon(a);
+    try t.expect(live.connect.max_wait_ms * 16 <= DEFAULT_FORMATION_DEADLINE_MS);
+    const launch = try Formation.begin(a, .{ .deadline_ms = DEFAULT_COORD_DEADLINE_MS });
+    defer launch.abandon(a);
+    try t.expectEqual(DEFAULT_CONNECT_MAX_WAIT_MS, launch.connect.max_wait_ms);
+}
+
+test "jaccl: cancel ends a formation in flight and stays latched until the owner resets it" {
+    const t = std.testing;
+    const a = t.allocator;
+    const addr = try testLoopbackAddr(a);
+    defer a.free(addr);
+
+    const fds = testOpenFds();
+    for ([_]u32{ 1, 0 }) |rank| {
+        var failure: FailureState = .{};
+        failure.markTimedOut(); // left by an earlier group
+        var later: TestCancelLater = .{ .failure = &failure, .after_ms = 15 };
+        const thread = try std.Thread.spawn(.{}, TestCancelLater.run, .{&later});
+        const t0 = monotonicMs();
+        const formed = JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 20_000, .failure = &failure });
+        const took_ms = monotonicMs() - t0;
+        thread.join();
+        try t.expectError(error.JacclCancelled, formed);
+        try t.expect(took_ms < 2_000);
+        try t.expect(!failure.isFailed() and !failure.timed_out.load(.acquire));
+
+        try t.expectError(error.JacclCancelled, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 20_000, .failure = &failure }));
+        failure.reset();
+        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 40, .failure = &failure }));
+    }
+    try t.expectEqual(fds, testOpenFds());
+}
+
+test "jaccl: side-channel exchanges share one formation deadline" {
+    const t = std.testing;
+    const a = t.allocator;
+    const addr = try testLoopbackAddr(a);
+    defer a.free(addr);
+
+    const SilentPeer = struct {
+        addr: []const u8,
+        release: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+        fn run(ctx: *@This()) void {
+            var sc = TcpSideChannel.init(std.heap.c_allocator, 1, 2, ctx.addr, 10_000) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer sc.deinit();
+            sc.barrier() catch |e| {
+                ctx.err = e;
+            };
+            while (!ctx.release.load(.acquire)) sleepMs(1);
+        }
+    };
+    var peer: SilentPeer = .{ .addr = addr };
+    const thread = try std.Thread.spawn(.{}, SilentPeer.run, .{&peer});
+    defer thread.join();
+    defer peer.release.store(true, .release);
+
+    var sc0 = try TcpSideChannel.init(a, 0, 2, addr, 10_000);
+    defer sc0.deinit();
+    sc0.form_deadline_ms = monotonicMs() + 300;
+    try sc0.barrier();
+    // The peer answers nothing more: this exchange ends at the formation deadline, far inside its own 10 s.
+    const t0 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, sc0.barrier());
+    try t.expect(monotonicMs() - t0 < 3_000);
+    // A formation with a long budget never stretches an exchange past the channel's own timeout.
+    sc0.form_deadline_ms = monotonicMs() + 60_000;
+    sc0.io_timeout_ms = 100;
+    const t1 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, sc0.barrier());
+    try t.expect(monotonicMs() - t1 < 3_000);
+    try t.expect(peer.err == null);
+}
+
+test "jaccl: an idle wait settles into sleeps under 1% CPU and ends on cancel" {
+    const t = std.testing;
+    var failure: FailureState = .{};
+    var cn: Connection = .{ .failure = &failure, .allow_idle_wait = true };
+
+    // With a completion queue the wait reads the clock once per STALL_CHECK_POLLS until it starts to sleep.
+    for ([_]bool{ true, false }) |has_cq| {
+        const settle_by_ns = Connection.nowNs() + std.time.ns_per_s;
+        while (cn.idle_sleep_ns < IDLE_SLEEP_MAX_NS) {
+            try t.expect(Connection.nowNs() < settle_by_ns);
+            try cn.stalled(has_cq);
+        }
+        const polls = 40;
+        const cpu0 = testThreadCpuNs();
+        const wall0 = Connection.nowNs();
+        for (0..polls) |_| try cn.stalled(has_cq);
+        const cpu_ns = testThreadCpuNs() - cpu0;
+        const wall_ns = Connection.nowNs() - wall0;
+        try t.expect(wall_ns >= polls * @as(i64, IDLE_SLEEP_MAX_NS));
+        try t.expect(cpu_ns * 100 < wall_ns);
+        try t.expect(!failure.isFailed());
+
+        // Activity restarts the wait without sleeps, so a busy exchange never pays the idle cap.
+        cn.resetStall();
+        try cn.stalled(has_cq);
+        try t.expectEqual(@as(u32, 0), cn.idle_sleep_ns);
+    }
+
+    var later: TestCancelLater = .{ .failure = &failure, .after_ms = 20 };
+    const thread = try std.Thread.spawn(.{}, TestCancelLater.run, .{&later});
+    const waited = cn.awaitReady(null);
+    const woke_ns = Connection.nowNs();
+    thread.join();
+    try t.expectError(error.JacclCancelled, waited);
+    try t.expect(woke_ns - later.cancelled_at_ns < 100 * std.time.ns_per_ms);
+}
+
+test "jaccl: only a refused release counts as a teardown failure" {
+    const before = release_failures.load(.monotonic);
+    noteRelease(0);
+    try std.testing.expectEqual(before, release_failures.load(.monotonic));
+    noteRelease(-1);
+    try std.testing.expectEqual(before + 1, release_failures.load(.monotonic));
+}
+
+test "jaccl: repeated connection setup and teardown releases every queue, region and descriptor" {
+    var count: c_int = 0;
+    const list = c.ibv_shim_get_device_list(&count) orelse return error.SkipZigTest;
+    defer c.ibv_shim_free_device_list(list);
+    if (count < 1) return error.SkipZigTest;
+    const name = std.mem.span(c.ibv_shim_get_device_name(list[0] orelse return error.SkipZigTest) orelse return error.SkipZigTest);
+
+    const refused = release_failures.load(.monotonic);
+    var first = try Connection.openReady(name);
+    first.deinit();
+    const fds = testOpenFds();
+    for (0..3) |_| {
+        var cn = try Connection.openReady(name);
+        cn.deinit();
+    }
+    try std.testing.expectEqual(fds, testOpenFds());
+    try std.testing.expectEqual(refused, release_failures.load(.monotonic));
+}
+
+/// A loopback port another socket already listens on, so a leader's bind to it fails.
+const TestTakenPort = struct {
+    sock: c_int,
+    addr: []u8,
+
+    fn open(allocator: std.mem.Allocator) !TestTakenPort {
+        const addr = try testLoopbackAddr(allocator);
+        errdefer allocator.free(addr);
+        const hp = try parseHostPort(allocator, addr);
+        defer allocator.free(hp.ip_z);
+        const sock = c.socket(c.AF_INET, c.SOCK_STREAM, 0);
+        if (sock < 0) return error.JacclTcpError;
+        errdefer _ = c.close(sock);
+        var sa: c.struct_sockaddr_in = std.mem.zeroes(c.struct_sockaddr_in);
+        sa.sin_len = @sizeOf(c.struct_sockaddr_in);
+        sa.sin_family = c.AF_INET;
+        sa.sin_addr.s_addr = std.mem.nativeToBig(u32, 0x7f000001);
+        sa.sin_port = std.mem.nativeToBig(u16, hp.port);
+        if (c.bind(sock, @ptrCast(&sa), @sizeOf(c.struct_sockaddr_in)) != 0) return error.JacclTcpBindFailed;
+        if (c.listen(sock, 1) != 0) return error.JacclTcpListenFailed;
+        return .{ .sock = sock, .addr = addr };
+    }
+
+    fn close(self: TestTakenPort, allocator: std.mem.Allocator) void {
+        _ = c.close(self.sock);
+        allocator.free(self.addr);
+    }
+};
+
+const TestListenCount = struct {
+    n: std.atomic.Value(u32) = .init(0),
+
+    fn ready(ctx: *anyopaque) void {
+        const self: *TestListenCount = @ptrCast(@alignCast(ctx));
+        _ = self.n.fetchAdd(1, .acq_rel);
+    }
+
+    fn hook(self: *TestListenCount) Listening {
+        return .{ .ctx = self, .ready = ready };
+    }
+};
+
+fn testIsNonBlocking(sock: c_int) bool {
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    return std.c.fcntl(sock, std.c.F.GETFL) & nonblock != 0;
+}
+
+/// A rank that connects its side channel and then neither reads nor writes until released.
+const TestSilentRank = struct {
+    rank: usize,
+    addr: []const u8,
+    up: std.atomic.Value(bool) = .init(false),
+    nonblocking: bool = false,
+    release: std.atomic.Value(bool) = .init(false),
+    err: ?anyerror = null,
+
+    fn run(self: *TestSilentRank) void {
+        var sc = TcpSideChannel.init(std.heap.c_allocator, self.rank, 2, self.addr, 10_000) catch |e| {
+            self.err = e;
+            return;
+        };
+        defer sc.deinit();
+        self.nonblocking = testIsNonBlocking(sc.sockets[0]);
+        self.up.store(true, .release);
+        while (!self.release.load(.acquire)) sleepMs(1);
+    }
+};
+
+test "jaccl: side-channel sockets never block, and a peer that stopped reading ends an exchange at the deadline" {
+    const t = std.testing;
+    const a = t.allocator;
+    const addr = try testLoopbackAddr(a);
+    defer a.free(addr);
+
+    var leader: TestSilentRank = .{ .rank = 0, .addr = addr };
+    const thread = try std.Thread.spawn(.{}, TestSilentRank.run, .{&leader});
+    defer thread.join();
+    defer leader.release.store(true, .release);
+
+    var sc1 = try TcpSideChannel.init(a, 1, 2, addr, 10_000);
+    defer sc1.deinit();
+    try t.expect(testIsNonBlocking(sc1.sockets[0]));
+    for (0..5000) |_| {
+        if (leader.up.load(.acquire)) break;
+        sleepMs(1);
+    }
+    try t.expect(leader.up.load(.acquire));
+    try t.expect(leader.nonblocking);
+
+    // More than the socket buffers hold: a blocking send would wait on the silent peer forever.
+    const big = try a.alloc(u8, 8 << 20);
+    defer a.free(big);
+    @memset(big, 0x5a);
+    const all = try a.alloc(u8, 2 * big.len);
+    defer a.free(all);
+    sc1.form_deadline_ms = monotonicMs() + 200;
+    const t0 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, sc1.allGather(big, all));
+    try t.expect(monotonicMs() - t0 < 3_000);
+    try t.expect(leader.err == null);
+}
+
+test "jaccl: a connect still pending ends at the deadline or on cancel, and completes once the peer is there" {
+    const t = std.testing;
+    // A stream socket whose send buffer is full is not writable, which is how a pending connect looks to poll.
+    var pair: [2]c_int = undefined;
+    try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+    defer _ = c.close(pair[0]);
+    defer _ = c.close(pair[1]);
+    try setNonBlocking(pair[0]);
+    var chunk: [4096]u8 = @splat(0);
+    while (c.send(pair[0], &chunk, chunk.len, 0) > 0) {}
+
+    const t0 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, finishConnect(pair[0], t0 + 60, null));
+    const took_ms = monotonicMs() - t0;
+    try t.expect(took_ms >= 50 and took_ms < 1500);
+
+    var failure: FailureState = .{};
+    var later: TestCancelLater = .{ .failure = &failure, .after_ms = 15 };
+    const thread = try std.Thread.spawn(.{}, TestCancelLater.run, .{&later});
+    const t1 = monotonicMs();
+    const cancelled = finishConnect(pair[0], t1 + 20_000, &failure.cancelled);
+    thread.join();
+    try t.expectError(error.JacclCancelled, cancelled);
+    try t.expect(monotonicMs() - t1 < 1500);
+
+    try setNonBlocking(pair[1]);
+    while (c.recv(pair[1], &chunk, chunk.len, 0) > 0) {}
+    try finishConnect(pair[0], monotonicMs() + 5_000, null);
+}
+
+test "jaccl: rank 0 reports its listener before any follower connects, and a failed bind reports none" {
+    const t = std.testing;
+    const a = t.allocator;
+    const addr = try testLoopbackAddr(a);
+    defer a.free(addr);
+
+    const Leader = struct {
+        addr: []const u8,
+        listening: std.atomic.Value(u32) = .init(0),
+        err: ?anyerror = null,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn ready(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.listening.fetchAdd(1, .acq_rel);
+        }
+
+        fn form(self: *@This(), allocator: std.mem.Allocator, timeout_ms: i64) !void {
+            var sc = try TcpSideChannel.initWithOptions(allocator, 0, 2, self.addr, timeout_ms, .{ .listening = .{ .ctx = self, .ready = ready } });
+            sc.deinit();
+        }
+
+        fn run(self: *@This()) void {
+            self.form(std.heap.c_allocator, 10_000) catch |e| {
+                self.err = e;
+            };
+            self.done.store(true, .release);
+        }
+    };
+    var leader: Leader = .{ .addr = addr };
+    {
+        const thread = try std.Thread.spawn(.{}, Leader.run, .{&leader});
+        defer thread.join();
+        for (0..5000) |_| {
+            if (leader.listening.load(.acquire) != 0 or leader.done.load(.acquire)) break;
+            sleepMs(1);
+        }
+        // The leader ended before it listened: its own error is the finding, not a follower's timeout.
+        if (leader.done.load(.acquire)) return leader.err orelse error.TestUnexpectedResult;
+        // A follower that starts only now connects on its first try: a refused try would cost the 5 s retry wait.
+        const t0 = monotonicMs();
+        var sc1 = try TcpSideChannel.initWithOptions(a, 1, 2, addr, 10_000, .{ .initial_wait_ms = 5_000, .max_wait_ms = 5_000 });
+        sc1.deinit();
+        try t.expect(monotonicMs() - t0 < 2_000);
+    }
+    try t.expect(leader.err == null);
+    try t.expectEqual(@as(u32, 1), leader.listening.load(.acquire));
+
+    // Another process holds the port: the bind fails and the leader never claims to listen.
+    const taken = try TestTakenPort.open(a);
+    defer taken.close(a);
+    var blocked: Leader = .{ .addr = taken.addr };
+    try t.expectError(error.JacclTcpBindFailed, blocked.form(a, 200));
+    try t.expectEqual(@as(u32, 0), blocked.listening.load(.acquire));
+
+    // A group formation hands the same report through, once, even when no follower ever arrives.
+    var alone: Leader = .{ .addr = addr };
+    const listening: Listening = .{ .ctx = &alone, .ready = Leader.ready };
+    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60, .listening = listening }));
+    try t.expectEqual(@as(u32, 1), alone.listening.load(.acquire));
+    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 1, 2, test_two_rank_mesh, addr, true, .{ .deadline_ms = 60, .listening = listening }));
+    try t.expectEqual(@as(u32, 1), alone.listening.load(.acquire));
+}
+
+test "jaccl: a leader cancelled or out of time before it listens opens no listener and reports none" {
+    const t = std.testing;
+    const a = t.allocator;
+    const taken = try TestTakenPort.open(a);
+    defer taken.close(a);
+    var count: TestListenCount = .{};
+
+    // This port refuses a bind, so an attempt that got as far as its listener would answer with the bind error.
+    var cancelled: std.atomic.Value(bool) = .init(true);
+    try t.expectError(error.JacclCancelled, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .cancel = &cancelled, .listening = count.hook() }));
+    try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 10_000, .{ .deadline_at_ms = monotonicMs(), .listening = count.hook() }));
+    try t.expectError(error.JacclTcpBindFailed, TcpSideChannel.initWithOptions(a, 0, 2, taken.addr, 200, .{ .listening = count.hook() }));
+    try t.expectEqual(@as(u32, 0), count.n.load(.acquire));
+
+    // The listener is open and the cancel or the deadline lands before the report: still no report.
+    try t.expectError(error.JacclCancelled, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs() + 10_000));
+    cancelled.store(false, .release);
+    try t.expectError(error.JacclCoordinatorTimeout, reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs()));
+    try t.expectEqual(@as(u32, 0), count.n.load(.acquire));
+    try reportListening(.{ .cancel = &cancelled, .listening = count.hook() }, monotonicMs() + 10_000);
+    try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
+}
+
+test "jaccl: a formation given its end instant gets no new window after earlier work spent the budget" {
+    const t = std.testing;
+    const a = t.allocator;
+    const addr = try testLoopbackAddr(a);
+    defer a.free(addr);
+    const fds = testOpenFds();
+
+    // 400 of 600 ms went before the formation began: it gets the 200 ms left, not its default window.
+    var count: TestListenCount = .{};
+    const end_ms = monotonicMs() + 600;
+    sleepMs(400);
+    const t0 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, 0, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = end_ms, .listening = count.hook() }));
+    try t.expect(monotonicMs() - t0 < 900);
+    try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
+
+    // Nothing left at entry: either rank ends at once, and the leader never claims to listen.
+    for ([_]u32{ 0, 1 }) |rank| {
+        const t1 = monotonicMs();
+        try t.expectError(error.JacclCoordinatorTimeout, JacclGroup.initWithOptions(a, rank, 2, test_two_rank_mesh, addr, true, .{ .deadline_at_ms = t1, .listening = count.hook() }));
+        try t.expect(monotonicMs() - t1 < 900);
+    }
+    try t.expectEqual(@as(u32, 1), count.n.load(.acquire));
+    try t.expectEqual(fds, testOpenFds());
+
+    // The side channel takes the instant as given: its longer per-call timeout does not extend it.
+    const t2 = monotonicMs();
+    try t.expectError(error.JacclCoordinatorTimeout, TcpSideChannel.initWithOptions(a, 1, 2, addr, 60_000, .{
+        .initial_wait_ms = 1,
+        .max_wait_ms = 2,
+        .deadline_at_ms = t2 + 60,
+    }));
+    try t.expect(monotonicMs() - t2 < 1500);
+
+    // A short budget still gets many connect tries.
+    const brief = try Formation.begin(a, .{ .deadline_at_ms = monotonicMs() + 320 });
+    defer brief.abandon(a);
+    try t.expect(brief.connect.max_wait_ms <= 10);
+}
+
+test "jaccl: a formation that was cancelled or ran out is refused at its end" {
+    const t = std.testing;
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var sc: TcpSideChannel = .{ .allocator = t.allocator, .rank = 0, .size = 2, .sockets = &.{}, .timeout_ms = 0, .cancel = &cancelled };
+
+    sc.form_deadline_ms = monotonicMs() + 10_000;
+    try sc.endFormation();
+    try t.expectEqual(@as(i64, 0), sc.form_deadline_ms);
+    // No window open: nothing to refuse.
+    try sc.endFormation();
+
+    sc.form_deadline_ms = monotonicMs();
+    sleepMs(2);
+    try t.expectError(error.JacclCoordinatorTimeout, sc.endFormation());
+
+    sc.form_deadline_ms = monotonicMs() + 10_000;
+    cancelled.store(true, .release);
+    try t.expectError(error.JacclCancelled, sc.endFormation());
+    try t.expect(sc.form_deadline_ms != 0);
+}
+
+test "jaccl: a buffer whose region the device will not release keeps its memory" {
+    const t = std.testing;
+    const pinned = pinned_bytes.load(.monotonic);
+    const refused = release_failures.load(.monotonic);
+
+    var clean = try SharedBuffer.init(4096);
+    clean.deinit();
+    try t.expectEqual(pinned, pinned_bytes.load(.monotonic));
+
+    var held = try SharedBuffer.init(8192);
+    const pages = held.data;
+    // The shim refuses a region it does not know, as the kernel does for one still in use.
+    held.mrs[0] = .{ .pd = undefined, .mr = null, .lkey = 0 };
+    held.mr_count = 1;
+    held.deinit();
+    try t.expectEqual(pinned + 8192, pinned_bytes.load(.monotonic));
+    try t.expectEqual(refused + 1, release_failures.load(.monotonic));
+    std.c.free(pages);
 }

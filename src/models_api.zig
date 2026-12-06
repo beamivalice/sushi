@@ -29,6 +29,7 @@ const bills_refusal = @import("bills_refusal.zig");
 const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
 const loop_spec = @import("loop_spec.zig");
+const loop_download = @import("loop_download.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
 const arch_config = @import("arch/config.zig");
@@ -73,12 +74,13 @@ pub fn streamingStubMarker(architecture: []const u8, geometry_ok: bool, index_co
     return expert_quant.isExpertStreamingArch(architecture) and geometry_ok and index_complete;
 }
 
-/// A dense qwen4_exp checkpoint has no resident arm at all; a quantized pack
-/// streams only when a budget asks it to. A MiMo EXL3 pack names no config-wide
-/// width, so the width alone would read it as dense — `quantized_experts` is
-/// the pack's own `expert_quant` block.
+/// Unquantized checkpoints on archs without a resident BF16 arm (`!Facts.resident_bf16`)
+/// must stream their experts; quantized packs and resident-BF16 archs stream only when a
+/// budget asks them to. An EXL3 pack names no config-wide width, so `quantized_experts`
+/// reads the pack's own `expert_quant` block.
 pub fn streamingRequiredMarker(architecture: []const u8, quant_bits: u32, quantized_experts: bool, geometry_ok: bool, index_complete: bool) bool {
-    return streamingStubMarker(architecture, geometry_ok, index_complete) and quant_bits == 0 and !quantized_experts;
+    const facts = arch_config.factsOfType(architecture) orelse arch_config.Facts{};
+    return streamingStubMarker(architecture, geometry_ok, index_complete) and quant_bits == 0 and !quantized_experts and !facts.resident_bf16;
 }
 
 /// `,"bytes_total":N` for a row that knows the size of everything its folder holds, else nothing.
@@ -130,15 +132,18 @@ test "bf16 streaming marker is a property of the checkpoint, not of the launch f
     try std.testing.expect(!streamingStubMarker("not_a_served_arch", true, true));
 }
 
-test "a quantized pack is streaming capable and only the dense one is streaming required" {
+test "a quantized or resident-bf16 pack is streaming capable without requiring streaming, while stream-only archs still require it" {
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     try std.testing.expect(streamingStubMarker("qwen4_exp", true, true));
-    try std.testing.expect(streamingRequiredMarker("qwen4_exp", 0, false, true, true));
+    try std.testing.expect(streamingStubMarker("qwen4_moe", true, true));
+    try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 0, false, true, true));
+    try std.testing.expect(!streamingRequiredMarker("qwen4_moe", 0, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 4, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("qwen4_exp", 8, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("not_a_served_arch", 0, false, true, true));
     // A pack with no `quantization` block names no config-wide width, so the
     // width alone cannot tell it from a dense checkpoint.
+    try std.testing.expect(streamingRequiredMarker("mimo_v2", 0, false, true, true));
     try std.testing.expect(!streamingRequiredMarker("mimo_v2", 0, true, true, true));
     try std.testing.expect(streamingStubMarker("mimo_v2", true, true));
 }
@@ -157,7 +162,7 @@ test "the streaming markers read the ONE arch gate: no other arch carries them" 
 }
 
 test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" {
-    try test_note.needArchs(&.{"qwen4"});
+    try test_note.needArchs(&.{ "qwen4", "mimo2" });
     const t = std.testing;
     const io = t.io;
     var tmp = t.tmpDir(.{});
@@ -169,8 +174,11 @@ test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" 
     const geometry = "\"hidden_size\":2560,\"num_hidden_layers\":48,\"num_experts\":512,\"num_experts_per_tok\":10,\"moe_intermediate_size\":640,\"max_position_embeddings\":262144";
     const quantized = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_exp\",\"quantization\":{{\"bits\":4,\"group_size\":64}},\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
     defer t.allocator.free(quantized);
-    const dense = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_exp\",\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
-    defer t.allocator.free(dense);
+    const dense_exp = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_exp\",\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
+    defer t.allocator.free(dense_exp);
+    const dense_moe = try std.fmt.allocPrint(t.allocator, "{{\"model_type\":\"qwen4_moe\",\"vision_config\":{{\"hidden_size\":1152}},{s}}}", .{geometry});
+    defer t.allocator.free(dense_moe);
+    const dense_mimo = "{\"model_type\":\"mimo_v2\",\"vision_config\":{\"hidden_size\":1152},\"hidden_size\":2560,\"num_hidden_layers\":2,\"moe_layer_freq\":[0,1],\"num_experts\":512,\"num_experts_per_tok\":10,\"moe_intermediate_size\":640,\"max_position_embeddings\":262144}";
 
     var entry = model_registry_mod.LoadedModel{
         .allocator = t.allocator,
@@ -203,12 +211,32 @@ test "an unloaded qwen4 stub is text-only only when the checkpoint must stream" 
     try t.expect(std.mem.indexOf(u8, quant_row, "\"vision\"") != null);
     try t.expect(std.mem.indexOf(u8, quant_row, "\"image\"") != null);
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense });
-    const dense_row = try renderModelEntry(t.allocator, io, &entry);
-    defer t.allocator.free(dense_row);
-    try t.expect(std.mem.indexOf(u8, dense_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, dense_row, "\"vision\"") == null);
-    try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, dense_row, "\"image\""));
+    // Unquantized BF16 qwen4_exp and qwen4_moe load resident by default: streaming-capable, not required, vision kept.
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense_exp });
+    const dense_exp_row = try renderModelEntry(t.allocator, io, &entry);
+    defer t.allocator.free(dense_exp_row);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"streaming\":true") != null);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"streaming_required\":true") == null);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, dense_exp_row, "\"image\"") != null);
+
+    entry.arch_hint = .static("qwen4_moe");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense_moe });
+    const dense_moe_row = try renderModelEntry(t.allocator, io, &entry);
+    defer t.allocator.free(dense_moe_row);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"streaming\":true") != null);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"streaming_required\":true") == null);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, dense_moe_row, "\"image\"") != null);
+
+    // Stream-required arch without `vision_on_streamed` still sets `streaming_required` and strips vision.
+    entry.arch_hint = .static("mimo_v2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense_mimo });
+    const mimo_row = try renderModelEntry(t.allocator, io, &entry);
+    defer t.allocator.free(mimo_row);
+    try t.expect(std.mem.indexOf(u8, mimo_row, "\"streaming_required\":true") != null);
+    try t.expect(std.mem.indexOf(u8, mimo_row, "\"vision\"") == null);
+    try t.expectEqual(@as(?usize, null), std.mem.indexOf(u8, mimo_row, "\"image\""));
 }
 
 test "a model row carries bytes_linked and bytes_total beside bytes_on_disk, loaded or not" {
@@ -411,6 +439,7 @@ const ModelRowSnapshot = union(enum) {
         gen_top_k_str: []const u8,
         defaults_str: []const u8,
         pack_revision_str: []const u8,
+        from_hf_cache: bool = false,
         loop_props: LoopProps = .{},
     };
 
@@ -424,6 +453,7 @@ const ModelRowSnapshot = union(enum) {
         bytes_total: ?u64,
         bytes_linked: u64,
         streaming_index_complete: bool,
+        from_hf_cache: bool = false,
     };
 
     /// Captures everything needed to render `entry` using memory only (`arena` owns every copy).
@@ -520,6 +550,7 @@ const ModelRowSnapshot = union(enum) {
                 .gen_top_k_str = gen_top_k_str,
                 .defaults_str = defaults_str,
                 .pack_revision_str = pack_revision_str,
+                .from_hf_cache = entry.from_hf_cache,
                 .loop_props = loopPropsFor(config),
             } };
         }
@@ -533,6 +564,7 @@ const ModelRowSnapshot = union(enum) {
             .bytes_total = entry.bytes_total,
             .bytes_linked = entry.bytes_linked,
             .streaming_index_complete = entry.streaming_index_complete,
+            .from_hf_cache = entry.from_hf_cache,
         } };
     }
 };
@@ -549,7 +581,21 @@ fn renderModelSnapshot(
         .ready => |s| {
             const pack_update_part = try pack_update.rowFragment(io, allocator, s.path);
             defer allocator.free(pack_update_part);
-            const loop_json = try loopPropsJson(allocator, s.loop_props);
+            var ready_loop = s.loop_props;
+            if (ready_loop.supported) {
+                if (!ready_loop.baked_available) ready_loop.baked_available = loop_spec.hasBakedAdapter(io, s.path);
+                loop_download.populateLoopProps(
+                    allocator,
+                    io,
+                    &ready_loop,
+                    s.model_type,
+                    std.math.cast(u32, s.num_hidden_layers) orelse 0,
+                    std.math.cast(u32, s.hidden_size) orelse 0,
+                    s.path,
+                    s.from_hf_cache,
+                );
+            }
+            const loop_json = try loopPropsJson(allocator, ready_loop);
             defer allocator.free(loop_json);
             const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s},\"loop\":{s}", .{ s.pack_revision_str, s.defaults_str, pack_update_part, loop_json });
             defer allocator.free(pack_tail);
@@ -720,7 +766,20 @@ fn renderModelSnapshot(
             } else &[_]u8{};
             defer if (dims_part.len > 0) allocator.free(dims_part);
 
-            const stub_loop_json = try loopPropsJson(allocator, stubLoopPropsFor(io, effective_arch, &sm, stub_override, s.path));
+            var stub_loop = stubLoopPropsFor(io, effective_arch, &sm, stub_override, s.path);
+            if (stub_loop.supported) {
+                loop_download.populateLoopProps(
+                    allocator,
+                    io,
+                    &stub_loop,
+                    effective_arch,
+                    sm.num_hidden_layers,
+                    sm.hidden_size,
+                    s.path,
+                    s.from_hf_cache,
+                );
+            }
+            const stub_loop_json = try loopPropsJson(allocator, stub_loop);
             defer allocator.free(stub_loop_json);
 
             return std.fmt.allocPrint(allocator,
@@ -1314,13 +1373,26 @@ fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u
 /// Arch-neutral looped-decoder metadata exposed in `/props` `settings.loop`, `/v1/models` `meta.loop`, and `/v1/settings`.
 pub const LoopProps = struct {
     supported: bool = false,
+    exit_supported: bool = false,
     baked_available: bool = false,
     active: bool = false,
     depth: u32 = 1,
     trained_passes: u32 = 1,
     cd_omega: f32 = 0,
     cd_ref: loop_spec.CdRef = .prev,
+    exit_cos: f32 = loop_spec.default_exit_cos,
     source: model_mod.LoopConfig.Source = .default,
+    download_repo: ?[]const u8 = null,
+    download_bytes: u64 = 0,
+    download_blocked_reason: ?[]const u8 = null,
+    download_state: loop_spec.DownloadState = .idle,
+    download_bytes_done: u64 = 0,
+    download_error: loop_spec.SmallText(256) = .{},
+    installed_version: loop_spec.SmallText(64) = .{},
+    installed_fingerprint: loop_spec.SmallText(64) = .{},
+    latest_version: loop_spec.SmallText(64) = .{},
+    latest_fingerprint: loop_spec.SmallText(64) = .{},
+    update_available: bool = false,
 };
 
 /// Builds a lightweight `ModelConfig` probe from `StubMeta` and per-model settings for unloaded-stub
@@ -1360,12 +1432,14 @@ pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
     const supported = arch_flags.supportsLoop(config);
     return .{
         .supported = supported,
+        .exit_supported = arch_flags.supportsLoopExit(config),
         .baked_available = supported and config.loop.baked_available,
         .active = config.loop.active,
         .depth = config.loop.depth,
         .trained_passes = config.loop.trained_passes,
         .cd_omega = config.loop.cd_omega,
         .cd_ref = config.loop.cd_ref,
+        .exit_cos = config.loop.exit_cos,
         .source = config.loop.source,
     };
 }
@@ -1375,6 +1449,7 @@ pub fn stubLoopPropsFor(io: std.Io, arch: []const u8, sm: *const model_discovery
     const supported = arch_flags.supportsLoop(&probe);
     return .{
         .supported = supported,
+        .exit_supported = arch_flags.supportsLoopExit(&probe),
         .baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false,
     };
 }
@@ -1386,9 +1461,30 @@ pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopPr
 
 pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
     try w.print(
-        "{{\"supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"source\":\"{s}\"}}",
-        .{ lp.supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), @tagName(lp.source) },
+        "{{\"supported\":{},\"exit_supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"exit_cos\":{d},\"source\":\"{s}\"",
+        .{ lp.supported, lp.exit_supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), lp.exit_cos, @tagName(lp.source) },
     );
+    if (lp.supported) {
+        try w.writeAll(",\"download_repo\":");
+        try std.json.Stringify.value(lp.download_repo, .{}, w);
+        try w.print(",\"download_bytes\":{d},\"download_blocked_reason\":", .{lp.download_bytes});
+        try std.json.Stringify.value(lp.download_blocked_reason, .{}, w);
+        try w.print(",\"download_state\":\"{s}\",\"download_bytes_done\":{d},\"download_error\":", .{
+            @tagName(lp.download_state),
+            lp.download_bytes_done,
+        });
+        try std.json.Stringify.value(lp.download_error.slice(), .{}, w);
+        try w.writeAll(",\"installed_version\":");
+        try std.json.Stringify.value(lp.installed_version.slice(), .{}, w);
+        try w.writeAll(",\"installed_fingerprint\":");
+        try std.json.Stringify.value(lp.installed_fingerprint.slice(), .{}, w);
+        try w.writeAll(",\"latest_version\":");
+        try std.json.Stringify.value(lp.latest_version.slice(), .{}, w);
+        try w.writeAll(",\"latest_fingerprint\":");
+        try std.json.Stringify.value(lp.latest_fingerprint.slice(), .{}, w);
+        try w.print(",\"update_available\":{}", .{lp.update_available});
+    }
+    try w.writeByte('}');
 }
 
 pub fn loopPropsJson(allocator: std.mem.Allocator, lp: LoopProps) ![]u8 {
@@ -1547,7 +1643,7 @@ test "packRevisionJson is the id, or null for a legacy pack" {
 
 /// `,"volume":{name,path,free_bytes,total_bytes}` for `/props settings.prefix_cache`; null fields when unavailable.
 fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVolume) ![]u8 {
-    var name_buf: [64]u8 = undefined;
+    var name_buf: [96]u8 = undefined;
     const name_json = if (volume.name) |name| try std.fmt.allocPrint(allocator, "{f}", .{js(name)}) else try allocator.dupe(u8, "null");
     defer allocator.free(name_json);
     const space_json = if (volume.space) |space|
@@ -1555,6 +1651,15 @@ fn volumePropsJson(allocator: std.mem.Allocator, volume: disk_placement.CacheVol
     else
         "\"free_bytes\":null,\"total_bytes\":null";
     return std.fmt.allocPrint(allocator, ",\"volume\":{{\"name\":{s},\"path\":{f},{s}}}", .{ name_json, js(volume.path), space_json });
+}
+
+fn transferProps(a: std.mem.Allocator, identity: ?@import("cache_transfer.zig").Identity) ![]u8 {
+    const adaptive = @import("adaptive_serving.zig");
+    const rt = adaptive.current orelse return a.dupe(u8, "");
+    const svc = adaptive.service(rt);
+    const obj = try svc.renderPropsFor(a, rt.controller.cache_rdma, identity);
+    defer a.free(obj);
+    return std.fmt.allocPrint(a, ",{s}", .{obj[1 .. obj.len - 1]});
 }
 
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
@@ -1594,6 +1699,19 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const volume_json = try volumePropsJson(allocator, volume);
     defer allocator.free(volume_json);
     var settings = propsSettingsFor(lm);
+    if (settings.loop.supported) {
+        if (!settings.loop.baked_available) settings.loop.baked_available = loop_spec.hasBakedAdapter(stream.io, lm.path);
+        loop_download.populateLoopProps(
+            allocator,
+            stream.io,
+            &settings.loop,
+            config.model_type,
+            std.math.cast(u32, config.num_hidden_layers) orelse 0,
+            std.math.cast(u32, config.hidden_size) orelse 0,
+            lm.path,
+            lm.from_hf_cache,
+        );
+    }
     settings.prefix_cache_volume_json = volume_json;
     const settings_json = try settingsPropsJson(allocator, settings);
     defer allocator.free(settings_json);
@@ -1603,7 +1721,9 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(fallbacks_json);
     const revision_json = try packRevisionJson(allocator, config);
     defer allocator.free(revision_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ ngram_json, batching_json, settings_json, update_json, fallbacks_json, revision_json });
+    const transfer_json = try transferProps(allocator, config.cache_identity);
+    defer allocator.free(transfer_json);
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ transfer_json, ngram_json, batching_json, settings_json, update_json, fallbacks_json, revision_json });
     defer allocator.free(extra_json);
 
     const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
@@ -1698,9 +1818,11 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     defer allocator.free(memory);
     const update_json = try update_mod.propsJson(allocator);
     defer allocator.free(update_json);
+    const transfer_json = try transferProps(allocator, null);
+    defer allocator.free(transfer_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}}}
-    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json });
+        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}}}
+    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json, transfer_json });
     defer allocator.free(body);
     try http_conn.sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -1838,6 +1960,22 @@ test "settingsPropsJson: prefix_cache.volume names the cache volume, or nulls wh
             try testing.expect(v.get("free_bytes").? == .null and v.get("total_bytes").? == .null);
         }
     }
+}
+
+test "volumePropsJson formats maxInt(u64) free_bytes and total_bytes without overflowing" {
+    const a = testing.allocator;
+    var path = "/Volumes/Huge".*;
+    var name = "Huge".*;
+    const vol = try volumePropsJson(a, .{
+        .path = &path,
+        .name = &name,
+        .space = .{ .free = std.math.maxInt(u64), .total = std.math.maxInt(u64) },
+    });
+    defer a.free(vol);
+    try testing.expectEqualStrings(
+        ",\"volume\":{\"name\":\"Huge\",\"path\":\"/Volumes/Huge\",\"free_bytes\":18446744073709551615,\"total_bytes\":18446744073709551615}",
+        vol,
+    );
 }
 
 test "settingsPropsJson: /props names the effective serving settings a benchmark ran under" {
@@ -2634,9 +2772,10 @@ test "models_api: unloaded streaming stub preserves vision when vision_on_stream
     qwen4_entry.arch_hint = .static("qwen4_exp");
     const qwen4_row = try renderModelEntry(t.allocator, t.io, &qwen4_entry);
     defer t.allocator.free(qwen4_row);
-    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") != null);
-    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") == null);
-    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\"]") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming\":true") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"streaming_required\":true") == null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"vision\"") != null);
+    try t.expect(std.mem.indexOf(u8, qwen4_row, "\"input_modalities\":[\"text\",\"image\"]") != null);
 }
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
@@ -2772,12 +2911,14 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         .prefix_cache_disk_bytes = 0,
         .loop = .{
             .supported = true,
+            .exit_supported = true,
             .baked_available = true,
             .active = true,
             .depth = 3,
             .trained_passes = 4,
             .cd_omega = 0.25,
             .cd_ref = .first,
+            .exit_cos = 0.98,
             .source = .model,
         },
     });
@@ -2786,12 +2927,14 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     defer parsed.deinit();
     const lp = parsed.value.object.get("loop").?.object;
     try testing.expect(lp.get("supported").?.bool);
+    try testing.expect(lp.get("exit_supported").?.bool);
     try testing.expect(lp.get("baked_available").?.bool);
     try testing.expect(lp.get("active").?.bool);
     try testing.expectEqual(@as(i64, 3), lp.get("depth").?.integer);
     try testing.expectEqual(@as(i64, 4), lp.get("trained_passes").?.integer);
     try testing.expectApproxEqAbs(@as(f64, 0.25), lp.get("cd_omega").?.float, 1e-6);
     try testing.expectEqualStrings("first", lp.get("cd_ref").?.string);
+    try testing.expectApproxEqAbs(@as(f64, 0.98), lp.get("exit_cos").?.float, 1e-6);
     try testing.expectEqualStrings("model", lp.get("source").?.string);
 
     // 2. `/v1/models` stub and ready rows expose `meta.loop` cleanly without colliding with `/v1/settings`.
@@ -2823,8 +2966,10 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         defer sp.deinit();
         const sl = sp.value.object.get("meta").?.object.get("loop").?.object;
         try testing.expect(sl.get("supported").?.bool);
+        try testing.expect(sl.get("exit_supported").?.bool);
         try testing.expect(sl.get("baked_available").?.bool);
         try testing.expect(!sl.get("active").?.bool);
+        try testing.expectEqual(@as(i64, 1), sl.get("exit_cos").?.integer);
         try testing.expectEqualStrings("default", sl.get("source").?.string);
 
         var cfg = model_mod.ModelConfig{
@@ -2836,6 +2981,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
                 .trained_passes = 4,
                 .cd_omega = 0.5,
                 .cd_ref = .prev,
+                .exit_cos = 0.95,
                 .source = .flag,
             },
         };
@@ -2849,17 +2995,19 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         defer rp.deinit();
         const rl = rp.value.object.get("meta").?.object.get("loop").?.object;
         try testing.expect(rl.get("supported").?.bool);
+        try testing.expect(rl.get("exit_supported").?.bool);
         try testing.expect(rl.get("baked_available").?.bool);
         try testing.expect(rl.get("active").?.bool);
         try testing.expectEqual(@as(i64, 4), rl.get("depth").?.integer);
         try testing.expectEqual(@as(i64, 4), rl.get("trained_passes").?.integer);
         try testing.expectEqualStrings("prev", rl.get("cd_ref").?.string);
+        try testing.expectApproxEqAbs(@as(f64, 0.95), rl.get("exit_cos").?.float, 1e-6);
         try testing.expectEqualStrings("flag", rl.get("source").?.string);
     }
 
-    // 3. Non-loop arch never claims `baked_available` even when a `loop/loop.json` folder sits in its dir.
+    // 3. Non-loop arch never claims `baked_available` or `exit_supported` even when a `loop/loop.json` folder sits in its dir.
     const unsup = stubLoopProps(io, "glm5_next", path);
-    try testing.expect(!unsup.supported and !unsup.baked_available and !unsup.active);
+    try testing.expect(!unsup.supported and !unsup.exit_supported and !unsup.baked_available and !unsup.active);
 
     // 4. Qwen3.8 affine-EXL3 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,
     //    whereas a Qwen3.8 STQ pack exposes `supported: true, baked_available: true` on both stub and ready rows.
@@ -2934,6 +3082,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         defer stqp.deinit();
         const stql = stqp.value.object.get("meta").?.object.get("loop").?.object;
         try testing.expect(stql.get("supported").?.bool);
+        try testing.expect(!stql.get("exit_supported").?.bool);
         try testing.expect(stql.get("baked_available").?.bool);
         try testing.expect(!stql.get("active").?.bool);
 
@@ -2978,13 +3127,13 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
         const empty: model_discovery.StubMeta = .{};
         const ds_off_setting = stubLoopPropsFor(io, "deepseek_v41", &empty, .{ .ds41_cooler = false }, path);
-        try testing.expect(!ds_off_setting.supported and !ds_off_setting.baked_available);
+        try testing.expect(!ds_off_setting.supported and !ds_off_setting.exit_supported and !ds_off_setting.baked_available);
 
         const saved_off = model_mod.cooler_off;
         defer model_mod.cooler_off = saved_off;
         model_mod.cooler_off.insert(.dsv41);
         const ds_off_flag = stubLoopPropsFor(io, "deepseek_v41", &empty, .{}, path);
-        try testing.expect(!ds_off_flag.supported and !ds_off_flag.baked_available);
+        try testing.expect(!ds_off_flag.supported and !ds_off_flag.exit_supported and !ds_off_flag.baked_available);
     }
 }
 

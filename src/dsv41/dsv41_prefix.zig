@@ -66,6 +66,10 @@ pub fn liveRecord(cs: *const Lives, i: usize) ?prefix_arch.LiveRecord {
 }
 
 /// A one-row load's record (seat 0's on a load that joins rows).
+pub fn records(hc: *pc.HotPrefixCache) []Live {
+    return &Adapter.livesOf(hc).recs;
+}
+
 pub fn liveOf(hc: *pc.HotPrefixCache) *Live {
     return Ctrl.liveOf(hc);
 }
@@ -84,6 +88,20 @@ pub fn liveBytes(hc: *pc.HotPrefixCache) u64 {
 /// With joined rows a lookup restores into the request `dsv41_sched.restoreTarget` lent; with none lent it refuses.
 pub fn checkLent(m: State) !void {
     return dsv41_model.checkLent(m);
+}
+
+/// When set during `releaseSeatsForVariant`, `seatMatch` spares only ablated seats
+/// (an incoming ablated request whose exact profile is not carried in `ParkedAsk`).
+threadlocal var release_ablated_only: bool = false;
+
+pub fn liveVariant(m: State) bool {
+    return m.lookup_ablation != null;
+}
+
+fn variantMatches(live: *const Live, m: *const model.Model) bool {
+    if (release_ablated_only and m.lookup_ablation == null) return live.ablation != null;
+    const key = @import("../ablation.zig").ablationCacheKey;
+    return std.mem.eql(u8, &key(live.ablation), &key(m.lookup_ablation));
 }
 
 pub fn reset(m: State) void {
@@ -461,7 +479,9 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
     if (cp.layers.len < 2 * base_slots or cp.layers.len % 2 != 0) return error.Dsv41CheckpointMismatch;
     const total_slots = cp.layers.len / 2;
     const extra = total_slots - base_slots;
-    if (model.currentState(m) catch null) |cur| {
+    if (m.loop) |lp| {
+        if (extra != lp.extraLayers()) return error.Dsv41CheckpointMismatch;
+    } else if (model.currentState(m) catch null) |cur| {
         if (cur.extra_rings.len > 0 and extra != cur.extra_rings.len) return error.Dsv41CheckpointMismatch;
     }
     const slots = try m.gpa.alloc(store.Slot, total_slots);
@@ -471,7 +491,7 @@ pub fn restore(m: *model.Model, cp: *const transformer.SSMCheckpoint, ids: []con
         const hi = cp.layers[2 * i + 1];
         sl.* = .{ lo.conv_state, lo.ssm_state, hi.conv_state, hi.ssm_state };
     }
-    const expected_cap = m.cfg.window + (if (m.dspark != null) cfg_mod.ring_slack else 0);
+    const expected_cap = m.extraRingWindow() + (if (m.dspark != null) cfg_mod.ring_slack else 0);
     for (slots[base_slots..]) |sl| {
         if (!store.present(sl[0]) or store.dim(sl[0], 0) != expected_cap or store.dim(sl[0], 1) != m.cfg.head_dim) {
             return error.Dsv41CheckpointMismatch;
@@ -503,6 +523,8 @@ pub const LivePoint = struct { pos: usize, slots: []store.Slot, disk_id: ?u64 = 
 /// state covers. The rows are the live state's own, append-only, so a point costs its fixed arrays alone. Held only
 /// while the model runs the state it was recorded for (`store.State.id`).
 pub const Live = struct {
+    session_tag: [32]u8 = @splat(0),
+    ablation: ?@import("../ablation.zig").Active = null,
     points: std.ArrayList(LivePoint) = .empty,
     tokens: []u32 = &.{},
     has_tools: bool = false,
@@ -655,6 +677,8 @@ pub const Live = struct {
         self.vision_key = stamped.key;
         self.media_start = stamped.start;
         self.state_id = st.id;
+        self.session_tag = if (m.bound) |r| r.session_tag else @splat(0);
+        self.ablation = if (m.bound) |r| r.ablation else null;
         self.ready = true;
         self.open = false;
     }
@@ -820,7 +844,8 @@ pub fn diskBytesPerToken(c: *const @import("dsv41_config.zig").Config, dspark: b
 /// `diskBytesPerToken` including `extra_layers` pass window rings (bit-exact identical when `extra_layers == 0`).
 pub fn diskBytesPerTokenWithExtra(c: *const @import("dsv41_config.zig").Config, dspark: bool, extra_layers: usize) u64 {
     const slack: u64 = if (dspark) cfg_mod.ring_slack else 0;
-    const extra_fixed: u64 = @as(u64, extra_layers) *| (@as(u64, c.window) +| slack) *| @as(u64, c.head_dim) *| 2;
+    const extra_win: u64 = @import("dsv41_loop.zig").extraRingWindow(c.window, @import("dsv41_loop.zig").ringWindow());
+    const extra_fixed: u64 = @as(u64, extra_layers) *| (extra_win +| slack) *| @as(u64, c.head_dim) *| 2;
     return c.stateBytesPerToken() +| (c.stateFixedBytes(dspark) +| extra_fixed +| row_span - 1) / row_span;
 }
 
@@ -849,6 +874,8 @@ pub const LoopKey = struct {
     depth: u32 = 1,
     cd_omega_bits: u32 = 0,
     cd_ref: u8 = 0,
+    early_exit_cos_bits: u32 = 0,
+    ring_window: u32 = 0,
 
     pub fn active(self: LoopKey) bool {
         return self.depth > 1 or self.digest != 0;
@@ -866,6 +893,8 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
             .depth = @intCast(lp.depth),
             .cd_omega_bits = @bitCast(lp.cd_omega),
             .cd_ref = @backingInt(lp.cd_ref),
+            .early_exit_cos_bits = if (lp.earlyExitActive()) @bitCast(lp.early_exit_cos) else 0,
+            .ring_window = lp.ring_window,
         } else .{})
     else
         .{};
@@ -885,7 +914,7 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         pl.size
     else
         1;
-    const key = try layoutKeyWithLoop(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.expertCacheBias(), tp_world_size, loop_key);
+    const key = try layoutKeyWithLoop(allocator, config.drafterOn(), m.attn_nax, m.fused, m.dspark_exact, if (drop) |*d| d else null, @import("../expert_plan.zig").pick_tolerance, m.hc_mix_nax, config.effectiveExpertCacheBias(), tp_world_size, loop_key);
     if (m.token_map.len == 0) return key;
     defer allocator.free(key);
     return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
@@ -919,6 +948,12 @@ pub fn layoutKeyWithLoop(allocator: std.mem.Allocator, dspark: bool, attn_nax: b
         try key.print(allocator, "-loop{x:0>16}-T{d}", .{ loop_key.digest, loop_key.depth });
         if (loop_key.cd_omega_bits != 0 or loop_key.cd_ref != 0) {
             try key.print(allocator, "-cd{x:0>8}-r{d}", .{ loop_key.cd_omega_bits, loop_key.cd_ref });
+        }
+        if (loop_key.early_exit_cos_bits != 0) {
+            try key.print(allocator, "-ee{x:0>8}", .{loop_key.early_exit_cos_bits});
+        }
+        if (loop_key.ring_window > 0) {
+            try key.print(allocator, "-rw{d}", .{loop_key.ring_window});
         }
     }
     return key.toOwnedSlice(allocator);
@@ -1062,6 +1097,12 @@ pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_ca
 /// and are kept live, so the next turn rolls back to them as above it.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {
     const meta = self.takeCommitMeta();
+    if (cps.len == 0) return;
+    if (m.bound) |r| if (r.ablation != null) {
+        if (liveFor(self, m)) |live| keepLive(self, live, m, cps);
+        for (cps) |*cp| cp.release();
+        return;
+    };
     Ctrl.writeThroughChain(self, m, cache, prompt, has_tools, media, meta.media_chain, meta.restored, cps, stage, dsv41_model.stateStream(m));
 }
 
@@ -1082,6 +1123,7 @@ fn keepLive(self: *pc.HotPrefixCache, live: *Live, m: *model.Model, cps: []SSMCh
 /// SSD tier: shared rows, staged and released before the next forward appends.
 pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) !void {
     const meta = self.takeCommitMeta();
+    if (m.bound) |r| if (r.ablation != null) return;
     var cps = [1]SSMCheckpoint{try captureShared(self.allocator, m, tokens.len)};
     defer cps[0].deinit(self.allocator);
     Ctrl.writeThroughChain(self, m, cache, tokens, has_tools, media, meta.media_chain, meta.restored, &cps, .decode, dsv41_model.stateStream(m));
@@ -1159,6 +1201,49 @@ pub fn dropOrphanRecord(self: *pc.HotPrefixCache, i: usize, state: ?*const store
 /// recently used first and the one `prompt` continues last, until `want` bytes went or none is parked. The bytes
 /// released.
 pub fn releaseSeats(self: *pc.HotPrefixCache, m: *dsv41_model.Model, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits) u64 {
+    return releaseSeatsFor(self, m, want, prompt, has_tools, media_limits, null);
+}
+
+/// Like `releaseSeats`, matching the incoming request's explicit ablation (null = plain) instead of any
+/// lingering `m.lookup_ablation` from a prior request.
+pub fn releaseSeatsFor(
+    self: *pc.HotPrefixCache,
+    m: *dsv41_model.Model,
+    want: u64,
+    prompt: []const u32,
+    has_tools: bool,
+    media_limits: kv_disk_cache.MediaLimits,
+    incoming_ablation: ?@import("../ablation.zig").Active,
+) u64 {
+    const prev = m.lookup_ablation;
+    const prev_only = release_ablated_only;
+    m.lookup_ablation = incoming_ablation;
+    release_ablated_only = false;
+    defer {
+        m.lookup_ablation = prev;
+        release_ablated_only = prev_only;
+    }
+    return Ctrl.releaseSeats(self, m, want, prompt, has_tools, media_limits, null);
+}
+
+/// Like `releaseSeats` for an incoming ablated request whose exact profile is not passed in `ParkedAsk`:
+/// avoids mis-matching plain seats as the incoming request's own conversation.
+pub fn releaseSeatsForVariant(
+    self: *pc.HotPrefixCache,
+    m: *dsv41_model.Model,
+    want: u64,
+    prompt: []const u32,
+    has_tools: bool,
+    media_limits: kv_disk_cache.MediaLimits,
+) u64 {
+    const prev = m.lookup_ablation;
+    const prev_only = release_ablated_only;
+    m.lookup_ablation = null;
+    release_ablated_only = true;
+    defer {
+        m.lookup_ablation = prev;
+        release_ablated_only = prev_only;
+    }
     return Ctrl.releaseSeats(self, m, want, prompt, has_tools, media_limits, null);
 }
 
@@ -1227,6 +1312,7 @@ const Adapter = struct {
     }
 
     pub fn seatMatch(live: *const Live, m: ConstModel, i: usize, _: ?kv_quant.KVQuantConfig, prompt: []const u32, has_tools: bool, cap: usize) ?usize {
+        if (!variantMatches(live, m)) return null;
         const state = &(m.seats[i].req.state orelse return null);
         const idx = live.pickIn(state, prompt, has_tools, cap) orelse return null;
         return live.points.items[idx].pos;
@@ -1239,6 +1325,7 @@ const Adapter = struct {
     pub const takeSeat = dsv41_model.takeSeat;
     pub const dropSeat = dsv41_model.dropSeat;
     pub const seatBytes = @import("dsv41_prefix.zig").seatBytes;
+    pub const liveVariant = @import("dsv41_prefix.zig").liveVariant;
     pub const stateStream = dsv41_model.stateStream;
     pub const keepLiveCheckpoints = keepLive;
     pub const restoreFromCheckpoint = restore;
@@ -1249,7 +1336,7 @@ const Adapter = struct {
             log.err("[dsv41-prefix] live record not flushed: {s}\n", .{@errorName(e)});
             return null;
         }) orelse return null;
-        if (!live.ready or live.state_id != st.id) return null;
+        if (live.ablation != null or !live.ready or live.state_id != st.id) return null;
         return st.n;
     }
 
@@ -1284,6 +1371,7 @@ const Adapter = struct {
     }
 
     pub fn matchLive(live: *Live, m: State, _: *KVCache, prompt: []const u32, has_tools: bool, cap: usize) ?prefix_controller.LiveMatch {
+        if (!variantMatches(live, m)) return null;
         const idx = (live.pick(m, prompt, has_tools, cap) catch |e| {
             log.err("[dsv41-prefix] no rollback: {s}\n", .{@errorName(e)});
             return null;
@@ -1567,8 +1655,9 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
     hc.commit_media_chain = &chain;
     var dummy_model: model.Model = undefined;
     dummy_model.s = mlx.gpuStream();
+    dummy_model.bound = null;
     var dummy_cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
-    // hc.disk == null -> early return, yet commit_restored and commit_media_chain must both be cleared.
+    // Even an empty checkpoint batch consumes the one-shot commit metadata.
     writeThroughDsv41(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, &.{}, .chunk);
     try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
@@ -1613,6 +1702,8 @@ test "diskLayoutKeyWithLoop: bit-exact invariant when loop is off and strictly d
         .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0x40000000, .cd_ref = 0 },
         .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0x3f800000, .cd_ref = 1 },
         .{ .digest = 0x1111, .depth = 2, .cd_omega_bits = 0, .cd_ref = 1 },
+        .{ .digest = 0x1111, .depth = 2, .ring_window = 4096 },
+        .{ .digest = 0x1111, .depth = 2, .ring_window = 8192 },
     };
     var keys: [variants.len][]u8 = undefined;
     var made: usize = 0;
@@ -1877,4 +1968,61 @@ test "dsv41 prefix: captureStateToCheckpoint and restoreStateFromCheckpoint pres
     try testing.expectEqualSlices(f32, &.{ 9.25, 10.25, 11.25, 12.25 }, &(try readFirst4(st.layers[0].pend_kv, s)));
     try testing.expectEqualSlices(f32, &.{ 13.75, 14.75, 15.75, 16.75 }, &(try readFirst4(st.layers[0].pend_gate, s)));
     try testing.expectEqualSlices(f32, &.{ 50.0, 51.0, 52.0, 53.0 }, &(try readFirst4(st.extra_rings[0].win.buf.array, s)));
+}
+
+test "live prefix lookup isolates profile strengths while plain and zero share" {
+    const t = std.testing;
+    var m: model.Model = undefined;
+    m.lookup_ablation = null;
+    var live: Live = .{};
+    m.bound = null;
+    m.serves_rows = false;
+    m.own_lent = false;
+    var state: store.State = undefined;
+    state.n = 3;
+    state.id = 99;
+    m.dec_state = state;
+    var tokens = [_]u32{ 1, 2, 3 };
+    var points: [1]LivePoint = undefined;
+    live.tokens = &tokens;
+    live.ready = true;
+    live.state_id = state.id;
+    live.points = .initBuffer(&points);
+    live.points.appendAssumeCapacity(.{ .pos = 3, .slots = &.{} });
+    var cache: KVCache = undefined;
+    const prompt = &[_]u32{ 1, 2, 3, 4 };
+    try t.expectEqual(@as(usize, 3), Adapter.matchLive(&live, &m, &cache, prompt, false, 4).?.pos);
+    try t.expect(!liveVariant(&m));
+    try t.expect(variantMatches(&live, &m));
+    const active: @import("../ablation.zig").Active = .{ .direction = &.{ 1, 0 }, .profile_idx = 0, .hash = 9, .strength = 1 };
+    m.lookup_ablation = active;
+    try t.expect(liveVariant(&m));
+    try t.expect(!variantMatches(&live, &m));
+    try t.expect(Adapter.matchLive(&live, &m, &cache, prompt, false, 4) == null);
+    live.ablation = active;
+    try t.expect(variantMatches(&live, &m));
+    live.ablation.?.strength = 0.5;
+    try t.expect(!variantMatches(&live, &m));
+}
+
+test "dsv41 prefix: LoopKey early_exit_cos_bits isolates early-exit namespaces while default 0 stays unchanged" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const base_lk: LoopKey = .{ .digest = 0x123456789abcdef0, .depth = 3, .cd_omega_bits = 0, .cd_ref = 0, .early_exit_cos_bits = 0 };
+    const k_off = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, base_lk);
+    defer alloc.free(k_off);
+    try t.expect(std.mem.indexOf(u8, k_off, "-ee") == null);
+
+    var lk_98 = base_lk;
+    lk_98.early_exit_cos_bits = @bitCast(@as(f32, 0.98));
+    const k_98 = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_98);
+    defer alloc.free(k_98);
+    try t.expect(!std.mem.eql(u8, k_off, k_98));
+    try t.expect(std.mem.indexOf(u8, k_98, "-ee") != null);
+
+    var lk_99 = base_lk;
+    lk_99.early_exit_cos_bits = @bitCast(@as(f32, 0.99));
+    const k_99 = try layoutKeyWithLoop(alloc, true, true, true, true, null, 0, true, 0, 1, lk_99);
+    defer alloc.free(k_99);
+    try t.expect(!std.mem.eql(u8, k_98, k_99));
 }

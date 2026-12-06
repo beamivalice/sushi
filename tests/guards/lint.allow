@@ -68,6 +68,9 @@ detached-global-read src/downloads.zig:loadedModelAtLocked runs on a connection 
 detached-global-read src/downloads.zig:claimDest runs on a connection thread (handleStart), which the shutdown drain waits for
 detached-global-read src/downloads.zig:handleStart runs on a connection thread, which the shutdown drain waits for
 detached-global-read src/downloads.zig:render runs on a connection thread (GET /v1/downloads), which the shutdown drain waits for
+detached-global-read src/loop_download.zig:begin RegistryUse is the gate: loop adapter download threads read the registry only through it, and stopServing waits on registryBusy
+detached-global-read src/loop_download.zig:handleDownload runs on a connection thread (POST /v1/models/loop/download), which the shutdown drain waits for
+detached-global-read src/loop_download.zig:handleCheck runs on a connection thread (POST /v1/models/loop/check), which the shutdown drain waits for
 in-place-write src/ssm_cache.zig:ssmSliceUpdateRow rewrites one row of a batch's stacked state at a fixed shape: a row patch, never an appended buffer, so it has no page grid
 engine-lifecycle src/hy4flash/ubench.zig:runAttnCore a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would
 engine-lifecycle src/step5/ubench.zig:runAttnCore a microbench on synthetic tensors, no model load: it turns the engine on for its own process, as a Cooler load would
@@ -114,3 +117,5 @@ shared-arch-seam src/request_media.zig:step5 test-only Processors helper struct 
 shared-arch-seam src/trunk.zig:scanAffinePrefillProfile INT8 NAX affine prefill scan reads qwen4 mixer/mtp state
 shared-arch-seam src/kld.zig:loadModel offline KLD tool applies --ngram-bf16-dir to qwen4 checkpoints
 shared-arch-seam src/metrics.zig:renderPrometheus Prometheus gauge help string describes the qwen4 n-gram page-cache warm
+error-body-literal src/cache_transfer.zig:failure mlx-router consumes the cache protocol reason and message fields
+error-body-literal src/cache_rdma.zig:bad mlx-router consumes the RDMA protocol reason and message fields

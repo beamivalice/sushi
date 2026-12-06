@@ -1216,6 +1216,8 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
         try model_weights.ownInPlace(rc.q.w);
         try model_weights.ownInPlace(rc.q.s);
         try model_weights.ownInPlace(rc.q.b);
+        mlx.engine.close();
+        mlx.engine.trim();
     }
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);

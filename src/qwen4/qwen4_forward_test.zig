@@ -1214,7 +1214,9 @@ test "exl3 MoE on the engine past one row adds the shared expert's gated tail as
         const d1 = mlx.engine.stats().dispatches;
         const got = try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
         defer _ = mlx.mlx_array_free(got);
-        try t.expectEqual(parts + 1, mlx.engine.stats().dispatches - d1);
+        // The finish reduce folds the gated tail across decode/verify rows (`<= DECODE_ROWS_MAX`); wider prefill runs one tail kernel.
+        const want_dispatches = if (rows <= sushi_exl3.kernels.DECODE_ROWS_MAX) parts else parts + 1;
+        try t.expectEqual(want_dispatches, mlx.engine.stats().dispatches - d1);
         try qwen4ExpectMoeBitsEqual(want, got);
         h.xfm.s = gpu;
     }
@@ -1468,35 +1470,41 @@ test "causal verify attention rows are bit-identical to decode at Qwen3.8 geomet
     }
 }
 
-test "splitCausalSdpa: parity vs single causal sdpa at every verify width (q 6..9)" {
+test "splitCausalSdpa: parity vs single causal sdpa at GQA=6 (q 6..9) and GQA=8 (q 5..9)" {
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5D9A);
     const rnd = prng.random();
 
-    // Qwen3.6-27B verify geometry: gqa 6 (24/4 scaled to 6/2 hd 256), long-ish
-    // KV so the chunk-A window (kL - (qL-5)) differs measurably from full kL.
+    // Verify both GQA=6 (Qwen3.6-27B: 12/2, group=5, q 6..9) and GQA=8 (Qwen4-35B-A3B: 16/2, group=4, q 5..9)
+    // over a long-ish KV so prefix key slices differ measurably from full kL.
     const kL: c_int = 193;
-    var qL: c_int = 6;
-    while (qL <= 9) : (qL += 1) {
-        const q_shape = [_]c_int{ 1, 6, qL, 256 };
-        const kv_shape = [_]c_int{ 1, 2, kL, 256 };
-        const q = try attn256RandBf16(rnd, &q_shape, s);
-        defer _ = mlx.mlx_array_free(q);
-        const k = try attn256RandBf16(rnd, &kv_shape, s);
-        defer _ = mlx.mlx_array_free(k);
-        const v = try attn256RandBf16(rnd, &kv_shape, s);
-        defer _ = mlx.mlx_array_free(v);
-        const scale: f32 = 1.0 / 16.0;
+    const cases = [_]struct { hq: c_int, min_q: c_int }{
+        .{ .hq = 12, .min_q = 6 },
+        .{ .hq = 16, .min_q = 5 },
+    };
+    for (cases) |c| {
+        var qL: c_int = c.min_q;
+        while (qL <= 9) : (qL += 1) {
+            const q_shape = [_]c_int{ 1, c.hq, qL, 256 };
+            const kv_shape = [_]c_int{ 1, 2, kL, 256 };
+            const q = try attn256RandBf16(rnd, &q_shape, s);
+            defer _ = mlx.mlx_array_free(q);
+            const k = try attn256RandBf16(rnd, &kv_shape, s);
+            defer _ = mlx.mlx_array_free(k);
+            const v = try attn256RandBf16(rnd, &kv_shape, s);
+            defer _ = mlx.mlx_array_free(v);
+            const scale: f32 = 1.0 / 16.0;
 
-        const split = (try splitCausalSdpa(s, q, k, v, scale)) orelse return error.SplitDeclined;
-        defer _ = mlx.mlx_array_free(split);
-        const ref = try attn256Reference(q, k, v, scale, "causal", .{ .ctx = null }, s);
-        defer _ = mlx.mlx_array_free(ref);
+            const split = (try splitCausalSdpa(s, q, k, v, scale)) orelse return error.SplitDeclined;
+            defer _ = mlx.mlx_array_free(split);
+            const ref = try attn256Reference(q, k, v, scale, "causal", .{ .ctx = null }, s);
+            defer _ = mlx.mlx_array_free(ref);
 
-        // Tolerance, not byte-identity: the split changes which sdpa kernel
-        // runs and therefore the reduction order (the verify-lane rule).
-        const max_diff = try attn256FiniteMaxDiff(split, ref, s);
-        try std.testing.expect(max_diff < 0.005);
+            // Tolerance, not byte-identity: the split changes which sdpa kernel
+            // runs and therefore the reduction order (the verify-lane rule).
+            const max_diff = try attn256FiniteMaxDiff(split, ref, s);
+            try std.testing.expect(max_diff < 0.005);
+        }
     }
 }
 
@@ -1509,18 +1517,22 @@ test "splitCausalSdpa: declines outside its envelope" {
     const k = try attn256RandBf16(rnd, &kv_shape, s);
     defer _ = mlx.mlx_array_free(k);
 
-    // q_len 5 (vector path already serves it) and 10 (above the split window).
-    const q5_shape = [_]c_int{ 1, 6, 5, 256 };
-    const q5 = try attn256RandBf16(rnd, &q5_shape, s);
-    defer _ = mlx.mlx_array_free(q5);
-    try std.testing.expect((try splitCausalSdpa(s, q5, k, k, 1.0)) == null);
-    const q10_shape = [_]c_int{ 1, 6, 10, 256 };
+    // q_len within vector envelope (GQA=6 q=5 -> 30<=32; GQA=8 q=4 -> 32<=32) and 10 (above split window).
+    const q5_gqa6_shape = [_]c_int{ 1, 12, 5, 256 };
+    const q5_gqa6 = try attn256RandBf16(rnd, &q5_gqa6_shape, s);
+    defer _ = mlx.mlx_array_free(q5_gqa6);
+    try std.testing.expect((try splitCausalSdpa(s, q5_gqa6, k, k, 1.0)) == null);
+    const q4_gqa8_shape = [_]c_int{ 1, 16, 4, 256 };
+    const q4_gqa8 = try attn256RandBf16(rnd, &q4_gqa8_shape, s);
+    defer _ = mlx.mlx_array_free(q4_gqa8);
+    try std.testing.expect((try splitCausalSdpa(s, q4_gqa8, k, k, 1.0)) == null);
+    const q10_shape = [_]c_int{ 1, 16, 10, 256 };
     const q10 = try attn256RandBf16(rnd, &q10_shape, s);
     defer _ = mlx.mlx_array_free(q10);
     try std.testing.expect((try splitCausalSdpa(s, q10, k, k, 1.0)) == null);
 
     // Batch 2 -> null (their gate; the exactness argument is B==1 only).
-    const qb_shape = [_]c_int{ 2, 6, 7, 256 };
+    const qb_shape = [_]c_int{ 2, 16, 7, 256 };
     const qb = try attn256RandBf16(rnd, &qb_shape, s);
     defer _ = mlx.mlx_array_free(qb);
     const kb_shape = [_]c_int{ 2, 2, 64, 256 };
@@ -1529,7 +1541,7 @@ test "splitCausalSdpa: declines outside its envelope" {
     try std.testing.expect((try splitCausalSdpa(s, qb, kb, kb, 1.0)) == null);
 
     // head_dim 128 -> null (MLX's own full kernel already covers it).
-    const q128_shape = [_]c_int{ 1, 6, 7, 128 };
+    const q128_shape = [_]c_int{ 1, 16, 7, 128 };
     const q128 = try attn256RandBf16(rnd, &q128_shape, s);
     defer _ = mlx.mlx_array_free(q128);
     const k128_shape = [_]c_int{ 1, 2, 64, 128 };
@@ -1541,7 +1553,7 @@ test "splitCausalSdpa: declines outside its envelope" {
     const kshort_shape = [_]c_int{ 1, 2, 5, 256 };
     const kshort = try attn256RandBf16(rnd, &kshort_shape, s);
     defer _ = mlx.mlx_array_free(kshort);
-    const q7_shape = [_]c_int{ 1, 6, 7, 256 };
+    const q7_shape = [_]c_int{ 1, 16, 7, 256 };
     const q7 = try attn256RandBf16(rnd, &q7_shape, s);
     defer _ = mlx.mlx_array_free(q7);
     try std.testing.expect((try splitCausalSdpa(s, q7, kshort, kshort, 1.0)) == null);
@@ -1759,7 +1771,7 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
     }
 }
 
-test "qsa indexer Q norm+rope fused: bit-identical to composed chain and zero late pipelines on Cooler" {
+test "qsa indexer Q norm+rope fused: bit-identical to composed chain (HD=128 and HD=256) and zero late pipelines on Cooler" {
     try mlx.requireGpu();
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
@@ -1768,145 +1780,164 @@ test "qsa indexer Q norm+rope fused: bit-identical to composed chain and zero la
     const scope = mlx.engine.enter(s);
     defer scope.end();
 
+    const qsel = @import("qwen4_qsa_select.zig");
     var prng = std.Random.DefaultPrng.init(0x1D40_0128);
     const rnd = prng.random();
     const eps: f32 = 1e-6;
     const eps_arr = mlx.mlx_array_new_float(eps);
     defer _ = mlx.mlx_array_free(eps_arr);
     const nh: c_int = 4;
-    const hd: c_int = 128;
-    const qk_stride: c_int = (nh + 1) * hd; // [1, S, (nh+1)*128] packed Q+K layout
     const base = mlx.mlx_optional_float{ .value = 10_000_000.0, .has_value = true };
     const no_freqs = mlx.mlx_array{ .ctx = null };
     const perm = [_]c_int{ 0, 2, 1, 3 };
     const strides3 = [_]c_int{ 1, 1, 1 };
 
-    const qw = try attn256RandBf16(rnd, &[_]c_int{hd}, s);
-    defer _ = mlx.mlx_array_free(qw);
-
     const mlx_before = mlx.engine.mlxCalls();
-    for ([_]c_int{ 32, 64, 128 }) |rd| {
-        for ([_]c_int{ 1, 4, 16 }) |seq| {
-            const qk = try attn256RandBf16(rnd, &[_]c_int{ 1, seq, qk_stride }, s);
-            defer _ = mlx.mlx_array_free(qk);
-            const offset: c_int = 4093;
-            const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
-            defer _ = mlx.mlx_array_free(angles);
 
-            const got = (try @import("qwen4_qsa_select.zig").fusedIdxQNormRope128(s, qk, qw, angles, eps_arr, nh, seq, rd)) orelse return error.FusedIdxQDeclined;
-            defer _ = mlx.mlx_array_free(got);
+    for ([_]c_int{ 128, 256 }) |hd| {
+        const qk_stride: c_int = (nh + 1) * hd; // [1, S, (nh+1)*hd] packed Q+K layout
+        const qw = try attn256RandBf16(rnd, &[_]c_int{hd}, s);
+        defer _ = mlx.mlx_array_free(qw);
 
-            // Composed reference: slice -> reshape -> rmsNorm -> transpose -> rope.
-            var q_sl = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_sl);
-            try mlx.check(mlx.mlx_slice(&q_sl, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq, nh * hd }, 3, &strides3, 3, s));
-            var q4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q4);
-            try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ 1, seq, nh, hd }, 4, s));
-            var qn = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qn);
-            try mlx.check(mlx.mlx_fast_rms_norm(&qn, q4, qw, eps, s));
-            var qt = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qt);
-            try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
-            var ref = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ref);
-            try mlx.check(mlx.mlx_fast_rope(&ref, qt, rd, false, base, 1.0, offset, no_freqs, s));
+        const rds: []const c_int = if (hd == 128) &.{ 32, 64, 128 } else &.{ 32, 64, 128, 256 };
+        for (rds) |rd| {
+            for ([_]c_int{ 1, 4, 16 }) |seq| {
+                const qk = try attn256RandBf16(rnd, &[_]c_int{ 1, seq, qk_stride }, s);
+                defer _ = mlx.mlx_array_free(qk);
+                const offset: c_int = 4093;
+                const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
+                defer _ = mlx.mlx_array_free(angles);
 
-            try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, ref, s));
+                const got = (try qsel.fusedIdxQNormRope(s, qk, qw, angles, eps_arr, nh, seq, hd, rd)) orelse return error.FusedIdxQDeclined;
+                defer _ = mlx.mlx_array_free(got);
+
+                // Composed reference: slice -> reshape -> rmsNorm -> transpose -> rope.
+                var q_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q_sl);
+                try mlx.check(mlx.mlx_slice(&q_sl, qk, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, seq, nh * hd }, 3, &strides3, 3, s));
+                var q4 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q4);
+                try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ 1, seq, nh, hd }, 4, s));
+                var qn = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qn);
+                try mlx.check(mlx.mlx_fast_rms_norm(&qn, q4, qw, eps, s));
+                var qt = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qt);
+                try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
+                var ref = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ref);
+                try mlx.check(mlx.mlx_fast_rope(&ref, qt, rd, false, base, 1.0, offset, no_freqs, s));
+
+                try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, ref, s));
+            }
         }
-    }
 
-    // YaRN freqs + mscale parity (rotated slice scaled by mscale, pass-through tail untouched)
-    // and non-zero byte-offset sliced `qk` row (as `qsaMaskBatched` passes for slot i > 0).
-    {
-        const qsel = @import("qwen4_qsa_select.zig");
-        var freq_buf: [32]f32 = undefined;
-        for (&freq_buf, 0..) |*f, i| f.* = std.math.pow(f32, 500000.0, @as(f32, @floatFromInt(i)) / 32.0);
-        const freqs = mlx.mlx_array_new_data(&freq_buf, &[_]c_int{32}, 1, .float32);
-        defer _ = mlx.mlx_array_free(freqs);
-        const no_base = mlx.mlx_optional_float{ .value = 0, .has_value = false };
-
+        // YaRN freqs + mscale parity (rotated slice scaled by mscale, pass-through tail untouched)
+        // and non-zero byte-offset sliced `qk` row (as `qsaMaskBatched` passes for slot i > 0).
+        const yarn_rds: []const c_int = if (hd == 128) &.{64} else &.{ 64, 256 };
         const stacked = try attn256RandBf16(rnd, &[_]c_int{ 3, 4, qk_stride }, s);
         defer _ = mlx.mlx_array_free(stacked);
         var qk_sliced = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(qk_sliced);
         try mlx.check(mlx.mlx_slice(&qk_sliced, stacked, &[_]c_int{ 1, 0, 0 }, 3, &[_]c_int{ 2, 4, qk_stride }, 3, &strides3, 3, s));
+        const no_base = mlx.mlx_optional_float{ .value = 0, .has_value = false };
 
-        for ([_]f32{ 2.0, 1.34657359 }) |mscale| {
-            const angles = try ropeAngleRows(s, 64, no_base, freqs, 8197, 4, std.testing.allocator, mscale);
-            defer _ = mlx.mlx_array_free(angles);
-            const got = (try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, angles, eps_arr, nh, 4, 64)) orelse return error.FusedIdxQDeclined;
-            defer _ = mlx.mlx_array_free(got);
+        for (yarn_rds) |yrd| {
+            const half_yrd: usize = @intCast(@divExact(yrd, 2));
+            const freq_buf = try std.testing.allocator.alloc(f32, half_yrd);
+            defer std.testing.allocator.free(freq_buf);
+            for (freq_buf, 0..) |*f, i| f.* = std.math.pow(f32, 500000.0, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(half_yrd)));
+            const freqs = mlx.mlx_array_new_data(freq_buf.ptr, &[_]c_int{@intCast(half_yrd)}, 1, .float32);
+            defer _ = mlx.mlx_array_free(freqs);
 
-            var q_sl = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_sl);
-            try mlx.check(mlx.mlx_slice(&q_sl, qk_sliced, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, nh * hd }, 3, &strides3, 3, s));
-            var q4 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q4);
-            try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ 1, 4, nh, hd }, 4, s));
-            var qn = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qn);
-            try mlx.check(mlx.mlx_fast_rms_norm(&qn, q4, qw, eps, s));
-            var qt = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qt);
-            try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
-            var ref_unscaled = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ref_unscaled);
-            try mlx.check(mlx.mlx_fast_rope(&ref_unscaled, qt, 64, false, no_base, 1.0, 8197, freqs, s));
-            var ms_buf: [128]f32 = undefined;
-            for (&ms_buf, 0..) |*m, i| m.* = if (i < 64) mscale else 1.0;
-            const ms_f32 = mlx.mlx_array_new_data(&ms_buf, &[_]c_int{128}, 1, .float32);
-            defer _ = mlx.mlx_array_free(ms_f32);
-            var ref_f32 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ref_f32);
-            try mlx.check(mlx.mlx_astype(&ref_f32, ref_unscaled, .float32, s));
-            var ref_scaled_f32 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ref_scaled_f32);
-            try mlx.check(mlx.mlx_multiply(&ref_scaled_f32, ref_f32, ms_f32, s));
-            var ref = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ref);
-            try mlx.check(mlx.mlx_astype(&ref, ref_scaled_f32, .bfloat16, s));
+            for ([_]f32{ 2.0, 1.34657359 }) |mscale| {
+                const angles = try ropeAngleRows(s, yrd, no_base, freqs, 8197, 4, std.testing.allocator, mscale);
+                defer _ = mlx.mlx_array_free(angles);
+                const got = (try qsel.fusedIdxQNormRope(s, qk_sliced, qw, angles, eps_arr, nh, 4, hd, yrd)) orelse return error.FusedIdxQDeclined;
+                defer _ = mlx.mlx_array_free(got);
 
-            const diff = try attn256MaxDiff(got, ref, s);
-            if (mscale == 2.0) {
-                try std.testing.expectEqual(@as(f32, 0.0), diff);
-            } else {
-                try std.testing.expect(diff <= 2e-2);
+                var q_sl = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q_sl);
+                try mlx.check(mlx.mlx_slice(&q_sl, qk_sliced, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 4, nh * hd }, 3, &strides3, 3, s));
+                var q4 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(q4);
+                try mlx.check(mlx.mlx_reshape(&q4, q_sl, &[_]c_int{ 1, 4, nh, hd }, 4, s));
+                var qn = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qn);
+                try mlx.check(mlx.mlx_fast_rms_norm(&qn, q4, qw, eps, s));
+                var qt = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qt);
+                try mlx.check(mlx.mlx_transpose_axes(&qt, qn, &perm, 4, s));
+                var ref_unscaled = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ref_unscaled);
+                try mlx.check(mlx.mlx_fast_rope(&ref_unscaled, qt, yrd, false, no_base, 1.0, 8197, freqs, s));
+                const ms_buf = try std.testing.allocator.alloc(f32, @intCast(hd));
+                defer std.testing.allocator.free(ms_buf);
+                for (ms_buf, 0..) |*m, i| m.* = if (i < @as(usize, @intCast(yrd))) mscale else 1.0;
+                const ms_f32 = mlx.mlx_array_new_data(ms_buf.ptr, &[_]c_int{hd}, 1, .float32);
+                defer _ = mlx.mlx_array_free(ms_f32);
+                var ref_f32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ref_f32);
+                try mlx.check(mlx.mlx_astype(&ref_f32, ref_unscaled, .float32, s));
+                var ref_scaled_f32 = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ref_scaled_f32);
+                try mlx.check(mlx.mlx_multiply(&ref_scaled_f32, ref_f32, ms_f32, s));
+                var ref = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ref);
+                try mlx.check(mlx.mlx_astype(&ref, ref_scaled_f32, .bfloat16, s));
+
+                const diff = try attn256MaxDiff(got, ref, s);
+                if (mscale == 2.0) {
+                    try std.testing.expectEqual(@as(f32, 0.0), diff);
+                } else {
+                    try std.testing.expect(diff <= 2e-2);
+                }
             }
         }
 
-        // Bad dtype / ndim inputs decline cleanly instead of throwing MetalCompile.
+        // Bad dtype / ndim / geometry inputs decline cleanly instead of throwing MetalCompile.
         const ang_f32 = try ropeAngleRows(s, 64, base, no_freqs, 0, 4, std.testing.allocator, 1.0);
         defer _ = mlx.mlx_array_free(ang_f32);
         var ang_bf = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ang_bf);
         try mlx.check(mlx.mlx_astype(&ang_bf, ang_f32, .bfloat16, s));
-        try std.testing.expect((try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, ang_bf, eps_arr, nh, 4, 64)) == null);
+        try std.testing.expect((try qsel.fusedIdxQNormRope(s, qk_sliced, qw, ang_bf, eps_arr, nh, 4, hd, 64)) == null);
         var eps_bf = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(eps_bf);
         try mlx.check(mlx.mlx_astype(&eps_bf, eps_arr, .bfloat16, s));
-        try std.testing.expect((try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, ang_f32, eps_bf, nh, 4, 64)) == null);
+        try std.testing.expect((try qsel.fusedIdxQNormRope(s, qk_sliced, qw, ang_f32, eps_bf, nh, 4, hd, 64)) == null);
         const eps_1d = mlx.mlx_array_new_data(&[_]f32{eps}, &[_]c_int{1}, 1, .float32);
         defer _ = mlx.mlx_array_free(eps_1d);
-        try std.testing.expect((try qsel.fusedIdxQNormRope128(s, qk_sliced, qw, ang_f32, eps_1d, nh, 4, 64)) == null);
-        try std.testing.expect(!qsel.fusedIdxQNormRope128Applies(s, qk_sliced, qw, eps_arr, nh, 4, 48));
+        try std.testing.expect((try qsel.fusedIdxQNormRope(s, qk_sliced, qw, ang_f32, eps_1d, nh, 4, hd, 64)) == null);
+        try std.testing.expect(!qsel.fusedIdxQNormRopeApplies(s, qk_sliced, qw, eps_arr, nh, 4, hd, 48));
+        if (hd == 128) {
+            try std.testing.expect(!qsel.fusedIdxQNormRopeApplies(s, qk_sliced, qw, eps_arr, nh, 4, 128, 256));
+        }
+        try std.testing.expect(!qsel.fusedIdxQNormRopeApplies(s, qk_sliced, qw, eps_arr, nh, 4, 64, 64));
     }
     try std.testing.expectEqual(mlx_before, mlx.engine.mlxCalls());
 
-    // Seal after warming RD=64 and confirm a new width compiles 0 late pipelines.
-    const qk_late = try attn256RandBf16(rnd, &[_]c_int{ 1, 9, qk_stride }, s);
-    defer _ = mlx.mlx_array_free(qk_late);
+    // Seal after warming RD=64 for both HD=128 and HD=256 and confirm a new width compiles 0 late pipelines.
+    const qw128 = try attn256RandBf16(rnd, &[_]c_int{128}, s);
+    defer _ = mlx.mlx_array_free(qw128);
+    const qw256 = try attn256RandBf16(rnd, &[_]c_int{256}, s);
+    defer _ = mlx.mlx_array_free(qw256);
+    const qk_late_128 = try attn256RandBf16(rnd, &[_]c_int{ 1, 9, (nh + 1) * 128 }, s);
+    defer _ = mlx.mlx_array_free(qk_late_128);
+    const qk_late_256 = try attn256RandBf16(rnd, &[_]c_int{ 1, 9, (nh + 1) * 256 }, s);
+    defer _ = mlx.mlx_array_free(qk_late_256);
     const ang_late = try ropeAngleRows(s, 64, base, no_freqs, 1234, 9, std.testing.allocator, 1.35);
     defer _ = mlx.mlx_array_free(ang_late);
-    try mlx.check(mlx.mlx_array_eval(qk_late));
-    try mlx.check(mlx.mlx_array_eval(ang_late));
+    inline for (.{ qw128, qw256, qk_late_128, qk_late_256, ang_late }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
     mlx.engine.seal(true);
     defer mlx.engine.seal(false);
     const late_before = mlx.engine.latePipelines();
-    const got_late = (try @import("qwen4_qsa_select.zig").fusedIdxQNormRope128(s, qk_late, qw, ang_late, eps_arr, nh, 9, 64)) orelse return error.FusedIdxQDeclined;
-    defer _ = mlx.mlx_array_free(got_late);
-    try mlx.check(mlx.mlx_array_eval(got_late));
+    const got_late_128 = (try qsel.fusedIdxQNormRope(s, qk_late_128, qw128, ang_late, eps_arr, nh, 9, 128, 64)) orelse return error.FusedIdxQDeclined;
+    defer _ = mlx.mlx_array_free(got_late_128);
+    try mlx.check(mlx.mlx_array_eval(got_late_128));
+    const got_late_256 = (try qsel.fusedIdxQNormRope(s, qk_late_256, qw256, ang_late, eps_arr, nh, 9, 256, 64)) orelse return error.FusedIdxQDeclined;
+    defer _ = mlx.mlx_array_free(got_late_256);
+    try mlx.check(mlx.mlx_array_eval(got_late_256));
     try std.testing.expectEqual(late_before, mlx.engine.latePipelines());
 }
 

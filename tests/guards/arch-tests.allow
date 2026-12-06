@@ -183,11 +183,15 @@ fusedSdpaPrefill: causal parity at Qwen 24q/4kv geometry (gqa 6, ragged 64-row t
 fusedSdpaPrefill: qk 192 / v 128 causal parity vs fp32 truth (MiMo global geometry)
 glm5 replay: what the next prompt shares with a generated turn (GLM-5.3 tokenizer.json, real template)
 grok config.toml for GLM: chat completions at the server, advertised budgets, only accepted efforts
+issue #469: multi-slot Cooler (--max-concurrent > 1, pinned_context, --prefill-chunk-max) and Qwen4 MLX+MTP reserve slots before expert cache
+issue #469: packFromGeometry bills streamedRerankCoarseBill for Qwen4 MTP and reserves Cooler ledger floor across 12-25 GiB
 kld: --qwen-gdn 16 stores the GDN state in bf16, 32 is the default width
 kld: a capture and a compare run on the cut Qwen pack, each pass bound at the rows it writes (QWEN4_TEST_MODEL)
 kv6 is a first-class wire value: parsed, named and served by GLM's latent backend
 layout resolution is qwen4_exp only: the same index declares nothing for another arch
 list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended per model, Qwen 2.75bpw and Hy4-Flash 2.25bpw
+loop spec: verifyStagedDir validates deepseek_v41 entry_sha256 and core/coda adapter_sha256
+loop spec: verifyStagedDir validates qwen4 SHA-256 and geometry, rejects corrupt files, and installStagedDir atomically enables hasBakedAdapter
 mimo v2 fused qkv split keeps asymmetric value rows
 mimo_v2 EXL3 arms stay finite where the SwiGLU product passes the f16 ceiling
 mimo_v2 EXL3 beside an MXFP4 bank is a mixed pack and resolves to nothing

@@ -72,6 +72,41 @@ pub fn chatPageUrl(buf: []u8, host: []const u8, port: u16) []const u8 {
     return std.fmt.bufPrint(buf, "http://{s}:{d}/", .{ shown, port }) catch "http://127.0.0.1/";
 }
 
+fn hexNibble(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
+/// True when `raw`, after URL query decoding (`%XX` hex escapes and `+` as space),
+/// equals `expected`. Malformed `%` escapes compare literally as `'%'`.
+pub fn queryNameEql(raw: []const u8, expected: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (i < raw.len) {
+        if (j >= expected.len) return false;
+        const decoded: u8 = blk: {
+            if (raw[i] == '%' and i + 2 < raw.len) {
+                if (hexNibble(raw[i + 1])) |hi| {
+                    if (hexNibble(raw[i + 2])) |lo| {
+                        i += 3;
+                        break :blk (hi << 4) | lo;
+                    }
+                }
+            }
+            const c = raw[i];
+            i += 1;
+            break :blk if (c == '+') ' ' else c;
+        };
+        if (decoded != expected[j]) return false;
+        j += 1;
+    }
+    return j == expected.len;
+}
+
 /// `raw_path` with the value of every `api_key` / `key` query parameter replaced by `***`; a query too long for
 /// `buf` is dropped whole rather than risk logging a key.
 pub fn redactQueryKeys(buf: []u8, raw_path: []const u8) []const u8 {
@@ -84,7 +119,7 @@ pub fn redactQueryKeys(buf: []u8, raw_path: []const u8) []const u8 {
     var first = true;
     while (it.next()) |pair| {
         const eq = std.mem.indexOfScalar(u8, pair, '=');
-        const secret = eq != null and (std.mem.eql(u8, pair[0..eq.?], "api_key") or std.mem.eql(u8, pair[0..eq.?], "key"));
+        const secret = eq != null and (queryNameEql(pair[0..eq.?], "api_key") or queryNameEql(pair[0..eq.?], "key"));
         const kept = if (secret) pair[0 .. eq.? + 1] else pair;
         const tail = if (secret) "***" else "";
         const need = @intFromBool(!first) + kept.len + tail.len;
@@ -460,13 +495,21 @@ test "chat page URL: a wildcard bind is opened through loopback" {
 }
 
 test "the debug log redacts api_key and key query values and keeps the rest" {
-    var buf: [64]u8 = undefined;
+    var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("/metrics", redactQueryKeys(&buf, "/metrics"));
     try std.testing.expectEqualStrings("/metrics?api_key=***", redactQueryKeys(&buf, "/metrics?api_key=s3cret"));
+    try std.testing.expectEqualStrings("/metrics?api%5Fkey=***", redactQueryKeys(&buf, "/metrics?api%5Fkey=s3cret"));
+    try std.testing.expectEqualStrings("/metrics?%6bey=***", redactQueryKeys(&buf, "/metrics?%6bey=s3cret"));
+    try std.testing.expectEqualStrings("/m?a=1&%61%70%69%5f%6b%65%79=***&b=2", redactQueryKeys(&buf, "/m?a=1&%61%70%69%5f%6b%65%79=s3cret&b=2"));
     try std.testing.expectEqualStrings("/m?a=1&key=***&b=2", redactQueryKeys(&buf, "/m?a=1&key=abc&b=2"));
     try std.testing.expectEqualStrings("/m?api_key=***&key=***", redactQueryKeys(&buf, "/m?api_key=x&key=y"));
     try std.testing.expectEqualStrings("/m?apikey=1&flag", redactQueryKeys(&buf, "/m?apikey=1&flag"));
-    try std.testing.expectEqualStrings("/m?", redactQueryKeys(&buf, "/m?" ++ "a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&" ++ "key=zzzz"));
+    var small_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("/m?", redactQueryKeys(&small_buf, "/m?" ++ "a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&a=1&" ++ "key=zzzz"));
+    try std.testing.expect(queryNameEql("foo+bar", "foo bar"));
+    try std.testing.expect(!queryNameEql("api+key", "api_key"));
+    try std.testing.expect(!queryNameEql("api%5", "api_key"));
+    try std.testing.expect(!queryNameEql("api%ZZkey", "api_key"));
 }
 
 test "an error envelope is the same bytes in every frame and API" {

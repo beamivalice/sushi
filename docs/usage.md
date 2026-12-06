@@ -28,7 +28,7 @@ largest context per Mac: [README, Memory](../README.md#memory).
 ## `sushi pull` and `sushi list`
 
 `sushi pull <model>` downloads a pack into `~/.sushi/models/beamster/<repo>`, where `sushi serve` and `sushi run` find it
-by name. `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `mimo-v2.6-flash`, `glm-5.3-flash[:tag]`,
+by name. `<model>` is a short name (`qwen3.8-flash-next[:tag]`, `qwen4-35b-a3b[:tag]`, `glm-5.3-flash[:tag]`,
 `deepseek-v4.1-flash[:tag]`, `hy4-flash[:tag]`) or `beamster/<repo>`; packs from any other org are refused. A rerun downloads only what is missing
 or changed, so it finishes an interrupted pull; until then the folder holds `.pull-incomplete`. A private repo pulls after
 `hf auth login` or with `HF_TOKEN`. A peer that accepts and never answers cannot hold a pull: every request a pull
@@ -52,25 +52,27 @@ pull) counts when it has its `config.json`, every weights file its index names (
 of a file it needs. A pull or download fills the folder that already holds the repo, in either layout, even one that cannot load: the marker `.pull-incomplete` carries the repo being pulled, so a stopped update resumes where it began.
 
 `sushi list` shows each pack's size, whether it is downloaded and whether this Mac meets its tier, and marks the one it
-recommends. Supported models downloaded via `hf` into `$HF_HUB_CACHE` / `$HF_HOME/hub` / `$XDG_CACHE_HOME/huggingface/hub` / `~/.cache/huggingface/hub` are not scanned silently by default, and can be opted into read-only via `--hf-cache` (on `sushi serve`, `sushi list`, or `sushi run`), the **Hugging Face Hub cache** toggle in WebUI Settings / Models (`server.hf_cache` in `~/.sushi/model-settings.json`), or directly via `--model-dir <hf-hub-cache>` (`~/.sushi/models` takes precedence on a repeated repo id). A local folder that cannot load (a pull that did not finish, a sealed file since replaced) reads `partial`
+recommends. Local test-fixture folders (`tiny-models`, `test-fixtures`) are hidden by default; pass `--include-fixtures` to include them. Supported models downloaded via `hf` into `$HF_HUB_CACHE` / `$HF_HOME/hub` / `$XDG_CACHE_HOME/huggingface/hub` / `~/.cache/huggingface/hub` are not scanned silently by default, and can be opted into read-only via `--hf-cache` (on `sushi serve`, `sushi list`, or `sushi run`), the **Hugging Face Hub cache** toggle in WebUI Settings / Models (`server.hf_cache` in `~/.sushi/model-settings.json`), or directly via `--model-dir <hf-hub-cache>` (`~/.sushi/models` takes precedence on a repeated repo id). A local folder that cannot load (a pull that did not finish, a sealed file since replaced) reads `partial`
 or `changed` in the TYPE column, with the line that says what to do. A Mac's tier is its installed RAM in whole GB. Below a pack's tier it reads `may stream (--memory-budget-gb)`:
 it may still run streamed ([Choosing a pack and streaming](usage-streaming.md)), with no promise.
 
 | pack | runs in memory from | recommended from |
 |---|---:|---:|
-| Qwen3.8-Flash-Next-Sushi-2bpw | 48 GB | 32 GB (streamed) |
+| Qwen3.8-Flash-Next-Sushi-STQ-2bpw | 48 GB | 32 GB (streamed) |
 | Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw | 64 GB | 64 GB |
-| Qwen3.8-Flash-Next-Sushi-4bpw | 96 GB | 96 GB |
+| Qwen3.8-Flash-Next-Sushi-STQ-4bpw | 96 GB | 96 GB |
+| Qwen4-35B-A3B-Sushi-STQ-2.25bpw | 24 GB | 16 GB (streamed) |
+| Qwen4-35B-A3B-Sushi-STQ-3bpw | 24 GB | 24 GB |
+| Qwen4-35B-A3B-Sushi-STQ-4bpw | 32 GB | 32 GB |
 | GLM-5.3-Flash-Sushi-2bpw | 96 GB | 96 GB |
 | GLM-5.3-Flash-Sushi-2.4bpw | 128 GB | 128 GB |
-| MiMo-V2.6-Flash-Sushi-2.3bpw | 128 GB | 128 GB |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw | 96 GB (experts streamed) | 96 GB |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw | 64 GB (experts streamed; resident from 256 GB) | 256 GB |
 | Hy4-Flash-Sushi-STQ-2.25bpw | 64 GB | 48 GB (streamed) |
 | Hy4-Flash-Sushi-STQ-4bpw | 96 GB | 96 GB |
 
 Sizes are the whole download; a Qwen pack's n-gram table, DeepSeek's 189 GiB of Engram tables and Hy4-Flash's Engram tables stay on the SSD and are
-never loaded. Offline, `sushi list` shows only the models on disk. Step-5 (`step5_vl`) is experimental with no published STQ pack yet, so `sushi pull` and `sushi list` do not offer a Step-5 pack alias ([step5-arch](step5-arch.md)).
+never loaded. Offline, `sushi list` shows only the models on disk. Step-5 (`step5_vl`) is experimental with no published STQ pack yet, and MiMo-V2.6-Flash (`mimo_v2`) is unsupported (existing packs on disk still load, and explicit `sushi pull beamster/<repo>` still works), so `sushi pull`, `sushi list`, and WebUI Available do not offer aliases or recommendations for them ([step5-arch](step5-arch.md)).
 
 A pack carries a revision in `config.json` (`pack_revision.id`; a pack without it is revision 1.0). When Hugging Face
 publishes a higher revision of a pack you have downloaded, `sushi list` prints, under its row,
@@ -83,7 +85,7 @@ unless `--no-update-check` or the Settings page's pack check is off.
 ### Downloading from the web page
 
 The web page's **Models** tab (Cmd+3) does the same in the browser: its **Available** list (`/downloads`) shows every
-Sushi pack published on Hugging Face (the ones this build knows, and any newer public `-Sushi-` repo of `beamster`) with
+current Sushi pack published on Hugging Face (the ones this build knows, and any newer public `-Sushi-` repo of `beamster`, excluding retired legacy packs) with
 its size, marks the pack `sushi list` recommends for this Mac's memory, says "Needs N GB" for one above it (still
 downloadable, after a confirm), and shows which are downloaded, partly downloaded or have an update. Download saves into
 the models folder shown on the Models tab (`--model-dir` when given, else `server.models_dir`, else `~/.sushi/models`) under
@@ -107,13 +109,42 @@ three reset at reboot:
 sudo sysctl iogpu.wired_limit_mb=<N> vm.global_user_wire_limit=<N × 1048576> vm.user_wire_limit=<N × 1048576>
 ```
 
-The standard N is the Mac's RAM in MB less 4096 (45056 on a 48 GB Mac, 61440 on 64 GB, 94208 on 96 GB, 126976 on 128 GB); the launch headings below use conservative ceilings (leaving extra macOS headroom) or higher DeepSeek/Hy4 ceilings. A model's page in the dashboard shows the three limits as they are now and this command with that N, ready to copy. sushi reads the GPU limit when it starts, so restart it after running the command; the page says so while the two differ.
+The standard N is the Mac's RAM in MB less 4096 (12288 on a 16 GB Mac, 20480 on 24 GB, 28672 on 32 GB, 45056 on 48 GB, 61440 on 64 GB, 94208 on 96 GB, 126976 on 128 GB); the launch headings below use conservative ceilings (leaving extra macOS headroom) or higher DeepSeek/Hy4 ceilings. A model's page in the dashboard shows the three limits as they are now and this command with that N, ready to copy. sushi reads the GPU limit when it starts, so restart it after running the command; the page says so while the two differ.
 
-**48 GB Mac, Qwen Sushi-2bpw** (limit 43000)
+**16 GB Mac, Qwen4-35B-A3B Sushi-STQ-2.25bpw, streamed** (limit 12288: `sudo sysctl iogpu.wired_limit_mb=12288 vm.global_user_wire_limit=12884901888 vm.user_wire_limit=12884901888`)
+
+```bash
+sushi pull qwen4-35b-a3b:2.25bpw
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw \
+  --memory-budget-gb 10 --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 \
+  --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
+```
+
+Image input is off by default while streaming (already saving ~576 MiB for extra expert cache/context; pass `--vision` to enable it at ~576 MiB cost). Use `--memory-budget-gb 9` if running other apps, or add `--loop --loop-depth 2` for looped reasoning ([guide](usage-loop.md)). On a 24 GB Mac this pack fits fully resident (pass `--no-vision` there to free ~576 MiB, fitting up to 425k context in 20 GiB).
+
+**24 GB Mac, Qwen4-35B-A3B Sushi-STQ-3bpw** (limit 20000)
+
+```bash
+sushi pull qwen4-35b-a3b:3bpw
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw \
+  --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 32768 \
+  --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
+```
+
+**32 GB Mac, Qwen4-35B-A3B Sushi-STQ-4bpw** (limit 27000)
+
+```bash
+sushi pull qwen4-35b-a3b
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
+  --mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072 \
+  --max-tokens 32000 --prefix-cache-disk 20GB --temp 1
+```
+
+**48 GB Mac, Qwen Sushi-STQ-2bpw** (limit 43000)
 
 ```bash
 sushi pull qwen3.8-flash-next:2bpw
-sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-2bpw \
+sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2bpw \
   --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 131072 \
   --max-tokens 32000 --prefix-cache-disk 20GB --temp 1
 ```
@@ -129,14 +160,14 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bp
 # or 4-bit KV for 1.8 times the context: --kv-quant 4 --ctx-size 450000 --max-tokens 64000
 ```
 
-The 32 to 64 GB Qwen recipes pass `--qwen-gdn 16`: a bf16 recurrent state halves every cache checkpoint (about 54 MB
-each). 96 GB and up keep the f32 default. Context is set explicitly because auto-context reads free memory.
+The 16 and 24 GB Qwen4-35B-A3B and 32 to 64 GB Qwen3.8 recipes pass `--qwen-gdn 16`: a bf16 recurrent state halves every cache checkpoint (about 54 MB
+each). Larger tiers keep the f32 default. Context is set explicitly because auto-context reads free memory.
 
-**96 GB+ Mac, Qwen Sushi-4bpw** (limit 90000 on 96 GB, 120000 on 128 GB)
+**96 GB+ Mac, Qwen Sushi-STQ-4bpw** (limit 90000 on 96 GB, 120000 on 128 GB)
 
 ```bash
 sushi pull qwen3.8-flash-next:4bpw
-sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-4bpw \
+sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw \
   --mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 500000 --prefill-chunk-max 2048 \
   --max-tokens 64000 --prefix-cache-disk 20GB --temp 1
 ```
@@ -145,16 +176,6 @@ sushi serve --model ~/.sushi/models/beamster/Qwen3.8-Flash-Next-Sushi-4bpw \
 [DFlash2 assistant](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) (Apache-2.0, 1.2 GB); rounds verify
 between `--drafter-min-depth` (2) and `--drafter-max-depth` (8) rows, and greedy output equals MTP's byte for byte.
 Speed per pack and context: [qwen4-perf](qwen4-perf.md#dflash2).
-
-**128 GB Mac, MiMo-V2.6-Flash-Sushi-2.3bpw** (limit 120000). Unsupported: it still loads, but from 1.5.1 releases do
-not test, benchmark or tune it; 1.5.0 is the last release that supports it.
-
-```bash
-sushi pull mimo-v2.6-flash
-sushi serve --model ~/.sushi/models/beamster/MiMo-V2.6-Flash-Sushi-2.3bpw --ctx-size 1048576
-```
-
-MTP, 8-bit KV and thinking are on by default.
 
 **96 GB Mac, GLM-5.3-Flash-Sushi-2bpw** (limit 90000) and **128 GB Mac, GLM-5.3-Flash-Sushi-2.4bpw** (limit 120000)
 
@@ -225,7 +246,7 @@ sushi serve --model ~/.sushi/models/beamster/Hy4-Flash-Sushi-STQ-4bpw --ctx-size
 DeepSeek serves a 1,000,000-token context and a 256,000-token budget for a request that omits `max_tokens`, as its
 authors recommend; `--ctx-size` and `--max-tokens` still override them.
 
-- **Streaming budget defaults and `--memory-budget-gb` (canonical) vs `--ssd-budget-gb` (deprecated in 2.0):** with no flag or setting, the weights-only default is `80` GiB on 96 GB Macs, `96` GiB on 128 GB Macs (`108` with `iogpu.wired_limit_mb` at `120000` or more, the recommended `125000`), and fully resident where memory holds it on 48, 64, 192, 256 and 512 GB Macs. Pass **`--memory-budget-gb <n[.d]>`** (or `memory_budget_gb` in `model-settings.json`) to set a total RAM cap (weights + cache + scratch + serving); `--ssd-budget-gb` / `ssd_budget_gb` are deprecated weights-only legacy flags removed in Sushi `2.0`. A resident Sushi Cooler load joins up to `16` requests on NAX (`8` on non-NAX), and a streamed Cooler load on an exact-layout STQ pack joins up to `min(hw_max, slots / top_k)` rows whenever the cache holds at least `2 * top_k` slots per layer (`streamedRowsCap`, e.g. up to `16`/`8` at 182–260 slots); only legacy MLX, non-exact checkpoints, or tight caches (`slots < 2 * top_k`) stay single-request ([dsv41-arch](dsv41-arch.md)). Any other RAM size must pass a budget. The default steps down to the largest budget the Mac's limits hold beside a 1M request and an image encode, then to the largest free RAM at load, and the load log says which bound it; a flag outranks `model-settings.json`, which outranks the default. A weights-only budget covers everything resident (trunk, DSpark, vision tower, workspace) plus the expert cache; request state (3.7 GB billed at 1M) and an image encode (1.6 GB) sit beside it under the GPU limit.
+- **Streaming budget defaults and `--memory-budget-gb` (canonical) vs `--ssd-budget-gb` (deprecated in 2.0):** with no flag or setting, the weights-only default is `80` GiB on 96 GB Macs, `96` GiB on 128 GB Macs (`108` with `iogpu.wired_limit_mb` at `120000` or more, the recommended `125000`), and fully resident where memory holds it on 48, 64, 192, 256 and 512 GB Macs. Pass **`--memory-budget-gb <n[.d]>`** (or `memory_budget_gb` in `model-settings.json`) to set a total RAM cap (weights + cache + scratch + serving); `--ssd-budget-gb` / `ssd_budget_gb` are deprecated weights-only legacy flags removed in Sushi `2.0`. A resident Sushi Cooler load joins up to `16` requests on NAX (`8` on non-NAX), and a multi-request streamed Cooler load (`--max-concurrent > 1`) on an exact-layout STQ pack joins up to `streamedRowsCap` rows (budgeting `top_k + (3 * top_k * ((experts -| slots) -| top_k)) / experts` cached slots per row to preserve working-set reuse); single-request streamed loads (`--max-concurrent 1`), legacy MLX, non-exact checkpoints, and tight caches stay single-request ([dsv41-arch](dsv41-arch.md)). Any other RAM size must pass a budget. The default steps down to the largest budget the Mac's limits hold beside a 1M request and an image encode, then to the largest free RAM at load, and the load log says which bound it; a flag outranks `model-settings.json`, which outranks the default. A weights-only budget covers everything resident (trunk, DSpark, vision tower, workspace) plus the expert cache; request state (3.7 GB billed at 1M) and an image encode (1.6 GB) sit beside it under the GPU limit.
 
   | Legacy `--ssd-budget-gb` (`1.4.0`, weights-only) | expert slots a layer (of 384) | expert hits code / prose | decode 4k code / prose | decode 128k code / prose | prefill 8k window code / prose |
   |---|---:|---:|---:|---:|---:|
@@ -242,7 +263,7 @@ authors recommend; `--ctx-size` and `--max-tokens` still override them.
   (93 slots) from 64 GB at 59000. The floor is 17 GiB (16 with `--no-vision`). A shorter `--ctx-size` lowers the Mac a
   budget needs.
 - **Disk:** 332.1 GB, of which 189 GiB are Engram tables read a row at a time; the SSD prefix cache adds up to 20 GB.
-- **Context** runs to 1M tokens (890 B a token). Up to 16 NAX / 8 non-NAX requests join when resident (or `streamedRowsCap` when streamed on Cooler with `slots >= 2 * top_k`); legacy MLX stays one at a time; seen prompts restore from the SSD.
+- **Context** runs to 1M tokens (890 B a token). Up to 16 NAX / 8 non-NAX requests join when resident (or `streamedRowsCap` when streamed on Cooler with multi-row working-set headroom); legacy MLX stays one at a time; seen prompts restore from the SSD.
 - **DSpark** (the checkpoint's drafter) is on by default; `--no-mtp` turns it off. Greedy output is stable across round
   widths and identical between stream and non-stream.
 - **Thinking** is `high` by default; `reasoning_effort` `low`, `high` or `max`, or `off` / `enable_thinking: false`.
@@ -278,7 +299,7 @@ authors recommend; `--ctx-size` and `--max-tokens` still override them.
   configured per model or server-wide in `model-settings.json` and the WebUI (`prefix_cache_disk_gb`, `prefix_cache_mem_gb`),
   with precedence `--flag` > per-model key > `server` key > default; `sushi memory-bill` accepts both flags too.
 - Each model's settings take `max_concurrent` (max concurrent requests, default 1; empty takes the server Settings' Max concurrent requests, else
-  1; `--max-concurrent N` outranks both; a value is held to the model's own batch width: Qwen `8` resident, GLM `4` resident, MiMo `4`, DeepSeek `16` NAX / `8` non-NAX or streamed `min(hw_max, slots / top_k)` when `slots >= 2 * top_k`, Hy4-Flash `16` NAX / `8` non-NAX or streamed `min(hw_max, slots / top_k)` when `slots >= 2 * top_k`; when RAM retention is enabled via `--prefix-cache-mem`, its RAM prefix cache keeps that many conversations) and
+  1; `--max-concurrent N` outranks both; a value is held to the model's own batch width: Qwen `8` resident, GLM `4` resident, MiMo `4`, DeepSeek `16` NAX / `8` non-NAX or streamed `streamedRowsCap`, Hy4-Flash `16` NAX / `8` non-NAX or streamed `streamedRowsCap`; when RAM retention is enabled via `--prefix-cache-mem`, its RAM prefix cache keeps that many conversations) and
   `max_kv_tokens` (a shared token budget for that model's running requests and its kept conversations; empty is no
   cap). A request reserves its prompt plus its `max_tokens`; one that does not fit beside the others waits, one that
   can never fit alone is refused with the numbers.

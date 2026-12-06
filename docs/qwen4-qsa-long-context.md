@@ -21,9 +21,14 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
 - **A PACKED (kv8/kv6/kv4) cache never takes the dense-mask arm and never rebuilds whole per layer**
   (`qsaSparseAttnServes`): split-K serves up to `QSA_ATTN_PACKED_MAX_S` = 40 rows; past that
   `gatherQsa256Packed` gathers the packed rows in place while each cache row is staged at most
-  `QSA_PACKED_GATHER_MAX_REUSE` = 4 times (`qsaPackedGatherServes`), else a gather over ONE rebuild.
+  `QSA_PACKED_GATHER_MAX_REUSE` = 4 times (`qsaPackedGatherServes`), else a gather over ONE rebuild
+  (on non-NAX at `S=4096`, `kv = 4k..32k`, one dense rebuild + dense tiled gather empirically beats per-tile TG dequant
+  by 22–55 ms/chunk because each cached row is staged ~137× across tiles, while `sushi_attn_qsa256_tiled_packed` engages
+  automatically on low-reuse tails and past 64k).
   `kvDequantScratchBytes` bills the rebuild per forward width (`qsaDenseRebuildRows`).
-- Prefill = `gatherQsa256`; batched slots keep the dense mask up to the gather floor: (top-512 + 1) x 4 = 2052 keys
+- Prefill = `gatherQsa256`; on NAX it rides `sushi_qsa_nax_precise` / `sushi_qsa_nax_packed`, and off-NAX (`q_len >= 4`,
+  `gqa in 1..16`, `32 % ratio == 0`) it pairs `sushi_qsa_tile_union` with `sushi_attn_qsa256_tiled[_packed]` (`4q × gqa`,
+  `NSG = ceil(4*gqa/8)`). Batched slots keep the dense mask up to the gather floor: (top-512 + 1) x 4 = 2052 keys
   where the NAX gather serves (`qsaPrefillGatherMinKv`), 8192 elsewhere; decode and verify floors are unchanged.
 - **Verify gather kv floor is per KV SCHEME** (`qsaVerifyGatherMinKvFor`: dense 32768, quantized 16384).
 
@@ -64,7 +69,9 @@ separate M-RoPE guard.
 
 ## Indexer
 
-- The score sheet is ONE NAX kernel (`sushi_qsa_score`, bit-identical to the stock tf32 chain).
+- The score sheet is ONE fused kernel (`HD in {128, 256}`): `sushi_qsa_score` on NAX (bit-identical to the stock tf32
+  chain) and pure-SIMD `sushi_qsa_score_simd` off-NAX (`simdgroup_float8x8` FP32 MMA for `S >= 16` + warp arm for
+  `S = 1..15`, exact bitwise BF16→FP32 unpack, `qsaScoreBankBytesPerToken == 0` on both NAX and non-NAX Apple GPUs).
 - The prefill gather rides NAX cooperative tensors on its own predicate (`qsaNaxEligible`: G17 + macOS 26.3 + bf16 +
   hd 256 + gqa 12 + q_len ≥ 16; bar = per-element error vs float64 no worse than stock,
   `tests/qsa_nax_precision.py`, never bytes). The packed NAX variant joins the NAX probe.
@@ -74,9 +81,10 @@ separate M-RoPE guard.
   indexer / projection / QSA / tail laps once per forward (`[qwen4-attn]`).
 - One effective YaRN mscale on every indexer arm; the indexer ropes with the SAME M-RoPE table as attention.
 - The pooled block keys are ONE kernel (`sushi_qsa_pool_rope`, from mlx-serve #556): block mean, key norm and
-  partial RoPE, bit-identical to the MLX chain. It serves text turns, bf16, 128-wide keys and ratios up to 8; M-RoPE
+  partial RoPE, bit-identical to the MLX chain. It serves text turns, bf16, `128 | 256`-wide keys and ratios up to 8; M-RoPE
   turns and other shapes keep the chain. No env lever; A/B'd in one process on the forward meter
-  ([perf-baselines](qwen4-perf.md#qsa-pool-rope)).
+  ([perf-baselines](qwen4-perf.md#qsa-pool-rope)). The indexer Q path likewise fuses `slice + RMSNorm + transpose + partial RoPE + YaRN mscale`
+  in `sushi_qsa_idx_q_norm_rope` for both `HD = 128` (`qwen4_exp`) and `HD = 256` (`qwen4_moe`).
 
 ## Indexer history
 

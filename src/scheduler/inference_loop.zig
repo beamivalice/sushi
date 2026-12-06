@@ -97,6 +97,21 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
             }
         };
 
+        fn attachLoadedProfiles(handle: ?arch_handle.Handle, verify_tp: bool) !void {
+            const h = handle orelse return;
+            const profiles = @import("../adaptive_config.zig").active_profiles.load(.acquire);
+            @import("../arch/adaptive.zig").attachProfiles(arch_handle.trunk(h), profiles);
+            if (!verify_tp) return;
+            const tp = @import("../tp.zig");
+            if (!tp.configured() or tp.isLost()) return;
+            const fp: [32]u8 = if (profiles) |reg| reg.fingerprint() else @splat(0);
+            var leader_fp = fp;
+            try tp.bcastBytes(&leader_fp);
+            if (try tp.minU32(@intFromBool(std.mem.eql(u8, &leader_fp, &fp))) == 0) {
+                return error.SushiTpConfigMismatch;
+            }
+        }
+
         pub fn inferenceLoop(ctx: ThreadCtx) void {
             const sch = ctx.scheduler;
             const params = ctx.params;
@@ -121,10 +136,20 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 sleep_inhibit.setActive(true);
                 sch.beginModelLoad();
                 if (Deps.doLoadOnInferenceThread(sch, params)) |_| {
-                    sch.syncModelRuntime();
-                    log.info("Model ready (loaded on inference thread).\n", .{});
-                    Deps.signalStarted(sch);
-                    if (Deps.runTpFollowerIfNeeded(params.entry.handle)) return;
+                    if (attachLoadedProfiles(params.entry.handle, true)) |_| {
+                        sch.syncModelRuntime();
+                        log.info("Model ready (loaded on inference thread).\n", .{});
+                        Deps.signalStarted(sch);
+                        if (Deps.runTpFollowerIfNeeded(params.entry.handle)) return;
+                    } else |err| {
+                        sch.syncModelRuntime();
+                        Deps.recordLoadError(sch, @errorName(err));
+                        sch.registry.mutex.lockUncancelable(sch.io);
+                        sch.registry.markErrorLocked(params.entry, @errorName(err));
+                        sch.registry.mutex.unlock(sch.io);
+                        Deps.signalStarted(sch);
+                        return;
+                    }
                 } else |err| {
                     sch.syncModelRuntime();
                     Deps.recordLoadError(sch, @errorName(err));
@@ -182,6 +207,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                         const s: *Scheduler = @ptrCast(@alignCast(raw));
                         s.beginModelLoad();
                         const ok = Deps.runLoadRequest(s, req);
+                        if (ok) attachLoadedProfiles(req.entry.handle, false) catch {};
                         s.syncModelRuntime();
                         return ok;
                     }
@@ -316,6 +342,7 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 worked = loopUnit(sch, &loop);
             }
             endPrefilling(sch);
+            if (sch.adaptive_exit) |cb| cb.run(cb.ctx);
             Deps.flushLiveStates(sch, "shutdown");
             Deps.flushImatrixCaptures(sch);
         }
@@ -344,15 +371,26 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 sch.queue_mu.lockUncancelable(sch.io);
                 defer sch.queue_mu.unlock(sch.io);
                 var left = false;
-                for (sch.prefilling.items) |s| left = left or s.cancelled.load(.acquire);
-                break :blk .{ .any = sch.prefilling.items.len > 0, .left = left };
+                var n_pref: usize = 0;
+                for (sch.prefilling.items) |s| {
+                    if (s.cancelled.load(.acquire)) {
+                        left = true;
+                    } else {
+                        n_pref += 1;
+                    }
+                }
+                var n_dec: usize = 0;
+                for (sch.decoding.items) |s| {
+                    if (!s.cancelled.load(.acquire)) n_dec += 1;
+                }
+                break :blk .{ .any = sch.prefilling.items.len > 0, .left = left, .n_dec = n_dec, .n_pref = n_pref };
             };
             if (!waiting.any) {
                 loop.paid_for = null;
                 return decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, null);
             }
             // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
-            if (!waiting.left and loop.share.owed(Deps.prefillDecodeShare()) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) return true;
+            if (!waiting.left and loop.share.owed(Deps.prefillDecodeShareFor(waiting.n_dec, waiting.n_pref)) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) return true;
             const slot = pickPrefillSlot(sch) orelse {
                 loop.paid_for = null;
                 return false;
@@ -857,7 +895,21 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
                 const sp = slot.prefillDriver().?;
                 const at_last_chunk = if (sp.job) |*j| j.phase == .prefix_done else false;
                 if (sp.looked_up or at_last_chunk) continue;
-                while (prefillInterleaveEnabled() and share.owed(Deps.prefillDecodeShare()) and !slot.cancelled.load(.acquire)) {
+                while (prefillInterleaveEnabled() and !slot.cancelled.load(.acquire)) {
+                    const counts = blk: {
+                        sch.queue_mu.lockUncancelable(sch.io);
+                        defer sch.queue_mu.unlock(sch.io);
+                        var n_dec: usize = 0;
+                        for (sch.decoding.items) |s| {
+                            if (!s.cancelled.load(.acquire)) n_dec += 1;
+                        }
+                        var n_pref: usize = 0;
+                        for (sch.prefilling.items) |s| {
+                            if (!s.cancelled.load(.acquire)) n_pref += 1;
+                        }
+                        break :blk .{ .n_dec = n_dec, .n_pref = @max(n_pref, 1) };
+                    };
+                    if (!share.owed(Deps.prefillDecodeShareFor(counts.n_dec, counts.n_pref))) break;
                     if (!decodeTick(sch, &active, &share, &model_share, &last_decode_model, slot)) break;
                 }
             }

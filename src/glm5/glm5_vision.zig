@@ -17,17 +17,24 @@ fn alignPixels(value: u32, factor: u32) u32 {
     return ((value - 1) / factor + 1) * factor;
 }
 
+fn alignFrames(frames: u32, temporal: u32) u64 {
+    return @intFromFloat(@max(
+        @as(f64, @floatFromInt(temporal)),
+        common.roundHalfEven(@as(f64, @floatFromInt(frames)) / @as(f64, @floatFromInt(temporal))) * @as(f64, @floatFromInt(temporal)),
+    ));
+}
+
 /// HF's aligned canvas; budgets count merged spatiotemporal tokens.
 pub fn smartResize(frames: u32, height: u32, width: u32, temporal: u32, factor: u32, min_tokens: u32, max_tokens: u32) Resized {
     std.debug.assert(frames > 0 and height > 0 and width > 0 and temporal > 0 and factor > 0 and max_tokens > 0);
-    const aligned_frames: u64 = @intFromFloat(@max(@as(f64, @floatFromInt(temporal)), common.roundHalfEven(@as(f64, @floatFromInt(frames)) / @as(f64, @floatFromInt(temporal))) * @as(f64, @floatFromInt(temporal))));
+    const aligned_frames = alignFrames(frames, temporal);
     const pixels_per_token: u64 = @as(u64, temporal) * factor * factor;
     const min_pixels = @as(u64, min_tokens) * pixels_per_token;
     const max_pixels = @as(u64, max_tokens) * pixels_per_token;
     var h = alignPixels(height, factor);
     var w = alignPixels(width, factor);
     if (aligned_frames * h * w < min_pixels) {
-        const scale = @sqrt(@as(f64, @floatFromInt(min_pixels)) / (@as(f64, @floatFromInt(frames)) * @as(f64, @floatFromInt(height)) * @as(f64, @floatFromInt(width))));
+        const scale = @sqrt(@as(f64, @floatFromInt(min_pixels)) / (@as(f64, @floatFromInt(aligned_frames)) * @as(f64, @floatFromInt(height)) * @as(f64, @floatFromInt(width))));
         h = alignPixels(@intFromFloat(@max(1, @ceil(@as(f64, @floatFromInt(height)) * scale))), factor);
         w = alignPixels(@intFromFloat(@max(1, @ceil(@as(f64, @floatFromInt(width)) * scale))), factor);
     }
@@ -53,9 +60,10 @@ pub fn smartResize(frames: u32, height: u32, width: u32, temporal: u32, factor: 
 
 /// Aspect-preserving bicubic content resize, right/bottom black padding, CLIP normalization.
 pub fn resizeNormalizedChw(a: std.mem.Allocator, dst: []f32, rgb: []const u8, sh: u32, sw: u32, dh: u32, dw: u32, frames: u32, temporal: u32, factor: u32, min_tokens: u32) !void {
-    if (sh == 0 or sw == 0 or dh == 0 or dw == 0 or dst.len != @as(usize, dh) * dw * 3) return error.InvalidImageDimensions;
+    if (sh == 0 or sw == 0 or dh == 0 or dw == 0 or frames == 0 or temporal == 0 or factor == 0 or dst.len != @as(usize, dh) * dw * 3) return error.InvalidImageDimensions;
     var scale = @min(@as(f64, @floatFromInt(dh)) / @as(f64, @floatFromInt(sh)), @as(f64, @floatFromInt(dw)) / @as(f64, @floatFromInt(sw)));
-    if (@as(u64, frames) * sh * sw >= @as(u64, temporal) * factor * factor * min_tokens) scale = @min(1, scale);
+    const aligned_frames = alignFrames(frames, temporal);
+    if (aligned_frames * sh * sw >= @as(u64, temporal) * factor * factor * min_tokens) scale = @min(1, scale);
     const ch: u32 = @intFromFloat(@max(1, @min(@as(f64, @floatFromInt(dh)), @floor(@as(f64, @floatFromInt(sh)) * scale))));
     const cw: u32 = @intFromFloat(@max(1, @min(@as(f64, @floatFromInt(dw)), @floor(@as(f64, @floatFromInt(sw)) * scale))));
     const content = try a.alloc(f32, @as(usize, ch) * cw * 3);
@@ -411,4 +419,40 @@ test "GLM vision resize respects token floor canvas padding and large-image budg
     // Doubling a large grid doubles the bill; query chunks keep it linear in patches.
     const floor: u64 = 64 << 20;
     try std.testing.expectEqual(2 * (bill - floor), encodeScratchBytes(&cfg, 64000) - floor);
+}
+
+test "GLM vision smartResize and resizeNormalizedChw use aligned_frames for unaligned temporal floor" {
+    const frames: u32 = 1;
+    const temporal: u32 = 2;
+    const factor: u32 = 28;
+    const min_tokens: u32 = 16;
+    const max_tokens: u32 = 8000;
+
+    // 40x40 with 1 frame aligns to 2 frames: smartResize must divide min_pixels by aligned_frames (= 2),
+    // giving the exact same canvas as frames = 2 instead of overshooting by sqrt(2).
+    const got = smartResize(frames, 40, 40, temporal, factor, min_tokens, max_tokens);
+    const aligned_ref = smartResize(temporal, 40, 40, temporal, factor, min_tokens, max_tokens);
+    try std.testing.expectEqual(aligned_ref, got);
+    try std.testing.expectEqual(Resized{ .h = 112, .w = 112 }, got);
+
+    // 113x113 aligns to a 140x140 canvas; with aligned_frames = 2, 2*113*113 >= 2*28*28*16,
+    // so resizeNormalizedChw must keep scale <= 1 (leaving right/bottom padding black) just like frames = 2.
+    const a = std.testing.allocator;
+    const sh: u32 = 113;
+    const sw: u32 = 113;
+    const rs = smartResize(frames, sh, sw, temporal, factor, min_tokens, max_tokens);
+    try std.testing.expectEqual(Resized{ .h = 140, .w = 140 }, rs);
+    const rgb = try a.alloc(u8, @as(usize, sh) * sw * 3);
+    defer a.free(rgb);
+    @memset(rgb, 255);
+    const chw1 = try a.alloc(f32, @as(usize, rs.h) * rs.w * 3);
+    defer a.free(chw1);
+    const chw2 = try a.alloc(f32, @as(usize, rs.h) * rs.w * 3);
+    defer a.free(chw2);
+    try resizeNormalizedChw(a, chw1, rgb, sh, sw, rs.h, rs.w, frames, temporal, factor, min_tokens);
+    try resizeNormalizedChw(a, chw2, rgb, sh, sw, rs.h, rs.w, temporal, temporal, factor, min_tokens);
+    try std.testing.expectEqualSlices(f32, chw2, chw1);
+    // Bottom-right corner is padding (black -> -MEAN[c]/STD[c]), not upscaled white content.
+    const pad_idx: usize = (rs.h - 1) * rs.w + (rs.w - 1);
+    for (0..3) |c| try std.testing.expectApproxEqAbs(-MEAN[c] / STD[c], chw1[c * @as(usize, rs.h) * rs.w + pad_idx], 1e-6);
 }

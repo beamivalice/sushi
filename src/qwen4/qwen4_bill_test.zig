@@ -3242,6 +3242,15 @@ test "qwen4_bill: loop off/T=1 is byte-exact unchanged; T=2 and T=3 monotonicall
     try t.expectEqual(@as(u64, 8), counts3.attn);
     try t.expectEqual(@as(u64, 24), counts3.linear);
 
+    // Default Qwen4-35B-A3B (`qwen4_moe` 40L) core [12..28): 4 QSA + 12 GDN per extra pass.
+    var moe40_cfg = base_cfg;
+    moe40_cfg.model_type = "qwen4_moe";
+    moe40_cfg.num_hidden_layers = 40;
+    moe40_cfg.loop = .{ .active = true, .depth = 3, .trained_passes = 3 };
+    const moe_counts3 = qb.loopExtraLayerCounts(&moe40_cfg, null, null);
+    try t.expectEqual(@as(u64, 8), moe_counts3.attn);
+    try t.expectEqual(@as(u64, 24), moe_counts3.linear);
+
     // Retained checkpoints pack extra-pass QSA K/V (`cp_max * extra_trunk_kv` per token) and thoughtPoint bills extra GDN bytes.
     const tiers = TierGuard.pin(true, 0);
     defer tiers.restore();
@@ -3346,4 +3355,143 @@ test "R5B-04a: qwen4 ledgerTerms keeps copy_cap and persist_from when RAM and SS
     const terms = qb.ledgerTerms(&cfg, 8, 4096).?;
     try t.expectEqual(launch_state.disk_writer_permit_bytes, terms.copy_cap);
     try t.expectEqual(@as(u64, kv_disk_cache.MIN_PERSIST_TOKENS), terms.persist_from);
+}
+
+test "qwen4_bill: rerankCoarseBill covers BF16 and 4D STQ heads on both qwen4_exp and qwen4_moe" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const mtp_mod = @import("../mtp.zig");
+    const cooler_side = @import("../cooler_side.zig");
+    const pool_class = @import("../tensor/pool_class.zig");
+
+    // 1. Qwen4-35B-A3B (`qwen4_moe`) dense BF16 lm_head (248320 x 2048) -> 3-bit default (2-bit override).
+    var moe_bf16 = model_mod.ModelConfig{ .model_type = "qwen4_moe" };
+    moe_bf16.vocab_size = 248320;
+    moe_bf16.hidden_size = 2048;
+    moe_bf16.quant_bits = 0;
+    const bf16_split: model_weights.ResidentSplit = .{ .trunk = 60 << 30, .mtp = 1 << 30 };
+    const stq_split: model_weights.ResidentSplit = .{ .trunk = 20 << 30, .mtp = 512 << 20, .stq_head = true };
+
+    const moe_raw3 = mtp_mod.rerankCoarseBytes(248320, 2048, 3);
+    const moe_raw2 = mtp_mod.rerankCoarseBytes(248320, 2048, 2);
+    const moe_pool3 = pool_class.poolBytes(@as(u64, 248320) * 2048 * 3 / 8) +
+        2 * pool_class.poolBytes(@as(u64, 248320) * (2048 / 64) * 2);
+    const moe_pool2 = pool_class.poolBytes(@as(u64, 248320) * 2048 * 2 / 8) +
+        2 * pool_class.poolBytes(@as(u64, 248320) * (2048 / 64) * 2);
+
+    cooler_side.forTest(&moe_bf16, false);
+    try t.expectEqual(moe_raw3, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_raw3, bills_policy.rerankCoarseBill(stq_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_raw2, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 2));
+    try t.expectEqual(@as(u64, 0), bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, false, 3));
+
+    cooler_side.forTest(&moe_bf16, true);
+    try t.expectEqual(moe_pool3, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_pool3, bills_policy.rerankCoarseBill(stq_split, &moe_bf16, true, 3));
+    try t.expectEqual(moe_pool2, bills_policy.rerankCoarseBill(bf16_split, &moe_bf16, true, 2));
+
+    // 2. Qwen3.8-Flash-Next (`qwen4_exp`) 4D STQ lm_head (248320 x 2560) -> 3-bit default (2-bit override).
+    var exp_stq = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1 };
+    exp_stq.vocab_size = 248320;
+    exp_stq.hidden_size = 2560;
+    exp_stq.quant_bits = 8;
+    const exp_raw3 = mtp_mod.rerankCoarseBytes(248320, 2560, 3);
+    const exp_raw2 = mtp_mod.rerankCoarseBytes(248320, 2560, 2);
+    const exp_pool3 = pool_class.poolBytes(@as(u64, 248320) * 2560 * 3 / 8) +
+        2 * pool_class.poolBytes(@as(u64, 248320) * (2560 / 64) * 2);
+
+    cooler_side.forTest(&exp_stq, false);
+    try t.expectEqual(exp_raw3, bills_policy.rerankCoarseBill(stq_split, &exp_stq, true, 3));
+    try t.expectEqual(exp_raw2, bills_policy.rerankCoarseBill(stq_split, &exp_stq, true, 2));
+    try t.expectEqual(exp_raw3, bills_policy.rerankCoarseBill(bf16_split, &exp_stq, true, 3));
+
+    cooler_side.forTest(&exp_stq, true);
+    try t.expectEqual(exp_pool3, bills_policy.rerankCoarseBill(stq_split, &exp_stq, true, 3));
+}
+
+test "issue #483: qwen4_bill loopExtraLayerCounts, ledgerTerms, and thoughtPoint use stamped core bounds and bill extra QSA KV/history" {
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const cooler_side = @import("../cooler_side.zig");
+    const tiers = TierGuard.pin(true, 0);
+    defer tiers.restore();
+    const saved_stride = launch_state.ssm_checkpoint_stride;
+    const saved_max = launch_state.ssm_checkpoint_max;
+    defer {
+        launch_state.ssm_checkpoint_stride = saved_stride;
+        launch_state.ssm_checkpoint_max = saved_max;
+    }
+    launch_state.ssm_checkpoint_stride = 4096;
+    launch_state.ssm_checkpoint_max = 4;
+
+    // 8-layer Qwen4 tiny geometry (full attention at layers 3, 7; linear GDN at 0, 1, 2, 4, 5, 6).
+    var base_cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 8,
+        .full_attention_interval = 4,
+        .hidden_size = 256,
+        .hc_count = 4,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 64,
+        .linear_num_key_heads = 2,
+        .linear_num_value_heads = 4,
+        .linear_key_head_dim = 64,
+        .linear_value_head_dim = 64,
+        .linear_conv_kernel_dim = 4,
+        .indexer_budget = 256,
+        .indexer_head_dim = 32,
+        .indexer_compress_ratio = 4,
+        .max_position_embeddings = 4096,
+        .pinned_context = 4096,
+    };
+    cooler_side.forTest(&base_cfg, true);
+
+    // Default core [L/3, 2L/3) = [2, 4) has 1 GDN (layer 2) + 1 QSA (layer 3).
+    // Stamped adapter core [3, 6) has 2 GDN (layers 4, 5) + 1 QSA (layer 3).
+    var default_core = base_cfg;
+    default_core.loop = .{ .active = true, .depth = 2, .trained_passes = 2 };
+    const counts_default = qb.loopExtraLayerCounts(&default_core, null, null);
+    try t.expectEqual(@as(u64, 1), counts_default.linear);
+    try t.expectEqual(@as(u64, 1), counts_default.attn);
+
+    var stamped_core = base_cfg;
+    stamped_core.loop = .{ .active = true, .depth = 2, .trained_passes = 2, .core_start = 3, .core_end = 6 };
+    const counts_stamped = qb.loopExtraLayerCounts(&stamped_core, null, null);
+    try t.expectEqual(@as(u64, 2), counts_stamped.linear);
+    try t.expectEqual(@as(u64, 1), counts_stamped.attn);
+
+    // Pre-load planned_active (active == false) must produce identical counts & ledgerTerms.
+    var preload_core = stamped_core;
+    preload_core.loop.active = false;
+    preload_core.loop.planned_active = true;
+    try t.expectEqual(counts_stamped, qb.loopExtraLayerCounts(&preload_core, null, null));
+    const terms_default = qb.ledgerTerms(&default_core, 8, 512).?;
+    const terms_stamped = qb.ledgerTerms(&stamped_core, 8, 512).?;
+    const terms_preload = qb.ledgerTerms(&preload_core, 8, 512).?;
+    try t.expectEqual(terms_stamped.per_token, terms_preload.per_token);
+    try t.expectEqual(terms_stamped.fixed, terms_preload.fixed);
+    try t.expectEqual(terms_stamped.points, terms_preload.points);
+    // Extra GDN layer in core [3, 6) increases fixed state and checkpoint points over default [2, 4).
+    try t.expect(terms_stamped.fixed > terms_default.fixed);
+    try t.expect(terms_stamped.points > terms_default.points);
+
+    // thoughtPoint must cover base SSM + 2 extra GDN layers + packed extra-pass QSA K/V + QSA history/ring.
+    const warm_thought: bills_policy.WarmPrefix = .{ .thought = true };
+    const tp_off = qb.thoughtPoint(&base_cfg, warm_thought).?;
+    const tp_default = qb.thoughtPoint(&default_core, warm_thought).?;
+    const tp_stamped = qb.thoughtPoint(&stamped_core, warm_thought).?;
+    try t.expectEqual(base_cfg.ssmCheckpointBytes(), tp_off);
+    try t.expect(tp_stamped > tp_default);
+
+    const conv_dim: u64 = 64 * 2 * 2 + 64 * 4;
+    const gdn_layer_bytes: u64 = (4 - 1) * conv_dim * 2 + 4 * 64 * 64 * 4;
+    const base_attn = base_cfg.attnCacheLayerCount();
+    const extra_kv_64 = 64 * bills_policy.kvBytesPerTokenAtBits(base_cfg.kvBytesPerToken() / base_attn, bills_policy.defaultKvBits(&stamped_core));
+    const extra_qsa_ring = base_cfg.qsaRingBytes() / base_attn;
+    const extra_qsa_hist_64 = 64 * (base_cfg.qsaHistoryBytesPerToken() / base_attn);
+    const min_actual_cp_64 = base_cfg.ssmCheckpointBytes() + 2 * gdn_layer_bytes + extra_kv_64 + extra_qsa_ring + extra_qsa_hist_64;
+    try t.expect(tp_stamped >= min_actual_cp_64);
+    // Must exceed GDN-only billing because extra-pass QSA K/V & history are now included.
+    try t.expect(tp_stamped > base_cfg.ssmCheckpointBytes() + 2 * gdn_layer_bytes);
 }

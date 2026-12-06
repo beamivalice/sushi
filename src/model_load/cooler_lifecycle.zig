@@ -511,8 +511,9 @@ pub fn cedeDonorsToFit(
     const on_ledger = static_bill.onLedger(config, warmup_eager);
     var any_given = false;
     for (0..2) |_| {
+        const engine_free = gpu_mem.engineFree();
         const extra_others: u64 = if (on_ledger)
-            (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
+            (gpu_mem.cacheBytes() -| engine_free) +| @min(txn.engine_before.held.free, engine_free)
         else
             0;
         const raw = bills_machine.RawMemoryReadings.nowFor(is_ledger);
@@ -521,7 +522,13 @@ pub fn cedeDonorsToFit(
         if (shortfall == 0 or cedable == 0) break;
         if (!raw.feasibleWithCedable(min_want, cedable, for_streamed_fit)) break;
         const res = cedeDonorsForLoad(allocator, registry, exclude_id, txn, shortfall, protect_live);
-        if (res.flushed) txn.engine_before = static_bill.Before.now();
+        if (res.flushed) {
+            if (txn.own_load) {
+                mlx.engine.close();
+                mlx.engine.trim();
+            }
+            txn.engine_before = static_bill.Before.now();
+        }
         if (res.given == 0) break;
         any_given = true;
     }

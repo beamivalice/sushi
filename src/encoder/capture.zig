@@ -636,7 +636,7 @@ pub const Capture = struct {
         defer self.allocator.free(dir);
         imatrix.rows_request = 0;
         defer imatrix.rows_request = null;
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes });
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .disable_cooler = true });
         defer loaded.deinit();
         try self.forwardWindows(loaded, layer, null);
         const tap = loaded.xfm.imatrix orelse return error.CaptureTapNotArmed;
@@ -676,7 +676,7 @@ pub const Capture = struct {
             const t0 = stages_mod.nowNs();
             const dir = try self.stageFor(stage_a, layer, .placeholder);
             defer self.allocator.free(dir);
-            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes });
+            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .disable_cooler = true });
             defer loaded.deinit();
             const tap = loaded.xfm.imatrix orelse return error.CaptureTapNotArmed;
             grams.reset();
@@ -760,7 +760,7 @@ pub const Capture = struct {
             const t0 = stages_mod.nowNs();
             const dir = try self.stageFor(stage_a, layer, .placeholder);
             defer self.allocator.free(dir);
-            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes });
+            var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .disable_cooler = true });
             defer loaded.deinit();
             grams.reset();
             grams.forget();
@@ -784,7 +784,7 @@ pub const Capture = struct {
         const shard_name = try std.fmt.bufPrint(&name_buf, "layer-{d}.safetensors", .{layer});
         const dir = try self.stageFor(stage_b, layer, .{ .shard = shard_name });
         defer self.allocator.free(dir);
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir });
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .disable_cooler = true });
         defer loaded.deinit();
         if (layer > 0) {
             try self.loadBoundary(layer);
@@ -894,7 +894,7 @@ pub const Capture = struct {
         const info = self.info.?;
         var result: imatrix.CapturedRows = undefined;
         if (layer == info.ple_layer) {
-            const bf16 = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .ngram_bf16_dir = info.source_dir_abs });
+            const bf16 = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ssd_budget_bytes = self.ssd_budget_bytes, .ngram_bf16_dir = info.source_dir_abs, .disable_cooler = true });
             defer bf16.deinit();
             try self.forwardStoredBoundary(bf16, layer, bdir, null);
             result = try (bf16.xfm.imatrix orelse return error.CaptureTapNotArmed).takeRows();
@@ -965,7 +965,7 @@ pub const Capture = struct {
         const dir = try self.stageWith(stage_bf16, layer, .{ .source_bf16 = .{ .src = self.src, .perm = perm } }, &source_trunk);
         defer self.allocator.free(dir);
         // The PLE layer reads the source's BF16 n-gram shards, not the pack's table, which may be quantized.
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ngram_bf16_dir = if (layer == info.ple_layer) info.source_dir_abs else "" });
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .ngram_bf16_dir = if (layer == info.ple_layer) info.source_dir_abs else "", .disable_cooler = true });
         defer loaded.deinit();
         var name_buf: [48]u8 = undefined;
         var next = try self.scratch.createFile(self.io, try boundaryName(&name_buf, layer + 1, true), .{});
@@ -1018,7 +1018,7 @@ pub const Capture = struct {
         const shard_name = try std.fmt.bufPrint(&name_buf, "layer-{d}.safetensors", .{layer});
         const dir = try self.stageFor(stage_b, layer, .{ .shard = shard_name });
         defer self.allocator.free(dir);
-        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir });
+        var loaded = try kld.loadModel(self.io, self.allocator, .{ .model_dir = dir, .disable_cooler = true });
         defer loaded.deinit();
         if (layer > 0) {
             // Each window's input is copied into its array before the window runs, so the next boundary

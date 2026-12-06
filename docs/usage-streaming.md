@@ -8,10 +8,12 @@ at each context see [README, Memory](../README.md#memory).
 
 | Your Mac | Pick | Also possible |
 |---|---|---|
-| 32 GB | Qwen Sushi-2bpw, streamed | |
-| 48 GB | Qwen Sushi-2bpw | Hy4 Sushi-STQ-2.25bpw, streamed |
-| 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
-| 96 GB | Qwen Sushi-4bpw, GLM Sushi-2bpw, Hy4 Sushi-STQ-4bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
+| 16 GB | Qwen4-35B-A3B Sushi-STQ-2.25bpw, streamed | |
+| 24 GB | Qwen4-35B-A3B Sushi-STQ-3bpw | Qwen4-35B-A3B Sushi-STQ-2.25bpw (resident, 425k context in 20 GiB without vision) |
+| 32 GB | **Qwen4-35B-A3B Sushi-STQ-4bpw** | Qwen3.8 Sushi-STQ-2bpw, streamed |
+| 48 GB | Qwen Sushi-STQ-2bpw | Qwen4-35B-A3B Sushi-STQ-4bpw (1M context); Hy4 Sushi-STQ-2.25bpw, streamed |
+| 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-STQ-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
+| 96 GB | Qwen Sushi-STQ-4bpw, GLM Sushi-2bpw, Hy4 Sushi-STQ-4bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
 | 128 GB | any pack; Hy4 Sushi-STQ-4bpw, GLM Sushi-2.4bpw, and DeepSeek are the largest | |
 | 256 GB | **DeepSeek Sushi-STQ-2.7bpw**, every expert resident | DeepSeek Sushi-STQ-1.75bpw: smaller, lower quality |
 
@@ -20,27 +22,26 @@ accept that it runs slower.
 
 ## How the Qwen packs compare
 
-All three are the same model, Qwen3.8-Flash-Next, stored at different precision. Lower precision means smaller and
+All three are the same model, Qwen3.8-Flash-Next, stored at different STQ precision. Lower precision means smaller and
 faster, and further from the original.
 
-| | Sushi-2bpw | Sushi-STQ-2.75bpw | Sushi-4bpw |
+| | Sushi-STQ-2bpw | Sushi-STQ-2.75bpw | Sushi-STQ-4bpw |
 |---|---:|---:|---:|
-| GPU memory for the weights (GiB) | 35.2 | 44.9 | 63.9 |
-| Distance from the original model (KLD, lower is better) | 0.0673 | 0.0250 | 0.0135 |
-| Next token agrees with the original | 91.90% | 94.73% | 96.14% |
-| Tool calling (tool-eval-bench 3.0.0, hard mode) | 88 / 100 | 94 / 100 | 90 / 100 |
+| GPU memory for the weights (GiB) | 34.9 | 44.9 | 64.8 |
+| Distance from the original model (KLD, lower is better) | 0.0637 | 0.0250 | 0.0111 |
+| Next token agrees with the original | · | 94.73% | 96.35% |
+| Tool calling (tool-eval-bench 3.0.0, hard mode) | 94 / 100 | 94 / 100 | · |
 
 - KLD is measured the same way for all three (eight prompt categories, against the original BF16 weights), so this row
   compares them directly. Older model cards used different readings; this table supersedes them.
-- STQ ("Sushi Trellis Quant") stores weights with a codebook rather than plain rounding. That is why the 2.75-bit STQ
-  pack lands much closer to Sushi-4bpw than to Sushi-2bpw, though its bit count sits nearer 2.
-- Tool-eval scores move by a few points from run to run, so read 88-94 as "all good at tool calling", not as a ranking.
+- STQ ("Sushi Trellis Quant") stores weights with a codebook rather than plain rounding. All three published Qwen3.8
+  packs now use STQ (replacing the older EXL3-affine `2bpw` / `4bpw` packs).
 
 ## The two memory numbers
 
 A Mac with Apple silicon shares one pool of memory between the CPU and the GPU. Two numbers matter:
 
-1. **Installed memory**: what the Mac has (32, 48, 64 GB and so on).
+1. **Installed memory**: what the Mac has (16, 24, 32, 48, 64 GB and so on).
 2. **GPU limit**: how much of that macOS lets the GPU hold at once. A model runs on the GPU, so this is the number that
    decides what fits. macOS keeps it well below the installed memory by default.
 
@@ -58,6 +59,8 @@ A Mac with Apple silicon shares one pool of memory between the CPU and the GPU. 
 
    | Installed | GPU limit (MB) | user-wire limits (bytes) |
    |---|---:|---:|
+   | 16 GB | 12,288 | 12884901888 |
+   | 24 GB | 20,000 | 20971520000 |
    | 32 GB | 27,000 | 28311552000 |
    | 48 GB | 43,000 | 45088768000 |
    | 64 GB | 59,000 (higher risks a kernel panic when macOS runs out of memory) | 61865984000 |
@@ -85,7 +88,7 @@ it from the SSD. The answers are byte-for-byte the same as with the whole pack i
   `--ssd-budget-gb` flag is deprecated and will be removed in Sushi 2.0.)
 - **A fast internal SSD matters.** Every cache miss is an SSD read; an external drive is slower.
 - **On Qwen and GLM, image input is off while streaming** (it would take room from the expert cache). Add `--vision` to
-  keep it: on Qwen Sushi-4bpw it costs 0.6 GB of the budget. DeepSeek and Hy4-Flash keep it on.
+  keep it: on Qwen Sushi-STQ-4bpw it costs 0.6 GB of the budget. DeepSeek and Hy4-Flash keep it on.
 - Streaming only reads from the SSD; it does not write to it.
 
 When a budget does not fit, sushi refuses the load and names the largest `--memory-budget-gb` that loads with the GPU
@@ -95,6 +98,22 @@ Set the budget with `--memory-budget-gb N[.d]` on the command line, or per model
 model, and set "Memory budget (GiB)" in its Settings. It applies at the next load.
 
 ## Example setups
+
+### Streaming on a 16 GB Mac
+
+`Qwen4-35B-A3B-Sushi-STQ-2.25bpw` (11.85 GiB resident weights, 38.15 GiB SSD-only BF16 n-gram PLE shards at 0 GiB GPU RAM, KLD 0.1759) runs streamed on a 16 GB Mac:
+
+```bash
+sudo sysctl iogpu.wired_limit_mb=12288 vm.global_user_wire_limit=12884901888 vm.user_wire_limit=12884901888
+sushi pull qwen4-35b-a3b:2.25bpw
+sushi serve --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw \
+  --memory-budget-gb 10 --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 \
+  --ctx-size 32768 --max-tokens 16000 --prefix-cache-disk 20GB --temp 1
+```
+
+Image input is off by default while streaming (already saving ~576 MiB for extra expert cache/context; pass `--vision` to enable it at ~576 MiB cost). Use `--memory-budget-gb 9` if running other apps, or add `--loop --loop-depth 2` for looped reasoning ([guide](usage-loop.md)). On a 24 GB Mac this pack runs fully resident (pass `--no-vision` there to free ~576 MiB, fitting up to 425k context in 20 GiB).
+
+### Historical 1.5.1 measurements
 
 | Mac | Pack | Legacy `--ssd-budget-gb` (v1.5.1, weights-only) | GPU limit (MB) | Context | Generation speed at 4k tokens |
 |---|---|---:|---:|---|---|

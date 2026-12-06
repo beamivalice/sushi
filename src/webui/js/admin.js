@@ -92,9 +92,9 @@ function effortPostBody(fam, drafts, defaultWord) {
 function adminBytes(n) {
   n = Number(n) || 0;
   const g = n / 1024 ** 3;
-  if (g >= 0.9995) return `${g.toFixed(g >= 99.95 ? 0 : g >= 9.995 ? 1 : 2)} GiB`;
+  if (g >= 1023.5 / 1024) return `${g.toFixed(g >= 99.95 ? 0 : g >= 9.995 ? 1 : 2)} GiB`;
   const m = n / 1024 ** 2;
-  if (m >= 1) return `${m.toFixed(m >= 99.95 ? 0 : m >= 9.995 ? 1 : 2)} MiB`;
+  if (m >= 1023.5 / 1024) return `${m.toFixed(m >= 99.95 ? 0 : m >= 9.995 ? 1 : 2)} MiB`;
   return `${Math.round(n / 1024)} KiB`;
 }
 
@@ -145,13 +145,33 @@ function adminAgo(unixSec, nowMs) {
   if (s < 129600) return `${Math.round(s / 3600)} h ago`;
   return `${Math.round(s / 86400)} days ago`;
 }
+// Keys stored as 0..1 cosine fractions in model-settings.json / API, displayed and edited as 95.0–100.0% (step 0.1%) in the Web UI.
+const PCT_KEYS = { loop_exit_cos: true };
+function adminUiSpec(spec) {
+  if (!PCT_KEYS[spec.name]) return spec;
+  return { ...spec, min: Math.round(spec.min * 1000) / 10, max: Math.round(spec.max * 1000) / 10, max_decimals: 1 };
+}
 // A control's text as the JSON value the API takes. Empty means "use the default" (null removes the key).
 function adminControlValue(spec, text, badInput) {
   if (badInput) return { ok: false };
   text = String(text).trim();
   if (text === "") return { ok: true, value: null };
+  if (PCT_KEYS[spec.name]) {
+    const ui = adminUiSpec(spec);
+    if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
+    const pct = Number(text);
+    if (!Number.isFinite(pct) || pct < ui.min || pct > ui.max) return { ok: false };
+    return { ok: true, value: Math.round(pct * 10) / 1000 };
+  }
   if (spec.type === "bool") return text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false };
-  if (spec.type === "choice") return !spec.choices || spec.choices.includes(text) ? { ok: true, value: text } : { ok: false };
+  if (spec.type === "choice") {
+    if (!spec.choices || spec.choices.includes(text)) return { ok: true, value: text };
+    if (spec.min != null && spec.max != null && /^[+-]?(\d+\.?\d*|\.\d+)$/.test(text)) {
+      const x = Number(text);
+      if (Number.isFinite(x) && x >= spec.min && x <= spec.max) return { ok: true, value: x };
+    }
+    return { ok: false };
+  }
   // Plain digits only: Number() also takes 1e3, 0x10 and Infinity.
   if (spec.max_decimals === 1) {
     if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
@@ -163,12 +183,20 @@ function adminControlValue(spec, text, badInput) {
 // What is wrong with a typed value, or null.
 function adminProblem(spec, text) {
   if (adminControlValue(spec, text).ok) return null;
-  if (spec.max_decimals === 1) return `Enter a number from ${spec.min} to ${spec.max} (at most 1 decimal digit)`;
-  const noun = spec.type === "int" ? "a whole number" : "a number";
-  return spec.max >= 4294967295 ? `Enter ${noun} of ${spec.min} or more` : `Enter ${noun} from ${spec.min} to ${spec.max}`;
+  const ui = adminUiSpec(spec);
+  if (ui.max_decimals === 1) return `Enter a number from ${ui.min} to ${ui.max} (at most 1 decimal digit)`;
+  const noun = ui.type === "int" ? "a whole number" : "a number";
+  return ui.max >= 4294967295 ? `Enter ${noun} of ${ui.min} or more` : `Enter ${noun} from ${ui.min} to ${ui.max}`;
 }
-// A file value as its control shows it.
-function adminFileText(value) { return value == null ? "" : String(value); }
+// A file value as its control shows it. When `key` is a percentage-scaled key, converts stored fraction (0.95..1) to display % (95..100).
+function adminFileText(value, key) {
+  if (value == null || (typeof value === "string" && value.trim() === "")) return "";
+  if (key && PCT_KEYS[key]) {
+    const n = Number(value);
+    return Number.isFinite(n) ? String(Math.round(n * 1000) / 10) : String(value);
+  }
+  return String(value);
+}
 // The keys whose control differs from the file: { set: {key: value|null}, bad: key|null }. `badInput` names the number
 // boxes holding half a number, which read as empty but are not "remove the key".
 function adminChanges(specs, settings, texts, badInput = {}) {
@@ -298,10 +326,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
-    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash). Faster, but routing is not exact and quality may drop. 0 is off (exact, default); max is 2.", "--expert-cache-bias",
-      "Only useful when generation is slow because routed experts stream from SSD. Higher values bias harder toward cached experts (faster, less exact); enabling starts at 0.2. Leave off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash, Step-5). Faster, but routing is not exact and quality may drop. Off is exact (default).", "--expert-cache-bias",
+      "Only useful when generation is slow because routed experts stream from SSD. Higher levels bias harder toward cached experts (faster, less exact), calibrated per model. Leave Off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
-      "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise.", "YaRN rope scaling"],
+      "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise, or pick Off (native) to turn off a pack's built-in YaRN.", "YaRN rope scaling"],
     prefill_chunk_max: ["Widest prompt step (rows)", "The most tokens the model reads at once while it reads a prompt. A wider step reads a long prompt faster and takes more memory.", "--prefill-chunk-max",
       "Lower it if a long prompt runs out of memory. It takes effect the next time the model loads.", "prefill chunk max (prefill_chunk_max)"],
     prefill_chunk_min: ["Narrowest prompt step (rows)", "The fewest tokens the model reads at once while it reads a prompt, for a step that does not fit wider. Equal to the widest, it pins every step.", "--prefill-chunk-min",
@@ -322,11 +350,13 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Amplifies the residual delta between the final pass and the reference pass at the final pass's RMS. 0 is off (default). Takes effect the next time the model loads.", "LoopCD-Hidden omega"],
     loop_cd_ref: ["Reference pass", "Earlier pass that LoopCD compares the final pass against: Previous pass (prev, default) or First pass (first).", "--loopcd-ref",
       "Only applies when LoopCD ω > 0 and pass depth is at least 2. Takes effect the next time the model loads.", "LoopCD-Hidden reference pass"],
+    loop_exit_cos: ["Adaptive early exit (%)", "Skips pass 3 on easy tokens once pass 2 already agrees with pass 1 (95.0–100.0%, step 0.1%). Leave empty or 100% for off; recommended starting value: 98.0%.", "--loop-exit-cos",
+      "Stops looping early on tokens that have already settled after pass 2, while still giving harder tokens the full 3 passes. 100% (default) turns early exit off so every token runs all passes. Try 98.0% as the recommended balanced starting point (99.9% is strictest; 95.0% is fastest). Only active at pass depth 3 or higher, and takes effect the next time the model loads.", "token-level adaptive early exit"],
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
-  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref"];
-  const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
+  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
+  const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
   const defaultLabel = (m, spec) => {
@@ -338,6 +368,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
     if (spec.name === "loop_cd_omega") return "Default (0)";
     if (spec.name === "loop_cd_ref") return "Default (Previous pass)";
+    if (spec.name === "loop_exit_cos") return "Default (100% · Off)";
     if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
     if (spec.name === "prefix_cache_disk_gb") {
       const v = m.defaults?.prefix_cache_disk_gb;
@@ -377,6 +408,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const ropeHint = (r, factor) => {
     const n = (x) => Number(x).toLocaleString("en-US");
     if (!r) return "";
+    if (factor === 1) return `RoPE: native (no extension) · up to ${n(r.native)} tokens`;
     if (factor) return `RoPE: yarn, factor ${factor}, original ${n(r.native)} · up to ${n(r.native * factor)} tokens`;
     return r.method === "yarn" ? `Model default: yarn, factor ${r.factor}, original ${n(r.native)} · up to ${n(r.window)} tokens` : `Model default: no extension · up to ${n(r.window)} tokens`;
   };
@@ -388,7 +420,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
   const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
   const flagShown = (spec, flag) => {
-    if (spec.type !== "choice") return String(flag);
+    if (spec.type !== "choice") return PCT_KEYS[spec.name] ? adminFileText(flag, spec.name) : String(flag);
     const text = adminFileText(flag), hit = spec.choices.includes(text) ? text : spec.choices.find((c) => text.split(/[\s=-]+/).includes(c));
     return hit ? choiceLabel(spec.name, hit) : "Set at launch";
   };
@@ -398,11 +430,36 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
-  const loopMeta = (m) => (m ? (m.state === "ready" ? A.props.get(m.id)?.settings?.loop : null) ?? m.loop ?? m.meta?.loop ?? null : null);
-  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
+  // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
+  const LOOP_LIVE_KEYS = [
+    "download_repo", "download_bytes", "download_blocked_reason",
+    "download_state", "download_bytes_done", "download_error",
+    "installed_version", "installed_sha", "installed_commit",
+    "latest_version", "latest_sha", "latest_commit",
+    "update_available", "update_checked_at", "update_check_error",
+  ];
+  const loopMeta = (m) => {
+    if (!m) return null;
+    const p = m.state === "ready" ? A.props.get(m.id)?.settings?.loop : null;
+    const s = m.loop ?? null;
+    const r = m.meta?.loop ?? null;
+    if (!p && !s && !r) return null;
+    const out = { ...(r ?? {}), ...(s ?? {}), ...(p ?? {}) };
+    if (s) {
+      for (const k of LOOP_LIVE_KEYS) {
+        if (k in s) out[k] = s[k];
+        else delete out[k];
+      }
+    }
+    out.baked_available = !!(r?.baked_available || s?.baked_available || p?.baked_available);
+    return out;
+  };
+  const loopVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported); };
+  const loopControlsVisible = (m) => { const l = loopMeta(m); return !!(l && l.supported && (l.baked_available || l.active)); };
+  const loopDlActive = (l) => !!l && (l.download_state === "downloading" || l.download_state === "verifying");
   function pruneModelProps(rows) {
     const readyIds = new Set(rows.filter((x) => x.state === "ready").map((x) => x.id));
     for (const id of [...A.props.keys()]) if (!readyIds.has(id)) { A.props.delete(id); A.propsSig.delete(id); }
@@ -484,10 +541,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const wantCache = needCache();
     clearTimeout(A.retry);
     // Each store applies its own answer: one failing read never costs the other its good one.
-    const [, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
+    const [settingsRead, cache] = await Promise.all([A.stores.settings.read(() => apiText("/v1/settings")), wantCache ? A.stores.cache.read(() => apiText("/v1/prefix-cache")) : null, A.view === "models" ? refreshPreviews() : null, A.view === "models" && A.sel ? refreshModelProps(A.sel) : null]);
+    const settingsSeq = settingsRead && !settingsRead.stale && !settingsRead.error && !A.stores.settings.error && A.settings ? settingsRead.mine : 0;
     if (wantCache && cache && !cache.stale && !cache.error && A.cache) sampleWrites(A.cache, Date.now());
     if (A.error) { clearTimeout(A.retry); A.retry = setTimeout(refresh, 4000); }
-    renderAll();
+    renderAll({ settingsSeq });
     // The selected model turned out loaded only now (the page opened on its link): its cache or props has not been asked for.
     if (!wantCache && needCache() && !A.cache && !A.error) refresh();
     else if (A.view === "models" && selLoaded() && A.sel && !A.props.has(A.sel)) refreshModelProps(A.sel);
@@ -501,8 +559,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // limits[key]: { choices, max, unset: [keys], disabled, why }, present only for a constrained key.
   const specsOf = (m) => (A.settings?.model_keys ?? []).filter((spec) => {
-    if (LOOP_KEYS.includes(spec.name)) return loopVisible(m);
     const s = m.settings[spec.name];
+    if (spec.name === "loop_exit_cos") {
+      return loopControlsVisible(m) && (!!loopMeta(m)?.exit_supported || (m.keys ?? []).includes("loop_exit_cos") || s?.file != null || s?.flag != null);
+    }
+    if (LOOP_KEYS.includes(spec.name)) return loopControlsVisible(m);
     return s?.file != null || s?.flag != null || (m.keys ?? []).includes(spec.name) || (modeNow() === "advanced" && !!m.limits?.[spec.name]?.disabled);
   }).map((spec) => { const max = m.limits?.[spec.name]?.max, min = Math.max(spec.min, CONTEXT_FLOOR[spec.name] ?? 0); return max < spec.max || min > spec.min ? { ...spec, min, max: Math.min(max ?? Infinity, spec.max) } : spec; });
   // A window smaller than this cannot hold a chat template and a question.
@@ -680,10 +741,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", btn, on ? "Turning off…" : "Scanning…");
   });
 
-  function renderModels() {
+  function renderModels({ settingsSeq = 0 } = {}) {
     if (!A.settings && !modelStore.list.length) return;
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
     pruneModelProps(rows);
+    syncLoopWatch(rows, settingsSeq);
     if (sel !== A.sel) { A.sel = sel; A.form = null; }
     const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
@@ -745,14 +807,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
   // Keys whose bool control is a checkbox, ticked by default, rather than the Default/On/Off segments.
   const CHECKBOX_KEYS = ["ds41_cooler", "qwen_cooler"];
-  // Keys whose number control is an enable toggle over a slider, with the value enabling starts at (the engine default stays off).
-  const SLIDER_KEYS = { expert_cache_bias: { start: 0.2 } };
+  // Keys whose choice control is a horizontal segmented button bar rather than a dropdown.
+  const SEGMENTED_KEYS = ["expert_cache_bias"];
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
-  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning (experimental)", loop_depth: "Looped reasoning (experimental)", loop_cd_omega: "Looped reasoning (experimental)", loop_cd_ref: "Looped reasoning (experimental)" };
+  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning (experimental)", loop_depth: "Looped reasoning (experimental)", loop_cd_omega: "Looped reasoning (experimental)", loop_cd_ref: "Looped reasoning (experimental)", loop_exit_cos: "Looped reasoning (experimental)" };
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
-  const STEP_KEYS = { loop_cd_omega: "0.05" };
+  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
   // value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {
@@ -775,29 +837,29 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         def: (t) => setText(btns[0], t),
         lock: (on, flag) => { btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? (isOff(flag) ? "false" : "true") : cur); } };
     }
-    if (SLIDER_KEYS[key]) {
-      // An enable toggle over a slider. Off is exact and the default; enabling starts the slider at `start`, and turning it off saves 0.
-      const { start } = SLIDER_KEYS[key];
-      let cur = "";
-      const enabled = () => cur !== "" && Number(cur) > 0;
-      const toggle = h("input", { type: "checkbox", id: `set-${key}`, "aria-label": label, onchange: () => { cur = toggle.checked ? String(start) : "0"; paint(); onChange(); } });
-      const range = h("input", { type: "range", min: "0.05", max: String(spec.max), step: "0.05", "aria-label": `${label}: how far`, oninput: () => { cur = range.value; paint(); onChange(); } });
-      const read = h("span", { class: "slide-read" });
-      const paint = () => { toggle.checked = enabled(); range.value = enabled() ? cur : String(start); range.hidden = !enabled(); setText(read, enabled() ? cur : "Off"); };
+    if (spec.type === "choice" && SEGMENTED_KEYS.includes(key)) {
+      const names = spec.choices.map((c) => [c, choiceLabel(key, c)]);
+      let cur = "", saved = "";
+      const active = (v) => (v === "" || v === "0" ? "off" : v);
+      const paint = (v = cur) => {
+        const shown = active(v);
+        btns.forEach((b, i) => b.setAttribute("aria-pressed", String(names[i][0] === shown)));
+      };
+      const btns = names.map(([v, t]) => h("button", { type: "button", text: t, onclick: () => { cur = v === "off" && saved === "" ? "" : v; paint(); onChange(); } }));
       paint();
-      return { node: h("div", { class: "slide" }, toggle, range, read), get: () => cur, set: (v) => { cur = v; paint(); }, focused: () => document.activeElement === toggle || document.activeElement === range,
+      const grp = h("div", { class: "seg", role: "group", "aria-label": label }, ...btns);
+      return { node: grp, get: () => cur, set: (v) => { cur = v; paint(); }, saved: (v) => { saved = v; }, focused: () => false,
         def: () => {},
-        bounds: (sp) => { range.max = String(sp.max); },
-        lock: (on, flag) => { toggle.disabled = on; range.disabled = on; if (on && flag !== undefined) { toggle.checked = Number(flag) > 0; range.hidden = !(Number(flag) > 0); range.value = flag; setText(read, Number(flag) > 0 ? flagShown(spec, flag) : "Off"); } else paint(); } };
+        lock: (on, flag) => { grp.classList.toggle("locked", on); btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? flag : cur); } };
     }
-    const choice = spec.type === "choice", step = STEP_KEYS[key];
+    const choice = spec.type === "choice", step = STEP_KEYS[key], uiSpec = adminUiSpec(spec);
     const node = choice ? h("select", { "aria-label": label, onchange: () => onChange() }, h("option", { value: "", text: "Default" }), ...spec.choices.map((c) => h("option", { value: c, text: choiceLabel(key, c) })))
-      : step ? h("input", { type: "number", min: String(spec.min), max: String(spec.max), step, inputmode: "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() })
+      : step ? h("input", { type: "number", min: String(uiSpec.min), max: String(uiSpec.max), step, inputmode: "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() })
       : h("input", { type: "text", inputmode: spec.type === "int" ? "numeric" : "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() });
     const extra = h("option", { value: "\0" });
     return { node, get: () => node.value, badInput: () => !!node.validity?.badInput, focused: () => document.activeElement === node,
       def: (t) => { if (choice) setText(node.options[0], t); else if (node.placeholder !== t) node.placeholder = t; },
-      bounds: (sp) => { if (step) { node.min = String(sp.min); node.max = String(sp.max); } },
+      bounds: (sp) => { if (step) { const u = adminUiSpec(sp); node.min = String(u.min); node.max = String(u.max); } },
       set: (v) => { if (choice && v && ![...node.options].some((o) => o.value === v)) node.append(h("option", { value: v, text: `${v} (not valid)`, disabled: true })); node.value = v; },
       lock: (on, flag) => {
         node.disabled = on;
@@ -815,7 +877,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!(key in P.texts)) return;
     const text = P.texts[key], badIn = !!P.badInput[key];
     const problem = S.spec.type === "choice" || S.spec.type === "bool" ? null : (badIn ? adminProblem(S.spec, "x") : adminProblem(S.spec, text));
-    P.errors[key] = problem ? (!badIn && Number(text) > m.limits?.[key]?.max ? m.limits[key].why || `This model's maximum is ${S.spec.max}.` : problem) : "";
+    const uiMax = adminUiSpec(S.spec).max;
+    P.errors[key] = problem ? (!badIn && m.limits?.[key]?.max != null && Number(text) > uiMax ? m.limits[key].why || `This model's maximum is ${uiMax}.` : problem) : "";
     if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
   }
   function makeSet(F, spec) {
@@ -847,18 +910,34 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     S.control.def(defaultLabel(m, S.spec));
-    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
+    S.control.saved?.(adminFileText(s.file, key));
+    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file, key); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
     setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
-    const text = S.control.get(), saved = adminFileText(s.file), parsed = adminControlValue(S.spec, text, P.badInput[key]);
+    const text = S.control.get(), saved = adminFileText(s.file, key), parsed = adminControlValue(S.spec, text, P.badInput[key]);
     const changed = !locked && !why && !fixed && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
     S.row.classList.toggle("dirty", changed || !!((P.errors[key] || P.refused[key]) && !why));
     const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
     let hint = fixedSaved ? (saved !== String(lim.max) ? `Saved value (${saved}) is capped at ${lim.max} while this model is fixed at ${lim.max}.` : `Saved value (${saved}) matches this model's fixed limit (${lim.max}).`)
       : (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
+    if (key === "expert_cache_bias" && !locked && text !== "" && S.spec.choices && !S.spec.choices.includes(text)) hint = `Custom value (${text}); pick a preset to replace.`;
     if (key === "loop_depth" && !locked && !why) { const tp = loopMeta(m)?.trained_passes; if (tp && tp > 1) hint = `Trained for ${tp} passes`; }
-    if (changed) hint = [hint, `was ${saved || "Default"}`].filter(Boolean).join(" · ");
+    if (key === "loop_exit_cos" && !locked && !why && !P.errors[key] && text !== "") {
+      const val = Number(text);
+      if (val === 100) {
+        hint = "Off (always runs all passes)";
+      } else if (val < 100) {
+        const depthText = "loop_depth" in P.texts ? P.texts.loop_depth : m.settings.loop_depth?.locked ? m.settings.loop_depth.flag : adminFileText(m.settings.loop_depth?.file);
+        const l = loopMeta(m);
+        const effDepth = depthText !== "" && Number(depthText) > 0 ? Number(depthText)
+          : l?.trained_passes > 1 ? Number(l.trained_passes)
+          : l?.active && l?.depth > 0 ? Number(l.depth)
+          : null;
+        hint = effDepth != null && effDepth < 3 ? "Inactive below pass depth 3" : "Active at pass depth ≥ 3";
+      }
+    }
+    if (changed) hint = [hint, `was ${saved ? (PCT_KEYS[key] ? `${saved}%` : saved) : "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);
     const ignored = s.invalid ? `The saved value ${JSON.stringify(s.invalid.value)} is not valid (expected ${s.invalid.expected}), so it is ignored until you change it.` : "";
     setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ignored);
@@ -904,12 +983,162 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.moreList = specs.filter((s) => !CONTEXT_KEYS.includes(s.name) && !COMMON.includes(s.name) && !GROUP_OF[s.name]);
     F.more = F.moreList.length ? h("details", { class: "more-set" }, F.moreSum = h("summary"), ...F.moreList.map((s) => F.sets.get(s.name).row)) : null;
     F.more?.addEventListener("toggle", () => { if (!F.moreProg) P.moreOpen = F.more.open; });
-    const groups = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))].map((name) =>
-      h("div", { class: "grp", "data-group": name === "Looped reasoning (experimental)" ? "loop" : null }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
+    const groupsList = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))];
+    if (loopVisible(m) && !groupsList.includes("Looped reasoning (experimental)")) groupsList.push("Looped reasoning (experimental)");
+    F.loopStatus = F.loopStatus ?? h("div", { class: "loop-dl" });
+    const groups = groupsList.map((name) => {
+      const isLoop = name === "Looped reasoning (experimental)";
+      return h("div", { class: "grp", "data-group": isLoop ? "loop" : null }, h("h4", { text: name }), ...(isLoop ? [F.loopStatus] : []), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row));
+    });
     F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
     for (const S of F.sets.values()) if (S.spec.name in P.texts) {
       if (!(S.control.focused() && S.control.badInput?.())) S.control.set(P.texts[S.spec.name]);
       validateSet(F, S, m);
+    }
+  }
+  const loopBlockedHint = (reason) => reason === "hf_cache"
+    ? "This model is in the read-only Hugging Face Hub cache. Copy or pull it into your models folder to install a loop adapter."
+    : "Loop adapter downloads are disabled for this model folder.";
+  async function startLoopDownload(id, isUpdate, btn) {
+    await withBusy(btn, isUpdate ? "Starting update…" : "Starting…", async () => {
+      try {
+        const r = await postJson("/v1/models/loop/download", isUpdate ? { model: id, update: true } : { model: id });
+        if (r?.already_installed) {
+          toast("Loop adapter is already up to date.");
+        } else {
+          A.loopWatching.set(id, { update: !!isUpdate, pending: true, afterSeq: A.stores.settings.seq, startedAt: Date.now() });
+        }
+      } catch (e) {
+        failToast(isUpdate ? "Update loop adapter" : "Download loop adapter", e);
+      }
+    });
+    await refresh();
+  }
+  async function checkLoopUpdate(id, btn) {
+    await withBusy(btn, "Checking…", async () => {
+      try {
+        const r = await postJson("/v1/models/loop/check", { model: id });
+        if (r?.update_available) toast(`Loop adapter update available${r.latest_version ? ` (${r.latest_version})` : ""}.`);
+        else toast("Loop adapter is up to date.");
+      } catch (e) {
+        failToast("Check for update", e);
+      }
+    });
+    await refresh();
+  }
+  function patchLoopPanel(F, m) {
+    if (!F.loopStatus || !loopVisible(m)) return;
+    const l = loopMeta(m);
+    const activeDl = loopDlActive(l), failedDl = l.download_state === "failed";
+    const blocked = !!l.download_blocked_reason, blockedText = blocked ? loopBlockedHint(l.download_blocked_reason) : "";
+    const sizeText = l.download_bytes > 0 ? adminBytes(l.download_bytes) : "";
+    const mode = !l.baked_available && !l.active ? "missing" : l.baked_available && l.update_available ? "update" : l.baked_available ? "installed" : "explicit";
+    const cls = `loop-dl${mode === "update" ? " loop-dl-update" : mode === "installed" || mode === "explicit" ? " loop-dl-ok" : ""}`;
+    if (F.loopStatus.className !== cls) F.loopStatus.className = cls;
+    const sig = JSON.stringify([mode, l.download_repo ?? null, l.download_bytes ?? 0, l.download_blocked_reason ?? null, l.download_state ?? "idle", l.download_error ?? null, l.installed_version ?? null, l.latest_version ?? null, m.state === "ready" && !!l.active]);
+    fill(F.loopStatus, sig, () => {
+      const prog = activeDl ? h("div", { class: "loop-dl-prog" },
+        h("div", { class: "meter", role: "progressbar", "aria-label": `${m.id} loop adapter download`, "aria-valuemin": "0", "aria-valuemax": "100" }, h("span")),
+        h("div", { class: "meter-text" }, h("span", { class: "a" }), h("span", { class: "b" }))) : null;
+      const errEl = failedDl ? h("div", { class: "why err", role: "alert", text: l.download_error || "Loop adapter download failed." }) : null;
+      if (mode === "missing") {
+        if (!l.download_repo) {
+          return [h("div", { class: "loop-dl-body" },
+            h("div", { class: "loop-dl-text", text: "This model supports looped reasoning, but no /loop folder was detected and no official adapter is cataloged for this geometry. Place a compatible adapter in <model-dir>/loop/ or pass --loop <dir>." }))];
+        }
+        const meta = [l.download_repo, sizeText, l.latest_version].filter(Boolean).join(" · ");
+        const btnText = l.download_state === "verifying" ? "Verifying…" : l.download_state === "downloading" ? "Downloading…" : failedDl ? "Retry download" : sizeText ? `Download loop adapter (${sizeText})` : "Download loop adapter";
+        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked, title: blocked ? blockedText : null });
+        btn.addEventListener("click", () => startLoopDownload(m.id, false, btn));
+        return [
+          h("div", { class: "loop-dl-row" },
+            h("div", { class: "loop-dl-body" },
+              h("div", { class: "loop-dl-text", text: "This model supports looped reasoning, but no /loop folder was detected in the pack." }),
+              h("div", { class: "loop-dl-meta", text: meta }),
+              blocked ? h("div", { class: "loop-dl-hint", text: blockedText }) : null),
+            h("div", { class: "loop-dl-act" }, btn)),
+          prog, errEl,
+        ];
+      }
+      if (mode === "update") {
+        const verSpan = l.installed_version && l.latest_version ? `${l.installed_version} → ${l.latest_version}` : l.latest_version || "";
+        const reloadHint = m.state === "ready" && l.active ? " Reload the model after updating to use the new adapter." : "";
+        const btnText = l.download_state === "verifying" ? "Verifying…" : l.download_state === "downloading" ? "Updating…" : failedDl ? "Retry update" : "Update loop adapter";
+        const btn = h("button", { class: "btn sm primary", type: "button", text: btnText, disabled: activeDl || blocked, title: blocked ? blockedText : null });
+        btn.addEventListener("click", () => startLoopDownload(m.id, true, btn));
+        return [
+          h("div", { class: "loop-dl-row" },
+            h("div", { class: "loop-dl-body" },
+              h("div", { class: "loop-dl-text", text: `Loop adapter update available${verSpan ? ` (${verSpan})` : ""}.${reloadHint}` }),
+              h("div", { class: "loop-dl-meta", text: [l.download_repo, sizeText].filter(Boolean).join(" · ") }),
+              blocked ? h("div", { class: "loop-dl-hint", text: blockedText }) : null),
+            h("div", { class: "loop-dl-act" }, btn)),
+          prog, errEl,
+        ];
+      }
+      if (mode === "installed") {
+        const status = `Adapter installed in /loop${l.installed_version ? ` · ${l.installed_version}` : ""}`;
+        const checkBtn = l.download_repo && !activeDl ? (() => {
+          const b = h("button", { class: "btn sm ghost", type: "button", text: "Check for update" });
+          b.addEventListener("click", () => checkLoopUpdate(m.id, b));
+          return b;
+        })() : null;
+        return [
+          h("div", { class: "loop-dl-row" },
+            h("div", { class: "loop-dl-body" }, h("div", { class: "loop-dl-meta", text: status })),
+            checkBtn ? h("div", { class: "loop-dl-act" }, checkBtn) : null),
+          prog, errEl,
+        ];
+      }
+      return [h("div", { class: "loop-dl-row" }, h("div", { class: "loop-dl-body" }, h("div", { class: "loop-dl-meta", text: "Running with an explicit --loop adapter directory." })))];
+    });
+    if (activeDl) {
+      const progEl = F.loopStatus.querySelector(".loop-dl-prog");
+      if (progEl) {
+        const total = l.download_bytes || 0, done = l.download_bytes_done || 0;
+        const pct = l.download_state === "verifying" ? 100 : total > 0 ? Math.min(100, (100 * done) / total) : 0;
+        const bar = progEl.querySelector(".meter"), fillEl = bar.firstChild, w = `${+pct.toFixed(1)}%`;
+        if (fillEl.style.width !== w) fillEl.style.width = w;
+        if (bar.getAttribute("aria-valuenow") !== String(Math.round(pct))) bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+        const verb = mode === "update" ? "Updating" : "Downloading";
+        const step = l.download_state === "verifying" ? "Verifying SHA-256…" : total > 0 ? `${verb}… ${adminBytes(done)} / ${adminBytes(total)}` : `${verb}…`;
+        setText(progEl.querySelector(".a"), step);
+        setText(progEl.querySelector(".b"), total > 0 && l.download_state === "downloading" ? `${Math.round(pct)}%` : "");
+      }
+    }
+  }
+  function syncLoopWatch(rows, settingsSeq = 0) {
+    const rowIds = new Set(rows.map((m) => m.id));
+    if (settingsSeq > 0) {
+      for (const id of [...A.loopWatching.keys()]) {
+        if (!rowIds.has(id)) A.loopWatching.delete(id);
+      }
+    }
+    const now = Date.now();
+    let anyActive = false;
+    for (const m of rows) {
+      const l = loopMeta(m);
+      const active = loopDlActive(l);
+      if (active) anyActive = true;
+      const w = A.loopWatching.get(m.id);
+      if (w && active) w.pending = false;
+      if (w && !active && settingsSeq > w.afterSeq) {
+        const finished = !!l && l.download_state !== "failed" && (w.update ? (l.baked_available && !l.update_available) : !!l.baked_available);
+        const failed = l?.download_state === "failed";
+        if (w.pending && !finished && !failed && now - w.startedAt < 2500) continue;
+        w.pending = false;
+        A.loopWatching.delete(m.id);
+        if (finished) {
+          toast(w.update ? `Loop adapter updated for ${m.id}.` : `Loop adapter installed for ${m.id}.`);
+          invalidate({ models: true, settings: true });
+          if (m.state === "ready") refreshModelProps(m.id);
+        }
+      }
+    }
+    clearTimeout(A.loopTimer);
+    A.loopTimer = null;
+    if (A.view === "models" && (anyActive || A.loopWatching.size > 0)) {
+      A.loopTimer = setTimeout(() => { if (!document.hidden && A.view === "models") refresh(); }, 800);
     }
   }
   function patchDetail(m) {
@@ -941,9 +1170,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     F.pick = up?.repo;
     setHidden(F.update, !up);
     if (up) setText(F.updateText, `A newer version of this model (${up.latest}) is available; you have ${up.current}.`);
-    const sig = specsOf(m).map((s) => `${s.name}:${s.min}:${s.max}`).join();
+    const sig = `${specsOf(m).map((s) => `${s.name}:${s.min}:${s.max}`).join()}|loop:${loopVisible(m) ? 1 : 0}`;
     if (F.sig !== sig) { F.sig = sig; buildRows(F, m); }
-    for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file)) delete P.texts[k]; }
+    patchLoopPanel(F, m);
+    for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file, k)) delete P.texts[k]; }
     for (const S of F.sets.values()) patchSet(F, S, m);
     const keys = dirtyKeys(F.id), n = keys.length;
     setHidden(F.savebar, n === 0);
@@ -999,6 +1229,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         removed = true;
         noteSaved(F, { [key]: null });
         delete per(F.id).errors[key];
+        delete per(F.id).badInput[key];
+        delete per(F.id).refused[key];
+        F.sets.get(key)?.control?.node?.removeAttribute?.("aria-invalid");
         toast(`Removed the saved ${KEY[key][0].toLowerCase()}.`);
       } catch (e) { failToast("Remove", e); }
     });
@@ -1566,7 +1799,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(portWarn, !low);
   }
 
-  function renderAll() {
+  function renderAll({ settingsSeq = 0 } = {}) {
     const msg = modelStore.online === false ? "Can't reach the sushi server. Retrying…" : modelStore.error ? `Couldn't load models: ${modelStore.error}` : A.error ? `Couldn't load: ${A.error}` : "";
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
@@ -1575,7 +1808,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }
-    if (A.view === "models") renderModels(); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
+    if (A.view === "models") renderModels({ settingsSeq }); else if (A.view === "settings") renderSettings(); else if (A.view === "downloads") renderDownloads();
   }
   let lastReadySig = "";
   modelStore.subscribe(() => {
@@ -1772,7 +2005,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       else if (view === "models" && D.data?.jobs.some(isActive)) refreshDownloads();
       clearInterval(A.timer);
       clearTimeout(A.retry);
+      clearTimeout(A.loopTimer);
       A.timer = null;
+      A.loopTimer = null;
       A.wsample = null;
       A.rates = new Map();
       if (view === "downloads") { refresh(); return; }

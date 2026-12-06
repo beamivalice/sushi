@@ -9,7 +9,7 @@ const pid_t = std.posix.pid_t;
 const WaitResult = enum { exited, fallback };
 
 pub fn parseArg(s: []const u8) error{InvalidParentPid}!pid_t {
-    const pid = std.fmt.parseInt(pid_t, s, 10) catch return error.InvalidParentPid;
+    const pid = @import("flag_value.zig").parseDigits(pid_t, s) orelse return error.InvalidParentPid;
     if (pid <= 1) return error.InvalidParentPid;
     return pid;
 }
@@ -32,7 +32,7 @@ pub const Watch = struct {
 
 /// A process owned by another user answers EPERM, which still means it exists.
 pub fn processExists(pid: pid_t) bool {
-    std.posix.kill(pid, @enumFromInt(0)) catch |err| return err != error.ProcessNotFound;
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| return err != error.ProcessNotFound;
     return true;
 }
 

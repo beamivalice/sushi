@@ -2103,3 +2103,154 @@ test "bills: Trunk.init scans per-tensor affine quant and model_load.initTrunk p
         try testing.expectEqual(affine_int8.scratchBytesForGroup(2048, 128, 128), bills_policy.affineInt8ScratchBytes(&cfg, 2048));
     }
 }
+
+test "issue #469: static_bill.open trims Cooler free pool before measuring heldSince" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = testing;
+    const mlx = @import("mlx.zig");
+    try mlx.requireGpu();
+    const MiB: u64 = 1 << 20;
+    const static_bill = @import("static_bill.zig");
+
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_en);
+
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    defer cfg.deinit(t.allocator);
+    const cooler_side = @import("cooler_side.zig");
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cooler_side.forTest(&cfg, true);
+    try t.expect(cooler_side.onEngine(&cfg));
+    cfg.expert_streaming = true;
+    cfg.expert_memory_budget_tenths = 20; // 2.0 GiB budget
+
+    const before = static_bill.Before.now();
+
+    // Simulate dead temporary load-time Cooler buffers (e.g. from qwen4BuildDraftRerank / trunk_stq.fuse)
+    // returned to the free pool right before static_bill.open.
+    {
+        var tmp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tmp);
+        const shape = [_]c_int{ 4096, 2048 }; // 32 MiB f32
+        try mlx.check(mlx.mlx_zeros(&tmp, &shape, 2, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(tmp));
+        mlx.engine.close();
+    }
+    try t.expect(mlx.engine.stats().pool_free >= 32 * MiB);
+
+    const room = try static_bill.open(&cfg, before);
+    defer {
+        static_bill.close(&cfg);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    // static_bill.open must have trimmed the dead 32 MiB free-pool buffer before measuring heldSince.
+    try t.expectEqual(@as(u64, 0), mlx.engine.stats().pool_free);
+    const budget = cfg.static_ledger.?.budget();
+    const expected_min_room = budget -| bills_machine.billMarginBytes() -| bills_policy.heldPointsBill(&cfg) -| 4 * MiB;
+    try t.expect(room >= expected_min_room);
+}
+
+test "issue #483: static_bill.budgetFor/budgetShortfall/open ignore trimmed pre-load free pool and never double-charge reused buffers" {
+    try test_note.needArchs(&.{"qwen4"});
+    const t = testing;
+    const mlx = @import("mlx.zig");
+    try mlx.requireGpu();
+    const MiB: u64 = 1 << 20;
+    const static_bill = @import("static_bill.zig");
+
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was_en);
+
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+    mlx.engine.trim();
+
+    var cfg = try model_parse.parseConfigFromJson(t.allocator, @embedFile("fixtures/model-configs/qwen4_exp.json"));
+    defer cfg.deinit(t.allocator);
+    const cooler_side = @import("cooler_side.zig");
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cooler_side.forTest(&cfg, true);
+    cfg.expert_streaming = true;
+    cfg.expert_memory_budget_tenths = 0; // RAM-ceiling budget so `budgetFor(before)` sets ledger budget directly
+
+    const clean_before = static_bill.Before.now();
+    try t.expectEqual(@as(u64, 0), clean_before.held.free);
+    const clean_budget = static_bill.budgetFor(clean_before);
+
+    // Case A: 8 MiB sits in Cooler `pool.free` BEFORE `Before.now()`.
+    // `static_bill.open` trims `pool.free` to 0; neither `budgetFor` nor `budgetShortfall` may charge the trimmed bytes.
+    {
+        var tmp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tmp);
+        const shape = [_]c_int{ 2048, 1024 }; // 8 MiB f32
+        try mlx.check(mlx.mlx_zeros(&tmp, &shape, 2, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(tmp));
+        mlx.engine.close();
+    }
+    const free_pre = mlx.engine.stats().pool_free;
+    try t.expect(free_pre >= 8 * MiB);
+
+    const before_a = static_bill.Before.now();
+    try t.expectEqual(free_pre, before_a.held.free);
+
+    _ = try static_bill.open(&cfg, before_a);
+    const budget_after_trim = cfg.static_ledger.?.budget();
+    const shortfall_after_trim = static_bill.budgetShortfall(before_a, clean_budget);
+    const pool_free_after_open = mlx.engine.stats().pool_free;
+    static_bill.close(&cfg);
+
+    try t.expectEqual(@as(u64, 0), pool_free_after_open);
+    try t.expectEqual(clean_budget, budget_after_trim);
+    try t.expectEqual(@as(u64, 0), shortfall_after_trim);
+
+    // Case B: 8 MiB in `pool.free` BEFORE `Before.now()` is REUSED into this load's live pool buffer.
+    // Total memory charged (`(clean_budget - budget_b) + held_since`) must equal `free_pre` (1x), never 2x.
+    {
+        var tmp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(tmp);
+        const shape = [_]c_int{ 2048, 1024 }; // 8 MiB f32
+        try mlx.check(mlx.mlx_zeros(&tmp, &shape, 2, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(tmp));
+        mlx.engine.close();
+    }
+    const before_b = static_bill.Before.now();
+    try t.expect(before_b.held.free >= 8 * MiB);
+    try t.expectEqual(@as(u64, 0), before_b.held.pool);
+
+    var reused = mlx.mlx_array_new();
+    defer {
+        _ = mlx.mlx_array_free(reused);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+    {
+        const shape = [_]c_int{ 2048, 1024 }; // 8 MiB f32 — reuses the free-pool buffer
+        try mlx.check(mlx.mlx_zeros(&reused, &shape, 2, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(reused));
+        mlx.engine.close();
+    }
+    const pool_free_after_reuse = mlx.engine.stats().pool_free;
+    const held_since = before_b.heldSince();
+    const budget_b = static_bill.budgetFor(before_b);
+    const budget_drop = clean_budget -| budget_b;
+    const total_charged = budget_drop + held_since;
+
+    try t.expectEqual(@as(u64, 0), pool_free_after_reuse);
+    try t.expectEqual(@as(u64, 0), budget_drop);
+    try t.expectEqual(before_b.held.free, held_since);
+    try t.expectEqual(before_b.held.free, total_charged);
+}

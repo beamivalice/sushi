@@ -98,7 +98,7 @@ pub const max_concurrent_slots: usize = step5_forward.max_joined_slots;
 
 pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
     const c = config.step5;
-    const exclusive_why = "its routed experts stream from SSD with fewer than 2 * top_k cached slots per layer, or its decode runs off Sushi Cooler";
+    const exclusive_why = "its routed experts stream from SSD without multi-row working-set headroom, or its decode runs off Sushi Cooler";
     return sched.joinedCoolerRows(.{
         .expert_resident = config.expert_resident,
         .experts = if (c) |s| s.moe_num_experts else 0,
@@ -106,7 +106,7 @@ pub fn coolerRows(config: *const model.ModelConfig) sched.CoolerRows {
         .cache_slots = config.expert_cache_slots,
         .on_engine = @import("../cooler_side.zig").onEngine(config),
         .resident_note = "each row its own request's exact step; a next turn restores from the SSD tier",
-        .streamed_note = "streamed expert cache holds >= 2 * top_k slots/layer; joined rows amortize dense trunk and coalesce SSD fills",
+        .streamed_note = "streamed expert cache holds working-set headroom for >= 2 rows; joined rows amortize dense trunk and coalesce SSD fills",
         .streamed_why = exclusive_why,
         .mlx_why = exclusive_why,
     });
@@ -147,10 +147,12 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
 const max_rows: usize = group_policy.max_rows;
 
 /// Provisional grouped-decode cost priors (shared starting defaults, not yet calibrated on a full-scale
-/// Step-5 STQ pack; adapted online per model via `GroupSchedState`).
+/// Step-5 STQ pack; adapted online per model via `GroupSchedState`). Streamed starts at `row_ms = 5.0`
+/// (matching partial-resident streaming ~3-5 ms/row) so cold-start `require_measured_plain` does not lock
+/// out high-hit streamed loads at `q_min > 1.0`; slower SSD-bound loads converge upward on dense verify.
 const cost_policy: group_policy.CostPolicy = .{
     .resident = .{ .base_ms = 14.0, .row_ms = 2.8, .draft_ms = 4.5 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
@@ -560,7 +562,7 @@ pub const modelStateBytes = seated.modelStateBytes;
 pub const releaseParked = seated.releaseParked;
 pub const parkedStateBytes = seated.parkedStateBytes;
 
-test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when slots >= 2 * top_k" {
+test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins with working-set headroom" {
     const want: usize = @intCast(step5_forward.joinedRowsMax());
     var config = model.ModelConfig{ .model_type = "step5_vl" };
     config.expert_resident = true;
@@ -574,15 +576,17 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when
 
     config.expert_resident = false;
     config.step5 = try @import("step5_config.zig").parseText(@import("step5_fixtures.zig").config);
-    config.expert_cache_slots = 15;
+    config.expert_cache_slots = 53;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
     try std.testing.expect(!batches(&config));
     config.expert_cache_slots = 64;
-    try std.testing.expectEqual(@min(want, @as(usize, 8)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@min(want, @as(usize, 2)), coolerRows(&config).rows);
     try std.testing.expect(batches(&config));
     config.expert_cache_slots = 128;
-    try std.testing.expectEqual(@min(want, @as(usize, 16)), coolerRows(&config).rows);
+    try std.testing.expectEqual(@min(want, @as(usize, 5)), coolerRows(&config).rows);
     config.expert_cache_slots = 256;
+    try std.testing.expectEqual(@min(want, @as(usize, 18)), coolerRows(&config).rows);
+    config.expert_cache_slots = 320;
     try std.testing.expectEqual(want, coolerRows(&config).rows);
 
     // On M5 NAX, Step-5 joins up to 32 total rows (c = 8 x 4 or 16 x 2 MTP-3) while capping concurrent slots at 16.
@@ -601,20 +605,57 @@ test "step5 rows: resident Cooler joins up to joinedRowsMax, streamed joins when
         na_cfg.expert_resident = false;
         na_cfg.step5 = config.step5;
         na_cfg.expert_cache_slots = 128;
-        try std.testing.expectEqual(@as(usize, 16), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(usize, 5), coolerRows(&na_cfg).rows);
         na_cfg.expert_cache_slots = 256;
+        try std.testing.expectEqual(@as(usize, 18), coolerRows(&na_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
+        na_cfg.expert_cache_slots = 320;
         try std.testing.expectEqual(@as(usize, 32), coolerRows(&na_cfg).rows);
         try std.testing.expectEqual(@as(?usize, 16), rowCap(&na_cfg));
     }
 
-    // SIMD machines stay at 8 joined rows and 8 concurrent slots.
+    // SIMD machines join up to 16 rows and 16 concurrent slots via ROWS_SMAT.
     {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();
         var simd_cfg = model.ModelConfig{ .model_type = "step5_vl", .expert_resident = true, .cooler = .{ .for_test = true } };
-        try std.testing.expectEqual(@as(usize, 8), sched.hwJoinedRowsMax());
-        try std.testing.expectEqual(@as(usize, 8), coolerRows(&simd_cfg).rows);
-        try std.testing.expectEqual(@as(?usize, 8), rowCap(&simd_cfg));
-        try std.testing.expectEqual(@as(c_int, 8), step5_forward.joinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 16), sched.hwJoinedRowsMax());
+        try std.testing.expectEqual(@as(usize, 16), coolerRows(&simd_cfg).rows);
+        try std.testing.expectEqual(@as(?usize, 16), rowCap(&simd_cfg));
+        try std.testing.expectEqual(@as(c_int, 16), step5_forward.joinedRowsMax());
     }
+}
+
+test "step5 cost_policy pins resident/streamed priors and avoids cold-start c=4 streamed plain_gain lockout" {
+    const resident = group_policy.GroupCost.forLoad(cost_policy, true);
+    try std.testing.expectApproxEqAbs(@as(f64, 14.0), resident.base_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.8), resident.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.5), resident.draft_ms, 1e-9);
+
+    var streamed = group_policy.GroupCost.forLoad(cost_policy, false);
+    try std.testing.expectApproxEqAbs(@as(f64, 35.0), streamed.base_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), streamed.row_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 5.0), streamed.draft_ms, 1e-9);
+
+    // Partial-resident streamed c=4 (plain_ms[4] = 55ms): row_ms=5.0 avoids cold-start q_min > 1.0
+    // plain_gain lockout while pruning <35% slots and converging upward on slow 14 ms/row SSD verify.
+    streamed.observePlain(4, 55.0);
+    const hi4 = [_]f32{ 0.90, 0.88, 0.86 };
+    const lo4 = [_]f32{ 0.30, 0.25, 0.20 };
+    const mins4: [4]usize = @splat(1);
+    const maxs4: [4]usize = @splat(4);
+    var out4: [4]usize = undefined;
+    const probs_hi4: [4][]const f32 = @splat(&hi4);
+    group_policy.allocateGroupWidths(4, 16, streamed.plainAt(4), streamed.row_ms, &mins4, &maxs4, &probs_hi4, &out4);
+    for (out4) |w| try std.testing.expect(w >= 2);
+    const probs_lo4: [4][]const f32 = @splat(&lo4);
+    group_policy.allocateGroupWidths(4, 16, streamed.plainAt(4), streamed.row_ms, &mins4, &maxs4, &probs_lo4, &out4);
+    try std.testing.expectEqual([4]usize{ 1, 1, 1, 1 }, out4);
+
+    // Unmeasured plain_ms[8] skips row_ms fitting; measured dense verify adapts upward cleanly.
+    streamed.observeVerify(8, 16, 120.0, 0.5, 5.0);
+    try std.testing.expectEqual(@as(u32, 0), streamed.row_samples);
+    streamed.observeVerify(4, 16, 55.0 + 12.0 * 14.0, 0.0, 5.0);
+    try std.testing.expectEqual(@as(u32, 1), streamed.row_samples);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75 * 5.0 + 0.25 * 14.0), streamed.row_ms, 1e-9);
 }

@@ -344,6 +344,17 @@ async function main() {
       await page.keyboard.press('Escape');
       assert.equal(await page.evaluate(() => document.getElementById('chatPanel').classList.contains('left-open')), true, 'Escape while renaming only ends the rename');
       assert.equal(await page.$('.conv-item input'), null);
+      // W3: closing a mobile drawer via openChat / newChat must also sync aria-expanded="false" on toggle buttons.
+      assert.equal(await page.getAttribute('#sidebarToggle', 'aria-expanded'), 'true');
+      await page.click('.conv-item .c-open');
+      assert.equal(await page.evaluate(() => document.getElementById('chatPanel').classList.contains('left-open')), false, 'W3: opening a chat closes the mobile drawer');
+      assert.equal(await page.getAttribute('#sidebarToggle', 'aria-expanded'), 'false', 'W3: openChat syncs sidebarToggle aria-expanded="false"');
+      await page.click('#sidebarToggle');
+      assert.equal(await page.getAttribute('#sidebarToggle', 'aria-expanded'), 'true');
+      await page.click('#newChatButton');
+      assert.equal(await page.evaluate(() => document.getElementById('chatPanel').classList.contains('left-open')), false, 'W3: newChat closes the mobile drawer');
+      assert.equal(await page.getAttribute('#sidebarToggle', 'aria-expanded'), 'false', 'W3: newChat syncs sidebarToggle aria-expanded="false"');
+      assert.equal(await page.getAttribute('#rightbarToggle', 'aria-expanded'), 'false', 'W3: rightbarToggle stays aria-expanded="false"');
       await context.close();
     }
 

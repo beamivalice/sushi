@@ -515,12 +515,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--reference", required=True, help="DeepSeek-V4.1-Flash inference/ directory")
     ap.add_argument("--out", required=True)
-    ap.add_argument("--geometry", choices=("default", "stq", "epilogue"), default="default")
+    ap.add_argument("--geometry", choices=("default", "stq", "adaptive", "epilogue"), default="default")
     a = ap.parse_args()
-    if a.geometry == "stq":
+    if a.geometry in ("stq", "adaptive"):
         global VOCAB
-        VOCAB = STQ_VOCAB
+        VOCAB = 512 if a.geometry == "adaptive" else STQ_VOCAB
         CFG.update(STQ_GEOMETRY, vocab_size=VOCAB, engram_compressed_vocab_size=VOCAB, dspark_noise_token_id=VOCAB - 1)
+    if a.geometry == "adaptive":
+        CFG.update(num_attention_heads=4, o_groups=4, moe_intermediate_size=512)
     if a.geometry == "epilogue":
         CFG.update(EPILOGUE_GEOMETRY)
     torch.set_default_dtype(torch.float32)

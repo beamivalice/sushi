@@ -184,8 +184,12 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   outside the top-32 changes the token; `SUSHI_LMHEAD_SHORTLIST_AUDIT=1` counts such rows, `SUSHI_LMHEAD_FULL=1`
   reads the full head ([perf-baselines](mimo2-perf.md#mimo-lmhead-shortlist)).
 - **Drafts shortlist on a coarse lm_head copy and re-score exactly** from the MIXER output
-  (`buildRerankCoarse`/`rerankShortlist`/`fullReadoutArgmax`, `StepWant.mixed`). A greedy target drafts the argmax (byte-identity contract); a sampled target draws
-  from the re-scored top-32 (`mtpDraftStepPath`); draft temperature is per family.
+  (`buildRerankCoarse`/`rerankShortlist`/`fullReadoutArgmax`, `StepWant.mixed`). Covers affine/MXFP, dense BF16
+  (chunked row quantization + 32-row gather matmul), and 4D STQ trellis heads (`requantizeStqRows` via grouped-bank
+  `I_128` decode + `rescoreStqTop32` gathering the 32 fixed 128-column Hadamard blocks, `< 1.7%` of vocab, zero new
+  Metal kernels, fixed D97 shapes; 3-bit default on 5-bpw+ heads for 100% top-32 recall, stepping down to 2-bit on
+  3-bpw heads, billed uniformly by `bills_policy.rerankCoarseBill`). A greedy target drafts the argmax (byte-identity
+  contract); a sampled target draws from the re-scored top-32 (`mtpDraftStepPath`); draft temperature is per family.
 
 <a id="depth-range"></a>
 ## Depth range
@@ -290,11 +294,10 @@ serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladderFor(drafter.
   prefill chunk) is no sample: the clocks carry the loop's epoch ([server-lifecycle](server-lifecycle.md#the-loop)).
 - **The EV seed lives on `Qwen4Mtp`** (`ev_seed_accept`/`ev_seed_m_lo`), per loaded model; publish AND consume
   decline under a pinned depth. `spec_kind.MtpCostSurface` (`{ ev_costs, calibrated }`) comes from the arch drafter's
-  `costSurface` runtime fingerprint (e.g. `qwen4_cost_profile.qwen4G17CostSurface`); unmeasured = `MtpCostSurface.generic` / cap-6.
-- EXL3 packs take the chip's generic depth row (6 on M5 Max). A deeper round pays only on predictable text: at the
-  MCG K3 round costs (31.2 / 36.0 / 42.4 ms at depth 1 / 2 / 3, ~5 ms per row after) and a ~20 ms serial token,
-  depth 2 breaks even at ~0.53 per-draft acceptance, depth 3 at ~0.60, depth 4 at ~0.63; depth 4-6 wins only above
-  ~0.85, where the model says cap 2 leaves 25-35% (computed from the recorded costs, not yet measured live).
+  `costSurface` runtime fingerprint (`qwen4_cost_profile.qwen4G17CostSurfaceForKv`): Qwen4 / Qwen4-MoE STQ packs
+  (`.exl3_k4`) engage `QWEN4_STQ_NAX_SURFACE` (`.calibrated = true`, flat to `flat_max = 6`) on NAX and
+  `QWEN4_STQ_SIMD_SURFACE` (`.calibrated = false`, preserving per-silicon cap-4 cold-start fences while replacing
+  `.generic`'s dense-27B prior) off NAX ([perf-baselines](qwen4-perf.md#qwen4-stq-rerank-prior)); unmeasured packs keep `MtpCostSurface.generic`.
 - <a id="adaptive-serial"></a>**Adaptive serial** (qwen4 at kv >= 32k, MiMo at kv >= 64k via
   `arch_config.Facts.mtp_adaptive_min_kv` in `src/mimo2/arch.zig`, read by `mtp_policy.mtpAdaptiveMinKvFor`: below it MiMo's rounds beat serial even on prose,
   [perf-baselines](mimo2-perf.md#mimo-mtp-vs-serial)): the plan's base width is voted against the bucket's measured serial token

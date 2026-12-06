@@ -114,6 +114,8 @@ pub var g_api_key: ?[]const u8 = null;
 /// unless `--api-key` is set.
 pub var g_api_key_strict: bool = false;
 
+pub var adaptive_tp = false;
+
 /// Tool-call ARGUMENT auto-correct. When true (default), parsed tool-call
 /// arguments are coerced to the types the request's tool schema declares
 /// (`tool_schema.coerceToolArgsToSchema` — e.g. Python's `False` → JSON `false`, an

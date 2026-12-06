@@ -516,14 +516,18 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     }
     // The coarse pairs, the prepared hyper-connection read and the verify kernels serve the served geometry (hidden
     // 2560, experts 640 wide): a narrower pack verifies through the general paths, and its rows above still match.
-    // Each verify kernel serves one pack layout, at the served geometry: the coarse pairs an affine head, the joined
-    // trunk projection an affine trunk, the prepared hyper-connection read and its kernel every served pack, the
-    // sorted routing pack affine (split) experts. A pack without the layout verifies through the general path.
+    // Each verify kernel serves one pack layout, at the served geometry: the coarse pairs any built 3-bit/gs64 coarse
+    // head (affine, BF16, or 4D STQ), the joined trunk projection an affine trunk, the prepared hyper-connection read
+    // and its kernel every served pack, the sorted routing pack affine (split) experts. A pack without the layout
+    // verifies through the general path.
     if (trunk.verifySharedHardware() and config.hidden_size == 2560) {
-        const affine_head = xfm.head.s.ctx != null and mlx.mlx_array_dtype(xfm.head.w) == .uint32;
+        const coarse_3b_head = if (qwen4_state.mtpOfConst(xfm)) |h|
+            if (h.rerank) |r| r.bits == 3 and r.group_size == 64 and r.rows == 248320 else false
+        else
+            false;
         const affine_trunk = config.trunk_quant == null;
         const affine_experts = config.expert_layout == .quantized_split;
-        try testing.expectEqual(affine_head, trunk.mtp_coarse_pair_dispatches > coarse_before);
+        try testing.expectEqual(coarse_3b_head, trunk.mtp_coarse_pair_dispatches > coarse_before);
         try testing.expect(qwen4_common.mtp_verify_hc_prepared_calls > hc_prepared_before);
         try testing.expectEqual(affine_trunk, trunk.mtp_verify_kernel_calls[0] > verify_kernel_before[0]);
         try testing.expect(trunk.mtp_verify_kernel_calls[1] > verify_kernel_before[1]);
@@ -1073,7 +1077,7 @@ test "a Qwen STQ round drafts no wider than the rows its trellis trunk keeps at 
     const previous = sushi_exl3.kernels.gemm_nax_failed;
     defer sushi_exl3.kernels.gemm_nax_failed = previous;
     sushi_exl3.kernels.gemm_nax_failed = true;
-    const rows: u32 = @intCast(sushi_exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }));
+    const rows: u32 = @intCast(sushi_exl3.project_rows.exactRowsMax());
     try testing.expect(rows < mtp_mod.MAX_DEPTH + 1);
     const plan = mtp_policy.mtpRoundPlan(&gen);
     try testing.expectEqual(rows - 1, plan.m_lo);

@@ -56,6 +56,27 @@ fn sendMediaFault(allocator: std.mem.Allocator, stream: *Conn, is_anthropic: boo
 /// Parse a JSON request body object and reject duplicate top-level `"model"` keys,
 /// invalid JSON, or non-object payloads in the surface's own 400 error envelope.
 /// Returns `null` once a 400 response has been sent.
+pub const unsupported_ablation = "ablation is served on /v1/chat/completions and /v1/completions only";
+
+pub fn resolveAblation(a: std.mem.Allocator, conn: *Conn, field: ?std.json.Value, config: *const @import("model.zig").ModelConfig) !bool {
+    if (field == null) return true;
+    const ablation = @import("arch/adaptive.zig").ablation;
+    var buf: [384]u8 = undefined;
+    const served = @import("arch/adaptive.zig").served(config);
+    switch (ablation.resolve(conn.ablation_profiles, field, conn.ablation_key, served, &buf)) {
+        .plain => {},
+        .selected => |sel| {
+            conn.ablation_selected = sel;
+            conn.ablation = sel.active();
+        },
+        .refused => |r| {
+            try http_conn.sendErrorResponse(a, conn, if (r.code == 401) "401 Unauthorized" else "400 Bad Request", if (r.code == 401) "authentication_error" else "invalid_request_error", r.msg, r.code);
+            return false;
+        },
+    }
+    return true;
+}
+
 pub fn parseBodyObject(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -64,7 +85,14 @@ pub fn parseBodyObject(
     is_anthropic: bool,
 ) !?request_model.ParsedObject {
     return switch (try request_model.parseBodyObject(allocator, body)) {
-        .ok => |doc| doc,
+        .ok => |doc| blk: {
+            if (doc.object.contains("ablation") and !std.mem.eql(u8, route, "/v1/chat/completions") and !std.mem.eql(u8, route, "/v1/completions")) {
+                defer doc.deinit();
+                try sendInvalidRequest(allocator, stream, is_anthropic, unsupported_ablation);
+                return null;
+            }
+            break :blk doc;
+        },
         .duplicate_model => {
             log.warn("POST {s} -> 400 (duplicate top-level model key)\n", .{route});
             try sendInvalidRequest(allocator, stream, is_anthropic, request_model.duplicate_model_message);
@@ -753,4 +781,47 @@ test "request_ingress.admitAndArm enforces empty-prompt, context overflow, max_t
         try testing.expect(ok);
         try testing.expectEqual(@as(u32, 1), armed.effective_max_tokens);
     }
+}
+
+test "ablation ingress refuses unsupported routes before model execution" {
+    for ([_][]const u8{ "/v1/responses", "/v1/messages", "/api/chat", "/api/generate", "/v1beta/models/m:generateContent" }) |route| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        const is_anthropic = std.mem.eql(u8, route, "/v1/messages");
+        runAdmitTestConn(is_anthropic, &wire);
+        try testing.expect(try parseBodyObject(testing.allocator, &wire.conn, "{\"ablation\":null}", route, is_anthropic) == null);
+        var buf: [2048]u8 = undefined;
+        const raw = wire.read(&buf);
+        try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 "));
+        try testing.expect(std.mem.indexOf(u8, raw, unsupported_ablation) != null);
+    }
+}
+
+test "ablation ingress emits the selected profile on SSE and JSON, including zero strength" {
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "dsv41")) return error.SkipZigTest;
+    const abl = @import("ablation.zig");
+    var profiles = [_]abl.Profile{.{ .name = "axis", .direction = &.{ 0, 1 }, .hash = 42 }};
+    var reg: abl.Registry = .{ .arena = .init(testing.allocator), .profiles = &profiles, .key_digest = undefined };
+    defer reg.arena.deinit();
+    std.crypto.hash.sha2.Sha256.hash("secret", &reg.key_digest, .{});
+    const config: @import("model.zig").ModelConfig = .{ .model_type = "deepseek_v41", .hidden_size = 2, .config_sha256 = @splat(0) };
+    for ([_]bool{ false, true }) |sse| for ([_][]const u8{ "0.000", "0.500" }) |strength| {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        wire.conn.ablation_profiles = &reg;
+        wire.conn.ablation_key = "secret";
+        var json: [128]u8 = undefined;
+        const body = try std.fmt.bufPrint(&json, "{{\"ablation\":{{\"profile\":\"axis\",\"strength\":{s}}}}}", .{strength});
+        const doc = (try parseBodyObject(testing.allocator, &wire.conn, body, if (sse) "/v1/chat/completions" else "/v1/completions", false)).?;
+        defer doc.deinit();
+        try testing.expect(try resolveAblation(testing.allocator, &wire.conn, doc.object.get("ablation"), &config));
+        try testing.expectEqual(strength[2] != '0', wire.conn.ablation != null);
+        if (sse) try http_conn.sendSseHeaders(&wire.conn, "chat", "") else try http_conn.sendResponse(&wire.conn, "200 OK", "application/json", "{}");
+        var buf: [2048]u8 = undefined;
+        var header: [96]u8 = undefined;
+        const expected = try std.fmt.bufPrint(&header, "X-Ablation: profile=axis; strength={s}; hash=000000000000002a\r\n", .{strength});
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, wire.read(&buf), expected));
+    };
 }

@@ -117,7 +117,7 @@ pub const LoadOverrides = struct {
     budget_settings_conflict: bool = false,
     preserve_thinking: ?bool = null,
     /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
-    expert_cache_bias: ?f32 = null,
+    expert_cache_bias: ?model_settings_mod.ExpertCacheBias = null,
     vision: ?bool = null,
     max_tokens: ?u32 = null,
     /// The per-model `yarn_factor` the config was parsed with; null = none applied (unset, or an arch that ignores it).
@@ -145,6 +145,8 @@ pub const LoadOverrides = struct {
     loop_cd_omega: ?f64 = null,
     /// Per-model `loop_cd_ref` (`prev` | `first`); null = `prev`.
     loop_cd_ref: ?loop_spec.CdRef = null,
+    /// Per-model `loop_exit_cos` (`0.95..1`, stored as f64 to avoid f32->f64 JSON drift); null/1 = off.
+    loop_exit_cos: ?f64 = null,
 };
 
 /// Resolved looped-decoder configuration, baked-adapter availability, and active runtime state
@@ -159,16 +161,55 @@ pub const LoopConfig = struct {
     baked_available: bool = false,
     /// True when the model loaded an active loop adapter (populated by arch loaders).
     active: bool = false,
-    /// Active pass count (1 when inactive).
+    /// True when a requested loop adapter was probed before load (`stampLoopAvailability`) with effective
+    /// pass count `>= 2` (or a control export), so pre-load budget solvers, Stage-1 eviction gates, and
+    /// `memory-bill` bill loop weights and extra looped layers BEFORE `loadTrunk` activates the runtime.
+    planned_active: bool = false,
+    /// True once `probeLoop` or `loadForConfig` inspected a real adapter manifest, so `billedActive()` /
+    /// `billedDepth()` honor the probed `planned_active`/`depth` instead of falling back to `spec`.
+    probed: bool = false,
+    /// Active (or planned) pass count (1 when inactive).
     depth: u32 = 1,
-    /// Trained passes reported by the loaded export (1 when inactive).
+    /// Trained passes reported by the probed/loaded export (1 when inactive).
     trained_passes: u32 = 1,
+    /// Probed or loaded core layer span `[core_start, core_end)` (`0, 0` when unprobed/default).
+    core_start: u32 = 0,
+    core_end: u32 = 0,
+    /// Probed or loaded resident GPU weight bytes of the loop adapter (0 when off/unprobed).
+    resident_bytes: u64 = 0,
+    /// Manifest content digest of the probed/loaded loop adapter (0 when off/unprobed).
+    digest: u64 = 0,
+    /// Active calibrated LDLQ folded-trunk packed rate `n` (0 when live LoRA or inactive).
+    folded_rate_n: u32 = 0,
+    /// True when the probed/loaded loop adapter uses `delta_rms_match` (Qwen4 / DeepSeek-V4.1).
+    delta_rms_match: bool = false,
+    /// Weight dtype tag of the probed/loaded adapter (0 = unset, 1 = bf16, 2 = f16).
+    w_dtype_tag: u8 = 0,
     /// Effective LoopCD-Hidden extrapolation weight (0 when off).
     cd_omega: f32 = 0,
     /// Effective LoopCD-Hidden reference pass (`prev` or `first`).
     cd_ref: loop_spec.CdRef = .prev,
+    /// Effective token-level adaptive early-exit cosine threshold (`1.0` when off or inactive).
+    exit_cos: f32 = loop_spec.default_exit_cos,
     /// Provenance of the loop enablement decision (`.flag` > `.model` > `.default`).
     source: Source = .default,
+
+    /// True when loop weights and extra looped layers must be billed: either runtime-active,
+    /// pre-load probed (`planned_active`), or (when unprobed) explicitly requested with effective depth `>= 2`.
+    pub fn billedActive(self: LoopConfig) bool {
+        if (self.active or self.planned_active) return true;
+        if (self.probed) return false;
+        if (self.spec.isRequested()) return (self.spec.depth orelse 2) >= 2;
+        return false;
+    }
+
+    /// Pass count used for billing (1 when inactive).
+    pub fn billedDepth(self: LoopConfig) u32 {
+        if (self.active or self.planned_active) return self.depth;
+        if (self.probed) return self.depth;
+        if (self.spec.isRequested()) return self.spec.depth orelse 2;
+        return 1;
+    }
 };
 
 /// Sushi Cooler side policy and lifecycle state: launch opt-out flag, stray setting
@@ -255,6 +296,9 @@ pub const AffinePrefillProfile = struct {
 };
 
 pub const ModelConfig = struct {
+    adaptive_tp: bool = false,
+    config_sha256: ?[32]u8 = null,
+    cache_identity: ?@import("cache_transfer.zig").Identity = null,
     // Architecture identity
     model_type: []const u8 = "",
     /// Set by the parse; a config built by hand resolves its arch from `model_type`.
@@ -1072,9 +1116,23 @@ pub const ModelConfig = struct {
         return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse default_ssd_prefetch;
     }
 
-    /// The cache-favoring pick's bias (`--expert-cache-bias`): the launch flag, else the model setting, else 0 (exact).
+    /// The unresolved `--expert-cache-bias` setting: the launch flag, else the model setting, else `off`.
+    pub fn expertCacheBiasSetting(self: *const ModelConfig) model_settings_mod.ExpertCacheBias {
+        return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse .off;
+    }
+
+    /// The cache-favoring pick's native router penalty (`--expert-cache-bias`): presets resolve per architecture,
+    /// raw floats pass through in router units, `off` / `0` is exact.
     pub fn expertCacheBias(self: *const ModelConfig) f32 {
-        return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse 0;
+        return self.expertCacheBiasSetting().resolve(@import("arch/admission.zig").cacheBiasScale(self));
+    }
+
+    /// The cache-favoring pick's effective native router penalty for this model's arch + layout: 0 when the layout's
+    /// router does not bias picks (`ExpertStreamTraits.cache_bias == false`).
+    pub fn effectiveExpertCacheBias(self: *const ModelConfig) f32 {
+        const admission = @import("arch/admission.zig");
+        if (!admission.expertStream(self).cache_bias) return 0;
+        return self.expertCacheBias();
     }
 
     /// Whether DeepSeek-V4.1 decodes on Sushi Cooler: the launch flag, else the model setting, else on.
@@ -1247,14 +1305,16 @@ pub const ModelConfig = struct {
         };
     }
 
-    /// Dense banks and raw individual experts require the streaming loader.
+    /// Dense banks on archs without a resident BF16 arm and raw individual experts require the streaming loader.
     /// An EXL3 bank is a self-describing quantized weight the resident kernels
     /// read as they are, whatever the trunk's own width says.
     pub fn expertStreamingRequired(self: *const ModelConfig) bool {
-        if ((arch_config.facts(self) orelse arch_config.Facts{}).streams_experts) return true;
+        const facts = arch_config.facts(self) orelse arch_config.Facts{};
+        if (facts.streams_experts) return true;
         if (self.expert_layout == .exl3_k4) return false;
-        return self.supportsExpertStreaming() and
-            (self.quant_bits == 0 or self.expert_layout == .mxfp4_individual or self.expert_layout == .mxfp4_w123);
+        if (!self.supportsExpertStreaming()) return false;
+        if (self.expert_layout == .mxfp4_individual or self.expert_layout == .mxfp4_w123) return true;
+        return self.quant_bits == 0 and !facts.resident_bf16;
     }
 
     /// A MiMo checkpoint keeps its trunk in the source FP8 layout beside source

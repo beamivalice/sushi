@@ -18,6 +18,7 @@ const status = @import("status.zig");
 const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const http_conn = @import("http_conn.zig");
+const loop_download = @import("loop_download.zig");
 const server_state = @import("server_state.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const ModelRegistry = @import("model_registry.zig").ModelRegistry;
@@ -177,7 +178,7 @@ fn buildCatalog(arena: Allocator, io: std.Io, rs: []const []const u8, updates: b
 }
 
 /// The folders the catalog thread looks installed packs up in, copied into `arena`.
-fn catalogRoots(arena: Allocator, io: std.Io) error{ShuttingDown, OutOfMemory}![]const []const u8 {
+fn catalogRoots(arena: Allocator, io: std.Io) error{ ShuttingDown, OutOfMemory }![]const []const u8 {
     const use = RegistryUse.begin() orelse return error.ShuttingDown;
     defer use.end();
     var dest_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -702,11 +703,13 @@ fn render(allocator: Allocator, io: std.Io) ![]u8 {
 /// Hugging Face nothing while automatic checks are off (`--no-update-check`, `pack_update_check: false`).
 pub fn handleGet(allocator: Allocator, stream: *http_conn.Conn, raw_path: []const u8) !void {
     const background = std.mem.indexOf(u8, raw_path, "background=1") != null;
+    const force_refresh = std.mem.indexOf(u8, raw_path, "refresh=1") != null;
     if (!background or pack_update.autoChecksOn()) {
         lock();
         defer unlock();
-        refreshIfStaleLocked(stream.io, std.mem.indexOf(u8, raw_path, "refresh=1") != null);
+        refreshIfStaleLocked(stream.io, force_refresh);
     }
+    if (force_refresh) loop_download.refreshUpstreamAll(stream.io);
     const body = try render(allocator, stream.io);
     defer allocator.free(body);
     try http_conn.sendResponseQuiet(stream, "200 OK", "application/json", body);
@@ -809,7 +812,6 @@ pub fn handleCancel(allocator: Allocator, stream: *http_conn.Conn, body: []const
 const testing = std.testing;
 
 test "downloads: a pack row carries the tier verdict, the recommended pack and its recommended launch" {
-
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     const Row = struct { repo: []const u8, tier_gb: ?u32 = null, fits: ?bool = null, recommended: bool, installed: bool, streams_experts: bool, name: []const u8, launch: ?[]const u8 = null };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -826,9 +828,25 @@ test "downloads: a pack row carries the tier verdict, the recommended pack and i
     const q275 = try row(arena, .{ .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", .size = 40 << 30 }, 64);
     try testing.expect(q275.recommended and q275.fits.? and q275.tier_gb.? == 64 and q275.launch == null);
     try testing.expectEqualStrings("qwen3.8-flash-next", q275.name);
-    const q4 = try row(arena, .{ .repo = "beamster/Qwen3.8-Flash-Next-Sushi-4bpw", .size = null, .installed = "/m/it's/Qwen3.8-Flash-Next-Sushi-4bpw" }, 64);
+    const q4 = try row(arena, .{ .repo = "beamster/Qwen3.8-Flash-Next-Sushi-STQ-4bpw", .size = null, .installed = "/m/it's/Qwen3.8-Flash-Next-Sushi-STQ-4bpw" }, 64);
     try testing.expect(!q4.recommended and !q4.fits.? and q4.installed);
-    try testing.expect(std.mem.startsWith(u8, q4.launch.?, "sushi serve --model '/m/it'\\''s/Qwen3.8-Flash-Next-Sushi-4bpw' --mtp --kv-quant 8"));
+    try testing.expect(std.mem.startsWith(u8, q4.launch.?, "sushi serve --model '/m/it'\\''s/Qwen3.8-Flash-Next-Sushi-STQ-4bpw' --mtp --kv-quant 8"));
+    const q35_225_16 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", .size = 50 << 30, .installed = "/m/q35-225" }, 16);
+    try testing.expect(q35_225_16.recommended and !q35_225_16.fits.? and q35_225_16.tier_gb.? == 24);
+    try testing.expectEqualStrings("qwen4-35b-a3b", q35_225_16.name);
+    try testing.expect(std.mem.startsWith(u8, q35_225_16.launch.?, "sushi serve --model '/m/q35-225' --memory-budget-gb 10 --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 32768"));
+    const q35_225_24 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-2.25bpw", .size = 50 << 30 }, 24);
+    try testing.expect(!q35_225_24.recommended and q35_225_24.fits.? and q35_225_24.tier_gb.? == 24);
+    const q35_3 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-3bpw", .size = 53 << 30, .installed = "/m/q35-3" }, 24);
+    try testing.expect(q35_3.recommended and q35_3.fits.? and q35_3.tier_gb.? == 24);
+    try testing.expectEqualStrings("qwen4-35b-a3b", q35_3.name);
+    try testing.expect(std.mem.startsWith(u8, q35_3.launch.?, "sushi serve --model '/m/q35-3' --mtp --kv-quant 8 --mtp-head-kv-quant --qwen-gdn 16 --ctx-size 32768"));
+    const q35_4_24 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", .size = 57 << 30 }, 24);
+    try testing.expect(!q35_4_24.recommended and !q35_4_24.fits.? and q35_4_24.tier_gb.? == 32);
+    const q35_4_32 = try row(arena, .{ .repo = "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", .size = 57 << 30, .installed = "/m/q35-4" }, 32);
+    try testing.expect(q35_4_32.recommended and q35_4_32.fits.? and q35_4_32.tier_gb.? == 32);
+    try testing.expectEqualStrings("qwen4-35b-a3b", q35_4_32.name);
+    try testing.expect(std.mem.startsWith(u8, q35_4_32.launch.?, "sushi serve --model '/m/q35-4' --mtp --kv-quant 8 --mtp-head-kv-quant --ctx-size 131072"));
     const ds = try row(arena, .{ .repo = "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", .size = 1, .installed = "/m/d" }, 128);
     try testing.expect(ds.streams_experts and ds.fits.?);
     try testing.expectEqualStrings("sushi serve --model '/m/d'", ds.launch.?);
@@ -954,7 +972,6 @@ test "downloads: a pack that cannot fit is stopped once its listing is known, na
     // What is on disk already is not needed again.
     try testing.expect(onEvent(job, .{ .listed = .{ .files = 1, .bytes = v.free + (1 << 40), .present = v.free + (1 << 40) } }));
 }
-
 
 // ── One folder, one identity: spellings of a folder never make two models ──
 

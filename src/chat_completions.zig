@@ -72,6 +72,7 @@ pub fn handleChatCompletions(
     const parsed = (try request_ingress.parseBodyObject(allocator, stream, body, "/v1/chat/completions", false)) orelse return;
     defer parsed.deinit();
     const root = parsed.object;
+    if (!try request_ingress.resolveAblation(allocator, stream, root.get("ablation"), config)) return;
 
     const req = (try request_ingress.checkFields(.chat, allocator, stream, root, "/v1/chat/completions", false)) orelse return;
 
@@ -421,7 +422,7 @@ pub fn handleNonStreamingGeneration(
     stop_sequences: []const []const u8,
     model_name: []const u8,
     has_tools: bool,
-    /// OpenAI-shape tools JSON (for bare-args tool-call inference); null when
+    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
     /// the request defined no tools.
     tools_json: ?[]const u8,
     /// false = client set parallel_tool_calls:false (Anthropic:
@@ -678,7 +679,7 @@ pub fn handleStreamingGeneration(
     /// llama.cpp's server does.
     return_progress: bool,
     has_tools: bool,
-    /// OpenAI-shape tools JSON (for bare-args tool-call inference); null when
+    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
     /// the request defined no tools.
     tools_json: ?[]const u8,
     /// false = client set parallel_tool_calls:false (Anthropic:
@@ -746,6 +747,8 @@ pub fn handleStreamingGeneration(
         .deferred_media = slot_ve_s,
         .vision_key = prefix_cache_mod.chainKey(media_chain),
         .media_chain = media_chain,
+        .session_tag = stream.session_tag,
+        .ablation = stream.ablation,
         .cache_key = cache_key,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,

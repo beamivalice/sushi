@@ -165,6 +165,7 @@ fn setPort(p: u16) void {
     poller.shared.pack_current.set("");
     poller.shared.pack_latest.set("");
     poller.shared.pack_repo.set("");
+    poller.shared.loop = null;
     poller.unlock();
     poller.storePort(p);
     invalidateOwnCache();
@@ -727,6 +728,7 @@ fn refresh() void {
         .latest = take(&pack_new_b, &sh.pack_latest),
         .repo = pack_repo,
     } else null;
+    const loop_info: ?logic.LoopInfo = if (fresh) sh.loop else null;
     var ln: usize = 0;
     for (sh.listings[0..sh.listing_n]) |l| {
         var known = l.known;
@@ -892,6 +894,7 @@ fn refresh() void {
         .sushi_found = g_sushi_found,
         .last_model = g_last_model.get(),
         .model = if (model.len > 0) model else if (loading_name.len > 0) loading_name else null,
+        .loop = loop_info,
         .pack_update = pack_update,
         .mem_mb = mem_mb,
         .bar_version = bar_version,
@@ -971,17 +974,17 @@ fn refresh() void {
             const piece = std.fmt.bufPrint(removable_buf[rn..], "{d},", .{e.port}) catch break;
             rn += piece.len;
         };
-        std.debug.print("sushibar: poll {d} readout=\"{s} status=\"{s}\" start={d} stop={d} server_pid={d} icon={s} ports=\"{s}\" version=\"{s}\" note=\"{s}\" problem={d} pill=\"{s}\" line1=\"{s}\" line2=\"{s}\" toggle=\"{s}\" field_invalid={d} pack=\"{s}\" packcopy=\"{s}\" button=\"{s}\" tip=\"{s}\" removable=\"{s}\" badge={d} models_link={d} last_model=\"{s}\" load=\"{s}\" load_on={d} why=\"{s}\" stats=\"{s}|{s}|{s}\" a11y=\"{s}\" lan={d}\n", .{
-            tick_count,                 readout_text,          status,                 @intFromBool(on.start),
-            @intFromBool(on.stop),      if (own) |e| e.pid else 0,
-            @tagName(bar_button.shownIcon().?), ports_buf[0..pn], header.version,      note_shown,
-            @intFromBool(note_problem and note_shown.len > 0), header.pill.label, header.line1, header.line2,
-            tg.label,                   @intFromBool(port_field.isInvalid()), header.pack_line, pack_tip,
-            update_button.label,        update_button.tip,     removable_buf[0..rn],   @intFromBool(bar_button.shownBadge()),
-            @intFromBool(header.line1_models), g_last_model.get(), mb.label, @intFromBool(mb.enabled), mb.why,
-            header.stats[0].label,      header.stats[1].label, header.stats[2].label,  header.a11y,
-            @intFromBool(g_lan),
+        std.debug.print("sushibar: poll {d} readout=\"{s} status=\"{s}\" start={d} stop={d} server_pid={d} icon={s} ports=\"{s}\" version=\"{s}\" note=\"{s}\" problem={d} pill=\"{s}\" line1=\"{s}\" line2=\"{s}\" toggle=\"{s}\" field_invalid={d} pack=\"{s}\" packcopy=\"{s}\" button=\"{s}\" tip=\"{s}\" removable=\"{s}\" badge={d} models_link={d} last_model=\"{s}\" load=\"{s}\" load_on={d} why=\"{s}\" stats=\"{s}|{s}|{s}\" a11y=\"{s}\" lan={d}", .{
+            tick_count,            readout_text,                          status,                                            @intFromBool(on.start),
+            @intFromBool(on.stop), if (own) |e| e.pid else 0,             @tagName(bar_button.shownIcon().?),                ports_buf[0..pn],
+            header.version,        note_shown,                            @intFromBool(note_problem and note_shown.len > 0), header.pill.label,
+            header.line1,          header.line2,                          tg.label,                                          @intFromBool(port_field.isInvalid()),
+            header.pack_line,      pack_tip,                              update_button.label,                               update_button.tip,
+            removable_buf[0..rn],  @intFromBool(bar_button.shownBadge()), @intFromBool(header.line1_models),                 g_last_model.get(),
+            mb.label,              @intFromBool(mb.enabled),              mb.why,                                            header.stats[0].label,
+            header.stats[1].label, header.stats[2].label,                 header.a11y,                                       @intFromBool(g_lan),
         });
+        std.debug.print(" loop=\"{s}\"\n", .{header.loop_line});
         if (tick_count >= test_polls) quit();
     }
 }
@@ -1014,7 +1017,7 @@ fn openWebPage(page: logic.Page) void {
 }
 
 fn openPage(_: objc.id, _: objc.SEL, sender: objc.id) callconv(.c) void {
-    openWebPage(@enumFromInt(@as(u2, @intCast(objc.msg(isize, sender, "tag", .{})))));
+    openWebPage(@fromBackingInt(@intCast(@as(u2, @intCast(objc.msg(isize, sender, "tag", .{}))))));
 }
 
 fn openModelsAction(_: objc.id, _: objc.SEL, _: objc.id) callconv(.c) void {
@@ -1388,10 +1391,10 @@ fn runMenuBar() noreturn {
     objc.msg(void, port_menu, "addItem:", .{port_field_mi});
     addSeparator(menu);
 
-    open_mis[0] = addItem(menu, "Dashboard", "open:", @intFromEnum(logic.Page.dashboard), "1", "gauge.with.dots.needle.67percent");
-    open_mis[1] = addItem(menu, "Chat", "open:", @intFromEnum(logic.Page.chat), "2", "bubble.left.and.bubble.right");
-    open_mis[2] = addItem(menu, "Models", "open:", @intFromEnum(logic.Page.models), "3", "shippingbox");
-    open_mis[3] = addItem(menu, "Settings", "open:", @intFromEnum(logic.Page.settings), "4", "gearshape");
+    open_mis[0] = addItem(menu, "Dashboard", "open:", @backingInt(logic.Page.dashboard), "1", "gauge.with.dots.needle.67percent");
+    open_mis[1] = addItem(menu, "Chat", "open:", @backingInt(logic.Page.chat), "2", "bubble.left.and.bubble.right");
+    open_mis[2] = addItem(menu, "Models", "open:", @backingInt(logic.Page.models), "3", "shippingbox");
+    open_mis[3] = addItem(menu, "Settings", "open:", @backingInt(logic.Page.settings), "4", "gearshape");
     for (open_mis) |mi| objc.msg(void, mi, "setEnabled:", .{false});
     addSeparator(menu);
 
@@ -1728,4 +1731,78 @@ test "main_bar: status_item survives autorelease pool drain and runloop turn, an
     const after = objc_loadWeakRetained(&weak_item);
     if (after != null) objc.release(after);
     try std.testing.expect(after == null);
+}
+
+test "bar_button: status button attaches no NSTextField/NSControl subviews and draws readout via custom NSView" {
+    const app = objc.msg(objc.id, objc.class("NSApplication"), "sharedApplication", .{});
+    objc.msg(void, app, "setActivationPolicy:", .{@as(isize, 1)});
+    bar_button.loadIcons();
+    const menu = objc.new(objc.class("NSMenu"));
+    defer objc.release(menu);
+
+    const btn = main_bar.initStatusItemForTest(menu);
+    try std.testing.expect(btn != null);
+    defer {
+        bar_button.detach();
+        main_bar.teardown();
+    }
+
+    bar_button.attach(btn);
+    // Regression guard: on macOS 27 multi-monitor NSStatusItem, any NSTextField/NSControl subview inside
+    // NSStatusBarButton triggers an infinite _updateReplicants <-> Auto Layout redraw loop (~30% CPU).
+    const subviews = objc.msg(objc.id, btn, "subviews", .{});
+    const count = objc.msg(usize, subviews, "count", .{});
+    const control_cls = objc.class("NSControl");
+    for (0..count) |i| {
+        const sub = objc.msg(objc.id, subviews, "objectAtIndex:", .{i});
+        try std.testing.expect(!objc.msg(bool, sub, "isKindOfClass:", .{control_cls}));
+    }
+
+    const rv = bar_button.readoutViewForTest();
+    try std.testing.expect(rv != null);
+    try std.testing.expect(objc.msg(bool, rv, "isHidden", .{}));
+    // Clicks over the readout pass straight through to the parent status bar button.
+    try std.testing.expect(objc.msg(objc.id, rv, "hitTest:", .{objc.NSPoint{ .x = 4, .y = 4 }}) == null);
+
+    bar_button.setReadout(btn, .{ .caption = "TOK/S", .value = "88.4" });
+    try std.testing.expect(!objc.msg(bool, rv, "isHidden", .{}));
+    const frame = objc.msg(objc.NSRect, rv, "frame", .{});
+    try std.testing.expect(frame.w >= 44.0 and frame.h > 0.0);
+
+    // Exercise drawRect: through AppKit's display path and verify non-empty glyph pixels are painted.
+    const rv_bounds = objc.msg(objc.NSRect, rv, "bounds", .{});
+    const rep = objc.msg(objc.id, rv, "bitmapImageRepForCachingDisplayInRect:", .{rv_bounds});
+    try std.testing.expect(rep != null);
+    objc.msg(void, rv, "cacheDisplayInRect:toBitmapImageRep:", .{ rv_bounds, rep });
+    const px_ptr = objc.msg(?[*]const u8, rep, "bitmapData", .{});
+    const px_w: usize = @intCast(objc.msg(isize, rep, "pixelsWide", .{}));
+    const px_h: usize = @intCast(objc.msg(isize, rep, "pixelsHigh", .{}));
+    const bpr: usize = @intCast(objc.msg(isize, rep, "bytesPerRow", .{}));
+    try std.testing.expect(px_ptr != null and px_w > 0 and px_h > 0);
+    var nonzero_bytes: usize = 0;
+    for (0..px_h) |y| {
+        for (px_ptr.?[y * bpr .. y * bpr + px_w * 4]) |b| {
+            if (b != 0) nonzero_bytes += 1;
+        }
+    }
+    try std.testing.expect(nonzero_bytes > 0);
+
+    bar_button.setReadout(btn, logic.readout_none);
+    try std.testing.expect(objc.msg(bool, rv, "isHidden", .{}));
+
+    // Exercise preview dealloc + slot cleanup across sequential alloc/release scopes.
+    for ([_]logic.Readout{
+        .{ .caption = "TOK/S", .value = "105" },
+        .{ .caption = "READ", .value = "50%" },
+    }) |ro| {
+        const pool = objc_autoreleasePoolPush();
+        const pbtn = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSButton"), "alloc", .{}), "initWithFrame:", .{objc.NSRect{ .x = 0, .y = 0, .w = 96, .h = 24 }});
+        bar_button.attachPreview(pbtn, ro, false, false);
+        const pb = objc.msg(objc.NSRect, pbtn, "bounds", .{});
+        const prep = objc.msg(objc.id, pbtn, "bitmapImageRepForCachingDisplayInRect:", .{pb});
+        try std.testing.expect(prep != null);
+        objc.msg(void, pbtn, "cacheDisplayInRect:toBitmapImageRep:", .{ pb, prep });
+        objc.release(pbtn);
+        objc_autoreleasePoolPop(pool);
+    }
 }

@@ -1210,16 +1210,39 @@ test "decode share: the default is 0.25 and reaches /props" {
 
 test "decode share: the kill switch disables the effective share" {
     const saved_share = scheduler.prefill_decode_share;
+    const saved_explicit = scheduler.prefill_decode_share_explicit;
     const saved_interleave = swapPrefillInterleaveForTest(false);
     defer {
         scheduler.prefill_decode_share = saved_share;
+        scheduler.prefill_decode_share_explicit = saved_explicit;
         _ = swapPrefillInterleaveForTest(saved_interleave);
     }
     scheduler.prefill_decode_share = 0.5;
     try testing.expectEqual(@as(f32, 0), prefillDecodeShare());
+    try testing.expectEqual(@as(f32, 0), scheduler.prefillDecodeShareFor(7, 1));
     _ = swapPrefillInterleaveForTest(true);
     try testing.expectEqual(@as(f32, 0.5), prefillDecodeShare());
+    try testing.expectEqual(@as(f32, 0.5), scheduler.prefillDecodeShareFor(7, 1));
+    // Default (0.25, not explicit) scales with active decoding concurrency; explicit 0.25 stays pinned.
+    scheduler.prefill_decode_share = sched_policy.PREFILL_DECODE_SHARE_DEFAULT;
+    scheduler.prefill_decode_share_explicit = false;
+    try testing.expectEqual(@as(f32, 0.25), scheduler.prefillDecodeShareFor(2, 1));
+    try testing.expectApproxEqAbs(@as(f32, 0.50), scheduler.prefillDecodeShareFor(7, 1), 1e-6);
+    scheduler.prefill_decode_share_explicit = true;
+    try testing.expectEqual(@as(f32, 0.25), scheduler.prefillDecodeShareFor(7, 1));
     try testing.expectEqual(std.math.maxInt(u64), sched_policy.decodeShareBudgetNs(std.math.maxInt(u64), 0.9));
+}
+
+test "slot: fused_sample is one-shot consumed in decoding phase and cleared cleanly" {
+    var slot = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    try testing.expectEqual(@as(?i32, null), slot.takeFusedSample());
+    slot.setFusedSample(42);
+    try testing.expectEqual(@as(?i32, 42), slot.takeFusedSample());
+    // Second read returns null (one-shot handoff).
+    try testing.expectEqual(@as(?i32, null), slot.takeFusedSample());
+    slot.setFusedSample(99);
+    slot.setFusedSample(null);
+    try testing.expectEqual(@as(?i32, null), slot.takeFusedSample());
 }
 
 test "prefill pick: the loop runs the request with the fewest units left, one its client left before any, and counts each wait" {

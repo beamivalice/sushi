@@ -475,7 +475,9 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             if (protect_oom) continue;
             const held = live.reserved +| sib_reserved +| (retainedTokensFor(sch, s.model) -| own -| sib_own) +| slotReservation(s);
             const need = held -| cfg.max_kv_tokens;
-            if (need == 0 or hc.evictOldestForTokens(need, protect.items()) == 0) continue;
+            // `queue_mu` is held here and we are outside `arch_handle.turnFor`: defer any lazy SSD
+            // eviction spills until `admitPending` unlocks `queue_mu` and enters each model's turn.
+            if (need == 0 or hc.evictOldestForTokensDeferringSpill(need, protect.items()) == 0) continue;
             reclaimed = true;
         }
         if (!reclaimed or pass >= 8) break;
@@ -839,6 +841,9 @@ pub fn memoryAdmitFilter(sch: *Scheduler, admit_idx: []const usize, admitted_out
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
         if (s.model.handle == null and numbers_fn == null) continue;
+        const policy = @import("bills_policy.zig");
+        const pricing = policy.priceAblation(@import("arch/adaptive.zig").requestAblated(&s.request));
+        defer policy.pricing_ablation = pricing;
         domains[i] = cfg.static_ledger;
         if (cfg.static_ledger != null) {
             var protect: EntryIdSet = .{};

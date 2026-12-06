@@ -7,6 +7,7 @@ const model_mod = @import("../model.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
 const shared = @import("../arch/cooler_pipelines.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
 
 const ModelConfig = model_mod.ModelConfig;
 
@@ -21,6 +22,7 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_DSV41_ENGRAM_REUSE",
     "SUSHI_DSV41_STQ_ROUTER_SCALE",
     "SUSHI_DSV41_CAPTURE_LEAN",
+    "SUSHI_LOOP_LIVE",
 };
 
 /// What a DeepSeek load's pipeline manifest is keyed by: the pack geometry, quant/tile layout, residency, expert drop,
@@ -105,10 +107,20 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     if (config.loop.spec.isRequested() or config.loop.active) {
+        const eff_depth: u32 = if (config.loop.active or config.loop.probed) config.loop.depth else (config.loop.spec.depth orelse 0);
         d.addInt("loop active", 1);
-        d.addInt("loop depth", if (config.loop.active) config.loop.depth else (config.loop.spec.depth orelse 0));
+        d.addInt("loop depth", eff_depth);
         d.addInt("loop trained passes", config.loop.trained_passes);
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
+        if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
+        if (config.loop.delta_rms_match) d.addInt("loop delta rms match", 1);
+        const early_exit_active = if (config.loop.active)
+            (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)
+        else
+            dsv41_loop.resolveEarlyExitCos(config.loop.spec) > 0;
+        if (!@import("../tp.zig").on() and eff_depth >= 3 and early_exit_active) d.addInt("loop early exit", 1);
+        const rw = dsv41_loop.ringWindow();
+        if (rw != 0) d.addInt("loop ring window", rw);
         if (config.loop.spec.dir) |dir| d.add("loop dir", dir);
     }
     shared.addRecipeEnv(&d);
@@ -462,4 +474,63 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     var other_targets = base;
     other_targets.dsv41.?.dspark.targets[0] ^= 1;
     try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_targets)));
+
+    // Loop early-exit salting activates at depth >= 3 via spec (< 1.0) and matches pre-load vs active; `1.0` stays unsalted.
+    var loop_d3 = base;
+    loop_d3.loop.spec = .{ .enabled = true, .depth = 3 };
+    loop_d3.loop.probed = true;
+    loop_d3.loop.depth = 3;
+    const s_d3 = scopeKey(&loop_d3);
+
+    var loop_d3_one = loop_d3;
+    loop_d3_one.loop.spec.exit_cos = 1.0;
+    loop_d3_one.loop.spec.exit_cos_given = true;
+    try testing.expectEqualSlices(u8, &s_d3, &scopeKey(&loop_d3_one));
+
+    var loop_d3_exit = loop_d3;
+    loop_d3_exit.loop.spec.exit_cos = 0.98;
+    const s_d3_exit_pre = scopeKey(&loop_d3_exit);
+    try testing.expect(!std.mem.eql(u8, &s_d3, &s_d3_exit_pre));
+
+    var loop_d3_exit_active = loop_d3_exit;
+    loop_d3_exit_active.loop.active = true;
+    loop_d3_exit_active.loop.exit_cos = 0.98;
+    try testing.expectEqualSlices(u8, &s_d3_exit_pre, &scopeKey(&loop_d3_exit_active));
+
+    // At depth 2, exit_cos stays inactive and does not change the scope key.
+    var loop_d2 = base;
+    loop_d2.loop.spec = .{ .enabled = true, .depth = 2 };
+    loop_d2.loop.probed = true;
+    loop_d2.loop.depth = 2;
+    var loop_d2_exit = loop_d2;
+    loop_d2_exit.loop.spec.exit_cos = 0.98;
+    try testing.expectEqualSlices(u8, &scopeKey(&loop_d2), &scopeKey(&loop_d2_exit));
+
+    // Under TP (`tp.on()`), exit_cos stays inactive in both pre-load and active scope keys.
+    {
+        const tp = @import("../tp.zig");
+        const plan_api = @import("../tensor/plan/plan_api.zig");
+        const prev_mode = plan_api.session.mode;
+        const prev_planned = tp.planned_size;
+        defer {
+            plan_api.session.mode = prev_mode;
+            tp.planned_size = prev_planned;
+        }
+        plan_api.session.mode = .dry;
+        tp.planned_size = 2;
+        try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit));
+        try testing.expectEqualSlices(u8, &scopeKey(&loop_d3), &scopeKey(&loop_d3_exit_active));
+    }
+
+    // `delta_rms_match` salting isolates `true` from `false`.
+    var loop_base = base;
+    loop_base.loop.spec = .{ .enabled = true, .depth = 3 };
+    loop_base.loop.probed = true;
+    loop_base.loop.depth = 3;
+    loop_base.loop.trained_passes = 3;
+    const s_loop_false = arch.coolerPipelineScope(&loop_base);
+    var loop_drm = loop_base;
+    loop_drm.loop.delta_rms_match = true;
+    const s_loop_true = arch.coolerPipelineScope(&loop_drm);
+    try testing.expect(!std.mem.eql(u8, &s_loop_false, &s_loop_true));
 }

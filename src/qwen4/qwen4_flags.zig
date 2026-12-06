@@ -101,7 +101,7 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
     const eff_ref = mt.effectiveCdRef(use.loop);
     return std.fmt.bufPrint(
         buf,
-        "[qwen4] loop: layers {d}..{d} run {d} pass(es) ({d} trained, mixers={d} {s}, s_hat={s}, cd={d:.3}/{s}/{s})",
+        "[qwen4] loop: layers {d}..{d} run {d} pass(es) ({d} trained, mixers={d} {s}, s_hat={s}{s}, cd={d:.3}/{s}/{s})",
         .{
             mt.core_start,
             mt.core_end - 1,
@@ -110,11 +110,39 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
             mt.mixer_layers_len,
             @tagName(mt.mixer_source),
             @tagName(mt.s_hat_mode),
+            if (mt.delta_rms_match) ", delta_rms_match" else "",
             eff_omega,
             @tagName(eff_ref),
             @tagName(mt.loop_cd_rms_mode),
         },
     ) catch null;
+}
+
+/// Probes planned Qwen4 loop adapter geometry, header-only resident weight bytes, and manifest identity
+/// before streaming budget solving, Stage-1 eviction, preflight, and pipeline scope computation.
+pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
+    if (config.loop.active or !enabled or !config.loop.spec.isRequested()) return;
+    const gpa = std.heap.c_allocator;
+    const dir_opt = qwen4_loop.resolveDirForSpec(gpa, io, model_dir, config.loop.spec) catch return;
+    const dir = dir_opt orelse return;
+    defer gpa.free(dir);
+    const mt = qwen4_loop.readMetaFromDir(gpa, io, dir) catch return;
+    const eff_depth: u32 = @intCast(config.loop.spec.effectiveDepth(mt.num_passes, false));
+    const planned = eff_depth >= 2;
+    const resident = if (planned) (qwen4_loop.estimateResidentBytesFromDir(gpa, io, dir) catch 0) else 0;
+    config.loop.planned_active = planned;
+    config.loop.probed = true;
+    config.loop.depth = eff_depth;
+    config.loop.trained_passes = mt.num_passes;
+    config.loop.core_start = mt.core_start;
+    config.loop.core_end = mt.core_end;
+    config.loop.resident_bytes = resident;
+    config.loop.digest = mt.runtimeDigest(config.loop.spec);
+    config.loop.delta_rms_match = mt.delta_rms_match;
+    config.loop.w_dtype_tag = switch (mt.dtype) {
+        .bfloat16 => 1,
+        .float16 => 2,
+    };
 }
 
 /// Launch-flag refusals specific to Flash-Next (invalid `--loop*` combos, `--loop` off Sushi Cooler or with DFlash2).
@@ -171,4 +199,41 @@ test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and 
     c.expert_layout = .mxfp4_split;
     try std.testing.expect(!flags.supportsLoop(&c));
     try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "Sushi Cooler") != null);
+}
+
+test "qwen4 flags: qwen4_moe Cooler pack supportsLoop and loopBootLine tags delta_rms_match iff active" {
+    const c: model.ModelConfig = .{
+        .model_type = "qwen4_moe",
+        .num_hidden_layers = 40,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .pair1,
+        .cooler = .{ .for_test = true },
+    };
+    try std.testing.expect(flags.supportsLoop(&c));
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }) == null);
+
+    var mt: qwen4_loop.Meta = .{
+        .sha256 = @splat(0),
+        .num_passes = 3,
+        .core_start = 12,
+        .core_end = 28,
+        .hc_count = 4,
+        .hidden_size = 2048,
+        .mixer_layers_len = 4,
+        .mixer_source = .core_exit,
+        .s_hat_mode = .rms_match,
+        .coda_lora_layers = 0,
+        .loop_cd_ref = .first,
+        .loop_cd_rms_mode = .per_stream,
+        .delta_rms_match = false,
+        .dtype = .bfloat16,
+        .tensor_count = 36,
+    };
+    var buf: [256]u8 = undefined;
+    const v3_line = loopBootLine(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }, mt, &buf).?;
+    try std.testing.expect(std.mem.indexOf(u8, v3_line, "delta_rms_match") == null);
+
+    mt.delta_rms_match = true;
+    const v4_line = loopBootLine(&c, .{ .loop = .{ .enabled = true, .depth = 3 } }, mt, &buf).?;
+    try std.testing.expect(std.mem.indexOf(u8, v4_line, ", delta_rms_match,") != null);
 }

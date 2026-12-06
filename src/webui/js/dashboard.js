@@ -49,9 +49,9 @@
   const putClass = (el, cls) => { if (el.className !== cls) el.className = cls; };
   const fmt = (n, d = 0) => n == null || !isFinite(n) ? '-' : n.toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d });
   const fmtInt = n => fmt(n, 0);
-  const compact = n => n >= 1e9 ? fmt(n / 1e9, 2) + 'B' : n >= 1e6 ? fmt(n / 1e6, 2) + 'M' : n >= 1e4 ? fmt(n / 1e3, 1) + 'k' : fmtInt(n);
+  const compact = n => n >= 999995000 ? fmt(n / 1e9, 2) + 'B' : n >= 999950 ? fmt(n / 1e6, 2) + 'M' : n >= 1e4 ? fmt(n / 1e3, 1) + 'k' : fmtInt(n);
   const gib = b => b / 1073741824;
-  const bytes = b => b >= 1073741824 ? fmt(gib(b), 2) + ' GiB' : b >= 1048576 ? fmt(b / 1048576, 1) + ' MiB' : fmt(b / 1024, 0) + ' KiB';
+  const bytes = b => b >= 1023.95 * 1048576 ? fmt(gib(b), 2) + ' GiB' : b >= 1023.5 * 1024 ? fmt(b / 1048576, 1) + ' MiB' : fmt(b / 1024, 0) + ' KiB';
   const span = s => s < 60 ? s + 's' : s < 3600 ? Math.round(s / 60) + 'm' : Math.floor(s / 3600) + 'h' + (s % 3600 ? Math.round(s % 3600 / 60) + 'm' : '');
   // Each unit is picked after rounding, so 59.996 s reads 1m 0s and not 60.00 s.
   const secs = s => !isFinite(s) ? '-' : s < 0.9995 ? fmt(s * 1000, 0) + ' ms' : s < 59.995 ? fmt(s, 2) + ' s' : Math.floor(Math.round(s) / 60) + 'm ' + Math.round(s) % 60 + 's';
@@ -706,8 +706,8 @@
       const p = m.state === 'ready' ? modelProps.get(m.id) : null;
       if (!p || typeof p !== 'object') continue;
       const pc = p.settings?.prefix_cache || {};
-      t.known = true; t.ssd += pc.disk_used_bytes || 0; t.cap = Math.max(t.cap, pc.disk_bytes || 0); t.entries += pc.disk_entries || 0;
-      t.ramOn ||= !!pc.ram_enabled; t.ramBudget = Math.max(t.ramBudget, pc.mem_bytes || 0);
+      t.known = true; t.ssd += pc.disk_used_bytes || 0; t.cap += pc.disk_bytes || 0; t.entries += pc.disk_entries || 0;
+      t.ramOn ||= !!pc.ram_enabled; t.ramBudget += pc.mem_bytes || 0;
       if (pc.volume) t.volume = pc.volume;
     }
     return t;
@@ -1405,8 +1405,9 @@
       return ['Memory', rows, 'Free is the room left for the GPU. If little is left, long requests may be refused.', 'process footprint, MLX active, MLX cache, MLX peak'];
     },
     cache: () => {
-      const d = serverInfo.disk;
-      const rows = d ? [['Disk cache used', `${bytes(d.disk_used_bytes || 0)} of ${bytes(d.disk_bytes)}`], ['Conversations saved', fmtInt(d.disk_entries)]] : [['Disk cache', 'off or not reported']];
+      const t = cacheTiers(), d = serverInfo.disk;
+      const rows = t.cap ? [['Disk cache used', `${bytes(t.ssd)} of ${bytes(t.cap)}`], ['Conversations saved', fmtInt(t.entries)]]
+        : d ? [['Disk cache used', `${bytes(d.disk_used_bytes || 0)} of ${bytes(d.disk_bytes)}`], ['Conversations saved', fmtInt(d.disk_entries)]] : [['Disk cache', 'off or not reported']];
       return ['Prompt cache', rows, 'Saved conversations let follow-up requests skip re-reading their prompt. The oldest are dropped when the assigned space fills.', 'SSD prefix cache (disk tier, evictions)'];
     },
   };

@@ -2,10 +2,11 @@
 //! - Load-time upload and one-time host pre-transformation (`entry_a_t` interleaved + transposed to
 //!   `[r, 2*hc*D]`, `entry_b_t`/`mix_b_t` split to `[hc, r, D]`, shared-input LoRAs stacked into one
 //!   transposed `a_t` per input group so `attn_in` and `ffn_in` each run ONE `loop_ops.loraDown`).
-//! - Zero-new-kernel (`+0 B` `sushi.metallib`) runtime `applyEntry`, `applyCrossMixInto`, and `applyLoopCd`
-//!   operating directly on Qwen4's `[B, L, hc * D]` hyper-connection stream.
+//! - Fused Cooler-native runtime `applyEntry`, `applyCrossMixInto`, and `applyLoopCd`
+//!   operating directly on Qwen4's `[B, L, hc * D]` hyper-connection stream (v3 single-pass, v4 2-stage `delta_rms_match`).
 //! - Pipeline pre-warming (`warmPipelines`) for `0` late pipelines after `core.seal()`.
 const std = @import("std");
+const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const model_mod = @import("../model.zig");
@@ -21,7 +22,7 @@ pub const WorkspaceEntryGpu = struct {
     norm_s_w: A = .{ .ctx = null }, // F32 [hc, D]
     norm_a_w: A = .{ .ctx = null }, // F32 [hc, D]
     a_flat_t: A = .{ .ctx = null }, // W_DT [r_entry, 2 * hc * D] (interleaved per stream: [ns_0, na_0, ...])
-    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_entry, D]
+    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_entry, D] (grouped per stream for fused v3 & v4 entryUpMix)
     rank: c_int = 0,
     gs_tanh: []A = &.{}, // [pass_slots] F32 [hc, D]
     gm: []A = &.{}, // [pass_slots] F32 [hc, D]
@@ -47,7 +48,7 @@ pub const CrossMixerGpu = struct {
     layer_id: u32 = 0,
     norm_w: A = .{ .ctx = null }, // F32 [hc, D]
     a_flat_t: A = .{ .ctx = null }, // W_DT [r_mix, hc * D]
-    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_mix, D]
+    b_per_hc: A = .{ .ctx = null }, // W_DT [hc, r_mix, D] (grouped per stream for fused v3 & v4 crossUpMixIntoWith)
     rank: c_int = 0,
     one_plus_dkappa: []A = &.{}, // [pass_slots] F32 [hc, D]
     gamma: []A = &.{}, // [pass_slots] F32 [hc, D]
@@ -98,6 +99,46 @@ pub const LoopRuntime = struct {
         self.* = undefined;
     }
 
+    fn appendLayerLora(vec: mlx.mlx_vector_array, l: *const LayerLoraGpu) void {
+        inline for (.{ l.gdn_in_a_t, l.attn_in_a_t, l.moe_in_a_t }) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        }
+        inline for (.{
+            l.gdn_qkv,     l.gdn_z,     l.gdn_a,       l.gdn_b,  l.gdn_out,
+            l.attn_q,      l.attn_k,    l.attn_v,      l.attn_o, l.moe_gate,
+            l.shared_gate, l.shared_up, l.shared_down,
+        }) |pair| {
+            if (pair.a_t.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, pair.a_t);
+            if (pair.b.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, pair.b);
+        }
+    }
+
+    /// Appends every resident GPU weight array owned by this loop runtime into `vec` for Cooler slab ownership.
+    pub fn appendWeights(self: *const LoopRuntime, vec: mlx.mlx_vector_array) void {
+        inline for (.{ self.entry.norm_s_w, self.entry.norm_a_w, self.entry.a_flat_t, self.entry.b_per_hc }) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        }
+        for (self.entry.gs_tanh) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(vec, arr);
+        };
+        for (self.entry.gm) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(vec, arr);
+        };
+        for (self.mixers) |*m| {
+            inline for (.{ m.norm_w, m.a_flat_t, m.b_per_hc }) |arr| {
+                if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+            }
+            for (m.one_plus_dkappa) |arr| if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+            };
+            for (m.gamma) |arr| if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+            };
+        }
+        for (self.core_loras) |*l| appendLayerLora(vec, l);
+        for (self.coda_loras) |*l| appendLayerLora(vec, l);
+    }
+
     /// True iff `depth >= 2` (loop passes actually run). `T = 1` bypasses all loop code.
     pub fn isActive(self: *const LoopRuntime) bool {
         return self.depth >= 2;
@@ -127,7 +168,7 @@ pub const LoopRuntime = struct {
     }
 
     /// Fused `FourStreamWorkspaceEntry` on Qwen4 `[B, L, hc * D]` streams (`pass >= 1`).
-    /// Zero `delta` DRAM buffer, zero RMS recomputation, `+0 B` `sushi.metallib`.
+    /// Zero `mlx_tile` broadcast copies, zero RMS recomputation, fused v3 and v4 `delta_rms_match`.
     pub fn applyEntry(self: *const LoopRuntime, s: S, anchor_bhc: A, prev_bhc: A, pass: usize) !A {
         const sh = mlx.getShape(anchor_bhc);
         if (sh.len != 3) return error.TensorShape;
@@ -165,14 +206,13 @@ pub const LoopRuntime = struct {
         const mid2 = try loop_ops.loraDown(s, cat2, self.entry.a_flat_t);
         defer _ = mlx.mlx_array_free(mid2);
 
+        // Zero-copy [rows, 1, R] broadcast view: both v3 and v4 fused Metal kernels broadcast mid_hc == 1
+        // across all hc streams with zero `mlx_tile` copy dispatch.
         var mid1 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(mid1);
         try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, self.entry.rank }, 3, s));
-        var mid3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid3);
-        try mlx.check(mlx.mlx_tile(&mid3, mid1, &[_]c_int{ 1, hc, 1 }, 3, s));
 
-        const out3 = try loop_ops.entryUpMix(s, anchor3, prev3, nc.stats, mid3, .{
+        const out3 = try loop_ops.entryUpMix(s, anchor3, prev3, nc.stats, mid1, .{
             .gs = self.entry.gs_tanh[p_slot],
             .gm = self.entry.gm[p_slot],
             .a_t = self.entry.a_flat_t,
@@ -181,6 +221,7 @@ pub const LoopRuntime = struct {
             .norm_a_w = self.entry.norm_a_w,
             .s_hat_mode = self.s_hat_mode,
             .gs_is_tanh = true,
+            .delta_rms_match = self.meta.delta_rms_match,
             .eps = 1e-6,
         });
         defer _ = mlx.mlx_array_free(out3);
@@ -217,15 +258,9 @@ pub const LoopRuntime = struct {
         const mid2 = try loop_ops.loraDown(s, u_2d, mixer.a_flat_t);
         defer _ = mlx.mlx_array_free(mid2);
 
-        var mid1 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid1);
-        try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, mixer.rank }, 3, s));
-        var mid3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid3);
-        try mlx.check(mlx.mlx_tile(&mid3, mid1, &[_]c_int{ 1, hc, 1 }, 3, s));
-
-        // Transfer sole ownership into 3D view so `crossUpMixInto` can write in-place (0 B allocation).
+        // Transfer sole ownership into 3D view so `crossUpMixIntoWith` can write in-place (0 B allocation).
         var h3 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(h3);
         var h_live = h_cur_bhc.*;
         h_cur_bhc.* = .{ .ctx = null };
         errdefer if (h_live.ctx != null) {
@@ -234,15 +269,19 @@ pub const LoopRuntime = struct {
         try mlx.check(mlx.mlx_reshape(&h3, h_live, &[_]c_int{ rows, hc, d }, 3, s));
         _ = mlx.mlx_array_free(h_live);
         h_live = .{ .ctx = null };
-        defer _ = mlx.mlx_array_free(h3);
 
-        const out3 = try loop_ops.crossUpMixInto(
+        var mid1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mid1);
+        try mlx.check(mlx.mlx_reshape(&mid1, mid2, &[_]c_int{ rows, 1, mixer.rank }, 3, s));
+
+        const out3 = try loop_ops.crossUpMixIntoWith(
             s,
             h3,
-            mid3,
+            mid1,
             mixer.b_per_hc,
             mixer.one_plus_dkappa[p_slot],
             mixer.gamma[p_slot],
+            .{ .delta_rms_match = self.meta.delta_rms_match, .eps = 1e-6 },
         );
         defer _ = mlx.mlx_array_free(out3);
 
@@ -299,7 +338,8 @@ pub const LoopRuntime = struct {
     }
 };
 
-fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !void {
+pub fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !void {
+    const l_one: c_int = 1;
     const l_dec: c_int = 2;
     const l_pf: c_int = 36;
     const hc: c_int = 2;
@@ -329,10 +369,14 @@ fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !voi
         }
     }.f;
 
+    const x1 = try mk(s, buf_x[0 .. 1 * 2 * 16], &.{ l_one, hc, d }, act_dt);
+    defer _ = mlx.mlx_array_free(x1);
     const xd = try mk(s, buf_x[0 .. 2 * 2 * 16], &.{ l_dec, hc, d }, act_dt);
     defer _ = mlx.mlx_array_free(xd);
     const xp = try mk(s, &buf_x, &.{ l_pf, hc, d }, act_dt);
     defer _ = mlx.mlx_array_free(xp);
+    const x1_2 = try mk(s, buf_x[0..16], &.{ 1, d }, act_dt);
+    defer _ = mlx.mlx_array_free(x1_2);
     const xd2 = try mk(s, buf_x[0 .. 2 * 2 * 16], &.{ l_dec * hc, d }, act_dt);
     defer _ = mlx.mlx_array_free(xd2);
     const xp2 = try mk(s, &buf_x, &.{ l_pf * hc, d }, act_dt);
@@ -350,7 +394,7 @@ fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !voi
     const lb = try mk(s, &buf_lb, &.{ r, d }, w_dt);
     defer _ = mlx.mlx_array_free(lb);
 
-    for ([_]A{ xd, xp }) |xs| {
+    for ([_]A{ x1, xd, xp }) |xs| {
         const l_cur = mlx.getShape(xs)[0];
         const nc = try loop_ops.entryNormConcat(s, xs, xs, w_f32, w_f32, w_dt, .mul_ref_rms, 1e-6, g_f32);
         defer nc.deinit();
@@ -362,10 +406,7 @@ fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !voi
         var mid1 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(mid1);
         try mlx.check(mlx.mlx_reshape(&mid1, mid2, &.{ l_cur, 1, r }, 3, s));
-        var mid3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(mid3);
-        try mlx.check(mlx.mlx_tile(&mid3, mid1, &.{ 1, hc, 1 }, 3, s));
-        const e_out = try loop_ops.entryUpMix(s, xs, xs, nc.stats, mid3, .{
+        const e_out = try loop_ops.entryUpMix(s, xs, xs, nc.stats, mid1, .{
             .gs = g_f32,
             .gm = g_f32,
             .a_t = ea,
@@ -376,15 +417,46 @@ fn warmCrossDtypeLoopPsos(s: S, act_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype) !voi
             .gs_is_tanh = true,
         });
         _ = mlx.mlx_array_free(e_out);
+        const e_rms = try loop_ops.entryUpMix(s, xs, xs, nc.stats, mid1, .{
+            .gs = g_f32,
+            .gm = g_f32,
+            .a_t = ea,
+            .b = eb,
+            .norm_s_w = w_f32,
+            .norm_a_w = w_f32,
+            .s_hat_mode = .mul_ref_rms,
+            .gs_is_tanh = true,
+            .delta_rms_match = true,
+        });
+        _ = mlx.mlx_array_free(e_rms);
 
         const u = try loop_ops.rmsNormOnePlus(s, xs, w_f32, w_dt, 1e-6, g_f32);
         defer _ = mlx.mlx_array_free(u);
-        const c_out = try loop_ops.crossUpMix(s, xs, mid3, eb, g_f32, g_f32);
+        const c_out = try loop_ops.crossUpMix(s, xs, mid1, eb, g_f32, g_f32);
         _ = mlx.mlx_array_free(c_out);
+        const c_rms = try loop_ops.crossUpMixWith(s, xs, mid1, eb, g_f32, g_f32, .{ .delta_rms_match = true });
+        _ = mlx.mlx_array_free(c_rms);
     }
-    for ([_]A{ xd2, xp2 }) |x2| {
+    for ([_]A{ x1_2, xd2, xp2 }) |x2| {
         const y = try loop_ops.loraAdd(s, x2, x2, .{ .a_t = la, .b = lb, .scale = 1.0, .round = .sushi });
         _ = mlx.mlx_array_free(y);
+    }
+    // Counted split-K loraDown (`sushi_loop_lora_down_splitk`, K >= 1024, L <= joined_rows_cap)
+    // for `(act_dt, w_dt)` (core/coda LoRAs) and `(w_dt, w_dt)` (`applyEntry` / `applyCrossMixInto`).
+    if (mlx.engine.enabled and mlx.engine.isStream(s)) {
+        var x_act_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_act_1k);
+        try mlx.check(mlx.mlx_zeros(&x_act_1k, &[_]c_int{ 1, 1024 }, 2, act_dt, s));
+        var x_w_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x_w_1k);
+        try mlx.check(mlx.mlx_zeros(&x_w_1k, &[_]c_int{ 1, 1024 }, 2, w_dt, s));
+        var a_1k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a_1k);
+        try mlx.check(mlx.mlx_zeros(&a_1k, &[_]c_int{ r, 1024 }, 2, w_dt, s));
+        const d_act = try loop_ops.loraDown(s, x_act_1k, a_1k);
+        _ = mlx.mlx_array_free(d_act);
+        const d_w = try loop_ops.loraDown(s, x_w_1k, a_1k);
+        _ = mlx.mlx_array_free(d_w);
     }
 }
 
@@ -392,13 +464,23 @@ fn warmF32BaseLoraUp(s: S, w_dt: mlx.mlx_dtype) !void {
     var buf_base: [2 * 16]f32 = @splat(0.1);
     var buf_mid: [2 * 4]f32 = @splat(0.1);
     var buf_b: [4 * 16]f32 = @splat(0.05);
-    const host = mlx.engine.enter(s);
-    const base = try mlx.newData(&buf_base, &.{ 2, 16 }, .float32);
-    const mid = try mlx.newData(&buf_mid, &.{ 2, 4 }, .float32);
-    const b_f32 = try mlx.newData(&buf_b, &.{ 4, 16 }, .float32);
-    host.end();
+    const base = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&buf_base, &.{ 2, 16 }, .float32);
+    };
     defer _ = mlx.mlx_array_free(base);
+    const mid = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&buf_mid, &.{ 2, 4 }, .float32);
+    };
     defer _ = mlx.mlx_array_free(mid);
+    const b_f32 = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&buf_b, &.{ 4, 16 }, .float32);
+    };
     defer _ = mlx.mlx_array_free(b_f32);
     var b = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b);
@@ -594,15 +676,7 @@ pub fn initFromLoaded(
             .rms_match => .rms_match,
         },
         .w_dtype = w_dt,
-        .digest = blk_dig: {
-            const canon_omega: f32 = if (eff_omega == 0.0) 0.0 else eff_omega;
-            var h = std.hash.Wyhash.init(loaded.digestAt(eff_depth));
-            h.update(std.mem.asBytes(&@as(u32, @bitCast(canon_omega))));
-            const rb: u8 = @backingInt(eff_ref);
-            const rms_b: u8 = @backingInt(mt.loop_cd_rms_mode);
-            h.update(&.{ rb, rms_b });
-            break :blk_dig h.final() | 1;
-        },
+        .digest = mt.runtimeDigest(spec),
         .resident_bytes = loaded.residentBytes(),
     };
     errdefer rt.deinit();
@@ -615,7 +689,7 @@ pub fn initFromLoaded(
     const pass_slots: usize = mt.num_passes - 1;
 
     // 1. Workspace entry: reorder entry_a_t [2*hc*D, r] -> interleaved transposed [r, 2*hc*D];
-    //    split entry_b_t [r, hc*D] -> [hc, r, D].
+    //    split entry_b_t [r, hc*D] -> [hc, r, D] for fused v3 & v4 `entryUpMix`.
     rt.entry.rank = @intCast(loaded.entry.rank);
     rt.entry.norm_s_w = try uploadF32(s, loaded.entry.norm_s, &.{ @intCast(hc), @intCast(d) }, &eval_list, gpa);
     rt.entry.norm_a_w = try uploadF32(s, loaded.entry.norm_a, &.{ @intCast(hc), @intCast(d) }, &eval_list, gpa);
@@ -657,7 +731,8 @@ pub fn initFromLoaded(
         rt.entry.gm[ps] = try uploadF32(s, loaded.entry.gm[ps], &.{ @intCast(hc), @intCast(d) }, &eval_list, gpa);
     }
 
-    // 2. Cross-pass mixers: transpose mix_a_t [hc*D, r] -> [r, hc*D]; split mix_b_t [r, hc*D] -> [hc, r, D].
+    // 2. Cross-pass mixers: transpose mix_a_t [hc*D, r] -> [r, hc*D];
+    //    split mix_b_t [r, hc*D] -> [hc, r, D] for fused v3 & v4 `crossUpMixIntoWith`.
     if (loaded.mixers.len > 0) {
         rt.mixers = try gpa.alloc(CrossMixerGpu, loaded.mixers.len);
         @memset(rt.mixers, .{});
@@ -724,20 +799,65 @@ pub fn loadForConfig(
     s: S,
 ) !?*LoopRuntime {
     const spec = config.loop.spec;
+    if (qwen4_loop.refusal(spec, null, config.num_hidden_layers)) |why| {
+        log.err("[qwen4] {s}\n", .{why});
+        return error.LoopRefused;
+    }
     if (!spec.isRequested()) return null;
     if (!mlx.engine.isStream(s)) return error.Qwen4LoopRequiresCooler;
     if ((config.tp.size orelse 1) > 1) return error.Qwen4LoopTpUnsupported;
 
-    const dir_opt = try qwen4_loop.resolveDirForSpec(gpa, io, model_dir, spec);
-    const dir = dir_opt orelse return error.LoopMissing;
+    const dir_opt = qwen4_loop.resolveDirForSpec(gpa, io, model_dir, spec) catch |e| {
+        log.err("[qwen4] --loop: {s}\n", .{qwen4_loop.describe(e)});
+        return e;
+    };
+    const dir = dir_opt orelse {
+        log.err("[qwen4] --loop requested but no loop adapter found under {s}/{s}\n", .{ model_dir, qwen4_loop.baked_subdir });
+        return error.LoopMissing;
+    };
     defer gpa.free(dir);
 
+    const meta = qwen4_loop.readMetaFromDir(gpa, io, dir) catch |e| {
+        log.err("[qwen4] --loop ({s}): {s}\n", .{ dir, qwen4_loop.describe(e) });
+        return e;
+    };
+    if (qwen4_loop.refusal(spec, meta, config.num_hidden_layers)) |why| {
+        log.err("[qwen4] {s}\n", .{why});
+        return error.LoopRefused;
+    }
+
     const geom = geometryFromConfig(config);
-    var loaded = try qwen4_loop.load(gpa, io, dir, geom);
+    var loaded = qwen4_loop.load(gpa, io, dir, geom) catch |e| {
+        log.err("[qwen4] --loop ({s}): {s}\n", .{ dir, qwen4_loop.describe(e) });
+        return e;
+    };
     defer loaded.deinit();
 
-    if (qwen4_loop.refusal(spec, loaded.meta, config.num_hidden_layers) != null) {
-        return error.LoopMalformed;
+    if (qwen4_loop.refusal(spec, loaded.meta, config.num_hidden_layers)) |why| {
+        log.err("[qwen4] {s}\n", .{why});
+        return error.LoopRefused;
+    }
+
+    const eff_depth: u32 = @intCast(spec.effectiveDepth(loaded.meta.num_passes, false));
+    const w_tag: u8 = switch (loaded.meta.dtype) {
+        .bfloat16 => 1,
+        .float16 => 2,
+    };
+    if (eff_depth < 2) {
+        config.loop.active = false;
+        config.loop.planned_active = false;
+        config.loop.probed = true;
+        config.loop.depth = 1;
+        config.loop.trained_passes = loaded.meta.num_passes;
+        config.loop.core_start = loaded.meta.core_start;
+        config.loop.core_end = loaded.meta.core_end;
+        config.loop.resident_bytes = 0;
+        config.loop.digest = loaded.meta.runtimeDigest(spec);
+        config.loop.delta_rms_match = loaded.meta.delta_rms_match;
+        config.loop.w_dtype_tag = w_tag;
+        config.loop.cd_omega = 0;
+        config.loop.cd_ref = loaded.meta.effectiveCdRef(spec);
+        return null;
     }
 
     const rt = try initFromLoaded(gpa, &loaded, spec, s);
@@ -747,8 +867,16 @@ pub fn loadForConfig(
     }
 
     config.loop.active = rt.isActive();
+    config.loop.planned_active = rt.isActive();
+    config.loop.probed = true;
     config.loop.depth = rt.depth;
     config.loop.trained_passes = rt.meta.num_passes;
+    config.loop.core_start = rt.meta.core_start;
+    config.loop.core_end = rt.meta.core_end;
+    config.loop.resident_bytes = if (rt.isActive()) rt.resident_bytes else 0;
+    config.loop.digest = rt.digest;
+    config.loop.delta_rms_match = rt.meta.delta_rms_match;
+    config.loop.w_dtype_tag = w_tag;
     config.loop.cd_omega = rt.cd_omega;
     config.loop.cd_ref = rt.cd_ref;
     return rt;

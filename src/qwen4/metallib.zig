@@ -96,6 +96,12 @@ fn qsaRatioFilter(targs: []const custom.RuntimeTarg) bool {
     return ratio >= 1;
 }
 
+fn qsaTiledRatioFilter(targs: []const custom.RuntimeTarg) bool {
+    const ratio = findIntTarg(targs, "RATIO") orelse return false;
+    const bk = findIntTarg(targs, "BK") orelse return false;
+    return ratio >= 1 and bk > 0 and @rem(bk, ratio) == 0;
+}
+
 fn qsaSelectFcFilter(targs: []const custom.RuntimeTarg) bool {
     const tgs = findIntTarg(targs, "TGS") orelse return false;
     const k = findIntTarg(targs, "K") orelse return false;
@@ -106,6 +112,19 @@ fn qsaScoreFcFilter(targs: []const custom.RuntimeTarg) bool {
     const nsg = findIntTarg(targs, "NSGVAL") orelse return false;
     const useh4 = findIntTarg(targs, "USEH4VAL") orelse return false;
     return (nsg == 4 and useh4 == 0) or (nsg == 8 and useh4 == 1);
+}
+
+fn qsaScoreSimdFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const arm = findIntTarg(targs, "ARM") orelse return false;
+    const nh = findIntTarg(targs, "NHVAL") orelse return false;
+    const kdim = findIntTarg(targs, "KDIMVAL") orelse return false;
+    return (arm == 0 or arm == 1) and nh >= 1 and (kdim == 128 or kdim == 256);
+}
+
+fn idxQNormRopeFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const hd = findIntTarg(targs, "HD") orelse return false;
+    const rd = findIntTarg(targs, "RD") orelse return false;
+    return (hd == 128 or hd == 256) and rd <= hd;
 }
 
 fn hcReadNFilter(targs: []const custom.RuntimeTarg) bool {
@@ -624,7 +643,7 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = gdnNormGateInt8FcFilter,
     },
 
-    // ── qwen4_qsa_select.zig (1 NAX + 1 SIMD) ──
+    // ── qwen4_qsa_select.zig (1 NAX + 2 SIMD) ──
     .{
         .name = "sushi_qsa_score",
         .nax = true,
@@ -639,8 +658,26 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "NSGVAL", .kind = .fc_int, .ints = &.{ 4, 8 } },
             .{ .name = "USEH4VAL", .kind = .fc_int, .ints = &.{ 0, 1 } },
             .{ .name = "KDIMVAL", .kind = .ct_int, .ints = &.{ 128, 256 } },
+            .{ .name = "SLABVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_SLAB_BLOCKS} },
+            .{ .name = "TSTRIDEVAL", .kind = .ct_int, .ints = &.{qsel.QSA_SCORE_TILE_STRIDE} },
         },
         .fc_filter = qsaScoreFcFilter,
+    },
+    .{
+        .name = "sushi_qsa_score_simd",
+        .header = qsel.QSA_SCORE_SIMD_KERNEL_HEADER,
+        .source = qsel.QSA_SCORE_SIMD_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "Q", .ty = fix(.bfloat16) },
+            .{ .name = "POOL", .ty = fix(.bfloat16) },
+        },
+        .outputs = &.{.{ .name = "OUT", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "ARM", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "NHVAL", .kind = .fc_int },
+            .{ .name = "KDIMVAL", .kind = .fc_int, .ints = &.{ 128, 256 } },
+        },
+        .fc_filter = qsaScoreSimdFcFilter,
     },
     .{
         .name = "sushi_qsa_pool_rope",
@@ -664,7 +701,76 @@ pub const specs: []const KernelSpec = &.{
         },
     },
 
-    // ── qwen4_qsa_gather.zig (2 SIMD + 2 NAX) ──
+    // ── qwen4_qsa_gather.zig (5 SIMD + 2 NAX) ──
+    .{
+        .name = "sushi_qsa_tile_union",
+        .header = qgat.QSA_TILE_UNION_KERNEL_HEADER,
+        .source = qgat.QSA_TILE_UNION_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "blocks", .ty = fix(.int32) },
+            .{ .name = "kl_in", .ty = fix(.int32), .scalar = true },
+            .{ .name = "umax_in", .ty = fix(.int32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "unique_blocks", .ty = fix(.int32) },
+            .{ .name = "row_mask", .ty = fix(.uint8) },
+            .{ .name = "tile_counts", .ty = fix(.int32) },
+        },
+        .params = &.{
+            .{ .name = "RATIO", .kind = .fc_int },
+        },
+        .fc_filter = qsaRatioFilter,
+    },
+    .{
+        .name = "sushi_attn_qsa256_tiled",
+        .header = attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = qgat.ATTN_QSA256_TILED_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "k", .ty = par("T") },
+            .{ .name = "v", .ty = par("T") },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "unique_blocks", .ty = fix(.int32) },
+            .{ .name = "row_mask", .ty = fix(.uint8) },
+            .{ .name = "tile_counts", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "RATIO", .kind = .fc_int },
+        },
+        .fc_filter = qsaTiledRatioFilter,
+    },
+    .{
+        .name = "sushi_attn_qsa256_tiled_packed",
+        .header = qgat.QSA_PACKED_HEADER ++ attn.ATTN_QSA256_KERNEL_HEADER,
+        .source = qgat.ATTN_QSA256_TILED_KERNEL_SOURCE,
+        .inputs = &.{
+            .{ .name = "q", .ty = par("T") },
+            .{ .name = "k", .ty = fix(.uint32) },
+            .{ .name = "v", .ty = fix(.uint32) },
+            .{ .name = "scl", .ty = fix(.float32) },
+            .{ .name = "unique_blocks", .ty = fix(.int32) },
+            .{ .name = "row_mask", .ty = fix(.uint8) },
+            .{ .name = "tile_counts", .ty = fix(.int32) },
+            .{ .name = "ksc", .ty = par("T") },
+            .{ .name = "kbi", .ty = par("T") },
+            .{ .name = "vsc", .ty = par("T") },
+            .{ .name = "vbi", .ty = par("T") },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "NSG", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "RATIO", .kind = .fc_int },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
+            .{ .name = "GS", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+        },
+        .fc_filter = qsaTiledRatioFilter,
+    },
     .{
         .name = "sushi_attn_qsa256",
         .header = attn.ATTN_QSA256_KERNEL_HEADER,
@@ -798,7 +904,7 @@ pub const specs: []const KernelSpec = &.{
     },
     .{
         .name = "sushi_qsa_idx_q_norm_rope",
-        .source = qsel.IDX_Q_NORM_ROPE_128_SOURCE,
+        .source = qsel.IDX_Q_NORM_ROPE_SOURCE,
         .inputs = &.{
             .{ .name = "qk", .ty = par("T") },
             .{ .name = "qw", .ty = par("T") },
@@ -808,8 +914,10 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "oq", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
-            .{ .name = "RD", .kind = .fc_int, .ints = &.{ 32, 64, 128 } },
+            .{ .name = "HD", .kind = .ct_int, .ints = &.{ 128, 256 } },
+            .{ .name = "RD", .kind = .fc_int, .ints = &.{ 32, 64, 128, 256 } },
         },
+        .fc_filter = idxQNormRopeFcFilter,
     },
 
     // ── qwen4_hc.zig (3 SIMD kernels) ──

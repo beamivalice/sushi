@@ -151,7 +151,7 @@ fn captureFloor(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig,
     const dc = cfg.dsv41.?;
     // What the load's plan bills resident: the trunk, the Engram row caches and the MLX buffer pool. The DSpark stages
     // and the vision tower stay out of a kld load.
-    const resident = try dsv_source.residentBytes(io, a, model_dir, @import("../cooler_side.zig").onEngine(cfg)) +| @import("dsv41_engram.zig").cacheBytes(dc.engram) +| cfg.expertPoolBytes();
+    const resident = try dsv_source.residentBytes(io, a, model_dir, @import("../cooler_side.zig").onEngine(cfg)) +| @import("dsv41_bill.zig").engramHostPlanForConfig(cfg).totalBytes() +| cfg.expertPoolBytes();
     return floorBudget(&dc, resident, try dsv_stream.expertBytes(&dc));
 }
 
@@ -1124,7 +1124,7 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     var encoded: usize = 0;
     defer for (inputs[0..encoded]) |ids| a.free(ids);
     for (prompts.items, inputs) |p, *ids| {
-        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try l.tok.encode(a, p.text);
+        ids.* = if (p.ids) |given| try a.dupe(u32, given) else try l.tok.encodeRequest(a, p.text);
         encoded += 1;
         if (ids.len == 0) return error.EmptyPrompt;
         for (ids.*) |id| if (id >= dc.vocab) return error.InvalidDsv41Prompt;

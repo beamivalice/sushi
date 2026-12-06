@@ -64,9 +64,14 @@ pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void
     config.overrides.loop_depth = o.loop_depth;
     config.overrides.loop_cd_omega = o.loop_cd_omega;
     config.overrides.loop_cd_ref = o.loop_cd_ref;
+    config.overrides.loop_exit_cos = o.loop_exit_cos;
     settings_resolve.resolveConcurrency(config);
     settings_resolve.resolvePrefixCache(config);
     settings_resolve.resolveLoop(config, arch_flags.supportsLoop(config));
+    if (!arch_flags.supportsLoopExit(config)) {
+        config.loop.spec.exit_cos = loop_spec.default_exit_cos;
+        config.loop.spec.exit_cos_given = false;
+    }
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
     if (streaming_budget_mod.resolveBudget(0, 0, config.overrides.memory_budget_tenths, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored) {
         if (config.overrides.memory_budget_tenths > 0)
@@ -167,13 +172,31 @@ pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?KVQuan
     return null;
 }
 
-/// Stamps `config.loop.baked_available` by probing `<model_dir>/loop/` ONLY when `arch_flags.supportsLoop(config)` is true
-/// (loop-capable architecture running on Sushi Cooler). Non-loop arches and legacy MLX packs never touch the filesystem.
+/// Stamps `config.loop.baked_available` and, when a loop adapter is requested, probes its manifest and
+/// header-only resident weight estimate (`arch_flags.probeLoop`) ONLY when `arch_flags.supportsLoop(config)`
+/// is true (loop-capable architecture running on Sushi Cooler). Non-loop arches and legacy MLX packs never
+/// touch the filesystem.
 pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []const u8) void {
-    config.loop.baked_available = if (arch_flags.supportsLoop(config))
+    const supported = arch_flags.supportsLoop(config);
+    config.loop.baked_available = if (supported)
         loop_spec.hasBakedAdapter(io, model_dir)
     else
         false;
+    if (!config.loop.active) {
+        config.loop.planned_active = false;
+        config.loop.probed = false;
+        config.loop.depth = 1;
+        config.loop.trained_passes = 1;
+        config.loop.core_start = 0;
+        config.loop.core_end = 0;
+        config.loop.resident_bytes = 0;
+        config.loop.digest = 0;
+        config.loop.folded_rate_n = 0;
+        config.loop.delta_rms_match = false;
+        config.loop.w_dtype_tag = 0;
+        config.loop.exit_cos = loop_spec.default_exit_cos;
+        arch_flags.probeLoop(io, config, model_dir, supported and config.loop.spec.isRequested());
+    }
 }
 
 /// The load lines for each setting and flag the model takes no effect from.
@@ -597,6 +620,20 @@ test "a saved ctx_size above the window the loaded config has is refused by name
     c.overrides.yarn_factor = 2;
     try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 524288-token window this model has with yarn_factor 2; lower ctx_size or yarn_factor", contextWindowRefusal(&buf, &c, 0).?);
 
+    c.rope_yarn = false;
+    c.yarn_factor = 1;
+    c.yarn_orig_max_pos = 0;
+    c.max_position_embeddings = 262144;
+    c.overrides.yarn_factor = 1;
+    try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 262144-token window this model has with yarn_factor 1; lower ctx_size or raise yarn_factor", contextWindowRefusal(&buf, &c, 0).?);
+    c.overrides.ctx = 262144;
+    try testing.expect(contextWindowRefusal(&buf, &c, 0) == null);
+
+    c.rope_yarn = true;
+    c.yarn_factor = 2;
+    c.yarn_orig_max_pos = 262144;
+    c.max_position_embeddings = 524288;
+    c.overrides.yarn_factor = 2;
     c.overrides.ctx = 524288;
     try testing.expect(contextWindowRefusal(&buf, &c, 0) == null);
     c.overrides.ctx = 0;
@@ -682,7 +719,7 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     const scope = @import("sushi_exl3").device.forceMatrix(false);
     defer scope.end();
     try testing.expect(!arch_config.exclusiveDecode(&joins));
-    try testing.expectEqual(@as(u32, 8), arch_flags.settingsFit(&joins).max_concurrent_cap);
+    try testing.expectEqual(@as(u32, 16), arch_flags.settingsFit(&joins).max_concurrent_cap);
     // No setting: the default is one request, joined rows or not.
     applyModelSettings(&joins, .{});
     try testing.expectEqual(@as(u32, 1), joins.max_concurrent);
@@ -692,14 +729,14 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
     applyModelSettings(&off, .{});
     try testing.expectEqual(@as(u32, 1), off.max_concurrent);
-    server_state.setMaxConcurrentFile(16);
+    server_state.setMaxConcurrentFile(24);
     applyModelSettings(&joins, .{});
-    try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
+    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
     server_state.setMaxConcurrentFile(null);
     applyModelSettings(&joins, .{ .max_concurrent = 4 });
     try testing.expectEqual(@as(u32, 4), joins.max_concurrent);
-    applyModelSettings(&joins, .{ .max_concurrent = 12 });
-    try testing.expectEqual(@as(u32, 8), joins.max_concurrent);
+    applyModelSettings(&joins, .{ .max_concurrent = 20 });
+    try testing.expectEqual(@as(u32, 16), joins.max_concurrent);
 }
 
 test "model settings: max_concurrent is the launch flag, else the model key, else the saved server key, else 1; a value is held to the batch width, and a never-batching arch is fixed at 1" {

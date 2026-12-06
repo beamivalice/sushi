@@ -371,7 +371,7 @@ pub fn drafterDepthExplicit() bool {
 }
 
 pub fn parseDrafterDepth(text: []const u8) error{InvalidDrafterDepth}!u32 {
-    const n = std.fmt.parseInt(u32, text, 10) catch return error.InvalidDrafterDepth;
+    const n = @import("flag_value.zig").parseDigits(u32, text) orelse return error.InvalidDrafterDepth;
     if (n < DRAFTER_DEPTH_MIN or n > DRAFTER_DEPTH_MAX) return error.InvalidDrafterDepth;
     return n;
 }
@@ -2277,7 +2277,6 @@ test "dflash: an assistant merged into the checkpoint is found without a flag" {
 }
 
 test "dflash: dflash2 folder is preferred with valid legacy fallback" {
-
     try test_note.needArchs(&.{"glm5"});
     const a = testing.allocator;
     const io = testing.io;

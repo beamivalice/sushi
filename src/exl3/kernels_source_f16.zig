@@ -185,6 +185,18 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\    p[1] = smat_pair<N, Scaled>(hi, 4u, 0u);
     \\    p[2] = smat_pair<N, Scaled>(cur, 12u, 8u);
     \\    p[3] = smat_pair<N, Scaled>(cur, 4u, 0u);
+    \\  } else if constexpr (N == 80u) {
+    \\    const uint end = 40u * g + 40u;
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last - 1u;
+    \\    const uint third = prev == 0u ? 39u : prev - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last], b = words[prev], c = words[third];
+    \\    const ulong bits = as_type<ulong>(uint2(smat_funnel(a, b, s), smat_funnel(b, c, s)));
+    \\    p[0] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 35u), uint(bits >> 30u)));
+    \\    p[1] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)));
+    \\    p[2] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)));
+    \\    p[3] = smat_pairh<80u, Scaled>(uint2(uint(bits >> 5u), uint(bits)));
     \\  } else if constexpr (exl3_end(N, 3u) - exl3_end(N, 0u) > 16u || N / 2u - exl3_end(N, 4u) > 16u) {
     \\    constexpr uint W = N / 2u;
     \\    const uint end = W * g + W;
@@ -798,6 +810,36 @@ pub const GEMM_NAX_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     "wp += 2u * PACKED_W;",
 );
 
+/// Local activation tiles keep their original MMA order. Physical pitches
+/// and the origin are measured in tiles of the resident expert's projection.
+pub fn residentGemm(comptime source: []const u8, comptime pair_major: bool) [:0]const u8 {
+    const origin = if (pair_major)
+        "(size_t)(OT_LO / 2) * IT_STRIDE * 2u + (size_t)IT_LO * 2u"
+    else
+        "(size_t)IT_LO * OT_STRIDE + size_t(OT_LO)";
+    const located = comptime metalReplaceFound(source, "((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW", "((size_t)eid * IT_STRIDE * OT_STRIDE + " ++ origin ++ ") * PACKED_HW");
+    return if (pair_major)
+        metalReplaceFound(located, "(size_t)IT * 2u", "(size_t)IT_STRIDE * 2u")
+    else
+        metalReplaceFound(located, "(size_t)OT", "(size_t)OT_STRIDE");
+}
+
+/// Metallib-folded variant of `residentGemm`: when `IT_STRIDE`/`OT_STRIDE`/`IT_LO`/`OT_LO` are 0
+/// (TP1 default function constants), Metal PSO specialization constant-folds every ternary away.
+pub fn foldResidentGemm(comptime source: []const u8, comptime pair_major: bool) [:0]const u8 {
+    const its = "(IT_STRIDE != 0 ? size_t(IT_STRIDE) : size_t(IT))";
+    const ots = "(OT_STRIDE != 0 ? size_t(OT_STRIDE) : size_t(OT))";
+    const origin = if (pair_major)
+        "size_t(OT_LO / 2) * " ++ its ++ " * 2u + size_t(IT_LO) * 2u"
+    else
+        "size_t(IT_LO) * " ++ ots ++ " + size_t(OT_LO)";
+    const located = comptime metalReplaceFound(source, "((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW", "((size_t)eid * " ++ its ++ " * " ++ ots ++ " + " ++ origin ++ ") * PACKED_HW");
+    return if (pair_major)
+        metalReplaceFound(located, "(size_t)IT * 2u", its ++ " * 2u")
+    else
+        metalReplaceFound(located, "(size_t)OT", ots);
+}
+
 pub const GEMM_SIMDMAT_TM_SOURCE: [:0]const u8 = metalReplaceFound(
     metalReplaceFound(GEMM_SIMDMAT_SOURCE, "(size_t)N) + (col0 / TILE) * PACKED_W;", "(size_t)N) + (col0 / (2u * TILE)) * (size_t)IT * 2u * PACKED_W;"),
     "tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W;",
@@ -1369,6 +1411,83 @@ pub const REDUCE_SHARED_SOURCE: [:0]const u8 = blk: {
     );
 };
 
+/// `REDUCE_SHARED_SOURCE` fused with 4-copy hyper-connection stream expand (`[rows, 4, ODIM]`, element type `XT`):
+/// rounds `T(float(T(a)) + float(shared[...]))` to `XT`, then writes
+/// `XT(post[k] * yv + ((c0 * x0 + c1 * x1) + (c2 * x2 + c3 * x3)))` with 10-bit mantissa-truncated `x1` and `comb`,
+/// matching `REDUCE_EXPAND_SOURCE` / `hcExpandFused` bit-for-bit.
+pub const REDUCE_SHARED_EXPAND_SOURCE: [:0]const u8 = blk: {
+    const c_head_old =
+        \\    const uint c = sg * 32u + lane;
+        \\    float a = 0.0f;
+    ;
+    const c_head_new =
+        \\    const uint c = sg * 32u + lane;
+        \\    const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\    const size_t xo = (size_t)row * 4u * (size_t)(ODIM) + base;
+        \\    const float shv = float(shared[yb + c]);
+        \\    float xv[4];
+        \\    for (uint j = 0u; j < 4u; j++) xv[j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + c])) & 0xFFFFE000u);
+        \\    float cb[16];
+        \\    for (uint i = 0u; i < 16u; i++) cb[i] = as_type<float>(as_type<uint>(comb[row * 16u + i]) & 0xFFFFE000u);
+        \\    float pv[4];
+        \\    for (uint k = 0u; k < 4u; k++) pv[k] = post[row * 4u + k];
+        \\    float a = 0.0f;
+    ;
+    const c_tail_old =
+        \\    const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\    y[yb + c] = T(a);
+    ;
+    const c_tail_new =
+        \\    {
+        \\#pragma clang fp contract(off)
+        \\      const float yv = float(XT(T(float(T(a)) + shv)));
+        \\      for (uint k = 0u; k < 4u; k++) {
+        \\        float p[4];
+        \\        for (uint j = 0u; j < 4u; j++) p[j] = cb[j * 4u + k] * xv[j];
+        \\        y[xo + k * uint(ODIM) + c] = XT(pv[k] * yv + ((p[0] + p[1]) + (p[2] + p[3])));
+        \\      }
+        \\    }
+    ;
+    const s_tail_old =
+        \\  const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\  y[yb + lane] = T(a0);
+        \\  y[yb + lane + 32u] = T(a1);
+        \\  y[yb + lane + 64u] = T(a2);
+        \\  y[yb + lane + 96u] = T(a3);
+    ;
+    const s_tail_new =
+        \\  const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+        \\  const size_t xo = (size_t)row * 4u * (size_t)(ODIM) + base;
+        \\  float xv[4][4];
+        \\  for (uint u = 0u; u < 4u; u++) {
+        \\    for (uint j = 0u; j < 4u; j++) xv[u][j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM) + lane + 32u * u])) & 0xFFFFE000u);
+        \\  }
+        \\  float cb[16];
+        \\  for (uint i = 0u; i < 16u; i++) cb[i] = as_type<float>(as_type<uint>(comb[row * 16u + i]) & 0xFFFFE000u);
+        \\  float pv[4];
+        \\  for (uint k = 0u; k < 4u; k++) pv[k] = post[row * 4u + k];
+        \\  {
+        \\#pragma clang fp contract(off)
+        \\    const float yv[4] = {
+        \\      float(XT(T(float(T(a0)) + float(shared[yb + lane])))),
+        \\      float(XT(T(float(T(a1)) + float(shared[yb + lane + 32u])))),
+        \\      float(XT(T(float(T(a2)) + float(shared[yb + lane + 64u])))),
+        \\      float(XT(T(float(T(a3)) + float(shared[yb + lane + 96u])))),
+        \\    };
+        \\    for (uint u = 0u; u < 4u; u++) {
+        \\      for (uint k = 0u; k < 4u; k++) {
+        \\        float p[4];
+        \\        for (uint j = 0u; j < 4u; j++) p[j] = cb[j * 4u + k] * xv[u][j];
+        \\        y[xo + k * uint(ODIM) + lane + 32u * u] = XT(pv[k] * yv[u] + ((p[0] + p[1]) + (p[2] + p[3])));
+        \\      }
+        \\    }
+        \\  }
+    ;
+    const r0 = metalReplaceFound(REDUCE_SOURCE, c_head_old, c_head_new);
+    const r1 = metalReplaceFound(r0, c_tail_old, c_tail_new);
+    break :blk metalReplaceFound(r1, s_tail_old, s_tail_new);
+};
+
 /// `shared` is the shared expert's raw down projection and `gate[row]` its gate logit, both T = bf16. The gate and the
 /// product round to T at each step MLX's bf16 Sigmoid and Multiply do, so the sum equals the three-op chain's.
 pub const REDUCE_GATED_SHARED_SOURCE: [:0]const u8 = blk: {
@@ -1404,4 +1523,12 @@ pub const POST_SILU_CLAMP_BIAS: c_int = 256;
 
 pub fn encodeClampLimit(limit: c_int) c_int {
     return if (limit < 0) POST_SILU_CLAMP_BIAS + @as(c_int, @intCast(@abs(limit))) else limit;
+}
+
+pub fn residentMid(comptime source: []const u8) [:0]const u8 {
+    return metalReplaceFound(source, "(size_t)eid * (size_t)(ODIM) + base", "(size_t)eid * (size_t)OT_STRIDE + OT_LO + base");
+}
+
+pub fn foldResidentMid(comptime source: []const u8) [:0]const u8 {
+    return metalReplaceFound(source, "(size_t)eid * (size_t)(ODIM) + base", "(size_t)eid * (size_t)(OT_STRIDE != 0 ? OT_STRIDE : ODIM) + (size_t)OT_LO + base");
 }

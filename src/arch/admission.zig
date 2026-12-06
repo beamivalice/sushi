@@ -6,6 +6,7 @@ const spec = @import("spec.zig");
 const packs = @import("packs.zig");
 const arch_config = @import("config.zig");
 const expert_quant = @import("../expert_quant.zig");
+const model_settings = @import("../model_settings.zig");
 
 pub const ExpertStreamTraits = struct {
     /// `--drop-expert` is accepted.
@@ -16,7 +17,7 @@ pub const ExpertStreamTraits = struct {
     tile_major: bool = false,
     /// The routed experts are STQ rate groups.
     stq_experts: bool = false,
-    /// The router takes `--expert-cache-bias` on the STQ experts it streams.
+    /// The router takes `--expert-cache-bias` on the experts it streams.
     cache_bias: bool = false,
 };
 
@@ -58,6 +59,14 @@ pub fn expertStream(config: *const model.ModelConfig) ExpertStreamTraits {
     };
 }
 
+/// Native router-unit penalties for `low | medium | high | max` on `config`'s architecture; null where unsupported.
+pub fn cacheBiasScale(config: *const model.ModelConfig) ?model_settings.CacheBiasScale {
+    const tag = arch_config.tagOf(config) orelse return null;
+    return switch (tag) {
+        inline else => |t| if (@hasDecl(registry.Mod(t), "cache_bias_scale")) registry.Mod(t).cache_bias_scale else null,
+    };
+}
+
 test "a streamed MTP head is an arch's own declaration, and the refusal names the archs that have one" {
     if (registry.ofModelType("qwen4_exp") != null) {
         const q = model.ModelConfig{ .model_type = "qwen4_exp" };
@@ -86,14 +95,17 @@ test "expert-stream traits per model type and layout" {
     const T = ExpertStreamTraits;
     const rows = [_]struct { model_type: []const u8, layout: @TypeOf(@as(model.ModelConfig, .{}).expert_layout), want: T }{
         .{ .model_type = "deepseek_v41", .layout = .exl3_k4, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = true, .cache_bias = true } },
-        .{ .model_type = "deepseek_v41", .layout = .mxfp4_w123, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = false, .cache_bias = true } },
+        .{ .model_type = "deepseek_v41", .layout = .mxfp4_w123, .want = .{ .drop_expert = true, .prefetch = true, .tile_major = false, .cache_bias = false } },
         .{ .model_type = "hy_v4_flash", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
-        .{ .model_type = "hy_v4_flash", .layout = .bf16_fused, .want = .{ .prefetch = true, .cache_bias = true } },
+        .{ .model_type = "hy_v4_flash", .layout = .bf16_fused, .want = .{ .prefetch = true, .cache_bias = false } },
         .{ .model_type = "step5_vl", .layout = .exl3_k4, .want = .{ .prefetch = true, .stq_experts = true, .tile_major = true, .cache_bias = true } },
         .{ .model_type = "step5_vl", .layout = .bf16_split, .want = .{ .prefetch = true, .cache_bias = true } },
         .{ .model_type = "glm5_next", .layout = .exl3_k4, .want = .{} },
         .{ .model_type = "qwen4_exp", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true } },
-        .{ .model_type = "qwen4_exp", .layout = .bf16_fused, .want = .{} },
+        .{ .model_type = "qwen4_exp", .layout = .bf16_fused, .want = .{ .cache_bias = true } },
+        .{ .model_type = "qwen4_moe", .layout = .exl3_k4, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true } },
+        .{ .model_type = "qwen4_moe", .layout = .quantized_split, .want = .{ .drop_expert = true, .stq_experts = true, .cache_bias = true } },
+        .{ .model_type = "qwen4_moe", .layout = .bf16_fused, .want = .{ .cache_bias = true } },
         .{ .model_type = "mimo_v2", .layout = .exl3_k4, .want = .{} },
         .{ .model_type = "mistral", .layout = .exl3_k4, .want = .{} },
     };
@@ -102,5 +114,14 @@ test "expert-stream traits per model type and layout" {
         if (!claimed) continue;
         var config = model.ModelConfig{ .model_type = r.model_type, .expert_layout = r.layout };
         try std.testing.expectEqual(r.want, expertStream(&config));
+        if (r.want.cache_bias) {
+            const scale = cacheBiasScale(&config) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(scale.low > 0 and scale.low < scale.medium and scale.medium < scale.high and scale.high < scale.max and scale.max <= model_settings.expert_cache_bias_max);
+        }
+    }
+    for ([_][]const u8{ "glm5_next", "mimo_v2", "mistral" }) |mt| {
+        if (registry.ofModelType(mt) == null and model.isServedArch(mt)) continue;
+        var config = model.ModelConfig{ .model_type = mt };
+        try std.testing.expect(cacheBiasScale(&config) == null);
     }
 }

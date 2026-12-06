@@ -1917,6 +1917,65 @@ async function main() {
       assert.deepEqual(errors, []);
       await context.close();
     }
+
+    {
+      // W6: multi-model SSD and RAM prefix-cache budgets are summed across loaded models, not Math.max.
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      await page.route(`${ORIGIN}/**`, (route) => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+      await page.addInitScript(() => {
+        localStorage.setItem('sushi-ui-mode', 'advanced');
+        const GiB = 1024 ** 3;
+        const now = Date.now();
+        window.fetch = (input) => {
+          const url = typeof input === 'string' ? input : input.url;
+          if (url.startsWith('/v1/models')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              data: [
+                { id: 'model-A', state: 'ready', context_length: 8192 },
+                { id: 'model-B', state: 'ready', context_length: 8192 },
+              ],
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          if (url.startsWith('/props?model=model-A')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              memory: { available_bytes: 32 * GiB, total_bytes: 128 * GiB },
+              settings: { prefix_cache: { disk_bytes: 100 * GiB, disk_used_bytes: 10 * GiB, disk_entries: 4, ram_enabled: true, mem_bytes: 8 * GiB } },
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          if (url.startsWith('/props?model=model-B')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              memory: { available_bytes: 32 * GiB, total_bytes: 128 * GiB },
+              settings: { prefix_cache: { disk_bytes: 20 * GiB, disk_used_bytes: 5 * GiB, disk_entries: 2, ram_enabled: true, mem_bytes: 4 * GiB } },
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          if (url.startsWith('/metrics.json')) {
+            return Promise.resolve(new Response(JSON.stringify({
+              history: { started_ms: now - 5000, samples: [[now, 0, 0, 0, 0, 0, 0, 0, 2048, 0, 0, 0]] },
+              gauges: { memory_mb: 2048, requests_running: 0, requests_waiting: 0 },
+              counters: {}, histograms: {}, requests: [], sessions: [],
+              prefix_cache_tiers: { hits: { hot: 1, ssd: 2 }, hot_bytes: 3 * GiB },
+            }), { status: 200, headers: { 'content-type': 'application/json' } }));
+          }
+          return Promise.resolve(new Response('{}', { status: 200 }));
+        };
+      });
+      await page.goto(`${ORIGIN}/dashboard`, { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(() => /120\.00 GiB/.test(document.getElementById('dashCmSsd')?.textContent || ''));
+      const out = await page.evaluate(() => ({
+        cmSsd: document.getElementById('dashCmSsd').textContent,
+        cmSsdS: document.getElementById('dashCmSsdS').textContent,
+        tiers: document.getElementById('dashTiers').textContent,
+      }));
+      assert.match(out.cmSsd, /15\.00 GiB\s*\/\s*120\.00 GiB/, `W6: expected summed SSD 15/120 GiB, got ${JSON.stringify(out.cmSsd)}`);
+      assert.equal(out.cmSsdS, '6 entries');
+      assert.match(out.tiers, /3\.00 GiB \/ 12\.00 GiB/, `W6: expected summed RAM budget 12.00 GiB, got ${JSON.stringify(out.tiers)}`);
+      assert.match(out.tiers, /15\.00 GiB \/ 120\.00 GiB, 6 entries/, `W6: expected summed SSD tier 15/120 GiB, got ${JSON.stringify(out.tiers)}`);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
     console.log('Web UI dashboard: passed');
   } finally {
     await browser.close();
