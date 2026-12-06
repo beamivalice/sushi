@@ -439,3 +439,144 @@ test "hy4 model: pushRowsLmHeadNax scopes rows_lm_head_nax override and restores
     }
     try std.testing.expectEqual(@as(?bool, null), m.rows_lm_head_nax);
 }
+
+test "hy4 engram: initEngram wires headroom-gated BF16 RowCache, tryReadCached hits with zero SSD reads, and freeEngram leaks nothing" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const engram_mod = @import("../engram.zig");
+    const hy4_config = @import("hy4_config.zig");
+    const hy4_weights = @import("hy4_weights.zig");
+    const model_weights = @import("../model_weights.zig");
+    const status_mod = @import("../status.zig");
+
+    // Tiny synthetic 1-module BF16 Engram shard on disk: 1 head, 2-gram, head_dim=8, prime=29 rows.
+    const rows: u64 = 29;
+    const head_dim: u32 = 8;
+    const layer: u32 = 1;
+    const tbl_name = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const data_bytes: usize = @intCast(rows * head_dim * 2);
+        const hdr = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ tbl_name, rows, head_dim, data_bytes });
+        defer a.free(hdr);
+        const raw = try a.alloc(u8, 8 + hdr.len + data_bytes);
+        defer a.free(raw);
+        std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+        @memcpy(raw[8 .. 8 + hdr.len], hdr);
+        for (0..rows * head_dim) |idx| {
+            std.mem.writeInt(u16, raw[8 + hdr.len + idx * 2 ..][0..2], @truncate(0x3F80 +% idx *% 7), .little);
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "engram-model-00001.safetensors", .data = raw });
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &path_buf);
+    const dir = path_buf[0..dir_len];
+
+    // Minimal CPU-only weights map (no Engram table tensor -> forces disk openBf16).
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var w = model_weights.Weights.init(a);
+    defer w.deinit();
+    var lookup_vals: [16]i32 = undefined;
+    for (&lookup_vals, 0..) |*v, i| v.* = @intCast(i);
+    try w.map.put(try a.dupe(u8, "model.layers.1.engram_layer.lookup_table"), mlx.mlx_array_new_data(&lookup_vals, &[_]c_int{16}, 1, .int32));
+    const dummy_f32 = [_]f32{1.0};
+    for ([_][]const u8{
+        "model.layers.1.engram_layer.lookup_per_head_norms.0.weight",
+        "model.layers.1.engram_layer.key_projs.0.weight",
+        "model.layers.1.engram_layer.key_projs.0.bias",
+        "model.layers.1.engram_layer.norm_key.0.weight",
+        "model.layers.1.engram_layer.norm_query.0.weight",
+        "model.layers.1.engram_layer.unified_per_hc_scales.0",
+        "model.layers.1.engram_layer.value_proj.weight",
+        "model.layers.1.engram_layer.value_proj.bias",
+        "model.layers.1.engram_layer.unified_pre_gamma",
+    }) |k| {
+        try w.map.put(try a.dupe(u8, k), mlx.mlx_array_new_data(&dummy_f32, &[_]c_int{1}, 1, .float32));
+    }
+
+    var cfg: hy4_config.Config = .{ .layers = 2, .hc_mult = 1 };
+    cfg.engram = .{
+        .n = 1,
+        .seed = 0,
+        .max_ngram = 2,
+        .heads = 1,
+        .head_dim = head_dim,
+        .vocab_size = 24,
+        .pad_id = 0,
+    };
+    cfg.engram.layers[0] = layer;
+    cfg.engram.hash_ids[0] = layer + 1;
+    cfg.engram.rows[0] = rows;
+
+    const saved_mem = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved_mem;
+
+    // 1. Normal Mac headroom (64 GiB): RowCache is created, billed identically, and serves repeat lookups with 0 SSD reads.
+    {
+        status_mod.total_mem_override = 64 << 30;
+        var layers: [hy4_config.max_layers]hy4_weights.Layer = undefined;
+        var hash: ?engram_mod.Hash = null;
+        var token_map: []u32 = &.{};
+        var engram_store: []hy4_weights.EngramW = &.{};
+        var engram_pool: ?*engram_mod.ReadPool = null;
+        defer hy4_weights.freeEngram(a, &engram_pool, &token_map, &engram_store);
+
+        try hy4_weights.initEngram(.{
+            .gpa = a,
+            .config = cfg,
+            .layers = &layers,
+            .hash = &hash,
+            .token_map = &token_map,
+            .engram_store = &engram_store,
+            .engram_pool = &engram_pool,
+        }, &w, dir);
+
+        const d = &(engram_store[0].disk orelse return error.TestExpectedDiskTable);
+        const cache = d.cache orelse return error.TestExpectedRowCache;
+        try std.testing.expectEqual(
+            hy4_config.engramCacheBytesForRam(cfg.engram, 64 << 30),
+            engram_mod.RowCache.bytesFor(cache.keys.len, d.w_row, d.sdim),
+        );
+
+        var reads = std.atomic.Value(u64).init(0);
+        d.rows_read = &reads;
+        const query = [_]u32{ 0, 5, 13, 28, 5 };
+        // Cold cache: tryReadCached returns null, read pulls 4 unique rows from shard and populates cache.
+        try std.testing.expect((try d.tryReadCached(a, &query)) == null);
+        const first = try d.read(a, &query);
+        defer first.deinit(a);
+        try std.testing.expectEqual(@as(u64, 4), reads.load(.monotonic));
+        // Warm cache: tryReadCached hits 100% with 0 additional shard reads and bit-exact payload.
+        const second = (try d.tryReadCached(a, &query)) orelse return error.TestExpectedCacheHit;
+        defer second.deinit(a);
+        try std.testing.expectEqual(@as(u64, 4), reads.load(.monotonic));
+        try std.testing.expectEqualSlices(u8, first.w, second.w);
+        try std.testing.expectEqual(@as(usize, 0), second.s.len);
+    }
+
+    // 2. Tight RAM headroom (32 GiB < 48 GiB): RowCache stays null and freeEngram cleans up cleanly.
+    {
+        status_mod.total_mem_override = 32 << 30;
+        var layers: [hy4_config.max_layers]hy4_weights.Layer = undefined;
+        var hash: ?engram_mod.Hash = null;
+        var token_map: []u32 = &.{};
+        var engram_store: []hy4_weights.EngramW = &.{};
+        var engram_pool: ?*engram_mod.ReadPool = null;
+        defer hy4_weights.freeEngram(a, &engram_pool, &token_map, &engram_store);
+
+        try hy4_weights.initEngram(.{
+            .gpa = a,
+            .config = cfg,
+            .layers = &layers,
+            .hash = &hash,
+            .token_map = &token_map,
+            .engram_store = &engram_store,
+            .engram_pool = &engram_pool,
+        }, &w, dir);
+
+        const d = &(engram_store[0].disk orelse return error.TestExpectedDiskTable);
+        try std.testing.expect(d.cache == null);
+    }
+}
