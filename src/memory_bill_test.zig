@@ -1604,23 +1604,23 @@ test "memory-bill: explicit --memory-budget-gb gates host-resident table cache e
     const m_256 = MachineProfile.fromSynthetic("applegpu_g17s", 256 * GiB, 240 * GiB, 240 * GiB);
     const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
 
-    // 256 GiB default -> 4M rows/table = 3,200 MiB.
+    // 256 GiB default -> 4M rows/table + 4 * 2 MiB doorkeepers = 3,208 MiB.
     var r_256_def = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false }, m_256);
     defer r_256_def.deinit(a);
-    try testing.expectEqual(@as(u64, 3200 * MiB), r_256_def.weights_extra_bytes);
+    try testing.expectEqual(@as(u64, 3208 * MiB), r_256_def.weights_extra_bytes);
 
     // 256 GiB with --memory-budget-gb 32 -> tight budget disables RowCache (0 B, matching runtime).
     var r_256_32 = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 320, .vision_flag = false, .mtp_flag = false }, m_256);
     defer r_256_32.deinit(a);
     try testing.expectEqual(@as(u64, 0), r_256_32.weights_extra_bytes);
 
-    // 128 GiB default -> 2M rows/table = 1,600 MiB.
+    // 128 GiB default -> 2M rows/table + 4 * 1 MiB doorkeepers = 1,604 MiB.
     var r_128_def = try compute(a, io, dir_path, .{ .pack = dir_path, .vision_flag = false, .mtp_flag = false }, m_128);
     defer r_128_def.deinit(a);
-    try testing.expectEqual(@as(u64, 1600 * MiB), r_128_def.weights_extra_bytes);
+    try testing.expectEqual(@as(u64, 1604 * MiB), r_128_def.weights_extra_bytes);
 
-    // 128 GiB with --memory-budget-gb 108 -> caps into 48..128 GiB tier (1M rows/table = 800 MiB, matching runtime).
+    // 128 GiB with --memory-budget-gb 108 -> caps into 48..128 GiB tier (1M rows/table + 4 * 0.5 MiB doorkeepers = 802 MiB).
     var r_128_108 = try compute(a, io, dir_path, .{ .pack = dir_path, .memory_budget_tenths = 1080, .vision_flag = false, .mtp_flag = false }, m_128);
     defer r_128_108.deinit(a);
-    try testing.expectEqual(@as(u64, 800 * MiB), r_128_108.weights_extra_bytes);
+    try testing.expectEqual(@as(u64, 802 * MiB), r_128_108.weights_extra_bytes);
 }

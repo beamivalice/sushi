@@ -125,7 +125,15 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
             pl.rank, pl.size, own_cfg.heads, own_cfg.o_groups, own_cfg.moe_inter,
         });
     }
-    const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode, .tp_plan = tp_plan, .adaptive_tp = adaptive_tp });
+    const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{
+        .experts = false,
+        .dspark = config.drafterOn(),
+        .drop = engine.geometry.drop,
+        .on_engine = own_decode,
+        .tp_plan = tp_plan,
+        .adaptive_tp = adaptive_tp,
+        .engram_headroom_bytes = @import("dsv41_bill.zig").engramHeadroomBytes(&config),
+    });
     const tp_resident_spec = engine.plan.resident and engine.plan.slots_per_layer >= own_cfg.experts;
     if (tp_plan != null and !tp_resident_spec) mdl.route_spec = false;
     ds.model = mdl;

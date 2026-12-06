@@ -539,6 +539,10 @@ test "hy4 engram: initEngram wires headroom-gated BF16 RowCache, tryReadCached h
             hy4_config.engramCacheBytesForRam(cfg.engram, 64 << 30),
             engram_mod.RowCache.bytesFor(cache.keys.len, d.w_row, d.sdim),
         );
+        try std.testing.expectEqual(
+            engram_mod.RowCache.bytesFor(cache.keys.len, d.w_row, d.sdim),
+            cache.keys.len * 4 + cache.ages.len * 4 + cache.w.len + cache.s.len + cache.filter.len * 8,
+        );
 
         var reads = std.atomic.Value(u64).init(0);
         d.rows_read = &reads;
@@ -554,6 +558,47 @@ test "hy4 engram: initEngram wires headroom-gated BF16 RowCache, tryReadCached h
         try std.testing.expectEqual(@as(u64, 4), reads.load(.monotonic));
         try std.testing.expectEqualSlices(u8, first.w, second.w);
         try std.testing.expectEqual(@as(usize, 0), second.s.len);
+        // BF16 RowCache omits `s` allocation completely (`s.len == 0`).
+        try std.testing.expectEqual(@as(usize, 0), cache.s.len);
+    }
+
+    // 1b. Scan-resistant 2-hit doorkeeper on an 8-row (1-set) Hy4 BF16 RowCache protects hot rows from 1-hit scans.
+    {
+        status_mod.total_mem_override = 64 << 30;
+        var layers: [hy4_config.max_layers]hy4_weights.Layer = undefined;
+        var hash: ?engram_mod.Hash = null;
+        var token_map: []u32 = &.{};
+        var engram_store: []hy4_weights.EngramW = &.{};
+        var engram_pool: ?*engram_mod.ReadPool = null;
+        defer hy4_weights.freeEngram(a, &engram_pool, &token_map, &engram_store);
+
+        try hy4_weights.initEngram(.{
+            .gpa = a,
+            .config = cfg,
+            .layers = &layers,
+            .hash = &hash,
+            .token_map = &token_map,
+            .engram_store = &engram_store,
+            .engram_pool = &engram_pool,
+            .engram_cache_rows = engram_mod.RowCache.WAYS,
+        }, &w, dir);
+
+        const d = &(engram_store[0].disk orelse return error.TestExpectedDiskTable);
+        const cache = d.cache orelse return error.TestExpectedRowCache;
+        const hot = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        const warm_hot = try d.read(a, &hot);
+        defer warm_hot.deinit(a);
+        try std.testing.expect(cache.hasAll(&hot));
+        // 1-hit scan of cold rows 8..28 must not evict hot rows on first sighting.
+        const cold = [_]u32{ 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+        const scan = try d.read(a, &cold);
+        defer scan.deinit(a);
+        try std.testing.expect(cache.admit_rejects >= 10);
+        var hot_kept: usize = 0;
+        for (hot) |id| {
+            if (cache.hasAll(&.{id})) hot_kept += 1;
+        }
+        try std.testing.expect(hot_kept >= 7);
     }
 
     // 2. Tight RAM headroom (32 GiB < 48 GiB): RowCache stays null and freeEngram cleans up cleanly.

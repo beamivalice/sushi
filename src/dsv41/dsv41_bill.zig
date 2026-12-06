@@ -10,7 +10,7 @@ const dsv41_prefix = @import("dsv41_prefix.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const ledger = @import("../ledger.zig");
-const engram = @import("../engram.zig");
+const engram = @import("../engram_store.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 const sched = @import("../arch/sched.zig");
 const Room = @import("../kv_cache.zig").Room;
@@ -31,10 +31,31 @@ pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
 pub const engram_resident_scales_min_headroom: u64 = engram.resident_scales_min_headroom;
 /// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` from `1M` to `4M` rows/table.
 pub const engram_expanded_cache_min_headroom: u64 = engram.expanded_cache_min_headroom;
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `8M` rows/table (256 GiB).
+pub const engram_large_cache_min_headroom: u64 = engram.large_cache_min_headroom;
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `16M` rows/table (512 GiB).
+pub const engram_max_cache_min_headroom: u64 = engram.max_cache_min_headroom;
+
+/// Effective RAM headroom above DeepSeek's conservative model bill, honoring `--memory-budget-gb` overrides.
+pub fn engramHeadroomBytes(config: *const model_mod.ModelConfig) u64 {
+    const total = @import("../status.zig").getTotalMemBytes();
+    const tenths: u32 = if (config.expert_memory_budget_tenths > 0)
+        config.expert_memory_budget_tenths
+    else
+        config.overrides.memory_budget_tenths;
+    const budget: u64 = if (tenths > 0) (@as(u64, tenths) * (1 << 30)) / 10 else 0;
+    return engram.headroomBytesForBudget(total, budget);
+}
 
 /// Pure headroom-gated host memory plan (RowCaches + optional RAM-resident e8m0 scale tables) for DeepSeek Engram.
 pub fn engramHostPlan(e: dsv41_config.Engram, free_above_bill: u64) engram.HostPlan {
     return engram.hostPlanForHeadroom(e, free_above_bill);
+}
+
+/// Host memory plan for DeepSeek Engram honoring `--memory-budget-gb` overrides on `config`.
+pub fn engramHostPlanForConfig(config: *const model_mod.ModelConfig) engram.HostPlan {
+    const c = config.dsv41 orelse return .{};
+    return engram.hostPlanForHeadroom(c.engram, engramHeadroomBytes(config));
 }
 
 /// Total host bytes billed for DeepSeek Engram (RowCaches + optional RAM-resident e8m0 scales) given `free_above_bill`.

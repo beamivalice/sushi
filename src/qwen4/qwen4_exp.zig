@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const io_util = @import("../io_util.zig");
+const engram_store = @import("../engram_store.zig");
 const ngram_store = @import("../ngram_store.zig");
 const log = @import("../log.zig");
 const qwen4_common = @import("qwen4_common.zig");
@@ -300,7 +301,7 @@ pub const NgramTable = struct {
         return table;
     }
 
-    /// Allocates (or replaces) the table's compact RAM `NgramRowCache` capped at `cap_rows` rows.
+    /// Allocates (or replaces) the table's scan-resistant RAM `EngramStore.RowCache` capped at `cap_rows` rows.
     /// Returns true if a cache was created; false if disabled, too small (< 8 rows), oversized row, or OOM.
     pub fn enableRowCache(self: *NgramTable, gpa: std.mem.Allocator, cap_rows: u64) bool {
         if (self.row_cache) |old| {
@@ -310,8 +311,9 @@ pub const NgramTable = struct {
         const rb = self.rowBytes();
         if (cap_rows == 0 or rb == 0 or rb > PrefetchPool.ROW_BUF) return false;
         const rows = @min(cap_rows, self.rows);
-        if (NgramRowCache.bytesFor(rows, rb) == 0) return false;
-        self.row_cache = NgramRowCache.create(gpa, rows, rb) catch return false;
+        const wl: u32 = @intCast(rb);
+        if (NgramRowCache.bytesFor(rows, wl, 0) == 0) return false;
+        self.row_cache = NgramRowCache.create(gpa, rows, wl, 0) catch return false;
         return true;
     }
 
@@ -1039,193 +1041,16 @@ pub fn ngramRowCacheCapRows(ram_bytes: u64) u64 {
     return 1 << 20;
 }
 
-/// Compact 8-way set-associative LRU row cache for raw PLE rows (`w|s|b` for quantized or `bf16` for unquantized).
-/// Only allocated for oversized / `F_NOCACHE` tables so resident `1x` mmap paths pay zero overhead.
-pub const NgramRowCache = struct {
-    pub const WAYS: usize = 8;
-    const EMPTY: u32 = std.math.maxInt(u32);
+/// Unified scan-resistant 8-way LRU + 2-hit doorkeeper row cache (`EngramStore.RowCache`),
+/// allocated only for oversized / `F_NOCACHE` tables so resident `1x` mmap paths pay zero RAM.
+pub const NgramRowCache = engram_store.RowCache;
 
-    gpa: std.mem.Allocator,
-    mu: std.Io.Mutex = .init,
-    keys: []u32,
-    ages: []u32,
-    data: []u8,
-    row_bytes: usize,
-    tick: u32 = 0,
-    hits: u64 = 0,
-    misses: u64 = 0,
-
-    pub fn bytesFor(rows: u64, row_bytes: usize) u64 {
-        return (rows / WAYS) * WAYS * (@as(u64, row_bytes) + 8);
-    }
-
-    pub fn init(gpa: std.mem.Allocator, rows: u64, row_bytes: usize) !NgramRowCache {
-        const n: usize = @intCast((rows / WAYS) * WAYS);
-        if (n == 0 or row_bytes == 0) return error.NgramRowCacheEmpty;
-        var self: NgramRowCache = .{ .gpa = gpa, .keys = &.{}, .ages = &.{}, .data = &.{}, .row_bytes = row_bytes };
-        errdefer self.deinit();
-        self.keys = try gpa.alloc(u32, n);
-        @memset(self.keys, EMPTY);
-        self.ages = try gpa.alloc(u32, n);
-        @memset(self.ages, 0);
-        self.data = try gpa.alloc(u8, n * row_bytes);
-        return self;
-    }
-
-    pub fn create(gpa: std.mem.Allocator, rows: u64, row_bytes: usize) !*NgramRowCache {
-        const self = try gpa.create(NgramRowCache);
-        errdefer gpa.destroy(self);
-        self.* = try init(gpa, rows, row_bytes);
-        return self;
-    }
-
-    pub fn deinit(self: *NgramRowCache) void {
-        self.gpa.free(self.keys);
-        self.gpa.free(self.ages);
-        self.gpa.free(self.data);
-    }
-
-    pub fn destroy(self: *NgramRowCache) void {
-        const gpa = self.gpa;
-        self.deinit();
-        gpa.destroy(self);
-    }
-
-    fn set(self: *const NgramRowCache, id: u32) usize {
-        return (id % (self.keys.len / WAYS)) * WAYS;
-    }
-
-    fn find(self: *const NgramRowCache, id: u32) ?usize {
-        if (id == EMPTY) return null;
-        const base = self.set(id);
-        for (self.keys[base..][0..WAYS], base..) |k, slot| if (k == id) return slot;
-        return null;
-    }
-
-    fn bump(self: *NgramRowCache, slot: usize) void {
-        self.tick +%= 1;
-        self.ages[slot] = self.tick;
-    }
-
-    fn insertLocked(self: *NgramRowCache, row: i64, raw: []const u8) void {
-        if (row < 0 or row >= EMPTY or raw.len < self.row_bytes) return;
-        const id: u32 = @intCast(row);
-        if (self.find(id) != null) return;
-        const base = self.set(id);
-        var slot = base;
-        for (base..base + WAYS) |j| {
-            if (self.keys[j] == EMPTY) {
-                slot = j;
-                break;
-            }
-            if (self.tick -% self.ages[j] > self.tick -% self.ages[slot]) slot = j;
-        }
-        self.keys[slot] = id;
-        self.bump(slot);
-        @memcpy(self.data[slot * self.row_bytes ..][0..self.row_bytes], raw[0..self.row_bytes]);
-    }
-
-    fn insertOne(self: *NgramRowCache, row: i64, raw: []const u8) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        self.insertLocked(row, raw);
-    }
-
-    fn lookupBatch(
-        self: *NgramRowCache,
-        unique_rows: []const i64,
-        bufs: *[PrefetchPool.MAX_ROWS][PrefetchPool.ROW_BUF]u8,
-        miss_rows: []i64,
-        miss_slots: []u8,
-    ) usize {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        var n_miss: usize = 0;
-        for (unique_rows, 0..) |row, u| {
-            const slot: ?usize = if (row >= 0 and row < EMPTY) self.find(@intCast(row)) else null;
-            if (slot) |s| {
-                self.bump(s);
-                @memcpy(bufs[u][0..self.row_bytes], self.data[s * self.row_bytes ..][0..self.row_bytes]);
-                self.hits += 1;
-            } else {
-                miss_rows[n_miss] = row;
-                miss_slots[n_miss] = @intCast(u);
-                n_miss += 1;
-                self.misses += 1;
-            }
-        }
-        return n_miss;
-    }
-
-    fn insertBatch(
-        self: *NgramRowCache,
-        miss_rows: []const i64,
-        miss_slots: []const u8,
-        bufs: *const [PrefetchPool.MAX_ROWS][PrefetchPool.ROW_BUF]u8,
-    ) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        for (miss_rows, miss_slots) |row, slot| {
-            self.insertLocked(row, bufs[slot][0..self.row_bytes]);
-        }
-    }
-
-    /// Resolves cached BF16 rows in a sorted `refs` slice in-place under one lock, compacting missed runs to `refs[0..n_miss]`.
-    fn filterWideBf16(
-        self: *NgramRowCache,
-        dim: u32,
-        refs: []PrefetchPool.RowRead,
-        out: PrefetchPool.WideOutput,
-    ) usize {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const need: usize = @as(usize, dim) * 2;
-        if (need != self.row_bytes) return refs.len;
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        var miss_len: usize = 0;
-        var i: usize = 0;
-        while (i < refs.len) {
-            const row = refs[i].row;
-            var end = i + 1;
-            while (end < refs.len and refs[end].row == row) : (end += 1) {}
-            const slot: ?usize = if (row >= 0 and row < EMPTY) self.find(@intCast(row)) else null;
-            if (slot) |s| {
-                self.bump(s);
-                self.hits += 1;
-                const raw = self.data[s * self.row_bytes ..][0..need];
-                switch (out) {
-                    .floats => |dst| {
-                        var decoded: [PrefetchPool.ROW_BUF / 2]f32 = undefined;
-                        NgramTable.decodeBf16Row(raw, decoded[0..dim]);
-                        for (refs[i..end]) |ref| @memcpy(dst[ref.dst * dim ..][0..dim], decoded[0..dim]);
-                    },
-                    .words => |dst| {
-                        for (refs[i..end]) |ref| NgramTable.copyBf16Words(raw, dst[ref.dst * dim ..][0..dim]);
-                    },
-                }
-            } else {
-                self.misses += 1;
-                for (refs[i..end]) |ref| {
-                    refs[miss_len] = ref;
-                    miss_len += 1;
-                }
-            }
-            i = end;
-        }
-        return miss_len;
-    }
-};
-
+/// Pooled PLE row gatherer backed by the shared exact-count `EngramStore.ReadPool` (zero eagerly spawned
+/// threads on boot, zero busy-spin, respects `SUSHI_ENGRAM_THREADS` uniformly across architectures).
 /// The caller owns each job's table, rows and output until all workers finish.
 const PrefetchPool = struct {
-    const N = 48;
     const MAX_ROWS = 64;
     const ROW_BUF = 512;
-    /// Brief bounded spin (~2–8 µs on Apple Silicon) before sleeping on `done_cv`: preserves `1x` warm-cache
-    /// latency while burning ~0% CPU on the caller P-core during cold SSD `pread`s.
     const DEFAULT_SPIN_LIMIT: usize = 2048;
     const RowRead = struct {
         row: i64,
@@ -1239,19 +1064,10 @@ const PrefetchPool = struct {
         floats: []f32,
         words: []u16,
     };
-    mu: std.Io.Mutex = .init,
-    cv: std.Io.Condition = .init,
-    done_mu: std.Io.Mutex = .init,
-    done_cv: std.Io.Condition = .init,
+
+    read_pool: *engram_store.ReadPool,
+    /// When `0` (tests), forces non-participating condvar wait on `ReadPool.part_done_cv`.
     spin_limit: usize = DEFAULT_SPIN_LIMIT,
-    active: usize = 0,
-    claimed: usize = 0,
-    quit: bool = false,
-    table: ?*const NgramTable = null,
-    rows: []const i64 = &.{},
-    buf_slots: []const u8 = &.{},
-    wide_out: ?WideOutput = null,
-    wide_refs: []const RowRead = &.{},
     wide_preads: std.atomic.Value(u64) = .init(0),
     narrow_preads: std.atomic.Value(u64) = .init(0),
     condvar_waits: std.atomic.Value(u64) = .init(0),
@@ -1260,40 +1076,22 @@ const PrefetchPool = struct {
     miss_slots: [MAX_ROWS]u8 = undefined,
     row_slot: [MAX_ROWS]u8 = undefined,
     bufs: [MAX_ROWS][ROW_BUF]u8 = undefined,
-    pending: std.atomic.Value(u32) = .init(0),
     failed: std.atomic.Value(u32) = .init(0),
     /// Fan-out rounds issued; the engagement counter the prefill test reads.
     runs: std.atomic.Value(u64) = .init(0),
-    threads: [N]std.Thread = undefined,
 
     fn create() !*PrefetchPool {
         const a = std.heap.page_allocator;
         const p = try a.create(PrefetchPool);
-        p.* = .{};
-        var started: usize = 0;
-        errdefer {
-            p.shutdown(started);
-            a.destroy(p);
-        }
-        for (0..N) |i| {
-            p.threads[i] = try std.Thread.spawn(.{ .stack_size = 64 * 1024 }, worker, .{p});
-            started += 1;
-        }
+        errdefer a.destroy(p);
+        const rp = try engram_store.ReadPool.create(a);
+        p.* = .{ .read_pool = rp };
         return p;
     }
 
     fn destroy(self: *PrefetchPool) void {
-        self.shutdown(N);
+        self.read_pool.destroy();
         std.heap.page_allocator.destroy(self);
-    }
-
-    fn shutdown(self: *PrefetchPool, started: usize) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        self.quit = true;
-        self.cv.broadcast(io);
-        self.mu.unlock(io);
-        for (self.threads[0..started]) |t| t.join();
     }
 
     /// Sorts `rows` ascending by row ID, deduplicates into `unique_out[0..n_unique]`,
@@ -1319,6 +1117,80 @@ const PrefetchPool = struct {
         return self.row_slot[idx];
     }
 
+    fn lookupCacheBatch(
+        cache: *NgramRowCache,
+        unique_rows: []const i64,
+        bufs: *[MAX_ROWS][ROW_BUF]u8,
+        miss_rows: []i64,
+        miss_slots: []u8,
+    ) usize {
+        cache.lock();
+        defer cache.unlock();
+        var n_miss: usize = 0;
+        for (unique_rows, 0..) |row, u| {
+            if (cache.lookupI64Locked(row)) |raw| {
+                @memcpy(bufs[u][0..raw.len], raw);
+            } else {
+                miss_rows[n_miss] = row;
+                miss_slots[n_miss] = @intCast(u);
+                n_miss += 1;
+            }
+        }
+        return n_miss;
+    }
+
+    fn insertCacheBatch(
+        cache: *NgramRowCache,
+        miss_rows: []const i64,
+        miss_slots: []const u8,
+        bufs: *const [MAX_ROWS][ROW_BUF]u8,
+    ) void {
+        cache.lock();
+        defer cache.unlock();
+        for (miss_rows, miss_slots) |row, slot| {
+            cache.insertI64Locked(row, bufs[slot][0..cache.wl]);
+        }
+    }
+
+    /// Resolves cached BF16 rows in a sorted `refs` slice in-place under one lock, compacting missed runs to `refs[0..n_miss]`.
+    fn filterWideBf16Cache(
+        cache: *NgramRowCache,
+        dim: u32,
+        refs: []RowRead,
+        out: WideOutput,
+    ) usize {
+        const need: usize = @as(usize, dim) * 2;
+        if (need != cache.wl) return refs.len;
+        cache.lock();
+        defer cache.unlock();
+        var miss_len: usize = 0;
+        var i: usize = 0;
+        while (i < refs.len) {
+            const row = refs[i].row;
+            var end = i + 1;
+            while (end < refs.len and refs[end].row == row) : (end += 1) {}
+            if (cache.lookupI64Locked(row)) |raw| {
+                switch (out) {
+                    .floats => |dst| {
+                        var decoded: [ROW_BUF / 2]f32 = undefined;
+                        NgramTable.decodeBf16Row(raw, decoded[0..dim]);
+                        for (refs[i..end]) |ref| @memcpy(dst[ref.dst * dim ..][0..dim], decoded[0..dim]);
+                    },
+                    .words => |dst| {
+                        for (refs[i..end]) |ref| NgramTable.copyBf16Words(raw, dst[ref.dst * dim ..][0..dim]);
+                    },
+                }
+            } else {
+                for (refs[i..end]) |ref| {
+                    refs[miss_len] = ref;
+                    miss_len += 1;
+                }
+            }
+            i = end;
+        }
+        return miss_len;
+    }
+
     /// Sorts/dedups `rows` ascending, serves hits from `table.row_cache` when present, and reads missed
     /// unique rows into `bufs`; callers read slot `self.slotOf(i)` for caller index `i`.
     fn run(self: *PrefetchPool, table: *const NgramTable, rows: []const i64) bool {
@@ -1326,10 +1198,10 @@ const PrefetchPool = struct {
         std.debug.assert(rows.len <= MAX_ROWS);
         const n_unique = planSortedUnique(rows, &self.unique_rows, &self.row_slot);
         if (table.row_cache) |cache| {
-            const n_miss = cache.lookupBatch(self.unique_rows[0..n_unique], &self.bufs, &self.miss_rows, &self.miss_slots);
+            const n_miss = lookupCacheBatch(cache, self.unique_rows[0..n_unique], &self.bufs, &self.miss_rows, &self.miss_slots);
             if (n_miss == 0) return true;
             const ok = self.dispatch(table, self.miss_rows[0..n_miss], self.miss_slots[0..n_miss], null, &.{});
-            if (ok) cache.insertBatch(self.miss_rows[0..n_miss], self.miss_slots[0..n_miss], &self.bufs);
+            if (ok) insertCacheBatch(cache, self.miss_rows[0..n_miss], self.miss_slots[0..n_miss], &self.bufs);
             return ok;
         }
         for (0..n_unique) |u| self.miss_slots[u] = @intCast(u);
@@ -1346,7 +1218,7 @@ const PrefetchPool = struct {
         for (refs, rows, 0..) |*ref, row, dst| ref.* = .{ .row = row, .dst = dst };
         std.mem.sort(RowRead, refs, {}, RowRead.less);
         const miss_refs = if (table.row_cache) |cache|
-            refs[0..cache.filterWideBf16(table.dim, refs, out)]
+            refs[0..filterWideBf16Cache(cache, table.dim, refs, out)]
         else
             refs;
         if (miss_refs.len == 0) return true;
@@ -1358,81 +1230,29 @@ const PrefetchPool = struct {
         return ok;
     }
 
-    fn finishSlot(self: *PrefetchPool, io: std.Io) void {
-        if (self.pending.fetchSub(1, .acq_rel) == 1) {
-            self.done_mu.lockUncancelable(io);
-            self.done_cv.signal(io);
-            self.done_mu.unlock(io);
-        }
-    }
+    const DispatchTask = struct {
+        pool: *PrefetchPool,
+        table: *const NgramTable,
+        rows: []const i64,
+        buf_slots: []const u8,
+        wide_out: ?WideOutput,
+        refs: []const RowRead,
 
-    fn dispatch(self: *PrefetchPool, table: *const NgramTable, rows: []const i64, buf_slots: []const u8, out: ?WideOutput, refs: []const RowRead) bool {
-        const regions: usize = if (table.bf16 != null or table.bits == 16) 1 else 3;
-        const total_work: usize = if (out != null) refs.len else rows.len * regions;
-        if (total_work == 0) return true;
-        _ = self.runs.fetchAdd(1, .monotonic);
-        const active: usize = @min(N, total_work);
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        self.table = table;
-        self.rows = rows;
-        self.buf_slots = buf_slots;
-        self.wide_out = out;
-        self.wide_refs = refs;
-        self.active = active;
-        self.claimed = 0;
-        self.failed.store(0, .release);
-        self.pending.store(@intCast(active), .release);
-        if (active >= N) {
-            self.cv.broadcast(io);
-        } else {
-            for (0..active) |_| self.cv.signal(io);
-        }
-        self.mu.unlock(io);
-        var spins: usize = 0;
-        while (self.pending.load(.acquire) != 0) : (spins += 1) {
-            if (spins >= self.spin_limit) break;
-            std.atomic.spinLoopHint();
-        }
-        if (self.pending.load(.acquire) != 0) {
-            self.done_mu.lockUncancelable(io);
-            while (self.pending.load(.acquire) != 0) {
-                _ = self.condvar_waits.fetchAdd(1, .monotonic);
-                self.done_cv.waitUncancelable(io, &self.done_mu);
-            }
-            self.done_mu.unlock(io);
-        }
-        return self.failed.load(.acquire) == 0;
-    }
-
-    fn worker(self: *PrefetchPool) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        while (true) {
-            self.mu.lockUncancelable(io);
-            while (self.claimed >= self.active and !self.quit) self.cv.waitUncancelable(io, &self.mu);
-            if (self.quit) {
-                self.mu.unlock(io);
-                return;
-            }
-            const slot = self.claimed;
-            self.claimed += 1;
-            const stride = self.active;
-            const table = self.table.?;
-            const rows = self.rows;
-            const buf_slots = self.buf_slots;
-            const wide_out = self.wide_out;
-            const refs = self.wide_refs;
-            self.mu.unlock(io);
-            if (wide_out) |output| {
+        fn runPart(raw: *anyopaque, slot: usize, stride: usize, _: usize) bool {
+            const self: *DispatchTask = @ptrCast(@alignCast(raw));
+            const table = self.table;
+            if (self.wide_out) |output| {
+                const refs = self.refs;
                 var buf: [ROW_BUF]u8 = undefined;
                 var reads: u64 = 0;
+                var ok = true;
                 const row_bytes: usize = @as(usize, table.dim) * 2;
                 var i = slot;
                 while (i < refs.len) : (i += stride) {
                     if (i > 0 and refs[i - 1].row == refs[i].row) continue;
                     reads += 1;
                     if (table.preadSite(refs[i].row, 0, &buf)) {
-                        if (table.row_cache) |cache| cache.insertOne(refs[i].row, buf[0..row_bytes]);
+                        if (table.row_cache) |cache| cache.insertOneI64(refs[i].row, buf[0..row_bytes]);
                         switch (output) {
                             .floats => |out| {
                                 var decoded: [ROW_BUF / 2]f32 = undefined;
@@ -1449,26 +1269,54 @@ const PrefetchPool = struct {
                                 }
                             },
                         }
-                    } else _ = self.failed.fetchAdd(1, .acq_rel);
+                    } else {
+                        _ = self.pool.failed.fetchAdd(1, .acq_rel);
+                        ok = false;
+                    }
                 }
-                _ = self.wide_preads.fetchAdd(reads, .monotonic);
-                self.finishSlot(io);
-                continue;
+                _ = self.pool.wide_preads.fetchAdd(reads, .monotonic);
+                return ok;
             }
             const regions: usize = if (table.bf16 != null or table.bits == 16) 1 else 3;
-            const n_rows = rows.len;
+            const n_rows = self.rows.len;
             var reads: u64 = 0;
+            var ok = true;
             var i = slot;
             while (i < n_rows * regions) : (i += stride) {
                 const region = i / n_rows;
                 const r_idx = i % n_rows;
-                const dst_slot: usize = buf_slots[r_idx];
+                const dst_slot: usize = self.buf_slots[r_idx];
                 reads += 1;
-                if (!table.preadSite(rows[r_idx], region, &self.bufs[dst_slot])) _ = self.failed.fetchAdd(1, .acq_rel);
+                if (!table.preadSite(self.rows[r_idx], region, &self.pool.bufs[dst_slot])) {
+                    _ = self.pool.failed.fetchAdd(1, .acq_rel);
+                    ok = false;
+                }
             }
-            _ = self.narrow_preads.fetchAdd(reads, .monotonic);
-            self.finishSlot(io);
+            _ = self.pool.narrow_preads.fetchAdd(reads, .monotonic);
+            return ok;
         }
+    };
+
+    fn dispatch(self: *PrefetchPool, table: *const NgramTable, rows: []const i64, buf_slots: []const u8, out: ?WideOutput, refs: []const RowRead) bool {
+        const regions: usize = if (table.bf16 != null or table.bits == 16) 1 else 3;
+        const total_work: usize = if (out != null) refs.len else rows.len * regions;
+        if (total_work == 0) return true;
+        _ = self.runs.fetchAdd(1, .monotonic);
+        self.failed.store(0, .release);
+        const active: usize = @min(engram_store.maxParThreads(), total_work);
+        var task: DispatchTask = .{
+            .pool = self,
+            .table = table,
+            .rows = rows,
+            .buf_slots = buf_slots,
+            .wide_out = out,
+            .refs = refs,
+        };
+        const caller_participates = self.spin_limit > 0;
+        if (active == 1 and caller_participates) {
+            return DispatchTask.runPart(&task, 0, 1, 0) and self.failed.load(.acquire) == 0;
+        }
+        return self.read_pool.runTasks(&task, DispatchTask.runPart, null, active, caller_participates, &self.condvar_waits) and self.failed.load(.acquire) == 0;
     }
 };
 
@@ -3088,5 +2936,76 @@ test "ngram row cache: headroom gating and oversized quantized and bf16 caches e
         try testing.expectEqual(wp1, pool.wide_preads.load(.monotonic));
         try testing.expectEqualSlices(u16, &out_w1, &out_w2);
         for (out_w1, out_f) |w, f| try testing.expectEqual(bf16ToF32(w), f);
+    }
+}
+
+test "ngram EngramStore integration: scan-resistant RowCache, SUSHI_ENGRAM_THREADS cap, and 0-thread resident fast path" {
+    const buf = try ResidencyImage.build();
+    defer testing.allocator.free(buf);
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try td.dir.writeFile(io, .{ .sub_path = "ngram_table.bin", .data = buf });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var full: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]});
+
+    const saved_limit = test_ngram_cache_limit;
+    defer test_ngram_cache_limit = saved_limit;
+    const saved_threads = engram_store.par_threads_override;
+    defer engram_store.par_threads_override = saved_threads;
+    const saved_warm = warm_override;
+    defer warm_override = saved_warm;
+    const saved_pf = ple_prefill_prefetch_override;
+    defer ple_prefill_prefetch_override = saved_pf;
+
+    warm_override = false;
+
+    // 1. Resident table (under cache limit): zero RowCache allocation and zero spawned worker threads on open!
+    test_ngram_cache_limit = buf.len;
+    {
+        var resident = try NgramTable.open(path);
+        defer resident.close();
+        try testing.expect(resident.row_cache == null);
+        const core = resident.pool.?.read_pool.core.?;
+        try testing.expectEqual(@as(usize, 0), core.n_workers);
+        try testing.expect(core.pf_thread == null);
+    }
+
+    // 2. Oversized table with 8-row (1-set) scan-resistant RowCache + SUSHI_ENGRAM_THREADS=16 cap.
+    test_ngram_cache_limit = buf.len - 1;
+    ple_prefill_prefetch_override = true;
+    engram_store.par_threads_override = 16;
+    {
+        var t = try NgramTable.open(path);
+        defer t.close();
+        try testing.expect(t.enableRowCache(testing.allocator, NgramRowCache.WAYS));
+        const cache = t.row_cache.?;
+        const pool = t.pool.?;
+        const core = pool.read_pool.core.?;
+
+        // Fill all 8 cold EMPTY slots immediately on 1st sighting.
+        const hot = [_]i64{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        const out8 = try testing.allocator.alloc(u16, hot.len * t.dim);
+        defer testing.allocator.free(out8);
+        try t.gatherQuantToBf16Checked(&hot, out8, 0);
+        try testing.expect(cache.hasAll(&.{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+        // ReadPool obeyed SUSHI_ENGRAM_THREADS=16 (at most 15 helper workers spawned).
+        try testing.expect(core.n_workers <= 15);
+
+        // 1-hit scan burst of 32 cold rows must be blocked by the 2-hit doorkeeper, preserving hot rows!
+        var cold: [32]i64 = undefined;
+        for (&cold, 0..) |*r, i| r.* = @intCast(100 + i);
+        const out32 = try testing.allocator.alloc(u16, cold.len * t.dim);
+        defer testing.allocator.free(out32);
+        try t.gatherQuantToBf16Checked(&cold, out32, 0);
+        try testing.expect(cache.admit_rejects >= 28);
+        try testing.expect(core.n_workers <= 15);
+        var kept: usize = 0;
+        for (0..8) |id| {
+            if (cache.hasAll(&.{@intCast(id)})) kept += 1;
+        }
+        try testing.expect(kept >= 7);
     }
 }

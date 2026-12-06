@@ -1558,7 +1558,7 @@ test "resolveStreamingBudgetPlan: total-memory budget stamps expert_memory_budge
     }
 
     // Case 2: model-settings memory_budget_gb=32 overridden by CLI --memory-budget-gb 192 on a 256 GiB Mac ->
-    // packFromGeometry must see 1920 tenths and bill the full 3,200 MiB matching runtime (zero unbilled allocation).
+    // packFromGeometry must see 1920 tenths and bill the full 3,208 MiB (4M rows/table + doorkeepers) matching runtime.
     {
         var cfg = try model_parse.parseConfigFromJson(a, cfg_json);
         defer cfg.deinit(a);
@@ -1574,7 +1574,7 @@ test "resolveStreamingBudgetPlan: total-memory budget stamps expert_memory_budge
             .settle_budget = &settle,
         });
         try testing.expectEqual(@as(u32, 1920), cfg.expert_memory_budget_tenths);
-        const expected_extra: u64 = 3200 * mib;
+        const expected_extra: u64 = 3208 * mib;
         try testing.expectEqual(expected_extra, admission.residentExtra(&cfg));
         try testing.expectEqual(rs.geom.raw_split.trunk + expected_extra, rs.pack.?.split.trunk);
     }
