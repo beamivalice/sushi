@@ -13,7 +13,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 - With `tools`, tokens buffer for detection; thinking buffers separately. Parse chain strict → tolerant repairs →
   truncation salvage, then the ONE chokepoint `reply.parseToolCallsForRequest` (body `tool_schema.parseForRequest`,
   which `chat.replayTurn` runs too; `Origin.dialect` is the served template's, `chat.callDialect`) = parse →
-  inferred-name filter → parallel clamp → buried-param hoist → schema coercion (last two gated by
+  inferred-name filter → parallel clamp → schema coercion (coercion gated by
   `--no-tool-autocorrect`; emitted `arguments` ALWAYS valid JSON).
 - **A call is a call wherever the generation puts it, on every surface** (`reply.toolReply`, `reply.Origin`): one the
   model wrote inside a prompt-opened thought it never closed ships, its markup cut out of `reasoning_content`
@@ -343,9 +343,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   the one writer `json_text.appendValue`, and a history call's object `arguments` keep their JSON
   (`json_text.callArguments`).
   A property's types resolve through `type` arrays, `anyOf`/`oneOf` (every branch), `allOf` (first typed branch) and
-  a local `$ref` into `$defs`/`definitions` (depth-bounded); a value already fitting one candidate stays, else the
+  a local JSON Pointer `$ref` (`#/...`, RFC 6901, depth- and visit-bounded); a value already fitting one candidate stays, else the
   candidates are tried in declaration order (`collectJsonTypes`).
-  Buried required params hoist only on all-schema-read unanimity. A container string with a key repeated at the SAME
+  A container string with a key repeated at the SAME
   value still coerces (`parseContainerAllowingRepeats`). Heuristic raw-JSON inference must name a DECLARED tool
   (`filterInferredBySchema`).
 
@@ -462,7 +462,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   tell its own `｜DSML｜` token quoted from one written. Pins: `structure_cells`, `call_token_cells`.
 - **Channel thought is structure only in the text reading** (`Reading.readsChannel`): a model with think tokens
   opens no channel thought, so `<|channel>thought` and `<channel|>` are its prose in a thought and in
-  an answer (`Tags.find`, `thoughtCloseIn`, `ThinkScan`, `endsWithPartialThinkOpen`, `partialThinkCloseSuffixLen`, `tool_reading.opensCall`, `tool_progress.thoughtBefore`, `tool_schema.inferBareJsonToolCalls`,
+  an answer (`Tags.find`, `thoughtCloseIn`, `ThinkScan`, `endsWithPartialThinkOpen`, `partialThinkCloseSuffixLen`, `tool_reading.opensCall`, `tool_progress.thoughtBefore`,
   the stream arms' opener and content-tag strips); once `think_closed` is set, `ThinkScan` ignores stray closers before
   any re-opened opener, `.split_think` passes `opens_think and !think_closed`, and `hasCallMarker` ignores a strict
   prefix of `<tool_call` without `tag_lead` in `.call_token` so split plain spellings never regress `ThinkScan` to O(N²). A `<channel|>`

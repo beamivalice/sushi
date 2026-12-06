@@ -422,7 +422,7 @@ pub fn handleNonStreamingGeneration(
     stop_sequences: []const []const u8,
     model_name: []const u8,
     has_tools: bool,
-    /// OpenAI-shape tools JSON (for bare-args tool-call inference); null when
+    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
     /// the request defined no tools.
     tools_json: ?[]const u8,
     /// false = client set parallel_tool_calls:false (Anthropic:
@@ -679,7 +679,7 @@ pub fn handleStreamingGeneration(
     /// llama.cpp's server does.
     return_progress: bool,
     has_tools: bool,
-    /// OpenAI-shape tools JSON (for bare-args tool-call inference); null when
+    /// OpenAI-shape tools JSON (for schema filtering and argument coercion); null when
     /// the request defined no tools.
     tools_json: ?[]const u8,
     /// false = client set parallel_tool_calls:false (Anthropic:

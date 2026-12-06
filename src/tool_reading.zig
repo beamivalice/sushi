@@ -1048,96 +1048,6 @@ fn bareJsonPrefixHold(buf: []const u8) BareJsonVerdict {
     return .none;
 }
 
-/// Zero-allocation scan over OpenAI-shape `tools_json` checking whether `key` equals (or prefixes, when
-/// `prefix_only`) any declared parameter property name under `"properties": { ... }`.
-fn declaredToolPropMatch(tools_json: []const u8, key: []const u8, prefix_only: bool) bool {
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, tools_json, pos, "\"properties\"")) |p| {
-        var i = p + "\"properties\"".len;
-        while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
-        if (i >= tools_json.len or tools_json[i] != ':') {
-            pos = i;
-            continue;
-        }
-        i += 1;
-        while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
-        if (i >= tools_json.len or tools_json[i] != '{') {
-            pos = i;
-            continue;
-        }
-        i += 1;
-        while (i < tools_json.len) {
-            while (i < tools_json.len and (isJsonWs(tools_json[i]) or tools_json[i] == ',')) i += 1;
-            if (i >= tools_json.len or tools_json[i] == '}') {
-                if (i < tools_json.len) i += 1;
-                break;
-            }
-            if (tools_json[i] != '"') break;
-            i += 1;
-            const ks = i;
-            var has_esc = false;
-            while (i < tools_json.len) : (i += 1) {
-                if (tools_json[i] == '\\') {
-                    has_esc = true;
-                    i += 1;
-                    if (i >= tools_json.len) break;
-                } else if (tools_json[i] == '"') {
-                    break;
-                }
-            }
-            if (i >= tools_json.len) break;
-            const prop = tools_json[ks..i];
-            i += 1;
-            if (!has_esc) {
-                if (prefix_only) {
-                    if (key.len <= prop.len and std.mem.startsWith(u8, prop, key)) return true;
-                } else {
-                    if (std.mem.eql(u8, prop, key)) return true;
-                }
-            }
-            while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
-            if (i >= tools_json.len or tools_json[i] != ':') break;
-            i += 1;
-            while (i < tools_json.len and isJsonWs(tools_json[i])) i += 1;
-            if (i >= tools_json.len) break;
-            // Skip one JSON value so nested `"properties"` or keys inside the property schema aren't misread.
-            if (tools_json[i] == '{' or tools_json[i] == '[') {
-                var depth: usize = 1;
-                var in_str = false;
-                var esc = false;
-                i += 1;
-                while (i < tools_json.len and depth > 0) : (i += 1) {
-                    const ch = tools_json[i];
-                    if (esc) {
-                        esc = false;
-                    } else if (in_str) {
-                        if (ch == '\\') esc = true else if (ch == '"') in_str = false;
-                    } else switch (ch) {
-                        '"' => in_str = true,
-                        '{', '[' => depth += 1,
-                        '}', ']' => depth -= 1,
-                        else => {},
-                    }
-                }
-            } else if (tools_json[i] == '"') {
-                i += 1;
-                while (i < tools_json.len) : (i += 1) {
-                    if (tools_json[i] == '\\') {
-                        i += 1;
-                    } else if (tools_json[i] == '"') {
-                        i += 1;
-                        break;
-                    }
-                }
-            } else {
-                while (i < tools_json.len and tools_json[i] != ',' and tools_json[i] != '}' and !isJsonWs(tools_json[i])) i += 1;
-            }
-        }
-        pos = i;
-    }
-    return false;
-}
-
 /// Shared incremental bare-JSON tool-call candidate scanner at L2 (`tool_reading.zig`).
 /// Used by both streaming `ToolHoldScan` (`think_tags.zig`) and batch `appendBareJsonCalls`
 /// (`tool_calls/json_repair.zig`) so untagged JSON objects agree identically across stream
@@ -1183,12 +1093,9 @@ pub const BareJsonCandidate = struct {
         self.* = .{};
     }
 
-    fn keyPrefixAllowed(prefix: []const u8, leading_tools_json: ?[]const u8) bool {
+    fn keyPrefixAllowed(prefix: []const u8) bool {
         for (allow_keys) |k| {
             if (prefix.len <= k.len and std.mem.startsWith(u8, k, prefix)) return true;
-        }
-        if (leading_tools_json) |tj| {
-            if (declaredToolPropMatch(tj, prefix, true)) return true;
         }
         return false;
     }
@@ -1202,13 +1109,6 @@ pub const BareJsonCandidate = struct {
     /// When `brace == null`, checks whether the buffer tail holds a leading `[` or
     /// markdown fence line that may precede a bare JSON object.
     pub fn advance(self: *BareJsonCandidate, buf: []const u8, brace: ?usize) BareJsonVerdict {
-        return self.advanceWithTools(buf, brace, null);
-    }
-
-    /// Like `advance`, additionally allowing declared parameter keys from `leading_tools_json`
-    /// when `{` leads the visible content so Gemma 4 bare-args calls (`inferBareJsonToolCalls`)
-    /// stay buffered in streaming identically to batch settlement.
-    pub fn advanceWithTools(self: *BareJsonCandidate, buf: []const u8, brace: ?usize, leading_tools_json: ?[]const u8) BareJsonVerdict {
         if (brace == null) {
             if (self.brace != null) self.reset();
             return bareJsonPrefixHold(buf);
@@ -1256,13 +1156,6 @@ pub const BareJsonCandidate = struct {
                             self.state = .expect_colon;
                         } else if (std.mem.eql(u8, key, "id") or std.mem.eql(u8, key, "type")) {
                             self.state = .expect_colon;
-                        } else if (leading_tools_json) |tj| {
-                            if (declaredToolPropMatch(tj, key, false)) {
-                                self.key_is_name = true;
-                                self.state = .expect_colon;
-                            } else {
-                                return self.reject();
-                            }
                         } else {
                             return self.reject();
                         }
@@ -1270,7 +1163,7 @@ pub const BareJsonCandidate = struct {
                         if (self.key_len >= self.key_buf.len) return self.reject();
                         self.key_buf[self.key_len] = c;
                         self.key_len += 1;
-                        if (!keyPrefixAllowed(self.key_buf[0..self.key_len], leading_tools_json)) return self.reject();
+                        if (!keyPrefixAllowed(self.key_buf[0..self.key_len])) return self.reject();
                     }
                 },
                 .expect_colon => {

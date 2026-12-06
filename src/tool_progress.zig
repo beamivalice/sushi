@@ -25,6 +25,21 @@ pub const Beat = enum {
     tick,
 };
 
+/// What a due keepalive sends, carrying the call's markup start offset when opening.
+pub const BeatAt = union(enum) {
+    /// The call's opening, with the byte offset where its markup starts in `text`.
+    open: usize,
+    /// Nothing added to the arguments of the call that was opened.
+    tick,
+
+    pub fn beat(self: BeatAt) Beat {
+        return switch (self) {
+            .open => .open,
+            .tick => .tick,
+        };
+    }
+};
+
 /// What the end owes a call of the reply.
 pub const Owed = enum {
     /// The call that was opened: its arguments are left, as one fragment.
@@ -55,10 +70,10 @@ pub const Progress = struct {
         self.opened = null;
     }
 
-    /// What a due keepalive sends, or null when no call is named yet (the keepalive stays a comment): the text holds
-    /// no finished call, its first unfinished one has a declared name, and no thought stands in the way (`Policy`).
-    /// `text` is everything the stream has buffered.
-    pub fn beat(self: *Progress, allocator: std.mem.Allocator, io: std.Io, text: []const u8, origin: reply.Origin, tools_json: ?[]const u8, policy: Policy) !?Beat {
+    /// What a due keepalive sends (plus the call's markup start offset on `.open`), or null when no call is named yet
+    /// (the keepalive stays a comment): the text holds no finished call, its first unfinished one has a declared name,
+    /// and no thought stands in the way (`Policy`). `text` is everything the stream has buffered.
+    pub fn beatAt(self: *Progress, allocator: std.mem.Allocator, io: std.Io, text: []const u8, origin: reply.Origin, tools_json: ?[]const u8, policy: Policy) !?BeatAt {
         if (self.opened != null) return .tick;
         const pending = (try reply.pendingCall(allocator, text, origin, tools_json)) orelse return null;
         defer pending.deinit(allocator);
@@ -72,7 +87,12 @@ pub const Progress = struct {
         errdefer allocator.free(id);
         const name = try allocator.dupe(u8, pending.name);
         self.opened = .{ .id = id, .name = name };
-        return .open;
+        return .{ .open = pending.start };
+    }
+
+    /// What a due keepalive sends, or null when no call is named yet (the keepalive stays a comment).
+    pub fn beat(self: *Progress, allocator: std.mem.Allocator, io: std.Io, text: []const u8, origin: reply.Origin, tools_json: ?[]const u8, policy: Policy) !?Beat {
+        return if (try self.beatAt(allocator, io, text, origin, tools_json, policy)) |b| b.beat() else null;
     }
 
     /// Decides once, when the generation has ended, whether the call that went out is the reply's first: the reply
@@ -428,4 +448,19 @@ test "thoughtBefore: channel close inside an unclosed token-reading thought stay
         try testing.expectEqual(Thought.closed, thoughtBefore(reading, closed, true));
     }
     try testing.expectEqual(Thought.closed, thoughtBefore(.text, "<|channel>thought\nplan<channel|>\n", false));
+}
+
+test "tool progress: beatAt returns exact markup start offset on open and tick thereafter" {
+    const a = testing.allocator;
+    for (shapes) |shape| {
+        var progress = Progress{};
+        defer progress.deinit(a);
+        const want_start = std.mem.indexOf(u8, shape.head, "<tool_call").?;
+        const first = (try progress.beatAt(a, testing.io, shape.head, .{ .reading = .text, .dialect = null }, weather_tools, .{})).?;
+        try testing.expectEqual(BeatAt{ .open = want_start }, first);
+        try testing.expectEqual(Beat.open, first.beat());
+        const second = (try progress.beatAt(a, testing.io, shape.head, .{ .reading = .text, .dialect = null }, weather_tools, .{})).?;
+        try testing.expectEqual(BeatAt.tick, second);
+        try testing.expectEqual(Beat.tick, second.beat());
+    }
 }
