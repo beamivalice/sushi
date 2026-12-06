@@ -651,15 +651,19 @@ pub fn fusedSdpaPrefill(
 }
 
 fn fusedPrefillArmOn(q: mlx.mlx_array, window: c_int) bool {
+    if (mlx.mlx_array_ndim(q) != 4) return false;
+    const qs = mlx.getShape(q);
+    if (qs[2] < FUSED256_MIN_Q_LEN) return false;
     // Band arm rides the master switch; plain causal is opt-in (see
     // fused256CausalMode — composed wins live on qwen chunked prefill).
     if (window > 0) return fused256Enabled();
     if (fused256CausalMode() == .off) return false;
     // The band arm stays ours (mlx's NAX kernel takes no band); the
     // causal arm yields to the stock fused kernel on NAX — which exists
-    // at hd 256 only, so a narrower-value shape keeps our kernel without
-    // firing the hd-256 NAX engagement log.
-    return !(mlx.mlx_array_ndim(q) == 4 and mlx.getShape(q)[3] == 256 and naxSdpaPreferred());
+    // at hd 256 only, so a narrower-value shape (or short verify block
+    // below FUSED256_MIN_Q_LEN) keeps our path without firing the hd-256
+    // NAX engagement log.
+    return !(qs[3] == 256 and naxSdpaPreferred());
 }
 
 /// The causal arm over a KV cache view. When the cache is quantized the kernel

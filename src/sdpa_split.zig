@@ -67,7 +67,7 @@ pub fn planCausalSplit(batch: c_int, hq: c_int, hkv: c_int, q_len: c_int, k_len:
     return plan;
 }
 
-test "sdpa_split: Qwen4-35B-A3B GQA=8 splits qL=5..9 into <=4-row sdpa_vector chunks and declines qL<=4" {
+test "sdpa_split: GQA=8 splits qL=5..9 into <=4-row sdpa_vector chunks and declines qL<=4" {
     // GQA=8 (16/2, hd=256): vector serves qL=1..4 (4*8=32 <= 32); qL=5..9 must split with group=4.
     for ([_]c_int{ 1, 2, 3, 4 }) |qL| {
         try testing.expectEqual(@as(?c_int, null), causalSplitGroup(1, 16, 2, qL, 512, 256));
@@ -111,6 +111,21 @@ test "sdpa_split: Qwen4-35B-A3B GQA=8 splits qL=5..9 into <=4-row sdpa_vector ch
     try testing.expectEqual(Chunk{ .r0 = 0, .r1 = 4, .k_end = 507, .causal = true }, p9.chunks[0]);
     try testing.expectEqual(Chunk{ .r0 = 4, .r1 = 8, .k_end = 511, .causal = true }, p9.chunks[1]);
     try testing.expectEqual(Chunk{ .r0 = 8, .r1 = 9, .k_end = 512, .causal = false }, p9.chunks[2]);
+
+    // Zero-prefix boundary (kL == qL): GQA=8 qL=5, kL=5 -> (0..4, k_end=4, causal) + (4..5, k_end=5, non-causal).
+    const p5_zero = planCausalSplit(1, 16, 2, 5, 5, 256).?;
+    try testing.expectEqual(@as(usize, 2), p5_zero.len);
+    try testing.expectEqual(Chunk{ .r0 = 0, .r1 = 4, .k_end = 4, .causal = true }, p5_zero.chunks[0]);
+    try testing.expectEqual(Chunk{ .r0 = 4, .r1 = 5, .k_end = 5, .causal = false }, p5_zero.chunks[1]);
+
+    // Max-chunk capacity boundary: GQA=32, qL=9, kL=9 -> exactly 9 single-row non-causal chunks (fills [SPLIT_MAX_Q_LEN]).
+    const p32_9 = planCausalSplit(1, 32, 1, 9, 9, 256).?;
+    try testing.expectEqual(@as(c_int, 1), p32_9.group);
+    try testing.expectEqual(@as(usize, SPLIT_MAX_Q_LEN), p32_9.len);
+    for (p32_9.slice(), 0..) |ch, i| {
+        const row: c_int = @intCast(i);
+        try testing.expectEqual(Chunk{ .r0 = row, .r1 = row + 1, .k_end = row + 1, .causal = false }, ch);
+    }
 }
 
 test "sdpa_split: GQA=6 preserves 5-row split, GQA<=4 splits only at qL=9, and invalid/out-of-envelope shapes decline" {
