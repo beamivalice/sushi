@@ -874,21 +874,52 @@ test "sampler draw: at served vocabularies, over a plateau and a slope, the kern
                     }
                     hostSortOrder(view, orders[r * vocab ..][0..vocab], 1.0);
                 }
-                for ([_]u32{ 0, 1, 1025, 60000 }) |top_k| for ([_]f32{ 1.0, 0.99, 0.3 }) |top_p| {
-                    var keys: [n_rows][2]u32 = undefined;
-                    for (&keys, 0..) |*k, r| k.* = .{ @intCast(0x11 + r * 5 + top_k), @intCast(0x23 + r + vocab) };
-                    const got = try drawHost(a, s, flat, n_rows, vocab, dtype, 1.0, top_p, top_k, 0, &keys);
-                    defer a.free(got);
-                    for (got, 0..) |g, r| {
-                        const want = hostDrawSorted(views[r * vocab ..][0..vocab], orders[r * vocab ..][0..vocab], 1.0, top_p, top_k, 0, keys[r]);
-                        if (want.nucleus_margin < 1e-4 or want.gap < 1e-3) {
-                            close += 1;
-                            continue;
+                {
+                    const scope = mlx.engine.enter(s);
+                    defer scope.end();
+                    const f32_arr = try mlx.newData(flat.ptr, &[_]c_int{ @intCast(n_rows), @intCast(vocab) }, .float32);
+                    defer _ = mlx.mlx_array_free(f32_arr);
+                    var typed = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(typed);
+                    try mlx.check(mlx.mlx_astype(&typed, f32_arr, dtype, s));
+                    const eval_vec = mlx.mlx_vector_array_new();
+                    defer _ = mlx.mlx_vector_array_free(eval_vec);
+                    var toks: [12]mlx.mlx_array = undefined;
+                    var routes: [12]mlx.mlx_array = undefined;
+                    var combo_keys: [12][n_rows][2]u32 = undefined;
+                    var ci: usize = 0;
+                    defer for (0..ci) |k_idx| {
+                        _ = mlx.mlx_array_free(toks[k_idx]);
+                        _ = mlx.mlx_array_free(routes[k_idx]);
+                    };
+                    for ([_]u32{ 0, 1, 1025, 60000 }) |top_k| for ([_]f32{ 1.0, 0.99, 0.3 }) |top_p| {
+                        for (&combo_keys[ci], 0..) |*k, r| k.* = .{ @intCast(0x11 + r * 5 + top_k), @intCast(0x23 + r + vocab) };
+                        const both = try routed(typed, 1.0, top_p, top_k, 0, &combo_keys[ci], s);
+                        toks[ci] = both.tok;
+                        routes[ci] = both.route;
+                        ci += 1;
+                        try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, both.tok));
+                        try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, both.route));
+                    };
+                    try mlx.check(mlx.mlx_eval(eval_vec));
+                    var check_i: usize = 0;
+                    for ([_]u32{ 0, 1, 1025, 60000 }) |top_k| for ([_]f32{ 1.0, 0.99, 0.3 }) |top_p| {
+                        const filter = @as(usize, @intFromBool(top_k > 0 and top_k < vocab)) | @as(usize, @intFromBool(top_p < 1.0)) << 1;
+                        for ((mlx.mlx_array_data_uint32(routes[check_i]) orelse return error.TestUnexpectedResult)[0..n_rows]) |r| test_routes[filter][r] += 1;
+                        const data = mlx.mlx_array_data_uint32(toks[check_i]) orelse return error.TestUnexpectedResult;
+                        for (0..n_rows) |r| {
+                            const g = data[r];
+                            const want = hostDrawSorted(views[r * vocab ..][0..vocab], orders[r * vocab ..][0..vocab], 1.0, top_p, top_k, 0, combo_keys[check_i][r]);
+                            if (want.nucleus_margin < 1e-4 or want.gap < 1e-3) {
+                                close += 1;
+                                continue;
+                            }
+                            try testing.expectEqual(want.id, g);
+                            checked += 1;
                         }
-                        try testing.expectEqual(want.id, g);
-                        checked += 1;
-                    }
-                };
+                        check_i += 1;
+                    };
+                }
             }
         }
     }

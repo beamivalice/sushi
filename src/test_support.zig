@@ -428,8 +428,16 @@ pub fn attn256MaxDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f3
     const bd = mlx.mlx_array_data_float32(b32) orelse return error.InvalidDtype;
     const n = mlx.mlx_array_size(a32);
     if (n != mlx.mlx_array_size(b32)) return error.ShapeMismatch;
-    var max_diff: f32 = 0;
-    for (0..n) |i| max_diff = @max(max_diff, @abs(ad[i] - bd[i]));
+    const V = @Vector(8, f32);
+    var vmax: V = @splat(0);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const va: V = ad[i..][0..8].*;
+        const vb: V = bd[i..][0..8].*;
+        vmax = @max(vmax, @abs(va - vb));
+    }
+    var max_diff: f32 = @reduce(.Max, vmax);
+    while (i < n) : (i += 1) max_diff = @max(max_diff, @abs(ad[i] - bd[i]));
     return max_diff;
 }
 

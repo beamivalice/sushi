@@ -3180,19 +3180,34 @@ test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer
     const m: c_int = 256;
     const n: c_int = 512;
     for ([_]c_int{ 2560, 10240 }) |k| {
+        // Hoist fixtures ONCE per k (outside gs/dt/bits loops). Both arms reuse
+        // the same evaluated w_bf/x_bf; per-combo seed only affects the JIT arm.
+        var w_bf_hoist: mlx.mlx_array = undefined;
+        var x_bf_hoist: mlx.mlx_array = undefined;
+        {
+            mlx.engine.enabled = false;
+            const s = mlx.gpuStream();
+            var prng = std.Random.DefaultPrng.init(0x2560 +% @as(u64, @intCast(k)) *% 17);
+            const rnd = prng.random();
+            w_bf_hoist = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 1.0, s);
+            errdefer _ = mlx.mlx_array_free(w_bf_hoist);
+            x_bf_hoist = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 1.0, s);
+            errdefer _ = mlx.mlx_array_free(x_bf_hoist);
+            const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ w_bf_hoist, x_bf_hoist }, 2);
+            defer _ = mlx.mlx_vector_array_free(ev);
+            try mlx.check(mlx.mlx_eval(ev));
+        }
+        defer _ = mlx.mlx_array_free(w_bf_hoist);
+        defer _ = mlx.mlx_array_free(x_bf_hoist);
         for ([_]u32{ 64, 128 }) |gs| {
             for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
                 for ([_]u32{ 4, 8 }) |bits| {
-                    const seed: u64 = 0x2560 +% @as(u64, @intCast(k)) *% 17 +% gs *% 31 +% bits +% @as(u64, @intCast(@backingInt(dt)));
                     var jit_f: []f32 = undefined;
                     var truth_f: []f32 = undefined;
                     {
                         mlx.engine.enabled = false;
                         const s = mlx.gpuStream();
-                        var prng = std.Random.DefaultPrng.init(seed);
-                        const rnd = prng.random();
-                        const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 1.0, s);
-                        defer _ = mlx.mlx_array_free(w_bf);
+                        const w_bf = w_bf_hoist;
                         var w_dt = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(w_dt);
                         try mlx.check(mlx.mlx_astype(&w_dt, w_bf, dt, s));
@@ -3209,8 +3224,7 @@ test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer
                         try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
                         try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
 
-                        const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 1.0, s);
-                        defer _ = mlx.mlx_array_free(x_bf);
+                        const x_bf = x_bf_hoist;
                         var x = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(x);
                         try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));
@@ -3222,10 +3236,14 @@ test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer
                         defer _ = mlx.mlx_array_free(xq_ref);
                         const truth = try fp32AffineRef(s, xq_ref, w, sc, bi, bits, gs);
                         defer _ = mlx.mlx_array_free(truth);
-                        truth_f = try test_support.evalToF32(al, truth, @intCast(m * n), s);
 
                         const got = (try matmul(s, x, w, sc, bi, bits, gs)) orelse return error.ExpectedInt8Nax;
                         defer _ = mlx.mlx_array_free(got);
+                        // Single GPU sync for both arrays.
+                        const ev = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ truth, got }, 2);
+                        defer _ = mlx.mlx_vector_array_free(ev);
+                        try mlx.check(mlx.mlx_eval(ev));
+                        truth_f = try test_support.evalToF32(al, truth, @intCast(m * n), s);
                         jit_f = try test_support.evalToF32(al, got, @intCast(m * n), s);
                     }
                     defer al.free(truth_f);
@@ -3249,10 +3267,7 @@ test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer
                         const scope = mlx.engine.enter(s);
                         defer scope.end();
 
-                        var prng = std.Random.DefaultPrng.init(seed);
-                        const rnd = prng.random();
-                        const w_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ n, k }, 1.0, s);
-                        defer _ = mlx.mlx_array_free(w_bf);
+                        const w_bf = w_bf_hoist;
                         var w_dt = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(w_dt);
                         try mlx.check(mlx.mlx_astype(&w_dt, w_bf, dt, s));
@@ -3269,8 +3284,7 @@ test "affine_int8_nax: production K=2560 and K=10240 multi-threadgroup quantizer
                         try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
                         try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
 
-                        const x_bf = try test_support.attn256RandBf16Scaled(rnd, &.{ 1, m, k }, 1.0, s);
-                        defer _ = mlx.mlx_array_free(x_bf);
+                        const x_bf = x_bf_hoist;
                         var x = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(x);
                         try mlx.check(mlx.mlx_astype(&x, x_bf, dt, s));
