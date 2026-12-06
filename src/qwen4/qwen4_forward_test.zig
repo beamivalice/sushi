@@ -1708,36 +1708,48 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
     const gpu = mlx.gpuStream();
     var made: ?u64 = null;
     for ([_]c_int{ 33, 512, 4097 }) |seq| {
-        for ([_]mlx.mlx_stream{ gpu, mlx.engine.stream() }, 0..) |s, arm| {
-            const eps_arr = mlx.mlx_array_new_float(eps);
-            defer _ = mlx.mlx_array_free(eps_arr);
-            const qg_shape = [_]c_int{ 1, seq, hq, 512 };
-            const q_gate = try attn256RandBf16(rnd, &qg_shape, s);
-            defer _ = mlx.mlx_array_free(q_gate);
-            var split_vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(split_vec);
-            try mlx.check(mlx.mlx_split(&split_vec, q_gate, 2, -1, s));
-            var q_view = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_view);
-            try mlx.check(mlx.mlx_vector_array_get(&q_view, split_vec, 0));
-            const k_shape = [_]c_int{ 1, seq, hk, 256 };
-            const k = try attn256RandBf16(rnd, &k_shape, s);
-            defer _ = mlx.mlx_array_free(k);
-            const w_shape = [_]c_int{256};
-            const qw = try attn256RandBf16(rnd, &w_shape, s);
-            defer _ = mlx.mlx_array_free(qw);
-            const kw = try attn256RandBf16(rnd, &w_shape, s);
-            defer _ = mlx.mlx_array_free(kw);
-            const offset: c_int = 8191;
-            const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
-            defer _ = mlx.mlx_array_free(angles);
-            // Materialize a contiguous [1, S, HQ, 256] slice up front so the pipeline-count check below
-            // isolates `sushi_qk_norm_rope_256` (not `ensure_row_contiguous`'s copy kernel for strided `q_view`).
-            var q_contig = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_contig);
-            try mlx.check(mlx.mlx_contiguous(&q_contig, q_view, false, s));
-            try mlx.check(mlx.mlx_array_eval(q_contig));
+        // Generate & evaluate the read-only inputs ONCE per width on the gpu stream, then reuse them
+        // on both streams (they are immutable after eval; the fused kernel only reads them).
+        const eps_arr = mlx.mlx_array_new_float(eps);
+        defer _ = mlx.mlx_array_free(eps_arr);
+        const qg_shape = [_]c_int{ 1, seq, hq, 512 };
+        const q_gate = try attn256RandBf16(rnd, &qg_shape, gpu);
+        defer _ = mlx.mlx_array_free(q_gate);
+        var split_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(split_vec);
+        try mlx.check(mlx.mlx_split(&split_vec, q_gate, 2, -1, gpu));
+        var q_view = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_view);
+        try mlx.check(mlx.mlx_vector_array_get(&q_view, split_vec, 0));
+        const k_shape = [_]c_int{ 1, seq, hk, 256 };
+        const k = try attn256RandBf16(rnd, &k_shape, gpu);
+        defer _ = mlx.mlx_array_free(k);
+        const w_shape = [_]c_int{256};
+        const qw = try attn256RandBf16(rnd, &w_shape, gpu);
+        defer _ = mlx.mlx_array_free(qw);
+        const kw = try attn256RandBf16(rnd, &w_shape, gpu);
+        defer _ = mlx.mlx_array_free(kw);
+        const offset: c_int = 8191;
+        const angles = try ropeAngleRows(gpu, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
+        defer _ = mlx.mlx_array_free(angles);
+        // Materialize a contiguous [1, S, HQ, 256] slice up front so the pipeline-count check below
+        // isolates `sushi_qk_norm_rope_256` (not `ensure_row_contiguous`'s copy kernel for strided `q_view`).
+        var q_contig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_contig);
+        try mlx.check(mlx.mlx_contiguous(&q_contig, q_view, false, gpu));
+        try mlx.check(mlx.mlx_array_eval(q_contig));
+        // Force the shared inputs to materialize once so both arms just read them.
+        const inputs_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(inputs_vec);
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, q_gate));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, k));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, qw));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, kw));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, angles));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, q_contig));
+        try mlx.check(mlx.mlx_eval(inputs_vec));
 
+        for ([_]mlx.mlx_stream{ gpu, mlx.engine.stream() }, 0..) |s, arm| {
             const before = mlx.engine.pipelinesMade().count;
             const pair = (try fusedQkNormRope256(s, q_gate, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
             defer _ = mlx.mlx_array_free(pair[0]);
