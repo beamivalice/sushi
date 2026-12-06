@@ -1365,15 +1365,35 @@ pub fn Runtime(comptime Traits: type) type {
             // Clear any stale `.plain` cooldown inherited from an earlier low-acceptance batch when batch
             // membership changes, while keeping the calibrated `serial_ms` baseline.
             gs.resetGateOnBatchChange(n, batchSignature(ctxs));
-            if (!builtin.is_test and !any_forced and gs.gates[n].next() == .plain) {
+            const gate_plain = !builtin.is_test and !any_forced and gs.gates[n].next() == .plain;
+            // During `.plain` cooldown (not `.probe`, which must run plain to measure `plain_ms[n]` / `serial_ms`),
+            // architectures with grouped copy-drafting still probe free context-copy matches without running the stage drafter.
+            const copy_only_gate = gate_plain and gs.gates[n].mode == .plain and @hasDecl(Traits, "draftGroupWithCopy");
+            if (gate_plain and !copy_only_gate) {
                 return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, true, null, epoch_moved, .gate);
             }
 
             var draft_scope: Traits.DraftScope = .{};
             defer draft_scope.deinit();
-            if (try Traits.draftGroup(sch, xfm, m, gs, batch.*, ctxs, reqs[0..n], wants_draft[0..n], cap, &draft_scope)) |fallback_reason| {
-                return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, null, epoch_moved, fallback_reason);
+            const draft_fallback = if (comptime @hasDecl(Traits, "draftGroupWithCopy"))
+                try Traits.draftGroupWithCopy(sch, allocator, xfm, m, gs, batch.*, ctxs, reqs[0..n], wants_draft[0..n], cap, copy_only_gate, &draft_scope)
+            else
+                try Traits.draftGroup(sch, xfm, m, gs, batch.*, ctxs, reqs[0..n], wants_draft[0..n], cap, &draft_scope);
+            if (draft_fallback) |fallback_reason| {
+                return plainBatchedForward(
+                    sch,
+                    allocator,
+                    xfm,
+                    batch.*,
+                    next_tokens,
+                    ctxs,
+                    copy_only_gate,
+                    null,
+                    epoch_moved,
+                    if (copy_only_gate) .gate else fallback_reason,
+                );
             }
+            const all_copy = if (comptime @hasDecl(Traits.DraftScope, "allCopy")) draft_scope.allCopy() else false;
             const draft_ns = draft_scope.draft_ns;
             const draft_ms: f64 = @as(f64, @floatFromInt(draft_ns)) / 1e6;
 
@@ -1443,8 +1463,8 @@ pub fn Runtime(comptime Traits: type) type {
                             batch.*,
                             next_tokens,
                             ctxs,
-                            fb.allow_plain,
-                            draft_ms,
+                            fb.allow_plain or copy_only_gate,
+                            if (all_copy or copy_only_gate) null else draft_ms,
                             epoch_moved or anyEpochMoved(batch.*),
                         );
                         recordGroupPlainPostDraft(
@@ -1550,7 +1570,8 @@ pub fn Runtime(comptime Traits: type) type {
                 const out = try allocator.alloc(mlx.mlx_array, n);
                 if (comptime !builtin.is_test) {
                     const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
-                    gs.observePlain(n, verify_ms, if (!any_forced) draft_ms else null, epoch_moved or anyEpochMoved(batch.*));
+                    const round_draft_opt: ?f64 = if (!any_forced and !all_copy and !copy_only_gate) draft_ms else null;
+                    gs.observePlain(n, verify_ms, round_draft_opt, epoch_moved or anyEpochMoved(batch.*));
                 }
                 for (batch.*, ctxs, reqs[0..n], 0..) |slot, ctx, req, i| {
                     ctx.cache.step = Traits.requestPos(req).?;
@@ -1559,7 +1580,11 @@ pub fn Runtime(comptime Traits: type) type {
                     views[i] = mlx.mlx_array_new();
                     if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
                         if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
-                            Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
+                            const slot_is_copy = if (draft_scope.slot_draft_idx[i]) |d|
+                                (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                            else
+                                false;
+                            if (!slot_is_copy) Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[i], prob_slices[i]);
                         }
                         gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
                         gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
@@ -1674,7 +1699,14 @@ pub fn Runtime(comptime Traits: type) type {
                 const full_conf = draft_scope.confFor(d);
                 const conf_slice = full_conf[0..@min(ids.len -| 1, full_conf.len)];
                 committed_confs[vi] = conf_slice;
-                results[vi] = try Traits.Rounds.commitVerdict(gen, allocator, ids, conf_slice, verdicts[vi], draft_ns, finish_ns);
+                const is_copy = if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false;
+                results[vi] = if (comptime @hasDecl(Traits.Rounds, "commitGroupedVerdict"))
+                    try Traits.Rounds.commitGroupedVerdict(gen, allocator, ids, conf_slice, verdicts[vi], draft_ns, finish_ns, .{
+                        .is_copy = is_copy,
+                        .group_slots = n,
+                    })
+                else
+                    try Traits.Rounds.commitVerdict(gen, allocator, ids, conf_slice, verdicts[vi], draft_ns, finish_ns);
                 committed = vi + 1;
             }
 
@@ -1716,7 +1748,11 @@ pub fn Runtime(comptime Traits: type) type {
                 } else {
                     if (comptime @hasDecl(Traits, "onPlainSlotAfterDraft")) {
                         if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
-                            Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[orig], prob_slices[orig]);
+                            const slot_is_copy = if (draft_scope.slot_draft_idx[orig]) |d|
+                                (if (comptime @hasDecl(Traits.DraftScope, "isCopy")) draft_scope.isCopy(d) else false)
+                            else
+                                false;
+                            if (!slot_is_copy) Traits.onPlainSlotAfterDraft(gen, draft_scope.slot_draft_idx[orig], prob_slices[orig]);
                         };
                     }
                     if (slot_plain_idx[orig]) |pi| slot.setFusedSample(plain_tokens[pi]);
@@ -1731,9 +1767,12 @@ pub fn Runtime(comptime Traits: type) type {
                 const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_eval_ns)) / 1e6;
                 const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_ns -| verify_eval_ns)) / 1e6);
                 const unfused_plain_n = kept - n_plain_fused;
+                // All-copy (`draft_ms == 0`) and `.plain`-cooldown copy ticks still update `GroupCost.row_ms`
+                // and `finish_ms`, but skip `EpisodeGate.observeRound` so copy hits never distort DSpark's gate.
+                const skip_gate = any_forced or all_copy or copy_only_gate;
                 if (comptime Traits.deferred_tick_obs) {
                     if (unfused_plain_n == 0) {
-                        gs.observeVerify(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, post_epoch_moved);
+                        gs.observeVerify(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, skip_gate, post_epoch_moved);
                     } else {
                         gs.pending_tick_obs = .{ .verify = .{
                             .n = n,
@@ -1743,12 +1782,12 @@ pub fn Runtime(comptime Traits: type) type {
                             .finish_overhead_ms = finish_overhead_ms,
                             .pre_ns = draft_ns + finish_ns,
                             .total_tokens = total_tokens,
-                            .any_forced = any_forced,
+                            .any_forced = skip_gate,
                             .epoch_moved = post_epoch_moved,
                         } };
                     }
                 } else {
-                    gs.observeVerify(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, post_epoch_moved);
+                    gs.observeVerify(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, skip_gate, post_epoch_moved);
                 }
             }
             batch.* = batch.*[0..kept];

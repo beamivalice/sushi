@@ -84,7 +84,9 @@ pub const LazyVerdict = R.LazyVerdict;
 pub const verdictBegin = R.verdictBegin;
 pub const verdictInFor = R.verdictInFor;
 pub const verdictOf = R.verdictOf;
+pub const GroupCommitOpts = R.GroupCommitOpts;
 pub const commitVerdict = R.commitVerdict;
+pub const commitGroupedVerdict = R.commitGroupedVerdict;
 pub const settleDrafted = R.settleDrafted;
 
 /// Whether a decoding slot can join a grouped DSpark speculative tick.

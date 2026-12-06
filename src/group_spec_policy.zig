@@ -4,6 +4,7 @@
 const std = @import("std");
 const spec_cost_gate = @import("spec_cost_gate.zig");
 const dflash_policy = @import("dflash_policy.zig");
+const mtp_lookup = @import("mtp_lookup.zig");
 
 /// Maximum concurrent joined decode rows supported by grouped speculation (`NAX_ROWS_MAX`).
 pub const max_rows: usize = 32;
@@ -144,7 +145,6 @@ pub fn sortPermByDesired(n: usize, desired_rows: []const usize, prob_slices: []c
         }
         perm[j_sort] = key;
     }
-}
 
 /// Bounded deduplicating collector for descending multi-slot group verify width templates.
 pub const TemplateList = struct {
@@ -814,9 +814,153 @@ pub fn identityCalibration() dflash_policy.Calibration {
     return .{ .identity_prior = true, .seen = @splat(30) };
 }
 
+/// Online empirical per-token acceptance tracker for grouped prompt-lookup copy drafts, using
+/// decayed censored trials (`min(accepted + 1, verified_drafts)`) completely isolated from
+/// DSpark's `calib` confidence curve.
+pub const CopyAcceptTracker = struct {
+    pub const prior_prob: f32 = 0.92;
+    pub const strong_bonus: f32 = 0.04;
+    pub const min_prob: f32 = 0.25;
+    pub const max_prob: f32 = 0.98;
+    const prior_weight: f32 = 8.0;
+    const decay: f32 = 0.90;
+
+    hits: f32 = prior_prob * prior_weight,
+    trials: f32 = prior_weight,
+
+    /// Calibrated per-token acceptance probability for a copied span (`strong` lifts `suffix >= STRONG_SUFFIX`).
+    pub fn probability(self: *const CopyAcceptTracker, strong: bool) f32 {
+        const base = if (self.trials > 0 and std.math.isFinite(self.hits) and std.math.isFinite(self.trials))
+            std.math.clamp(self.hits / self.trials, min_prob, max_prob)
+        else
+            prior_prob;
+        return if (strong) @min(max_prob, base + strong_bonus) else base;
+    }
+
+    /// Updates empirical copy acceptance from `verified_drafts` copy drafts of which `accepted` landed.
+    pub fn observe(self: *CopyAcceptTracker, verified_drafts: usize, accepted: u32) void {
+        if (verified_drafts == 0) return;
+        const acc = @min(@as(usize, accepted), verified_drafts);
+        const t = @min(acc + 1, verified_drafts);
+        self.hits = self.hits * decay + @as(f32, @floatFromInt(acc));
+        self.trials = self.trials * decay + @as(f32, @floatFromInt(t));
+    }
+};
+
+/// Result of a grouped prompt-lookup copy probe (`probeGroupCopy` or `probeGroupCopyExtend`).
+pub const GroupCopyResult = struct {
+    len: usize = 0,
+    strong: bool = false,
+};
+
+/// Bounds and policy inputs for probing a slot's `mtp_lookup.Index` before grouped stage drafting.
+pub const GroupCopyOpts = struct {
+    /// Widest verify row count allowed for a single copy slot on this load
+    /// (e.g., `min(ring_slack, exactVerifyRows, groupVerifyMax_if_planned, drafter_copy_rows)`).
+    verify_rows_cap: usize,
+    /// Remaining completion token budget (`max_tokens - completion_tokens`).
+    rem_tokens: usize,
+    /// Joined row capacity `cap` and active batch slot count `n`.
+    cap: usize,
+    n: usize,
+    /// DSpark stage block drafts (`stage_max_d`) for this slot.
+    stage_max_d: usize,
+    /// Minimum drafts required by slot policy (`min_rows -| 1`, >= 1).
+    min_d: usize,
+    /// Narrow copy draft threshold (`copy_narrow`, e.g. `route_spec_rows - 1`).
+    copy_narrow: usize,
+    /// Maximum drafts that fit in `out_drafts` (`drafter_rows.max_drafts`).
+    max_drafts_cap: usize,
+    /// True when the grouped cost gate is in `.plain` cooldown (no stage drafter running on this tick).
+    copy_only: bool = false,
+};
+
+/// Remaining DSpark draft-token budget across `n_dspark` stage-drafting slots when `copy_draft_lens.len`
+/// sibling slots in the same `n`-slot tick are already satisfied by free context copy inside `cap` total rows.
+/// Reduces identically to `groupDraftCap(cap, n, n_dspark)` when `copy_draft_lens.len == 0`.
+pub fn dsparkDraftCapWithCopy(cap: usize, n: usize, n_dspark: usize, copy_draft_lens: []const usize) usize {
+    const avail = cap -| n;
+    if (avail == 0 or n_dspark == 0) return 0;
+    if (copy_draft_lens.len == 0) return @min(cap, @max(n_dspark, avail));
+    const n_total = n_dspark + copy_draft_lens.len;
+    const fair_share = @max(@as(usize, 1), avail / n_total);
+    var copy_reserved: usize = 0;
+    for (copy_draft_lens) |cl| copy_reserved += @min(cl, fair_share);
+    return @min(cap, @max(n_dspark, avail -| copy_reserved));
+}
+
+/// Probes `idx` for a verified context-copy continuation after `t1` suitable for grouped speculation,
+/// writing copied draft tokens into `out_drafts` and honoring `CopyBackoff`, `copy_narrow`, and verify ceilings.
+pub fn probeGroupCopy(
+    idx: *const mtp_lookup.Index,
+    t1: u32,
+    backoff: *mtp_lookup.CopyBackoff,
+    opts: GroupCopyOpts,
+    out_drafts: []u32,
+) GroupCopyResult {
+    const copy_cap = @min(
+        @min(out_drafts.len, opts.max_drafts_cap),
+        @min(opts.rem_tokens -| 1, @min(opts.verify_rows_cap -| 1, opts.cap -| opts.n)),
+    );
+    if (copy_cap == 0) return .{};
+    const min_copy: usize = if (opts.copy_only)
+        @max(@min(copy_cap, 2), opts.min_d)
+    else
+        @max(@min(opts.stage_max_d, 3), opts.min_d);
+    if (min_copy == 0 or copy_cap < min_copy) return .{};
+
+    const match = idx.matchBest(t1, @intCast(copy_cap)) orelse return .{};
+    const available = idx.copyAvailable(t1, match, min_copy - 1);
+    if (available < min_copy) return .{};
+
+    const strong = match.suffix >= mtp_lookup.STRONG_SUFFIX;
+    const width_cap = if (strong) copy_cap else @min(copy_cap, opts.copy_narrow);
+    const n_copy = @min(available, backoff.width(width_cap, opts.copy_narrow));
+    const min_accept = @max(opts.min_d, @min(min_copy, 2));
+    if (n_copy < min_accept or !backoff.take()) return .{};
+
+    @memcpy(out_drafts[0..n_copy], match.draft[0..n_copy]);
+    return .{ .len = n_copy, .strong = strong };
+}
+
+/// Attempts to extend a stage-drafted block `tail_ids` (`[t1, drafts...]`) with free context-copied tokens
+/// when `verify_rows_cap` and `cap -| n` have headroom past `tail_ids.len`.
+pub fn probeGroupCopyExtend(
+    idx: *const mtp_lookup.Index,
+    tail_ids: []const u32,
+    block: usize,
+    verify_rows_cap: usize,
+    rem_tokens: usize,
+    cap: usize,
+    n: usize,
+    max_drafts_cap: usize,
+    out_extra: []u32,
+) GroupCopyResult {
+    const rows = tail_ids.len;
+    if (rows < mtp_lookup.NGRAM or out_extra.len == 0) return .{};
+    const max_total_rows = @min(
+        @min(max_drafts_cap + 1, rem_tokens),
+        @min(verify_rows_cap, (cap -| n) + 1),
+    );
+    if (max_total_rows <= rows) return .{};
+    const extra = @min(@min(max_total_rows - rows, rows - 1), out_extra.len);
+    if (extra == 0) return .{};
+
+    const match = idx.matchTail(tail_ids, @intCast(extra)) orelse return .{};
+    const min_suffix: u32 = if (rows - 1 >= block and rows > mtp_lookup.NGRAM)
+        @intCast(rows - 1)
+    else
+        @max(@as(u32, @intCast(rows - 1)), mtp_lookup.MIN_SUFFIX);
+    if (match.suffix < min_suffix or match.draft.len == 0) return .{};
+
+    @memcpy(out_extra[0..match.draft.len], match.draft);
+    return .{ .len = match.draft.len, .strong = match.suffix >= mtp_lookup.STRONG_SUFFIX };
+}
+
 /// Per-model grouped-speculation scheduler state: per-concurrency cost gates (carrying batch signature
-/// and `.plain` episode reprice state), online row-cost model, confidence calibration, round-robin draft
-/// tie-breaker, first-engagement log flags, and deferred post-sample tick observation.
+/// and `.plain` episode reprice state), online row-cost model, confidence calibration, empirical copy
+/// acceptance tracker, round-robin draft tie-breaker, first-engagement log flags, and deferred post-sample
+/// tick observation.
 pub const GroupSchedState = struct {
     /// Anti-starvation probe cadence when marginal-gain pruning collapses every slot to 1 row.
     /// Matches `EpisodeGate.window_rounds` so a transient `row_ms` spike is re-probed before a 2-strike `.plain` lockout.
@@ -828,6 +972,7 @@ pub const GroupSchedState = struct {
     gates: [max_rows + 1]spec_cost_gate.EpisodeGate = initGroupGates(),
     cost: GroupCost = .{},
     calib: dflash_policy.Calibration = identityCalibration(),
+    copy_accept: CopyAcceptTracker = .{},
     draft_rr: usize = 0,
     plain_gain_streak: u32 = 0,
     plain_gain_probed: bool = false,
@@ -843,6 +988,7 @@ pub const GroupSchedState = struct {
         self.gates = initGroupGates();
         self.cost = GroupCost.forLoad(policy, resident);
         self.calib = identityCalibration();
+        self.copy_accept = .{};
         self.draft_rr = 0;
         self.plain_gain_streak = 0;
         self.plain_gain_probed = false;
@@ -962,6 +1108,8 @@ pub const GroupSchedState = struct {
         self.cost.observeVerify(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms);
         if (!was_probe) {
             self.plain_gain_streak = 0;
+            self.plain_gain_probe_lost = false;
+        } else if (self.cost.row_ms < prev_row_ms - 1e-6) {
             self.plain_gain_probe_lost = false;
         }
         if (!any_forced and total_tokens > 0) {
@@ -1168,7 +1316,6 @@ test "group spec policy: allocateGroupWidthsWithCensus distinguishes cap-refused
             try std.testing.expectEqual(@as(f64, 0.0), census.refused_exp_tok[i]);
         }
     }
-}
 
 test "group spec policy: GroupCost fast-convergence policy preserves resident/streamed priors and alpha schedule" {
     var resident = GroupCost.forLoad(fast_test_policy, true);
@@ -1267,7 +1414,6 @@ test "group spec policy: GroupCost.observeVerify isolates finish_overhead_ms fro
         try std.testing.expectApproxEqAbs(@as(f64, 4.0 + 28.0 + 50.0), gs.gates[2].ms, 1e-12);
         try std.testing.expectEqual(@as(u32, 5), gs.gates[2].since_probe);
     }
-}
 
 test "group spec policy: initGroupGates, ensure idempotency, per-instance isolation, and resetGateOnBatchChange" {
     const gates = initGroupGates();
@@ -1362,7 +1508,6 @@ test "group spec policy: observePlain counts batch tokens and cleanly reprices s
         try std.testing.expectEqual(gs.gates[8].retrial, gs.gates[8].plain_tokens);
         try std.testing.expectEqual(spec_cost_gate.Action.round, gs.gates[8].next());
     }
-}
 
 test "group spec policy: completePendingTick finalizes deferred plain and verify observations" {
     var gs: GroupSchedState = .{};
@@ -1522,7 +1667,6 @@ test "group spec policy: observeVerify, observePlain, and completePendingTick gu
         try std.testing.expectEqual(@as(u32, 0), gs.gates[2].window);
         try std.testing.expectEqual(@as(f64, 0.0), gs.gates[2].ms);
     }
-}
 
 test "group_spec_policy: TemplateList, pickPlannedTemplate, sortPermByDesired, and selectGroupProbeTemplates" {
     const t = std.testing;
@@ -1682,7 +1826,6 @@ test "group spec policy: piecewise GroupCost prevents 8x 16-row cliff plain_gain
         try t.expect(cost.cliff_ms < 4.0);
         try t.expect(cost.wide_row_ms < 1.35);
     }
-}
 
 test "group spec policy: maybeProbePlainGain breaks calibration starvation without probing low-confidence prose" {
     const t = std.testing;
@@ -1785,7 +1928,6 @@ test "group spec policy: maybeProbePlainGain breaks calibration starvation witho
         try t.expectEqual(@as(u32, 1), gs_sparse.gates[4].window);
         try t.expectEqual(@TypeOf(gs_sparse.gates[4].mode).rounds, gs_sparse.gates[4].mode);
     }
-}
 
 test "group spec policy: plain_row_drift never inflates fast slopes, sparse verify protects row_ms while gate catches unprofitable sparse batches, and dense probe recovers row_ms" {
     const t = std.testing;
@@ -1879,7 +2021,6 @@ test "group spec policy: plain_row_drift never inflates fast slopes, sparse veri
         try t.expect(recovered);
         try t.expect(gs.gates[4].mode != .plain);
     }
-}
 
 test "group spec policy: fair-cap verify allocation eliminates plain_cap at n=6..8, cap=32 while pruning <40% slots" {
     const t = std.testing;
@@ -1960,7 +2101,6 @@ test "group spec policy: fair-cap verify allocation eliminates plain_cap at n=6.
         allocateGroupWidthsWithCensus(8, 32, 64.0, 3.4, &mins, &maxs, &probs_low, &out, &census);
         try t.expectEqual([8]usize{ 1, 1, 1, 1, 1, 1, 1, 1 }, out);
     }
-}
 
 test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and cliff_rows resists flat-curve noise" {
     const t = std.testing;
@@ -2064,7 +2204,6 @@ test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and
         allocateGroupWidthsPiecewise(&const_m, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
         try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
     }
-}
 
 test "group spec policy: CostPolicy.default streamed row_ms avoids cold-start c=4 plain_gain lockout" {
     const t = std.testing;
@@ -2407,4 +2546,282 @@ test "group spec policy: GroupCost regime shift re-anchors last_wide_extra and l
     cost.observeVerify(4, 29, 435.0, 1.0, 5.0);
     try t.expect(cost.wide_row_ms > before_wide);
     try t.expect(cost.wide_row_ms < 16.0);
+}
+
+test "group spec policy: all-copy grouped tick skips GPU draft (draft_ms == 0), updates row_ms without poisoning cost.draft_ms or EpisodeGate" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // Build an index with a strong 34-token repeating span followed by 10 continuation tokens.
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var prefix: [44]u32 = undefined;
+    for (&prefix, 0..) |*v, i| v.* = @intCast(100 + i);
+    try idx.extend(&prefix, TestLines{});
+    // Append separator + matching 33-token prefix so t1 = prefix[33] yields suffix=34 >= STRONG_SUFFIX.
+    try idx.extend(&.{ 9999, 9998 }, TestLines{});
+    try idx.extend(prefix[0..33], TestLines{});
+    const t1 = prefix[33];
+
+    // 8 concurrent slots in cap=32, planned verify_rows_cap=6 (block=5): every slot hits copy.
+    var backoffs: [8]mtp_lookup.CopyBackoff = @splat(.{});
+    var drafts: [8][16]u32 = undefined;
+    var copy_lens: [8]usize = undefined;
+    var n_copy: usize = 0;
+    for (0..8) |i| {
+        const res = probeGroupCopy(&idx, t1, &backoffs[i], .{
+            .verify_rows_cap = 6,
+            .rem_tokens = 128,
+            .cap = 32,
+            .n = 8,
+            .stage_max_d = 5,
+            .min_d = 1,
+            .copy_narrow = 7,
+            .max_drafts_cap = 16,
+            .copy_only = false,
+        }, &drafts[i]);
+        try t.expectEqual(@as(usize, 5), res.len);
+        try t.expect(res.strong);
+        try t.expectEqualSlices(u32, prefix[34..39], drafts[i][0..5]);
+        copy_lens[n_copy] = res.len;
+        n_copy += 1;
+    }
+    try t.expectEqual(@as(usize, 8), n_copy);
+    // All 8 slots satisfied by copy -> n_dspark == 0 -> dsparkDraftCapWithCopy == 0 (draftBatch skipped, draft_ms = 0).
+    try t.expectEqual(@as(usize, 0), dsparkDraftCapWithCopy(32, 8, 0, copy_lens[0..n_copy]));
+
+    // Width allocation with strong copy probability gives all 8 slots 4 verify rows (total = 32).
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+    gs.cost.observePlain(8, 44.0);
+    gs.gates[8].serial_ms = 5.5;
+    const draft_ms_before = gs.cost.draft_ms;
+    const calib_seen_before = gs.calib.seen;
+
+    const p_strong = gs.copy_accept.probability(true);
+    try t.expectApproxEqAbs(@as(f32, 0.96), p_strong, 1e-5);
+    var p_buf: [8][5]f32 = @splat(@splat(p_strong));
+    var probs: [8][]const f32 = undefined;
+    for (0..8) |i| probs[i] = &p_buf[i];
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(6);
+    var out_rows: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs, &out_rows);
+    var sum_rows: usize = 0;
+    for (out_rows) |w| {
+        try t.expectEqual(@as(usize, 4), w);
+        sum_rows += w;
+    }
+    try t.expectEqual(@as(usize, 32), sum_rows);
+
+    // Observe all-copy verify tick with draft_ms = 0.0 and skip_gate = true:
+    // updates row_ms and finish_ms from real trunk verify, without poisoning draft_ms, EpisodeGate, or calib.
+    gs.observeVerify(8, 32, 0.0, 44.0 + 24.0 * 3.5, 1.2, 30, true, false);
+    try t.expectEqual(@as(u32, 1), gs.cost.row_samples);
+    try t.expect(gs.cost.row_ms > 2.5);
+    try t.expectApproxEqAbs(@as(f64, 1.2), gs.cost.finish_ms, 1e-9);
+    try t.expectApproxEqAbs(draft_ms_before, gs.cost.draft_ms, 1e-12);
+    try t.expectEqual(@as(u32, 0), gs.gates[8].window);
+    try t.expectEqual(@as(f64, 0.0), gs.gates[8].ms);
+    try t.expectEqual(calib_seen_before, gs.calib.seen);
+
+    // CopyAcceptTracker updates smoothly on copy outcomes without touching gs.calib.
+    for (0..8) |_| gs.copy_accept.observe(3, 3);
+    try t.expect(gs.copy_accept.probability(false) > CopyAcceptTracker.prior_prob);
+    try t.expectEqual(calib_seen_before, gs.calib.seen);
+}
+
+test "group spec policy: mixed copy + DSpark shrinks DSpark draft cap, respects cap <= 32, and supports copy-extension" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // Mixed c=8, cap=32: 3 copy slots (5 drafts each) + 5 DSpark slots.
+    // Fair share across 8 slots is 24/8 = 3, so copy slots reserve 3*3 = 9 drafts, leaving 15 for DSpark (3 each).
+    try t.expectEqual(@as(usize, 15), dsparkDraftCapWithCopy(32, 8, 5, &.{ 5, 5, 5 }));
+    // When copy_draft_lens is empty, matches groupDraftCap identically.
+    try t.expectEqual(@as(usize, 24), dsparkDraftCapWithCopy(32, 8, 8, &.{}));
+    try t.expectEqual(@as(usize, 10), dsparkDraftCapWithCopy(16, 10, 10, &.{}));
+    // Mixed c=4, cap=32: 2 copy slots (5 drafts each) + 2 DSpark slots -> fair share = 7, copy reserves 10, DSpark gets 18.
+    try t.expectEqual(@as(usize, 18), dsparkDraftCapWithCopy(32, 4, 2, &.{ 5, 5 }));
+    // Tight cap=16, n=8, 4 copy + 4 DSpark -> floors at n_dspark = 4 so no DSpark slot gets width 0.
+    try t.expectEqual(@as(usize, 4), dsparkDraftCapWithCopy(16, 8, 4, &.{ 5, 5, 5, 5 }));
+
+    // Mixed verify allocation inside cap=32: 3 copy slots (p=0.96) + 5 DSpark slots (3 high @ 0.85, 2 low @ 0.30).
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, true);
+    gs.cost.observePlain(8, 50.0);
+    gs.cost.row_ms = 3.0;
+    const p_copy = [_]f32{ 0.96, 0.96, 0.96, 0.96, 0.96 };
+    const p_hi = [_]f32{ 0.85, 0.82, 0.80 };
+    const p_lo = [_]f32{ 0.30, 0.25, 0.20 };
+    const probs = [8][]const f32{ &p_copy, &p_copy, &p_copy, &p_hi, &p_hi, &p_hi, &p_lo, &p_lo };
+    const mins: [8]usize = @splat(1);
+    const maxs = [8]usize{ 6, 6, 6, 4, 4, 4, 4, 4 };
+    var out: [8]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 8, 32, &mins, &maxs, &probs, &out);
+    var total_rows: usize = 0;
+    for (out) |w| total_rows += w;
+    try t.expect(total_rows <= 32);
+    // Copy slots (q_5 = 0.96^5 = 0.815) get full 6 rows, high DSpark slots take 3 rows (q_3 = 0.558 < cutoff),
+    // and low DSpark slots prune to 1 row: 3*6 + 3*3 + 2*1 = 29 <= 32.
+    try t.expectEqual([8]usize{ 6, 6, 6, 3, 3, 3, 1, 1 }, out);
+
+    // Copy-extension (`probeGroupCopyExtend`):
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var span: [30]u32 = undefined;
+    for (&span, 0..) |*v, i| v.* = @intCast(500 + i);
+    try idx.extend(&span, TestLines{});
+    try idx.extend(&.{ 8888, 8887 }, TestLines{});
+    // Put 6 matching tokens into committed history before the DSpark block starts at span[6].
+    try idx.extend(span[0..6], TestLines{});
+
+    // 1. Planned load (verify_rows_cap=6): 3-draft DSpark block (4 rows = span[6..10]) agrees 10 tokens back (>= MIN_SUFFIX=8)
+    //    and extends by +2 free context tokens (span[10..12]) to reach verify_rows_cap = 6.
+    var ext_plan: [16]u32 = undefined;
+    const r_plan = probeGroupCopyExtend(&idx, span[6..10], 5, 6, 64, 32, 8, 16, &ext_plan);
+    try t.expectEqual(@as(usize, 2), r_plan.len);
+    try t.expectEqualSlices(u32, span[10..12], ext_plan[0..2]);
+
+    // 2. Unplanned load (verify_rows_cap=16, c=2, cap=32): full 5-draft DSpark block (6 rows = span[6..12]) extends past
+    //    block=5 by +5 free tokens (span[12..17]) up to 11 rows total.
+    var ext_unplan: [16]u32 = undefined;
+    const r_unplan = probeGroupCopyExtend(&idx, span[6..12], 5, 16, 64, 32, 2, 16, &ext_unplan);
+    try t.expectEqual(@as(usize, 5), r_unplan.len);
+    try t.expectEqualSlices(u32, span[12..17], ext_unplan[0..5]);
+
+    // 3. Respects remaining token budget (`rem_tokens = 8` -> at most 2 extra rows past 6).
+    const r_rem = probeGroupCopyExtend(&idx, span[6..12], 5, 16, 8, 32, 2, 16, &ext_unplan);
+    try t.expectEqual(@as(usize, 2), r_rem.len);
+    try t.expectEqualSlices(u32, span[12..14], ext_unplan[0..2]);
+}
+
+test "group spec policy: plain_gain does not starve high-confidence copy slots while bad copies decay and back off" {
+    const t = std.testing;
+    const TestLines = struct {
+        pub fn hasNewline(_: @This(), id: u32) bool {
+            return id == 0;
+        }
+    };
+
+    // High row_ms regime (e.g. streamed SSD jitter): plain_ms[4]=55, row_ms=9.5 -> cutoff q > (4/55)*9.5 = 0.691.
+    // Medium/low DSpark slots (p=0.55) get pruned to 1 row (plain_gain), while copy slots (p=0.92..0.96) keep speculating!
+    var gs: GroupSchedState = .{};
+    gs.ensure(bounded_test_policy, false);
+    gs.cost.observePlain(4, 55.0);
+    gs.cost.row_ms = 9.5;
+    gs.cost.wide_row_ms = 9.5;
+
+    const p_copy_strong = gs.copy_accept.probability(true);
+    const p_copy_ord = gs.copy_accept.probability(false);
+    const copy_s = [_]f32{ p_copy_strong, p_copy_strong, p_copy_strong, p_copy_strong, p_copy_strong };
+    const copy_o = [_]f32{ p_copy_ord, p_copy_ord, p_copy_ord, p_copy_ord, p_copy_ord };
+    const dspark_med = [_]f32{ 0.55, 0.50, 0.45, 0.40, 0.35 };
+    const probs = [4][]const f32{ &copy_s, &copy_o, &dspark_med, &dspark_med };
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(6);
+    var out: [4]usize = undefined;
+    allocateGroupWidthsPiecewise(&gs.cost, 4, 32, &mins, &maxs, &probs, &out);
+    try t.expect(out[0] >= 4); // strong copy slot NOT starved by plain_gain
+    try t.expect(out[1] >= 3); // ordinary copy slot NOT starved by plain_gain
+    try t.expectEqual(@as(usize, 1), out[2]); // genuinely unprofitable DSpark slot still pruned
+    try t.expectEqual(@as(usize, 1), out[3]);
+
+    // Repeated bad copy misses decay CopyAcceptTracker toward min_prob AND trigger CopyBackoff skip.
+    var tracker: CopyAcceptTracker = .{};
+    for (0..30) |_| tracker.observe(5, 0);
+    try t.expect(tracker.probability(false) < 0.35);
+    try t.expect(tracker.probability(false) >= CopyAcceptTracker.min_prob);
+
+    // Non-finite / zero safety on CopyAcceptTracker.
+    var bad: CopyAcceptTracker = .{ .hits = std.math.nan(f32), .trials = 1.0 };
+    try t.expectEqual(CopyAcceptTracker.prior_prob, bad.probability(false));
+    bad.observe(0, 5); // no-op
+
+    // Backoff skip + copy_only during `.plain` cooldown + short/ambiguous match guards.
+    var idx = mtp_lookup.Index.init(t.allocator);
+    defer idx.deinit();
+    var seq: [24]u32 = undefined;
+    for (&seq, 0..) |*v, i| v.* = @intCast(200 + i);
+    try idx.extend(&seq, TestLines{});
+    try idx.extend(&.{7777}, TestLines{});
+    // Match 18 tokens back (COPY_SUFFIX = 16), leaving 5 continuation tokens (seq[19..24]).
+    try idx.extend(seq[0..18], TestLines{});
+
+    var backoff: mtp_lookup.CopyBackoff = .{};
+    for (0..6) |_| backoff.observeStage(3, 9.0); // 3 ms/tok stage baseline
+    var buf: [16]u32 = undefined;
+    const hit = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expectEqual(@as(usize, 5), hit.len);
+    try t.expect(!hit.strong);
+
+    // Losing copy round triggers CopyBackoff (`owed = 1`): next probe skips without copying, then retries.
+    backoff.observeCopy(5, 0, 15.0, 7);
+    try t.expectEqual(@as(u32, 1), backoff.owed);
+    const skipped = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expectEqual(@as(usize, 0), skipped.len);
+    const retried = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 32,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+    }, &buf);
+    try t.expect(retried.len >= 2);
+
+    // Remaining budget of 3 tokens (2 drafts max): rejected when stage_max_d=5 (min_copy=3), accepted when copy_only=true (min_copy=2)!
+    const short_stage = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 3,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+        .copy_only = false,
+    }, &buf);
+    try t.expectEqual(@as(usize, 0), short_stage.len);
+    const short_copy_only = probeGroupCopy(&idx, seq[18], &backoff, .{
+        .verify_rows_cap = 6,
+        .rem_tokens = 3,
+        .cap = 32,
+        .n = 4,
+        .stage_max_d = 5,
+        .min_d = 1,
+        .copy_narrow = 7,
+        .max_drafts_cap = 16,
+        .copy_only = true,
+    }, &buf);
+    try t.expectEqual(@as(usize, 2), short_copy_only.len);
+    try t.expectEqualSlices(u32, seq[19..21], buf[0..2]);
 }
