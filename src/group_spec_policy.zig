@@ -405,7 +405,7 @@ pub fn allocateGroupWidthsWithCensus(
 }
 
 /// Evaluates expected batch tokens/ms for a concrete per-slot row allocation `rows[0..n]` under `cost`
-/// (piecewise when `cost.policy.cliff_rows > 0`, linear otherwise).
+/// (piecewise when `cost.cliff_rows > 0`, linear otherwise).
 pub fn expectedAllocationRate(
     cost: *const GroupCost,
     n: usize,
@@ -432,7 +432,7 @@ pub fn expectedAllocationRate(
 }
 
 /// Globally optimal verify-width allocator for a piecewise-linear `GroupCost` with at most one row-count
-/// kernel cliff (`cost.policy.cliff_rows`, e.g. 16): solves the narrow (`<= cliff_rows`) and wide (`> cliff_rows`)
+/// kernel cliff (`cost.cliff_rows`, e.g. 16): solves the narrow (`<= cliff_rows`) and wide (`> cliff_rows`)
 /// affine regimes independently via `allocateGroupWidths` and picks whichever yields higher expected tokens/ms.
 /// Reduces identically to `allocateGroupWidths` when `cliff_rows == 0` or `[n, cap]` does not straddle `cliff_rows`.
 pub fn allocateGroupWidthsPiecewise(
@@ -445,7 +445,7 @@ pub fn allocateGroupWidthsPiecewise(
     out_rows: []usize,
 ) void {
     if (n == 0 or n > max_rows) return;
-    const cliff = cost.policy.cliff_rows;
+    const cliff = cost.cliff_rows;
     if (cliff == 0 or n > cliff or cap <= cliff) {
         allocateGroupWidths(n, cap, cost.plainAt(n), cost.row_ms, min_rows, max_rows_slot, probs, out_rows);
         return;
@@ -480,11 +480,16 @@ pub fn allocateGroupWidthsPiecewise(
     @memcpy(out_rows[0..n], narrow_rows[0..n]);
 }
 
-/// Initial latency priors (ms) for a grouped-speculation load class (resident or streamed).
+/// Initial latency priors (ms) and optional kernel-cliff row threshold for a grouped-speculation load class
+/// (resident or streamed).
 pub const CostPriors = struct {
     base_ms: f64,
     row_ms: f64,
     draft_ms: f64,
+    /// Optional row-count kernel cliff threshold (e.g. `16` for `DECODE_ROWS_MAX`; `0` disables piecewise modeling).
+    /// When `> 0`, `GroupCost` isolates `total_rows > cliff_rows` step latency into `cliff_ms` + `wide_row_ms`
+    /// so crossing the cliff never spikes narrow `row_ms` or triggers a `plain_gain` death spiral.
+    cliff_rows: usize = 0,
 };
 
 /// Step-size schedule for online `GroupCost.row_ms` adaptation.
@@ -513,10 +518,6 @@ pub const CostPolicy = struct {
     guard_sparse_verify: bool = false,
     /// Adaptation step-size schedule for `row_ms`.
     row_alpha: RowAlpha = .{ .fast = .{} },
-    /// Optional row-count kernel cliff threshold (e.g. `16` for `DECODE_ROWS_MAX`; `0` disables piecewise modeling).
-    /// When `> 0`, `GroupCost` isolates `total_rows > cliff_rows` step latency into `cliff_ms` + `wide_row_ms`
-    /// so crossing the cliff never spikes narrow `row_ms` or triggers a `plain_gain` death spiral.
-    cliff_rows: usize = 0,
 
     pub const default: CostPolicy = .{
         .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
@@ -531,12 +532,14 @@ pub const GroupCost = struct {
     row_ms: f64 = CostPolicy.default.resident.row_ms,
     prior_row_ms: f64 = CostPolicy.default.resident.row_ms,
     draft_ms: f64 = CostPolicy.default.resident.draft_ms,
+    /// Active row-count kernel cliff threshold resolved from the selected load class (`0` disables piecewise modeling).
+    cliff_rows: usize = CostPolicy.default.resident.cliff_rows,
     finish_ms: f64 = 0,
     row_samples: u32 = 0,
     plain_ms: [max_rows + 1]f64 = @splat(0),
-    /// Learned fixed latency step when `n <= policy.cliff_rows < total_rows` (`0` when `cliff_rows == 0`).
+    /// Learned fixed latency step when `n <= cliff_rows < total_rows` (`0` when `cliff_rows == 0`).
     cliff_ms: f64 = 0,
-    /// Learned marginal slope in the wide regime `total_rows > policy.cliff_rows`.
+    /// Learned marginal slope in the wide regime `total_rows > cliff_rows`.
     wide_row_ms: f64 = CostPolicy.default.resident.row_ms,
     wide_samples: u32 = 0,
     wide_slope_samples: u32 = 0,
@@ -552,6 +555,7 @@ pub const GroupCost = struct {
             .row_ms = p.row_ms,
             .prior_row_ms = p.row_ms,
             .draft_ms = p.draft_ms,
+            .cliff_rows = p.cliff_rows,
             .wide_row_ms = p.row_ms,
         };
     }
@@ -571,7 +575,7 @@ pub const GroupCost = struct {
             // lock out future speculative rounds indefinitely (mirroring `drafter_rows.Cost.tick`).
             const drift = @min(self.policy.plain_row_drift, 1.0);
             self.row_ms += drift * (self.prior_row_ms - self.row_ms);
-            if (self.policy.cliff_rows > 0) {
+            if (self.cliff_rows > 0) {
                 self.wide_row_ms += drift * (self.prior_row_ms - self.wide_row_ms);
                 self.cliff_ms *= (1.0 - drift);
             }
@@ -598,7 +602,7 @@ pub const GroupCost = struct {
         const base_n = self.plainAt(n);
         const extra: f64 = @floatFromInt(extra_rows);
 
-        if (self.policy.cliff_rows > 0 and n <= self.policy.cliff_rows and total_rows > self.policy.cliff_rows) {
+        if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
             const excess = verify_only_ms - base_n;
             const avg_slope = std.math.clamp(excess / extra, 0.05, 80.0);
             self.wide_samples +|= 1;
@@ -617,25 +621,35 @@ pub const GroupCost = struct {
                     self.last_wide_extra = extra_rows;
                     self.last_wide_excess = excess;
                 } else {
-                    if (extra_rows == self.last_wide_extra) {
+                    const eff_excess = if (extra_rows == self.last_wide_extra) blk: {
                         self.last_wide_excess = 0.7 * self.last_wide_excess + 0.3 * excess;
-                    }
-                    const track_up_flat = self.cliff_ms <= 1e-6 and self.row_samples > 0 and avg_slope <= self.row_ms * 1.15;
-                    if (avg_slope < self.wide_row_ms or (track_up_flat and avg_slope > self.wide_row_ms)) {
+                        break :blk self.last_wide_excess;
+                    } else excess;
+                    const eff_slope = std.math.clamp(eff_excess / extra, 0.05, 80.0);
+                    if (eff_slope < self.wide_row_ms) {
                         self.wide_slope_samples +|= 1;
                         const slope_alpha = self.stepAlpha(self.wide_slope_samples);
-                        self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * avg_slope;
+                        self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * eff_slope;
+                    } else if (self.row_samples > 0 and self.wide_row_ms < self.row_ms and eff_slope <= self.row_ms * 1.15) {
+                        // On a flat curve at constant total_rows, allow EMA-smoothed wide slope to recover
+                        // upward toward narrow row_ms without a knife-edge cliff_ms==0 latch.
+                        self.wide_slope_samples +|= 1;
+                        const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                        self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * @min(eff_slope, self.row_ms);
                     }
                 }
             } else {
                 self.last_wide_n = n;
                 self.last_wide_extra = extra_rows;
                 self.last_wide_excess = excess;
-                const track_up_flat = self.cliff_ms <= 1e-6 and self.row_samples > 0 and avg_slope <= self.row_ms * 1.15;
-                if (avg_slope < self.wide_row_ms or (track_up_flat and avg_slope > self.wide_row_ms)) {
+                if (avg_slope < self.wide_row_ms) {
                     self.wide_slope_samples +|= 1;
                     const slope_alpha = self.stepAlpha(self.wide_slope_samples);
                     self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * avg_slope;
+                } else if (self.row_samples > 0 and self.wide_row_ms < self.row_ms and avg_slope <= self.row_ms * 1.15) {
+                    self.wide_slope_samples +|= 1;
+                    const slope_alpha = self.stepAlpha(self.wide_slope_samples);
+                    self.wide_row_ms = (1.0 - slope_alpha) * self.wide_row_ms + slope_alpha * @min(avg_slope, self.row_ms);
                 }
             }
             // Keep the signed residual inside the EMA before clamping at 0 so zero-mean tick jitter on a
@@ -654,7 +668,7 @@ pub const GroupCost = struct {
         self.row_samples +|= 1;
         const alpha = self.stepAlpha(self.row_samples);
         self.row_ms = (1.0 - alpha) * self.row_ms + alpha * sample;
-        if (self.policy.cliff_rows > 0 and self.wide_slope_samples == 0) {
+        if (self.cliff_rows > 0 and self.wide_slope_samples == 0) {
             self.wide_row_ms = self.row_ms;
         }
     }
@@ -662,7 +676,7 @@ pub const GroupCost = struct {
     pub fn expectedMs(self: *const GroupCost, n: usize, total_rows: usize) f64 {
         const base = self.plainAt(n);
         const extra: f64 = @floatFromInt(total_rows -| n);
-        if (self.policy.cliff_rows > 0 and n <= self.policy.cliff_rows and total_rows > self.policy.cliff_rows) {
+        if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
             return base + self.cliff_ms + self.wide_row_ms * extra;
         }
         return base + self.row_ms * extra;
@@ -675,7 +689,7 @@ pub const GroupCost = struct {
         // When concurrency `n` has not yet run a full-batch plain tick, anchor on the nearest
         // measured `plain_ms[k]` shifted linearly by `(n - k) * row_ms` so deeper trunks (e.g.
         // Loop3) or fluctuating concurrencies never fall back to a stale cold `base_ms` prior
-        // and over-prune into `plain_gain`.
+        // and over-prune into `plain_gain`. Preserves monotonicity even when `plain_ms[k] < base_ms`.
         if (n > 0 and n <= max_rows and std.math.isFinite(self.row_ms) and self.row_ms >= 0) {
             var best_k: ?usize = null;
             var best_dist: usize = max_rows + 1;
@@ -689,10 +703,20 @@ pub const GroupCost = struct {
                 }
             }
             if (best_k) |k| {
+                const pk = self.plain_ms[k];
                 const delta: f64 = @as(f64, @floatFromInt(n)) - @as(f64, @floatFromInt(k));
-                const est = self.plain_ms[k] + delta * self.row_ms;
-                const floor_ms = if (std.math.isFinite(self.base_ms) and self.base_ms > 0) self.base_ms else 1.0;
-                return @max(floor_ms, est);
+                const est = pk + delta * self.row_ms;
+                if (n >= k) {
+                    if (std.math.isFinite(est) and est > 0) return est;
+                } else {
+                    const proportional = pk * (@as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(k)));
+                    const floor_ms = if (std.math.isFinite(self.base_ms) and self.base_ms > 0)
+                        @min(self.base_ms, proportional)
+                    else
+                        proportional;
+                    const clamped = if (std.math.isFinite(est)) @max(floor_ms, est) else floor_ms;
+                    if (std.math.isFinite(clamped) and clamped > 0) return clamped;
+                }
             }
         }
         return self.base_ms + self.row_ms * @as(f64, @floatFromInt(n));
@@ -1403,13 +1427,12 @@ test "group_spec_policy: TemplateList, pickPlannedTemplate, sortPermByDesired, a
 }
 
 const cliff_test_policy: CostPolicy = .{
-    .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+    .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0, .cliff_rows = 16 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = 16 },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
     .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
-    .cliff_rows = 16,
 };
 
 test "group spec policy: piecewise GroupCost prevents 8x 16-row cliff plain_gain death spiral" {
@@ -1689,15 +1712,16 @@ test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and
     // 1. Cross-concurrency plainAt extrapolation prevents cold-prior over-pruning on deeper trunks (e.g. Loop3 64L):
     //    only plain_ms[7] is measured (60.15ms); n=6 and n=8 extrapolate cleanly instead of falling back to 24 + 2*n.
     const flat_policy: CostPolicy = .{
-        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
-        .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = 16 },
         .plain_row_drift = 0.02,
         .require_measured_plain = true,
         .guard_sparse_verify = true,
         .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
-        .cliff_rows = 0,
     };
     var cost = GroupCost.forLoad(flat_policy, true);
+    try t.expectEqual(@as(usize, 0), cost.cliff_rows);
+    try t.expectEqual(@as(usize, 16), GroupCost.forLoad(flat_policy, false).cliff_rows);
     cost.observePlain(7, 60.15);
     // Train row_ms on n=7 flat Loop3 curve (36 + 3.45 * total_rows).
     for (0..20) |_| {
@@ -1707,6 +1731,28 @@ test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and
     try t.expectApproxEqAbs(@as(f64, 60.15 + cost.row_ms), cost.plainAt(8), 1e-6);
     try t.expectApproxEqAbs(@as(f64, 60.15 - cost.row_ms), cost.plainAt(6), 1e-6);
     try t.expect(cost.plainAt(8) > 62.0 and cost.plainAt(6) > 55.0);
+
+    // 1b. plainAt(n) stays strictly positive and monotonic when plain_ms[k] < base_ms (e.g. TP2/TP4)
+    //     and under extreme downward extrapolation with large row_ms.
+    {
+        var fast_tp = GroupCost.forLoad(flat_policy, true);
+        fast_tp.observePlain(4, 16.0); // < base_ms (24.0)
+        fast_tp.row_ms = 1.0;
+        try t.expectApproxEqAbs(@as(f64, 15.0), fast_tp.plainAt(3), 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 16.0), fast_tp.plainAt(4), 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 17.0), fast_tp.plainAt(5), 1e-9);
+        try t.expect(fast_tp.plainAt(2) < fast_tp.plainAt(3));
+        try t.expect(fast_tp.plainAt(3) < fast_tp.plainAt(4));
+        try t.expect(fast_tp.plainAt(4) < fast_tp.plainAt(5));
+
+        // Extreme n < k with large row_ms (est = 40 - 6*8 = -8) floors cleanly at proportional = 40 * (2/8) = 10.
+        var steep = GroupCost.forLoad(flat_policy, true);
+        steep.observePlain(8, 40.0);
+        steep.row_ms = 8.0;
+        try t.expectApproxEqAbs(@as(f64, 10.0), steep.plainAt(2), 1e-9);
+        try t.expectApproxEqAbs(@as(f64, 5.0), steep.plainAt(1), 1e-9);
+        try t.expect(steep.plainAt(1) < steep.plainAt(2) and steep.plainAt(2) < steep.plainAt(8));
+    }
 
     // Sustained n=6, 7, 8 ticks at 92-96% acceptance sustain full 32-row allocation with 0 plain_gain and 0 plain_cap.
     const p93 = [_]f32{ 0.93, 0.93, 0.93, 0.93, 0.93 };
@@ -1727,19 +1773,39 @@ test "group spec policy: GroupCost.plainAt extrapolates across concurrencies and
     }
 
     // 2. Even when cliff_rows = 16 is enabled, a flat 17..32 curve with zero-mean +/-6ms jitter does not
-    //    accumulate a phantom cliff or trap piecewise allocation in narrow_rows (cap=16).
-    var noisy = GroupCost.forLoad(cliff_test_policy, true);
-    noisy.observePlain(8, 64.0);
-    noisy.observeVerify(8, 16, 64.0 + 8.0 * 2.6, 0.5, 4.9);
-    const jitter = [_]f64{ 6.0, -6.0, 5.0, -5.0, 4.0, -4.0, 6.0, -6.0 };
-    const totals = [_]usize{ 24, 28, 32, 24, 30, 26, 32, 24 };
-    for (0..40) |step| {
-        const tot = totals[step % totals.len];
-        const j = jitter[step % jitter.len];
-        noisy.observeVerify(8, tot, 64.0 + @as(f64, @floatFromInt(tot - 8)) * 2.6 + j, 0.5, 4.9);
+    //    accumulate a phantom cliff or trap piecewise allocation in narrow_rows (cap=16) -- both for
+    //    varying total_rows and for constant total_rows = 32 (where |diff_extra| == 0 every tick).
+    {
+        var noisy = GroupCost.forLoad(cliff_test_policy, true);
+        noisy.observePlain(8, 64.0);
+        noisy.observeVerify(8, 16, 64.0 + 8.0 * 2.6, 0.5, 4.9);
+        const jitter = [_]f64{ 6.0, -6.0, 5.0, -5.0, 4.0, -4.0, 6.0, -6.0 };
+        const totals = [_]usize{ 24, 28, 32, 24, 30, 26, 32, 24 };
+        for (0..40) |step| {
+            const tot = totals[step % totals.len];
+            const j = jitter[step % jitter.len];
+            noisy.observeVerify(8, tot, 64.0 + @as(f64, @floatFromInt(tot - 8)) * 2.6 + j, 0.5, 4.9);
+        }
+        try t.expect(noisy.cliff_ms < 4.0);
+        var out_pw: [8]usize = undefined;
+        allocateGroupWidthsPiecewise(&noisy, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
     }
-    try t.expect(noisy.cliff_ms < 4.0);
-    var out_pw: [8]usize = undefined;
-    allocateGroupWidthsPiecewise(&noisy, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
-    try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
+    {
+        var const_m = GroupCost.forLoad(cliff_test_policy, true);
+        const_m.observePlain(8, 64.0);
+        for (0..10) |_| const_m.observeVerify(8, 16, 64.0 + 8.0 * 2.6, 0.5, 4.9);
+        // Constant total_rows = 32 with alternating +/-6ms jitter starting positive (would previously latch
+        // cliff_ms > 1e-6 and lock wide_row_ms into one-sided downward drift).
+        const jitter = [_]f64{ 6.0, -6.0, 5.0, -5.0, 4.0, -4.0, 6.0, -6.0 };
+        for (0..500) |step| {
+            const j = jitter[step % jitter.len];
+            const_m.observeVerify(8, 32, 64.0 + 24.0 * 2.6 + j, 0.5, 4.9);
+        }
+        try t.expect(const_m.wide_row_ms > 2.45 and const_m.wide_row_ms < 2.75);
+        try t.expect(const_m.cliff_ms < 2.5);
+        var out_pw: [8]usize = undefined;
+        allocateGroupWidthsPiecewise(&const_m, 8, 32, &mins8, &maxs8, &probs8, &out_pw);
+        try t.expectEqual([8]usize{ 4, 4, 4, 4, 4, 4, 4, 4 }, out_pw);
+    }
 }

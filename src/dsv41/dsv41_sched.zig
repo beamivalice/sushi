@@ -138,16 +138,16 @@ pub fn batchArm(xfm: *Trunk, ctxs: []const *ForwardCtx) ?sched.BatchArm {
 const max_rows: usize = group_policy.max_rows;
 
 const cost_policy: group_policy.CostPolicy = .{
-    // Post-#543/#544 resident DSv4.1 stays on decode kernels through 32 joined rows (no 16-row cliff):
-    // `base_ms = 24.0, row_ms = 2.0` matches Stock 40L without cold-start over-pruning, while
-    // `GroupCost.plainAt` extrapolates from any measured `plain_ms[k]` for deeper trunks (Loop3 64L).
-    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0 },
+    // Post-#543/#544 resident DSv4.1 stays on decode kernels through 32 joined rows (cliff_rows = 0);
+    // streamed DSv4.1 with roomy partial caches (> 16 rows) still crosses DECODE_ROWS_MAX cliffs, so keep
+    // cliff_rows = DECODE_ROWS_MAX on `.streamed`. `base_ms = 24.0, row_ms = 2.0` matches resident Stock 40L
+    // without cold-start over-pruning while `GroupCost.plainAt` extrapolates from any measured `plain_ms[k]`.
+    .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+    .streamed = .{ .base_ms = 35.0, .row_ms = 14.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
     .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
-    .cliff_rows = 0,
 };
 
 /// Total draft-token budget across `n_drafting` drafting slots inside a `cap`-row joined forward over `n` active
@@ -1669,7 +1669,10 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
     try std.testing.expect(cost_policy.require_measured_plain);
     try std.testing.expect(cost_policy.guard_sparse_verify);
-    try std.testing.expectEqual(@as(usize, 0), cost_policy.cliff_rows);
+    try std.testing.expectEqual(@as(usize, 0), cost_policy.resident.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), cost_policy.streamed.cliff_rows);
+    try std.testing.expectEqual(@as(usize, 0), st_resident.group_sched.cost.cliff_rows);
+    try std.testing.expectEqual(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), st_streamed.group_sched.cost.cliff_rows);
     try std.testing.expectEqual(group_policy.RowAlpha{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } }, cost_policy.row_alpha);
     try std.testing.expect(GroupTraits.deferred_tick_obs);
     try std.testing.expectEqual(@as(u32, 1), st_resident.group_sched.gates[0].reprobe_scale);
