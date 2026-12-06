@@ -2784,63 +2784,146 @@ fn clearMemoAndCache(cc: *ChatConfig, tok: *Tokenizer) void {
 
 test "formatChat: running out of memory at any allocation is OutOfMemory or the same ids, cold or warm, and the next call gives them" {
     const segment_cache_mod = @import("text/segment_cache.zig");
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const qwen = arch_fx.qwen_template orelse return error.SkipZigTest;
-    const Case = struct { tpl: []const u8, model_type: ?[]const u8 };
-    const pt = try tokenizer_mod.packTokenizerForTests(testing.allocator, arena, "qwen38_flash_next");
-    var tok = pt.tok;
-    defer tokenizer_mod.deinitTestTokenizer(&tok);
-    try tok.enableSegmentCache(segment_cache_mod.default_budget);
-    const reqs = sweepRequests();
-    for ([_]Case{ .{ .tpl = qwen, .model_type = arch_fx.qwen_model_type }, .{ .tpl = sweep_plain_template, .model_type = null } }) |c| {
-        var fa = FailOnce{ .child = testing.allocator };
-        const A = fa.allocator();
-        var cc = ChatConfig{ .chat_template = c.tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = A, .model_type = c.model_type };
-        try cc.compile();
-        defer cc.dropCompiled();
-        try tok.bindTemplate(cc.printedFacts(), pt.stops, &.{});
-        for ([_]usize{ 0, 2 }) |ri| {
-            const r = reqs[ri];
-            clearMemoAndCache(&cc, &tok);
-            const want = try formatChat(testing.allocator, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
-            defer testing.allocator.free(want);
-            for ([_]bool{ true, false }) |warm| {
-                var k: usize = 0;
-                var prev_k: usize = 0;
-                while (true) {
-                    if (!warm) clearMemoAndCache(&cc, &tok);
-                    fa.arm(k);
-                    const got = formatChat(A, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
-                    fa.disarm();
-                    if (got) |ids| {
-                        defer A.free(ids);
-                        try testing.expectEqualSlices(u32, want, ids);
-                    } else |e| try testing.expectEqual(error.OutOfMemory, e);
-                    if (!fa.induced) break;
-                    prev_k = k;
-                    const step: usize = if (k < 48) 1 else if (k < 160) 7 else 23;
-                    k += step;
-                }
-                const total = fa.count;
-                var tail_k = total -| 32;
-                while (tail_k < total) : (tail_k += 1) {
-                    if (tail_k < 48 or tail_k == prev_k) continue;
-                    if (!warm) clearMemoAndCache(&cc, &tok);
-                    fa.arm(tail_k);
-                    const got = formatChat(A, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
-                    fa.disarm();
-                    if (got) |ids| {
-                        defer A.free(ids);
-                        try testing.expectEqualSlices(u32, want, ids);
-                    } else |e| try testing.expectEqual(error.OutOfMemory, e);
-                }
-                const again = try formatChat(testing.allocator, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
-                defer testing.allocator.free(again);
-                try testing.expectEqualSlices(u32, want, again);
+
+    const Job = struct { tpl: []const u8, model_type: ?[]const u8, ri: usize, warm: bool };
+    const jobs = [_]Job{
+        .{ .tpl = qwen, .model_type = arch_fx.qwen_model_type, .ri = 0, .warm = true },
+        .{ .tpl = qwen, .model_type = arch_fx.qwen_model_type, .ri = 0, .warm = false },
+        .{ .tpl = qwen, .model_type = arch_fx.qwen_model_type, .ri = 2, .warm = true },
+        .{ .tpl = qwen, .model_type = arch_fx.qwen_model_type, .ri = 2, .warm = false },
+        .{ .tpl = sweep_plain_template, .model_type = null, .ri = 0, .warm = true },
+        .{ .tpl = sweep_plain_template, .model_type = null, .ri = 0, .warm = false },
+        .{ .tpl = sweep_plain_template, .model_type = null, .ri = 2, .warm = true },
+        .{ .tpl = sweep_plain_template, .model_type = null, .ri = 2, .warm = false },
+    };
+
+    const Ctx = struct {
+        tpl: []const u8,
+        model_type: ?[]const u8,
+        ri: usize,
+        warm: bool,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            var dba = std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }).init;
+            defer {
+                if (dba.deinit() != .ok and ctx.err == null) ctx.err = error.MemoryLeak;
             }
+            const worker_alloc = dba.allocator();
+
+            var arena_state = std.heap.ArenaAllocator.init(worker_alloc);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+
+            const pt = tokenizer_mod.packTokenizerForTests(worker_alloc, arena, "qwen38_flash_next") catch |e| {
+                if (ctx.err == null) ctx.err = e;
+                return;
+            };
+            var tok = pt.tok;
+            defer tokenizer_mod.deinitTestTokenizer(&tok);
+            tok.enableSegmentCache(segment_cache_mod.default_budget) catch |e| {
+                if (ctx.err == null) ctx.err = e;
+                return;
+            };
+
+            var fa = FailOnce{ .child = worker_alloc };
+            const A = fa.allocator();
+            var cc = ChatConfig{ .chat_template = ctx.tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = A, .model_type = ctx.model_type };
+            defer cc.dropCompiled();
+            cc.compile() catch |e| {
+                if (ctx.err == null) ctx.err = e;
+                return;
+            };
+            tok.bindTemplate(cc.printedFacts(), pt.stops, &.{}) catch |e| {
+                if (ctx.err == null) ctx.err = e;
+                return;
+            };
+
+            const reqs = sweepRequests();
+            const r = reqs[ctx.ri];
+            clearMemoAndCache(&cc, &tok);
+            const want = formatChat(worker_alloc, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont) catch |e| {
+                if (ctx.err == null) ctx.err = e;
+                return;
+            };
+            defer worker_alloc.free(want);
+
+            var k: usize = 0;
+            var prev_k: usize = 0;
+            while (true) {
+                if (!ctx.warm) clearMemoAndCache(&cc, &tok);
+                fa.arm(k);
+                const got = formatChat(A, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
+                fa.disarm();
+                if (got) |ids| {
+                    defer A.free(ids);
+                    testing.expectEqualSlices(u32, want, ids) catch |e| {
+                        if (ctx.err == null) ctx.err = e;
+                        return;
+                    };
+                } else |e| {
+                    testing.expectEqual(error.OutOfMemory, e) catch |e2| {
+                        if (ctx.err == null) ctx.err = e2;
+                        return;
+                    };
+                }
+                if (!fa.induced) break;
+                prev_k = k;
+                const step: usize = if (k < 48) 1 else if (k < 160) 7 else 23;
+                k += step;
+            }
+            const total = fa.count;
+            var tail_k = total -| 32;
+            while (tail_k < total) : (tail_k += 1) {
+                if (tail_k < 48 or tail_k == prev_k) continue;
+                if (!ctx.warm) clearMemoAndCache(&cc, &tok);
+                fa.arm(tail_k);
+                const got = formatChat(A, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont);
+                fa.disarm();
+                if (got) |ids| {
+                    defer A.free(ids);
+                    testing.expectEqualSlices(u32, want, ids) catch |e| {
+                        if (ctx.err == null) ctx.err = e;
+                        return;
+                    };
+                } else |e| {
+                    testing.expectEqual(error.OutOfMemory, e) catch |e2| {
+                        if (ctx.err == null) ctx.err = e2;
+                        return;
+                    };
+                }
+            }
+            const again = formatChat(worker_alloc, &tok, r.msgs, &cc, r.tools, r.instr, r.thinking, r.effort, r.cont) catch |e| {
+                if (ctx.err == null) ctx.err = e;
+                return;
+            };
+            defer worker_alloc.free(again);
+            testing.expectEqualSlices(u32, want, again) catch |e| {
+                if (ctx.err == null) ctx.err = e;
+                return;
+            };
         }
+    };
+
+    var ctxs: [8]Ctx = undefined;
+    for (jobs, 0..) |j, i| {
+        ctxs[i] = .{ .tpl = j.tpl, .model_type = j.model_type, .ri = j.ri, .warm = j.warm };
+    }
+
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..8) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |th| th.join();
+
+    for (ctxs) |c| {
+        if (c.err) |e| return e;
     }
 }
 
@@ -3141,7 +3224,6 @@ test "renderChatSpans: ill-formed UTF-8 in a continuation or the ChatML fallback
 }
 
 test "templateProbeRender: memoized probes answer as fresh renders for every effort spelling, across a restart of the memo" {
-    const a = testing.allocator;
     const served = [_]struct { text: []const u8, bos: ?[]const u8, eos: ?[]const u8 }{
         .{ .text = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .bos = null, .eos = "<|im_end|>" },
         .{ .text = @embedFile("fixtures/glm53_chat_template.jinja"), .bos = null, .eos = "<|endoftext|>" },
@@ -3149,22 +3231,41 @@ test "templateProbeRender: memoized probes answer as fresh renders for every eff
         .{ .text = @embedFile("fixtures/mimo_v26_chat_template.jinja"), .bos = "<s>", .eos = "<|im_end|>" },
     };
     const words = [_]?[]const u8{ null, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "0", "+5", "101", "-1", "1e2", "62.0", "", "1", "2", "50", "99", "100" };
-    var checked: usize = 0;
+    const Job = struct { text: []const u8, bos: ?[]const u8, eos: ?[]const u8, mt: ?[]const u8 };
+    var jobs: [8]Job = undefined;
+    var job_n: usize = 0;
     for (served) |s| {
         for ([_]?[]const u8{ null, arch_fx.qwen_model_type }) |mt| {
-            const compiled = try hooks.compiledInit(a, s.text, true, mt);
-            defer hooks.compiledDeinit(compiled, a);
-            var cc = ChatConfig{ .chat_template = s.text, .bos_token = s.bos, .eos_token = s.eos, .add_bos_token = false, .allocator = a, .compiled = compiled };
+            jobs[job_n] = .{ .text = s.text, .bos = s.bos, .eos = s.eos, .mt = mt };
+            job_n += 1;
+        }
+    }
+    const Ctx = struct {
+        job: Job,
+        checked: usize = 0,
+        err: ?anyerror = null,
+        fn run(ctx: *@This()) void {
+            var da = std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }).init;
+            defer if (da.deinit() != .ok and ctx.err == null) {
+                ctx.err = error.Leak;
+            };
+            const alloc = da.allocator();
+            const compiled = hooks.compiledInit(alloc, ctx.job.text, true, ctx.job.mt) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer hooks.compiledDeinit(compiled, alloc);
+            var cc = ChatConfig{ .chat_template = ctx.job.text, .bos_token = ctx.job.bos, .eos_token = ctx.job.eos, .add_bos_token = false, .allocator = alloc, .compiled = compiled };
             const checkProbe = struct {
-                fn run(alloc: std.mem.Allocator, comp: *const Compiled, cfg: *ChatConfig, thinking: bool, effort: ?[]const u8, count: *usize) !void {
-                    const settings = try templateSettings(alloc, cfg, thinking, effort);
+                fn run(a_in: std.mem.Allocator, comp: *const Compiled, cfg: *ChatConfig, thinking: bool, effort: ?[]const u8, count: *usize) !void {
+                    const settings = try templateSettings(a_in, cfg, thinking, effort);
                     for ([_]?*const Tpl{ &comp.main, if (comp.late_system) |*l| l else null }) |maybe| {
                         const tpl = maybe orelse continue;
                         for ([_]Probe{ .tool_content, .late_system, .call, .call_empty, .answer }) |probe| {
-                            const fresh = try renderProbeFresh(alloc, tpl, probe, &settings);
-                            defer if (fresh) |f| alloc.free(f);
-                            const got = try templateProbeRender(alloc, tpl, probe, &settings);
-                            defer if (got) |g| alloc.free(g);
+                            const fresh = try renderProbeFresh(a_in, tpl, probe, &settings);
+                            defer if (fresh) |f| a_in.free(f);
+                            const got = try templateProbeRender(a_in, tpl, probe, &settings);
+                            defer if (got) |g| a_in.free(g);
                             try testing.expectEqual(fresh == null, got == null);
                             if (fresh) |f| try testing.expectEqualStrings(f, got.?);
                             count.* += 1;
@@ -3175,12 +3276,36 @@ test "templateProbeRender: memoized probes answer as fresh renders for every eff
             for (0..2) |_| {
                 for ([_]?bool{ null, true, false }) |preserve| for ([_]bool{ true, false }) |thinking| {
                     cc.preserve_thinking = preserve;
-                    for ([_]?[]const u8{ null, "high" }) |effort| try checkProbe(a, compiled, &cc, thinking, effort, &checked);
+                    for ([_]?[]const u8{ null, "high" }) |effort| checkProbe(alloc, compiled, &cc, thinking, effort, &ctx.checked) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
                 };
                 cc.preserve_thinking = true;
-                for (words) |effort| try checkProbe(a, compiled, &cc, true, effort, &checked);
+                for (words) |effort| checkProbe(alloc, compiled, &cc, true, effort, &ctx.checked) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
             }
         }
+    };
+    var ctxs: [8]Ctx = undefined;
+    for (0..8) |i| ctxs[i] = .{ .job = jobs[i] };
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..7) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            ctxs[i].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    ctxs[7].run();
+    for (threads[0..spawned]) |th| th.join();
+    var checked: usize = 0;
+    for (ctxs) |c| {
+        if (c.err) |e| return e;
+        checked += c.checked;
     }
     try testing.expect(checked > 0);
 }
@@ -3214,38 +3339,89 @@ fn renderWithText(a: std.mem.Allocator, tok: *const Tokenizer, cc: *const ChatCo
 }
 
 test "request text in any field never becomes a special token, on every served template" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const Pack = struct { pack: []const u8, tpl: []const u8, eos: []const u8 };
-    for ([_]Pack{
+    const packs = [_]Pack{
         .{ .pack = "qwen38_flash_next", .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .eos = "<|im_end|>" },
         .{ .pack = "glm53", .tpl = @embedFile("fixtures/glm53_chat_template.jinja"), .eos = "<|endoftext|>" },
         .{ .pack = "dsv41", .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .eos = "<｜end▁of▁sentence｜>" },
-    }) |pk| {
-        const pt = try tokenizer_mod.packTokenizerForTests(testing.allocator, arena, pk.pack);
-        var tok = pt.tok;
-        defer tokenizer_mod.deinitTestTokenizer(&tok);
-        var cc = ChatConfig{ .chat_template = pk.tpl, .bos_token = null, .eos_token = pk.eos, .add_bos_token = false, .allocator = testing.allocator };
-        try cc.compile();
-        defer cc.dropCompiled();
-        try tok.bindTemplate(cc.printedFacts(), pt.stops, &.{});
-        var payload = std.ArrayList(u8).empty;
-        try payload.appendSlice(arena, "A\n");
-        var it = tok.special_tokens.iterator();
-        while (it.next()) |e| if (std.mem.indexOf(u8, e.key_ptr.*, "place") == null) {
-            try payload.appendSlice(arena, e.key_ptr.*);
-            try payload.appendSlice(arena, "\nB");
-        };
-        for (0..7) |field| {
-            const clean = try renderWithText(testing.allocator, &tok, &cc, field, "A");
-            defer testing.allocator.free(clean);
-            const dirty = try renderWithText(testing.allocator, &tok, &cc, field, payload.items);
-            defer testing.allocator.free(dirty);
-            errdefer std.debug.print("{s}: field {d} turned request text into a special token\n", .{ pk.pack, field });
-            try testing.expectEqual(specialsIn(clean), specialsIn(dirty));
+    };
+    const PackCtx = struct {
+        pk: Pack,
+        err: ?anyerror = null,
+        fn run(ctx: *@This()) void {
+            var da = std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }).init;
+            defer if (da.deinit() != .ok and ctx.err == null) {
+                ctx.err = error.Leak;
+            };
+            const gpa = da.allocator();
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const pt = tokenizer_mod.packTokenizerForTests(gpa, arena, ctx.pk.pack) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            var tok = pt.tok;
+            defer tokenizer_mod.deinitTestTokenizer(&tok);
+            var cc = ChatConfig{ .chat_template = ctx.pk.tpl, .bos_token = null, .eos_token = ctx.pk.eos, .add_bos_token = false, .allocator = gpa };
+            cc.compile() catch |e| {
+                ctx.err = e;
+                return;
+            };
+            defer cc.dropCompiled();
+            tok.bindTemplate(cc.printedFacts(), pt.stops, &.{}) catch |e| {
+                ctx.err = e;
+                return;
+            };
+            var payload = std.ArrayList(u8).empty;
+            payload.appendSlice(arena, "A\n") catch |e| {
+                ctx.err = e;
+                return;
+            };
+            var it = tok.special_tokens.iterator();
+            while (it.next()) |e| if (std.mem.indexOf(u8, e.key_ptr.*, "place") == null) {
+                payload.appendSlice(arena, e.key_ptr.*) catch |e2| {
+                    ctx.err = e2;
+                    return;
+                };
+                payload.appendSlice(arena, "\nB") catch |e2| {
+                    ctx.err = e2;
+                    return;
+                };
+            };
+            for (0..7) |field| {
+                const clean = renderWithText(gpa, &tok, &cc, field, "A") catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                defer gpa.free(clean);
+                const dirty = renderWithText(gpa, &tok, &cc, field, payload.items) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                defer gpa.free(dirty);
+                if (specialsIn(clean) != specialsIn(dirty)) {
+                    std.debug.print("{s}: field {d} turned request text into a special token\n", .{ ctx.pk.pack, field });
+                    ctx.err = error.SpecialTokenLeak;
+                    return;
+                }
+            }
         }
+    };
+    var ctxs: [3]PackCtx = undefined;
+    for (0..3) |i| ctxs[i] = .{ .pk = packs[i] };
+    var threads: [3]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..2) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, PackCtx.run, .{&ctxs[i]}) catch {
+            ctxs[i].run();
+            continue;
+        };
+        spawned += 1;
     }
+    ctxs[2].run();
+    for (threads[0..spawned]) |th| th.join();
+    for (ctxs) |c| if (c.err) |e| return e;
 }
 
 test "a message role outside system, user, assistant and tool is refused by name, never rendered by the generic fallback" {

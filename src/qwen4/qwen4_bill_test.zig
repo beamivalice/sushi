@@ -2850,37 +2850,71 @@ test "Flash-Next on Cooler: a context is priced at its dearest split, which is t
     const no_tier = TierGuard.pin(false, 0);
     defer no_tier.restore();
     const cfg = coolerFlashNext();
-    const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
-    var wrong: u32 = 0;
+    const Case = struct { mtp: bool, chunk: u64, ctx: u64 };
+    var cases: [28]Case = undefined;
+    var case_n: usize = 0;
     for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 2048 }) |chunk| for ([_]u64{ 600, 9_000, 32_767, 32_768, 33_000, 40_000, 100_000 }) |ctx| {
-        const warm: WarmPrefix = .{ .mtp_on = mtp };
-        var probe = cfg;
-        probe.pinned_context = @intCast(ctx);
-        // Every split near the context's end and the reservation's edge, a stride elsewhere: the bill's dearest.
-        var dearest: u64 = 0;
-        var at: u64 = 0;
-        var longest_regrowing: u64 = 0;
-        var p: u64 = 1;
-        while (p <= ctx) : (p = nextSplitPrompt(p, ctx)) {
-            const b = splitBill(&cfg, ctx, p, chunk, warm);
-            if (b > dearest) {
-                dearest = b;
-                at = p;
+        cases[case_n] = .{ .mtp = mtp, .chunk = chunk, .ctx = ctx };
+        case_n += 1;
+    };
+    const Ctx = struct {
+        cfg: *const model_mod.ModelConfig,
+        cases: *const [28]Case,
+        start: usize,
+        end: usize,
+        wrong: u32 = 0,
+        fn run(ctx: *@This()) void {
+            const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
+            for (ctx.cases[ctx.start..ctx.end]) |c| {
+                const mtp = c.mtp;
+                const chunk = c.chunk;
+                const c_ctx = c.ctx;
+                const warm: WarmPrefix = .{ .mtp_on = mtp };
+                var probe = ctx.cfg.*;
+                probe.pinned_context = @intCast(c_ctx);
+                var dearest: u64 = 0;
+                var at: u64 = 0;
+                var longest_regrowing: u64 = 0;
+                var p: u64 = 1;
+                while (p <= c_ctx) : (p = nextSplitPrompt(p, c_ctx)) {
+                    const b = splitBill(ctx.cfg, c_ctx, p, chunk, warm);
+                    if (b > dearest) {
+                        dearest = b;
+                        at = p;
+                    }
+                    if (!@import("../cooler_side.zig").onEngine(ctx.cfg) and bills.prefillRequestTerms(&probe, p, c_ctx - p, 8, chunk, warm).decode_regrow_bytes > 0) longest_regrowing = p;
+                }
+                const priced = bills_mlx.contextNeed(&probe, c_ctx, 8, chunk, warm);
+                const candidates = [_]u64{ c_ctx, longest_regrowing, longest_regrowing + 1, @min(c_ctx, edge - 1), @min(c_ctx, edge) };
+                var named: u64 = 0;
+                for (candidates) |cc| if (cc >= 1 and cc <= c_ctx) {
+                    named = @max(named, splitBill(ctx.cfg, c_ctx, cc, chunk, warm));
+                };
+                if (priced != dearest or named > priced) {
+                    ctx.wrong += 1;
+                    std.debug.print("mtp {} chunk {d} ctx {d}: priced {d} B; the dearest split is prompt {d}, {d} B; the named splits bill {d} B\n", .{ mtp, chunk, c_ctx, priced, at, dearest, named });
+                }
             }
-            if (!@import("../cooler_side.zig").onEngine(&cfg) and bills.prefillRequestTerms(&probe, p, ctx - p, 8, chunk, warm).decode_regrow_bytes > 0) longest_regrowing = p;
-        }
-        const priced = bills_mlx.contextNeed(&probe, ctx, 8, chunk, warm);
-        // The three splits the bill changes shape at: the longest that regrows, the first that does not, the edge.
-        const candidates = [_]u64{ ctx, longest_regrowing, longest_regrowing + 1, @min(ctx, edge - 1), @min(ctx, edge) };
-        var named: u64 = 0;
-        for (candidates) |c| if (c >= 1 and c <= ctx) {
-            named = @max(named, splitBill(&cfg, ctx, c, chunk, warm));
-        };
-        if (priced != dearest or named > priced) {
-            wrong += 1;
-            std.debug.print("mtp {} chunk {d} ctx {d}: priced {d} B; the dearest split is prompt {d}, {d} B; the named splits bill {d} B\n", .{ mtp, chunk, ctx, priced, at, dearest, named });
         }
     };
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..8) |i| {
+        const start = (28 * i) / 8;
+        const end = (28 * (i + 1)) / 8;
+        ctxs[i] = .{ .cfg = &cfg, .cases = &cases, .start = start, .end = end };
+        if (i == 7) break;
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    Ctx.run(&ctxs[7]);
+    for (threads[0..spawned]) |th| th.join();
+    var wrong: u32 = 0;
+    for (ctxs) |c| wrong += c.wrong;
     try std.testing.expectEqual(@as(u32, 0), wrong);
 }
 
@@ -2889,31 +2923,67 @@ test "Flash-Next: the max-context search names the largest context whose every p
     const no_tier = TierGuard.pin(true, 0);
     defer no_tier.restore();
     var cfgs = [_]model_mod.ModelConfig{ coolerFlashNext(), fixtures.qwen4MeasuredTestConfig() };
-    var bad: u32 = 0;
-    for (&cfgs, 0..) |*cfg, ci| {
-        cfg.pinned_context = 0;
-        for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 2048 }) |chunk| for ([_]u64{ 9_000, 32_767, 32_768, 33_000, 40_000, 100_000 }) |target| for ([_]i64{ -3, 0, 5 }) |nudge| {
-            const warm: WarmPrefix = .{ .mtp_on = mtp };
-            // A budget about the context's own bill, a little under, at and over it.
-            const base = splitBill(cfg, target, target, chunk, warm);
-            const budget: u64 = @intCast(@as(i64, @intCast(base)) + nudge * (1 << 20));
-            const named = bills_mlx.maxSushiContextUpTo(cfg, std.math.maxInt(u32), 8, budget, chunk, warm);
-            // Every split of the named context fits; some split of each of the next contexts does not.
-            var p: u64 = 1;
-            while (p <= named) : (p = nextSplitPrompt(p, named)) {
-                const b = splitBill(cfg, named, p, chunk, warm);
-                if (b <= budget) continue;
-                bad += 1;
-                if (bad < 10) std.debug.print("cfg {d} mtp {} chunk {d} budget {d}: named {d}; prompt {d} + reply {d} bills {d} B over\n", .{ ci, mtp, chunk, budget, named, p, named - p, b - budget });
-                break;
+    cfgs[0].pinned_context = 0;
+    cfgs[1].pinned_context = 0;
+    const Case = struct { ci: u8, mtp: bool, chunk: u64, target: u64, nudge: i64 };
+    var cases: [144]Case = undefined;
+    var case_n: usize = 0;
+    for (0..2) |ci| for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 2048 }) |chunk| for ([_]u64{ 9_000, 32_767, 32_768, 33_000, 40_000, 100_000 }) |target| for ([_]i64{ -3, 0, 5 }) |nudge| {
+        cases[case_n] = .{ .ci = @intCast(ci), .mtp = mtp, .chunk = chunk, .target = target, .nudge = nudge };
+        case_n += 1;
+    };
+    const Ctx = struct {
+        cfgs: *const [2]model_mod.ModelConfig,
+        cases: *const [144]Case,
+        start: usize,
+        end: usize,
+        bad: u32 = 0,
+        fn run(ctx: *@This()) void {
+            for (ctx.cases[ctx.start..ctx.end]) |c| {
+                const ci = c.ci;
+                const mtp = c.mtp;
+                const chunk = c.chunk;
+                const target = c.target;
+                const nudge = c.nudge;
+                const cfg = &ctx.cfgs[ci];
+                const warm: WarmPrefix = .{ .mtp_on = mtp };
+                const base = splitBill(cfg, target, target, chunk, warm);
+                const budget: u64 = @intCast(@as(i64, @intCast(base)) + nudge * (1 << 20));
+                const named = bills_mlx.maxSushiContextUpTo(cfg, std.math.maxInt(u32), 8, budget, chunk, warm);
+                var p: u64 = 1;
+                while (p <= named) : (p = nextSplitPrompt(p, named)) {
+                    const b = splitBill(cfg, named, p, chunk, warm);
+                    if (b <= budget) continue;
+                    ctx.bad += 1;
+                    if (ctx.bad < 10) std.debug.print("cfg {d} mtp {} chunk {d} budget {d}: named {d}; prompt {d} + reply {d} bills {d} B over\n", .{ ci, mtp, chunk, budget, named, p, named - p, b - budget });
+                    break;
+                }
+                for ([_]u64{ named + 1, named + 37, named + 256 }) |above| {
+                    if (someSplitOver(cfg, above, budget, chunk, warm)) continue;
+                    ctx.bad += 1;
+                    if (ctx.bad < 10) std.debug.print("cfg {d} mtp {} chunk {d} budget {d}: named {d}, yet {d} fits\n", .{ ci, mtp, chunk, budget, named, above });
+                }
             }
-            for ([_]u64{ named + 1, named + 37, named + 256 }) |above| {
-                if (someSplitOver(cfg, above, budget, chunk, warm)) continue;
-                bad += 1;
-                if (bad < 10) std.debug.print("cfg {d} mtp {} chunk {d} budget {d}: named {d}, yet {d} fits\n", .{ ci, mtp, chunk, budget, named, above });
-            }
+        }
+    };
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..8) |i| {
+        const start = (144 * i) / 8;
+        const end = (144 * (i + 1)) / 8;
+        ctxs[i] = .{ .cfgs = &cfgs, .cases = &cases, .start = start, .end = end };
+        if (i == 7) break;
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
         };
+        spawned += 1;
     }
+    Ctx.run(&ctxs[7]);
+    for (threads[0..spawned]) |th| th.join();
+    var bad: u32 = 0;
+    for (ctxs) |c| bad += c.bad;
     try std.testing.expectEqual(@as(u32, 0), bad);
 }
 
