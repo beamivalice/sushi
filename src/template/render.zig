@@ -85,7 +85,22 @@ pub const Budget = struct {
     }
 };
 
-pub const Kw = struct { name: []const u8, value: Value };
+pub const Kw = struct {
+    name: []const u8,
+    value: Value,
+    /// Full string with byte origins for keyword names (`.template` for literal `k=v`, preserved from `**mapping`).
+    key: Str,
+
+    pub fn named(name: []const u8, v: Value) Kw {
+        @setRuntimeSafety(true);
+        return .{ .name = name, .value = v, .key = .{ .bytes = name } };
+    }
+
+    pub fn fromKey(key: Str, v: Value) Kw {
+        @setRuntimeSafety(true);
+        return .{ .name = key.bytes, .value = v, .key = key };
+    }
+};
 
 const Flow = enum { normal, break_, continue_ };
 
@@ -104,6 +119,10 @@ pub const Renderer = struct {
     fail_pos: u32 = 0,
     /// The largest string charged so far, for `Usage`.
     largest_string: usize = 0,
+    /// When set, `strftime_now` formats this UTC timestamp instead of the local wall clock.
+    now_unix: ?i64 = null,
+    /// The builder of the last string a concatenation made, while nothing has taken it (`textAfter`).
+    tail: value.Builder = .{},
 
     pub fn fail(self: *Renderer, comptime fmt: []const u8, args: anytype) Failure {
         @setRuntimeSafety(true);
@@ -167,6 +186,27 @@ pub const Renderer = struct {
         try self.charge(text.bytes.len);
         if (self.out.bytes.items.len + text.bytes.len > self.limits.max_string) return self.fail("the render builds more text than its limit", .{});
         try self.out.append(self.arena, text);
+    }
+
+    /// A builder that starts with `head`. The render arena frees nothing, so copying `head` on every `x = x ~ y`
+    /// of a loop would make the render's memory quadratic in the loop's length. When `head` is the last string a
+    /// concatenation made, this takes that string's builder instead: `head` keeps seeing only its own bytes, its
+    /// runs are sealed, and a second concatenation onto `head` copies, because the builder is gone.
+    pub fn textAfter(self: *Renderer, head: Str) error{OutOfMemory}!value.Builder {
+        @setRuntimeSafety(true);
+        const t = self.tail.str();
+        if (head.bytes.len > 0 and head.bytes.ptr == t.bytes.ptr and head.bytes.len == t.bytes.len and
+            head.origin == t.origin and head.runs.len == t.runs.len and (head.runs.len == 0 or head.runs.ptr == t.runs.ptr))
+        {
+            var b = self.tail;
+            self.tail = .{};
+            b.sealed = head.runs.len;
+            b.keep_old = true;
+            return b;
+        }
+        var b: value.Builder = .{ .keep_old = true };
+        try b.append(self.arena, head);
+        return b;
     }
 
     pub fn newList(self: *Renderer, items: []const Value, kind: value.List.Kind) Failure!Value {
@@ -576,13 +616,14 @@ pub const Renderer = struct {
             },
             .concat => |parts| blk: {
                 var buf: value.Builder = .{};
-                for (parts) |p| {
+                for (parts, 0..) |p, i| {
                     const v = try self.eval(p, frame);
                     const s = try self.toText(v);
                     try self.scan(s.bytes.len);
-                    try self.charge(buf.bytes.items.len + s.bytes.len);
-                    try buf.append(self.arena, s);
+                    try self.charge(buf.bytes.items.len +| s.bytes.len);
+                    if (i == 0) buf = try self.textAfter(s) else try buf.append(self.arena, s);
                 }
+                self.tail = buf;
                 break :blk .{ .string = buf.str() };
             },
             .compare => |c| try self.evalCompare(c, frame),
@@ -639,11 +680,55 @@ pub const Renderer = struct {
 
     fn evalArgs(self: *Renderer, args: ast.Args, frame: *Frame) Failure!EvaluatedArgs {
         @setRuntimeSafety(true);
-        const pos = try self.arena.alloc(Value, args.positional.len);
-        for (args.positional, pos) |a, *v| v.* = try self.eval(a, frame);
-        const kws = try self.arena.alloc(Kw, args.keywords.len);
-        for (args.keywords, kws) |k, *v| v.* = .{ .name = k.name, .value = try self.eval(k.value, frame) };
-        return .{ .positional = pos, .keywords = kws };
+        const has_star = for (args.positional) |a| {
+            if (a.star) break true;
+        } else false;
+        const has_kwstar = for (args.keywords) |k| {
+            if (k == .star) break true;
+        } else false;
+        if (!has_star and !has_kwstar) {
+            const pos = try self.arena.alloc(Value, args.positional.len);
+            for (args.positional, pos) |a, *v| v.* = try self.eval(a.expr, frame);
+            const kws = try self.arena.alloc(Kw, args.keywords.len);
+            for (args.keywords, kws) |k, *v| v.* = .named(k.named.name, try self.eval(k.named.value, frame));
+            return .{ .positional = pos, .keywords = kws };
+        }
+        var pos = std.ArrayList(Value).empty;
+        for (args.positional) |a| {
+            const v = try self.eval(a.expr, frame);
+            if (a.star) {
+                try pos.appendSlice(self.arena, try self.iterate(v));
+            } else {
+                try pos.append(self.arena, v);
+            }
+        }
+        var kws = std.ArrayList(Kw).empty;
+        var seen_kw = std.StringHashMapUnmanaged(void).empty;
+        for (args.keywords) |k| switch (k) {
+            .named => |kw| {
+                const v = try self.eval(kw.value, frame);
+                if (has_kwstar) {
+                    try self.scan(kw.name.len);
+                    const gop = try seen_kw.getOrPut(self.arena, kw.name);
+                    if (gop.found_existing) return self.fail("got multiple values for keyword argument '{s}'", .{kw.name});
+                }
+                try kws.append(self.arena, .named(kw.name, v));
+            },
+            .star => |expr| {
+                const mapping = try self.eval(expr, frame);
+                if (mapping != .dict) return self.fail("argument after ** must be a mapping, not {s}", .{value.typeName(mapping)});
+                for (mapping.dict.entries.items) |e| {
+                    try self.tick(1);
+                    const key_str = e.key.strOf() orelse return self.fail("keywords must be strings", .{});
+                    const name = key_str.bytes;
+                    try self.scan(name.len);
+                    const gop = try seen_kw.getOrPut(self.arena, name);
+                    if (gop.found_existing) return self.fail("got multiple values for keyword argument '{s}'", .{name});
+                    try kws.append(self.arena, .fromKey(key_str, e.value));
+                }
+            },
+        };
+        return .{ .positional = pos.items, .keywords = kws.items };
     }
 
     /// A filter node, its innermost operand replaced by `operand` when the node has none (a filter block or a
@@ -666,7 +751,7 @@ pub const Renderer = struct {
         if (caller) |cv| {
             const kws = try self.arena.alloc(Kw, args.keywords.len + 1);
             @memcpy(kws[0..args.keywords.len], args.keywords);
-            kws[args.keywords.len] = .{ .name = "caller", .value = cv };
+            kws[args.keywords.len] = .named("caller", cv);
             args.keywords = kws;
         }
         return self.call(callee, args.positional, args.keywords);
@@ -706,7 +791,7 @@ pub const Renderer = struct {
             } else if (std.mem.eql(u8, kw.name, "caller") and !m.is_caller and reads.caller) {
                 try scope.vars.put(self.arena, "caller", kw.value);
             } else if (reads.kwargs) {
-                try extra.put(&self.meter, self.arena, .plain(kw.name), kw.value);
+                try extra.put(&self.meter, self.arena, .{ .string = kw.key }, kw.value);
             } else if (std.mem.eql(u8, kw.name, "caller") and !m.is_caller) {
                 return self.fail("macro '{s}' was invoked with two values for the special caller argument", .{node.name});
             } else return self.fail("macro '{s}' takes no keyword argument '{s}'", .{ node.name, kw.name });

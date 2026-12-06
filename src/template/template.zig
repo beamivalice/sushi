@@ -112,6 +112,8 @@ pub const Inputs = struct {
     limits: Limits = .{},
     /// When set, gets the work the render took against its limits, whether it succeeded or not.
     usage: ?*Usage = null,
+    /// When set, `strftime_now` formats this UTC Unix timestamp instead of the local wall clock.
+    now_unix: ?i64 = null,
 };
 
 /// The variables a render reads: `messages`, `tools` when there are any, and a dict whose keys join last (bos and
@@ -158,6 +160,8 @@ pub const Input = struct {
     limits: Limits = .{},
     /// When set, gets the work the render took against its limits, whether it succeeded or not.
     usage: ?*Usage = null,
+    /// When set, `strftime_now` formats this UTC Unix timestamp instead of the local wall clock.
+    now_unix: ?i64 = null,
 };
 
 /// The work a render took, in the units of its limits.
@@ -184,6 +188,7 @@ pub fn renderJson(arena: std.mem.Allocator, in: Input, diag: *Diagnostic) Error!
         .add_generation_prompt = in.add_generation_prompt,
         .limits = in.limits,
         .usage = in.usage,
+        .now_unix = in.now_unix,
     }, diag, in.template)).bytes;
 }
 
@@ -244,7 +249,7 @@ fn renderBudgeted(arena: std.mem.Allocator, given: ?Tree, in: Inputs, diag: *Dia
     for (vars.extra.dict.entries.items) |e| try globals.vars.put(arena, e.key.string.bytes, e.value);
 
     var out: value.Builder = .{};
-    var r = render.Renderer{ .arena = arena, .limits = in.limits, .out = &out, .meter = .{ .max = in.limits.max_steps }, .stack_base = @frameAddress() };
+    var r = render.Renderer{ .arena = arena, .limits = in.limits, .out = &out, .meter = .{ .max = in.limits.max_steps }, .stack_base = @frameAddress(), .now_unix = in.now_unix };
     defer if (in.usage) |u| {
         u.steps = r.meter.used;
         u.largest_string = @max(r.largest_string, out.bytes.items.len);
@@ -558,6 +563,32 @@ test "template: a loop's iterations reuse their scope, so memory follows what th
     try testing.expectEqualStrings("ok", out);
 }
 
+test "template: a loop that grows a list or a string by concatenation uses memory linear in its length" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag = Diagnostic{};
+    const limits: Limits = .{ .max_memory = 16 << 20 };
+    try testing.expectEqualStrings("20000 19999", try renderForTest(arena.allocator(), "{% set ns = namespace(xs=[]) %}{% for i in range(20000) %}{% set ns.xs = ns.xs + [i] %}{% endfor %}{{ ns.xs|length }} {{ ns.xs[-1] }}", "[]", "{}", limits, &diag));
+    try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s ~ 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
+    try testing.expectEqualStrings("80000", try renderForTest(arena.allocator(), "{% set ns = namespace(s='') %}{% for i in range(20000) %}{% set ns.s = ns.s + 'abcd' %}{% endfor %}{{ ns.s|length }}", "[]", "{}", limits, &diag));
+    // Mixed-origin loop concatenation must stay O(N) (Builder.str() is O(1) even as sealed runs grow).
+    try testing.expectEqualStrings("20003", try renderForTest(arena.allocator(), "{% set ns = namespace(s='<' ~ messages[0].content) %}{% for i in range(20000) %}{% set ns.s = ns.s + 'a' %}{% endfor %}{{ ns.s|length }}", "[{\"role\":\"user\",\"content\":\"xy\"}]", "{}", limits, &diag));
+}
+
+test "template: a value another concatenation grew keeps its own items and text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var diag = Diagnostic{};
+    const cases = [_][2][]const u8{
+        .{ "{% set a = [1, 2] %}{% set b = a + [3] %}{% set c = a + [4] %}{{ a }} {{ b }} {{ c }}", "[1, 2] [1, 2, 3] [1, 2, 4]" },
+        .{ "{% set a = [1, 2] %}{% set b = a + [3] %}{% set _ = a.append(9) %}{% set c = b + [5] %}{{ a }} {{ b }} {{ c }}", "[1, 2, 9] [1, 2, 3] [1, 2, 3, 5]" },
+        .{ "{% set a = [1] %}{% set b = a + a %}{% set c = b + b %}{{ a }} {{ b }} {{ c }}", "[1] [1, 1] [1, 1, 1, 1]" },
+        .{ "{% set a = 'x' ~ 'y' %}{% set b = a ~ '1' %}{% set c = a ~ '2' %}{{ a }} {{ b }} {{ c }}", "xy xy1 xy2" },
+        .{ "{% set a = 'x' ~ 'y' %}{% set b = a ~ (a ~ '1') %}{{ a }} {{ b }}", "xy xyxy1" },
+    };
+    for (cases) |c| try testing.expectEqualStrings(c[1], try renderForTest(arena.allocator(), c[0], "[]", "{}", .{}, &diag));
+}
+
 test "template: a macro kept past the scope that defined it renders, never reads a dead frame" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -835,6 +866,60 @@ test "template: a render never frees or moves what it allocated, so a list appen
     try testing.expectEqualStrings("1282", try renderForTest(poison.allocator(), text, "[]", "{}", .{}, &diag));
 }
 
+test "template: Builder growth after textAfter never frees or poisons live strings, self-concat operands, or runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var poison = PoisonOnFree{ .child = a };
+    var diag = Diagnostic{};
+
+    // Left string survives reallocation of tail builder past initial capacity (>200B).
+    try testing.expectEqualStrings(
+        "xy|202",
+        try renderForTest(poison.allocator(), "{% set a = 'x' ~ 'y' %}{% set pad = [1, 2, 3, 4] %}{% set b = a ~ ('z' * 200) %}{{ a }}|{{ b|length }}", "[]", "{}", .{}, &diag),
+    );
+
+    // Self-concat `a + a` and `a ~ a` across buffer growth keep both halves intact.
+    const half = @as([70]u8, @splat('x')) ++ @as([70]u8, @splat('y'));
+    const want_self: []const u8 = &(half ++ half);
+    try testing.expectEqualStrings(
+        want_self,
+        try renderForTest(poison.allocator(), "{% set a = ('x' * 70) ~ ('y' * 70) %}{% set pad = [1, 2, 3, 4] %}{% set b = a + a %}{{ b }}", "[]", "{}", .{}, &diag),
+    );
+    try testing.expectEqualStrings(
+        want_self,
+        try renderForTest(poison.allocator(), "{% set a = ('x' * 70) ~ ('y' * 70) %}{% set pad = [1, 2, 3, 4] %}{% set b = a ~ a %}{{ b }}", "[]", "{}", .{}, &diag),
+    );
+
+    // Multi-run growth past runs capacity keeps earlier handed-out Str's runs slice intact and unpoisoned.
+    const multi_run_tpl =
+        "{% set c = messages[0].content %}" ++
+        "{% set a = '<' ~ c ~ '>' %}" ++
+        "{% set ns = namespace(s=a) %}" ++
+        "{% for i in range(40) %}{% set ns.s = ns.s ~ c ~ '-' %}{% endfor %}" ++
+        "{{ a }}|{{ ns.s|length }}";
+    var compiled = try Template.compile(testing.allocator, multi_run_tpl, &diag);
+    defer compiled.deinit();
+    const json = JsonContext{ .messages = "[{\"role\":\"user\",\"content\":\"\u{e000}xy\"}]", .extra = "{}" };
+    const spans = try compiled.renderSpans(poison.allocator(), .{ .context = json.context(), .add_generation_prompt = false }, &diag);
+    try testing.expectEqualStrings("<\u{e000}xy>|165", spans.bytes);
+    try testing.expectEqual(@as(usize, 0), markerViolations(spans));
+}
+
+test "template: **kwargs key hashing is metered against Limits.max_steps" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var diag = Diagnostic{};
+    const src =
+        "{% set big = 'k' * 200000 %}" ++
+        "{% set m = {big: 1} %}" ++
+        "{% for i in range(100) %}{% set _ = dict(**m) %}{% endfor %}";
+    try testing.expectError(
+        error.TemplateRuntime,
+        renderForTest(arena_state.allocator(), src, "[]", "{}", .{ .max_steps = 50_000 }, &diag),
+    );
+}
+
 test "template: nesting inside every level of the call depth fails by name, never overflows a thread's stack" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -902,6 +987,9 @@ test "template: every string builtin keeps each byte's origin, the template's an
         .{ .tpl = "<{{ c }}>", .want = "<«xy»>" },
         .{ .tpl = "{{ '<' ~ c ~ '>' }}", .want = "<«xy»>", .covers = &.{"~"} },
         .{ .tpl = "{{ '<' + c + '>' }}", .want = "<«xy»>", .covers = &.{"+"} },
+        .{ .tpl = "{% set ns = namespace(s='<') %}{% for i in range(3) %}{% set ns.s = ns.s ~ c ~ '-' %}{% endfor %}{{ ns.s }}", .want = "<«xy»-«xy»-«xy»-" },
+        .{ .tpl = "{% set a = '<' ~ c %}{% set b = a ~ c %}{% set d = a ~ '>' %}{{ a }}|{{ b }}|{{ d }}", .want = "<«xy»|<«xyxy»|<«xy»>" },
+        .{ .tpl = "{% set a = c ~ '<' %}{% set b = a + '>' %}{% set d = a + c %}{{ a }}|{{ b }}|{{ d }}", .want = "«xy»<|«xy»<>|«xy»<«xy»" },
         .{ .tpl = "{{ c * 2 }}", .want = "«xyxy»", .covers = &.{"*"} },
         .{ .tpl = "{{ '<%s>' % c }}", .want = "<«xy»>", .covers = &.{"%"} },
         .{ .tpl = "{{ '<%s>'|format(c) }}", .want = "<«xy»>", .covers = &.{"format"} },
@@ -938,9 +1026,9 @@ test "template: every string builtin keeps each byte's origin, the template's an
     };
     // Builtins that make no new string: they return an item they were given, a number, a bool, or a list.
     const no_string = [_][]const u8{
-        "abs",          "float",        "int",        "items",      "length",     "list",      "sum",       "wordcount",
-        "select",       "reject",       "selectattr", "rejectattr", "sort",       "unique",    "max",       "min",
-        "str.startswith", "str.endswith", "str.get", "str.keys",  "str.values", "str.items", "str.append",
+        "abs",       "dictsort",       "float",        "int",        "items",      "length",     "list",      "sum",
+        "wordcount", "select",         "reject",       "selectattr", "rejectattr", "sort",       "unique",    "max",
+        "min",       "str.startswith", "str.endswith", "str.get",    "str.keys",   "str.values", "str.items", "str.append",
     };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1294,6 +1382,7 @@ test "template: request text marked with private-use characters keeps the input'
         "t6.split()|join(',')",       "t6.split(none, 1)|last",      "d|tojson",                      "q|items|list|string",        "people|map(attribute='name')|join",
         "people|selectattr('age', 'gt', 26)|map(attribute='name')|first", "l|join", "l|string",       "d.b|first",                  "q[b]",
         "l|map('string')|first",      "ac.title()",                  "(t7|tojson)[1:-1]",             "t7|safe ~ t6",               "s|format",
+        "dict(**{t7: 1})|list|first", "dict(**{t7: 1})|tojson",        "namespace(**{t7: 1})|string",
     };
     const shapes = [_][2][]const u8{
         .{ "{{ ", " }}" },
@@ -1304,6 +1393,7 @@ test "template: request text marked with private-use characters keeps the input'
         .{ "{% filter upper %}{{ ", " }}{% endfilter %}" },
         .{ "{% set zz %}{{ ", " }}{% endset %}{{ zz|trim }}" },
         .{ "{% macro w() %}[{{ caller() }}]{% endmacro %}{% call w() %}{{ ", " }}{% endcall %}" },
+        .{ "{% macro kw() %}{{ kwargs|list|first }}{% endmacro %}{{ kw(**{(", "): 1}) }}" },
     };
     var rendered: usize = 0;
     var violations: usize = 0;

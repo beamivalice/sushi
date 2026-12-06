@@ -1,5 +1,5 @@
 {
-"generator": "tests/dump_template_oracle.py builtins: transformers 5.22.2 chat-template environment, jinja2 3.1.6, Python 3.14.7",
+"generator": "tests/dump_template_oracle.py builtins: transformers 5.22.2 chat-template environment, jinja2 3.1.6, Python 3.14.10",
 "cases": [
 {
 "covers": "filter abs",
@@ -24,6 +24,22 @@
 "extra": "{}",
 "python": "dflt e  None",
 "python_error": null
+},
+{
+"covers": "filter dictsort",
+"label": "filter dictsort #1",
+"template": "{{ {'B': 1, 'a': 2}|dictsort }} {{ {'a': 2, 'B': 1}|dictsort(case_sensitive=true) }} {{ {'a': 2, 'b': 1}|dictsort(by='value') }} {{ {'a': 1, 'b': 2}|dictsort(reverse=true) }}",
+"extra": "{}",
+"python": "[('a', 2), ('B', 1)] [('B', 1), ('a', 2)] [('b', 1), ('a', 2)] [('b', 2), ('a', 1)]",
+"python_error": null
+},
+{
+"covers": "filter dictsort",
+"label": "filter dictsort #2",
+"template": "{{ {'a': 1}|dictsort(by='bad') }}",
+"extra": "{}",
+"python": null,
+"python_error": "FilterArgumentError: You can only sort by either \"key\" or \"value\""
 },
 {
 "covers": "filter first",
@@ -650,6 +666,14 @@
 "python_error": null
 },
 {
+"covers": "test le",
+"label": "test le #1",
+"template": "{{ 1 is le 2 }} {{ 2 is le 2 }} {{ 3 is le 2 }} {{ [1, 2, 3]|select('<=', 2)|list }}",
+"extra": "{}",
+"python": "True True False [1, 2]",
+"python_error": null
+},
+{
 "covers": "test lower",
 "label": "test lower #1",
 "template": "{{ 'abc' is lower }} {{ 'aBc' is lower }}",
@@ -922,19 +946,19 @@
 "python_error": null
 },
 {
-"covers": "method replace",
-"label": "method replace #2",
-"template": "{{ 'aaa'.replace('a', 'b', -9223372036854775807 - 1) }} {{ 'ab'.replace('', '-', -9223372036854775807 - 1) }}",
-"extra": "{}",
-"python": "bbb -a-b-",
-"python_error": null
-},
-{
 "covers": "method format",
 "label": "method format #1",
 "template": "{{ '<{}|{}>'.format('a', 1) }} {{ '{1}{0}{1}'.format(none, true) }} {{ '{{{}}}'.format([1]) }}",
 "extra": "{}",
 "python": "<a|1> TrueNoneTrue {[1]}",
+"python_error": null
+},
+{
+"covers": "method replace",
+"label": "method replace #2",
+"template": "{{ 'aaa'.replace('a', 'b', -9223372036854775807 - 1) }} {{ 'ab'.replace('', '-', -9223372036854775807 - 1) }}",
+"extra": "{}",
+"python": "bbb -a-b-",
 "python_error": null
 },
 {
@@ -1048,6 +1072,54 @@
 "extra": "{}",
 "python": "fixed text, no field|100%",
 "python_error": null
+},
+{
+"covers": "global dict",
+"label": "global dict #1",
+"template": "{{ dict(a=1, b=2)|tojson }} {{ dict({'a': 1}, b=2)|tojson }} {{ dict([('x', 1), ('y', 2)])|tojson }} {{ dict({'a': 1}, **{'a': 2, 'b': 3})|tojson }}",
+"extra": "{}",
+"python": "{\"a\": 1, \"b\": 2} {\"a\": 1, \"b\": 2} {\"x\": 1, \"y\": 2} {\"a\": 2, \"b\": 3}",
+"python_error": null
+},
+{
+"covers": "global dict",
+"label": "global dict #2",
+"template": "{{ dict(a=1, **{'a': 2}) }}",
+"extra": "{}",
+"python": null,
+"python_error": "TypeError: jinja2.sandbox.SandboxedEnvironment.call() got multiple values for keyword argument 'a'"
+},
+{
+"covers": "global dict",
+"label": "global dict #3",
+"template": "{% macro f(a, b, c) %}{{ a }}-{{ b }}-{{ c }}{% endmacro %}{{ f(*[1, 2], **{'c': 3}) }}",
+"extra": "{}",
+"python": "1-2-3",
+"python_error": null
+},
+{
+"covers": "global dict",
+"label": "global dict #4",
+"template": "{{ dict(**1) }}",
+"extra": "{}",
+"python": null,
+"python_error": "TypeError: jinja2.sandbox.SandboxedEnvironment.call() argument after ** must be a mapping, not int"
+},
+{
+"covers": "global dict",
+"label": "global dict #5",
+"template": "{{ dict(**{1: 'a'}) }}",
+"extra": "{}",
+"python": null,
+"python_error": "TypeError: keywords must be strings"
+},
+{
+"covers": "global dict",
+"label": "global dict #6",
+"template": "{{ dict(**{'a': 1}, *[1]) }}",
+"extra": "{}",
+"python": null,
+"python_error": "TemplateSyntaxError: invalid syntax for function call expression"
 },
 {
 "covers": "loop index",

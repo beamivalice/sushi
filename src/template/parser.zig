@@ -769,9 +769,10 @@ pub const Parser = struct {
     fn callArgs(self: *Parser) Error!ast.Args {
         @setRuntimeSafety(true);
         try self.expectOp("(");
-        var positional = std.ArrayList(*const Expr).empty;
-        var keywords = std.ArrayList(ast.Keyword).empty;
+        var positional = std.ArrayList(ast.PosArg).empty;
+        var keywords = std.ArrayList(ast.KwArg).empty;
         var names = std.ArrayList(Named).empty;
+        var seen_kwstar = false;
         var first = true;
         while (!self.isOp(")")) {
             if (!first) {
@@ -779,16 +780,21 @@ pub const Parser = struct {
                 if (self.isOp(")")) break;
             }
             first = false;
-            if (self.isOp("*") or self.isOp("**")) return self.fail(self.cur().pos, "unsupported argument unpacking '{s}'", .{self.cur().text});
-            if (self.cur().tag == .name and self.peekAt(1).tag == .op and std.mem.eql(u8, self.peekAt(1).text, "=")) {
+            if (self.skipOp("**")) {
+                try keywords.append(self.arena, .{ .star = try self.expression(true) });
+                seen_kwstar = true;
+            } else if (self.skipOp("*")) {
+                if (seen_kwstar) return self.fail(self.cur().pos, "iterable argument unpacking follows keyword argument unpacking", .{});
+                try positional.append(self.arena, .{ .expr = try self.expression(true), .star = true });
+            } else if (self.cur().tag == .name and self.peekAt(1).tag == .op and std.mem.eql(u8, self.peekAt(1).text, "=")) {
                 const at = self.cur().pos;
                 const name = self.advance().text;
                 _ = self.advance();
-                try keywords.append(self.arena, .{ .name = name, .value = try self.expression(true) });
+                try keywords.append(self.arena, .{ .named = .{ .name = name, .value = try self.expression(true) } });
                 try names.append(self.arena, .{ .name = name, .pos = at });
             } else {
                 if (keywords.items.len > 0) return self.fail(self.cur().pos, "positional argument follows keyword argument", .{});
-                try positional.append(self.arena, try self.expression(true));
+                try positional.append(self.arena, .{ .expr = try self.expression(true), .star = false });
             }
         }
         try self.expectOp(")");
@@ -845,7 +851,7 @@ pub const Parser = struct {
             if (starts_arg) {
                 if (self.isName("is")) return self.fail(c.pos, "cannot chain multiple tests with 'is'", .{});
                 const arg = try self.postfix(try self.primary());
-                args = .{ .positional = try self.arena.dupe(*const Expr, &.{arg}) };
+                args = .{ .positional = try self.arena.dupe(ast.PosArg, &.{.{ .expr = arg }}) };
             }
         }
         const node = try self.mk(pos, .{ .@"test" = .{ .operand = operand, .test_ = test_, .args = args } });
