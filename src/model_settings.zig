@@ -321,6 +321,8 @@ pub const Override = struct {
     loop_cd_omega: ?f64 = null,
     /// Per-model LoopCD-Hidden reference pass (`prev` | `first`).
     loop_cd_ref: ?loop_spec.CdRef = null,
+    /// Per-model token-level adaptive early-exit cosine threshold (`0.95..1`, `1` = off, stored as f64 to avoid f32->f64 JSON drift).
+    loop_exit_cos: ?f64 = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
@@ -329,7 +331,7 @@ pub const Override = struct {
             o.prefill_chunk_max == null and o.prefill_chunk_min == null and
             o.max_concurrent == null and o.max_kv_tokens == null and
             o.prefix_cache_disk_gb == null and o.prefix_cache_mem_tenths == null and
-            o.loop == null and o.loop_depth == null and o.loop_cd_omega == null and o.loop_cd_ref == null;
+            o.loop == null and o.loop_depth == null and o.loop_cd_omega == null and o.loop_cd_ref == null and o.loop_exit_cos == null;
     }
 };
 
@@ -450,6 +452,13 @@ fn fromValue(v: std.json.Value) Override {
     if (obj.get("loop_cd_ref")) |r| if (accepts("loop_cd_ref", r)) {
         o.loop_cd_ref = loop_spec.parseCdRef(r.string);
     };
+    if (obj.get("loop_exit_cos")) |e| if (accepts("loop_exit_cos", e)) {
+        o.loop_exit_cos = switch (e) {
+            .float => |f| if (f == 0) 0 else f,
+            .integer => |i| @as(f64, @floatFromInt(i)),
+            else => unreachable,
+        };
+    };
     return o;
 }
 
@@ -459,7 +468,7 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
         .bool => std.fmt.bufPrint(buf, "true or false", .{}),
         .int => std.fmt.bufPrint(buf, "a whole number from {d} to {d}", .{ spec.min, spec.max }),
         .number => if (spec.max_decimals) |d|
-            std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit", .{ spec.min, spec.max, d })
+            std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit{s}", .{ spec.min, spec.max, d, if (d == 1) "" else "s" })
         else
             std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
         .choice => if (spec.choices.len == 0)
@@ -575,7 +584,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRemoved(model_path, obj);
     }
     var bias_buf: [32]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={s} prefill_chunk_max={?d} prefill_chunk_min={?d} prefix_cache_disk_gb={?d} prefix_cache_mem_gb={?d}.{?d} loop={s} loop_depth={?d} loop_cd_omega={?d} loop_cd_ref={s} loop_exit_cos={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -600,6 +609,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.loop_depth,
         o.loop_cd_omega,
         if (o.loop_cd_ref) |r| @tagName(r) else "default",
+        o.loop_exit_cos,
     });
     return o;
 }
@@ -758,6 +768,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "loop_depth", .kind = .int, .min = 1, .max = loop_spec.max_depth },
     .{ .name = "loop_cd_omega", .kind = .number, .min = 0, .max = loop_spec.max_cd_omega },
     .{ .name = "loop_cd_ref", .kind = .choice, .choices = &loop_cd_ref_choices },
+    .{ .name = "loop_exit_cos", .kind = .number, .min = loop_spec.min_exit_cos, .max = loop_spec.max_exit_cos, .max_decimals = loop_spec.exit_cos_max_decimals },
 };
 
 /// Server-wide keys, under the file's `"server"` object (a model's key is its absolute path, so the two never meet).
@@ -828,6 +839,8 @@ pub const Fit = struct {
     max_concurrent_cap: u32 = sched_policy.MAX_BATCH_GROUP,
     /// The model's architecture supports looped-decoder execution (`arch_flags.supportsLoop`).
     supports_loop: bool = false,
+    /// The model's architecture supports token-level adaptive early exit (`arch_flags.supportsLoopExit`).
+    supports_loop_exit: bool = false,
     /// The model has a baked `<model-dir>/loop/` adapter (or an active loop adapter loaded).
     loop_available: bool = false,
 };
@@ -881,7 +894,8 @@ pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: s
 
 fn isLoopKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "loop") or std.mem.eql(u8, key, "loop_depth") or
-        std.mem.eql(u8, key, "loop_cd_omega") or std.mem.eql(u8, key, "loop_cd_ref");
+        std.mem.eql(u8, key, "loop_cd_omega") or std.mem.eql(u8, key, "loop_cd_ref") or
+        std.mem.eql(u8, key, "loop_exit_cos");
 }
 
 /// Why the loader ignores `key` for this model, as a sentence for the person editing; null when it takes effect.
@@ -914,6 +928,7 @@ pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     }
     if (isLoopKey(key)) {
         if (!fit.supports_loop) return "This model does not support looped reasoning.";
+        if (eql(u8, key, "loop_exit_cos") and !fit.supports_loop_exit) return "This model does not support adaptive early exit.";
         if (!fit.loop_available) return "This model has no baked loop adapter (<model-dir>/loop/).";
         return null;
     }
@@ -1140,6 +1155,62 @@ pub fn canonicalValue(spec: KeySpec, v: std.json.Value) std.json.Value {
     return v;
 }
 
+/// Parse a non-negative JSON number with at most `decimals` fractional digits (`1..6`) into exact
+/// fixed-point units within `[min_scaled, max_scaled]`; returns null on invalid type, out-of-range,
+/// or more than `decimals` fractional digits.
+fn parseScaledDecimalJson(v: std.json.Value, min_scaled: u64, max_scaled: u64, decimals: u8) ?u64 {
+    if (decimals == 0 or decimals > 6) return null;
+    const scale: u64 = std.math.powi(u64, 10, decimals) catch return null;
+    const scale_f: f64 = @floatFromInt(scale);
+    switch (v) {
+        .integer => |i| {
+            const u = std.math.cast(u64, i) orelse return null;
+            const scaled = std.math.mul(u64, u, scale) catch return null;
+            if (scaled < min_scaled or scaled > max_scaled) return null;
+            return scaled;
+        },
+        .float => |f| {
+            if (!std.math.isFinite(f) or f < 0) return null;
+            const scaled = f * scale_f;
+            const rounded = @round(scaled);
+            if (@abs(scaled - rounded) > 1e-6) return null;
+            if (rounded < @as(f64, @floatFromInt(min_scaled)) or rounded > @as(f64, @floatFromInt(max_scaled))) return null;
+            const u: u64 = @intFromFloat(rounded);
+            if (u < min_scaled or u > max_scaled) return null;
+            return u;
+        },
+        .number_string => |s| {
+            if (s.len == 0) return null;
+            const dot = std.mem.indexOfScalar(u8, s, '.');
+            const whole_slice: []const u8 = if (dot) |d| blk: {
+                if (d == 0 or d + 1 >= s.len or s.len - (d + 1) > decimals) return null;
+                break :blk s[0..d];
+            } else s;
+            const max_whole: u64 = max_scaled / scale;
+            var whole: u64 = 0;
+            for (whole_slice) |c| {
+                if (c < '0' or c > '9') return null;
+                whole = whole * 10 + (c - '0');
+                if (whole > max_whole) return null;
+            }
+            var frac: u64 = 0;
+            if (dot) |d| {
+                const frac_slice = s[d + 1 ..];
+                var mult: u64 = scale / 10;
+                for (frac_slice) |fc| {
+                    if (fc < '0' or fc > '9') return null;
+                    frac += @as(u64, fc - '0') * mult;
+                    mult /= 10;
+                }
+            }
+            const scaled = whole * scale + frac;
+            if (scaled < min_scaled or scaled > max_scaled) return null;
+            return scaled;
+        },
+        else => return null,
+    }
+}
+
 /// Is `v` a value the key takes? A `choice` with no list (models_dir) takes an absolute path.
 pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
     switch (spec.kind) {
@@ -1149,10 +1220,17 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             else => return error.InvalidSetting,
         },
         .number => {
-            if (spec.max_decimals == 1) {
-                const min_tenths: u32 = @intFromFloat(@round(spec.min * 10.0));
-                const max_tenths: u32 = @intFromFloat(@round(spec.max * 10.0));
-                if (parseTenthsJson(v, min_tenths, max_tenths) == null) return error.InvalidSetting;
+            if (spec.max_decimals) |d| {
+                if (d == 1) {
+                    const min_tenths: u32 = @intFromFloat(@round(spec.min * 10.0));
+                    const max_tenths: u32 = @intFromFloat(@round(spec.max * 10.0));
+                    if (parseTenthsJson(v, min_tenths, max_tenths) == null) return error.InvalidSetting;
+                    return;
+                }
+                const scale: f64 = @floatFromInt(std.math.powi(u64, 10, d) catch return error.InvalidSetting);
+                const min_scaled: u64 = @intFromFloat(@round(spec.min * scale));
+                const max_scaled: u64 = @intFromFloat(@round(spec.max * scale));
+                if (parseScaledDecimalJson(v, min_scaled, max_scaled, d) == null) return error.InvalidSetting;
                 return;
             }
             const x: f64 = switch (v) {

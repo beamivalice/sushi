@@ -145,11 +145,24 @@ function adminAgo(unixSec, nowMs) {
   if (s < 129600) return `${Math.round(s / 3600)} h ago`;
   return `${Math.round(s / 86400)} days ago`;
 }
+// Keys stored as 0..1 cosine fractions in model-settings.json / API, displayed and edited as 95.0–100.0% (step 0.1%) in the Web UI.
+const PCT_KEYS = { loop_exit_cos: true };
+function adminUiSpec(spec) {
+  if (!PCT_KEYS[spec.name]) return spec;
+  return { ...spec, min: Math.round(spec.min * 1000) / 10, max: Math.round(spec.max * 1000) / 10, max_decimals: 1 };
+}
 // A control's text as the JSON value the API takes. Empty means "use the default" (null removes the key).
 function adminControlValue(spec, text, badInput) {
   if (badInput) return { ok: false };
   text = String(text).trim();
   if (text === "") return { ok: true, value: null };
+  if (PCT_KEYS[spec.name]) {
+    const ui = adminUiSpec(spec);
+    if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
+    const pct = Number(text);
+    if (!Number.isFinite(pct) || pct < ui.min || pct > ui.max) return { ok: false };
+    return { ok: true, value: Math.round(pct * 10) / 1000 };
+  }
   if (spec.type === "bool") return text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false };
   if (spec.type === "choice") {
     if (!spec.choices || spec.choices.includes(text)) return { ok: true, value: text };
@@ -170,12 +183,20 @@ function adminControlValue(spec, text, badInput) {
 // What is wrong with a typed value, or null.
 function adminProblem(spec, text) {
   if (adminControlValue(spec, text).ok) return null;
-  if (spec.max_decimals === 1) return `Enter a number from ${spec.min} to ${spec.max} (at most 1 decimal digit)`;
-  const noun = spec.type === "int" ? "a whole number" : "a number";
-  return spec.max >= 4294967295 ? `Enter ${noun} of ${spec.min} or more` : `Enter ${noun} from ${spec.min} to ${spec.max}`;
+  const ui = adminUiSpec(spec);
+  if (ui.max_decimals === 1) return `Enter a number from ${ui.min} to ${ui.max} (at most 1 decimal digit)`;
+  const noun = ui.type === "int" ? "a whole number" : "a number";
+  return ui.max >= 4294967295 ? `Enter ${noun} of ${ui.min} or more` : `Enter ${noun} from ${ui.min} to ${ui.max}`;
 }
-// A file value as its control shows it.
-function adminFileText(value) { return value == null ? "" : String(value); }
+// A file value as its control shows it. When `key` is a percentage-scaled key, converts stored fraction (0.95..1) to display % (95..100).
+function adminFileText(value, key) {
+  if (value == null) return "";
+  if (key && PCT_KEYS[key]) {
+    const n = Number(value);
+    return Number.isFinite(n) ? String(Math.round(n * 1000) / 10) : String(value);
+  }
+  return String(value);
+}
 // The keys whose control differs from the file: { set: {key: value|null}, bad: key|null }. `badInput` names the number
 // boxes holding half a number, which read as empty but are not "remove the key".
 function adminChanges(specs, settings, texts, badInput = {}) {
@@ -329,10 +350,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Amplifies the residual delta between the final pass and the reference pass at the final pass's RMS. 0 is off (default). Takes effect the next time the model loads.", "LoopCD-Hidden omega"],
     loop_cd_ref: ["Reference pass", "Earlier pass that LoopCD compares the final pass against: Previous pass (prev, default) or First pass (first).", "--loopcd-ref",
       "Only applies when LoopCD ω > 0 and pass depth is at least 2. Takes effect the next time the model loads.", "LoopCD-Hidden reference pass"],
+    loop_exit_cos: ["Adaptive early exit (%)", "Skips pass 3 on easy tokens once pass 2 already agrees with pass 1 (95.0–100.0%, step 0.1%). Leave empty or 100% for off; recommended starting value: 98.0%.", "--loop-exit-cos",
+      "Stops looping early on tokens that have already settled after pass 2, while still giving harder tokens the full 3 passes. 100% (default) turns early exit off so every token runs all passes. Try 98.0% as the recommended balanced starting point (99.9% is strictest; 95.0% is fastest). Only active at pass depth 3 or higher, and takes effect the next time the model loads.", "token-level adaptive early exit"],
   };
   const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
   const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
-  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref"];
+  const LOOP_KEYS = ["loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos"];
   const CHOICE_LABEL = { yarn_factor: { 1: "Off (native)", 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" }, expert_cache_bias: { off: "Off", low: "Low", medium: "Medium", high: "High", max: "Max" }, loop_cd_ref: { prev: "Previous pass (prev)", first: "First pass (first)" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
@@ -345,6 +368,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     }
     if (spec.name === "loop_cd_omega") return "Default (0)";
     if (spec.name === "loop_cd_ref") return "Default (Previous pass)";
+    if (spec.name === "loop_exit_cos") return "Default (100% · Off)";
     if (spec.name === "max_kv_tokens" && !Number(m.defaults?.[spec.name] ?? 0)) return "No cap";
     if (spec.name === "prefix_cache_disk_gb") {
       const v = m.defaults?.prefix_cache_disk_gb;
@@ -396,7 +420,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
   const flagHelp = (key, flag) => { const text = flagText(key, flag); return `Set by ${text ? `${text} at launch` : "a launch flag"}. Start sushi without the flag to change it here.`; };
   const flagShown = (spec, flag) => {
-    if (spec.type !== "choice") return String(flag);
+    if (spec.type !== "choice") return PCT_KEYS[spec.name] ? adminFileText(flag, spec.name) : String(flag);
     const text = adminFileText(flag), hit = spec.choices.includes(text) ? text : spec.choices.find((c) => text.split(/[\s=-]+/).includes(c));
     return hit ? choiceLabel(spec.name, hit) : "Set at launch";
   };
@@ -534,8 +558,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // limits[key]: { choices, max, unset: [keys], disabled, why }, present only for a constrained key.
   const specsOf = (m) => (A.settings?.model_keys ?? []).filter((spec) => {
-    if (LOOP_KEYS.includes(spec.name)) return loopControlsVisible(m);
     const s = m.settings[spec.name];
+    if (spec.name === "loop_exit_cos") {
+      return loopControlsVisible(m) && (!!loopMeta(m)?.exit_supported || (m.keys ?? []).includes("loop_exit_cos") || s?.file != null || s?.flag != null);
+    }
+    if (LOOP_KEYS.includes(spec.name)) return loopControlsVisible(m);
     return s?.file != null || s?.flag != null || (m.keys ?? []).includes(spec.name) || (modeNow() === "advanced" && !!m.limits?.[spec.name]?.disabled);
   }).map((spec) => { const max = m.limits?.[spec.name]?.max, min = Math.max(spec.min, CONTEXT_FLOOR[spec.name] ?? 0); return max < spec.max || min > spec.min ? { ...spec, min, max: Math.min(max ?? Infinity, spec.max) } : spec; });
   // A window smaller than this cannot hold a chat template and a question.
@@ -784,9 +811,9 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // The page that takes a report of a breaking bug.
   const ISSUES_URL = "https://github.com/beamivalice/sushi/issues/new";
   // A key's settings group: its rows sit under this heading, outside the "More settings" fold.
-  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning (experimental)", loop_depth: "Looped reasoning (experimental)", loop_cd_omega: "Looped reasoning (experimental)", loop_cd_ref: "Looped reasoning (experimental)" };
+  const GROUP_OF = { prefix_cache_disk_gb: "Prompt cache", prefix_cache_mem_gb: "Prompt cache", ds41_cooler: "DeepSeek 4.1 Inference", qwen_cooler: "Qwen3.8 Inference", loop: "Looped reasoning (experimental)", loop_depth: "Looped reasoning (experimental)", loop_cd_omega: "Looped reasoning (experimental)", loop_cd_ref: "Looped reasoning (experimental)", loop_exit_cos: "Looped reasoning (experimental)" };
   // Number keys rendered as `<input type="number">` with an explicit step attribute.
-  const STEP_KEYS = { loop_cd_omega: "0.05" };
+  const STEP_KEYS = { loop_cd_omega: "0.05", loop_exit_cos: "0.1" };
   // A control for one key: a segmented Default/On/Off, a select, or a text box. `lock` disables it (showing the launch flag's
   // value when it has one); `allow` limits a select to the choices this model supports.
   function control(spec, onChange) {
@@ -824,14 +851,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         def: () => {},
         lock: (on, flag) => { grp.classList.toggle("locked", on); btns.forEach((b) => { b.disabled = on; }); paint(on && flag !== undefined ? flag : cur); } };
     }
-    const choice = spec.type === "choice", step = STEP_KEYS[key];
+    const choice = spec.type === "choice", step = STEP_KEYS[key], uiSpec = adminUiSpec(spec);
     const node = choice ? h("select", { "aria-label": label, onchange: () => onChange() }, h("option", { value: "", text: "Default" }), ...spec.choices.map((c) => h("option", { value: c, text: choiceLabel(key, c) })))
-      : step ? h("input", { type: "number", min: String(spec.min), max: String(spec.max), step, inputmode: "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() })
+      : step ? h("input", { type: "number", min: String(uiSpec.min), max: String(uiSpec.max), step, inputmode: "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() })
       : h("input", { type: "text", inputmode: spec.type === "int" ? "numeric" : "decimal", autocomplete: "off", placeholder: "Default", "aria-label": label, oninput: () => onChange() });
     const extra = h("option", { value: "\0" });
     return { node, get: () => node.value, badInput: () => !!node.validity?.badInput, focused: () => document.activeElement === node,
       def: (t) => { if (choice) setText(node.options[0], t); else if (node.placeholder !== t) node.placeholder = t; },
-      bounds: (sp) => { if (step) { node.min = String(sp.min); node.max = String(sp.max); } },
+      bounds: (sp) => { if (step) { const u = adminUiSpec(sp); node.min = String(u.min); node.max = String(u.max); } },
       set: (v) => { if (choice && v && ![...node.options].some((o) => o.value === v)) node.append(h("option", { value: v, text: `${v} (not valid)`, disabled: true })); node.value = v; },
       lock: (on, flag) => {
         node.disabled = on;
@@ -849,7 +876,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (!(key in P.texts)) return;
     const text = P.texts[key], badIn = !!P.badInput[key];
     const problem = S.spec.type === "choice" || S.spec.type === "bool" ? null : (badIn ? adminProblem(S.spec, "x") : adminProblem(S.spec, text));
-    P.errors[key] = problem ? (!badIn && Number(text) > m.limits?.[key]?.max ? m.limits[key].why || `This model's maximum is ${S.spec.max}.` : problem) : "";
+    const uiMax = adminUiSpec(S.spec).max;
+    P.errors[key] = problem ? (!badIn && m.limits?.[key]?.max != null && Number(text) > uiMax ? m.limits[key].why || `This model's maximum is ${uiMax}.` : problem) : "";
     if (S.control.node.tagName === "INPUT") S.control.node.setAttribute("aria-invalid", String(!!P.errors[key]));
   }
   function makeSet(F, spec) {
@@ -881,11 +909,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     S.control.lock(locked || !!why || fixed, locked ? s.flag ?? "" : fixed && !fixedSaved ? String(lim.max) : undefined);
     S.control.allow?.(lim?.choices);
     S.control.def(defaultLabel(m, S.spec));
-    S.control.saved?.(adminFileText(s.file));
-    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
+    S.control.saved?.(adminFileText(s.file, key));
+    if (!locked && (!fixed || fixedSaved) && !(key in P.texts) && !S.control.focused()) { const want = adminFileText(s.file, key); if (S.control.get() !== want || S.control.badInput?.()) S.control.set(want); }
     setText(S.help, locked ? (key === "yarn_factor" ? "The --config-overrides launch flag sets the RoPE or the window, and outranks this setting. Start sushi without it to change it here." : flagHelp(key, s.flag)) : why || (fixed && lim ? lim.why ?? "" : "") || KEY[key][1]);
     setHidden(S.remove, locked || (!why && !fixed) || s.file == null);
-    const text = S.control.get(), saved = adminFileText(s.file), parsed = adminControlValue(S.spec, text, P.badInput[key]);
+    const text = S.control.get(), saved = adminFileText(s.file, key), parsed = adminControlValue(S.spec, text, P.badInput[key]);
     const changed = !locked && !why && !fixed && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
     S.row.classList.toggle("dirty", changed || !!((P.errors[key] || P.refused[key]) && !why));
     const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
@@ -894,7 +922,21 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
     if (key === "expert_cache_bias" && !locked && text !== "" && S.spec.choices && !S.spec.choices.includes(text)) hint = `Custom value (${text}); pick a preset to replace.`;
     if (key === "loop_depth" && !locked && !why) { const tp = loopMeta(m)?.trained_passes; if (tp && tp > 1) hint = `Trained for ${tp} passes`; }
-    if (changed) hint = [hint, `was ${saved || "Default"}`].filter(Boolean).join(" · ");
+    if (key === "loop_exit_cos" && !locked && !why && !P.errors[key] && text !== "") {
+      const val = Number(text);
+      if (val === 100) {
+        hint = "Off (always runs all passes)";
+      } else if (val < 100) {
+        const depthText = "loop_depth" in P.texts ? P.texts.loop_depth : m.settings.loop_depth?.locked ? m.settings.loop_depth.flag : adminFileText(m.settings.loop_depth?.file);
+        const l = loopMeta(m);
+        const effDepth = depthText !== "" && Number(depthText) > 0 ? Number(depthText)
+          : l?.active && l?.depth > 0 ? Number(l.depth)
+          : l?.trained_passes > 1 ? Number(l.trained_passes)
+          : null;
+        hint = effDepth != null && effDepth < 3 ? "Inactive below pass depth 3" : "Active at pass depth ≥ 3";
+      }
+    }
+    if (changed) hint = [hint, `was ${saved ? (PCT_KEYS[key] ? `${saved}%` : saved) : "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);
     const ignored = s.invalid ? `The saved value ${JSON.stringify(s.invalid.value)} is not valid (expected ${s.invalid.expected}), so it is ignored until you change it.` : "";
     setText(S.bad, why ? "" : P.errors[key] || P.refused[key] || ignored);
@@ -1135,7 +1177,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const sig = `${specsOf(m).map((s) => `${s.name}:${s.min}:${s.max}`).join()}|loop:${loopVisible(m) ? 1 : 0}`;
     if (F.sig !== sig) { F.sig = sig; buildRows(F, m); }
     patchLoopPanel(F, m);
-    for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file)) delete P.texts[k]; }
+    for (const k of Object.keys(P.texts)) { const S = F.sets.get(k); if (S && !P.errors[k] && P.texts[k] === adminFileText(m.settings[k]?.file, k)) delete P.texts[k]; }
     for (const S of F.sets.values()) patchSet(F, S, m);
     const keys = dirtyKeys(F.id), n = keys.length;
     setHidden(F.savebar, n === 0);

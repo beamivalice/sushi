@@ -1373,12 +1373,14 @@ fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u
 /// Arch-neutral looped-decoder metadata exposed in `/props` `settings.loop`, `/v1/models` `meta.loop`, and `/v1/settings`.
 pub const LoopProps = struct {
     supported: bool = false,
+    exit_supported: bool = false,
     baked_available: bool = false,
     active: bool = false,
     depth: u32 = 1,
     trained_passes: u32 = 1,
     cd_omega: f32 = 0,
     cd_ref: loop_spec.CdRef = .prev,
+    exit_cos: f32 = loop_spec.default_exit_cos,
     source: model_mod.LoopConfig.Source = .default,
     download_repo: ?[]const u8 = null,
     download_bytes: u64 = 0,
@@ -1430,12 +1432,14 @@ pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
     const supported = arch_flags.supportsLoop(config);
     return .{
         .supported = supported,
+        .exit_supported = arch_flags.supportsLoopExit(config),
         .baked_available = supported and config.loop.baked_available,
         .active = config.loop.active,
         .depth = config.loop.depth,
         .trained_passes = config.loop.trained_passes,
         .cd_omega = config.loop.cd_omega,
         .cd_ref = config.loop.cd_ref,
+        .exit_cos = config.loop.exit_cos,
         .source = config.loop.source,
     };
 }
@@ -1445,6 +1449,7 @@ pub fn stubLoopPropsFor(io: std.Io, arch: []const u8, sm: *const model_discovery
     const supported = arch_flags.supportsLoop(&probe);
     return .{
         .supported = supported,
+        .exit_supported = arch_flags.supportsLoopExit(&probe),
         .baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false,
     };
 }
@@ -1456,8 +1461,8 @@ pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopPr
 
 pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
     try w.print(
-        "{{\"supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"source\":\"{s}\"",
-        .{ lp.supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), @tagName(lp.source) },
+        "{{\"supported\":{},\"exit_supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"exit_cos\":{d},\"source\":\"{s}\"",
+        .{ lp.supported, lp.exit_supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), lp.exit_cos, @tagName(lp.source) },
     );
     if (lp.supported) {
         try w.writeAll(",\"download_repo\":");
@@ -2890,12 +2895,14 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         .prefix_cache_disk_bytes = 0,
         .loop = .{
             .supported = true,
+            .exit_supported = true,
             .baked_available = true,
             .active = true,
             .depth = 3,
             .trained_passes = 4,
             .cd_omega = 0.25,
             .cd_ref = .first,
+            .exit_cos = 0.98,
             .source = .model,
         },
     });
@@ -2904,12 +2911,14 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     defer parsed.deinit();
     const lp = parsed.value.object.get("loop").?.object;
     try testing.expect(lp.get("supported").?.bool);
+    try testing.expect(lp.get("exit_supported").?.bool);
     try testing.expect(lp.get("baked_available").?.bool);
     try testing.expect(lp.get("active").?.bool);
     try testing.expectEqual(@as(i64, 3), lp.get("depth").?.integer);
     try testing.expectEqual(@as(i64, 4), lp.get("trained_passes").?.integer);
     try testing.expectApproxEqAbs(@as(f64, 0.25), lp.get("cd_omega").?.float, 1e-6);
     try testing.expectEqualStrings("first", lp.get("cd_ref").?.string);
+    try testing.expectApproxEqAbs(@as(f64, 0.98), lp.get("exit_cos").?.float, 1e-6);
     try testing.expectEqualStrings("model", lp.get("source").?.string);
 
     // 2. `/v1/models` stub and ready rows expose `meta.loop` cleanly without colliding with `/v1/settings`.
@@ -2941,8 +2950,10 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         defer sp.deinit();
         const sl = sp.value.object.get("meta").?.object.get("loop").?.object;
         try testing.expect(sl.get("supported").?.bool);
+        try testing.expect(sl.get("exit_supported").?.bool);
         try testing.expect(sl.get("baked_available").?.bool);
         try testing.expect(!sl.get("active").?.bool);
+        try testing.expectEqual(@as(i64, 1), sl.get("exit_cos").?.integer);
         try testing.expectEqualStrings("default", sl.get("source").?.string);
 
         var cfg = model_mod.ModelConfig{
@@ -2954,6 +2965,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
                 .trained_passes = 4,
                 .cd_omega = 0.5,
                 .cd_ref = .prev,
+                .exit_cos = 0.95,
                 .source = .flag,
             },
         };
@@ -2967,17 +2979,19 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         defer rp.deinit();
         const rl = rp.value.object.get("meta").?.object.get("loop").?.object;
         try testing.expect(rl.get("supported").?.bool);
+        try testing.expect(rl.get("exit_supported").?.bool);
         try testing.expect(rl.get("baked_available").?.bool);
         try testing.expect(rl.get("active").?.bool);
         try testing.expectEqual(@as(i64, 4), rl.get("depth").?.integer);
         try testing.expectEqual(@as(i64, 4), rl.get("trained_passes").?.integer);
         try testing.expectEqualStrings("prev", rl.get("cd_ref").?.string);
+        try testing.expectApproxEqAbs(@as(f64, 0.95), rl.get("exit_cos").?.float, 1e-6);
         try testing.expectEqualStrings("flag", rl.get("source").?.string);
     }
 
-    // 3. Non-loop arch never claims `baked_available` even when a `loop/loop.json` folder sits in its dir.
+    // 3. Non-loop arch never claims `baked_available` or `exit_supported` even when a `loop/loop.json` folder sits in its dir.
     const unsup = stubLoopProps(io, "glm5_next", path);
-    try testing.expect(!unsup.supported and !unsup.baked_available and !unsup.active);
+    try testing.expect(!unsup.supported and !unsup.exit_supported and !unsup.baked_available and !unsup.active);
 
     // 4. Qwen3.8 affine-EXL3 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,
     //    whereas a Qwen3.8 STQ pack exposes `supported: true, baked_available: true` on both stub and ready rows.
@@ -3052,6 +3066,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         defer stqp.deinit();
         const stql = stqp.value.object.get("meta").?.object.get("loop").?.object;
         try testing.expect(stql.get("supported").?.bool);
+        try testing.expect(!stql.get("exit_supported").?.bool);
         try testing.expect(stql.get("baked_available").?.bool);
         try testing.expect(!stql.get("active").?.bool);
 
@@ -3096,13 +3111,13 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     if (@import("arch/registry.zig").ofModelType("deepseek_v41") != null) {
         const empty: model_discovery.StubMeta = .{};
         const ds_off_setting = stubLoopPropsFor(io, "deepseek_v41", &empty, .{ .ds41_cooler = false }, path);
-        try testing.expect(!ds_off_setting.supported and !ds_off_setting.baked_available);
+        try testing.expect(!ds_off_setting.supported and !ds_off_setting.exit_supported and !ds_off_setting.baked_available);
 
         const saved_off = model_mod.cooler_off;
         defer model_mod.cooler_off = saved_off;
         model_mod.cooler_off.insert(.dsv41);
         const ds_off_flag = stubLoopPropsFor(io, "deepseek_v41", &empty, .{}, path);
-        try testing.expect(!ds_off_flag.supported and !ds_off_flag.baked_available);
+        try testing.expect(!ds_off_flag.supported and !ds_off_flag.exit_supported and !ds_off_flag.baked_available);
     }
 }
 

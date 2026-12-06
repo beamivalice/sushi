@@ -145,6 +145,8 @@ pub const LoadOverrides = struct {
     loop_cd_omega: ?f64 = null,
     /// Per-model `loop_cd_ref` (`prev` | `first`); null = `prev`.
     loop_cd_ref: ?loop_spec.CdRef = null,
+    /// Per-model `loop_exit_cos` (`0.95..1`, stored as f64 to avoid f32->f64 JSON drift); null/1 = off.
+    loop_exit_cos: ?f64 = null,
 };
 
 /// Resolved looped-decoder configuration, baked-adapter availability, and active runtime state
@@ -187,6 +189,8 @@ pub const LoopConfig = struct {
     cd_omega: f32 = 0,
     /// Effective LoopCD-Hidden reference pass (`prev` or `first`).
     cd_ref: loop_spec.CdRef = .prev,
+    /// Effective token-level adaptive early-exit cosine threshold (`1.0` when off or inactive).
+    exit_cos: f32 = loop_spec.default_exit_cos,
     /// Provenance of the loop enablement decision (`.flag` > `.model` > `.default`).
     source: Source = .default,
 

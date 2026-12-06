@@ -36,6 +36,7 @@ const KEYS = [
   { name: 'loop_depth', type: 'int', min: 1, max: 8 },
   { name: 'loop_cd_omega', type: 'number', min: 0, max: 4 },
   { name: 'loop_cd_ref', type: 'choice', choices: ['prev', 'first'] },
+  { name: 'loop_exit_cos', type: 'number', min: 0.95, max: 1, max_decimals: 3 },
 ];
 const keyState = (extra = {}) => ({ file: null, flag: null, source: 'default', locked: false, ...extra });
 const BASE_KEYS = ['ctx_size', 'kv_quant', 'mtp', 'preserve_thinking', 'max_tokens', 'max_concurrent'];
@@ -2639,6 +2640,124 @@ async function main() {
       const after = await omega.evaluate((el) => ({ value: el.value, badInput: el.validity.badInput }));
       assert.equal(after.badInput, false, 'Discard must clear badInput on <input type="number">');
       assert.equal(after.value, '', 'Discard restores default empty value');
+    });
+    await scenario('Adaptive early exit (loop_exit_cos): gated by exit_supported, dynamic depth hint, save/clear, launch lock, and reload callout without non-dyadic drift', { path: '/models#Deep-C', serverOpts: { limits: true }, open: { clock: false }, setup: (s) => {
+      // Deep-C: ready DeepSeek-V4.1 with exit_supported: true.
+      s.state.models[2].state = 'ready';
+      s.state.models[2].bytes_resident = 96 * GiB;
+      s.state.models[2].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref', 'loop_exit_cos'];
+      s.state.models[2].limits = {};
+      s.state.models[2].loop = { supported: true, exit_supported: true, baked_available: true, active: true, depth: 3, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'model' };
+      s.state.models[2].propsLoop = { supported: true, exit_supported: true, baked_available: true, active: true, depth: 3, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'model' };
+      s.state.models[2].loaded_with = { ctx_size: null, loop: true, loop_depth: null, loop_cd_omega: null, loop_cd_ref: null, loop_exit_cos: null };
+      s.state.models[2].settings = allKeys({ loop: keyState({ file: true, source: 'file' }) });
+
+      // Qwen-A: loop-capable but exit_supported: false; hidden when unset.
+      s.state.models[0].keys = [...BASE_KEYS, 'loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref'];
+      s.state.models[0].limits = {};
+      s.state.models[0].loop = { supported: true, exit_supported: false, baked_available: true, active: false, depth: 1, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'default' };
+      s.state.models[0].propsLoop = { supported: true, exit_supported: false, baked_available: true, active: false, depth: 1, trained_passes: 3, cd_omega: 0, cd_ref: 'prev', exit_cos: 1, source: 'default' };
+    } }, async ({ page, server }) => {
+      // 1. Visible for Deep-C (`exit_supported: true`) inside Looped reasoning (experimental), 95–100%, step 0.1, Default (100% · Off).
+      await page.waitForSelector(`${row('loop_exit_cos')} input`);
+      const grpKeys = await page.evaluate(() => [...document.querySelectorAll('.grp[data-group="loop"] .set')].map((r) => r.dataset.key));
+      assert.deepEqual(grpKeys, ['loop', 'loop_depth', 'loop_cd_omega', 'loop_cd_ref', 'loop_exit_cos']);
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'step'), '0.1');
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'min'), '95');
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'max'), '100');
+      assert.equal(await page.getAttribute(`${row('loop_exit_cos')} input`, 'placeholder'), 'Default (100% · Off)');
+
+      // 2. Dynamic hint & validation: rejects 94.9 / 100.1 / 99.95, shows Off at 100%, Active/Inactive by pass depth below 100%.
+      for (const badVal of ['94.9', '100.1', '99.95']) {
+        await page.fill(`${row('loop_exit_cos')} input`, badVal);
+        assert.match(await page.textContent(`${row('loop_exit_cos')} .bad`), /95 to 100/);
+      }
+      await page.fill(`${row('loop_exit_cos')} input`, '100');
+      assert.equal(await page.textContent(`${row('loop_exit_cos')} .bad`), '');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Off \(always runs all passes\)/);
+      await page.fill(`${row('loop_exit_cos')} input`, '99.9');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Active at pass depth ≥ 3/);
+      await page.fill(`${row('loop_depth')} input`, '2');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Inactive below pass depth 3/);
+      await page.fill(`${row('loop_depth')} input`, '');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Active at pass depth ≥ 3/);
+
+      // 3. Save 99.9 -> sends exact 0.999 and triggers Reload now callout (differs from loaded_with.loop_exit_cos === null).
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_exit_cos"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: 0.999 } },
+      );
+      await page.waitForSelector('.callout:not([hidden]) button:text-is("Reload now")');
+
+      // 4. Simulate reload stamped with non-dyadic 0.999: displays "99.9", hides Reload callout, and is NOT dirty.
+      server.state.models[2].loaded_with.loop_exit_cos = 0.999;
+      server.state.models[2].propsLoop.exit_cos = 0.999;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.callout')?.hidden === true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '99.9');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'non-dyadic 0.999 must not cause false dirty state');
+      assert.equal(await page.$eval(row('loop_exit_cos'), (n) => n.classList.contains('dirty')), false);
+
+      // Editing 99.9 -> 98 shows percentage in dirty `was ...` hint ("was 99.9%"), saves 0.98, and reloads cleanly without drift.
+      await page.fill(`${row('loop_exit_cos')} input`, '98');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /was 99\.9%/);
+      await page.click('.savebar button:text-is("Save")');
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: 0.98 } },
+      );
+      server.state.models[2].loaded_with.loop_exit_cos = 0.98;
+      server.state.models[2].propsLoop.exit_cos = 0.98;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.callout')?.hidden === true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '98');
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'non-dyadic 0.98 must not cause false dirty state');
+
+      // Saving 100.0 sends exact 1 and shows Off without false dirty/reload.
+      await page.fill(`${row('loop_exit_cos')} input`, '100.0');
+      await page.click('.savebar button:text-is("Save")');
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: 1 } },
+      );
+      server.state.models[2].loaded_with.loop_exit_cos = 1;
+      server.state.models[2].propsLoop.exit_cos = 1;
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.callout')?.hidden === true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '100');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .hint`), /Off \(always runs all passes\)/);
+      assert.equal(await page.$eval('.savebar', (n) => n.hidden), true);
+
+      // 5. Clear back to default (null).
+      await page.fill(`${row('loop_exit_cos')} input`, '');
+      await page.click('.savebar button:text-is("Save")');
+      await page.waitForFunction(() => !document.querySelector('.set[data-key="loop_exit_cos"] .badges')?.textContent.includes('Saved'));
+      assert.deepEqual(
+        server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1),
+        { model: 'Deep-C', set: { loop_exit_cos: null } },
+      );
+
+      // 6. Launch lock `--loop-exit-cos 0.999`: displays "99.9" in disabled input and names `--loop-exit-cos 0.999` in help.
+      server.state.models[2].settings.loop_exit_cos = keyState({ flag: '0.999', source: 'flag', locked: true });
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForFunction(() => document.querySelector('.set[data-key="loop_exit_cos"] .badges')?.textContent.includes('Set at launch'));
+      assert.equal(await page.isDisabled(`${row('loop_exit_cos')} input`), true);
+      assert.equal(await page.inputValue(`${row('loop_exit_cos')} input`), '99.9');
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .help`), /--loop-exit-cos 0\.999 at launch/);
+
+      // 7. Hidden on Qwen-A (`exit_supported: false`), unless a stray saved value exists (which shows disabled + Remove saved value).
+      await page.click('#modelsList .row[data-id="Qwen-A"] .main');
+      await page.waitForFunction(() => document.querySelector('#modelsDetail h2')?.textContent === 'Qwen-A');
+      assert.equal(await page.locator(row('loop_exit_cos')).count(), 0, 'loop_exit_cos hidden when exit_supported is false');
+
+      server.state.models[0].settings.loop_exit_cos = keyState({ file: 0.98, source: 'file' });
+      server.state.models[0].limits = { loop_exit_cos: { disabled: true, why: 'This model does not support adaptive early exit.' } };
+      await page.evaluate(() => window.sushiAdmin.refresh());
+      await page.waitForSelector(`${row('loop_exit_cos')} button:text-is("Remove saved value")`);
+      assert.equal(await page.isDisabled(`${row('loop_exit_cos')} input`), true);
+      assert.match(await page.textContent(`${row('loop_exit_cos')} .help`), /does not support adaptive early exit/);
     });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');

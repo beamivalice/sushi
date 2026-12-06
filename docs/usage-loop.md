@@ -41,12 +41,13 @@ Open the Sushi Web UI (`http://127.0.0.1:12345`), go to **Models** (`⌘3`), and
 
 <p align="center"><img src="assets/webui-loop-settings.png" alt="Sushi Web UI — Looped reasoning settings on DeepSeek-V4.1-Flash" width="717"></p>
 
-The four controls map directly to `model-settings.json` and CLI flags:
+The controls map directly to `model-settings.json` and CLI flags:
 
 - **Enable looped reasoning (`loop`):** `Default (Off)`, `On`, or `Off`. Turning it on auto-discovers `<model-dir>/loop/` at the next load.
 - **Pass depth (`loop_depth`):** `1` to `8`. Leave blank to use the adapter's trained depth (`Trained for 3 passes`), or set `2` for the fastest daily-driver trade-off.
 - **LoopCD ω (`loop_cd_omega`):** `0` to `4` (step `0.05`, default `0` = off). Applies **LoopCD-Hidden** contrastive extrapolation on thinking-enabled requests (`enable_thinking`) by amplifying the residual delta between the final pass and the reference pass at the final pass's RMS.
 - **Reference pass (`loop_cd_ref`):** `Previous pass (prev)` (pass `T - 2`, default) or `First pass (first)` (pass `0`).
+- **Adaptive early exit (%) (`loop_exit_cos`, DeepSeek-V4.1 only):** displayed as `95.0%` to `100.0%` (step `0.1%`, default `100%` = off; stored as `0.95` to `1.0` in `model-settings.json` with step `0.001`). Skips pass 3 on easy tokens once pass 2 already agrees with pass 1 (`depth >= 3`), while still giving harder tokens the full 3 passes and keeping extra-pass KV rings synchronized. Recommended starting value: `98.0%` (`0.98`); `99.9%` (`0.999`) is strictest and `95.0%` (`0.95`) is fastest.
 
 Changes save to `~/.sushi/model-settings.json` and display a **Next load** badge (with a **Reload now** button if the model is currently loaded). If any `--loop*` flag was passed on the command line, the corresponding row locks with a **Set at launch** badge showing the active flag.
 
@@ -93,6 +94,7 @@ sushi serve --model <pack> --no-loop
 | `--loop-depth <1..8>` | adapter's trained passes | Recurrent pass count (`>= 2` requests baked `loop/` even without bare `--loop`, unless `--no-loop` / `--loop off` is set) |
 | `--loopcd-omega <0..4>` | `0` (off) | LoopCD-Hidden extrapolation weight applied to thinking-enabled requests (`enable_thinking`) |
 | `--loopcd-ref <prev\|first>` | `prev` | Earlier pass used as the LoopCD-Hidden reference (`prev` = pass `T - 2`, `first` = pass `0`) |
+| `--loop-exit-cos <0.95..1>` | `1` (off) | DeepSeek-V4.1 at `depth >= 3`: token-level adaptive early-exit cosine threshold in `0.001` steps (`0.999` strictest, `0.98` balanced, `0.95` fastest; `1` = off; shown as `95.0%–100.0%` in the Web UI) |
 
 ### Persistent per-model config (`~/.sushi/model-settings.json`)
 
@@ -102,9 +104,10 @@ The Web UI writes the same keys you can edit by hand in `~/.sushi/model-settings
 {
   "/path/to/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw": {
     "loop": true,
-    "loop_depth": 2,
+    "loop_depth": 3,
     "loop_cd_omega": 0.3,
-    "loop_cd_ref": "prev"
+    "loop_cd_ref": "prev",
+    "loop_exit_cos": 0.98
   }
 }
 ```

@@ -214,6 +214,10 @@ const shared =
     \\                      thinking rows.
     \\  --loopcd-ref <r>    LoopCD-Hidden reference pass: first, or prev (the pass
     \\                      before the last; default).
+    \\  --loop-exit-cos <c> DeepSeek-V4.1 with --loop at depth >= 3: cosine threshold,
+    \\                      0.95..1 in 0.001 steps (default 1, off). Skips pass 3 per
+    \\                      decode step when passes 1 and 2 already agree (e.g. 0.999
+    \\                      strictest, 0.98 balanced, 0.95 faster).
     \\  --kv-quant <mode>   KV-cache quantization scheme:
     \\                        8, 6 or 4 — affine group quant; default 8 on
     \\                          every model but DeepSeek-V4.1, which has no

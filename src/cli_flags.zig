@@ -764,6 +764,7 @@ pub fn pinLaunchFlags(given: struct {
     if (given.loop.depth) |d| locks.modelMut("loop_depth").pin("{d}", .{d});
     if (given.loop.cd_omega_given) locks.modelMut("loop_cd_omega").pin("{d}", .{given.loop.cd_omega});
     if (given.loop.cd_ref_given) locks.modelMut("loop_cd_ref").pin("{s}", .{@tagName(given.loop.cd_ref)});
+    if (given.loop.exit_cos_given) locks.modelMut("loop_exit_cos").pin("{d}", .{given.loop.exit_cos});
 }
 
 /// Upper bound on `--max-concurrent` so scheduler slot-cap arithmetic (`cap + 32`) never wraps `u32`.
@@ -1007,7 +1008,7 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
 
     model_settings_mod.launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
-    for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |k| {
+    for ([_][]const u8{ "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |k| {
         try std.testing.expect(!model_settings_mod.launch_locks.model(k).?.set);
     }
 
@@ -1019,12 +1020,13 @@ test "launch flags: --loop, --no-loop, --loop-depth, --loopcd-omega, and --loopc
         .vision = null,
         .models_dir = null,
         .no_update_check = false,
-        .loop = .{ .enabled = true, .dir = "/tmp/my-loop", .loop_flag_given = true, .depth = 4, .cd_omega = 0.25, .cd_omega_given = true, .cd_ref = .first, .cd_ref_given = true },
+        .loop = .{ .enabled = true, .dir = "/tmp/my-loop", .loop_flag_given = true, .depth = 4, .cd_omega = 0.25, .cd_omega_given = true, .cd_ref = .first, .cd_ref_given = true, .exit_cos = 0.999, .exit_cos_given = true },
     });
     try std.testing.expectEqualStrings("--loop /tmp/my-loop", model_settings_mod.launch_locks.model("loop").?.text());
     try std.testing.expectEqualStrings("4", model_settings_mod.launch_locks.model("loop_depth").?.text());
     try std.testing.expectEqualStrings("0.25", model_settings_mod.launch_locks.model("loop_cd_omega").?.text());
     try std.testing.expectEqualStrings("first", model_settings_mod.launch_locks.model("loop_cd_ref").?.text());
+    try std.testing.expectEqualStrings("0.999", model_settings_mod.launch_locks.model("loop_exit_cos").?.text());
 
     model_settings_mod.launch_locks = .{};
     pinLaunchFlags(.{

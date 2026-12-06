@@ -111,6 +111,7 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
     if (eql(u8, name, "loop_depth")) return if (o.loop_depth) |v| .{ .integer = v } else null;
     if (eql(u8, name, "loop_cd_omega")) return if (o.loop_cd_omega) |v| (if (@floor(v) == v and v >= 0 and v <= loop_spec.max_cd_omega) .{ .integer = @intFromFloat(v) } else .{ .float = v }) else null;
     if (eql(u8, name, "loop_cd_ref")) return if (o.loop_cd_ref) |v| .{ .string = @tagName(v) } else null;
+    if (eql(u8, name, "loop_exit_cos")) return if (o.loop_exit_cos) |v| (if (@floor(v) == v and v >= loop_spec.min_exit_cos and v <= loop_spec.max_exit_cos) .{ .integer = @intFromFloat(v) } else .{ .float = v }) else null;
     return null;
 }
 
@@ -138,6 +139,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .loop_depth = config.overrides.loop_depth,
         .loop_cd_omega = config.overrides.loop_cd_omega,
         .loop_cd_ref = config.overrides.loop_cd_ref,
+        .loop_exit_cos = config.overrides.loop_exit_cos,
     };
     arch_flags.putCoolerSetting(config, &o, config.overrides.cooler);
     return o;
@@ -161,6 +163,7 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .loop = false,
         .loop_cd_omega = 0,
         .loop_cd_ref = .prev,
+        .loop_exit_cos = 1,
     };
     const widest = settings_resolve.defaultChunkMax(&bare);
     o.prefill_chunk_max = widest;
@@ -748,9 +751,10 @@ fn readPackFacts(io: std.Io, allocator: std.mem.Allocator, row: *ModelRow, overr
     if (row.fit.supports_loop) {
         const baked = loop_spec.hasBakedAdapter(io, row.path);
         if (row.loaded == null) {
-            row.loop = .{ .supported = true, .baked_available = baked };
+            row.loop = .{ .supported = true, .exit_supported = row.fit.supports_loop_exit, .baked_available = baked };
         } else {
             row.loop.supported = true;
+            row.loop.exit_supported = row.fit.supports_loop_exit;
             row.loop.baked_available = row.loop.baked_available or baked;
         }
         row.fit.loop_available = row.loop.baked_available or row.loop.active;
@@ -1180,13 +1184,13 @@ fn savesSsdTier(plan: Plan) bool {
 
 /// Whether saving `key` changes what a load or its preflight reads, so a model that failed to load deserves another try.
 pub fn reachesLoad(key: []const u8) bool {
-    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
+    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (reads) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1206,7 +1210,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -3230,18 +3234,25 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         "{\"model\":\"m\",\"set\":{\"loop_cd_omega\":4.1}}",
         "{\"model\":\"m\",\"set\":{\"loop_cd_omega\":\"NaN\"}}",
         "{\"model\":\"m\",\"set\":{\"loop_cd_ref\":\"last\"}}",
+        "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0}}",
+        "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0.94}}",
+        "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0.9995}}",
+        "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0.9855}}",
+        "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":-0.01}}",
+        "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":1.01}}",
+        "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":\"NaN\"}}",
     }) |bad_body| {
         const res = parseRequest(arena, bad_body);
         try testing.expectEqual(@as(u16, 400), res.rejected.status);
     }
 
     // 2. Valid loop settings parse cleanly.
-    const ok_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":true,\"loop_depth\":4,\"loop_cd_omega\":0.25,\"loop_cd_ref\":\"first\"}}").ok;
-    try testing.expectEqual(@as(usize, 4), ok_plan.model_edits.len);
+    const ok_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":true,\"loop_depth\":4,\"loop_cd_omega\":0.25,\"loop_cd_ref\":\"first\",\"loop_exit_cos\":0.98}}").ok;
+    try testing.expectEqual(@as(usize, 5), ok_plan.model_edits.len);
 
     // 3. Render exposes `models[i].loop`, `loaded_with`, `defaults`, `keys`, and launch lock state.
     var file = try model_settings.parse(a,
-        \\{"/m/looped": {"loop": true, "loop_depth": 4, "loop_cd_omega": 0.25, "loop_cd_ref": "first"}}
+        \\{"/m/looped": {"loop": true, "loop_depth": 4, "loop_cd_omega": 0.25, "loop_cd_ref": "first", "loop_exit_cos": 0.98}}
     );
     defer file.deinit();
     var locks: model_settings.LaunchLocks = .{};
@@ -3252,17 +3263,17 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
             .path = "/m/looped",
             .state = "ready",
             .bytes = 10,
-            .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true },
-            .loaded = .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first },
-            .defaults = .{ .loop = false, .loop_cd_omega = 0, .loop_cd_ref = .prev },
-            .loop = .{ .supported = true, .baked_available = true, .active = true, .depth = 4, .trained_passes = 4, .cd_omega = 0.25, .cd_ref = .first, .source = .flag },
+            .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .supports_loop_exit = true, .loop_available = true },
+            .loaded = .{ .loop = true, .loop_depth = 4, .loop_cd_omega = 0.25, .loop_cd_ref = .first, .loop_exit_cos = 0.98 },
+            .defaults = .{ .loop = false, .loop_cd_omega = 0, .loop_cd_ref = .prev, .loop_exit_cos = 1 },
+            .loop = .{ .supported = true, .exit_supported = true, .baked_available = true, .active = true, .depth = 4, .trained_passes = 4, .cd_omega = 0.25, .cd_ref = .first, .exit_cos = 0.98, .source = .flag },
         },
         .{
             .id = "plain",
             .path = "/m/plain",
             .state = "unloaded",
             .bytes = 10,
-            .fit = .{ .arch = "other", .streams_experts = false, .has_vision = false, .supports_loop = false, .loop_available = false },
+            .fit = .{ .arch = "other", .streams_experts = false, .has_vision = false, .supports_loop = false, .supports_loop_exit = false, .loop_available = false },
             .loop = .{},
         },
     };
@@ -3274,18 +3285,22 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
 
     const m0 = models[0].object;
     const lp0 = m0.get("loop").?.object;
-    try testing.expect(lp0.get("supported").?.bool and lp0.get("baked_available").?.bool and lp0.get("active").?.bool);
+    try testing.expect(lp0.get("supported").?.bool and lp0.get("exit_supported").?.bool and lp0.get("baked_available").?.bool and lp0.get("active").?.bool);
     try testing.expectEqual(@as(i64, 4), lp0.get("depth").?.integer);
     try testing.expectEqual(@as(i64, 4), lp0.get("trained_passes").?.integer);
     try testing.expectEqualStrings("first", lp0.get("cd_ref").?.string);
+    try testing.expectApproxEqAbs(@as(f64, 0.98), lp0.get("exit_cos").?.float, 1e-6);
     try testing.expectEqualStrings("flag", lp0.get("source").?.string);
     const s0 = m0.get("settings").?.object;
     try testing.expect(s0.get("loop").?.object.get("locked").?.bool);
     try testing.expectEqualStrings("--loop", s0.get("loop").?.object.get("flag").?.string);
     try testing.expectEqual(@as(i64, 4), s0.get("loop_depth").?.object.get("file").?.integer);
     try testing.expectEqualStrings("first", s0.get("loop_cd_ref").?.object.get("file").?.string);
+    try testing.expectEqual(@as(f64, 0.98), s0.get("loop_exit_cos").?.object.get("file").?.float);
     try testing.expectEqual(@as(i64, 4), m0.get("loaded_with").?.object.get("loop_depth").?.integer);
+    try testing.expectEqual(@as(f64, 0.98), m0.get("loaded_with").?.object.get("loop_exit_cos").?.float);
     try testing.expectEqual(false, m0.get("defaults").?.object.get("loop").?.bool);
+    try testing.expectEqual(@as(i64, 1), m0.get("defaults").?.object.get("loop_exit_cos").?.integer);
 
     const m1 = models[1].object;
     try testing.expect(!m1.get("loop").?.object.get("supported").?.bool);
@@ -3331,7 +3346,13 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
     const refused = try save(&host, arena, io, spath, ok_plan, "/m/other", unsup_fit);
     try testing.expect(refused == .refused);
 
-    const ok_fit: model_settings.Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true };
+    // Loop-capable arch without `supports_loop_exit` refuses `loop_exit_cos` cleanly.
+    const loop_no_exit_fit: model_settings.Fit = .{ .arch = "qwen4_exp", .streams_experts = false, .has_vision = false, .supports_loop = true, .supports_loop_exit = false, .loop_available = true };
+    const exit_only_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop_exit_cos\":0.98}}").ok;
+    const refused_exit = try save(&host, arena, io, spath, exit_only_plan, "/m/qwen", loop_no_exit_fit);
+    try testing.expect(refused_exit == .refused);
+
+    const ok_fit: model_settings.Fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .supports_loop_exit = true, .loop_available = true };
     const wrote = try save(&host, arena, io, spath, ok_plan, "/m/looped", ok_fit);
     try testing.expect(wrote == .saved);
     try testing.expectEqual(@as(usize, 1), host.forgot);
@@ -3343,9 +3364,10 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expectEqual(@as(?u32, 4), o.loop_depth);
         try testing.expectEqual(@as(?f64, 0.25), o.loop_cd_omega);
         try testing.expectEqual(@as(?loop_spec.CdRef, .first), o.loop_cd_ref);
+        try testing.expectEqual(@as(?f64, 0.98), o.loop_exit_cos);
     }
 
-    const clear_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":null,\"loop_depth\":null,\"loop_cd_omega\":null,\"loop_cd_ref\":null}}").ok;
+    const clear_plan = parseRequest(arena, "{\"model\":\"m\",\"set\":{\"loop\":null,\"loop_depth\":null,\"loop_cd_omega\":null,\"loop_cd_ref\":null,\"loop_exit_cos\":null}}").ok;
     const cleared = try save(&host, arena, io, spath, clear_plan, "/m/looped", ok_fit);
     try testing.expect(cleared == .saved);
     {
@@ -3354,7 +3376,7 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expect(check.lookup("/m/looped").isEmpty());
     }
 
-    // 5. Non-dyadic step="0.05" values (0.05, 0.15) round-trip identically between `loaded_with.loop_cd_omega` and `settings.loop_cd_omega.file` without f32->f64 drift.
+    // 5. Non-dyadic values round-trip identically between `loaded_with` and `settings.*.file` without f32->f64 drift.
     for ([_][]const u8{ "0.05", "0.15" }) |omega_text| {
         const json_doc = try std.fmt.allocPrint(a, "{{\"/m/step\":{{\"loop\":true,\"loop_cd_omega\":{s}}}}}", .{omega_text});
         defer a.free(json_doc);
@@ -3368,9 +3390,9 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
             .path = "/m/step",
             .state = "ready",
             .bytes = 10,
-            .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .loop_available = true },
+            .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .supports_loop_exit = true, .loop_available = true },
             .loaded = loadedWith(&cfg),
-            .loop = .{ .supported = true, .baked_available = true },
+            .loop = .{ .supported = true, .exit_supported = true, .baked_available = true },
         }};
         const step_body = try render(a, "/h/s.json", &step_file, &step_rows, &model_settings.launch_locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
         defer a.free(step_body);
@@ -3383,6 +3405,38 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         const loaded_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = loaded_w }, .{});
         defer a.free(loaded_str);
         const file_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = file_w }, .{});
+        defer a.free(file_str);
+        try testing.expectEqualStrings(file_str, loaded_str);
+    }
+
+    for ([_][]const u8{ "0.999", "0.98", "0.95", "0.985" }) |exit_text| {
+        const json_doc = try std.fmt.allocPrint(a, "{{\"/m/exit\":{{\"loop\":true,\"loop_exit_cos\":{s}}}}}", .{exit_text});
+        defer a.free(json_doc);
+        var exit_file = try model_settings.parse(a, json_doc);
+        defer exit_file.deinit();
+        const ov = exit_file.lookup("/m/exit");
+        var cfg = model_mod.ModelConfig{};
+        model_load.applyModelSettings(&cfg, ov);
+        const exit_rows = [_]ModelRow{.{
+            .id = "exit",
+            .path = "/m/exit",
+            .state = "ready",
+            .bytes = 10,
+            .fit = .{ .arch = "loop_arch", .streams_experts = false, .has_vision = false, .supports_loop = true, .supports_loop_exit = true, .loop_available = true },
+            .loaded = loadedWith(&cfg),
+            .loop = .{ .supported = true, .exit_supported = true, .baked_available = true },
+        }};
+        const exit_body = try render(a, "/h/s.json", &exit_file, &exit_rows, &model_settings.launch_locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+        defer a.free(exit_body);
+        var exit_parsed = try std.json.parseFromSlice(std.json.Value, a, exit_body, .{});
+        defer exit_parsed.deinit();
+        const sm = exit_parsed.value.object.get("models").?.array.items[0].object;
+        const loaded_e = sm.get("loaded_with").?.object.get("loop_exit_cos").?.float;
+        const file_e = sm.get("settings").?.object.get("loop_exit_cos").?.object.get("file").?.float;
+        try testing.expectEqual(file_e, loaded_e);
+        const loaded_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = loaded_e }, .{});
+        defer a.free(loaded_str);
+        const file_str = try std.json.Stringify.valueAlloc(a, std.json.Value{ .float = file_e }, .{});
         defer a.free(file_str);
         try testing.expectEqualStrings(file_str, loaded_str);
     }
