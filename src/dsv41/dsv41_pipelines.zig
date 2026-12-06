@@ -113,6 +113,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         d.addInt("loop trained passes", config.loop.trained_passes);
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
+        if (config.loop.folded_dspark_rate_n != 0) d.addInt("loop folded dspark rate n", config.loop.folded_dspark_rate_n);
         if (config.loop.delta_rms_match) d.addInt("loop delta rms match", 1);
         const early_exit_active = if (config.loop.active)
             (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)

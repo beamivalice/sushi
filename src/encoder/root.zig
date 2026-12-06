@@ -5,6 +5,7 @@ pub const cli = @import("cli.zig");
 pub const convert = @import("convert.zig");
 pub const driver = @import("driver.zig");
 pub const dsv41 = @import("dsv41.zig");
+pub const dsv41_dspark_fold = @import("dsv41_dspark_fold.zig");
 pub const dsv41_loop_fold = @import("dsv41_loop_fold.zig");
 pub const hy4 = @import("hy4.zig");
 pub const step5 = @import("step5.zig");
@@ -42,6 +43,7 @@ test {
     _ = convert;
     _ = driver;
     _ = dsv41;
+    _ = dsv41_dspark_fold;
     _ = dsv41_loop_fold;
     _ = hy4;
     if (comptime !@hasDecl(@import("mlx_host"), "has_step5") or @import("mlx_host").has_step5) _ = step5;

@@ -163,6 +163,10 @@ pub const Loop = struct {
     folded_active: bool = false,
     folded_digest: u64 = 0,
     folded_rate_n: u32 = 0,
+    folded_dspark_active: bool = false,
+    folded_dspark_has_markov: bool = false,
+    folded_dspark_digest: u64 = 0,
+    folded_dspark_rate_n: u32 = 0,
     digest: u64,
     resident_bytes: u64 = 0,
     cd_omega: f32 = 0,
@@ -2118,6 +2122,189 @@ fn loadFoldedLayers(
     return true;
 }
 
+fn disownLin(lc: *w_mod.LoadCtx, lin: Lin) void {
+    if (lin.stq) |q| {
+        lc.disown(q.p.trellis);
+        lc.disown(q.p.suh);
+        lc.disown(q.p.svh);
+    } else {
+        lc.disown(lin.w);
+        lc.disown(lin.s);
+    }
+}
+
+fn disownShared(lc: *w_mod.LoadCtx, sh: exl3.linear.Shared) void {
+    lc.disown(sh.p.trellis);
+    lc.disown(sh.p.suh);
+    lc.disown(sh.p.svh);
+}
+
+fn loadFoldedDsparkStqLin(
+    lc: *w_mod.LoadCtx,
+    w: *model_weights.Weights,
+    base: []const u8,
+    dec: exl3.format.Decode,
+    grouped: bool,
+    want_in: usize,
+    want_out: usize,
+    c: *const Config,
+    bytes_out: *u64,
+) !Lin {
+    var q = (try w_mod.loadStq(lc, w, base)) orelse return error.MissingWeight;
+    q.dec = dec;
+    try w_mod.expectRank(q.p.trellis, 4);
+    const tsh = mlx.getShape(q.p.trellis);
+    if (grouped) {
+        if (tsh[0] != @as(c_int, @intCast(c.o_groups)) or @as(usize, @intCast(tsh[1])) * 16 != want_in or q.outDim() != want_out)
+            return error.Dsv41WeightLayout;
+    } else {
+        if (tsh[0] != 1 or @as(usize, @intCast(tsh[1])) * 16 != want_in or q.outDim() != want_out)
+            return error.Dsv41WeightLayout;
+    }
+    bytes_out.* += stqBytes(q);
+    return .{ .w = none, .stq = q };
+}
+
+/// Loads verified `<loop_dir>/folded_dspark.safetensors` into `m.owned`, rebuilds each stage's fused
+/// `in_shared` and `shared_lane`, and atomically swaps into `m.dspark.?` and `m.layers[c.layers..]`
+/// while disowning and freeing every replaced stock DSpark array (0 leaks, 0 double-frees).
+fn loadFoldedDspark(
+    m: *Model,
+    io: std.Io,
+    loop_dir: []const u8,
+    dmeta: loop_mod.FoldedDsparkMeta,
+) !u64 {
+    const c = &m.cfg;
+    const ds = &(m.dspark orelse return error.Dsv41NoDspark);
+    const n_mtp: usize = c.n_mtp;
+    if (n_mtp == 0 or dmeta.n_mtp != c.n_mtp or m.layers.len < c.layers + n_mtp) return error.Dsv41WeightLayout;
+
+    var ldir = try std.Io.Dir.cwd().openDir(io, loop_dir, .{});
+    defer ldir.close(io);
+    const abs_path = try ldir.realPathFileAlloc(io, loop_mod.folded_dspark_filename, m.gpa);
+    defer m.gpa.free(abs_path);
+
+    var folded_w = try model_weights.loadWeightsSingleFile(m.gpa, abs_path);
+    defer folded_w.deinit();
+
+    const new_stages = try m.gpa.alloc(w_mod.TrunkSlice, n_mtp);
+    defer m.gpa.free(new_stages);
+
+    const owned_start = m.owned.items.len;
+    const stacks_before = m.built.stacks;
+    errdefer {
+        while (m.owned.items.len > owned_start) {
+            _ = mlx.mlx_array_free(m.owned.pop().?);
+        }
+        m.built.stacks = stacks_before;
+    }
+
+    const s = stateStream(m);
+    const host_eng = mlx.engine.enter(s);
+    defer host_eng.end();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var batch: InitBatch = .{};
+    defer batch.deinit(m.gpa);
+    var lc = m.loadCtx();
+    lc.s = s;
+    lc.init_batch = &batch;
+
+    const folded_dec = exl3.format.Decode{
+        .codebook = .spec1,
+        .window = .w15,
+        .table = exl3.codebook_tables.indexOf("spec1-w15"),
+    };
+    const geom = lora_mod.Geometry.of(c);
+    const main_in = @as(usize, c.dspark.n_targets) * geom.dim;
+    var loaded_bytes: u64 = 0;
+
+    // 1. Load folded mtp.0.main_proj
+    const new_main_proj = try loadFoldedDsparkStqLin(&lc, &folded_w, "mtp.0.main_proj", folded_dec, false, main_in, geom.dim, c, &loaded_bytes);
+
+    // 2. Load all n_mtp stages' 8 dense STQ linears + rebuild in_shared & shared_lane
+    var kb: w_mod.NameBuf = undefined;
+    for (0..n_mtp) |si| {
+        var folded: w_mod.TrunkSlice = .{
+            .wq_a = try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.wq_a"), folded_dec, false, geom.dim, geom.q_lora, c, &loaded_bytes),
+            .wq_b = try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.wq_b"), folded_dec, false, geom.q_lora, geom.q_out, c, &loaded_bytes),
+            .wkv = try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.wkv"), folded_dec, false, geom.dim, geom.kv_out, c, &loaded_bytes),
+            .wo_a = try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.wo_a"), folded_dec, true, geom.gin, geom.o_lora, c, &loaded_bytes),
+            .wo_b = try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.wo_b"), folded_dec, false, geom.o_in, geom.dim, c, &loaded_bytes),
+            .shared = .{
+                try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "ffn.shared_experts.w1"), folded_dec, false, geom.dim, geom.inter, c, &loaded_bytes),
+                try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "ffn.shared_experts.w3"), folded_dec, false, geom.dim, geom.inter, c, &loaded_bytes),
+                try loadFoldedDsparkStqLin(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "ffn.shared_experts.w2"), folded_dec, false, geom.inter, geom.dim, c, &loaded_bytes),
+            },
+        };
+        folded.in_shared = try w_mod.fuseShared(&lc, &.{ &folded.wq_a, &folded.wkv });
+        const sb: exl3.Bank = .{
+            .gate = folded.shared[0].stq.?.p,
+            .up = folded.shared[1].stq.?.p,
+            .down = folded.shared[2].stq.?.p,
+        };
+        folded.shared_lane = exl3.rate_groups.SharedLane.of(sb);
+        new_stages[si] = folded;
+    }
+
+    // 3. Load optional merged Markov head [vocab, rank] in activation dtype
+    var new_markov_embed: ?A = null;
+    var new_markov_head: ?A = null;
+    if (dmeta.has_markov) {
+        const last = n_mtp - 1;
+        const me = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", last, "markov_head.embed.weight"), m.act);
+        const mh = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", last, "markov_head.head.weight"), m.act);
+        try w_mod.expectRank(me, 2);
+        try w_mod.expectRank(mh, 2);
+        if (dim(me, 0) != c.vocab or dim(me, 1) != c.dspark.rank or dim(mh, 0) != c.vocab or dim(mh, 1) != c.dspark.rank)
+            return error.Dsv41WeightLayout;
+        loaded_bytes += @intCast(mlx.mlx_array_size(me) * mlx.mlx_array_itemsize(me));
+        loaded_bytes += @intCast(mlx.mlx_array_size(mh) * mlx.mlx_array_itemsize(mh));
+        new_markov_embed = me;
+        new_markov_head = mh;
+    }
+
+    // Flush all staged reshapes/casts before committing; everything past this line is infallible.
+    try batch.flush();
+    lc.init_batch = null;
+
+    // 4. Transactional swap + clean disown of replaced stock DSpark arrays.
+    const old_main_proj = ds.main_proj;
+    ds.main_proj = new_main_proj;
+    disownLin(&lc, old_main_proj);
+
+    if (dmeta.has_markov) {
+        const old_me = ds.markov_embed;
+        const old_mh = ds.markov_head;
+        ds.markov_embed = new_markov_embed.?;
+        ds.markov_head = new_markov_head.?;
+        lc.disown(old_me);
+        lc.disown(old_mh);
+    }
+
+    for (0..n_mtp) |si| {
+        const ly = &m.layers[c.layers + si];
+        const old_slice = w_mod.TrunkSlice.capture(ly);
+        const old_shared_gu = ly.shared_gu;
+        new_stages[si].applyTo(ly);
+        ly.shared_gu = null;
+
+        disownLin(&lc, old_slice.wq_a);
+        disownLin(&lc, old_slice.wq_b);
+        disownLin(&lc, old_slice.wkv);
+        disownLin(&lc, old_slice.wo_a);
+        disownLin(&lc, old_slice.wo_b);
+        disownLin(&lc, old_slice.shared[0]);
+        disownLin(&lc, old_slice.shared[1]);
+        disownLin(&lc, old_slice.shared[2]);
+        if (old_slice.in_shared) |sh| disownShared(&lc, sh);
+        if (old_shared_gu) |sh| disownShared(&lc, sh);
+    }
+
+    return loaded_bytes;
+}
+
 /// Attaches a validated loop export `ex` at pass depth `depth` once at load time before any state is created.
 /// Uploads pre-baked `tanh(gs)` (f32, `gs_is_tanh = true`), pre-baked `tanh(gm)` when `delta_rms_match` is set,
 /// pre-transposed `a_t` (`loop_ops.prepareLoraAT`), and pre-stacked shared-input LoRA down-projections
@@ -2170,6 +2357,10 @@ pub fn attachLoopWithFolded(
     var folded_active = false;
     var folded_digest: u64 = 0;
     var folded_rate_n: u32 = 0;
+    var folded_dspark_active = false;
+    var folded_dspark_has_markov = false;
+    var folded_dspark_digest: u64 = 0;
+    var folded_dspark_rate_n: u32 = 0;
 
     // Try verified calibrated LDLQ folded trunk before entering the Cooler upload scope (loadWeightsSingleFile
     // maps directly into sushi-owned GPU weight regions).
@@ -2200,6 +2391,40 @@ pub fn attachLoopWithFolded(
                         log.warn("[dsv41] loop: failed loading folded_trunk.safetensors ({s}); falling back to live LoRA\n", .{@errorName(err)});
                         @memset(core_folded, null);
                         @memset(coda_folded, null);
+                    }
+                },
+            }
+        }
+    }
+
+    // Try verified calibrated LDLQ folded DSpark (ONLY when --loop T > 1 and DSpark is resident).
+    // Stock T = 1 (--loop off) never calls attachLoopWithFolded and never touches folded_dspark.safetensors.
+    if (depth > 1 and m.dspark != null and c.trunk_dec != null and !tp.on()) {
+        if (loop_dir) |ldir| {
+            const pdir = pack_dir orelse "";
+            const io = std.Io.Threaded.global_single_threaded.io();
+            switch (loop_mod.verifyFoldedDspark(m.gpa, io, ldir, pdir, loop_mod.DsparkGeometry.of(c))) {
+                .absent => {},
+                .skipped_env => {
+                    log.info("[dsv41] loop: SUSHI_LOOP_LIVE/SUSHI_LOOP_DSPARK_OFF set, bypassing folded_dspark.safetensors (stock DSpark)\n", .{});
+                },
+                .mismatch => |why| {
+                    log.warn("[dsv41] loop: {s}; keeping stock DSpark\n", .{why});
+                },
+                .verified => |dmeta| {
+                    if (loadFoldedDspark(m, io, ldir, dmeta)) |loaded_bytes| {
+                        folded_dspark_active = true;
+                        folded_dspark_has_markov = dmeta.has_markov;
+                        folded_dspark_digest = dmeta.digest();
+                        folded_dspark_rate_n = dmeta.rate_n;
+                        log.info("[dsv41] loop: calibrated LDLQ folded_dspark.safetensors active (spec1-w15 rate_n={d}, {d} stage(s), markov={s}, {d:.1} MB)\n", .{
+                            dmeta.rate_n,
+                            dmeta.n_mtp,
+                            if (dmeta.has_markov) "merged" else "stock",
+                            @as(f64, @floatFromInt(loaded_bytes)) / (1024.0 * 1024.0),
+                        });
+                    } else |err| {
+                        log.warn("[dsv41] loop: failed loading folded_dspark.safetensors ({s}); keeping stock DSpark\n", .{@errorName(err)});
                     }
                 },
             }
@@ -2304,7 +2529,15 @@ pub fn attachLoopWithFolded(
         .folded_active = folded_active,
         .folded_digest = folded_digest,
         .folded_rate_n = folded_rate_n,
-        .digest = ex.digestWithFolded(depth, if (folded_active) folded_digest else null),
+        .folded_dspark_active = folded_dspark_active,
+        .folded_dspark_has_markov = folded_dspark_has_markov,
+        .folded_dspark_digest = folded_dspark_digest,
+        .folded_dspark_rate_n = folded_dspark_rate_n,
+        .digest = ex.digestWithFoldedAll(
+            depth,
+            if (folded_active) folded_digest else null,
+            if (folded_dspark_active) folded_dspark_digest else null,
+        ),
         .resident_bytes = resident_bytes,
         .early_exit_cos = early_exit_cos,
         .ring_window = loop_mod.ringWindow(),

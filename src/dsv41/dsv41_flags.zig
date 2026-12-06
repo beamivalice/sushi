@@ -117,11 +117,12 @@ pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, 
 }
 
 /// Probes planned DeepSeek-V4.1 loop export geometry and header-only resident bytes (including verified
-/// `folded_trunk.safetensors` `rate_n` for pre-load pipeline manifest `scopeKey`) BEFORE streaming budget
-/// solving, Stage-1 eviction, preflight, pipeline preload, and `memory-bill`.
+/// `folded_trunk.safetensors` and `folded_dspark.safetensors` `rate_n` for pre-load pipeline manifest `scopeKey`)
+/// BEFORE streaming budget solving, Stage-1 eviction, preflight, pipeline preload, and `memory-bill`.
 pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, enabled: bool) void {
     if (config.loop.active) return;
     config.loop.folded_rate_n = 0;
+    config.loop.folded_dspark_rate_n = 0;
     config.loop.delta_rms_match = false;
     if (config.dsv41) |*c| c.setLoopStats(0, 0);
     if (!enabled or !config.loop.spec.isRequested()) return;
@@ -134,6 +135,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const planned = eff_depth >= 2 or mt.control;
     const extra_layers: u32 = @intCast(dsv41_loop.extraLayers(mt, eff_depth));
     var folded_rate_n: u32 = 0;
+    var folded_dspark_rate_n: u32 = 0;
     const resident = if (planned) blk: {
         if (config.dsv41) |*c| {
             const est = dsv41_loop.estimateResidentBytesForLoad(
@@ -146,6 +148,11 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
                 c.trunk_dec != null,
             ) catch break :blk 0;
             folded_rate_n = est.folded_rate_n;
+            if (eff_depth > 1 and config.drafterOn() and c.trunk_dec != null and c.dspark.block > 0 and c.n_mtp > 0 and (config.tp.size orelse 1) <= 1) {
+                if (dsv41_loop.probeFoldedDspark(gpa, io, dir, model_dir, dsv41_loop.DsparkGeometry.of(c))) |dp| {
+                    folded_dspark_rate_n = dp.rate_n;
+                }
+            }
             break :blk est.resident_bytes;
         }
         break :blk dsv41_loop.estimateResidentBytesFromDir(gpa, io, dir, mt) catch 0;
@@ -158,6 +165,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.core_end = mt.core_end;
     config.loop.resident_bytes = resident;
     config.loop.folded_rate_n = folded_rate_n;
+    config.loop.folded_dspark_rate_n = folded_dspark_rate_n;
     config.loop.delta_rms_match = mt.delta_rms_match;
     if (config.dsv41) |*c| c.setLoopStats(extra_layers, resident);
 }
