@@ -123,9 +123,9 @@ fn gpuWindowCapacityCase(s: mlx.mlx_stream, experts: c_int) !void {
     }
 }
 
-pub const SORTED_INVERSE_SOURCE: [:0]const u8 = blk: {
+fn sortedInverseWrap(comptime base: [:0]const u8) [:0]const u8 {
     const with_inv = src_f16.metalReplaceFound(
-        src_f16.REDUCE_SOURCE,
+        base,
         "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;",
         "const size_t xb = (size_t)inverse[slot] * (size_t)(ODIM) + base;",
     );
@@ -134,7 +134,7 @@ pub const SORTED_INVERSE_SOURCE: [:0]const u8 = blk: {
         "const size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
         "if (eid < uint(svh_shape[0])) {\nconst size_t sb = (size_t)eid * (size_t)(ODIM) + base;",
     );
-    break :blk src_f16.metalReplaceFound(
+    return src_f16.metalReplaceFound(
         guard_open,
         "threadgroup_barrier(mem_flags::mem_threadgroup);",
         \\} else {
@@ -146,11 +146,27 @@ pub const SORTED_INVERSE_SOURCE: [:0]const u8 = blk: {
         \\threadgroup_barrier(mem_flags::mem_threadgroup);
         ,
     );
-};
+}
+
+pub const SORTED_INVERSE_SOURCE: [:0]const u8 = sortedInverseWrap(src_f16.REDUCE_SOURCE);
+
+pub const SORTED_INVERSE_SHARED_SOURCE: [:0]const u8 = sortedInverseWrap(src_f16.REDUCE_SHARED_SOURCE);
+
+pub const SORTED_INVERSE_SHARED_EXPAND_SOURCE: [:0]const u8 = sortedInverseWrap(src_f16.REDUCE_SHARED_EXPAND_SOURCE);
+
+const SortedInverseExpandKey = struct { out_dim: c_int, rows: c_int, topk: c_int, dtype: mlx.mlx_dtype, expand_dt: mlx.mlx_dtype };
 
 var sorted_inverse_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
+var sorted_inverse_shared_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+var sorted_inverse_shared_expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
 var sorted_inverse_cfgs: kernel_src.CfgCache(kernels.DecodeReduceKey, 8) = .{};
+
+var sorted_inverse_shared_cfgs: kernel_src.CfgCache(kernels.DecodeReduceKey, 32) = .{};
+
+var sorted_inverse_shared_expand_cfgs: kernel_src.CfgCache(SortedInverseExpandKey, 32) = .{};
 
 var sorted_inverse_engaged: bool = false;
 
@@ -182,6 +198,66 @@ pub fn finishSortedInverse(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx
     return y;
 }
 
+/// `finishSortedInverse` folding a precomputed `shared` `[rows, dim]` output (`y = T(float(T(routed)) + float(shared))`).
+pub fn finishSortedInverseShared(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, dim: c_int, rows: c_int, topk: c_int, dtype: mlx.mlx_dtype, shared: mlx.mlx_array) !mlx.mlx_array {
+    if (topk < 1 or topk > kernels.REDUCE_MAX_TOPK) return error.Exl3TopkUnsupported;
+    const key = kernels.DecodeReduceKey{ .out_dim = dim, .rows = rows, .topk = topk, .dtype = dtype };
+    const cfg = sorted_inverse_shared_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ rows, dim }, 2, dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * topk * @divExact(dim, 128), rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * topk, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        sorted_inverse_shared_cfgs.put(key, c);
+        break :blk c;
+    };
+    const kernel = try kernels.getNamedKernel(&sorted_inverse_shared_kernel, "sushi_exl3_sorted_inverse_reduce_shared", &.{ "inner", "inverse", "svh", "slots", "sc", "shared" }, &.{"y"}, SORTED_INVERSE_SHARED_SOURCE, "");
+    const outputs = try kernels.applyOuts(s, kernel, &.{ inner, inverse, svh, slots, scores, shared }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
+    if (!sorted_inverse_engaged) {
+        sorted_inverse_engaged = true;
+        if (!@import("builtin").is_test) log.info("[exl3-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+    }
+    return y;
+}
+
+/// `finishSortedInverseShared` fused with 4-copy hyper-connection stream expand (`[rows, 4 * dim]`, dtype `dtype(x1)`).
+pub fn finishSortedInverseSharedExpand(s: mlx.mlx_stream, inner: mlx.mlx_array, inverse: mlx.mlx_array, svh: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, dim: c_int, rows: c_int, topk: c_int, dtype: mlx.mlx_dtype, shared: mlx.mlx_array, x1: mlx.mlx_array, post: mlx.mlx_array, comb: mlx.mlx_array) !mlx.mlx_array {
+    if (topk < 1 or topk > kernels.REDUCE_MAX_TOPK) return error.Exl3TopkUnsupported;
+    const xdt = mlx.mlx_array_dtype(x1);
+    const key = SortedInverseExpandKey{ .out_dim = dim, .rows = rows, .topk = topk, .dtype = dtype, .expand_dt = xdt };
+    const cfg = sorted_inverse_shared_expand_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ rows, 4 * dim }, 2, xdt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * topk * @divExact(dim, 128), rows, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * topk, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dtype));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", xdt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
+        sorted_inverse_shared_expand_cfgs.put(key, c);
+        break :blk c;
+    };
+    const kernel = try kernels.getNamedKernel(&sorted_inverse_shared_expand_kernel, "sushi_exl3_sorted_inverse_reduce_shared_expand", &.{ "inner", "inverse", "svh", "slots", "sc", "shared", "x1", "post", "comb" }, &.{"y"}, SORTED_INVERSE_SHARED_EXPAND_SOURCE, "");
+    const outputs = try kernels.applyOuts(s, kernel, &.{ inner, inverse, svh, slots, scores, shared, x1, post, comb }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0));
+    if (!sorted_inverse_engaged) {
+        sorted_inverse_engaged = true;
+        if (!@import("builtin").is_test) log.info("[exl3-prefill] sorted finish/reduce engaged dtype={s}\n", .{@tagName(dtype)});
+    }
+    return y;
+}
+
 /// The GPU window metadata and the inverse-indexed finish, at the two served geometries (MiMo, Flash-Next).
 pub fn gpuWindowPrefillOn(hidden: c_int, inter: c_int, experts: c_int, topk: c_int) bool {
     return policy.gpuWindowPrefillOn(.{ .hidden = hidden, .inter = inter, .experts = experts, .topk = topk });
@@ -198,6 +274,19 @@ test "exl3 prefill GPU metadata keys on the served geometries, never on the rate
     try std.testing.expect(gpuWindowPrefillOn(2560, 640, 512, 10));
     try std.testing.expect(!gpuWindowPrefillOn(2560, 640, 513, 10));
     try std.testing.expect(!gpuWindowPrefillOn(2048, 512, 256, 8));
+}
+
+test "exl3 sorted inverse shared and shared-expand Metal sources preserve inverse lookup, sentinel guard, and HC expand" {
+    const t = std.testing;
+    for ([_][:0]const u8{ SORTED_INVERSE_SOURCE, SORTED_INVERSE_SHARED_SOURCE, SORTED_INVERSE_SHARED_EXPAND_SOURCE }) |src| {
+        try t.expect(std.mem.indexOf(u8, src, "const size_t xb = (size_t)inverse[slot] * (size_t)(ODIM) + base;") != null);
+        try t.expect(std.mem.indexOf(u8, src, "if (eid < uint(svh_shape[0])) {") != null);
+        try t.expect(std.mem.indexOf(u8, src, "vals[sg * 128u + lane + 96u] = 0.0f;") != null);
+    }
+    try t.expect(std.mem.indexOf(u8, SORTED_INVERSE_SHARED_SOURCE, "float(shared[yb + c])") != null);
+    try t.expect(std.mem.indexOf(u8, SORTED_INVERSE_SHARED_EXPAND_SOURCE, "const float shv = float(shared[yb + c]);") != null);
+    try t.expect(std.mem.indexOf(u8, SORTED_INVERSE_SHARED_EXPAND_SOURCE, "0xFFFFE000u") != null);
+    try t.expect(std.mem.indexOf(u8, SORTED_INVERSE_SHARED_EXPAND_SOURCE, "y[xo + k * uint(ODIM) + c] = XT(pv[k] * yv") != null);
 }
 
 test "exl3 Flash-Next prefill reads the sorted down plane through the inverse, to the byte" {

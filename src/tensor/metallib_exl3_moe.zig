@@ -285,6 +285,23 @@ const static_simd_specs_base = [_]KernelSpec{
         .fc_filter = common.capTopk,
     },
     .{
+        .name = "sushi_exl3_sorted_inverse_reduce_shared",
+        .source_fn = common.srcClean(sorted_windows.SORTED_INVERSE_SHARED_SOURCE),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("inverse", common.fix(.uint32)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.par("SC")), common.inSlot("shared", common.par("SH")) },
+        .outputs = &.{common.outSlot("y", common.par("T"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &common.floats }, .{ .name = "SH", .kind = .io_dtype, .dtypes = &common.floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &common.floats }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .filter = common.sameOrBfFilter,
+        .fc_filter = common.capTopk,
+    },
+    .{
+        .name = "sushi_exl3_sorted_inverse_reduce_shared_expand",
+        .source_fn = common.srcClean(sorted_windows.SORTED_INVERSE_SHARED_EXPAND_SOURCE),
+        .inputs = &.{ common.inSlot("inner", common.fix(.float16)), common.inSlot("inverse", common.fix(.uint32)), common.inSlot("svh", common.fix(.float16)), common.idxSlot("slots"), common.inSlot("sc", common.fix(.float32)), common.inSlot("shared", common.par("SH")), common.inSlot("x1", common.par("XT")), common.inSlot("post", common.fix(.float32)), common.inSlot("comb", common.fix(.float32)) },
+        .outputs = &.{common.outSlot("y", common.par("XT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "XT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, .{ .name = "SH", .kind = .io_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .fc_filter = common.capTopk,
+    },
+    .{
         .name = "sushi_exl3_down_reduce_shared_trellis",
         .header = project_rows.ROWS_HELPERS,
         .source_fn = common.srcClean(shared_trellis.REDUCE_SOURCE),

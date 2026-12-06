@@ -817,10 +817,10 @@ pub var fused_shared_first: ?bool = null;
 /// Test and bench arm: disables NAX matmul2d for the multi-row shared expert.
 pub var shared_nax_off: bool = false;
 
-/// Test and bench arm: disables `9..16`-row sorted BF16 NAX routing (forces SIMD decode).
+/// Test and bench arm: disables `9..32`-row sorted NAX routing (forces SIMD decode).
 pub var routed_nax_off: bool = false;
 
-/// Calls redirected from `moeDecodeClamped*` onto the sorted BF16 NAX prefill path (`9..16` rows); a test seam.
+/// Calls redirected from `moeDecodeClamped*` onto the sorted NAX prefill path (`9..32` rows); a test seam.
 pub var routed_nax_calls: u64 = 0;
 
 /// One set for each side of the host: an array belongs to the side that made it.
@@ -2048,11 +2048,11 @@ pub fn moeDecode(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: 
 
 /// Per-call options for `moeDecodeClampedWith`.
 pub const DecodeOpts = struct {
-    /// Disables `9..16`-row sorted BF16 NAX routing so exact joined calls keep SIMD decode sum order.
+    /// Disables `9..32`-row sorted NAX routing so exact joined calls keep SIMD decode sum order.
     routed_nax_off: bool = false,
-    /// Optional output dtype used only when the sorted BF16 NAX path fires (`null` = `out_dtype`).
+    /// Optional output dtype used only when the sorted NAX path fires (`null` = `out_dtype`).
     nax_out_dtype: ?mlx.mlx_dtype = null,
-    /// Optional 4-copy hyper-connection stream expand folded into `downFinishReduceSharedExpand` (requires `shared != null` and `gate == null`).
+    /// Optional 4-copy hyper-connection stream expand folded into `finishSortedInverseSharedExpand` or `downFinishReduceSharedExpand` (requires `shared != null` and `gate == null`).
     expand: ?StreamExpand = null,
 };
 
@@ -2075,13 +2075,49 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const need_slots = policy.standalonePrepared(geo, rows, ov) or rows >= policy.ROUTED_NAX_MIN_ROWS;
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
-    if (dp.routed_nax_prefill and shared == null and gate == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32) {
-        const xdt = mlx.mlx_array_dtype(x);
-        if (xdt == .bfloat16 or xdt == .float16) {
-            const y = try moePrefillFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, opts.nax_out_dtype orelse out_dtype, true);
-            routed_nax_calls += 1;
-            return y;
+    const xdt = mlx.mlx_array_dtype(x);
+    const finish_dt = opts.nax_out_dtype orelse out_dtype;
+    const shared_dtypes_ok = if (shared) |sh| blk: {
+        const sh_dt = mlx.mlx_array_dtype(sh);
+        if (opts.expand) |e| {
+            const e_dt = mlx.mlx_array_dtype(e.x);
+            break :blk (finish_dt == .bfloat16 or finish_dt == .float32) and
+                (e_dt == .bfloat16 or e_dt == .float32) and
+                (sh_dt == .bfloat16 or sh_dt == .float32) and
+                mlx.mlx_array_dtype(scores) == .float32;
         }
+        break :blk sh_dt == finish_dt or sh_dt == .bfloat16;
+    } else true;
+    const arm = policy.raggedDecodeArm(
+        dp,
+        rows,
+        nslots,
+        topk,
+        limit,
+        shared != null,
+        gate != null,
+        opts.expand != null,
+        mlx.mlx_array_dtype(slots) == .uint32,
+        xdt == .bfloat16 or xdt == .float16,
+        shared_dtypes_ok,
+    );
+    if (arm != .simd_decode) {
+        const force_bf16 = rows <= @as(c_int, @intCast(policy.DECODE_ROWS_MAX));
+        const y = try moePrefillFromWith(
+            s,
+            x,
+            .{ .filled = .{ .rb = rb, .early = null } },
+            slots,
+            scores,
+            topk,
+            limit,
+            finish_dt,
+            force_bf16,
+            shared,
+            opts.expand,
+        );
+        routed_nax_calls += 1;
+        return y;
     }
     var pc: [max_groups]rg_kernels.RateClass = undefined;
     var dc: [max_groups]rg_kernels.RateClass = undefined;
@@ -2621,11 +2657,12 @@ pub fn moePrefillStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_arra
 
 /// `out_dtype` null: the routed sum in x's dtype.
 fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, out_dtype: ?mlx.mlx_dtype) !mlx.mlx_array {
-    return moePrefillFromWith(s, x, src, slots, scores, topk, limit, out_dtype, false);
+    return moePrefillFromWith(s, x, src, slots, scores, topk, limit, out_dtype, false, null, null);
 }
 
-fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, out_dtype: ?mlx.mlx_dtype, force_bf16: bool) !mlx.mlx_array {
+fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, out_dtype: ?mlx.mlx_dtype, force_bf16: bool, shared: ?mlx.mlx_array, expand: ?StreamExpand) !mlx.mlx_array {
     if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
+    if (expand != null and shared == null) return error.BadExl3Shape;
     const rb = try src.bank();
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
@@ -2669,7 +2706,14 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     mid.?.deinit();
     mid = null;
     defer _ = mlx.mlx_array_free(d);
-    return sorted_windows.finishSortedInverse(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype orelse mlx.mlx_array_dtype(x));
+    const finish_dt = out_dtype orelse mlx.mlx_array_dtype(x);
+    if (expand) |e| {
+        return sorted_windows.finishSortedInverseSharedExpand(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, finish_dt, shared.?, e.x, e.post, e.comb);
+    }
+    if (shared) |sh| {
+        return sorted_windows.finishSortedInverseShared(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, finish_dt, sh);
+    }
+    return sorted_windows.finishSortedInverse(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, finish_dt);
 }
 
 const PrefillStage = enum { prep, mid, prep_i8, mid_i8, prep_shared_i8, mid_shared_i8 };

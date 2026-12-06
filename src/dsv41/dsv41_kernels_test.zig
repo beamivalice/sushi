@@ -3532,3 +3532,46 @@ test "dsv41 moe: joinedDecodeMoeRow gates 17..32 joined .rows cleanly without to
     try testing.expect(moe_mod.joinedDecodeMoeRow(32, 16, rows_mode));
     try testing.expect(!moe_mod.joinedDecodeMoeRow(32, 17, rows_mode));
 }
+
+test "dsv41 moe: joinedDecodeMoeDispatch selects sorted NAX + shared-expand on M5 and group=4 SIMD fallback off-NAX for rows=17,24,32" {
+    const exl3 = @import("sushi_exl3");
+    const rows_mode: exl3.project_rows.Mode = .{ .exact = true, .wide = true, .i8_row32 = true };
+    const prefill_mode: exl3.project_rows.Mode = .{};
+    const ok_os: exl3.device.Os = .{ .major = 26, .minor = 4 };
+    const m5_ultra = exl3.device.Profile.from("applegpu_g17d", ok_os, false);
+    const m4_max = exl3.device.Profile.from("applegpu_g16s", ok_os, false);
+    const m1_max = exl3.device.Profile.from("applegpu_g13c", ok_os, false);
+
+    // 1..16 rows and solo prefill never enter joinedDecodeMoeDispatch (zero 1..16 regression).
+    try testing.expectEqual(@as(?@TypeOf(moe_mod.joinedDecodeMoeDispatch(17, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?), null), moe_mod.joinedDecodeMoeDispatch(1, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}));
+    try testing.expectEqual(@as(?@TypeOf(moe_mod.joinedDecodeMoeDispatch(17, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?), null), moe_mod.joinedDecodeMoeDispatch(16, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}));
+    try testing.expectEqual(@as(?@TypeOf(moe_mod.joinedDecodeMoeDispatch(17, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?), null), moe_mod.joinedDecodeMoeDispatch(32, 6, 384, 5120, 2304, true, true, prefill_mode, m5_ultra, .{}));
+
+    for ([_]usize{ 17, 24, 32 }) |rows| {
+        // M5 Ultra NAX with opts.expand != null -> sorted_nax_shared_expand.
+        const nax_exp = moe_mod.joinedDecodeMoeDispatch(rows, 6, 384, 5120, 2304, true, true, rows_mode, m5_ultra, .{}).?;
+        try testing.expect(nax_exp.dp.routed_nax_prefill);
+        try testing.expectEqual(exl3.policy.RaggedDecodeArm.sorted_nax_shared_expand, nax_exp.arm);
+
+        // M5 Ultra NAX with opts.expand == null (e.g. TP2 / non-folded) -> sorted_nax_shared.
+        const nax_sh = moe_mod.joinedDecodeMoeDispatch(rows, 6, 384, 5120, 1152, true, false, rows_mode, m5_ultra, .{}).?;
+        try testing.expect(nax_sh.dp.routed_nax_prefill);
+        try testing.expectEqual(exl3.policy.RaggedDecodeArm.sorted_nax_shared, nax_sh.arm);
+
+        // M4 Max / M1 Max SIMD fallback -> group=4 (OTPT=1) prepared SIMD decode.
+        for ([_]exl3.device.Profile{ m4_max, m1_max }) |prof| {
+            const simd_exp = moe_mod.joinedDecodeMoeDispatch(rows, 6, 384, 5120, 2304, true, true, rows_mode, prof, .{}).?;
+            try testing.expect(!simd_exp.dp.routed_nax_prefill);
+            try testing.expectEqual(exl3.policy.RaggedDecodeArm.simd_decode, simd_exp.arm);
+            try testing.expectEqual(@as(c_int, 4), simd_exp.dp.group);
+            try testing.expectEqual(@as(c_int, 1), simd_exp.dp.pair_layout.tiles);
+            try testing.expectEqual(@as(c_int, 1), simd_exp.dp.down_layout.tiles);
+        }
+
+        // TP4 (inter=576, non-128-multiple) stays off sorted NAX and prepared grouping.
+        const tp4 = moe_mod.joinedDecodeMoeDispatch(rows, 6, 384, 5120, 576, true, false, rows_mode, m5_ultra, .{}).?;
+        try testing.expect(!tp4.dp.routed_nax_prefill and !tp4.dp.prepared);
+        try testing.expectEqual(@as(c_int, 0), tp4.dp.group);
+        try testing.expectEqual(exl3.policy.RaggedDecodeArm.simd_decode, tp4.arm);
+    }
+}
