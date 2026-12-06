@@ -231,7 +231,7 @@ const testing = std.testing;
 const kernel = @import("kernel.zig");
 
 fn launchAddOnce(k: c_int) !void {
-    try @import("../mlx.zig").requireGpu();
+    try metal.requireGpu();
     const def = try kernel.Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     const x = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
     defer core.release(x);
@@ -283,7 +283,7 @@ test "pipeline cache: a precompiled custom kernel made from its recipe is what a
 }
 
 test "pipeline cache: a stock kernel made from its recipe is the pipeline kernel() answers" {
-    try @import("../mlx.zig").requireGpu();
+    try metal.requireGpu();
     const name = "rms_loopedfloat16";
     stock.forget(name);
     const recipe: Recipe = .{ .kind = .stock, .function = name, .key = name };
@@ -300,7 +300,7 @@ test "pipeline cache: a stock kernel made from its recipe is the pipeline kernel
 }
 
 test "pipeline cache: a source recipe and a missing stock recipe are refused, and the valid ones are still made" {
-    try @import("../mlx.zig").requireGpu();
+    try metal.requireGpu();
     const good: Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
     const source: Recipe = .{ .kind = .source, .function = "source_refused", .text = "[[kernel]] void source_refused() {}" };
     const missing: Recipe = .{ .kind = .stock, .function = "no_such_stock_function", .key = "no_such_stock_function" };
@@ -311,7 +311,7 @@ test "pipeline cache: a source recipe and a missing stock recipe are refused, an
 }
 
 test "pipeline cache: writeArchive persists stock and specialized pipelines and startWithArchive loads them" {
-    try @import("../mlx.zig").requireGpu();
+    try metal.requireGpu();
     try launchAddOnce(88);
     var custom_recipe: ?Recipe = null;
     for (registry.recipes()) |r| {

@@ -112,7 +112,6 @@ const Recent = struct {
     }
 };
 
-
 var next_def: u64 = 1;
 
 /// A kernel as its maker gave it.
@@ -238,14 +237,14 @@ fn pipelineOf(def: *Def, inputs: []const *Tensor, cfg: *Config) !metal.Pipeline 
 
 fn sigMatches(sig: *const [2 * max_inputs]u8, inputs: []const *Tensor) bool {
     for (inputs, 0..) |in, i| {
-        if (sig[2 * i] != @as(u8, @intCast(@intFromEnum(in.dtype))) or sig[2 * i + 1] != passing(in)) return false;
+        if (sig[2 * i] != @as(u8, @intCast(@backingInt(in.dtype))) or sig[2 * i + 1] != passing(in)) return false;
     }
     return true;
 }
 
 fn fillSig(sig: *[2 * max_inputs]u8, inputs: []const *Tensor) void {
     for (inputs, 0..) |in, i| {
-        sig[2 * i] = @intCast(@intFromEnum(in.dtype));
+        sig[2 * i] = @intCast(@backingInt(in.dtype));
         sig[2 * i + 1] = passing(in);
     }
 }
@@ -272,16 +271,16 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
         switch (arg.value) {
             .int => |v| try key_buf.print(gpa, "i{d}", .{v}),
             .boolean => |v| try key_buf.print(gpa, "b{d}", .{@intFromBool(v)}),
-            .dtype => |d| try key_buf.print(gpa, "t{d}", .{@intFromEnum(d)}),
+            .dtype => |d| try key_buf.print(gpa, "t{d}", .{@backingInt(d)}),
         }
         try key_buf.append(gpa, 0);
     }
     try key_buf.append(gpa, 1);
     for (inputs) |in| {
-        try key_buf.append(gpa, @intCast(@intFromEnum(in.dtype)));
+        try key_buf.append(gpa, @intCast(@backingInt(in.dtype)));
         try key_buf.append(gpa, passing(in));
     }
-    for (cfg.out_dtypes[0..cfg.n_out]) |d| try key_buf.append(gpa, @intCast(@intFromEnum(d)));
+    for (cfg.out_dtypes[0..cfg.n_out]) |d| try key_buf.append(gpa, @intCast(@backingInt(d)));
     if (stock.noting == null) {
         if (def.instances.get(key_buf.items)) |p| return p;
     }
@@ -297,13 +296,13 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
     for (inputs, 0..) |in, i| {
         rt_in[i] = .{
             .name = def.inputs[i],
-            .dtype = catalog.Dtype.fromInt(@intFromEnum(in.dtype)) orelse return core.refusing("a custom kernel input dtype not supported on Cooler", error.TensorDtype),
+            .dtype = catalog.Dtype.fromInt(@backingInt(in.dtype)) orelse return core.refusing("a custom kernel input dtype not supported on Cooler", error.TensorDtype),
             .scalar = in.ndim == 0,
         };
     }
     var rt_out: [max_outputs]catalog.Dtype = undefined;
     for (cfg.out_dtypes[0..cfg.n_out], 0..) |d, i| {
-        rt_out[i] = catalog.Dtype.fromInt(@intFromEnum(d)) orelse return core.refusing("a custom kernel output dtype not supported on Cooler", error.TensorDtype);
+        rt_out[i] = catalog.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel output dtype not supported on Cooler", error.TensorDtype);
     }
     var rt_targs: [max_template_args]catalog.RuntimeTarg = undefined;
     for (cfg.targs[0..cfg.n_targs], 0..) |*arg, i| {
@@ -312,7 +311,7 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
             .value = switch (arg.value) {
                 .int => |v| .{ .int = v },
                 .boolean => |v| .{ .boolean = v },
-                .dtype => |d| .{ .dtype = catalog.Dtype.fromInt(@intFromEnum(d)) orelse return core.refusing("a custom kernel template dtype not supported on Cooler", error.TensorDtype) },
+                .dtype => |d| .{ .dtype = catalog.Dtype.fromInt(@backingInt(d)) orelse return core.refusing("a custom kernel template dtype not supported on Cooler", error.TensorDtype) },
             },
         };
     }
@@ -568,7 +567,6 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
 // ── Tests ──
 
 const testing = std.testing;
-const mlx = @import("../mlx.zig");
 
 fn floats(vals: []const f32) !*Tensor {
     return core.fromHost(std.mem.sliceAsBytes(vals), .float32, &.{@intCast(vals.len)});
@@ -593,7 +591,7 @@ fn run(def: *Def, x: *Tensor, cfg: *Config) ![4]f32 {
 }
 
 test "kernel: a repeated launch builds no instance key, whether its config is kept or made anew" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const def = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     const x = try floats(&.{ 1, 2, 3, 4 });
     defer core.release(x);
@@ -621,7 +619,7 @@ test "kernel: a repeated launch builds no instance key, whether its config is ke
 }
 
 test "kernel: a changed input dtype launches the pipeline of that dtype" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const router = @import("../moe_router.zig");
     const def = try Def.create("sushi_moe_router_softmax", &.{"logits"}, &.{ "inds", "scores" }, router.ROUTER_SOURCES[0], "", true, false);
     const vals = [_]f32{ 0.1, 3.0, -1.0, 2.0, 0.5, -0.5, 4.0, 0.2 };
@@ -659,7 +657,7 @@ test "kernel: a changed input dtype launches the pipeline of that dtype" {
 }
 
 test "kernel: a dry pass that makes its pipelines leaves a real launch of the same instantiation its real pipeline, through a kept config and a new one" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const router = @import("../moe_router.zig");
     const def = try Def.create("sushi_moe_router_softmax", &.{"logits"}, &.{ "inds", "scores" }, router.ROUTER_SOURCES[0], "", true, false);
     const vals = [_]f32{ 0.1, 3.0, -1.0, 2.0, 0.5, -0.5, 4.0, 0.2, 1.5 };
@@ -715,7 +713,7 @@ test "kernel: a dry pass that makes its pipelines leaves a real launch of the sa
 }
 
 test "kernel: two kernels launched in turn through one config each take their own pipeline" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const sparse = @import("../sparse_select.zig");
     const full = try Def.create("sushi_topk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_SOURCE, sparse.TOPK_HEADER, true, false);
     const chunk = try Def.create("sushi_topk_chunk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_CHUNK_SOURCE, sparse.TOPK_HEADER, true, false);
@@ -743,7 +741,7 @@ test "kernel: two kernels launched in turn through one config each take their ow
 }
 
 test "kernel: a template value added to a launched config changes the pipeline the next launch takes" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);";
     const def = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, source, "", true, false);
     const x = try floats(&.{ 1, 2, 3, 4 });
@@ -767,7 +765,7 @@ test "kernel: a template value added to a launched config changes the pipeline t
 }
 
 test "kernel: more instantiations than a kernel remembers each launch their own pipeline" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const def = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     const x = try floats(&.{ 1, 2, 3, 4 });
     defer core.release(x);
@@ -781,7 +779,7 @@ test "kernel: more instantiations than a kernel remembers each launch their own 
 }
 
 test "kernel: a launch with more template arguments than a kernel remembers builds its key each time and launches right" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const wide = recent_targs + 1;
     const sum = comptime blk: {
         var text: []const u8 = "float(0";
@@ -803,7 +801,7 @@ test "kernel: a launch with more template arguments than a kernel remembers buil
 }
 
 test "kernel: launches into one tensor over disjoint ranges run with no barrier between, and a reader after sees them all" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const n: c_int = 1024;
     const part = try Def.create("sushi_test_range_copy", &.{ "x", "r" }, &.{"out"}, "uint i = thread_position_in_grid.x; if (i >= uint(r[0]) && i < uint(r[1])) out[i] = x[i];", "", true, false);
     const bump = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
@@ -839,7 +837,7 @@ test "kernel: launches into one tensor over disjoint ranges run with no barrier 
 }
 
 test "kernel: a launch's output is the tensor `core.into` names, recorded state-owned; a launch that reads it, an elementwise op and a recording begun with one armed are refused by name" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const plan = @import("plan/plan_api.zig");
     const def = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     const x = try floats(&.{ 1, 2, 3, 4 });
@@ -883,7 +881,7 @@ test "kernel: a launch's output is the tensor `core.into` names, recorded state-
 }
 
 test "kernel: a counted launch's last threadgroup reads what every threadgroup wrote and leaves the counters zero, and counted launches on the same inputs run in order" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const groups = 256;
     const src =
         \\const uint g = threadgroup_position_in_grid.x;
@@ -927,7 +925,7 @@ test "kernel: a counted launch's last threadgroup reads what every threadgroup w
 }
 
 test "kernel: an unregistered custom kernel is refused with MetalCompile and compiles no source" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     const def = try Def.create("sushi_unregistered_kernel_probe", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x];", "", true, false);
     const x = try floats(&.{ 1, 2, 3, 4 });
     defer core.release(x);
@@ -954,7 +952,7 @@ test "kernel: Def.create ignores commented shape tokens and Def.destroy frees cl
 }
 
 test "kernel: launch and launchInPlace refuse binding counts past Metal buffer slot capacity" {
-    try mlx.requireGpu();
+    try metal.requireGpu();
     // 8 1-D inputs each referencing _shape, _strides, _ndim (4 slots each = 32) + 1 output = 33 slots > 31.
     const names = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7" };
     const src =
@@ -983,4 +981,129 @@ test "kernel: launch and launchInPlace refuse binding counts past Metal buffer s
     defer core.release(dst);
     var dsts = [_]*Tensor{dst};
     try testing.expectError(error.TensorUnsupported, launchInPlace(def, &ins, &cfg, &dsts));
+}
+
+test "leaf primitives: build_cfg, fault, and error_latch" {
+    const build_cfg = @import("build_cfg.zig");
+    const fault_mod = @import("fault.zig");
+    const latch = @import("error_latch.zig");
+
+    // 1. build_cfg
+    try testing.expect(build_cfg.enable_mlx);
+
+    // 2. fault
+    {
+        const a = testing.allocator;
+        const pts = try fault_mod.sweepPointsOf(a, &.{ 7, 9, 7, 7, 4, 9, 5 }, true);
+        defer a.free(pts);
+        try testing.expectEqualSlices(u64, &.{ 1, 2, 4, 5, 6, 7 }, pts);
+        const firsts = try fault_mod.sweepPointsOf(a, &.{ 7, 9, 7, 7, 4, 9, 5 }, false);
+        defer a.free(firsts);
+        try testing.expectEqualSlices(u64, &.{ 1, 2, 5, 7 }, firsts);
+
+        const Run = struct {
+            var calls: u64 = 0;
+            var failed_at: u64 = 0;
+            fn at(r: *fault_mod.FaultSites) void {
+                calls += 1;
+                if (r.take() == .fail) failed_at = calls;
+            }
+            noinline fn one(r: *fault_mod.FaultSites) void {
+                at(r);
+                std.mem.doNotOptimizeAway(r.frames);
+            }
+            noinline fn two(r: *fault_mod.FaultSites) void {
+                at(r);
+                std.mem.doNotOptimizeAway(r.frames *% 3);
+            }
+            noinline fn step(r: *fault_mod.FaultSites, i: usize) void {
+                one(r);
+                if (i == 1) two(r);
+                std.mem.doNotOptimizeAway(i);
+            }
+            fn go(r: *fault_mod.FaultSites) anyerror!void {
+                calls = 0;
+                var n: usize = 3;
+                std.mem.doNotOptimizeAway(&n);
+                var i: usize = 0;
+                while (i < n) : (i += 1) step(r, i);
+            }
+        };
+        var rec: fault_mod.FaultSites = .{};
+        const sp = try fault_mod.sweepPoints(a, &rec, &rec, Run.go);
+        defer a.free(sp);
+        try testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, sp);
+        const site_pts = try fault_mod.sweepSites(a, &rec, &rec, Run.go);
+        defer a.free(site_pts);
+        try testing.expectEqual(@as(usize, 3), site_pts.len);
+        for (site_pts) |p| try testing.expect(p.strict);
+        Run.failed_at = 0;
+        rec.armAt(site_pts[0]);
+        try Run.go(&rec);
+        try testing.expectEqual(@as(u64, 1), Run.failed_at);
+    }
+
+    // 3. error_latch
+    {
+        latch.resetFaultChunkForTest();
+        defer latch.resetFaultChunkForTest();
+        try testing.expect(!latch.errorPending());
+        try testing.expect(!latch.errorLatched());
+        try latch.checkLatch();
+        try latch.checkError();
+        try latch.checkErrorDecode();
+
+        try testing.expect(latch.mlxErrorIsMemory("[METAL] Command buffer execution failed: Insufficient Memory."));
+        try testing.expect(!latch.mlxErrorIsMemory("[matmul] shape mismatch"));
+        try testing.expect(latch.mlxErrorIsTransientCap(latch.transient_cap_tag ++ " cap hit"));
+        try testing.expect(latch.mlxErrorIsTransientCap("[engine] " ++ latch.pool_cap_tag ++ ": over"));
+
+        const tg_msg = "Thread group size (1024) is greater than maximum allowed threads per threadgroup (768).";
+        try testing.expectEqual(@as(?u32, 768), latch.threadgroupLimit(tg_msg));
+        latch.latchError(tg_msg);
+        try testing.expect(latch.errorPending());
+        try testing.expectEqual(@as(?u32, 768), latch.takeThreadgroupLimit());
+        try testing.expect(!latch.errorPending());
+
+        latch.latchError("[METAL] Insufficient Memory");
+        try testing.expectEqualStrings("OutOfMemory", latch.peekErrorName().?);
+        var msg_buf: [128]u8 = undefined;
+        try testing.expect(latch.peekErrorMessage(&msg_buf) != null);
+        try testing.expectError(error.OutOfMemory, latch.checkError());
+        try testing.expect(!latch.errorPending());
+
+        latch.latchError("[engine] PoolOverBudget: over");
+        try testing.expectEqualStrings("TransientCapExceeded", latch.settledErrorName(error.MlxError));
+        try testing.expect(!latch.errorPending());
+        try testing.expectEqual(error.TransientCapExceeded, latch.settledError(error.PoolOverBudget));
+
+        latch.expected_refusal = "Thread group size";
+        try testing.expectEqual(log.Level.debug, latch.errorLogLevel(tg_msg));
+        try testing.expectEqual(log.Level.err, latch.errorLogLevel("other error"));
+        latch.expected_refusal = null;
+
+        const Hook = struct {
+            fn get() ?[]const u8 {
+                return "hook needle";
+            }
+        };
+        latch.setExpectedRefusalHook(Hook.get);
+        defer latch.setExpectedRefusalHook(null);
+        try testing.expectEqual(log.Level.debug, latch.errorLogLevel("got hook needle here"));
+        try testing.expectEqual(log.Level.err, latch.errorLogLevel("other error"));
+        try testing.expect(!latch.takeErrorIf(""));
+        try testing.expect(latch.peekErrorName() == null);
+        try testing.expect(latch.peekErrorMessage(&msg_buf) == null);
+        try testing.expect(latch.takeError(&msg_buf) == null);
+
+        const before_ops = latch.op_count.load(.monotonic);
+        try latch.check(0);
+        try testing.expectEqual(before_ops + 1, latch.op_count.load(.monotonic));
+        try testing.expectError(error.MlxError, latch.check(1));
+        latch.armLatchingFaultForTest(1);
+        try testing.expectError(error.MlxError, latch.check(0));
+        try testing.expect(latch.latchingFaultFiredForTest());
+        try testing.expect(latch.takeErrorIf("injected latching"));
+        try testing.expect(!latch.errorPending());
+    }
 }
