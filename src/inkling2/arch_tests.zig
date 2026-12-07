@@ -3,6 +3,7 @@
 
 /// The test files the MLX root runs for this arch.
 pub const tests = .{
+    @import("inkling2_forward_ops.zig"),
     @import("arch.zig"),
     @import("inkling2_ops.zig"),
     @import("inkling2_load.zig"),
