@@ -1473,16 +1473,37 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expectEqual(@as(u32, 2), pl.size);
         try t.expectEqual(@as(u32, 0), pl.rank);
     }
-    // Different model geometry or residency/ledger modes produce distinct startup handshake config digests.
+    // Different model geometry or collective-shaping env switches produce distinct startup handshake config digests.
     var cfg2 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
     var cfg3 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 41, .hidden_size = 5120 };
     try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg3.tpConfigDigest()));
     if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
+        defer model_mod.ModelConfig.tp_digest_env_for_test = null;
         cfg2.dsv41 = .{};
+        model_mod.ModelConfig.tp_digest_env_for_test = .{};
         const d_default = cfg2.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .mb = "0" };
+        const d_mb_off = cfg2.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .sp = "1" };
+        const d_sp_on = cfg2.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .sp = "0" };
+        const d_sp_off = cfg2.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .prof = "1" };
+        const d_prof_on = cfg2.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_default, &d_mb_off));
+        try t.expect(!std.mem.eql(u8, &d_default, &d_sp_on));
+        try t.expect(!std.mem.eql(u8, &d_default, &d_sp_off));
+        try t.expect(!std.mem.eql(u8, &d_sp_on, &d_sp_off));
+        try t.expect(!std.mem.eql(u8, &d_default, &d_prof_on));
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .mb = "1", .sp = "", .prof = "0" };
+        try t.expectEqualSlices(u8, &d_default, &cfg2.tpConfigDigest());
+        // Asymmetric SUSHI_DSV41_PREFILL_PROFILE=1 on just one rank fails cluster handshake.
         const h0 = rpc.Handshake.init(0, 2, d_default);
+        const h1_prof = rpc.Handshake.init(1, 2, d_prof_on);
+        try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_prof.encode())));
         // Mixed-residency TP (one rank resident, one rank streaming) fails cluster handshake so
         // microbatch collective layout and static arena sizing stay uniform across every rank.
+        model_mod.ModelConfig.tp_digest_env_for_test = .{};
         cfg2.expert_resident = true;
         const d_res = cfg2.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_default, &d_res));

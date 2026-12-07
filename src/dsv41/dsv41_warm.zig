@@ -125,6 +125,7 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
         try warmOwnCapture(m);
         try warmOwnImages(m);
         try warmOwnStream(m);
+        try warmOwnSpPicks(m);
         try warmOwnLoopWindow(m, ids[0]);
         try warmOwnRows(m, ids[0]);
     }
@@ -419,7 +420,9 @@ fn warmOwnStream(m: *Model) !void {
     const kept = c.cand_blocks;
     const bs: usize = if (c.cand_source >= 0) c.cand_block_size else 0;
     const few = if (bs > 0) @min(kept, c.index_topk / c.cand_block_size + 1) else kept;
-    const block_rows = if (bs > 0) (@as(usize, few) + 2) * bs * m.ratio(@intCast(c.cand_source)) else 0;
+    // The last span's source scan holds past `1.5 * few * bs` keys, where the wide scan hands later layers block ids
+    // and their masked wide gather runs.
+    const block_rows = if (bs > 0) ((3 * @as(usize, few) * bs) / 2 + bs) * m.ratio(@intCast(c.cand_source)) + SPAN else 0;
     const rows = @min(c.max_pos, @max((2 * tile + 1) * r_max, block_rows));
     // No layer of this context holds a second tile of keys: nor does a prompt's.
     if (rows / r_min <= tile) return;
@@ -436,6 +439,24 @@ fn warmOwnStream(m: *Model) !void {
     defer dsv41_model.ownEnd(m, was);
     try warmBudget(m, rows);
     try warmRun(try dsv41_model.extend(m, ctx, .last));
+}
+
+/// The engine's strided i32 copy of the row-sharded index picks' join (`mla.spIndexSpans` turns the gathered
+/// `[shard, span, n, k]` picks into `[L, k]` rows): a prompt reaches it from `mla.sp_index_auto_p0` (past any
+/// context the load can build), so the transpose-and-reshape runs here once on picks of its own.
+fn warmOwnSpPicks(m: *Model) !void {
+    const k: usize = m.cfg.index_topk;
+    if (k == 0 or !m.onEngine()) return;
+    const was = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, was);
+    var sc = m.scope();
+    defer sc.deinit();
+    const data = try m.gpa.alloc(i32, 8 * k);
+    defer m.gpa.free(data);
+    for (data, 0..) |*v, i| v.* = @intCast(i % k);
+    const gathered = try sc.ints(data, &.{ 2, 2, 2, ci(k) });
+    const rows = try sc.reshape(try sc.transpose(gathered, &.{ 1, 0, 2, 3 }), &.{ 8, ci(k) });
+    try evalAll(&.{rows});
 }
 
 /// Warms the opt-in `SUSHI_LOOP_RING_WINDOW > cfg.window` windowed-indexer (`indexStreamWindowed`

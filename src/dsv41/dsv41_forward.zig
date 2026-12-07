@@ -806,7 +806,7 @@ fn commitMainJoined(sc: *Scope, m: *Model, passes: []Pass) !bool {
     defer sc.a.free(parts);
     var pi: usize = 0;
     for (passes) |*p| {
-        dsv41_model.reportEngramWait(m, p.ids.len);
+        dsv41_model.reportChunk(m, p.ids.len);
         p.st.n = p.p0 + p.ids.len;
         if (p.st.ds.len == 0) continue;
         const main_rows = try sc.concat(p.targets[0..c.dspark.n_targets], -1);
@@ -1565,7 +1565,11 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
     try dsv41_model.adoptInitialPassFixed(m, &pass);
     pass.ahead = ahead;
     try dsv41_model.prefetchEngram(m, &pass);
-    for (0..split) |li| try dsv41_model.passLayer(m, &pass, li);
+    if (dsv41_model.canRunEncoderMicrobatch(m, &pass, split)) |half| {
+        try dsv41_model.runEncoderMicrobatch(m, &pass, split, half);
+    } else {
+        for (0..split) |li| try dsv41_model.passLayer(m, &pass, li);
+    }
     _ = try dsv41_model.settleLast(m, &pass);
     {
         var sc = m.scope();
@@ -1583,7 +1587,7 @@ pub fn extendState(m: *Model, ids: []const u32, span: usize, vision: ?VisionRows
         try evalAll(ev.items);
         try moe_mod.pipeDrain(m.pipeCtx());
     }
-    dsv41_model.reportEngramWait(m, ids.len);
+    dsv41_model.reportChunk(m, ids.len);
     st.n = pass.p0 + ids.len;
     m.state_only_used += 1;
     if (w_mod.profFor(m.profile, ids.len)) |pf| {

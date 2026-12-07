@@ -10,6 +10,7 @@ const sparse = @import("../sparse_select.zig");
 const qat = @import("dsv41_qat.zig");
 const k = @import("dsv41_kernels.zig");
 const mj = @import("dsv41_mla_joined.zig");
+const moe = @import("dsv41_moe.zig");
 const ub = @import("ubench.zig");
 
 const KernelSpec = custom.KernelSpec;
@@ -920,25 +921,78 @@ fn srcHcStageFastEx(a: std.mem.Allocator, _: usize) ![]const u8 {
 }
 
 fn srcHcExpandV4(a: std.mem.Allocator, arg: usize) ![]const u8 {
-    var s = try repExact(a, if (arg == 0) k.HC_EXPAND_V4_SOURCE else k.HC_EXPAND_V4_FP32_SOURCE,
-        \\const auto x0 = dsv41_ld4(x + xo);
-        \\const auto x1 = dsv41_ld4(x + xo + D);
-        \\const auto x2 = dsv41_ld4(x + xo + 2 * D);
-        \\const auto x3 = dsv41_ld4(x + xo + 3 * D);
-        \\const auto yv = dsv41_ld4(y + size_t(l) * D + d0);
+    if (arg == 0) {
+        var s = try repExact(a, k.HC_EXPAND_V4_SOURCE,
+            \\const auto x0 = dsv41_ld4(x + xo);
+            \\const auto x1 = dsv41_ld4(x + xo + D);
+            \\const auto x2 = dsv41_ld4(x + xo + 2 * D);
+            \\const auto x3 = dsv41_ld4(x + xo + 3 * D);
+            \\const auto yv = dsv41_ld4(y + size_t(l) * D + d0);
+        ,
+            \\const float4 x0 = sushi_fc_ld4(x, xo, T_DT);
+            \\const float4 x1 = sushi_fc_ld4(x, xo + D, T_DT);
+            \\const float4 x2 = sushi_fc_ld4(x, xo + 2 * D, T_DT);
+            \\const float4 x3 = sushi_fc_ld4(x, xo + 3 * D, T_DT);
+            \\const float4 yv = sushi_fc_ld4(y, size_t(l) * D + d0, T_DT);
+        );
+        s = try repExact(a, s, "*(device metal::vec<T, 4>*)(out + xo + size_t(k) * D) = metal::vec<T, 4>(T(res.x), T(res.y), T(res.z), T(res.w));", "sushi_fc_st4(out, xo + size_t(k) * D, res, T_DT);");
+        return s;
+    }
+    var s = try repExact(a, k.HC_EXPAND_V4_FP32_SOURCE, "if (sizeof(T) == 2 && d0 + 8 <= D) {", "if (T_DT == SUSHI_DT_BF16 && d0 + 8 <= D) {");
+    s = try repExact(a, s,
+        \\  const uint4 r0 = *(const device uint4*)(x + xo);
+        \\  const uint4 r1 = *(const device uint4*)(x + xo + D);
+        \\  const uint4 r2 = *(const device uint4*)(x + xo + 2 * D);
+        \\  const uint4 r3 = *(const device uint4*)(x + xo + 3 * D);
+        \\  const uint4 ry = *(const device uint4*)(y + size_t(l) * D + d0);
     ,
-        \\const float4 x0 = sushi_fc_ld4(x, xo, T_DT);
-        \\const float4 x1 = sushi_fc_ld4(x, xo + D, T_DT);
-        \\const float4 x2 = sushi_fc_ld4(x, xo + 2 * D, T_DT);
-        \\const float4 x3 = sushi_fc_ld4(x, xo + 3 * D, T_DT);
-        \\const float4 yv = sushi_fc_ld4(y, size_t(l) * D + d0, T_DT);
+        \\  const uint4 r0 = *(const device uint4*)((const device ushort*)x + xo);
+        \\  const uint4 r1 = *(const device uint4*)((const device ushort*)x + xo + D);
+        \\  const uint4 r2 = *(const device uint4*)((const device ushort*)x + xo + 2 * D);
+        \\  const uint4 r3 = *(const device uint4*)((const device ushort*)x + xo + 3 * D);
+        \\  const uint4 ry = *(const device uint4*)((const device ushort*)y + size_t(l) * D + d0);
+    );
+    s = try repExact(a, s, "*(device uint4*)(out + xo + size_t(k) * D) = uint4(oq[k][0], oq[k][1], oq[k][2], oq[k][3]);", "*(device uint4*)((device ushort*)out + xo + size_t(k) * D) = uint4(oq[k][0], oq[k][1], oq[k][2], oq[k][3]);");
+    s = try repExact(a, s,
+        \\    const auto x0 = dsv41_ld4(x + xo);
+        \\    const auto x1 = dsv41_ld4(x + xo + D);
+        \\    const auto x2 = dsv41_ld4(x + xo + 2 * D);
+        \\    const auto x3 = dsv41_ld4(x + xo + 3 * D);
+        \\    const auto yv = dsv41_ld4(y + size_t(l) * D + dc);
+    ,
+        \\    const float4 x0 = sushi_fc_ld4(x, xo, T_DT);
+        \\    const float4 x1 = sushi_fc_ld4(x, xo + D, T_DT);
+        \\    const float4 x2 = sushi_fc_ld4(x, xo + 2 * D, T_DT);
+        \\    const float4 x3 = sushi_fc_ld4(x, xo + 3 * D, T_DT);
+        \\    const float4 yv = sushi_fc_ld4(y, size_t(l) * D + dc, T_DT);
     );
     s = try repExact(a, s, "*(device metal::vec<T, 4>*)(out + xo + size_t(k) * D) = metal::vec<T, 4>(T(res.x), T(res.y), T(res.z), T(res.w));", "sushi_fc_st4(out, xo + size_t(k) * D, res, T_DT);");
     return s;
 }
 
 fn srcEngram(a: std.mem.Allocator, _: usize) ![]const u8 {
-    var s = try repExact(a, k.ENGRAM_SOURCE, "const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);", "const float hv = sushi_fc_ld(x, xo + c0 + i, OT_DT), kk = sushi_fc_ld(kv, ko + c0 + i, KT_DT);");
+    var s = try repExact(a, k.ENGRAM_SOURCE, "using KElem = metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(kv[0])>>>;\n", "");
+    s = try repExact(a, s, "const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);", "const float4 xv = sushi_fc_ld4(x, xo + c0, OT_DT);");
+    s = try repExact(a, s, "const metal::vec<KElem, 4> kv4 = *(const device metal::vec<KElem, 4>*)(kv + ko + c0);", "const float4 kv4 = sushi_fc_ld4(kv, ko + c0, KT_DT);");
+    s = try repExact(a, s, "const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);", "const float hv = sushi_fc_ld(x, xo + c0 + i, OT_DT), kk = sushi_fc_ld(kv, ko + c0 + i, KT_DT);");
+    s = try repExact(a, s,
+        \\      const metal::vec<KElem, 4> vv = *(const device metal::vec<KElem, 4>*)(kv + vo + c0);
+        \\      metal::vec<OT, 4> ov;
+        \\      #pragma clang loop unroll(full)
+        \\      for (int i = 0; i < 4; ++i) ov[i] = OT(h_buf[b * 4 + i] + g * float(vv[i]));
+        \\      *(device metal::vec<OT, 4>*)(out + xo + c0) = ov;
+    ,
+        \\      const float4 vv = sushi_fc_ld4(kv, vo + c0, KT_DT);
+        \\      const float4 ov = float4(h_buf[b * 4 + 0] + g * vv.x, h_buf[b * 4 + 1] + g * vv.y, h_buf[b * 4 + 2] + g * vv.z, h_buf[b * 4 + 3] + g * vv.w);
+        \\      sushi_fc_st4(out, xo + c0, ov, OT_DT);
+    );
+    s = try repExact(a, s,
+        \\        const float gv = g * float(kv[vo + c0 + i]);
+        \\        out[xo + c0 + i] = OT(h_buf[b * 4 + i] + gv);
+    ,
+        \\        const float gv = g * sushi_fc_ld(kv, vo + c0 + i, KT_DT);
+        \\        sushi_fc_st(out, xo + c0 + i, h_buf[b * 4 + i] + gv, OT_DT);
+    );
     s = try repExact(a, s, "const float gv = g * float(kv[vo + c]);", "const float gv = g * sushi_fc_ld(kv, vo + c, KT_DT);");
     s = try repExact(a, s, "out[xo + c] = OT(float(x[xo + c]) + gv);", "sushi_fc_st(out, xo + c, sushi_fc_ld(x, xo + c, OT_DT) + gv, OT_DT);");
     return s;
@@ -1196,6 +1250,13 @@ fn attnNaxFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
     return g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0;
 }
 
+fn dequantCompFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
+    const d = findIntTarg(targs, "D") orelse return false;
+    const g = findIntTarg(targs, "G") orelse return false;
+    const mode = findIntTarg(targs, "MODE") orelse return false;
+    return (d == 256 or d == 512) and g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0 and (mode == 1 or mode == 2);
+}
+
 fn attnDecNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
     const d = findIntTarg(targs, "D") orelse return false;
     const rd = findIntTarg(targs, "RD") orelse return false;
@@ -1271,6 +1332,11 @@ fn idxNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
 fn idxNaxGatherFcFilter(targs: []const custom.RuntimeTarg) bool {
     const bs = findIntTarg(targs, "BS") orelse return false;
     return idxNaxFcFilter(targs) and bs >= 1;
+}
+
+fn idxNaxWideGatherFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const bs = findIntTarg(targs, "BS") orelse return false;
+    return bs >= 1;
 }
 
 const attn_dec_ins = [_]InputSlot{
@@ -1721,6 +1787,42 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "dsv41_rope_tail_v4",
+        .header = qat.QAT_HEADER,
+        .source = k.ROPE_TAIL_V4_SOURCE,
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "freqs", .ty = fix(.float32) },
+            .{ .name = "pos", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "ROW", .kind = .fc_int },
+            .{ .name = "QK", .kind = .fc_int },
+            .{ .name = "INV", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "dsv41_compress_pool_rms",
+        .source = k.COMPRESS_POOL_RMS_SOURCE,
+        .inputs = &.{
+            .{ .name = "kv", .ty = fix(.float32) },
+            .{ .name = "gate", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("OT") },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "R", .kind = .fc_int },
+        },
+    },
+    .{
         .name = "dsv41_rope_kv",
         .header = if (custom.is_codegen) qat.QAT_HEADER ++ "\n" ++ DSV41_FC_HELPERS else "",
         .source_fn = custom.codegenFn(srcRopeKv),
@@ -2152,6 +2254,69 @@ pub const specs: []const KernelSpec = &.{
         .fc_filter = attnNaxFp4FcFilter,
     },
     .{
+        .name = "dsv41_dequant_comp_fp4",
+        .header = if (custom.is_codegen) k.ATTN_NAX_FP4_PACK_HEADER else "",
+        .source = if (custom.is_codegen) k.DEQUANT_COMP_FP4_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "ccodes", .ty = .{ .fixed = .uint8 } },
+            .{ .name = "cscales", .ty = .{ .fixed = .uint8 } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "MODE", .kind = .fc_int },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+        },
+        .fc_filter = dequantCompFp4FcFilter,
+    },
+    .{
+        .name = "dsv41_attn_nax_kt32",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_NAX_HEADER ++ k.ATTN_EPI_HEADER else "",
+        .source = if (custom.is_codegen) k.ATTN_NAX_KT32_SOURCE else "",
+        .inputs = &attn_fused_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "EPI", .kind = .fc_int },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "GIN", .kind = .fc_int },
+        },
+        .fc_filter = attnNaxFcFilter,
+    },
+    .{
+        .name = "dsv41_attn_nax_fp4_kt32",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_NAX_HEADER ++ k.ATTN_EPI_HEADER ++ k.ATTN_NAX_FP4_PACK_HEADER else "",
+        .source = if (custom.is_codegen) k.ATTN_NAX_FP4_KT32_SOURCE else "",
+        .inputs = &attn_fused_fp4_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{8} },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{32} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "EPI", .kind = .fc_int },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "GIN", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "MODE", .kind = .fc_int },
+        },
+        .fc_filter = attnNaxFp4FcFilter,
+    },
+    .{
         .name = "dsv41_attn_dec_nax",
         .nax = true,
         .header = if (custom.is_codegen) DSV41_ATTN_DEC_NAX_EPI_FC_HEADER else "",
@@ -2445,6 +2610,45 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "BS", .kind = .fc_int },
         },
         .fc_filter = idxNaxGatherFcFilter,
+    },
+    .{
+        .name = "dsv41_index_nax_wide",
+        .nax = true,
+        .header = if (custom.is_codegen) k.IDX_NAX_WIDE_HEADER else "",
+        .source = if (custom.is_codegen) k.IDX_NAX_WIDE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = fix(.bfloat16) },
+            .{ .name = "codes", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.uint8) },
+            .{ .name = "w", .ty = par("W") },
+            .{ .name = "meta", .ty = fix(.int32) },
+            .{ .name = "wsc", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "scores", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "W", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_index_nax_wide_gather",
+        .nax = true,
+        .header = if (custom.is_codegen) k.IDX_NAX_WIDE_HEADER else "",
+        .source = if (custom.is_codegen) k.IDX_NAX_WIDE_GATHER_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = fix(.bfloat16) },
+            .{ .name = "codes", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.uint8) },
+            .{ .name = "w", .ty = par("W") },
+            .{ .name = "meta", .ty = fix(.int32) },
+            .{ .name = "wsc", .ty = fix(.float32) },
+            .{ .name = "blocks", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "scores", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "W", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "BS", .kind = .fc_int },
+        },
+        .fc_filter = idxNaxWideGatherFcFilter,
     },
 
     // ── dsv41_kernels.zig: DSpark draft & Engram (3 SIMD kernels) ──
@@ -2910,6 +3114,165 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &bf_f32 },
             .{ .name = "KT", .kind = .fc_io_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_engram_abl",
+        .source = if (custom.is_codegen) k.ENGRAM_ABL_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("OT") },
+            .{ .name = "kv", .ty = par("KT") },
+            .{ .name = "qk", .ty = fix(.float32) },
+            .{ .name = "cst", .ty = fix(.float32) },
+            .{ .name = "dir", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "KT", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_engram_pack",
+        .source = if (custom.is_codegen) moe.ENGRAM_PACK_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("OT") },
+            .{ .name = "kv", .ty = par("KT") },
+            .{ .name = "qk", .ty = fix(.float32) },
+            .{ .name = "cst", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("KT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "KT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_engram_pack_abl",
+        .source = if (custom.is_codegen) moe.ENGRAM_PACK_ABL_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("OT") },
+            .{ .name = "kv", .ty = par("KT") },
+            .{ .name = "qk", .ty = fix(.float32) },
+            .{ .name = "cst", .ty = fix(.float32) },
+            .{ .name = "dir", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("KT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "KT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_engram_apply_packed",
+        .source = if (custom.is_codegen) moe.ENGRAM_APPLY_PACKED_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("OT") },
+            .{ .name = "packed", .ty = par("KT") },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "KT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_engram_apply_packed_abl",
+        .source = if (custom.is_codegen) moe.ENGRAM_APPLY_PACKED_ABL_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("OT") },
+            .{ .name = "packed", .ty = par("KT") },
+            .{ .name = "dir", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "KT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_gate_logits_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) metal_def.NAX_HEADER else "",
+        .source = if (custom.is_codegen) k.GATE_LOGITS_NAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = fix(.bfloat16) },
+            .{ .name = "w", .ty = fix(.bfloat16) },
+        },
+        .outputs = &.{.{ .name = "logits", .ty = fix(.float32) }},
+        .params = &.{},
+    },
+    .{
+        .name = "dsv41_hc_fn_split",
+        .source = if (custom.is_codegen) k.HC_FN_SPLIT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "fn", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "fnp", .ty = fix(.float16) }},
+        .params = &.{},
+    },
+    .{
+        .name = "dsv41_hc_mix_collapse_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) k.HC_PRE_NAX_HEADER else "",
+        .source = if (custom.is_codegen) k.HC_MIX_COLLAPSE_NAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = fix(.bfloat16) },
+            .{ .name = "fnp", .ty = fix(.float16) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "cpre", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "h_tmp", .ty = fix(.bfloat16) },
+            .{ .name = "inv_h", .ty = fix(.float32) },
+        },
+        .params = &.{},
+    },
+    .{
+        .name = "dsv41_hc_expand_mix_collapse_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) k.HC_PRE_NAX_HEADER else "",
+        .source = if (custom.is_codegen) k.HC_EXPAND_MIX_COLLAPSE_NAX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = fix(.bfloat16) },
+            .{ .name = "y", .ty = fix(.bfloat16) },
+            .{ .name = "spost", .ty = fix(.float32) },
+            .{ .name = "scomb", .ty = fix(.float32) },
+            .{ .name = "fnp", .ty = fix(.float16) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "cpre", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "h_tmp", .ty = fix(.bfloat16) },
+            .{ .name = "inv_h", .ty = fix(.float32) },
+            .{ .name = "x1_out", .ty = fix(.bfloat16) },
+        },
+        .params = &.{},
+    },
+    .{
+        .name = "dsv41_hc_rms_split",
+        .source = if (custom.is_codegen) k.HC_RMS_SPLIT_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "z", .ty = fix(.float32) },
+            .{ .name = "h_tmp", .ty = fix(.bfloat16) },
+            .{ .name = "inv_h", .ty = fix(.float32) },
+            .{ .name = "w", .ty = fix(.bfloat16) },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "h_out", .ty = fix(.bfloat16) },
+        },
+        .params = &.{
+            .{ .name = "ITERS", .kind = .fc_int },
         },
     },
 

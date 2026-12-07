@@ -17,6 +17,8 @@ const dsv41_model = @import("dsv41_model.zig");
 const dsv41_weights = @import("dsv41_weights.zig");
 const dsv41_moe = @import("dsv41_moe.zig");
 const dsv41_forward = @import("dsv41_forward.zig");
+const dsv41_kernels = @import("dsv41_kernels.zig");
+const mla = @import("dsv41_mla.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const expert_stream = @import("../expert_stream.zig");
@@ -1119,6 +1121,12 @@ fn addThresholdCuts(
     }
 }
 
+/// The chunk start auto row-sharded index picks begin at, when a TP plan within `reach` reaches it.
+fn spIndexAutoStart(m: *const Model, reach: usize) ?usize {
+    if (!(tp.effSize() > 1 or m.adaptive_tp) or !mla.spIndexAutoMode()) return null;
+    return if (mla.sp_index_auto_p0 > reach) null else mla.sp_index_auto_p0;
+}
+
 fn sweepRange(
     m: *Model,
     p: *const Plans,
@@ -1149,6 +1157,12 @@ fn sweepRange(
         const wk = (m.cfg.window - 1) / rows;
         try addCutPoint(gpa, &cuts, wk, lo_k, hi_k);
         try addCutPoint(gpa, &cuts, wk +| 1, lo_k, hi_k);
+    }
+
+    // Auto row-sharded index picks switch on at a chunk start (either microbatch's), so every start around it is a cut.
+    if (spIndexAutoStart(m, p.reach)) |thr| {
+        var k = (thr -| rows) / rows;
+        while (k <= (thr + rows - 1) / rows) : (k += 1) try addCutPoint(gpa, &cuts, k, lo_k, hi_k);
     }
 
     const lo_tok = lo_k *| rows;
@@ -1245,6 +1259,7 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
 
     const ced_active = m.ced_split != null and rows > m.cfg.window;
     const end_layer = if (ced_skip) m.ced_split.? else m.cfg.layers;
+    const mb_half = if (m.ced_split) |sp| dsv41_model.microbatchSplit(m, rows, dsv41_weights.SPAN, sp) else null;
     const T = @max(m.index_stream_tile, 1);
     const cs = m.cfg.cand_source;
     const bs: usize = if (cs >= 0) m.cfg.cand_block_size else 0;
@@ -1267,22 +1282,33 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
         const is_cand = cs >= 0 and li >= @as(usize, @intCast(cs));
         if (cs >= 0 and li == @as(usize, @intCast(cs))) r_cs = r;
         const in_dec = ced_active and li >= m.ced_split.?;
-        const spec: IndexSpec = .{
-            .r = r,
-            .shift = if (in_dec) rows - m.cfg.window else 0,
-            .L_eff = if (in_dec) m.cfg.window else rows,
-            .cand = is_cand,
+        const spec_count: usize = if (!in_dec and mb_half != null) 2 else 1;
+        const pair = [2]IndexSpec{
+            .{
+                .r = r,
+                .shift = if (in_dec) rows - m.cfg.window else 0,
+                .L_eff = if (in_dec) m.cfg.window else if (mb_half) |h| h else rows,
+                .cand = is_cand,
+            },
+            .{
+                .r = r,
+                .shift = mb_half orelse 0,
+                .L_eff = rows - (mb_half orelse 0),
+                .cand = is_cand,
+            },
         };
-        var seen = false;
-        for (specs_buf[0..n_specs]) |prev| {
-            if (std.meta.eql(prev, spec)) {
-                seen = true;
-                break;
+        for (pair[0..spec_count]) |spec| {
+            var seen = false;
+            for (specs_buf[0..n_specs]) |prev| {
+                if (std.meta.eql(prev, spec)) {
+                    seen = true;
+                    break;
+                }
             }
-        }
-        if (!seen and n_specs < specs_buf.len) {
-            specs_buf[n_specs] = spec;
-            n_specs += 1;
+            if (!seen and n_specs < specs_buf.len) {
+                specs_buf[n_specs] = spec;
+                n_specs += 1;
+            }
         }
     }
     const specs = specs_buf[0..n_specs];
@@ -1314,6 +1340,7 @@ fn sweepMode(m: *Model, p: *const Plans, rows: usize, ced_skip: bool, stats: *Sw
             }
         }
     }
+    if (spIndexAutoStart(m, p.reach)) |thr| steady_floor = @max(steady_floor, thr +| rows);
     const period_tokens: usize = if (n_specs > 0) 2 *| T *| all_r_lcm else all_r_lcm;
     const aligned_period_tokens = lcmUsize(period_tokens, rows);
     const period_k = aligned_period_tokens / rows;
@@ -2058,6 +2085,17 @@ pub const EnvelopeKeyInput = struct {
     tp_moe_inter: u32 = 0,
     tp_vocab_lo: u32 = 0,
     tp_vocab_hi: u32 = 0,
+    tp_microbatch: bool = false,
+    tp_sp_indexer: bool = false,
+    /// The chunk start auto row-sharded index picks begin at (`mla.sp_index_auto_p0`), 0 when off.
+    tp_sp_indexer_auto: u32 = 0,
+    tp_engram_shard: bool = false,
+    tp_defer_expand: bool = true,
+    attn_qtile: bool = true,
+    attn_full_span: bool = true,
+    hoist_fp4_max_nc: u32 = dsv41_kernels.default_hoist_fp4_max_nc,
+    index_wide: bool = true,
+    int8_moe: bool = false,
     loop_active: bool = false,
     loop_depth: u32 = 1,
     loop_core_start: u32 = 0,
@@ -2098,6 +2136,18 @@ fn modelFlagsMask(m: *const Model) u32 {
         if (f) mask |= (@as(u32, 1) << @intCast(i));
     }
     return mask;
+}
+
+/// Revision of the TP wide-prefill layout (microbatch, SP indexer, engram shard, defer expand): bumping it retires every cached TP envelope.
+const tp_prefill_rev: u32 = 8;
+
+fn addTpPrefillPath(d: anytype, in: EnvelopeKeyInput) void {
+    d.addInt("tp prefill rev", tp_prefill_rev);
+    d.addInt("tp microbatch", @intFromBool(in.tp_microbatch));
+    d.addInt("tp sp indexer", @intFromBool(in.tp_sp_indexer));
+    if (in.tp_sp_indexer_auto != 0) d.addInt("tp sp indexer auto", in.tp_sp_indexer_auto);
+    d.addInt("tp engram shard", @intFromBool(in.tp_engram_shard));
+    d.addInt("tp defer expand", @intFromBool(in.tp_defer_expand));
 }
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
@@ -2160,7 +2210,15 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         d.addInt("tp moe_inter", in.tp_moe_inter);
         d.addInt("tp vocab_lo", in.tp_vocab_lo);
         d.addInt("tp vocab_hi", in.tp_vocab_hi);
+        addTpPrefillPath(&d, in);
+    } else if (in.adaptive_tp) {
+        addTpPrefillPath(&d, in);
     }
+    if (!in.attn_qtile) d.addInt("attn qtile off", 1);
+    if (!in.attn_full_span) d.addInt("attn full span off", 1);
+    if (in.hoist_fp4_max_nc != dsv41_kernels.default_hoist_fp4_max_nc) d.addInt("hoist fp4 max nc", in.hoist_fp4_max_nc);
+    if (!in.index_wide) d.addInt("index wide off", 1);
+    if (in.int8_moe) d.addInt("int8 moe", 1);
     cooler_pipelines.addEnvelopeLoop(&d, .{
         .active = in.loop_active,
         .depth = in.loop_depth,
@@ -2204,6 +2262,8 @@ pub fn envelopeKeyFor(
     const v = if (has_encode) m.cfg.vision else null;
     const has_vision = hasVisionRows(m);
     const es = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine);
+    const tp_eff = tp.effSize();
+    const tp_active = tp.on() or tp_eff > 1;
     return envelopeKey(.{
         .adaptive_tp = m.adaptive_tp,
         .manifest_key = manifest_key,
@@ -2257,12 +2317,22 @@ pub fn envelopeKeyFor(
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
         .tp_rank = if (tp.on()) tp.rank else 0,
-        .tp_size = if (tp.on()) tp.size else 1,
+        .tp_size = if (tp_active) tp_eff else 1,
         .tp_heads = m.cfg.heads,
         .tp_o_groups = m.cfg.o_groups,
         .tp_moe_inter = m.cfg.moe_inter,
         .tp_vocab_lo = m.vocab_lo,
         .tp_vocab_hi = m.vocab_hi,
+        .tp_microbatch = (tp_active or m.adaptive_tp) and dsv41_model.tpMicrobatchEnabled(),
+        .tp_sp_indexer = (tp_active or m.adaptive_tp) and dsv41_model.tpSpIndexerEnabled(),
+        .tp_sp_indexer_auto = if ((tp_active or m.adaptive_tp) and mla.spIndexAutoMode()) @intCast(mla.sp_index_auto_p0) else 0,
+        .tp_engram_shard = tp_active or m.adaptive_tp,
+        .tp_defer_expand = tp_active or m.adaptive_tp,
+        .attn_qtile = dsv41_kernels.attnQtileOn(),
+        .attn_full_span = mla.attnFullSpanOn(),
+        .hoist_fp4_max_nc = @intCast(dsv41_kernels.hoistFp4MaxNc()),
+        .index_wide = dsv41_kernels.indexWideOn(),
+        .int8_moe = exl3.kernels.int8MoeActive(),
         .loop_active = m.loop != null,
         .loop_depth = if (m.loop) |lp| @intCast(lp.depth) else 1,
         .loop_core_start = if (m.loop) |lp| lp.meta.core_start else 0,
@@ -2460,6 +2530,51 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_loop_rw8k = m_loop_fold;
     m_loop_rw8k.loop_ring_window = 8192;
     try t.expect(!std.mem.eql(u8, &k_rw4k, &envelopeKey(m_loop_rw8k)));
+
+    // TP microbatch flag invalidates envelope key when TP is active (and leaves TP1 untouched).
+    var m_tp1_mb = base;
+    m_tp1_mb.tp_microbatch = true;
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(m_tp1_mb));
+
+    var m_tp2_off = base;
+    m_tp2_off.tp_size = 2;
+    m_tp2_off.tp_microbatch = false;
+    var m_tp2_on = m_tp2_off;
+    m_tp2_on.tp_microbatch = true;
+    try t.expect(!std.mem.eql(u8, &envelopeKey(m_tp2_off), &envelopeKey(m_tp2_on)));
+
+    // Every TP prefill-path toggle splits TP keys; TP1 keys ignore the TP-only ones.
+    var m_tp1_sp = base;
+    m_tp1_sp.tp_sp_indexer = true;
+    m_tp1_sp.tp_engram_shard = true;
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(m_tp1_sp));
+    const tp_toggles = [_][]const u8{ "tp_microbatch", "tp_sp_indexer", "tp_engram_shard", "tp_defer_expand", "attn_qtile", "attn_full_span", "index_wide" };
+    inline for (tp_toggles) |field| {
+        var off = m_tp2_on;
+        off.tp_sp_indexer = true;
+        var on = off;
+        @field(off, field) = false;
+        @field(on, field) = true;
+        try t.expect(!std.mem.eql(u8, &envelopeKey(off), &envelopeKey(on)));
+    }
+
+    // Kernel-path toggles that change prefill scratch split TP1 keys only when flipped from default (defaults keep k0).
+    inline for (.{ "attn_qtile", "attn_full_span", "index_wide" }) |field| {
+        var off = base;
+        @field(off, field) = false;
+        try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(off)));
+    }
+    var m_i8_moe = base;
+    m_i8_moe.int8_moe = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_i8_moe)));
+
+    // Auto row-sharded index picks split TP keys by their start; TP1 keys ignore them.
+    var m_tp1_auto = base;
+    m_tp1_auto.tp_sp_indexer_auto = @intCast(mla.sp_index_auto_p0);
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(m_tp1_auto));
+    var m_tp2_auto = m_tp2_on;
+    m_tp2_auto.tp_sp_indexer_auto = @intCast(mla.sp_index_auto_p0);
+    try t.expect(!std.mem.eql(u8, &envelopeKey(m_tp2_on), &envelopeKey(m_tp2_auto)));
 }
 
 test "dsv41 plan: envelopeKeyFor invalidates when engine.cache_bias or expert_plan.pick_tolerance toggles (N392-03)" {
@@ -2627,4 +2742,122 @@ test "dsv41 loop envelopeKey separates entry_rank, round, control, and digest" {
     var diff_digest = base;
     diff_digest.loop_digest = 0x5555_6666_7777_8888;
     try t.expect(!std.mem.eql(u8, &k_base, &envelopeKey(diff_digest)));
+}
+
+test "dsv41 engram: row-sharded TP2 and TP4 match unsharded bit-exact (plain and ablated)" {
+    const t = std.testing;
+    const sc_mod = @import("dsv41_scope.zig");
+    const w_mod = @import("dsv41_weights.zig");
+    try mlx.requireGpu();
+
+    const s = mlx.gpuStream();
+    const gpa = t.allocator;
+    const L: usize = 32; // > NARROW_ROWS (16), divisible by 2 and 4
+    const hc: usize = 4;
+    const cols: usize = 3;
+    const head_dim: usize = 16;
+
+    // Test both d=64 (TG=1) and d=1280 (TG=128 > 32, exercises simd_sum + threadgroup barrier reduction)
+    // across both fused Metal kernels and the op-chain fallback, for plain and ablated modes.
+    for ([_]usize{ 64, 1280 }) |d| {
+        var cfg: cfg_mod.Config = .{
+            .dim = @intCast(d),
+            .hc_mult = hc,
+            .eps = 1e-6,
+            .experts = 1,
+            .top_k = 1,
+            .moe_inter = 16,
+        };
+        const experts: w_mod.Experts = .{ .resident = &.{} };
+
+        var sc = sc_mod.Scope{ .a = gpa, .s = s, .rows = .{} };
+        defer sc.deinit();
+
+        var prng = std.Random.DefaultPrng.init(0x7e57_e9a0 ^ d);
+        const rand = prng.random();
+        const randBf16 = struct {
+            fn make(lsc: *sc_mod.Scope, r: std.Random, shape: []const c_int, scale: f32) !mlx.mlx_array {
+                var n: usize = 1;
+                for (shape) |dim_v| n *= @intCast(dim_v);
+                const buf = try lsc.a.alloc(f32, n);
+                defer lsc.a.free(buf);
+                for (buf) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * scale;
+                return lsc.astype(try lsc.floats(buf, shape), .bfloat16);
+            }
+        }.make;
+
+        const x = try randBf16(&sc, rand, &.{ @intCast(L), @intCast(hc), @intCast(d) }, 0.25);
+        const rows = try randBf16(&sc, rand, &.{ @intCast(L * cols), @intCast(head_dim) }, 0.25);
+        const wkv_w = try randBf16(&sc, rand, &.{ @intCast((hc + 1) * d), @intCast(cols * head_dim) }, 0.15);
+        const qk_buf = try gpa.alloc(f32, hc * d);
+        defer gpa.free(qk_buf);
+        for (qk_buf) |*v| v.* = 0.8 + rand.float(f32) * 0.4;
+        const qk = try sc.floats(qk_buf, &.{ @intCast(hc), @intCast(d) });
+        const eng: w_mod.EngramLayer = .{
+            .layer = 1,
+            .wkv = .{ .w = wkv_w },
+            .qk = qk,
+            .table = .{ .fd = -1, .rows = 0, .head_dim = 0, .w_off = 0, .s_off = 0, .sdim = 0, .w_row = 0 },
+        };
+
+        const dir_buf = try gpa.alloc(f32, d);
+        defer gpa.free(dir_buf);
+        var norm_sq: f32 = 0;
+        for (dir_buf) |*v| {
+            v.* = rand.float(f32) * 2.0 - 1.0;
+            norm_sq += v.* * v.*;
+        }
+        const inv_norm = 1.0 / @sqrt(norm_sq);
+        for (dir_buf) |*v| v.* *= inv_norm;
+        const active_abl: @import("../ablation.zig").Active = .{ .direction = dir_buf, .strength = 0.75, .profile_idx = 0, .hash = 0 };
+
+        for ([_]bool{ true, false }) |fused| {
+            for ([_]?@import("../ablation.zig").Active{ null, active_abl }) |abl| {
+                var ctx: dsv41_moe.MoeCtx = .{
+                    .ablation = abl,
+                    .gpa = gpa,
+                    .s = s,
+                    .cfg = &cfg,
+                    .layers = &.{},
+                    .experts = &experts,
+                    .dspark = null,
+                    .act = .bfloat16,
+                    .fused = fused,
+                    .shared_fold = false,
+                    .sync_layers = false,
+                    .route_spec = false,
+                    .route_spec_rebuilds = 0,
+                    .prefetch_lead_rows = 0,
+                    .prefetch_n = 0,
+                    .prefetch_m = 0,
+                    .pipe_depth = 0,
+                    .rows = .{},
+                    .prefill_int8 = false,
+                    .trace = null,
+                    .tap = null,
+                    .profile = null,
+                    .engram_shard = null,
+                };
+                const ref_arr = try dsv41_moe.engramApply(&sc, ctx, &eng, x, rows);
+                const ref = try gpa.dupe(f32, try sc_mod.hostF32(try sc.astype(ref_arr, .float32)));
+                defer gpa.free(ref);
+
+                const want_pcols = dsv41_moe.engramPackedCols(d, hc, .bfloat16, abl != null);
+                for ([_]usize{ 2, 4 }) |tp_size| {
+                    // Verify Option-B packed shard shape is [L / tp_size, P_COLS] (1xD instead of 4xD).
+                    const packed_rank0 = try dsv41_moe.engramPackLocal(&sc, ctx, &eng, x, rows, .{ .rank = 0, .size = tp_size, .sim = false });
+                    const psh = mlx.getShape(packed_rank0);
+                    try t.expectEqual(@as(usize, 2), psh.len);
+                    try t.expectEqual(@as(c_int, @intCast(L / tp_size)), psh[0]);
+                    try t.expectEqual(@as(c_int, @intCast(want_pcols)), psh[1]);
+                    try t.expect(want_pcols < hc * d);
+
+                    ctx.engram_shard = .{ .rank = 0, .size = tp_size, .sim = true };
+                    const got_arr = try dsv41_moe.engramApply(&sc, ctx, &eng, x, rows);
+                    const got = try sc_mod.hostF32(try sc.astype(got_arr, .float32));
+                    try t.expectEqualSlices(f32, ref, got);
+                }
+            }
+        }
+    }
 }

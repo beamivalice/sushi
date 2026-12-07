@@ -19,6 +19,109 @@ const prefetch_cand_max = prefetch_mod.Prefetcher.cand_max;
 const loop_mod = @import("dsv41_loop.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const w_mod = @import("dsv41_weights.zig");
+const catalog = @import("../metallib_catalog.zig");
+const metal_def = @import("../metal_def.zig");
+const io_util = @import("../io_util.zig");
+
+fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
+    return switch (dt) {
+        .bfloat16 => .bfloat16,
+        .float32 => .float32,
+        .float16 => .float16,
+        else => null,
+    };
+}
+
+fn gateNaxMetallibReady() bool {
+    var r: catalog.Resolved = undefined;
+    return catalog.resolve(
+        "dsv41_gate_logits_nax",
+        &.{ .{ .name = "x", .dtype = .bfloat16 }, .{ .name = "w", .dtype = .bfloat16 } },
+        &.{.float32},
+        &.{},
+        &r,
+    );
+}
+
+fn engramAblMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
+    const odt = catalogDtype(x_dt) orelse return false;
+    const kdt = catalogDtype(kv_dt) orelse return false;
+    var r: catalog.Resolved = undefined;
+    return catalog.resolve(
+        "dsv41_engram_abl",
+        &.{
+            .{ .name = "x", .dtype = odt },
+            .{ .name = "kv", .dtype = kdt },
+            .{ .name = "qk", .dtype = .float32 },
+            .{ .name = "cst", .dtype = .float32 },
+            .{ .name = "dir", .dtype = .float32 },
+        },
+        &.{odt},
+        &.{.{ .name = "OT", .value = .{ .dtype = odt } }},
+        &r,
+    );
+}
+
+fn engramPackMetallibReady(x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype, ablated: bool) bool {
+    const odt = catalogDtype(x_dt) orelse return false;
+    const kdt = catalogDtype(kv_dt) orelse return false;
+    var r1: catalog.Resolved = undefined;
+    var r2: catalog.Resolved = undefined;
+    const targs = [_]catalog.RuntimeTarg{
+        .{ .name = "OT", .value = .{ .dtype = odt } },
+        .{ .name = "KT", .value = .{ .dtype = kdt } },
+    };
+    if (ablated) {
+        const pack_ok = catalog.resolve(
+            "dsv41_engram_pack_abl",
+            &.{
+                .{ .name = "x", .dtype = odt },
+                .{ .name = "kv", .dtype = kdt },
+                .{ .name = "qk", .dtype = .float32 },
+                .{ .name = "cst", .dtype = .float32 },
+                .{ .name = "dir", .dtype = .float32 },
+            },
+            &.{kdt},
+            &targs,
+            &r1,
+        );
+        if (!pack_ok) return false;
+        return catalog.resolve(
+            "dsv41_engram_apply_packed_abl",
+            &.{
+                .{ .name = "x", .dtype = odt },
+                .{ .name = "packed", .dtype = kdt },
+                .{ .name = "dir", .dtype = .float32 },
+            },
+            &.{odt},
+            &targs,
+            &r2,
+        );
+    }
+    const pack_ok = catalog.resolve(
+        "dsv41_engram_pack",
+        &.{
+            .{ .name = "x", .dtype = odt },
+            .{ .name = "kv", .dtype = kdt },
+            .{ .name = "qk", .dtype = .float32 },
+            .{ .name = "cst", .dtype = .float32 },
+        },
+        &.{kdt},
+        &targs,
+        &r1,
+    );
+    if (!pack_ok) return false;
+    return catalog.resolve(
+        "dsv41_engram_apply_packed",
+        &.{
+            .{ .name = "x", .dtype = odt },
+            .{ .name = "packed", .dtype = kdt },
+        },
+        &.{odt},
+        &targs,
+        &r2,
+    );
+}
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -59,6 +162,15 @@ pub var spec_rebuilt_picks: u64 = 0;
 /// Prefetch predictions computed (`predictLogits`); a test reads it to see that unprefetchable targets cost none.
 pub var prefetch_predicted: u64 = 0;
 
+pub const EngramShard = struct {
+    rank: usize,
+    size: usize,
+    sim: bool = false,
+    /// The Engram rows handed in are this rank's own shard (`L / size` rows of the shard's span, in span order), not
+    /// the whole span's. A caller that cannot shard then has no rows to apply and gets `error.EngramShard`.
+    rows_local: bool = false,
+};
+
 /// Read-only view of `Model` carried into router, MoE, Engram, and speculative settle operations so
 /// `dsv41_moe.zig` stays strictly below `dsv41_model.zig`.
 pub const MoeCtx = struct {
@@ -81,6 +193,7 @@ pub const MoeCtx = struct {
     pipe_depth: usize,
     rows: exl3.project_rows.Mode,
     prefill_int8: bool,
+    engram_shard: ?EngramShard = null,
     trace: ?*Trace,
     tap: ?TapSink,
     profile: ?*Profile,
@@ -160,8 +273,11 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, mix: ?*HcMix, qu
     };
     if (ctx.fusedOn(sc) and c.experts <= 1024) {
         const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
+        const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and (!mlx.engine.isStream(sc.s) or gateNaxMetallibReady());
         const logits = if (rows <= gate_rows and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
+        else if (use_gate_nax)
+            try kernels.gateLogitsNax(sc, h, ly.gate_w)
         else
             try gateLogitsWide(sc, h, ly.gate_w);
         var r = if (mix) |mx| blk: {
@@ -469,9 +585,10 @@ fn routedWithShared(sc: *Scope, sl: SharedLayer, out_dt: mlx.mlx_dtype, limit: c
     return try sc.keep(y);
 }
 
-fn prefillWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes) !?A {
-    const se = w_mod.sharedBank(ly) orelse return null;
-    const y = try exl3.rate_groups.moePrefillSharedFusedEarly(sc.s, x, rb, flat, scores, k, limit, se, early) orelse return null;
+fn prefillWithShared(sc: *Scope, sl: SharedLayer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, early: ?*exl3.rate_groups.EarlyPlanes) !?A {
+    const se = w_mod.sharedBank(sl.ly) orelse return null;
+    const out_dt: mlx.mlx_dtype = if (sl.act == .bfloat16) .bfloat16 else .float32;
+    const y = try exl3.rate_groups.moePrefillSharedFusedEarlyTo(sc.s, x, rb, flat, scores, k, limit, se, early, out_dt) orelse return null;
     return try sc.keep(y);
 }
 
@@ -588,7 +705,7 @@ fn stqRoutedEarlyWith(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
         return sc.reshape(try sc.keep(try exl3.rate_groups.moeDecodeClamped(sc.s, x, rb, flat, scores, k, .float32, sy, null, limit)), &.{ ci(L), ci(dim(x, 1)) });
     }
     if (shared == .layer) {
-        if (try prefillWithShared(sc, shared.layer.ly, limit, rb, x, flat, scores, k, early)) |y| return y;
+        if (try prefillWithShared(sc, shared.layer, limit, rb, x, flat, scores, k, early)) |y| return y;
     }
     const sy = try shared.value(sc, x);
     exl3.kernels.setDecodeParams(dec);
@@ -608,7 +725,8 @@ pub fn stqRoutedStaged(sc: *Scope, dec: exl3.format.Decode, limit: c_int, x: A, 
     exl3.kernels.setDecodeParams(dec);
     if (shared == .layer) {
         if (w_mod.sharedBank(shared.layer.ly)) |se| {
-            if (try exl3.rate_groups.moePrefillSharedFusedStaged(sc.s, x, flat, scores, k, limit, se, stages)) |y| return try sc.keep(y);
+            const out_dt: mlx.mlx_dtype = if (shared.layer.act == .bfloat16) .bfloat16 else .float32;
+            if (try exl3.rate_groups.moePrefillSharedFusedStagedTo(sc.s, x, flat, scores, k, limit, se, stages, out_dt)) |y| return try sc.keep(y);
         }
     }
     const sy = try shared.value(sc, x);
@@ -764,12 +882,15 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             if (pf) |p| try p.mark(.shared, &.{sa});
         }
         const host0 = if (pf != null and hk.host_ns != null) hk.host_ns.?(hk.ctx) else 0;
-        const out = try sc.astype(try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy), ctx.act);
+        const raw_out = try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy);
+        const out = if (mlx.mlx_array_dtype(raw_out) == ctx.act) raw_out else try sc.astype(raw_out, ctx.act);
         if (pf) |p| {
             try p.mark(.routed, &.{out});
             if (hk.host_ns) |f| p.hostShare(f(hk.ctx) - host0);
         }
-        if (!early and !(mlx.engine.isStream(ctx.s) and residentLayer(ctx, li) and !ctx.sync_layers and dim(h, 0) <= JOINED_NARROW_ROWS)) {
+        // Under TP the collective that follows commits this pass with its RDMA signal: a submit here only adds an empty one.
+        const collective_commits = tp.on() and pipeOn(ctx, dim(h, 0));
+        if (!early and !collective_commits and !(mlx.engine.isStream(ctx.s) and residentLayer(ctx, li) and !ctx.sync_layers and dim(h, 0) <= JOINED_NARROW_ROWS)) {
             try if (pipeOn(ctx, dim(h, 0))) w_mod.submit(out) else mlx.check(mlx.mlx_array_eval(out));
         }
         return out;
@@ -872,22 +993,533 @@ pub fn settleRecord(ctx: MoeCtx, u: *const Unresolved) !?A {
 
 // ── Engram layer write ──────────────────────────────────────────────────
 
-/// The gated write of the n-gram rows into the stream `[L, hc, dim]`: `wkv` turns the rows into one key
-/// per copy plus a shared value, and the gate is the sigmoid of the signed sqrt of a per-copy
-/// normalized stream-key dot.
-pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A) !A {
-    const reshaped = try sc.reshape(rows, &.{ ci(dim(x, 0)), -1 });
-    const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sc.astype(reshaped, ctx.act);
-    if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);
-    const kv = try e.wkv.apply(sc, wkv_in);
+/// Packed Engram shard kernel (plain): computes per-(row, copy) f32 gates in bit-exact
+/// `ENGRAM_SOURCE` reduction order and packs `[value[D], gate[HC] as f32 bits]` into one contiguous
+/// `[L_local, P_COLS]` `KT` tensor (`4x` smaller RDMA gather than `[L_local, HC, D]`).
+pub const ENGRAM_PACK_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int TG = int(threads_per_threadgroup.x), j = int(threadgroup_position_in_grid.y), l = int(threadgroup_position_in_grid.z);
+    \\const int HC = qk_shape[0], D = qk_shape[1];
+    \\const int W = (sizeof(KT) == 2) ? 2 : 1;
+    \\const int raw_cols = D + W * HC;
+    \\const int P_COLS = ((D & 3) == 0) ? ((raw_cols + 3) & ~3) : raw_cols;
+    \\const size_t xo = (size_t(l) * HC + j) * D;
+    \\const size_t ko = size_t(l) * (HC + 1) * D + size_t(j) * D;
+    \\const size_t vo = size_t(l) * (HC + 1) * D + size_t(HC) * D;
+    \\const size_t po = size_t(l) * size_t(P_COLS);
+    \\threadgroup float part[3][32];
+    \\float sh = 0.0f, sk = 0.0f, sd = 0.0f;
+    \\const int blocks = D / (TG * 4), extra = D - blocks * TG * 4;
+    \\for (int b = 0; b <= blocks; ++b) {
+    \\  const int c0 = b * TG * 4 + int(t) * 4;
+    \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
+    \\  if (n == 4 && (D & 3) == 0) {
+    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);
+    \\    const metal::vec<KT, 4> kv4 = *(const device metal::vec<KT, 4>*)(kv + ko + c0);
+    \\    const float4 qv = *(const device float4*)(qk + size_t(j) * D + c0);
+    \\    if (j == 0) {
+    \\      *(device metal::vec<KT, 4>*)(out + po + c0) = *(const device metal::vec<KT, 4>*)(kv + vo + c0);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      const float hv = float(xv[i]), kk = float(kv4[i]);
+    \\      const float h2 = hv * hv, k2 = kk * kk, hq = hv * qv[i];
+    \\      const float p = hq * kk;
+    \\      sh = h2 + sh;
+    \\      sk = k2 + sk;
+    \\      sd = p + sd;
+    \\    }
+    \\  } else {
+    \\    for (int i = 0; i < n; ++i) {
+    \\      const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
+    \\      if (j == 0) out[po + c0 + i] = kv[vo + c0 + i];
+    \\      const float h2 = hv * hv, k2 = kk * kk, hq = hv * qk[size_t(j) * D + c0 + i];
+    \\      const float p = hq * kk;
+    \\      sh = h2 + sh;
+    \\      sk = k2 + sk;
+    \\      sd = p + sd;
+    \\    }
+    \\  }
+    \\}
+    \\if (TG > 1) {
+    \\  sh = metal::simd_sum(sh);
+    \\  sk = metal::simd_sum(sk);
+    \\  sd = metal::simd_sum(sd);
+    \\}
+    \\if (TG > 32) {
+    \\  if (lane == 0u) { part[0][sg] = sh; part[1][sg] = sk; part[2][sg] = sd; }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  const bool own = int(t) < TG / 32;
+    \\  sh = metal::simd_sum(own ? part[0][t] : 0.0f);
+    \\  sk = metal::simd_sum(own ? part[1][t] : 0.0f);
+    \\  sd = metal::simd_sum(own ? part[2][t] : 0.0f);
+    \\}
+    \\if (t == 0u) {
+    \\  const float mh = sh * cst[0], mk = sk * cst[0];
+    \\  const float eh = mh + cst[1], ek = mk + cst[1];
+    \\  const float rh = metal::precise::rsqrt(eh), rk = metal::precise::rsqrt(ek);
+    \\  const float rr = rh * rk;
+    \\  const float d1 = sd * rr;
+    \\  const float dot = d1 * cst[2];
+    \\  const float ad = metal::abs(dot);
+    \\  const float mg = metal::precise::sqrt(metal::isnan(ad) || ad > 1e-6f ? ad : 1e-6f);
+    \\  const float s = dot < 0.0f ? -mg : mg;
+    \\  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
+    \\  const float g = s < 0.0f ? y : 1.0f - y;
+    \\  if constexpr (sizeof(KT) == 2) {
+    \\    const uint bits = as_type<uint>(g);
+    \\    device ushort* dst = (device ushort*)(out + po + D) + size_t(j) * 2u;
+    \\    dst[0] = ushort(bits & 0xFFFFu);
+    \\    dst[1] = ushort(bits >> 16u);
+    \\  } else {
+    \\    out[po + D + j] = KT(g);
+    \\  }
+    \\  if (j == 0) {
+    \\    for (int p = raw_cols; p < P_COLS; ++p) out[po + p] = KT(0);
+    \\  }
+    \\}
+;
+
+/// Packed Engram shard kernel (ablated): bit-exact with `ENGRAM_ABL_SOURCE`, packing
+/// `[raw_value[D], gate[HC], dot(raw_value, dir) * strength]` so projection stays in f32 without rounding.
+pub const ENGRAM_PACK_ABL_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int TG = int(threads_per_threadgroup.x), j = int(threadgroup_position_in_grid.y), l = int(threadgroup_position_in_grid.z);
+    \\const int HC = qk_shape[0], D = qk_shape[1];
+    \\const int W = (sizeof(KT) == 2) ? 2 : 1;
+    \\const int raw_cols = D + W * (HC + 1);
+    \\const int P_COLS = ((D & 3) == 0) ? ((raw_cols + 3) & ~3) : raw_cols;
+    \\const size_t xo = (size_t(l) * HC + j) * D;
+    \\const size_t ko = size_t(l) * (HC + 1) * D + size_t(j) * D;
+    \\const size_t vo = size_t(l) * (HC + 1) * D + size_t(HC) * D;
+    \\const size_t po = size_t(l) * size_t(P_COLS);
+    \\threadgroup float part[4][32];
+    \\float sh = 0.0f, sk = 0.0f, sd = 0.0f, sv = 0.0f;
+    \\const int blocks = D / (TG * 4), extra = D - blocks * TG * 4;
+    \\for (int b = 0; b <= blocks; ++b) {
+    \\  const int c0 = b * TG * 4 + int(t) * 4;
+    \\  const int n = b < blocks ? 4 : metal::clamp(extra - int(t) * 4, 0, 4);
+    \\  if (n == 4 && (D & 3) == 0) {
+    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo + c0);
+    \\    const metal::vec<KT, 4> kv4 = *(const device metal::vec<KT, 4>*)(kv + ko + c0);
+    \\    const float4 qv = *(const device float4*)(qk + size_t(j) * D + c0);
+    \\    if (j == 0) {
+    \\      const metal::vec<KT, 4> vv4 = *(const device metal::vec<KT, 4>*)(kv + vo + c0);
+    \\      const float4 dv4 = *(const device float4*)(dir + c0);
+    \\      *(device metal::vec<KT, 4>*)(out + po + c0) = vv4;
+    \\      #pragma clang loop unroll(full)
+    \\      for (int i = 0; i < 4; ++i) sv = float(vv4[i]) * dv4[i] + sv;
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      const float hv = float(xv[i]), kk = float(kv4[i]);
+    \\      sh = hv * hv + sh;
+    \\      sk = kk * kk + sk;
+    \\      sd = (hv * qv[i]) * kk + sd;
+    \\    }
+    \\  } else {
+    \\    for (int i = 0; i < n; ++i) {
+    \\      const float hv = float(x[xo + c0 + i]), kk = float(kv[ko + c0 + i]);
+    \\      if (j == 0) {
+    \\        const KT vv_raw = kv[vo + c0 + i];
+    \\        out[po + c0 + i] = vv_raw;
+    \\        sv = float(vv_raw) * dir[c0 + i] + sv;
+    \\      }
+    \\      sh = hv * hv + sh;
+    \\      sk = kk * kk + sk;
+    \\      sd = (hv * qk[size_t(j) * D + c0 + i]) * kk + sd;
+    \\    }
+    \\  }
+    \\}
+    \\if (TG > 1) {
+    \\  sh = metal::simd_sum(sh);
+    \\  sk = metal::simd_sum(sk);
+    \\  sd = metal::simd_sum(sd);
+    \\  if (j == 0) sv = metal::simd_sum(sv);
+    \\}
+    \\if (TG > 32) {
+    \\  if (lane == 0u) { part[0][sg] = sh; part[1][sg] = sk; part[2][sg] = sd; part[3][sg] = sv; }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  const bool own = int(t) < TG / 32;
+    \\  sh = metal::simd_sum(own ? part[0][t] : 0.0f);
+    \\  sk = metal::simd_sum(own ? part[1][t] : 0.0f);
+    \\  sd = metal::simd_sum(own ? part[2][t] : 0.0f);
+    \\  if (j == 0) sv = metal::simd_sum(own ? part[3][t] : 0.0f);
+    \\}
+    \\if (t == 0u) {
+    \\  const float mh = sh * cst[0], mk = sk * cst[0];
+    \\  const float eh = mh + cst[1], ek = mk + cst[1];
+    \\  const float rh = metal::precise::rsqrt(eh), rk = metal::precise::rsqrt(ek);
+    \\  const float rr = rh * rk;
+    \\  const float d1 = sd * rr;
+    \\  const float dot = d1 * cst[2];
+    \\  const float ad = metal::abs(dot);
+    \\  const float mg = metal::precise::sqrt(metal::isnan(ad) || ad > 1e-6f ? ad : 1e-6f);
+    \\  const float s = dot < 0.0f ? -mg : mg;
+    \\  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
+    \\  const float g = s < 0.0f ? y : 1.0f - y;
+    \\  if constexpr (sizeof(KT) == 2) {
+    \\    const uint bits = as_type<uint>(g);
+    \\    device ushort* dst = (device ushort*)(out + po + D) + size_t(j) * 2u;
+    \\    dst[0] = ushort(bits & 0xFFFFu);
+    \\    dst[1] = ushort(bits >> 16u);
+    \\  } else {
+    \\    out[po + D + j] = KT(g);
+    \\  }
+    \\  if (j == 0) {
+    \\    const float ds = sv * cst[3];
+    \\    if constexpr (sizeof(KT) == 2) {
+    \\      const uint dbits = as_type<uint>(ds);
+    \\      device ushort* ddst = (device ushort*)(out + po + D) + size_t(HC) * 2u;
+    \\      ddst[0] = ushort(dbits & 0xFFFFu);
+    \\      ddst[1] = ushort(dbits >> 16u);
+    \\    } else {
+    \\      out[po + D + HC] = KT(ds);
+    \\    }
+    \\    for (int p = raw_cols; p < P_COLS; ++p) out[po + p] = KT(0);
+    \\  }
+    \\}
+;
+
+/// Local fused apply of gathered `[L, P_COLS]` packed Engram rows onto `x [L, HC, D]` (plain):
+/// reads each value element once across all `HC` copies, bit-exact with `ENGRAM_SOURCE`.
+pub const ENGRAM_APPLY_PACKED_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const int l = int(thread_position_in_grid.y);
+    \\const int c0 = int(thread_position_in_grid.x) * 4;
+    \\const int HC = x_shape[1], D = x_shape[2];
+    \\if (c0 >= D) return;
+    \\const int P_COLS = packed_shape[1];
+    \\const size_t po = size_t(l) * size_t(P_COLS);
+    \\const int n = metal::min(4, D - c0);
+    \\if (n == 4 && (D & 3) == 0) {
+    \\  const metal::vec<KT, 4> vv = *(const device metal::vec<KT, 4>*)(packed + po + c0);
+    \\  float vf[4];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) vf[i] = float(vv[i]);
+    \\  for (int j = 0; j < HC; ++j) {
+    \\    float g;
+    \\    if constexpr (sizeof(KT) == 2) {
+    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
+    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\    } else {
+    \\      g = float(packed[po + D + j]);
+    \\    }
+    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
+    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo);
+    \\    metal::vec<OT, 4> ov;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 4; ++i) ov[i] = OT(float(xv[i]) + g * vf[i]);
+    \\    *(device metal::vec<OT, 4>*)(out + xo) = ov;
+    \\  }
+    \\} else {
+    \\  for (int j = 0; j < HC; ++j) {
+    \\    float g;
+    \\    if constexpr (sizeof(KT) == 2) {
+    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
+    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\    } else {
+    \\      g = float(packed[po + D + j]);
+    \\    }
+    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
+    \\    for (int i = 0; i < n; ++i) {
+    \\      const float gv = g * float(packed[po + c0 + i]);
+    \\      out[xo + i] = OT(float(x[xo + i]) + gv);
+    \\    }
+    \\  }
+    \\}
+;
+
+/// Local fused apply of gathered `[L, P_COLS]` packed Engram rows onto `x [L, HC, D]` (ablated):
+/// reconstructs `v_proj = float(v) - ds * dir` in f32 once per row-chunk across all `HC` copies, bit-exact with `ENGRAM_ABL_SOURCE`.
+pub const ENGRAM_APPLY_PACKED_ABL_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const int l = int(thread_position_in_grid.y);
+    \\const int c0 = int(thread_position_in_grid.x) * 4;
+    \\const int HC = x_shape[1], D = x_shape[2];
+    \\if (c0 >= D) return;
+    \\const int P_COLS = packed_shape[1];
+    \\const size_t po = size_t(l) * size_t(P_COLS);
+    \\float ds;
+    \\if constexpr (sizeof(KT) == 2) {
+    \\  const device ushort* dsrc = (const device ushort*)(packed + po + D) + size_t(HC) * 2u;
+    \\  ds = as_type<float>(uint(dsrc[0]) | (uint(dsrc[1]) << 16u));
+    \\} else {
+    \\  ds = float(packed[po + D + HC]);
+    \\}
+    \\const int n = metal::min(4, D - c0);
+    \\if (n == 4 && (D & 3) == 0) {
+    \\  const metal::vec<KT, 4> vv = *(const device metal::vec<KT, 4>*)(packed + po + c0);
+    \\  const float4 dv = *(const device float4*)(dir + c0);
+    \\  float vp[4];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 4; ++i) vp[i] = float(vv[i]) - ds * dv[i];
+    \\  for (int j = 0; j < HC; ++j) {
+    \\    float g;
+    \\    if constexpr (sizeof(KT) == 2) {
+    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
+    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\    } else {
+    \\      g = float(packed[po + D + j]);
+    \\    }
+    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
+    \\    const metal::vec<OT, 4> xv = *(const device metal::vec<OT, 4>*)(x + xo);
+    \\    metal::vec<OT, 4> ov;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 4; ++i) ov[i] = OT(float(xv[i]) + g * vp[i]);
+    \\    *(device metal::vec<OT, 4>*)(out + xo) = ov;
+    \\  }
+    \\} else {
+    \\  for (int j = 0; j < HC; ++j) {
+    \\    float g;
+    \\    if constexpr (sizeof(KT) == 2) {
+    \\      const device ushort* src = (const device ushort*)(packed + po + D) + size_t(j) * 2u;
+    \\      g = as_type<float>(uint(src[0]) | (uint(src[1]) << 16u));
+    \\    } else {
+    \\      g = float(packed[po + D + j]);
+    \\    }
+    \\    const size_t xo = (size_t(l) * HC + j) * D + c0;
+    \\    for (int i = 0; i < n; ++i) {
+    \\      const float vp = float(packed[po + c0 + i]) - ds * dir[c0 + i];
+    \\      out[xo + i] = OT(float(x[xo + i]) + g * vp);
+    \\    }
+    \\  }
+    \\}
+;
+
+var engram_pack_def = metal_def.Def{ .name = "dsv41_engram_pack", .ins = &.{ "x", "kv", "qk", "cst" }, .outs = &.{"out"}, .source = ENGRAM_PACK_SOURCE };
+var engram_pack_abl_def = metal_def.Def{ .name = "dsv41_engram_pack_abl", .ins = &.{ "x", "kv", "qk", "cst", "dir" }, .outs = &.{"out"}, .source = ENGRAM_PACK_ABL_SOURCE };
+var engram_apply_packed_def = metal_def.Def{ .name = "dsv41_engram_apply_packed", .ins = &.{ "x", "packed" }, .outs = &.{"out"}, .source = ENGRAM_APPLY_PACKED_SOURCE };
+var engram_apply_packed_abl_def = metal_def.Def{ .name = "dsv41_engram_apply_packed_abl", .ins = &.{ "x", "packed", "dir" }, .outs = &.{"out"}, .source = ENGRAM_APPLY_PACKED_ABL_SOURCE };
+
+fn engramRowReduceThreads(n: usize) usize {
+    if (n <= 64) return 1;
+    if (n <= 512) return 32;
+    if (n <= 1024) return 128;
+    return @min(1024, ((n + 3) / 4 + 31) / 32 * 32);
+}
+
+fn launchEngramKernel(sc: *Scope, def: *metal_def.Def, inputs: []const A, outs: []const metal_def.OutSpec, grid: metal_def.Grid, tg: metal_def.Grid, dts: []const metal_def.TDtype, result: []A) !void {
+    try metal_def.launch(sc.s, def, inputs, outs, grid, tg, &.{}, dts, result);
+    for (result, 0..) |a, i| {
+        _ = sc.keep(a) catch |e| {
+            for (result[i + 1 ..]) |r| _ = mlx.mlx_array_free(r);
+            return e;
+        };
+    }
+}
+
+/// Column width of a packed Engram row (`[value[D], gates[HC](, ds), align pad]`).
+pub fn engramPackedCols(d: usize, hc: usize, kv_dt: mlx.mlx_dtype, ablated: bool) usize {
+    const w: usize = if (kv_dt == .bfloat16) 2 else 1;
+    const raw = d + w * (hc + @as(usize, @intFromBool(ablated)));
+    return if (d % 4 == 0) (raw + 3) & ~@as(usize, 3) else raw;
+}
+
+fn engramPackKernelOk(sc: *Scope, ctx: MoeCtx, x_dt: mlx.mlx_dtype, kv_dt: mlx.mlx_dtype) bool {
+    if (!ctx.fusedOn(sc)) return false;
+    if ((x_dt != .bfloat16 and x_dt != .float32) or (kv_dt != .bfloat16 and kv_dt != .float32)) return false;
+    const ablated = ctx.ablation != null;
+    if (ctx.ablation) |a| if (a.direction.len != ctx.cfg.dim) return false;
+    return !mlx.engine.isStream(sc.s) or engramPackMetallibReady(x_dt, kv_dt, ablated);
+}
+
+fn engramPackKv(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) !A {
+    const L = dim(x, 0);
+    const hc = dim(x, 1);
+    const d = dim(x, 2);
+    const x_dt = mlx.mlx_array_dtype(x);
+    const kv_dt = mlx.mlx_array_dtype(kv);
+    const ablated = ctx.ablation != null;
+    const p_cols = engramPackedCols(d, hc, kv_dt, ablated);
+    if (engramPackKernelOk(sc, ctx, x_dt, kv_dt)) {
+        const tg = engramRowReduceThreads(d);
+        var o: [1]A = undefined;
+        const dts = [_]metal_def.TDtype{ .{ .name = "OT", .dt = x_dt }, .{ .name = "KT", .dt = kv_dt } };
+        if (ctx.ablation) |a| {
+            const cst = try sc.floats(&.{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), ctx.cfg.eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))), a.strength }, &.{4});
+            const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
+            try launchEngramKernel(sc, &engram_pack_abl_def, &.{ x, kv, e.qk, cst, dir }, &.{.{ .shape = &.{ ci(L), ci(p_cols) }, .dt = kv_dt }}, .{ tg, hc, L }, .{ tg, 1, 1 }, &dts, &o);
+        } else {
+            const cst = try sc.floats(&.{ @floatCast(1.0 / @as(f64, @floatFromInt(d))), ctx.cfg.eps, 1.0 / @sqrt(@as(f32, @floatFromInt(d))) }, &.{3});
+            try launchEngramKernel(sc, &engram_pack_def, &.{ x, kv, e.qk, cst }, &.{.{ .shape = &.{ ci(L), ci(p_cols) }, .dt = kv_dt }}, .{ tg, hc, L }, .{ tg, 1, 1 }, &dts, &o);
+        }
+        return o[0];
+    }
+    var sub = sc.child();
+    defer sub.deinit();
+    const key_ = try sub.reshape(try sub.astype(try sub.slice(kv, -1, 0, hc * d), .float32), &.{ ci(L), ci(hc), ci(d) });
+    const raw_value = try sub.slice(kv, -1, hc * d, (hc + 1) * d);
+    const hf = try sub.astype(x, .float32);
+    const eps = try sub.f(ctx.cfg.eps);
+    const rs_h = try sub.op1(mlx.mlx_rsqrt, try sub.add(try sub.mean(try sub.op1(mlx.mlx_square, hf), -1, false), eps));
+    const rs_k = try sub.op1(mlx.mlx_rsqrt, try sub.add(try sub.mean(try sub.op1(mlx.mlx_square, key_), -1, false), eps));
+    const dot = try sub.mul(try sub.mul(try sub.sum(try sub.mul(try sub.mul(hf, e.qk), key_), -1, false), try sub.mul(rs_h, rs_k)), try sub.f(1.0 / @sqrt(@as(f32, @floatFromInt(d)))));
+    const mag = try sub.op1(mlx.mlx_sqrt, try sub.maximum(try sub.op1(mlx.mlx_abs, dot), try sub.f(1e-6)));
+    const gate_value = try sub.sigmoid(try sub.where(try sub.lt(dot, try sub.f(0)), try sub.op1(mlx.mlx_negative, mag), mag));
+    const scalars_f32 = if (ctx.ablation) |a| blk: {
+        const dir = try sub.floats(a.direction, &.{@intCast(a.direction.len)});
+        const ds = try sub.mul(try sub.matmul(try sub.astype(raw_value, .float32), try sub.expand(dir, 1)), try sub.f(a.strength));
+        break :blk try sub.concat(&.{ gate_value, ds }, -1);
+    } else gate_value;
+    const scalars_k = if (kv_dt == .bfloat16) try sub.view(try sub.contiguous(scalars_f32), .bfloat16) else scalars_f32;
+    const raw_cols = d + dim(scalars_k, 1);
+    const packed_out = if (p_cols > raw_cols)
+        try sub.concat(&.{ raw_value, scalars_k, try sub.zeros(&.{ ci(L), ci(p_cols - raw_cols) }, kv_dt) }, -1)
+    else
+        try sub.concat(&.{ raw_value, scalars_k }, -1);
+    return sc.keep(sub.out(packed_out));
+}
+
+/// Applies gathered packed Engram rows `[L, P_COLS]` onto `x [L, hc, dim]`, bit-exact with `engramGateApply`.
+pub fn engramApplyPacked(sc: *Scope, ctx: MoeCtx, x: A, packed_rows: A) !A {
+    const L = dim(x, 0);
+    const hc = dim(x, 1);
+    const d = dim(x, 2);
+    const x_dt = mlx.mlx_array_dtype(x);
+    const kv_dt = mlx.mlx_array_dtype(packed_rows);
+    if (engramPackKernelOk(sc, ctx, x_dt, kv_dt)) {
+        const quads = (d + 3) / 4;
+        const tg: usize = @min(256, ((quads + 31) / 32) * 32);
+        const grid_x = ((quads + tg - 1) / tg) * tg;
+        var o: [1]A = undefined;
+        const dts = [_]metal_def.TDtype{ .{ .name = "OT", .dt = x_dt }, .{ .name = "KT", .dt = kv_dt } };
+        if (ctx.ablation) |a| {
+            const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
+            try launchEngramKernel(sc, &engram_apply_packed_abl_def, &.{ x, packed_rows, dir }, &.{.{ .shape = mlx.getShape(x), .dt = x_dt }}, .{ grid_x, L, 1 }, .{ tg, 1, 1 }, &dts, &o);
+        } else {
+            try launchEngramKernel(sc, &engram_apply_packed_def, &.{ x, packed_rows }, &.{.{ .shape = mlx.getShape(x), .dt = x_dt }}, .{ grid_x, L, 1 }, .{ tg, 1, 1 }, &dts, &o);
+        }
+        return o[0];
+    }
+    var sub = sc.child();
+    defer sub.deinit();
+    const w: usize = if (kv_dt == .bfloat16) 2 else 1;
+    const n_scalars = hc + @as(usize, @intFromBool(ctx.ablation != null));
+    const raw_value_f32 = try sub.astype(try sub.slice(packed_rows, -1, 0, d), .float32);
+    const scalars_raw = try sub.contiguous(try sub.slice(packed_rows, -1, d, d + w * n_scalars));
+    const scalars_f32 = if (kv_dt == .bfloat16) try sub.view(scalars_raw, .float32) else scalars_raw;
+    const gate_value = if (ctx.ablation != null) try sub.slice(scalars_f32, -1, 0, hc) else scalars_f32;
+    const value = if (ctx.ablation) |a| blk: {
+        const ds = try sub.slice(scalars_f32, -1, hc, hc + 1);
+        const dir = try sub.floats(a.direction, &.{@intCast(a.direction.len)});
+        break :blk try sub.sub(raw_value_f32, try sub.mul(ds, dir));
+    } else raw_value_f32;
+    const hf = try sub.astype(x, .float32);
+    return sc.keep(sub.out(try sub.astype(try sub.add(hf, try sub.mul(try sub.expand(gate_value, -1), try sub.expand(value, 1))), x_dt)));
+}
+
+/// `SUSHI_DSV41_ENGRAM_DIAG=1`: evaluates each Engram stage's output before the next is built and logs the host wall
+/// time it took, so a wide chunk's Engram time splits into inputs, `wkv`, gate or pack, gather and apply.
+const EngramDiag = struct {
+    var env: ?bool = null;
+    var last: std.Io.Timestamp = undefined;
+
+    fn on() bool {
+        return io_util.diagEnvOnCached(&env, "SUSHI_DSV41_ENGRAM_DIAG") and plan_api.session.mode != .dry;
+    }
+
+    fn begin() void {
+        if (on()) last = std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .boot);
+    }
+
+    fn fence(label: []const u8, rows: usize, a: A) void {
+        if (!on()) return;
+        mlx.check(mlx.mlx_array_eval(a)) catch return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const now = std.Io.Timestamp.now(io, .boot);
+        const ms = @as(f64, @floatFromInt(last.durationTo(now).nanoseconds)) / 1e6;
+        last = now;
+        log.info("[dsv41-engram-diag] {s} rows={d} ms={d:.2}\n", .{ label, rows, ms });
+    }
+};
+
+pub fn engramShardFits(ctx: MoeCtx, L: usize) ?EngramShard {
+    if (ctx.tap != null) return null;
+    const sp = ctx.engram_shard orelse return null;
+    if (sp.size <= 1 or sp.size > 8 or L <= NARROW_ROWS or L % sp.size != 0) return null;
+    return sp;
+}
+
+fn engramGateApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, kv: A) !A {
     // One threadgroup a (row, copy) at any width: the op chain's f32 intermediates are ~670 MB each at 8192 rows.
     if (ctx.ablation) |a| {
+        const x_dt = mlx.mlx_array_dtype(x);
+        const kv_dt = mlx.mlx_array_dtype(kv);
+        const abl_kernel_ok = ctx.fusedOn(sc) and a.direction.len == ctx.cfg.dim and (x_dt == .bfloat16 or x_dt == .float32) and (kv_dt == .bfloat16 or kv_dt == .float32) and (!mlx.engine.isStream(sc.s) or engramAblMetallibReady(x_dt, kv_dt));
+        if (abl_kernel_ok) {
+            const dir = try sc.floats(a.direction, &.{@intCast(a.direction.len)});
+            return kernels.engramGateAbl(sc, x, kv, e.qk, ctx.cfg.eps, dir, a.strength);
+        }
         var sub = sc.child();
         defer sub.deinit();
         return sc.keep(sub.out(try gate(&sub, ctx.cfg, e.qk, x, kv, a)));
     }
     if (ctx.fusedOn(sc)) return kernels.engramGate(sc, x, kv, e.qk, ctx.cfg.eps);
     return engramGateOps(sc, ctx.cfg, e.qk, x, kv);
+}
+
+/// Computes this rank's packed row shard `[L_local, P_COLS]` (`value + gates[, ds]`, `4x` smaller
+/// than `[L_local, hc, dim]`), or all shards stacked when `sp.sim`, so callers can overlap `tp.allGatherBegin`.
+pub fn engramPackLocal(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A, sp: EngramShard) !A {
+    const L = dim(x, 0);
+    const L_local = L / sp.size;
+    if (sp.rows_local and sp.sim) return error.EngramShard;
+    const reshaped = try sc.reshape(rows, &.{ ci(if (sp.rows_local) L_local else L), -1 });
+    const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sc.astype(reshaped, ctx.act);
+    if (sp.sim) {
+        var parts: [8]A = undefined;
+        for (0..sp.size) |j| {
+            const r0 = j * L_local;
+            const r1 = r0 + L_local;
+            const xj = try sc.slice(x, 0, r0, r1);
+            const kvj = try e.wkv.apply(sc, try sc.slice(wkv_in, 0, r0, r1));
+            parts[j] = try engramPackKv(sc, ctx, e, xj, kvj);
+        }
+        return sc.concat(parts[0..sp.size], 0);
+    }
+    const r0 = sp.rank * L_local;
+    const r1 = r0 + L_local;
+    EngramDiag.begin();
+    EngramDiag.fence("shard inputs x", L, x);
+    EngramDiag.fence("shard inputs rows", L, wkv_in);
+    const x_local = try sc.slice(x, 0, r0, r1);
+    const kv_local = try e.wkv.apply(sc, if (sp.rows_local) wkv_in else try sc.slice(wkv_in, 0, r0, r1));
+    EngramDiag.fence("shard wkv", L_local, kv_local);
+    const packed_local = try engramPackKv(sc, ctx, e, x_local, kv_local);
+    EngramDiag.fence("shard pack", L_local, packed_local);
+    return packed_local;
+}
+
+/// The gated write of the n-gram rows into the stream `[L, hc, dim]`: `wkv` turns the rows into one key
+/// per copy plus a shared value, and the gate is the sigmoid of the signed sqrt of a per-copy
+/// normalized stream-key dot.
+pub fn engramApply(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A) !A {
+    if (engramShardFits(ctx, dim(x, 0))) |sp| {
+        const packed_local = try engramPackLocal(sc, ctx, e, x, rows, sp);
+        if (sp.sim) return engramApplyPacked(sc, ctx, x, packed_local);
+        var h = try tp.allGatherBegin(sc, packed_local);
+        errdefer h.deinit();
+        const packed_all = try tp.allGatherAwait(sc, &h);
+        EngramDiag.fence("shard gather", dim(x, 0), packed_all);
+        const applied = try engramApplyPacked(sc, ctx, x, packed_all);
+        EngramDiag.fence("shard apply", dim(x, 0), applied);
+        return applied;
+    }
+    if (ctx.engram_shard) |sp| if (sp.rows_local) return error.EngramShard;
+    const reshaped = try sc.reshape(rows, &.{ ci(dim(x, 0)), -1 });
+    const wkv_in = if (mlx.mlx_array_dtype(reshaped) == ctx.act) reshaped else try sc.astype(reshaped, ctx.act);
+    if (ctx.tap) |t| try t.input(t.ctx, e.layer, .engram_in, wkv_in);
+    EngramDiag.begin();
+    EngramDiag.fence("inputs x", dim(x, 0), x);
+    EngramDiag.fence("inputs rows", dim(x, 0), wkv_in);
+    const kv = try e.wkv.apply(sc, wkv_in);
+    EngramDiag.fence("wkv", dim(x, 0), kv);
+    const gated = try engramGateApply(sc, ctx, e, x, kv);
+    EngramDiag.fence("gate", dim(x, 0), gated);
+    return gated;
 }
 
 /// `engramApply`, except on an image span's rows (`img`, none for text): the reference shuts their gate, so
@@ -904,6 +1536,11 @@ pub fn engramWrite(sc: *Scope, ctx: MoeCtx, e: *const EngramLayer, x: A, rows: A
 /// `engramApply` after `wkv`, as the op chain.
 pub fn engramGateOps(sc: *Scope, c: *const Config, qk: A, x: A, kv: A) !A {
     return gate(sc, c, qk, x, kv, null);
+}
+
+/// Ablated `engramApply` after `wkv`, as the op chain reference.
+pub fn engramGateAblOps(sc: *Scope, c: *const Config, qk: A, x: A, kv: A, active: @import("../ablation.zig").Active) !A {
+    return gate(sc, c, qk, x, kv, active);
 }
 
 fn gate(sc: *Scope, c: *const Config, qk: A, x: A, kv: A, active: ?@import("../ablation.zig").Active) !A {
