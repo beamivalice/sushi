@@ -1780,17 +1780,28 @@ test "dsv41 fused attention: a row's heads are the same bits in one span and in 
         var store: ?Rows = if (c.K > 0) try packedStore(&sc, d.comp) else null;
         defer if (store) |*r| r.deinit();
         const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.hd)));
+        const Part = struct { a: usize, b: usize, arr: A };
+        const ArmRec = struct {
+            nax: bool,
+            raw: bool,
+            whole_a: A,
+            parts: [6]Part,
+            np: usize,
+        };
+        var batch: [28]A = undefined;
+        var n_batch: usize = 0;
+        var arms: [4]ArmRec = undefined;
+        var n_arms: usize = 0;
         for ([_]bool{ false, true }) |nax| {
             if (nax and !kernels.attnNaxFits(c.H, c.hd)) continue;
             for ([_]bool{ false, true }) |raw| {
                 if (raw and store == null) continue;
                 const whole_picks: Picks = if (store) |*r| try packedPicks(&sc, r, d.topk, raw) else .{};
                 const whole_a = try sc.astype(try fusedHeads(&sc, d.sink, d.q, d.keys, c.wp, c.window, whole_picks, scale, .bfloat16, null, nax), .float32);
-                const Part = struct { a: usize, b: usize, arr: A };
                 var parts: [6]Part = undefined;
                 var np: usize = 0;
-                var batch: [7]A = undefined;
-                batch[0] = whole_a;
+                batch[n_batch] = whole_a;
+                n_batch += 1;
                 // Cuts at a row of a threadgroup's own, inside the window of the span's first row, and past it.
                 for ([_]usize{ 1, c.window + 5, c.L - 1 }) |cut| {
                     if (cut == 0 or cut >= c.L) continue;
@@ -1804,18 +1815,23 @@ test "dsv41 fused attention: a row's heads are the same bits in one span and in 
                         const picks: Picks = if (store) |*r| try packedPicks(&sc, r, topk, raw) else .{};
                         const part_a = try sc.astype(try fusedHeads(&sc, d.sink, try sc.slice(d.q, 0, a, b), keys, c.wp + a - first_key, c.window, picks, scale, .bfloat16, null, nax), .float32);
                         parts[np] = .{ .a = a, .b = b, .arr = part_a };
-                        batch[1 + np] = part_a;
+                        batch[n_batch] = part_a;
+                        n_batch += 1;
                         np += 1;
                     }
                 }
-                try evalBatch(batch[0 .. 1 + np]);
-                const whole = try sc_mod.hostF32(whole_a);
-                const per_row = c.H * c.hd;
-                for (parts[0..np]) |p| {
-                    const part = try sc_mod.hostF32(p.arr);
-                    errdefer std.debug.print("case {d} nax {} raw {} rows {d}..{d}\n", .{ ci_, nax, raw, p.a, p.b });
-                    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(whole[p.a * per_row .. p.b * per_row]), std.mem.sliceAsBytes(part));
-                }
+                arms[n_arms] = .{ .nax = nax, .raw = raw, .whole_a = whole_a, .parts = parts, .np = np };
+                n_arms += 1;
+            }
+        }
+        try evalBatch(batch[0..n_batch]);
+        const per_row = c.H * c.hd;
+        for (arms[0..n_arms]) |arm| {
+            const whole = try sc_mod.hostF32(arm.whole_a);
+            for (arm.parts[0..arm.np]) |p| {
+                const part = try sc_mod.hostF32(p.arr);
+                errdefer std.debug.print("case {d} nax {} raw {} rows {d}..{d}\n", .{ ci_, arm.nax, arm.raw, p.a, p.b });
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(whole[p.a * per_row .. p.b * per_row]), std.mem.sliceAsBytes(part));
             }
         }
     }
