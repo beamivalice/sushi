@@ -5,6 +5,7 @@
 pub const tests = .{
     @import("arch.zig"),
     @import("inkling2_ops.zig"),
+    @import("inkling2_load.zig"),
 };
 
 /// The MLX-free test files the host tier runs for this arch.
