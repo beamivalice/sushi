@@ -260,32 +260,47 @@ pub fn releaseModes(m: *model.Model) void {
 
 fn warmTrunk(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_dtype) !void {
     const shape = mlx.getShape(q.p.trellis);
-    try warmTrunkRows(m, q, grouped, in_dt, 1, .step);
-    for (1..m.servedJoinedRows() + 1) |rows|
-        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .rows);
-    for (1..m.exactVerifyRows() + 1) |rows|
-        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .verify);
-    try warmTrunkRows(m, q, grouped, in_dt, 64, .prefill);
-    const gemm = exl3.trunk_gemm;
-    if (gemm.decodedServesWith(true, gemm.DECODED_MIN_ROWS, shape[1] * 16, @intCast(q.outDim()), @intCast(shape[0]), gemm.DECODED_MIN_ROWS, 1 << 26))
-        try warmTrunkRows(m, q, grouped, in_dt, gemm.DECODED_MIN_ROWS, .prefill);
-}
-
-fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_dtype, rows: c_int, kind: model.Model.Forward) !void {
-    const shape = mlx.getShape(q.p.trellis);
     var sc = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
     defer sc.deinit();
+    var ev_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ev_vec);
+    var queued_bytes: u64 = 0;
+    try warmTrunkRows(m, q, grouped, in_dt, 1, .step, &sc, &ev_vec, &queued_bytes);
+    for (1..m.servedJoinedRows() + 1) |rows|
+        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .rows, &sc, &ev_vec, &queued_bytes);
+    for (1..m.exactVerifyRows() + 1) |rows|
+        try warmTrunkRows(m, q, grouped, in_dt, @intCast(rows), .verify, &sc, &ev_vec, &queued_bytes);
+    try warmTrunkRows(m, q, grouped, in_dt, 64, .prefill, &sc, &ev_vec, &queued_bytes);
+    const gemm = exl3.trunk_gemm;
+    if (gemm.decodedServesWith(true, gemm.DECODED_MIN_ROWS, shape[1] * 16, @intCast(q.outDim()), @intCast(shape[0]), gemm.DECODED_MIN_ROWS, 1 << 26))
+        try warmTrunkRows(m, q, grouped, in_dt, gemm.DECODED_MIN_ROWS, .prefill, &sc, &ev_vec, &queued_bytes);
+    if (queued_bytes > 0) try mlx.check(mlx.mlx_eval(ev_vec));
+}
+
+fn warmTrunkRows(m: *model.Model, q: weights.Stq, grouped: bool, in_dt: mlx.mlx_dtype, rows: c_int, kind: model.Model.Forward, sc: *@import("dsv41_scope.zig").Scope, ev_vec: *mlx.mlx_vector_array, queued_bytes: *u64) !void {
+    const shape = mlx.getShape(q.p.trellis);
+    const max_batch_bytes: u64 = 32 << 20;
+    const est: u64 = @as(u64, @intCast(rows)) * (@as(u64, @intCast(shape[1] * 16)) + q.outDim()) * 4 * (if (grouped) @as(u64, @intCast(shape[0])) * 2 else 1);
+    if (queued_bytes.* > 0 and queued_bytes.* + est > max_batch_bytes) {
+        try mlx.check(mlx.mlx_eval(ev_vec.*));
+        _ = mlx.mlx_vector_array_free(ev_vec.*);
+        ev_vec.* = mlx.mlx_vector_array_new();
+        sc.deinit();
+        sc.* = @import("dsv41_scope.zig").Scope.plain(m.gpa, m.s);
+        queued_bytes.* = 0;
+    }
     sc.rows = m.rowsOf(kind);
     const input = if (grouped)
         try sc.zeros(&.{ shape[0], rows, shape[1] * 16 }, in_dt)
     else
         try sc.zeros(&.{ rows, shape[1] * 16 }, in_dt);
-    const output = if (grouped) try q.applyGrouped(&sc, input) else try q.apply(&sc, input);
-    try mlx.check(mlx.mlx_array_eval(output));
+    const output = if (grouped) try q.applyGrouped(sc, input) else try q.apply(sc, input);
+    try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, output));
+    queued_bytes.* += est;
     if (grouped and rows > 1) {
         if (try exl3.linear.linearGroupedRows(sc.s, input, q.p, q.dec, .{ .rows = sc.rows })) |rm| {
-            defer _ = mlx.mlx_array_free(rm);
-            try mlx.check(mlx.mlx_array_eval(rm));
+            _ = try sc.keep(rm);
+            try mlx.check(mlx.mlx_vector_array_append_value(ev_vec.*, rm));
         }
     }
 }

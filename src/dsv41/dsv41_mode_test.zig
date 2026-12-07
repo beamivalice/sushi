@@ -146,13 +146,19 @@ fn physicalBank(full: codec.Bank, lo: c_int, hi: c_int, pm: bool) !codec.Ragged 
     return codec.rate_groups.tileMajorCopy(s, &pack);
 }
 
-fn sameOutput(reference: Arr, got: Arr) !void {
-    for ([_]Arr{ reference, got }) |a| try mlx_api.check(mlx_api.mlx_array_eval(a));
+fn sameOutputEvaluated(reference: Arr, got: Arr) !void {
     try std.testing.expectEqualSlices(c_int, mlx_api.getShape(reference), mlx_api.getShape(got));
     const count = mlx_api.mlx_array_size(reference);
     const a = mlx_api.mlx_array_data_float16(reference) orelse return error.Unreadable;
     const b = mlx_api.mlx_array_data_float16(got) orelse return error.Unreadable;
     try std.testing.expectEqualSlices(f16, a[0..count], b[0..count]);
+}
+
+fn sameOutput(reference: Arr, got: Arr) !void {
+    const vec = mlx_api.mlx_vector_array_new_data(&[_]Arr{ reference, got }, 2);
+    defer _ = mlx_api.mlx_vector_array_free(vec);
+    try mlx_api.check(mlx_api.mlx_eval(vec));
+    try sameOutputEvaluated(reference, got);
 }
 
 fn routedOutput(rb: *const codec.Ragged, x: Arr, slots: Arr, scores: Arr, rows: c_int) !Arr {
@@ -368,6 +374,17 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
     var ids: [64]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast(i % 2);
     const scores: [64]f32 = @splat(1);
+    var inputs_sc = @import("dsv41_scope.zig").Scope.plain(alloc, s);
+    defer inputs_sc.deinit();
+    const x1 = try inputs_sc.keep(try mlx_api.newData(&xvals, &.{ 1, 128 }, .float16));
+    const pick1 = try inputs_sc.keep(try mlx_api.newData(&ids, &.{1}, .uint32));
+    const wts1 = try inputs_sc.keep(try mlx_api.newData(&scores, &.{1}, .float32));
+    const x6 = try inputs_sc.keep(try mlx_api.newData(&xvals, &.{ 6, 128 }, .float16));
+    const pick6 = try inputs_sc.keep(try mlx_api.newData(&ids, &.{6}, .uint32));
+    const wts6 = try inputs_sc.keep(try mlx_api.newData(&scores, &.{6}, .float32));
+    const x64 = try inputs_sc.keep(try mlx_api.newData(&xvals, &.{ 64, 128 }, .float16));
+    const pick64 = try inputs_sc.keep(try mlx_api.newData(&ids, &.{64}, .uint32));
+    const wts64 = try inputs_sc.keep(try mlx_api.newData(&scores, &.{64}, .float32));
     for ([_]u32{ 2, 4 }) |size| {
         for (0..size) |rank| {
             try mode.rebindTpMode(&m, @intCast(rank), size);
@@ -392,26 +409,40 @@ test "adaptive four-layer rebind matches physical pack and pair-major expert sha
                 for ([_]c_int{ 1, 6, 64 }) |rows| {
                     var sc = @import("dsv41_scope.zig").Scope.plain(alloc, s);
                     defer sc.deinit();
-                    const x = try sc.keep(try mlx_api.newData(&xvals, &.{ rows, 128 }, .float16));
-                    const pick = try sc.keep(try mlx_api.newData(&ids, &.{rows}, .uint32));
-                    const wts = try sc.keep(try mlx_api.newData(&scores, &.{rows}, .float32));
+                    const x = switch (rows) {
+                        1 => x1,
+                        6 => x6,
+                        else => x64,
+                    };
+                    const pick = switch (rows) {
+                        1 => pick1,
+                        6 => pick6,
+                        else => pick64,
+                    };
+                    const wts = switch (rows) {
+                        1 => wts1,
+                        6 => wts6,
+                        else => wts64,
+                    };
                     const ref = try sc.keep(try routedOutput(&physical, x, pick, wts, rows));
                     const actual = try sc.keep(try routedOutput(rb, x, pick, wts, rows));
-                    try sameOutput(ref, actual);
                     const se = W.sharedBank(&m.layers[li]).?;
                     const bf = try sc.astype(x, .bfloat16);
                     const fused_ref = try sc.keep(try fusedOutput(&physical, .{ .bank = shared_ref.views[0], .dec = se.dec }, bf, pick, wts, rows));
                     const fused = try sc.keep(try fusedOutput(rb, se, bf, pick, wts, rows));
-                    try mlx_api.check(mlx_api.mlx_array_eval(fused_ref));
-                    try mlx_api.check(mlx_api.mlx_array_eval(fused));
+                    const projected = try m.layers[li].wq_b.stq.?.apply(&sc, x);
+                    const expected = try fixtureLin(shared_ref.views[0].gate).stq.?.apply(&sc, x);
+                    const ev_batch = [_]Arr{ ref, actual, fused_ref, fused, expected, projected };
+                    const ev_vec = mlx_api.mlx_vector_array_new_data(&ev_batch, ev_batch.len);
+                    defer _ = mlx_api.mlx_vector_array_free(ev_vec);
+                    try mlx_api.check(mlx_api.mlx_eval(ev_vec));
+                    try sameOutputEvaluated(ref, actual);
                     const a = mlx_api.mlx_array_data_float32(fused_ref) orelse return error.Unreadable;
                     const bvals = mlx_api.mlx_array_data_float32(fused) orelse return error.Unreadable;
                     try t.expectEqualSlices(c_int, mlx_api.getShape(fused_ref), mlx_api.getShape(fused));
                     const count = mlx_api.mlx_array_size(fused_ref);
                     try t.expectEqualSlices(f32, a[0..count], bvals[0..count]);
-                    const projected = try m.layers[li].wq_b.stq.?.apply(&sc, x);
-                    const expected = try fixtureLin(shared_ref.views[0].gate).stq.?.apply(&sc, x);
-                    try sameOutput(expected, projected);
+                    try sameOutputEvaluated(expected, projected);
                 }
             }
         }
