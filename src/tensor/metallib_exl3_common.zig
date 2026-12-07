@@ -971,6 +971,31 @@ pub const hdr_codec_rows_smat: usize = 8;
 
 pub const hdr_codec_rows_smat_cnt: usize = 9;
 
+pub const EXL3_FC_DT_HELPERS: []const u8 =
+    \\static inline uint exl3_dt_bytes(int dt) { return (dt == SUSHI_DT_F32) ? 4u : 2u; }
+    \\static inline float exl3_fc_mul_round(float a, float b, int dt) {
+    \\  #pragma clang fp contract(off)
+    \\  if (dt == SUSHI_DT_BF16) return float(bfloat16_t(a) * bfloat16_t(b));
+    \\  if (dt == SUSHI_DT_F16) return float(half(a) * half(b));
+    \\  return a * b;
+    \\}
+    \\static inline float exl3_rope_lane_fc(float a, uint ch, uint lane, float pf, const device float *freqs, int HD, int RD, int dt) {
+    \\  #pragma clang fp contract(off)
+    \\  const uint HEAD = uint(HD - RD);
+    \\  if (ch < HEAD) return a;
+    \\  const float partner = metal::simd_shuffle_xor(a, ushort(1));
+    \\  const float x1 = (lane & 1u) == 0u ? a : partner;
+    \\  const float x2 = (lane & 1u) == 0u ? partner : a;
+    \\  const float theta = pf * freqs[(ch - HEAD) >> 1u];
+    \\  const float cs = metal::precise::cos(theta), sn = metal::precise::sin(theta);
+    \\  return sushi_fc_round((lane & 1u) == 0u ? x1 * cs - x2 * sn : x1 * sn + x2 * cs, dt);
+    \\}
+    \\
+;
+
+pub const ROWS_HELPERS_FC: [:0]const u8 = project_rows.ROWS_HELPERS ++ EXL3_FC_DT_HELPERS;
+pub const ROWS_RING_HELPERS_FC: [:0]const u8 = project_rows.ROWS_RING_HELPERS ++ EXL3_FC_DT_HELPERS;
+
 pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
     switch (arg) {
         hdr_codec => return buildCodecHeader(a, .{ .fc_nhw = true }),
@@ -985,30 +1010,30 @@ pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
         },
         hdr_codec_rows_simd => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS });
+            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS });
         },
         hdr_codec_rows_simd_cnt => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, project_rows.COUNTED_STORE });
+            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS, project_rows.COUNTED_STORE });
         },
         hdr_codec_rows_nax => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             const f = try buildNaxFragsFc(a);
-            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS });
+            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS });
         },
         hdr_codec_rows_nax_cnt => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             const f = try buildNaxFragsFc(a);
-            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, project_rows.COUNTED_STORE });
+            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS, project_rows.COUNTED_STORE });
         },
         hdr_rg_codec => return buildCodecHeader(a, .{ .mixed_rate = true }),
         hdr_codec_rows_smat => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS });
+            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS });
         },
         hdr_codec_rows_smat_cnt => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, project_rows.COUNTED_STORE });
+            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS, project_rows.COUNTED_STORE });
         },
         else => unreachable,
     }
@@ -1498,6 +1523,203 @@ pub fn transformRowsSource(a: std.mem.Allocator, base: []const u8, kind: RowsSou
             \\        }
             \\      }
             \\    }
+        );
+    }
+    return s;
+}
+
+/// Rewrites every `exl3_store(y + <idx>, <val>);` into `sushi_fc_st(y, <idx>, <val>, <dt_name>);`.
+pub fn replaceExl3StoreFc(a: std.mem.Allocator, src: []const u8, dt_name: []const u8) ![]u8 {
+    const needle = "exl3_store(y + ";
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, src, pos, needle)) |at| {
+        try out.appendSlice(a, src[pos..at]);
+        var i = at + needle.len;
+        var depth: usize = 1;
+        var comma_at: ?usize = null;
+        while (i < src.len and depth > 0) : (i += 1) {
+            const c = src[i];
+            if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                depth -= 1;
+                if (depth == 0) break;
+            } else if (c == ',' and depth == 1 and comma_at == null) {
+                comma_at = i;
+            }
+        }
+        const ca = comma_at orelse std.debug.panic("metallib_exl3: malformed exl3_store call", .{});
+        const idx_expr = src[at + needle.len .. ca];
+        const val_expr = std.mem.trim(u8, src[ca + 1 .. i], " \t");
+        try out.print(a, "sushi_fc_st(y, {s}, {s}, {s})", .{ idx_expr, val_expr, dt_name });
+        pos = i + 1;
+    }
+    try out.appendSlice(a, src[pos..]);
+    return out.toOwnedSlice(a);
+}
+
+pub const RowsFcOpts = struct {
+    x_dt: ?[]const u8 = null,
+    y_dt: ?[]const u8 = null,
+    out_dt: ?[]const u8 = null,
+    xt_dt: ?[]const u8 = null,
+    fin_dt: ?[]const u8 = null,
+    w_dt: ?[]const u8 = null,
+    is_rope: bool = false,
+};
+
+/// Rewrites `project_rows` dtype-dependent buffer loads/stores/pointer offsets to `[[function_constant]]`
+/// `sushi_fc_ld`/`sushi_fc_st`/`sushi_fc_round`/`exl3_dt_bytes` calls while preserving exact arithmetic order.
+pub fn transformRowsFcDtypes(a: std.mem.Allocator, base: []const u8, opts: RowsFcOpts) ![]u8 {
+    var s = try a.dupe(u8, base);
+    if (opts.x_dt) |xdt| {
+        s = try replaceOptAlloc(a, s, "x += grp * uint(ROWS) * uint(IDIM);", try std.fmt.allocPrint(a, "x += grp * uint(ROWS) * uint(IDIM) * exl3_dt_bytes({s});", .{xdt}));
+        s = try replaceOptAlloc(a, s, "x += grp * RN * uint(IDIM);", try std.fmt.allocPrint(a, "x += grp * RN * uint(IDIM) * exl3_dt_bytes({s});", .{xdt}));
+        if (std.mem.indexOf(u8, s, "float(bfloat16_t(xr[lane]))") != null) {
+            s = try replaceOnceAlloc(
+                a,
+                s,
+                \\    const auto xr = x + (size_t)r * uint(IDIM) + k;
+                \\    const float4 v = exl3_h128(float4(
+                \\      float(bfloat16_t(xr[lane])) * float(suh[k + lane]),
+                \\      float(bfloat16_t(xr[lane + 32u])) * float(suh[k + lane + 32u]),
+                \\      float(bfloat16_t(xr[lane + 64u])) * float(suh[k + lane + 64u]),
+                \\      float(bfloat16_t(xr[lane + 96u])) * float(suh[k + lane + 96u])), lane);
+            ,
+                try std.fmt.allocPrint(a,
+                    \\    const size_t xoff = (size_t)r * uint(IDIM) + k;
+                    \\    const float4 v = exl3_h128(float4(
+                    \\      float(bfloat16_t(sushi_fc_ld(x, xoff + lane, {0s}))) * float(suh[k + lane]),
+                    \\      float(bfloat16_t(sushi_fc_ld(x, xoff + lane + 32u, {0s}))) * float(suh[k + lane + 32u]),
+                    \\      float(bfloat16_t(sushi_fc_ld(x, xoff + lane + 64u, {0s}))) * float(suh[k + lane + 64u]),
+                    \\      float(bfloat16_t(sushi_fc_ld(x, xoff + lane + 96u, {0s}))) * float(suh[k + lane + 96u])), lane);
+                , .{xdt}),
+            );
+        } else {
+            s = try replaceOnceAlloc(
+                a,
+                s,
+                \\    const auto xr = x + (size_t)r * uint(IDIM) + k;
+                \\    const float4 v = exl3_h128(float4(
+                \\      float(xr[lane]) * float(suh[k + lane]),
+                \\      float(xr[lane + 32u]) * float(suh[k + lane + 32u]),
+                \\      float(xr[lane + 64u]) * float(suh[k + lane + 64u]),
+                \\      float(xr[lane + 96u]) * float(suh[k + lane + 96u])), lane);
+            ,
+                try std.fmt.allocPrint(a,
+                    \\    const size_t xoff = (size_t)r * uint(IDIM) + k;
+                    \\    const float4 v = exl3_h128(float4(
+                    \\      sushi_fc_ld(x, xoff + lane, {0s}) * float(suh[k + lane]),
+                    \\      sushi_fc_ld(x, xoff + lane + 32u, {0s}) * float(suh[k + lane + 32u]),
+                    \\      sushi_fc_ld(x, xoff + lane + 64u, {0s}) * float(suh[k + lane + 64u]),
+                    \\      sushi_fc_ld(x, xoff + lane + 96u, {0s}) * float(suh[k + lane + 96u])), lane);
+                , .{xdt}),
+            );
+        }
+    }
+    if (opts.xt_dt) |xtdt| {
+        s = try replaceOnceAlloc(
+            a,
+            s,
+            "xv = float4(float(XT(xv.x * psc * float(xw[0]))), float(XT(xv.y * psc * float(xw[32]))), float(XT(xv.z * psc * float(xw[64]))), float(XT(xv.w * psc * float(xw[96]))));",
+            try std.fmt.allocPrint(a, "xv = float4(sushi_fc_round(xv.x * psc * float(xw[0]), {0s}), sushi_fc_round(xv.y * psc * float(xw[32]), {0s}), sushi_fc_round(xv.z * psc * float(xw[64]), {0s}), sushi_fc_round(xv.w * psc * float(xw[96]), {0s}));", .{xtdt}),
+        );
+    }
+    if (opts.y_dt) |ydt| {
+        s = try replaceOptAlloc(a, s, "y += grp * (FOLD ? uint(ROWS) : uint(ROWS) * uint(NSPLIT)) * uint(ODIM);", try std.fmt.allocPrint(a, "y += grp * (FOLD ? uint(ROWS) : uint(ROWS) * uint(NSPLIT)) * uint(ODIM) * exl3_dt_bytes({s});", .{ydt}));
+        s = try replaceOptAlloc(a, s, "y += grp * (FOLD ? RN : RN * uint(NSPLIT)) * uint(ODIM);", try std.fmt.allocPrint(a, "y += grp * (FOLD ? RN : RN * uint(NSPLIT)) * uint(ODIM) * exl3_dt_bytes({s});", .{ydt}));
+        s = try replaceExl3StoreFc(a, s, ydt);
+        if (opts.is_rope) {
+            const odt = opts.out_dt orelse unreachable;
+            s = try replaceOnceAlloc(a, s, "const auto yr = y + exl3_seg_at(", "const size_t yoff = exl3_seg_at(");
+            s = try replaceOnceAlloc(
+                a,
+                s,
+                \\    yr[0] = exl3_rope_lane<OutT>(OutT(v.x * psc * float(svh[ob])), ch, lane, pf, freqs, HD, RD);
+                \\    yr[32] = exl3_rope_lane<OutT>(OutT(v.y * psc * float(svh[ob + 32u])), ch + 32u, lane, pf, freqs, HD, RD);
+                \\    yr[64] = exl3_rope_lane<OutT>(OutT(v.z * psc * float(svh[ob + 64u])), ch + 64u, lane, pf, freqs, HD, RD);
+                \\    yr[96] = exl3_rope_lane<OutT>(OutT(v.w * psc * float(svh[ob + 96u])), ch + 96u, lane, pf, freqs, HD, RD);
+            ,
+                try std.fmt.allocPrint(a,
+                    \\    sushi_fc_st(y, yoff, exl3_rope_lane_fc(sushi_fc_round(v.x * psc * float(svh[ob]), {0s}), ch, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 32u, exl3_rope_lane_fc(sushi_fc_round(v.y * psc * float(svh[ob + 32u]), {0s}), ch + 32u, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 64u, exl3_rope_lane_fc(sushi_fc_round(v.z * psc * float(svh[ob + 64u]), {0s}), ch + 64u, lane, pf, freqs, HD, RD, {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 96u, exl3_rope_lane_fc(sushi_fc_round(v.w * psc * float(svh[ob + 96u]), {0s}), ch + 96u, lane, pf, freqs, HD, RD, {0s}), {1s});
+                , .{ odt, ydt }),
+            );
+        } else {
+            s = try replaceOnceAlloc(a, s, "const auto yr = y + exl3_seg_at(", "const size_t yoff = exl3_seg_at(");
+            const fold_rep = if (opts.out_dt) |odt|
+                try std.fmt.allocPrint(a,
+                    \\    sushi_fc_st(y, yoff, sushi_fc_round(v.x * psc * float(svh[ob]), {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 32u, sushi_fc_round(v.y * psc * float(svh[ob + 32u]), {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 64u, sushi_fc_round(v.z * psc * float(svh[ob + 64u]), {0s}), {1s});
+                    \\    sushi_fc_st(y, yoff + 96u, sushi_fc_round(v.w * psc * float(svh[ob + 96u]), {0s}), {1s});
+                , .{ odt, ydt })
+            else
+                try std.fmt.allocPrint(a,
+                    \\    sushi_fc_st(y, yoff, float(OutT(v.x * psc * float(svh[ob]))), {0s});
+                    \\    sushi_fc_st(y, yoff + 32u, float(OutT(v.y * psc * float(svh[ob + 32u]))), {0s});
+                    \\    sushi_fc_st(y, yoff + 64u, float(OutT(v.z * psc * float(svh[ob + 64u]))), {0s});
+                    \\    sushi_fc_st(y, yoff + 96u, float(OutT(v.w * psc * float(svh[ob + 96u]))), {0s});
+                , .{ydt});
+            s = try replaceOnceAlloc(
+                a,
+                s,
+                \\    yr[0] = OutT(v.x * psc * float(svh[ob]));
+                \\    yr[32] = OutT(v.y * psc * float(svh[ob + 32u]));
+                \\    yr[64] = OutT(v.z * psc * float(svh[ob + 64u]));
+                \\    yr[96] = OutT(v.w * psc * float(svh[ob + 96u]));
+            ,
+                fold_rep,
+            );
+        }
+    } else if (opts.out_dt) |odt| {
+        // `y` is fixed `device float*`, only `OutT` is FC-folded (e.g. `rows*_thru_counted`).
+        s = try replaceOnceAlloc(
+            a,
+            s,
+            \\    yr[0] = OutT(v.x * psc * float(svh[ob]));
+            \\    yr[32] = OutT(v.y * psc * float(svh[ob + 32u]));
+            \\    yr[64] = OutT(v.z * psc * float(svh[ob + 64u]));
+            \\    yr[96] = OutT(v.w * psc * float(svh[ob + 96u]));
+        ,
+            try std.fmt.allocPrint(a,
+                \\    yr[0] = sushi_fc_round(v.x * psc * float(svh[ob]), {0s});
+                \\    yr[32] = sushi_fc_round(v.y * psc * float(svh[ob + 32u]), {0s});
+                \\    yr[64] = sushi_fc_round(v.z * psc * float(svh[ob + 64u]), {0s});
+                \\    yr[96] = sushi_fc_round(v.w * psc * float(svh[ob + 96u]), {0s});
+            , .{odt}),
+        );
+    }
+    if (opts.fin_dt) |fdt| {
+        const odt = opts.out_dt orelse unreachable;
+        s = try replaceOptAlloc(a, s, "fin += grp * uint(ROWS) * uint(ODIM);", try std.fmt.allocPrint(a, "fin += grp * uint(ROWS) * uint(ODIM) * exl3_dt_bytes({s});", .{fdt}));
+        s = try replaceOnceAlloc(a, s, "const auto yr = fin + exl3_seg_at(", "const size_t yoff = exl3_seg_at(");
+        s = try replaceOnceAlloc(
+            a,
+            s,
+            \\    exl3_fin(yr, OutT(v.x * psc * float(svh[b])));
+            \\    exl3_fin(yr + 32u, OutT(v.y * psc * float(svh[b + 32u])));
+            \\    exl3_fin(yr + 64u, OutT(v.z * psc * float(svh[b + 64u])));
+            \\    exl3_fin(yr + 96u, OutT(v.w * psc * float(svh[b + 96u])));
+        ,
+            try std.fmt.allocPrint(a,
+                \\    sushi_fc_st(fin, yoff, sushi_fc_round(v.x * psc * float(svh[b]), {0s}), {1s});
+                \\    sushi_fc_st(fin, yoff + 32u, sushi_fc_round(v.y * psc * float(svh[b + 32u]), {0s}), {1s});
+                \\    sushi_fc_st(fin, yoff + 64u, sushi_fc_round(v.z * psc * float(svh[b + 64u]), {0s}), {1s});
+                \\    sushi_fc_st(fin, yoff + 96u, sushi_fc_round(v.w * psc * float(svh[b + 96u]), {0s}), {1s});
+            , .{ odt, fdt }),
+        );
+    }
+    if (opts.w_dt) |wdt| {
+        s = try replaceOnceAlloc(
+            a,
+            s,
+            "fr[i] = float(w[c0 + uint(i)]) * (xv * inv);",
+            try std.fmt.allocPrint(a, "fr[i] = sushi_fc_ld(w, c0 + uint(i), {s}) * (xv * inv);", .{wdt}),
         );
     }
     return s;

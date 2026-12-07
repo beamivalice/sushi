@@ -237,7 +237,15 @@ fn srcRg(comptime kind: common.RgKind, comptime group: u32) ?custom.SourceFn {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const full = try buildMixedRateBody(a, kind, group);
             defer a.free(full);
-            return rg_kernels.foldResidentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
+            var folded: []const u8 = try rg_kernels.foldResidentBody(a, full, .mixed(@field(rg_kernels.Kind, @tagName(kind)), group, true, true));
+            if (kind == .pair and group == 0) {
+                for ([_][]const u8{ "", " + 32u", " + 64u", " + 96u" }) |off| {
+                    const old = try std.fmt.allocPrint(a, "float(x[xr + lane{s}])", .{off});
+                    const new = try std.fmt.allocPrint(a, "sushi_fc_ld(x, xr + lane{s}, X_DT)", .{off});
+                    folded = try common.replaceOnceAlloc(a, folded, old, new);
+                }
+            }
+            return folded;
         }
     }.f;
 }
@@ -655,7 +663,7 @@ fn rgPairSpec() KernelSpec {
         .source_fn = srcRg(.pair, 0),
         .inputs = &.{ common.inSlot("x", common.par("X")), common.inSlot("suhg", common.fix(.float16)), common.inSlot("suhu", common.fix(.float16)), common.inSlot("tg", common.fix(.uint16)), common.inSlot("tu", common.fix(.uint16)), common.inSlot("slots", common.fix(.uint32)), common.inSlot("meta", common.fix(.uint32)) },
         .outputs = &.{ common.outSlot("yg", common.fix(.float32)), common.outSlot("yu", common.fix(.float32)) },
-        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &common.floats }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
+        .params = &.{ .{ .name = "X", .kind = .fc_io_dtype, .dtypes = &common.floats }, common.fcIntIn("OTPT", &.{ 1, 2 }), common.fcInt("NSPLIT"), common.fcInt("TOPK"), common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("FUNNEL"), common.fcIntDefault("OT_STRIDE", 0), common.fcIntDefault("OT_LO", 0) },
         .fc_filter = common.capPairPrepared,
     };
 }

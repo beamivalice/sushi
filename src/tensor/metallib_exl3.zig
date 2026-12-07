@@ -726,6 +726,13 @@ fn resolveFoldGatedOrRg(
     return sortAndFinalize(out);
 }
 
+fn findDtypeTarg(targs: []const RuntimeTarg, name: []const u8) ?Dtype {
+    for (targs) |ta| {
+        if (std.mem.eql(u8, ta.name, name) and ta.value == .dtype) return ta.value.dtype;
+    }
+    return null;
+}
+
 fn resolveSingleRate(
     name: []const u8,
     inputs: []const RuntimeInput,
@@ -837,6 +844,47 @@ fn resolveSingleRate(
         };
         aug_targs[targs.len] = .{ .name = "ROW_CAP", .value = .{ .int = cap } };
         active_targs = aug_targs[0 .. targs.len + 1];
+
+        // Enforce cross-param dtype/cap invariants that moved out of CT variant filters when OutT/XT/X/Y/FIN folded to FCs.
+        const is_plain_or_dyn_or_pend = std.mem.eql(u8, mapped_base, "sushi_exl3_rows") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_pend") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_smat") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_smat_dyn") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_dyn") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_pend");
+        if (is_plain_or_dyn_or_pend) {
+            if (out_dtypes.len < 1) return false;
+            const out_t = findDtypeTarg(targs, "OutT") orelse return false;
+            const y_t = out_dtypes[0];
+            if (y_t != .float32 and y_t != out_t) return false;
+            if (is_rows_simd) {
+                const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
+                if (tgrp < 4 and y_t != .float32) return false;
+            }
+            if (std.mem.endsWith(u8, mapped_base, "_pend")) {
+                const xt = findDtypeTarg(targs, "XT") orelse return false;
+                if (out_t != xt) return false;
+                if (is_rows_simd) {
+                    const tgrp = common.findIntTarg(targs, "TGRP") orelse return false;
+                    const kph = common.findIntTarg(targs, "KPH") orelse return false;
+                    if (cap == 4 and tgrp == 4 and kph == 4 and (out_t != .bfloat16 or y_t != .float32)) return false;
+                }
+            }
+            if (is_rows_nax and cap == 1 and (out_t != .bfloat16 or y_t != .float32)) return false;
+        } else if (std.mem.eql(u8, mapped_base, "sushi_exl3_rows_thru_counted") or
+            std.mem.eql(u8, mapped_base, "sushi_exl3_rows_nax_thru_counted"))
+        {
+            if (inputs.len < 1 or out_dtypes.len < 2) return false;
+            const out_t = findDtypeTarg(targs, "OutT") orelse return false;
+            const x_t = inputs[0].dtype;
+            const fin_t = out_dtypes[1];
+            if (out_t == .float32) {
+                if (x_t != .bfloat16 or fin_t != .float32 or cap > 4) return false;
+            } else {
+                if (x_t == .bfloat16 and (fin_t != .bfloat16 or cap > 4)) return false;
+            }
+        }
     }
 
     const matched = if (is_rows_nax)
@@ -1642,9 +1690,34 @@ test "adaptive dispatch keeps kernel handles distinct for every resident program
 const AdaptiveDispatchCheck = struct {
     runtime: []const u8,
 
+    fn pickFcDtype(spec: *const KernelSpec, pname: []const u8, prefer_f32: bool) Dtype {
+        for (spec.params) |p| {
+            if (!std.mem.eql(u8, p.name, pname)) continue;
+            if (prefer_f32) {
+                for (p.dtypes) |d| if (d == .float32) return .float32;
+            }
+            for (p.dtypes) |d| if (d == .bfloat16) return .bfloat16;
+            if (p.dtypes.len > 0) return p.dtypes[0];
+        }
+        return .bfloat16;
+    }
+
     fn tuple(self: AdaptiveDispatchCheck, spec: *const KernelSpec, vals: []const custom.CtVal, in: []const Dtype, out: []const Dtype, emitted: []const u8) !void {
         var inputs: [custom.max_inputs]RuntimeInput = undefined;
-        for (in, spec.inputs, 0..) |dt, slot, i| inputs[i] = .{ .name = slot.name, .dtype = dt, .scalar = slot.scalar };
+        for (in, spec.inputs, 0..) |dt, slot, i| {
+            const rt_dt: Dtype = if (dt == .uint8 and slot.ty == .param)
+                pickFcDtype(spec, slot.ty.param, false)
+            else
+                dt;
+            inputs[i] = .{ .name = slot.name, .dtype = rt_dt, .scalar = slot.scalar };
+        }
+        var outs: [custom.max_outputs]Dtype = undefined;
+        for (out, spec.outputs, 0..) |dt, slot, i| {
+            outs[i] = if (dt == .uint8 and slot.ty == .param)
+                pickFcDtype(spec, slot.ty.param, std.mem.eql(u8, slot.ty.param, "Y"))
+            else
+                dt;
+        }
         var args: [64]RuntimeTarg = undefined;
         var len: usize = 0;
         var vi: usize = 0;
@@ -1659,6 +1732,10 @@ const AdaptiveDispatchCheck = struct {
                 }
                 if (p.kind == .io_dtype) continue;
                 args[len] = .{ .name = p.name, .value = v };
+            } else if (p.kind == .fc_io_dtype) {
+                continue;
+            } else if (p.kind == .fc_dtype) {
+                args[len] = .{ .name = p.name, .value = .{ .dtype = pickFcDtype(spec, p.name, false) } };
             } else {
                 const key = if (std.mem.startsWith(u8, p.name, "S_")) p.name[2..] else p.name;
                 const fixture = std.StaticStringMap(i32).initComptime(.{
@@ -1678,7 +1755,7 @@ const AdaptiveDispatchCheck = struct {
             len += 1;
         }
         var resolved: Resolved = .{};
-        if (!resolve(self.runtime, inputs[0..in.len], out, args[0..len], &resolved)) {
+        if (!resolve(self.runtime, inputs[0..in.len], outs[0..out.len], args[0..len], &resolved)) {
             std.debug.print("unresolved {s}, emitted function {s}\n", .{ self.runtime, emitted });
             return error.UnresolvedAdaptiveKernel;
         }
