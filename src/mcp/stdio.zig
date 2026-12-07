@@ -16,6 +16,7 @@ const posix = std.posix;
 const http = @import("../http.zig");
 const repl_tools = @import("../repl_tools.zig");
 const json_text = @import("../text/json_text.zig");
+const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const pi_bridge = @import("pi_bridge.zig");
 
@@ -119,6 +120,7 @@ pub const ServerCtx = struct {
     tools_list_json: []u8,
     /// When false (e.g. HTTP MCP without `--mcp-root`), `chat.files` is disabled to keep the server filesystem-blind.
     allow_files: bool = true,
+    board: mcp_board.Board,
     bridge: pi_bridge.Bridge,
 
     stdout_mu: std.Io.Mutex = .init,
@@ -154,14 +156,17 @@ pub const ServerCtx = struct {
             .tools = tools,
             .tools_list_json = tools_json,
             .allow_files = allow_files,
+            .board = mcp_board.Board.init(allocator, io),
             .bridge = pi_bridge.Bridge.init(allocator, io, url, root, api_key, default_agent),
         };
     }
 
     pub fn deinit(self: *ServerCtx) void {
         self.cancelAll();
+        self.board.shutdown();
         self.bridge.shutdownAll();
         self.waitAllWorkers();
+        self.board.deinit();
         self.bridge.deinit();
 
         for (self.active_calls.items) |c| self.allocator.free(c.id_key);
@@ -249,6 +254,22 @@ pub const ServerCtx = struct {
         defer self.calls_mu.unlock(self.io);
         self.shutting_down.store(true, .release);
         for (self.active_calls.items) |c| c.slot.cancel(self.io);
+    }
+
+    /// Posts a message to the centralized board and triggers mid-turn auto-steer / wake delivery
+    /// to any mentioned live `pi_bridge` workers.
+    ///
+    /// Lock hierarchy: `board.post()` releases `board.mu` BEFORE returning, so `board.mu` and
+    /// `bridge.mu` are NEVER held simultaneously.
+    pub fn postToBoard(self: *ServerCtx, allocator: std.mem.Allocator, agent: []const u8, text: []const u8) ![]u8 {
+        var res = try self.board.post(agent, text);
+        defer res.deinit(self.allocator);
+        const delivery = self.bridge.deliverBoardNotification(agent, res.seq, text, res.targets, res.mention_all);
+        return std.fmt.allocPrint(
+            allocator,
+            "{{\"seq\":{d},\"head\":{d},\"ts_ms\":{d},\"steered\":{d},\"woken\":{d},\"failed\":{d}}}",
+            .{ res.seq, res.head, res.ts_ms, delivery.steered, delivery.woken, delivery.failed },
+        );
     }
 
     pub fn findTool(self: *const ServerCtx, name: []const u8) ?ToolDef {
@@ -347,9 +368,27 @@ pub const builtin_tools = [_]ToolDef{
         .handler = handleChat,
     },
     .{
+        .name = "board_post",
+        .description = "Post a message to the centralized Sushi message board and auto-steer/wake any mentioned live agent workers (@name or @all).",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"agent\",\"text\"],\"properties\":{\"agent\":{\"type\":\"string\",\"description\":\"Sender agent identifier ([a-z0-9][a-z0-9_-]{0,31}, not 'all').\"},\"text\":{\"type\":\"string\",\"description\":\"Message body (up to 32 KiB; include @name or @all to notify other agents).\"}}}",
+        .handler = handleBoardPost,
+    },
+    .{
+        .name = "board_read",
+        .description = "Read messages from the centralized Sushi message board with sequence number > since (oldest first).",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Return messages with seq > since.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20,\"description\":\"Maximum messages to return (1..100).\"}}}",
+        .handler = handleBoardRead,
+    },
+    .{
+        .name = "board_wait",
+        .description = "Long-poll the centralized Sushi message board at 0% CPU until a message after since arrives (optionally mentioning a target agent or @all), timeout expires, or the call is cancelled.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Wait for messages with seq > since.\"},\"mention\":{\"type\":\"string\",\"description\":\"Optional target agent name (wakes on @<mention> or @all; omit to wake on any message).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20,\"description\":\"Maximum messages to return (1..100).\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"default\":30000,\"description\":\"Maximum wait duration in milliseconds (0..30000).\"}}}",
+        .handler = handleBoardWait,
+    },
+    .{
         .name = "agent_spawn",
         .description = "Spawn an omp or pi coding-agent worker in --mode rpc pointed at the connected Sushi server, confined to a workspace cwd, and send its initial prompt.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the agent worker.\"},\"agent\":{\"type\":\"string\",\"enum\":[\"omp\",\"pi\"],\"description\":\"Agent harness override: 'omp' or 'pi'.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist passed to --tools.\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level passed to --thinking.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override (--system-prompt).\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt (--append-system-prompt).\"}}}",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the agent worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"agent\":{\"type\":\"string\",\"enum\":[\"omp\",\"pi\"],\"description\":\"Agent harness override: 'omp' or 'pi'.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist passed to --tools.\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level passed to --thinking.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override (--system-prompt).\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt (--append-system-prompt).\"}}}",
         .handler = handleAgentSpawn,
     },
     .{
@@ -379,7 +418,7 @@ pub const builtin_tools = [_]ToolDef{
 };
 
 /// Direct server-only subset (no filesystem/agent tools) used by HTTP MCP when `--mcp-root` is not set.
-pub const direct_only_tools: []const ToolDef = builtin_tools[0..3];
+pub const direct_only_tools: []const ToolDef = builtin_tools[0..6];
 
 pub fn formatToolsListJson(allocator: std.mem.Allocator, tools: []const ToolDef) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1011,6 +1050,122 @@ fn handleChat(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMa
     resp_out.sendToolText(out.items, false);
 }
 
+// ── Centralized Message Board Tools ─────────────────────────────────────
+
+fn handleBoardPost(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('agent' and 'text' are required)", true);
+        return;
+    };
+    const agent = getOptString(args, "agent") orelse {
+        resp_out.sendToolText("'agent' must be a string", true);
+        return;
+    };
+    const text = getOptString(args, "text") orelse {
+        resp_out.sendToolText("'text' must be a string", true);
+        return;
+    };
+    const res_json = ctx.postToBoard(a, agent, text) catch |err| {
+        const msg = std.fmt.allocPrint(a, "board_post failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleBoardRead(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    var since: u64 = 0;
+    var limit: usize = mcp_board.DEFAULT_READ_LIMIT;
+    if (args_opt) |args| {
+        if (args.get("since")) |sv| {
+            if (sv != .integer) {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            }
+            since = std.math.cast(u64, sv.integer) orelse {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            };
+        }
+        if (args.get("limit")) |lv| {
+            if (lv != .integer or lv.integer <= 0) {
+                resp_out.sendToolText("'limit' must be a positive integer", true);
+                return;
+            }
+            limit = std.math.cast(usize, lv.integer) orelse mcp_board.MAX_READ_LIMIT;
+        }
+    }
+    const res_json = ctx.board.readJson(a, since, limit) catch |err| {
+        const msg = std.fmt.allocPrint(a, "board_read failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleBoardWait(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    var since: u64 = 0;
+    var mention: ?[]const u8 = null;
+    var limit: usize = mcp_board.DEFAULT_READ_LIMIT;
+    var timeout_ms: u64 = mcp_board.DEFAULT_WAIT_MS;
+    if (args_opt) |args| {
+        if (args.get("since")) |sv| {
+            if (sv != .integer) {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            }
+            since = std.math.cast(u64, sv.integer) orelse {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            };
+        }
+        if (args.get("mention")) |mv| {
+            switch (mv) {
+                .string => |s| mention = s,
+                .null => mention = null,
+                else => {
+                    resp_out.sendToolText("'mention' must be a string", true);
+                    return;
+                },
+            }
+        }
+        if (args.get("limit")) |lv| {
+            if (lv != .integer or lv.integer <= 0) {
+                resp_out.sendToolText("'limit' must be a positive integer", true);
+                return;
+            }
+            limit = std.math.cast(usize, lv.integer) orelse mcp_board.MAX_READ_LIMIT;
+        }
+        if (args.get("timeout_ms")) |tv| {
+            if (tv != .integer) {
+                resp_out.sendToolText("'timeout_ms' must be a non-negative integer", true);
+                return;
+            }
+            const parsed = std.math.cast(u64, tv.integer) orelse {
+                resp_out.sendToolText("'timeout_ms' must be a non-negative integer", true);
+                return;
+            };
+            // MCP tool calls cap long-poll waits at 30s (HTTP `/board/wait` supports up to 300s).
+            timeout_ms = @min(parsed, mcp_board.DEFAULT_WAIT_MS);
+        }
+    }
+    const res_json = ctx.board.waitJson(a, since, mention, limit, timeout_ms, cancel_slot) catch |err| {
+        const msg = std.fmt.allocPrint(a, "board_wait failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
 // ── Shared `omp` / `pi` RPC Worker Bridge Tools ─────────────────────────
 
 fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
@@ -1030,6 +1185,7 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
 
     const res_json = ctx.bridge.spawn(.{
         .prompt = prompt,
+        .name = getOptString(args, "name"),
         .agent = getOptString(args, "agent"),
         .cwd = getOptString(args, "cwd"),
         .model = getOptString(args, "model"),
@@ -1366,6 +1522,9 @@ pub const usage_text =
     \\  list_models       Query /v1/models (and /props) on --url
     \\  server_status     Query /props and /metrics.json on --url
     \\  chat              Run /v1/chat/completions with optional session_id & confined files
+    \\  board_post        Post a message to the centralized board (auto-steers/wakes @mentions)
+    \\  board_read        Read messages after a sequence number from the centralized board
+    \\  board_wait        Zero-CPU long-poll for new board messages (optional @mention filter)
     \\  agent_spawn       Spawn an omp/pi --mode rpc worker pointed at --url
     \\  agent_steer       Send mid-turn steering to a running worker
     \\  agent_follow_up   Send a follow-up prompt (immediate when idle, queued when busy)
@@ -1861,7 +2020,7 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
     const r2 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r2);
-    for ([_][]const u8{ "list_models", "server_status", "chat", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
+    for ([_][]const u8{ "list_models", "server_status", "chat", "board_post", "board_read", "board_wait", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
         try expectContains(r2, tn, "tools/list");
     }
 
@@ -1957,4 +2116,136 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     const probe = std.c.kill(agent_pid, @fromBackingInt(@intCast(0)));
     try std.testing.expect(probe != 0);
     try std.testing.expectEqual(posix.E.SRCH, posix.errno(probe));
+}
+
+test "mcp_stdio: board_post, board_read, board_wait, cancel, and agent_spawn(name) auto-steer" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Mock RPC agent that answers both initial prompt (ending idle) and follow-up/steer.
+    const script_path = try std.fs.path.join(a, &.{ root_real, "board_agent.py" });
+    defer a.free(script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, sys
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\for raw in sys.stdin:
+            \\    raw = raw.strip()
+            \\    if not raw: continue
+            \\    c = json.loads(raw)
+            \\    t = c.get("type")
+            \\    if t == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "got:" + c["message"]}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif t == "steer":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "steer", "success": True, "data": {"disposition": "queued"}})
+            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "steered:" + c["message"]}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif t == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+
+    var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", root_real, null, script_path, &builtin_tools, true, null);
+    defer ctx.deinit();
+
+    // 1. Spawn a named worker `alice` via MCP `agent_spawn` and wait for initial turn to settle idle.
+    var cs: mcp_http.CancelSlot = .{};
+    const spawn_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"alice\",\"prompt\":\"boot\",\"model\":\"mock\"}}}",
+        &cs,
+    )).?;
+    defer a.free(spawn_resp);
+    try expectContains(spawn_resp, "\\\"name\\\":\\\"alice\\\"", "spawn:name");
+
+    const st0 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st0);
+    try expectContains(st0, "got:boot", "status:boot");
+
+    // 2. Post `@alice` via MCP `board_post` -> wakes idle `alice` (`woken: 1`) and stores seq 1.
+    const post_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@alice please verify\"}}}",
+        &cs,
+    )).?;
+    defer a.free(post_resp);
+    try expectContains(post_resp, "\\\"seq\\\":1", "board_post:seq");
+    try expectContains(post_resp, "\\\"woken\\\":1", "board_post:woken");
+
+    const st1 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st1);
+    try expectContains(st1, "got:[Board #1 from @coordinator]", "status:woken_by_board_hdr");
+    try expectContains(st1, "@alice please verify", "status:woken_by_board_body");
+
+    // 3. `board_read` returns seq 1.
+    const read_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"board_read\",\"arguments\":{\"since\":0,\"limit\":10}}}",
+        &cs,
+    )).?;
+    defer a.free(read_resp);
+    try expectContains(read_resp, "\\\"head\\\":1", "board_read:head");
+    try expectContains(read_resp, "@alice please verify", "board_read:text");
+
+    // 4. `board_wait` wakes immediately on a concurrent post mentioning `coordinator`.
+    const Poster = struct {
+        ctx: *ServerCtx,
+        fn run(self: @This()) void {
+            std.Io.sleep(self.ctx.io, .fromMilliseconds(25), .awake) catch {};
+            if (self.ctx.postToBoard(self.ctx.allocator, "alice", "@coordinator verified!")) |j| {
+                self.ctx.allocator.free(j);
+            } else |_| {}
+        }
+    };
+    const pt = try std.Thread.spawn(.{}, Poster.run, .{Poster{ .ctx = &ctx }});
+    defer pt.join();
+
+    const wait_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"board_wait\",\"arguments\":{\"since\":1,\"mention\":\"coordinator\",\"timeout_ms\":5000}}}",
+        &cs,
+    )).?;
+    defer a.free(wait_resp);
+    try expectContains(wait_resp, "\\\"timed_out\\\":false", "board_wait:no_timeout");
+    try expectContains(wait_resp, "@coordinator verified!", "board_wait:text");
+
+    // 5. Validation errors return clean MCP tool errors (`isError: true`).
+    const bad_agent = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"all\",\"text\":\"nope\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_agent);
+    try expectContains(bad_agent, "\"isError\":true", "board_post:bad_agent");
 }

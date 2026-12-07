@@ -13,6 +13,7 @@
 const std = @import("std");
 const posix = std.posix;
 const http = @import("../http.zig");
+const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const mcp_stdio = @import("stdio.zig");
 
@@ -21,6 +22,7 @@ pub const DEFAULT_ENABLED_PORT: u16 = 12346;
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BOARD_POST_BYTES: usize = 64 * 1024;
 pub const MAX_CONCURRENT_HTTP_CALLS: usize = 64;
 
 pub const Config = struct {
@@ -104,10 +106,11 @@ pub const HttpMcpServer = struct {
         errdefer allocator.free(default_agent_owned);
 
         const has_root = cfg.mcp_root != null and cfg.mcp_root.?.len > 0;
-        const root_owned: []u8 = if (has_root)
-            try std.Io.Dir.realPathFileAlloc(std.Io.Dir.cwd(), io, cfg.mcp_root.?, allocator)
-        else
-            try allocator.dupe(u8, "");
+        const root_owned: []u8 = if (has_root) blk: {
+            const rp = try std.Io.Dir.realPathFileAlloc(std.Io.Dir.cwd(), io, cfg.mcp_root.?, allocator);
+            defer allocator.free(rp);
+            break :blk try allocator.dupe(u8, rp);
+        } else try allocator.dupe(u8, "");
         errdefer allocator.free(root_owned);
 
         const tools: []const mcp_stdio.ToolDef = if (has_root) &mcp_stdio.builtin_tools else mcp_stdio.direct_only_tools;
@@ -139,12 +142,24 @@ pub const HttpMcpServer = struct {
         };
         errdefer self.ctx.deinit();
 
+        // Publish our own loopback URL to `pi_bridge` so every spawned worker receives `SUSHI_MCP_URL`.
+        var url_buf: [64]u8 = undefined;
+        const self_url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{bound_port}) catch unreachable;
+        try self.ctx.bridge.setMcpUrl(self_url);
+
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         return self;
     }
 
     pub fn port(self: *const HttpMcpServer) u16 {
         return self.bound_port;
+    }
+
+    /// Cancels all active board/MCP waits immediately so external callers (e.g. `:12345` WebUI long-polls)
+    /// unblock in `<1ms` during main-server shutdown before `stopAndDeinit()` destroys `self`.
+    pub fn cancelAllWaits(self: *HttpMcpServer) void {
+        self.ctx.cancelAll();
+        self.ctx.board.shutdown();
     }
 
     pub fn stopAndDeinit(self: *HttpMcpServer) void {
@@ -160,8 +175,9 @@ pub const HttpMcpServer = struct {
             self.accept_thread = null;
         }
 
-        // Cancel in-flight HTTP calls & shut down any spawned workers, then wait for all connection handlers.
+        // Cancel in-flight HTTP calls, wake blocked board waiters, & shut down spawned workers before draining conns.
         self.ctx.cancelAll();
+        self.ctx.board.shutdown();
         self.ctx.bridge.shutdownAll();
         self.waitAllConns();
 
@@ -244,7 +260,205 @@ pub const HttpMcpServer = struct {
             t.detach();
         }
     }
+
+    pub const BoardHttpResponse = struct {
+        status_code: u16,
+        status_line: []const u8,
+        body: []const u8,
+        owned: bool = false,
+
+        pub fn deinit(self: BoardHttpResponse, allocator: std.mem.Allocator) void {
+            if (self.owned) allocator.free(self.body);
+        }
+    };
+
+    pub fn boardError(
+        allocator: std.mem.Allocator,
+        status_code: u16,
+        status_line: []const u8,
+        err_type: []const u8,
+        message: []const u8,
+    ) BoardHttpResponse {
+        const body = http.ErrorEnvelope.refusal(status_code, err_type, message).body(allocator, .openai) catch {
+            return .{ .status_code = status_code, .status_line = status_line, .body = "", .owned = false };
+        };
+        return .{ .status_code = status_code, .status_line = status_line, .body = body, .owned = true };
+    }
+
+    pub fn handleBoardMessages(self: *HttpMcpServer, allocator: std.mem.Allocator, query: []const u8) BoardHttpResponse {
+        const q = parseBoardQuery(query) catch |err| return switch (err) {
+            error.InvalidAgentName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid mention name"),
+            else => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid query parameter"),
+        };
+        const json = self.ctx.board.readJson(allocator, q.since, q.limit) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+    }
+
+    pub fn handleBoardWait(self: *HttpMcpServer, allocator: std.mem.Allocator, query: []const u8) BoardHttpResponse {
+        const q = parseBoardQuery(query) catch |err| return switch (err) {
+            error.InvalidAgentName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid mention name"),
+            else => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid query parameter"),
+        };
+        var cancel_slot: mcp_http.CancelSlot = .{};
+        self.ctx.registerCall("http-board-wait", &cancel_slot) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        defer self.ctx.unregisterCall(&cancel_slot);
+
+        const json = self.ctx.board.waitJson(allocator, q.since, q.mention(), q.limit, q.timeout_ms, &cancel_slot) catch |err| return switch (err) {
+            error.InvalidAgentName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid mention name"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"),
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+    }
+
+    pub fn handleBoardPost(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (body.len > MAX_BOARD_POST_BYTES) {
+            return boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid JSON body");
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "body must be a JSON object");
+        }
+        const agent_v = parsed.value.object.get("agent") orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'agent'");
+        };
+        const text_v = parsed.value.object.get("text") orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'text'");
+        };
+        if (agent_v != .string or text_v != .string) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'agent' and 'text' must be strings");
+        }
+
+        const json = self.ctx.postToBoard(allocator, agent_v.string, text_v.string) catch |err| return switch (err) {
+            error.InvalidAgentName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid agent name"),
+            error.EmptyMessage => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "empty message"),
+            error.MessageTooLarge => boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "message exceeds 32 KiB limit"),
+            error.ShuttingDown => boardError(allocator, 503, "503 Service Unavailable", "server_error", "server shutting down"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"),
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+    }
+
+    pub fn handleBoardWorkers(self: *HttpMcpServer, allocator: std.mem.Allocator) BoardHttpResponse {
+        var cancel_slot: mcp_http.CancelSlot = .{};
+        const raw = self.ctx.bridge.status(null, 0, 10, &cancel_slot) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
+
+    pub fn handleBoardWorkerAbort(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
+        if (!self.ctx.allow_files) {
+            return boardError(allocator, 403, "403 Forbidden", "permission_error", "worker control requires --mcp-root");
+        }
+        if (body.len > MAX_BOARD_POST_BYTES) {
+            return boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "payload too large");
+        }
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid JSON body");
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "body must be a JSON object");
+        }
+        const wid_v = parsed.value.object.get("worker_id") orelse {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing string field 'worker_id'");
+        };
+        if (wid_v != .string or wid_v.string.len == 0) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'worker_id' must be a non-empty string");
+        }
+        const terminate = if (parsed.value.object.get("terminate")) |tv| (tv == .bool and tv.bool) else false;
+
+        const raw = self.ctx.bridge.abort(wid_v.string, terminate) catch |err| return switch (err) {
+            error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker abort failed"),
+        };
+        defer self.allocator.free(raw);
+        const dup = allocator.dupe(u8, raw) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+    }
 };
+
+pub const BoardQueryParams = struct {
+    since: u64 = 0,
+    limit: usize = mcp_board.DEFAULT_READ_LIMIT,
+    timeout_ms: u64 = mcp_board.DEFAULT_WAIT_MS,
+    mention_buf: [mcp_board.MAX_AGENT_NAME_BYTES]u8 = undefined,
+    mention_len: usize = 0,
+    has_mention: bool = false,
+
+    pub fn mention(self: *const BoardQueryParams) ?[]const u8 {
+        return if (self.has_mention) self.mention_buf[0..self.mention_len] else null;
+    }
+};
+
+fn decodePercentInto(dst: []u8, src: []const u8) !usize {
+    var out_i: usize = 0;
+    var i: usize = 0;
+    while (i < src.len) : (i += 1) {
+        if (out_i >= dst.len) return error.InvalidAgentName;
+        if (src[i] == '%') {
+            if (i + 2 >= src.len) return error.InvalidAgentName;
+            const hi = std.fmt.charToDigit(src[i + 1], 16) catch return error.InvalidAgentName;
+            const lo = std.fmt.charToDigit(src[i + 2], 16) catch return error.InvalidAgentName;
+            dst[out_i] = (hi << 4) | lo;
+            out_i += 1;
+            i += 2;
+        } else {
+            dst[out_i] = src[i];
+            out_i += 1;
+        }
+    }
+    return out_i;
+}
+
+pub fn parseBoardQuery(query: []const u8) !BoardQueryParams {
+    var params: BoardQueryParams = .{};
+    if (query.len == 0) return params;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=');
+        const key = if (eq) |e| pair[0..e] else pair;
+        const val = if (eq) |e| pair[e + 1 ..] else "";
+        if (std.mem.eql(u8, key, "since")) {
+            if (val.len > 0) {
+                params.since = std.fmt.parseInt(u64, val, 10) catch return error.InvalidQueryParam;
+            }
+        } else if (std.mem.eql(u8, key, "limit")) {
+            if (val.len > 0) {
+                const lim = std.fmt.parseInt(usize, val, 10) catch return error.InvalidQueryParam;
+                if (lim == 0) return error.InvalidQueryParam;
+                params.limit = lim;
+            }
+        } else if (std.mem.eql(u8, key, "timeout_ms")) {
+            if (val.len > 0) {
+                params.timeout_ms = std.fmt.parseInt(u64, val, 10) catch return error.InvalidQueryParam;
+            }
+        } else if (std.mem.eql(u8, key, "mention")) {
+            if (val.len > 0) {
+                params.mention_len = try decodePercentInto(&params.mention_buf, val);
+                params.has_mention = true;
+            } else {
+                params.mention_len = 0;
+                params.has_mention = false;
+            }
+        }
+    }
+    return params;
+}
 
 const ConnJob = struct {
     server: *HttpMcpServer,
@@ -400,6 +614,7 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     };
     const qpos = std.mem.indexOfScalar(u8, raw_target, '?') orelse raw_target.len;
     const path = raw_target[0..qpos];
+    const query = if (qpos < raw_target.len) raw_target[qpos + 1 ..] else "";
 
     var content_length: usize = 0;
     var has_content_length = false;
@@ -457,21 +672,52 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         }
     }
 
-    // 3. Route check: strictly `POST /mcp`.
-    if (!std.mem.eql(u8, path, "/mcp")) {
-        sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp)");
+    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,workers}`.
+    const is_mcp = std.mem.eql(u8, path, "/mcp");
+    const is_board_messages = std.mem.eql(u8, path, "/board/messages");
+    const is_board_wait = std.mem.eql(u8, path, "/board/wait");
+    const is_board_post = std.mem.eql(u8, path, "/board/post");
+    const is_board_workers = std.mem.eql(u8, path, "/board/workers");
+
+    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_workers) {
+        sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp or /board/*)");
         return;
     }
+
+    if (is_board_messages or is_board_wait or is_board_workers) {
+        if (!std.mem.eql(u8, method, "GET")) {
+            sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use GET)");
+            return;
+        }
+        const resp = if (is_board_messages)
+            self.handleBoardMessages(a, query)
+        else if (is_board_wait)
+            self.handleBoardWait(a, query)
+        else
+            self.handleBoardWorkers(a);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+
+    // Remaining routes (`POST /mcp` and `POST /board/post`) require POST + Content-Length.
     if (!std.mem.eql(u8, method, "POST")) {
-        sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use POST /mcp)");
+        sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use POST)");
         return;
     }
     if (!has_content_length) {
         sendSimpleResponse(fd, "411 Length Required", "text/plain", "Content-Length required");
         return;
     }
-    if (content_length > MAX_BODY_BYTES) {
-        sendSimpleResponse(fd, "413 Payload Too Large", "text/plain", "MCP payload exceeds 4 MiB limit");
+    const max_len: usize = if (is_board_post) MAX_BOARD_POST_BYTES else MAX_BODY_BYTES;
+    if (content_length > max_len) {
+        if (is_board_post) {
+            const resp = HttpMcpServer.boardError(a, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
+            defer resp.deinit(a);
+            sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        } else {
+            sendSimpleResponse(fd, "413 Payload Too Large", "text/plain", "MCP payload exceeds 4 MiB limit");
+        }
         return;
     }
 
@@ -491,7 +737,14 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     if (self.stopping.load(.acquire)) return;
     const body = raw.items[body_start..target_total];
 
-    // 5. Dispatch through shared `mcp_stdio.dispatchJsonRpcLineSync`.
+    if (is_board_post) {
+        const resp = self.handleBoardPost(a, body);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+        return;
+    }
+
+    // 5. Dispatch `POST /mcp` through shared `mcp_stdio.dispatchJsonRpcLineSync`.
     var cancel_slot: mcp_http.CancelSlot = .{};
     const resp_opt = mcp_stdio.dispatchJsonRpcLineSync(&self.ctx, body, &cancel_slot) catch {
         const err_line = http.formatJsonRpcError(a, "null", -32603, "Internal MCP server error") catch return;
@@ -614,6 +867,9 @@ test "mcp_http_server: POST /mcp tools/list, Origin guard, Bearer auth, notifica
         try std.testing.expect(std.mem.indexOf(u8, resp, "list_models") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp, "server_status") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"chat\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "board_post") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "board_read") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "board_wait") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp, "agent_spawn") == null);
     }
 
@@ -682,4 +938,247 @@ test "mcp_http_server: open idle TCP client socket exits promptly (<1s) on stopA
     srv.stopAndDeinit();
     const dt_ms = @divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0, std.time.ns_per_ms);
     try std.testing.expect(dt_ms < 1000);
+}
+
+test "mcp_http_server: /board/{messages,wait,post,workers} security gates, instant wait wakeup, and end-to-end worker auto-steer" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Mock RPC agent that atomically records SUSHI_AGENT_NAME + SUSHI_MCP_URL and handles prompt/steer.
+    const script_path = try std.fs.path.join(a, &.{ root_real, "http_board_agent.py" });
+    defer a.free(script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, os, sys
+            \\name = os.environ.get("SUSHI_AGENT_NAME", "")
+            \\if name:
+            \\    dst = os.path.join(os.getcwd(), "env_" + name + ".json")
+            \\    tmp = dst + ".tmp." + str(os.getpid())
+            \\    with open(tmp, "w") as fp:
+            \\        json.dump({"name": name, "mcp_url": os.environ.get("SUSHI_MCP_URL")}, fp)
+            \\        fp.flush()
+            \\    os.replace(tmp, dst)
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\for raw in sys.stdin:
+            \\    raw = raw.strip()
+            \\    if not raw: continue
+            \\    c = json.loads(raw)
+            \\    t = c.get("type")
+            \\    if t == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        if c.get("streamingBehavior") == "followUp":
+            \\            emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "woken:" + c["message"]}]}})
+            \\            emit({"type": "turn_end"})
+            \\            emit({"type": "agent_end", "willRetry": False})
+            \\        else:
+            \\            emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "running:" + c["message"]}})
+            \\    elif t == "steer":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "steer", "success": True, "data": {"disposition": "queued"}})
+            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "steered:" + c["message"]}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif t == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .api_key = "board-secret",
+        .mcp_root = root_real,
+        .default_agent = script_path,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // 1. Security gates on `/board/*`: missing auth -> 401, bad Origin -> 403, bad Host -> 403.
+    {
+        const r_unauth = try std.fmt.allocPrint(a, "GET /board/messages HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{p});
+        defer a.free(r_unauth);
+        const resp_u = try sendRawHttp(a, p, r_unauth);
+        defer a.free(resp_u);
+        try std.testing.expect(std.mem.startsWith(u8, resp_u, "HTTP/1.1 401 "));
+
+        const r_orig = try std.fmt.allocPrint(a, "GET /board/workers HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer board-secret\r\n\r\n", .{p});
+        defer a.free(r_orig);
+        const resp_o = try sendRawHttp(a, p, r_orig);
+        defer a.free(resp_o);
+        try std.testing.expect(std.mem.startsWith(u8, resp_o, "HTTP/1.1 403 "));
+
+        const r_host = try std.fmt.allocPrint(a, "GET /board/wait?since=0&timeout_ms=10 HTTP/1.1\r\nHost: evil.example:{d}\r\nAuthorization: Bearer board-secret\r\n\r\n", .{p});
+        defer a.free(r_host);
+        const resp_h = try sendRawHttp(a, p, r_host);
+        defer a.free(resp_h);
+        try std.testing.expect(std.mem.startsWith(u8, resp_h, "HTTP/1.1 403 "));
+    }
+
+    // 2. Validation errors: bad mention -> 400, bad agent -> 400, oversized message -> 413, wrong method -> 405.
+    {
+        const r_bad_m = try std.fmt.allocPrint(a, "GET /board/wait?mention=BAD%20NAME HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\n\r\n", .{p});
+        defer a.free(r_bad_m);
+        const resp_bm = try sendRawHttp(a, p, r_bad_m);
+        defer a.free(resp_bm);
+        try std.testing.expect(std.mem.startsWith(u8, resp_bm, "HTTP/1.1 400 "));
+
+        const bad_body = "{\"agent\":\"all\",\"text\":\"forbidden\"}";
+        const r_bad_a = try std.fmt.allocPrint(a, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bad_body.len, bad_body });
+        defer a.free(r_bad_a);
+        const resp_ba = try sendRawHttp(a, p, r_bad_a);
+        defer a.free(resp_ba);
+        try std.testing.expect(std.mem.startsWith(u8, resp_ba, "HTTP/1.1 400 "));
+
+        const r_big = try std.fmt.allocPrint(a, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\nContent-Length: 70000\r\n\r\n", .{p});
+        defer a.free(r_big);
+        const resp_big = try sendRawHttp(a, p, r_big);
+        defer a.free(resp_big);
+        try std.testing.expect(std.mem.startsWith(u8, resp_big, "HTTP/1.1 413 "));
+
+        const r_405 = try std.fmt.allocPrint(a, "GET /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\n\r\n", .{p});
+        defer a.free(r_405);
+        const resp_405 = try sendRawHttp(a, p, r_405);
+        defer a.free(resp_405);
+        try std.testing.expect(std.mem.startsWith(u8, resp_405, "HTTP/1.1 405 "));
+    }
+
+    // 3. Spawn named worker `alice` via POST /mcp -> verify `SUSHI_MCP_URL` auto-injected + listed by GET /board/workers.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"alice\",\"prompt\":\"start\",\"model\":\"mock\"}}}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "alice") != null);
+
+        // Verify `SUSHI_MCP_URL` equals `http://127.0.0.1:<port>`.
+        const expected_url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{p});
+        defer a.free(expected_url);
+        const env_path = try std.fs.path.join(a, &.{ root_real, "env_alice.json" });
+        defer a.free(env_path);
+        var env_body: ?[]u8 = null;
+        defer if (env_body) |eb| a.free(eb);
+        for (0..100) |_| {
+            env_body = std.Io.Dir.cwd().readFileAlloc(io, env_path, a, .limited(4096)) catch null;
+            if (env_body != null) break;
+            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+        }
+        try std.testing.expect(env_body != null);
+        try std.testing.expect(std.mem.indexOf(u8, env_body.?, expected_url) != null);
+
+        const req_w = try std.fmt.allocPrint(a, "GET /board/workers HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\n\r\n", .{p});
+        defer a.free(req_w);
+        const resp_w = try sendRawHttp(a, p, req_w);
+        defer a.free(resp_w);
+        try std.testing.expect(std.mem.startsWith(u8, resp_w, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_w, "\"name\":\"alice\"") != null);
+    }
+
+    // 4. `POST /board/post` mentioning `@alice` auto-steers running `alice` (`steered: 1`) AND wakes a concurrent `GET /board/wait`!
+    {
+        const Poster = struct {
+            alloc: std.mem.Allocator,
+            io: std.Io,
+            port: u16,
+            fn run(self: @This()) void {
+                std.Io.sleep(self.io, .fromMilliseconds(30), .awake) catch {};
+                const post_body = "{\"agent\":\"coordinator\",\"text\":\"@alice pivot now\"}";
+                const req = std.fmt.allocPrint(self.alloc, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ self.port, post_body.len, post_body }) catch return;
+                defer self.alloc.free(req);
+                if (sendRawHttp(self.alloc, self.port, req)) |resp| {
+                    defer self.alloc.free(resp);
+                } else |_| {}
+            }
+        };
+        const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        const pt = try std.Thread.spawn(.{}, Poster.run, .{Poster{ .alloc = a, .io = io, .port = p }});
+        defer pt.join();
+
+        const req_wait = try std.fmt.allocPrint(a, "GET /board/wait?since=0&mention=alice&timeout_ms=5000 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\n\r\n", .{p});
+        defer a.free(req_wait);
+        const resp_wait = try sendRawHttp(a, p, req_wait);
+        defer a.free(resp_wait);
+        const elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+        try std.testing.expect(elapsed < 2_000);
+        try std.testing.expect(std.mem.startsWith(u8, resp_wait, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_wait, "\"timed_out\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_wait, "@alice pivot now") != null);
+
+        // Confirm `alice` received the steer and finished her turn with the board text.
+        const st_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":3000}}}";
+        const req_st = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, st_body.len, st_body });
+        defer a.free(req_st);
+        const resp_st = try sendRawHttp(a, p, req_st);
+        defer a.free(resp_st);
+        try std.testing.expect(std.mem.indexOf(u8, resp_st, "steered:[Board #1 from @coordinator]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp_st, "@alice pivot now") != null);
+
+        // GET /board/messages returns seq 1.
+        const req_m = try std.fmt.allocPrint(a, "GET /board/messages?since=0&limit=10 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer board-secret\r\n\r\n", .{p});
+        defer a.free(req_m);
+        const resp_m = try sendRawHttp(a, p, req_m);
+        defer a.free(resp_m);
+        try std.testing.expect(std.mem.startsWith(u8, resp_m, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_m, "\"head\":1") != null);
+    }
+}
+
+test "mcp_http_server: blocked GET /board/wait exits promptly (<1s) on stopAndDeinit" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+    });
+    const p = srv.port();
+
+    const WaitClient = struct {
+        alloc: std.mem.Allocator,
+        port: u16,
+        done: std.atomic.Value(bool) = .init(false),
+        got_cancelled: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            const req = std.fmt.allocPrint(self.alloc, "GET /board/wait?since=0&mention=coordinator&timeout_ms=60000 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{self.port}) catch return;
+            defer self.alloc.free(req);
+            if (sendRawHttp(self.alloc, self.port, req)) |resp| {
+                defer self.alloc.free(resp);
+                if (std.mem.indexOf(u8, resp, "\"cancelled\":true") != null) {
+                    self.got_cancelled.store(true, .release);
+                }
+            } else |_| {}
+            self.done.store(true, .release);
+        }
+    };
+    var client = WaitClient{ .alloc = a, .port = p };
+    const wt = try std.Thread.spawn(.{}, WaitClient.run, .{&client});
+    std.Io.sleep(io, .fromMilliseconds(40), .awake) catch {};
+
+    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    srv.stopAndDeinit();
+    const dt_ms = @divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0, std.time.ns_per_ms);
+    wt.join();
+
+    try std.testing.expect(dt_ms < 1000);
+    try std.testing.expect(client.done.load(.acquire));
+    try std.testing.expect(client.got_cancelled.load(.acquire));
 }
