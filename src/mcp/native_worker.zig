@@ -16,6 +16,7 @@ const posix = std.posix;
 const json_text = @import("../text/json_text.zig");
 const repl_tools = @import("../repl_tools.zig");
 const mcp_http = @import("http_client.zig");
+const worker_log = @import("worker_log.zig");
 
 pub const MAX_RECENT_EVENTS: usize = 64;
 pub const MAX_EVENT_FIELD_BYTES: usize = 160;
@@ -158,11 +159,29 @@ pub const Telemetry = struct {
     cached_tokens: u64 = 0,
     last_event_ms: i64 = 0,
     active_tool: ?[]u8 = null,
+    active_tool_args: ?[]u8 = null,
     last_error: ?[]u8 = null,
     latest_assistant_text: std.ArrayList(u8) = .empty,
     stream_text_buf: std.ArrayList(u8) = .empty,
+    live_thinking_buf: std.ArrayList(u8) = .empty,
     recent_events: std.ArrayList([]u8) = .empty,
     stderr_tail: std.ArrayList(u8) = .empty,
+    log: ?*worker_log.WorkerLog = null,
+
+    pub fn initLog(self: *Telemetry, worker_id: []const u8, worker_name: []const u8) !void {
+        if (self.log != null) return;
+        const wl = try self.allocator.create(worker_log.WorkerLog);
+        wl.* = worker_log.WorkerLog.init(self.allocator, self.io, worker_id, worker_name);
+        self.log = wl;
+    }
+
+    pub fn appendLog(self: *Telemetry, input: worker_log.AppendInput) void {
+        if (self.log) |wl| wl.append(input);
+    }
+
+    pub fn logPath(self: *const Telemetry) ?[]const u8 {
+        return if (self.log) |wl| wl.logPath() else null;
+    }
 
     pub fn pushEventLocked(self: *Telemetry, valid_event_json: []const u8) void {
         const copy = self.allocator.dupe(u8, valid_event_json) catch return;
@@ -181,9 +200,59 @@ pub const Telemetry = struct {
         self.last_error = self.allocator.dupe(u8, capped) catch null;
     }
 
-    pub fn setActiveToolLocked(self: *Telemetry, tool_name: ?[]const u8) void {
+    pub fn setActiveToolWithArgsLocked(self: *Telemetry, tool_name: ?[]const u8, args_summary: ?[]const u8) void {
         if (self.active_tool) |old| self.allocator.free(old);
+        if (self.active_tool_args) |old| self.allocator.free(old);
         self.active_tool = if (tool_name) |tn| self.allocator.dupe(u8, truncateUtf8(tn, MAX_EVENT_FIELD_BYTES)) catch null else null;
+        self.active_tool_args = if (tool_name != null and args_summary != null and args_summary.?.len > 0)
+            self.allocator.dupe(u8, worker_log.truncateUtf8(args_summary.?, worker_log.MAX_SUMMARY_BYTES)) catch null
+        else
+            null;
+    }
+
+    pub fn setActiveToolLocked(self: *Telemetry, tool_name: ?[]const u8) void {
+        self.setActiveToolWithArgsLocked(tool_name, null);
+    }
+
+    /// Maintains a UTF-8-safe rolling tail (up to `MAX_LIVE_STREAM_BYTES = 16 KiB`) of in-progress thinking text.
+    pub fn appendLiveThinkingLocked(self: *Telemetry, chunk: []const u8) void {
+        const cap = worker_log.MAX_LIVE_STREAM_BYTES;
+        if (chunk.len == 0) return;
+        if (chunk.len >= cap) {
+            self.live_thinking_buf.clearRetainingCapacity();
+            const tail = worker_log.tailUtf8(chunk, cap);
+            self.live_thinking_buf.appendSlice(self.allocator, tail) catch {};
+            return;
+        }
+        if (self.live_thinking_buf.items.len + chunk.len > cap) {
+            const excess = self.live_thinking_buf.items.len + chunk.len - cap;
+            var keep_from = excess;
+            while (keep_from < self.live_thinking_buf.items.len and
+                (self.live_thinking_buf.items[keep_from] & 0xC0) == 0x80) : (keep_from += 1)
+            {}
+            const remaining = self.live_thinking_buf.items.len - keep_from;
+            if (remaining > 0) {
+                std.mem.copyForwards(u8, self.live_thinking_buf.items[0..remaining], self.live_thinking_buf.items[keep_from..]);
+            }
+            self.live_thinking_buf.shrinkRetainingCapacity(remaining);
+        }
+        self.live_thinking_buf.appendSlice(self.allocator, chunk) catch {};
+    }
+
+    pub fn clearLiveThinkingLocked(self: *Telemetry) void {
+        self.live_thinking_buf.clearRetainingCapacity();
+    }
+
+    pub fn thinkingPreviewLocked(self: *const Telemetry) []const u8 {
+        return worker_log.tailUtf8(self.live_thinking_buf.items, worker_log.MAX_THINKING_PREVIEW_BYTES);
+    }
+
+    pub fn liveThinkingTextLocked(self: *const Telemetry) []const u8 {
+        return worker_log.tailUtf8(self.live_thinking_buf.items, worker_log.MAX_LIVE_STREAM_BYTES);
+    }
+
+    pub fn liveAssistantTextLocked(self: *const Telemetry) []const u8 {
+        return worker_log.tailUtf8(self.stream_text_buf.items, worker_log.MAX_LIVE_STREAM_BYTES);
     }
 
     pub fn appendBounded(allocator: std.mem.Allocator, list: *std.ArrayList(u8), chunk: []const u8, cap: usize) void {
@@ -195,12 +264,19 @@ pub const Telemetry = struct {
     pub fn deinit(self: *Telemetry) void {
         const a = self.allocator;
         if (self.active_tool) |t| a.free(t);
+        if (self.active_tool_args) |ta| a.free(ta);
         if (self.last_error) |e| a.free(e);
         self.latest_assistant_text.deinit(a);
         self.stream_text_buf.deinit(a);
+        self.live_thinking_buf.deinit(a);
         for (self.recent_events.items) |ev| a.free(ev);
         self.recent_events.deinit(a);
         self.stderr_tail.deinit(a);
+        if (self.log) |wl| {
+            wl.deinit();
+            a.destroy(wl);
+            self.log = null;
+        }
     }
 };
 
@@ -1038,6 +1114,8 @@ const SseTurnAcc = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     tel: *Telemetry,
+    turn_no: u64 = 0,
+    thinking: std.ArrayList(u8) = .empty,
     content: std.ArrayList(u8) = .empty,
     tool_calls: std.ArrayList(PendingToolCall) = .empty,
     finish_reason: std.ArrayList(u8) = .empty,
@@ -1046,10 +1124,29 @@ const SseTurnAcc = struct {
     cached_tokens: u64 = 0,
 
     fn deinit(self: *SseTurnAcc) void {
+        self.thinking.deinit(self.allocator);
         self.content.deinit(self.allocator);
         for (self.tool_calls.items) |*tc| tc.deinit(self.allocator);
         self.tool_calls.deinit(self.allocator);
         self.finish_reason.deinit(self.allocator);
+    }
+
+    fn flushThinking(self: *SseTurnAcc) void {
+        if (self.thinking.items.len == 0) return;
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.clearLiveThinkingLocked();
+        self.tel.mu.unlock(self.io);
+
+        const sum_owned = worker_log.makeCompactSummary(self.allocator, self.thinking.items, worker_log.MAX_SUMMARY_BYTES) catch null;
+        defer if (sum_owned) |s| self.allocator.free(s);
+        self.tel.appendLog(.{
+            .turn = self.turn_no,
+            .category = .thinking,
+            .kind = "thinking",
+            .summary = sum_owned orelse worker_log.truncateUtf8(self.thinking.items, worker_log.MAX_SUMMARY_BYTES),
+            .text = self.thinking.items,
+        });
+        self.thinking.clearRetainingCapacity();
     }
 
     fn onLine(raw_ctx: *anyopaque, line: []const u8) anyerror!bool {
@@ -1103,13 +1200,16 @@ const SseTurnAcc = struct {
             break :blk null;
         };
         if (reasoning_delta) |rd| {
+            Telemetry.appendBounded(self.allocator, &self.thinking, rd, worker_log.MAX_DISK_TEXT_BYTES);
             self.tel.mu.lockUncancelable(self.io);
             self.tel.thinking_chars += rd.len;
+            self.tel.appendLiveThinkingLocked(rd);
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.mu.unlock(self.io);
         }
 
         if (delta.get("content")) |cv| if (cv == .string and cv.string.len > 0) {
+            self.flushThinking();
             try self.content.appendSlice(self.allocator, cv.string);
             self.tel.mu.lockUncancelable(self.io);
             Telemetry.appendBounded(self.tel.allocator, &self.tel.stream_text_buf, cv.string, MAX_ASSISTANT_TEXT_BYTES);
@@ -1118,6 +1218,7 @@ const SseTurnAcc = struct {
         };
 
         if (delta.get("tool_calls")) |tcv| if (tcv == .array) {
+            if (tcv.array.items.len > 0) self.flushThinking();
             for (tcv.array.items) |item| {
                 if (item != .object) continue;
                 const iobj = item.object;
@@ -1189,10 +1290,11 @@ pub const NativeWorker = struct {
     board_hooks: ?BoardHooks,
     max_turns: u64,
 
-    // Worker-thread-only board unread cursor (no mutex needed).
+    // Worker-thread-only board unread cursor & turn number (no mutex needed).
     last_seen_board_seq: u64 = 0,
     last_notified_board_seq: u64 = 0,
     last_board_clear_gen: u64 = 0,
+    current_turn: u64 = 0,
 
     // Self-pipe (`abort_pipe[0]` polled inside `bash`, `abort_pipe[1]` poked on abort/terminate).
     abort_pipe: [2]posix.fd_t,
@@ -1287,6 +1389,20 @@ pub const NativeWorker = struct {
             return err;
         };
 
+        // Ensure worker log is initialized (shared with `pi_bridge.Worker` if already initialized there).
+        tel.initLog(cfg.worker_id, cfg.worker_name) catch {};
+        {
+            const spawn_sum = std.fmt.allocPrint(allocator, "spawned sushi worker (model={s} cwd={s})", .{ cfg.model, cfg.cwd }) catch null;
+            defer if (spawn_sum) |s| allocator.free(s);
+            tel.appendLog(.{
+                .turn = 0,
+                .category = .lifecycle,
+                .kind = "spawn",
+                .summary = spawn_sum orelse "spawned sushi worker",
+                .text = cfg.initial_prompt,
+            });
+        }
+
         // Mark running before thread spawns so an immediate `status(wait_ms=...)` blocks cleanly.
         tel.mu.lockUncancelable(io);
         tel.state = .running;
@@ -1375,6 +1491,7 @@ pub const NativeWorker = struct {
         const seq = self.cmd_seq;
 
         self.tel.mu.lockUncancelable(self.io);
+        const turn_snap = self.tel.turns;
         if (self.tel.state == .idle or self.tel.state == .@"error") {
             self.tel.state = .running;
             self.tel.run_had_error = false;
@@ -1384,6 +1501,17 @@ pub const NativeWorker = struct {
         self.mailbox_mu.unlock(self.io);
 
         self.mailbox_cv.broadcast(self.io);
+        {
+            const sum = worker_log.makeCompactSummary(self.allocator, message, worker_log.MAX_SUMMARY_BYTES) catch null;
+            defer if (sum) |s| self.allocator.free(s);
+            self.tel.appendLog(.{
+                .turn = turn_snap,
+                .category = .board,
+                .kind = "steer",
+                .summary = sum orelse worker_log.truncateUtf8(message, worker_log.MAX_SUMMARY_BYTES),
+                .text = message,
+            });
+        }
         return std.fmt.allocPrint(self.allocator, "steer-{d}", .{seq});
     }
 
@@ -1401,6 +1529,7 @@ pub const NativeWorker = struct {
         const seq = self.cmd_seq;
 
         self.tel.mu.lockUncancelable(self.io);
+        const turn_snap = self.tel.turns;
         if (self.tel.state == .idle or self.tel.state == .@"error") {
             self.tel.state = .running;
             self.tel.run_had_error = false;
@@ -1410,6 +1539,17 @@ pub const NativeWorker = struct {
         self.mailbox_mu.unlock(self.io);
 
         self.mailbox_cv.broadcast(self.io);
+        {
+            const sum = worker_log.makeCompactSummary(self.allocator, message, worker_log.MAX_SUMMARY_BYTES) catch null;
+            defer if (sum) |s| self.allocator.free(s);
+            self.tel.appendLog(.{
+                .turn = turn_snap,
+                .category = .board,
+                .kind = "follow_up",
+                .summary = sum orelse worker_log.truncateUtf8(message, worker_log.MAX_SUMMARY_BYTES),
+                .text = message,
+            });
+        }
         return std.fmt.allocPrint(self.allocator, "prompt-{d}", .{seq});
     }
 
@@ -1429,6 +1569,7 @@ pub const NativeWorker = struct {
         }
 
         self.tel.mu.lockUncancelable(self.io);
+        const turn_snap = self.tel.turns;
         const st = self.tel.state;
         const outcome: DeliverOutcome = switch (st) {
             .exited => .exited,
@@ -1467,6 +1608,17 @@ pub const NativeWorker = struct {
         }
         self.mailbox_mu.unlock(self.io);
         self.mailbox_cv.broadcast(self.io);
+        {
+            const sum = worker_log.makeCompactSummary(self.allocator, message, worker_log.MAX_SUMMARY_BYTES) catch null;
+            defer if (sum) |s| self.allocator.free(s);
+            self.tel.appendLog(.{
+                .turn = turn_snap,
+                .category = .board,
+                .kind = if (outcome == .steered) "steer" else "follow_up",
+                .summary = sum orelse worker_log.truncateUtf8(message, worker_log.MAX_SUMMARY_BYTES),
+                .text = message,
+            });
+        }
         return outcome;
     }
 
@@ -1519,17 +1671,30 @@ pub const NativeWorker = struct {
             self.thread = null;
         }
 
+        var emitted_exit = false;
+        var exit_turn: u64 = 0;
         self.tel.mu.lockUncancelable(self.io);
+        exit_turn = self.tel.turns;
         if (self.tel.state != .exited) {
             self.tel.thinking_chars = 0;
+            self.tel.clearLiveThinkingLocked();
             self.tel.stream_text_buf.clearRetainingCapacity();
             self.tel.setActiveToolLocked(null);
             self.tel.exit_code = 0;
             self.tel.state = .exited;
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.pushEventLocked("{\"type\":\"exited\",\"exit_code\":0}");
+            emitted_exit = true;
         }
         self.tel.mu.unlock(self.io);
+        if (emitted_exit) {
+            self.tel.appendLog(.{
+                .turn = exit_turn,
+                .category = .lifecycle,
+                .kind = "exit",
+                .summary = "exited (code=0)",
+            });
+        }
         self.tel.cv.broadcast(self.io);
     }
 
@@ -1890,12 +2055,36 @@ pub const NativeWorker = struct {
             return .{ .output = try a.dupe(u8, msg), .is_error = true };
         };
         const res = hooks.postFn(hooks.ctx, a, self.worker_name, text, mode) catch |err| {
-            return .{
-                .output = try std.fmt.allocPrint(a, "error: board_post failed: {s}", .{@errorName(err)}),
+            const out_err = try std.fmt.allocPrint(a, "error: board_post failed: {s}", .{@errorName(err)});
+            self.tel.appendLog(.{
+                .turn = self.current_turn,
+                .category = .board,
+                .kind = "board_post",
                 .is_error = true,
-            };
+                .summary = out_err,
+                .text = text,
+            });
+            return .{ .output = out_err, .is_error = true };
         };
         self.observeBoardHeadFromJson(res);
+        {
+            const preview = worker_log.makeCompactSummary(a, text, 180) catch null;
+            defer if (preview) |p| a.free(p);
+            const sum = std.fmt.allocPrint(a, "[delivery={s} notify={s}] {s}", .{
+                @tagName(mode),
+                if (mode == .none) "false" else "true",
+                preview orelse worker_log.truncateUtf8(text, 180),
+            }) catch null;
+            defer if (sum) |s| a.free(s);
+            self.tel.appendLog(.{
+                .turn = self.current_turn,
+                .category = .board,
+                .kind = "board_post",
+                .is_error = false,
+                .summary = sum orelse preview orelse worker_log.truncateUtf8(text, worker_log.MAX_SUMMARY_BYTES),
+                .text = text,
+            });
+        }
         return .{ .output = res, .is_error = false };
     }
 
@@ -1930,12 +2119,29 @@ pub const NativeWorker = struct {
             }
         }
         const res = hooks.readFn(hooks.ctx, a, since, limit) catch |err| {
-            return .{
-                .output = try std.fmt.allocPrint(a, "error: board_read failed: {s}", .{@errorName(err)}),
+            const out_err = try std.fmt.allocPrint(a, "error: board_read failed: {s}", .{@errorName(err)});
+            self.tel.appendLog(.{
+                .turn = self.current_turn,
+                .category = .board,
+                .kind = "board_read",
                 .is_error = true,
-            };
+                .summary = out_err,
+            });
+            return .{ .output = out_err, .is_error = true };
         };
         self.observeBoardHeadFromJson(res);
+        {
+            const sum = std.fmt.allocPrint(a, "since={d} limit={d} head={d}", .{ since, limit, self.last_seen_board_seq }) catch null;
+            defer if (sum) |s| a.free(s);
+            self.tel.appendLog(.{
+                .turn = self.current_turn,
+                .category = .board,
+                .kind = "board_read",
+                .is_error = false,
+                .summary = sum orelse "board_read",
+                .text = res,
+            });
+        }
         return .{ .output = res, .is_error = false };
     }
 
@@ -1981,6 +2187,7 @@ pub const NativeWorker = struct {
         defer a.free(notice);
 
         // Append to the trailing unsent `user` or `tool` message so prior turns remain immutable for KV prefix cache.
+        var injected = false;
         if (history.items.len > 0) {
             const last = &history.items[history.items.len - 1];
             switch (last.*) {
@@ -1989,24 +2196,33 @@ pub const NativeWorker = struct {
                     a.free(u_ptr.*);
                     u_ptr.* = combined;
                     self.last_notified_board_seq = info.head;
-                    return;
+                    injected = true;
                 },
                 .tool => |*t_ptr| {
                     const combined = std.fmt.allocPrint(a, "{s}\n\n{s}", .{ t_ptr.content, notice }) catch return;
                     a.free(t_ptr.content);
                     t_ptr.content = combined;
                     self.last_notified_board_seq = info.head;
-                    return;
+                    injected = true;
                 },
                 else => {},
             }
         }
-        const dup = a.dupe(u8, notice) catch return;
-        history.append(a, .{ .user = dup }) catch {
-            a.free(dup);
-            return;
-        };
-        self.last_notified_board_seq = info.head;
+        if (!injected) {
+            const dup = a.dupe(u8, notice) catch return;
+            history.append(a, .{ .user = dup }) catch {
+                a.free(dup);
+                return;
+            };
+            self.last_notified_board_seq = info.head;
+        }
+        self.tel.appendLog(.{
+            .turn = self.current_turn,
+            .category = .board,
+            .kind = "unread_notice",
+            .summary = notice,
+            .text = notice,
+        });
     }
 
     fn dispatchTool(self: *NativeWorker, name: []const u8, arguments_json: []const u8) !ToolExecResult {
@@ -2088,21 +2304,33 @@ pub const NativeWorker = struct {
                 }
                 if (self.abort_requested) {
                     self.abort_requested = false;
+                    var logged_abort = false;
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state == .running) {
                         self.tel.aborted = true;
                         self.tel.setActiveToolLocked(null);
                         self.tel.thinking_chars = 0;
+                        self.tel.clearLiveThinkingLocked();
                         self.tel.state = .idle;
                         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                         self.tel.pushEventLocked("{\"type\":\"agent_settled\",\"aborted\":true}");
+                        logged_abort = true;
                     }
                     self.tel.mu.unlock(self.io);
+                    if (logged_abort) {
+                        self.tel.appendLog(.{
+                            .turn = self.current_turn,
+                            .category = .lifecycle,
+                            .kind = "abort",
+                            .summary = "turn aborted",
+                        });
+                    }
                     self.tel.cv.broadcast(self.io);
                 } else {
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state == .running) {
                         self.tel.setActiveToolLocked(null);
+                        self.tel.clearLiveThinkingLocked();
                         self.tel.state = .idle;
                         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                     }
@@ -2128,6 +2356,7 @@ pub const NativeWorker = struct {
             self.tel.run_had_error = false;
             self.tel.aborted = false;
             self.tel.thinking_chars = 0;
+            self.tel.clearLiveThinkingLocked();
             self.tel.stream_text_buf.clearRetainingCapacity();
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.pushEventLocked("{\"type\":\"agent_start\"}");
@@ -2142,11 +2371,13 @@ pub const NativeWorker = struct {
                     break;
                 }
                 burst_turns += 1;
+                const turn_start_ms = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
 
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.turns += 1;
                 const turn_no = self.tel.turns;
                 self.tel.thinking_chars = 0;
+                self.tel.clearLiveThinkingLocked();
                 self.tel.stream_text_buf.clearRetainingCapacity();
                 self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 const ts_ev = std.fmt.allocPrint(a, "{{\"type\":\"turn_start\",\"turn\":{d}}}", .{turn_no}) catch null;
@@ -2156,6 +2387,18 @@ pub const NativeWorker = struct {
                 }
                 self.tel.mu.unlock(self.io);
                 self.tel.cv.broadcast(self.io);
+
+                self.current_turn = turn_no;
+                {
+                    var ts_buf: [64]u8 = undefined;
+                    const ts_sum = std.fmt.bufPrint(&ts_buf, "turn {d} started", .{turn_no}) catch "turn started";
+                    self.tel.appendLog(.{
+                        .turn = turn_no,
+                        .category = .lifecycle,
+                        .kind = "turn_start",
+                        .summary = ts_sum,
+                    });
+                }
 
                 self.maybeInjectUnreadBoardNotice(&history);
 
@@ -2176,6 +2419,7 @@ pub const NativeWorker = struct {
                     .allocator = a,
                     .io = self.io,
                     .tel = self.tel,
+                    .turn_no = turn_no,
                 };
                 defer acc.deinit();
 
@@ -2191,6 +2435,7 @@ pub const NativeWorker = struct {
                     SseTurnAcc.onLine,
                     .{},
                 ) catch |err| {
+                    acc.flushThinking();
                     if (err == error.Cancelled) {
                         if (self.isTerminating()) break :outer;
                         self.settleAborted();
@@ -2200,6 +2445,9 @@ pub const NativeWorker = struct {
                     break;
                 };
                 defer sse_res.deinit(a);
+
+                // Flush any remaining thinking text before usage/assistant/error handling.
+                acc.flushThinking();
 
                 if (sse_res.status < 200 or sse_res.status >= 300) {
                     const detail = sse_res.error_body orelse "";
@@ -2212,13 +2460,52 @@ pub const NativeWorker = struct {
                     break;
                 }
 
-                // Commit turn token usage telemetry.
+                // Commit turn token usage telemetry & log `usage` + `assistant` entries.
+                const llm_elapsed_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - turn_start_ms);
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.prompt_tokens += acc.prompt_tokens;
                 self.tel.completion_tokens += acc.completion_tokens;
                 self.tel.cached_tokens += acc.cached_tokens;
                 self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 self.tel.mu.unlock(self.io);
+
+                {
+                    const finish_label: []const u8 = if (acc.finish_reason.items.len > 0)
+                        acc.finish_reason.items
+                    else if (acc.tool_calls.items.len > 0)
+                        "tool_calls"
+                    else
+                        "stop";
+                    const pct: f64 = if (acc.prompt_tokens > 0)
+                        @as(f64, @floatFromInt(acc.cached_tokens)) * 100.0 / @as(f64, @floatFromInt(acc.prompt_tokens))
+                    else
+                        0.0;
+                    const usage_sum = std.fmt.allocPrint(
+                        a,
+                        "ptok={d} ctok={d} cached={d} ({d:.1}%) finish={s}",
+                        .{ acc.prompt_tokens, acc.completion_tokens, acc.cached_tokens, pct, finish_label },
+                    ) catch null;
+                    defer if (usage_sum) |s| a.free(s);
+                    self.tel.appendLog(.{
+                        .turn = turn_no,
+                        .category = .usage,
+                        .kind = "usage",
+                        .duration_ms = llm_elapsed_ms,
+                        .summary = usage_sum orelse "usage",
+                    });
+                }
+
+                if (acc.content.items.len > 0) {
+                    const asst_sum = worker_log.makeCompactSummary(a, acc.content.items, worker_log.MAX_SUMMARY_BYTES) catch null;
+                    defer if (asst_sum) |s| a.free(s);
+                    self.tel.appendLog(.{
+                        .turn = turn_no,
+                        .category = .assistant,
+                        .kind = "assistant",
+                        .summary = asst_sum orelse worker_log.truncateUtf8(acc.content.items, worker_log.MAX_SUMMARY_BYTES),
+                        .text = acc.content.items,
+                    });
+                }
 
                 // If generation hit max_tokens (`finish_reason == "length"`) mid-tool-call, do NOT execute truncated tool calls.
                 if (std.mem.eql(u8, acc.finish_reason.items, "length") and acc.tool_calls.items.len > 0) {
@@ -2300,12 +2587,16 @@ pub const NativeWorker = struct {
                             continue;
                         }
 
+                        const args_summary = worker_log.formatToolArgsSummary(a, tc.name, tc.arguments) catch null;
+                        defer if (args_summary) |s| a.free(s);
+
                         // Reset `thinking_chars` on `tool_execution_start` (per #109 UI pill fix).
                         self.tel.mu.lockUncancelable(self.io);
                         self.tel.tool_calls += 1;
                         self.tel.thinking_chars = 0;
+                        self.tel.clearLiveThinkingLocked();
                         self.tel.stream_text_buf.clearRetainingCapacity();
-                        self.tel.setActiveToolLocked(tc.name);
+                        self.tel.setActiveToolWithArgsLocked(tc.name, args_summary);
                         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                         const start_ev = std.fmt.allocPrint(a, "{{\"type\":\"tool_execution_start\",\"tool\":{f}}}", .{
                             json_text.Str{ .s = truncateUtf8(tc.name, MAX_EVENT_FIELD_BYTES) },
@@ -2317,10 +2608,21 @@ pub const NativeWorker = struct {
                         self.tel.mu.unlock(self.io);
                         self.tel.cv.broadcast(self.io);
 
+                        self.tel.appendLog(.{
+                            .turn = turn_no,
+                            .category = .tool,
+                            .kind = "tool_start",
+                            .tool = tc.name,
+                            .summary = args_summary,
+                            .text = tc.arguments,
+                        });
+
+                        const tool_t0 = std.Io.Timestamp.now(self.io, .awake).toMilliseconds();
                         const exec_res = self.dispatchTool(tc.name, tc.arguments) catch |err| ToolExecResult{
                             .output = std.fmt.allocPrint(a, "error: tool '{s}' failed: {s}", .{ tc.name, @errorName(err) }) catch a.dupe(u8, "error: tool failed") catch unreachable,
                             .is_error = true,
                         };
+                        const tool_dur_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - tool_t0);
 
                         self.tel.mu.lockUncancelable(self.io);
                         self.tel.setActiveToolLocked(null);
@@ -2336,6 +2638,17 @@ pub const NativeWorker = struct {
                         self.tel.mu.unlock(self.io);
                         self.tel.cv.broadcast(self.io);
 
+                        self.tel.appendLog(.{
+                            .turn = turn_no,
+                            .category = .tool,
+                            .kind = "tool_end",
+                            .tool = tc.name,
+                            .is_error = exec_res.is_error,
+                            .duration_ms = tool_dur_ms,
+                            .summary = worker_log.firstLinePreview(exec_res.output, worker_log.MAX_SUMMARY_BYTES),
+                            .text = exec_res.output,
+                        });
+
                         const id_c = a.dupe(u8, tc.id) catch {
                             a.free(exec_res.output);
                             continue;
@@ -2346,11 +2659,24 @@ pub const NativeWorker = struct {
                         };
                     }
 
+                    const tool_turn_dur_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - turn_start_ms);
                     self.tel.mu.lockUncancelable(self.io);
                     self.tel.thinking_chars = 0;
+                    self.tel.clearLiveThinkingLocked();
                     self.tel.stream_text_buf.clearRetainingCapacity();
                     self.tel.pushEventLocked("{\"type\":\"turn_end\"}");
                     self.tel.mu.unlock(self.io);
+                    {
+                        var te_buf: [64]u8 = undefined;
+                        const te_sum = std.fmt.bufPrint(&te_buf, "turn {d} ended", .{turn_no}) catch "turn ended";
+                        self.tel.appendLog(.{
+                            .turn = turn_no,
+                            .category = .lifecycle,
+                            .kind = "turn_end",
+                            .duration_ms = tool_turn_dur_ms,
+                            .summary = te_sum,
+                        });
+                    }
 
                     if (self.isTerminating()) break :outer;
                     if (aborted_mid_batch or self.isAbortedOrTerminating()) {
@@ -2369,8 +2695,10 @@ pub const NativeWorker = struct {
                 }
 
                 // Assistant completed without tool calls: finalize assistant text & reset thinking_chars (per #109).
+                const final_turn_dur_ms = @max(@as(i64, 0), std.Io.Timestamp.now(self.io, .awake).toMilliseconds() - turn_start_ms);
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.thinking_chars = 0;
+                self.tel.clearLiveThinkingLocked();
                 self.tel.latest_assistant_text.clearRetainingCapacity();
                 Telemetry.appendBounded(a, &self.tel.latest_assistant_text, acc.content.items, MAX_ASSISTANT_TEXT_BYTES);
                 self.tel.stream_text_buf.clearRetainingCapacity();
@@ -2378,6 +2706,17 @@ pub const NativeWorker = struct {
                 self.tel.pushEventLocked("{\"type\":\"turn_end\"}");
                 self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 self.tel.mu.unlock(self.io);
+                {
+                    var te_buf: [64]u8 = undefined;
+                    const te_sum = std.fmt.bufPrint(&te_buf, "turn {d} ended", .{turn_no}) catch "turn ended";
+                    self.tel.appendLog(.{
+                        .turn = turn_no,
+                        .category = .lifecycle,
+                        .kind = "turn_end",
+                        .duration_ms = final_turn_dur_ms,
+                        .summary = te_sum,
+                    });
+                }
 
                 if (self.isTerminating()) break :outer;
                 if (self.isAbortedOrTerminating()) {
@@ -2411,6 +2750,12 @@ pub const NativeWorker = struct {
                 self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
                 self.tel.mu.unlock(self.io);
                 self.mailbox_mu.unlock(self.io);
+                self.tel.appendLog(.{
+                    .turn = turn_no,
+                    .category = .lifecycle,
+                    .kind = "idle",
+                    .summary = "worker idle",
+                });
                 self.tel.cv.broadcast(self.io);
                 break;
             } else {
@@ -2419,6 +2764,7 @@ pub const NativeWorker = struct {
                 const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.thinking_chars = 0;
+                self.tel.clearLiveThinkingLocked();
                 self.tel.setActiveToolLocked(null);
                 self.tel.stream_text_buf.clearRetainingCapacity();
                 const mt_ev = std.fmt.allocPrint(a, "{{\"type\":\"max_turns_reached\",\"max_turns\":{d}}}", .{self.max_turns}) catch null;
@@ -2434,6 +2780,14 @@ pub const NativeWorker = struct {
                 self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
                 self.tel.mu.unlock(self.io);
                 self.mailbox_mu.unlock(self.io);
+                if (!has_queued) {
+                    self.tel.appendLog(.{
+                        .turn = self.current_turn,
+                        .category = .lifecycle,
+                        .kind = "idle",
+                        .summary = "worker idle (max_turns reached)",
+                    });
+                }
                 self.tel.cv.broadcast(self.io);
             }
         }
@@ -2441,6 +2795,7 @@ pub const NativeWorker = struct {
         // Clean worker exit.
         self.tel.mu.lockUncancelable(self.io);
         self.tel.thinking_chars = 0;
+        self.tel.clearLiveThinkingLocked();
         self.tel.stream_text_buf.clearRetainingCapacity();
         self.tel.setActiveToolLocked(null);
         self.tel.exit_code = 0;
@@ -2448,6 +2803,12 @@ pub const NativeWorker = struct {
         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         self.tel.pushEventLocked("{\"type\":\"exited\",\"exit_code\":0}");
         self.tel.mu.unlock(self.io);
+        self.tel.appendLog(.{
+            .turn = self.current_turn,
+            .category = .lifecycle,
+            .kind = "exit",
+            .summary = "exited (code=0)",
+        });
         self.tel.cv.broadcast(self.io);
     }
 
@@ -2456,7 +2817,9 @@ pub const NativeWorker = struct {
         self.abort_requested = false;
         const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
         self.tel.mu.lockUncancelable(self.io);
+        const turn_snap = self.tel.turns;
         self.tel.thinking_chars = 0;
+        self.tel.clearLiveThinkingLocked();
         self.tel.aborted = true;
         self.tel.setActiveToolLocked(null);
         self.tel.stream_text_buf.clearRetainingCapacity();
@@ -2465,6 +2828,12 @@ pub const NativeWorker = struct {
         self.tel.pushEventLocked("{\"type\":\"agent_settled\",\"aborted\":true}");
         self.tel.mu.unlock(self.io);
         self.mailbox_mu.unlock(self.io);
+        self.tel.appendLog(.{
+            .turn = turn_snap,
+            .category = .lifecycle,
+            .kind = "abort",
+            .summary = "turn aborted",
+        });
         self.tel.cv.broadcast(self.io);
     }
 
@@ -2478,7 +2847,9 @@ pub const NativeWorker = struct {
         self.mailbox_mu.lockUncancelable(self.io);
         const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
         self.tel.mu.lockUncancelable(self.io);
+        const turn_snap = self.tel.turns;
         self.tel.thinking_chars = 0;
+        self.tel.clearLiveThinkingLocked();
         self.tel.stream_text_buf.clearRetainingCapacity();
         self.tel.setActiveToolLocked(null);
         self.tel.setLastErrorLocked(msg);
@@ -2494,6 +2865,14 @@ pub const NativeWorker = struct {
         }
         self.tel.mu.unlock(self.io);
         self.mailbox_mu.unlock(self.io);
+        self.tel.appendLog(.{
+            .turn = turn_snap,
+            .category = .lifecycle,
+            .kind = "error",
+            .is_error = true,
+            .summary = msg,
+            .text = msg,
+        });
         self.tel.cv.broadcast(self.io);
     }
 };
@@ -3461,4 +3840,220 @@ test "mcp_native_worker: finish_reason=length does not execute truncated tool ca
     const sentinel = try std.fs.path.join(a, &.{ root_real, "should_not_exist" });
     defer a.free(sentinel);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, sentinel, .{}));
+}
+
+test "mcp_native_worker: emits all 6 worker_log categories, thinking_preview, and durable JSONL log_path" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var log_tmp = std.testing.tmpDir(.{});
+    defer log_tmp.cleanup();
+    const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(log_dir);
+
+    var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+    defer env_guard.restore();
+
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 8));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const LogSimBoard = struct {
+        head: std.atomic.Value(u64) = .init(0),
+        unread: std.atomic.Value(usize) = .init(0),
+
+        fn post(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8, _: DeliveryMode) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const h = self.head.fetchAdd(1, .acq_rel) + 1;
+            return std.fmt.allocPrint(alloc, "{{\"seq\":{d},\"head\":{d},\"steered\":0,\"woken\":0,\"queued\":0,\"failed\":0}}", .{ h, h });
+        }
+
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, _: u64, _: usize) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const h = self.head.load(.acquire);
+            // Simulate a peer posting right after `board_read` returns so turn 2 gets an `unread_notice`.
+            self.head.store(h + 2, .release);
+            self.unread.store(2, .release);
+            return std.fmt.allocPrint(alloc, "{{\"head\":{d},\"messages\":[]}}", .{h});
+        }
+
+        fn unreadInfo(raw: *anyopaque, since_seq: u64, _: []const u8) UnreadInfo {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const h = self.head.load(.acquire);
+            if (h <= since_seq) return .{ .head = h, .unread_from_others = 0, .clear_gen = 0 };
+            return .{ .head = h, .unread_from_others = self.unread.load(.acquire), .clear_gen = 0 };
+        }
+    };
+    var sim_board: LogSimBoard = .{};
+
+    const LogMockSrv = struct {
+        lfd: posix.socket_t,
+        io: std.Io,
+        board: *LogSimBoard,
+        stop: std.atomic.Value(bool) = .init(false),
+        turn: std.atomic.Value(u32) = .init(0),
+        release_think_gate: std.atomic.Value(bool) = .init(false),
+        saw_think_delta_sent: std.atomic.Value(bool) = .init(false),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) void {
+            var buf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+            _ = std.c.write(cfd, "\r\n", 2);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var req_buf: [65536]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const t = self.turn.fetchAdd(1, .acq_rel);
+                const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                if (t == 0) {
+                    // Stream reasoning deltas and pause briefly so test observes live `thinking_preview`.
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Analyzing workspace carefully \"}}]}\n\n");
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"before calling bash.\"}}]}\n\n");
+                    self.saw_think_delta_sent.store(true, .release);
+                    var spins: usize = 0;
+                    while (!self.release_think_gate.load(.acquire) and spins < 200) : (spins += 1) {
+                        std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
+                    }
+                    // Emit tool calls (bash + board_post + board_read) and usage.
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc0\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hello-log\\\"}\"}},{\"index\":1,\"id\":\"tc1\",\"function\":{\"name\":\"board_post\",\"arguments\":\"{\\\"text\\\":\\\"hello board\\\",\\\"notify\\\":false}\"}},{\"index\":2,\"id\":\"tc2\",\"function\":{\"name\":\"board_read\",\"arguments\":\"{\\\"since\\\":0,\\\"limit\\\":5}\"}}]}}]}\n\n");
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":50,\"prompt_tokens_details\":{\"cached_tokens\":900}}}\n\n");
+                } else {
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Wrapping up.\"}}]}\n\n");
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"all-six-categories-logged\"}}]}\n\n");
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1200,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":1000}}}\n\n");
+                }
+                sendChunk(cfd, "data: [DONE]\n\n");
+                sendChunk(cfd, "");
+            }
+        }
+    };
+
+    var srv = LogMockSrv{ .lfd = listen_fd, .io = io, .board = &sim_board };
+    const srv_t = try std.Thread.spawn(.{}, LogMockSrv.run, .{&srv});
+    defer {
+        srv.release_think_gate.store(true, .release);
+        srv.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "logw1",
+        .worker_name = "log-native",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "inspect logs",
+        .board_hooks = .{
+            .ctx = &sim_board,
+            .postFn = LogSimBoard.post,
+            .readFn = LogSimBoard.read,
+            .unreadInfoFn = LogSimBoard.unreadInfo,
+        },
+    });
+    defer nw.deinit();
+
+    // Observe live `thinking_preview` while turn 1 is mid-reasoning!
+    var saw_preview = false;
+    for (0..100) |_| {
+        tel.mu.lockUncancelable(io);
+        const prev = tel.thinkingPreviewLocked();
+        if (std.mem.indexOf(u8, prev, "before calling bash.") != null) {
+            saw_preview = true;
+        }
+        tel.mu.unlock(io);
+        if (saw_preview) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    srv.release_think_gate.store(true, .release);
+    try std.testing.expect(saw_preview);
+
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 5000));
+
+    // Verify `log_path` exists on disk and holds valid JSONL.
+    const lp = tel.logPath() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, lp, log_dir));
+    const disk_data = try std.Io.Dir.cwd().readFileAlloc(io, lp, a, .limited(1024 * 1024));
+    defer a.free(disk_data);
+    try std.testing.expect(disk_data.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, disk_data, "\"category\":\"thinking\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_data, "\"category\":\"usage\"") != null);
+
+    // Query `WorkerLog` and assert ALL 6 categories are populated!
+    const qjson = try tel.log.?.queryJson(a, "logw1", "log-native", null, 0, 200);
+    defer a.free(qjson);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, qjson, .{});
+    defer parsed.deinit();
+    const counts = parsed.value.object.get("counts").?.object;
+    try std.testing.expect(counts.get("lifecycle").?.integer >= 4); // spawn, turn_start, turn_end, idle
+    try std.testing.expect(counts.get("thinking").?.integer >= 2);
+    try std.testing.expect(counts.get("assistant").?.integer >= 1);
+    try std.testing.expect(counts.get("tool").?.integer >= 6); // 3 tool_start + 3 tool_end
+    try std.testing.expect(counts.get("board").?.integer >= 3); // board_post + board_read + unread_notice
+    try std.testing.expect(counts.get("usage").?.integer >= 2);
+
+    try std.testing.expect(std.mem.indexOf(u8, qjson, "ptok=1000 ctok=50 cached=900 (90.0%) finish=tool_calls") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qjson, "all-six-categories-logged") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qjson, "hello-log") != null);
+    try std.testing.expect(std.mem.indexOf(u8, qjson, "\"duration_ms\":") != null);
 }

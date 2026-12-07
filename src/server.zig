@@ -1115,7 +1115,7 @@ pub fn handleConnection(
             try handleSlotCancel(allocator, stream, request_body);
             return;
         },
-        .board_messages, .board_wait, .board_post, .board_clear, .board_workers, .board_workers_abort => {
+        .board_messages, .board_wait, .board_post, .board_clear, .board_workers, .board_workers_abort, .board_worker_log => {
             if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null)) {
                 try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key", 403);
                 return;
@@ -1132,6 +1132,7 @@ pub fn handleConnection(
                 .board_clear => ms.handleBoardClear(allocator),
                 .board_workers => ms.handleBoardWorkers(allocator),
                 .board_workers_abort => ms.handleBoardWorkerAbort(allocator, request_body),
+                .board_worker_log => ms.handleBoardWorkerLog(allocator, http_routes.boardWorkerLogId(path) orelse "", query),
                 else => unreachable,
             };
             defer res.deinit(allocator);

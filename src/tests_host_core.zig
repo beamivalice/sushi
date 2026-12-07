@@ -29,6 +29,7 @@ test {
     _ = @import("mcp/native_worker.zig");
     _ = @import("mcp/pi_bridge.zig");
     _ = @import("mcp/stdio.zig");
+    _ = @import("mcp/worker_log.zig");
     _ = @import("gemini.zig");
     _ = @import("request_arm.zig");
     _ = @import("request_model.zig");

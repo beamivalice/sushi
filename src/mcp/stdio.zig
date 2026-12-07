@@ -469,6 +469,12 @@ pub const builtin_tools = [_]ToolDef{
         .handler = handleAgentStatus,
     },
     .{
+        .name = "agent_log",
+        .description = "Inspect a worker's categorized action and thinking log (lifecycle, thinking, assistant, tool, board, usage) plus live in-progress streaming state, looked up by worker_id or name.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\",\"description\":\"Worker id or name from agent_spawn.\"},\"category\":{\"type\":\"string\",\"enum\":[\"all\",\"lifecycle\",\"thinking\",\"assistant\",\"tool\",\"board\",\"usage\"],\"default\":\"all\",\"description\":\"Optional category filter.\"},\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Return log entries with seq > since.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"default\":200,\"description\":\"Maximum entries to return (1..512).\"}}}",
+        .handler = handleAgentLog,
+    },
+    .{
         .name = "agent_abort",
         .description = "Send {\"type\":\"abort\"} to an omp/pi RPC worker, and optionally terminate & reap the subprocess (terminate: true).",
         .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"terminate\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true, shut down and reap the worker subprocess and clean up its temp config dir.\"}}}",
@@ -1370,6 +1376,76 @@ fn handleAgentStatus(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.O
 
     const res_json = ctx.bridge.status(wid, wait_ms, max_events, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_status failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleAgentLog(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('worker_id' is required)", true);
+        return;
+    };
+    const wid = getOptString(args, "worker_id") orelse {
+        resp_out.sendToolText("'worker_id' must be a non-empty string", true);
+        return;
+    };
+    if (wid.len == 0) {
+        resp_out.sendToolText("'worker_id' must be a non-empty string", true);
+        return;
+    }
+
+    var category_opt: ?[]const u8 = null;
+    if (args.get("category")) |cv| {
+        switch (cv) {
+            .null => {},
+            .string => |s| category_opt = s,
+            else => {
+                resp_out.sendToolText("'category' must be a string", true);
+                return;
+            },
+        }
+    }
+    var since: u64 = 0;
+    if (args.get("since")) |sv| {
+        switch (sv) {
+            .null => {},
+            .integer => |iv| {
+                since = std.math.cast(u64, iv) orelse {
+                    resp_out.sendToolText("'since' must be a non-negative integer", true);
+                    return;
+                };
+            },
+            else => {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            },
+        }
+    }
+    var limit_opt: ?usize = null;
+    if (args.get("limit")) |lv| {
+        switch (lv) {
+            .null => {},
+            .integer => |iv| {
+                if (iv <= 0) {
+                    resp_out.sendToolText("'limit' must be a positive integer", true);
+                    return;
+                }
+                limit_opt = std.math.cast(usize, iv) orelse @import("worker_log.zig").MAX_LOG_ENTRIES;
+            },
+            else => {
+                resp_out.sendToolText("'limit' must be a positive integer", true);
+                return;
+            },
+        }
+    }
+
+    const res_json = ctx.bridge.workerLog(a, wid, category_opt, since, limit_opt) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_log failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
         resp_out.sendToolText(msg, true);
         return;
@@ -2587,4 +2663,178 @@ test "mcp_stdio: agent_spawn(agent='sushi') calls board_post in-process to wake 
         std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
     }
     try std.testing.expect(peer_woken);
+}
+
+test "mcp_stdio: agent_log inspects worker logs by id/name, filters categories, and exposes live stream snapshot" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Confirm `agent_log` is registered in `builtin_tools` and NOT in `direct_only_tools`.
+    {
+        const full_list = try formatToolsListJson(a, &builtin_tools);
+        defer a.free(full_list);
+        try expectContains(full_list, "\"agent_log\"", "builtin_tools:agent_log");
+
+        const direct_list = try formatToolsListJson(a, direct_only_tools);
+        defer a.free(direct_list);
+        try std.testing.expect(std.mem.indexOf(u8, direct_list, "\"agent_log\"") == null);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Mock RPC worker that pauses mid-thinking, then mid-tool, then completes so we verify live + historical logs!
+    const script_path = try std.fs.path.join(a, &.{ root_real, "live_log_agent.py" });
+    defer a.free(script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, sys
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\stage = 0
+            \\for raw in sys.stdin:
+            \\    raw = raw.strip()
+            \\    if not raw: continue
+            \\    c = json.loads(raw)
+            \\    t = c.get("type")
+            \\    if t == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "Deep live thought"}})
+            \\    elif t == "steer":
+            \\        stage += 1
+            \\        emit({"id": c.get("id"), "type": "response", "command": "steer", "success": True})
+            \\        if stage == 1:
+            \\            emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Partial stream"}})
+            \\            emit({"type": "tool_execution_start", "toolName": "bash", "args": {"command": "gh pr diff 641"}})
+            \\        else:
+            \\            emit({"type": "tool_execution_end", "toolName": "bash", "isError": False, "result": "diff --git a/x b/x"})
+            \\            emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Finished review"}]}})
+            \\            emit({"type": "turn_end"})
+            \\            emit({"type": "agent_end", "willRetry": False})
+            \\    elif t == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+
+    var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", root_real, null, script_path, &builtin_tools, true, null);
+    defer ctx.deinit();
+    var cs: mcp_http.CancelSlot = .{};
+
+    const sp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"rev\",\"prompt\":\"review pr\",\"model\":\"mock\"}}}",
+        &cs,
+    )).?;
+    defer a.free(sp);
+
+    // Stage 0: Poll `agent_log` until `live.thinking_text` appears, and confirm `agent_status` exposes `thinking_preview`!
+    var saw_live_thinking = false;
+    for (0..100) |_| {
+        const lg0 = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"rev\"}}}",
+            &cs,
+        )).?;
+        defer a.free(lg0);
+        if (std.mem.indexOf(u8, lg0, "\\\"thinking_text\\\":\\\"Deep live thought\\\"") != null) {
+            saw_live_thinking = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+    }
+    try std.testing.expect(saw_live_thinking);
+
+    const st_mid = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"rev\",\"wait_ms\":0}}}",
+        &cs,
+    )).?;
+    defer a.free(st_mid);
+    try expectContains(st_mid, "\\\"thinking_preview\\\":\\\"Deep live thought\\\"", "agent_status:thinking_preview");
+
+    // Advance to stage 1 (`text_delta` + `tool_execution_start`) and verify `live.assistant_text`, `live.active_tool`, `live.active_tool_args`!
+    const st_cmd0 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_steer\",\"arguments\":{\"worker_id\":\"rev\",\"message\":\"run tool\"}}}",
+        &cs,
+    )).?;
+    defer a.free(st_cmd0);
+
+    var saw_live_tool = false;
+    var saw_live_asst = false;
+    for (0..100) |_| {
+        const lg = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"rev\"}}}",
+            &cs,
+        )).?;
+        defer a.free(lg);
+        if (std.mem.indexOf(u8, lg, "\\\"active_tool_args\\\":\\\"gh pr diff 641\\\"") != null and
+            std.mem.indexOf(u8, lg, "\\\"active_tool\\\":\\\"bash\\\"") != null)
+        {
+            saw_live_tool = true;
+            if (std.mem.indexOf(u8, lg, "\\\"assistant_text\\\":\\\"Partial stream\\\"") != null) saw_live_asst = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+    }
+    try std.testing.expect(saw_live_tool);
+    try std.testing.expect(saw_live_asst);
+
+    // Release the worker via `agent_steer` and wait until idle.
+    const st_cmd = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_steer\",\"arguments\":{\"worker_id\":\"rev\",\"message\":\"continue\"}}}",
+        &cs,
+    )).?;
+    defer a.free(st_cmd);
+
+    const wait_idle = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"rev\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(wait_idle);
+    try expectContains(wait_idle, "Finished review", "agent_status:finished");
+
+    // Category filter (`thinking` and `tool`) + lookup by id `w1` + error handling.
+    const think_log = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"w1\",\"category\":\"thinking\"}}}",
+        &cs,
+    )).?;
+    defer a.free(think_log);
+    try expectContains(think_log, "\"isError\":false", "agent_log:thinking_ok");
+    try expectContains(think_log, "Deep live thought", "agent_log:thinking_text");
+
+    const bad_cat = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"rev\",\"category\":\"nope\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_cat);
+    try expectContains(bad_cat, "\"isError\":true", "agent_log:bad_category");
+
+    const unknown_w = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"ghost\"}}}",
+        &cs,
+    )).?;
+    defer a.free(unknown_w);
+    try expectContains(unknown_w, "\"isError\":true", "agent_log:unknown_worker");
 }

@@ -42,6 +42,7 @@ pub const RouteId = enum {
     board_clear,
     board_workers,
     board_workers_abort,
+    board_worker_log,
     tools,
     update,
 };
@@ -141,11 +142,24 @@ pub const table = [_]Spec{
     .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST" },
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST" },
 
-    // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`, `/v1beta/models/{model}:{action}`).
+    // Prefix routes (`/v1/responses/{id}`, `/v1/models/{id}`, `/v1beta/models/{model}:{action}`, `/api/board/workers/{id}/log`).
     .{ .id = .responses_item, .pattern = "/v1/responses/", .match = .prefix, .allow = "GET, HEAD, DELETE", .cross_origin = .always },
     .{ .id = .models_item, .pattern = "/v1/models/", .match = .prefix, .allow = "GET, HEAD" },
     .{ .id = .gemini_models, .pattern = "/v1beta/models/", .match = .prefix, .allow = "POST", .text_gen_post = true },
+    .{ .id = .board_worker_log, .pattern = "/api/board/workers/", .match = .prefix, .allow = "GET, HEAD", .cross_origin = .always },
 };
+
+/// Extracts `<id>` from `/api/board/workers/<id>/log` (rejecting empty or multi-segment ids).
+pub fn boardWorkerLogId(path: []const u8) ?[]const u8 {
+    const prefix = "/api/board/workers/";
+    const suffix = "/log";
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    if (!std.mem.endsWith(u8, path, suffix)) return null;
+    if (path.len <= prefix.len + suffix.len) return null;
+    const id = path[prefix.len .. path.len - suffix.len];
+    if (std.mem.indexOfScalar(u8, id, '/') != null) return null;
+    return id;
+}
 
 /// Resolve `path` (query string already stripped) against the route table, checking exact
 /// paths ahead of prefix paths.
@@ -154,7 +168,13 @@ pub fn find(path: []const u8) ?Spec {
         if (r.match == .exact and std.mem.eql(u8, path, r.pattern)) return r;
     }
     for (table) |r| {
-        if (r.match == .prefix and std.mem.startsWith(u8, path, r.pattern)) return r;
+        if (r.match == .prefix and std.mem.startsWith(u8, path, r.pattern)) {
+            if (r.id == .board_worker_log) {
+                if (boardWorkerLogId(path) != null) return r;
+                continue;
+            }
+            return r;
+        }
     }
     return null;
 }
@@ -338,4 +358,20 @@ test "http_routes: /v1/internal/* and /v1/cache/* restrict wildcard CORS" {
     try testing.expect(restrictsCorsPath("/v1/cache/rdma/offer"));
     try testing.expect(restrictsCorsPath("/v1/load-model"));
     try testing.expect(!restrictsCorsPath("/v1/chat/completions"));
+}
+
+test "http_routes: /api/board/workers/<id>/log prefix route matches worker log and preserves exact /abort" {
+    try testing.expectEqual(RouteId.board_workers_abort, find("/api/board/workers/abort").?.id);
+    try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/w1/log").?.id);
+    try testing.expectEqual(RouteId.board_worker_log, find("/api/board/workers/rev-sushi-641/log").?.id);
+    try testing.expectEqualStrings("w1", boardWorkerLogId("/api/board/workers/w1/log").?);
+    try testing.expectEqualStrings("rev-sushi-641", boardWorkerLogId("/api/board/workers/rev-sushi-641/log").?);
+    try testing.expectEqualStrings("GET, HEAD", allowedMethods("/api/board/workers/w1/log").?);
+    try testing.expect(methodAllowed(allowedMethods("/api/board/workers/w1/log").?, "GET"));
+    try testing.expect(!methodAllowed(allowedMethods("/api/board/workers/w1/log").?, "POST"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers/w1/log"));
+    try testing.expect(restrictsCorsPath("/api/board/workers/w1/log"));
+    try testing.expect(find("/api/board/workers//log") == null);
+    try testing.expect(find("/api/board/workers/w1/extra/log") == null);
+    try testing.expect(find("/api/board/workers/w1/other") == null);
 }

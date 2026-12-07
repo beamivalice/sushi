@@ -16,6 +16,7 @@ const http = @import("../http.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const mcp_stdio = @import("stdio.zig");
+const worker_log = @import("worker_log.zig");
 
 /// Default suggested port when the user enables the HTTP MCP server (distinct from `sushi serve`'s 12345).
 pub const DEFAULT_ENABLED_PORT: u16 = 12346;
@@ -414,7 +415,88 @@ pub const HttpMcpServer = struct {
         };
         return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
     }
+
+    pub fn handleBoardWorkerLog(
+        self: *HttpMcpServer,
+        allocator: std.mem.Allocator,
+        raw_worker_id: []const u8,
+        query: []const u8,
+    ) BoardHttpResponse {
+        var wid_buf: [128]u8 = undefined;
+        const wid_len = decodePercentInto(&wid_buf, raw_worker_id) catch {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid worker id");
+        };
+        const wid = wid_buf[0..wid_len];
+        if (wid.len == 0) {
+            return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "missing worker id");
+        }
+        const q = parseWorkerLogQuery(query) catch |err| return switch (err) {
+            error.InvalidCategory => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid category (expected all, lifecycle, thinking, assistant, tool, board, or usage)"),
+            else => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid query parameter"),
+        };
+        const json = self.ctx.bridge.workerLog(allocator, wid, q.category(), q.since, q.limit) catch |err| return switch (err) {
+            error.InvalidCategory => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid category (expected all, lifecycle, thinking, assistant, tool, board, or usage)"),
+            error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"),
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+    }
 };
+
+pub const WorkerLogQueryParams = struct {
+    since: u64 = 0,
+    limit: usize = worker_log.DEFAULT_QUERY_LIMIT,
+    category_buf: [32]u8 = undefined,
+    category_len: usize = 0,
+    has_category: bool = false,
+
+    pub fn category(self: *const WorkerLogQueryParams) ?[]const u8 {
+        return if (self.has_category) self.category_buf[0..self.category_len] else null;
+    }
+};
+
+pub fn extractWorkerLogId(path: []const u8, prefix: []const u8) ?[]const u8 {
+    const suffix = "/log";
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    if (!std.mem.endsWith(u8, path, suffix)) return null;
+    if (path.len <= prefix.len + suffix.len) return null;
+    const id = path[prefix.len .. path.len - suffix.len];
+    if (std.mem.indexOfScalar(u8, id, '/') != null) return null;
+    return id;
+}
+
+pub fn parseWorkerLogQuery(query: []const u8) !WorkerLogQueryParams {
+    var params: WorkerLogQueryParams = .{};
+    if (query.len == 0) return params;
+    var it = std.mem.splitScalar(u8, query, '&');
+    while (it.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, pair, '=');
+        const key = if (eq) |e| pair[0..e] else pair;
+        const val = if (eq) |e| pair[e + 1 ..] else "";
+        if (std.mem.eql(u8, key, "since")) {
+            if (val.len > 0) {
+                params.since = std.fmt.parseInt(u64, val, 10) catch return error.InvalidQueryParam;
+            }
+        } else if (std.mem.eql(u8, key, "limit")) {
+            if (val.len > 0) {
+                const lim = std.fmt.parseInt(usize, val, 10) catch return error.InvalidQueryParam;
+                if (lim == 0) return error.InvalidQueryParam;
+                params.limit = lim;
+            }
+        } else if (std.mem.eql(u8, key, "category")) {
+            if (val.len > 0) {
+                params.category_len = decodePercentInto(&params.category_buf, val) catch return error.InvalidCategory;
+                params.has_category = true;
+                _ = try worker_log.parseCategoryFilter(params.category());
+            } else {
+                params.category_len = 0;
+                params.has_category = false;
+            }
+        }
+    }
+    return params;
+}
 
 pub const BoardQueryParams = struct {
     since: u64 = 0,
@@ -697,20 +779,21 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         }
     }
 
-    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,clear,workers}`.
+    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,clear,workers,workers/<id>/log}`.
     const is_mcp = std.mem.eql(u8, path, "/mcp");
     const is_board_messages = std.mem.eql(u8, path, "/board/messages");
     const is_board_wait = std.mem.eql(u8, path, "/board/wait");
     const is_board_post = std.mem.eql(u8, path, "/board/post");
     const is_board_clear = std.mem.eql(u8, path, "/board/clear");
     const is_board_workers = std.mem.eql(u8, path, "/board/workers");
+    const board_worker_log_id = extractWorkerLogId(path, "/board/workers/");
 
-    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and !is_board_workers) {
+    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and !is_board_workers and board_worker_log_id == null) {
         sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp or /board/*)");
         return;
     }
 
-    if (is_board_messages or is_board_wait or is_board_workers) {
+    if (is_board_messages or is_board_wait or is_board_workers or board_worker_log_id != null) {
         if (!std.mem.eql(u8, method, "GET")) {
             sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use GET)");
             return;
@@ -719,6 +802,8 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
             self.handleBoardMessages(a, query)
         else if (is_board_wait)
             self.handleBoardWaitWithPeer(a, query, fd, mcp_board.MAX_WAIT_MS)
+        else if (board_worker_log_id) |wid|
+            self.handleBoardWorkerLog(a, wid, query)
         else
             self.handleBoardWorkers(a);
         defer resp.deinit(a);
@@ -1634,5 +1719,150 @@ test "mcp_http_server: worker bin CLI helpers authenticate via forwarded SUSHI_A
         try std.testing.expect(std.mem.startsWith(u8, r_msgs, "HTTP/1.1 200 "));
         try std.testing.expect(std.mem.indexOf(u8, r_msgs, "\"head\":0") != null);
         try std.testing.expect(std.mem.indexOf(u8, r_msgs, "\"messages\":[]") != null);
+    }
+}
+
+test "mcp_http_server: GET /board/workers/<id>/log auth, 400/404/405 validation, name lookup, live snapshot, and log_path" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var log_tmp = std.testing.tmpDir(.{});
+    defer log_tmp.cleanup();
+    const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(log_dir);
+
+    var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+    defer env_guard.restore();
+
+    const script_path = try std.fs.path.join(a, &.{ root_real, "http_log_agent.py" });
+    defer a.free(script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, sys
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\for raw in sys.stdin:
+            \\    raw = raw.strip()
+            \\    if not raw: continue
+            \\    c = json.loads(raw)
+            \\    if c.get("type") == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "checking http logs"}})
+            \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "content": "checking http logs"}})
+            \\        emit({"type": "tool_execution_start", "toolName": "read_file", "args": {"path": "src/main.zig"}})
+            \\        emit({"type": "tool_execution_end", "toolName": "read_file", "isError": False, "result": "1: const std = @import(\"std\");"})
+            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "http-log-ready"}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif c.get("type") == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .api_key = "log-secret",
+        .mcp_root = root_real,
+        .default_agent = script_path,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // 1. Security gates + 405 + 404 + 400 invalid category.
+    {
+        const r401 = try std.fmt.allocPrint(a, "GET /board/workers/w1/log HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{p});
+        defer a.free(r401);
+        const resp401 = try sendRawHttp(a, p, r401);
+        defer a.free(resp401);
+        try std.testing.expect(std.mem.startsWith(u8, resp401, "HTTP/1.1 401 "));
+
+        const r403 = try std.fmt.allocPrint(a, "GET /board/workers/w1/log HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer log-secret\r\n\r\n", .{p});
+        defer a.free(r403);
+        const resp403 = try sendRawHttp(a, p, r403);
+        defer a.free(resp403);
+        try std.testing.expect(std.mem.startsWith(u8, resp403, "HTTP/1.1 403 "));
+
+        const r405 = try std.fmt.allocPrint(a, "POST /board/workers/w1/log HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer log-secret\r\nContent-Length: 0\r\n\r\n", .{p});
+        defer a.free(r405);
+        const resp405 = try sendRawHttp(a, p, r405);
+        defer a.free(resp405);
+        try std.testing.expect(std.mem.startsWith(u8, resp405, "HTTP/1.1 405 "));
+
+        const r400 = try std.fmt.allocPrint(a, "GET /board/workers/w1/log?category=bogus HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer log-secret\r\n\r\n", .{p});
+        defer a.free(r400);
+        const resp400 = try sendRawHttp(a, p, r400);
+        defer a.free(resp400);
+        try std.testing.expect(std.mem.startsWith(u8, resp400, "HTTP/1.1 400 "));
+
+        const r404 = try std.fmt.allocPrint(a, "GET /board/workers/no-such-worker/log HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer log-secret\r\n\r\n", .{p});
+        defer a.free(r404);
+        const resp404 = try sendRawHttp(a, p, r404);
+        defer a.free(resp404);
+        try std.testing.expect(std.mem.startsWith(u8, resp404, "HTTP/1.1 404 "));
+    }
+
+    // 2. Spawn `logbot`, wait for idle, verify `/board/workers` has `log_path` and `/board/workers/logbot/log` returns categorized JSON!
+    {
+        const sp_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"logbot\",\"prompt\":\"inspect\",\"model\":\"mock\"}}}";
+        const req_sp = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer log-secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, sp_body.len, sp_body });
+        defer a.free(req_sp);
+        const resp_sp = try sendRawHttp(a, p, req_sp);
+        defer a.free(resp_sp);
+        try std.testing.expect(std.mem.startsWith(u8, resp_sp, "HTTP/1.1 200 "));
+
+        const st_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"logbot\",\"wait_ms\":3000}}}";
+        const req_st = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer log-secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, st_body.len, st_body });
+        defer a.free(req_st);
+        const resp_st = try sendRawHttp(a, p, req_st);
+        defer a.free(resp_st);
+        try std.testing.expect(std.mem.indexOf(u8, resp_st, "http-log-ready") != null);
+
+        // `/board/workers` exposes `log_path`.
+        const req_ws = try std.fmt.allocPrint(a, "GET /board/workers HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer log-secret\r\n\r\n", .{p});
+        defer a.free(req_ws);
+        const resp_ws = try sendRawHttp(a, p, req_ws);
+        defer a.free(resp_ws);
+        try std.testing.expect(std.mem.startsWith(u8, resp_ws, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp_ws, "\"log_path\":") != null);
+
+        // Lookup by worker NAME with category filter `tool`.
+        const req_tool = try std.fmt.allocPrint(a, "GET /board/workers/logbot/log?category=tool&since=0&limit=50 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer log-secret\r\n\r\n", .{p});
+        defer a.free(req_tool);
+        const resp_tool = try sendRawHttp(a, p, req_tool);
+        defer a.free(resp_tool);
+        try std.testing.expect(std.mem.startsWith(u8, resp_tool, "HTTP/1.1 200 "));
+        const sep = std.mem.indexOf(u8, resp_tool, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, resp_tool[sep + 4 ..], .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("w1", obj.get("worker_id").?.string);
+        try std.testing.expectEqualStrings("logbot", obj.get("name").?.string);
+        try std.testing.expectEqualStrings("idle", obj.get("state").?.string);
+        try std.testing.expect(obj.get("log_path") != null);
+        try std.testing.expect(obj.get("live") != null);
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        try std.testing.expectEqualStrings("tool_start", entries[0].object.get("kind").?.string);
+        try std.testing.expectEqualStrings("src/main.zig", entries[0].object.get("summary").?.string);
+        try std.testing.expectEqualStrings("tool_end", entries[1].object.get("kind").?.string);
     }
 }
