@@ -131,6 +131,10 @@ pub const fc_rate_mask_g: u32 = 46; // Active rate-index bitmask for gate/down m
 
 pub const fc_rate_mask_u: u32 = 47; // Active rate-index bitmask for up mixed-rate switch
 
+pub const fc_a_is_pair1: u32 = spec.fc_bool_base + 11; // FC_B11 (index 59): Part A PAIR1 vs scalar selector
+
+pub const fc_a_is_pair1_b: u32 = fc_a_is_pair1 - spec.fc_bool_base;
+
 pub const fc_fold_out: u32 = spec.fc_bool_base + 12; // FC_B12 (index 60)
 
 pub const fc_tile_major: u32 = spec.fc_bool_base + 13; // FC_B13 (index 61)
@@ -284,7 +288,6 @@ pub fn renamePartB(
 }
 
 pub const CodecHeaderOpts = struct {
-    is_pair1: bool,
     mixed_rate: bool = false,
     secondary: bool = false,
     fc_nhw: bool = false,
@@ -345,13 +348,17 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
     const win_fc = if (opts.secondary) fc_b_win_mask else fc_win_mask;
     const mult_fc = if (opts.secondary) fc_b_hash_mult else fc_hash_mult;
     const mask_fc = if (opts.secondary) fc_b_hash_mask else fc_hash_mask;
+    const p1_rot = if (opts.secondary) fc_b_pair1_rot else fc_pair1_rot;
+    const p1_mult = if (opts.secondary) fc_b_pair1_mult else fc_pair1_mult;
+    const p1_mask0 = if (opts.secondary) fc_b_pair1_mask0 else fc_pair1_mask0;
+    const p1_mask1 = if (opts.secondary) fc_b_pair1_mask1 else fc_pair1_mask1;
     const fold_b = (if (opts.secondary) fc_b_fold_out else fc_fold_out) - spec.fc_bool_base;
+    const p1_b = (if (opts.secondary) fc_b_is_pair1 else fc_a_is_pair1) - spec.fc_bool_base;
 
-    if (opts.secondary) {
-        // Unified Part B single-rate FC header: serves BOTH scalar (mul1/mcg/alpha/spec1/std1) and
-        // PAIR1 via FC_B15 (`fc_b_is_pair1`), dead-code-eliminated at PSO specialization time.
-        std.debug.assert(opts.fc_nhw and !opts.mixed_rate);
-        const p1_b = fc_b_is_pair1 - spec.fc_bool_base;
+    if (opts.fc_nhw) {
+        // Unified single-rate FC header (Part A via FC_B11, Part B via FC_B15): serves BOTH scalar
+        // (mul1/mcg/alpha/spec1/std1) and PAIR1, dead-code-eliminated at PSO specialization time.
+        std.debug.assert(!opts.mixed_rate);
         try raw.print(a,
             \\#define EXL3_LANE_FIRST (FC_B{d} ? 1u : 0u)
             \\__attribute__((always_inline)) static inline half2 exl3_unscaled_fc(uint2 cw, uint) {{
@@ -406,10 +413,10 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             p1_b,
             p1_b,
             win_fc,
-            fc_b_pair1_mult,
-            fc_b_pair1_mask0,
-            fc_b_pair1_rot,
-            fc_b_pair1_mask1,
+            p1_mult,
+            p1_mask0,
+            p1_rot,
+            p1_mask1,
             win_fc,
             cb_fc,
             mult_fc,
@@ -431,196 +438,102 @@ pub fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
             cb_fc,
             fold_b,
         });
-        // Include only the non-template parts of `HELPERS_TAIL` (`exl3_end`, `exl3_window`, `exl3_lane_sh`,
-        // and `exl3_win` / `exl3_pair_window`) since `EXL3_LANE_FIRST` is a function constant here.
-        const tpl_cut = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "// The first codeword a codebook decodes") orelse std.debug.panic("metallib_exl3: missing HELPERS_TAIL cut", .{});
-        const win_at = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "struct exl3_win") orelse std.debug.panic("metallib_exl3: missing exl3_win anchor", .{});
-        try raw.appendSlice(a, kernel_src.HELPERS_TAIL[0..tpl_cut]);
-        try raw.appendSlice(a, kernel_src.HELPERS_TAIL[win_at..]);
-        try raw.appendSlice(a, FC_LANE_HELPERS);
+    } else {
+        // Unified mixed-rate FC header (Part A via FC_B11): serves BOTH scalar (mul1/mcg/alpha/spec1/std1)
+        // and PAIR1 across a single rate switch, dead-code-eliminated at PSO specialization time.
+        std.debug.assert(opts.mixed_rate and !opts.secondary);
+        try raw.print(a, "#define EXL3_LANE_FIRST (FC_B{d} ? 1u : 0u)\n", .{p1_b});
+        try emitPair1RowsTable(&raw, a);
+        try emitMixedHashTables(&raw, a);
+        try raw.print(a,
+            \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_unscaled_n(uint2 cw) {{
+            \\  if (FC_B{d}) {{
+            \\    constexpr exl3_pair_row r = exl3_pair_row_at(N);
+            \\    const uint c = cw.y & as_type<uint>(FC_I{d});
+            \\    const uint p = c * r.mult;
+            \\    const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));
+            \\    return half2(h.x + h.y, h.z + h.w);
+            \\  }}
+            \\  cw &= uint2(as_type<uint>(FC_I{d}));
+            \\  if (FC_I{d} == 2) {{
+            \\    const exl3_hash_row r = exl3_hash_row_at(FC_I{d}, N);
+            \\    const half4 h = as_type<half4>((cw * uint2(r.mult)) & uint2(r.mask));
+            \\    return half2(h.x + h.y, h.z + h.w);
+            \\  }} else if (FC_I{d} == 1) {{
+            \\    const uint2 r = ((cw * uint2(0xCBAC1FEDu)) & uint2(0x8FFF8FFFu)) ^ uint2(0x3B603B60u);
+            \\    const half4 h = as_type<half4>(r);
+            \\    return half2(h.x + h.y, h.z + h.w);
+            \\  }} else {{
+            \\    const uint2 mixed = cw * uint2(0x83DCD12Du);
+            \\    const uint2 pair_sums = (mixed & uint2(0x00FF00FFu)) + ((mixed >> uint2(8u)) & uint2(0x00FF00FFu));
+            \\    const uint2 byte_sum = uint2(0x6400u) + (pair_sums & uint2(0xFFFFu)) + (pair_sums >> uint2(16u));
+            \\    const half2 h = as_type<half2>(ushort2(byte_sum & uint2(0xFFFFu)));
+            \\    return fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
+            \\  }}
+            \\}}
+            \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_pairh_n(uint2 cw) {{
+            \\  return (FC_B{d} || FC_I{d} == 2) ? (exl3_unscaled_n<N>(cw) * half2(4096.0h)) : exl3_unscaled_n<N>(cw);
+            \\}}
+            \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_mma_pairh_n(uint2 cw) {{
+            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? exl3_unscaled_n<N>(cw) : exl3_pairh_n<N>(cw);
+            \\}}
+            \\template<uint N> __attribute__((always_inline)) static inline float2 exl3_decode2_n(uint2 cw) {{
+            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? float2(exl3_unscaled_n<N>(cw)) : float2(exl3_pairh_n<N>(cw));
+            \\}}
+            \\__attribute__((always_inline)) static inline float exl3_out(float v) {{
+            \\  return ((FC_B{d} || FC_I{d} == 2) && FC_B{d}) ? (v * 4096.0f) : v;
+            \\}}
+            \\template<uint N> __attribute__((always_inline)) static inline float exl3_slot_n(thread const ushort *cw, uint slot) {{
+            \\  if (FC_B{d}) {{
+            \\    const float2 w = exl3_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));
+            \\    return (slot & 1u) != 0u ? w.y : w.x;
+            \\  }}
+            \\  return exl3_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x;
+            \\}}
+            \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_B{d} || FC_I{d} == 2) && FC_B{d}; }}
+            \\#define exl3_pairh(cw) exl3_pairh_n<N>((cw))
+            \\#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))
+            \\#define exl3_decode2(cw) exl3_decode2_n<N>((cw))
+            \\#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))
+            \\
+        , .{
+            p1_b,
+            win_fc,
+            win_fc,
+            cb_fc,
+            fc_table_id,
+            cb_fc,
+            p1_b,
+            cb_fc,
+            p1_b,
+            cb_fc,
+            fold_b,
+            p1_b,
+            cb_fc,
+            fold_b,
+            p1_b,
+            cb_fc,
+            fold_b,
+            p1_b,
+            p1_b,
+            cb_fc,
+            fold_b,
+        });
+    }
+
+    // Include only the non-template parts of `HELPERS_TAIL` (`exl3_end`, `exl3_window`, `exl3_lane_sh`,
+    // and `exl3_win` / `exl3_pair_window`) since `EXL3_LANE_FIRST` is a function constant here.
+    const tpl_cut = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "// The first codeword a codebook decodes") orelse std.debug.panic("metallib_exl3: missing HELPERS_TAIL cut", .{});
+    const win_at = std.mem.indexOf(u8, kernel_src.HELPERS_TAIL, "struct exl3_win") orelse std.debug.panic("metallib_exl3: missing exl3_win anchor", .{});
+    try raw.appendSlice(a, kernel_src.HELPERS_TAIL[0..tpl_cut]);
+    try raw.appendSlice(a, kernel_src.HELPERS_TAIL[win_at..]);
+    try raw.appendSlice(a, FC_LANE_HELPERS);
+
+    if (opts.secondary) {
         const base = try raw.toOwnedSlice(a);
         defer a.free(base);
         return renamePartB(a, base, &.{}, &.{}, false);
     }
-
-    if (opts.is_pair1) {
-        try raw.appendSlice(a, "#define EXL3_LANE_FIRST 1u\n");
-        if (opts.fc_nhw) {
-            std.debug.assert(!opts.mixed_rate);
-            try raw.print(a,
-                \\__attribute__((always_inline)) static inline half2 exl3_unscaled_fc(uint2 cw, uint) {{
-                \\  const uint c = cw.y & as_type<uint>(FC_I{d});
-                \\  const uint p = c * as_type<uint>(FC_I{d});
-                \\  const half4 h = as_type<half4>(uint2(p & as_type<uint>(FC_I{d}), rotate(p, as_type<uint>(FC_I{d})) & as_type<uint>(FC_I{d})));
-                \\  return half2(h.x + h.y, h.z + h.w);
-                \\}}
-                \\__attribute__((always_inline)) static inline half2 exl3_pairh_fc(uint2 cw, uint N) {{
-                \\  return exl3_unscaled_fc(cw, N) * half2(4096.0h);
-                \\}}
-                \\__attribute__((always_inline)) static inline half2 exl3_mma_pairh_fc(uint2 cw, uint N) {{
-                \\  return FC_B{d} ? exl3_unscaled_fc(cw, N) : exl3_pairh_fc(cw, N);
-                \\}}
-                \\__attribute__((always_inline)) static inline float2 exl3_decode2_fc(uint2 cw, uint N) {{
-                \\  return FC_B{d} ? float2(exl3_unscaled_fc(cw, N)) : float2(exl3_pairh_fc(cw, N));
-                \\}}
-                \\__attribute__((always_inline)) static inline float exl3_out(float v) {{
-                \\  return FC_B{d} ? (v * 4096.0f) : v;
-                \\}}
-                \\__attribute__((always_inline)) static inline float exl3_slot_fc(thread const ushort *cw, uint slot, uint N) {{
-                \\  const float2 w = exl3_decode2_fc(uint2(0u, uint(cw[slot | 1u])), N);
-                \\  return (slot & 1u) != 0u ? w.y : w.x;
-                \\}}
-                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return FC_B{d}; }}
-                \\#define exl3_pairh(cw) exl3_pairh_fc((cw), N)
-                \\#define exl3_mma_pairh(cw) exl3_mma_pairh_fc((cw), N)
-                \\#define exl3_decode2(cw) exl3_decode2_fc((cw), N)
-                \\#define exl3_slot(cw, slot) exl3_slot_fc((cw), (slot), N)
-                \\
-            , .{ win_fc, fc_pair1_mult, fc_pair1_mask0, fc_pair1_rot, fc_pair1_mask1, fold_b, fold_b, fold_b, fold_b });
-        } else {
-            try emitPair1RowsTable(&raw, a);
-            try raw.print(a,
-                \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_unscaled_n(uint2 cw) {{
-                \\  constexpr exl3_pair_row r = exl3_pair_row_at(N);
-                \\  cw &= uint2(as_type<uint>(FC_I{d}));
-                \\  const uint p = cw.y * r.mult;
-                \\  const half4 h = as_type<half4>(uint2(p & r.mask0, rotate(p, r.rot) & r.mask1));
-                \\  return half2(h.x + h.y, h.z + h.w);
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_pairh_n(uint2 cw) {{
-                \\  return exl3_unscaled_n<N>(cw) * half2(4096.0h);
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_mma_pairh_n(uint2 cw) {{
-                \\  return FC_B{d} ? exl3_unscaled_n<N>(cw) : exl3_pairh_n<N>(cw);
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline float2 exl3_decode2_n(uint2 cw) {{
-                \\  return FC_B{d} ? float2(exl3_unscaled_n<N>(cw)) : float2(exl3_pairh_n<N>(cw));
-                \\}}
-                \\__attribute__((always_inline)) static inline float exl3_out(float v) {{
-                \\  return FC_B{d} ? (v * 4096.0f) : v;
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline float exl3_slot_n(thread const ushort *cw, uint slot) {{
-                \\  const float2 w = exl3_decode2_n<N>(uint2(0u, uint(cw[slot | 1u])));
-                \\  return (slot & 1u) != 0u ? w.y : w.x;
-                \\}}
-                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return FC_B{d}; }}
-                \\#define exl3_pairh(cw) exl3_pairh_n<N>((cw))
-                \\#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))
-                \\#define exl3_decode2(cw) exl3_decode2_n<N>((cw))
-                \\#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))
-                \\
-            , .{ win_fc, fold_b, fold_b, fold_b, fold_b });
-        }
-    } else {
-        try raw.appendSlice(a, "#define EXL3_LANE_FIRST 0u\n");
-        if (opts.mixed_rate) {
-            try emitMixedHashTables(&raw, a);
-        }
-        if (opts.fc_nhw) {
-            std.debug.assert(!opts.mixed_rate);
-            try raw.print(a,
-                \\__attribute__((always_inline)) static inline half2 exl3_unscaled_fc(uint2 cw, uint) {{
-                \\  cw &= uint2(as_type<uint>(FC_I{d}));
-                \\  if (FC_I{d} == 2) {{
-                \\    const half4 h = as_type<half4>((cw * uint2(as_type<uint>(FC_I{d}))) & uint2(as_type<uint>(FC_I{d})));
-                \\    return half2(h.x + h.y, h.z + h.w);
-                \\  }} else if (FC_I{d} == 1) {{
-                \\    const uint2 r = ((cw * uint2(0xCBAC1FEDu)) & uint2(0x8FFF8FFFu)) ^ uint2(0x3B603B60u);
-                \\    const half4 h = as_type<half4>(r);
-                \\    return half2(h.x + h.y, h.z + h.w);
-                \\  }} else {{
-                \\    const uint2 mixed = cw * uint2(0x83DCD12Du);
-                \\    const uint2 pair_sums = (mixed & uint2(0x00FF00FFu)) + ((mixed >> uint2(8u)) & uint2(0x00FF00FFu));
-                \\    const uint2 byte_sum = uint2(0x6400u) + (pair_sums & uint2(0xFFFFu)) + (pair_sums >> uint2(16u));
-                \\    const half2 h = as_type<half2>(ushort2(byte_sum & uint2(0xFFFFu)));
-                \\    return fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
-                \\  }}
-                \\}}
-                \\__attribute__((always_inline)) static inline half2 exl3_pairh_fc(uint2 cw, uint N) {{
-                \\  return (FC_I{d} == 2) ? (exl3_unscaled_fc(cw, N) * half2(4096.0h)) : exl3_unscaled_fc(cw, N);
-                \\}}
-                \\__attribute__((always_inline)) static inline half2 exl3_mma_pairh_fc(uint2 cw, uint N) {{
-                \\  return (FC_I{d} == 2 && FC_B{d}) ? exl3_unscaled_fc(cw, N) : exl3_pairh_fc(cw, N);
-                \\}}
-                \\__attribute__((always_inline)) static inline float2 exl3_decode2_fc(uint2 cw, uint N) {{
-                \\  return (FC_I{d} == 2 && FC_B{d}) ? float2(exl3_unscaled_fc(cw, N)) : float2(exl3_pairh_fc(cw, N));
-                \\}}
-                \\__attribute__((always_inline)) static inline float exl3_out(float v) {{
-                \\  return (FC_I{d} == 2 && FC_B{d}) ? (v * 4096.0f) : v;
-                \\}}
-                \\__attribute__((always_inline)) static inline float exl3_slot_fc(thread const ushort *cw, uint slot, uint N) {{
-                \\  return exl3_decode2_fc(uint2(uint(cw[slot]), 0u), N).x;
-                \\}}
-                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_I{d} == 2) && FC_B{d}; }}
-                \\#define exl3_pairh(cw) exl3_pairh_fc((cw), N)
-                \\#define exl3_mma_pairh(cw) exl3_mma_pairh_fc((cw), N)
-                \\#define exl3_decode2(cw) exl3_decode2_fc((cw), N)
-                \\#define exl3_slot(cw, slot) exl3_slot_fc((cw), (slot), N)
-                \\
-            , .{ win_fc, cb_fc, mult_fc, mask_fc, cb_fc, cb_fc, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b });
-        } else {
-            try raw.print(a,
-                \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_unscaled_n(uint2 cw) {{
-                \\  cw &= uint2(as_type<uint>(FC_I{d}));
-                \\  if (FC_I{d} == 2) {{
-                \\
-            , .{ win_fc, cb_fc });
-            if (opts.mixed_rate) {
-                try raw.print(a,
-                    \\    const exl3_hash_row r = exl3_hash_row_at(FC_I{d}, N);
-                    \\    const half4 h = as_type<half4>((cw * uint2(r.mult)) & uint2(r.mask));
-                    \\    return half2(h.x + h.y, h.z + h.w);
-                    \\
-                , .{fc_table_id});
-            } else {
-                try raw.print(a,
-                    \\    const half4 h = as_type<half4>((cw * uint2(as_type<uint>(FC_I{d}))) & uint2(as_type<uint>(FC_I{d})));
-                    \\    return half2(h.x + h.y, h.z + h.w);
-                    \\
-                , .{ mult_fc, mask_fc });
-            }
-            try raw.print(a,
-                \\  }} else if (FC_I{d} == 1) {{
-                \\    const uint2 r = ((cw * uint2(0xCBAC1FEDu)) & uint2(0x8FFF8FFFu)) ^ uint2(0x3B603B60u);
-                \\    const half4 h = as_type<half4>(r);
-                \\    return half2(h.x + h.y, h.z + h.w);
-                \\  }} else {{
-                \\    const uint2 mixed = cw * uint2(0x83DCD12Du);
-                \\    const uint2 pair_sums = (mixed & uint2(0x00FF00FFu)) + ((mixed >> uint2(8u)) & uint2(0x00FF00FFu));
-                \\    const uint2 byte_sum = uint2(0x6400u) + (pair_sums & uint2(0xFFFFu)) + (pair_sums >> uint2(16u));
-                \\    const half2 h = as_type<half2>(ushort2(byte_sum & uint2(0xFFFFu)));
-                \\    return fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
-                \\  }}
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_pairh_n(uint2 cw) {{
-                \\  return (FC_I{d} == 2) ? (exl3_unscaled_n<N>(cw) * half2(4096.0h)) : exl3_unscaled_n<N>(cw);
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline half2 exl3_mma_pairh_n(uint2 cw) {{
-                \\  return (FC_I{d} == 2 && FC_B{d}) ? exl3_unscaled_n<N>(cw) : exl3_pairh_n<N>(cw);
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline float2 exl3_decode2_n(uint2 cw) {{
-                \\  return (FC_I{d} == 2 && FC_B{d}) ? float2(exl3_unscaled_n<N>(cw)) : float2(exl3_pairh_n<N>(cw));
-                \\}}
-                \\__attribute__((always_inline)) static inline float exl3_out(float v) {{
-                \\  return (FC_I{d} == 2 && FC_B{d}) ? (v * 4096.0f) : v;
-                \\}}
-                \\template<uint N> __attribute__((always_inline)) static inline float exl3_slot_n(thread const ushort *cw, uint slot) {{
-                \\  return exl3_decode2_n<N>(uint2(uint(cw[slot]), 0u)).x;
-                \\}}
-                \\__attribute__((always_inline)) static inline bool exl3_fold4096_fc() {{ return (FC_I{d} == 2) && FC_B{d}; }}
-                \\#define exl3_pairh(cw) exl3_pairh_n<N>((cw))
-                \\#define exl3_mma_pairh(cw) exl3_mma_pairh_n<N>((cw))
-                \\#define exl3_decode2(cw) exl3_decode2_n<N>((cw))
-                \\#define exl3_slot(cw, slot) exl3_slot_n<N>((cw), (slot))
-                \\
-            , .{ cb_fc, cb_fc, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b, cb_fc, fold_b });
-        }
-    }
-    try raw.appendSlice(a, kernel_src.HELPERS_TAIL);
-    if (opts.fc_nhw) {
-        try raw.appendSlice(a, FC_LANE_HELPERS);
-    }
-
     return raw.toOwnedSlice(a);
 }
 
@@ -1038,101 +951,63 @@ pub fn buildNaxFragsFc(a: std.mem.Allocator) ![]u8 {
     return std.mem.concat(a, u8, &.{ prefix, src_f16.GEMM_NAX_FRAGS[tail_at..] });
 }
 
-pub const hdr_scalar: usize = 0;
+pub const hdr_codec: usize = 0;
 
-pub const hdr_pair1: usize = 1;
+pub const hdr_codec_smat: usize = 1;
 
-pub const hdr_scalar_smat: usize = 2;
+pub const hdr_codec_nax: usize = 2;
 
-pub const hdr_pair1_smat: usize = 3;
+pub const hdr_codec_rows_simd: usize = 3;
 
-pub const hdr_scalar_nax: usize = 4;
+pub const hdr_codec_rows_simd_cnt: usize = 4;
 
-pub const hdr_pair1_nax: usize = 5;
+pub const hdr_codec_rows_nax: usize = 5;
 
-pub const hdr_scalar_rows_simd: usize = 6;
+pub const hdr_codec_rows_nax_cnt: usize = 6;
 
-pub const hdr_pair1_rows_simd: usize = 7;
+pub const hdr_rg_codec: usize = 7;
 
-pub const hdr_scalar_rows_simd_cnt: usize = 8;
+pub const hdr_codec_rows_smat: usize = 8;
 
-pub const hdr_scalar_rows_nax: usize = 9;
-
-pub const hdr_pair1_rows_nax: usize = 10;
-
-pub const hdr_scalar_rows_nax_cnt: usize = 11;
-
-pub const hdr_rg_scalar: usize = 12;
-
-pub const hdr_rg_pair1: usize = 13;
-
-pub const hdr_scalar_rows_smat: usize = 14;
-
-pub const hdr_pair1_rows_smat: usize = 15;
-
-pub const hdr_scalar_rows_smat_cnt: usize = 16;
+pub const hdr_codec_rows_smat_cnt: usize = 9;
 
 pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
     switch (arg) {
-        hdr_scalar => return buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true }),
-        hdr_pair1 => return buildCodecHeader(a, .{ .is_pair1 = true, .fc_nhw = true }),
-        hdr_scalar_smat => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_codec => return buildCodecHeader(a, .{ .fc_nhw = true }),
+        hdr_codec_smat => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS });
         },
-        hdr_pair1_smat => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = true, .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS });
-        },
-        hdr_scalar_nax => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_codec_nax => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             const f = try buildNaxFragsFc(a);
             return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f });
         },
-        hdr_pair1_nax => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = true, .fc_nhw = true });
-            const f = try buildNaxFragsFc(a);
-            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f });
-        },
-        hdr_scalar_rows_simd => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_codec_rows_simd => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS });
         },
-        hdr_pair1_rows_simd => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = true, .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS });
-        },
-        hdr_scalar_rows_simd_cnt => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_codec_rows_simd_cnt => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             return std.mem.concat(a, u8, &.{ c, project_rows.ROWS_HELPERS, project_rows.COUNTED_STORE });
         },
-        hdr_scalar_rows_nax => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_codec_rows_nax => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             const f = try buildNaxFragsFc(a);
             return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS });
         },
-        hdr_pair1_rows_nax => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = true, .fc_nhw = true });
-            const f = try buildNaxFragsFc(a);
-            return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS });
-        },
-        hdr_scalar_rows_nax_cnt => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_codec_rows_nax_cnt => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             const f = try buildNaxFragsFc(a);
             return std.mem.concat(a, u8, &.{ src_f16.GEMM_NAX_INCLUDES, c, f, project_rows.ROWS_HELPERS, project_rows.COUNTED_STORE });
         },
-        hdr_rg_scalar => return buildCodecHeader(a, .{ .is_pair1 = false, .mixed_rate = true }),
-        hdr_rg_pair1 => return buildCodecHeader(a, .{ .is_pair1 = true, .mixed_rate = true }),
-        hdr_scalar_rows_smat => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_rg_codec => return buildCodecHeader(a, .{ .mixed_rate = true }),
+        hdr_codec_rows_smat => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS });
         },
-        hdr_pair1_rows_smat => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = true, .fc_nhw = true });
-            return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS });
-        },
-        hdr_scalar_rows_smat_cnt => {
-            const c = try buildCodecHeader(a, .{ .is_pair1 = false, .fc_nhw = true });
+        hdr_codec_rows_smat_cnt => {
+            const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, project_rows.COUNTED_STORE });
         },
         else => unreachable,
@@ -1353,33 +1228,30 @@ pub fn sameOrBfFilter(vals: []const CtVal) bool {
     return t == sh or sh == .bfloat16;
 }
 
-pub fn pairCodecSpecs(
+pub fn codecSpec(
     comptime base: []const u8,
     comptime nax: bool,
-    comptime h_scalar: usize,
-    comptime h_pair1: usize,
+    comptime h_codec: usize,
     comptime sfn: ?custom.SourceFn,
     comptime ins: []const InputSlot,
     comptime outs: []const OutputSlot,
     comptime params: []const ParamSpec,
-) [2]KernelSpec {
-    return pairCodecSpecsFiltered(base, nax, h_scalar, h_pair1, sfn, ins, outs, params, null);
+) [1]KernelSpec {
+    return codecSpecFiltered(base, nax, h_codec, sfn, ins, outs, params, null);
 }
 
-pub fn pairCodecSpecsFiltered(
+pub fn codecSpecFiltered(
     comptime base: []const u8,
     comptime nax: bool,
-    comptime h_scalar: usize,
-    comptime h_pair1: usize,
+    comptime h_codec: usize,
     comptime sfn: ?custom.SourceFn,
     comptime ins: []const InputSlot,
     comptime outs: []const OutputSlot,
     comptime params: []const ParamSpec,
     comptime fc_filter: ?custom.FcFilterFn,
-) [2]KernelSpec {
+) [1]KernelSpec {
     return .{
-        .{ .name = base ++ "_scalar", .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_scalar, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params, .fc_filter = fc_filter },
-        .{ .name = base ++ "_pair1", .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_pair1, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params, .fc_filter = fc_filter },
+        .{ .name = base, .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_codec, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params, .fc_filter = fc_filter },
     };
 }
 
