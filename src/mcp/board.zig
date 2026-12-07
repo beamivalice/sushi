@@ -257,9 +257,15 @@ pub const Board = struct {
         };
     }
 
-    /// Drops all stored messages, resets `next_seq = 1` / `head_seq = 0`, and broadcasts `cv`
-    /// so blocked `waitJson` long-pollers wake immediately with `head: 0`. Returns dropped count.
-    pub fn clear(self: *Board) usize {
+    pub const ClearResult = struct {
+        dropped: usize,
+        clear_gen: u64,
+    };
+
+    /// Drops all stored messages, resets `next_seq = 1` / `head_seq = 0`, increments `clear_gen`,
+    /// and broadcasts `cv` so blocked `waitJson` long-pollers wake immediately with `head: 0`.
+    /// Returns both the dropped count and the new `clear_gen`.
+    pub fn clearWithGen(self: *Board) ClearResult {
         self.mu.lockUncancelable(self.io);
         const dropped = self.messages.items.len;
         for (self.messages.items) |m| {
@@ -270,9 +276,16 @@ pub const Board = struct {
         self.next_seq = 1;
         self.head_seq = 0;
         self.clear_gen += 1;
+        const clear_gen = self.clear_gen;
         self.mu.unlock(self.io);
         self.cv.broadcast(self.io);
-        return dropped;
+        return .{ .dropped = dropped, .clear_gen = clear_gen };
+    }
+
+    /// Drops all stored messages, resets `next_seq = 1` / `head_seq = 0`, and broadcasts `cv`
+    /// so blocked `waitJson` long-pollers wake immediately with `head: 0`. Returns dropped count.
+    pub fn clear(self: *Board) usize {
+        return self.clearWithGen().dropped;
     }
 
     pub const UnreadSummary = struct {
@@ -303,7 +316,10 @@ pub const Board = struct {
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.print(allocator, "{{\"head\":{d},\"messages\":[", .{self.head_seq});
+        try out.print(allocator, "{{\"head\":{d},\"clear_gen\":{d},\"messages\":[", .{
+            self.head_seq,
+            self.clear_gen,
+        });
         var emitted: usize = 0;
         for (self.messages.items) |m| {
             if (m.seq <= since) continue;
@@ -402,8 +418,9 @@ pub const Board = struct {
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(allocator);
-        try out.print(allocator, "{{\"head\":{d},\"timed_out\":{s},\"cancelled\":{s},\"messages\":[", .{
+        try out.print(allocator, "{{\"head\":{d},\"clear_gen\":{d},\"timed_out\":{s},\"cancelled\":{s},\"messages\":[", .{
             self.head_seq,
+            self.clear_gen,
             if (timed_out) "true" else "false",
             if (cancelled) "true" else "false",
         });
@@ -897,6 +914,7 @@ test "mcp_board: clear resets head to 0, wakes blocked waitJson immediately, and
     var parsed = try parseJson(a, wait_json);
     defer parsed.deinit();
     try testing.expectEqual(@as(i64, 0), parsed.value.object.get("head").?.integer);
+    try testing.expectEqual(@as(i64, 1), parsed.value.object.get("clear_gen").?.integer);
     try testing.expect(!parsed.value.object.get("timed_out").?.bool);
     try testing.expect(!parsed.value.object.get("cancelled").?.bool);
     try testing.expectEqual(@as(usize, 0), parsed.value.object.get("messages").?.array.items.len);
@@ -911,6 +929,7 @@ test "mcp_board: clear resets head to 0, wakes blocked waitJson immediately, and
         var sp = try parseJson(a, stale_json);
         defer sp.deinit();
         try testing.expectEqual(@as(i64, 0), sp.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 1), sp.value.object.get("clear_gen").?.integer);
         try testing.expect(!sp.value.object.get("timed_out").?.bool);
         try testing.expect(!sp.value.object.get("cancelled").?.bool);
     }
@@ -923,4 +942,131 @@ test "mcp_board: clear resets head to 0, wakes blocked waitJson immediately, and
     defer p3.deinit(a);
     try testing.expectEqual(@as(u64, 1), p3.seq);
     try testing.expectEqual(@as(u64, 1), p3.head);
+}
+
+test "mcp_board: clear_gen starts at 0, increments on clear, and appears in readJson and waitJson across clear plus reposts" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var board = Board.init(a, io);
+    defer board.deinit();
+
+    // Initial clear_gen is 0 in both readJson and waitJson.
+    {
+        const r0 = try board.readJson(a, 0, 10);
+        defer a.free(r0);
+        var pr0 = try parseJson(a, r0);
+        defer pr0.deinit();
+        try testing.expectEqual(@as(i64, 0), pr0.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 0), pr0.value.object.get("clear_gen").?.integer);
+        try testing.expectEqual(@as(usize, 0), pr0.value.object.get("messages").?.array.items.len);
+
+        const w0 = try board.waitJson(a, 0, null, 10, 0, null);
+        defer a.free(w0);
+        var pw0 = try parseJson(a, w0);
+        defer pw0.deinit();
+        try testing.expectEqual(@as(i64, 0), pw0.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 0), pw0.value.object.get("clear_gen").?.integer);
+        try testing.expect(pw0.value.object.get("timed_out").?.bool);
+        try testing.expect(!pw0.value.object.get("cancelled").?.bool);
+    }
+
+    var p1 = try board.post("alice", "old-1");
+    p1.deinit(a);
+    var p2 = try board.post("bob", "old-2");
+    p2.deinit(a);
+
+    // Before clear: head == 2, clear_gen == 0.
+    {
+        const r_pre = try board.readJson(a, 0, 10);
+        defer a.free(r_pre);
+        var pr = try parseJson(a, r_pre);
+        defer pr.deinit();
+        try testing.expectEqual(@as(i64, 2), pr.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 0), pr.value.object.get("clear_gen").?.integer);
+        try testing.expectEqual(@as(usize, 2), pr.value.object.get("messages").?.array.items.len);
+    }
+
+    // Clear + immediate 2 reposts while a waiter is polling `since=2`:
+    // waiter wakes promptly with `clear_gen == 1` even when `head` returns to 2.
+    const ClearAndRepost = struct {
+        board: *Board,
+        io: std.Io,
+        dropped: std.atomic.Value(usize) = .init(0),
+        clear_gen: std.atomic.Value(u64) = .init(0),
+        fn run(self: *@This()) void {
+            std.Io.sleep(self.io, .fromMilliseconds(25), .awake) catch {};
+            const res = self.board.clearWithGen();
+            self.dropped.store(res.dropped, .release);
+            self.clear_gen.store(res.clear_gen, .release);
+            var n1 = self.board.post("carol", "new-1") catch return;
+            n1.deinit(self.board.allocator);
+            var n2 = self.board.post("dave", "new-2") catch return;
+            n2.deinit(self.board.allocator);
+        }
+    };
+    var worker: ClearAndRepost = .{ .board = &board, .io = io };
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const th = try std.Thread.spawn(.{}, ClearAndRepost.run, .{&worker});
+    var th_joined = false;
+    defer if (!th_joined) th.join();
+
+    const w_clear = try board.waitJson(a, 2, "alice", 10, 30_000, null);
+    const elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+    defer a.free(w_clear);
+    try testing.expect(elapsed < 2_000);
+    th.join();
+    th_joined = true;
+
+    try testing.expectEqual(@as(usize, 2), worker.dropped.load(.acquire));
+    try testing.expectEqual(@as(u64, 1), worker.clear_gen.load(.acquire));
+    {
+        var pw = try parseJson(a, w_clear);
+        defer pw.deinit();
+        try testing.expectEqual(@as(i64, 1), pw.value.object.get("clear_gen").?.integer);
+        try testing.expect(!pw.value.object.get("timed_out").?.bool);
+        try testing.expect(!pw.value.object.get("cancelled").?.bool);
+    }
+
+    // After clear + 2 reposts, head == 2 and clear_gen == 1:
+    // a client still polling `since=2` sees `messages == []` and `head == 2`,
+    // yet detects the clear via `clear_gen == 1` in both `readJson` and `waitJson`.
+    {
+        const r_post = try board.readJson(a, 2, 10);
+        defer a.free(r_post);
+        var pr = try parseJson(a, r_post);
+        defer pr.deinit();
+        try testing.expectEqual(@as(i64, 2), pr.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 1), pr.value.object.get("clear_gen").?.integer);
+        try testing.expectEqual(@as(usize, 0), pr.value.object.get("messages").?.array.items.len);
+
+        const w_post = try board.waitJson(a, 2, "alice", 10, 0, null);
+        defer a.free(w_post);
+        var pw = try parseJson(a, w_post);
+        defer pw.deinit();
+        try testing.expectEqual(@as(i64, 2), pw.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 1), pw.value.object.get("clear_gen").?.integer);
+        try testing.expect(pw.value.object.get("timed_out").?.bool);
+        try testing.expect(!pw.value.object.get("cancelled").?.bool);
+        try testing.expectEqual(@as(usize, 0), pw.value.object.get("messages").?.array.items.len);
+    }
+
+    // Subsequent clear() increments clear_gen to 2.
+    try testing.expectEqual(@as(usize, 2), board.clear());
+    {
+        const r2 = try board.readJson(a, 0, 10);
+        defer a.free(r2);
+        var pr2 = try parseJson(a, r2);
+        defer pr2.deinit();
+        try testing.expectEqual(@as(i64, 0), pr2.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 2), pr2.value.object.get("clear_gen").?.integer);
+        try testing.expectEqual(@as(usize, 0), pr2.value.object.get("messages").?.array.items.len);
+
+        const w2 = try board.waitJson(a, 0, null, 10, 0, null);
+        defer a.free(w2);
+        var pw2 = try parseJson(a, w2);
+        defer pw2.deinit();
+        try testing.expectEqual(@as(i64, 0), pw2.value.object.get("head").?.integer);
+        try testing.expectEqual(@as(i64, 2), pw2.value.object.get("clear_gen").?.integer);
+    }
 }

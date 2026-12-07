@@ -45,8 +45,8 @@ Commands:
                       codex, hermes, zcode, grok, agy). `sushi launch <agent> -h`
                       for options
   mcp                 Run a workspace-confined stdio JSON-RPC 2.0 MCP server
-                      exposing Sushi chat/status tools and omp/pi RPC workers.
-                      `sushi mcp --help` for options
+                      exposing Sushi chat/status tools and built-in Sushi
+                      coding workers. `sushi mcp --help` for options
   kld capture|compare Write a teacher fixture (full-vocab logits at
                       every greedy position), or teacher-force one
                       through a model and report KLD / top-1 / NLL.
@@ -97,8 +97,9 @@ Options:
   --mcp-port <n>      Optional loopback HTTP MCP port on 127.0.0.1 (`POST /mcp`),
                         0..65535 (default: 0 = off; 12346 when enabled via
                         `server.mcp_port` in ~/.sushi/model-settings.json)
-  --mcp-root <dir>    Workspace root enabling confined file reads and omp/pi
-                        RPC agent tools on the HTTP MCP listener (off by default)
+  --mcp-root <dir>    Workspace root enabling confined file reads and
+                        built-in Sushi coding workers on the HTTP MCP
+                        listener (off by default)
   --ctx-size <n>      Maximum context length (default and 0: the model's max).
                         A value above the model's window is refused.
   --config-overrides <json>   JSON object deep-merged into EVERY
@@ -236,8 +237,8 @@ Options:
                       Flash-Next) to save memory on smaller machines.
                       No effect on GLM or MiMo, which have no GDN arm.
   --qwen-mlx-engine   Qwen3.8 only: decode on MLX instead of Sushi Cooler,
-                      the engine of our own, on an STQ pack. An opt-out
-                      if Sushi Cooler misbehaves; report it at
+                      the engine of our own, on an STQ/EXL3 or BF16 pack. An
+                      opt-out if Sushi Cooler misbehaves; report it at
                       https://github.com/beamivalice/sushi/issues/new.
                       Outranks the model's qwen_cooler setting.
   --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
