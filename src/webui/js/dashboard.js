@@ -562,7 +562,9 @@
     cached: ['Cached', 'Not a running request: a finished conversation kept in memory, so a follow-up can continue without reading the whole prompt again. It leaves this list while a new request uses it.'],
   };
   const sess = $('sessions');
-  let phasePtr = null; // last pointer position over the table, to re-check after each re-render
+  // The whole Sessions card holds the phase chips: the active table, the cached toggle and the cached table.
+  const sessCard = sess.closest('section');
+  let phasePtr = null; // last pointer position over the card, to re-check after each re-render
   function phaseTip(el) {
     const k = el.dataset.phase, r = el.getBoundingClientRect();
     let html;
@@ -571,26 +573,40 @@
     else return;
     placeTip(r.left + r.width / 2, r.top, html, 'phase', r.bottom + 12);
   }
-  // Called after the table is rebuilt: the hovered chip may have changed or its row may be gone.
+  // Called after the tables are rebuilt: the hovered chip may have changed or its row may be gone.
   function refreshPhaseTip() {
     if (!phasePtr) return;
     const el = document.elementFromPoint(phasePtr.x, phasePtr.y)?.closest('[data-phase]');
-    if (el && sess.contains(el)) phaseTip(el); else if (tipOwner === 'phase') hideTip();
+    if (el && sessCard.contains(el)) phaseTip(el); else if (tipOwner === 'phase') hideTip();
   }
-  sess.addEventListener('pointermove', e => { phasePtr = { x: e.clientX, y: e.clientY }; });
-  sess.addEventListener('pointerover', e => { phasePtr = { x: e.clientX, y: e.clientY }; const el = e.target.closest('[data-phase]'); if (el) phaseTip(el); });
-  sess.addEventListener('pointerout', e => { if (e.target.closest('[data-phase]') && !e.relatedTarget?.closest?.('[data-phase]') && tipOwner === 'phase') hideTip(); });
-  sess.addEventListener('pointerleave', () => { phasePtr = null; if (tipOwner === 'phase') hideTip(); });
+  sessCard.addEventListener('pointermove', e => { phasePtr = { x: e.clientX, y: e.clientY }; });
+  sessCard.addEventListener('pointerover', e => { phasePtr = { x: e.clientX, y: e.clientY }; const el = e.target.closest('[data-phase]'); if (el) phaseTip(el); });
+  sessCard.addEventListener('pointerout', e => { if (e.target.closest('[data-phase]') && !e.relatedTarget?.closest?.('[data-phase]') && tipOwner === 'phase') hideTip(); });
+  sessCard.addEventListener('pointerleave', () => { phasePtr = null; if (tipOwner === 'phase') hideTip(); });
 
 
   // Each prefilling request's last report, carried on between polls (`carriedRead`).
   const readAnchors = new Map();
+  // The cached conversations bar: closed by default, and its open state survives the poll re-renders.
+  let cachedOpen = false, cachedCount = 0;
+  function syncCached() {
+    const open = cachedOpen && cachedCount > 0, expanded = open ? 'true' : 'false';
+    const bar = $('cached-bar'), wrap = $('cached-wrap'), toggle = $('cached-toggle');
+    if (bar.hidden !== (cachedCount === 0)) bar.hidden = cachedCount === 0;
+    if (wrap.hidden !== !open) wrap.hidden = !open;
+    if (toggle.getAttribute('aria-expanded') !== expanded) toggle.setAttribute('aria-expanded', expanded);
+  }
+  $('cached-toggle').addEventListener('click', () => { cachedOpen = !cachedOpen; syncCached(); refreshPhaseTip(); });
+  $('cached-wrap').addEventListener('scroll', () => { if (tipOwner === 'phase') hideTip(); }, { passive: true });
+
   function sessions(rows, now, g = {}) {
-    const reading = new Set(rows.filter(r => r.phase === 'prefill').map(r => r.request_id));
+    // Running requests keep the Sessions table; finished conversations kept for a follow-up go under the toggle.
+    const active = rows.filter(r => r.phase !== 'cached'), cached = rows.filter(r => r.phase === 'cached');
+    const reading = new Set(active.filter(r => r.phase === 'prefill').map(r => r.request_id));
     for (const id of readAnchors.keys()) if (!reading.has(id)) readAnchors.delete(id);
     // The server tracks one in-flight prefill at a time, as two global gauges, so a
     // percentage can only be pinned to a row when exactly one row is prefilling.
-    const prefilling = rows.filter(r => r.phase === 'prefill').length;
+    const prefilling = active.filter(r => r.phase === 'prefill').length;
     const exp = g.prefill_tokens_expected || 0, done = Math.min(g.prefill_tokens_live || 0, exp);
     const prefillDone = prefilling === 1 && exp > 0 ? 100 * done / exp : null;
     // A row the server reports its own read for draws that read: its bar and seconds, never the shared percentage.
@@ -605,17 +621,15 @@
       const pct = work > 0 ? Math.max(0, Math.min(100, 100 * (read - cache) / work)) : 100;
       return ` <span class="pbar" data-phase="progress" data-done="${read}" data-exp="${total}"><span class="pbar-track"><span class="pbar-fill" style="width:${pct.toFixed(1)}%"></span></span><span class="pbar-left">${readMeterText(reported, c)}</span></span>`;
     };
-    const tb = $('sessions');
-    if (!rows.length) { setHtml(tb, '<tr><td colspan="11" class="empty">No requests running and no saved conversations.</td></tr>'); lastGen.clear(); refreshPhaseTip(); return; }
     const seen = new Set();
-    setHtml(tb, rows.map(s => {
+    const rowHtml = s => {
       const len = s.context_length || 0, ctx = s.context_tokens || 0;
       const usedPct = len ? Math.min(100, 100 * ctx / len) : 0, cachePct = len ? Math.min(100, 100 * (s.cached_tokens || 0) / len) : 0;
       let rate = '';
       if (s.phase === 'decode' && s.request_id) {
         seen.add(s.request_id);
         const p = lastGen.get(s.request_id);
-        if (p && now > p.t && s.generated_tokens >= p.gen) rate = fmt((s.generated_tokens - p.gen) / ((now - p.t) / 1000), 1) + ' tokens/s';
+        if (p && now > p.t && s.generated_tokens >= p.gen) rate = fmt((s.generated_tokens - p.gen) / ((now - p.t) / 1000), 1) + ' tok/s';
         lastGen.set(s.request_id, { gen: s.generated_tokens, t: now });
       }
       const genTxt = s.phase === 'cached' ? '' : fmtInt(s.generated_tokens) + (s.max_tokens ? ` / ${fmtInt(s.max_tokens)}` : '');
@@ -636,8 +650,17 @@
         <td>${rate}</td>
         <td>${bytes(s.state_bytes || 0)}</td>
         <td class="n">${cancelBtn}</td></tr>`;
-    }).join(''));
+    };
+    const empty = active.length ? '' : `<tr><td colspan="11" class="empty">${cached.length ? 'No requests running.' : 'No requests running and no saved conversations.'}</td></tr>`;
+    setHtml(sess, active.map(rowHtml).join('') + empty);
+    setHtml($('cached-sessions'), cached.map(rowHtml).join(''));
     for (const id of lastGen.keys()) if (!seen.has(id)) lastGen.delete(id);
+    cachedCount = cached.length;
+    if (cachedCount) {
+      const mem = cached.reduce((a, r) => a + (r.state_bytes || 0), 0), toks = cached.reduce((a, r) => a + (r.cached_tokens || 0), 0);
+      put($('cached-summary'), `${cachedCount === 1 ? '1 cached conversation' : fmtInt(cachedCount) + ' cached conversations'} · ${bytes(mem)} · ${compact(toks)} tokens`);
+    }
+    syncCached();
     refreshPhaseTip();
   }
 

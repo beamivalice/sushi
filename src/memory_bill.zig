@@ -44,7 +44,7 @@ const json_text = @import("text/json_text.zig");
 const flag_value = @import("flag_value.zig");
 const help = @import("help.zig");
 const log = @import("log.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 
 const ModelConfig = model_mod.ModelConfig;
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;

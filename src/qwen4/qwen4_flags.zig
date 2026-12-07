@@ -36,8 +36,8 @@ pub const help = [_]flags.HelpChunk{
     },
     .{ .before = "  --kv-quant", .text =
     \\  --qwen-mlx-engine   Qwen3.8 only: decode on MLX instead of Sushi Cooler,
-    \\                      the engine of our own, on an STQ pack. An opt-out
-    \\                      if Sushi Cooler misbehaves; report it at
+    \\                      the engine of our own, on an STQ/EXL3 or BF16 pack. An
+    \\                      opt-out if Sushi Cooler misbehaves; report it at
     \\                      https://github.com/beamivalice/sushi/issues/new.
     \\                      Outranks the model's qwen_cooler setting.
     \\
@@ -154,7 +154,7 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
         switch (cooler_side.sideOf(config)) {
             .mlx_by_flag => return "--loop requires Sushi Cooler on qwen4_exp: drop --qwen-mlx-engine or drop --loop",
             .mlx_by_setting => return "--loop requires Sushi Cooler on qwen4_exp: enable qwen_cooler in model-settings.json or drop --loop",
-            .mlx_gap => return "--loop requires Sushi Cooler on qwen4_exp (STQ packs and the BF16 checkpoint only); drop --loop",
+            .mlx_gap => return "--loop requires Sushi Cooler on qwen4_exp (STQ/EXL3 packs and the BF16 checkpoint only); drop --loop",
             .engine, .mlx_in_test, .mlx_no_engine => {},
         }
     }
@@ -191,7 +191,16 @@ test "qwen4 flags: loop flags accepted on Cooler, refused on MLX engine/gap and 
     try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "qwen_cooler") != null);
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);
     c.cooler.ask = .none;
+    // EXL3 packs (.mcg and .mul1 with affine trunk) also run on Cooler and support --loop.
+    c.quant_bits = 8;
     c.expert_quant_codebook = .mcg;
+    try std.testing.expect(flags.supportsLoop(&c));
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }) == null);
+    c.expert_quant_codebook = .mul1;
+    try std.testing.expect(flags.supportsLoop(&c));
+    try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }) == null);
+    // Pure affine and MXFP4 packs stay on MLX gap, refuse --loop, and still accept --no-loop / --loop off.
+    c.expert_layout = .quantized_split;
     try std.testing.expect(!flags.supportsLoop(&c));
     try std.testing.expect(std.mem.indexOf(u8, flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "Sushi Cooler") != null);
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .loop = .{ .no_loop = true } }) == null);

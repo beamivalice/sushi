@@ -388,16 +388,13 @@ fn restoreKey(s: *const Slot) @import("prefix_cache_index.zig").RestoreKey {
 /// The waiting requests one admission pass reads, in queue order.
 pub const CAND_MAX = 64;
 
-/// `queue_mu` held: this tick's admits and refusals from `sch.pending`, under each model's `max_concurrent` and
-/// `max_kv_tokens`. A candidate held only by retained entries first evicts them oldest-first (never one a live slot
-/// holds or has checked out) and is asked again; one over the cap alone is refused with the number it needs. Fills
-/// `to_prefill` and `refused` with slot pointers; the caller removes them from `pending`.
-pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) AdmitTick {
-    var cand_buf: [CAND_MAX]sched_policy.AdmitCand = undefined;
-    var verdicts: [CAND_MAX]sched_policy.AdmitVerdict = undefined;
+fn resolveCapVerdictsLocked(
+    sch: *Scheduler,
+    cand_buf: *[CAND_MAX]sched_policy.AdmitCand,
+    verdicts: *[CAND_MAX]sched_policy.AdmitVerdict,
+    n_cands: usize,
+) void {
     var admit_idx: [16]usize = undefined;
-    const n_cands = @min(sch.pending.items.len, CAND_MAX);
-    var tick: AdmitTick = .{};
     var pass: u8 = 0;
     while (true) : (pass += 1) {
         var live_buf: [32]sched_policy.AdmitCand = undefined;
@@ -482,6 +479,21 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
         }
         if (!reclaimed or pass >= 8) break;
     }
+}
+
+/// `queue_mu` held: this tick's admits and refusals from `sch.pending`, under each model's `max_concurrent` and
+/// `max_kv_tokens`. A candidate held only by retained entries first evicts them oldest-first (never one a live slot
+/// holds or has checked out) and is asked again; one over the cap alone is refused with the number it needs. Fills
+/// `to_prefill` and `refused` with slot pointers; the caller removes them from `pending`.
+/// Passing empty slices for both `to_prefill` and `refused` runs only the cap-reclaim pass so `admitPending` can
+/// flush `deferred_evicts` outside `queue_mu` before `memoryAdmitFilter` checks GPU/ledger memory.
+pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) AdmitTick {
+    var cand_buf: [CAND_MAX]sched_policy.AdmitCand = undefined;
+    var verdicts: [CAND_MAX]sched_policy.AdmitVerdict = undefined;
+    const n_cands = @min(sch.pending.items.len, CAND_MAX);
+    var tick: AdmitTick = .{};
+    resolveCapVerdictsLocked(sch, &cand_buf, &verdicts, n_cands);
+    if (to_prefill.len == 0 and refused.len == 0) return tick;
     // Policy first (exclusive, then the two caps), memory second: exactly the admits the policy picked are billed
     // together, and `admitted_held` is what later admissions and `/props` see.
     var admitted_idx: [64]usize = undefined;
@@ -2264,4 +2276,178 @@ test "R5B-01: memoryAdmitCount and admitWithinCaps do not let a blocked model st
     var mask: [3]bool = undefined;
     try testing.expectEqual(@as(usize, 1), admitsWithinMemoryPerBillMask(&bills, &domains, &live_flags, &outs, &mask));
     try testing.expectEqualSlices(bool, &.{ false, true, false }, &mask);
+}
+
+test "admitPending: frees deferred_evicts before memoryAdmitFilter so evicted GPU buffers do not stall admission" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const mlx = @import("mlx.zig");
+    const gpu_mem = @import("gpu_mem.zig");
+    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const prefix_cache = @import("prefix_cache.zig");
+    const mb: u64 = 1 << 20;
+
+    try mlx.requireGpu();
+    const cpu = mlx.gpuStream();
+    const saved_wt = prefix_cache.disk_write_through_override;
+    defer prefix_cache.disk_write_through_override = saved_wt;
+    prefix_cache.disk_write_through_override = false;
+    const saved_override = gpu_mem.active_bytes_override;
+    defer gpu_mem.active_bytes_override = saved_override;
+    gpu_mem.active_bytes_override = null;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tmp_buf: [512]u8 = undefined;
+    const base = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0, .max_kv_tokens = 700, .max_concurrent = 4 };
+    var model = scheduler_mod.testSlotModel().*;
+    model.config = &cfg;
+    model.handle = null;
+    model.mtp = null;
+    model.prefix_cache = prefix_cache.HotPrefixCache.initWithMem(a, prefix_cache.unlimited_entries, 0);
+    defer model.prefix_cache.?.deinit();
+    const hc = &model.prefix_cache.?;
+    hc.disk = try kv_disk_cache.DiskTier.init(a, io, base, "fp-h2-5a", 0, 128);
+    hc.disk.?.enableBackgroundWriter();
+    hc.lazy_disk_persist = true;
+
+    const baseline_active = gpu_mem.activeBytes();
+
+    // Commit a lazy-dirty 512-token entry holding real evaluated MLX tensors (~8 MiB total across K and V).
+    var entry_toks: [512]u32 = undefined;
+    for (&entry_toks, 0..) |*t, i| t.* = @intCast(7000 + i);
+    {
+        var kv = try KVCache.init(a, 1);
+        defer kv.deinit();
+        kv.bound(512);
+        const shape = [_]c_int{ 1, 16, 512, 128 };
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        try mlx.check(mlx.mlx_zeros(&k, &shape, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&v, &shape, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_array_eval(k));
+        try mlx.check(mlx.mlx_array_eval(v));
+        var view = try kv.update(0, k, v, cpu, 0);
+        view.deinit();
+        _ = try hc.commit(&kv, &entry_toks, false);
+    }
+    try testing.expect(hc.entries.items[0].disk_dirty);
+    const resident_active = gpu_mem.activeBytes();
+    try testing.expect(resident_active > baseline_active + 4 * mb);
+
+    const Probe = struct {
+        var ceiling: u64 = 0;
+        var need: u64 = 0;
+        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
+            const cur: u64 = gpu_mem.activeBytes();
+            return .{ .needed = need, .available = ceiling -| cur, .commit = need, .held = need };
+        }
+    };
+    const victim_delta = resident_active - baseline_active;
+    Probe.need = victim_delta;
+    Probe.ceiling = baseline_active + victim_delta;
+
+    var sch = submitTestScheduler(a, 8);
+    sch.services.admission.numbers = Probe.numbers;
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    var live_prompt = [_]u32{1};
+    var live_slot = kvCapSlot(&model, &live_prompt, 50, 0);
+    live_slot.admission.admitted_held = 0;
+    try sch.decoding.append(a, &live_slot);
+
+    var cand_prompt: [150]u32 = undefined;
+    for (&cand_prompt, 0..) |*t, i| t.* = @intCast(9000 + i);
+    const cand = try sch.submit(.{ .model = &model, .prompt_ids = &cand_prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 100 });
+    defer sch.complete(cand);
+    defer cand.in_pass.store(0, .release);
+
+    const admitted = scheduler_mod.admitPending(&sch);
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    // Candidate should have been admitted on this tick after evicting the lazy-dirty entry, not stalled by unfreed deferred_evicts.
+    try testing.expectEqual(@as(usize, 1), admitted);
+}
+
+test "admitPending: syncs static_bill parked ledger after flushDeferredEvicts" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const mlx = @import("mlx.zig");
+    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const prefix_cache = @import("prefix_cache.zig");
+    const ledger_mod = @import("ledger.zig");
+    const gb: u64 = 1 << 30;
+    const mb: u64 = 1 << 20;
+
+    const cpu = mlx.gpuStream();
+    const saved_wt = prefix_cache.disk_write_through_override;
+    defer prefix_cache.disk_write_through_override = saved_wt;
+    prefix_cache.disk_write_through_override = false;
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var tmp_buf: [512]u8 = undefined;
+    const base = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    l.setBudget(20 * gb);
+    try l.reserve(.weights, 8 * gb, null);
+    l.terms = .{ .per_token = 1 * mb };
+    l.sealFloor(8 * gb, 4096, 65536, 12 * gb);
+    l.holdWhole(8 * gb);
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0, .max_kv_tokens = 600, .max_concurrent = 4 };
+    cfg.static_ledger = &l;
+    var model = scheduler_mod.testSlotModel().*;
+    model.config = &cfg;
+    model.handle = null;
+    model.mtp = null;
+    model.prefix_cache = prefix_cache.HotPrefixCache.initWithMem(a, prefix_cache.unlimited_entries, 0);
+    defer model.prefix_cache.?.deinit();
+    const hc = &model.prefix_cache.?;
+    hc.disk = try kv_disk_cache.DiskTier.init(a, io, base, "fp-h2-5b", 0, 128);
+    hc.lazy_disk_persist = true;
+
+    var entry_toks: [512]u32 = undefined;
+    for (&entry_toks, 0..) |*t, i| t.* = @intCast(8000 + i);
+    {
+        var kv = try KVCache.init(a, 1);
+        defer kv.deinit();
+        try @import("prefix_cache_helpers_test.zig").testFillCache(&kv, cpu, 1, 512);
+        _ = try hc.commit(&kv, &entry_toks, false);
+    }
+    try testing.expect(hc.entries.items[0].disk_dirty);
+    static_bill.syncParked(&model);
+    try testing.expect(l.of(.parked) > 0);
+
+    const StubBill = struct {
+        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
+            return .{ .needed = 0, .available = 0 };
+        }
+    };
+    var sch = submitTestScheduler(a, 8);
+    sch.services.admission.numbers = StubBill.numbers;
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+
+    var cand_prompt: [150]u32 = undefined;
+    for (&cand_prompt, 0..) |*t, i| t.* = @intCast(9500 + i);
+    const cand = try sch.submit(.{ .model = &model, .prompt_ids = &cand_prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 100 });
+    defer sch.complete(cand);
+    defer cand.in_pass.store(0, .release);
+
+    const admitted = scheduler_mod.admitPending(&sch);
+    try testing.expectEqual(@as(usize, 1), admitted);
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    // All deferred evictions were flushed and freed, so ledger .parked must be synced down to 0.
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
 }

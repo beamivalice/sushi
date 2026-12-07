@@ -55,6 +55,8 @@ pub const Options = struct {
     memory_budget_tenths: u32 = 0,
     memory_budget_bytes: u64 = 0,
     ssd_budget_bytes: u64 = 0,
+    /// Host Engram memory-budget tier (tenths of GiB) for layer-major capture: the expert cache is pinned to `ssd_budget_bytes = floor`, so this carries the tier the host caches were sized against.
+    engram_memory_budget_tenths: u32 = 0,
     /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
     ngram_bf16_dir: []const u8 = "",
     ssd_prefetch: ?u8 = null,
@@ -366,6 +368,9 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         null,
         null,
     );
+    // Layer-major capture buys only the two-slot floor, so the checked budget is weights_only. The CLI
+    // --memory-budget-gb tier still sizes the host Engram caches, so stamp it for the plan and the trunk load.
+    if (opts.engram_memory_budget_tenths > 0) self.config.expert_memory_budget_tenths = opts.engram_memory_budget_tenths;
     try offline.beforeLoad(&self.config, opts);
     errdefer offline.afterUnload(&self.config);
     var cat_scope: load_settings.LoadCatalogScope = .{};

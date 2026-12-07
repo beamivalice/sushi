@@ -4334,3 +4334,316 @@ test "dsv41 loop wire: manifest-driven delta_rms_match parity, zero-delta guard,
         try testing.expect(maxAbsDiff(ref_out, got_vals) <= act_tol);
     }
 }
+
+test "dsv41 loop wire: calibrated LDLQ fold-dspark produces verified folded_dspark.safetensors, swaps cleanly on --loop T>1 with 0 leaks, leaves T=1 stock untouched, and honors SUSHI_LOOP_DSPARK_OFF=1 / hash mismatch fallback (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const gpa = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const dspark_fold = @import("sushi_encoder").dsv41_dspark_fold;
+    const enc_pack = @import("sushi_encoder").pack;
+
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+    defer _ = unsetenv("SUSHI_LOOP_LIVE");
+    defer _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+
+    const dcfg = try dsv41_config.readFile(io, gpa, dir);
+    if (dcfg.n_mtp == 0 or dcfg.dspark.block == 0) return error.SkipZigTest;
+    const geom = dsv41_lora.Geometry.of(&dcfg);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const exp_path = try writeSyntheticLoopExport(gpa, io, tmp.dir, "loop_dspark_e2e", &dcfg, .{
+        .core = .{ 6, 7 },
+        .coda_layers = &.{7},
+        .passes = 3,
+        .lora_rank = 4,
+        .lora_alpha = 2.0,
+        .round = .trainer,
+        .seed = 0xD5A0,
+    });
+    defer gpa.free(exp_path);
+
+    // 1. Build synthetic dspark_lora.safetensors + dspark_markov.safetensors + mixed F64/F32 grams.safetensors.
+    try tmp.dir.createDirPath(io, "dspark_adapter");
+    var ad_dir = try tmp.dir.openDir(io, "dspark_adapter", .{});
+    defer ad_dir.close(io);
+    const rank: usize = 4;
+    const main_in: usize = @as(usize, dcfg.dspark.n_targets) * geom.dim;
+    var seed: u64 = 0xD5A1;
+    {
+        var lb = enc_pack.ShardBuilder.init(gpa);
+        defer lb.deinit();
+
+        const addPair = struct {
+            fn put(alloc: std.mem.Allocator, b: *enc_pack.ShardBuilder, pfx: []const u8, in_d: usize, out_d: usize, r: usize, s: *u64) !void {
+                const a_d = try alloc.alloc(f32, in_d * r);
+                defer alloc.free(a_d);
+                const b_d = try alloc.alloc(f32, r * out_d);
+                defer alloc.free(b_d);
+                s.* +%= 0x9E37_79B9;
+                fillDet(a_d, s.*, 0.15);
+                s.* +%= 0x85EB_CA6B;
+                fillDet(b_d, s.*, 0.15);
+                var ka: [160]u8 = undefined;
+                var kb: [160]u8 = undefined;
+                try b.add(try std.fmt.bufPrint(&ka, "{s}.lora_a", .{pfx}), "F32", &.{ in_d, r }, std.mem.sliceAsBytes(a_d));
+                try b.add(try std.fmt.bufPrint(&kb, "{s}.lora_b", .{pfx}), "F32", &.{ r, out_d }, std.mem.sliceAsBytes(b_d));
+            }
+        }.put;
+
+        try addPair(gpa, &lb, "mtp.0.main_proj", main_in, geom.dim, rank, &seed);
+        for (0..dcfg.n_mtp) |si| {
+            var pb: [128]u8 = undefined;
+            try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.linears.wq_a", .{si}), geom.dim, geom.q_lora, rank, &seed);
+            try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.linears.wq_b", .{si}), geom.q_lora, geom.q_out, rank, &seed);
+            try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.linears.wkv", .{si}), geom.dim, geom.kv_out, rank, &seed);
+            try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.linears.wo_b", .{si}), geom.o_in, geom.dim, rank, &seed);
+            for (0..geom.o_groups) |g| {
+                try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.attn.linears.wo_a.g{d}", .{ si, g }), geom.gin, geom.o_lora, rank, &seed);
+            }
+            try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w1", .{si}), geom.dim, geom.inter, rank, &seed);
+            try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w3", .{si}), geom.dim, geom.inter, rank, &seed);
+            try addPair(gpa, &lb, try std.fmt.bufPrint(&pb, "mtp.{d}.ffn.shared_experts.w2", .{si}), geom.inter, geom.dim, rank, &seed);
+        }
+        try lb.flush(io, ad_dir, dspark_fold.lora_filename, &.{
+            .{ "format", dspark_fold.lora_adapter_format },
+            .{ "rank", "4" },
+            .{ "alpha", "8.0" },
+            .{ "scale", "2.0" },
+        });
+    }
+    // Optional merged Markov head [vocab, rank] BF16 on final stage (n_mtp - 1)
+    {
+        var mb = enc_pack.ShardBuilder.init(gpa);
+        defer mb.deinit();
+        const mk_n: usize = @as(usize, dcfg.vocab) * dcfg.dspark.rank;
+        const me = try gpa.alloc(u16, mk_n);
+        defer gpa.free(me);
+        const mh = try gpa.alloc(u16, mk_n);
+        defer gpa.free(mh);
+        for (me, mh, 0..) |*ev, *hv, i| {
+            // Distinct BF16 values (~0.25 / ~-0.125 pattern) so merged markov visibly shifts draft logits.
+            ev.* = if (i % 2 == 0) 0x3E80 else 0xBE00;
+            hv.* = if (i % 3 == 0) 0x3E00 else 0xBE80;
+        }
+        var ke: [96]u8 = undefined;
+        var kh: [96]u8 = undefined;
+        const last = dcfg.n_mtp - 1;
+        try mb.add(try std.fmt.bufPrint(&ke, "mtp.{d}.markov_head.embed.weight", .{last}), "BF16", &.{ dcfg.vocab, dcfg.dspark.rank }, std.mem.sliceAsBytes(me));
+        try mb.add(try std.fmt.bufPrint(&kh, "mtp.{d}.markov_head.head.weight", .{last}), "BF16", &.{ dcfg.vocab, dcfg.dspark.rank }, std.mem.sliceAsBytes(mh));
+        try mb.flush(io, ad_dir, dspark_fold.markov_filename, &.{
+            .{ "format", "sushi-dsv41-dspark-markov-v1" },
+            .{ "mode", "lora" },
+        });
+    }
+    // Mixed F64 + F32 Grams (intentionally omit shared_act to exercise identity fallback cleanly).
+    const grams_path = blk: {
+        var gb = enc_pack.ShardBuilder.init(gpa);
+        defer gb.deinit();
+        const diag64 = try gpa.alloc(f64, geom.dim * geom.dim);
+        defer gpa.free(diag64);
+        @memset(diag64, 0);
+        for (0..geom.dim) |i| diag64[i * geom.dim + i] = 10.0 + @as(f64, @floatFromInt(i % 7));
+        const diag32 = try gpa.alloc(f32, geom.q_lora * geom.q_lora);
+        defer gpa.free(diag32);
+        @memset(diag32, 0);
+        for (0..geom.q_lora) |i| diag32[i * geom.q_lora + i] = 4.0 + @as(f32, @floatFromInt(i % 5));
+        for (0..dcfg.n_mtp) |si| {
+            var k1: [96]u8 = undefined;
+            var k2: [96]u8 = undefined;
+            try gb.add(try std.fmt.bufPrint(&k1, "mtp.{d}.attn_in.gram", .{si}), "F64", &.{ geom.dim, geom.dim }, std.mem.sliceAsBytes(diag64));
+            try gb.add(try std.fmt.bufPrint(&k2, "mtp.{d}.q_lora.gram", .{si}), "F32", &.{ geom.q_lora, geom.q_lora }, std.mem.sliceAsBytes(diag32));
+        }
+        try gb.flush(io, tmp.dir, "dspark_grams.safetensors", &.{});
+        break :blk try tmp.dir.realPathFileAlloc(io, "dspark_grams.safetensors", gpa);
+    };
+    defer gpa.free(grams_path);
+
+    const adapter_path = try tmp.dir.realPathFileAlloc(io, "dspark_adapter", gpa);
+    defer gpa.free(adapter_path);
+
+    const prompt = [_]u32{ 3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91 };
+    const t1: u32 = 17;
+
+    // 2. Capture stock looped DSpark baseline BEFORE folded_dspark.safetensors exists.
+    var stock_loop_owned_len: usize = 0;
+    var stock_loop_audit: @import("../owned_weights.zig").Audit = .{};
+    var stock_loop_digest: u64 = 0;
+    var stock_loop_env_key: [32]u8 = undefined;
+    var stock_loop_prefix_key: []u8 = undefined;
+    var stock_loop_draft_logits: []f32 = undefined;
+    {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(!lp.folded_dspark_active);
+        try testing.expectEqual(@as(u32, 0), lp.folded_dspark_rate_n);
+        try testing.expectEqual(@as(u32, 0), srv.config.loop.folded_dspark_rate_n);
+        stock_loop_owned_len = m.owned.items.len;
+        stock_loop_audit = try dsv41_model.memoryAudit(m);
+        stock_loop_digest = lp.digest;
+        const mk = @import("../pipeline_manifest.zig").Key{ .build = @splat('a'), .scope = @splat('b') };
+        stock_loop_env_key = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
+        stock_loop_prefix_key = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg);
+        var dr = try dsv41_forward.draft(m, t1, true);
+        defer dr.deinit();
+        stock_loop_draft_logits = try gpa.dupe(f32, dr.logits);
+    }
+    defer gpa.free(stock_loop_prefix_key);
+    defer gpa.free(stock_loop_draft_logits);
+
+    // 3. Run real calibrated LDLQ fold-dspark encoder -> writes `<exp_path>/folded_dspark.safetensors`.
+    const summary = try dspark_fold.run(gpa, io, .{
+        .pack_dir = dir,
+        .adapter_dir = adapter_path,
+        .loop_dir = exp_path,
+        .grams_path = grams_path,
+        .rate = .{ .n = 80 },
+    }, null);
+    try testing.expectEqual(@as(usize, dcfg.n_mtp), summary.n_mtp);
+    try testing.expectEqual(@as(usize, 1 + dcfg.n_mtp * 8), summary.matrices_quantized);
+    try testing.expect(summary.lora_pairs_applied > 0);
+    try testing.expect(summary.has_markov);
+    try testing.expect(summary.used_grams);
+    try testing.expect(summary.identity_grams > 0);
+    try testing.expectEqual(@as(u32, 80), summary.rate_n);
+    try testing.expect(summary.out_bytes > 0);
+
+    // 4. Stock T=1 (--loop off) MUST stay 100% untouched even with folded_dspark.safetensors present.
+    {
+        var srv = try TinyServed.open(gpa, .{}, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        try testing.expect(m.loop == null);
+        try testing.expectEqual(@as(u32, 0), srv.config.loop.folded_dspark_rate_n);
+        try testing.expect(m.widthExact());
+    }
+
+    // 5. Open served model on --loop T=3 with DSpark on: verify folded_dspark swaps cleanly, 0 leaked arrays,
+    //    memoryAudit/widthExact sound, pre-load probeLoop scopeKey matches post-load, and draft logits change cleanly.
+    {
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(lp.folded_dspark_active);
+        try testing.expect(lp.folded_dspark_has_markov);
+        try testing.expectEqual(@as(u32, 80), lp.folded_dspark_rate_n);
+        try testing.expect(lp.folded_dspark_digest != 0);
+        try testing.expectEqual(@as(u32, 80), srv.config.loop.folded_dspark_rate_n);
+        try testing.expect(lp.digest != stock_loop_digest);
+
+        // Zero leaked weight arrays and zero new pool/MLX allocations: every folded DSpark array
+        // lives in sushi's owned weight regions, matching the stock looped baseline 1:1.
+        try testing.expectEqual(stock_loop_owned_len, m.owned.items.len);
+        try testing.expect(m.widthExactLinears());
+        try testing.expect(m.widthExact());
+        const audit = try dsv41_model.memoryAudit(m);
+        try testing.expectEqual(stock_loop_audit.pool_arrays, audit.pool_arrays);
+        try testing.expectEqual(stock_loop_audit.mlx_arrays, audit.mlx_arrays);
+        try testing.expectEqual(stock_loop_audit.owned_arrays, audit.owned_arrays);
+        try testing.expect(audit.owned_arrays > 0);
+
+        // Pre-load `probeLoop` runs BEFORE `stream_mtp_head` is resolved in production (`model_load.zig`,
+        // `memory_bill.zig`, `model_lifecycle.zig`, `cli_serve.zig`), so verify it still probes
+        // `folded_dspark_rate_n = 80` when `stream_mtp_head == false`, then matches post-load `scopeKey`
+        // once `stream_mtp_head` is enabled, and preserves `--no-mtp` parity when `stream_mtp_head == false`.
+        var pre_cfg = srv.config;
+        pre_cfg.stream_mtp_head = false;
+        pre_cfg.loop = .{ .spec = .{ .enabled = true, .dir = exp_path, .depth = 3 } };
+        @import("dsv41_flags.zig").probeLoop(io, &pre_cfg, dir, true);
+        try testing.expectEqual(@as(u32, 80), pre_cfg.loop.folded_dspark_rate_n);
+        var no_mtp_post = pre_cfg;
+        no_mtp_post.loop.folded_dspark_rate_n = 0;
+        try testing.expectEqualSlices(u8, &dsv41_pipelines.scopeKey(&pre_cfg), &dsv41_pipelines.scopeKey(&no_mtp_post));
+        pre_cfg.stream_mtp_head = true;
+        try testing.expectEqualSlices(u8, &dsv41_pipelines.scopeKey(&pre_cfg), &dsv41_pipelines.scopeKey(&srv.config));
+
+        // Prefix-cache key and sealed plan envelope key isolate folded DSpark from stock DSpark.
+        const mk = @import("../pipeline_manifest.zig").Key{ .build = @splat('a'), .scope = @splat('b') };
+        const fold_env_key = dsv41_plan.envelopeKeyFor(mk, m, null, 128, 32, 1, false, false, 0, false);
+        try testing.expect(!std.mem.eql(u8, &stock_loop_env_key, &fold_env_key));
+        const fold_prefix_key = (try dsv41_prefix.diskLayoutKey(gpa, &srv.config, dir, &srv.xfm)).?;
+        defer gpa.free(fold_prefix_key);
+        try testing.expect(!std.mem.eql(u8, stock_loop_prefix_key, fold_prefix_key));
+
+        // Run a real draft pass with folded DSpark + merged Markov head and check finite, shifted logits.
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg);
+        var dr = try dsv41_forward.draft(m, t1, true);
+        defer dr.deinit();
+        for (dr.logits) |v| try testing.expect(std.math.isFinite(v));
+        for (dr.conf) |v| try testing.expect(std.math.isFinite(v));
+        try testing.expect(maxAbsDiff(stock_loop_draft_logits, dr.logits) > 1e-3);
+    }
+
+    // 6. SUSHI_LOOP_DSPARK_OFF=1 bypasses folded_dspark.safetensors and reproduces stock looped DSpark 0-ULP bit-exact.
+    {
+        try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_DSPARK_OFF", "1", 1));
+        defer _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(!lp.folded_dspark_active);
+        try testing.expectEqual(@as(u32, 0), lp.folded_dspark_rate_n);
+        try testing.expectEqual(stock_loop_digest, lp.digest);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg);
+        var dr = try dsv41_forward.draft(m, t1, true);
+        defer dr.deinit();
+        try testing.expectEqualSlices(f32, stock_loop_draft_logits, dr.logits);
+    }
+
+    // 7. Corrupting base_dspark_sha256 falls back cleanly to stock DSpark without crashing.
+    {
+        const fd_path = try std.fs.path.join(gpa, &.{ exp_path, dsv41_loop.folded_dspark_filename });
+        defer gpa.free(fd_path);
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, fd_path, gpa, .limited(64 << 20));
+        defer gpa.free(raw);
+        const needle = "\"base_dspark_sha256\":\"";
+        const idx = std.mem.indexOf(u8, raw, needle) orelse return error.TestUnexpectedResult;
+        const pos = idx + needle.len;
+        raw[pos] = if (raw[pos] == '0') '1' else '0';
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fd_path, .data = raw });
+
+        var srv = try TinyServed.open(gpa, .{ .enabled = true, .dir = exp_path, .depth = 3 }, true, true);
+        defer srv.deinit();
+        const m = srv.model();
+        const lp = m.loop.?;
+        try testing.expect(!lp.folded_dspark_active);
+        try testing.expectEqual(@as(u32, 0), lp.folded_dspark_rate_n);
+        try testing.expectEqual(stock_loop_digest, lp.digest);
+
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        const lg = try dsv41_model.extend(m, &prompt, .last);
+        _ = mlx.mlx_array_free(lg);
+        var dr = try dsv41_forward.draft(m, t1, true);
+        defer dr.deinit();
+        try testing.expectEqualSlices(f32, stock_loop_draft_logits, dr.logits);
+    }
+}

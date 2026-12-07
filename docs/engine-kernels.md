@@ -382,6 +382,16 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
     and scalarize `members[j]` (`mj`) + `#pragma clang loop unroll(full)` in `groupEpilogue`, lifting M1 Max PSO
     `maxThreads` on `rg_pair_prepared_g2_pair1_2_2` from 576 to 768 (+50% active TGs/core), `g2_1` from 704 to 1024,
     and `down_g2_2` from 640 to 832 with bit-exact outputs.
+  - Dense trunk scalar SIMD (`!nax and !smat`, `src/exl3/policy.zig` `SIMD_SCALAR_TUNED`, `src/exl3/project_rows.zig`,
+    `src/tensor/metallib_exl3_dense.zig`): replaces the generic `tgrp=1/2, kph=4` fallback (`32/64` cols/TG, `BT=4/2`)
+    with row-invariant `tgrp=4, kph=2` (`128` cols/TG, `256` threads/TG, `BT=1`) across `rows=1..8` on Qwen4-MoE
+    (`2048->12288` folded `nsplit=1`, `4096->2048` `nsplit=8`, `2048->9216` `nsplit=4`, `2048->640` `nsplit=16`) and
+    Qwen4-exp (`2560->16384/13312/640`, `6144->2560`) trunk shapes, guarded `if (c0 != tk0)` in `ROWS_CHUNK_OPEN`, and
+    extended `countedKernelFits` + `sushi.metallib` filters (`+382 KB`, `0` late pipelines) for `tgrp=4, kph=2`. On M1
+    Max 32 GB (`Qwen4-35B-A3B-Sushi-STQ-4bpw`, `--ctx-size 4096 --no-mtp --no-vision --temp 0 --max-tokens 128`, 3x
+    interleaved vs `3b9c992d8`): decode lifted `51.47 -> 53.37 tok/s` (`+3.69%`, GPU busy `2511 -> 2415 ms`, `-0.75
+    ms/tok`; `SUSHI_ENGINE_KERNEL_PROF=all` 4 trunk shapes `4.924 -> 4.133 ms/tok`, `-16.1%`; `--mtp` `49.5 -> 54.4
+    tok/s`). NAX (`M5`) paths are untouched.
 - `hy4_absorb` wide-span FP32 `simdgroup_float8x8` kernels (`sushi_hy4_absorb_q_sg`, `v_sg`, `v_sg_gated`,
   `v_sg_prepared_into`; `src/hy4flash/hy4_absorb.zig`, landed on `75a20f8b`) replace the composed wide-span
   absorb GEMMs and separate gate + Hadamard-128 `W_o` prepare launches while keeping exact FP32 accumulation (an earlier

@@ -241,6 +241,20 @@
       <thead><tr><th><span class="tip-u" tabindex="0" data-tip="The request's number, as the server log names it.">ID</span></th><th><span class="tip-u" tabindex="0" data-tip="The model answering this request.">Model</span></th><th><span class="tip-u" tabindex="0" data-term="phase (prefill / decode / cached)" data-tip="What it is doing: reading the prompt, generating, or saved (a finished conversation kept for a quick follow-up).">Step</span></th><th><span class="tip-u" tabindex="0" data-term="context (tokens, of context_length)" data-tip="Tokens in this conversation so far, of the most the model can hold. The bar splits them into reused and new.">Context</span></th><th></th><th><span class="tip-u" tabindex="0" data-term="cached tokens (restored from the prefix cache)" data-tip="Tokens taken from the prompt cache instead of being read again.">Reused</span></th><th><span class="tip-u" tabindex="0" data-term="generated_tokens" data-tip="Tokens generated so far, thinking included, of the request's limit.">Generated</span></th><th><span class="tip-u" tabindex="0" data-tip="How long the request has been running.">Elapsed</span></th><th><span class="tip-u" tabindex="0" data-term="rate (tok/s)" data-tip="How fast it is generating now, in tokens per second.">Speed</span></th><th><span class="tip-u" tabindex="0" data-term="state_bytes (cached KV / recurrent state)" data-tip="Memory this conversation's saved state takes.">Memory</span></th><th></th></tr></thead>
       <tbody id="dashSessions"></tbody>
     </table></div>
+    <div class="cached-bar" id="dashCachedBar" hidden>
+      <button class="cached-toggle" id="dashCachedToggle" type="button" aria-expanded="false" aria-controls="dashCachedWrap">
+        <svg class="chev" width="12" height="12" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" d="m8 5 7 7-7 7"/></svg>
+        <span class="phase cached" data-phase="cached" aria-hidden="true">Cached</span>
+        <span class="cached-sum" id="dashCachedSummary">Cached conversations</span>
+      </button>
+    </div>
+    <div class="cached-wrap" id="dashCachedWrap" hidden>
+      <table class="tbl sessions cached-sessions">
+        <colgroup><col style="width:84px"><col><col style="width:130px"><col style="width:120px"><col style="width:130px"><col style="width:90px"><col style="width:120px"><col style="width:90px"><col style="width:96px"><col style="width:96px"><col style="width:100px"></colgroup>
+        <thead><tr><th><span class="tip-u" tabindex="0" data-tip="The request's number, as the server log names it.">ID</span></th><th><span class="tip-u" tabindex="0" data-tip="The model answering this request.">Model</span></th><th><span class="tip-u" tabindex="0" data-term="phase (prefill / decode / cached)" data-tip="What it is doing: reading the prompt, generating, or saved (a finished conversation kept for a quick follow-up).">Step</span></th><th><span class="tip-u" tabindex="0" data-term="context (tokens, of context_length)" data-tip="Tokens in this conversation so far, of the most the model can hold. The bar splits them into reused and new.">Context</span></th><th></th><th><span class="tip-u" tabindex="0" data-term="cached tokens (restored from the prefix cache)" data-tip="Tokens taken from the prompt cache instead of being read again.">Reused</span></th><th><span class="tip-u" tabindex="0" data-term="generated_tokens" data-tip="Tokens generated so far, thinking included, of the request's limit.">Generated</span></th><th><span class="tip-u" tabindex="0" data-tip="How long the request has been running.">Elapsed</span></th><th><span class="tip-u" tabindex="0" data-term="rate (tok/s)" data-tip="How fast it is generating now, in tokens per second.">Speed</span></th><th><span class="tip-u" tabindex="0" data-term="state_bytes (cached KV / recurrent state)" data-tip="Memory this conversation's saved state takes.">Memory</span></th><th></th></tr></thead>
+        <tbody id="dashCachedSessions"></tbody>
+      </table>
+    </div>
   </section>
 
 
@@ -416,6 +430,10 @@
     <section class="card" id="portCard" hidden>
       <div class="card-h">Server port</div>
       <div class="card-b"><div id="portSet"></div></div>
+    </section>
+    <section class="card" id="mcpCard" hidden>
+      <div class="card-h">MCP server</div>
+      <div class="card-b"><div id="mcpPortSet"></div></div>
     </section>
     <section class="card" id="requestCard" hidden>
       <div class="card-h">HTTP requests</div>

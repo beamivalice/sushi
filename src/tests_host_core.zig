@@ -23,6 +23,10 @@ test {
     _ = @import("cli_error.zig");
     _ = @import("http.zig");
     _ = @import("http_routes.zig");
+    _ = @import("mcp/http_client.zig");
+    _ = @import("mcp/http_server.zig");
+    _ = @import("mcp/pi_bridge.zig");
+    _ = @import("mcp/stdio.zig");
     _ = @import("gemini.zig");
     _ = @import("request_arm.zig");
     _ = @import("request_model.zig");

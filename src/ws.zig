@@ -138,6 +138,9 @@ pub fn WsConn(comptime ConnT: type) type {
                 // them up immediately to the caller.
                 if (isControlOpcode(frame.opcode)) {
                     if (!frame.fin or frame.payload.len > 125) return error.WsProtocol;
+                    // RFC 6455 §5.5.1: a Close payload is empty, or carries a 2-byte code and a reason; one byte is
+                    // neither.
+                    if (frame.opcode == .close and frame.payload.len == 1) return error.WsProtocol;
                     returned = true;
                     return .{ .opcode = frame.opcode, .payload = frame.payload };
                 }
@@ -147,6 +150,7 @@ pub fn WsConn(comptime ConnT: type) type {
                     if (frame.opcode == .continuation) return error.WsProtocol;
                     if (frame.fin) {
                         // Single-frame message — return directly.
+                        if (frame.opcode == .text and !std.unicode.utf8ValidateSlice(frame.payload)) return self.failInvalidUtf8();
                         returned = true;
                         return .{ .opcode = frame.opcode, .payload = frame.payload };
                     }
@@ -168,6 +172,11 @@ pub fn WsConn(comptime ConnT: type) type {
                         const owned = try buf.toOwnedSlice(allocator);
                         const op = self.in_opcode;
                         self.in_message = null;
+                        // RFC 6455 §5.6: a text message is UTF-8 whole, so it is checked once reassembled.
+                        if (op == .text and !std.unicode.utf8ValidateSlice(owned)) {
+                            allocator.free(owned);
+                            return self.failInvalidUtf8();
+                        }
                         return .{ .opcode = op, .payload = owned };
                     }
                 }
@@ -179,6 +188,14 @@ pub fn WsConn(comptime ConnT: type) type {
                 error.TooLarge => error.WsTooLarge,
                 error.FramingOverAllowance => error.WsFraming,
             };
+        }
+
+        /// Fails the connection for a text message that is not UTF-8 (RFC 6455 §5.6, §7.4.1): the close frame with
+        /// 1007 goes out here, where the code is known, and `error.WsClosed` is the error the caller ends its loop on
+        /// without writing a second one (RFC 6455 §5.5.1: an endpoint sends no more than one Close frame).
+        fn failInvalidUtf8(self: *Self) error{WsClosed} {
+            self.writeClose(1007, "a text message that is not UTF-8") catch {};
+            return error.WsClosed;
         }
 
         pub fn writeText(self: *Self, payload: []const u8) !void {
@@ -258,7 +275,7 @@ fn readFrame(conn: Transport, allocator: std.mem.Allocator, limit: usize, frame_
     const rsv = (hdr[0] & 0x70) != 0;
     if (rsv) return error.WsProtocol;
     const op_raw: u4 = @intCast(hdr[0] & 0x0F);
-    const opcode: Opcode = @enumFromInt(op_raw);
+    const opcode: Opcode = @fromBackingInt(@intCast(op_raw));
     if (isReservedOpcode(opcode)) return error.WsProtocol;
     const masked = (hdr[1] & 0x80) != 0;
     if (!masked) return error.WsProtocol; // Client→server MUST be masked.
@@ -295,7 +312,7 @@ fn readFrame(conn: Transport, allocator: std.mem.Allocator, limit: usize, frame_
 fn writeFrame(conn: Transport, opcode: Opcode, fin: bool, payload: []const u8) !void {
     var hdr_buf: [10]u8 = undefined;
     var off: usize = 0;
-    hdr_buf[off] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @intFromEnum(opcode));
+    hdr_buf[off] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode));
     off += 1;
     if (payload.len <= 125) {
         hdr_buf[off] = @intCast(payload.len);
@@ -329,15 +346,26 @@ pub fn computeAccept(out: *[28]u8, key: []const u8) void {
     _ = enc.encode(out, &digest);
 }
 
-
 /// Returns true if the given headers represent a WebSocket upgrade request.
 pub fn isUpgrade(headers: []const u8) bool {
     return http_head.hasToken(headers, "upgrade", "websocket") and http_head.hasToken(headers, "connection", "upgrade");
 }
 
-/// Perform the server-side handshake. Writes the 101 response.
+/// The only `Sec-WebSocket-Version` this server speaks (RFC 6455 §4.1).
+pub const version = "13";
+
+/// Perform the server-side handshake. Writes the 101 response, or the 426 refusal of a version it does not speak
+/// (RFC 6455 §4.2.1, §4.4), which names the one it does.
 pub fn handshake(conn: Transport, headers: []const u8) !void {
     const key = http_head.value(headers, "Sec-WebSocket-Key") orelse return error.WsHandshake;
+    // `Sec-WebSocket-Version` is a single field, not a list (RFC 6455 §4.1, RFC 9110 §5.3): a second one — even the
+    // same version twice — is no request this server speaks, so it is refused like any other version.
+    var versions = http_head.fields(headers, "Sec-WebSocket-Version");
+    const asked = versions.next() orelse "";
+    if (!std.mem.eql(u8, asked, version) or versions.next() != null) {
+        try conn.writeAll("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: " ++ version ++ "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return error.WsVersion;
+    }
     var accept_buf: [28]u8 = undefined;
     computeAccept(&accept_buf, key);
 
@@ -361,6 +389,57 @@ test "isUpgrade detects upgrade headers" {
     try testing.expect(isUpgrade("Upgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\n"));
     try testing.expect(!isUpgrade("Upgrade: h2c\r\nConnection: Upgrade\r\n"));
     try testing.expect(!isUpgrade("Connection: keep-alive\r\n"));
+}
+
+test "handshake answers 101 for version 13, and 426 naming 13 for any other" {
+    const a = testing.allocator;
+    const head = "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    {
+        var mock = MockConn.init(a, "");
+        defer mock.deinit();
+        try handshake(Transport.from(MockConn, &mock), head ++ "Sec-WebSocket-Version: 13\r\n\r\n");
+        try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 101 Switching Protocols\r\n"));
+        try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != null);
+    }
+    // RFC 6455 §4.2.1/§4.4: a version this server does not speak is refused with 426, which names the one it does.
+    for ([_][]const u8{ "8", "12", "13, 8", "" }) |v| {
+        var mock = MockConn.init(a, "");
+        defer mock.deinit();
+        var wire_buf: [256]u8 = undefined;
+        const wire = if (v.len == 0) head ++ "\r\n" else try std.fmt.bufPrint(&wire_buf, "{s}Sec-WebSocket-Version: {s}\r\n\r\n", .{ head, v });
+        try testing.expectError(error.WsVersion, handshake(Transport.from(MockConn, &mock), wire));
+        try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 426 Upgrade Required\r\n"));
+        try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "\r\nSec-WebSocket-Version: 13\r\n") != null);
+    }
+}
+
+test "handshake refuses duplicate Sec-WebSocket-Version fields with 426" {
+    const a = testing.allocator;
+    const head = "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    // RFC 6455 §4.1 / RFC 9110 §5.3: the version is one field, so a second one is refused — the same version twice
+    // included — with the 426 that names the one this server speaks.
+    for ([_][]const u8{
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 8\r\n",
+        "Sec-WebSocket-Version: 8\r\nSec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Version: 13\r\nsec-websocket-version: 13\r\n",
+    }) |dup| {
+        var mock = MockConn.init(a, "");
+        defer mock.deinit();
+        var wire_buf: [512]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&wire_buf, "{s}{s}\r\n", .{ head, dup });
+        try testing.expectError(error.WsVersion, handshake(Transport.from(MockConn, &mock), wire));
+        try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 426 Upgrade Required\r\n"));
+        try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "\r\nSec-WebSocket-Version: 13\r\n") != null);
+        try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "101 Switching Protocols") == null);
+    }
+    // One field, and it is the version this server speaks: the handshake goes through.
+    {
+        var mock = MockConn.init(a, "");
+        defer mock.deinit();
+        try handshake(Transport.from(MockConn, &mock), head ++ "Sec-WebSocket-Version: 13\r\n\r\n");
+        try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 101 Switching Protocols\r\n"));
+    }
 }
 
 var test_limit = std.atomic.Value(usize).init(1 << 20);
@@ -404,7 +483,7 @@ const MockConn = struct {
 fn buildClientFrame(allocator: std.mem.Allocator, opcode: Opcode, fin: bool, payload: []const u8) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, (if (fin) @as(u8, 0x80) else 0) | @as(u8, @intFromEnum(opcode)));
+    try buf.append(allocator, (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode)));
     if (payload.len <= 125) {
         try buf.append(allocator, 0x80 | @as(u8, @intCast(payload.len)));
     } else if (payload.len <= 0xFFFF) {
@@ -487,6 +566,84 @@ test "ping interleaved during fragmented data is reported separately" {
     defer a.free(m2.payload);
     try testing.expectEqual(Opcode.text, m2.opcode);
     try testing.expectEqualStrings("abcd", m2.payload);
+}
+
+test "a Close frame of one payload byte is a protocol error, of none or a code and reason is reported" {
+    const a = testing.allocator;
+    // RFC 6455 §5.5.1: a Close payload is empty, or carries a 2-byte code and a reason; one byte is neither.
+    {
+        const bytes = try buildClientFrame(a, .close, true, "x");
+        defer a.free(bytes);
+        var mock = MockConn.init(a, bytes);
+        defer mock.deinit();
+        var ws = WsConn(MockConn).init(&mock, &test_limit);
+        defer ws.deinit(a);
+        try testing.expectError(error.WsProtocol, ws.readMessage(a));
+    }
+    for ([_][]const u8{ "", "\x03\xe8" }) |payload| {
+        const bytes = try buildClientFrame(a, .close, true, payload);
+        defer a.free(bytes);
+        var mock = MockConn.init(a, bytes);
+        defer mock.deinit();
+        var ws = WsConn(MockConn).init(&mock, &test_limit);
+        defer ws.deinit(a);
+        const msg = try ws.readMessage(a);
+        defer a.free(msg.payload);
+        try testing.expectEqual(Opcode.close, msg.opcode);
+        try testing.expectEqualStrings(payload, msg.payload);
+    }
+}
+
+test "a text frame that is not UTF-8 fails the connection with one Close frame of 1007" {
+    const a = testing.allocator;
+    // RFC 6455 §5.6/§7.4.1: a text message that is not UTF-8 fails the connection, never reaches the caller.
+    for ([_][]const u8{ "\xff\xfe", "{\"a\":\"\x80\"}" }) |payload| {
+        const bytes = try buildClientFrame(a, .text, true, payload);
+        defer a.free(bytes);
+        var mock = MockConn.init(a, bytes);
+        defer mock.deinit();
+        var ws = WsConn(MockConn).init(&mock, &test_limit);
+        defer ws.deinit(a);
+        try testing.expectError(error.WsClosed, ws.readMessage(a));
+        // The one close frame the failure sends: FIN, opcode 8, a payload holding 1007 and a reason. `error.WsClosed`
+        // is what the caller ends its loop on without a Close frame of its own, so the peer sees exactly this one.
+        try testing.expectEqual(@as(u8, 0x88), mock.write_buf.items[0]);
+        const len: usize = mock.write_buf.items[1];
+        try testing.expectEqual(@as(usize, 2 + len), mock.write_buf.items.len);
+        try testing.expectEqual(@as(u16, 1007), std.mem.readInt(u16, mock.write_buf.items[2..4], .big));
+        try testing.expect(std.unicode.utf8ValidateSlice(mock.write_buf.items[4..]));
+    }
+    // A text message of multi-byte UTF-8 is read whole.
+    const ok = try buildClientFrame(a, .text, true, "h\xc3\xa9llo \xe2\x82\xac");
+    defer a.free(ok);
+    var mock = MockConn.init(a, ok);
+    defer mock.deinit();
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
+    defer ws.deinit(a);
+    const msg = try ws.readMessage(a);
+    defer a.free(msg.payload);
+    try testing.expectEqualStrings("h\xc3\xa9llo \xe2\x82\xac", msg.payload);
+}
+
+test "a fragmented text message that is not UTF-8 whole fails the connection with one Close frame of 1007" {
+    const a = testing.allocator;
+    // Each fragment alone is not the message: the lead byte of a 3-byte sequence, then a byte that cannot continue it.
+    const f1 = try buildClientFrame(a, .text, false, "\xe2\x82");
+    defer a.free(f1);
+    const f2 = try buildClientFrame(a, .continuation, true, "x");
+    defer a.free(f2);
+    const all = try std.mem.concat(a, u8, &.{ f1, f2 });
+    defer a.free(all);
+
+    var mock = MockConn.init(a, all);
+    defer mock.deinit();
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
+    defer ws.deinit(a);
+    try testing.expectError(error.WsClosed, ws.readMessage(a));
+    try testing.expectEqual(@as(u8, 0x88), mock.write_buf.items[0]);
+    const len: usize = mock.write_buf.items[1];
+    try testing.expectEqual(@as(usize, 2 + len), mock.write_buf.items.len);
+    try testing.expectEqual(@as(u16, 1007), std.mem.readInt(u16, mock.write_buf.items[2..4], .big));
 }
 
 test "writeText emits unmasked frame with correct length encoding" {

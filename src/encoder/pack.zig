@@ -106,6 +106,7 @@ pub const ShardBuilder = struct {
         var tmp_buf: [160]u8 = undefined;
         const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{file_name});
         var file = try dir.createFile(io, tmp_name, .{});
+        errdefer dir.deleteFile(io, tmp_name) catch {};
         {
             defer file.close(io);
             try file.writeStreamingAll(io, &len_buf);
@@ -113,7 +114,6 @@ pub const ShardBuilder = struct {
             try writeAllChunked(file, io, self.payload.items);
             try shard_mod.fullSync(file.handle);
         }
-        errdefer dir.deleteFile(io, tmp_name) catch {};
         try dir.rename(tmp_name, dir, file_name, io);
         try shard_mod.fullSyncDir(dir);
         self.header.clearRetainingCapacity();
@@ -335,7 +335,10 @@ pub fn writeQwenTrunk(
 pub const NgramSpec = struct { bits: u32 = 4, group: u32 = 32, in_safetensors: bool = false };
 pub const NgramResult = struct { rows: u64, dim: usize, shards: usize };
 
-fn cloneOrCopyShard(io: std.Io, src_dir: std.Io.Dir, src_name: []const u8, out_dir: std.Io.Dir, dst_name: []const u8) !void {
+/// Clones (APFS copy-on-write) or copies `src_name` into `dst_name` through a hidden temp file,
+/// syncing the copy and the parent directory before publishing: a power loss never leaves a
+/// partial shard under the published name that `--resume` would mistake for complete.
+pub fn cloneOrCopyShard(io: std.Io, src_dir: std.Io.Dir, src_name: []const u8, out_dir: std.Io.Dir, dst_name: []const u8) !void {
     var tmp_buf: [256]u8 = undefined;
     const tmp_name = try std.fmt.bufPrint(&tmp_buf, ".{s}.tmp", .{dst_name});
     out_dir.deleteFile(io, tmp_name) catch {};
@@ -495,6 +498,8 @@ const NgramShard = struct { key: []const u8, index: usize };
 
 fn ngramShardIndex(key: []const u8) !?struct { layer: usize, shard: usize } {
     const at = std.mem.indexOf(u8, key, ngram_marker) orelse return null;
+    // A key shorter than the prefix that holds the marker has no layer text: slicing it would run backwards.
+    if (at < "model.language_model.layers.".len) return error.UnknownSourceTensor;
     const layer_text = key["model.language_model.layers.".len..at];
     const rest = key[at + ngram_marker.len ..];
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return error.UnknownSourceTensor;
@@ -557,6 +562,7 @@ pub fn writeNgramTable(
 
     const tmp_name = ".ngram_table.bin.tmp";
     var file = try dir.createFile(io, tmp_name, .{});
+    errdefer dir.deleteFile(io, tmp_name) catch {};
     {
         defer file.close(io);
         try file.writeStreamingAll(io, &len_buf);
@@ -1269,4 +1275,69 @@ test "pack: cloneOrCopyShard stages through temp file so failures preserve exist
     defer t.allocator.free(replaced);
     try t.expectEqualStrings("NEW_CONTENT", replaced);
     try t.expectError(error.FileNotFound, out.dir.access(io, ".ngram-00000.safetensors.tmp", .{}));
+
+    // A failed publish (a directory blocks the rename) removes the staged temp file.
+    try out.dir.createDirPath(io, "blocked.safetensors");
+    try t.expectError(error.IsDir, cloneOrCopyShard(io, src.dir, "src.safetensors", out.dir, "blocked.safetensors"));
+    try t.expectError(error.FileNotFound, out.dir.access(io, ".blocked.safetensors.tmp", .{}));
+}
+
+test "pack: an n-gram key shorter than the prefix is refused, not sliced backwards" {
+    const t = std.testing;
+    try t.expect((try ngramShardIndex("model.language_model.embed_tokens.weight")) == null);
+    try t.expect((try ngramShardIndex("ple.ple_embedding.ngram_embedding.shard_0.weight")) == null);
+    try t.expectError(error.UnknownSourceTensor, ngramShardIndex(".ple.ple_embedding.ngram_embedding.shard_0.weight"));
+    const parsed = (try ngramShardIndex("model.language_model.layers.7.ple.ple_embedding.ngram_embedding.shard_3.weight")).?;
+    try t.expectEqual(@as(usize, 7), parsed.layer);
+    try t.expectEqual(@as(usize, 3), parsed.shard);
+}
+
+test "pack: an n-gram table write that fails removes its temp file" {
+    const t = std.testing;
+    const io = t.io;
+    const specs = [_]fixture.Spec{
+        .{ .name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", .dtype = "BF16", .shape = &.{ 24, 64 } },
+    };
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try fixture.write(t.allocator, io, src_dir.dir, &specs);
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+
+    var out_dir = t.tmpDir(.{});
+    defer out_dir.cleanup();
+
+    // A file-size limit makes the first write fail after the temp file exists.
+    const saved = try std.posix.getrlimit(.FSIZE);
+    defer std.posix.setrlimit(.FSIZE, saved) catch {};
+    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved_act: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.XFSZ, &ignore, &saved_act);
+    defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_act, null);
+    try std.posix.setrlimit(.FSIZE, .{ .cur = 4, .max = saved.max });
+
+    try t.expectError(error.FileTooBig, writeNgramTable(t.allocator, io, out_dir.dir, &src, .{}));
+    try t.expectError(error.FileNotFound, out_dir.dir.access(io, ".ngram_table.bin.tmp", .{}));
+}
+
+test "pack: a shard write that fails removes its temp file" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var b = ShardBuilder.init(t.allocator);
+    defer b.deinit();
+    try b.add("x", "BF16", &.{1}, &.{ 0, 0 });
+
+    // A file-size limit makes the first write fail after the temp file exists.
+    const saved = try std.posix.getrlimit(.FSIZE);
+    defer std.posix.setrlimit(.FSIZE, saved) catch {};
+    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved_act: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.XFSZ, &ignore, &saved_act);
+    defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_act, null);
+    try std.posix.setrlimit(.FSIZE, .{ .cur = 4, .max = saved.max });
+
+    try t.expectError(error.FileTooBig, b.flush(io, tmp.dir, "model.safetensors", &.{}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(io, ".model.safetensors.tmp", .{}));
 }

@@ -213,6 +213,15 @@ fn sliceAxis1(src: mlx.mlx_array, end_row: c_int, s: mlx.mlx_stream) !mlx.mlx_ar
     return out;
 }
 
+/// One integer `qsa.safetensors` header field, refused when it parses below `min`: a non-positive
+/// ratio divides by zero in `joinSegments`/`qsaGrowth`, and a negative row count wraps in `@intCast`.
+fn qsaMetaInt(meta: ?[]const u8, min: c_int) !?c_int {
+    const s = meta orelse return null;
+    const v = std.fmt.parseInt(c_int, s, 10) catch return error.DiskCacheCorruptSsm;
+    if (v < min) return error.DiskCacheCorruptSsm;
+    return v;
+}
+
 pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.SSMCheckpoint {
     const rd = self.reading();
     defer rd.end();
@@ -228,7 +237,7 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
         if (e.id != id) continue;
         entry_max_rows = e.qsa_history_rows;
         if (e.qsa_segs.len == 0) break;
-        const ratio: u32 = if (loaded.getMeta("qsa_ratio")) |rs| std.fmt.parseInt(u32, rs, 10) catch 4 else 4;
+        const ratio: u32 = @intCast((try qsaMetaInt(loaded.getMeta("qsa_ratio"), 1)) orelse 4);
         const joined = self.joinSegments(&loaded, id, 'q', e.qsa_segs.len, qsaGrowth, ratio, cpu) orelse return error.DiskCacheQsaHistoryGap;
         loaded.deinit();
         loaded = joined;
@@ -250,12 +259,10 @@ pub fn loadQsaHistoryFile(self: *DiskTier, id: u64, n_layers: usize) !trunk_mod.
         const pkey = try std.fmt.bufPrint(&key_buf, "l{d}.pooled", .{li});
         if (loaded.take(pkey)) |pooled| l.qsa_pooled = pooled;
     }
-    if (loaded.getMeta("qsa_ratio")) |ratio_s| {
-        const ratio = std.fmt.parseInt(c_int, ratio_s, 10) catch return error.DiskCacheCorruptSsm;
+    if (try qsaMetaInt(loaded.getMeta("qsa_ratio"), 1)) |ratio| {
         for (layers) |*l| l.qsa_ratio = ratio;
     }
-    if (loaded.getMeta("qsa_rows")) |rows_s| {
-        const rows = std.fmt.parseInt(c_int, rows_s, 10) catch return error.DiskCacheCorruptSsm;
+    if (try qsaMetaInt(loaded.getMeta("qsa_rows"), 0)) |rows| {
         for (layers) |*l| l.qsa_rows = rows;
         cp.pos = @intCast(rows);
     } else {
@@ -2661,5 +2668,107 @@ test "M-07: cutEntryTo and loadQsaHistoryFile anchor .aux at old_qsa_rows (omit 
             try testing.expectEqual(@as(f32, 700.0 + 227.0 * 8.0), ssmArrVal(loaded.layers[2].aux_state, 227 * 8, s));
             try testing.expectEqual(@as(c_int, 133), mlx.getShape(loaded.layers[2].qsa_pooled)[1]);
         }
+    }
+}
+
+test "qsa.safetensors metadata: loadQsaHistoryFile rejects corrupt qsa_ratio and qsa_rows (including segmented path)" {
+    // 1. Direct `qsaMetaInt` boundary checks: non-positive ratio, > c_int max, negative rows, non-numeric.
+    try testing.expectEqual(@as(?c_int, null), try qsaMetaInt(null, 1));
+    try testing.expectEqual(@as(?c_int, 4), try qsaMetaInt("4", 1));
+    try testing.expectEqual(@as(?c_int, 0), try qsaMetaInt("0", 0));
+    try testing.expectEqual(@as(?c_int, 16), try qsaMetaInt("16", 0));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("0", 1));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-4", 1));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("2147483648", 1));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("-1", 0));
+    try testing.expectError(error.DiskCacheCorruptSsm, qsaMetaInt("x", 0));
+
+    // 2. End-to-end `loadQsaHistoryFile` on both segmented and unsegmented entries.
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-qsa-meta-corrupt", 0, 128);
+    defer tier.deinit();
+
+    const pooled = try filledArray(&[_]c_int{ 1, 4, 8 }, 1.0, s);
+    defer _ = mlx.mlx_array_free(pooled);
+    const key = try testing.allocator.dupe(u8, "l2.pooled");
+    defer testing.allocator.free(key);
+    var tensors = [_]NamedTensor{.{ .key = key, .arr = pooled }};
+
+    // Segmented path (`e.qsa_segs.len > 0` with `q00000.safetensors` removed): corrupt `qsa_ratio`
+    // (including `> maxInt(c_int)`) must return `DiskCacheCorruptSsm` before `joinSegments` runs
+    // (which would return `DiskCacheQsaHistoryGap` on the missing segment).
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, 600, 8, 0.0, .float32);
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 31);
+    var src = buildHybridEntries(s, 100.0, 200.0);
+    defer freeHybridEntries(&src);
+    src[2].aux_state = makeArange(s, &[_]c_int{ 1, 256, 8 }, 300.0);
+    src[2].qsa_pooled = makeArange(s, &[_]c_int{ 1, 140, 8 }, 400.0);
+    src[2].qsa_ratio = 4;
+    var cps = [_]trunk_mod.SSMCheckpoint{
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 560, s),
+    };
+    defer cps[0].deinit(testing.allocator);
+    try qwen4_qsa_state.attachQsaHistoryToLatest(&cps, &src, s);
+    tier.seg_span = 256;
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens, false, &cps, s);
+    try testing.expect(tier.entries.items[0].qsa_segs.len > 0);
+    const seg_id = tier.entries.items[0].id;
+    const seg0_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/q00000.safetensors", .{ tier.root, seg_id });
+    defer testing.allocator.free(seg0_path);
+    tier.fs.deleteFile(seg0_path);
+
+    const seg_corrupt = [_][2]MetaPair{
+        .{ .{ .key = "qsa_ratio", .value = "0" }, .{ .key = "qsa_rows", .value = "560" } },
+        .{ .{ .key = "qsa_ratio", .value = "-4" }, .{ .key = "qsa_rows", .value = "560" } },
+        .{ .{ .key = "qsa_ratio", .value = "2147483648" }, .{ .key = "qsa_rows", .value = "560" } },
+        .{ .{ .key = "qsa_ratio", .value = "x" }, .{ .key = "qsa_rows", .value = "560" } },
+    };
+    for (seg_corrupt) |meta| {
+        const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, seg_id });
+        _ = try tier.saveSync(qpath, &tensors, &meta, .qsa, s);
+        try testing.expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, seg_id, 3));
+    }
+    // Control: valid ratio reaches `joinSegments` and fails with `DiskCacheQsaHistoryGap` on the missing segment.
+    {
+        const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, seg_id });
+        const valid_meta = [_]MetaPair{ .{ .key = "qsa_ratio", .value = "4" }, .{ .key = "qsa_rows", .value = "560" } };
+        _ = try tier.saveSync(qpath, &tensors, &valid_meta, .qsa, s);
+        try testing.expectError(error.DiskCacheQsaHistoryGap, loadQsaHistoryFile(&tier, seg_id, 3));
+    }
+
+    // Unsegmented path (`id = 99`, absent from `tier.entries`): rejects corrupt `qsa_ratio` and `qsa_rows`.
+    const dir99 = try std.fmt.allocPrint(testing.allocator, "{s}/e99", .{tier.root});
+    defer testing.allocator.free(dir99);
+    try tier.fs.mkdirp(dir99);
+    const unseg_corrupt = [_][2]MetaPair{
+        .{ .{ .key = "qsa_ratio", .value = "0" }, .{ .key = "qsa_rows", .value = "16" } },
+        .{ .{ .key = "qsa_ratio", .value = "-4" }, .{ .key = "qsa_rows", .value = "16" } },
+        .{ .{ .key = "qsa_ratio", .value = "2147483648" }, .{ .key = "qsa_rows", .value = "16" } },
+        .{ .{ .key = "qsa_ratio", .value = "4" }, .{ .key = "qsa_rows", .value = "-1" } },
+        .{ .{ .key = "qsa_ratio", .value = "4" }, .{ .key = "qsa_rows", .value = "x" } },
+    };
+    for (unseg_corrupt) |meta| {
+        const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e99/qsa.safetensors", .{tier.root});
+        _ = try tier.saveSync(qpath, &tensors, &meta, .qsa, s);
+        try testing.expectError(error.DiskCacheCorruptSsm, loadQsaHistoryFile(&tier, 99, 3));
+    }
+    // Control: valid metadata loads cleanly.
+    {
+        const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e99/qsa.safetensors", .{tier.root});
+        const valid_meta = [_]MetaPair{ .{ .key = "qsa_ratio", .value = "4" }, .{ .key = "qsa_rows", .value = "16" } };
+        _ = try tier.saveSync(qpath, &tensors, &valid_meta, .qsa, s);
+        var loaded = try loadQsaHistoryFile(&tier, 99, 3);
+        defer loaded.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 16), loaded.pos);
+        try testing.expectEqual(@as(c_int, 4), loaded.layers[2].qsa_ratio);
     }
 }

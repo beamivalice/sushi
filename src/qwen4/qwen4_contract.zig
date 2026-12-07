@@ -12,22 +12,24 @@ const prefill_job = @import("../prefill_job.zig");
 /// run names (`docs/testsuite.md`: only it reaches the served kernels' widths), and the BF16 tiny.
 pub const fixtures = [_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL", "QWEN4_BF16_TINY" };
 
-/// MTP's verdict is exact and an STQ pack's verify rows are a serial step's bytes, so its speculative request says its
-/// greedy tokens. A dense BF16 product takes another plan at each row count, on MLX as on the engine.
+/// MTP's verdict is exact and a trellis (STQ/EXL3) pack's verify rows are a serial step's bytes, so its speculative
+/// request says its greedy tokens. A dense BF16 product takes another plan at each row count, on MLX as on the engine.
 pub fn specIsGreedy(config: *const model_mod.ModelConfig) bool {
-    return @import("qwen4_cooler.zig").formatOf(config) == .stq;
+    const fmt = @import("qwen4_cooler.zig").formatOf(config) orelse return false;
+    return fmt.isTrellis();
 }
 
 /// Prompt lengths a request of the contract takes: one row, the verify widths' edge, a chunk past it.
 pub const prompt_lengths = [_]usize{ 1, 2, 7, 8, 9, 40 };
 
-/// Every contract load (STQ and native BF16 alike) loads resident with the PLE table left on SSD.
+/// Every contract load (STQ/EXL3 and native BF16 alike) loads resident with the PLE table left on SSD.
 pub fn prepare(_: std.mem.Allocator, _: *model_mod.ModelConfig, _: []const u8) !void {}
 
 /// The experts a contract load of `config` drops a layer (`--drop-expert`), streamed as a drop must be; null where the
-/// format keeps every expert. An STQ pack keeps a quarter.
+/// format keeps every expert. A trellis (STQ/EXL3) pack keeps a quarter.
 pub fn dropExperts(a: std.mem.Allocator, config: *model_mod.ModelConfig, dir: []const u8) !?u16 {
-    if (@import("qwen4_cooler.zig").formatOf(config) != .stq) return null;
+    const fmt = @import("qwen4_cooler.zig").formatOf(config) orelse return null;
+    if (!fmt.isTrellis()) return null;
     config.expert_streaming = true;
     config.stream_mtp_head = true;
     // A cap: the kept set of every fixture fits, so a pack whose layers are all rate-grouped plans them resident.

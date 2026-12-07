@@ -5,6 +5,7 @@ const testing = std.testing;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
 const reply_tags = @import("reply_tags.zig");
+const reply_stream = @import("reply_stream.zig");
 const Reading = reply_tags.Reading;
 const readingOf = reply_tags.readingOf;
 const think_tags = @import("think_tags.zig");
@@ -1752,9 +1753,392 @@ test "N391-07B: ContentStream.quotedTag never suppresses <|channel>thought after
     try cs.arrive(a, "`` ");
     try testing.expectEqualStrings("``", (try cs.ready(a, false, false)).?.step.step.send);
     try cs.arrive(a, "<|channel>");
-    try testing.expect((try cs.ready(a, false, false)).?.step.step == .marker);
+    try testing.expect(try cs.ready(a, false, false) == null);
     try cs.arrive(a, "thought");
+    // The whole 17-byte opener waits for the byte that tells it from a word like "thoughts".
+    try testing.expect(try cs.ready(a, false, false) == null);
+    try cs.arrive(a, "\nsecret");
+    try testing.expect((try cs.ready(a, false, false)).?.step.step == .marker);
     const r = (try cs.ready(a, true, false)).?;
     try testing.expect(r == .opens);
     try testing.expectEqualStrings("<|channel>thought", r.opens);
+    try testing.expectEqualStrings("\nsecret", cs.takeWaiting().bytes);
+}
+
+test "ContentStream: a split think opener is held, never leaked as content" {
+    const a = testing.allocator;
+    var content = ContentStream{ .reading = .text };
+    defer content.deinit(a);
+    // A BPE token splits the opener: the half the chunk ends on waits instead of shipping as visible content.
+    try content.arrive(a, "<t");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try testing.expect(content.waiting());
+    try content.arrive(a, "hink>");
+    const opened = (try content.ready(a, false, false)).?;
+    try testing.expectEqualStrings(BARE_THINK_OPENER, opened.opens);
+    try testing.expect(!content.waiting());
+    // `<|channel>thought` split before, at, or past `<|channel>` waits until complete.
+    try content.arrive(a, "<|chan");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try content.arrive(a, "nel>thou");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try content.arrive(a, "ght");
+    // The whole 17-byte opener waits for the byte that tells it from a word like "thoughts".
+    try testing.expect(try content.ready(a, false, false) == null);
+    try content.arrive(a, "\n");
+    try testing.expect((try content.ready(a, false, false)).?.step.step == .marker);
+    const channel = (try content.ready(a, true, false)).?;
+    try testing.expectEqualStrings("<|channel>thought", channel.opens);
+    // The opener consumed `"<|channel>"` and `"thought"`, leaving `"\n"` queued for the thought arm.
+    try testing.expectEqualStrings("\n", content.takeWaiting().bytes);
+    try testing.expect(!content.waiting());
+    content.endPart();
+    // `<|channel>` followed by split `"thou"` + `"ght"` waits and opens a thought without leaking `"thou"`.
+    try content.arrive(a, "<|channel>");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try content.arrive(a, "thou");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try content.arrive(a, "ght");
+    try testing.expect(try content.ready(a, false, false) == null);
+    try content.arrive(a, "\n");
+    try testing.expect((try content.ready(a, false, false)).?.step.step == .marker);
+    const channel2 = (try content.ready(a, true, false)).?;
+    try testing.expectEqualStrings("<|channel>thought", channel2.opens);
+    try testing.expectEqualStrings("\n", content.takeWaiting().bytes);
+    try testing.expect(!content.waiting());
+    content.endPart();
+    // A tail that diverges from the opener is text, and one the reply ends on ships too.
+    try content.arrive(a, "a <t");
+    try testing.expectEqualStrings("a", (try content.ready(a, false, false)).?.step.step.send);
+    try content.arrive(a, "able");
+    try testing.expectEqualStrings(" <table", (try content.ready(a, false, false)).?.step.step.send);
+    try content.arrive(a, " <thi");
+    try testing.expect((try content.ready(a, false, false)).?.step.step == .hold);
+    try content.flushPartial(a);
+    try testing.expectEqualStrings(" <thi", (try content.ready(a, false, true)).?.step.step.send);
+}
+
+test "ContentStream & ReplyStream: split <think> and <|channel>thought openers, backticked <|channel>, and non-.text readings" {
+    const a = testing.allocator;
+    const driveUngated = struct {
+        fn run(alloc: std.mem.Allocator, reading: Reading, chunks: []const []const u8) !struct { reasoning: []u8, content: []u8 } {
+            var rs = reply_stream.ReplyStream.init(.{
+                .reading = reading,
+                .prompt_opened_think = false,
+                .has_tools = false,
+            });
+            defer rs.deinit(alloc);
+            var reasoning: std.ArrayList(u8) = .empty;
+            errdefer reasoning.deinit(alloc);
+            var content: std.ArrayList(u8) = .empty;
+            errdefer content.deinit(alloc);
+            for (chunks) |ch| {
+                for (try rs.pushChunk(alloc, null, ch, false)) |ev| switch (ev) {
+                    .reasoning_delta => |d| try reasoning.appendSlice(alloc, d),
+                    .content_delta => |d| try content.appendSlice(alloc, d),
+                    else => {},
+                };
+            }
+            for (try rs.pushChunk(alloc, null, "", true)) |ev| switch (ev) {
+                .reasoning_delta => |d| try reasoning.appendSlice(alloc, d),
+                .content_delta => |d| try content.appendSlice(alloc, d),
+                else => {},
+            };
+            return .{
+                .reasoning = try reasoning.toOwnedSlice(alloc),
+                .content = try content.toOwnedSlice(alloc),
+            };
+        }
+
+        fn splitBytes(alloc: std.mem.Allocator, text: []const u8) ![][]const u8 {
+            const out = try alloc.alloc([]const u8, text.len);
+            for (text, 0..) |_, i| out[i] = text[i .. i + 1];
+            return out;
+        }
+    };
+
+    // 1-byte splits of `<think>` and `<|channel>thought` open thoughts and never leak tag bytes into content.
+    for ([_]struct { raw: []const u8, want_r: []const u8, want_c: []const u8 }{
+        .{ .raw = "<think>secret</think>answer", .want_r = "secret", .want_c = "answer" },
+        .{ .raw = "Pre<think>secret</think>Post", .want_r = "secret", .want_c = "Pre\nPost" },
+        .{ .raw = "<|channel>thought\nsecret<channel|>answer", .want_r = "secret", .want_c = "answer" },
+        .{ .raw = "Pre<|channel>thought\nsecret<channel|>Post", .want_r = "secret", .want_c = "Pre\nPost" },
+        .{ .raw = "A `<|channel>` B", .want_r = "", .want_c = "A `<|channel>` B" },
+        .{ .raw = "A <|channel>", .want_r = "", .want_c = "A <|channel>" },
+        .{ .raw = "<|channel>\nDone.", .want_r = "", .want_c = "Done." },
+        .{ .raw = "<|channel>", .want_r = "", .want_c = "" },
+    }) |c| {
+        const bytes = try driveUngated.splitBytes(a, c.raw);
+        defer a.free(bytes);
+        const got = try driveUngated.run(a, .text, bytes);
+        defer a.free(got.reasoning);
+        defer a.free(got.content);
+        try testing.expectEqualStrings(c.want_r, got.reasoning);
+        try testing.expectEqualStrings(c.want_c, got.content);
+    }
+
+    // Multi-chunk splits across `<|channel>` and `thought`, plus backticked literal `"A `<|channel>` B"`.
+    for ([_]struct { chunks: []const []const u8, want_r: []const u8, want_c: []const u8 }{
+        .{ .chunks = &.{ "<|chan", "nel>thought\nsecret<channel|>answer" }, .want_r = "secret", .want_c = "answer" },
+        .{ .chunks = &.{ "<|channel>", "thou", "ght\nsecret<channel|>answer" }, .want_r = "secret", .want_c = "answer" },
+        .{ .chunks = &.{ "Sure.", "<|channel>", "thou", "ght\nsecret<channel|>\n<|channel>\nDone." }, .want_r = "secret", .want_c = "Sure.\nDone." },
+        .{ .chunks = &.{ "A `", "<|channel>", "` B" }, .want_r = "", .want_c = "A `<|channel>` B" },
+    }) |c| {
+        const got = try driveUngated.run(a, .text, c.chunks);
+        defer a.free(got.reasoning);
+        defer a.free(got.content);
+        try testing.expectEqualStrings(c.want_r, got.reasoning);
+        try testing.expectEqualStrings(c.want_c, got.content);
+    }
+
+    // Non-.text readings never buffer partial plain-text openers/closers: tags are special tokens with tag_lead.
+    for ([_]Reading{ .token, .call_token, .dsml }) |reading| {
+        var cs = ContentStream{ .reading = reading };
+        defer cs.deinit(a);
+        for ([_][]const u8{ "<t", "<think", "</thi", "<|chan", "<|channel>thou" }) |piece| {
+            try cs.arrive(a, piece);
+            const st = (try cs.ready(a, false, false)).?;
+            try testing.expectEqualStrings(piece, st.step.step.send);
+            try testing.expect(!cs.waiting());
+        }
+    }
+}
+
+const StreamSplit = struct { reasoning: []u8, content: []u8 };
+
+/// Drive a `.text` ReplyStream over `chunks` and the reply's end, collecting what it shows.
+fn driveTextStream(alloc: std.mem.Allocator, chunks: []const []const u8) !StreamSplit {
+    var rs = reply_stream.ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false, .has_tools = false });
+    defer rs.deinit(alloc);
+    var reasoning: std.ArrayList(u8) = .empty;
+    errdefer reasoning.deinit(alloc);
+    var content: std.ArrayList(u8) = .empty;
+    errdefer content.deinit(alloc);
+    for (chunks) |ch| {
+        for (try rs.pushChunk(alloc, null, ch, false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(alloc, d),
+            .content_delta => |d| try content.appendSlice(alloc, d),
+            else => {},
+        };
+    }
+    for (try rs.pushChunk(alloc, null, "", true)) |ev| switch (ev) {
+        .reasoning_delta => |d| try reasoning.appendSlice(alloc, d),
+        .content_delta => |d| try content.appendSlice(alloc, d),
+        else => {},
+    };
+    for (try rs.drainTail(alloc, null)) |ev| switch (ev) {
+        .reasoning_delta => |d| try reasoning.appendSlice(alloc, d),
+        .content_delta => |d| try content.appendSlice(alloc, d),
+        else => {},
+    };
+    return .{ .reasoning = try reasoning.toOwnedSlice(alloc), .content = try content.toOwnedSlice(alloc) };
+}
+
+test "ReplyStream: a chunk ending on the whole <|channel>thought opener keeps a word like thoughts as content" {
+    const a = testing.allocator;
+    // `<|channel>thought` is 17 bytes: a chunk may end on ALL of it, and only the byte after it tells a real opener
+    // from a word that merely starts with `"thought"`. The word stays visible text, however the chunk splits.
+    for ([_]struct { chunks: []const []const u8, want_c: []const u8 }{
+        .{ .chunks = &.{"<|channel>thoughts are here"}, .want_c = "<|channel>thoughts are here" },
+        .{ .chunks = &.{ "<|channel>thought", "s are here" }, .want_c = "<|channel>thoughts are here" },
+        .{ .chunks = &.{ "<|channel>thou", "ght", "s are here" }, .want_c = "<|channel>thoughts are here" },
+        .{ .chunks = &.{ "Pre <|channel>thought", "s are here" }, .want_c = "Pre <|channel>thoughts are here" },
+    }) |c| {
+        const got = try driveTextStream(a, c.chunks);
+        defer a.free(got.reasoning);
+        defer a.free(got.content);
+        try testing.expectEqualStrings("", got.reasoning);
+        try testing.expectEqualStrings(c.want_c, got.content);
+    }
+    // The same text a byte at a time: the opener's 17th byte waits for the byte that decides it.
+    const raw = "<|channel>thoughts are here";
+    const bytes = try a.alloc([]const u8, raw.len);
+    defer a.free(bytes);
+    for (raw, 0..) |_, i| bytes[i] = raw[i .. i + 1];
+    const got = try driveTextStream(a, bytes);
+    defer a.free(got.reasoning);
+    defer a.free(got.content);
+    try testing.expectEqualStrings("", got.reasoning);
+    try testing.expectEqualStrings(raw, got.content);
+}
+
+test "ContentStream: a held 17-byte <|channel>thought opener opens a thought at the reply's end" {
+    const a = testing.allocator;
+    // The reply ends on the whole opener: no byte follows to read, so it is the opener it spells.
+    var cs = ContentStream{ .reading = .text };
+    defer cs.deinit(a);
+    try cs.arrive(a, "<|channel>thought");
+    try testing.expect(try cs.ready(a, false, false) == null);
+    try testing.expect(cs.waiting());
+    try cs.flushPartial(a);
+    try testing.expect((try cs.ready(a, false, false)).?.step.step == .marker);
+    const r = (try cs.ready(a, true, false)).?;
+    try testing.expectEqualStrings("<|channel>thought", r.opens);
+    // Whole arrival and a chunk that ends on the opener read the same at the reply's end.
+    for ([_]struct { chunks: []const []const u8, want_c: []const u8 }{
+        .{ .chunks = &.{"<|channel>thought"}, .want_c = "" },
+        .{ .chunks = &.{ "<|channel>thought", "" }, .want_c = "" },
+        .{ .chunks = &.{ "Pre <|channel>thought", "" }, .want_c = "Pre" },
+        .{ .chunks = &.{"Pre <|channel>thought"}, .want_c = "Pre" },
+    }) |c| {
+        const got = try driveTextStream(a, c.chunks);
+        defer a.free(got.reasoning);
+        defer a.free(got.content);
+        try testing.expectEqualStrings("", got.reasoning);
+        try testing.expectEqualStrings(c.want_c, got.content);
+    }
+}
+
+test "ContentStream: a mid-prose <|channel> before another marker or a held tag tail stays visible text" {
+    const a = testing.allocator;
+    // `nextEmbeddedMarker` already excluded the structural marker from the text before it, so a `<|channel>` there is
+    // prose the reply spells: it must not be stripped as a marker (which armed the channel and hid it).
+    for ([_]struct { chunks: []const []const u8, want_c: []const u8 }{
+        .{ .chunks = &.{"hello <|channel><think>"}, .want_c = "hello <|channel>" },
+        .{ .chunks = &.{ "hello <|channel>", "<think>" }, .want_c = "hello <|channel>" },
+        .{ .chunks = &.{"hello <|channel><channel|>"}, .want_c = "hello <|channel>" },
+        .{ .chunks = &.{ "hello <|channel>", "<channel|>" }, .want_c = "hello <|channel>" },
+        .{ .chunks = &.{"hello <|channel><t"}, .want_c = "hello <|channel><t" },
+        .{ .chunks = &.{ "hello <|channel>", "<t" }, .want_c = "hello <|channel><t" },
+        .{ .chunks = &.{"hello <|channel> world"}, .want_c = "hello <|channel> world" },
+    }) |c| {
+        const got = try driveTextStream(a, c.chunks);
+        defer a.free(got.reasoning);
+        defer a.free(got.content);
+        try testing.expectEqualStrings("", got.reasoning);
+        try testing.expectEqualStrings(c.want_c, got.content);
+    }
+}
+
+test "ReplyStream: a coalesced <|channel> + thought opener still opens the thought" {
+    const a = testing.allocator;
+    // A gate that holds `"\n"` releases it with the marker, and the word arrives in its own chunk: the opener still
+    // opens, and the text after it is reasoning.
+    const got = try driveTextStream(a, &.{ "Part 1.", "\n<|channel>", "thought", "\nplan", "<channel|>", "Part 2." });
+    defer a.free(got.reasoning);
+    defer a.free(got.content);
+    try testing.expectEqualStrings("plan", got.reasoning);
+    try testing.expectEqualStrings("Part 1.\nPart 2.", got.content);
+}
+
+test "ContentStream & ReplyStream: whole vs 1-byte parity for <|channel>thought boundary and mid-prose <|channel>" {
+    const a = testing.allocator;
+    // Any alphanumeric byte after `"<|channel>thought"` keeps it literal prose; any non-alphanumeric byte (or EOF)
+    // opens a thought. Whole arrival and 1-byte-chunked arrival must produce identical reasoning and content.
+    for ([_]struct { raw: []const u8, want_r: []const u8, want_c: []const u8 }{
+        // Alphanumeric continuations stay literal content.
+        .{ .raw = "<|channel>thoughts are here", .want_r = "", .want_c = "<|channel>thoughts are here" },
+        .{ .raw = "<|channel>thoughtx", .want_r = "", .want_c = "<|channel>thoughtx" },
+        .{ .raw = "<|channel>thoughtsx", .want_r = "", .want_c = "<|channel>thoughtsx" },
+        .{ .raw = "<|channel>thought2", .want_r = "", .want_c = "<|channel>thought2" },
+        .{ .raw = "<|channel>thoughtthought", .want_r = "", .want_c = "<|channel>thoughtthought" },
+        .{ .raw = "<|channel>thoughtS", .want_r = "", .want_c = "<|channel>thoughtS" },
+        .{ .raw = "<|channel>thoughtFUL", .want_r = "", .want_c = "<|channel>thoughtFUL" },
+        .{ .raw = "<|channel>thoughting", .want_r = "", .want_c = "<|channel>thoughting" },
+        .{ .raw = "<|channel>thoughted", .want_r = "", .want_c = "<|channel>thoughted" },
+        // Real openers followed by newline (closed and unclosed) open thoughts regardless of first body byte.
+        .{ .raw = "<|channel>thought\nfirst", .want_r = "first", .want_c = "" },
+        .{ .raw = "<|channel>thought\nfirst<channel|>done", .want_r = "first", .want_c = "done" },
+        .{ .raw = "<|channel>thought\nlet me think", .want_r = "let me think", .want_c = "" },
+        .{ .raw = "<|channel>thought\nlet me think<channel|>done", .want_r = "let me think", .want_c = "done" },
+        .{ .raw = "<|channel>thought\nsecret<channel|>answer", .want_r = "secret", .want_c = "answer" },
+        .{ .raw = "<|channel>thought plan<channel|>answer", .want_r = "plan", .want_c = "answer" },
+        // Exact 17-byte opener at EOF opens an empty thought without leaking tag bytes.
+        .{ .raw = "<|channel>thought", .want_r = "", .want_c = "" },
+        .{ .raw = "Pre <|channel>thought", .want_r = "", .want_c = "Pre" },
+        // Mid-prose `<|channel>` stays visible text before another marker, partial tail, or prose.
+        .{ .raw = "hello <|channel><think>", .want_r = "", .want_c = "hello <|channel>" },
+        .{ .raw = "hello <|channel><channel|>", .want_r = "", .want_c = "hello <|channel>" },
+        .{ .raw = "hello <|channel><t", .want_r = "", .want_c = "hello <|channel><t" },
+        .{ .raw = "hello <|channel> world", .want_r = "", .want_c = "hello <|channel> world" },
+        .{ .raw = "A `<|channel>` B", .want_r = "", .want_c = "A `<|channel>` B" },
+    }) |c| {
+        const whole = try driveTextStream(a, &.{c.raw});
+        defer a.free(whole.reasoning);
+        defer a.free(whole.content);
+        try testing.expectEqualStrings(c.want_r, whole.reasoning);
+        try testing.expectEqualStrings(c.want_c, whole.content);
+
+        const bytes = try a.alloc([]const u8, c.raw.len);
+        defer a.free(bytes);
+        for (c.raw, 0..) |_, i| bytes[i] = c.raw[i .. i + 1];
+        const chunked = try driveTextStream(a, bytes);
+        defer a.free(chunked.reasoning);
+        defer a.free(chunked.content);
+        try testing.expectEqualStrings(whole.reasoning, chunked.reasoning);
+        try testing.expectEqualStrings(whole.content, chunked.content);
+    }
+
+    // Direct `ready` check when `channel_armed` is true: `"thought\n"` opens and leaves `"\n"` waiting,
+    // while an alphanumeric continuation (`"thoughtx"`) delivers as literal text.
+    var cs = ContentStream{ .reading = .text };
+    defer cs.deinit(a);
+    try cs.arrive(a, "thought\n");
+    try testing.expectEqualStrings("<|channel>thought", (try cs.ready(a, true, false)).?.opens);
+    try testing.expectEqualStrings("\n", cs.takeWaiting().bytes);
+    try testing.expect(!cs.waiting());
+    cs.endPart();
+    try cs.arrive(a, "thoughtx");
+    try testing.expectEqualStrings("thoughtx", (try cs.ready(a, true, false)).?.step.step.send);
+    try testing.expect(!cs.waiting());
+}
+
+test "reasoningTokenCount: carried lead bytes track exact token spans across consecutive 0xEF and multi-byte completions" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try testing.expectEqual(Reading.token, readingOf(&tok));
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+
+    const addPlainToken = struct {
+        fn run(t: *Tokenizer, arena: std.mem.Allocator, id: u32, raw_bytes: []const u8) !void {
+            var enc = std.ArrayList(u8).empty;
+            defer enc.deinit(arena);
+            for (raw_bytes) |b| {
+                var buf: [4]u8 = undefined;
+                const n = try std.unicode.utf8Encode(t.byte_to_unicode[b], &buf);
+                try enc.appendSlice(arena, buf[0..n]);
+            }
+            try t.id_to_token.put(id, try arena.dupe(u8, enc.items));
+        }
+    }.run;
+    const comp_x_id: u32 = 300;
+    const comp_ef_id: u32 = 301;
+    try addPlainToken(&tok, arena_state.allocator(), comp_x_id, "\x91x");
+    try addPlainToken(&tok, arena_state.allocator(), comp_ef_id, "\x91\xef");
+
+    // [0xEF, 'b']: diverged carry flushes raw 0xEF for token 1 and 'b' for token 2.
+    try testing.expectEqual(@as(usize, 1), try reasoningTokenCount(a, &tok, .token, false, &.{ open_id, 0xEF, 'b', close_id }, "\xef"));
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, .token, false, &.{ open_id, 0xEF, 'b', close_id }, "\xefb"));
+
+    // ['a', 0xEF, 0xEF, 'b']: second 0xEF starts a fresh carry instead of reaching backward into 'a' / first 0xEF.
+    const dup_ef = [_]u32{ open_id, 'a', 0xEF, 0xEF, 'b', close_id };
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, .token, false, &dup_ef, "a\xef"));
+    try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, .token, false, &dup_ef, "a\xef\xef"));
+    try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, .token, false, &dup_ef, "a\xef\xefb"));
+
+    // [0xEF, 0xEF, 0xEF, 0xEF]: each 0xEF owns only its own 1-byte span, including the tail flushed at EOF.
+    const quad_ef = [_]u32{ open_id, 0xEF, 0xEF, 0xEF, 0xEF, close_id };
+    try testing.expectEqual(@as(usize, 1), try reasoningTokenCount(a, &tok, .token, false, &quad_ef, "\xef"));
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, .token, false, &quad_ef, "\xef\xef"));
+    try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, .token, false, &quad_ef, "\xef\xef\xef\xef"));
+
+    // [0xEF, 0xEF, 0xB7, 0x91]: first 0xEF stays independent of the `\u{fffd}` completed by the next 3 tokens.
+    const ef_then_lead = [_]u32{ open_id, 0xEF, 0xEF, 0xB7, 0x91, close_id };
+    try testing.expectEqual(@as(usize, 1), try reasoningTokenCount(a, &tok, .token, false, &ef_then_lead, "\xef"));
+    try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, .token, false, &ef_then_lead, "\xef\u{fffd}"));
+
+    // [0xEF, 0xB7, "\x91x"]: multi-byte completing token is counted when delivered_text is capped at "\u{fffd}".
+    const multi_complete = [_]u32{ open_id, 0xEF, 0xB7, comp_x_id, close_id };
+    try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, .token, false, &multi_complete, "\u{fffd}"));
+    try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, .token, false, &multi_complete, "\u{fffd}x"));
+
+    // [0xEF, 0xB7, "\x91\xef", 'b']: token completing `\u{fffd}` AND starting a new carry tracks both spans cleanly.
+    const complete_and_carry = [_]u32{ open_id, 0xEF, 0xB7, comp_ef_id, 'b', close_id };
+    try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, .token, false, &complete_and_carry, "\u{fffd}"));
+    try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, .token, false, &complete_and_carry, "\u{fffd}\xef"));
+    try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, .token, false, &complete_and_carry, "\u{fffd}\xefb"));
 }

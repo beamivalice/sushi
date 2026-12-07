@@ -1708,36 +1708,48 @@ test "qk norm rope fused hd-256 serves prefill widths: the composed chain's byte
     const gpu = mlx.gpuStream();
     var made: ?u64 = null;
     for ([_]c_int{ 33, 512, 4097 }) |seq| {
-        for ([_]mlx.mlx_stream{ gpu, mlx.engine.stream() }, 0..) |s, arm| {
-            const eps_arr = mlx.mlx_array_new_float(eps);
-            defer _ = mlx.mlx_array_free(eps_arr);
-            const qg_shape = [_]c_int{ 1, seq, hq, 512 };
-            const q_gate = try attn256RandBf16(rnd, &qg_shape, s);
-            defer _ = mlx.mlx_array_free(q_gate);
-            var split_vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(split_vec);
-            try mlx.check(mlx.mlx_split(&split_vec, q_gate, 2, -1, s));
-            var q_view = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_view);
-            try mlx.check(mlx.mlx_vector_array_get(&q_view, split_vec, 0));
-            const k_shape = [_]c_int{ 1, seq, hk, 256 };
-            const k = try attn256RandBf16(rnd, &k_shape, s);
-            defer _ = mlx.mlx_array_free(k);
-            const w_shape = [_]c_int{256};
-            const qw = try attn256RandBf16(rnd, &w_shape, s);
-            defer _ = mlx.mlx_array_free(qw);
-            const kw = try attn256RandBf16(rnd, &w_shape, s);
-            defer _ = mlx.mlx_array_free(kw);
-            const offset: c_int = 8191;
-            const angles = try ropeAngleRows(s, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
-            defer _ = mlx.mlx_array_free(angles);
-            // Materialize a contiguous [1, S, HQ, 256] slice up front so the pipeline-count check below
-            // isolates `sushi_qk_norm_rope_256` (not `ensure_row_contiguous`'s copy kernel for strided `q_view`).
-            var q_contig = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(q_contig);
-            try mlx.check(mlx.mlx_contiguous(&q_contig, q_view, false, s));
-            try mlx.check(mlx.mlx_array_eval(q_contig));
+        // Generate & evaluate the read-only inputs ONCE per width on the gpu stream, then reuse them
+        // on both streams (they are immutable after eval; the fused kernel only reads them).
+        const eps_arr = mlx.mlx_array_new_float(eps);
+        defer _ = mlx.mlx_array_free(eps_arr);
+        const qg_shape = [_]c_int{ 1, seq, hq, 512 };
+        const q_gate = try attn256RandBf16(rnd, &qg_shape, gpu);
+        defer _ = mlx.mlx_array_free(q_gate);
+        var split_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(split_vec);
+        try mlx.check(mlx.mlx_split(&split_vec, q_gate, 2, -1, gpu));
+        var q_view = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_view);
+        try mlx.check(mlx.mlx_vector_array_get(&q_view, split_vec, 0));
+        const k_shape = [_]c_int{ 1, seq, hk, 256 };
+        const k = try attn256RandBf16(rnd, &k_shape, gpu);
+        defer _ = mlx.mlx_array_free(k);
+        const w_shape = [_]c_int{256};
+        const qw = try attn256RandBf16(rnd, &w_shape, gpu);
+        defer _ = mlx.mlx_array_free(qw);
+        const kw = try attn256RandBf16(rnd, &w_shape, gpu);
+        defer _ = mlx.mlx_array_free(kw);
+        const offset: c_int = 8191;
+        const angles = try ropeAngleRows(gpu, rd, base, no_freqs, offset, seq, std.testing.allocator, 1.0);
+        defer _ = mlx.mlx_array_free(angles);
+        // Materialize a contiguous [1, S, HQ, 256] slice up front so the pipeline-count check below
+        // isolates `sushi_qk_norm_rope_256` (not `ensure_row_contiguous`'s copy kernel for strided `q_view`).
+        var q_contig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q_contig);
+        try mlx.check(mlx.mlx_contiguous(&q_contig, q_view, false, gpu));
+        try mlx.check(mlx.mlx_array_eval(q_contig));
+        // Force the shared inputs to materialize once so both arms just read them.
+        const inputs_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(inputs_vec);
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, q_gate));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, k));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, qw));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, kw));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, angles));
+        try mlx.check(mlx.mlx_vector_array_append_value(inputs_vec, q_contig));
+        try mlx.check(mlx.mlx_eval(inputs_vec));
 
+        for ([_]mlx.mlx_stream{ gpu, mlx.engine.stream() }, 0..) |s, arm| {
             const before = mlx.engine.pipelinesMade().count;
             const pair = (try fusedQkNormRope256(s, q_gate, k, qw, kw, angles, eps_arr, hq, hk, seq, rd)) orelse return error.FusedDeclined;
             defer _ = mlx.mlx_array_free(pair[0]);
@@ -3654,5 +3666,114 @@ test "qwen4 prefill producer -> int8 fusion: end-to-end parity across affine, fp
                 }
             }
         }
+    }
+}
+
+test "splitMaskedSdpa256: enforces sdpa_split envelope guards (gqa > 32, gqa=3 qL=11 row cap, Hkv<=0, non-divisible heads)" {
+    const t = testing;
+    const sdpa_split = @import("../sdpa_split.zig");
+    const maskedSplitGroup = qwen4_attn_kernels.maskedSplitGroup;
+
+    // Pure planner guards mirror sdpa_split.causalSplitGroup:
+    try t.expectEqual(@as(?c_int, null), sdpa_split.causalSplitGroup(1, 64, 1, 2, 4, 256));
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(1, 64, 1, 2, 256)); // gqa=64 > 32
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(1, 16, 0, 5, 256)); // Hkv = 0
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(1, 0, 2, 5, 256)); // Hq = 0
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(1, 15, 2, 5, 256)); // Hq % Hkv != 0
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(2, 24, 2, 4, 256)); // batch != 1
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(1, 24, 2, 4, 128)); // head_dim != 256
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(1, 24, 2, 16, 256)); // qL >= FUSED256_MIN_Q_LEN
+
+    // gqa=3 (6/2): vector kernel serves qL <= 8, while qL=9..15 must clamp group=8 (VECTOR_MAX_ROWS), NOT 10.
+    try t.expectEqual(@as(?c_int, null), maskedSplitGroup(1, 6, 2, 8, 256));
+    try t.expectEqual(@as(?c_int, sdpa_split.VECTOR_MAX_ROWS), maskedSplitGroup(1, 6, 2, 9, 256));
+    try t.expectEqual(@as(?c_int, sdpa_split.VECTOR_MAX_ROWS), maskedSplitGroup(1, 6, 2, 11, 256));
+    try t.expect(maskedSplitGroup(1, 6, 2, 11, 256).? <= sdpa_split.VECTOR_MAX_ROWS);
+
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    // 1) gqa > 32 (Hq=64, Hkv=1): splitMaskedSdpa256 declines instead of splitting into 1-row dispatches.
+    {
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        var mask = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mask);
+
+        try mlx.check(mlx.mlx_zeros(&q, &[_]c_int{ 1, 64, 2, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 1, 4, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&v, &[_]c_int{ 1, 1, 4, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&mask, &[_]c_int{ 1, 1, 2, 4 }, 4, .bool_, cpu));
+
+        const got = try splitMaskedSdpa256(cpu, q, k, v, 0.0625, mask);
+        if (got) |a| _ = mlx.mlx_array_free(a);
+        try t.expect(got == null);
+    }
+
+    // 2) Hkv = 0: splitMaskedSdpa256 declines cleanly without dividing by zero.
+    {
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        var mask = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mask);
+
+        try mlx.check(mlx.mlx_zeros(&q, &[_]c_int{ 1, 16, 4, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 0, 4, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&v, &[_]c_int{ 1, 0, 4, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&mask, &[_]c_int{ 1, 1, 4, 4 }, 4, .bool_, cpu));
+
+        const got = try splitMaskedSdpa256(cpu, q, k, v, 0.0625, mask);
+        if (got) |a| _ = mlx.mlx_array_free(a);
+        try t.expect(got == null);
+    }
+
+    // 3) Non-divisible Hq % Hkv != 0 (Hq=15, Hkv=2): declines cleanly without truncating gqa.
+    {
+        var q = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(q);
+        var k = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k);
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        var mask = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mask);
+
+        try mlx.check(mlx.mlx_zeros(&q, &[_]c_int{ 1, 15, 5, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 2, 8, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&v, &[_]c_int{ 1, 2, 8, 256 }, 4, .float32, cpu));
+        try mlx.check(mlx.mlx_zeros(&mask, &[_]c_int{ 1, 1, 5, 8 }, 4, .bool_, cpu));
+
+        const got = try splitMaskedSdpa256(cpu, q, k, v, 0.0625, mask);
+        if (got) |a| _ = mlx.mlx_array_free(a);
+        try t.expect(got == null);
+    }
+
+    // 4) gqa=3, qL=11 end-to-end parity on GPU: splits with group=8 (8 + 3) and matches reference.
+    {
+        const s = mlx.gpuStream();
+        var prng = std.Random.DefaultPrng.init(0x3b11);
+        const rnd = prng.random();
+        const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 6, 11, 256 }, s);
+        defer _ = mlx.mlx_array_free(q);
+        const k = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, 64, 256 }, s);
+        defer _ = mlx.mlx_array_free(k);
+        const v = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, 64, 256 }, s);
+        defer _ = mlx.mlx_array_free(v);
+        const mask = try attn256QsaMask(rnd, 11, 64);
+        defer _ = mlx.mlx_array_free(mask);
+        const scale: f32 = 1.0 / 16.0;
+        const split = (try splitMaskedSdpa256(s, q, k, v, scale, mask)) orelse return error.SplitDeclined;
+        defer _ = mlx.mlx_array_free(split);
+        const ref = try attn256Reference(q, k, v, scale, "array", mask, s);
+        defer _ = mlx.mlx_array_free(ref);
+        try t.expect(try attn256MaxDiff(split, ref, s) < 0.005);
     }
 }

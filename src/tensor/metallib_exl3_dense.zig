@@ -28,7 +28,6 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
                 tr = try common.replaceOnceAlloc(a, tr, "const uint col0 = sg & 3u;", "const uint col0 = sg % COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "const uint kslice = sg >> 2u;", "const uint kslice = sg / COL_GROUPS;");
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup float tgm[PREP_F > PART_F ? PREP_F : PART_F];", std.fmt.comptimePrint("threadgroup float tgm[ROW_CAP == 1 ? {d}u : (PREP_F > PART_F ? PREP_F : PART_F)];", .{@divExact(project_rows.NAX_WIDE_CHUNK, 2)}));
-                tr = try common.replaceOnceAlloc(a, tr, "const uint nb = (c1 - c0) / 8u;\n  threadgroup_barrier(mem_flags::mem_threadgroup);", "const uint nb = (c1 - c0) / 8u;\n  if (ROW_CAP != 1 || c0 != tk0) threadgroup_barrier(mem_flags::mem_threadgroup);");
                 tr = try common.replaceOnceAlloc(a, tr, "threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h", "if constexpr (ROW_CAP != 1) threadgroup_barrier(mem_flags::mem_threadgroup);\nfor (uint h");
             }
             return common.fcSingleRateNhw(a, tr);
@@ -142,7 +141,8 @@ pub const rows_finish_specs = [_]KernelSpec{
 };
 
 /// Filter for SIMD `project_rows`: only the 5 served `(ROW_CAP, TGRP, KPH)` geometries
-/// `{(1,1,4), (4,2,4), (8,2,4), (4,4,2), (8,4,2)}` and valid `(OutT, Y)` pairs (`Y=f32` when `TGRP<4`, `Y=OutT` when `TGRP==4`).
+/// `{(1,1,4), (4,2,4), (8,2,4), (4,4,2), (8,4,2)}` and valid `(OutT, Y)` pairs (`Y=f32` when `TGRP<4`,
+/// `Y=OutT` or `Y=f32` when `TGRP==4` to serve both folded `nsplit==1` and split-K `nsplit>1` launches).
 fn rowsSimdFilter(vals: []const CtVal) bool {
     // Variant order: [OutT, Y, ROW_CAP, TGRP, KPH]
     const out_t = vals[0].dtype;
@@ -155,7 +155,7 @@ fn rowsSimdFilter(vals: []const CtVal) bool {
         ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);
     if (!geom_ok) return false;
     if (tgrp < 4) return y_t == .float32;
-    return y_t == out_t;
+    return y_t == out_t or y_t == .float32;
 }
 
 fn rowsSimdPendFilter(vals: []const CtVal) bool {
@@ -173,7 +173,7 @@ fn rowsSimdPendFilter(vals: []const CtVal) bool {
         ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);
     if (!geom_ok) return false;
     if (tgrp < 4) return y_t == .float32;
-    return y_t == out_t;
+    return y_t == out_t or y_t == .float32;
 }
 
 fn rowsSimdThruFilter(vals: []const CtVal) bool {
@@ -193,7 +193,8 @@ fn rowsSimdCountedFilter(vals: []const CtVal) bool {
     const cap = vals[n - 3].int;
     const tgrp = vals[n - 2].int;
     const kph = vals[n - 1].int;
-    return ((cap == 1 and tgrp == 1) or ((cap == 4 or cap == 8) and tgrp == 2)) and kph == 4;
+    return (((cap == 1 and tgrp == 1) or ((cap == 4 or cap == 8) and tgrp == 2)) and kph == 4) or
+        ((cap == 4 or cap == 8) and tgrp == 4 and kph == 2);
 }
 
 fn rowsSimdCountedXFilter(vals: []const CtVal) bool {
@@ -427,8 +428,8 @@ const rows_simd_base = [_]KernelSpec{
             .{ .name = "X", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "FIN", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
-            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2 } },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
             common.fcInt("IDIM"),
             common.fcInt("ODIM"),
@@ -454,8 +455,8 @@ const rows_simd_base = [_]KernelSpec{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
             .{ .name = "W", .kind = .io_dtype, .dtypes = &common.bf_f32 },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
-            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2 } },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
             common.fcInt("IDIM"),
             common.fcInt("ODIM"),
@@ -480,8 +481,8 @@ const rows_simd_base = [_]KernelSpec{
         .params = &.{
             .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
             .{ .name = "ROW_CAP", .kind = .ct_int, .ints = &.{ 1, 4, 8 } },
-            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2 } },
-            .{ .name = "KPH", .kind = .ct_int, .ints = &.{4} },
+            .{ .name = "TGRP", .kind = .ct_int, .ints = &.{ 1, 2, 4 } },
+            .{ .name = "KPH", .kind = .ct_int, .ints = &.{ 2, 4 } },
             common.fcInt("NHW"),
             common.fcInt("IDIM"),
             common.fcInt("ODIM"),

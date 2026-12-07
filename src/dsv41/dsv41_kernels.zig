@@ -1812,7 +1812,7 @@ const ATTN_NAX_HEAD =
 
 /// Direct-to-register key fragment load for NAX attention (unpacked `keys` + `comp`): each simdgroup loads only its
 /// own `DS`-channel slice directly into `kf`, avoiding threadgroup staging (`kt`) and 2 threadgroup barriers per tile.
-const ATTN_NAX_LOAD_ROWS =
+pub const ATTN_NAX_LOAD_ROWS =
     \\  auto kv_row = [&](int src) {
     \\    return src >= 0 ? keys + size_t(src) * D : (src < -1 ? comp + size_t(-2 - src) * D : nullptr);
     \\  };
@@ -1853,7 +1853,7 @@ const ATTN_NAX_FP4_HELPER =
 ;
 
 /// Direct-to-register key fragment load for NAX attention with FP4-packed compressed rows (`keys` + `ccodes`/`cscales`).
-const ATTN_NAX_LOAD_FP4 =
+pub const ATTN_NAX_LOAD_FP4 =
     \\  const int src0 = source_row(int(nr0)), src1 = source_row(int(nr0) + 8);
     \\  T kf[QS_CAP][16];
     \\  #pragma clang loop unroll(full)

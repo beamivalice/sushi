@@ -104,7 +104,8 @@ fn createStaticLedgerFixture(allocator: std.mem.Allocator, io: std.Io, dir: std.
         \\    "num_heads": 2,
         \\    "patch_size": 16,
         \\    "spatial_merge_size": 2,
-        \\    "temporal_patch_size": 2
+        \\    "temporal_patch_size": 2,
+        \\    "num_position_embeddings": 2304
         \\  }
         \\}
     ;
@@ -412,7 +413,8 @@ test "memory-bill: resident BF16 MoE loads resident by default, excludes SSD tab
         \\    "num_heads": 2,
         \\    "patch_size": 16,
         \\    "spatial_merge_size": 2,
-        \\    "temporal_patch_size": 2
+        \\    "temporal_patch_size": 2,
+        \\    "num_position_embeddings": 2304
         \\  }
         \\}
     ;

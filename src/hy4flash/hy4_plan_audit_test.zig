@@ -199,7 +199,11 @@ fn idsFrom(buf: []u32, from: u64, vocab: u32) []const u32 {
 
 test "hy4 plan audit: a dry model of the release plans decode, verify at every block width, draft and the prefill chunk at 4k to the full context, each from a dry state and recorded on its own" {
     try mlx.requireGpu();
-    const a = testing.allocator;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+    var deinited = false;
+    defer if (!deinited) {
+        _ = fast_gpa.deinit();
+    };
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
@@ -217,69 +221,78 @@ test "hy4 plan audit: a dry model of the release plans decode, verify at every b
     }
 
     var table: Table = .{ .start = time(null) };
-    defer table.rows.deinit(a);
+    defer table.rows.deinit(testing.allocator);
     if (std.c.getenv("SUSHI_PLAN_AUDIT")) |path| table.file = std.c.fopen(path, "w") orelse return error.TestAuditFile;
     defer if (table.file) |f| {
         _ = std.c.fclose(f);
     };
-    const chunk: usize = 4096;
-    const contexts = [_]u64{ 4096, 32768, 131072, 1048576 - 64 };
-    const ids = try a.alloc(u32, chunk);
-    defer a.free(ids);
-    const widths = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 16 };
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    var at: u64 = 0;
-    for (contexts) |ctx| {
-        // The chunk that reaches `ctx`, the widest key set, planned from a dry state of the rows before it, reserved
-        // for what this context's probes reach (`Model.dryState`: no forward runs to reach it).
-        const last: usize = @intCast(@min(chunk, ctx));
-        {
-            _ = scratch.reset(.retain_capacity);
-            var d: Dry = undefined;
-            try d.begin(scratch.allocator());
-            m.dryState(@intCast(ctx - last), @intCast(ctx + 64)) catch |e| return d.failed(e);
-            d.abort();
+    {
+        const a = fast_gpa.allocator();
+        const chunk: usize = 4096;
+        const contexts = [_]u64{ 4096, 32768, 131072, 1048576 - 64 };
+        const ids = try a.alloc(u32, chunk);
+        defer a.free(ids);
+        const widths = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 16 };
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var at: u64 = 0;
+        for (contexts) |ctx| {
+            // The chunk that reaches `ctx`, the widest key set, planned from a dry state of the rows before it, reserved
+            // for what this context's probes reach (`Model.dryState`: no forward runs to reach it).
+            const last: usize = @intCast(@min(chunk, ctx));
+            {
+                _ = scratch.reset(.retain_capacity);
+                var d: Dry = undefined;
+                try d.begin(scratch.allocator());
+                m.dryState(@intCast(ctx - last), @intCast(ctx + 64)) catch |e| return d.failed(e);
+                d.abort();
+            }
+            at = ctx - last;
+            {
+                _ = scratch.reset(.retain_capacity);
+                var d: Dry = undefined;
+                try d.begin(scratch.allocator());
+                const lg = m.forwardReadout(idsFrom(ids[0..last], at, c.vocab), .none) catch |e| return d.failed(e);
+                _ = mlx.mlx_array_free(lg);
+                at += last;
+                const p = try d.planned();
+                try table.add(.{ .phase = "prefill", .rows = last, .seq = at, .packed_g = p.g, .lifetimes = p.lifetimes, .host = p.h });
+            }
+            // A decode, a verify block of every width (and 16 rows, past them), and a draft, each from where the last left.
+            for (widths) |t| {
+                _ = scratch.reset(.retain_capacity);
+                var d: Dry = undefined;
+                try d.begin(scratch.allocator());
+                const lg = m.forwardReadout(idsFrom(ids[0..t], at, c.vocab), if (t == 1) .last else .all) catch |e| return d.failed(e);
+                _ = mlx.mlx_array_free(lg);
+                const p = try d.planned();
+                at += t;
+                try table.add(.{ .phase = if (t == 1) "decode" else if (t <= 8) "verify" else "rows", .rows = t, .seq = at, .packed_g = p.g, .lifetimes = p.lifetimes, .host = p.h });
+            }
+            {
+                _ = scratch.reset(.retain_capacity);
+                var d: Dry = undefined;
+                try d.begin(scratch.allocator());
+                var dr = drafter.draft(m, ids[0]) catch |e| return d.failed(e);
+                dr.deinit();
+                const p = try d.planned();
+                try table.add(.{ .phase = "draft", .rows = c.dfly.draft + 1, .seq = at, .packed_g = p.g, .lifetimes = p.lifetimes, .host = p.h });
+            }
         }
-        at = ctx - last;
-        {
-            _ = scratch.reset(.retain_capacity);
-            var d: Dry = undefined;
-            try d.begin(scratch.allocator());
-            const lg = m.forwardReadout(idsFrom(ids[0..last], at, c.vocab), .none) catch |e| return d.failed(e);
-            _ = mlx.mlx_array_free(lg);
-            at += last;
-            const p = try d.planned();
-            try table.add(.{ .phase = "prefill", .rows = last, .seq = at, .packed_g = p.g, .lifetimes = p.lifetimes, .host = p.h });
-        }
-        // A decode, a verify block of every width (and 16 rows, past them), and a draft, each from where the last left.
-        for (widths) |t| {
-            _ = scratch.reset(.retain_capacity);
-            var d: Dry = undefined;
-            try d.begin(scratch.allocator());
-            const lg = m.forwardReadout(idsFrom(ids[0..t], at, c.vocab), if (t == 1) .last else .all) catch |e| return d.failed(e);
-            _ = mlx.mlx_array_free(lg);
-            const p = try d.planned();
-            at += t;
-            try table.add(.{ .phase = if (t == 1) "decode" else if (t <= 8) "verify" else "rows", .rows = t, .seq = at, .packed_g = p.g, .lifetimes = p.lifetimes, .host = p.h });
-        }
-        {
-            _ = scratch.reset(.retain_capacity);
-            var d: Dry = undefined;
-            try d.begin(scratch.allocator());
-            var dr = drafter.draft(m, ids[0]) catch |e| return d.failed(e);
-            dr.deinit();
-            const p = try d.planned();
-            try table.add(.{ .phase = "draft", .rows = c.dfly.draft + 1, .seq = at, .packed_g = p.g, .lifetimes = p.lifetimes, .host = p.h });
-        }
+        try testing.expectEqual(contexts.len * (widths.len + 2), table.rows.items.len);
+        for (table.rows.items) |r| try testing.expect(r.packed_g > 0);
     }
-    try testing.expectEqual(contexts.len * (widths.len + 2), table.rows.items.len);
-    for (table.rows.items) |r| try testing.expect(r.packed_g > 0);
+    deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 test "hy4 plan audit: a dry model of the release builds the plans of its one-row forwards to the full context, of its image encode to the most patches it accepts, and of every draw its requests take, every structure its probes take merged with no ambiguity" {
     try mlx.requireGpu();
-    const a = testing.allocator;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+    var deinited = false;
+    defer if (!deinited) {
+        _ = fast_gpa.deinit();
+    };
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
@@ -289,24 +302,29 @@ test "hy4 plan audit: a dry model of the release builds the plans of its one-row
     defer scope.end();
     const c = sh.c;
     const m = sh.m;
-    var tower = try @import("hy4_vision.zig").Tower.init(a, c.vision.?, &sh.w);
-    defer tower.deinit();
-    var mc: model_mod.ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true };
-    mc.hy4flash = c;
-    const media = @import("hy4_media.zig");
-    const hy4_plan = @import("hy4_plan.zig");
-    const p = try hy4_plan.record(m, a, 1 << 20, &sh.drafter, .engine_default, .{ .tower = &tower, .max_patches = media.maxImagePatches(media.preproc(&mc)) }, 0);
-    m.recorded = p;
-    defer {
-        p.deinit(a);
-        m.recorded = null;
-        m.keep_hidden = false;
-        m.reset();
+    {
+        const a = fast_gpa.allocator();
+        var tower = try @import("hy4_vision.zig").Tower.init(a, c.vision.?, &sh.w);
+        defer tower.deinit();
+        var mc: model_mod.ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true };
+        mc.hy4flash = c;
+        const media = @import("hy4_media.zig");
+        const hy4_plan = @import("hy4_plan.zig");
+        const p = try hy4_plan.record(m, a, 1 << 20, &sh.drafter, .engine_default, .{ .tower = &tower, .max_patches = media.maxImagePatches(media.preproc(&mc)) }, 0);
+        m.recorded = p;
+        defer {
+            p.deinit(a);
+            m.recorded = null;
+            m.keep_hidden = false;
+            m.reset();
+        }
+        // A served load's draws read a reserved-token mask.
+        const suppress = try @import("../sampler.zig").buildSuppressMask(&.{ 5, 9 }, 0, c.vocab, s);
+        defer _ = mlx.mlx_array_free(suppress);
+        try @import("hy4_sample_plan.zig").record(m, p, .{ .suppress = suppress });
     }
-    // A served load's draws read a reserved-token mask.
-    const suppress = try @import("../sampler.zig").buildSuppressMask(&.{ 5, 9 }, 0, c.vocab, s);
-    defer _ = mlx.mlx_array_free(suppress);
-    try @import("hy4_sample_plan.zig").record(m, p, .{ .suppress = suppress });
+    deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 /// Every `[rows, depth]` of `shapes` asks no more than the region a load of `chunk`-row chunks measures
@@ -314,32 +332,40 @@ test "hy4 plan audit: a dry model of the release builds the plans of its one-row
 /// readout-independent); `.none` is additionally audited on the first, straddle, and selected shapes alongside
 /// `regionAt`'s `.none` probes at depth 0 across all chunk widths.
 fn expectRegionHolds(a: std.mem.Allocator, m: *Model, chunk: usize, reach: usize, shapes: []const [2]usize) !void {
+    _ = a;
     const hy4_plan = @import("hy4_plan.zig");
-    var plan_arena = std.heap.ArenaAllocator.init(a);
-    defer plan_arena.deinit();
-    var scratch = std.heap.ArenaAllocator.init(a);
-    defer scratch.deinit();
-    const pa = plan_arena.allocator();
-    const p = try pa.create(hy4_plan.Plans);
-    p.* = .{ .gpa = pa, .reach = reach, .kv = .engine_default, .guard = 0 };
-    defer p.deinit(pa);
-    const region = try hy4_plan.regionAt(m, p, chunk);
-    const thr: usize = @as(usize, m.config.indexer.group_topk) * m.config.indexer.group;
-    for (shapes, 0..) |sh, idx| {
-        const check_none = idx == 0 or sh[1] == thr -| 8 or sh[1] == thr;
-        const readouts: []const Model.Readout = if (check_none) &.{ .none, .last } else &.{.last};
-        for (readouts) |readout| {
-            _ = scratch.reset(.retain_capacity);
-            const sa = scratch.allocator();
-            var passes = try hy4_plan.recordChecked(m, sa, .{ .rows = sh[0], .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = sh[1], .phase = .wide }, reach);
-            defer passes.deinit();
-            for (passes.traces) |*tr| {
-                const need = try plan.region.need(sa, tr, p.alignment);
-                errdefer std.debug.print("a forward of {d} rows at {d} ({t}) asks scratch {d} B, host {d} B; the region of {d}-row chunks holds {d} B, host {d} B\n", .{ sh[0], sh[1], readout, need.scratch, need.host, chunk, region.scratch, region.host });
-                try testing.expect(need.scratch <= region.scratch and need.host <= region.host);
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+    var deinited = false;
+    defer if (!deinited) {
+        _ = fast_gpa.deinit();
+    };
+    {
+        const fa = fast_gpa.allocator();
+        var scratch = std.heap.ArenaAllocator.init(fa);
+        defer scratch.deinit();
+        const p = try fa.create(hy4_plan.Plans);
+        p.* = .{ .gpa = fa, .reach = reach, .kv = .engine_default, .guard = 0 };
+        defer p.deinit(fa);
+        const region = try hy4_plan.regionAt(m, p, chunk);
+        const thr: usize = @as(usize, m.config.indexer.group_topk) * m.config.indexer.group;
+        for (shapes, 0..) |sh, idx| {
+            const check_none = idx == 0 or sh[1] == thr -| 8 or sh[1] == thr;
+            const readouts: []const Model.Readout = if (check_none) &.{ .none, .last } else &.{.last};
+            for (readouts) |readout| {
+                _ = scratch.reset(.retain_capacity);
+                const sa = scratch.allocator();
+                var passes = try hy4_plan.recordChecked(m, sa, .{ .rows = sh[0], .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = sh[1], .phase = .wide }, reach);
+                defer passes.deinit();
+                for (passes.traces) |*tr| {
+                    const need = try plan.region.need(sa, tr, p.alignment);
+                    errdefer std.debug.print("a forward of {d} rows at {d} ({t}) asks scratch {d} B, host {d} B; the region of {d}-row chunks holds {d} B, host {d} B\n", .{ sh[0], sh[1], readout, need.scratch, need.host, chunk, region.scratch, region.host });
+                    try testing.expect(need.scratch <= region.scratch and need.host <= region.host);
+                }
             }
         }
     }
+    deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 test "hy4 plan audit: the release's prefill chunks, at every depth their selection span straddles the threshold at and past it, ask no more than the region their load measured (dry release)" {

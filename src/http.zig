@@ -359,6 +359,13 @@ pub const ErrorEnvelope = struct {
     }
 };
 
+/// JSON-RPC 2.0 error response line for `sushi mcp` stdio transport (single place for error envelopes).
+pub fn formatJsonRpcError(allocator: std.mem.Allocator, id_json: []const u8, code: i32, message: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":{d},\"message\":{f}}}}}", .{
+        id_json, code, json_text.Str{ .s = message },
+    });
+}
+
 /// A code as written in a body: its number, or `null`.
 fn codeText(buf: *[16]u8, code: ?u32) []const u8 {
     const c = code orelse return "null";
@@ -392,7 +399,7 @@ pub fn geminiErrorStatus(status: u32) []const u8 {
 
 /// `NNN Reason` for a status number, in `buf`.
 pub fn statusLine(buf: []u8, status: u32) []const u8 {
-    const reason = if (status <= std.math.maxInt(u10)) (@as(std.http.Status, @enumFromInt(status)).phrase() orelse "Error") else "Error";
+    const reason = if (status <= std.math.maxInt(u10)) (@as(std.http.Status, @fromBackingInt(@intCast(status))).phrase() orelse "Error") else "Error";
     return std.fmt.bufPrint(buf, "{d} {s}", .{ status, reason }) catch "500 Internal Server Error";
 }
 

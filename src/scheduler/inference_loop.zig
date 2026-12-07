@@ -434,30 +434,25 @@ pub fn InferenceLoopFor(comptime Deps: type) type {
         }
 
         /// The request whose prefill runs the next unit. One its client left runs first, so its connection is not kept
-        /// waiting; then one whose restore from SSD is pending, so no other request's lookup runs inside it; then one not
-        /// started yet, the earliest arrival (admission waits until every admitted request has taken
-        /// its ledger lines and its rows); then `sched_policy.pickPrefill`, every other one waiting passed over once. With
+        /// waiting; then one whose restore from SSD is pending, so no other request's lookup runs inside it; then one
+        /// already at `.prefix_done` (all prefix chunks complete, waiting only for `finish()` to join decode); then one
+        /// not started yet, the earliest arrival (admission waits until every admitted request has taken its ledger
+        /// lines and its rows); then `sched_policy.pickPrefill`, every other one waiting passed over once. With
         /// the interleave off a prefill that started runs to its end before another starts.
         pub fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
             const all = sch.prefilling.items;
             if (all.len == 0) return null;
-            var cancelled: ?usize = null;
-            var restoring: ?usize = null;
-            var unstarted: ?usize = null;
-            var started: ?usize = null;
+            var scan: prefill_driver.PrefillPriorityScan = .{};
             for (all, 0..) |slot, i| {
-                if (cancelled == null and slot.cancelled.load(.acquire)) cancelled = i;
-                if (slot.prefillDriver()) |sp| if (sp.lookup != null) {
-                    restoring = i;
-                };
-                if (slot.prefillDriver() == null) {
-                    if (unstarted == null or slot.request_id < all[unstarted.?].request_id) unstarted = i;
-                } else if (started == null) started = i;
+                const sp = slot.prefillDriver();
+                const is_restoring = if (sp) |d| d.lookup != null else false;
+                const is_prefix_done = if (sp) |d| (if (d.job) |*j| j.phase == .prefix_done else false) else false;
+                scan.observe(i, slot.request_id, slot.cancelled.load(.acquire), sp != null, is_restoring, is_prefix_done);
             }
             const whole = !prefillInterleaveEnabled();
-            const at = cancelled orelse restoring orelse (if (whole) started else null) orelse unstarted orelse blk: {
+            const at = scan.pick(whole) orelse blk: {
                 const waiting = all[0..@min(all.len, sched_policy.MAX_BATCH_GROUP * 2)];
                 var cands: [sched_policy.MAX_BATCH_GROUP * 2]sched_policy.PrefillCand = undefined;
                 for (waiting, 0..) |slot, i| {

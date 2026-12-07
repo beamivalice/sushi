@@ -192,6 +192,9 @@ pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []cons
         config.loop.resident_bytes = 0;
         config.loop.digest = 0;
         config.loop.folded_rate_n = 0;
+        config.loop.folded_dspark_rate_n = 0;
+        config.loop.folded_dspark_has_extras = false;
+        config.loop.folded_dspark_block_size = 0;
         config.loop.delta_rms_match = false;
         config.loop.w_dtype_tag = 0;
         config.loop.exit_cos = loop_spec.default_exit_cos;
@@ -716,7 +719,7 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     var joins = ModelConfig{ .model_type = "hy_v4_flash" };
     joins.expert_resident = true;
     joins.cooler.for_test = true;
-    const scope = @import("sushi_exl3").device.forceMatrix(false);
+    const scope = @import("sushi_device").forceMatrix(false);
     defer scope.end();
     try testing.expect(!arch_config.exclusiveDecode(&joins));
     try testing.expectEqual(@as(u32, 16), arch_flags.settingsFit(&joins).max_concurrent_cap);
@@ -1032,7 +1035,7 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         try testing.expect(launchRefusal(&buf, &ds, null, 0, false) == null);
     }
 
-    // Qwen3.8-Flash-Next: Cooler-only (STQ packs and BF16 checkpoints support loop; affine-EXL3 packs and MLX opt-outs do not).
+    // Qwen3.8-Flash-Next: Cooler-only (STQ/EXL3 packs and BF16 checkpoints support loop; pure affine/MXFP4 packs and MLX opt-outs do not).
     if (@import("../arch/registry.zig").ofModelType("qwen4_exp") != null) {
         var qtmp = testing.tmpDir(.{});
         defer qtmp.cleanup();
@@ -1041,28 +1044,45 @@ test "model_load/settings: loop launch flags refuse non-loop arches end-to-end, 
         var qroot_buf: [std.fs.max_path_bytes]u8 = undefined;
         const qroot = qroot_buf[0..try qtmp.dir.realPath(io, &qroot_buf)];
 
-        // Affine-EXL3 pack (`codebook: .mcg`) runs on legacy MLX: never probes `loop/`, ignores saved `loop: true`, refuses `--loop`.
-        var affine_exl3 = ModelConfig{
+        // Pure affine pack (`expert_layout: .quantized_split`) runs on legacy MLX: never probes `loop/`, ignores saved `loop: true`, refuses `--loop`.
+        var affine_only = ModelConfig{
             .model_type = "qwen4_exp",
             .quant_bits = 8,
-            .expert_layout = .exl3_k4,
-            .expert_quant_codebook = .mcg,
+            .expert_layout = .quantized_split,
         };
-        try testing.expect(!arch_flags.supportsLoop(&affine_exl3));
-        stampLoopAvailability(io, &affine_exl3, qroot);
-        try testing.expect(!affine_exl3.loop.baked_available);
+        try testing.expect(!arch_flags.supportsLoop(&affine_only));
+        stampLoopAvailability(io, &affine_only, qroot);
+        try testing.expect(!affine_only.loop.baked_available);
 
         server_state.loop_flag = .{};
-        applyModelSettings(&affine_exl3, .{ .loop = true, .loop_depth = 2 });
-        try testing.expect(!affine_exl3.loop.spec.isRequested());
-        const ignored = arch_flags.settingsLoopIgnoredLine(&affine_exl3) orelse return error.TestExpectedIgnoredLine;
+        applyModelSettings(&affine_only, .{ .loop = true, .loop_depth = 2 });
+        try testing.expect(!affine_only.loop.spec.isRequested());
+        const ignored = arch_flags.settingsLoopIgnoredLine(&affine_only) orelse return error.TestExpectedIgnoredLine;
         try testing.expect(std.mem.indexOf(u8, ignored, "Sushi Cooler") != null);
 
         server_state.loop_flag = .{ .enabled = true, .loop_flag_given = true };
         var buf: [384]u8 = undefined;
-        const ref = launchRefusal(&buf, &affine_exl3, null, 0, false) orelse return error.TestExpectedRefusal;
+        const ref = launchRefusal(&buf, &affine_only, null, 0, false) orelse return error.TestExpectedRefusal;
         try testing.expectEqual(error.LaunchFlagUnsupported, ref.err);
         try testing.expect(std.mem.indexOf(u8, ref.line, "Sushi Cooler") != null);
+
+        // EXL3 pack (`codebook: .mcg` or `.mul1`, affine trunk) runs on Cooler and supports loop.
+        server_state.loop_flag = .{};
+        for ([_]@TypeOf((ModelConfig{}).expert_quant_codebook){ .mcg, .mul1 }) |cb| {
+            var exl3_cfg = ModelConfig{
+                .model_type = "qwen4_exp",
+                .quant_bits = 8,
+                .expert_layout = .exl3_k4,
+                .expert_quant_codebook = cb,
+                .cooler = .{ .for_test = true },
+            };
+            try testing.expect(arch_flags.supportsLoop(&exl3_cfg));
+            stampLoopAvailability(io, &exl3_cfg, qroot);
+            try testing.expect(exl3_cfg.loop.baked_available);
+            applyModelSettings(&exl3_cfg, .{ .loop = true, .loop_depth = 2 });
+            try testing.expect(exl3_cfg.loop.spec.isRequested());
+            try testing.expect(arch_flags.settingsLoopIgnoredLine(&exl3_cfg) == null);
+        }
 
         // STQ pack supports Cooler + loop when Cooler is on, and disables loop when opted out via `qwen_cooler: false`.
         server_state.loop_flag = .{};

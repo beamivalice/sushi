@@ -175,7 +175,8 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
         .off => 0,
         .auto, .cap => blk: {
             const b = bare_disk.bytes;
-            break :blk if (b >= (1 << 30)) @intCast(b >> 30) else null;
+            // A cap the key cannot hold saturates at its widest, never traps on the cast.
+            break :blk if (b >= (1 << 30)) @intCast(@min(b >> 30, std.math.maxInt(u32))) else null;
         },
     };
     o.prefix_cache_mem_tenths = if (!bare.prefix_cache.plan.ram.enabled)
@@ -473,6 +474,14 @@ pub fn render(
     if (port_pinned) try writeJson(w, locks.port.text()) else try w.writeAll("null");
     try w.print(",\"default\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
         default_port.port, if (port_pinned) "flag" else if (srv.port != null) "file" else "default", port_pinned, port_applies,
+    });
+    const mcp_port_pinned = locks.mcp_port.set;
+    try w.writeAll(",\"mcp_port\":{\"file\":");
+    try writeJson(w, srv.mcp_port);
+    try w.writeAll(",\"flag\":");
+    if (mcp_port_pinned) try writeJson(w, locks.mcp_port.text()) else try w.writeAll("null");
+    try w.print(",\"default\":0,\"suggested\":12346,\"min\":0,\"max\":65535,\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
+        if (mcp_port_pinned) "flag" else if (srv.mcp_port != null) "file" else "default", mcp_port_pinned, port_applies,
     });
     try w.writeAll("}");
     try writeEffort(w, view);
@@ -1112,6 +1121,7 @@ fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_
     }
     if (eql(u8, e.key, "wired_margin_gib")) return applyWiredMargin(locks, e.value, moved);
     if (eql(u8, e.key, "port")) return portMessage(locks);
+    if (eql(u8, e.key, "mcp_port")) return mcpPortMessage(locks);
     if (eql(u8, e.key, "max_concurrent")) return applyMaxConcurrent(locks, e.value);
     if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
     return host.modelsDir(arena);
@@ -1201,7 +1211,7 @@ test "settings api: every saved key is classified, and the ones a load reads cle
     for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
-    for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
+    for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
         try std.testing.expect(!reachesLoad(key));
     }
     // A new key must be classified above before it ships.
@@ -1218,7 +1228,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1361,6 +1371,10 @@ fn applyMaxConcurrent(locks: *const model_settings.LaunchLocks, value: ?std.json
 
 fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
     return if (locks.port.set) "saved; the --port flag still sets the port until a start without it" else "saved; applies at the next start";
+}
+
+fn mcpPortMessage(locks: *const model_settings.LaunchLocks) []const u8 {
+    return if (locks.mcp_port.set) "saved; the --mcp-port flag still sets the MCP port until a start without it" else "saved; applies at the next start";
 }
 
 fn modelsDirMessage(buf: []u8, rescan: anyerror!u32) []const u8 {
@@ -1545,6 +1559,44 @@ test "settings api: server.port takes a whole port from 1 to 65535 or null, and 
     try testing.expect(std.mem.indexOf(u8, portMessage(&locks), "next start") != null);
     locks.port.pin("9000", .{});
     try testing.expect(std.mem.indexOf(u8, portMessage(&locks), "--port flag still sets") != null);
+}
+
+test "settings api: server.mcp_port defaults off (0), validates 0..65535, and honors --mcp-port lock" {
+    var locks: model_settings.LaunchLocks = .{};
+    var empty = try model_settings.parse(testing.allocator, "{}");
+    defer empty.deinit();
+    const view: ServerView = .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
+    {
+        const body = try render(testing.allocator, "/h/s.json", &empty, &.{}, &locks, view);
+        defer testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const mp = parsed.value.object.get("server").?.object.get("mcp_port").?.object;
+        try testing.expect(mp.get("file").? == .null);
+        try testing.expectEqual(@as(i64, 0), mp.get("default").?.integer);
+        try testing.expectEqual(@as(i64, 12346), mp.get("suggested").?.integer);
+        try testing.expect(!mp.get("locked").?.bool);
+    }
+    var enabled = try model_settings.parse(testing.allocator, "{\"server\":{\"mcp_port\":12346}}");
+    defer enabled.deinit();
+    {
+        const body = try render(testing.allocator, "/h/s.json", &enabled, &.{}, &locks, view);
+        defer testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const mp = parsed.value.object.get("server").?.object.get("mcp_port").?.object;
+        try testing.expectEqual(@as(i64, 12346), mp.get("file").?.integer);
+        try testing.expectEqualStrings("file", mp.get("source").?.string);
+    }
+    for ([_][]const u8{ "-1", "65536", "\"12346\"" }) |bad| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const body = try std.fmt.allocPrint(arena_state.allocator(), "{{\"server\":{{\"mcp_port\":{s}}}}}", .{bad});
+        try expectRejected(body, 400, "invalid_setting");
+    }
+    try testing.expect(std.mem.indexOf(u8, mcpPortMessage(&locks), "next start") != null);
+    locks.mcp_port.pin("12346", .{});
+    try testing.expect(std.mem.indexOf(u8, mcpPortMessage(&locks), "--mcp-port flag still sets") != null);
 }
 
 test "settings api: a toggle reaches the loops at once, and a pinning flag keeps the key off" {
@@ -3156,6 +3208,24 @@ test "settings api: server and per-model prefix_cache_disk_gb and prefix_cache_m
     try testing.expectEqual(@as(i64, 0), m0.get("settings").?.object.get("prefix_cache_mem_gb").?.object.get("file").?.integer);
 }
 
+test "settings api: a --prefix-cache-disk ask past the key's range saturates the default instead of trapping" {
+    const globals = SavedGlobals.take();
+    defer globals.restore();
+    server_state.prefix_cache_mem_flag = null;
+    server_state.setServerDiskCacheGb(null);
+    server_state.setServerRamCacheTenths(null);
+
+    const cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    // 2^32 GiB: one GiB past what the key (a u32) holds.
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = (@as(u64, 1) << 32) << 30, .source = .flag };
+    try testing.expectEqual(@as(?u32, std.math.maxInt(u32)), resolvedDefaults(&cfg).prefix_cache_disk_gb);
+    // A cap it holds is reported as it is, and one under a GiB is no cap at all.
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = 40 << 30, .source = .flag };
+    try testing.expectEqual(@as(?u32, 40), resolvedDefaults(&cfg).prefix_cache_disk_gb);
+    server_state.prefix_cache_disk_flag = .{ .mode = .cap, .bytes = (1 << 30) - 1, .source = .flag };
+    try testing.expectEqual(@as(?u32, null), resolvedDefaults(&cfg).prefix_cache_disk_gb);
+}
+
 test "settings api: resolvedDefaults, loadedWith, and inheritsServerDiskCap stay race-free over live PrefixCacheState atomics" {
     const globals = SavedGlobals.take();
     defer globals.restore();
@@ -3505,14 +3575,14 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expect(!qw_fit.supports_loop_exit);
     }
 
-    // 6. Unloaded Qwen3.8 affine-EXL3 pack with a leftover `loop/` folder is gated off (supported=false, baked_available=false, save refused),
-    //    whereas a Qwen3.8 STQ pack with `loop/` is supported and available.
+    // 6. Unloaded pure affine Qwen3.8 pack with a leftover `loop/` folder is gated off (supported=false, baked_available=false, save refused),
+    //    whereas Qwen3.8 EXL3 (`.mcg`) and STQ (`.spec1`) packs with `loop/` are supported and available.
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
         var aff_tmp = testing.tmpDir(.{});
         defer aff_tmp.cleanup();
         try aff_tmp.dir.writeFile(io, .{
             .sub_path = "config.json",
-            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":14}}",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"}}",
         });
         try aff_tmp.dir.createDirPath(io, "loop");
         try aff_tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
@@ -3527,6 +3597,25 @@ test "settings api: loop settings validate bounds, persist round-trip, expose lo
         try testing.expect(!aff_row.loop.supported);
         try testing.expect(!aff_row.loop.baked_available);
         try testing.expect((try save(&host, arena, io, spath, ok_plan, aff_path, aff_row.fit)) == .refused);
+
+        var exl3_tmp = testing.tmpDir(.{});
+        defer exl3_tmp.cleanup();
+        try exl3_tmp.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15}}",
+        });
+        try exl3_tmp.dir.createDirPath(io, "loop");
+        try exl3_tmp.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var exl3_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exl3_path = exl3_buf[0..try exl3_tmp.dir.realPath(io, &exl3_buf)];
+
+        var exl3_row: ModelRow = .{ .id = "qwen-exl3", .path = exl3_path, .state = "unloaded", .bytes = 10 };
+        exl3_row.fit.arch = "qwen4_exp";
+        readPackFacts(io, a, &exl3_row, .{});
+        try testing.expect(exl3_row.fit.supports_loop);
+        try testing.expect(exl3_row.fit.loop_available);
+        try testing.expect(exl3_row.loop.supported);
+        try testing.expect(exl3_row.loop.baked_available);
 
         var stq_tmp = testing.tmpDir(.{});
         defer stq_tmp.cleanup();

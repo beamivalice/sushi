@@ -181,6 +181,12 @@ pub const LoopConfig = struct {
     digest: u64 = 0,
     /// Active calibrated LDLQ folded-trunk packed rate `n` (0 when live LoRA or inactive).
     folded_rate_n: u32 = 0,
+    /// Active calibrated LDLQ folded-DSpark packed rate `n` (0 when stock DSpark or inactive).
+    folded_dspark_rate_n: u32 = 0,
+    /// True when the active/probed folded DSpark carries v2 extra weights (`dspark_extras.safetensors`).
+    folded_dspark_has_extras: bool = false,
+    /// Active/probed folded DSpark block size override (`0` = inherit base pack, `1..=15`).
+    folded_dspark_block_size: u32 = 0,
     /// True when the probed/loaded loop adapter uses `delta_rms_match` (Qwen4 / DeepSeek-V4.1).
     delta_rms_match: bool = false,
     /// Weight dtype tag of the probed/loaded adapter (0 = unset, 1 = bf16, 2 = f16).
@@ -340,6 +346,9 @@ pub const ModelConfig = struct {
     quant_bits: u32 = 0,
     quant_group_size: u32 = 64,
     quant_mode: QuantMode = .affine,
+    /// Order-independent digest of per-tensor entries in `config.json`'s `quantization` object (0 when none),
+    /// so Cooler pipeline manifests and warm markers distinguish uniform vs mixed-group-size affine trunks.
+    quant_overrides_hash: u64 = 0,
     affine_prefill: AffinePrefillProfile = .{},
     expert_streaming: bool = false,
     /// The streaming plan holds every routed expert (`CachePlan.resident`): no union workspace, no misses.

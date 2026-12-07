@@ -242,8 +242,15 @@ pub const StreamState = struct {
     pub fn queue(self: *StreamState, kind: Book, args: [4]u32) !void {
         _ = std.c.pthread_mutex_lock(&self.mu);
         defer _ = std.c.pthread_mutex_unlock(&self.mu);
-        try self.book.append(std.heap.c_allocator, @backingInt(kind));
-        try self.book.appendSlice(std.heap.c_allocator, &args);
+        return self.appendRecord(std.heap.c_allocator, kind, args);
+    }
+
+    /// Reserves the whole `record_words` record before appending either half, so a failed append can never
+    /// leave a partial record in `book` for `leadWith` to send.
+    fn appendRecord(self: *StreamState, allocator: std.mem.Allocator, kind: Book, args: [4]u32) !void {
+        try self.book.ensureUnusedCapacity(allocator, 1 + args.len);
+        self.book.appendAssumeCapacity(@backingInt(kind));
+        self.book.appendSliceAssumeCapacity(&args);
     }
 
     pub fn clear(self: *StreamState) void {
@@ -673,6 +680,41 @@ test "rpc: R3W-14 StreamState.leadWith keeps self.seq intact when send_fn fails 
     const huge_slice: []const u32 = @as([*]const u32, @ptrFromInt(4))[0 .. max_body_words + 1];
     try t.expectError(error.SushiTpPayloadTooLarge, leader.leadWith(.{ .op = @backingInt(Op.end) }, huge_slice, Wire.send));
     try t.expectEqual(@as(u32, 1), leader.seq);
+}
+
+test "rpc: StreamState.queue reserves its whole record so a failed append leaves no partial entry" {
+    const t = std.testing;
+    const FailNext = struct {
+        var fail: bool = false;
+        const vt: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+        fn alloc(_: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+            if (fail) return null;
+            return t.allocator.rawAlloc(len, al, ra);
+        }
+        fn resize(_: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            if (fail) return false;
+            return t.allocator.rawResize(mem, al, new_len, ra);
+        }
+        fn remap(_: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            if (fail) return null;
+            return t.allocator.rawRemap(mem, al, new_len, ra);
+        }
+        fn free(_: *anyopaque, mem: []u8, al: std.mem.Alignment, ra: usize) void {
+            t.allocator.rawFree(mem, al, ra);
+        }
+    };
+    var st: StreamState = .{};
+    defer st.book.deinit(t.allocator);
+
+    // One free slot: the old two-step append put the kind word in it, then failed growing for the args,
+    // leaving a partial record. The fixed append reserves the whole record first and fails with none.
+    try st.book.ensureTotalCapacity(t.allocator, record_words);
+    while (st.book.items.len < st.book.capacity - 1) try st.book.append(t.allocator, 0);
+    const before = st.book.items.len;
+    FailNext.fail = true;
+    defer FailNext.fail = false;
+    try t.expectError(error.OutOfMemory, st.appendRecord(.{ .ptr = undefined, .vtable = &FailNext.vt }, .arm, .{ 1, 2, 3, 4 }));
+    try t.expectEqual(before, st.book.items.len);
 }
 
 test "v1 peers cannot join a group using six-word adaptive forward rows" {

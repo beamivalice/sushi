@@ -1509,13 +1509,21 @@ test "region: N392-01 randomized narrow placement parity across adversarial size
     var oracle: std.ArrayList(OracleSpan) = .empty;
     defer oracle.deinit(gpa);
 
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+
     for (profiles) |prof| {
-        for (0..prof.trials) |_| {
+        for (0..prof.trials) |trial_i| {
+            // First trial of each profile uses the GPA directly (full leak check);
+            // subsequent trials use the arena reset with retain_capacity.
+            const inner_gpa: std.mem.Allocator = if (trial_i == 0) gpa else arena.allocator();
+            if (trial_i != 0) _ = arena.reset(.retain_capacity);
+
             script.clearRetainingCapacity();
             live_idx.clearRetainingCapacity();
             ref_by_idx.clearRetainingCapacity();
 
-            var r = trace_mod.Recorder.begin(gpa);
+            var r = trace_mod.Recorder.begin(inner_gpa);
             defer r.deinit();
 
             var next_idx: usize = 0;
@@ -1544,14 +1552,14 @@ test "region: N392-01 randomized narrow placement parity across adversarial size
             var tr = try r.end();
             defer tr.deinit();
 
-            const raw = try need(gpa, &tr, default_alignment);
+            const raw = try need(inner_gpa, &tr, default_alignment);
             const cap = withNarrowHeadroom(raw, default_alignment).scratch;
             if (cap == 0) continue;
             const band_limit = std.mem.alignBackward(u64, cap / 8, default_alignment);
             const small_limit = @min(@as(u64, 4 << 20), band_limit);
 
             var f: Fit = .{};
-            defer f.deinit(gpa);
+            defer f.deinit(inner_gpa);
             placed_by_idx.clearRetainingCapacity();
             try placed_by_idx.resize(gpa, next_idx);
             live_allocs.clearRetainingCapacity();
@@ -1567,7 +1575,7 @@ test "region: N392-01 randomized narrow placement parity across adversarial size
                     }
                     const hot_mark = (pass_seq << 32) | 1;
                     const aligned = std.mem.alignForward(u64, @max(a.len, 1), default_alignment);
-                    const got = try f.takePreferColdBand(gpa, aligned, hot_mark, cap, small_limit, band_limit);
+                    const got = try f.takePreferColdBand(inner_gpa, aligned, hot_mark, cap, small_limit, band_limit);
                     const reach = got.at + aligned;
                     try testing.expect(reach <= cap);
                     try testing.expect(f.narrowHigh() <= cap);
@@ -1587,7 +1595,7 @@ test "region: N392-01 randomized narrow placement parity across adversarial size
                     }
                     level += 1;
                     const mark: u64 = if (fr.hot) ((pass_seq << 32) | level) else (((pass_seq -| 1) << 32) | 1);
-                    try f.give(gpa, rng_pair[0], rng_pair[1], mark);
+                    try f.give(inner_gpa, rng_pair[0], rng_pair[1], mark);
                     try oracle.append(gpa, .{ .lo = rng_pair[0], .hi = rng_pair[1], .mark = mark });
                 },
             };

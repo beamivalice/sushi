@@ -3,21 +3,52 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const ModelConfig = @import("../model.zig").ModelConfig;
 
-/// An STQ pack: its routed experts are trellis banks of an STQ codebook (`std1`, `spec1`, `pair1`), its trunk affine
-/// or STQ banks, and its optional `mtp_quant` an STQ codebook.
-pub fn isStq(config: *const ModelConfig) bool {
-    if (config.expert_layout != .exl3_k4 or !config.expert_quant_codebook.hasTable()) return false;
-    if (config.mtp_expert_quant) |m| if (!m.codebook.hasTable()) return false;
+const sushi_exl3 = @import("sushi_exl3");
+
+fn isExl3Codebook(cb: sushi_exl3.format.Codebook) bool {
+    return cb == .mcg or cb == .mul1;
+}
+
+fn isTrellisCodebook(cb: sushi_exl3.format.Codebook) bool {
+    return cb.hasTable() or isExl3Codebook(cb);
+}
+
+fn trunkAndMtpCoolerOk(config: *const ModelConfig) bool {
+    if (config.mtp_expert_quant) |m| if (!isTrellisCodebook(m.codebook)) return false;
     const t = config.trunk_quant orelse return true;
+    // `trunk_stq` decodes STQ-tabled trunk banks only; EXL3 packs with an affine trunk leave `trunk_quant == null`.
     return t.codebook.hasTable();
 }
 
-/// The formats a Flash-Next load runs on Sushi Cooler, and no other: an STQ pack (trellis experts and trunk) and the
-/// release's own BF16 checkpoint. Affine and MXFP4 packs keep MLX.
-pub const Format = enum { stq, bf16 };
+/// An STQ pack: its routed experts are trellis banks of an STQ codebook (`std1`, `spec1`, `pair1`), its trunk affine
+/// or STQ banks, and its optional `mtp_quant` an STQ or EXL3 (`mcg`, `mul1`) codebook.
+pub fn isStq(config: *const ModelConfig) bool {
+    if (config.expert_layout != .exl3_k4 or !config.expert_quant_codebook.hasTable()) return false;
+    return trunkAndMtpCoolerOk(config);
+}
+
+/// An EXL3 trellis pack: its routed experts are trellis banks of `.mcg` or `.mul1`, its trunk affine (or STQ banks),
+/// and its optional `mtp_quant` an EXL3 or STQ codebook.
+pub fn isExl3(config: *const ModelConfig) bool {
+    if (config.expert_layout != .exl3_k4 or !isExl3Codebook(config.expert_quant_codebook)) return false;
+    return trunkAndMtpCoolerOk(config);
+}
+
+/// The formats a Flash-Next load runs on Sushi Cooler, and no other: trellis packs (STQ `.std1`/`.spec1`/`.pair1`
+/// and EXL3 `.mcg`/`.mul1`) and the release's own BF16 checkpoint. Pure affine and MXFP4 packs keep MLX.
+pub const Format = enum {
+    stq,
+    exl3,
+    bf16,
+
+    pub fn isTrellis(self: Format) bool {
+        return self == .stq or self == .exl3;
+    }
+};
 
 pub fn formatOf(config: *const ModelConfig) ?Format {
     if (isStq(config)) return .stq;
+    if (isExl3(config)) return .exl3;
     const bf16_experts = config.expert_layout == .bf16_individual or config.expert_layout == .bf16_fused;
     if (bf16_experts and config.quant_bits == 0 and config.trunk_quant == null) return .bf16;
     return null;
@@ -26,22 +57,29 @@ pub fn formatOf(config: *const ModelConfig) ?Format {
 /// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.sideOf` asks): any but its formats,
 /// or a load carrying a DFlash2 sidecar (`--drafter`, which runs on MLX until DFlash2 rounds run on Cooler plans).
 pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
-    if (formatOf(config) == null) return "Sushi Cooler runs Flash-Next's STQ packs and its BF16 checkpoint only";
+    if (formatOf(config) == null) return "Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only";
     if (config.dflash.loaded) return "Sushi Cooler does not support DFlash2 (--drafter) on Flash-Next yet";
     return null;
 }
 
-test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no other format, and the opt-out outranks it" {
+test "qwen4 cooler: STQ/EXL3 packs and the BF16 checkpoint take the engine, no other format, and the opt-out outranks it" {
     const cooler_side = @import("../cooler_side.zig");
     var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true } };
+    try std.testing.expectEqual(@as(?Format, .stq), formatOf(&c));
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.trunk_quant = .{ .codebook = .spec1 };
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    c.expert_quant_codebook = .std1;
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.expert_quant_codebook = .pair1;
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .spec1, .window = .w15 };
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mcg, .window = .w15 };
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mul1, .window = .w16 };
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .alpha, .window = .w15 };
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
     c.mtp_expert_quant = null;
     c.expert_quant_codebook = .spec1;
@@ -50,16 +88,36 @@ test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no othe
     c.cooler.ask = .setting;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_by_setting);
     c.cooler.ask = .none;
+    // Non-STQ trunk_quant remains off Cooler even on trellis experts (`trunk_stq` is STQ-only).
     c.trunk_quant = .{ .codebook = .mcg };
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    // EXL3 (.mcg / .mul1) packs with affine trunk (`trunk_quant == null`) run on Sushi Cooler.
     c.trunk_quant = null;
+    c.quant_bits = 8;
     c.expert_quant_codebook = .mcg;
+    c.expert_quant_window = .w15;
+    try std.testing.expectEqual(@as(?Format, .exl3), formatOf(&c));
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    c.expert_quant_codebook = .mul1;
+    c.expert_quant_window = .w16;
+    try std.testing.expectEqual(@as(?Format, .exl3), formatOf(&c));
+    try std.testing.expect(cooler_side.sideOf(&c) == .engine);
+    // Non-STQ trunk_quant on EXL3 experts still routes off Cooler.
+    c.trunk_quant = .{ .codebook = .mul1 };
+    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    c.trunk_quant = null;
+    // Unsupported `.alpha` routed experts stay off Cooler.
+    c.expert_quant_codebook = .alpha;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
     c.expert_quant_codebook = .spec1;
+    c.quant_bits = 0;
     c.expert_layout = .bf16_individual;
+    try std.testing.expectEqual(@as(?Format, .bf16), formatOf(&c));
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.quant_bits = 4;
-    try std.testing.expectEqualStrings("Sushi Cooler runs Flash-Next's STQ packs and its BF16 checkpoint only", cooler_side.sideOf(&c).mlx_gap);
+    try std.testing.expectEqualStrings("Sushi Cooler runs Flash-Next's STQ/EXL3 packs and its BF16 checkpoint only", cooler_side.sideOf(&c).mlx_gap);
+    c.expert_layout = .quantized_split;
+    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
     c.quant_bits = 0;
     c.expert_layout = .mxfp4_split;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);

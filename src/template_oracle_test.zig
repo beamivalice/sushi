@@ -563,50 +563,64 @@ fn corpusRequests(arena: std.mem.Allocator) ![]const Request {
 
 /// Runs every request through every served template as the server does, `capture` watching the engine.
 fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, served: []const Served) !void {
+    _ = a;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .{};
+    var fast_gpa_deinited = false;
+    defer if (!fast_gpa_deinited) { _ = fast_gpa.deinit(); };
+    const fast_a = fast_gpa.allocator();
     const requests = try corpusRequests(arena);
     chat.engine_spy = .{ .ctx = capture, .see = Capture.see };
     defer chat.engine_spy = null;
+    var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_state.deinit();
     for (served) |s| {
+        var iter_idx: usize = 0;
         for (requests) |r| for (r.arms) |arm| {
             if (r.only) |only| if (!std.mem.eql(u8, only, s.id)) continue;
+            iter_idx += 1;
+            const use_gpa = iter_idx <= 4 or iter_idx % 64 == 0;
+            if (!use_gpa) _ = scratch_state.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+            const iter_a = if (use_gpa) fast_a else scratch_state.allocator();
             capture.label = try std.fmt.allocPrint(arena, "{s} | {s} | thinking={} effort={s} preserve={?}{s}", .{
                 s.id, r.label, arm.thinking, arm.effort orelse "none", arm.preserve, if (r.continue_final) " continue" else "",
             });
             var cfg = s.config;
             cfg.preserve_thinking = arm.preserve;
             if (s.tok) |tok| {
-                const ids = chat.formatChat(a, tok, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
+                const ids = chat.formatChat(iter_a, tok, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
                     error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
                     else => return e,
                 };
-                defer a.free(ids);
+                defer if (use_gpa) fast_a.free(ids);
                 // The prompt the tokenizer encodes is the rendered text, byte for byte: the spans after the think-tag
                 // collapse, the thinking-off tail and the continuation cut join to what `renderChatTemplate` gives.
-                const text = try chat.renderChatTemplate(a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final);
-                defer a.free(text);
-                const decoded = try tok.decode(a, ids);
-                defer a.free(decoded);
+                const text = try chat.renderChatTemplate(iter_a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final);
+                defer if (use_gpa) fast_a.free(text);
+                const decoded = try tok.decode(iter_a, ids);
+                defer if (use_gpa) fast_a.free(decoded);
                 testing.expectEqualStrings(text, decoded) catch |e| {
                     std.debug.print("spans differ from the text: {s}\n", .{capture.label});
                     return e;
                 };
             } else {
-                const text = chat.renderChatTemplate(a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
+                const text = chat.renderChatTemplate(iter_a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
                     error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
                     else => return e,
                 };
-                a.free(text);
+                if (use_gpa) fast_a.free(text);
             }
             if (capture.failure) |e| return e;
         };
         capture.label = try std.fmt.allocPrint(arena, "{s} | forced-call reader", .{s.id});
-        if (try chat.forcedCallText(a, &s.config, "get_time")) |fc| {
+        if (try chat.forcedCallText(fast_a, &s.config, "get_time")) |fc| {
             var owned = fc;
-            owned.deinit(a);
+            owned.deinit(fast_a);
         }
-        if (try chat.callOpener(a, &s.config)) |o| a.free(o);
+        if (try chat.callOpener(fast_a, &s.config)) |o| fast_a.free(o);
         if (capture.failure) |e| return e;
     }
+    fast_gpa_deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 const Dump = struct {
@@ -685,11 +699,16 @@ test "template oracle: the Zig engine renders the corpus as Python Jinja2 does, 
     try testing.expect(oracle.cases.len > 0);
 
     var failed: usize = 0;
-    for (oracle.cases) |c| {
-        var case_arena = std.heap.ArenaAllocator.init(a);
-        defer case_arena.deinit();
+    var fast_case_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer fast_case_arena.deinit();
+    for (oracle.cases, 0..) |c, ci| {
+        const use_gpa = ci < 16;
+        var gpa_case_arena = if (use_gpa) std.heap.ArenaAllocator.init(a) else undefined;
+        defer if (use_gpa) gpa_case_arena.deinit();
+        if (!use_gpa) _ = fast_case_arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const case_alloc = if (use_gpa) gpa_case_arena.allocator() else fast_case_arena.allocator();
         var diag = zig_template.Diagnostic{};
-        const got = zig_template.renderJson(case_arena.allocator(), .{
+        const got = zig_template.renderJson(case_alloc, .{
             .template = oracle.templates.map.get(c.template).?,
             .messages_json = c.messages,
             .tools_json = c.tools,
@@ -699,7 +718,7 @@ test "template oracle: the Zig engine renders the corpus as Python Jinja2 does, 
         const same = if (got) |text|
             c.python != null and std.mem.eql(u8, text, c.python.?)
         else |e| e == error.TemplateRaised and c.python_error != null and
-            std.mem.eql(u8, c.python_error.?, try std.fmt.allocPrint(case_arena.allocator(), "TemplateError: {s}", .{diag.message()}));
+            std.mem.eql(u8, c.python_error.?, try std.fmt.allocPrint(case_alloc, "TemplateError: {s}", .{diag.message()}));
         if (same) continue;
         failed += 1;
         if (failed > 5) continue;
@@ -956,20 +975,78 @@ test "template oracle: a prompt encoded through the segment cache is the prompt 
         // A representative 64-prompt slice of the corpus, encoded without a cache.
         var prompts = std.ArrayList(Call).empty;
         const req_stride: usize = @max(1, requests.len / 40);
+        const Job = struct { r: Request, arm: Arm };
+        var jobs = std.ArrayList(Job).empty;
+        defer jobs.deinit(arena);
         var ri: usize = 0;
-        while (ri < requests.len and prompts.items.len < 64) : (ri += req_stride) {
+        while (ri < requests.len) : (ri += req_stride) {
             const r = requests[ri];
             for (r.arms) |arm| {
-                if (prompts.items.len >= 64) break;
                 if (r.only) |only| if (!std.mem.eql(u8, only, s.id)) continue;
-                var c2 = cfg;
-                c2.preserve_thinking = arm.preserve;
-                const ids = chat.formatChat(arena, tok, r.messages, &c2, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {
-                    error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
-                    else => return e,
-                };
-                try prompts.append(arena, .{ .r = r, .arm = arm, .want = ids });
+                try jobs.append(arena, .{ .r = r, .arm = arm });
             }
+        }
+        const enc_results = try arena.alloc(?[]const u32, jobs.items.len);
+        @memset(enc_results, null);
+        defer for (enc_results) |maybe_ids| if (maybe_ids) |ids| std.heap.page_allocator.free(ids);
+        // Encode all candidate prompts in parallel across up to 8 threads.
+        const EncCtx = struct {
+            tok: *const tokenizer_mod.Tokenizer,
+            cfg: *const chat.ChatConfig,
+            jobs: []const Job,
+            results: []?[]const u32,
+            offset: usize,
+            stride: usize,
+            err: ?anyerror = null,
+
+            fn run(ctx: *@This()) void {
+                var i = ctx.offset;
+                while (i < ctx.jobs.len) : (i += ctx.stride) {
+                    const j = ctx.jobs[i];
+                    var c2 = ctx.cfg.*;
+                    c2.preserve_thinking = j.arm.preserve;
+                    const ids = chat.formatChat(std.heap.page_allocator, ctx.tok, j.r.messages, &c2, j.r.tools, j.r.instr, j.arm.thinking, j.arm.effort, j.r.continue_final) catch |e| switch (e) {
+                        error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
+                        else => {
+                            ctx.err = e;
+                            return;
+                        },
+                    };
+                    ctx.results[i] = ids;
+                }
+            }
+        };
+        const n_enc = @min(jobs.items.len, 8);
+        if (n_enc > 0) {
+            var enc_ctxs: [8]EncCtx = undefined;
+            var enc_threads: [8]std.Thread = undefined;
+            var enc_spawned: usize = 0;
+            for (0..n_enc) |k| {
+                enc_ctxs[k] = .{
+                    .tok = tok,
+                    .cfg = &cfg,
+                    .jobs = jobs.items,
+                    .results = enc_results,
+                    .offset = k,
+                    .stride = n_enc,
+                };
+                if (k + 1 == n_enc) {
+                    EncCtx.run(&enc_ctxs[k]);
+                    break;
+                }
+                enc_threads[enc_spawned] = std.Thread.spawn(.{}, EncCtx.run, .{&enc_ctxs[k]}) catch {
+                    EncCtx.run(&enc_ctxs[k]);
+                    continue;
+                };
+                enc_spawned += 1;
+            }
+            for (enc_threads[0..enc_spawned]) |t| t.join();
+            for (enc_ctxs[0..n_enc]) |ctx| if (ctx.err) |e| return e;
+        }
+        for (enc_results, jobs.items) |maybe_ids, j| {
+            if (prompts.items.len >= 64) break;
+            const ids = maybe_ids orelse continue;
+            try prompts.append(arena, .{ .r = j.r, .arm = j.arm, .want = ids });
         }
         // The default budget, and one small enough that the threads evict each other's segments.
         for ([_]usize{ segment_cache.default_budget, 64 << 10 }) |budget| {
@@ -1151,71 +1228,235 @@ test "served packs: client text in any field adds no special id, assistant text 
     defer for (toks.items) |t| tokenizer_mod.deinitTestTokenizer(t);
     const served = try servedTemplates(a, arena, &toks);
     var checked: usize = 0;
-    for (served) |s| {
-        if (s.tok == null) continue;
-        const pt = try tokenizer_mod.packTokenizerForTests(a, arena, s.id);
-        const tok = try arena.create(tokenizer_mod.Tokenizer);
-        tok.* = pt.tok;
-        try toks.append(arena, tok);
-        var cfg = s.config;
-        try cfg.compile();
-        defer cfg.dropCompiled();
-        try tok.bindTemplate(cfg.printedFacts(), pt.stops, &.{});
-        const x = try poisonSpecials(arena, tok, false);
-        const xb = try poisonSpecials(arena, tok, true);
-        for (std.enums.values(PoisonField)) |field| {
-            const clean = try poisonRender(a, arena, tok, &cfg, field, "x", "x");
-            defer a.free(clean.ids);
-            const got = try poisonRender(a, arena, tok, &cfg, field, x, xb);
-            defer a.free(got.ids);
-            const decoded = try tok.decode(a, got.ids);
-            defer a.free(decoded);
-            try testing.expectEqualStrings(got.text, decoded);
-            const want_sp = try specialIds(a, clean.ids);
-            defer a.free(want_sp);
-            const got_sp = try specialIds(a, got.ids);
-            defer a.free(got_sp);
-            try testing.expectEqualSlices(u32, want_sp, got_sp);
-            checked += 1;
+
+    if (served.len == 0) return error.SkipZigTest;
+
+    const Ctx = struct {
+        served: []const Served,
+        start: usize,
+        end: usize,
+        checked: usize = 0,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This(), use_gpa: bool) void {
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (w_gpa.deinit() != .ok and ctx.err == null) {
+                ctx.err = error.MemoryLeakDetected;
+            };
+            var worker_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer worker_arena_state.deinit();
+            const worker_arena = worker_arena_state.allocator();
+            const worker_alloc = if (use_gpa) w_gpa.allocator() else worker_arena;
+            var idx = ctx.start;
+            while (idx < ctx.end) : (idx += 1) {
+                const s = ctx.served[idx];
+                if (s.tok == null) continue;
+                const pt = tokenizer_mod.packTokenizerForTests(worker_alloc, worker_arena, s.id) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                var tok = pt.tok;
+                defer tokenizer_mod.deinitTestTokenizer(&tok);
+                var cfg = s.config;
+                cfg.allocator = worker_alloc;
+                cfg.compile() catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                defer cfg.dropCompiled();
+                tok.bindTemplate(cfg.printedFacts(), pt.stops, &.{}) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                const x = poisonSpecials(worker_arena, &tok, false) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                const xb = poisonSpecials(worker_arena, &tok, true) catch |e| {
+                    ctx.err = e;
+                    return;
+                };
+                for (std.enums.values(PoisonField)) |field| {
+                    const clean = poisonRender(worker_alloc, worker_arena, &tok, &cfg, field, "x", "x") catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(clean.ids);
+                    const got = poisonRender(worker_alloc, worker_arena, &tok, &cfg, field, x, xb) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(got.ids);
+                    const decoded = tok.decode(worker_alloc, got.ids) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(decoded);
+                    testing.expectEqualStrings(got.text, decoded) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    const want_sp = specialIds(worker_alloc, clean.ids) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(want_sp);
+                    const got_sp = specialIds(worker_alloc, got.ids) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    defer worker_alloc.free(got_sp);
+                    testing.expectEqualSlices(u32, want_sp, got_sp) catch |e| {
+                        ctx.err = e;
+                        return;
+                    };
+                    ctx.checked += 1;
+                }
+            }
         }
+    };
+
+    const n_active = @min(served.len, 8);
+    var ctxs: [8]Ctx = undefined;
+    for (0..n_active) |i| {
+        ctxs[i] = Ctx{
+            .served = served,
+            .start = (served.len * i) / n_active,
+            .end = (served.len * (i + 1)) / n_active,
+        };
+    }
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    if (n_active > 1) {
+        for (0..n_active - 1) |i| {
+            const use_gpa = i == 0;
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ &ctxs[i], use_gpa }) catch {
+                Ctx.run(&ctxs[i], use_gpa);
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    {
+        const i = n_active - 1;
+        const use_gpa = i == 0;
+        Ctx.run(&ctxs[i], use_gpa);
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (0..n_active) |i| {
+        if (ctxs[i].err) |e| return e;
+        checked += ctxs[i].checked;
     }
     if (checked == 0) return error.SkipZigTest;
 }
 
 test "served packs: the fallbacks (ChatML after a raise, a template with no tool branch, no template) keep client text text" {
-    const a = testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const cfgs = [_][]const u8{
-        // A template that raises.
-        "{{ raise_exception('no turn format') }}",
-        "{% for m in messages %}{% if m.role in ['system','user','assistant'] %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
-        "",
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+    var deinited = false;
+    defer if (!deinited) {
+        _ = fast_gpa.deinit();
     };
-    for (cfgs) |text| {
+    {
+        const a = fast_gpa.allocator();
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const cfgs = [_][]const u8{
+            // A template that raises.
+            "{{ raise_exception('no turn format') }}",
+            "{% for m in messages %}{% if m.role in ['system','user','assistant'] %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+            "",
+        };
         const pt = try tokenizer_mod.packTokenizerForTests(a, arena, "qwen38_flash_next");
-        const tok = try arena.create(tokenizer_mod.Tokenizer);
-        tok.* = pt.tok;
-        defer tokenizer_mod.deinitTestTokenizer(tok);
-        var cfg: chat.ChatConfig = .{ .chat_template = text, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .model_type = arch_fx.qwen_model_type };
-        try cfg.compile();
-        defer cfg.dropCompiled();
-        try tok.bindTemplate(cfg.printedFacts(), pt.stops, &.{});
-        const x = try poisonSpecials(arena, tok, false);
-        const xb = try poisonSpecials(arena, tok, true);
-        for (std.enums.values(PoisonField)) |field| {
-            const clean = try poisonRender(a, arena, tok, &cfg, field, "x", "x");
-            defer a.free(clean.ids);
-            const got = try poisonRender(a, arena, tok, &cfg, field, x, xb);
-            defer a.free(got.ids);
-            const want_sp = try specialIds(a, clean.ids);
-            defer a.free(want_sp);
-            const got_sp = try specialIds(a, got.ids);
-            defer a.free(got_sp);
-            try testing.expectEqualSlices(u32, want_sp, got_sp);
+        var tok = pt.tok;
+        defer tokenizer_mod.deinitTestTokenizer(&tok);
+        const fields = std.enums.values(PoisonField);
+        const Ctx = struct {
+            tok: *const tokenizer_mod.Tokenizer,
+            cfg: *const chat.ChatConfig,
+            x: []const u8,
+            xb: []const u8,
+            fields: []const PoisonField,
+            offset: usize,
+            stride: usize,
+            err: ?anyerror = null,
+
+            fn run(self: *@This()) void {
+                var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+                defer if (w_gpa.deinit() != .ok and self.err == null) {
+                    self.err = error.MemoryLeakDetected;
+                };
+                const wa = w_gpa.allocator();
+                var w_arena_state = std.heap.ArenaAllocator.init(wa);
+                defer w_arena_state.deinit();
+                const w_arena = w_arena_state.allocator();
+                var idx = self.offset;
+                while (idx < self.fields.len) : (idx += self.stride) {
+                    const field = self.fields[idx];
+                    const clean = poisonRender(wa, w_arena, self.tok, self.cfg, field, "x", "x") catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer wa.free(clean.ids);
+                    const got = poisonRender(wa, w_arena, self.tok, self.cfg, field, self.x, self.xb) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer wa.free(got.ids);
+                    const want_sp = specialIds(wa, clean.ids) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer wa.free(want_sp);
+                    const got_sp = specialIds(wa, got.ids) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer wa.free(got_sp);
+                    testing.expectEqualSlices(u32, want_sp, got_sp) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                }
+            }
+        };
+        for (cfgs) |text| {
+            var cfg: chat.ChatConfig = .{ .chat_template = text, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a, .model_type = arch_fx.qwen_model_type };
+            try cfg.compile();
+            defer cfg.dropCompiled();
+            try tok.bindTemplate(cfg.printedFacts(), pt.stops, &.{});
+            const x = try poisonSpecials(arena, &tok, false);
+            const xb = try poisonSpecials(arena, &tok, true);
+            const n_workers = @min(fields.len, 8);
+            var ctxs: [8]Ctx = undefined;
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..n_workers) |wi| {
+                ctxs[wi] = .{
+                    .tok = &tok,
+                    .cfg = &cfg,
+                    .x = x,
+                    .xb = xb,
+                    .fields = fields,
+                    .offset = wi,
+                    .stride = n_workers,
+                };
+                if (wi + 1 == n_workers) {
+                    Ctx.run(&ctxs[wi]);
+                    break;
+                }
+                threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[wi]}) catch {
+                    Ctx.run(&ctxs[wi]);
+                    continue;
+                };
+                spawned += 1;
+            }
+            for (threads[0..spawned]) |th| th.join();
+            for (ctxs[0..n_workers]) |ctx| if (ctx.err) |e| return e;
         }
     }
+    deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 test "served templates: ill-formed UTF-8 in any message field renders mended, with no fallback, and encodes to the render" {

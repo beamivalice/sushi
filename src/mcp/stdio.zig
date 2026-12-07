@@ -1,0 +1,1960 @@
+//! `sushi mcp`: Generalized stdio JSON-RPC 2.0 MCP server (and shared JSON-RPC dispatcher for
+//! the optional auto-OFF loopback HTTP MCP listener in `src/mcp/http_server.zig`).
+//!
+//! Architecture:
+//! - Stdio NDJSON JSON-RPC 2.0 transport (`initialize`, `notifications/initialized`, `ping`,
+//!   `tools/list`, `tools/call`, `notifications/cancelled`), zero GPU wake (`commandUsesGpu=false`).
+//! - Extensible `ToolDef` registry + `Responder` sink so future tools (e.g. `image_to_svg`)
+//!   plug into both stdio and HTTP transports with zero duplication.
+//! - Direct Sushi server tools (`list_models`, `server_status`, `chat` with stateful `session_id`
+//!   transcripts for prefix-cache reuse & workspace-confined `files` reads via `repl_tools.confinePath`).
+//! - Shared `omp`/`pi` RPC worker bridge tools (`agent_spawn`, `agent_steer`, `agent_follow_up`,
+//!   `agent_status`, `agent_abort`), with automatic subprocess termination & reaping on shutdown.
+const std = @import("std");
+const builtin = @import("builtin");
+const posix = std.posix;
+const http = @import("../http.zig");
+const repl_tools = @import("../repl_tools.zig");
+const json_text = @import("../text/json_text.zig");
+const mcp_http = @import("http_client.zig");
+const pi_bridge = @import("pi_bridge.zig");
+
+pub const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_ACTIVE_WORKERS: usize = 64;
+pub const MAX_CHAT_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_CHAT_TOTAL_FILE_BYTES: usize = 1024 * 1024;
+pub const MAX_CHAT_FILES: usize = 16;
+pub const MAX_SESSIONS: usize = 64;
+pub const MAX_SESSION_MESSAGES: usize = 256;
+
+pub const McpOptions = struct {
+    url: []const u8 = "http://127.0.0.1:12345",
+    root: ?[]const u8 = null,
+    api_key: ?[]const u8 = null,
+    agent: []const u8 = "omp",
+};
+
+pub const Responder = struct {
+    ctx: *ServerCtx,
+    id_json: []const u8,
+    /// When non-null (HTTP MCP mode), writes the JSON-RPC response line into this buffer;
+    /// when null (stdio MCP mode), writes an NDJSON line to `ctx.stdout_file` under `ctx.stdout_mu`.
+    out_buf: ?*std.ArrayList(u8) = null,
+
+    pub fn emit(self: Responder, line: []const u8) void {
+        if (self.out_buf) |buf| {
+            buf.clearRetainingCapacity();
+            buf.appendSlice(self.ctx.allocator, line) catch {};
+        } else {
+            self.ctx.writeLine(line);
+        }
+    }
+
+    pub fn sendResult(self: Responder, result_json: []const u8) void {
+        const msg = std.fmt.allocPrint(self.ctx.allocator, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":{s}}}", .{ self.id_json, result_json }) catch return;
+        defer self.ctx.allocator.free(msg);
+        self.emit(msg);
+    }
+
+    pub fn sendError(self: Responder, code: i32, message: []const u8) void {
+        const msg = http.formatJsonRpcError(self.ctx.allocator, self.id_json, code, message) catch return;
+        defer self.ctx.allocator.free(msg);
+        self.emit(msg);
+    }
+
+    pub fn sendToolText(self: Responder, text: []const u8, is_error: bool) void {
+        const res = std.fmt.allocPrint(
+            self.ctx.allocator,
+            "{{\"content\":[{{\"type\":\"text\",\"text\":{f}}}],\"isError\":{s}}}",
+            .{ json_text.Str{ .s = text }, if (is_error) "true" else "false" },
+        ) catch return;
+        defer self.ctx.allocator.free(res);
+        self.sendResult(res);
+    }
+};
+
+pub const ToolHandler = *const fn (*ServerCtx, Responder, ?std.json.ObjectMap, *mcp_http.CancelSlot) void;
+
+pub const ToolDef = struct {
+    name: []const u8,
+    description: []const u8,
+    input_schema_json: []const u8,
+    handler: ToolHandler,
+};
+
+const ChatMessage = struct {
+    role: []u8,
+    content: []u8,
+
+    fn deinit(self: ChatMessage, allocator: std.mem.Allocator) void {
+        allocator.free(self.role);
+        allocator.free(self.content);
+    }
+};
+
+const ChatSession = struct {
+    id: []u8,
+    messages: std.ArrayList(ChatMessage) = .empty,
+
+    fn deinit(self: *ChatSession, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        for (self.messages.items) |m| m.deinit(allocator);
+        self.messages.deinit(allocator);
+    }
+};
+
+const ActiveCall = struct {
+    id_key: []u8,
+    slot: *mcp_http.CancelSlot,
+};
+
+pub const ServerCtx = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    root: []const u8,
+    api_key: ?[]const u8,
+    stdout_file: ?std.Io.File = null,
+    tools: []const ToolDef,
+    tools_list_json: []u8,
+    /// When false (e.g. HTTP MCP without `--mcp-root`), `chat.files` is disabled to keep the server filesystem-blind.
+    allow_files: bool = true,
+    bridge: pi_bridge.Bridge,
+
+    stdout_mu: std.Io.Mutex = .init,
+    calls_mu: std.Io.Mutex = .init,
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    active_calls: std.ArrayList(ActiveCall) = .empty,
+    workers_mu: std.Io.Mutex = .init,
+    workers_done: std.Io.Condition = .init,
+    active_workers: usize = 0,
+    sessions_mu: std.Io.Mutex = .init,
+    sessions: std.ArrayList(ChatSession) = .empty,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        url: []const u8,
+        root: []const u8,
+        api_key: ?[]const u8,
+        default_agent: []const u8,
+        tools: []const ToolDef,
+        allow_files: bool,
+        stdout_file: ?std.Io.File,
+    ) !ServerCtx {
+        const tools_json = try formatToolsListJson(allocator, tools);
+        errdefer allocator.free(tools_json);
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .url = url,
+            .root = root,
+            .api_key = api_key,
+            .stdout_file = stdout_file,
+            .tools = tools,
+            .tools_list_json = tools_json,
+            .allow_files = allow_files,
+            .bridge = pi_bridge.Bridge.init(allocator, io, url, root, api_key, default_agent),
+        };
+    }
+
+    pub fn deinit(self: *ServerCtx) void {
+        self.cancelAll();
+        self.bridge.shutdownAll();
+        self.waitAllWorkers();
+        self.bridge.deinit();
+
+        for (self.active_calls.items) |c| self.allocator.free(c.id_key);
+        self.active_calls.deinit(self.allocator);
+
+        for (self.sessions.items) |*s| s.deinit(self.allocator);
+        self.sessions.deinit(self.allocator);
+
+        self.allocator.free(self.tools_list_json);
+    }
+
+    fn tryWorkerEnter(self: *ServerCtx) bool {
+        self.workers_mu.lockUncancelable(self.io);
+        defer self.workers_mu.unlock(self.io);
+        if (self.active_workers >= MAX_ACTIVE_WORKERS) return false;
+        self.active_workers += 1;
+        return true;
+    }
+
+    fn workerLeave(self: *ServerCtx) void {
+        self.workers_mu.lockUncancelable(self.io);
+        self.active_workers -= 1;
+        const done = self.active_workers == 0;
+        self.workers_mu.unlock(self.io);
+        if (done) self.workers_done.broadcast(self.io);
+    }
+
+    fn waitAllWorkers(self: *ServerCtx) void {
+        self.workers_mu.lockUncancelable(self.io);
+        defer self.workers_mu.unlock(self.io);
+        while (self.active_workers > 0) {
+            self.workers_done.waitUncancelable(self.io, &self.workers_mu);
+        }
+    }
+
+    pub fn writeLine(self: *ServerCtx, line: []const u8) void {
+        const sf = self.stdout_file orelse return;
+        self.stdout_mu.lockUncancelable(self.io);
+        defer self.stdout_mu.unlock(self.io);
+        var buf: [8192]u8 = undefined;
+        var w = sf.writerStreaming(self.io, &buf);
+        w.interface.writeAll(line) catch {};
+        w.interface.writeByte('\n') catch {};
+        w.interface.flush() catch {};
+    }
+
+    pub fn registerCall(self: *ServerCtx, id_key: []const u8, slot: *mcp_http.CancelSlot) !void {
+        self.calls_mu.lockUncancelable(self.io);
+        defer self.calls_mu.unlock(self.io);
+        if (self.shutting_down.load(.acquire)) {
+            slot.cancel(self.io);
+        }
+        const dup = try self.allocator.dupe(u8, id_key);
+        errdefer self.allocator.free(dup);
+        try self.active_calls.append(self.allocator, .{ .id_key = dup, .slot = slot });
+    }
+
+    /// Unregisters by exact `*CancelSlot` pointer so duplicate request IDs can never
+    /// unlink another in-flight worker's slot and leave a dangling stack/heap pointer.
+    pub fn unregisterCall(self: *ServerCtx, slot: *mcp_http.CancelSlot) void {
+        self.calls_mu.lockUncancelable(self.io);
+        defer self.calls_mu.unlock(self.io);
+        for (self.active_calls.items, 0..) |c, i| {
+            if (c.slot == slot) {
+                self.allocator.free(c.id_key);
+                _ = self.active_calls.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    /// Cancels ALL active calls matching `id_key`.
+    pub fn cancelCall(self: *ServerCtx, id_key: []const u8) void {
+        self.calls_mu.lockUncancelable(self.io);
+        defer self.calls_mu.unlock(self.io);
+        for (self.active_calls.items) |c| {
+            if (std.mem.eql(u8, c.id_key, id_key)) {
+                c.slot.cancel(self.io);
+            }
+        }
+    }
+
+    pub fn cancelAll(self: *ServerCtx) void {
+        self.calls_mu.lockUncancelable(self.io);
+        defer self.calls_mu.unlock(self.io);
+        self.shutting_down.store(true, .release);
+        for (self.active_calls.items) |c| c.slot.cancel(self.io);
+    }
+
+    pub fn findTool(self: *const ServerCtx, name: []const u8) ?ToolDef {
+        for (self.tools) |tool| {
+            if (std.mem.eql(u8, tool.name, name)) return tool;
+        }
+        return null;
+    }
+
+    fn findSessionLocked(self: *ServerCtx, session_id: []const u8) ?*ChatSession {
+        for (self.sessions.items) |*s| {
+            if (std.mem.eql(u8, s.id, session_id)) return s;
+        }
+        return null;
+    }
+
+    fn snapshotSessionMessages(self: *ServerCtx, allocator: std.mem.Allocator, session_id: []const u8) !std.ArrayList(ChatMessage) {
+        var out: std.ArrayList(ChatMessage) = .empty;
+        errdefer {
+            for (out.items) |m| m.deinit(allocator);
+            out.deinit(allocator);
+        }
+        self.sessions_mu.lockUncancelable(self.io);
+        defer self.sessions_mu.unlock(self.io);
+        const sess = self.findSessionLocked(session_id) orelse return out;
+        for (sess.messages.items) |m| {
+            const role_c = try allocator.dupe(u8, m.role);
+            errdefer allocator.free(role_c);
+            const content_c = try allocator.dupe(u8, m.content);
+            errdefer allocator.free(content_c);
+            try out.append(allocator, .{ .role = role_c, .content = content_c });
+        }
+        return out;
+    }
+
+    fn commitSessionTurn(
+        self: *ServerCtx,
+        session_id: []const u8,
+        added_messages: []const ChatMessage,
+        assistant_reply: []const u8,
+    ) !usize {
+        const a = self.allocator;
+        self.sessions_mu.lockUncancelable(self.io);
+        defer self.sessions_mu.unlock(self.io);
+
+        var sess = self.findSessionLocked(session_id);
+        if (sess == null) {
+            if (self.sessions.items.len >= MAX_SESSIONS) {
+                self.sessions.items[0].deinit(a);
+                _ = self.sessions.orderedRemove(0);
+            }
+            const id_copy = try a.dupe(u8, session_id);
+            errdefer a.free(id_copy);
+            try self.sessions.append(a, .{ .id = id_copy });
+            sess = &self.sessions.items[self.sessions.items.len - 1];
+        }
+        const s = sess.?;
+        for (added_messages) |m| {
+            if (s.messages.items.len >= MAX_SESSION_MESSAGES) break;
+            const rc = try a.dupe(u8, m.role);
+            errdefer a.free(rc);
+            const cc = try a.dupe(u8, m.content);
+            errdefer a.free(cc);
+            try s.messages.append(a, .{ .role = rc, .content = cc });
+        }
+        if (s.messages.items.len < MAX_SESSION_MESSAGES) {
+            const rc = try a.dupe(u8, "assistant");
+            errdefer a.free(rc);
+            const cc = try a.dupe(u8, assistant_reply);
+            errdefer a.free(cc);
+            try s.messages.append(a, .{ .role = rc, .content = cc });
+        }
+        return s.messages.items.len;
+    }
+};
+
+// ── Extensible Tool Registry ────────────────────────────────────────────
+
+pub const builtin_tools = [_]ToolDef{
+    .{
+        .name = "list_models",
+        .description = "List models available on the connected Sushi server along with load state, capabilities, context length, and reasoning efforts.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{}}",
+        .handler = handleListModels,
+    },
+    .{
+        .name = "server_status",
+        .description = "Query the connected Sushi server's /props and /metrics.json endpoints and return compact server status (tolerating disabled optional endpoints).",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{}}",
+        .handler = handleServerStatus,
+    },
+    .{
+        .name = "chat",
+        .description = "Run a chat completion against the connected Sushi server (/v1/chat/completions). Supports optional session_id for multi-turn KV prefix-cache reuse, optional workspace-confined files, reasoning_effort, and mid-flight cancellation.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"User prompt text.\"},\"messages\":{\"type\":\"array\",\"description\":\"Optional explicit OpenAI chat messages array ({role, content}).\",\"items\":{\"type\":\"object\",\"required\":[\"role\",\"content\"],\"properties\":{\"role\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}}}},\"model\":{\"type\":\"string\",\"description\":\"Optional model id override.\"},\"system\":{\"type\":\"string\",\"description\":\"Optional system prompt (stored once on turn 1 when session_id is set).\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1},\"reasoning_effort\":{\"type\":\"string\",\"description\":\"Optional reasoning effort (e.g. off, low, medium, high, xhigh, max).\"},\"session_id\":{\"type\":\"string\",\"description\":\"Optional session id to preserve in-memory message history for Sushi KV prefix-cache reuse.\"},\"files\":{\"type\":\"array\",\"description\":\"Optional list of workspace-relative file paths read safely under --root and prepended to the prompt.\",\"items\":{\"type\":\"string\"}}}}",
+        .handler = handleChat,
+    },
+    .{
+        .name = "agent_spawn",
+        .description = "Spawn an omp or pi coding-agent worker in --mode rpc pointed at the connected Sushi server, confined to a workspace cwd, and send its initial prompt.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the agent worker.\"},\"agent\":{\"type\":\"string\",\"enum\":[\"omp\",\"pi\"],\"description\":\"Agent harness override: 'omp' or 'pi'.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist passed to --tools.\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level passed to --thinking.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override (--system-prompt).\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt (--append-system-prompt).\"}}}",
+        .handler = handleAgentSpawn,
+    },
+    .{
+        .name = "agent_steer",
+        .description = "Send a live mid-turn steering message ({\"type\":\"steer\"}) to a running omp/pi RPC worker.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\",\"message\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
+        .handler = handleAgentSteer,
+    },
+    .{
+        .name = "agent_follow_up",
+        .description = "Send a follow-up prompt (starts immediately when idle or queues when streaming) to an omp/pi RPC worker.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\",\"message\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
+        .handler = handleAgentFollowUp,
+    },
+    .{
+        .name = "agent_status",
+        .description = "Inspect an omp/pi RPC worker's state (running/idle/exited/error), turn & tool counters, recent events tail, and latest assistant text (or list all workers if worker_id is omitted).",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\",\"description\":\"Worker id from agent_spawn (omit to list all workers).\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"description\":\"Optional wait up to 30000 ms for a running worker to finish its turn.\"},\"max_events\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64,\"default\":20,\"description\":\"Maximum recent events to include.\"}}}",
+        .handler = handleAgentStatus,
+    },
+    .{
+        .name = "agent_abort",
+        .description = "Send {\"type\":\"abort\"} to an omp/pi RPC worker, and optionally terminate & reap the subprocess (terminate: true).",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"terminate\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true, shut down and reap the worker subprocess and clean up its temp config dir.\"}}}",
+        .handler = handleAgentAbort,
+    },
+};
+
+/// Direct server-only subset (no filesystem/agent tools) used by HTTP MCP when `--mcp-root` is not set.
+pub const direct_only_tools: []const ToolDef = builtin_tools[0..3];
+
+pub fn formatToolsListJson(allocator: std.mem.Allocator, tools: []const ToolDef) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"tools\":[");
+    for (tools, 0..) |t, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.print(
+            allocator,
+            "{{\"name\":{f},\"description\":{f},\"inputSchema\":{s}}}",
+            .{ json_text.Str{ .s = t.name }, json_text.Str{ .s = t.description }, t.input_schema_json },
+        );
+    }
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
+}
+
+// ── JSON-RPC Framing Helpers ────────────────────────────────────────────
+
+fn formatJsonRpcId(allocator: std.mem.Allocator, val: ?std.json.Value) ![]u8 {
+    const v = val orelse return try allocator.dupe(u8, "null");
+    return switch (v) {
+        .integer => |i| try std.fmt.allocPrint(allocator, "{d}", .{i}),
+        .string => |s| try std.fmt.allocPrint(allocator, "{f}", .{json_text.Str{ .s = s }}),
+        else => try allocator.dupe(u8, "null"),
+    };
+}
+
+fn getOptString(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = args.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+/// Ignores `SIGPIPE` so writing to a closed stdout/child pipe returns `EPIPE` instead of terminating the process.
+pub fn ignoreSigpipe() void {
+    const act: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.IGN },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    posix.sigaction(posix.SIG.PIPE, &act, null);
+}
+
+// ── Direct Sushi Server Tools ───────────────────────────────────────────
+
+fn handleListModels(ctx: *ServerCtx, resp_out: Responder, _: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const resp = mcp_http.requestWithOptions(
+        a,
+        ctx.io,
+        ctx.url,
+        "GET",
+        "/v1/models",
+        null,
+        "application/json",
+        ctx.api_key,
+        &.{},
+        cancel_slot,
+        .{ .send_timeout_sec = 5, .recv_timeout_sec = 15 },
+    ) catch |err| {
+        const msg = std.fmt.allocPrint(a, "Failed to query Sushi server /v1/models at {s}: {s}", .{ ctx.url, @errorName(err) }) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer resp.deinit(a);
+    if (resp.status != 200) {
+        const msg = std.fmt.allocPrint(a, "Sushi server /v1/models returned HTTP {d}: {s}", .{
+            resp.status,
+            resp.body[0..@min(resp.body.len, 512)],
+        }) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, a, resp.body, .{}) catch {
+        resp_out.sendToolText("Invalid /v1/models JSON from Sushi server", true);
+        return;
+    };
+    defer parsed.deinit();
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    out.print(a, "{{\"url\":{f},\"models\":[", .{json_text.Str{ .s = ctx.url }}) catch return;
+
+    var count: usize = 0;
+    if (parsed.value == .object) if (parsed.value.object.get("data")) |dv| if (dv == .array) {
+        for (dv.array.items) |item| {
+            if (item != .object) continue;
+            const obj = item.object;
+            const mid = if (obj.get("id")) |v| (if (v == .string) v.string else "") else "";
+            const state = if (obj.get("state")) |v| (if (v == .string) v.string else "unknown") else "unknown";
+            const loaded = if (obj.get("loaded")) |v| (v == .bool and v.bool) else false;
+            const bytes_res: i64 = if (obj.get("bytes_resident")) |v| (if (v == .integer) v.integer else 0) else 0;
+            const max_ctx: i64 = if (obj.get("max_model_len")) |v|
+                (if (v == .integer) v.integer else 0)
+            else if (obj.get("context_length")) |v|
+                (if (v == .integer) v.integer else 0)
+            else
+                0;
+
+            if (count > 0) out.append(a, ',') catch return;
+            out.print(a, "{{\"id\":{f},\"loaded\":{s},\"state\":{f},\"bytes_resident\":{d}", .{
+                json_text.Str{ .s = mid },
+                if (loaded) "true" else "false",
+                json_text.Str{ .s = state },
+                bytes_res,
+            }) catch return;
+            if (max_ctx > 0) {
+                out.print(a, ",\"max_model_len\":{d}", .{max_ctx}) catch return;
+            }
+            if (obj.get("capabilities")) |caps| if (caps == .array) {
+                out.appendSlice(a, ",\"capabilities\":[") catch return;
+                var ci: usize = 0;
+                for (caps.array.items) |c| {
+                    if (c != .string) continue;
+                    if (ci > 0) out.append(a, ',') catch return;
+                    out.print(a, "{f}", .{json_text.Str{ .s = c.string }}) catch return;
+                    ci += 1;
+                }
+                out.append(a, ']') catch return;
+            };
+            if (obj.get("reasoning_efforts")) |effs| if (effs == .array) {
+                out.appendSlice(a, ",\"reasoning_efforts\":[") catch return;
+                var ei: usize = 0;
+                for (effs.array.items) |e| {
+                    if (e != .string) continue;
+                    if (ei > 0) out.append(a, ',') catch return;
+                    out.print(a, "{f}", .{json_text.Str{ .s = e.string }}) catch return;
+                    ei += 1;
+                }
+                out.append(a, ']') catch return;
+            };
+            if (obj.get("default_reasoning_effort")) |def| if (def == .string) {
+                out.print(a, ",\"default_reasoning_effort\":{f}", .{json_text.Str{ .s = def.string }}) catch return;
+            };
+            out.append(a, '}') catch return;
+            count += 1;
+        }
+    };
+    out.append(a, ']') catch return;
+
+    // Best-effort `/props` enrichment (gracefully omitted if unavailable).
+    if (!cancel_slot.isCancelled(ctx.io)) {
+        if (mcp_http.requestWithOptions(
+            a,
+            ctx.io,
+            ctx.url,
+            "GET",
+            "/props",
+            null,
+            "application/json",
+            ctx.api_key,
+            &.{},
+            cancel_slot,
+            .{ .send_timeout_sec = 2, .recv_timeout_sec = 5, .max_response_bytes = 1024 * 1024 },
+        )) |pr| {
+            defer pr.deinit(a);
+            if (pr.status == 200) {
+                var pp = std.json.parseFromSlice(std.json.Value, a, pr.body, .{}) catch null;
+                if (pp) |*p| {
+                    defer p.deinit();
+                    if (p.value == .object) {
+                        out.print(a, ",\"props\":{s}", .{std.mem.trim(u8, pr.body, " \t\r\n")}) catch return;
+                    }
+                }
+            }
+        } else |_| {}
+    }
+
+    out.append(a, '}') catch return;
+    resp_out.sendToolText(out.items, false);
+}
+
+fn fetchJsonObjectOptional(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    url: []const u8,
+    path: []const u8,
+    api_key: ?[]const u8,
+    cancel_slot: *mcp_http.CancelSlot,
+) !?[]u8 {
+    const resp = mcp_http.requestWithOptions(
+        allocator,
+        io,
+        url,
+        "GET",
+        path,
+        null,
+        "application/json",
+        api_key,
+        &.{},
+        cancel_slot,
+        .{ .send_timeout_sec = 3, .recv_timeout_sec = 10, .max_response_bytes = 2 * 1024 * 1024 },
+    ) catch |err| switch (err) {
+        error.Cancelled => return error.Cancelled,
+        else => return error.Unreachable,
+    };
+    defer resp.deinit(allocator);
+    if (resp.status != 200) return null;
+    const trimmed = std.mem.trim(u8, resp.body, " \t\r\n");
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    return try allocator.dupe(u8, trimmed);
+}
+
+fn handleServerStatus(ctx: *ServerCtx, resp_out: Responder, _: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    var any_reachable = false;
+
+    const props_json: ?[]u8 = if (fetchJsonObjectOptional(a, ctx.io, ctx.url, "/props", ctx.api_key, cancel_slot)) |opt| blk: {
+        any_reachable = true;
+        break :blk opt;
+    } else |err| switch (err) {
+        error.Cancelled => {
+            resp_out.sendToolText("server_status cancelled", true);
+            return;
+        },
+        else => null,
+    };
+    defer if (props_json) |p| a.free(p);
+
+    const metrics_json: ?[]u8 = if (fetchJsonObjectOptional(a, ctx.io, ctx.url, "/metrics.json", ctx.api_key, cancel_slot)) |opt| blk: {
+        any_reachable = true;
+        break :blk opt;
+    } else |err| switch (err) {
+        error.Cancelled => {
+            resp_out.sendToolText("server_status cancelled", true);
+            return;
+        },
+        else => null,
+    };
+    defer if (metrics_json) |m| a.free(m);
+
+    if (!any_reachable) {
+        if (mcp_http.requestWithOptions(
+            a,
+            ctx.io,
+            ctx.url,
+            "GET",
+            "/health",
+            null,
+            "application/json",
+            ctx.api_key,
+            &.{},
+            cancel_slot,
+            .{ .send_timeout_sec = 2, .recv_timeout_sec = 5, .max_response_bytes = 64 * 1024 },
+        )) |hr| {
+            defer hr.deinit(a);
+            any_reachable = hr.status > 0;
+        } else |_| {}
+    }
+
+    if (!any_reachable) {
+        const msg = std.fmt.allocPrint(a, "Sushi server at {s} is unreachable", .{ctx.url}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    out.print(a, "{{\"url\":{f},\"reachable\":true,\"props\":{s},\"metrics\":{s}}}", .{
+        json_text.Str{ .s = ctx.url },
+        props_json orelse "null",
+        metrics_json orelse "null",
+    }) catch return;
+    resp_out.sendToolText(out.items, false);
+}
+
+fn readConfinedFilesBlock(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    files_val: std.json.Value,
+    err_buf: *std.ArrayList(u8),
+) ![]u8 {
+    if (files_val != .array) {
+        try err_buf.appendSlice(allocator, "'files' must be an array of workspace file paths");
+        return error.InvalidFiles;
+    }
+    if (files_val.array.items.len > MAX_CHAT_FILES) {
+        try err_buf.print(allocator, "Too many files in 'files' (max {d})", .{MAX_CHAT_FILES});
+        return error.InvalidFiles;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var total_bytes: usize = 0;
+
+    for (files_val.array.items) |item| {
+        if (item != .string or item.string.len == 0) {
+            try err_buf.appendSlice(allocator, "Every entry in 'files' must be a non-empty string path");
+            return error.InvalidFiles;
+        }
+        const user_path = item.string;
+        const real_path = switch (repl_tools.confinePath(allocator, io, root, user_path) catch {
+            try err_buf.print(allocator, "Failed to resolve file path '{s}'", .{user_path});
+            return error.InvalidFiles;
+        }) {
+            .ok => |p| p,
+            .refused => |msg| {
+                try err_buf.print(allocator, "File '{s}' refused: {s}", .{ user_path, msg });
+                return error.InvalidFiles;
+            },
+        };
+        defer allocator.free(real_path);
+
+        var f = std.Io.Dir.openFileAbsolute(io, real_path, .{}) catch |err| {
+            try err_buf.print(allocator, "Cannot open file '{s}': {s}", .{ user_path, @errorName(err) });
+            return error.InvalidFiles;
+        };
+        defer f.close(io);
+
+        const remaining_total = MAX_CHAT_TOTAL_FILE_BYTES -| total_bytes;
+        const read_cap = @min(MAX_CHAT_FILE_BYTES, remaining_total);
+        if (read_cap == 0) {
+            try err_buf.print(allocator, "Total attached files size exceeds {d} byte limit", .{MAX_CHAT_TOTAL_FILE_BYTES});
+            return error.InvalidFiles;
+        }
+
+        var rbuf: [8192]u8 = undefined;
+        var r = f.reader(io, &rbuf);
+        const contents = r.interface.allocRemaining(allocator, .limited(read_cap)) catch |err| {
+            try err_buf.print(allocator, "Cannot read file '{s}' (cap {d} bytes): {s}", .{ user_path, read_cap, @errorName(err) });
+            return error.InvalidFiles;
+        };
+        defer allocator.free(contents);
+        total_bytes += contents.len;
+
+        try out.print(allocator, "<file path=\"{s}\">\n{s}\n</file>\n\n", .{ user_path, contents });
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn handleChat(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('prompt' or 'messages' is required)", true);
+        return;
+    };
+
+    const prompt_opt = getOptString(args, "prompt");
+    const messages_val = args.get("messages");
+    if (prompt_opt == null and messages_val == null) {
+        resp_out.sendToolText("Either 'prompt' or 'messages' is required", true);
+        return;
+    }
+
+    const session_id_opt: ?[]const u8 = if (getOptString(args, "session_id")) |sid|
+        (if (sid.len > 0) sid else null)
+    else
+        null;
+    const system_opt = getOptString(args, "system");
+    const model_opt = getOptString(args, "model");
+    const effort_opt = getOptString(args, "reasoning_effort");
+
+    var temp_opt: ?f64 = null;
+    if (args.get("temperature")) |tv| {
+        const tf: ?f64 = switch (tv) {
+            .float => |f| f,
+            .integer => |i| @floatFromInt(i),
+            else => null,
+        };
+        if (tf == null or !std.math.isFinite(tf.?) or tf.? < 0.0 or tf.? > 2.0) {
+            resp_out.sendToolText("'temperature' must be a number between 0.0 and 2.0", true);
+            return;
+        }
+        temp_opt = tf;
+    }
+
+    var max_tokens_opt: ?u32 = null;
+    if (args.get("max_tokens")) |mv| {
+        if (mv != .integer or mv.integer <= 0) {
+            resp_out.sendToolText("'max_tokens' must be a positive integer", true);
+            return;
+        }
+        max_tokens_opt = std.math.cast(u32, mv.integer) orelse {
+            resp_out.sendToolText("'max_tokens' is out of range", true);
+            return;
+        };
+    }
+
+    // Read optional workspace-confined files (refused when `allow_files == false`, e.g. HTTP MCP without `--mcp-root`).
+    var files_prefix: []u8 = &.{};
+    defer if (files_prefix.len > 0) a.free(files_prefix);
+    if (args.get("files")) |fv| {
+        if (!ctx.allow_files) {
+            resp_out.sendToolText("'files' is disabled on this MCP server (configure --mcp-root to enable confined workspace reads)", true);
+            return;
+        }
+        var ferr: std.ArrayList(u8) = .empty;
+        defer ferr.deinit(a);
+        files_prefix = readConfinedFilesBlock(a, ctx.io, ctx.root, fv, &ferr) catch {
+            resp_out.sendToolText(if (ferr.items.len > 0) ferr.items else "Failed to read attached files", true);
+            return;
+        };
+    }
+
+    // Load prior session messages (if stateful) and construct delta messages for this turn.
+    var prior_msgs: std.ArrayList(ChatMessage) = if (session_id_opt) |sid|
+        ctx.snapshotSessionMessages(a, sid) catch {
+            resp_out.sendToolText("Failed to read session history", true);
+            return;
+        }
+    else
+        .empty;
+    defer {
+        for (prior_msgs.items) |m| m.deinit(a);
+        prior_msgs.deinit(a);
+    }
+
+    var turn_msgs: std.ArrayList(ChatMessage) = .empty;
+    defer {
+        for (turn_msgs.items) |m| m.deinit(a);
+        turn_msgs.deinit(a);
+    }
+
+    // Only prepend system prompt when there is no prior history so prefix cache remains immutable.
+    if (prior_msgs.items.len == 0) {
+        if (system_opt) |sys| if (sys.len > 0) {
+            const rc = a.dupe(u8, "system") catch return;
+            const cc = a.dupe(u8, sys) catch {
+                a.free(rc);
+                return;
+            };
+            turn_msgs.append(a, .{ .role = rc, .content = cc }) catch {
+                a.free(rc);
+                a.free(cc);
+                return;
+            };
+        };
+    }
+
+    if (messages_val) |mv| {
+        if (mv != .array) {
+            resp_out.sendToolText("'messages' must be an array of {role, content} objects", true);
+            return;
+        }
+        for (mv.array.items) |item| {
+            if (item != .object) {
+                resp_out.sendToolText("Each item in 'messages' must be an object", true);
+                return;
+            }
+            const rv = item.object.get("role") orelse {
+                resp_out.sendToolText("Each message must have string 'role' and 'content'", true);
+                return;
+            };
+            const cv = item.object.get("content") orelse {
+                resp_out.sendToolText("Each message must have string 'role' and 'content'", true);
+                return;
+            };
+            if (rv != .string or cv != .string) {
+                resp_out.sendToolText("Each message must have string 'role' and 'content'", true);
+                return;
+            }
+            const rc = a.dupe(u8, rv.string) catch return;
+            const cc = a.dupe(u8, cv.string) catch {
+                a.free(rc);
+                return;
+            };
+            turn_msgs.append(a, .{ .role = rc, .content = cc }) catch {
+                a.free(rc);
+                a.free(cc);
+                return;
+            };
+        }
+    }
+
+    if (prompt_opt) |prompt| {
+        const user_content = if (files_prefix.len > 0)
+            std.fmt.allocPrint(a, "{s}{s}", .{ files_prefix, prompt }) catch return
+        else
+            a.dupe(u8, prompt) catch return;
+        const rc = a.dupe(u8, "user") catch {
+            a.free(user_content);
+            return;
+        };
+        turn_msgs.append(a, .{ .role = rc, .content = user_content }) catch {
+            a.free(rc);
+            a.free(user_content);
+            return;
+        };
+    } else if (files_prefix.len > 0) {
+        const rc = a.dupe(u8, "user") catch return;
+        const cc = a.dupe(u8, files_prefix) catch {
+            a.free(rc);
+            return;
+        };
+        turn_msgs.append(a, .{ .role = rc, .content = cc }) catch {
+            a.free(rc);
+            a.free(cc);
+            return;
+        };
+    }
+
+    // Reject empty message list cleanly (e.g. `messages: []` with no `prompt`).
+    if (prior_msgs.items.len == 0 and turn_msgs.items.len == 0) {
+        resp_out.sendToolText("At least one message or non-empty 'prompt' is required", true);
+        return;
+    }
+
+    // Build `/v1/chat/completions` JSON payload.
+    var req_body: std.ArrayList(u8) = .empty;
+    defer req_body.deinit(a);
+    req_body.appendSlice(a, "{\"stream\":false") catch return;
+    if (model_opt) |m| if (m.len > 0) {
+        req_body.print(a, ",\"model\":{f}", .{json_text.Str{ .s = m }}) catch return;
+    };
+    if (temp_opt) |t| {
+        req_body.print(a, ",\"temperature\":{d:.4}", .{t}) catch return;
+    }
+    if (max_tokens_opt) |mt| {
+        req_body.print(a, ",\"max_tokens\":{d}", .{mt}) catch return;
+    }
+    if (effort_opt) |ef| if (ef.len > 0) {
+        req_body.print(a, ",\"reasoning_effort\":{f}", .{json_text.Str{ .s = ef }}) catch return;
+    };
+    req_body.appendSlice(a, ",\"messages\":[") catch return;
+    var m_idx: usize = 0;
+    for (prior_msgs.items) |m| {
+        if (m_idx > 0) req_body.append(a, ',') catch return;
+        req_body.print(a, "{{\"role\":{f},\"content\":{f}}}", .{
+            json_text.Str{ .s = m.role },
+            json_text.Str{ .s = m.content },
+        }) catch return;
+        m_idx += 1;
+    }
+    for (turn_msgs.items) |m| {
+        if (m_idx > 0) req_body.append(a, ',') catch return;
+        req_body.print(a, "{{\"role\":{f},\"content\":{f}}}", .{
+            json_text.Str{ .s = m.role },
+            json_text.Str{ .s = m.content },
+        }) catch return;
+        m_idx += 1;
+    }
+    req_body.appendSlice(a, "]}") catch return;
+
+    const resp = mcp_http.request(
+        a,
+        ctx.io,
+        ctx.url,
+        "POST",
+        "/v1/chat/completions",
+        "application/json",
+        "application/json",
+        ctx.api_key,
+        req_body.items,
+        cancel_slot,
+    ) catch |err| {
+        const msg = std.fmt.allocPrint(a, "Sushi /v1/chat/completions failed ({s}): {s}", .{ ctx.url, @errorName(err) }) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer resp.deinit(a);
+
+    if (resp.status != 200) {
+        const msg = std.fmt.allocPrint(a, "Sushi /v1/chat/completions returned HTTP {d}: {s}", .{
+            resp.status,
+            resp.body[0..@min(resp.body.len, 1024)],
+        }) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, a, resp.body, .{}) catch {
+        resp_out.sendToolText("Invalid JSON response from /v1/chat/completions", true);
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        resp_out.sendToolText("Unexpected non-object response from /v1/chat/completions", true);
+        return;
+    }
+    const root_obj = parsed.value.object;
+    const choices_v = root_obj.get("choices") orelse {
+        resp_out.sendToolText("Response missing 'choices'", true);
+        return;
+    };
+    if (choices_v != .array or choices_v.array.items.len == 0 or choices_v.array.items[0] != .object) {
+        resp_out.sendToolText("Response has empty or malformed 'choices'", true);
+        return;
+    }
+    const ch0 = choices_v.array.items[0].object;
+    const msg_obj = if (ch0.get("message")) |mv| (if (mv == .object) mv.object else null) else null;
+    const content_str: []const u8 = if (msg_obj) |mo|
+        (if (mo.get("content")) |cv| (if (cv == .string) cv.string else "") else "")
+    else
+        "";
+    const reasoning_str: ?[]const u8 = if (msg_obj) |mo|
+        (if (mo.get("reasoning_content")) |rv| (if (rv == .string and rv.string.len > 0) rv.string else null) else null)
+    else
+        null;
+    const finish_reason: []const u8 = if (ch0.get("finish_reason")) |fv| (if (fv == .string) fv.string else "unknown") else "unknown";
+    const resp_model: []const u8 = if (root_obj.get("model")) |mv| (if (mv == .string) mv.string else "") else "";
+
+    var total_session_msgs: ?usize = null;
+    if (session_id_opt) |sid| {
+        total_session_msgs = ctx.commitSessionTurn(sid, turn_msgs.items, content_str) catch null;
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    out.print(a, "{{\"content\":{f},\"finish_reason\":{f}", .{
+        json_text.Str{ .s = content_str },
+        json_text.Str{ .s = finish_reason },
+    }) catch return;
+    if (resp_model.len > 0) {
+        out.print(a, ",\"model\":{f}", .{json_text.Str{ .s = resp_model }}) catch return;
+    }
+    if (reasoning_str) |rs| {
+        out.print(a, ",\"reasoning_content\":{f}", .{json_text.Str{ .s = rs }}) catch return;
+    }
+    if (root_obj.get("usage")) |uv| if (uv == .object) {
+        const usage_json = std.json.Stringify.valueAlloc(a, uv, .{}) catch return;
+        defer a.free(usage_json);
+        out.print(a, ",\"usage\":{s}", .{usage_json}) catch return;
+    };
+    if (session_id_opt) |sid| {
+        out.print(a, ",\"session_id\":{f}", .{json_text.Str{ .s = sid }}) catch return;
+        if (total_session_msgs) |n| {
+            out.print(a, ",\"message_count\":{d}", .{n}) catch return;
+        }
+    }
+    out.append(a, '}') catch return;
+    resp_out.sendToolText(out.items, false);
+}
+
+// ── Shared `omp` / `pi` RPC Worker Bridge Tools ─────────────────────────
+
+fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('prompt' is required)", true);
+        return;
+    };
+    const prompt = getOptString(args, "prompt") orelse {
+        resp_out.sendToolText("'prompt' must be a non-empty string", true);
+        return;
+    };
+    if (prompt.len == 0) {
+        resp_out.sendToolText("'prompt' must be a non-empty string", true);
+        return;
+    }
+
+    const res_json = ctx.bridge.spawn(.{
+        .prompt = prompt,
+        .agent = getOptString(args, "agent"),
+        .cwd = getOptString(args, "cwd"),
+        .model = getOptString(args, "model"),
+        .tools = getOptString(args, "tools"),
+        .thinking = getOptString(args, "thinking"),
+        .system_prompt = getOptString(args, "system_prompt"),
+        .append_system_prompt = getOptString(args, "append_system_prompt"),
+    }, cancel_slot) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_spawn failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleAgentSteer(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('worker_id' and 'message' are required)", true);
+        return;
+    };
+    const wid = getOptString(args, "worker_id") orelse {
+        resp_out.sendToolText("'worker_id' must be a string", true);
+        return;
+    };
+    const message = getOptString(args, "message") orelse {
+        resp_out.sendToolText("'message' must be a string", true);
+        return;
+    };
+    const res_json = ctx.bridge.steer(wid, message) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_steer failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleAgentFollowUp(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('worker_id' and 'message' are required)", true);
+        return;
+    };
+    const wid = getOptString(args, "worker_id") orelse {
+        resp_out.sendToolText("'worker_id' must be a string", true);
+        return;
+    };
+    const message = getOptString(args, "message") orelse {
+        resp_out.sendToolText("'message' must be a string", true);
+        return;
+    };
+    const res_json = ctx.bridge.followUp(wid, message) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_follow_up failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleAgentStatus(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const wid: ?[]const u8 = if (args_opt) |args| getOptString(args, "worker_id") else null;
+    var wait_ms: u64 = 0;
+    var max_events: usize = 20;
+    if (args_opt) |args| {
+        if (args.get("wait_ms")) |wv| {
+            if (wv == .integer) {
+                if (std.math.cast(u64, wv.integer)) |u| wait_ms = u;
+            }
+        }
+        if (args.get("max_events")) |mv| {
+            if (mv == .integer) {
+                if (std.math.cast(usize, mv.integer)) |u| max_events = u;
+            }
+        }
+    }
+
+    const res_json = ctx.bridge.status(wid, wait_ms, max_events, cancel_slot) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_status failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleAgentAbort(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('worker_id' is required)", true);
+        return;
+    };
+    const wid = getOptString(args, "worker_id") orelse {
+        resp_out.sendToolText("'worker_id' must be a string", true);
+        return;
+    };
+    const terminate = if (args.get("terminate")) |tv| (tv == .bool and tv.bool) else false;
+    const res_json = ctx.bridge.abort(wid, terminate) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_abort failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+// ── Shared Tool Call Execution & Sync Dispatch (used by both stdio & HTTP MCP) ──
+
+fn executeToolsCall(
+    ctx: *ServerCtx,
+    resp_out: Responder,
+    root: std.json.ObjectMap,
+    cancel_slot: *mcp_http.CancelSlot,
+) void {
+    const params = root.get("params") orelse {
+        resp_out.sendError(-32602, "Missing params");
+        return;
+    };
+    if (params != .object) {
+        resp_out.sendError(-32602, "params must be an object");
+        return;
+    }
+    const name_val = params.object.get("name") orelse {
+        resp_out.sendError(-32602, "Missing tool name");
+        return;
+    };
+    if (name_val != .string) {
+        resp_out.sendError(-32602, "Tool name must be a string");
+        return;
+    }
+    var args_obj: ?std.json.ObjectMap = null;
+    if (params.object.get("arguments")) |av| {
+        switch (av) {
+            .object => |o| args_obj = o,
+            .null => args_obj = null,
+            else => {
+                resp_out.sendError(-32602, "arguments must be an object");
+                return;
+            },
+        }
+    }
+
+    const tool = ctx.findTool(name_val.string) orelse {
+        resp_out.sendError(-32602, "Unknown tool name");
+        return;
+    };
+    tool.handler(ctx, resp_out, args_obj, cancel_slot);
+}
+
+/// Synchronously handles one JSON-RPC 2.0 request/notification line and returns an owned JSON
+/// response body, or `null` for notifications (JSON-RPC 2.0 §4.1). Used by `src/mcp/http_server.zig`.
+pub fn dispatchJsonRpcLineSync(
+    ctx: *ServerCtx,
+    line: []const u8,
+    cancel_slot: *mcp_http.CancelSlot,
+) !?[]u8 {
+    const a = ctx.allocator;
+    var out_buf: std.ArrayList(u8) = .empty;
+    errdefer out_buf.deinit(a);
+
+    const trimmed = std.mem.trim(u8, line, " \t\r\n");
+    if (trimmed.len == 0) {
+        const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
+        resp.sendError(-32600, "Invalid Request");
+        return try out_buf.toOwnedSlice(a);
+    }
+
+    var parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch {
+        const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
+        resp.sendError(-32700, "Parse error");
+        return try out_buf.toOwnedSlice(a);
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
+        resp.sendError(-32600, "Invalid Request");
+        return try out_buf.toOwnedSlice(a);
+    }
+    const root = parsed.value.object;
+    const method_val = root.get("method") orelse {
+        const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
+        resp.sendError(-32600, "Invalid Request");
+        return try out_buf.toOwnedSlice(a);
+    };
+    if (method_val != .string) {
+        const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
+        resp.sendError(-32600, "Invalid Request");
+        return try out_buf.toOwnedSlice(a);
+    }
+    const method = method_val.string;
+    const id_val = root.get("id");
+
+    if (std.mem.eql(u8, method, "notifications/initialized")) {
+        out_buf.deinit(a);
+        return null;
+    }
+    if (std.mem.eql(u8, method, "notifications/cancelled")) {
+        if (root.get("params")) |pv| if (pv == .object) {
+            if (pv.object.get("requestId")) |rv| {
+                const rid = formatJsonRpcId(a, rv) catch {
+                    out_buf.deinit(a);
+                    return null;
+                };
+                defer a.free(rid);
+                ctx.cancelCall(rid);
+            }
+        };
+        out_buf.deinit(a);
+        return null;
+    }
+
+    // JSON-RPC 2.0 §4.1: notifications (omitted "id") MUST NOT receive a response.
+    if (id_val == null) {
+        out_buf.deinit(a);
+        return null;
+    }
+
+    const id_json = try formatJsonRpcId(a, id_val);
+    defer a.free(id_json);
+    const resp: Responder = .{ .ctx = ctx, .id_json = id_json, .out_buf = &out_buf };
+
+    if (std.mem.eql(u8, method, "initialize")) {
+        resp.sendResult("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sushi-mcp\",\"version\":\"1.0.0\"}}");
+    } else if (std.mem.eql(u8, method, "ping")) {
+        resp.sendResult("{}");
+    } else if (std.mem.eql(u8, method, "tools/list")) {
+        resp.sendResult(ctx.tools_list_json);
+    } else if (std.mem.eql(u8, method, "tools/call")) {
+        try ctx.registerCall(id_json, cancel_slot);
+        defer ctx.unregisterCall(cancel_slot);
+        executeToolsCall(ctx, resp, root, cancel_slot);
+    } else {
+        resp.sendError(-32601, "Method not found");
+    }
+
+    if (out_buf.items.len == 0) {
+        out_buf.deinit(a);
+        return null;
+    }
+    return try out_buf.toOwnedSlice(a);
+}
+
+// ── Concurrent Stdio Tool Dispatch & Main Loop ──────────────────────────
+
+const WorkerJob = struct {
+    ctx: *ServerCtx,
+    id_json: []u8,
+    raw_line: []u8,
+    /// Embedded directly in `WorkerJob` and registered on the main loop *before* `Thread.spawn`
+    /// so immediate `notifications/cancelled` or stdin-EOF `cancelAll()` never misses a worker.
+    cancel_slot: mcp_http.CancelSlot = .{},
+
+    fn run(job: *WorkerJob) void {
+        const ctx = job.ctx;
+        const a = ctx.allocator;
+        defer {
+            ctx.unregisterCall(&job.cancel_slot);
+            a.free(job.id_json);
+            a.free(job.raw_line);
+            a.destroy(job);
+            ctx.workerLeave();
+        }
+        const resp: Responder = .{ .ctx = ctx, .id_json = job.id_json };
+
+        var parsed = std.json.parseFromSlice(std.json.Value, a, job.raw_line, .{}) catch {
+            resp.sendError(-32700, "Invalid JSON");
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            resp.sendError(-32600, "Invalid Request");
+            return;
+        }
+        executeToolsCall(ctx, resp, parsed.value.object, &job.cancel_slot);
+    }
+};
+
+fn splitFlagEq(arg: []const u8, flag: []const u8) ?[]const u8 {
+    if (arg.len > flag.len and std.mem.startsWith(u8, arg, flag) and arg[flag.len] == '=') {
+        return arg[flag.len + 1 ..];
+    }
+    return null;
+}
+
+pub fn parseOptions(args: []const []const u8) !McpOptions {
+    var opts: McpOptions = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "--url") and i + 1 < args.len) {
+            i += 1;
+            opts.url = args[i];
+        } else if (splitFlagEq(a, "--url")) |v| {
+            opts.url = v;
+        } else if (std.mem.eql(u8, a, "--root") and i + 1 < args.len) {
+            i += 1;
+            opts.root = args[i];
+        } else if (splitFlagEq(a, "--root")) |v| {
+            opts.root = v;
+        } else if (std.mem.eql(u8, a, "--api-key") and i + 1 < args.len) {
+            i += 1;
+            opts.api_key = args[i];
+        } else if (splitFlagEq(a, "--api-key")) |v| {
+            opts.api_key = v;
+        } else if (std.mem.eql(u8, a, "--agent") and i + 1 < args.len) {
+            i += 1;
+            opts.agent = args[i];
+        } else if (splitFlagEq(a, "--agent")) |v| {
+            opts.agent = v;
+        } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+            return error.HelpRequested;
+        } else {
+            return error.InvalidArgument;
+        }
+    }
+    return opts;
+}
+
+pub const usage_text =
+    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>] [--agent omp|pi|<path>]
+    \\
+    \\Runs a workspace-confined stdio JSON-RPC 2.0 MCP server backed by a running `sushi serve`
+    \\instance (zero GPU wake).
+    \\
+    \\Tools:
+    \\  list_models       Query /v1/models (and /props) on --url
+    \\  server_status     Query /props and /metrics.json on --url
+    \\  chat              Run /v1/chat/completions with optional session_id & confined files
+    \\  agent_spawn       Spawn an omp/pi --mode rpc worker pointed at --url
+    \\  agent_steer       Send mid-turn steering to a running worker
+    \\  agent_follow_up   Send a follow-up prompt (immediate when idle, queued when busy)
+    \\  agent_status      Poll worker state, counters, events, and latest assistant text
+    \\  agent_abort       Abort a worker turn (or terminate & reap with terminate: true)
+    \\
+;
+
+pub fn run(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    ignoreSigpipe();
+    const opts = parseOptions(args) catch |err| {
+        var ebuf: [2048]u8 = undefined;
+        var ew = std.Io.File.stderr().writerStreaming(io, &ebuf);
+        ew.interface.writeAll(usage_text) catch {};
+        ew.interface.flush() catch {};
+        if (err == error.HelpRequested) return;
+        return err;
+    };
+    const stdout_f = std.Io.File.stdout();
+    if (comptime builtin.os.tag.isDarwin()) {
+        _ = std.c.fcntl(stdout_f.handle, std.c.F.SETNOSIGPIPE, @as(c_int, 1));
+    }
+    try runWithFiles(allocator, io, opts, &builtin_tools, std.Io.File.stdin(), stdout_f);
+}
+
+/// Core stdio NDJSON server loop parameterized over `stdin_file`, `stdout_file`, and `tools`
+/// for deterministic host testing and clean tool-registry extensions.
+pub fn runWithFiles(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    opts: McpOptions,
+    tools: []const ToolDef,
+    stdin_file: std.Io.File,
+    stdout_file: std.Io.File,
+) !void {
+    const api_key: ?[]const u8 = opts.api_key orelse blk: {
+        if (std.c.getenv("SUSHI_API_KEY")) |v| break :blk std.mem.span(v);
+        break :blk null;
+    };
+    const root_raw: []const u8 = opts.root orelse ".";
+    const root_real = try std.Io.Dir.realPathFileAlloc(std.Io.Dir.cwd(), io, root_raw, allocator);
+    defer allocator.free(root_real);
+
+    var ctx = try ServerCtx.init(allocator, io, opts.url, root_real, api_key, opts.agent, tools, true, stdout_file);
+    defer ctx.deinit();
+
+    var rbuf: [65536]u8 = undefined;
+    var stdin_r = stdin_file.readerStreaming(io, &rbuf);
+    var line_buf: std.ArrayList(u8) = .empty;
+    defer line_buf.deinit(allocator);
+
+    while (true) {
+        line_buf.clearRetainingCapacity();
+        var got_eof = false;
+        var oversized = false;
+        while (true) {
+            const byte = stdin_r.interface.takeByte() catch |err| switch (err) {
+                error.EndOfStream => {
+                    got_eof = true;
+                    break;
+                },
+                else => return,
+            };
+            if (byte == '\n') break;
+            if (oversized) continue;
+            if (byte != '\r') {
+                if (line_buf.items.len >= MAX_REQUEST_LINE_BYTES) {
+                    oversized = true;
+                } else {
+                    try line_buf.append(allocator, byte);
+                }
+            }
+        }
+        if (oversized) {
+            const resp: Responder = .{ .ctx = &ctx, .id_json = "null" };
+            resp.sendError(-32600, "Request exceeds 4 MiB line limit");
+            continue;
+        }
+        if (got_eof and line_buf.items.len == 0) break;
+
+        const line = std.mem.trim(u8, line_buf.items, " \t\r\n");
+        if (line.len == 0) continue;
+
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch {
+            const resp: Responder = .{ .ctx = &ctx, .id_json = "null" };
+            resp.sendError(-32700, "Parse error");
+            continue;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            const resp: Responder = .{ .ctx = &ctx, .id_json = "null" };
+            resp.sendError(-32600, "Invalid Request");
+            continue;
+        }
+        const root = parsed.value.object;
+        const method_val = root.get("method") orelse continue;
+        if (method_val != .string) continue;
+        const method = method_val.string;
+        const id_val = root.get("id");
+
+        if (std.mem.eql(u8, method, "notifications/initialized")) continue;
+        if (std.mem.eql(u8, method, "notifications/cancelled")) {
+            if (root.get("params")) |pv| if (pv == .object) {
+                if (pv.object.get("requestId")) |rv| {
+                    const rid = formatJsonRpcId(allocator, rv) catch continue;
+                    defer allocator.free(rid);
+                    ctx.cancelCall(rid);
+                }
+            };
+            continue;
+        }
+
+        // JSON-RPC 2.0 §4.1: notifications (omitted "id") MUST NOT receive a response.
+        if (id_val == null) continue;
+
+        const id_json = try formatJsonRpcId(allocator, id_val);
+        if (std.mem.eql(u8, method, "initialize")) {
+            defer allocator.free(id_json);
+            const resp: Responder = .{ .ctx = &ctx, .id_json = id_json };
+            resp.sendResult("{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"sushi-mcp\",\"version\":\"1.0.0\"}}");
+        } else if (std.mem.eql(u8, method, "ping")) {
+            defer allocator.free(id_json);
+            const resp: Responder = .{ .ctx = &ctx, .id_json = id_json };
+            resp.sendResult("{}");
+        } else if (std.mem.eql(u8, method, "tools/list")) {
+            defer allocator.free(id_json);
+            const resp: Responder = .{ .ctx = &ctx, .id_json = id_json };
+            resp.sendResult(ctx.tools_list_json);
+        } else if (std.mem.eql(u8, method, "tools/call")) {
+            if (!ctx.tryWorkerEnter()) {
+                defer allocator.free(id_json);
+                const resp: Responder = .{ .ctx = &ctx, .id_json = id_json };
+                resp.sendError(-32000, "Server busy: too many concurrent tool calls");
+                continue;
+            }
+            var worker_counted = true;
+            errdefer if (worker_counted) ctx.workerLeave();
+
+            var id_owned: ?[]u8 = id_json;
+            errdefer if (id_owned) |p| allocator.free(p);
+            const raw_line = try allocator.dupe(u8, line);
+            errdefer allocator.free(raw_line);
+            const job = try allocator.create(WorkerJob);
+            errdefer allocator.destroy(job);
+            job.* = .{
+                .ctx = &ctx,
+                .id_json = id_owned.?,
+                .raw_line = raw_line,
+            };
+
+            // Register `job.cancel_slot` BEFORE spawning the thread so immediate cancellation/EOF never misses it.
+            ctx.registerCall(job.id_json, &job.cancel_slot) catch {
+                const resp: Responder = .{ .ctx = &ctx, .id_json = job.id_json };
+                resp.sendError(-32603, "Failed to register tool call");
+                allocator.free(job.id_json);
+                id_owned = null;
+                allocator.free(job.raw_line);
+                allocator.destroy(job);
+                ctx.workerLeave();
+                worker_counted = false;
+                continue;
+            };
+
+            const t = std.Thread.spawn(.{}, WorkerJob.run, .{job}) catch {
+                ctx.unregisterCall(&job.cancel_slot);
+                const resp: Responder = .{ .ctx = &ctx, .id_json = job.id_json };
+                resp.sendError(-32603, "Failed to spawn tool worker thread");
+                allocator.free(job.id_json);
+                id_owned = null;
+                allocator.free(job.raw_line);
+                allocator.destroy(job);
+                ctx.workerLeave();
+                worker_counted = false;
+                continue;
+            };
+            id_owned = null;
+            worker_counted = false;
+            t.detach();
+        } else {
+            defer allocator.free(id_json);
+            const resp: Responder = .{ .ctx = &ctx, .id_json = id_json };
+            resp.sendError(-32601, "Method not found");
+        }
+    }
+}
+
+// ── Host Unit Tests ─────────────────────────────────────────────────────
+
+test "mcp_stdio: parseOptions supports space and equals flags including --agent" {
+    const argv1 = [_][]const u8{ "--url", "http://127.0.0.1:9090", "--root", "/tmp", "--api-key", "secret", "--agent", "pi" };
+    const opts1 = try parseOptions(&argv1);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9090", opts1.url);
+    try std.testing.expectEqualStrings("/tmp", opts1.root.?);
+    try std.testing.expectEqualStrings("secret", opts1.api_key.?);
+    try std.testing.expectEqualStrings("pi", opts1.agent);
+
+    const argv2 = [_][]const u8{ "--url=http://127.0.0.1:7777", "--agent=/usr/local/bin/omp" };
+    const opts2 = try parseOptions(&argv2);
+    try std.testing.expectEqualStrings("http://127.0.0.1:7777", opts2.url);
+    try std.testing.expectEqualStrings("/usr/local/bin/omp", opts2.agent);
+}
+
+test "mcp_stdio: unregisterCall by pointer isolates duplicate request ids and cancelCall cancels all matches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, "omp", &builtin_tools, false, null);
+    defer ctx.deinit();
+
+    var s1: mcp_http.CancelSlot = .{};
+    var s2: mcp_http.CancelSlot = .{};
+    try ctx.registerCall("42", &s1);
+    try ctx.registerCall("42", &s2);
+
+    // Unregistering s2 must NOT remove s1 (and vice versa).
+    ctx.unregisterCall(&s2);
+    try std.testing.expectEqual(@as(usize, 1), ctx.active_calls.items.len);
+    try std.testing.expectEqual(&s1, ctx.active_calls.items[0].slot);
+
+    try ctx.registerCall("42", &s2);
+    ctx.cancelCall("42");
+    try std.testing.expect(s1.isCancelled(io));
+    try std.testing.expect(s2.isCancelled(io));
+    ctx.unregisterCall(&s1);
+    ctx.unregisterCall(&s2);
+}
+
+fn readLineFromFd(allocator: std.mem.Allocator, fd: posix.fd_t) !?[]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var ch: [1]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fd, &ch, 1);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return error.ReadFailed;
+        }
+        if (n == 0) {
+            if (buf.items.len == 0) return null;
+            return try buf.toOwnedSlice(allocator);
+        }
+        if (ch[0] == '\n') return try buf.toOwnedSlice(allocator);
+        if (ch[0] != '\r') try buf.append(allocator, ch[0]);
+    }
+}
+
+fn writeLineToFd(fd: posix.fd_t, line: []const u8) !void {
+    var off: usize = 0;
+    while (off < line.len) {
+        const n = std.c.write(fd, line[off..].ptr, line.len - off);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return error.WriteFailed;
+        }
+        off += @intCast(n);
+    }
+    const nl = "\n";
+    _ = std.c.write(fd, nl.ptr, 1);
+}
+
+fn expectContains(haystack: []const u8, needle: []const u8, label: []const u8) !void {
+    if (std.mem.indexOf(u8, haystack, needle) == null) {
+        std.debug.print("\n[mcp_stdio test FAIL {s}] expected substring '{s}' in:\n{s}\n", .{ label, needle, haystack });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined files, JSON-RPC 2.0 notifications, cancellation, and EOF shutdown" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Create a workspace file for confined `files` testing.
+    {
+        var f = try tmp.dir.createFile(io, "notes.txt", .{});
+        defer f.close(io);
+        var wbuf: [128]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll("hello-from-workspace-file");
+        try w.interface.flush();
+    }
+
+    // Create a mock RPC agent script to verify `agent_spawn` + EOF cleanup through MCP stdio.
+    const script_path = try std.fs.path.join(a, &.{ root_real, "fake_agent.py" });
+    defer a.free(script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, sys
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\for raw in sys.stdin:
+            \\    raw = raw.strip()
+            \\    if not raw: continue
+            \\    c = json.loads(raw)
+            \\    t = c.get("type")
+            \\    if t == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "agent-ok:" + c["message"]}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif t == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+
+    // Start a loopback mock Sushi HTTP server handling `/v1/models`, `/props`, `/metrics.json` (404),
+    // and `/v1/chat/completions` (including a slow request when prompt contains "SLOW_CANCEL").
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const MockHttp = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        slow_entered: std.atomic.Value(bool) = .init(false),
+        release_slow: std.atomic.Value(bool) = .init(false),
+
+        fn sendHttp(cfd: posix.socket_t, status: []const u8, body: []const u8) void {
+            var hdr_buf: [256]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, body.len }) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (body.len > 0) _ = std.c.write(cfd, body.ptr, body.len);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                var buf: [16384]u8 = undefined;
+                var total: usize = 0;
+                while (total < buf.len) {
+                    const n = std.c.read(cfd, buf[total..].ptr, buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(buf[0..sep], "content-length:")) |ci| {
+                            const rest = buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const req = buf[0..total];
+                if (std.mem.startsWith(u8, req, "GET /v1/models ")) {
+                    sendHttp(cfd, "200 OK", "{\"data\":[{\"id\":\"test-chat\",\"loaded\":true,\"state\":\"loaded\",\"max_model_len\":65536,\"capabilities\":[\"chat\"],\"reasoning_efforts\":[\"off\",\"high\"]}]}");
+                    _ = std.c.close(cfd);
+                } else if (std.mem.startsWith(u8, req, "GET /props ")) {
+                    sendHttp(cfd, "200 OK", "{\"default_generation_settings\":{\"n_ctx\":65536},\"total_slots\":1}");
+                    _ = std.c.close(cfd);
+                } else if (std.mem.startsWith(u8, req, "GET /metrics.json ")) {
+                    sendHttp(cfd, "404 Not Found", "{\"detail\":\"disabled\"}");
+                    _ = std.c.close(cfd);
+                } else if (std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) {
+                    const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse 0;
+                    const body = if (sep > 0) req[sep + 4 ..] else "";
+                    if (std.mem.indexOf(u8, body, "SLOW_CANCEL") != null) {
+                        self.slow_entered.store(true, .release);
+                        while (!self.release_slow.load(.acquire) and !self.stop.load(.acquire)) {
+                            std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+                        }
+                        _ = std.c.close(cfd);
+                        continue;
+                    }
+                    var parsed_b = std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{}) catch {
+                        sendHttp(cfd, "400 Bad Request", "{}");
+                        _ = std.c.close(cfd);
+                        continue;
+                    };
+                    defer parsed_b.deinit();
+                    const msgs = parsed_b.value.object.get("messages").?.array.items;
+                    const has_file = std.mem.indexOf(u8, body, "hello-from-workspace-file") != null;
+                    var reply_buf: [512]u8 = undefined;
+                    const reply = std.fmt.bufPrint(
+                        &reply_buf,
+                        "{{\"model\":\"test-chat\",\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"msgs={d};file={s}\"}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}}}",
+                        .{ msgs.len, if (has_file) "yes" else "no" },
+                    ) catch "{}";
+                    sendHttp(cfd, "200 OK", reply);
+                    _ = std.c.close(cfd);
+                } else {
+                    sendHttp(cfd, "404 Not Found", "{}");
+                    _ = std.c.close(cfd);
+                }
+            }
+        }
+    };
+
+    var mock_http = MockHttp{ .lfd = listen_fd };
+    const http_thread = try std.Thread.spawn(.{}, MockHttp.run, .{&mock_http});
+    defer {
+        mock_http.stop.store(true, .release);
+        mock_http.release_slow.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        http_thread.join();
+    }
+
+    // Create OS pipes for stdin & stdout of `runWithFiles` (mark CLOEXEC so spawned agent children
+    // never inherit the test harness pipe ends and prevent EOF detection!).
+    var in_fds: [2]posix.fd_t = undefined;
+    var out_fds: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&in_fds));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_fds));
+    for ([_]posix.fd_t{ in_fds[0], in_fds[1], out_fds[0], out_fds[1] }) |fd| {
+        _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    }
+    defer _ = std.c.close(out_fds[0]);
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    const ServerRunner = struct {
+        alloc: std.mem.Allocator,
+        io: std.Io,
+        opts: McpOptions,
+        in_fd: posix.fd_t,
+        out_fd: posix.fd_t,
+        fn run(self: @This()) void {
+            const inf: std.Io.File = .{ .handle = self.in_fd, .flags = .{ .nonblocking = false } };
+            const outf: std.Io.File = .{ .handle = self.out_fd, .flags = .{ .nonblocking = false } };
+            defer _ = std.c.close(self.in_fd);
+            defer _ = std.c.close(self.out_fd);
+            runWithFiles(self.alloc, self.io, self.opts, &builtin_tools, inf, outf) catch {};
+        }
+    };
+
+    const srv_thread = try std.Thread.spawn(.{}, ServerRunner.run, .{ServerRunner{
+        .alloc = a,
+        .io = io,
+        .opts = .{ .url = url, .root = root_real, .agent = script_path },
+        .in_fd = in_fds[0],
+        .out_fd = out_fds[1],
+    }});
+    var stdin_closed = false;
+    var srv_joined = false;
+    defer {
+        if (!stdin_closed) _ = std.c.close(in_fds[1]);
+        if (!srv_joined) srv_thread.join();
+    }
+
+    // 1. Notifications (omitted "id") produce ZERO response; initialize + tools/list respond with their IDs.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}");
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}");
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+    const r1 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r1);
+    try expectContains(r1, "\"id\":1", "notification_suppressed");
+    try expectContains(r1, "\"sushi-mcp\"", "initialize");
+
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+    const r2 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r2);
+    for ([_][]const u8{ "list_models", "server_status", "chat", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
+        try expectContains(r2, tn, "tools/list");
+    }
+
+    // Non-object `arguments` returns JSON-RPC -32602.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":\"not-an-object\"}}");
+    const r21 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r21);
+    try expectContains(r21, "-32602", "non_object_arguments");
+
+    // Empty `messages: []` without `prompt` returns clean tool error.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"messages\":[]}}}");
+    const r22 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r22);
+    try expectContains(r22, "\"isError\":true", "empty_messages");
+
+    // 2. list_models + server_status (tolerating 404 on /metrics.json)
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_models\",\"arguments\":{}}}");
+    const r3 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r3);
+    try expectContains(r3, "test-chat", "list_models:model");
+    try expectContains(r3, "\"isError\":false", "list_models:ok");
+
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"server_status\",\"arguments\":{}}}");
+    const r4 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r4);
+    try expectContains(r4, "reachable", "server_status:reachable");
+    try expectContains(r4, "65536", "server_status:props");
+    try expectContains(r4, "\"isError\":false", "server_status:ok");
+
+    // 3. Stateful session_id chat with confined file + follow-up turn verifying history accumulation.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"session_id\":\"s1\",\"system\":\"be terse\",\"prompt\":\"turn1\",\"files\":[\"notes.txt\"]}}}");
+    const r5 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r5);
+    try expectContains(r5, "msgs=2;file=yes", "chat:turn1");
+
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"session_id\":\"s1\",\"prompt\":\"turn2\"}}}");
+    const r6 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r6);
+    try expectContains(r6, "msgs=4;file=yes", "chat:turn2");
+
+    // Stateless chat (no session_id) sends only the single new prompt with no prior history.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"prompt\":\"stateless\"}}}");
+    const r60 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r60);
+    try expectContains(r60, "msgs=1;file=no", "chat:stateless");
+
+    // 4. Path escape in `files` MUST be refused.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"prompt\":\"leak\",\"files\":[\"../etc/passwd\"]}}}");
+    const r7 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r7);
+    try expectContains(r7, "\"isError\":true", "chat:escape_refused");
+
+    // 5. Mid-flight `notifications/cancelled` aborts blocked chat request cleanly.
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"prompt\":\"SLOW_CANCEL\"}}}");
+    while (!mock_http.slow_entered.load(.acquire)) {
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":8}}");
+    const r8 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r8);
+    try expectContains(r8, "Cancelled", "chat:cancelled");
+    mock_http.release_slow.store(true, .release);
+
+    // 6. Spawn a mock RPC worker via MCP, poll `agent_status(wait_ms=3000)`, then leave it running
+    //    and close stdin EOF to verify clean shutdown kills & reaps all workers with zero orphans!
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"hello-mcp\"}}}");
+    const r9 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r9);
+    try expectContains(r9, "\"isError\":false", "agent_spawn:ok");
+    try expectContains(r9, "w1", "agent_spawn:w1");
+
+    var r9_p = try std.json.parseFromSlice(std.json.Value, a, r9, .{});
+    defer r9_p.deinit();
+    const spawn_text = r9_p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+    var spawn_inner = try std.json.parseFromSlice(std.json.Value, a, spawn_text, .{});
+    defer spawn_inner.deinit();
+    const agent_pid: posix.pid_t = @intCast(spawn_inner.value.object.get("pid").?.integer);
+
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"w1\",\"wait_ms\":3000}}}");
+    const r10 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r10);
+    try expectContains(r10, "agent-ok:hello-mcp", "agent_status:text");
+    try expectContains(r10, "idle", "agent_status:idle");
+
+    // Close stdin -> triggers EOF shutdown & cleanup of all workers.
+    _ = std.c.close(in_fds[1]);
+    stdin_closed = true;
+    while (try readLineFromFd(a, out_fds[0])) |extra| a.free(extra);
+    srv_thread.join();
+    srv_joined = true;
+
+    // Assert spawned agent process was cleanly terminated & reaped (ESRCH).
+    const probe = std.c.kill(agent_pid, @fromBackingInt(@intCast(0)));
+    try std.testing.expect(probe != 0);
+    try std.testing.expectEqual(posix.E.SRCH, posix.errno(probe));
+}

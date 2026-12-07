@@ -154,6 +154,7 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     if (config.dsv41) |*c| {
         c.wide_arms = loaded.dsv41.?.wide_arms;
         c.spill_pools = loaded.dsv41.?.spill_pools;
+        c.dspark.block = loaded.dsv41.?.dspark.block;
     }
 }
 pub const parseConfig = config_file.parseFamily;
@@ -549,6 +550,7 @@ test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, visio
     m.serves_rows = false;
     m.joined_rows_cap = 0;
     m.dspark = null;
+    m.loop = null;
     const cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own, .keeps_tower = false, .expert_cache_bytes = 64 << 20 };
     const scope: [16]u8 = @splat('d');
     const base = archWarmMarker(scope, &cfg, &m, null, null, 2048);
@@ -588,12 +590,19 @@ test "dsv41 arch: residentExtra bills Engram headroom tiers and honors --memory-
     try std.testing.expect(!plan_128.resident_scales);
     try std.testing.expectEqual(plan_128.totalBytes(), residentExtra(&cfg));
 
-    // 256 GiB Mac (56 GiB headroom): 8M RowCache (sl=0) + resident scales.
+    // 256 GiB Mac (56 GiB headroom >= 48 GiB): 16M RowCache (sl=0) + resident scales.
     status.total_mem_override = 256 * gib;
     const plan_256 = engram_store.hostPlanWith(own.engram, 56 * gib, .{});
-    try std.testing.expectEqual(engram_store.large_cache_rows, plan_256.cache_rows_per_table);
+    try std.testing.expectEqual(engram_store.max_cache_rows, plan_256.cache_rows_per_table);
     try std.testing.expect(plan_256.resident_scales);
     try std.testing.expectEqual(plan_256.totalBytes(), residentExtra(&cfg));
+
+    // 256 GiB Mac with --memory-budget-gb 240 (40 GiB headroom): steps cleanly to 8M RowCache + resident scales.
+    cfg.expert_memory_budget_tenths = 2400;
+    const plan_240 = engram_store.hostPlanWith(own.engram, 40 * gib, .{});
+    try std.testing.expectEqual(engram_store.large_cache_rows, plan_240.cache_rows_per_table);
+    try std.testing.expect(plan_240.resident_scales);
+    try std.testing.expectEqual(plan_240.totalBytes(), residentExtra(&cfg));
 
     // 256 GiB Mac with explicit --memory-budget-gb 114 (or 192): drops cleanly back to 1M baseline (matching runtime).
     cfg.expert_memory_budget_tenths = 1140;

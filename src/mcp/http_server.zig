@@ -1,0 +1,685 @@
+//! Optional auto-OFF loopback HTTP MCP listener (`--mcp-port <port>` / `server.mcp_port`).
+//!
+//! Security & resource guarantees:
+//! - Default is OFF (`mcp_port == 0` -> zero sockets, zero threads, 0.0% CPU).
+//! - When enabled (default suggested port `12346`), binds strictly `127.0.0.1:<port>` on `POST /mcp`.
+//! - Enforces `Authorization: Bearer <api_key>` when `sushi serve` has an API key configured.
+//! - Rejects non-loopback `Origin` headers with `403 Forbidden` (DNS-rebinding / CSRF protection).
+//! - Stays 100% filesystem-blind & agent-disabled (`direct_only_tools`, `allow_files = false`)
+//!   unless an explicit `--mcp-root <dir>` is configured.
+//! - Shares `stdio.ServerCtx`, `stdio.ToolDef`, session history, and `stdio.dispatchJsonRpcLineSync`
+//!   with `sushi mcp` (zero duplicated protocol or tool code).
+//! - Blocks inside kernel `poll([listen_fd, wake_pipe_r], -1)` at 0.0% idle CPU and exits in <1ms on `stop()`.
+const std = @import("std");
+const posix = std.posix;
+const http = @import("../http.zig");
+const mcp_http = @import("http_client.zig");
+const mcp_stdio = @import("stdio.zig");
+
+/// Default suggested port when the user enables the HTTP MCP server (distinct from `sushi serve`'s 12345).
+pub const DEFAULT_ENABLED_PORT: u16 = 12346;
+
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_CONCURRENT_HTTP_CALLS: usize = 64;
+
+pub const Config = struct {
+    /// Port to bind on `127.0.0.1`. Pass `0` in tests to pick an ephemeral OS port.
+    listen_port: u16 = DEFAULT_ENABLED_PORT,
+    /// Upstream Sushi HTTP server URL (e.g. `http://127.0.0.1:12345`).
+    sushi_url: []const u8,
+    /// Optional Bearer token required on every `POST /mcp` request AND forwarded to `sushi_url`.
+    api_key: ?[]const u8 = null,
+    /// Optional workspace root (`--mcp-root`). When null, filesystem (`chat.files`) and `agent_*` tools stay disabled.
+    mcp_root: ?[]const u8 = null,
+    /// Default agent harness when `mcp_root` is enabled.
+    default_agent: []const u8 = "omp",
+};
+
+pub const HttpMcpServer = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    listen_fd: posix.socket_t,
+    bound_port: u16,
+    wake_pipe: [2]posix.fd_t,
+    api_key_owned: ?[]u8,
+    sushi_url_owned: []u8,
+    root_owned: []u8,
+    default_agent_owned: []u8,
+    ctx: mcp_stdio.ServerCtx,
+
+    stopping: std.atomic.Value(bool) = .init(false),
+    accept_thread: ?std.Thread = null,
+    conn_mu: std.Io.Mutex = .init,
+    conn_done: std.Io.Condition = .init,
+    active_conns: usize = 0,
+
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, cfg: Config) !*HttpMcpServer {
+        mcp_stdio.ignoreSigpipe();
+
+        const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (listen_raw < 0) return error.SocketFailed;
+        const listen_fd: posix.socket_t = @intCast(listen_raw);
+        errdefer _ = std.c.close(listen_fd);
+        _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+        const one: c_int = 1;
+        _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+
+        var addr: posix.sockaddr.in = .{
+            .family = posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, cfg.listen_port),
+            .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        };
+        if (std.c.bind(listen_fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) {
+            return switch (posix.errno(-1)) {
+                .ADDRINUSE => error.AddressInUse,
+                .ACCES => error.AccessDenied,
+                else => error.BindFailed,
+            };
+        }
+        if (std.c.listen(listen_fd, 32) != 0) return error.ListenFailed;
+
+        var bound: posix.sockaddr.in = undefined;
+        var blen: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+        if (std.c.getsockname(listen_fd, @ptrCast(&bound), &blen) != 0) return error.BindFailed;
+        const bound_port = std.mem.bigToNative(u16, bound.port);
+
+        var wake_pipe: [2]posix.fd_t = undefined;
+        if (std.c.pipe(&wake_pipe) != 0) return error.PipeFailed;
+        errdefer {
+            _ = std.c.close(wake_pipe[0]);
+            _ = std.c.close(wake_pipe[1]);
+        }
+        _ = std.c.fcntl(wake_pipe[0], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        _ = std.c.fcntl(wake_pipe[1], std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+        const sushi_url_owned = try allocator.dupe(u8, cfg.sushi_url);
+        errdefer allocator.free(sushi_url_owned);
+
+        const api_key_owned: ?[]u8 = if (cfg.api_key) |k| (if (k.len > 0) try allocator.dupe(u8, k) else null) else null;
+        errdefer if (api_key_owned) |k| allocator.free(k);
+
+        const default_agent_owned = try allocator.dupe(u8, cfg.default_agent);
+        errdefer allocator.free(default_agent_owned);
+
+        const has_root = cfg.mcp_root != null and cfg.mcp_root.?.len > 0;
+        const root_owned: []u8 = if (has_root)
+            try std.Io.Dir.realPathFileAlloc(std.Io.Dir.cwd(), io, cfg.mcp_root.?, allocator)
+        else
+            try allocator.dupe(u8, "");
+        errdefer allocator.free(root_owned);
+
+        const tools: []const mcp_stdio.ToolDef = if (has_root) &mcp_stdio.builtin_tools else mcp_stdio.direct_only_tools;
+
+        const self = try allocator.create(HttpMcpServer);
+        errdefer allocator.destroy(self);
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .listen_fd = listen_fd,
+            .bound_port = bound_port,
+            .wake_pipe = wake_pipe,
+            .api_key_owned = api_key_owned,
+            .sushi_url_owned = sushi_url_owned,
+            .root_owned = root_owned,
+            .default_agent_owned = default_agent_owned,
+            .ctx = try mcp_stdio.ServerCtx.init(
+                allocator,
+                io,
+                sushi_url_owned,
+                root_owned,
+                api_key_owned,
+                default_agent_owned,
+                tools,
+                has_root,
+                null,
+            ),
+        };
+        errdefer self.ctx.deinit();
+
+        self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
+        return self;
+    }
+
+    pub fn port(self: *const HttpMcpServer) u16 {
+        return self.bound_port;
+    }
+
+    pub fn stopAndDeinit(self: *HttpMcpServer) void {
+        const a = self.allocator;
+        self.stopping.store(true, .release);
+
+        // Wake `poll()` immediately (0ms delay).
+        const b = [1]u8{'q'};
+        _ = std.c.write(self.wake_pipe[1], &b, 1);
+
+        if (self.accept_thread) |th| {
+            th.join();
+            self.accept_thread = null;
+        }
+
+        // Cancel in-flight HTTP calls & shut down any spawned workers, then wait for all connection handlers.
+        self.ctx.cancelAll();
+        self.ctx.bridge.shutdownAll();
+        self.waitAllConns();
+
+        self.ctx.deinit();
+        _ = std.c.close(self.listen_fd);
+        _ = std.c.close(self.wake_pipe[0]);
+        _ = std.c.close(self.wake_pipe[1]);
+        if (self.api_key_owned) |k| a.free(k);
+        a.free(self.sushi_url_owned);
+        a.free(self.root_owned);
+        a.free(self.default_agent_owned);
+        a.destroy(self);
+    }
+
+    fn tryConnEnter(self: *HttpMcpServer) bool {
+        self.conn_mu.lockUncancelable(self.io);
+        defer self.conn_mu.unlock(self.io);
+        if (self.active_conns >= MAX_CONCURRENT_HTTP_CALLS) return false;
+        self.active_conns += 1;
+        return true;
+    }
+
+    fn connLeave(self: *HttpMcpServer) void {
+        self.conn_mu.lockUncancelable(self.io);
+        self.active_conns -= 1;
+        const done = self.active_conns == 0;
+        self.conn_mu.unlock(self.io);
+        if (done) self.conn_done.broadcast(self.io);
+    }
+
+    fn waitAllConns(self: *HttpMcpServer) void {
+        self.conn_mu.lockUncancelable(self.io);
+        defer self.conn_mu.unlock(self.io);
+        while (self.active_conns > 0) {
+            self.conn_done.waitUncancelable(self.io, &self.conn_mu);
+        }
+    }
+
+    fn acceptLoop(self: *HttpMcpServer) void {
+        while (!self.stopping.load(.acquire)) {
+            var fds = [_]posix.pollfd{
+                .{ .fd = self.listen_fd, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.wake_pipe[0], .events = posix.POLL.IN, .revents = 0 },
+            };
+            const rc = std.c.poll(&fds, fds.len, -1);
+            if (rc < 0) {
+                if (posix.errno(rc) == .INTR) continue;
+                break;
+            }
+            if ((fds[1].revents & posix.POLL.IN) != 0 or self.stopping.load(.acquire)) break;
+            if ((fds[0].revents & posix.POLL.IN) == 0) continue;
+
+            const cfd_raw = std.c.accept(self.listen_fd, null, null);
+            if (cfd_raw < 0) {
+                if (posix.errno(cfd_raw) == .INTR) continue;
+                continue;
+            }
+            const cfd: posix.socket_t = @intCast(cfd_raw);
+            _ = std.c.fcntl(cfd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+            const one: c_int = 1;
+            _ = std.c.setsockopt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, @ptrCast(&one), @sizeOf(c_int));
+
+            if (!self.tryConnEnter()) {
+                sendSimpleResponse(cfd, "503 Service Unavailable", "text/plain", "Too many concurrent MCP requests");
+                _ = std.c.close(cfd);
+                continue;
+            }
+            const job = self.allocator.create(ConnJob) catch {
+                self.connLeave();
+                _ = std.c.close(cfd);
+                continue;
+            };
+            job.* = .{ .server = self, .fd = cfd };
+            const t = std.Thread.spawn(.{}, ConnJob.run, .{job}) catch {
+                self.allocator.destroy(job);
+                self.connLeave();
+                _ = std.c.close(cfd);
+                continue;
+            };
+            t.detach();
+        }
+    }
+};
+
+const ConnJob = struct {
+    server: *HttpMcpServer,
+    fd: posix.socket_t,
+
+    fn run(job: *ConnJob) void {
+        const self = job.server;
+        const fd = job.fd;
+        self.allocator.destroy(job);
+        defer {
+            _ = std.c.close(fd);
+            self.connLeave();
+        }
+        handleConnection(self, fd);
+    }
+};
+
+/// Returns true iff `host` (from an HTTP `Host` header) is strictly a loopback authority
+/// (`localhost[:port]`, `127.0.0.1[:port]`, or `[::1][:port]`).
+pub fn isLoopbackHost(host_raw: []const u8) bool {
+    const rest = std.mem.trim(u8, host_raw, " \t");
+    if (rest.len == 0) return false;
+    if (std.mem.indexOfAny(u8, rest, "/?#\\@ \t\r\n") != null) return false;
+    if (std.mem.startsWith(u8, rest, "[::1]")) {
+        const tail = rest["[::1]".len..];
+        if (tail.len == 0) return true;
+        if (tail[0] != ':') return false;
+        _ = std.fmt.parseInt(u16, tail[1..], 10) catch return false;
+        return true;
+    }
+    const colon = std.mem.indexOfScalar(u8, rest, ':');
+    const host = if (colon) |c| rest[0..c] else rest;
+    if (!std.mem.eql(u8, host, "localhost") and !std.mem.eql(u8, host, "127.0.0.1")) return false;
+    if (colon) |c| {
+        _ = std.fmt.parseInt(u16, rest[c + 1 ..], 10) catch return false;
+    }
+    return true;
+}
+
+/// Returns true iff `origin` is a loopback origin (`http(s)://localhost[:port]`, `127.0.0.1[:port]`, `[::1][:port]`).
+pub fn isLoopbackOrigin(origin: []const u8) bool {
+    const trimmed = std.mem.trim(u8, origin, " \t");
+    const rest = if (std.mem.startsWith(u8, trimmed, "http://"))
+        trimmed["http://".len..]
+    else if (std.mem.startsWith(u8, trimmed, "https://"))
+        trimmed["https://".len..]
+    else
+        return false;
+    return isLoopbackHost(rest);
+}
+
+fn bearerMatches(expected_key: []const u8, auth_header: ?[]const u8) bool {
+    const raw = auth_header orelse return false;
+    const trimmed = std.mem.trim(u8, raw, " \t");
+    if (trimmed.len < "Bearer ".len) return false;
+    if (!std.ascii.eqlIgnoreCase(trimmed[0.."Bearer ".len], "Bearer ")) return false;
+    const token = std.mem.trim(u8, trimmed["Bearer ".len..], " \t");
+    if (token.len != expected_key.len) return false;
+    var diff: u8 = 0;
+    for (token, expected_key) |a, b| diff |= a ^ b;
+    return diff == 0;
+}
+
+fn writeAllSock(fd: posix.socket_t, data: []const u8) void {
+    var off: usize = 0;
+    while (off < data.len) {
+        const n = std.c.write(fd, data[off..].ptr, data.len - off);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return;
+        }
+        if (n == 0) return;
+        off += @intCast(n);
+    }
+}
+
+fn sendSimpleResponse(fd: posix.socket_t, status: []const u8, content_type: []const u8, body: []const u8) void {
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = std.fmt.bufPrint(
+        &hdr_buf,
+        "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        .{ status, content_type, body.len },
+    ) catch return;
+    writeAllSock(fd, hdr);
+    if (body.len > 0) writeAllSock(fd, body);
+}
+
+/// Interruptible socket read: blocks in kernel `poll([fd, wake_fd], timeout_ms)` at 0% CPU
+/// and returns `null` immediately (<1ms) when `stopAndDeinit()` signals `wake_fd` or on timeout/EOF.
+fn readInterruptible(fd: posix.socket_t, wake_fd: posix.fd_t, buf: []u8, timeout_ms: c_int) ?usize {
+    while (true) {
+        var fds = [_]posix.pollfd{
+            .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake_fd, .events = posix.POLL.IN, .revents = 0 },
+        };
+        const rc = std.c.poll(&fds, fds.len, timeout_ms);
+        if (rc < 0) {
+            if (posix.errno(rc) == .INTR) continue;
+            return null;
+        }
+        if (rc == 0) return null; // timeout
+        if ((fds[1].revents & posix.POLL.IN) != 0) return null; // server shutting down
+        if ((fds[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR)) == 0) continue;
+
+        const n = std.c.read(fd, buf.ptr, buf.len);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            return null;
+        }
+        if (n == 0) return null;
+        return @intCast(n);
+    }
+}
+
+fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
+    const a = self.allocator;
+    const tv: posix.timeval = .{ .sec = 30, .usec = 0 };
+    _ = std.c.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(posix.timeval));
+
+    // 1. Read HTTP request headers up to `\r\n\r\n` (strictly capped at MAX_HEADER_BYTES, shutdown-interruptible).
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    var rbuf: [4096]u8 = undefined;
+    var header_end: ?usize = null;
+    while (header_end == null) {
+        const nu = readInterruptible(fd, self.wake_pipe[0], &rbuf, 30_000) orelse return;
+        if (raw.items.len + nu > MAX_HEADER_BYTES + 4096) {
+            sendSimpleResponse(fd, "431 Request Header Fields Too Large", "text/plain", "Headers too large");
+            return;
+        }
+        raw.appendSlice(a, rbuf[0..nu]) catch return;
+        if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |sep| {
+            if (sep > MAX_HEADER_BYTES) {
+                sendSimpleResponse(fd, "431 Request Header Fields Too Large", "text/plain", "Headers too large");
+                return;
+            }
+            header_end = sep;
+        }
+    }
+
+    const sep = header_end.?;
+    const head = raw.items[0..sep];
+    const first_crlf = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+    const req_line = head[0..first_crlf];
+    var parts = std.mem.splitScalar(u8, req_line, ' ');
+    const method = parts.next() orelse {
+        sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Bad request line");
+        return;
+    };
+    const raw_target = parts.next() orelse {
+        sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Bad request line");
+        return;
+    };
+    const qpos = std.mem.indexOfScalar(u8, raw_target, '?') orelse raw_target.len;
+    const path = raw_target[0..qpos];
+
+    var content_length: usize = 0;
+    var has_content_length = false;
+    var bad_framing = false;
+    var origin_forbidden = false;
+    var host_forbidden = false;
+    var auth_hdr: ?[]const u8 = null;
+
+    var lines = std.mem.splitSequence(u8, head[first_crlf..], "\r\n");
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const name = std.mem.trim(u8, line[0..colon], " \t");
+        const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
+            if (has_content_length) {
+                bad_framing = true;
+            } else {
+                content_length = std.fmt.parseInt(usize, val, 10) catch {
+                    sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Invalid Content-Length");
+                    return;
+                };
+                has_content_length = true;
+            }
+        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
+            bad_framing = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "origin")) {
+            // Validate EVERY Origin header immediately so a trailing loopback Origin cannot mask a malicious one.
+            if (!isLoopbackOrigin(val)) origin_forbidden = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "host")) {
+            // Validate EVERY Host header against loopback to block DNS rebinding even without Origin.
+            if (!isLoopbackHost(val)) host_forbidden = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            auth_hdr = val;
+        }
+    }
+
+    // 2. Security gates: Origin & Host DNS-rebinding checks + framing guard + optional Bearer API key check.
+    if (origin_forbidden) {
+        sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Origin");
+        return;
+    }
+    if (host_forbidden) {
+        sendSimpleResponse(fd, "403 Forbidden", "text/plain", "Forbidden non-loopback Host");
+        return;
+    }
+    if (bad_framing) {
+        sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Unsupported Transfer-Encoding or duplicate Content-Length");
+        return;
+    }
+    if (self.api_key_owned) |key| {
+        if (!bearerMatches(key, auth_hdr)) {
+            sendSimpleResponse(fd, "401 Unauthorized", "text/plain", "Unauthorized");
+            return;
+        }
+    }
+
+    // 3. Route check: strictly `POST /mcp`.
+    if (!std.mem.eql(u8, path, "/mcp")) {
+        sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp)");
+        return;
+    }
+    if (!std.mem.eql(u8, method, "POST")) {
+        sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use POST /mcp)");
+        return;
+    }
+    if (!has_content_length) {
+        sendSimpleResponse(fd, "411 Length Required", "text/plain", "Content-Length required");
+        return;
+    }
+    if (content_length > MAX_BODY_BYTES) {
+        sendSimpleResponse(fd, "413 Payload Too Large", "text/plain", "MCP payload exceeds 4 MiB limit");
+        return;
+    }
+
+    // 4. Read exact request body (interruptible on server stop).
+    const body_start = sep + 4;
+    const target_total = body_start + content_length;
+    while (raw.items.len < target_total) {
+        const want = @min(rbuf.len, target_total - raw.items.len);
+        const nu = readInterruptible(fd, self.wake_pipe[0], rbuf[0..want], 30_000) orelse {
+            if (!self.stopping.load(.acquire)) {
+                sendSimpleResponse(fd, "400 Bad Request", "text/plain", "Truncated request body");
+            }
+            return;
+        };
+        raw.appendSlice(a, rbuf[0..nu]) catch return;
+    }
+    if (self.stopping.load(.acquire)) return;
+    const body = raw.items[body_start..target_total];
+
+    // 5. Dispatch through shared `mcp_stdio.dispatchJsonRpcLineSync`.
+    var cancel_slot: mcp_http.CancelSlot = .{};
+    const resp_opt = mcp_stdio.dispatchJsonRpcLineSync(&self.ctx, body, &cancel_slot) catch {
+        const err_line = http.formatJsonRpcError(a, "null", -32603, "Internal MCP server error") catch return;
+        defer a.free(err_line);
+        sendSimpleResponse(fd, "500 Internal Server Error", "application/json", err_line);
+        return;
+    };
+    if (resp_opt) |resp_json| {
+        defer a.free(resp_json);
+        sendSimpleResponse(fd, "200 OK", "application/json", resp_json);
+    } else {
+        sendSimpleResponse(fd, "202 Accepted", "application/json", "");
+    }
+}
+
+// ── Host Unit Tests ─────────────────────────────────────────────────────
+
+test "mcp_http_server: isLoopbackOrigin accepts loopback and rejects remote/smuggled origins" {
+    try std.testing.expect(isLoopbackOrigin("http://127.0.0.1:12345"));
+    try std.testing.expect(isLoopbackOrigin("http://localhost:12346"));
+    try std.testing.expect(isLoopbackOrigin("http://[::1]:8080"));
+    try std.testing.expect(isLoopbackOrigin("https://localhost"));
+    try std.testing.expect(!isLoopbackOrigin("https://evil.example"));
+    try std.testing.expect(!isLoopbackOrigin("http://localhost.evil.example"));
+    try std.testing.expect(!isLoopbackOrigin("http://127.0.0.1@evil.example"));
+    try std.testing.expect(!isLoopbackOrigin("null"));
+}
+
+fn sendRawHttp(allocator: std.mem.Allocator, port_num: u16, raw_req: []const u8) ![]u8 {
+    const s_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    if (s_raw < 0) return error.SocketFailed;
+    const s: posix.socket_t = @intCast(s_raw);
+    defer _ = std.c.close(s);
+
+    var addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, port_num),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    if (std.c.connect(s, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) != 0) return error.ConnectFailed;
+    writeAllSock(s, raw_req);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(s, &buf, buf.len);
+        if (n < 0) {
+            if (posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        try out.appendSlice(allocator, buf[0..@intCast(n)]);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "mcp_http_server: POST /mcp tools/list, Origin guard, Bearer auth, notification 202, filesystem-blind default, and clean 0-CPU shutdown" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .api_key = "s3cr3t-tok",
+        .mcp_root = null, // default filesystem-blind mode!
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // 1. Missing Authorization header -> 401
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 401 "));
+    }
+
+    // 2. Non-loopback Origin, duplicate Origin smuggling, bad Host, and duplicate Content-Length -> 403 / 400.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 403 "));
+
+        // Duplicate Origin: malicious Origin followed by loopback Origin MUST still be 403!
+        const dup_orig = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: https://evil.example\r\nOrigin: http://127.0.0.1:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, p, body.len, body });
+        defer a.free(dup_orig);
+        const resp_dup = try sendRawHttp(a, p, dup_orig);
+        defer a.free(resp_dup);
+        try std.testing.expect(std.mem.startsWith(u8, resp_dup, "HTTP/1.1 403 "));
+
+        // Non-loopback Host (DNS rebinding without Origin) -> 403!
+        const bad_host = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: rebind.evil.example:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(bad_host);
+        const resp_host = try sendRawHttp(a, p, bad_host);
+        defer a.free(resp_host);
+        try std.testing.expect(std.mem.startsWith(u8, resp_host, "HTTP/1.1 403 "));
+
+        // Duplicate Content-Length -> 400!
+        const dup_cl = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body.len, body });
+        defer a.free(dup_cl);
+        const resp_cl = try sendRawHttp(a, p, dup_cl);
+        defer a.free(resp_cl);
+        try std.testing.expect(std.mem.startsWith(u8, resp_cl, "HTTP/1.1 400 "));
+    }
+
+    // 3. Valid Bearer + loopback Origin: tools/list exposes ONLY direct tools (no agent_* when mcp_root == null).
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://127.0.0.1:12345\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "list_models") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "server_status") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"chat\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "agent_spawn") == null);
+    }
+
+    // 4. chat with `files` refused when mcp_root == null (filesystem-blind default).
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"prompt\":\"hi\",\"files\":[\"a.txt\"]}}}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp, "\"isError\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp, "--mcp-root") != null);
+    }
+
+    // 5. Notification -> 202 Accepted with empty body.
+    {
+        const body = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+        const req = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, body.len, body });
+        defer a.free(req);
+        const resp = try sendRawHttp(a, p, req);
+        defer a.free(resp);
+        try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 202 "));
+    }
+
+    // 6. Wrong method & wrong path -> 405 & 404.
+    {
+        const req_get = try std.fmt.allocPrint(a, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\n\r\n", .{p});
+        defer a.free(req_get);
+        const resp_get = try sendRawHttp(a, p, req_get);
+        defer a.free(resp_get);
+        try std.testing.expect(std.mem.startsWith(u8, resp_get, "HTTP/1.1 405 "));
+
+        const req_404 = try std.fmt.allocPrint(a, "POST /other HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer s3cr3t-tok\r\nContent-Length: 0\r\n\r\n", .{p});
+        defer a.free(req_404);
+        const resp_404 = try sendRawHttp(a, p, req_404);
+        defer a.free(resp_404);
+        try std.testing.expect(std.mem.startsWith(u8, resp_404, "HTTP/1.1 404 "));
+    }
+}
+
+test "mcp_http_server: open idle TCP client socket exits promptly (<1s) on stopAndDeinit" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+    });
+    const p = srv.port();
+
+    // Open a TCP connection and send nothing (idle socket sitting in handleConnection).
+    const idle_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(idle_raw >= 0);
+    const idle_fd: posix.socket_t = @intCast(idle_raw);
+    defer _ = std.c.close(idle_fd);
+    var addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, p),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.connect(idle_fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)));
+    std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+
+    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    srv.stopAndDeinit();
+    const dt_ms = @divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0, std.time.ns_per_ms);
+    try std.testing.expect(dt_ms < 1000);
+}

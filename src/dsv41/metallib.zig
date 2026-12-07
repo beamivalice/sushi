@@ -243,6 +243,18 @@ fn attnDecNaxPackedRideFcFilter(targs: []const custom.RuntimeTarg) bool {
     return attnDecNaxPackedFcFilter(targs) and rideOk(targs);
 }
 
+fn attnDecNaxMqFcFilter(targs: []const custom.RuntimeTarg) bool {
+    if (!attnDecNaxFcFilter(targs)) return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    const nsg = findIntTarg(targs, "NSG") orelse return false;
+    const qb = findIntTarg(targs, "QB") orelse return false;
+    return qb == 2 and d == nsg * 32;
+}
+
+fn attnDecNaxPackedMqFcFilter(targs: []const custom.RuntimeTarg) bool {
+    return attnDecNaxPackedFcFilter(targs) and attnDecNaxMqFcFilter(targs);
+}
+
 fn attnSplitNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
     const d = findIntTarg(targs, "D") orelse return false;
     return d == 256 or d == 512;
@@ -2282,5 +2294,81 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "MODE", .kind = .fc_int },
         },
         .fc_filter = attnDecNaxPackedFcFilter,
+    },
+    .{
+        .name = "dsv41_attn_dec_nax_span_mq",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_DEC_NAX_EPI_HEADER else "",
+        .source = if (custom.is_codegen) mj.ATTN_DEC_NAX_SPAN_MQ_SOURCE else "",
+        .inputs = &attn_dec_nax_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "QB", .kind = .ct_int, .ints = &.{2} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "OG", .kind = .fc_int },
+        },
+        .fc_filter = attnDecNaxMqFcFilter,
+    },
+    .{
+        .name = "dsv41_attn_dec_nax_packed_span_mq",
+        .nax = true,
+        .header = if (custom.is_codegen) k.ATTN_DEC_NAX_EPI_HEADER ++ "\n" ++ k.ATTN_NAX_FP4_PACK_HEADER else "",
+        .source = if (custom.is_codegen) mj.ATTN_DEC_NAX_PACKED_SPAN_MQ_SOURCE else "",
+        .inputs = &attn_dec_nax_packed_ins,
+        .outputs = &.{.{ .name = "out", .ty = par("OT") }},
+        .params = &.{
+            .{ .name = "D", .kind = .fc_int, .ints = &.{ 256, 512 } },
+            .{ .name = "HB", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "NSG", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "KT", .kind = .ct_int, .ints = &.{16} },
+            .{ .name = "QB", .kind = .ct_int, .ints = &.{2} },
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "OT", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "ST", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "RD", .kind = .fc_int },
+            .{ .name = "QAT", .kind = .fc_int },
+            .{ .name = "OG", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "MODE", .kind = .fc_int },
+        },
+        .fc_filter = attnDecNaxPackedMqFcFilter,
+    },
+    .{
+        .name = "dsv41_topk_dedup",
+        .source = if (custom.is_codegen) mj.TOPK_DEDUP_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "topk", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "u_ids", .ty = fix(.int32) },
+            .{ .name = "remap", .ty = fix(.int32) },
+            .{ .name = "u_count", .ty = fix(.int32) },
+        },
+    },
+    .{
+        .name = "dsv41_unpack_picks_unique",
+        .header = if (custom.is_codegen) qat.PACK_HEADER else "",
+        .source = if (custom.is_codegen) mj.UNPACK_PICKS_UNIQUE_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "codes", .ty = fix(.uint8) },
+            .{ .name = "scales", .ty = fix(.uint8) },
+            .{ .name = "u_ids", .ty = fix(.int32) },
+            .{ .name = "u_count", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "y", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "MODE", .kind = .fc_int },
+        },
     },
 };

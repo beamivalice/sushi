@@ -1843,7 +1843,59 @@ fn gateUpTruth(
     K: usize,
 ) ![]f32 {
     const out = try alloc.alloc(f32, R * topk * N);
-    for (0..R) |r| {
+    const total_work = R * topk * N * K;
+    const n_threads: usize = if (R >= 2 and total_work >= 262_144) @min(R, 8) else 1;
+    if (n_threads <= 1) {
+        gateUpRows(xb, slab, slots, out, 0, R, topk, N, K);
+        return out;
+    }
+    const Ctx = struct {
+        xb: []const u16,
+        slab: []const u16,
+        slots: []const i32,
+        out: []f32,
+        topk: usize,
+        N: usize,
+        K: usize,
+        fn run(ctx: *const @This(), r0: usize, r1: usize) void {
+            gateUpRows(ctx.xb, ctx.slab, ctx.slots, ctx.out, r0, r1, ctx.topk, ctx.N, ctx.K);
+        }
+    };
+    const ctx = Ctx{ .xb = xb, .slab = slab, .slots = slots, .out = out, .topk = topk, .N = N, .K = K };
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < n_threads) : (i += 1) {
+        const r0 = (R * i) / n_threads;
+        const r1 = (R * (i + 1)) / n_threads;
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ &ctx, r0, r1 }) catch {
+            Ctx.run(&ctx, r0, r1);
+            continue;
+        };
+        spawned += 1;
+    }
+    {
+        const r0 = (R * i) / n_threads;
+        const r1 = (R * (i + 1)) / n_threads;
+        Ctx.run(&ctx, r0, r1);
+    }
+    for (threads[0..spawned]) |th| th.join();
+    return out;
+}
+
+fn gateUpRows(
+    xb: []const u16,
+    slab: []const u16,
+    slots: []const i32,
+    out: []f32,
+    r0: usize,
+    r1: usize,
+    topk: usize,
+    N: usize,
+    K: usize,
+) void {
+    var r = r0;
+    while (r < r1) : (r += 1) {
         for (0..topk) |k| {
             const slot: usize = @intCast(slots[r * topk + k]);
             for (0..N) |n| {
@@ -1851,8 +1903,17 @@ fn gateUpTruth(
                 const ubase = (slot * 2 * N + N + n) * K;
                 var ga: f32 = 0;
                 var ua: f32 = 0;
-                for (0..K) |j| {
-                    const xv = bfToF32(xb[r * K + j]);
+                var j: usize = 0;
+                const xrow = r * K;
+                while (j + 8 <= K) : (j += 8) {
+                    const xv8 = @as(@Vector(8, f32), @bitCast(@as(@Vector(8, u32), xb[xrow + j ..][0..8].*) << @splat(16)));
+                    const gv8 = @as(@Vector(8, f32), @bitCast(@as(@Vector(8, u32), slab[gbase + j ..][0..8].*) << @splat(16)));
+                    const uv8 = @as(@Vector(8, f32), @bitCast(@as(@Vector(8, u32), slab[ubase + j ..][0..8].*) << @splat(16)));
+                    ga += @reduce(.Add, xv8 * gv8);
+                    ua += @reduce(.Add, xv8 * uv8);
+                }
+                while (j < K) : (j += 1) {
+                    const xv = bfToF32(xb[xrow + j]);
                     ga += xv * bfToF32(slab[gbase + j]);
                     ua += xv * bfToF32(slab[ubase + j]);
                 }
@@ -1860,7 +1921,6 @@ fn gateUpTruth(
             }
         }
     }
-    return out;
 }
 
 fn downTruth(
@@ -1875,22 +1935,82 @@ fn downTruth(
     K: usize,
 ) ![]f32 {
     const out = try alloc.alloc(f32, R * N);
-    for (0..R) |r| {
+    const total_work = R * topk * N * K;
+    const n_threads: usize = if (R >= 2 and total_work >= 262_144) @min(R, 8) else 1;
+    if (n_threads <= 1) {
+        downRows(hb, slab, slots, w, out, 0, R, topk, N, K);
+        return out;
+    }
+    const Ctx = struct {
+        hb: []const u16,
+        slab: []const u16,
+        slots: []const i32,
+        w: []const f32,
+        out: []f32,
+        topk: usize,
+        N: usize,
+        K: usize,
+        fn run(ctx: *const @This(), r0: usize, r1: usize) void {
+            downRows(ctx.hb, ctx.slab, ctx.slots, ctx.w, ctx.out, r0, r1, ctx.topk, ctx.N, ctx.K);
+        }
+    };
+    const ctx = Ctx{ .hb = hb, .slab = slab, .slots = slots, .w = w, .out = out, .topk = topk, .N = N, .K = K };
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    var i: usize = 0;
+    while (i + 1 < n_threads) : (i += 1) {
+        const r0 = (R * i) / n_threads;
+        const r1 = (R * (i + 1)) / n_threads;
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ &ctx, r0, r1 }) catch {
+            Ctx.run(&ctx, r0, r1);
+            continue;
+        };
+        spawned += 1;
+    }
+    {
+        const r0 = (R * i) / n_threads;
+        const r1 = (R * (i + 1)) / n_threads;
+        Ctx.run(&ctx, r0, r1);
+    }
+    for (threads[0..spawned]) |th| th.join();
+    return out;
+}
+
+fn downRows(
+    hb: []const u16,
+    slab: []const u16,
+    slots: []const i32,
+    w: []const f32,
+    out: []f32,
+    r0: usize,
+    r1: usize,
+    topk: usize,
+    N: usize,
+    K: usize,
+) void {
+    var r = r0;
+    while (r < r1) : (r += 1) {
         for (0..N) |n| {
             var total: f32 = 0;
             for (0..topk) |k| {
                 const slot: usize = @intCast(slots[r * topk + k]);
                 const dbase = (slot * N + n) * K;
                 var acc: f32 = 0;
-                for (0..K) |j| {
-                    acc += bfToF32(hb[(r * topk + k) * K + j]) * bfToF32(slab[dbase + j]);
+                var j: usize = 0;
+                const hrow = (r * topk + k) * K;
+                while (j + 8 <= K) : (j += 8) {
+                    const hv8 = @as(@Vector(8, f32), @bitCast(@as(@Vector(8, u32), hb[hrow + j ..][0..8].*) << @splat(16)));
+                    const dv8 = @as(@Vector(8, f32), @bitCast(@as(@Vector(8, u32), slab[dbase + j ..][0..8].*) << @splat(16)));
+                    acc += @reduce(.Add, hv8 * dv8);
+                }
+                while (j < K) : (j += 1) {
+                    acc += bfToF32(hb[hrow + j]) * bfToF32(slab[dbase + j]);
                 }
                 total += w[r * topk + k] * acc;
             }
             out[r * N + n] = total;
         }
     }
-    return out;
 }
 
 fn sliceTranspose(s: mlx.mlx_stream, slab: mlx.mlx_array, row0: c_int, row1: c_int) !mlx.mlx_array {

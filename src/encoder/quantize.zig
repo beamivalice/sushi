@@ -388,23 +388,31 @@ pub fn retryBump(damped_mean: f64) f32 {
 /// Strictly block-lower factor L of the damped Hessian, H = (I + L) D (I + L)^T with 16x16 blocks:
 /// the Cholesky factor with each block column divided by its diagonal block, diagonal blocks zeroed.
 pub fn ldlFactor(allocator: std.mem.Allocator, h_inner: []const f32, n: usize) ![]f32 {
+    return ldlFactorOn(null, allocator, h_inner, n);
+}
+
+pub fn ldlFactorOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h_inner: []const f32, n: usize) ![]f32 {
     if (n == 0) return error.EmptyTensor;
     if (n % 16 != 0) return error.GeometryUnsupported;
     if (h_inner.len != n * n) return error.ShapeMismatch;
     const h = try allocator.dupe(f32, h_inner);
     defer allocator.free(h);
     const damped_mean = dampDiagonal(h, n);
-    return ldlFactorDamped(allocator, h, n, damped_mean);
+    return ldlFactorDampedOn(pool, allocator, h, n, damped_mean);
 }
 
 /// `ldlFactor` from a Hessian that `dampDiagonal` already treated; `h` takes the retry bumps.
 pub fn ldlFactorDamped(allocator: std.mem.Allocator, h: []f32, n: usize, damped_mean: f64) ![]f32 {
+    return ldlFactorDampedOn(null, allocator, h, n, damped_mean);
+}
+
+pub fn ldlFactorDampedOn(pool: ?*pool_mod.Pool, allocator: std.mem.Allocator, h: []f32, n: usize, damped_mean: f64) ![]f32 {
     const chol64 = try allocator.alloc(f64, n * n);
     defer allocator.free(chol64);
     var retries: usize = 0;
     while (true) {
         for (chol64, h) |*o, v| o.* = v;
-        if (choleskyLower(chol64, n) == 0) break;
+        if (choleskyLowerOn(pool, chol64, n) == 0) break;
         retries += 1;
         if (retries > max_cholesky_retries or damped_mean <= 0) return error.HessianNotPositiveDefinite;
         const bump = retryBump(damped_mean);
@@ -461,6 +469,33 @@ fn gScaleSteps(low: f64, high: f64, resphi: f64) usize {
     return steps;
 }
 
+const GlobalScaleWorker = struct {
+    enc: *encode.Encoder,
+    tiles: []const [encode.tile_len]f32,
+    scratch: []u16,
+    out_sse: []f64,
+    g: f32,
+    err: ?anyerror = null,
+
+    fn run(self: *@This()) void {
+        for (self.tiles, 0..) |tile, j| {
+            var scaled: [encode.tile_len]f32 = undefined;
+            var recon: [encode.tile_len]f32 = undefined;
+            for (&scaled, tile) |*o, v| o.* = v * self.g;
+            _ = self.enc.encodeTile(&scaled, self.scratch, &recon) catch |e| {
+                self.err = e;
+                return;
+            };
+            var t_sse: f64 = 0;
+            for (recon, tile) |r, v| {
+                const d = r / self.g - v;
+                t_sse += @as(f64, d * d);
+            }
+            self.out_sse[j] = t_sse;
+        }
+    }
+};
+
 /// One global scale for a tensor: golden section over the codebook's bracket, scoring the squared
 /// error of a wrapped diagonal of sample tiles searched at inner * g and read back at 1/g.
 pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook: format.Codebook, inner: []const f32, rows: usize, cols: usize) !f32 {
@@ -484,29 +519,64 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
         for (0..16) |r| @memcpy(tile[r * 16 ..][0..16], inner[(r0 + r) * cols + c0 ..][0..16]);
         try tiles.append(allocator, tile);
     }
-    const packed_scratch = try allocator.alloc(u16, enc.rate.n);
-    defer allocator.free(packed_scratch);
+    if (tiles.items.len == 0) return error.EmptyTensor;
+    const n_workers: usize = @min(@as(usize, 8), tiles.items.len);
+    var extra_encs: [7]encode.Encoder = undefined;
+    var extra_made: usize = 0;
+    defer for (extra_encs[0..extra_made]) |*e| e.deinit();
+    for (1..n_workers) |wi| {
+        extra_encs[wi - 1] = try encode.Encoder.initPinned(allocator, enc.rate, enc.dec, enc.pin_pass);
+        extra_made += 1;
+    }
+    const all_scratch = try allocator.alloc(u16, n_workers * enc.rate.n);
+    defer allocator.free(all_scratch);
+    const per_tile_sse = try allocator.alloc(f64, tiles.items.len);
+    defer allocator.free(per_tile_sse);
+    var enc_ptrs: [8]*encode.Encoder = undefined;
+    enc_ptrs[0] = enc;
+    for (1..n_workers) |wi| enc_ptrs[wi] = &extra_encs[wi - 1];
 
     const score_ctx = struct {
-        enc: *encode.Encoder,
+        enc_ptrs: []const *encode.Encoder,
         tiles: []const [encode.tile_len]f32,
-        scratch: []u16,
+        all_scratch: []u16,
+        per_tile_sse: []f64,
+        n_workers: usize,
+        rate_n: usize,
 
         fn at(self: @This(), g: f32) !f64 {
-            var sse: f64 = 0;
-            var scaled: [encode.tile_len]f32 = undefined;
-            var recon: [encode.tile_len]f32 = undefined;
-            for (self.tiles) |tile| {
-                for (&scaled, tile) |*o, v| o.* = v * g;
-                _ = try self.enc.encodeTile(&scaled, self.scratch, &recon);
-                for (recon, tile) |r, v| {
-                    const d = r / g - v;
-                    sse += @as(f64, d * d);
-                }
+            const n = self.tiles.len;
+            var ctxs: [8]GlobalScaleWorker = undefined;
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..self.n_workers) |wi| {
+                const lo = wi * n / self.n_workers;
+                const hi = (wi + 1) * n / self.n_workers;
+                ctxs[wi] = .{
+                    .enc = self.enc_ptrs[wi],
+                    .tiles = self.tiles[lo..hi],
+                    .scratch = self.all_scratch[wi * self.rate_n ..][0..self.rate_n],
+                    .out_sse = self.per_tile_sse[lo..hi],
+                    .g = g,
+                };
             }
+            for (1..self.n_workers) |wi| {
+                threads[spawned] = std.Thread.spawn(.{}, GlobalScaleWorker.run, .{&ctxs[wi]}) catch {
+                    GlobalScaleWorker.run(&ctxs[wi]);
+                    continue;
+                };
+                spawned += 1;
+            }
+            GlobalScaleWorker.run(&ctxs[0]);
+            for (threads[0..spawned]) |t| t.join();
+            for (ctxs[0..self.n_workers]) |c| {
+                if (c.err) |e| return e;
+            }
+            var sse: f64 = 0;
+            for (self.per_tile_sse) |v| sse += v;
             return sse / @as(f64, @floatFromInt(self.tiles.len * encode.tile_len));
         }
-    }{ .enc = enc, .tiles = tiles.items, .scratch = packed_scratch };
+    }{ .enc_ptrs = &enc_ptrs, .tiles = tiles.items, .all_scratch = all_scratch, .per_tile_sse = per_tile_sse, .n_workers = n_workers, .rate_n = enc.rate.n };
 
     const resphi64: f64 = 2.0 - (1.0 + @sqrt(5.0)) / 2.0;
     const resphi: f32 = @floatCast(resphi64);
@@ -540,12 +610,81 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
     return (a + b) / 2.0;
 }
 
+const LdlqWorker = struct {
+    enc: *encode.Encoder,
+    inner: []const f32,
+    l: []const f32,
+    rows: usize,
+    cols: usize,
+    out_tiles: usize,
+    tn_lo: usize,
+    tn_hi: usize,
+    packed_out: []u16,
+    rec: []f32,
+    prod: []f32,
+    comp: []f32,
+    err_row: []f32,
+    err: ?anyerror = null,
+
+    fn run(self: *@This()) void {
+        const n = self.enc.rate.n;
+        const col_lo = self.tn_lo * 16;
+        const col_hi = self.tn_hi * 16;
+        const wcols = col_hi - col_lo;
+        const comp = self.comp[0 .. 16 * wcols];
+        const err_row = self.err_row[0..wcols];
+
+        var j = self.rows;
+        while (j > 0) {
+            const i = j -| ldlq_buffer_rows;
+            const chunk = j - i;
+            var bj = chunk;
+            while (bj > 0) : (bj -= ldlq_feedback_rows) {
+                const bi = bj -| ldlq_feedback_rows;
+                const height = bj - bi;
+                for (0..height) |r| @memcpy(comp[r * wcols ..][0..wcols], self.prod[(i + bi + r) * self.cols + col_lo ..][0..wcols]);
+                for (bj..chunk) |m| {
+                    for (err_row, self.inner[(i + m) * self.cols + col_lo ..][0..wcols], self.rec[(i + m) * self.cols + col_lo ..][0..wcols]) |*e, wv, rv| e.* = wv - rv;
+                    for (0..height) |r| {
+                        const lv = self.l[(i + m) * self.rows + i + bi + r];
+                        for (comp[r * wcols ..][0..wcols], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
+                    }
+                }
+                for (0..height) |r| for (comp[r * wcols ..][0..wcols], self.inner[(i + bi + r) * self.cols + col_lo ..][0..wcols]) |*c, wv| {
+                    c.* = wv + c.*;
+                };
+                const tk = (i + bi) / 16;
+                for (self.tn_lo..self.tn_hi) |tn| {
+                    var tile: [encode.tile_len]f32 = undefined;
+                    for (0..16) |r| @memcpy(tile[r * 16 ..][0..16], comp[r * wcols + (tn - self.tn_lo) * 16 ..][0..16]);
+                    var tile_rec: [encode.tile_len]f32 = undefined;
+                    _ = self.enc.encodeTile(&tile, self.packed_out[(tk * self.out_tiles + tn) * n ..][0..n], &tile_rec) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    for (0..16) |r| @memcpy(self.rec[(i + bi + r) * self.cols + tn * 16 ..][0..16], tile_rec[r * 16 ..][0..16]);
+                }
+            }
+            if (i > 0) {
+                for (0..chunk) |m| {
+                    for (err_row, self.inner[(i + m) * self.cols + col_lo ..][0..wcols], self.rec[(i + m) * self.cols + col_lo ..][0..wcols]) |*e, wv, rv| e.* = wv - rv;
+                    for (0..i) |r| {
+                        const lv = self.l[(i + m) * self.rows + r];
+                        for (self.prod[r * self.cols + col_lo ..][0..wcols], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
+                    }
+                }
+            }
+            j = i;
+        }
+    }
+};
+
 /// Reverse LDLQ: 16-row groups from the bottom, each searched after the error of the rows below
 /// it is fed back through `l`. Fills `packed_out` in loader order and, if asked, `recon` with the
 /// values the decoder will produce.
 pub fn ldlq(allocator: std.mem.Allocator, enc: *encode.Encoder, inner: []const f32, l: []const f32, rows: usize, cols: usize, packed_out: []u16, recon: ?[]f32) !void {
-    const n = enc.rate.n;
     const out_tiles = cols / 16;
+    if (out_tiles == 0) return;
     const rec = try allocator.alloc(f32, rows * cols);
     defer allocator.free(rec);
     @memset(rec, 0);
@@ -557,45 +696,51 @@ pub fn ldlq(allocator: std.mem.Allocator, enc: *encode.Encoder, inner: []const f
     const err_row = try allocator.alloc(f32, cols);
     defer allocator.free(err_row);
 
-    var j = rows;
-    while (j > 0) {
-        const i = j -| ldlq_buffer_rows;
-        const chunk = j - i;
-        var bj = chunk;
-        while (bj > 0) : (bj -= ldlq_feedback_rows) {
-            const bi = bj -| ldlq_feedback_rows;
-            const height = bj - bi;
-            @memcpy(comp[0 .. height * cols], prod[(i + bi) * cols ..][0 .. height * cols]);
-            for (bj..chunk) |m| {
-                for (err_row, inner[(i + m) * cols ..][0..cols], rec[(i + m) * cols ..][0..cols]) |*e, wv, rv| e.* = wv - rv;
-                for (0..height) |r| {
-                    const lv = l[(i + m) * rows + i + bi + r];
-                    for (comp[r * cols ..][0..cols], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
-                }
-            }
-            for (0..height) |r| for (comp[r * cols ..][0..cols], inner[(i + bi + r) * cols ..][0..cols]) |*c, wv| {
-                c.* = wv + c.*;
-            };
-            const tk = (i + bi) / 16;
-            for (0..out_tiles) |tn| {
-                var tile: [encode.tile_len]f32 = undefined;
-                for (0..16) |r| @memcpy(tile[r * 16 ..][0..16], comp[r * cols + tn * 16 ..][0..16]);
-                var tile_rec: [encode.tile_len]f32 = undefined;
-                _ = try enc.encodeTile(&tile, packed_out[(tk * out_tiles + tn) * n ..][0..n], &tile_rec);
-                for (0..16) |r| @memcpy(rec[(i + bi + r) * cols + tn * 16 ..][0..16], tile_rec[r * 16 ..][0..16]);
-            }
-        }
-        if (i > 0) {
-            for (0..chunk) |m| {
-                for (err_row, inner[(i + m) * cols ..][0..cols], rec[(i + m) * cols ..][0..cols]) |*e, wv, rv| e.* = wv - rv;
-                for (0..i) |r| {
-                    const lv = l[(i + m) * rows + r];
-                    for (prod[r * cols ..][0..cols], err_row) |*c, e| c.* = @mulAdd(f32, lv, e, c.*);
-                }
-            }
-        }
-        j = i;
+    const n_workers: usize = @min(@as(usize, 8), out_tiles);
+
+    var extra_encs: [7]encode.Encoder = undefined;
+    var extra_made: usize = 0;
+    defer for (extra_encs[0..extra_made]) |*e| e.deinit();
+    for (1..n_workers) |_| {
+        extra_encs[extra_made] = try encode.Encoder.initPinned(allocator, enc.rate, enc.dec, enc.pin_pass);
+        extra_made += 1;
     }
+
+    var ctxs: [8]LdlqWorker = undefined;
+    for (0..n_workers) |wi| {
+        const tn_lo = wi * out_tiles / n_workers;
+        const tn_hi = (wi + 1) * out_tiles / n_workers;
+        const col_lo = tn_lo * 16;
+        const col_hi = tn_hi * 16;
+        ctxs[wi] = .{
+            .enc = if (wi == 0) enc else &extra_encs[wi - 1],
+            .inner = inner,
+            .l = l,
+            .rows = rows,
+            .cols = cols,
+            .out_tiles = out_tiles,
+            .tn_lo = tn_lo,
+            .tn_hi = tn_hi,
+            .packed_out = packed_out,
+            .rec = rec,
+            .prod = prod,
+            .comp = comp[16 * col_lo .. 16 * col_hi],
+            .err_row = err_row[col_lo..col_hi],
+        };
+    }
+
+    var threads: [7]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (1..n_workers) |wi| {
+        threads[spawned] = std.Thread.spawn(.{}, LdlqWorker.run, .{&ctxs[wi]}) catch {
+            LdlqWorker.run(&ctxs[wi]);
+            continue;
+        };
+        spawned += 1;
+    }
+    LdlqWorker.run(&ctxs[0]);
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs[0..n_workers]) |c| if (c.err) |e| return e;
     if (recon) |out| @memcpy(out, rec);
 }
 

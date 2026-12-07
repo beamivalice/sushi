@@ -1371,9 +1371,11 @@ test "loop spec: official catalog matches exact arch + layer + hidden geometry a
     if (catalogEntryFor("deepseek_v41", 40, 5120)) |dsv41| {
         try testing.expectEqualStrings("sliderforthewin/Looped-DeepSeek-V4.1-Flash", dsv41.repo);
         try testing.expectEqual(@as(u64, 125_976_981), dsv41.approx_bytes);
-        try testing.expectEqual(@as(usize, 7), dsv41.files.len);
+        try testing.expectEqual(@as(usize, 8), dsv41.files.len);
         try testing.expect(dsv41.files[6].optional);
         try testing.expectEqualStrings("folded_trunk.safetensors", dsv41.files[6].local_path);
+        try testing.expect(dsv41.files[7].optional);
+        try testing.expectEqualStrings("folded_dspark.safetensors", dsv41.files[7].local_path);
         const computed = splitBundleFingerprint(
             "43b2cfce02f110b6c94ccb67b1bae4610973c45cc4c176c4ae0c6c627c8df251",
             "c9e819bbc5da53267afc221b971edd38e34d9fa1f6a49cbbb48f27ea54c1facd",

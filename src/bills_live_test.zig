@@ -518,39 +518,75 @@ test "a request's prefill phase and its decode phase less the decode transient n
     for ([_]bool{ false, true }) |tier| {
         const guard = fixtures.TierGuard.pin(false, if (tier) bills_policy.serverDiskAsk().bytes else 0);
         defer guard.restore();
-        for (cfgs) |*c| for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 8192 }) |chunk| for ([_]u64{ 16_383, 32_768, 70_001, 262_144 }) |ctx| {
-            const warm: bills_policy.WarmPrefix = .{ .mtp_on = mtp };
-            var probe = c.cfg;
-            probe.pinned_context = @intCast(ctx);
-            var prev_prefill: u64 = 0;
-            var prev_common: u64 = 0;
-            var prev_regrow: u64 = 0;
-            var pts_buf: [96]u64 = undefined;
-            for (billSweepPoints(&pts_buf, ctx, chunk, edge)) |p| {
-                const terms = bills.prefillRequestTerms(&probe, p, ctx - p, 8, chunk, warm);
-                // A ringed arch bills its rings' compaction at every prompt, which no prompt's capacity holds: that floor is not the regrow.
-                const regrow = (terms.decode_regrow_bytes -| bills_policy.ringCompactionBytes(&probe, 8)) * terms.uplift_16ths / 16;
-                // An arch that prices its own request has one bill, and no regrow.
-                var prefill: u64 = undefined;
-                var common: u64 = undefined;
-                if (bills.archBillsRequest(&probe)) {
-                    prefill = bills_mlx.prefillNeededAtChunk(&probe, p, @intCast(ctx - p), 8, chunk, warm);
-                    common = prefill;
-                } else {
-                    const phases = bills_mlx.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
-                    prefill = phases.prefill;
-                    // What the decode phase holds past the terms both phases hold: the cache's regrow.
-                    common = phases.decode - terms.decode_regrow_bytes * terms.uplift_16ths / 16;
+        const Ctx = struct {
+            cfgs: []const ArchCfg,
+            start: usize,
+            end: usize,
+            tier: bool,
+            edge: u64,
+            falls: u32 = 0,
+
+            fn run(ctx: *@This()) void {
+                for (ctx.cfgs[ctx.start..ctx.end]) |*c| {
+                    for ([_]bool{ false, true }) |mtp| for ([_]u64{ 512, 8192 }) |chunk| for ([_]u64{ 16_383, 32_768, 70_001, 262_144 }) |ctx_tokens| {
+                        const warm: bills_policy.WarmPrefix = .{ .mtp_on = mtp };
+                        var probe = c.cfg;
+                        probe.pinned_context = @intCast(ctx_tokens);
+                        var prev_prefill: u64 = 0;
+                        var prev_common: u64 = 0;
+                        var prev_regrow: u64 = 0;
+                        var pts_buf: [96]u64 = undefined;
+                        const ring_floor = bills_policy.ringCompactionBytes(&probe, 8);
+                        const prices_own = bills.archBillsRequest(&probe);
+                        for (billSweepPoints(&pts_buf, ctx_tokens, chunk, ctx.edge)) |p| {
+                            const terms = bills.prefillRequestTerms(&probe, p, ctx_tokens - p, 8, chunk, warm);
+                            // A ringed arch bills its rings' compaction at every prompt, which no prompt's capacity holds: that floor is not the regrow.
+                            const regrow = (terms.decode_regrow_bytes -| ring_floor) * terms.uplift_16ths / 16;
+                            // An arch that prices its own request has one bill, and no regrow.
+                            var prefill: u64 = undefined;
+                            var common: u64 = undefined;
+                            if (prices_own) {
+                                prefill = bills_mlx.prefillNeededAtChunk(&probe, p, @intCast(ctx_tokens - p), 8, chunk, warm);
+                                common = prefill;
+                            } else {
+                                const phases = bills_mlx.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
+                                prefill = phases.prefill;
+                                // What the decode phase holds past the terms both phases hold: the cache's regrow.
+                                common = phases.decode - terms.decode_regrow_bytes * terms.uplift_16ths / 16;
+                            }
+                            if (prefill < prev_prefill or common < prev_common or (regrow < prev_regrow and regrow != 0)) {
+                                ctx.falls += 1;
+                                if (ctx.falls < 10) std.debug.print("{s} tier {} mtp {} chunk {d} ctx {d}: prompt {d} bills {d} B in the prefill and {d} B beside the decode transient, {d} and {d} B at the prompt before it, or its regrow falls from {d} to {d} B\n", .{ c.name, ctx.tier, mtp, chunk, ctx_tokens, p, prefill, common, prev_prefill, prev_common, prev_regrow, regrow });
+                            }
+                            prev_prefill = prefill;
+                            prev_common = common;
+                            prev_regrow = regrow;
+                        }
+                    };
                 }
-                if (prefill < prev_prefill or common < prev_common or (regrow < prev_regrow and regrow != 0)) {
-                    falls += 1;
-                    if (falls < 10) std.debug.print("{s} tier {} mtp {} chunk {d} ctx {d}: prompt {d} bills {d} B in the prefill and {d} B beside the decode transient, {d} and {d} B at the prompt before it, or its regrow falls from {d} to {d} B\n", .{ c.name, tier, mtp, chunk, ctx, p, prefill, common, prev_prefill, prev_common, prev_regrow, regrow });
-                }
-                prev_prefill = prefill;
-                prev_common = common;
-                prev_regrow = regrow;
             }
         };
+        const n_active = @min(@as(usize, 8), cfgs.len);
+        if (n_active == 0) continue;
+        var ctxs: [8]Ctx = undefined;
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_active) |i| {
+            const start = (cfgs.len * i) / n_active;
+            const end = (cfgs.len * (i + 1)) / n_active;
+            ctxs[i] = .{ .cfgs = cfgs, .start = start, .end = end, .tier = tier, .edge = edge };
+            if (i + 1 < n_active) {
+                if (std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]})) |th| {
+                    threads[spawned] = th;
+                    spawned += 1;
+                } else |_| {
+                    Ctx.run(&ctxs[i]);
+                }
+            }
+        }
+        ctxs[n_active - 1].run();
+        for (threads[0..spawned]) |th| th.join();
+        for (ctxs[0..n_active]) |c| falls += c.falls;
     }
     try testing.expectEqual(@as(u32, 0), falls);
 }
@@ -1520,6 +1556,229 @@ test "static bill: #109 admits in-budget requests when free RAM is below the res
         const why = forward_refusal.take() orelse return error.ExpectedRefusalText;
         try testing.expect(std.mem.indexOf(u8, why.text(), "does not fit in this model's memory budget") != null);
     }
+}
+
+test "static bill: DSV4.1 admit + requestEnded keeps committed <= budget across 32 hot-cache commits with zero false alarms and still alarms on unbilled drift" {
+    const a = testing.allocator;
+    const ledger = @import("ledger.zig");
+    const static_bill = @import("static_bill.zig");
+    const model_registry = @import("model_registry.zig");
+    const scheduler_mod = @import("scheduler.zig");
+    const forward_refusal = @import("forward_refusal.zig");
+    const pc = @import("prefix_cache.zig");
+    const dsv41_bill = @import("dsv41/dsv41_bill.zig");
+    const dsv41_config = @import("dsv41/dsv41_config.zig");
+    const control_plane = @import("scheduler/control_plane.zig");
+    const server_state = @import("server_state.zig");
+    const ModelConfig = model_mod.ModelConfig;
+    const MiB: u64 = 1 << 20;
+
+    const saved_cp_max = server_state.ssm_checkpoint_max;
+    const saved_cp_stride = server_state.ssm_checkpoint_stride;
+    const saved_wt = pc.disk_write_through_override;
+    const saved_alarms = static_bill.over_park_alarms_for_test;
+    defer {
+        server_state.ssm_checkpoint_max = saved_cp_max;
+        server_state.ssm_checkpoint_stride = saved_cp_stride;
+        pc.disk_write_through_override = saved_wt;
+        static_bill.over_park_alarms_for_test = saved_alarms;
+        _ = forward_refusal.take();
+    }
+    server_state.ssm_checkpoint_stride = 4096;
+    pc.disk_write_through_override = false;
+
+    const Scenario = struct { disk_on: bool, cp_max: u32 };
+    const scenarios = [_]Scenario{
+        .{ .disk_on = true, .cp_max = 0 },
+        .{ .disk_on = true, .cp_max = 16 },
+        .{ .disk_on = false, .cp_max = 0 },
+        .{ .disk_on = false, .cp_max = 16 },
+    };
+
+    const lengths = [_]usize{ 1_024, 32_768, 136_000, 302_000 };
+    var prompt_storage = try a.alloc(u32, 302_000);
+    defer a.free(prompt_storage);
+    for (prompt_storage, 0..) |*tok, i| tok.* = @intCast((i % 65_531) + 1);
+
+    for (scenarios) |sc| {
+        server_state.ssm_checkpoint_max = sc.cp_max;
+        var cfg = ModelConfig{
+            .model_type = "deepseek_v41",
+            .expert_streaming = true,
+            .stream_mtp_head = true,
+            .max_concurrent = 8,
+        };
+        cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+        cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+        cfg.max_position_embeddings = 1_048_576;
+        @import("cooler_side.zig").forTest(&cfg, true);
+        defer @import("cooler_side.zig").forTest(&cfg, false);
+        cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 16 << 30, .source = .flag };
+        cfg.prefix_cache.plan.disk = if (sc.disk_on)
+            .{ .mode = .cap, .bytes = 20 << 30, .source = .flag }
+        else
+            .{ .mode = .off, .bytes = 0, .source = .flag };
+        cfg.prefix_cache.stamped = true;
+
+        const c = &cfg.dsv41.?;
+        const terms = dsv41_bill.ledgerTerms(&cfg, 16, 2048).?;
+        const kept_cps = dsv41_bill.hotEntryCheckpointsKept(&cfg, 2048);
+        try testing.expectEqual(@as(u64, 4), kept_cps);
+
+        var l: ledger.Ledger = .{};
+        defer l.letGo();
+        l.terms = terms;
+        const model_bill_bytes: u64 = 100 << 30;
+        // Tight budget: fits 4 max-length requests beside the model bill, so 32 commits force admission-time eviction
+        // while keeping sibling requests live.
+        const budget: u64 = model_bill_bytes + 4 * terms.at(302_000);
+        l.setBudget(budget);
+        try l.reserve(.weights, model_bill_bytes, null);
+        cfg.static_ledger = &l;
+        defer cfg.static_ledger = null;
+
+        const max_entries = control_plane.hotCacheMaxEntries(16 << 30, cfg.max_concurrent);
+        try testing.expectEqual(@as(u32, 32), max_entries);
+        var lm: model_registry.LoadedModel = .{
+            .allocator = a,
+            .id = "dsv41-ledger-test",
+            .path = "/tmp/dsv41-ledger-test",
+            .bytes_on_disk = null,
+            .arch_hint = .{},
+            .config = &cfg,
+            .weights = null,
+            .handle = null,
+            .tokenizer = null,
+            .chat_config = null,
+            .vision_encoder = null,
+            .drafter_path = "",
+            .drafter_block_size = 0,
+            .prefix_cache = pc.HotPrefixCache.initWithMem(a, max_entries, 16 << 30),
+            .refcount = .init(0),
+            .last_used_ns = 0,
+            .bytes_resident = 0,
+            .state = .ready,
+            .error_name = null,
+        };
+        defer {
+            lm.prefix_cache.?.deinit();
+            lm.prefix_cache = null;
+        }
+
+        static_bill.over_park_alarms_for_test = 0;
+
+        // Keep one concurrent sibling live throughout the 32-commit wave to verify `replaceLine` never overflows `budget`.
+        var sibling = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+        sibling.full_prompt = prompt_storage[0..136_000];
+        sibling.max_tokens = 2_048;
+        try static_bill.admit(&sibling);
+        try testing.expect(l.committed() <= l.budget());
+
+        for (0..32) |i| {
+            const p_len = lengths[i % lengths.len];
+            var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+            slot.full_prompt = prompt_storage[0..p_len];
+            slot.max_tokens = 2_048;
+            slot.completion_tokens = 512;
+            try static_bill.admit(&slot);
+            try testing.expect(l.committed() <= l.budget());
+
+            // Model the full combined parked delta of a DSV4.1 RAM commit: 1 parked seat + `kept_cps` (4) full-state
+            // checkpoints at `tokens = p_len + completion_tokens`.
+            const tokens: u64 = p_len + slot.completion_tokens;
+            const one_state = c.stateFixedBytes(cfg.drafterOn()) + tokens * c.stateBytesPerToken();
+            const parked_delta = (1 + kept_cps) * one_state;
+            const hc = &lm.prefix_cache.?;
+            const entry_tokens = try a.dupe(u32, &.{ @intCast(i + 1), @intCast(p_len) });
+            try hc.entries.append(a, .{
+                .id = i + 1,
+                .tokens = entry_tokens,
+                .has_tools = false,
+                .snapshot = .{ .entries = &.{}, .step = 2, .allocator = a, .config = .dense },
+                .last_used = i + 1,
+                .quant_config = .dense,
+                .kv_bytes = parked_delta,
+            });
+            hc.current_kv_bytes += parked_delta;
+
+            static_bill.requestEnded(&slot);
+            try testing.expect(l.committed() <= l.budget());
+            try testing.expectEqual(@as(u64, 0), static_bill.over_park_alarms_for_test);
+        }
+
+        static_bill.requestEnded(&sibling);
+        try testing.expect(l.committed() <= l.budget());
+        try testing.expectEqual(@as(u64, 0), static_bill.over_park_alarms_for_test);
+    }
+
+    // Real drift alarm: genuinely unbilled parked bytes past `r.state() + was` MUST still trip the alarm.
+    server_state.ssm_checkpoint_max = 16;
+    var drift_cfg = ModelConfig{
+        .model_type = "deepseek_v41",
+        .expert_streaming = true,
+        .stream_mtp_head = true,
+        .max_concurrent = 8,
+    };
+    drift_cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    drift_cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    drift_cfg.max_position_embeddings = 1_048_576;
+    @import("cooler_side.zig").forTest(&drift_cfg, true);
+    defer @import("cooler_side.zig").forTest(&drift_cfg, false);
+    drift_cfg.prefix_cache.plan.ram = .{ .enabled = true, .bytes = 16 << 30, .source = .flag };
+    drift_cfg.prefix_cache.stamped = true;
+
+    var drift_l: ledger.Ledger = .{};
+    defer drift_l.letGo();
+    drift_l.terms = dsv41_bill.ledgerTerms(&drift_cfg, 16, 2048).?;
+    drift_l.setBudget(120 << 30);
+    try drift_l.reserve(.weights, 100 << 30, null);
+    drift_cfg.static_ledger = &drift_l;
+    defer drift_cfg.static_ledger = null;
+
+    var drift_lm: model_registry.LoadedModel = .{
+        .allocator = a,
+        .id = "dsv41-drift-test",
+        .path = "/tmp/dsv41-drift-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = &drift_cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = pc.HotPrefixCache.initWithMem(a, 32, 16 << 30),
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    defer {
+        drift_lm.prefix_cache.?.deinit();
+        drift_lm.prefix_cache = null;
+    }
+
+    static_bill.over_park_alarms_for_test = 0;
+    var bad_slot = scheduler_mod.Slot.initForTest(testing.io, a, &drift_lm);
+    bad_slot.full_prompt = prompt_storage[0..16_384];
+    bad_slot.max_tokens = 256;
+    try static_bill.admit(&bad_slot);
+    const unbilled_bytes = bad_slot.ledger.?.state() + 64 * MiB;
+    try drift_lm.prefix_cache.?.entries.append(a, .{
+        .id = 999,
+        .tokens = try a.dupe(u32, &.{ 7, 8 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 2, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = unbilled_bytes,
+    });
+    drift_lm.prefix_cache.?.current_kv_bytes = unbilled_bytes;
+    static_bill.requestEnded(&bad_slot);
+    try testing.expectEqual(@as(u64, 1), static_bill.over_park_alarms_for_test);
 }
 
 test "static bill: aliased PageSlabs over a static arena tail are excluded from pipelinesSince and activeBytes, and roll back cleanly on teardown" {

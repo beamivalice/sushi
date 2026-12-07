@@ -1737,7 +1737,7 @@ pub const FaultSites = struct {
         if (self.list == null and self.target == null) return .count;
         if (self.list != null and self.paused) return .noted;
         // One walk, from one place in this frame, so recording and matching hash the same stack.
-        const site = self.siteHere();
+        const site = self.siteHere(@returnAddress());
         if (self.list) |list| {
             list.append(self.gpa, site) catch {
                 self.failed = true;
@@ -1752,9 +1752,9 @@ pub const FaultSites = struct {
         return .fail;
     }
 
-    noinline fn siteHere(self: *const FaultSites) u64 {
+    noinline fn siteHere(self: *const FaultSites, first_addr: usize) u64 {
         var addrs: [256]usize = undefined;
-        const all = std.debug.captureCurrentStackTrace(.{}, &addrs).return_addresses;
+        const all = std.debug.captureCurrentStackTrace(.{ .first_address = first_addr }, &addrs).return_addresses;
         const st = switch (self.from) {
             .leaf => all[0..@min(self.frames, all.len)],
             .root => blk: {

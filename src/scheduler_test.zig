@@ -3512,22 +3512,26 @@ test "decodeTickWith: interleaved prefill preserves per-model DecodeShare baseli
 test "drainSlots handles more than 16 distinct model configs without OOB or UAF on overflow OOM" {
     const allocator = testing.allocator;
     const n_models = 20;
+    const cfgs = try allocator.alloc(ModelConfig, n_models);
+    defer allocator.free(cfgs);
+    @memset(cfgs, .{ .num_hidden_layers = 0 });
+    const models = try allocator.alloc(LoadedModel, n_models);
+    defer allocator.free(models);
+    @memset(models, testSlotModel().*);
+
     var sch = submitTestScheduler(allocator, n_models);
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-
-    var cfgs: [n_models]ModelConfig = @splat(.{ .num_hidden_layers = 0 });
-    var models: [n_models]LoadedModel = @splat(testSlotModel().*);
-    for (&models, &cfgs, 0..) |*m, *cfg, i| {
+    for (models, cfgs, 0..) |*m, *cfg, i| {
         // Exercise duplicate config deduplication alongside >16 distinct configs.
         m.config = if (i == 17) &cfgs[0] else cfg;
         m.vision_encoder = null;
     }
 
     var drained: [n_models]*Slot = undefined;
-    for (&models, &drained) |*m, *out| {
+    for (models, &drained) |*m, *out| {
         const slot = try sch.submit(.{ .model = m, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
         _ = sch.pending.orderedRemove(0);
         sch.complete(slot);
@@ -3538,7 +3542,7 @@ test "drainSlots handles more than 16 distinct model configs without OOB or UAF 
     drainSlots(&sch, &drained);
 
     // OOM on extra.append after the 16-entry stack buffer fills: must not UAF freed slots or leak.
-    for (&models, &drained) |*m, *out| {
+    for (models, &drained) |*m, *out| {
         const slot = try sch.submit(.{ .model = m, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
         _ = sch.pending.orderedRemove(0);
         sch.complete(slot);
@@ -5627,4 +5631,181 @@ test "releaseRequestState frees Cooler slot KV, SSM/QSA, and Generator GPU state
     try testing.expectEqual(@as(usize, 3), slot.legacy_gen.?.completion_tokens);
     try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
     try testing.expectEqual(baseline, mlx.engine.poolTotal());
+}
+
+test "ensureLoaded Stage-1 gate stamps --memory-budget-gb before billing Engram RowCache" {
+    try test_note.needArchs(&.{"hy4flash"});
+    const Env = struct {
+        extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+        extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+    };
+    const Fx = struct {
+        fn writeCheckpoint(
+            alloc: std.mem.Allocator,
+            io_ctx: std.Io,
+            dir_handle: std.Io.Dir,
+            cfg_text: []const u8,
+            n_experts: u32,
+        ) !void {
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "config.json", .data = cfg_text });
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "tokenizer.json", .data = "{\"model\":{\"type\":\"BPE\",\"vocab\":{\"a\":0},\"merges\":[]}}" });
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"x\"}" });
+
+            const trunk_bytes: u64 = 16 * (1 << 20);
+            const bank_bytes: u64 = @as(u64, n_experts) * 16 * 16 * 2;
+            var hdr: std.Io.Writer.Allocating = .init(alloc);
+            defer hdr.deinit();
+            var idx: std.Io.Writer.Allocating = .init(alloc);
+            defer idx.deinit();
+            var off: u64 = 0;
+            try hdr.writer.writeAll("{");
+            try idx.writer.writeAll("{\"weight_map\":{");
+            try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+            try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+            off += trunk_bytes;
+            for (1..42) |l| {
+                try hdr.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":{{\"dtype\":\"BF16\",\"shape\":[{d},16,16],\"data_offsets\":[{d},{d}]}}", .{ l, n_experts, off, off + bank_bytes });
+                try idx.writer.print(",\"model.layers.{d}.mlp.experts.gate_up_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+                off += bank_bytes;
+                try hdr.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":{{\"dtype\":\"BF16\",\"shape\":[{d},16,16],\"data_offsets\":[{d},{d}]}}", .{ l, n_experts, off, off + bank_bytes });
+                try idx.writer.print(",\"model.layers.{d}.mlp.experts.down_proj\":\"model-00001-of-00001.safetensors\"", .{l});
+                off += bank_bytes;
+            }
+            try hdr.writer.writeAll("}");
+            try idx.writer.writeAll("}}");
+            {
+                var f = try dir_handle.createFile(io_ctx, "model-00001-of-00001.safetensors", .{ .truncate = true });
+                defer f.close(io_ctx);
+                var len_buf: [8]u8 = undefined;
+                std.mem.writeInt(u64, &len_buf, hdr.written().len, .little);
+                try f.writePositionalAll(io_ctx, &len_buf, 0);
+                try f.writePositionalAll(io_ctx, hdr.written(), 8);
+                try f.setLength(io_ctx, 8 + hdr.written().len + off);
+            }
+            try dir_handle.writeFile(io_ctx, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+        }
+    };
+    const status_mod = @import("status.zig");
+    const mls = @import("model_load/streaming.zig");
+    const bills_machine = @import("bills_machine.zig");
+    const arch_admission = @import("arch/admission.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    const gib: u64 = 1 << 30;
+    const mib: u64 = 1 << 20;
+
+    const cfg_json = try std.Io.Dir.cwd().readFileAlloc(io, "src/hy4flash/fixtures/hy_v4_flash.json", a, .limited(1 << 20));
+    defer a.free(cfg_json);
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try Fx.writeCheckpoint(a, io, tmp.dir, cfg_json, 512);
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const saved_mem = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved_mem;
+    status_mod.total_mem_override = 256 * gib;
+
+    // 1. False SsdBudgetBelowResident rejection: runtime accepts `min_tenths` (billing 0 RowCache bytes),
+    //    so Stage-1 must accept `min_tenths` too and reach the posted LoadRequest (`error.LoadFailed`).
+    var runtime_cfg = try model_parse.parseConfig(io, a, dir);
+    defer runtime_cfg.deinit(a);
+    var settle: bills_machine.SettleBudget = .{};
+    const solved = try mls.resolveStreamingBudgetPlan(io, a, .{
+        .profile = .serve,
+        .model_dir = dir,
+        .config = &runtime_cfg,
+        .budget = .{ .bytes = 32 * gib, .tenths = 320, .mode = .total_memory, .origin = .flag, .setting_ignored = false },
+        .mtp_flag = false,
+        .load_vision = false,
+        .settle_budget = &settle,
+    });
+    try testing.expectEqual(@as(u64, 0), arch_admission.residentExtra(&runtime_cfg));
+
+    const probe_floor = try streaming_budget.solveMemoryBudgetForPack(&solved.pack.?, 1 * gib, false, 0, false);
+    const min_tenths = probe_floor.too_small.min_tenths;
+    const min_bytes = streaming_budget.memoryBudgetTenthsToBytes(min_tenths);
+    try testing.expect(min_bytes < 48 * gib);
+
+    {
+        var reg = try ModelRegistry.init(a, io, null, 2, 0, null);
+        defer reg.deinit();
+        _ = try reg.registerStub("m", dir, 100);
+
+        var sch = coldLoadTestScheduler(reg);
+        defer sch.admin.deinit(a);
+        sch.memory_budget_tenths = min_tenths;
+        sch.mtp = false;
+
+        var fail_load = FailNextLoad{ .sch = &sch, .err = error.LoadFailed };
+        const th = try std.Thread.spawn(.{}, FailNextLoad.run, .{&fail_load});
+        const res = sch.ensureLoaded("m", null);
+        fail_load.end();
+        th.join();
+        try testing.expectError(error.LoadFailed, res);
+    }
+
+    // 2. Reverse under-billing: model-settings `memory_budget_gb=32` overridden by CLI `--memory-budget-gb 192`
+    //    on a fixture whose full 32-expert bank fits under 192 GiB must bill the 192 GiB RowCache (+3,208 MiB)
+    //    in Stage-1 and refuse `max_resident_mem = need_without_cache` with `error.NotEnoughMemory`.
+    {
+        var tmp2 = testing.tmpDir(.{ .iterate = true });
+        defer tmp2.cleanup();
+        const cfg_32 = try std.mem.replaceOwned(u8, a, cfg_json, "\"n_routed_experts\": 512", "\"n_routed_experts\": 32");
+        defer a.free(cfg_32);
+        try Fx.writeCheckpoint(a, io, tmp2.dir, cfg_32, 32);
+
+        var pbuf2: [std.fs.max_path_bytes]u8 = undefined;
+        const dir2 = pbuf2[0..try tmp2.dir.realPath(io, &pbuf2)];
+
+        const saved_home = if (std.c.getenv("HOME")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+        defer if (saved_home) |v| {
+            _ = Env.setenv("HOME", v, 1);
+            a.free(v);
+        } else {
+            _ = Env.unsetenv("HOME");
+        };
+        var dir_z: [std.fs.max_path_bytes]u8 = undefined;
+        @memcpy(dir_z[0..dir2.len], dir2);
+        dir_z[dir2.len] = 0;
+        try testing.expectEqual(@as(c_int, 0), Env.setenv("HOME", dir_z[0..dir2.len :0], 1));
+        try tmp2.dir.createDir(io, ".sushi", .default_dir);
+        const ms_json = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"memory_budget_gb\":32}}}}", .{dir2});
+        defer a.free(ms_json);
+        try tmp2.dir.writeFile(io, .{ .sub_path = ".sushi/model-settings.json", .data = ms_json });
+
+        var cfg_no_cache = try model_parse.parseConfig(io, a, dir2);
+        defer cfg_no_cache.deinit(a);
+        cfg_no_cache.overrides.memory_budget_tenths = 320;
+        const geom = try mls.computeStreamingGeometryForDir(io, a, dir2, &cfg_no_cache);
+        const pack_no_cache = streaming_budget.packFromGeometry(&geom, &cfg_no_cache, 0);
+        const need_without_cache = (try streaming_budget.solveMemoryBudgetForPack(&pack_no_cache, 192 * gib, false, 0, false)).fits.breakdown.total_need_bytes;
+
+        var cfg_with_cache = try model_parse.parseConfig(io, a, dir2);
+        defer cfg_with_cache.deinit(a);
+        cfg_with_cache.overrides.memory_budget_tenths = 320;
+        cfg_with_cache.expert_memory_budget_tenths = 1920;
+        const pack_with_cache = streaming_budget.packFromGeometry(&geom, &cfg_with_cache, 0);
+        const need_with_cache = (try streaming_budget.solveMemoryBudgetForPack(&pack_with_cache, 192 * gib, false, 0, false)).fits.breakdown.total_need_bytes;
+        try testing.expectEqual(need_without_cache + arch_admission.residentExtra(&cfg_with_cache), need_with_cache);
+        try testing.expect(need_with_cache > need_without_cache + 3000 * mib);
+
+        var reg2 = try ModelRegistry.init(a, io, null, 2, need_without_cache, null);
+        defer reg2.deinit();
+        _ = try reg2.registerStub("m", dir2, 100);
+
+        var sch2 = coldLoadTestScheduler(reg2);
+        defer sch2.admin.deinit(a);
+        sch2.memory_budget_tenths = 1920;
+        sch2.mtp = false;
+
+        var fail_load2 = FailNextLoad{ .sch = &sch2, .err = error.LoadFailed };
+        const th2 = try std.Thread.spawn(.{}, FailNextLoad.run, .{&fail_load2});
+        const res2 = sch2.ensureLoaded("m", null);
+        fail_load2.end();
+        th2.join();
+        try testing.expectError(error.NotEnoughMemory, res2);
+    }
 }

@@ -66,6 +66,9 @@ pub const LaunchArgs = struct {
     extra_roots: [7][]const u8 = undefined,
     extra_roots_n: usize = 0,
     port_flag: ?u16 = null,
+    mcp_port_flag: ?u16 = null,
+    mcp_port: u16 = 0,
+    mcp_root: ?[]const u8 = null,
     host_flag: ?[]const u8 = null,
     host: []const u8 = "",
     port: u16 = 0,
@@ -175,6 +178,15 @@ pub fn parseLaunchArgs(
                 log.err("--port: expected an integer in 1..65535; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--mcp-port") and flag_value.follows(args, i)) {
+            i += 1;
+            out.mcp_port_flag = parseMcpPort(args[i]) orelse {
+                log.err("--mcp-port: expected an integer in 0..65535 (0 = off); got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+        } else if (std.mem.eql(u8, args[i], "--mcp-root") and flag_value.follows(args, i)) {
+            i += 1;
+            out.mcp_root = cli_mod.resolveRelativeDir(allocator, io, args[i]) orelse args[i];
         } else if (std.mem.eql(u8, args[i], "--host") and flag_value.follows(args, i)) {
             i += 1;
             out.host_flag = args[i];
@@ -626,6 +638,14 @@ pub fn validateAndFinalize(
         http.resolveBind(parsed.host_flag, parsed.port_flag, model_settings_mod.defaultPort(allocator, io));
     parsed.host = bind.host;
     parsed.port = bind.port;
+    parsed.mcp_port = if (parsed.prompt != null or ctx.has_bench_run)
+        0
+    else
+        (parsed.mcp_port_flag orelse model_settings_mod.defaultMcpPort(allocator, io));
+    if (parsed.mcp_port != 0 and parsed.mcp_port == parsed.port) {
+        log.err("--mcp-port ({d}) cannot be the same as the server --port ({d}); pick a distinct port (e.g. 12346)\n", .{ parsed.mcp_port, parsed.port });
+        std.process.exit(1);
+    }
 
     if (parsed.decode_share_flag) |text| {
         scheduler_mod.prefill_decode_share = @import("sched_policy.zig").parseDecodeShare(text) catch {
@@ -650,6 +670,7 @@ pub fn validateAndFinalize(
         .no_continue_after_thought = parsed.no_continue_after_thought,
         .hf_cache = parsed.hf_cache,
         .port = parsed.port_flag,
+        .mcp_port = parsed.mcp_port_flag,
         .memory_budget_tenths = parsed.memory_budget_tenths,
         .ssd_budget_bytes = parsed.ssd_budget_bytes,
         .serve_default_max_tokens = parsed.serve_default_max_tokens,
@@ -700,6 +721,7 @@ pub fn pinLaunchFlags(given: struct {
     no_continue_after_thought: bool = false,
     hf_cache: bool = false,
     port: ?u16 = null,
+    mcp_port: ?u16 = null,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     serve_default_max_tokens: u32 = 0,
@@ -752,6 +774,7 @@ pub fn pinLaunchFlags(given: struct {
     }
     if (given.models_dir) |d| locks.models_dir.pin("{s}", .{d});
     if (given.port) |p| locks.port.pin("{d}", .{p});
+    if (given.mcp_port) |p| locks.mcp_port.pin("{d}", .{p});
     if (given.skip_mem_preflight) locks.skip_mem_preflight.pin("--skip-mem-preflight", .{});
     if (given.no_continue_after_thought) locks.continue_after_thought.pin("--no-continue-after-thought", .{});
     if (given.hf_cache) locks.hf_cache.pin("--hf-cache", .{});
@@ -774,6 +797,12 @@ pub fn pinLaunchFlags(given: struct {
     if (given.loop.cd_omega_given) locks.modelMut("loop_cd_omega").pin("{d}", .{given.loop.cd_omega});
     if (given.loop.cd_ref_given) locks.modelMut("loop_cd_ref").pin("{s}", .{@tagName(given.loop.cd_ref)});
     if (given.loop.exit_cos_given) locks.modelMut("loop_exit_cos").pin("{d}", .{given.loop.exit_cos});
+}
+
+/// Parses `--mcp-port <n>`: 0 (off) or 1..65535.
+pub fn parseMcpPort(text: []const u8) ?u16 {
+    if (std.mem.eql(u8, text, "0") or std.ascii.eqlIgnoreCase(text, "off")) return 0;
+    return flag_value.parsePort(text);
 }
 
 /// Upper bound on `--max-concurrent` so scheduler slot-cap arithmetic (`cap + 32`) never wraps `u32`.
@@ -869,8 +898,14 @@ test "launch flags: --port pins server.port as typed, and no flag leaves it free
     model_settings_mod.launch_locks = .{};
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
     try std.testing.expect(!model_settings_mod.launch_locks.port.set);
-    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .port = 8080 });
+    try std.testing.expect(!model_settings_mod.launch_locks.mcp_port.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .port = 8080, .mcp_port = 12346 });
     try std.testing.expectEqualStrings("8080", model_settings_mod.launch_locks.port.text());
+    try std.testing.expectEqualStrings("12346", model_settings_mod.launch_locks.mcp_port.text());
+    try std.testing.expectEqual(@as(?u16, 0), parseMcpPort("0"));
+    try std.testing.expectEqual(@as(?u16, 0), parseMcpPort("off"));
+    try std.testing.expectEqual(@as(?u16, 12346), parseMcpPort("12346"));
+    try std.testing.expectEqual(@as(?u16, null), parseMcpPort("70000"));
 }
 
 test "launch flags: --no-update-check pins both automatic update checks, and no flag pins neither" {

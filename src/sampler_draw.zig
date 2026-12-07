@@ -16,7 +16,7 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const metal_keys = @import("metal_keys.zig");
 const log = @import("log.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 
 const Arr = mlx.mlx_array;
 
@@ -477,7 +477,129 @@ fn hostSortOrder(row: []const f32, order: []u32, temperature: f32) void {
     };
     const ctx = Ctx{ .row = row, .inv_t = inv_t };
     for (order, 0..) |*o, i| o.* = @intCast(i);
-    std.mem.sort(u32, order, ctx, Ctx.before);
+    if (order.len < 512) {
+        std.mem.sort(u32, order, ctx, Ctx.before);
+        return;
+    }
+    // Exact 4-pass 8-bit LSD radix sort on ~keyOf(val(i)) (ascending on the
+    // inverted key == descending on keyOf(val(i))). LSD radix sort is stable,
+    // so equal inverted keys keep ascending index order — bit-identical to
+    // `ka > kb or (ka == kb and a < b)`.
+    const n = order.len;
+    const keys = std.heap.page_allocator.alloc(u32, n) catch {
+        std.mem.sort(u32, order, ctx, Ctx.before);
+        return;
+    };
+    defer std.heap.page_allocator.free(keys);
+    const order_tmp = std.heap.page_allocator.alloc(u32, n) catch {
+        std.mem.sort(u32, order, ctx, Ctx.before);
+        return;
+    };
+    defer std.heap.page_allocator.free(order_tmp);
+    const keys_tmp = std.heap.page_allocator.alloc(u32, n) catch {
+        std.mem.sort(u32, order, ctx, Ctx.before);
+        return;
+    };
+    defer std.heap.page_allocator.free(keys_tmp);
+    for (order, 0..) |o, i| keys[i] = ~keyOf(ctx.val(o));
+    var src_order: []u32 = order;
+    var src_keys: []u32 = keys;
+    var dst_order: []u32 = order_tmp;
+    var dst_keys: []u32 = keys_tmp;
+    var pass: u32 = 0;
+    while (pass < 4) : (pass += 1) {
+        const shift: u5 = @intCast(pass * 8);
+        var counts: [256]u32 = @splat(0);
+        for (src_keys) |k| counts[@as(u8, @truncate(k >> shift))] += 1;
+        var offsets: [256]u32 = undefined;
+        var acc: u32 = 0;
+        for (counts, 0..) |c, b| {
+            offsets[b] = acc;
+            acc += c;
+        }
+        for (src_keys, src_order) |k, o| {
+            const b = @as(u8, @truncate(k >> shift));
+            const pos = offsets[b];
+            dst_keys[pos] = k;
+            dst_order[pos] = o;
+            offsets[b] = pos + 1;
+        }
+        const tmp_o = src_order;
+        src_order = dst_order;
+        dst_order = tmp_o;
+        const tmp_k = src_keys;
+        src_keys = dst_keys;
+        dst_keys = tmp_k;
+    }
+    if (src_order.ptr != order.ptr) @memcpy(order, src_order);
+}
+
+fn hostPrepareExpPrefix(row: []const f32, order: []const u32, temperature: f32, exp_prefix: []f64) void {
+    const inv_t: f32 = 1.0 / temperature;
+    const val = struct {
+        fn get(r: []const f32, it: f32, i: u32) f32 {
+            const v = r[i] * it;
+            return if (v == v) @min(v, std.math.floatMax(f32)) else -std.math.inf(f32);
+        }
+    }.get;
+    exp_prefix[0] = 0;
+    const m = val(row, inv_t, order[0]);
+    if (m > -std.math.inf(f32)) {
+        for (order, 0..) |i, k| exp_prefix[k + 1] = exp_prefix[k] + @exp(@as(f64, val(row, inv_t, i)) - m);
+    } else {
+        for (order, 0..) |_, k| exp_prefix[k + 1] = 0;
+    }
+}
+
+fn hostDrawSortedCached(row: []const f32, order: []const u32, exp_prefix: []const f64, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32) HostDraw {
+    const inv_t: f32 = 1.0 / temperature;
+    const val = struct {
+        fn get(r: []const f32, it: f32, i: u32) f32 {
+            const v = r[i] * it;
+            return if (v == v) @min(v, std.math.floatMax(f32)) else -std.math.inf(f32);
+        }
+    }.get;
+    var kept: usize = if (top_k > 0 and top_k < row.len) top_k else row.len;
+    var margin: f64 = std.math.inf(f64);
+    const m = val(row, inv_t, order[0]);
+    if (top_p < 1.0 and m > -std.math.inf(f32)) {
+        const z: f64 = exp_prefix[kept];
+        const pz = @as(f64, @max(top_p, std.math.floatMin(f32))) * z;
+        var above: f64 = 0;
+        var n: usize = 0;
+        for (order[0..kept], 0..) |_, k| {
+            // The top one is kept whatever the threshold: it has no call to be close on.
+            if (n > 0 or above > 0) margin = @min(margin, @abs(above - pz) / z);
+            if (above < pz) n += 1;
+            above = exp_prefix[k + 1];
+        }
+        kept = n;
+    }
+    if (min_p > 0 and m > -std.math.inf(f32)) {
+        const lmp: f32 = @log(min_p);
+        var n: usize = 0;
+        while (n < kept and val(row, inv_t, order[n]) - m >= lmp) n += 1;
+        kept = n;
+    }
+    var best: f32 = -std.math.inf(f32);
+    var second: f32 = -std.math.inf(f32);
+    var id: ?u32 = null;
+    var runner: ?u32 = null;
+    for (order[0..kept]) |i| {
+        const v = val(row, inv_t, i);
+        if (!(v > -std.math.inf(f32))) continue;
+        const sc = v + gumbel(i, key);
+        if (id == null or sc > best or (sc == best and i < id.?)) {
+            second = best;
+            runner = id;
+            best = sc;
+            id = i;
+        } else if (runner == null or sc > second) {
+            second = sc;
+            runner = i;
+        }
+    }
+    return .{ .id = id orelse 0, .second = runner, .gap = best - second, .nucleus_margin = margin, .kept = kept };
 }
 
 fn hostDrawSorted(row: []const f32, order: []const u32, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key: [2]u32) HostDraw {
@@ -848,6 +970,8 @@ test "sampler draw: at served vocabularies, over a plateau and a slope, the kern
         defer a.free(flat);
         const views = try a.alloc(f32, n_rows * vocab);
         defer a.free(views);
+        const exp_prefixes = try a.alloc(f64, n_rows * (vocab + 1));
+        defer a.free(exp_prefixes);
         for (0..5) |pat| {
             for (0..n_rows) |r| {
                 const row = flat[r * vocab ..][0..vocab];
@@ -865,30 +989,88 @@ test "sampler draw: at served vocabularies, over a plateau and a slope, the kern
                 }
             }
             for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
-                for (0..n_rows) |r| {
-                    const view = views[r * vocab ..][0..vocab];
-                    // The rule reads what the kernel reads: the row rounded to the dtype, to nearest even.
-                    for (view, flat[r * vocab ..][0..vocab]) |*o, x| {
-                        const u: u32 = @bitCast(x);
-                        o.* = if (dtype == .bfloat16) @bitCast((u +% 0x7FFF +% ((u >> 16) & 1)) & 0xFFFF_0000) else x;
-                    }
-                    hostSortOrder(view, orders[r * vocab ..][0..vocab], 1.0);
-                }
-                for ([_]u32{ 0, 1, 1025, 60000 }) |top_k| for ([_]f32{ 1.0, 0.99, 0.3 }) |top_p| {
-                    var keys: [n_rows][2]u32 = undefined;
-                    for (&keys, 0..) |*k, r| k.* = .{ @intCast(0x11 + r * 5 + top_k), @intCast(0x23 + r + vocab) };
-                    const got = try drawHost(a, s, flat, n_rows, vocab, dtype, 1.0, top_p, top_k, 0, &keys);
-                    defer a.free(got);
-                    for (got, 0..) |g, r| {
-                        const want = hostDrawSorted(views[r * vocab ..][0..vocab], orders[r * vocab ..][0..vocab], 1.0, top_p, top_k, 0, keys[r]);
-                        if (want.nucleus_margin < 1e-4 or want.gap < 1e-3) {
-                            close += 1;
-                            continue;
+                const PrepCtx = struct {
+                    dtype: mlx.mlx_dtype,
+                    vocab: usize,
+                    flat: []const f32,
+                    views: []f32,
+                    orders: []u32,
+                    exp_prefixes: []f64,
+                    fn run(ctx: *const @This(), r: usize) void {
+                        const view = ctx.views[r * ctx.vocab ..][0..ctx.vocab];
+                        // The rule reads what the kernel reads: the row rounded to the dtype, to nearest even.
+                        for (view, ctx.flat[r * ctx.vocab ..][0..ctx.vocab]) |*o, x| {
+                            const u: u32 = @bitCast(x);
+                            o.* = if (ctx.dtype == .bfloat16) @bitCast((u +% 0x7FFF +% ((u >> 16) & 1)) & 0xFFFF_0000) else x;
                         }
-                        try testing.expectEqual(want.id, g);
-                        checked += 1;
+                        hostSortOrder(view, ctx.orders[r * ctx.vocab ..][0..ctx.vocab], 1.0);
+                        hostPrepareExpPrefix(view, ctx.orders[r * ctx.vocab ..][0..ctx.vocab], 1.0, ctx.exp_prefixes[r * (ctx.vocab + 1) ..][0 .. ctx.vocab + 1]);
                     }
                 };
+                const prep_ctx = PrepCtx{
+                    .dtype = dtype,
+                    .vocab = vocab,
+                    .flat = flat,
+                    .views = views,
+                    .orders = orders,
+                    .exp_prefixes = exp_prefixes,
+                };
+                var prep_threads: [n_rows]std.Thread = undefined;
+                var prep_spawned: usize = 0;
+                for (0..n_rows) |r| {
+                    prep_threads[prep_spawned] = std.Thread.spawn(.{}, PrepCtx.run, .{ &prep_ctx, r }) catch {
+                        PrepCtx.run(&prep_ctx, r);
+                        continue;
+                    };
+                    prep_spawned += 1;
+                }
+                for (prep_threads[0..prep_spawned]) |th| th.join();
+                {
+                    const scope = mlx.engine.enter(s);
+                    defer scope.end();
+                    const f32_arr = try mlx.newData(flat.ptr, &[_]c_int{ @intCast(n_rows), @intCast(vocab) }, .float32);
+                    defer _ = mlx.mlx_array_free(f32_arr);
+                    var typed = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(typed);
+                    try mlx.check(mlx.mlx_astype(&typed, f32_arr, dtype, s));
+                    const eval_vec = mlx.mlx_vector_array_new();
+                    defer _ = mlx.mlx_vector_array_free(eval_vec);
+                    var toks: [12]mlx.mlx_array = undefined;
+                    var routes: [12]mlx.mlx_array = undefined;
+                    var combo_keys: [12][n_rows][2]u32 = undefined;
+                    var ci: usize = 0;
+                    defer for (0..ci) |k_idx| {
+                        _ = mlx.mlx_array_free(toks[k_idx]);
+                        _ = mlx.mlx_array_free(routes[k_idx]);
+                    };
+                    for ([_]u32{ 0, 1, 1025, 60000 }) |top_k| for ([_]f32{ 1.0, 0.99, 0.3 }) |top_p| {
+                        for (&combo_keys[ci], 0..) |*k, r| k.* = .{ @intCast(0x11 + r * 5 + top_k), @intCast(0x23 + r + vocab) };
+                        const both = try routed(typed, 1.0, top_p, top_k, 0, &combo_keys[ci], s);
+                        toks[ci] = both.tok;
+                        routes[ci] = both.route;
+                        ci += 1;
+                        try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, both.tok));
+                        try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, both.route));
+                    };
+                    try mlx.check(mlx.mlx_eval(eval_vec));
+                    var check_i: usize = 0;
+                    for ([_]u32{ 0, 1, 1025, 60000 }) |top_k| for ([_]f32{ 1.0, 0.99, 0.3 }) |top_p| {
+                        const filter = @as(usize, @intFromBool(top_k > 0 and top_k < vocab)) | @as(usize, @intFromBool(top_p < 1.0)) << 1;
+                        for ((mlx.mlx_array_data_uint32(routes[check_i]) orelse return error.TestUnexpectedResult)[0..n_rows]) |r| test_routes[filter][r] += 1;
+                        const data = mlx.mlx_array_data_uint32(toks[check_i]) orelse return error.TestUnexpectedResult;
+                        for (0..n_rows) |r| {
+                            const g = data[r];
+                            const want = hostDrawSortedCached(views[r * vocab ..][0..vocab], orders[r * vocab ..][0..vocab], exp_prefixes[r * (vocab + 1) ..][0 .. vocab + 1], 1.0, top_p, top_k, 0, combo_keys[check_i][r]);
+                            if (want.nucleus_margin < 1e-4 or want.gap < 1e-3) {
+                                close += 1;
+                                continue;
+                            }
+                            try testing.expectEqual(want.id, g);
+                            checked += 1;
+                        }
+                        check_i += 1;
+                    };
+                }
             }
         }
     }

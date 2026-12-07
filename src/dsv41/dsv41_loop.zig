@@ -14,6 +14,12 @@ const lora = @import("dsv41_lora.zig");
 pub const format = "sushi-dsv41-loop-v1";
 pub const folded_filename = "folded_trunk.safetensors";
 pub const folded_format = "sushi-dsv41-loop-folded-trunk-v1";
+pub const folded_dspark_filename = "folded_dspark.safetensors";
+pub const folded_dspark_format = "sushi-dsv41-folded-dspark-v1";
+pub const folded_dspark_default_rate_n: u32 = 80;
+/// Maximum folded DSpark block size override (`ring_slack - 1 = 15`, so `block + 1 <= 16` verify rows
+/// stays strictly inside the narrow decode-MLA/MoE/sampler/policy path).
+pub const folded_dspark_max_block: u32 = 15;
 pub const folded_codec = "spec1-w15";
 pub const folded_quantizer = "ldlq";
 pub const folded_default_rate_n: u32 = 80;
@@ -125,6 +131,7 @@ const dsv41_loop_files = [_]loop_spec.CatalogFile{
     .{ .remote_path = "coda/adapter.safetensors", .local_path = "coda/adapter.safetensors" },
     .{ .remote_path = "coda/adapter_config.json", .local_path = "coda/adapter_config.json" },
     .{ .remote_path = folded_filename, .local_path = folded_filename, .optional = true },
+    .{ .remote_path = folded_dspark_filename, .local_path = folded_dspark_filename, .optional = true },
 };
 
 /// Official `sliderforthewin` Hugging Face loop adapter for DeepSeek-V4.1-Flash.
@@ -484,6 +491,22 @@ pub const Loaded = struct {
         return std.mem.readInt(u64, out[0..8], .little) | 1;
     }
 
+    /// Content digest combined with `depth_t`, optional verified folded-trunk digest, and optional verified
+    /// folded-DSpark digest. Bit-identical to `digestWithFolded(depth_t, folded_digest)` when
+    /// `folded_dspark_digest == null`, and strictly distinct whenever `folded_dspark.safetensors` is active
+    /// so DSpark stage windows in prefix caches and sealed plans never collide.
+    pub fn digestWithFoldedAll(self: *const Loaded, depth_t: usize, folded_digest: ?u64, folded_dspark_digest: ?u64) u64 {
+        const base = self.digestWithFolded(depth_t, folded_digest);
+        const dd = folded_dspark_digest orelse return base;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(folded_dspark_format ++ "\x00");
+        h.update(std.mem.asBytes(&base));
+        h.update(std.mem.asBytes(&dd));
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+
     /// Total F32 resident device weight bytes across all entry tensors plus `core/` and `coda/` adapters.
     pub fn residentBytes(self: *const Loaded) u64 {
         var total: u64 = 0;
@@ -559,14 +582,23 @@ pub fn estimateSharedGuBytes(dim: u32, moe_inter: u32, layers: u32, has_stq_trun
 
 const max_folded_hdr_bytes: u64 = 16 << 20;
 
-/// True when `SUSHI_LOOP_LIVE` requests live LoRA (bypassing any `folded_trunk.safetensors`).
-pub fn liveOverrideOn() bool {
-    const raw = std.c.getenv("SUSHI_LOOP_LIVE") orelse return false;
+fn envFlagOn(name: [*:0]const u8) bool {
+    const raw = std.c.getenv(name) orelse return false;
     const v = std.mem.span(raw);
     return std.mem.eql(u8, v, "1") or
         std.ascii.eqlIgnoreCase(v, "true") or
         std.ascii.eqlIgnoreCase(v, "yes") or
         std.ascii.eqlIgnoreCase(v, "on");
+}
+
+/// True when `SUSHI_LOOP_LIVE` requests live LoRA (bypassing any `folded_trunk.safetensors`).
+pub fn liveOverrideOn() bool {
+    return envFlagOn("SUSHI_LOOP_LIVE");
+}
+
+/// True when `SUSHI_LOOP_LIVE=1` or `SUSHI_LOOP_DSPARK_OFF=1` disables `folded_dspark.safetensors`.
+pub fn foldedDsparkDisabledByEnv() bool {
+    return liveOverrideOn() or envFlagOn("SUSHI_LOOP_DSPARK_OFF");
 }
 
 /// Internal opt-in sliding/capped KV window for extra loop passes (`q >= 1`), parsed from
@@ -630,10 +662,13 @@ pub fn computeBaseTrunkSha256(
             var nb: [48]u8 = undefined;
             const name = std.fmt.bufPrint(&nb, "model-trunk-{d:0>2}.safetensors", .{li}) catch return error.BaseTrunkMissing;
             if (!seen.contains(name)) {
+                try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, name);
-                errdefer gpa.free(owned);
-                try shards.append(gpa, owned);
-                try seen.put(owned, {});
+                shards.append(gpa, owned) catch |e| {
+                    gpa.free(owned);
+                    return e;
+                };
+                seen.putAssumeCapacity(owned, {});
             }
         }
     } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
@@ -664,10 +699,13 @@ pub fn computeBaseTrunkSha256(
                 }
                 const fname = found_file orelse return error.BaseTrunkMissing;
                 if (!seen.contains(fname)) {
+                    try seen.ensureUnusedCapacity(1);
                     const owned = try gpa.dupe(u8, fname);
-                    errdefer gpa.free(owned);
-                    try shards.append(gpa, owned);
-                    try seen.put(owned, {});
+                    shards.append(gpa, owned) catch |e| {
+                        gpa.free(owned);
+                        return e;
+                    };
+                    seen.putAssumeCapacity(owned, {});
                 }
             }
         }
@@ -677,10 +715,11 @@ pub fn computeBaseTrunkSha256(
             if (e.kind != .file) continue;
             if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
             if (!seen.contains(e.name)) {
+                try seen.ensureUnusedCapacity(1);
                 const owned = try gpa.dupe(u8, e.name);
                 errdefer gpa.free(owned);
                 try shards.append(gpa, owned);
-                try seen.put(owned, {});
+                seen.putAssumeCapacity(owned, {});
             }
         }
     }
@@ -813,7 +852,10 @@ fn checkSafetensorsEntry(root: std.json.ObjectMap, name: []const u8, want_dtype:
         if (d_u != want_d) return false;
         elems = std.math.mul(u64, elems, d_u) catch return false;
     }
-    const item_bytes: u64 = 2; // U16 and F16 are both 2 bytes
+    const item_bytes: u64 = if (std.mem.eql(u8, want_dtype, "F32") or std.mem.eql(u8, want_dtype, "U32") or std.mem.eql(u8, want_dtype, "I32"))
+        4
+    else
+        2; // U16, F16, and BF16 are all 2 bytes
     const want_bytes = std.math.mul(u64, elems, item_bytes) catch return false;
     const off = t.get("data_offsets") orelse return false;
     if (off != .array or off.array.items.len != 2) return false;
@@ -1017,9 +1059,11 @@ fn readAdapterConfigHeader(gpa: std.mem.Allocator, io: std.Io, loop_dir: std.Io.
     const lv = o.get("adapter_layers") orelse return null;
     if (lv != .array or lv.array.items.len == 0) return null;
     const layers = gpa.alloc(u32, lv.array.items.len) catch return null;
-    errdefer gpa.free(layers);
     for (lv.array.items, 0..) |item, i| {
-        layers[i] = uint(item) orelse return null;
+        layers[i] = uint(item) orelse {
+            gpa.free(layers);
+            return null;
+        };
     }
     return .{ .sha256 = sha, .layers = layers };
 }
@@ -1153,6 +1197,478 @@ pub fn estimateResidentBytesForLoad(
     var bytes = try estimateResidentBytesFromDir(gpa, io, dir_path, mt);
     bytes +|= estimateSharedGuBytes(@intCast(geom.dim), @intCast(geom.inter), @intCast(geom.layers), has_stq_trunk, mt);
     return .{ .resident_bytes = bytes, .folded_rate_n = 0 };
+}
+
+// ── calibrated LDLQ folded DSpark (`folded_dspark.safetensors`) ──────────
+
+/// Model-agnostic DSpark geometry for verifying `<loop_dir>/folded_dspark.safetensors` without importing `dsv41_config`.
+pub const DsparkGeometry = struct {
+    lora: lora.Geometry,
+    n_mtp: u32,
+    n_targets: u32,
+    vocab: u32,
+    markov_rank: u32,
+    heads: u32 = 0,
+    head_dim: u32 = 0,
+    hc_mult: u32 = 0,
+    dspark_experts: u32 = 0,
+
+    pub fn of(c: anytype) DsparkGeometry {
+        return .{
+            .lora = lora.Geometry.of(c),
+            .n_mtp = c.n_mtp,
+            .n_targets = c.dspark.n_targets,
+            .vocab = c.vocab,
+            .markov_rank = c.dspark.rank,
+            .heads = c.heads,
+            .head_dim = c.head_dim,
+            .hc_mult = c.hc_mult,
+            .dspark_experts = c.dspark.experts,
+        };
+    }
+};
+
+/// Verified header metadata of `<loop_dir>/folded_dspark.safetensors`.
+pub const FoldedDsparkMeta = struct {
+    base_dspark_sha256: [32]u8,
+    adapter_sha256: [32]u8,
+    rate_n: u32,
+    n_mtp: u32,
+    has_markov: bool,
+    has_extras: bool = false,
+    /// Optional block size override (`0` = inherit base pack, `1..=folded_dspark_max_block`).
+    block_size: u32 = 0,
+    lora_scale: f32,
+    used_grams: bool,
+    header_sha256: [32]u8,
+    resident_bytes: u64,
+
+    pub fn digest(self: *const FoldedDsparkMeta) u64 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update(folded_dspark_format ++ "\x00");
+        h.update(&self.header_sha256);
+        h.update(std.mem.asBytes(&self.rate_n));
+        h.update(&[_]u8{@intFromBool(self.has_markov)});
+        if (self.has_extras or self.block_size != 0) {
+            h.update(&[_]u8{@intFromBool(self.has_extras)});
+            h.update(std.mem.asBytes(&self.block_size));
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return std.mem.readInt(u64, out[0..8], .little) | 1;
+    }
+};
+
+/// Header-only probe result for `<loop_dir>/folded_dspark.safetensors`.
+pub const FoldedDsparkProbe = struct {
+    resident_bytes: u64,
+    rate_n: u32,
+    has_extras: bool = false,
+    block_size: u32 = 0,
+};
+
+/// Result of verifying `<loop_dir>/folded_dspark.safetensors` against a base pack.
+pub const FoldedDsparkCheck = union(enum) {
+    absent,
+    skipped_env,
+    verified: FoldedDsparkMeta,
+    mismatch: []const u8,
+};
+
+fn parseMetaBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const s = parseMetaStr(obj, key) orelse return null;
+    if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) return true;
+    if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) return false;
+    return null;
+}
+
+/// Fast (`< 1 ms`) deterministic SHA-256 over the pack's base DSpark safetensors JSON headers and file sizes
+/// (`model-mtp-trunk-{si}.safetensors` for `si = 0..n_mtp-1`, or indexed shards via `model.safetensors.index.json`).
+pub fn computeBaseDsparkSha256(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    pack_dir: []const u8,
+    n_mtp: u32,
+) ![32]u8 {
+    if (pack_dir.len == 0 or n_mtp == 0) return error.BaseDsparkMissing;
+    var dir = std.Io.Dir.cwd().openDir(io, pack_dir, .{ .iterate = true }) catch return error.BaseDsparkMissing;
+    defer dir.close(io);
+
+    var shards: std.ArrayList([]u8) = .empty;
+    defer {
+        for (shards.items) |s| gpa.free(s);
+        shards.deinit(gpa);
+    }
+    var seen = std.StringHashMap(void).init(gpa);
+    defer seen.deinit();
+
+    // 1. Prefer per-stage `model-mtp-trunk-{si}.safetensors` when present for every stage.
+    var all_per_stage = true;
+    for (0..n_mtp) |si| {
+        var nb: [48]u8 = undefined;
+        const name = std.fmt.bufPrint(&nb, "model-mtp-trunk-{d}.safetensors", .{si}) catch return error.BaseDsparkMissing;
+        _ = dir.statFile(io, name, .{}) catch {
+            all_per_stage = false;
+            break;
+        };
+    }
+    if (all_per_stage) {
+        for (0..n_mtp) |si| {
+            var nb: [48]u8 = undefined;
+            const name = std.fmt.bufPrint(&nb, "model-mtp-trunk-{d}.safetensors", .{si}) catch return error.BaseDsparkMissing;
+            if (!seen.contains(name)) {
+                try seen.ensureUnusedCapacity(1);
+                const owned = try gpa.dupe(u8, name);
+                errdefer gpa.free(owned);
+                try shards.append(gpa, owned);
+                seen.putAssumeCapacity(owned, {});
+            }
+        }
+    } else if (dir.readFileAlloc(io, "model.safetensors.index.json", gpa, .limited(64 << 20))) |idx_raw| {
+        defer gpa.free(idx_raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, idx_raw, .{}) catch return error.BaseDsparkMissing;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.BaseDsparkMissing;
+        const wm_v = parsed.value.object.get("weight_map") orelse return error.BaseDsparkMissing;
+        if (wm_v != .object) return error.BaseDsparkMissing;
+        const wm = wm_v.object;
+
+        // main_proj
+        {
+            var found_file: ?[]const u8 = null;
+            for ([_][]const u8{ "mtp.0.main_proj.trellis", "mtp.0.main_proj.weight" }) |k| {
+                if (found_file == null) if (wm.get(k)) |fv| if (fv == .string) {
+                    found_file = fv.string;
+                };
+            }
+            const fname = found_file orelse return error.BaseDsparkMissing;
+            if (!seen.contains(fname)) {
+                try seen.ensureUnusedCapacity(1);
+                const owned = try gpa.dupe(u8, fname);
+                errdefer gpa.free(owned);
+                try shards.append(gpa, owned);
+                seen.putAssumeCapacity(owned, {});
+            }
+        }
+        // Per-stage 8 trunk linears
+        for (0..n_mtp) |si| {
+            for (folded_matrix_tails) |tail| {
+                var kb: [128]u8 = undefined;
+                var found_file: ?[]const u8 = null;
+                inline for (.{ "mtp.{d}.{s}.trellis", "mtp.{d}.{s}.weight" }) |fmt_str| {
+                    if (found_file == null) {
+                        const k = std.fmt.bufPrint(&kb, fmt_str, .{ si, tail }) catch "";
+                        if (wm.get(k)) |fv| if (fv == .string) {
+                            found_file = fv.string;
+                        };
+                    }
+                }
+                const fname = found_file orelse return error.BaseDsparkMissing;
+                if (!seen.contains(fname)) {
+                    try seen.ensureUnusedCapacity(1);
+                    const owned = try gpa.dupe(u8, fname);
+                    errdefer gpa.free(owned);
+                    try shards.append(gpa, owned);
+                    seen.putAssumeCapacity(owned, {});
+                }
+            }
+        }
+    } else |_| {
+        var it = dir.iterate();
+        while (try it.next(io)) |e| {
+            if (e.kind != .file) continue;
+            if (!std.mem.startsWith(u8, e.name, "model") or !std.mem.endsWith(u8, e.name, ".safetensors")) continue;
+            if (!seen.contains(e.name)) {
+                try seen.ensureUnusedCapacity(1);
+                const owned = try gpa.dupe(u8, e.name);
+                errdefer gpa.free(owned);
+                try shards.append(gpa, owned);
+                seen.putAssumeCapacity(owned, {});
+            }
+        }
+    }
+    if (shards.items.len == 0) return error.BaseDsparkMissing;
+    std.mem.sort([]u8, shards.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lt);
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("sushi-dsv41-base-dspark-v1\n");
+    var n_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &n_buf, n_mtp, .little);
+    h.update(&n_buf);
+    var len_buf: [8]u8 = undefined;
+    for (shards.items) |fname| {
+        const f = dir.openFile(io, fname, .{}) catch return error.BaseDsparkMissing;
+        defer f.close(io);
+        const st = f.stat(io) catch return error.BaseDsparkMissing;
+        if (st.size < 8) return error.BaseDsparkMissing;
+        var hlen_b: [8]u8 = undefined;
+        if ((f.readPositionalAll(io, &hlen_b, 0) catch return error.BaseDsparkMissing) != 8) return error.BaseDsparkMissing;
+        const hlen = std.mem.readInt(u64, &hlen_b, .little);
+        if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8) return error.BaseDsparkMissing;
+        const hdr = try gpa.alloc(u8, @intCast(hlen));
+        defer gpa.free(hdr);
+        if ((f.readPositionalAll(io, hdr, 8) catch return error.BaseDsparkMissing) != hdr.len) return error.BaseDsparkMissing;
+
+        std.mem.writeInt(u64, &len_buf, fname.len, .little);
+        h.update(&len_buf);
+        h.update(fname);
+        std.mem.writeInt(u64, &len_buf, st.size, .little);
+        h.update(&len_buf);
+        std.mem.writeInt(u64, &len_buf, hlen, .little);
+        h.update(&len_buf);
+        h.update(hdr);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+fn verifyFoldedDsparkTensors(root: std.json.ObjectMap, dgeom: DsparkGeometry, rate_n: u32, has_markov: bool, has_extras: bool, data_len: u64) ?u64 {
+    const geom = dgeom.lora;
+    if (dgeom.n_mtp == 0 or dgeom.n_targets == 0) return null;
+    if (geom.dim % 128 != 0 or geom.q_lora % 128 != 0 or geom.q_out % 128 != 0 or geom.kv_out % 128 != 0 or
+        geom.o_groups == 0 or geom.gin % 128 != 0 or geom.o_lora % 128 != 0 or geom.o_in % 128 != 0 or geom.inter % 128 != 0)
+        return null;
+    const main_in = std.math.mul(usize, dgeom.n_targets, geom.dim) catch return null;
+    if (main_in % 128 != 0) return null;
+
+    var total_bytes: u64 = 0;
+    const rn: usize = rate_n;
+
+    // 1. mtp.0.main_proj.{trellis,suh,svh}
+    {
+        const t_sh = [3]usize{ main_in / 16, geom.dim / 16, rn };
+        const u_sh = [1]usize{main_in};
+        const v_sh = [1]usize{geom.dim};
+        if (!checkSafetensorsEntry(root, "mtp.0.main_proj.trellis", "U16", &t_sh, data_len, &total_bytes) or
+            !checkSafetensorsEntry(root, "mtp.0.main_proj.suh", "F16", &u_sh, data_len, &total_bytes) or
+            !checkSafetensorsEntry(root, "mtp.0.main_proj.svh", "F16", &v_sh, data_len, &total_bytes))
+            return null;
+    }
+
+    // 2. Per-stage 8 dense trunk linears for si in 0..n_mtp
+    const shapes = [8][2]usize{
+        .{ geom.dim, geom.q_lora }, // wq_a
+        .{ geom.dim, geom.kv_out }, // wkv
+        .{ geom.q_lora, geom.q_out }, // wq_b
+        .{ geom.gin, geom.o_lora }, // wo_a (grouped by o_groups)
+        .{ geom.o_in, geom.dim }, // wo_b
+        .{ geom.dim, geom.inter }, // shared w1
+        .{ geom.dim, geom.inter }, // shared w3
+        .{ geom.inter, geom.dim }, // shared w2
+    };
+    for (0..dgeom.n_mtp) |si| {
+        for (folded_matrix_tails, shapes, 0..) |tail, sh, mi| {
+            var kb: [128]u8 = undefined;
+            const t_name = std.fmt.bufPrint(&kb, "mtp.{d}.{s}.trellis", .{ si, tail }) catch return null;
+            var ub: [128]u8 = undefined;
+            const u_name = std.fmt.bufPrint(&ub, "mtp.{d}.{s}.suh", .{ si, tail }) catch return null;
+            var vb: [128]u8 = undefined;
+            const v_name = std.fmt.bufPrint(&vb, "mtp.{d}.{s}.svh", .{ si, tail }) catch return null;
+            if (mi == 3) {
+                const t_sh = [4]usize{ geom.o_groups, sh[0] / 16, sh[1] / 16, rn };
+                const u_sh = [2]usize{ geom.o_groups, sh[0] };
+                const v_sh = [2]usize{ geom.o_groups, sh[1] };
+                if (!checkSafetensorsEntry(root, t_name, "U16", &t_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, u_name, "F16", &u_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, v_name, "F16", &v_sh, data_len, &total_bytes))
+                    return null;
+            } else {
+                const t_sh = [3]usize{ sh[0] / 16, sh[1] / 16, rn };
+                const u_sh = [1]usize{sh[0]};
+                const v_sh = [1]usize{sh[1]};
+                if (!checkSafetensorsEntry(root, t_name, "U16", &t_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, u_name, "F16", &u_sh, data_len, &total_bytes) or
+                    !checkSafetensorsEntry(root, v_name, "F16", &v_sh, data_len, &total_bytes))
+                    return null;
+            }
+        }
+    }
+
+    // 3. Optional merged Markov head [vocab, markov_rank] BF16 on final stage (n_mtp - 1)
+    if (has_markov) {
+        if (dgeom.vocab == 0 or dgeom.markov_rank == 0) return null;
+        const last = dgeom.n_mtp - 1;
+        var eb: [128]u8 = undefined;
+        var hb: [128]u8 = undefined;
+        const e_name = std.fmt.bufPrint(&eb, "mtp.{d}.markov_head.embed.weight", .{last}) catch return null;
+        const h_name = std.fmt.bufPrint(&hb, "mtp.{d}.markov_head.head.weight", .{last}) catch return null;
+        const mk_sh = [2]usize{ dgeom.vocab, dgeom.markov_rank };
+        if (!checkSafetensorsEntry(root, e_name, "BF16", &mk_sh, data_len, &total_bytes) or
+            !checkSafetensorsEntry(root, h_name, "BF16", &mk_sh, data_len, &total_bytes))
+            return null;
+    }
+
+    // 4. Optional v2 DSpark extras (3 global + 13 per stage)
+    if (has_extras) {
+        if (dgeom.heads == 0 or dgeom.head_dim == 0 or dgeom.hc_mult == 0 or dgeom.dspark_experts == 0 or dgeom.markov_rank == 0)
+            return null;
+        const last = dgeom.n_mtp - 1;
+        const conf_in = std.math.add(usize, geom.dim, dgeom.markov_rank) catch return null;
+        const hc_mix = std.math.mul(usize, std.math.add(usize, 2, dgeom.hc_mult) catch return null, dgeom.hc_mult) catch return null;
+        const hc_in = std.math.mul(usize, dgeom.hc_mult, geom.dim) catch return null;
+        var nb: [128]u8 = undefined;
+
+        const conf_name = std.fmt.bufPrint(&nb, "mtp.{d}.confidence_head.proj.weight", .{last}) catch return null;
+        if (!checkSafetensorsEntry(root, conf_name, "F32", &.{ 1, conf_in }, data_len, &total_bytes)) return null;
+        if (!checkSafetensorsEntry(root, "mtp.0.main_norm.weight", "BF16", &.{geom.dim}, data_len, &total_bytes)) return null;
+        const fn_name = std.fmt.bufPrint(&nb, "mtp.{d}.norm.weight", .{last}) catch return null;
+        if (!checkSafetensorsEntry(root, fn_name, "BF16", &.{geom.dim}, data_len, &total_bytes)) return null;
+
+        for (0..dgeom.n_mtp) |si| {
+            const k_attn_norm = std.fmt.bufPrint(&nb, "mtp.{d}.attn_norm.weight", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_attn_norm, "BF16", &.{geom.dim}, data_len, &total_bytes)) return null;
+            const k_ffn_norm = std.fmt.bufPrint(&nb, "mtp.{d}.ffn_norm.weight", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_ffn_norm, "BF16", &.{geom.dim}, data_len, &total_bytes)) return null;
+            const k_q_norm = std.fmt.bufPrint(&nb, "mtp.{d}.attn.q_norm.weight", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_q_norm, "BF16", &.{geom.q_lora}, data_len, &total_bytes)) return null;
+            const k_kv_norm = std.fmt.bufPrint(&nb, "mtp.{d}.attn.kv_norm.weight", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_kv_norm, "BF16", &.{dgeom.head_dim}, data_len, &total_bytes)) return null;
+            const k_sink = std.fmt.bufPrint(&nb, "mtp.{d}.attn.attn_sink", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_sink, "F32", &.{ 1, dgeom.heads, 1 }, data_len, &total_bytes)) return null;
+            const k_gate_w = std.fmt.bufPrint(&nb, "mtp.{d}.ffn.gate.weight", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_gate_w, "BF16", &.{ dgeom.dspark_experts, geom.dim }, data_len, &total_bytes)) return null;
+            const k_gate_b = std.fmt.bufPrint(&nb, "mtp.{d}.ffn.gate.bias", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_gate_b, "F32", &.{ 1, dgeom.dspark_experts }, data_len, &total_bytes)) return null;
+            const k_hc_afn = std.fmt.bufPrint(&nb, "mtp.{d}.hc_attn_fn", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_hc_afn, "F32", &.{ hc_mix, hc_in }, data_len, &total_bytes)) return null;
+            const k_hc_asc = std.fmt.bufPrint(&nb, "mtp.{d}.hc_attn_scale", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_hc_asc, "F32", &.{3}, data_len, &total_bytes)) return null;
+            const k_hc_aba = std.fmt.bufPrint(&nb, "mtp.{d}.hc_attn_base", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_hc_aba, "F32", &.{hc_mix}, data_len, &total_bytes)) return null;
+            const k_hc_ffn = std.fmt.bufPrint(&nb, "mtp.{d}.hc_ffn_fn", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_hc_ffn, "F32", &.{ hc_mix, hc_in }, data_len, &total_bytes)) return null;
+            const k_hc_fsc = std.fmt.bufPrint(&nb, "mtp.{d}.hc_ffn_scale", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_hc_fsc, "F32", &.{3}, data_len, &total_bytes)) return null;
+            const k_hc_fba = std.fmt.bufPrint(&nb, "mtp.{d}.hc_ffn_base", .{si}) catch return null;
+            if (!checkSafetensorsEntry(root, k_hc_fba, "F32", &.{hc_mix}, data_len, &total_bytes)) return null;
+        }
+    }
+    return total_bytes;
+}
+
+/// Verifies `<loop_dir>/folded_dspark.safetensors` against `dgeom` and `pack_dir`.
+/// Never fails catastrophically: returns `.absent`, `.skipped_env`, `.verified`, or `.mismatch`
+/// with a human-readable diagnostic so callers cleanly keep stock DSpark.
+pub fn verifyFoldedDspark(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    loop_dir: []const u8,
+    pack_dir: []const u8,
+    dgeom: DsparkGeometry,
+) FoldedDsparkCheck {
+    if (foldedDsparkDisabledByEnv()) return .skipped_env;
+    var ldir = std.Io.Dir.cwd().openDir(io, loop_dir, .{}) catch return .absent;
+    defer ldir.close(io);
+    const f = ldir.openFile(io, folded_dspark_filename, .{}) catch |e| {
+        return if (e == error.FileNotFound) .absent else .{ .mismatch = "cannot open folded_dspark.safetensors" };
+    };
+    defer f.close(io);
+    const st = f.stat(io) catch return .{ .mismatch = "cannot stat folded_dspark.safetensors" };
+    if (st.kind != .file or st.size < 8) return .{ .mismatch = "folded_dspark.safetensors is truncated" };
+    var hlen_b: [8]u8 = undefined;
+    if ((f.readPositionalAll(io, &hlen_b, 0) catch return .{ .mismatch = "failed reading folded_dspark.safetensors header length" }) != 8)
+        return .{ .mismatch = "folded_dspark.safetensors header length truncated" };
+    const hlen = std.mem.readInt(u64, &hlen_b, .little);
+    if (hlen == 0 or hlen > max_folded_hdr_bytes or hlen > st.size - 8)
+        return .{ .mismatch = "folded_dspark.safetensors header length out of bounds" };
+    const hdr = gpa.alloc(u8, @intCast(hlen)) catch return .{ .mismatch = "out of memory reading folded_dspark.safetensors header" };
+    defer gpa.free(hdr);
+    if ((f.readPositionalAll(io, hdr, 8) catch return .{ .mismatch = "failed reading folded_dspark.safetensors header" }) != hdr.len)
+        return .{ .mismatch = "folded_dspark.safetensors header truncated" };
+    const data_len: u64 = st.size - 8 - hlen;
+
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, hdr, .{ .duplicate_field_behavior = .@"error" }) catch
+        return .{ .mismatch = "folded_dspark.safetensors header is not valid JSON" };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{ .mismatch = "folded_dspark.safetensors header is not a JSON object" };
+    const root = parsed.value.object;
+    const meta_v = root.get("__metadata__") orelse return .{ .mismatch = "folded_dspark.safetensors missing __metadata__" };
+    if (meta_v != .object) return .{ .mismatch = "folded_dspark.safetensors __metadata__ is not an object" };
+    const md = meta_v.object;
+
+    const fmt_s = parseMetaStr(md, "format") orelse return .{ .mismatch = "folded_dspark.safetensors missing format" };
+    if (!std.mem.eql(u8, fmt_s, folded_dspark_format)) return .{ .mismatch = "folded_dspark.safetensors format version mismatch" };
+    const codec_s = parseMetaStr(md, "codec") orelse return .{ .mismatch = "folded_dspark.safetensors missing codec" };
+    if (!std.mem.eql(u8, codec_s, folded_codec)) return .{ .mismatch = "folded_dspark.safetensors codec is not spec1-w15" };
+    const quant_s = parseMetaStr(md, "quantizer") orelse return .{ .mismatch = "folded_dspark.safetensors missing quantizer" };
+    if (!std.mem.eql(u8, quant_s, folded_quantizer)) return .{ .mismatch = "folded_dspark.safetensors quantizer is not ldlq" };
+
+    const rate_n = parseMetaU32(md, "rate_n") orelse return .{ .mismatch = "folded_dspark.safetensors invalid rate_n" };
+    if (!validStqRateN(rate_n)) return .{ .mismatch = "folded_dspark.safetensors unsupported rate_n" };
+    const n_mtp = parseMetaU32(md, "n_mtp") orelse return .{ .mismatch = "folded_dspark.safetensors invalid n_mtp" };
+    if (n_mtp == 0 or n_mtp != dgeom.n_mtp) return .{ .mismatch = "folded_dspark.safetensors n_mtp does not match model config" };
+
+    const want_base_sha = parseMetaHex32(md, "base_dspark_sha256") orelse return .{ .mismatch = "folded_dspark.safetensors missing base_dspark_sha256" };
+    const adapter_sha = parseMetaHex32(md, "adapter_sha256") orelse return .{ .mismatch = "folded_dspark.safetensors missing adapter_sha256" };
+    const has_markov = parseMetaBool(md, "has_markov") orelse return .{ .mismatch = "folded_dspark.safetensors invalid has_markov" };
+    const has_extras = if (md.contains("has_extras"))
+        parseMetaBool(md, "has_extras") orelse return .{ .mismatch = "folded_dspark.safetensors invalid has_extras" }
+    else
+        false;
+    const block_size: u32 = if (md.contains("block_size")) blk: {
+        const bs = parseMetaU32(md, "block_size") orelse return .{ .mismatch = "folded_dspark.safetensors invalid block_size" };
+        if (bs > folded_dspark_max_block) return .{ .mismatch = "folded_dspark.safetensors block_size exceeds max_block" };
+        break :blk bs;
+    } else 0;
+    const lora_scale = parseMetaF32(md, "lora_scale") orelse return .{ .mismatch = "folded_dspark.safetensors invalid lora_scale" };
+    if (!(lora_scale > 0)) return .{ .mismatch = "folded_dspark.safetensors lora_scale must be positive" };
+    const used_grams = parseMetaBool(md, "used_grams") orelse return .{ .mismatch = "folded_dspark.safetensors invalid used_grams" };
+
+    if (pack_dir.len == 0) return .{ .mismatch = "missing base pack directory to verify folded_dspark.safetensors base_dspark_sha256" };
+    const got_base_sha = computeBaseDsparkSha256(gpa, io, pack_dir, dgeom.n_mtp) catch
+        return .{ .mismatch = "could not hash base pack DSpark shards for folded_dspark.safetensors" };
+    if (!std.mem.eql(u8, &want_base_sha, &got_base_sha))
+        return .{ .mismatch = "folded_dspark.safetensors base_dspark_sha256 does not match this pack" };
+
+    const total_bytes = verifyFoldedDsparkTensors(root, dgeom, rate_n, has_markov, has_extras, data_len) orelse
+        return .{ .mismatch = "folded_dspark.safetensors missing or mismatched tensor shape" };
+
+    var hdr_sha: [32]u8 = undefined;
+    var hh = std.crypto.hash.sha2.Sha256.init(.{});
+    hh.update(hdr);
+    var sz_b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &sz_b, st.size, .little);
+    hh.update(&sz_b);
+    hh.final(&hdr_sha);
+
+    return .{ .verified = .{
+        .base_dspark_sha256 = want_base_sha,
+        .adapter_sha256 = adapter_sha,
+        .rate_n = rate_n,
+        .n_mtp = n_mtp,
+        .has_markov = has_markov,
+        .has_extras = has_extras,
+        .block_size = block_size,
+        .lora_scale = lora_scale,
+        .used_grams = used_grams,
+        .header_sha256 = hdr_sha,
+        .resident_bytes = total_bytes,
+    } };
+}
+
+/// Fast header-only probe of `<loop_dir>/folded_dspark.safetensors` for pre-load PSO pipeline manifest `scopeKey`.
+/// Returns `null` when absent, disabled by env, or on any mismatch/truncation.
+pub fn probeFoldedDspark(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    loop_dir: []const u8,
+    pack_dir: []const u8,
+    dgeom: DsparkGeometry,
+) ?FoldedDsparkProbe {
+    return switch (verifyFoldedDspark(gpa, io, loop_dir, pack_dir, dgeom)) {
+        .verified => |fm| .{
+            .resident_bytes = fm.resident_bytes,
+            .rate_n = fm.rate_n,
+            .has_extras = fm.has_extras,
+            .block_size = fm.block_size,
+        },
+        else => null,
+    };
 }
 
 /// Reads the export in `dir_path` against the model's adapter geometry.
@@ -2096,4 +2612,503 @@ test "dsv41 loop: delta_rms_match manifest parsing and backward-compatible diges
     try testing.expect(loaded_true.digest() != legacy_digest);
     try testing.expect(loaded_true.digestAt(3) != loaded_false.digestAt(3));
     try testing.expect(loaded_true.digestWithFolded(3, 0x1234_5679) != loaded_false.digestWithFolded(3, 0x1234_5679));
+}
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+test "dsv41 loop: computeBaseDsparkSha256 and verifyFoldedDspark validate metadata, shapes, markov, env bypass, and digest isolation" {
+    const a = testing.allocator;
+    const io = testing.io;
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+    defer _ = unsetenv("SUSHI_LOOP_LIVE");
+    defer _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const mkSt = struct {
+        fn make(alloc: std.mem.Allocator, hdr: []const u8, body_len: usize) ![]u8 {
+            const out = try alloc.alloc(u8, 8 + hdr.len + body_len);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], 0);
+            return out;
+        }
+    }.make;
+
+    // 1. Per-stage model-mtp-trunk-{si}.safetensors hashing & mutation sensitivity.
+    try tmp.dir.createDirPath(io, "pack");
+    const m0 = try mkSt(a, "{\"__metadata__\":{\"k\":\"5\"}}", 16);
+    defer a.free(m0);
+    const m1 = try mkSt(a, "{\"__metadata__\":{\"k\":\"5\"}}", 24);
+    defer a.free(m1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-mtp-trunk-0.safetensors", .data = m0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-mtp-trunk-1.safetensors", .data = m1 });
+    const pack_dir = try std.fs.path.join(a, &.{ root, "pack" });
+    defer a.free(pack_dir);
+
+    const sha_base = try computeBaseDsparkSha256(a, io, pack_dir, 2);
+    const m1_mod = try mkSt(a, "{\"__metadata__\":{\"k\":\"5\"}}", 40);
+    defer a.free(m1_mod);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-mtp-trunk-1.safetensors", .data = m1_mod });
+    const sha_mod = try computeBaseDsparkSha256(a, io, pack_dir, 2);
+    try testing.expect(!std.mem.eql(u8, &sha_base, &sha_mod));
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-mtp-trunk-1.safetensors", .data = m1 });
+
+    // 2. Build a 128-grid DsparkGeometry for verifyFoldedDspark.
+    const dgeom: DsparkGeometry = .{
+        .lora = .{
+            .dim = 128,
+            .q_lora = 128,
+            .o_in = 128,
+            .layers = 8,
+            .q_out = 128,
+            .kv_out = 128,
+            .o_groups = 1,
+            .o_lora = 128,
+            .gin = 128,
+            .inter = 128,
+        },
+        .n_mtp = 2,
+        .n_targets = 2,
+        .vocab = 64,
+        .markov_rank = 16,
+    };
+
+    try tmp.dir.createDirPath(io, "loop");
+    const loop_dir = try std.fs.path.join(a, &.{ root, "loop" });
+    defer a.free(loop_dir);
+
+    // Absent -> .absent & probeFoldedDspark null.
+    try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .absent);
+    try testing.expect(probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == null);
+
+    const buildDspark = struct {
+        fn build(
+            alloc: std.mem.Allocator,
+            fmt: []const u8,
+            codec: []const u8,
+            quantizer: []const u8,
+            bsha: [32]u8,
+            rate_n: u32,
+            n_mtp: u32,
+            has_markov: bool,
+            include_markov_tensors: bool,
+            markov_dtype: []const u8,
+        ) ![]u8 {
+            const b_hex = std.fmt.bytesToHex(bsha, .lower);
+            const ad_hex = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+            var hdr: std.ArrayList(u8) = .empty;
+            defer hdr.deinit(alloc);
+            try hdr.print(
+                alloc,
+                "{{\"__metadata__\":{{\"format\":\"{s}\",\"codec\":\"{s}\",\"quantizer\":\"{s}\",\"rate_n\":\"{d}\",\"n_mtp\":\"{d}\",\"base_dspark_sha256\":\"{s}\",\"adapter_sha256\":\"{s}\",\"has_markov\":\"{s}\",\"lora_scale\":\"2.0\",\"used_grams\":\"true\"}}",
+                .{ fmt, codec, quantizer, rate_n, n_mtp, &b_hex, ad_hex, if (has_markov) "true" else "false" },
+            );
+            var off: usize = 0;
+            // main_proj: [256, 128] -> trellis [16, 8, rate_n]
+            const mp_t: usize = 16 * 8 * rate_n * 2;
+            const mp_u: usize = 256 * 2;
+            const mp_v: usize = 128 * 2;
+            try hdr.print(alloc, ",\"mtp.0.main_proj.trellis\":{{\"dtype\":\"U16\",\"shape\":[16,8,{d}],\"data_offsets\":[{d},{d}]}}", .{ rate_n, off, off + mp_t });
+            off += mp_t;
+            try hdr.print(alloc, ",\"mtp.0.main_proj.suh\":{{\"dtype\":\"F16\",\"shape\":[256],\"data_offsets\":[{d},{d}]}}", .{ off, off + mp_u });
+            off += mp_u;
+            try hdr.print(alloc, ",\"mtp.0.main_proj.svh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ off, off + mp_v });
+            off += mp_v;
+
+            for (0..n_mtp) |si| {
+                for (folded_matrix_tails, 0..) |tail, mi| {
+                    const t_bytes: usize = 8 * 8 * rate_n * 2;
+                    const s_bytes: usize = 128 * 2;
+                    if (mi == 3) {
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.trellis\":{{\"dtype\":\"U16\",\"shape\":[1,8,8,{d}],\"data_offsets\":[{d},{d}]}}", .{ si, tail, rate_n, off, off + t_bytes });
+                        off += t_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.suh\":{{\"dtype\":\"F16\",\"shape\":[1,128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.svh\":{{\"dtype\":\"F16\",\"shape\":[1,128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                    } else {
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.trellis\":{{\"dtype\":\"U16\",\"shape\":[8,8,{d}],\"data_offsets\":[{d},{d}]}}", .{ si, tail, rate_n, off, off + t_bytes });
+                        off += t_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.suh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.svh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                    }
+                }
+            }
+            if (include_markov_tensors) {
+                const mk_bytes: usize = 64 * 16 * 2;
+                try hdr.print(alloc, ",\"mtp.{d}.markov_head.embed.weight\":{{\"dtype\":\"{s}\",\"shape\":[64,16],\"data_offsets\":[{d},{d}]}}", .{ n_mtp - 1, markov_dtype, off, off + mk_bytes });
+                off += mk_bytes;
+                try hdr.print(alloc, ",\"mtp.{d}.markov_head.head.weight\":{{\"dtype\":\"{s}\",\"shape\":[64,16],\"data_offsets\":[{d},{d}]}}", .{ n_mtp - 1, markov_dtype, off, off + mk_bytes });
+                off += mk_bytes;
+            }
+            try hdr.append(alloc, '}');
+            const out = try alloc.alloc(u8, 8 + hdr.items.len + off);
+            std.mem.writeInt(u64, out[0..8], hdr.items.len, .little);
+            @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
+            @memset(out[8 + hdr.items.len ..], 0);
+            return out;
+        }
+    }.build;
+
+    // 3. Valid without markov & valid with merged BF16 markov.
+    const good_no_mk = try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, false, false, "BF16");
+    defer a.free(good_no_mk);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = good_no_mk });
+    switch (verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom)) {
+        .verified => |dm| {
+            try testing.expectEqual(@as(u32, 80), dm.rate_n);
+            try testing.expectEqual(@as(u32, 2), dm.n_mtp);
+            try testing.expect(!dm.has_markov);
+            try testing.expect(dm.used_grams);
+            try testing.expect(dm.resident_bytes > 0);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    const pr = probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 80), pr.rate_n);
+
+    const good_mk = try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, true, true, "BF16");
+    defer a.free(good_mk);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = good_mk });
+    var dm_mk_digest: u64 = 0;
+    switch (verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom)) {
+        .verified => |dm| {
+            try testing.expect(dm.has_markov);
+            dm_mk_digest = dm.digest();
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // digestWithFoldedAll isolates folded_dspark cleanly and matches digestWithFolded when null.
+    const fl = try fakeLoop(a, .{ 6, 7 }, 3, 2, 128, 2, 0.5, "");
+    defer fl.deinit(a);
+    const mt = try parseMeta(a, fl.json);
+    const loaded_dummy: Loaded = .{ .gpa = a, .meta = mt, .entries = &.{} };
+    const d_base = loaded_dummy.digestWithFolded(3, 0xABCD);
+    try testing.expectEqual(d_base, loaded_dummy.digestWithFoldedAll(3, 0xABCD, null));
+    try testing.expect(loaded_dummy.digestWithFoldedAll(3, 0xABCD, dm_mk_digest) != d_base);
+
+    // 4. Env bypasses: SUSHI_LOOP_DSPARK_OFF=1 and SUSHI_LOOP_LIVE=1.
+    try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_DSPARK_OFF", "1", 1));
+    try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .skipped_env);
+    try testing.expect(probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == null);
+    _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+
+    try testing.expectEqual(@as(c_int, 0), setenv("SUSHI_LOOP_LIVE", "1", 1));
+    try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .skipped_env);
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+
+    // 5. Reject mismatches: truncated body, wrong base sha, wrong format, wrong codec, bad rate_n, wrong n_mtp,
+    //    missing markov tensor when has_markov=true, wrong markov dtype.
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = good_mk[0 .. good_mk.len - 4] });
+    try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .mismatch);
+
+    var bad_sha = sha_base;
+    bad_sha[0] ^= 0xFF;
+    const bad_cases = [_][]u8{
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, bad_sha, 80, 2, false, false, "BF16"),
+        try buildDspark(a, "sushi-dsv41-folded-dspark-v0", folded_codec, folded_quantizer, sha_base, 80, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, "pair1-w16-v1", folded_quantizer, sha_base, 80, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, "rtn", sha_base, 80, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 13, 2, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 1, false, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, true, false, "BF16"),
+        try buildDspark(a, folded_dspark_format, folded_codec, folded_quantizer, sha_base, 80, 2, true, true, "F16"),
+    };
+    defer for (bad_cases) |bc| a.free(bc);
+    for (bad_cases) |bc| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = bc });
+        try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .mismatch);
+        try testing.expect(probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == null);
+    }
+}
+
+test "dsv41 loop: readAdapterConfigHeader frees its layers slice when an adapter_layers entry is not an integer" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "core");
+    const sha_hex = "0000000000000000000000000000000000000000000000000000000000000000";
+    const cfg = try std.fmt.allocPrint(a, "{{\"adapter_sha256\":\"{s}\",\"adapter_layers\":[6,\"not-a-layer\"]}}", .{sha_hex});
+    defer a.free(cfg);
+    try tmp.dir.writeFile(io, .{ .sub_path = "core/adapter_config.json", .data = cfg });
+    // The allocator is the leak detector: the rejected entry must free the slice it filled.
+    try testing.expect(readAdapterConfigHeader(a, io, tmp.dir, "core") == null);
+}
+
+test "dsv41 loop: computeBaseTrunkSha256 frees every shard name exactly once on every OOM path" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "pack");
+    const mkSt = struct {
+        fn make(alloc: std.mem.Allocator, hdr: []const u8, body_len: usize) ![]u8 {
+            const out = try alloc.alloc(u8, 8 + hdr.len + body_len);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], 0);
+            return out;
+        }
+    }.make;
+    const t6 = try mkSt(testing.allocator, "{\"__metadata__\":{\"k\":\"4\",\"encoder\":\"t\"}}", 16);
+    defer testing.allocator.free(t6);
+    const t7 = try mkSt(testing.allocator, "{\"__metadata__\":{\"k\":\"4\",\"encoder\":\"t\"}}", 32);
+    defer testing.allocator.free(t7);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-06.safetensors", .data = t6 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-trunk-07.safetensors", .data = t7 });
+    const pack_dir = try std.fs.path.join(testing.allocator, &.{ root, "pack" });
+    defer testing.allocator.free(pack_dir);
+
+    // Every allocation the hash makes can fail: each duped shard name must be freed exactly once
+    // (the backing testing allocator reports a leak or panics on a double free).
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        _ = computeBaseTrunkSha256(failing.allocator(), io, pack_dir, &.{ 6, 7 }) catch {};
+    }
+}
+
+test "dsv41 loop: verifyFoldedDspark v2 extras and block_size validate shapes, isolate digests, and keep v1 backwards compatibility" {
+    const a = testing.allocator;
+    const io = testing.io;
+    _ = unsetenv("SUSHI_LOOP_LIVE");
+    _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+    defer _ = unsetenv("SUSHI_LOOP_LIVE");
+    defer _ = unsetenv("SUSHI_LOOP_DSPARK_OFF");
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const mkSt = struct {
+        fn make(alloc: std.mem.Allocator, hdr: []const u8, body_len: usize) ![]u8 {
+            const out = try alloc.alloc(u8, 8 + hdr.len + body_len);
+            std.mem.writeInt(u64, out[0..8], hdr.len, .little);
+            @memcpy(out[8 .. 8 + hdr.len], hdr);
+            @memset(out[8 + hdr.len ..], 0);
+            return out;
+        }
+    }.make;
+
+    try tmp.dir.createDirPath(io, "pack");
+    try tmp.dir.createDirPath(io, "loop");
+    const m0 = try mkSt(a, "{\"__metadata__\":{\"k\":\"5\"}}", 16);
+    defer a.free(m0);
+    const m1 = try mkSt(a, "{\"__metadata__\":{\"k\":\"5\"}}", 24);
+    defer a.free(m1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-mtp-trunk-0.safetensors", .data = m0 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pack/model-mtp-trunk-1.safetensors", .data = m1 });
+    const pack_dir = try std.fs.path.join(a, &.{ root, "pack" });
+    defer a.free(pack_dir);
+    const loop_dir = try std.fs.path.join(a, &.{ root, "loop" });
+    defer a.free(loop_dir);
+
+    const sha_base = try computeBaseDsparkSha256(a, io, pack_dir, 2);
+    const dgeom: DsparkGeometry = .{
+        .lora = .{
+            .dim = 128,
+            .q_lora = 128,
+            .o_in = 128,
+            .layers = 8,
+            .q_out = 128,
+            .kv_out = 128,
+            .o_groups = 1,
+            .o_lora = 128,
+            .gin = 128,
+            .inter = 128,
+        },
+        .n_mtp = 2,
+        .n_targets = 2,
+        .vocab = 64,
+        .markov_rank = 16,
+        .heads = 4,
+        .head_dim = 32,
+        .hc_mult = 4,
+        .dspark_experts = 8,
+    };
+
+    const buildV2 = struct {
+        fn build(
+            alloc: std.mem.Allocator,
+            bsha: [32]u8,
+            has_extras_str: ?[]const u8,
+            block_size_str: ?[]const u8,
+            include_extras: bool,
+            drop_one_extra: bool,
+            bad_gate_dtype: bool,
+        ) ![]u8 {
+            const b_hex = std.fmt.bytesToHex(bsha, .lower);
+            const ad_hex = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+            var hdr: std.ArrayList(u8) = .empty;
+            defer hdr.deinit(alloc);
+            try hdr.print(
+                alloc,
+                "{{\"__metadata__\":{{\"format\":\"{s}\",\"codec\":\"{s}\",\"quantizer\":\"{s}\",\"rate_n\":\"80\",\"n_mtp\":\"2\",\"base_dspark_sha256\":\"{s}\",\"adapter_sha256\":\"{s}\",\"has_markov\":\"false\",\"lora_scale\":\"1.0\",\"used_grams\":\"false\"",
+                .{ folded_dspark_format, folded_codec, folded_quantizer, &b_hex, ad_hex },
+            );
+            if (has_extras_str) |es| try hdr.print(alloc, ",\"has_extras\":\"{s}\"", .{es});
+            if (block_size_str) |bs| try hdr.print(alloc, ",\"block_size\":\"{s}\"", .{bs});
+            try hdr.append(alloc, '}');
+
+            var off: usize = 0;
+            const mp_t: usize = 16 * 8 * 80 * 2;
+            try hdr.print(alloc, ",\"mtp.0.main_proj.trellis\":{{\"dtype\":\"U16\",\"shape\":[16,8,80],\"data_offsets\":[{d},{d}]}}", .{ off, off + mp_t });
+            off += mp_t;
+            try hdr.print(alloc, ",\"mtp.0.main_proj.suh\":{{\"dtype\":\"F16\",\"shape\":[256],\"data_offsets\":[{d},{d}]}}", .{ off, off + 256 * 2 });
+            off += 256 * 2;
+            try hdr.print(alloc, ",\"mtp.0.main_proj.svh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ off, off + 128 * 2 });
+            off += 128 * 2;
+
+            for (0..2) |si| {
+                for (folded_matrix_tails, 0..) |tail, mi| {
+                    const t_bytes: usize = 8 * 8 * 80 * 2;
+                    const s_bytes: usize = 128 * 2;
+                    if (mi == 3) {
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.trellis\":{{\"dtype\":\"U16\",\"shape\":[1,8,8,80],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + t_bytes });
+                        off += t_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.suh\":{{\"dtype\":\"F16\",\"shape\":[1,128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.svh\":{{\"dtype\":\"F16\",\"shape\":[1,128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                    } else {
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.trellis\":{{\"dtype\":\"U16\",\"shape\":[8,8,80],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + t_bytes });
+                        off += t_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.suh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                        try hdr.print(alloc, ",\"mtp.{d}.{s}.svh\":{{\"dtype\":\"F16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ si, tail, off, off + s_bytes });
+                        off += s_bytes;
+                    }
+                }
+            }
+
+            if (include_extras) {
+                // 3 global extras: conf_proj [1, 144] F32, main_norm [128] BF16, norm [128] BF16
+                try hdr.print(alloc, ",\"mtp.1.confidence_head.proj.weight\":{{\"dtype\":\"F32\",\"shape\":[1,144],\"data_offsets\":[{d},{d}]}}", .{ off, off + 144 * 4 });
+                off += 144 * 4;
+                try hdr.print(alloc, ",\"mtp.0.main_norm.weight\":{{\"dtype\":\"BF16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ off, off + 128 * 2 });
+                off += 128 * 2;
+                try hdr.print(alloc, ",\"mtp.1.norm.weight\":{{\"dtype\":\"BF16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ off, off + 128 * 2 });
+                off += 128 * 2;
+
+                // 13 per-stage extras (hc_mix = 24, hc_in = 512, heads = 4, head_dim = 32, experts = 8)
+                for (0..2) |si| {
+                    try hdr.print(alloc, ",\"mtp.{d}.attn_norm.weight\":{{\"dtype\":\"BF16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 128 * 2 });
+                    off += 128 * 2;
+                    try hdr.print(alloc, ",\"mtp.{d}.ffn_norm.weight\":{{\"dtype\":\"BF16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 128 * 2 });
+                    off += 128 * 2;
+                    try hdr.print(alloc, ",\"mtp.{d}.attn.q_norm.weight\":{{\"dtype\":\"BF16\",\"shape\":[128],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 128 * 2 });
+                    off += 128 * 2;
+                    try hdr.print(alloc, ",\"mtp.{d}.attn.kv_norm.weight\":{{\"dtype\":\"BF16\",\"shape\":[32],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 32 * 2 });
+                    off += 32 * 2;
+                    try hdr.print(alloc, ",\"mtp.{d}.attn.attn_sink\":{{\"dtype\":\"F32\",\"shape\":[1,4,1],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 4 * 4 });
+                    off += 4 * 4;
+                    const gw_dt: []const u8 = if (bad_gate_dtype and si == 0) "F32" else "BF16";
+                    const gw_bytes: usize = if (bad_gate_dtype and si == 0) 8 * 128 * 4 else 8 * 128 * 2;
+                    try hdr.print(alloc, ",\"mtp.{d}.ffn.gate.weight\":{{\"dtype\":\"{s}\",\"shape\":[8,128],\"data_offsets\":[{d},{d}]}}", .{ si, gw_dt, off, off + gw_bytes });
+                    off += gw_bytes;
+                    try hdr.print(alloc, ",\"mtp.{d}.ffn.gate.bias\":{{\"dtype\":\"F32\",\"shape\":[1,8],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 8 * 4 });
+                    off += 8 * 4;
+                    try hdr.print(alloc, ",\"mtp.{d}.hc_attn_fn\":{{\"dtype\":\"F32\",\"shape\":[24,512],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 24 * 512 * 4 });
+                    off += 24 * 512 * 4;
+                    try hdr.print(alloc, ",\"mtp.{d}.hc_attn_scale\":{{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 3 * 4 });
+                    off += 3 * 4;
+                    try hdr.print(alloc, ",\"mtp.{d}.hc_attn_base\":{{\"dtype\":\"F32\",\"shape\":[24],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 24 * 4 });
+                    off += 24 * 4;
+                    try hdr.print(alloc, ",\"mtp.{d}.hc_ffn_fn\":{{\"dtype\":\"F32\",\"shape\":[24,512],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 24 * 512 * 4 });
+                    off += 24 * 512 * 4;
+                    try hdr.print(alloc, ",\"mtp.{d}.hc_ffn_scale\":{{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 3 * 4 });
+                    off += 3 * 4;
+                    if (!(drop_one_extra and si == 1)) {
+                        try hdr.print(alloc, ",\"mtp.{d}.hc_ffn_base\":{{\"dtype\":\"F32\",\"shape\":[24],\"data_offsets\":[{d},{d}]}}", .{ si, off, off + 24 * 4 });
+                        off += 24 * 4;
+                    }
+                }
+            }
+            try hdr.append(alloc, '}');
+            const out = try alloc.alloc(u8, 8 + hdr.items.len + off);
+            std.mem.writeInt(u64, out[0..8], hdr.items.len, .little);
+            @memcpy(out[8 .. 8 + hdr.items.len], hdr.items);
+            @memset(out[8 + hdr.items.len ..], 0);
+            return out;
+        }
+    }.build;
+
+    // 1. v1 backwards compatibility: absent has_extras & block_size load cleanly as false / 0.
+    const v1 = try buildV2(a, sha_base, null, null, false, false, false);
+    defer a.free(v1);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = v1 });
+    var d_v1: u64 = 0;
+    switch (verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom)) {
+        .verified => |dm| {
+            try testing.expect(!dm.has_extras);
+            try testing.expectEqual(@as(u32, 0), dm.block_size);
+            d_v1 = dm.digest();
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    const p_v1 = probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) orelse return error.TestUnexpectedResult;
+    try testing.expect(!p_v1.has_extras);
+    try testing.expectEqual(@as(u32, 0), p_v1.block_size);
+
+    // 2. v2 with has_extras="1" and block_size="12" vs block_size="15": verified, probed, and distinct digests.
+    const v2_b12 = try buildV2(a, sha_base, "1", "12", true, false, false);
+    defer a.free(v2_b12);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = v2_b12 });
+    var d_v2_12: u64 = 0;
+    switch (verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom)) {
+        .verified => |dm| {
+            try testing.expect(dm.has_extras);
+            try testing.expectEqual(@as(u32, 12), dm.block_size);
+            d_v2_12 = dm.digest();
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    const p_v2_12 = probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) orelse return error.TestUnexpectedResult;
+    try testing.expect(p_v2_12.has_extras);
+    try testing.expectEqual(@as(u32, 12), p_v2_12.block_size);
+
+    const v2_b15 = try buildV2(a, sha_base, "true", "15", true, false, false);
+    defer a.free(v2_b15);
+    try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = v2_b15 });
+    var d_v2_15: u64 = 0;
+    switch (verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom)) {
+        .verified => |dm| {
+            try testing.expect(dm.has_extras);
+            try testing.expectEqual(@as(u32, 15), dm.block_size);
+            d_v2_15 = dm.digest();
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    try testing.expect(d_v1 != d_v2_12);
+    try testing.expect(d_v2_12 != d_v2_15);
+    try testing.expect(d_v1 != d_v2_15);
+
+    // 3. Reject invalid v2 cases: block_size > 15 (16, 17), bad has_extras, missing extra tensor, wrong gate_w dtype.
+    const bads = [_][]u8{
+        try buildV2(a, sha_base, "true", "16", true, false, false),
+        try buildV2(a, sha_base, "true", "17", true, false, false),
+        try buildV2(a, sha_base, "yes", "12", true, false, false),
+        try buildV2(a, sha_base, "true", "bad", true, false, false),
+        try buildV2(a, sha_base, "true", "12", true, true, false),
+        try buildV2(a, sha_base, "true", "12", true, false, true),
+        try buildV2(a, sha_base, "true", "12", false, false, false),
+    };
+    defer for (bads) |bc| a.free(bc);
+    for (bads) |bc| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "loop/" ++ folded_dspark_filename, .data = bc });
+        try testing.expect(verifyFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == .mismatch);
+        try testing.expect(probeFoldedDspark(a, io, loop_dir, pack_dir, dgeom) == null);
+    }
 }

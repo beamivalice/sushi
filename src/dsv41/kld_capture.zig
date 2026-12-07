@@ -41,8 +41,10 @@ const tokenizer_mod = @import("../text/tokenizer.zig");
 const expert_plan = @import("../expert_plan.zig");
 const expert_metrics = @import("../expert_stream/metrics.zig");
 const util = @import("../kld_capture_util.zig");
+const model_load_settings = @import("../model_load/settings.zig");
 const model_load_streaming = @import("../model_load/streaming.zig");
 const model_load_weights = @import("../model_load/weights.zig");
+const model_settings = @import("../model_settings.zig");
 const streaming_budget = @import("../streaming_budget.zig");
 const bills_machine = @import("../bills_machine.zig");
 const log = @import("../log.zig");
@@ -119,12 +121,29 @@ pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
     return true;
 }
 
+fn resolveEffectiveBudget(cfg: *const model.ModelConfig, opts: kld.Options) streaming_budget.SsdBudgetChoice {
+    return streaming_budget.resolveBudget(
+        opts.memory_budget_tenths,
+        opts.ssd_budget_bytes,
+        cfg.overrides.memory_budget_tenths,
+        cfg.overrides.ssd_budget_gb,
+        cfg.supportsExpertStreaming(),
+    );
+}
+
+fn applyCaptureSettings(a: std.mem.Allocator, io: std.Io, cfg: *model.ModelConfig, opts: kld.Options) void {
+    model_load_settings.applyModelSettings(cfg, model_settings.overrideFor(a, io, opts.model_dir));
+    const asked = resolveEffectiveBudget(cfg, opts);
+    if (asked.mode == .total_memory) cfg.expert_memory_budget_tenths = asked.tenths;
+}
+
 pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out) !bool {
     if (opts.command != .capture or !opts.layer_major) return false;
     var cfg = try model_parse.parseConfig(io, a, opts.model_dir);
     defer cfg.deinit(a);
     if (!try accepts(&cfg, opts)) return false;
     _ = try modeFromEnv();
+    applyCaptureSettings(a, io, &cfg, opts);
     // The batch pins one layer's whole union at a time, so the cache itself stays at its two-slot floor.
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const load = loadOptions(opts, floor);
@@ -138,11 +157,13 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
 }
 
 /// The capture owns the imatrix itself, which the generic DeepSeek load refuses to arm.
+/// Preserve `--memory-budget-gb` alongside `ssd_budget_bytes = floor` so Engram headroom matches capture.
 fn loadOptions(opts: kld.Options, floor: u64) kld.Options {
     var load = opts;
+    load.ssd_budget_bytes = floor;
+    load.engram_memory_budget_tenths = opts.memory_budget_tenths;
     load.memory_budget_tenths = 0;
     load.memory_budget_bytes = 0;
-    load.ssd_budget_bytes = floor;
     load.imatrix_out = "";
     return load;
 }
@@ -207,9 +228,11 @@ const Sizing = struct { budget: streaming_budget.SsdBudgetChoice, batch: u32 };
 /// batch it buys. A RAM default too small for one window is refused by name: only the owner's flag can grant more.
 fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, opts: kld.Options, floor: u64, tier: ?streaming_budget.RamTier) !Sizing {
     const dc = cfg.dsv41.?;
-    const asked = streaming_budget.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    const asked = resolveEffectiveBudget(cfg, opts);
+    var plan_cfg = cfg.*;
+    if (asked.mode == .total_memory) plan_cfg.expert_memory_budget_tenths = asked.tenths;
     var settle: bills_machine.SettleBudget = .{};
-    const budget = try model_load_streaming.withRamDefault(io, a, cfg, opts.model_dir, asked, tier, false, 0, &settle);
+    const budget = try model_load_streaming.withRamDefault(io, a, &plan_cfg, opts.model_dir, asked, tier, false, 0, &settle);
     if (opts.batch_windows != 0) return .{ .budget = budget, .batch = opts.batch_windows };
     const batch = batchWindows(&dc, budget.bytes, floor, chunk_rows) catch |e| {
         if (e != error.Dsv41CaptureBudgetTooSmall or budget.origin != .ram_default) return e;
@@ -2352,4 +2375,83 @@ test "deepseek_v41 layer-major capture runs end to end and resumes on a Sushi Co
     defer imatrix.deinit(a);
     try testing.expect(imatrix.tensor("layers.0.ffn.experts.gate_up_proj") != null);
     try testing.expect(imatrix.tensor("layers.0.ffn.experts.down_proj") != null);
+}
+
+test "dsv41 layer-major capture honors model-settings.json and preserves --memory-budget-gb" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const status = @import("../status.zig");
+    const gib: u64 = 1 << 30;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dsv_cfg.release_config });
+    const hdr = "{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}}";
+    var st_buf: [8 + hdr.len + 32]u8 = @splat(0);
+    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
+    @memcpy(st_buf[8 .. 8 + hdr.len], hdr);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &st_buf });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const saved_home = if (std.c.getenv("HOME")) |v| try a.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    defer if (saved_home) |v| {
+        _ = setenv("HOME", v, 1);
+        a.free(v);
+    } else {
+        _ = unsetenv("HOME");
+    };
+    var dir_z: [std.fs.max_path_bytes]u8 = undefined;
+    @memcpy(dir_z[0..dir.len], dir);
+    dir_z[dir.len] = 0;
+    try testing.expectEqual(@as(c_int, 0), setenv("HOME", dir_z[0..dir.len :0], 1));
+    try tmp.dir.createDir(io, ".sushi", .default_dir);
+    const ms_json = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"memory_budget_gb\":192}}}}", .{dir});
+    defer a.free(ms_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".sushi/model-settings.json", .data = ms_json });
+
+    const saved_mem = status.total_mem_override;
+    defer status.total_mem_override = saved_mem;
+    status.total_mem_override = 512 * gib;
+
+    var cfg_try = try model_parse.parseConfig(io, a, dir);
+    defer cfg_try.deinit(a);
+    const no_flag: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir };
+    applyCaptureSettings(a, io, &cfg_try, no_flag);
+    const floor_try_run = try captureFloor(io, a, &cfg_try, dir);
+
+    // Explicit CLI `--memory-budget-gb` must override `model-settings.json` (240 vs 1920) and stay preserved for `kld.loadModel`.
+    var cfg_cli = try model_parse.parseConfig(io, a, dir);
+    defer cfg_cli.deinit(a);
+    const cli_opts: kld.Options = .{ .command = .capture, .layer_major = true, .model_dir = dir, .memory_budget_tenths = 240 };
+    applyCaptureSettings(a, io, &cfg_cli, cli_opts);
+    const floor_cli = try captureFloor(io, a, &cfg_cli, dir);
+    const forwarded_load = loadOptions(cli_opts, floor_cli);
+
+    var cfg_runtime = try model_parse.parseConfig(io, a, dir);
+    defer cfg_runtime.deinit(a);
+    model_load_settings.applyModelSettings(&cfg_runtime, model_settings.overrideFor(a, io, dir));
+    const floor_runtime = try captureFloor(io, a, &cfg_runtime, dir);
+
+    var cfg_runtime_cli = try model_parse.parseConfig(io, a, dir);
+    defer cfg_runtime_cli.deinit(a);
+    model_load_settings.applyModelSettings(&cfg_runtime_cli, model_settings.overrideFor(a, io, dir));
+    cfg_runtime_cli.expert_memory_budget_tenths = cli_opts.memory_budget_tenths;
+    const floor_runtime_cli = try captureFloor(io, a, &cfg_runtime_cli, dir);
+
+    try testing.expectEqual(floor_runtime, floor_try_run);
+    try testing.expectEqual(@as(u32, 1920), cfg_try.overrides.memory_budget_tenths);
+    try testing.expectEqual(@as(u32, 1920), cfg_try.expert_memory_budget_tenths);
+    try testing.expectEqual(floor_runtime_cli, floor_cli);
+    try testing.expectEqual(cli_opts.memory_budget_tenths, cfg_cli.expert_memory_budget_tenths);
+    try testing.expectEqual(@as(u32, 0), forwarded_load.memory_budget_tenths);
+    try testing.expectEqual(@as(u64, 0), forwarded_load.memory_budget_bytes);
+    try testing.expectEqual(floor_cli, forwarded_load.ssd_budget_bytes);
+    try testing.expectEqual(cli_opts.memory_budget_tenths, forwarded_load.engram_memory_budget_tenths);
+    // The load must see the two-slot floor, not the 240-tenths total-memory budget the CLI flag names.
+    const resolved = try streaming_budget.resolveBudgetChecked(&cfg_cli, forwarded_load.memory_budget_tenths, forwarded_load.ssd_budget_bytes, null, null);
+    try testing.expectEqual(floor_cli, resolved.budget.bytes);
+    try testing.expectEqual(streaming_budget.BudgetMode.weights_only, resolved.budget.mode);
+    try testing.expectEqual(@as(u32, 240), cfg_cli.expert_memory_budget_tenths);
 }

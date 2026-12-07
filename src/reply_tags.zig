@@ -177,6 +177,23 @@ pub fn thinkCloseTagLenAt(text: []const u8) ?usize {
     return tagLenAt(text, "</think");
 }
 
+/// Length of the trailing bytes of `s` that could still GROW into one of `tags` with more bytes: the half of a tag a
+/// chunk ends on. A complete tag is no prefix, and a tail no tag starts with is text.
+pub fn partialTagTailLen(s: []const u8, tags: []const []const u8) usize {
+    var best: usize = 0;
+    for (tags) |tag| {
+        if (tag.len == 0) continue;
+        var l = @min(s.len, tag.len - 1);
+        while (l > best) : (l -= 1) {
+            if (std.mem.endsWith(u8, s, tag[0..l])) {
+                best = l;
+                break;
+            }
+        }
+    }
+    return best;
+}
+
 /// The last think closer that ends at or before `end` in a template's render, in the plain spelling or Hy4's
 /// `</think:opensource>`: a render spells what the template writes, where generated text decodes to the plain tag.
 pub fn lastRenderedCloseBefore(text: []const u8, end: usize) ?TagAt {
@@ -353,6 +370,7 @@ pub const ReplyDecoder = struct {
         }
         scratch.clearRetainingCapacity();
         const had_carry = self.carry_len > 0;
+        const carried: usize = self.carry_len;
         if (had_carry) {
             try scratch.appendSlice(allocator, self.carry[0..self.carry_len]);
             self.carry_len = 0;
@@ -360,11 +378,8 @@ pub const ReplyDecoder = struct {
         try tok.decodeAppend(allocator, id, scratch);
         if (std.mem.indexOfScalar(u8, scratch.items, tag_lead[0]) == null) {
             try out.appendSlice(allocator, scratch.items);
-            return .{
-                .flush_end = if (had_carry) out.items.len else before,
-                .token_from = before,
-                .token_to = out.items.len,
-            };
+            const flush_end = before + carried;
+            return .{ .flush_end = flush_end, .token_from = flush_end, .token_to = out.items.len };
         }
         var from: usize = 0;
         while (std.mem.indexOfPos(u8, scratch.items, from, tag_lead)) |at| {
@@ -382,11 +397,15 @@ pub const ReplyDecoder = struct {
         try out.appendSlice(allocator, tail[0 .. tail.len - hold]);
         @memcpy(self.carry[0..hold], tail[tail.len - hold ..]);
         self.carry_len = @intCast(hold);
-        return .{
-            .flush_end = if (had_carry) out.items.len else before,
-            .token_from = before,
-            .token_to = out.items.len,
-        };
+        // The carried bytes end where their own output ends: the whole replacement character they completed with this
+        // token's leading bytes (never inside it), the bytes they spelled out, or nothing while they stay carried.
+        const flush_end = if (!had_carry)
+            before
+        else if (std.mem.startsWith(u8, scratch.items, tag_lead))
+            before + "\u{fffd}".len
+        else
+            @min(before + carried, out.items.len);
+        return .{ .flush_end = flush_end, .token_from = flush_end, .token_to = out.items.len };
     }
 
     pub fn decode(self: *ReplyDecoder, allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32) ![]u8 {
@@ -637,4 +656,106 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
     var plain = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
     defer tokenizer_mod.deinitTestTokenizer(&plain);
     try testing.expectEqual(Reading.token, readingOf(&plain));
+}
+
+test "ReplyDecoder.decodeAppend: carried lead bytes end where their own output ends, never inside the replacement character" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try testing.expectEqual(Reading.token, readingOf(&tok));
+    var dec: ReplyDecoder = .{ .reading = .token };
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(a);
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(a);
+    // A lead split across byte tokens: nothing ships and each token's span is empty until the lead completes.
+    for ([_]u32{ 0xEF, 0xB7 }) |id| {
+        const s = try dec.decodeAppend(a, &tok, id, &out, &scratch);
+        try testing.expectEqual(@as(usize, 0), s.flush_end);
+        try testing.expectEqual(s.flush_end, s.token_from);
+        try testing.expectEqual(@as(usize, 0), s.token_to);
+    }
+    // 0x91 completes the lead: one replacement character, and the carried bytes end at its end (never mid-codepoint).
+    const done = try dec.decodeAppend(a, &tok, 0x91, &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}", out.items);
+    try testing.expectEqual(@as(usize, 3), done.flush_end);
+    try testing.expectEqual(done.flush_end, done.token_from);
+    try testing.expectEqual(@as(usize, 3), done.token_to);
+    try testing.expect(!dec.hasHeld());
+    // A carried byte the next token diverges from ships raw: it ends before the token's own bytes.
+    _ = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    const diverged = try dec.decodeAppend(a, &tok, 'a', &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}\xefa", out.items);
+    try testing.expectEqual(@as(usize, 4), diverged.flush_end);
+    try testing.expectEqual(diverged.flush_end, diverged.token_from);
+    try testing.expectEqual(@as(usize, 5), diverged.token_to);
+    // A lead a plain token spells whole belongs to that token alone.
+    const addPlainToken = struct {
+        fn run(t: *Tokenizer, arena: std.mem.Allocator, id: u32, raw_bytes: []const u8) !void {
+            var enc = std.ArrayList(u8).empty;
+            defer enc.deinit(arena);
+            for (raw_bytes) |b| {
+                var buf: [4]u8 = undefined;
+                const n = try std.unicode.utf8Encode(t.byte_to_unicode[b], &buf);
+                try enc.appendSlice(arena, buf[0..n]);
+            }
+            try t.id_to_token.put(id, try arena.dupe(u8, enc.items));
+        }
+    }.run;
+    const whole_lead_id: u32 = 300;
+    const complete_tail_id: u32 = 301;
+    try addPlainToken(&tok, arena_state.allocator(), whole_lead_id, "\u{fdd1}");
+    try addPlainToken(&tok, arena_state.allocator(), complete_tail_id, "\x91tail");
+
+    const whole = try dec.decodeAppend(a, &tok, whole_lead_id, &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}\xefa\u{fffd}", out.items);
+    try testing.expectEqual(@as(usize, 5), whole.flush_end);
+    try testing.expectEqual(@as(usize, 5), whole.token_from);
+    try testing.expectEqual(@as(usize, 8), whole.token_to);
+    try testing.expect(!dec.hasHeld());
+
+    // A multi-byte token completing a carried lead with trailing bytes: flush_end covers `\u{fffd}`,
+    // and token_from..token_to covers the trailing bytes.
+    _ = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    _ = try dec.decodeAppend(a, &tok, 0xB7, &out, &scratch);
+    const tail_done = try dec.decodeAppend(a, &tok, complete_tail_id, &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}\xefa\u{fffd}\u{fffd}tail", out.items);
+    try testing.expectEqual(@as(usize, 11), tail_done.flush_end);
+    try testing.expectEqual(@as(usize, 11), tail_done.token_from);
+    try testing.expectEqual(@as(usize, 15), tail_done.token_to);
+    try testing.expect(!dec.hasHeld());
+
+    // Consecutive 0xEF bytes: the second flushes the first raw byte and carries the second without advancing token_to.
+    const ef1 = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    try testing.expectEqual(@as(usize, 15), ef1.flush_end);
+    try testing.expectEqual(@as(usize, 15), ef1.token_from);
+    try testing.expectEqual(@as(usize, 15), ef1.token_to);
+    try testing.expect(dec.hasHeld());
+    const ef2 = try dec.decodeAppend(a, &tok, 0xEF, &out, &scratch);
+    try testing.expectEqualStrings("\u{fffd}\xefa\u{fffd}\u{fffd}tail\xef", out.items);
+    try testing.expectEqual(@as(usize, 16), ef2.flush_end);
+    try testing.expectEqual(@as(usize, 16), ef2.token_from);
+    try testing.expectEqual(@as(usize, 16), ef2.token_to);
+    try testing.expect(dec.hasHeld());
+}
+
+test "partialTagTailLen: a chunk's trailing partial opener or closer prefix is held, a diverged one is not" {
+    // A BPE token may split a tag across two chunks: the half a chunk ends on must wait, never ship as text.
+    const openers = [_][]const u8{ "<think>", "<|channel>thought" };
+    const closers = [_][]const u8{ "</think>", "<channel|>" };
+    try testing.expectEqual(@as(usize, 2), partialTagTailLen("<t", &openers));
+    try testing.expectEqual(@as(usize, 6), partialTagTailLen("<think", &openers));
+    try testing.expectEqual(@as(usize, 15), partialTagTailLen("<|channel>thoug", &openers));
+    try testing.expectEqual(@as(usize, 1), partialTagTailLen("a <", &openers));
+    try testing.expectEqual(@as(usize, 7), partialTagTailLen("a </think", &closers));
+    // A complete tag is structure, not a prefix to hold; a diverged tail is text.
+    try testing.expectEqual(@as(usize, 0), partialTagTailLen("<think>", &openers));
+    try testing.expectEqual(@as(usize, 0), partialTagTailLen("<table", &openers));
+    try testing.expectEqual(@as(usize, 0), partialTagTailLen("thought", &openers));
+    try testing.expectEqual(@as(usize, 0), partialTagTailLen("", &openers));
+    // An empty tag in the list holds nothing (and never underflows).
+    try testing.expectEqual(@as(usize, 0), partialTagTailLen("x", &.{""}));
+    try testing.expectEqual(@as(usize, 1), partialTagTailLen("a <", &.{ "", "<think>" }));
 }

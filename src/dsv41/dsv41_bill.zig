@@ -31,9 +31,9 @@ pub fn loopResidentBytes(meta_resident_bytes: u64) u64 {
 pub const engram_resident_scales_min_headroom: u64 = engram.resident_scales_min_headroom;
 /// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` from `1M` to `4M` rows/table.
 pub const engram_expanded_cache_min_headroom: u64 = engram.expanded_cache_min_headroom;
-/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `8M` rows/table (256 GiB).
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `8M` rows/table (36–47 GiB headroom).
 pub const engram_large_cache_min_headroom: u64 = engram.large_cache_min_headroom;
-/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `16M` rows/table (512 GiB).
+/// Minimum RAM headroom above the model bill required to expand DeepSeek Engram `RowCache` to `16M` rows/table (256/512 GiB Macs).
 pub const engram_max_cache_min_headroom: u64 = engram.max_cache_min_headroom;
 
 /// Effective RAM headroom above DeepSeek's conservative model bill, honoring `--memory-budget-gb` overrides.
@@ -199,7 +199,11 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
     var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
     seqs[0] = end;
-    const per_slot: u64 = @as(u64, c.dspark.block) + 1;
+    const eff_block: u32 = if (config.drafterOn() and config.loop.folded_dspark_block_size > 0)
+        config.loop.folded_dspark_block_size
+    else
+        c.dspark.block;
+    const per_slot: u64 = @as(u64, eff_block) + 1;
     const max_rows = @min(slots * per_slot, row_cap);
     // Check every reachable width: 17 joined rows already use the wide MoE bill, while scalar verify is narrow.
     for (2..max_rows + 1) |total| {
@@ -346,6 +350,36 @@ fn coolerJoinedMax(config: *const model_mod.ModelConfig) u64 {
     return sched.streamedRowsCap(c.experts, c.top_k, config.expert_cache_slots, hw_max);
 }
 
+/// Full-state `SSMCheckpoint` copies a DeepSeek-V4.1 request holds in GPU RAM while its prefill runs and may park
+/// in `HotPrefixCache.entries` when the RAM prefix tier is active.
+/// DeepSeek-V4.1 has `ssdFirstCapable() == false`, so enabling the RAM tier disables SSD-first write-through
+/// (`ssdFirstActive == false`): prefill captures full-state copies (`dsv41_prefix.captureCheckpoint(..., false)`)
+/// up to `dsv41_prefix.checkpointMax(ssm_checkpoint_max)` (clamping both `0` and `16` to `4`). In both RAM-only
+/// mode and default RAM+SSD mode (`lazy_disk_persist == true` -> `pending_disk == null` -> `hot_keeps_newest == false`),
+/// `commitImpl` retains up to `checkpointMax` copies on the hot entry; under explicit eager write-through
+/// (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`), prefill still holds `checkpointMax` copies before `commitImpl` trims the
+/// hot entry to `CHECKPOINT_HOT_KEPT` (`2`).
+pub fn ramCheckpointCount(config: *const model_mod.ModelConfig, chunk: u64) u64 {
+    if (config.dsv41 == null) return 0;
+    if (!bills_policy.ramTierOn(config)) return 0;
+    const base = bills_policy.launchCheckpointStride(config);
+    if (bills_ledger.walkStride(config, base, chunk) == 0) return 0;
+    return dsv41_prefix.checkpointMax(bills_server_state.ssm_checkpoint_max);
+}
+
+/// Full-state `SSMCheckpoint` copies retained on a committed hot-cache entry after `commitImpl`:
+/// `checkpointMax` (`4`) in both RAM-only and default lazy-disk-persist RAM+SSD modes (`hot_keeps_newest == false`),
+/// or `@min(checkpointMax, CHECKPOINT_HOT_KEPT)` (`2`) when eager write-through (`SUSHI_PREFIX_DISK_WRITE_THROUGH=1`)
+/// arms `pending_disk` on a RAM+SSD load. Always `<= ramCheckpointCount(config, chunk)`.
+pub fn hotEntryCheckpointsKept(config: *const model_mod.ModelConfig, chunk: u64) u64 {
+    const cap = ramCheckpointCount(config, chunk);
+    if (cap == 0) return 0;
+    if (bills_policy.diskTierOn(config) and !prefix_cache_mod.lazyDiskPersistActive(true, true, false)) {
+        return @min(cap, prefix_cache_mod.CHECKPOINT_HOT_KEPT);
+    }
+    return cap;
+}
+
 /// Request terms on the static ledger for DeepSeek-V4.1 (`bills.ledgerArch`).
 pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?Terms {
     _ = kv_bits;
@@ -401,12 +435,17 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     // `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.
     const point_slots: u64 = @import("dsv41_store.zig").point_slots;
     const point_slot_bytes = live_rings +| pend_slot_bytes;
-    const points = point_slots *| point_slot_bytes;
+    // When the RAM tier is active, reserve the `ram_cps` full-state `SSMCheckpoint` copies directly on the ledger so
+    // `held <= r.state() + was` and `l.committed <= l.budget()` stay invariant across `admit` and `requestEnded`
+    // even as `HotPrefixCache` retains up to `max_entries` entries beside parked seats.
+    const ram_cps = ramCheckpointCount(config, chunk);
+    const cp_fixed = point_slot_bytes +| store_bufs *| pool_class.page_bytes;
+    const points = point_slots *| point_slot_bytes +| ram_cps *| cp_fixed;
     const base = bills_policy.launchCheckpointStride(config);
     const stride: u64 = bills_ledger.walkStride(config, base, chunk);
     const copy_cap: u64 = if (stride == 0 or bills_policy.ramTierOn(config) or bills_policy.diskBytesFor(config) == 0) 0 else bills_server_state.disk_writer_permit_bytes;
     return .{
-        .per_token = rate,
+        .per_token = (1 +| ram_cps) *| rate,
         .fixed = live_rings +| floors +| logits_fixed +| owners_fixed,
         .points = points,
         .copy_cap = copy_cap,

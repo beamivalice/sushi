@@ -49,7 +49,7 @@ pub const removedFlagRefusal = cli_flags.removedFlagRefusal;
 fn settleDeviceReads() void {
     if (mlx.noGpuBackend()) return;
     _ = mlx.maxRecommendedWorkingSet();
-    _ = @import("sushi_exl3").device.current();
+    _ = @import("sushi_device").current();
 }
 
 pub fn main(init: std.process.Init) void {

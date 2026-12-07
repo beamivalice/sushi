@@ -2812,26 +2812,126 @@ fn qsaExactTopHost(alloc: std.mem.Allocator, scores: []const f32, rows: c_int, n
     const out = try alloc.alloc(i32, @as(usize, @intCast(rows)) * ku);
     errdefer alloc.free(out);
     const Cand = struct { v: f32, i: i32 };
-    const cand = try alloc.alloc(Cand, nbu);
-    defer alloc.free(cand);
-    const pick = try alloc.alloc(i32, ku);
-    defer alloc.free(pick);
-    const Lt = struct {
-        fn lt(_: void, a: Cand, b: Cand) bool {
-            if (a.v != b.v) return a.v > b.v;
+    const total_rows: usize = @intCast(rows);
+    const Ctx = struct {
+        scores: []const f32,
+        bounds: []const i32,
+        out: []i32,
+        heap: []Cand,
+        nbu: usize,
+        ku: usize,
+        r0: usize,
+        r1: usize,
+
+        fn better(a: Cand, b: Cand) bool {
+            const an = std.math.isNan(a.v);
+            const bn = std.math.isNan(b.v);
+            if (an != bn) return an;
+            if (!an and a.v != b.v) return a.v > b.v;
             return a.i < b.i;
         }
+
+        fn siftDown(heap: []Cand, start_in: usize) void {
+            var start = start_in;
+            const n = heap.len;
+            while (true) {
+                const l = 2 * start + 1;
+                if (l >= n) break;
+                var worst = start;
+                if (better(heap[worst], heap[l])) worst = l;
+                const rgt = l + 1;
+                if (rgt < n and better(heap[worst], heap[rgt])) worst = rgt;
+                if (worst == start) break;
+                const tmp = heap[start];
+                heap[start] = heap[worst];
+                heap[worst] = tmp;
+                start = worst;
+            }
+        }
+
+        fn run(ctx: *const @This()) void {
+            const heap = ctx.heap;
+            var r = ctx.r0;
+            while (r < ctx.r1) : (r += 1) {
+                const vb: usize = @intCast(@max(ctx.bounds[r], 0));
+                const base = r * ctx.ku;
+                if (vb <= ctx.ku) {
+                    for (0..vb) |i| {
+                        ctx.out[base + i] = @intCast(i);
+                    }
+                    for (vb..ctx.ku) |i| {
+                        ctx.out[base + i] = std.math.maxInt(i32);
+                    }
+                    continue;
+                }
+                for (0..ctx.ku) |i| {
+                    heap[i] = .{ .v = ctx.scores[r * ctx.nbu + i], .i = @intCast(i) };
+                }
+                var s = ctx.ku / 2;
+                while (s > 0) {
+                    s -= 1;
+                    siftDown(heap[0..ctx.ku], s);
+                }
+                for (ctx.ku..vb) |i| {
+                    const c = Cand{ .v = ctx.scores[r * ctx.nbu + i], .i = @intCast(i) };
+                    if (better(c, heap[0])) {
+                        heap[0] = c;
+                        siftDown(heap[0..ctx.ku], 0);
+                    }
+                }
+                const dst = ctx.out[base..][0..ctx.ku];
+                for (0..ctx.ku) |i| {
+                    dst[i] = heap[i].i;
+                }
+                std.sort.pdq(i32, dst, {}, std.sort.asc(i32));
+            }
+        }
     };
-    for (0..@intCast(rows)) |r| {
-        const vb: usize = @intCast(@max(bounds[r], 0));
-        for (0..vb) |i| cand[i] = .{ .v = scores[r * nbu + i], .i = @intCast(i) };
-        std.sort.pdq(Cand, cand[0..vb], {}, Lt.lt);
-        const take = @min(vb, ku);
-        for (0..take) |i| pick[i] = cand[i].i;
-        std.sort.pdq(i32, pick[0..take], {}, std.sort.asc(i32));
-        for (0..take) |i| out[r * ku + i] = pick[i];
-        for (take..ku) |i| out[r * ku + i] = std.math.maxInt(i32);
+    if (total_rows == 0 or ku == 0) return out;
+    const n_threads: usize = if (total_rows >= 2 and total_rows * nbu >= 65536) 8 else 1;
+    const n_active: usize = @min(n_threads, total_rows);
+    const heaps = try alloc.alloc(Cand, n_active * ku);
+    defer alloc.free(heaps);
+    if (n_active <= 1) {
+        const ctx = Ctx{
+            .scores = scores,
+            .bounds = bounds,
+            .out = out,
+            .heap = heaps[0..ku],
+            .nbu = nbu,
+            .ku = ku,
+            .r0 = 0,
+            .r1 = total_rows,
+        };
+        ctx.run();
+        return out;
     }
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_active) |i| {
+        const start = (total_rows * i) / n_active;
+        const end = (total_rows * (i + 1)) / n_active;
+        ctxs[i] = .{
+            .scores = scores,
+            .bounds = bounds,
+            .out = out,
+            .heap = heaps[i * ku ..][0..ku],
+            .nbu = nbu,
+            .ku = ku,
+            .r0 = start,
+            .r1 = end,
+        };
+    }
+    for (0..n_active - 1) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            ctxs[i].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    ctxs[n_active - 1].run();
+    for (threads[0..spawned]) |th| th.join();
     return out;
 }
 
@@ -4031,14 +4131,21 @@ test "qsa score kernel: fused score sheet is bit-identical to the composed chain
             .{ .nb = 262144, .rows = 64 },
             .{ .nb = 2048, .rows = 4096 },
         };
+        // Hoist the shared nb = 262144 pooled/k32t setup once across all three rows cases.
+        const big_nb: c_int = 262144;
+        const big_pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, big_nb, 128 }, s);
+        defer _ = mlx.mlx_array_free(big_pooled);
+        try mlx.check(mlx.mlx_array_eval(big_pooled));
+        const big_k32t = try qsaScoreK32tFromPooled(s, big_pooled);
+        defer _ = mlx.mlx_array_free(big_k32t);
         for (extras) |c| {
             const q = try attn256RandBf16(rnd, &[_]c_int{ 1, 4, c.rows, 128 }, s);
             defer _ = mlx.mlx_array_free(q);
-            const pooled = try attn256RandBf16(rnd, &[_]c_int{ 1, c.nb, 128 }, s);
-            defer _ = mlx.mlx_array_free(pooled);
-            try mlx.check(mlx.mlx_array_eval(pooled));
-            const k32t = try qsaScoreK32tFromPooled(s, pooled);
-            defer _ = mlx.mlx_array_free(k32t);
+            const pooled = if (c.nb == big_nb) big_pooled else try attn256RandBf16(rnd, &[_]c_int{ 1, c.nb, 128 }, s);
+            defer if (c.nb != big_nb) { _ = mlx.mlx_array_free(pooled); };
+            if (c.nb != big_nb) try mlx.check(mlx.mlx_array_eval(pooled));
+            const k32t = if (c.nb == big_nb) big_k32t else try qsaScoreK32tFromPooled(s, pooled);
+            defer if (c.nb != big_nb) { _ = mlx.mlx_array_free(k32t); };
             const want = try qsaScoreSheetComposed(s, q, k32t);
             defer _ = mlx.mlx_array_free(want);
             for (layouts) |layout| {
@@ -5043,6 +5150,91 @@ test "qsa select kernel: float4 walks and popcount compaction are bit-exact acro
     var prng = std.Random.DefaultPrng.init(0xF104_71E5);
     const rnd = prng.random();
 
+    // 1. Unaligned nb (nb % 4 != 0, including small nb < 16 and slab-boundary nb) with rows
+    //    starting at every offset mod 4, unaligned n_vis tails, and dense ties straddling float4
+    //    and thread boundaries (including -0.0 == +0.0).
+    const cases = [_]struct { nb: c_int, rows: c_int, k: c_int }{
+        .{ .nb = 9, .rows = 7, .k = 5 },
+        .{ .nb = 10, .rows = 5, .k = 4 },
+        .{ .nb = 11, .rows = 7, .k = 6 },
+        .{ .nb = 13, .rows = 7, .k = 5 },
+        .{ .nb = 15, .rows = 5, .k = 7 },
+        .{ .nb = 63, .rows = 7, .k = 19 },
+        .{ .nb = 65, .rows = 7, .k = 21 },
+        .{ .nb = 127, .rows = 5, .k = 33 },
+        .{ .nb = 129, .rows = 7, .k = 35 },
+        .{ .nb = 1031, .rows = 5, .k = 67 },
+    };
+
+    const Prepared = struct { buf: []f32, bounds: []i32, want: []i32 };
+    var prep: [cases.len]Prepared = undefined;
+    var prep_made: usize = 0;
+    defer for (prep[0..prep_made]) |p| {
+        ta.free(p.buf);
+        ta.free(p.bounds);
+        ta.free(p.want);
+    };
+
+    for (cases, 0..) |c, ci| {
+        const nbu: usize = @intCast(c.nb);
+        const rowsu: usize = @intCast(c.rows);
+        const buf = try ta.alloc(f32, rowsu * nbu);
+        errdefer ta.free(buf);
+        const bounds_host = try ta.alloc(i32, rowsu);
+        errdefer ta.free(bounds_host);
+
+        for (0..rowsu) |r| {
+            const row = buf[r * nbu ..][0..nbu];
+            // Construct ties straddling every 4-element boundary (2,3,4,5 / 6,7,8,9 / ...)
+            // plus signed zeros (-0.0 vs +0.0) and a handful of higher winners.
+            for (row, 0..) |*v, j| {
+                v.* = switch (j % 5) {
+                    0 => 0.0,
+                    1 => -0.0,
+                    2 => 1.5,
+                    3 => 1.5,
+                    else => @as(f32, @floatFromInt(rnd.uintLessThan(u32, 4))) * 0.5,
+                };
+            }
+            // Force a tie at the K-th cutoff straddling index 3|4 and a later float4 boundary.
+            if (nbu >= 8) {
+                row[2] = 4.0;
+                row[3] = 4.0;
+                row[4] = 4.0;
+                row[5] = 4.0;
+            }
+            // Vary visible bounds across all residues mod 4 (including <= k and full nb).
+            bounds_host[r] = switch (r % 5) {
+                0 => c.nb,
+                1 => @max(1, c.nb - 1),
+                2 => @max(1, c.nb - 2),
+                3 => @min(c.nb, c.k + 3),
+                else => @max(0, c.k - 1),
+            };
+        }
+
+        const want = try qsaExactTopHost(ta, buf, c.rows, c.nb, bounds_host, c.k);
+        prep[ci] = .{ .buf = buf, .bounds = bounds_host, .want = want };
+        prep_made += 1;
+    }
+
+    // 2. NaN + signed-zero + cross-slice tie parity between single (SEL_CONTIG=1) and split/merge (SEL_CONTIG=0).
+    const part2_rows: c_int = 5;
+    const part2_nb: c_int = 2051; // unaligned nb % 4 == 3
+    const part2_k: c_int = 65; // unaligned k % 4 == 1
+    const part2_buf = try ta.alloc(f32, @intCast(part2_rows * part2_nb));
+    defer ta.free(part2_buf);
+    for (part2_buf, 0..) |*v, i| {
+        v.* = switch (i % 7) {
+            0 => std.math.nan(f32),
+            1 => -0.0,
+            2 => 0.0,
+            3 => 2.5,
+            else => @as(f32, @floatFromInt(i % 11)) * 0.25,
+        };
+    }
+    const part2_bounds_host = [_]i32{ part2_nb, part2_nb - 1, part2_nb - 2, part2_nb - 3, 259 };
+
     // Verify both MLX JIT (`gpuStream`) and Cooler `sushi.metallib` (`engine.stream`).
     for ([_]bool{ false, true }) |use_cooler| {
         const was_eng = mlx.engine.enabled;
@@ -5052,105 +5244,54 @@ test "qsa select kernel: float4 walks and popcount compaction are bit-exact acro
         const scope = if (use_cooler) mlx.engine.enter(s) else null;
         defer if (scope) |sc| sc.end();
 
-        // 1. Unaligned nb (nb % 4 != 0, including small nb < 16 and slab-boundary nb) with rows
-        //    starting at every offset mod 4, unaligned n_vis tails, and dense ties straddling float4
-        //    and thread boundaries (including -0.0 == +0.0).
-        const cases = [_]struct { nb: c_int, rows: c_int, k: c_int }{
-            .{ .nb = 9, .rows = 7, .k = 5 },
-            .{ .nb = 10, .rows = 5, .k = 4 },
-            .{ .nb = 11, .rows = 7, .k = 6 },
-            .{ .nb = 13, .rows = 7, .k = 5 },
-            .{ .nb = 15, .rows = 5, .k = 7 },
-            .{ .nb = 63, .rows = 7, .k = 19 },
-            .{ .nb = 65, .rows = 7, .k = 21 },
-            .{ .nb = 127, .rows = 5, .k = 33 },
-            .{ .nb = 129, .rows = 7, .k = 35 },
-            .{ .nb = 1031, .rows = 5, .k = 67 },
+        const mk = if (use_cooler) mlx.engine.makers(true) else null;
+        defer if (mk) |m| m.end();
+
+        var outs: [cases.len * 4]mlx.mlx_array = undefined;
+        var out_meta: [cases.len * 4]struct { ci: usize, is_split: bool } = undefined;
+        var n_outs: usize = 0;
+        defer for (outs[0..n_outs]) |arr| {
+            _ = mlx.mlx_array_free(arr);
         };
-        for (cases) |c| {
-            const nbu: usize = @intCast(c.nb);
-            const rowsu: usize = @intCast(c.rows);
-            const buf = try ta.alloc(f32, rowsu * nbu);
-            defer ta.free(buf);
-            const bounds_host = try ta.alloc(i32, rowsu);
-            defer ta.free(bounds_host);
 
-            for (0..rowsu) |r| {
-                const row = buf[r * nbu ..][0..nbu];
-                // Construct ties straddling every 4-element boundary (2,3,4,5 / 6,7,8,9 / ...)
-                // plus signed zeros (-0.0 vs +0.0) and a handful of higher winners.
-                for (row, 0..) |*v, j| {
-                    v.* = switch (j % 5) {
-                        0 => 0.0,
-                        1 => -0.0,
-                        2 => 1.5,
-                        3 => 1.5,
-                        else => @as(f32, @floatFromInt(rnd.uintLessThan(u32, 4))) * 0.5,
-                    };
-                }
-                // Force a tie at the K-th cutoff straddling index 3|4 and a later float4 boundary.
-                if (nbu >= 8) {
-                    row[2] = 4.0;
-                    row[3] = 4.0;
-                    row[4] = 4.0;
-                    row[5] = 4.0;
-                }
-                // Vary visible bounds across all residues mod 4 (including <= k and full nb).
-                bounds_host[r] = switch (r % 5) {
-                    0 => c.nb,
-                    1 => @max(1, c.nb - 1),
-                    2 => @max(1, c.nb - 2),
-                    3 => @min(c.nb, c.k + 3),
-                    else => @max(0, c.k - 1),
-                };
-            }
-
-            const want = try qsaExactTopHost(ta, buf, c.rows, c.nb, bounds_host, c.k);
-            defer ta.free(want);
-
-            const mk = if (use_cooler) mlx.engine.makers(true) else null;
-            defer if (mk) |m| m.end();
-            const scores = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, c.rows, c.nb }, 3, .float32);
+        for (cases, 0..) |c, ci| {
+            const scores = mlx.mlx_array_new_data(prep[ci].buf.ptr, &[_]c_int{ 1, c.rows, c.nb }, 3, .float32);
             defer _ = mlx.mlx_array_free(scores);
-            const bounds = mlx.mlx_array_new_data(bounds_host.ptr, &[_]c_int{c.rows}, 1, .int32);
+            const bounds = mlx.mlx_array_new_data(prep[ci].bounds.ptr, &[_]c_int{c.rows}, 1, .int32);
             defer _ = mlx.mlx_array_free(bounds);
 
             for ([_]c_int{ 8, 11 }) |digits| {
                 qsa_select_digits_override = digits;
                 qsa_select_split_override = false;
                 const single = (try qsaSelectTopBlocks(s, scores, bounds, c.k)) orelse return error.SelectKernelDeclined;
-                defer _ = mlx.mlx_array_free(single);
-                try qsaExpectMatchesHost(single, want, c.rows, c.k, "single float4 select");
+                outs[n_outs] = single;
+                out_meta[n_outs] = .{ .ci = ci, .is_split = false };
+                n_outs += 1;
 
                 // Exercise both slice (SEL_CONTIG=1) and merge (SEL_CONTIG=0) directly on unaligned nb/bounds.
                 const split = (try qsaSelectTopBlocksSplit(s, scores, bounds, c.k, c.rows, c.nb)) orelse return error.SelectKernelDeclined;
-                defer _ = mlx.mlx_array_free(split);
-                try qsaExpectMatchesHost(split, want, c.rows, c.k, "split slice+merge select");
+                outs[n_outs] = split;
+                out_meta[n_outs] = .{ .ci = ci, .is_split = true };
+                n_outs += 1;
             }
+        }
+
+        const ev = mlx.mlx_vector_array_new_data(&outs, n_outs);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+
+        for (out_meta[0..n_outs], outs[0..n_outs]) |m, arr| {
+            try qsaExpectMatchesHost(arr, prep[m.ci].want, cases[m.ci].rows, cases[m.ci].k, if (m.is_split) "split slice+merge select" else "single float4 select");
         }
 
         // 2. NaN + signed-zero + cross-slice tie parity between single (SEL_CONTIG=1) and split/merge (SEL_CONTIG=0).
         {
-            const rows: c_int = 5;
-            const nb: c_int = 2051; // unaligned nb % 4 == 3
-            const k: c_int = 65; // unaligned k % 4 == 1
-            const buf = try ta.alloc(f32, @intCast(rows * nb));
-            defer ta.free(buf);
-            for (buf, 0..) |*v, i| {
-                v.* = switch (i % 7) {
-                    0 => std.math.nan(f32),
-                    1 => -0.0,
-                    2 => 0.0,
-                    3 => 2.5,
-                    else => @as(f32, @floatFromInt(i % 11)) * 0.25,
-                };
-            }
-            const bounds_host = [_]i32{ nb, nb - 1, nb - 2, nb - 3, 259 };
-            const mk = if (use_cooler) mlx.engine.makers(true) else null;
-            defer if (mk) |m| m.end();
-            const scores = mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ 1, rows, nb }, 3, .float32);
+            const rows: c_int = part2_rows;
+            const nb: c_int = part2_nb;
+            const k: c_int = part2_k;
+            const scores = mlx.mlx_array_new_data(part2_buf.ptr, &[_]c_int{ 1, rows, nb }, 3, .float32);
             defer _ = mlx.mlx_array_free(scores);
-            const bounds = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{rows}, 1, .int32);
+            const bounds = mlx.mlx_array_new_data(&part2_bounds_host, &[_]c_int{rows}, 1, .int32);
             defer _ = mlx.mlx_array_free(bounds);
 
             qsa_select_split_override = false;

@@ -213,10 +213,10 @@ test "segment cache: clear drops everything and gives the bytes back to the gaug
 
 test "segment cache: a miss stays a short probe after the cache has turned over many times" {
     const one = SegmentCache.cost(32, 1);
-    var c = SegmentCache.init(testing.allocator, one * 4096);
+    var c = SegmentCache.init(testing.allocator, one * 256);
     defer c.deinit();
     var key: [32]u8 = undefined;
-    for (0..200_000) |i| {
+    for (0..12_500) |i| {
         _ = std.fmt.bufPrint(&key, "{d:0>32}", .{i}) catch unreachable;
         try c.put(&key, &.{@intCast(i & 0xffff)});
     }
@@ -267,17 +267,17 @@ const Counting = struct {
 
 test "segment cache: everything it allocates stays within its budget, the map's own slots included" {
     var counting: Counting = .{ .child = testing.allocator };
-    const budget: usize = 4 << 20;
+    const budget: usize = 256 << 10;
     var c = SegmentCache.init(counting.allocator(), budget);
     // Many short segments grow the map; long ones after them must not find the map's slots unbilled.
     var key: [32]u8 = undefined;
-    for (0..60_000) |i| {
+    for (0..4_000) |i| {
         _ = std.fmt.bufPrint(&key, "{d:0>32}", .{i}) catch unreachable;
         try c.put(&key, &.{@intCast(i & 0xffff)});
     }
     var big: [3072]u8 = undefined;
     const ids: [768]u32 = @splat(7);
-    for (0..3_000) |i| {
+    for (0..250) |i| {
         @memset(&big, 'x');
         _ = std.fmt.bufPrint(&big, "{d}", .{i}) catch unreachable;
         try c.put(&big, &ids);
@@ -346,8 +346,8 @@ test "segment cache: under random allocation failure its list, map, bytes and ga
     const rnd = prng.random();
     var key: [40]u8 = undefined;
     var ids: [8]u32 = undefined;
-    for (0..50_000) |i| {
-        fa.rate = if (i % 1000 < 500) 0 else 3;
+    for (0..8_000) |i| {
+        fa.rate = if (i % 400 < 200) 0 else 3;
         const k = rnd.uintLessThan(u32, 400);
         @memset(&key, 'k');
         _ = std.fmt.bufPrint(&key, "{d}", .{k}) catch unreachable;

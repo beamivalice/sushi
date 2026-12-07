@@ -5,7 +5,7 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const host_side = @import("host_side.zig");
-const device = @import("device.zig");
+const device = @import("sushi_device");
 const policy = @import("policy.zig");
 const log = @import("mlx_host").log;
 const exl3 = @import("expert_exl3.zig");
@@ -2062,6 +2062,47 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
     return moeDecodeClampedWith(s, x, rb, slots, scores, topk, out_dtype, shared, gate, limit, .{});
 }
 
+/// Zero-FFI pre-check for the sorted NAX decode arm: every dtype query and `policy.raggedDecodeArm` runs only
+/// when it holds, so a call that stays on SIMD decode reads no array metadata.
+pub fn routedNaxPrecheck(dp: policy.DecodePolicy, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, has_shared: bool, has_gate: bool, has_expand: bool) bool {
+    return dp.routed_nax_prefill and !has_gate and limit >= 0 and nslots == rows * topk and
+        (rows > @as(c_int, @intCast(policy.DECODE_ROWS_MAX)) or (!has_shared and !has_expand)) and
+        (!has_expand or has_shared);
+}
+
+/// The sorted NAX arm for `moeDecodeClampedWith`: the cheap pre-check first, then the dtype queries and
+/// `policy.raggedDecodeArm`.
+pub fn sortedNaxArm(dp: policy.DecodePolicy, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, expand: ?StreamExpand, rows: c_int, nslots: c_int, topk: c_int, limit: c_int, finish_dt: mlx.mlx_dtype) policy.RaggedDecodeArm {
+    if (!routedNaxPrecheck(dp, rows, nslots, topk, limit, shared != null, gate != null, expand != null)) return .simd_decode;
+    const xdt = mlx.mlx_array_dtype(x);
+    const shared_dtypes_ok = if (shared) |sh| blk: {
+        const sh_dt = mlx.mlx_array_dtype(sh);
+        if (expand) |e| {
+            const e_dt = mlx.mlx_array_dtype(e.x);
+            break :blk (finish_dt == .bfloat16 or finish_dt == .float32) and
+                (e_dt == .bfloat16 or e_dt == .float32) and
+                (sh_dt == .bfloat16 or sh_dt == .float32) and
+                mlx.mlx_array_dtype(scores) == .float32 and
+                mlx.mlx_array_dtype(e.post) == .float32 and
+                mlx.mlx_array_dtype(e.comb) == .float32;
+        }
+        break :blk sh_dt == finish_dt or sh_dt == .bfloat16;
+    } else true;
+    return policy.raggedDecodeArm(
+        dp,
+        rows,
+        nslots,
+        topk,
+        limit,
+        shared != null,
+        gate != null,
+        expand != null,
+        mlx.mlx_array_dtype(slots) == .uint32,
+        xdt == .bfloat16 or xdt == .float16,
+        shared_dtypes_ok,
+    );
+}
+
 /// `moeDecodeClamped` with explicit per-call routed-NAX options.
 pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int, opts: DecodeOpts) !mlx.mlx_array {
     if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
@@ -2075,34 +2116,8 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     const need_slots = policy.standalonePrepared(geo, rows, ov) or rows >= policy.ROUTED_NAX_MIN_ROWS;
     const nslots: c_int = if (need_slots) @intCast(mlx.mlx_array_size(slots)) else 0;
     const dp = policy.decodePolicy(.none, geo, rows, nslots, device.current(), false, ov);
-    const xdt = mlx.mlx_array_dtype(x);
     const finish_dt = opts.nax_out_dtype orelse out_dtype;
-    const shared_dtypes_ok = if (shared) |sh| blk: {
-        const sh_dt = mlx.mlx_array_dtype(sh);
-        if (opts.expand) |e| {
-            const e_dt = mlx.mlx_array_dtype(e.x);
-            break :blk (finish_dt == .bfloat16 or finish_dt == .float32) and
-                (e_dt == .bfloat16 or e_dt == .float32) and
-                (sh_dt == .bfloat16 or sh_dt == .float32) and
-                mlx.mlx_array_dtype(scores) == .float32 and
-                mlx.mlx_array_dtype(e.post) == .float32 and
-                mlx.mlx_array_dtype(e.comb) == .float32;
-        }
-        break :blk sh_dt == finish_dt or sh_dt == .bfloat16;
-    } else true;
-    const arm = policy.raggedDecodeArm(
-        dp,
-        rows,
-        nslots,
-        topk,
-        limit,
-        shared != null,
-        gate != null,
-        opts.expand != null,
-        mlx.mlx_array_dtype(slots) == .uint32,
-        xdt == .bfloat16 or xdt == .float16,
-        shared_dtypes_ok,
-    );
+    const arm = sortedNaxArm(dp, x, slots, scores, shared, gate, opts.expand, rows, nslots, topk, limit, finish_dt);
     if (arm != .simd_decode) {
         const force_bf16 = rows <= @as(c_int, @intCast(policy.DECODE_ROWS_MAX));
         const y = try moePrefillFromWith(

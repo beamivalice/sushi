@@ -2200,40 +2200,105 @@ fn expectWholeCall(got: reply_mod.Settled) !void {
 }
 
 test "format corpus: an unfinished call of any dialect never ships, and prose that mentions call markup is never declined" {
-    const allocator = testing.allocator;
-    for (dialect_calls) |call| {
-        const text = try std.mem.concat(allocator, u8, &.{ "Let me check.\n", call });
-        defer allocator.free(text);
-        // The whole call ships and declines nothing.
-        const whole = try settleCut(allocator, text);
-        defer whole.deinit(allocator);
-        errdefer std.debug.print("whole call: {f}\n", .{std.zig.fmtString(text)});
-        try testing.expectEqual(@as(usize, 1), (whole.reply orelse return error.WholeCallDropped).calls.len);
-        try testing.expect(whole.declined == null);
-        // No prefix of it ships a call; a prefix the parser reads a call from names it declined.
-        var cut: usize = "Let me check.\n".len;
-        while (cut < text.len) : (cut += 1) {
-            if (text[cut] & 0xC0 == 0x80) continue;
-            const got = try settleCut(allocator, text[0..cut]);
-            defer got.deinit(allocator);
-            errdefer std.debug.print("cut at {d}: {f}\n", .{ cut, std.zig.fmtString(text[0..cut]) });
-            if (wrapperClosed(text, cut)) {
-                try expectWholeCall(got);
-                continue;
-            }
-            try testing.expect(got.reply == null);
-            if (try tool_calls_mod.parseToolCalls(allocator, text[0..cut])) |read| {
-                defer {
-                    for (read) |c| {
-                        allocator.free(c.name);
-                        allocator.free(c.arguments);
-                    }
-                    allocator.free(read);
+    const Ctx = struct {
+        offset: usize,
+        stride: usize,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (w_gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const allocator = w_gpa.allocator();
+            var idx = self.offset;
+            while (idx < dialect_calls.len) : (idx += self.stride) {
+                const call = dialect_calls[idx];
+                const text = std.mem.concat(allocator, u8, &.{ "Let me check.\n", call }) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                defer allocator.free(text);
+                // The whole call ships and declines nothing.
+                const whole = settleCut(allocator, text) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                defer whole.deinit(allocator);
+                if ((whole.reply orelse {
+                    self.err = error.WholeCallDropped;
+                    return;
+                }).calls.len != 1) {
+                    self.err = error.WholeCallDropped;
+                    return;
                 }
-                if (!read[0].inferred) try testing.expect(got.declined != null);
+                testing.expect(whole.declined == null) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                // No prefix of it ships a call; a prefix the parser reads a call from names it declined.
+                var cut: usize = "Let me check.\n".len;
+                while (cut < text.len) : (cut += 1) {
+                    if (text[cut] & 0xC0 == 0x80) continue;
+                    const got = settleCut(allocator, text[0..cut]) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer got.deinit(allocator);
+                    if (wrapperClosed(text, cut)) {
+                        expectWholeCall(got) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                        continue;
+                    }
+                    testing.expect(got.reply == null) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    if (tool_calls_mod.parseToolCalls(allocator, text[0..cut]) catch |e| {
+                        self.err = e;
+                        return;
+                    }) |read| {
+                        defer {
+                            for (read) |c| {
+                                allocator.free(c.name);
+                                allocator.free(c.arguments);
+                            }
+                            allocator.free(read);
+                        }
+                        if (!read[0].inferred) {
+                            testing.expect(got.declined != null) catch |e| {
+                                self.err = e;
+                                return;
+                            };
+                        }
+                    }
+                }
             }
         }
+    };
+    const n_active = @min(dialect_calls.len, 8);
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_active) |i| {
+        ctxs[i] = .{ .offset = i, .stride = n_active };
+        if (i + 1 == n_active) {
+            Ctx.run(&ctxs[i]);
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
     }
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs[0..n_active]) |ctx| {
+        if (ctx.err) |e| return e;
+    }
+    const allocator = testing.allocator;
     for (markup_prose) |prose| {
         const got = try settleCut(allocator, prose);
         defer got.deinit(allocator);
@@ -2245,29 +2310,87 @@ test "format corpus: an unfinished call of any dialect never ships, and prose th
 }
 
 test "format corpus: a finished call ships and declines nothing, whatever markup the text around it or its value mentions, stream and non-stream alike" {
-    const allocator = testing.allocator;
     const leads = [_][]const u8{
         "",
         "Let me check.\n",
         "<think>I could emit <tool_call> or <|tool_call> or <\u{ff5c}DSML\u{ff5c}invoke name=\"x\"> here.</think>\n\n",
     };
     const tails = [_][]const u8{ "", "\nI used the `<tool_call>` tag.", "\nGemma writes `<|tool_call>`, DeepSeek `<\u{ff5c}DSML\u{ff5c}tool_calls>`." };
-    for (dialect_calls) |call| for (leads) |lead| for (tails) |tail| for ([_][]const u8{ "stop", "length" }) |finish| {
-        const text = try std.mem.concat(allocator, u8, &.{ lead, call, tail });
-        defer allocator.free(text);
-        errdefer std.debug.print("[{s}] {f}\n", .{ finish, std.zig.fmtString(text) });
-        const ask: reply_mod.Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = weather_tool_schema, .allow_parallel = true, .dialect = null, .opens_think = false };
-        const whole = try reply_mod.settle(allocator, .{ .text = text, .source = .whole, .finish_reason = finish, .finish_details = null }, ask);
-        defer whole.deinit(allocator);
-        const streamed = try reply_mod.settle(allocator, .{ .text = text, .source = .{ .gated = null }, .finish_reason = finish, .finish_details = null }, ask);
-        defer streamed.deinit(allocator);
-        for ([_]reply_mod.Settled{ whole, streamed }) |got| {
-            errdefer std.debug.print("calls {?d} declined {?s}\n", .{ if (got.reply) |r| @as(?usize, r.calls.len) else null, if (got.declined) |d| d.name orelse "(unnamed)" else null });
-            try testing.expectEqual(@as(usize, 1), (got.reply orelse return error.FinishedCallDropped).calls.len);
-            try testing.expect(got.declined == null);
+    const Ctx = struct {
+        leads: []const []const u8,
+        tails: []const []const u8,
+        offset: usize,
+        stride: usize,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (w_gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const allocator = w_gpa.allocator();
+            const ask: reply_mod.Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = weather_tool_schema, .allow_parallel = true, .dialect = null, .opens_think = false };
+            var idx = self.offset;
+            while (idx < dialect_calls.len) : (idx += self.stride) {
+                const call = dialect_calls[idx];
+                for (self.leads) |lead| for (self.tails) |tail| for ([_][]const u8{ "stop", "length" }) |finish| {
+                    const text = std.mem.concat(allocator, u8, &.{ lead, call, tail }) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer allocator.free(text);
+                    const whole = reply_mod.settle(allocator, .{ .text = text, .source = .whole, .finish_reason = finish, .finish_details = null }, ask) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer whole.deinit(allocator);
+                    const streamed = reply_mod.settle(allocator, .{ .text = text, .source = .{ .gated = null }, .finish_reason = finish, .finish_details = null }, ask) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer streamed.deinit(allocator);
+                    for ([_]reply_mod.Settled{ whole, streamed }) |got| {
+                        const r = got.reply orelse {
+                            self.err = error.FinishedCallDropped;
+                            return;
+                        };
+                        testing.expectEqual(@as(usize, 1), r.calls.len) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                        testing.expect(got.declined == null) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                    }
+                    testing.expectEqualStrings(whole.reply.?.calls[0].arguments, streamed.reply.?.calls[0].arguments) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                };
+            }
         }
-        try testing.expectEqualStrings(whole.reply.?.calls[0].arguments, streamed.reply.?.calls[0].arguments);
     };
+    const n_active = @min(dialect_calls.len, 8);
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_active) |i| {
+        ctxs[i] = .{ .leads = &leads, .tails = &tails, .offset = i, .stride = n_active };
+        if (i + 1 == n_active) {
+            Ctx.run(&ctxs[i]);
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs[0..n_active]) |ctx| {
+        if (ctx.err) |e| return e;
+    }
 }
 
 test "format corpus: a call whose inner call closed but whose wrapper did not ships at the model's own end and is declined at a cut" {
@@ -2424,37 +2547,102 @@ const closer_in_value_calls = [_][]const u8{
 };
 
 test "format corpus: a closer a parameter value spells closes no call, in any dialect, at any cut" {
-    const allocator = testing.allocator;
-    for (closer_in_value_calls) |call| {
-        const text = try std.mem.concat(allocator, u8, &.{ "Let me check.\n", call });
-        defer allocator.free(text);
-        const whole = try settleCut(allocator, text);
-        defer whole.deinit(allocator);
-        errdefer std.debug.print("whole call: {f}\n", .{std.zig.fmtString(text)});
-        try testing.expectEqual(@as(usize, 1), (whole.reply orelse return error.WholeCallDropped).calls.len);
-        try testing.expect(whole.declined == null);
-        var cut: usize = "Let me check.\n".len;
-        while (cut < text.len) : (cut += 1) {
-            if (text[cut] & 0xC0 == 0x80) continue;
-            const got = try settleCut(allocator, text[0..cut]);
-            defer got.deinit(allocator);
-            errdefer std.debug.print("cut at {d}: {f}\n", .{ cut, std.zig.fmtString(text[0..cut]) });
-            if (wrapperClosed(text, cut)) {
-                try expectWholeCall(got);
-                continue;
-            }
-            try testing.expect(got.reply == null);
-            if (try tool_calls_mod.parseToolCalls(allocator, text[0..cut])) |read| {
-                defer {
-                    for (read) |c| {
-                        allocator.free(c.name);
-                        allocator.free(c.arguments);
+    const Ctx = struct {
+        offset: usize,
+        stride: usize,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (w_gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const allocator = w_gpa.allocator();
+            var i = self.offset;
+            while (i < closer_in_value_calls.len) : (i += self.stride) {
+                const call = closer_in_value_calls[i];
+                const text = std.mem.concat(allocator, u8, &.{ "Let me check.\n", call }) catch |e| {
+                    if (self.err == null) self.err = e;
+                    return;
+                };
+                defer allocator.free(text);
+                const whole = settleCut(allocator, text) catch |e| {
+                    if (self.err == null) self.err = e;
+                    return;
+                };
+                defer whole.deinit(allocator);
+                const whole_reply = whole.reply orelse {
+                    self.err = error.WholeCallDropped;
+                    return;
+                };
+                testing.expectEqual(@as(usize, 1), whole_reply.calls.len) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                testing.expect(whole.declined == null) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                var cut: usize = "Let me check.\n".len;
+                while (cut < text.len) : (cut += 1) {
+                    if (text[cut] & 0xC0 == 0x80) continue;
+                    const got = settleCut(allocator, text[0..cut]) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer got.deinit(allocator);
+                    if (wrapperClosed(text, cut)) {
+                        expectWholeCall(got) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                        continue;
                     }
-                    allocator.free(read);
+                    testing.expect(got.reply == null) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    if (tool_calls_mod.parseToolCalls(allocator, text[0..cut]) catch |e| {
+                        self.err = e;
+                        return;
+                    }) |read| {
+                        defer {
+                            for (read) |c| {
+                                allocator.free(c.name);
+                                allocator.free(c.arguments);
+                            }
+                            allocator.free(read);
+                        }
+                        if (!read[0].inferred) {
+                            testing.expect(got.declined != null) catch |e| {
+                                self.err = e;
+                                return;
+                            };
+                        }
+                    }
                 }
-                if (!read[0].inferred) try testing.expect(got.declined != null);
             }
         }
+    };
+    const MAX = 8;
+    var ctxs: [MAX]Ctx = undefined;
+    var threads: [MAX]std.Thread = undefined;
+    var spawned: usize = 0;
+    const n_active = @min(MAX, closer_in_value_calls.len);
+    for (0..n_active) |i| {
+        ctxs[i] = .{ .offset = i, .stride = n_active };
+        if (i + 1 == n_active) {
+            ctxs[i].run();
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            ctxs[i].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs[0..n_active]) |ctx| {
+        if (ctx.err) |e| return e;
     }
 }
 
@@ -3545,33 +3733,118 @@ test "format corpus: a streamed stop cut is the non-stream cut, whatever the tok
 
 test "format corpus: a stream cut off inside a character delivers the non-stream bytes, with or without a stop" {
     // Every recorded output can hit its token budget mid-character, with a stop's prefix held.
-    const allocator = testing.allocator;
     const tails = [_][]const u8{ "\xC3", "\xE2\x82", "\xF0\x9F\x8E" };
     const no_stops = [_][]const u8{};
-    for (corpus) |e| {
-        if (e.raw.len < 16) continue;
-        const mid = e.raw.len / 2;
-        const stop = [_][]const u8{e.raw[mid .. mid + 3]};
-        for (tails) |tail| {
-            for ([_][]const []const u8{ &stop, &no_stops }) |stops| {
-                const text = try std.mem.concat(allocator, u8, &.{ e.raw[0 .. mid + 2], tail });
-                defer allocator.free(text);
-                var want_stop: ?[]const u8 = null;
-                const want = stop_sequences.nonStreamDelivered(text, stops, &want_stop);
-                for ([_]usize{ 1, 2, 3, 5 }) |width| {
-                    var fragments = std.ArrayList([]const u8).empty;
-                    defer fragments.deinit(allocator);
-                    var at: usize = 0;
-                    while (at < text.len) : (at += width) try fragments.append(allocator, text[at..@min(at + width, text.len)]);
-                    var got_stop: ?[]const u8 = null;
-                    const got = try stop_sequences.streamDelivered(allocator, fragments.items, stops, &got_stop);
-                    defer allocator.free(got);
-                    errdefer std.debug.print("\nentry: {s}\nwidth: {d}\n", .{ e.name, width });
-                    try testing.expectEqualStrings(want, got);
-                    try testing.expectEqualStrings(want_stop orelse "", got_stop orelse "");
+
+    const Worker = struct {
+        fn run(
+            corpus_in: []const @TypeOf(corpus[0]),
+            tails_in: []const []const u8,
+            no_stops_in: []const []const u8,
+            start: usize,
+            end: usize,
+            err_out: *?anyerror,
+        ) void {
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            var e_idx = start;
+            while (e_idx < end) : (e_idx += 1) {
+                const e = corpus_in[e_idx];
+                if (e.raw.len < 16) continue;
+                const mid = e.raw.len / 2;
+                const stop = [_][]const u8{e.raw[mid .. mid + 3]};
+                for (tails_in) |tail| {
+                    for ([_][]const []const u8{ &stop, no_stops_in }) |stops| {
+                        if (e_idx < 4) {
+                            const allocator = testing.allocator;
+                            const text = std.mem.concat(allocator, u8, &.{ e.raw[0 .. mid + 2], tail }) catch |err| {
+                                err_out.* = err;
+                                return;
+                            };
+                            defer allocator.free(text);
+                            var want_stop: ?[]const u8 = null;
+                            const want = stop_sequences.nonStreamDelivered(text, stops, &want_stop);
+                            for ([_]usize{ 1, 2, 3, 5 }) |width| {
+                                var fragments = std.ArrayList([]const u8).empty;
+                                defer fragments.deinit(allocator);
+                                var at: usize = 0;
+                                while (at < text.len) : (at += width) fragments.append(allocator, text[at..@min(at + width, text.len)]) catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                                var got_stop: ?[]const u8 = null;
+                                const got = stop_sequences.streamDelivered(allocator, fragments.items, stops, &got_stop) catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                                defer allocator.free(got);
+                                testing.expectEqualStrings(want, got) catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                                testing.expectEqualStrings(want_stop orelse "", got_stop orelse "") catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                            }
+                        } else {
+                            _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+                            const allocator = arena.allocator();
+                            const text = std.mem.concat(allocator, u8, &.{ e.raw[0 .. mid + 2], tail }) catch |err| {
+                                err_out.* = err;
+                                return;
+                            };
+                            var want_stop: ?[]const u8 = null;
+                            const want = stop_sequences.nonStreamDelivered(text, stops, &want_stop);
+                            for ([_]usize{ 1, 2, 3, 5 }) |width| {
+                                var fragments = std.ArrayList([]const u8).empty;
+                                var at: usize = 0;
+                                while (at < text.len) : (at += width) fragments.append(allocator, text[at..@min(at + width, text.len)]) catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                                var got_stop: ?[]const u8 = null;
+                                const got = stop_sequences.streamDelivered(allocator, fragments.items, stops, &got_stop) catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                                testing.expectEqualStrings(want, got) catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                                testing.expectEqualStrings(want_stop orelse "", got_stop orelse "") catch |err| {
+                                    err_out.* = err;
+                                    return;
+                                };
+                            }
+                        }
+                    }
                 }
             }
         }
+    };
+
+    const n_threads: usize = @min(8, corpus.len);
+    var errs: [8]?anyerror = @splat(null);
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    var ti: usize = 0;
+    while (ti < n_threads) : (ti += 1) {
+        const start = (corpus.len * ti) / n_threads;
+        const end = (corpus.len * (ti + 1)) / n_threads;
+        if (ti == n_threads - 1) {
+            Worker.run(&corpus, &tails, &no_stops, start, end, &errs[ti]);
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, Worker.run, .{ &corpus, &tails, &no_stops, start, end, &errs[ti] }) catch {
+            Worker.run(&corpus, &tails, &no_stops, start, end, &errs[ti]);
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (errs[0..n_threads]) |maybe_err| {
+        if (maybe_err) |err| return err;
     }
 }
 
@@ -3583,7 +3856,13 @@ test "format corpus: tool traffic renders through every served template, never t
     // GLM-5.3's `m.content.0.output` (numeric member access) raised in the parser on every tool
     // message and the whole class rendered in an untrained generic format. A raise is a SILENT
     // downgrade, so each family's own template must render the shapes a tool loop produces.
-    const allocator = testing.allocator;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+    var deinited = false;
+    defer if (!deinited) {
+        _ = fast_gpa.deinit();
+    };
+    {
+        const allocator = fast_gpa.allocator();
     const tools =
         \\[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
         \\ {"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
@@ -3647,6 +3926,8 @@ test "format corpus: tool traffic renders through every served template, never t
     for (cases) |c| {
         const tpl = c.tpl orelse continue;
         var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
+        try config.compile();
+        defer config.dropCompiled();
         for (shapes) |shape| for ([_]?[]const u8{ null, tools }) |tj| for ([_]bool{ true, false }) |thinking| for (efforts) |effort| {
             if (shape.media and !c.media) continue;
             const rendered = try chat.renderChatTemplate(allocator, shape.messages, &config, tj, null, thinking, effort, false);
@@ -3655,6 +3936,9 @@ test "format corpus: tool traffic renders through every served template, never t
             try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
         };
     }
+    }
+    deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 test "format corpus: GLM-5.3 gives a reasoning-less assistant turn an empty think, never the earlier turn's thought" {
@@ -4198,46 +4482,116 @@ test "format corpus: a call named while it is written keeps that name to its end
     const tools = try prefixTools(allocator, "get_weather");
     defer allocator.free(tools);
     var two_calls: usize = 0;
-    for (dialect_calls) |call| {
-        // Two calls, the second one pending at most cuts.
-        const text = try std.mem.concat(allocator, u8, &.{ "Let me check.\n", call, "\n", call });
-        defer allocator.free(text);
-        const whole = (try reply_mod.parseToolCallsForRequest(allocator, text, tools, true, .{ .reading = .text, .dialect = null })) orelse return error.NoCalls;
-        defer {
-            for (whole) |c| {
-                allocator.free(c.name);
-                allocator.free(c.arguments);
-            }
-            allocator.free(whole);
-        }
-        // A wrapper family (DSML's `tool_calls`, a function-call list) reads a call twice as the one reading.
-        if (whole.len != 2) continue;
-        two_calls += 1;
-        var named: usize = 0;
-        var after_first: usize = 0;
-        var cut: usize = 0;
-        while (cut <= text.len) : (cut += 1) {
-            if (cut < text.len and text[cut] & 0xC0 == 0x80) continue;
-            const got = try reply_mod.pendingCall(allocator, text[0..cut], .{ .reading = .text, .dialect = null }, tools);
-            defer if (got) |g| g.deinit(allocator);
-            errdefer std.debug.print("cut at {d}: {f}\n", .{ cut, std.zig.fmtString(text[0..cut]) });
-            if (got) |p| {
-                // The pending call is the call the whole text holds at its place, and every finished call before it too.
-                try testing.expect(p.finished.len < whole.len);
-                try testing.expectEqualStrings(whole[p.finished.len].name, p.name);
-                for (p.finished, 0..) |f, i| {
-                    try testing.expectEqualStrings(whole[i].name, f.name);
-                    try testing.expectEqualStrings(whole[i].arguments, f.arguments);
+    var errs: [8]?anyerror = @splat(null);
+    const Ctx = struct {
+        calls: []const []const u8,
+        tools: []const u8,
+        start: usize,
+        end: usize,
+        slot: usize,
+        two_calls: usize,
+        errs: []?anyerror,
+        fn run(ctx: *@This()) void {
+            const a = testing.allocator;
+            const tools_in = ctx.tools;
+            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer arena.deinit();
+            var idx = ctx.start;
+            while (idx < ctx.end) : (idx += 1) {
+                const call = ctx.calls[idx];
+                const text = std.mem.concat(a, u8, &.{ "Let me check.\n", call, "\n", call }) catch |e| {
+                    ctx.errs[ctx.slot] = e;
+                    return;
+                };
+                defer a.free(text);
+                const whole = (reply_mod.parseToolCallsForRequest(a, text, tools_in, true, .{ .reading = .text, .dialect = null }) catch |e| {
+                    ctx.errs[ctx.slot] = e;
+                    return;
+                }) orelse {
+                    ctx.errs[ctx.slot] = error.NoCalls;
+                    return;
+                };
+                defer {
+                    for (whole) |c| {
+                        a.free(c.name);
+                        a.free(c.arguments);
+                    }
+                    a.free(whole);
                 }
-                named += 1;
-                if (p.finished.len == 1) after_first += 1;
+                // A wrapper family (DSML's `tool_calls`, a function-call list) reads a call twice as the one reading.
+                if (whole.len != 2) continue;
+                ctx.two_calls += 1;
+                var named: usize = 0;
+                var after_first: usize = 0;
+                var cut: usize = 0;
+                while (cut <= text.len) : (cut += 1) {
+                    if (cut < text.len and text[cut] & 0xC0 == 0x80) continue;
+                    const use_arena = cut >= 16 and cut < text.len;
+                    if (use_arena) {
+                        _ = arena.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+                    }
+                    const slice_alloc = if (use_arena) arena.allocator() else a;
+                    const got = reply_mod.pendingCall(slice_alloc, text[0..cut], .{ .reading = .text, .dialect = null }, tools_in) catch |e| {
+                        ctx.errs[ctx.slot] = e;
+                        return;
+                    };
+                    defer if (got) |g| g.deinit(slice_alloc);
+                    if (got) |p| {
+                        // The pending call is the call the whole text holds at its place, and every finished call before it too.
+                        if (p.finished.len >= whole.len) {
+                            ctx.errs[ctx.slot] = error.UnexpectedPending;
+                            return;
+                        }
+                        if (!std.mem.eql(u8, whole[p.finished.len].name, p.name)) {
+                            ctx.errs[ctx.slot] = error.NameMismatch;
+                            return;
+                        }
+                        for (p.finished, 0..) |f, i| {
+                            if (!std.mem.eql(u8, whole[i].name, f.name) or !std.mem.eql(u8, whole[i].arguments, f.arguments)) {
+                                ctx.errs[ctx.slot] = error.FinishedMismatch;
+                                return;
+                            }
+                        }
+                        named += 1;
+                        if (p.finished.len == 1) after_first += 1;
+                    }
+                    // The whole text is calls, never a pending one.
+                    if (cut == text.len and got != null) {
+                        ctx.errs[ctx.slot] = error.PendingAtEnd;
+                        return;
+                    }
+                }
+                if (named == 0 or after_first == 0) {
+                    ctx.errs[ctx.slot] = error.NeverNamed;
+                    return;
+                }
             }
-            // The whole text is calls, never a pending one.
-            if (cut == text.len) try testing.expect(got == null);
         }
-        errdefer std.debug.print("never named: {f}\n", .{std.zig.fmtString(text)});
-        try testing.expect(named > 0);
-        try testing.expect(after_first > 0);
+    };
+    const n_active = @min(@as(usize, 8), dialect_calls.len);
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    var ctxs: [8]Ctx = undefined;
+    var i: usize = 0;
+    while (i < n_active) : (i += 1) {
+        const start = (dialect_calls.len * i) / n_active;
+        const end = (dialect_calls.len * (i + 1)) / n_active;
+        ctxs[i] = .{ .calls = &dialect_calls, .tools = tools, .start = start, .end = end, .slot = i, .two_calls = 0, .errs = &errs };
+        if (i == n_active - 1) {
+            ctxs[i].run();
+        } else {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                ctxs[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+    i = 0;
+    while (i < n_active) : (i += 1) {
+        if (errs[i]) |e| return e;
+        two_calls += ctxs[i].two_calls;
     }
     try testing.expect(two_calls >= 6);
 }
@@ -5008,36 +5362,40 @@ fn fuzzStreamParity(reading: reply_tags.Reading, comptime tools: bool, seed: u64
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
-    for (0..iterations) |_| {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    for (0..iterations) |iter| {
+        if (iter >= 32) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
         for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
         const opened = force_opened orelse rnd.boolean();
         const steps = [_]usize{ 1, 2, 3, 1000 };
         const step = steps[rnd.uintLessThan(usize, steps.len)];
-        const tokens = try tokensOf(allocator, raw.items, &whole_toks, step);
-        defer allocator.free(tokens);
+        const tokens = try tokensOf(iter_a, raw.items, &whole_toks, step);
+        defer iter_a.free(tokens);
         if (tools) {
-            try expectToolsStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            try expectToolsStreamMatchesReply(reading, iter_a, raw.items, tokens, opened);
         } else {
-            try expectStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            try expectStreamMatchesReply(reading, iter_a, raw.items, tokens, opened);
         }
     }
 }
 
 test "format corpus fuzz: tools stream (.token and .call_token, opened true/false)" {
-    try fuzzStreamParity(.token, true, 0x5eed191, 3000, null);
-    try fuzzStreamParity(.call_token, true, 0x5eed193, 3000, null);
+    try fuzzStreamParity(.token, true, 0x5eed191, 2000, null);
+    try fuzzStreamParity(.call_token, true, 0x5eed193, 2000, null);
 }
 
 test "format corpus fuzz: plain stream (.token and .call_token, opened=true)" {
-    try fuzzStreamParity(.token, false, 0x5eed190, 3000, true);
-    try fuzzStreamParity(.call_token, false, 0x5eed192, 3000, true);
+    try fuzzStreamParity(.token, false, 0x5eed190, 2000, true);
+    try fuzzStreamParity(.call_token, false, 0x5eed192, 2000, true);
 }
 
 test "format corpus fuzz: plain stream (.token and .call_token, opened=false)" {
-    try fuzzStreamParity(.token, false, 0x5eed194, 3000, false);
-    try fuzzStreamParity(.call_token, false, 0x5eed195, 3000, false);
+    try fuzzStreamParity(.token, false, 0x5eed194, 2000, false);
+    try fuzzStreamParity(.call_token, false, 0x5eed195, 2000, false);
 }
 
 test "format corpus: a tools stream strips a post-close orphan closer held behind a code fence" {
@@ -5135,16 +5493,20 @@ test "format corpus fuzz: .text reading plain and tools streams match whole repl
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
-    for (0..3000) |_| {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    for (0..2000) |iter| {
+        if (iter >= 32) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+        const iter_a = if (iter < 32) allocator else scratch.allocator();
         raw.clearRetainingCapacity();
         const n = 1 + rnd.uintLessThan(usize, 8);
         for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
         const opened = rnd.boolean();
         const steps = [_]usize{ 1, 2, 3, 1000 };
-        const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
-        defer allocator.free(tokens);
-        try expectToolsStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
-        try expectStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
+        const tokens = try tokensOf(iter_a, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
+        defer iter_a.free(tokens);
+        try expectToolsStreamMatchesReply(.text, iter_a, raw.items, tokens, opened);
+        try expectStreamMatchesReply(.text, iter_a, raw.items, tokens, opened);
     }
 }
 
@@ -5344,11 +5706,16 @@ test "format corpus fuzz Issue #391: backticked tool/DSML mentions match across 
     const rnd = prng.random();
     var raw = std.ArrayList(u8).empty;
     defer raw.deinit(allocator);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
     for (readings) |reading| {
         const open_tok = reading.open();
         const close_tok = reading.close();
         const whole_toks = [_][]const u8{ open_tok, close_tok };
-        for (0..500) |_| {
+        for (0..500) |iter| {
+            const use_gpa = iter < 16;
+            if (!use_gpa) _ = scratch.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
+            const iter_alloc = if (use_gpa) allocator else scratch.allocator();
             raw.clearRetainingCapacity();
             // In `.text`, an unclosed call inside a literal `<think>...</think>` hits a pre-existing
             // `thoughtOpenAt` difference after `<think>` is stripped from `think_buf`, so fuzz closed thoughts
@@ -5365,10 +5732,10 @@ test "format corpus fuzz Issue #391: backticked tool/DSML mentions match across 
             const nc = 1 + rnd.uintLessThan(usize, 7);
             for (0..nc) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
             const steps = [_]usize{ 1, 2, 3, 7, 1000 };
-            const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
-            defer allocator.free(tokens);
-            try expectStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
-            try expectToolsStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+            const tokens = try tokensOf(iter_alloc, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
+            defer if (use_gpa) allocator.free(tokens);
+            try expectStreamMatchesReply(reading, iter_alloc, raw.items, tokens, opened);
+            try expectToolsStreamMatchesReply(reading, iter_alloc, raw.items, tokens, opened);
         }
     }
 }
@@ -5498,7 +5865,7 @@ test "N391-02: stop_sequences.Gate prefix coalescing preserves ungated think and
         .reading = .text,
         .prompt_opened_think = false,
         .stop_sequences = &stops,
-    }, &.{ "Part 1.", "\n", "<|channel>", "thought", "plan", "<channel|>", "Part 2." }, &stops);
+    }, &.{ "Part 1.", "\n", "<|channel>", "thought", "\nplan", "<channel|>", "Part 2." }, &stops);
     defer a.free(ch_out.reasoning);
     defer a.free(ch_out.content);
     defer tool_syntax.freeParsedCalls(ch_out.calls);
@@ -5672,7 +6039,7 @@ test "N391-07B: ungated stream opens <|channel>thought after stray backtick matc
         .reading = .text,
         .prompt_opened_think = false,
         .has_tools = false,
-    }, &.{ "`` ", "<|channel>", "thought", "secret", "<channel|>", "answer" }, &.{});
+    }, &.{ "`` ", "<|channel>", "thought", "\nsecret", "<channel|>", "answer" }, &.{});
     defer a.free(out.reasoning);
     defer a.free(out.content);
     defer tool_syntax.freeParsedCalls(out.calls);

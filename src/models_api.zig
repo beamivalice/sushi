@@ -749,7 +749,7 @@ fn renderModelSnapshot(
                     .quant_bits = sm.quant_bits,
                     .expert_layout = if (sm.expert_quant_rate != null) .exl3_k4 else .bf16_fused,
                     .expert_quant_rate = sm.expert_quant_rate orelse .{ .n = 64 },
-                    .expert_quant_codebook = sm.expert_quant_codebook,
+                    .expert_quant_codebook = sm.expert_quant_codebook orelse .mul1,
                     .trunk_quant_rate = sm.trunk_quant_rate,
                 });
                 defer allocator.free(quantization);
@@ -936,20 +936,13 @@ fn estimateForPreview(
         .model_type = effective_arch,
         .quant_bits = sm.quant_bits,
     };
-    if (sm.quantized_experts) {
-        probe_cfg.expert_layout = .exl3_k4;
-        probe_cfg.expert_quant_codebook = sm.expert_quant_codebook;
-    }
-    if (sm.trunk_quant_codebook) |cb| {
-        probe_cfg.trunk_quant = .{ .codebook = cb };
-        probe_cfg.trunk_quant_rate = sm.trunk_quant_rate;
-    }
+    applyStubQuantFields(&probe_cfg, &sm);
     const arch_tag = arch_config.tagOf(&probe_cfg);
     probe_cfg.cooler.flag = if (arch_tag) |t| (if (model_mod.cooler_off.contains(t)) false else null) else null;
     const has_cooler_opt_out = if (arch_tag) |tag| switch (tag) {
         inline else => |t| arch_config.coolerOptOut(t) != null,
     } else false;
-    if (has_cooler_opt_out and !sm.quantized_experts and sm.quant_bits == 0 and sm.trunk_quant_rate == null) {
+    if (has_cooler_opt_out and !sm.expert_quant_present and sm.quant_bits == 0 and !sm.trunk_quant_present and !sm.mtp_quant_present) {
         // `ModelConfig.expert_layout` defaults to `.bf16_fused`; probe `model.safetensors.index.json`
         // so non-BF16/missing-index opt-out packs do not inherit `.bf16_fused` by default.
         const probed: ?expert_quant.Layout = if (std.math.cast(u16, sm.num_hidden_layers)) |layers| blk: {
@@ -1395,6 +1388,37 @@ pub const LoopProps = struct {
     update_available: bool = false,
 };
 
+/// Copies parsed `expert_quant`, `trunk_quant`, and `mtp_quant` facts from `StubMeta` onto a probe `ModelConfig`,
+/// failing closed whenever any of those blocks was present in `config.json` but invalid/legacy so format-gated
+/// Cooler probes (`estimateForPreview`, `stubProbeConfig`) match `qwen4_cooler.formatOf`.
+fn applyStubQuantFields(cfg: *model_mod.ModelConfig, sm: *const model_discovery.StubMeta) void {
+    if (sm.expert_quant_present) {
+        if (sm.expert_quant_codebook) |cb| {
+            cfg.expert_layout = .exl3_k4;
+            cfg.expert_quant_codebook = cb;
+        } else {
+            cfg.expert_layout = .quantized_split;
+        }
+    }
+    if (sm.trunk_quant_present) {
+        if (sm.trunk_quant_codebook) |cb| {
+            cfg.trunk_quant = .{ .codebook = cb };
+            cfg.trunk_quant_rate = sm.trunk_quant_rate;
+        } else {
+            cfg.trunk_quant = .{ .codebook = .alpha };
+            cfg.expert_layout = .quantized_split;
+        }
+    }
+    if (sm.mtp_quant_present) {
+        if (sm.mtp_quant_codebook) |cb| {
+            cfg.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = cb };
+        } else {
+            cfg.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .alpha };
+            cfg.expert_layout = .quantized_split;
+        }
+    }
+}
+
 /// Builds a lightweight `ModelConfig` probe from `StubMeta` and per-model settings for unloaded-stub
 /// capability checks (`/v1/models` `meta.loop` and `/v1/settings` `stubFitFrom`) so Cooler format gaps,
 /// launch opt-outs, and saved `*_cooler: false` settings gate features identically before and after load.
@@ -1403,23 +1427,19 @@ pub fn stubProbeConfig(arch: []const u8, sm: *const model_discovery.StubMeta, ov
         .model_type = arch,
         .quant_bits = sm.quant_bits,
     };
-    if (sm.quantized_experts) {
-        cfg.expert_layout = .exl3_k4;
-        cfg.expert_quant_codebook = sm.expert_quant_codebook;
-    } else if (arch_config.factsOfType(arch)) |f| {
-        if (f.expert_source == .mxfp4_w123) {
-            cfg.expert_layout = .mxfp4_w123;
+    if (!sm.expert_quant_present) {
+        if (arch_config.factsOfType(arch)) |f| {
+            if (f.expert_source == .mxfp4_w123) {
+                cfg.expert_layout = .mxfp4_w123;
+            } else if (!sm.found) {
+                // Missing or unreadable config.json: fail closed for format-gated Cooler archs (e.g. qwen4_exp).
+                cfg.expert_layout = .quantized_split;
+            }
         } else if (!sm.found) {
-            // Missing or unreadable config.json: fail closed for format-gated Cooler archs (e.g. qwen4_exp).
             cfg.expert_layout = .quantized_split;
         }
-    } else if (!sm.found) {
-        cfg.expert_layout = .quantized_split;
     }
-    if (sm.trunk_quant_codebook) |cb| {
-        cfg.trunk_quant = .{ .codebook = cb };
-        cfg.trunk_quant_rate = sm.trunk_quant_rate;
-    }
+    applyStubQuantFields(&cfg, sm);
     if (arch_config.tagOf(&cfg)) |t| {
         if (model_mod.cooler_off.contains(t)) cfg.cooler.flag = false;
     }
@@ -2630,14 +2650,39 @@ test "models_api: estimateForPreview classifies ledger eligibility across quanti
         const stq_notq = try Helper.makePack("q-stq-notq", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":8,\"group_size\":64},\"expert_quant\":" ++ spec1_eq ++ "}", null, &pbuf);
         try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_notq, 1 << 30, "qwen4_exp", true).on_ledger);
 
-        // 2. qwen4_exp EXL3 mcg experts or mcg trunk -> on_ledger = false.
+        // 2. qwen4_exp EXL3 mcg/mul1 experts with affine trunk -> on_ledger = true; non-STQ mcg trunk -> on_ledger = false.
         case_name = "q-mcg-exp";
-        const mcg_exp = try Helper.makePack("q-mcg-exp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ mcg_eq ++ "}", null, &pbuf);
-        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_exp, 1 << 30, "qwen4_exp", true).on_ledger);
+        const mcg_exp = try Helper.makePack("q-mcg-exp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":8,\"group_size\":64},\"expert_quant\":" ++ mcg_eq ++ "}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, mcg_exp, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-mul1-exp";
+        const mul1_exp = try Helper.makePack("q-mul1-exp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":8,\"group_size\":64},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mul1\"}}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, mul1_exp, 1 << 30, "qwen4_exp", true).on_ledger);
 
         case_name = "q-mcg-trunk";
         const mcg_trunk = try Helper.makePack("q-mcg-trunk", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":" ++ mcg_tq ++ "}", null, &pbuf);
         try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_trunk, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        // 2b. Legacy/invalid expert_quant, invalid trunk_quant, and .alpha/invalid mtp_quant must fail closed (on_ledger = false).
+        case_name = "q-legacy-exs";
+        const exs_exp = try Helper.makePack("q-legacy-exs", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":{\"format\":\"exs\",\"k\":2.5,\"codebook\":\"spec1\"}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, exs_exp, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-alpha-exp";
+        const alpha_exp = try Helper.makePack("q-alpha-exp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"alpha\"}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, alpha_exp, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-bad-trunk";
+        const bad_trunk = try Helper.makePack("q-bad-trunk", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":{\"format\":\"stq\"}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, bad_trunk, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-alpha-mtp";
+        const alpha_mtp = try Helper.makePack("q-alpha-mtp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ mcg_eq ++ ",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, alpha_mtp, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-bad-mtp";
+        const bad_mtp = try Helper.makePack("q-bad-mtp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ mcg_eq ++ ",\"mtp_quant\":{\"format\":\"stq\"}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, bad_mtp, 1 << 30, "qwen4_exp", true).on_ledger);
 
         // 3. qwen4_exp affine 4-bit -> on_ledger = false.
         case_name = "q-aff4";
@@ -3009,14 +3054,14 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
     const unsup = stubLoopProps(io, "glm5_next", path);
     try testing.expect(!unsup.supported and !unsup.exit_supported and !unsup.baked_available and !unsup.active);
 
-    // 4. Qwen3.8 affine-EXL3 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,
-    //    whereas a Qwen3.8 STQ pack exposes `supported: true, baked_available: true` on both stub and ready rows.
+    // 4. Pure affine Qwen3.8 pack (legacy MLX) never claims `supported` or `baked_available` even when `loop/` is present,
+    //    whereas Qwen3.8 EXL3 (`.mcg`) and STQ (`.spec1`) packs expose `supported: true, baked_available: true` on both stub and ready rows.
     if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
         var q_aff = testing.tmpDir(.{});
         defer q_aff.cleanup();
         try q_aff.dir.writeFile(io, .{
             .sub_path = "config.json",
-            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":14}}",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"}}",
         });
         try q_aff.dir.createDirPath(io, "loop");
         try q_aff.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
@@ -3025,7 +3070,7 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
 
         var aff_entry = model_registry_mod.LoadedModel{
             .allocator = a,
-            .id = "qwen-affine-exl3",
+            .id = "qwen-affine",
             .path = aff_path,
             .bytes_on_disk = 0,
             .arch_hint = .static("qwen4_exp"),
@@ -3056,12 +3101,56 @@ test "models_api: /props settings.loop and /v1/models meta.loop expose loop stat
         var aff_cfg = model_mod.ModelConfig{
             .model_type = "qwen4_exp",
             .quant_bits = 8,
-            .expert_layout = .exl3_k4,
-            .expert_quant_codebook = .mcg,
+            .expert_layout = .quantized_split,
             .loop = .{ .baked_available = true },
         };
         const aff_lp = loopPropsFor(&aff_cfg);
         try testing.expect(!aff_lp.supported and !aff_lp.baked_available);
+
+        // EXL3 (.mcg) pack with affine trunk runs on Cooler and exposes supported=true, baked_available=true.
+        var q_exl3 = testing.tmpDir(.{});
+        defer q_exl3.cleanup();
+        try q_exl3.dir.writeFile(io, .{
+            .sub_path = "config.json",
+            .data = "{\"model_type\":\"qwen4_exp\",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15}}",
+        });
+        try q_exl3.dir.createDirPath(io, "loop");
+        try q_exl3.dir.writeFile(io, .{ .sub_path = "loop/loop_adapter_mlx.json", .data = "{}" });
+        var exl3_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const exl3_path = exl3_buf[0..try q_exl3.dir.realPath(io, &exl3_buf)];
+
+        aff_entry.id = "qwen-exl3";
+        aff_entry.path = exl3_path;
+        const exl3_stub = try renderModelEntry(a, io, &aff_entry);
+        defer a.free(exl3_stub);
+        var ep = try std.json.parseFromSlice(std.json.Value, a, exl3_stub, .{});
+        defer ep.deinit();
+        const el = ep.value.object.get("meta").?.object.get("loop").?.object;
+        try testing.expect(el.get("supported").?.bool);
+        try testing.expect(el.get("baked_available").?.bool);
+        try testing.expect(!el.get("active").?.bool);
+
+        var exl3_cfg = model_mod.ModelConfig{
+            .model_type = "qwen4_exp",
+            .quant_bits = 8,
+            .expert_layout = .exl3_k4,
+            .expert_quant_codebook = .mcg,
+            .loop = .{ .baked_available = true },
+        };
+        const exl3_lp = loopPropsFor(&exl3_cfg);
+        try testing.expect(exl3_lp.supported and exl3_lp.baked_available);
+
+        // Legacy/invalid `expert_quant`, invalid `trunk_quant`, and `.alpha` `mtp_quant` fail closed on stubs (`supported=false`, `baked_available=false`).
+        for ([_][]const u8{
+            "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exs\",\"k\":2.5,\"codebook\":\"spec1\"}}",
+            "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"alpha\"}}",
+            "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15},\"trunk_quant\":{\"format\":\"stq\"}}",
+            "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15},\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}}",
+        }) |bad_cfg| {
+            const sm_bad = model_discovery.parseStubMeta(a, bad_cfg, true);
+            const bad_lp = stubLoopPropsFor(io, "qwen4_exp", &sm_bad, .{}, exl3_path);
+            try testing.expect(!bad_lp.supported and !bad_lp.baked_available);
+        }
 
         var q_stq = testing.tmpDir(.{});
         defer q_stq.cleanup();

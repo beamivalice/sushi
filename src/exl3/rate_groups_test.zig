@@ -3840,7 +3840,7 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora matches unfu
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    const device = @import("device.zig");
+    const device = @import("sushi_device");
     const hidden: usize = 512;
     const inter: usize = 512;
     const topk: usize = 6;
@@ -4205,7 +4205,7 @@ test "exl3 rate groups: moeDecodeClampedSharedFusedWith shared_lora covers R > 1
     defer rg.prepared_force = prev_prep;
     rg.prepared_force = true;
 
-    const device = @import("device.zig");
+    const device = @import("sushi_device");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();

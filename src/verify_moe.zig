@@ -21,7 +21,7 @@ const QsaCfgCache = attn_kernels.QsaCfgCache;
 const sliceAttentionSeq = attn_kernels.sliceAttentionSeq;
 const nax_gate = @import("nax_gate.zig");
 const affine_int8_nax = @import("affine_int8_nax.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 const naxMinMForBits = nax_gate.naxMinMForBits;
 const verifyQmmNaxAvailable = nax_gate.verifyQmmNaxAvailable;
 const verify_qmm = @import("verify_qmm.zig");
@@ -1261,26 +1261,27 @@ test "verify expert reuse preserves stock gather reductions" {
         try mlx.check(mlx.mlx_vector_array_get(&w, triple, 0));
         try mlx.check(mlx.mlx_vector_array_get(&sc, triple, 1));
         try mlx.check(mlx.mlx_vector_array_get(&bi, triple, 2));
-        for ([_]c_int{ 20, 30, 40, 50, 60, 80, 200 }) |count| for (0..3) |pattern| {
-            var host_ids: [200]u32 = undefined;
-            var expert: u32 = 0;
-            var remain: usize = 0;
-            for (host_ids[0..@intCast(count)], 0..) |*id, i| {
-                if (remain == 0) {
-                    if (i != 0) expert += 1;
-                    remain = switch (pattern) {
-                        0 => @intCast(@divTrunc(count + 63, 64)),
-                        1 => 4,
-                        else => ([_]usize{ 1, 3, 6 })[expert % 3],
-                    };
-                }
-                id.* = expert;
-                remain -= 1;
-            }
-            const ids = mlx.mlx_array_new_data(&host_ids, &.{count}, 1, .uint32);
-            defer _ = mlx.mlx_array_free(ids);
+        for ([_]c_int{ 20, 30, 40, 50, 60, 80, 200 }) |count| {
             const x = try attn256RandBf16(prng.random(), &.{ count, 1, k }, s);
             defer _ = mlx.mlx_array_free(x);
+            for (0..3) |pattern| {
+                var host_ids: [200]u32 = undefined;
+                var expert: u32 = 0;
+                var remain: usize = 0;
+                for (host_ids[0..@intCast(count)], 0..) |*id, i| {
+                    if (remain == 0) {
+                        if (i != 0) expert += 1;
+                        remain = switch (pattern) {
+                            0 => @intCast(@divTrunc(count + 63, 64)),
+                            1 => 4,
+                            else => ([_]usize{ 1, 3, 6 })[expert % 3],
+                        };
+                    }
+                    id.* = expert;
+                    remain -= 1;
+                }
+                const ids = mlx.mlx_array_new_data(&host_ids, &.{count}, 1, .uint32);
+                defer _ = mlx.mlx_array_free(ids);
             if (count == 20 and pattern == 0) {
                 try testing.expect((try verifyExpertReuse(s, x, w, sc, .{}, ids)) == null);
                 const cpu = mlx.mlx_default_cpu_stream_new();
@@ -1307,10 +1308,16 @@ test "verify expert reuse preserves stock gather reductions" {
             try gatherExpertMm(&expected, x, w, sc, bi, .{}, ids, 4, 64, .affine, true, s);
             const actual = (try verifyExpertReuse(s, x, w, sc, bi, ids)) orelse return error.ExpertReuseDeclined;
             defer _ = mlx.mlx_array_free(actual);
+            const eval_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+            try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, expected));
+            try mlx.check(mlx.mlx_vector_array_append_value(eval_vec, actual));
+            try mlx.check(mlx.mlx_eval(eval_vec));
             const same = try qsaArraysAllEqual(expected, actual, s);
             if (!same) std.debug.print("[expert-reuse-mismatch] K={d} N={d} count={d} pattern={d}\n", .{ k, n, count, pattern });
-            try testing.expect(same);
-        };
+                try testing.expect(same);
+            }
+        }
     }
 }
 

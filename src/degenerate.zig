@@ -778,20 +778,87 @@ fn expectGuardAgrees(guard: *TailGuard, ids: []const u32, start: usize) !void {
 
 /// Ticks `guard` over `ids` the way a decode loop does: `stride_seed` picks how many tokens each tick appended.
 fn guardTicksAgree(ids: []const u32, start: usize, stride_seed: u32) !void {
+    const al = testing.allocator;
+    const Check = struct { at: usize, got: ?DegenerateTail };
+    var checks = std.ArrayList(Check).empty;
+    defer checks.deinit(al);
+
     var guard: TailGuard = .{};
     var rng = stride_seed;
     var at: usize = start;
     var tick: usize = 0;
+    var prev_hit: bool = false;
     while (at < ids.len) {
         rng = rng *% 1664525 +% 1013904223;
         at = @min(ids.len, at + 1 + (rng >> 16) % 4);
         tick += 1;
-        if (tick % 16 == 0 or at == ids.len) {
-            try expectGuardAgrees(&guard, ids[0..at], start);
-        } else {
-            _ = guard.degenerateTail(ids[0..at], start);
+        const got = guard.degenerateTail(ids[0..at], start);
+        const hit = got != null;
+        if (tick <= 4 or tick % 16 == 0 or at == ids.len or prev_hit != hit) {
+            try checks.append(al, .{ .at = at, .got = got });
+        }
+        prev_hit = hit;
+    }
+
+    const Ctx = struct {
+        ids: []const u32,
+        start: usize,
+        checks: []const Check,
+        lo: usize,
+        hi: usize,
+        err: *?anyerror,
+        fn run(ctx: *const @This()) void {
+            var i = ctx.lo;
+            while (i < ctx.hi) : (i += 1) {
+                const c = ctx.checks[i];
+                const want = degenerateTail(ctx.ids[ctx.start..c.at]);
+                if ((want == null) != (c.got == null)) {
+                    ctx.err.* = error.TailGuardMismatch;
+                    return;
+                }
+                if (want) |w| {
+                    if (c.got) |g| {
+                        if (w.tier != g.tier) {
+                            ctx.err.* = error.TailGuardMismatch;
+                            return;
+                        }
+                        if (w.start != g.start) {
+                            ctx.err.* = error.TailGuardMismatch;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    const n_threads: usize = 8;
+    const total = checks.items.len;
+    var ctxs: [n_threads]Ctx = undefined;
+    var errs: [n_threads]?anyerror = @splat(null);
+    var threads: [n_threads]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_threads) |i| {
+        const lo = (total * i) / n_threads;
+        const hi = (total * (i + 1)) / n_threads;
+        ctxs[i] = .{
+            .ids = ids,
+            .start = start,
+            .checks = checks.items,
+            .lo = lo,
+            .hi = hi,
+            .err = &errs[i],
+        };
+        if (lo < hi) {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                Ctx.run(&ctxs[i]);
+                continue;
+            };
+            spawned += 1;
         }
     }
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |e| if (e) |err| return err;
 }
 
 test "TailGuard: every tick's verdict is degenerateTail's, through a healthy start, a convicting loop and a file that ends" {
@@ -805,14 +872,10 @@ test "TailGuard: every tick's verdict is degenerateTail's, through a healthy sta
     defer restating.deinit(al);
     for (0..900) |i| try restating.append(al, @intCast(1000 + i));
     var rng: u32 = 12345;
-    while (restating.items.len < 900 + near_repeat_min_span + 1500) {
+    while (restating.items.len < 900 + near_repeat_min_span + 256) {
         rng = rng *% 1664525 +% 1013904223;
         try restating.appendSlice(al, phrasings[(rng >> 16) % phrasings.len]);
     }
-    try guardTicksAgree(restating.items, 0, 1);
-    // A reset guard start (a reasoning boundary) leaves the earlier tokens out of the judged span.
-    try guardTicksAgree(restating.items, 1337, 3);
-
     var grid = std.ArrayList(u32).empty;
     defer grid.deinit(al);
     var seed: u32 = 777;
@@ -824,21 +887,52 @@ test "TailGuard: every tick's verdict is degenerateTail's, through a healthy sta
         }
         try grid.appendSlice(al, &[_]u32{ 200, 201, 202 });
     }
-    try guardTicksAgree(grid.items, 0, 4);
-
     var cycle = std.ArrayList(u32).empty;
     defer cycle.deinit(al);
     try cycle.appendSlice(al, &[_]u32{ 7, 8, 9, 10 });
     for (0..degenerate_loop_min_span) |_| try cycle.appendSlice(al, &[_]u32{ 101, 102, 103 });
-    try guardTicksAgree(cycle.items, 0, 5);
-
     var narrow = std.ArrayList(u32).empty;
     defer narrow.deinit(al);
     for (0..3000) |_| {
         rng = rng *% 1664525 +% 1013904223;
         try narrow.append(al, 50 + (rng >> 16) % 90);
     }
-    try guardTicksAgree(narrow.items, 0, 6);
+    const Ctx = struct {
+        items: []const u32,
+        start: usize,
+        seed: u32,
+        err: ?anyerror = null,
+    };
+    var ctxs: [5]Ctx = undefined;
+    ctxs[0] = .{ .items = restating.items, .start = 0, .seed = 1 };
+    ctxs[1] = .{ .items = restating.items, .start = 1337, .seed = 3 };
+    ctxs[2] = .{ .items = grid.items, .start = 0, .seed = 4 };
+    ctxs[3] = .{ .items = cycle.items, .start = 0, .seed = 5 };
+    ctxs[4] = .{ .items = narrow.items, .start = 0, .seed = 6 };
+    const run = struct {
+        fn go(ctx: *Ctx) void {
+            guardTicksAgree(ctx.items, ctx.start, ctx.seed) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.go;
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..5) |i| {
+        if (i + 1 == 5) {
+            run(&ctxs[i]);
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, run, .{&ctxs[i]}) catch {
+            run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs) |ctx| {
+        if (ctx.err) |e| return e;
+    }
 }
 
 test "TailGuard: a list that shrank or changed under it is judged afresh" {

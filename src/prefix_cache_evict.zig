@@ -434,6 +434,16 @@ pub fn persistEntryToDisk(
     };
 }
 
+fn entryNeedsLazySpill(lazy_active: bool, e: *const Entry) bool {
+    return prefix_policy.shouldSpillDirtyOnEvict(
+        lazy_active,
+        e.disk_dirty,
+        e.checkout != null,
+        types.diskTextLen(e.tokens.len, e.vision_key, e.media_start),
+        kv_disk_cache.MIN_PERSIST_TOKENS,
+    );
+}
+
 pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () bool) type {
     return struct {
         /// Issue #330: the longest retainable prefix length under `budget`, or
@@ -646,16 +656,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         }
 
         pub fn declineIncoming(self: *HotPrefixCache, incoming: *Entry, cap: []const u8) bool {
-            if (prefix_policy.shouldSpillDirtyOnEvict(
-                self.lazyDiskPersist(),
-                incoming.disk_dirty,
-                incoming.checkout != null,
-                incoming.tokens.len,
-                kv_disk_cache.MIN_PERSIST_TOKENS,
-            )) {
+            if (entryNeedsLazySpill(self.lazyDiskPersist(), incoming)) {
                 if (self.disk) |*d| {
+                    d.last_store_id = null;
                     if (persistEntryToDisk(d, incoming, types.arraysStream(self.arrays_on), true) == .persisted) {
                         self.lazy_eviction_spills += 1;
+                        if (d.last_store_id) |sid| {
+                            self.disk_only_written_id = sid;
+                            self.disk_only_written_seq = types.bumpCounter(&self.counter);
+                        }
                     }
                 }
             }
@@ -822,21 +831,15 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const stream = types.arraysStream(self.arrays_on);
             // Under lazy SSD persistence, spill the full untrimmed entry BEFORE `trimmedCopy` and
             // `truncateCheckpointsCap` mutate/free `e.ssm_checkpoints` (preventing UAF & checkpoint loss).
-            if (prefix_policy.shouldSpillDirtyOnEvict(
-                self.lazyDiskPersist(),
-                e.disk_dirty,
-                e.checkout != null,
-                e.tokens.len,
-                kv_disk_cache.MIN_PERSIST_TOKENS,
-            )) {
+            if (entryNeedsLazySpill(self.lazyDiskPersist(), e)) {
                 if (self.disk) |*d| {
                     switch (persistEntryToDisk(d, e, stream, true)) {
                         .persisted => {
                             e.disk_dirty = false;
+                            if (d.last_store_id) |sid| e.disk_written_id = sid;
                             self.lazy_eviction_spills += 1;
                         },
-                        .skipped => e.disk_dirty = false,
-                        .failed => {},
+                        .skipped, .failed => {},
                     }
                 }
             }
@@ -1004,13 +1007,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             const ssm_mb = @as(f64, @floatFromInt(evicted.ssm_bytes)) / (1024.0 * 1024.0);
             const key = evicted.cache_key;
             self.current_kv_bytes -|= evicted.kv_bytes;
-            if (spill and prefix_policy.shouldSpillDirtyOnEvict(
-                self.lazyDiskPersist(),
-                evicted.disk_dirty,
-                evicted.checkout != null,
-                evicted.tokens.len,
-                kv_disk_cache.MIN_PERSIST_TOKENS,
-            )) {
+            if (spill and entryNeedsLazySpill(self.lazyDiskPersist(), &evicted)) {
                 if (self.disk) |*d| {
                     if (persistEntryToDisk(d, &evicted, types.arraysStream(self.arrays_on), true) == .persisted) {
                         self.lazy_eviction_spills += 1;
@@ -1067,13 +1064,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     const ssm_mb = @as(f64, @floatFromInt(evicted.ssm_bytes)) / (1024.0 * 1024.0);
                     const key = evicted.cache_key;
                     self.current_kv_bytes -|= evicted.kv_bytes;
-                    if (prefix_policy.shouldSpillDirtyOnEvict(
-                        self.lazyDiskPersist(),
-                        evicted.disk_dirty,
-                        evicted.checkout != null,
-                        evicted.tokens.len,
-                        kv_disk_cache.MIN_PERSIST_TOKENS,
-                    )) {
+                    if (entryNeedsLazySpill(self.lazyDiskPersist(), &evicted)) {
                         self.deferred_evicts.append(self.allocator, evicted) catch {
                             freeEntryOwnedState(self.allocator, &evicted);
                         };
@@ -1102,15 +1093,13 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn flushDeferredEvicts(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
             if (self.deferred_evicts.items.len == 0) return;
             const s = self.arrays_on orelse caller_stream;
+            const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+            defer if (owned_wide) |w| w.end();
+            // LIFO: free all evicted entry handles before trimming buffers back to Metal.
+            defer if (mlx.engine.isStream(s)) mlx.engine.trim();
             while (self.deferred_evicts.items.len > 0) {
                 var evicted = self.deferred_evicts.orderedRemove(0);
-                if (prefix_policy.shouldSpillDirtyOnEvict(
-                    self.lazyDiskPersist(),
-                    evicted.disk_dirty,
-                    evicted.checkout != null,
-                    evicted.tokens.len,
-                    kv_disk_cache.MIN_PERSIST_TOKENS,
-                )) {
+                if (entryNeedsLazySpill(self.lazyDiskPersist(), &evicted)) {
                     if (self.disk) |*d| {
                         if (persistEntryToDisk(d, &evicted, s, true) == .persisted) {
                             self.lazy_eviction_spills += 1;

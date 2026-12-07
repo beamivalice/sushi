@@ -172,11 +172,26 @@ pub fn splitCausalSdpa(
 
 var sdpa_mask_split_logged = false;
 
+/// Returns the vector-kernel row group size `min(8, floor(32 / gqa))` when an hd-256
+/// array-masked verify block (`2 <= q_len < FUSED256_MIN_Q_LEN`) exceeds `sdpa_vector`'s
+/// `(q_len <= 8, q_len * gqa <= 32)` envelope, or `null` when a single vector dispatch
+/// already serves (`q_len <= group`), when `gqa > 32`, or outside the split envelope.
+pub fn maskedSplitGroup(batch: c_int, hq: c_int, hkv: c_int, q_len: c_int, head_dim: c_int) ?c_int {
+    if (batch != 1 or head_dim != 256) return null;
+    if (hq <= 0 or hkv <= 0 or @rem(hq, hkv) != 0) return null;
+    if (q_len < 2 or q_len >= FUSED256_MIN_Q_LEN) return null;
+    const gqa: c_int = @divExact(hq, hkv);
+    if (gqa > sdpa_split.VECTOR_MAX_Q_GQA) return null;
+    const group: c_int = @min(sdpa_split.VECTOR_MAX_ROWS, @divTrunc(sdpa_split.VECTOR_MAX_Q_GQA, gqa));
+    if (q_len <= group) return null;
+    return group;
+}
+
 /// Array-mask verify widths on hd 256 (qwen4_exp QSA past the budget): MLX's
-/// vector kernel serves `qL * gqa <= 32` rows, anything wider (S >= 3 at
-/// gqa 12) and every array-masked qL 9..15 is the unfused fallback. Rows are
-/// independent under a per-row mask, so slice the block into vector-sized row
-/// groups.
+/// vector kernel serves `qL <= 8` and `qL * gqa <= 32` rows, anything wider
+/// (`S >= 3` at `gqa = 12` and every array-masked `qL` 9..15) is the unfused
+/// fallback. Rows are independent under a per-row mask, so slice the block into
+/// vector-sized row groups.
 pub fn splitMaskedSdpa256(
     s: mlx.mlx_stream,
     q: mlx.mlx_array,
@@ -185,17 +200,17 @@ pub fn splitMaskedSdpa256(
     scale: f32,
     mask: mlx.mlx_array,
 ) !?mlx.mlx_array {
-    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(mask) != 4) return null;
+    if (mlx.mlx_array_ndim(q) != 4 or mlx.mlx_array_ndim(k) != 4 or mlx.mlx_array_ndim(v) != 4 or mlx.mlx_array_ndim(mask) != 4) return null;
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(k);
+    const vs = mlx.getShape(v);
     const ms = mlx.getShape(mask);
-    if (qs[3] != 256 or ks[3] != 256) return null;
-    if (qs[0] != 1 or ks[0] != 1 or ms[0] != 1 or ms[1] != 1 or ms[2] != qs[2] or ms[3] != ks[2]) return null;
+    if (ks[0] != 1 or vs[0] != 1 or ks[3] != 256 or vs[3] != 256) return null;
+    if (vs[1] != ks[1] or vs[2] != ks[2] or ks[2] <= 0) return null;
+    if (ms[0] != 1 or ms[1] != 1 or ms[2] != qs[2] or ms[3] != ks[2]) return null;
+    const group = maskedSplitGroup(qs[0], qs[1], ks[1], qs[2], qs[3]) orelse return null;
     const qL = qs[2];
-    if (qL < 2 or qL >= FUSED256_MIN_Q_LEN) return null;
-    const gqa: c_int = @divTrunc(qs[1], ks[1]);
-    if (qL * gqa <= 32) return null;
-    const group: c_int = @max(1, @divTrunc(32, gqa));
+    const gqa: c_int = @divExact(qs[1], ks[1]);
 
     var parts = std.ArrayList(mlx.mlx_array).empty;
     defer {

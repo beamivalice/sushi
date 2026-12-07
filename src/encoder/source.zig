@@ -483,6 +483,7 @@ pub const SafetensorsSource = struct {
                 if (lo != .integer or hi != .integer) return error.BadSafetensorsHeader;
                 const start = std.math.cast(u64, lo.integer) orelse return error.BadSafetensorsHeader;
                 const end = std.math.cast(u64, hi.integer) orelse return error.BadSafetensorsHeader;
+                if (end < start) return error.BadSafetensorsHeader;
                 try tensors.ensureUnusedCapacity(1);
                 const key = try allocator.dupe(u8, entry.key_ptr.*);
                 errdefer allocator.free(key);
@@ -705,6 +706,19 @@ fn preadAllChunked(fd: std.c.fd_t, dst: []u8, offset: u64, max_chunk: usize) !vo
         if (got == 0) return error.TruncatedSafetensors;
         done += @intCast(got);
     }
+}
+
+test "source: a safetensors header whose data_offsets run backwards is refused" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const header = "{\"model.language_model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[1,1],\"data_offsets\":[8,0]}}";
+    var bytes: [8 + header.len]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+    @memcpy(bytes[8..], header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &bytes });
+    try t.expectError(error.BadSafetensorsHeader, SafetensorsSource.open(t.allocator, io, tmp.dir));
 }
 
 test "source: BF16, FP8-block and MXFP4 readers match the reference dequant fixtures" {

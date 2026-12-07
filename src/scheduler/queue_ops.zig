@@ -527,44 +527,108 @@ pub fn QueueOpsFor(comptime Deps: type) type {
             return n_prefill;
         }
 
-        /// The loop's admission step: how many requests left `pending` for `prefilling`.
-        /// Any lazy-dirty prefix entries evicted under `queue_mu` (`evictOldestForTokensDeferringSpill`)
-        /// are spilled to SSD AFTER `queue_mu` is released and inside each model's `arch_handle.turnFor`.
-        pub fn admitPending(sch: *Scheduler) usize {
-            var cand_models: [64]*LoadedModel = undefined;
-            var n_cand_models: usize = 0;
-            const n_prefill = blk: {
-                sch.queue_mu.lockUncancelable(sch.io);
-                defer sch.queue_mu.unlock(sch.io);
-                // Snapshot candidate models BEFORE `admitPendingLocked` removes admitted/refused slots
-                // so even a refused candidate's model still drains any deferred eviction spills.
-                for (sch.pending.items[0..@min(sch.pending.items.len, Deps.cand_max)]) |s| {
-                    if (std.mem.indexOfScalar(*LoadedModel, cand_models[0..n_cand_models], s.model) != null) continue;
-                    if (n_cand_models < cand_models.len) {
-                        cand_models[n_cand_models] = s.model;
-                        n_cand_models += 1;
-                    }
+        fn syncParked(m: *LoadedModel) void {
+            if (@hasDecl(Deps, "syncParked")) {
+                Deps.syncParked(m);
+                return;
+            }
+            const config = m.config orelse return;
+            const l = config.static_ledger orelse return;
+            const live = l.of(.state) > 0;
+            const arch_parked = if (live) Deps.parkedBesideLive(m) else Deps.parkedStateBytes(m);
+            var hot_parked: u64 = 0;
+            if (m.prefix_cache) |*hc| {
+                for (hc.entries.items) |e| {
+                    if (e.checkout == null) hot_parked +|= e.kv_bytes;
                 }
-                const admitted = admitPendingLocked(sch);
-                // Filter down to only models that actually parked deferred evictions while `queue_mu` was held.
-                var kept: usize = 0;
-                for (cand_models[0..n_cand_models]) |m| {
-                    const hc = if (m.prefix_cache) |*h| h else continue;
-                    if (hc.deferred_evicts.items.len == 0) continue;
-                    cand_models[kept] = m;
-                    kept += 1;
-                }
-                n_cand_models = kept;
-                break :blk admitted;
-            };
-            for (cand_models[0..n_cand_models]) |m| {
+            }
+            if (!l.setLine(.parked, arch_parked +| hot_parked)) return;
+            l.publish();
+        }
+
+        const CandSnap = struct {
+            models: [64]*LoadedModel = undefined,
+            bytes: [64]u64 = undefined,
+            len: usize = 0,
+        };
+
+        fn snapshotCandModelsLocked(sch: *const Scheduler) CandSnap {
+            var snap: CandSnap = .{};
+            for (sch.pending.items[0..@min(sch.pending.items.len, Deps.cand_max)]) |s| {
+                if (std.mem.indexOfScalar(*LoadedModel, snap.models[0..snap.len], s.model) != null) continue;
+                if (snap.len >= snap.models.len) break;
+                snap.models[snap.len] = s.model;
+                snap.bytes[snap.len] = if (s.model.prefix_cache) |*h| h.current_kv_bytes else 0;
+                snap.len += 1;
+            }
+            return snap;
+        }
+
+        fn filterChangedModelsLocked(snap: *CandSnap) bool {
+            var kept: usize = 0;
+            var has_deferred = false;
+            for (snap.models[0..snap.len], snap.bytes[0..snap.len]) |m, before_bytes| {
+                const hc = if (m.prefix_cache) |*h| h else continue;
+                const deferred = hc.deferred_evicts.items.len > 0;
+                if (!deferred and hc.current_kv_bytes == before_bytes) continue;
+                if (deferred) has_deferred = true;
+                snap.models[kept] = m;
+                kept += 1;
+            }
+            snap.len = kept;
+            return has_deferred;
+        }
+
+        fn flushDeferredAndSync(models: []*LoadedModel) void {
+            for (models) |m| {
                 const hc = if (m.prefix_cache) |*h| h else continue;
                 const turn = arch_handle.turnFor(m.handle, m.config);
                 defer turn.end();
                 const s = if (m.handle) |h| arch_handle.stream(h) else mlx.gpuStream();
                 hc.flushDeferredEvicts(s);
+                syncParked(m);
             }
-            return n_prefill;
+        }
+
+        /// The loop's admission step: how many requests left `pending` for `prefilling`.
+        /// Any lazy-dirty prefix entries evicted under `queue_mu` (`evictOldestForTokensDeferringSpill`)
+        /// are spilled/freed and synced to the `.parked` ledger outside `queue_mu` inside each model's
+        /// `arch_handle.turnFor` BEFORE `memoryAdmitFilter` checks live GPU or `.parked` memory.
+        pub fn admitPending(sch: *Scheduler) usize {
+            var pass: usize = 0;
+            while (pass < 4) : (pass += 1) {
+                var snap: CandSnap = undefined;
+                {
+                    sch.queue_mu.lockUncancelable(sch.io);
+                    defer sch.queue_mu.unlock(sch.io);
+                    if (sch.pending.items.len == 0 or Deps.refusingLocked(sch)) return 0;
+                    for (sch.prefilling.items) |s| if (s.prefillDriver() == null) return 0;
+                    respellPending(sch);
+                    snap = snapshotCandModelsLocked(sch);
+                    _ = Deps.admitWithinCaps(sch, &.{}, &.{});
+                    _ = filterChangedModelsLocked(&snap);
+                }
+                if (snap.len == 0) break;
+                flushDeferredAndSync(snap.models[0..snap.len]);
+            }
+            var retry: usize = 0;
+            while (true) : (retry += 1) {
+                var snap: CandSnap = undefined;
+                var has_deferred = false;
+                const n_prefill = blk: {
+                    sch.queue_mu.lockUncancelable(sch.io);
+                    defer sch.queue_mu.unlock(sch.io);
+                    // Snapshot candidate models BEFORE `admitPendingLocked` removes admitted/refused slots
+                    // so even a refused candidate's model still drains any deferred eviction spills.
+                    snap = snapshotCandModelsLocked(sch);
+                    const admitted = admitPendingLocked(sch);
+                    has_deferred = filterChangedModelsLocked(&snap);
+                    break :blk admitted;
+                };
+                if (snap.len > 0) flushDeferredAndSync(snap.models[0..snap.len]);
+                if (n_prefill == 0 and has_deferred and retry < 2) continue;
+                return n_prefill;
+            }
         }
 
         /// Removes `slot` from `pending` if it is there (queue_mu held).

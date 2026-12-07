@@ -3211,12 +3211,70 @@ fn differential(seed: u64, steps: usize, opts: Options) !void {
     if (io_util.diagEnvOn("SUSHI_VFS_TRACE")) std.debug.print("seed {d}: successful ops by kind {any}\n", .{ seed, ok_by_kind });
 }
 
+fn runDifferentialParallel(seed_lo: u64, seed_hi: u64, steps: usize, opts: Options) !void {
+    const total = seed_hi - seed_lo;
+    const max_threads: usize = 8;
+    const nthreads = @min(total, max_threads);
+
+    var threads: [max_threads]std.Thread = undefined;
+    var spawned: usize = 0;
+    var errs: [max_threads]?anyerror = @splat(null);
+
+    // Spawn workers for chunks 0 .. nthreads - 1; the final chunk runs inline.
+    var i: usize = 0;
+    while (i + 1 < nthreads) : (i += 1) {
+        const lo = seed_lo + (total * i) / nthreads;
+        const hi = seed_lo + (total * (i + 1)) / nthreads;
+        if (lo >= hi) continue;
+        threads[spawned] = std.Thread.spawn(.{}, struct {
+            fn run(lo_: u64, hi_: u64, steps_: usize, opts_: Options, err_out: *?anyerror) void {
+                var s = lo_;
+                while (s < hi_) : (s += 1) {
+                    differential(s, steps_, opts_) catch |e| {
+                        err_out.* = e;
+                        return;
+                    };
+                }
+            }
+        }.run, .{ lo, hi, steps, opts, &errs[i] }) catch {
+            // Spawn failed: run this worker's range inline without poisoning errs.
+            var s = lo;
+            while (s < hi) : (s += 1) {
+                differential(s, steps, opts) catch |e| {
+                    errs[i] = e;
+                    break;
+                };
+            }
+            continue;
+        };
+        spawned += 1;
+    }
+
+    // Main thread runs the final range before joining.
+    if (nthreads > 0) {
+        const last = nthreads - 1;
+        const lo = seed_lo + (total * last) / nthreads;
+        const hi = seed_hi;
+        var s = lo;
+        while (s < hi) : (s += 1) {
+            differential(s, steps, opts) catch |e| {
+                errs[last] = e;
+                break;
+            };
+        }
+    }
+
+    for (threads[0..spawned]) |th| th.join();
+
+    for (errs[0..nthreads]) |maybe_err| if (maybe_err) |e| return e;
+}
+
 test "prefix_vfs: every operation the tier performs answers as a real directory does" {
-    for (1..13) |seed| try differential(seed, 300, .{ .compact_min_bytes = 1 << 30 });
+    try runDifferentialParallel(1, 13, 300, .{ .compact_min_bytes = 1 << 30 });
 }
 
 test "prefix_vfs: the same sequences with compaction and tiny packs" {
-    for (20..26) |seed| try differential(seed, 250, .{ .compact_min_bytes = 3000, .pack_limit = 40000 });
+    try runDifferentialParallel(20, 26, 250, .{ .compact_min_bytes = 3000, .pack_limit = 40000 });
 }
 
 // ---------------------------------------------------------------- dedup

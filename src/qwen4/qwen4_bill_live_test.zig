@@ -726,24 +726,71 @@ test "Flash-Next: the context the auto search names at a budget is admitted at e
     if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
     const no_tier = fixtures.TierGuard.pin(true, 0);
     defer no_tier.restore();
-    var cfgs = [_]model_mod.ModelConfig{ coolerFlashNext(), fixtures.qwen4MeasuredTestConfig() };
+    const cfgs = [_]model_mod.ModelConfig{ coolerFlashNext(), fixtures.qwen4MeasuredTestConfig() };
     const targets = [_]u64{ 1_000, 4_000, 16_000, 32_768, 65_536, 131_072, 262_144, 400_000, 550_000 };
-    var refused: u32 = 0;
-    for (&cfgs, 0..) |*cfg, ci| for ([_]u32{ 0, 512 }) |pin| {
-        for (targets) |target| for ([_]i64{ -3, 0 }) |nudge| {
-            cfg.pinned_context = 0;
-            cfg.pinned_prefill_chunk = pin;
-            const w: bills_policy.WarmPrefix = .{ .mtp_on = bills_policy.mtpHeadDefaultOn(cfg) };
-            // A budget about a prompt of `target` tokens alone, at the width a request of it runs.
-            const base = bills_mlx.prefillNeededAtChunk(cfg, target, 0, 8, bills_mlx.chooseRequestPrefillChunk(cfg, target, 0, 8, std.math.maxInt(u64) / 4, pin, w), w);
-            const budget: u64 = @intCast(@as(i64, @intCast(base)) + nudge * (1 << 20));
-            const named = bills_mlx.maxSushiContextForBudget(cfg, 8, budget);
-            if (named < 2) continue;
-            const r = refusedSplits(cfg, named, budget, w);
-            refused += r.refused;
-            if (r.refused > 0) std.debug.print("cfg {d} pin {d} target {d}{d:>3} MiB: named {d}; {d} of {d} splits refused, worst prompt {d} + reply {d} {d} B over\n", .{ ci, pin, target, nudge, named, r.refused, r.tried, r.worst_prompt, named - r.worst_prompt, r.worst });
+    const pins = [_]u32{ 0, 512 };
+    const nudges = [_]i64{ -3, 0 };
+
+    const Case = struct { ci: usize, pin: u32, target: u64, nudge: i64 };
+    const n_cases = cfgs.len * pins.len * targets.len * nudges.len;
+    var cases: [72]Case = undefined;
+    var n_flattened: usize = 0;
+    for (0..cfgs.len) |ci| for (pins) |pin| {
+        for (targets) |target| for (nudges) |nudge| {
+            cases[n_flattened] = .{ .ci = ci, .pin = pin, .target = target, .nudge = nudge };
+            n_flattened += 1;
         };
     };
+    std.debug.assert(n_flattened == n_cases);
+
+    const n_active: usize = @min(8, n_cases);
+    const Ctx = struct {
+        cases: []const Case,
+        cfgs: *const [2]model_mod.ModelConfig,
+        start: usize,
+        end: usize,
+        refused: u32 = 0,
+
+        fn run(ctx: *@This()) void {
+            var local: u32 = 0;
+            for (ctx.cases[ctx.start..ctx.end]) |case| {
+                var cfg = ctx.cfgs[case.ci];
+                cfg.pinned_context = 0;
+                cfg.pinned_prefill_chunk = case.pin;
+                const w: bills_policy.WarmPrefix = .{ .mtp_on = bills_policy.mtpHeadDefaultOn(&cfg) };
+                // A budget about a prompt of `case.target` tokens alone, at the width a request of it runs.
+                const base = bills_mlx.prefillNeededAtChunk(&cfg, case.target, 0, 8, bills_mlx.chooseRequestPrefillChunk(&cfg, case.target, 0, 8, std.math.maxInt(u64) / 4, case.pin, w), w);
+                const budget: u64 = @intCast(@as(i64, @intCast(base)) + case.nudge * (1 << 20));
+                const named = bills_mlx.maxSushiContextForBudget(&cfg, 8, budget);
+                if (named < 2) continue;
+                const r = refusedSplits(&cfg, named, budget, w);
+                local += r.refused;
+                if (r.refused > 0) std.debug.print("cfg {d} pin {d} target {d}{d:>3} MiB: named {d}; {d} of {d} splits refused, worst prompt {d} + reply {d} {d} B over\n", .{ case.ci, case.pin, case.target, case.nudge, named, r.refused, r.tried, r.worst_prompt, named - r.worst_prompt, r.worst });
+            }
+            ctx.refused = local;
+        }
+    };
+
+    var ctxs: [8]Ctx = undefined;
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    var refused: u32 = 0;
+    for (0..n_active) |i| {
+        const start = (n_cases * i) / n_active;
+        const end = (n_cases * (i + 1)) / n_active;
+        ctxs[i] = .{ .cases = &cases, .cfgs = &cfgs, .start = start, .end = end };
+        if (i + 1 == n_active) {
+            ctxs[i].run();
+        } else {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                ctxs[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (ctxs[0..n_active]) |c| refused += c.refused;
     try std.testing.expectEqual(@as(u32, 0), refused);
 }
 

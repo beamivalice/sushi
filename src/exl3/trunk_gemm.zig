@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("mlx_host").mlx;
 const kernels = @import("expert_exl3_kernels.zig");
+const fmt = @import("expert_exl3.zig");
 const src_f16 = @import("kernels_source_f16.zig");
 const kernel_src = @import("kernel_source.zig");
 
@@ -185,12 +186,171 @@ pub fn innerDenseGrouped(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_a
     return out;
 }
 
+const FILL_THREADS = 8;
+const FILL_MIN = 65536;
+
+/// Fills `words` with the PRNG stream, parallel over 8 threads with jump-ahead SplitMix64 when large.
+fn fillBytes(words: []u16, rnd: std.Random) void {
+    if (words.len < FILL_MIN) {
+        rnd.bytes(std.mem.sliceAsBytes(words));
+        return;
+    }
+    const base_seed = rnd.int(u64);
+    const Ctx = struct {
+        words: []u16,
+        base: u64,
+        start_byte: usize,
+        fn run(ctx: *@This()) void {
+            var s = ctx.base +% ((@as(u64, ctx.start_byte) / 8) *% 0x9e3779b97f4a7c15);
+            const bytes = std.mem.sliceAsBytes(ctx.words);
+            var i: usize = 0;
+            while (i + 8 <= bytes.len) : (i += 8) {
+                std.mem.writeInt(u64, bytes[i..][0..8], splitMix64(&s), .little);
+            }
+            if (i < bytes.len) {
+                var tail: [8]u8 = undefined;
+                std.mem.writeInt(u64, &tail, splitMix64(&s), .little);
+                @memcpy(bytes[i..], tail[0 .. bytes.len - i]);
+            }
+        }
+    };
+    var ctxs: [FILL_THREADS]Ctx = undefined;
+    var threads: [FILL_THREADS]std.Thread = undefined;
+    var spawned: usize = 0;
+    const total = words.len;
+    const n_active = FILL_THREADS;
+    var i: usize = 0;
+    while (i < n_active) : (i += 1) {
+        const start = ((total * i) / n_active) & ~@as(usize, 3);
+        const end = if (i + 1 == n_active) total else ((total * (i + 1)) / n_active) & ~@as(usize, 3);
+        ctxs[i] = .{ .words = words[start..end], .base = base_seed, .start_byte = start * 2 };
+        if (start >= end) continue;
+        if (i + 1 == n_active) {
+            ctxs[i].run();
+        } else {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                ctxs[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+}
+
+fn splitMix64(s: *u64) u64 {
+    s.* +%= 0x9e3779b97f4a7c15;
+    var z = s.*;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
+
+fn fillXs(xs: []u16, rnd: std.Random) void {
+    if (xs.len < FILL_MIN) {
+        for (xs) |*v| v.* = fmt.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+        return;
+    }
+    var seeds: [FILL_THREADS]u64 = @splat(0);
+    for (&seeds) |*sd| sd.* = rnd.int(u64);
+    const Ctx = struct {
+        xs: []u16,
+        seed: u64,
+        fn run(ctx: *@This()) void {
+            const exl3_fmt = @import("expert_exl3.zig");
+            var s = ctx.seed;
+            for (ctx.xs) |*v| {
+                const r = splitMix64(&s);
+                const f = @as(f32, @floatFromInt(r >> 40)) / @as(f32, 1 << 24);
+                v.* = exl3_fmt.f32ToF16Bits((f * 2 - 1) * 0.5);
+            }
+        }
+    };
+    var ctxs: [FILL_THREADS]Ctx = undefined;
+    var threads: [FILL_THREADS]std.Thread = undefined;
+    var spawned: usize = 0;
+    const total = xs.len;
+    const n_active = FILL_THREADS;
+    var i: usize = 0;
+    while (i < n_active) : (i += 1) {
+        const start = (total * i) / n_active;
+        const end = (total * (i + 1)) / n_active;
+        ctxs[i] = .{ .xs = xs[start..end], .seed = seeds[i] };
+        if (start >= end) continue;
+        if (i + 1 == n_active) {
+            ctxs[i].run();
+        } else {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                ctxs[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+}
+
+fn checkTiles(words: []const u16, dp: [*]const u16, in: usize, out: usize, n: u32, dec: fmt.Decode) !void {
+    const tk_n = in / 16;
+    const tn_n = out / 16;
+    var errs: [FILL_THREADS]?anyerror = @splat(null);
+    const Ctx = struct {
+        words: []const u16,
+        dp: [*]const u16,
+        in: usize,
+        tn_n: usize,
+        n: u32,
+        dec: fmt.Decode,
+        tk_start: usize,
+        tk_end: usize,
+        err: *?anyerror,
+        fn run(ctx: *@This()) void {
+            var tile: [fmt.TILE_VALUES]u16 = undefined;
+            var tk = ctx.tk_start;
+            while (tk < ctx.tk_end) : (tk += 1) {
+                var tn: usize = 0;
+                while (tn < ctx.tn_n) : (tn += 1) {
+                    fmt.decodeTile(ctx.words[(tk * ctx.tn_n + tn) * ctx.n ..][0..ctx.n], .{ .n = ctx.n }, ctx.dec, &tile);
+                    for (0..16) |r| for (0..16) |col| {
+                        const want = tile[r * 16 + col];
+                        const got = ctx.dp[(tn * 16 + col) * ctx.in + tk * 16 + r];
+                        if (want != got) {
+                            ctx.err.* = error.TileMismatch;
+                            return;
+                        }
+                    };
+                }
+            }
+        }
+    };
+    var ctxs: [FILL_THREADS]Ctx = undefined;
+    var threads: [FILL_THREADS]std.Thread = undefined;
+    var spawned: usize = 0;
+    var i: usize = 0;
+    while (i < FILL_THREADS) : (i += 1) {
+        const start = (tk_n * i) / FILL_THREADS;
+        const end = (tk_n * (i + 1)) / FILL_THREADS;
+        ctxs[i] = .{ .words = words, .dp = dp, .in = in, .tn_n = tn_n, .n = n, .dec = dec, .tk_start = start, .tk_end = end, .err = &errs[i] };
+        if (start >= end) continue;
+        if (i + 1 == FILL_THREADS) {
+            ctxs[i].run();
+        } else {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                ctxs[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (errs) |e| if (e) |err| return err;
+}
+
 test "trunk gemm: the dense decode is the host tile decode, and MLX's GEMM over it writes the sorted GEMM's bytes where the order matches" {
     try mlx.requireGpu();
     const t = std.testing;
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const linear = @import("linear.zig");
-    const fmt = @import("expert_exl3.zig");
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
     var prng = std.Random.DefaultPrng.init(0x7e7);
@@ -205,7 +365,7 @@ test "trunk gemm: the dense decode is the host tile decode, and MLX's GEMM over 
         kernels.setDecodeParams(c.dec);
         const words = try t.allocator.alloc(u16, (c.in / 16) * (c.out / 16) * c.n);
         defer t.allocator.free(words);
-        rnd.bytes(std.mem.sliceAsBytes(words));
+        fillBytes(words, rnd);
         const tr = mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @intCast(c.in / 16), @intCast(c.out / 16), @intCast(c.n) }, 4, .uint16);
         defer _ = mlx.mlx_array_free(tr);
         const dense = try decodeDense(s, tr);
@@ -224,18 +384,12 @@ test "trunk gemm: the dense decode is the host tile decode, and MLX's GEMM over 
                 try t.expectEqualSlices(u16, dp[start..][0..len], sp[0..len]);
             }
         }
-        var tile: [fmt.TILE_VALUES]u16 = undefined;
-        for (0..c.in / 16) |tk| for (0..c.out / 16) |tn| {
-            fmt.decodeTile(words[(tk * (c.out / 16) + tn) * c.n ..][0..c.n], .{ .n = c.n }, c.dec, &tile);
-            for (0..16) |r| for (0..16) |col| {
-                try t.expectEqual(tile[r * 16 + col], dp[(tn * 16 + col) * c.in + tk * 16 + r]);
-            };
-        };
+        try checkTiles(words, dp, c.in, c.out, c.n, c.dec);
         for (c.rows) |rows| {
             try t.expect(denseOrderMatches(rows, @intCast(c.in), @intCast(c.out)));
             const xs = try t.allocator.alloc(u16, @as(usize, @intCast(rows)) * c.in);
             defer t.allocator.free(xs);
-            for (xs) |*v| v.* = fmt.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+            fillXs(xs, rnd);
             const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, @intCast(c.in) }, 2, .float16);
             defer _ = mlx.mlx_array_free(x);
             const ids = try t.allocator.alloc(u32, @intCast(rows));
@@ -265,7 +419,6 @@ test "trunk gemm: a billed one-bank linear past the decoded width takes the deco
     const t = std.testing;
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const linear = @import("linear.zig");
-    const fmt = @import("expert_exl3.zig");
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
     var prng = std.Random.DefaultPrng.init(0x7e8);
@@ -329,7 +482,6 @@ test "trunk gemm: real pack trunk banks, every shape the gate allows writes the 
     const dir = std.mem.span(std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest);
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const linear = @import("linear.zig");
-    const fmt = @import("expert_exl3.zig");
     const trace = std.c.getenv("SUSHI_EXL3_PARITY_TRACE") != null;
     const s = mlx.gpuStream();
     kernels.setDecodeParams(kernels.SPEC1_W15);
@@ -406,7 +558,7 @@ test "trunk gemm: real pack trunk banks, every shape the gate allows writes the 
         if (ok) allowed += 1 else refused += 1;
         const xs = try t.allocator.alloc(u16, @as(usize, @intCast(rows)) * @as(usize, @intCast(b.in)));
         defer t.allocator.free(xs);
-        for (xs) |*v| v.* = fmt.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+        fillXs(xs, rnd);
         const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ rows, b.in }, 2, .float16);
         defer _ = mlx.mlx_array_free(x);
         const ids = try t.allocator.alloc(u32, @intCast(rows));
@@ -455,7 +607,6 @@ test "trunk gemm: grouped dense decode and batched matmul write the sorted GEMM'
     const t = std.testing;
     if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const linear = @import("linear.zig");
-    const fmt = @import("expert_exl3.zig");
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
     kernels.setDecodeParams(kernels.SPEC1_W15);
@@ -473,7 +624,7 @@ test "trunk gemm: grouped dense decode and batched matmul write the sorted GEMM'
     defer _ = mlx.mlx_array_free(tr);
     const xs = try t.allocator.alloc(u16, groups * @as(usize, @intCast(rows)) * in);
     defer t.allocator.free(xs);
-    for (xs) |*v| v.* = fmt.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+    fillXs(xs, rnd);
     const x = mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ @intCast(groups * @as(usize, @intCast(rows))), @intCast(in) }, 2, .float16);
     defer _ = mlx.mlx_array_free(x);
     const inputs = try linear.gemmInputs(groups, @intCast(rows), kernels.gemmWindowRows());
@@ -498,7 +649,6 @@ test "trunk gemm: default int8 prefill bypasses decodeDense on linearWith at M >
     kernels.int8_prefill_force = true;
     if (!kernels.int8PrefillActive()) return error.SkipZigTest;
     const linear = @import("linear.zig");
-    const fmt = @import("expert_exl3.zig");
     const s = mlx.gpuStream();
     kernels.setDecodeParams(kernels.SPEC1_W15);
     defer kernels.setDecodeParams(.mul1);

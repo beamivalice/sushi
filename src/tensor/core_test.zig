@@ -1953,6 +1953,9 @@ test "submitForRdma protects D97 arena scratch reuse, hostRead, and host-ring wr
         }
     };
     var ctx: Ctx = .{ .gpu_ptr = gpu_ptr, .rdma_ptr = rdma_ptr };
+    const prev_coherent = core.use_input_coherent;
+    core.use_input_coherent = true;
+    defer core.use_input_coherent = prev_coherent;
     core.setRdmaSync(.{
         .gpu_done_buf = gbuf,
         .rdma_done_buf = rbuf,

@@ -5,7 +5,7 @@ const log = @import("log.zig");
 const metrics = @import("status.zig");
 const mlx = @import("mlx.zig");
 const bills_machine = @import("bills_machine.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 
 // The host test root links no MLX: a read of the live GPU there is a bug in the test, not a number.
 const host_tier = @import("build_options").host_tier;

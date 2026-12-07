@@ -49,11 +49,14 @@ fn UnionOf(comptime decl: []const u8) type {
 
 const HeadUnion = UnionOf("Head");
 const CacheUnion = UnionOf("Cache");
-/// With no built head cache the union is empty: no such value exists, so a dispatch over it is unreachable.
+/// With no built head / head cache the union is empty: no such value exists, so a dispatch over it is unreachable.
+/// Store `void` (zero-sized, inhabited) in the wrapper struct so `?Drafter` / `?DraftCache` never wraps an
+/// uninhabited `union(enum) {}` (which triggers a Zig 0.17.1 LLVM 22.1.8 bitcode writer `Invalid record` error).
+const no_heads = std.meta.fieldNames(HeadUnion).len == 0;
 const no_caches = std.meta.fieldNames(CacheUnion).len == 0;
 
 pub const Drafter = struct {
-    u: HeadUnion,
+    u: if (no_heads) void else HeadUnion,
 
     pub const Cache = DraftCache;
     pub const Tag = std.meta.Tag(HeadUnion);
@@ -86,7 +89,7 @@ pub const Drafter = struct {
 
     /// How this head drafts: shared code asks this and never the arch.
     pub fn kind(self: Drafter) spec_types.Kind {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |_, t| D(t).head_kind,
         };
     }
@@ -98,7 +101,7 @@ pub const Drafter = struct {
 
     /// True when this head runs through the shared `drafter_round.Rounds` loop (`spec_rounds`).
     pub fn usesDrafterRounds(self: Drafter) bool {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |_, t| comptime modUsesDrafterRounds(D(t)),
         };
     }
@@ -127,14 +130,14 @@ pub const Drafter = struct {
     /// Is this head's decode state module-owned (one per model) rather than per-request? Both the scheduler and the
     /// sticky-serial arm ask this.
     pub fn moduleOwned(self: Drafter) bool {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "moduleOwned")) D(t).moduleOwned(h) else false,
         };
     }
 
     /// Do several requests' chains build in one head forward?
     pub fn batchesHeadRows(self: Drafter) bool {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |_, t| @hasDecl(D(t), "batches_head_rows") and D(t).batches_head_rows,
         };
     }
@@ -150,7 +153,7 @@ pub const Drafter = struct {
         want: mtp_mod.StepWant,
         outs: []mtp_mod.StepOut,
     ) !void {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "forwardBatchedStep")) blk: {
                 var arch_caches: [32]*const D(t).Cache = undefined;
                 if (caches.len > arch_caches.len) return error.MtpBatchTooWide;
@@ -167,7 +170,7 @@ pub const Drafter = struct {
         stacked_x: mlx.mlx_array,
         suppress_mask: ?mlx.mlx_array,
     ) !mlx.mlx_array {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "draftSelectBatched"))
                 D(t).draftSelectBatched(h, target, stacked_x, suppress_mask)
             else
@@ -177,13 +180,13 @@ pub const Drafter = struct {
 
     /// Frees a head the engine allocated on its own (a head the trunk owns is freed with it).
     pub fn destroyHead(self: Drafter, allocator: std.mem.Allocator) void {
-        switch (self.u) {
+        if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "destroyHead")) D(t).destroyHead(h, allocator),
         }
     }
 
     pub fn makeCache(self: Drafter, allocator: std.mem.Allocator) !Cache {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "makeCache"))
                 Cache.of(@tagName(t), try D(t).makeCache(h, allocator))
             else
@@ -205,7 +208,7 @@ pub const Drafter = struct {
         mrope_ctx: ?mtp_mod.MropeContext,
         host_ids: ?[]const u32,
     ) !mtp_mod.StepOut {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "forward"))
                 D(t).forward(h, target, &@field(cache.u, @tagName(t)), id_arr, hidden, rope_offset, want, mrope_ctx, host_ids)
             else
@@ -224,7 +227,7 @@ pub const Drafter = struct {
         mrope_ctx: ?mtp_mod.MropeContext,
         allocator: std.mem.Allocator,
     ) !void {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "appendHistory"))
                 D(t).appendHistory(h, target, &@field(cache.u, @tagName(t)), token_ids, hidden, rope_offset, mrope_ctx, allocator)
             else
@@ -235,14 +238,14 @@ pub const Drafter = struct {
     /// Draft-rerank scheme (see mtp.zig): greedy drafts pick via a coarse 2-bit readout plus a trunk-head top-32
     /// re-score instead of a full draft-head projection and argmax.
     pub fn canRerankDrafts(self: Drafter) bool {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "canRerankDrafts")) D(t).canRerankDrafts(h) else false,
         };
     }
 
     /// `x` is whatever the TARGET's lm_head consumes for this arm.
     pub fn draftSelect(self: Drafter, target: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !mlx.mlx_array {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "draftSelect"))
                 D(t).draftSelect(h, target, x, suppress_mask)
             else
@@ -253,7 +256,7 @@ pub const Drafter = struct {
     /// The exact re-scored top-32 shortlist a SAMPLED draft proposes from, or null when the coarse rerank head is
     /// unavailable. `x` is the same vector `draftSelect` takes.
     pub fn draftShortlist(self: Drafter, target: *Trunk, x: mlx.mlx_array, suppress_mask: ?mlx.mlx_array) !?mtp_mod.Shortlist {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "draftShortlist")) D(t).draftShortlist(h, target, x, suppress_mask) else null,
         };
     }
@@ -262,7 +265,7 @@ pub const Drafter = struct {
     /// its own plans under `MtpCostSurface.generic`: an off-profile head served by a calibrated surface
     /// would plan depths the measurement never covered.
     pub fn costSurface(self: Drafter, target: *const Trunk, kv: trunk.KVQuantConfig) spec_kind.MtpCostSurface {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "costSurface")) D(t).costSurface(h, target, kv) else .generic,
         };
     }
@@ -270,13 +273,13 @@ pub const Drafter = struct {
     /// The head's last healthy acceptance surface, or null when it has never published one. The seed lives on the
     /// head object itself, so it dies with the head and can never cross models.
     pub fn evSeed(self: Drafter) ?spec_types.EvSeed {
-        return switch (self.u) {
+        return if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "evSeed")) D(t).evSeed(h) else null,
         };
     }
 
     pub fn setEvSeed(self: Drafter, accept: [mtp_mod.MAX_DEPTH]f32, m_lo: u32) void {
-        switch (self.u) {
+        if (no_heads) unreachable else switch (self.u) {
             inline else => |h, t| if (comptime @hasDecl(D(t), "setEvSeed")) D(t).setEvSeed(h, accept, m_lo),
         }
     }
@@ -284,7 +287,7 @@ pub const Drafter = struct {
 
 /// The head's committed-history cache.
 pub const DraftCache = struct {
-    u: CacheUnion,
+    u: if (no_caches) void else CacheUnion,
 
     pub fn of(comptime name: []const u8, payload: @FieldType(CacheUnion, name)) DraftCache {
         return .{ .u = @unionInit(CacheUnion, name, payload) };

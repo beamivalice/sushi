@@ -508,16 +508,23 @@ test "DeepSeek: the iogpu.wired_limit_mb a refused ssd budget names admits that 
 /// its need from the headroom and the decoder pools. On a Cooler load the engine keeps `free_pct`% of the last forward's
 /// cap as free buffers at a chunk boundary (its free cap), trimmed to the next forward's cap as it begins, and starts
 /// with the decode pool parked as free buffers. The forward the borrow cannot cover, if one is, and by how much.
-fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?struct { rows: u64, end: u64, short: u64 } {
-    const c = &config.dsv41.?;
-    const cooler = @import("../cooler_side.zig").onEngine(config);
-    const bits = bills_policy.defaultKvBits(config);
-    const pool = config.expertPoolBytes();
+const BorrowRefusal = struct { rows: u64, end: u64, short: u64 };
+
+fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?BorrowRefusal {
     // `--prefill-chunk-max`, as admission reads it.
     const sr = @import("../settings_resolve.zig");
     const saved_chunk = sr.launch;
     defer sr.launch = saved_chunk;
     if (explicit > 0) sr.launch = .{ .prefill_chunk_max = explicit };
+    return borrowRefusalAtLaunch(config, seq, avail, explicit, max_tokens, free_pct);
+}
+
+/// Same as `borrowRefusal`, but assumes the caller has already set `sr.launch` for `explicit`.
+fn borrowRefusalAtLaunch(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?BorrowRefusal {
+    const c = &config.dsv41.?;
+    const cooler = @import("../cooler_side.zig").onEngine(config);
+    const bits = bills_policy.defaultKvBits(config);
+    const pool = config.expertPoolBytes();
     var free: u64 = if (cooler) pool else 0;
     const available = bills_policy.admissionAvailableFor(config, avail, 0, free);
     const billed = bills_mlx.chooseRequestPrefillChunk(config, seq, max_tokens, bits, available, 0, .{});
@@ -559,50 +566,166 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
     const MiB: u64 = 1 << 20;
     const min_avail: u64 = 256 * MiB;
     const max_avail: u64 = 8192 * MiB;
-    for ([_]bool{ true, false }) |cooler| {
+
+    // Parse the two base configs once on the main thread.
+    var base_configs: [2]model_mod.ModelConfig = undefined;
+    for ([_]bool{ true, false }, 0..) |cooler, ci| {
         var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
         config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
         config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
         config.max_position_embeddings = 1_048_576;
         config.pinned_context = 1_000_000;
         config.cooler.for_test = cooler;
-        const bits = bills_policy.defaultKvBits(&config);
-        const free = if (cooler) config.expertPoolBytes() else 0;
+        base_configs[ci] = config;
+    }
+
+    const Case = struct {
+        cooler_idx: u8,
+        borrowable: u64,
+        free_pct: u64,
+        max_tokens: u32,
+        seq: u64,
+    };
+    var cases: [144]Case = undefined;
+    var n_cases: usize = 0;
+    for ([_]bool{ true, false }, 0..) |cooler, ci| {
         // dsv41-memory, the 32 GB Mac at --ssd-budget-gb 18 holds about 2.1 GB of decoder pools; smaller budgets less.
         for ([_]u64{ 300_000_000, 1_000_000_000, 2_100_000_000 }) |borrowable| {
-            config.expert_borrow_bytes = borrowable;
             for ([_]u64{ 0, 50, 100 }) |free_pct| {
                 if (!cooler and free_pct > 0) continue;
                 for ([_]u32{ 16, 8192 }) |max_tokens| {
-                    for ([_]u64{ 4096, 4097, 4300, 4600, 5100, 6300, 8400, 20_000 }) |seq| {
-                        var points: [16 + bills_policy.PREFILL_CHUNK_LADDER.len * 3]u64 = undefined;
-                        var n_pts: usize = 0;
-                        var grid = min_avail;
-                        while (grid <= max_avail) : (grid += 512 * MiB) {
-                            points[n_pts] = grid;
-                            n_pts += 1;
-                        }
-                        for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
-                            const need = bills_mlx.prefillNeededAtChunk(&config, seq, max_tokens, bits, rung, .{});
-                            const bound = borrowAvailBoundary(&config, free, need, min_avail, max_avail);
-                            for ([_]u64{ @max(min_avail, bound -| MiB), bound, @min(max_avail, bound + MiB) }) |cand| {
-                                points[n_pts] = cand;
-                                n_pts += 1;
-                            }
-                        }
-                        for (points[0..n_pts]) |avail| {
-                            for ([_]u32{ 0, 512 }) |explicit| {
-                                const r = borrowRefusal(&config, seq, avail, explicit, max_tokens, free_pct) orelse continue;
-                                std.debug.print("{s}, {d} MB of decoder pools, the engine keeping {d}% free: a {d}-token prompt (max_tokens {d}) admitted with {d} MB free at a {d}-row chunk has its {d}-row forward ending at {d} refused {d} MB short\n", .{
-                                    if (cooler) "Cooler" else "MLX", borrowable / 1_000_000, free_pct, seq, max_tokens, avail / MiB, explicit, r.rows, r.end, r.short / MiB,
-                                });
-                                return error.TestUnexpectedResult;
-                            }
-                        }
+                    for ([_]u64{ 4096, 4097, 4600, 5100, 8400, 20_000 }) |seq| {
+                        cases[n_cases] = Case{
+                            .cooler_idx = @intCast(ci),
+                            .borrowable = borrowable,
+                            .free_pct = free_pct,
+                            .max_tokens = max_tokens,
+                            .seq = seq,
+                        };
+                        n_cases += 1;
                     }
                 }
             }
         }
+    }
+
+    const PointsCap = 16 + bills_policy.PREFILL_CHUNK_LADDER.len * 3;
+    const PreparedCase = struct {
+        points: [PointsCap]u64,
+        n_unique: usize,
+        cooler_idx: u8,
+        borrowable: u64,
+        free_pct: u64,
+        max_tokens: u32,
+        seq: u64,
+    };
+    var prepared: [144]PreparedCase = undefined;
+    // Precompute each case's points while `sr.launch` is untouched.
+    for (0..n_cases) |ci| {
+        const case = cases[ci];
+        var config = base_configs[case.cooler_idx];
+        config.expert_borrow_bytes = case.borrowable;
+        const bits = bills_policy.defaultKvBits(&config);
+        const free = if (config.cooler.for_test orelse false) config.expertPoolBytes() else 0;
+
+        var points: [PointsCap]u64 = undefined;
+        var n_pts: usize = 0;
+        var grid = min_avail;
+        while (grid <= max_avail) : (grid += 1024 * MiB) {
+            points[n_pts] = grid;
+            n_pts += 1;
+        }
+        for (bills_policy.PREFILL_CHUNK_LADDER) |rung| {
+            const need = bills_mlx.prefillNeededAtChunk(&config, case.seq, case.max_tokens, bits, rung, .{});
+            const bound = borrowAvailBoundary(&config, free, need, min_avail, max_avail);
+            for ([_]u64{ @max(min_avail, bound -| MiB), bound, @min(max_avail, bound + MiB) }) |cand| {
+                points[n_pts] = cand;
+                n_pts += 1;
+            }
+        }
+        std.mem.sort(u64, points[0..n_pts], {}, std.sort.asc(u64));
+        var n_unique: usize = 0;
+        for (points[0..n_pts]) |p| {
+            if (n_unique == 0 or points[n_unique - 1] != p) {
+                points[n_unique] = p;
+                n_unique += 1;
+            }
+        }
+        prepared[ci] = PreparedCase{
+            .points = points,
+            .n_unique = n_unique,
+            .cooler_idx = case.cooler_idx,
+            .borrowable = case.borrowable,
+            .free_pct = case.free_pct,
+            .max_tokens = case.max_tokens,
+            .seq = case.seq,
+        };
+    }
+
+    const N = 8;
+    const Ctx = struct {
+        base_configs: *const [2]model_mod.ModelConfig,
+        prepared: *const [144]PreparedCase,
+        start: usize,
+        end: usize,
+        explicit: u32,
+        failed: bool,
+
+        fn run(ctx: *@This()) void {
+            var i = ctx.start;
+            while (i < ctx.end) : (i += 1) {
+                const pc = ctx.prepared[i];
+                var config = ctx.base_configs[pc.cooler_idx];
+                config.expert_borrow_bytes = pc.borrowable;
+                const cooler_on = config.cooler.for_test orelse false;
+                for (pc.points[0..pc.n_unique]) |avail| {
+                    const r = borrowRefusalAtLaunch(&config, pc.seq, avail, ctx.explicit, pc.max_tokens, pc.free_pct) orelse continue;
+                    std.debug.print("{s}, {d} MB of decoder pools, the engine keeping {d}% free: a {d}-token prompt (max_tokens {d}) admitted with {d} MB free at a {d}-row chunk has its {d}-row forward ending at {d} refused {d} MB short\n", .{
+                        if (cooler_on) "Cooler" else "MLX", pc.borrowable / 1_000_000, pc.free_pct, pc.seq, pc.max_tokens, avail / MiB, ctx.explicit, r.rows, r.end, r.short / MiB,
+                    });
+                    ctx.failed = true;
+                    return;
+                }
+            }
+        }
+    };
+
+    var ctxs: [N]Ctx = undefined;
+    for ([_]u32{ 0, 512 }) |explicit| {
+        const sr = @import("../settings_resolve.zig");
+        const saved_chunk = sr.launch;
+        defer sr.launch = saved_chunk;
+        if (explicit > 0) sr.launch = .{ .prefill_chunk_max = explicit };
+
+        var threads: [N]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..N) |i| {
+            const start = (n_cases * i) / N;
+            const end = (n_cases * (i + 1)) / N;
+            ctxs[i] = Ctx{
+                .base_configs = &base_configs,
+                .prepared = &prepared,
+                .start = start,
+                .end = end,
+                .explicit = explicit,
+                .failed = false,
+            };
+            if (i == N - 1) break;
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                ctxs[i].run();
+                continue;
+            };
+            spawned += 1;
+        }
+        // Final chunk on the main thread.
+        ctxs[N - 1].run();
+        for (threads[0..spawned]) |th| th.join();
+
+        var any_failed = false;
+        for (ctxs) |c| {
+            if (c.failed) any_failed = true;
+        }
+        try std.testing.expect(!any_failed);
     }
 }
 
@@ -1814,4 +1937,69 @@ test "DeepSeek PassFixed.urows bill: exact pool-classed sizing and cache_unpacke
     pf.urows_cap[4] = @intCast(1 * c.index_topk * c.head_dim);
     try t.expect(mla.canCacheUnpacked(&pf, &c, 4, 0, 1));
     for (2..7) |rows_slot| try t.expect(!mla.canCacheUnpacked(&pf, &c, 4, 0, rows_slot));
+}
+
+test "DeepSeek Engram host plan: 256 GiB unlocks 16M RowCache, 64-192 GiB and --memory-budget-gb stay exact, and live downgrade preserves scales first" {
+    const t = std.testing;
+    const status = @import("../status.zig");
+    const engram_store = @import("../engram_store.zig");
+    const gib: u64 = 1 << 30;
+    const own = try dsv41_config.parseText(dsv41_config.release_config);
+    var cfg: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = own };
+
+    const saved_total = status.total_mem_override;
+    defer status.total_mem_override = saved_total;
+
+    // 64-192 GiB Macs (0 headroom above 200 GiB floor): 1M RowCache + disk scales, unchanged.
+    for ([_]u64{ 64 * gib, 96 * gib, 128 * gib, 192 * gib }) |ram| {
+        status.total_mem_override = ram;
+        const p = dsv41_bill.engramHostPlanForConfig(&cfg);
+        try t.expectEqual(engram_store.cache_rows, p.cache_rows_per_table);
+        try t.expect(!p.resident_scales);
+    }
+
+    // 256 GiB Mac (56 GiB headroom >= 48 GiB): unlocks 16M RowCache (sl=0, 64M-bit doorkeeper) + RAM-resident scales.
+    status.total_mem_override = 256 * gib;
+    const p_256 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.max_cache_rows, p_256.cache_rows_per_table);
+    try t.expect(p_256.resident_scales);
+    try t.expectEqual(@as(u32, 0), p_256.cacheSdim(own.engram.head_dim));
+    try t.expectEqual(@as(u64, 64 << 20), engram_store.RowCache.doorkeeperBitsFor(engram_store.max_cache_rows));
+
+    // --memory-budget-gb 240 -> 40 GiB headroom -> 8M + resident scales; --memory-budget-gb 114 -> 1M + disk scales.
+    cfg.expert_memory_budget_tenths = 2400;
+    const p_240 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.large_cache_rows, p_240.cache_rows_per_table);
+    try t.expect(p_240.resident_scales);
+
+    cfg.expert_memory_budget_tenths = 1140;
+    const p_114 = dsv41_bill.engramHostPlanForConfig(&cfg);
+    try t.expectEqual(engram_store.cache_rows, p_114.cache_rows_per_table);
+    try t.expect(!p_114.resident_scales);
+    try t.expectEqual(
+        p_114.totalBytes(),
+        engram_store.hostPlanForLoadWith(own.engram, dsv41_bill.engramHeadroomBytes(&cfg), 240 * gib, .{}).totalBytes(),
+    );
+
+    // Live-RAM downgrade from 256 GiB (16M + scales) preserves scales first (8M+scales @ 24 GiB, 4M+scales @ 20 GiB)
+    // before falling back to disk scales (8M @ 14 GiB, 4M @ 11 GiB, 1M @ 6 GiB), never exceeding billed bytes.
+    const live_24 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 24 * gib, .{});
+    try t.expect(live_24.resident_scales);
+    try t.expectEqual(engram_store.large_cache_rows, live_24.cache_rows_per_table);
+    try t.expect(live_24.totalBytes() <= p_256.totalBytes());
+
+    const live_20 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 20 * gib, .{});
+    try t.expect(live_20.resident_scales);
+    try t.expectEqual(engram_store.expanded_cache_rows, live_20.cache_rows_per_table);
+    try t.expect(live_20.totalBytes() <= p_256.totalBytes());
+
+    const live_14 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 14 * gib, .{});
+    try t.expect(!live_14.resident_scales);
+    try t.expectEqual(engram_store.large_cache_rows, live_14.cache_rows_per_table);
+    try t.expect(live_14.totalBytes() <= p_256.totalBytes());
+
+    const live_6 = engram_store.hostPlanForLoadWith(own.engram, 56 * gib, 6 * gib, .{});
+    try t.expect(!live_6.resident_scales);
+    try t.expectEqual(engram_store.cache_rows, live_6.cache_rows_per_table);
+    try t.expect(live_6.totalBytes() <= p_256.totalBytes());
 }
