@@ -298,7 +298,8 @@ pub const Policy = struct {
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
         self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
-        self.updateDraftLadder(accepted);
+        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
+        self.updateDraftLadder(stage_accepted);
         self.calib.observeRound(p[0..n], verified - 1, accepted);
         self.cost.observeRound(verified, verify_ms, draft_ms);
         const round_ms: f32 = draft_ms + verify_ms;
@@ -312,7 +313,8 @@ pub const Policy = struct {
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
         self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
-        self.updateDraftLadder(accepted);
+        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
+        self.updateDraftLadder(stage_accepted);
         if (verified > 1) self.calib.observeRound(p[0..n], verified - 1, accepted);
     }
 

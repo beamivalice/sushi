@@ -903,12 +903,14 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     const saved_profile = m.profile;
     m.profile = null;
     defer m.profile = saved_profile;
-    const armed = m.arm(.rows);
-    defer armed.end();
-    // Solo draft logits only feed argmax + confidences (verified by the target pass);
-    // at > 8 rows keep stage projections + lm_head on 1x NAX instead of falling off the
-    // `PROJECT_ROWS_MAX = 8` cliff into `Arm.gemm` (matching `draftBatch`).
-    m.rows.lm_head_nax = true;
+    const wide_draft = B > @as(u32, @intCast(exl3.project_rows.PROJECT_ROWS_MAX));
+    const armed = if (wide_draft) m.arm(.rows) else null;
+    defer if (armed) |a| a.end();
+    // Solo draft logits only feed argmax + confidences (verified by the target pass):
+    // keep B <= 8 (including Stock B=5 and ladder rungs 2/5/8) on folded-NAX lm_head +
+    // shared_nax + linearGeo, and arm `.rows` + `lm_head_nax` only past `PROJECT_ROWS_MAX = 8`
+    // so B = 9..15 stay on 1x NAX instead of falling into `Arm.gemm` (matching `draftBatch`).
+    if (wide_draft) m.rows.lm_head_nax = true;
     const with_conf = heads_wanted != .none;
     const with_heads = heads_wanted == .full;
     const c = &m.cfg;
