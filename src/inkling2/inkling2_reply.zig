@@ -93,6 +93,16 @@ pub const Translator = struct {
         self.reset();
     }
 
+    /// Whether `flush` would write anything: an open thought, an open tool body, or held header bytes. A stream's
+    /// end-of-stream flush asks this before it drains the translator.
+    pub fn holds(self: *const Translator) bool {
+        return switch (self.state) {
+            .header => self.held.items.len > 0,
+            .thinking, .tool_json => true,
+            .between, .text => false,
+        };
+    }
+
     fn beginHeader(self: *Translator, out: *std.ArrayList(u8)) !void {
         _ = out;
         self.held.clearRetainingCapacity();

@@ -94,7 +94,7 @@ pub fn thoughtCloseStyled(reading: Reading, buf: []const u8, complete: bool, sty
     // In `.text`, a call before the close may take it as payload once more bytes arrive (a tag dialect ends a value by
     // what follows its close), so only the reply's end settles a close after a call opener. Where think tags are tokens,
     // `firstOutsideCalls` ensures openers inside a thought never swallow its close, so the thought closes live.
-    if (!complete and reading == .text) if (leakedToolMarkupStart(reading, buf)) |opener| if (opener < close.pos) return null;
+    if (!complete and reading.asText()) if (leakedToolMarkupStart(reading, buf)) |opener| if (opener < close.pos) return null;
     return close;
 }
 
@@ -341,7 +341,7 @@ pub const ContentStream = struct {
         var rem = input;
         while (rem.len > 0) {
             const m = nextEmbeddedMarker(self.reading, rem) orelse {
-                if (self.reading == .text) {
+                if (self.reading.asText()) {
                     const hold = partialCloserTailLen(rem);
                     if (hold > 0) {
                         if (rem.len > hold) try self.queuePiece(allocator, rem[0 .. rem.len - hold]);
@@ -400,7 +400,7 @@ pub const ContentStream = struct {
     /// Whether the first queued token is a think tag that reads as text; null while the bytes that decide it have not arrived.
     fn quotedTag(self: *ContentStream, text: []const u8, channel_armed: bool, over: bool) ?bool {
         // A special token is structure wherever it stands.
-        if (self.reading != .text) return false;
+        if (!self.reading.asText()) return false;
         const opener = modelThinkOpener(self.reading, channel_armed, text);
         const open_tag = opener != null and std.mem.eql(u8, opener.?, BARE_THINK_OPENER);
         const odd = self.span.openStart() != null;
@@ -465,8 +465,8 @@ pub const ContentStream = struct {
             const joined = try std.mem.concat(allocator, u8, &.{ pbuf[0..plen], tt });
             defer allocator.free(joined);
             var body: []const u8 = joined;
-            const quoted = self.reading == .text and self.span.openStart() != null;
-            if (self.reading == .text and !quoted) {
+            const quoted = self.reading.asText() and self.span.openStart() != null;
+            if (self.reading.asText() and !quoted) {
                 if (std.mem.startsWith(u8, body, BARE_THINK_CLOSER)) {
                     body = body[BARE_THINK_CLOSER.len..];
                 } else if (std.mem.startsWith(u8, body, "<channel|>")) {
@@ -476,7 +476,7 @@ pub const ContentStream = struct {
             }
             return self.deliverAs(allocator, body, quoted);
         }
-        return self.deliverAs(allocator, tt, self.reading == .text and self.span.openStart() != null);
+        return self.deliverAs(allocator, tt, self.reading.asText() and self.span.openStart() != null);
     }
 
     /// `tt` is a token the reply spells (`quoted`: a think tag among them is text).
@@ -590,7 +590,7 @@ fn spanSettledLen(text: []const u8) usize {
 /// into reasoning_content). 0 = safe to flush everything.
 pub fn partialThinkCloseSuffixLen(reading: Reading, buf: []const u8) usize {
     // Token readings emit `</think>` as a single special token and never close on `<channel|>`.
-    if (reading != .text) return 0;
+    if (!reading.asText()) return 0;
     // Any real close tag is well under 32 bytes; a longer '<'-run is prose.
     const window_start = if (buf.len > 32) buf.len - 32 else 0;
     var i = buf.len;
@@ -1207,7 +1207,7 @@ fn openCodeSpanPad(reading: Reading, full_buf: []const u8, delivered: usize, out
 /// at the end of a delivered `tail` when `.split_think` clears `text_buf` and resets `think_scan`.
 /// Prefixed with `'x'` so a trailing backtick run never looks like a start-of-line markdown fence.
 pub fn openCodeSpanSeed(reading: Reading, tail: []const u8, out_pad: *[8]u8) []const u8 {
-    if (reading != .text or tail.len == 0) return "";
+    if (!reading.asText() or tail.len == 0) return "";
     const line_start = if (std.mem.lastIndexOfScalar(u8, tail, '\n')) |nl| nl + 1 else 0;
     const prefix = tail[line_start..];
     if (prefix.len == 0) return "";
@@ -1408,6 +1408,7 @@ pub fn reasoningTokenCount(
     defer allocator.free(tok_spans);
 
     var dec: ReplyDecoder = .{ .reading = reading };
+    defer dec.deinit(allocator);
     var carry_start: ?usize = null;
     for (generated, 0..) |id, i| {
         const prev_carry = dec.carry_len;
@@ -1422,7 +1423,8 @@ pub fn reasoningTokenCount(
             carry_start = i;
         }
     }
-    const tail = dec.flush();
+    const tail = try dec.flushOwned(allocator);
+    defer allocator.free(tail);
     if (tail.len > 0) {
         try raw.appendSlice(allocator, tail);
         if (carry_start) |cs| {
@@ -1450,7 +1452,7 @@ pub fn reasoningTokenCount(
             var p = s.from;
             var matched_end = s.from;
             while (p < s.to and bi < bare.len) {
-                if (reading != .text) {
+                if (!reading.asText()) {
                     const lead = leadLenAt(raw.items[0..s.to], p);
                     if (lead > 0) {
                         p += lead;
@@ -1702,7 +1704,7 @@ pub fn thinkOpenerPossible(reading: Reading, buf: []const u8) bool {
 
 pub fn endsWithPartialThinkOpen(reading: Reading, buf: []const u8) bool {
     // Token readings emit think openers as one special token and never open Gemma channels.
-    if (reading != .text) return false;
+    if (!reading.asText()) return false;
     const tags = [_][]const u8{ "<|channel>thought", "<think>" };
     for (tags) |tag| {
         // Strictly-partial prefixes only — a COMPLETE opener in the buffer is
@@ -2040,7 +2042,7 @@ pub const ThinkScan = struct {
     /// Reads the bytes since the last scan into the buffer's last-line span, and whether a think tag stands after its
     /// still unpaired opening backtick.
     fn followSpan(self: *ThinkScan, buf: []const u8) void {
-        if (self.reading != .text) return;
+        if (!self.reading.asText()) return;
         self.span.feed(buf[self.checked_upto..]);
         const open = self.span.open;
         if (open != self.span_open) {
@@ -2066,7 +2068,7 @@ pub const ThinkScan = struct {
     fn resumeFrom(self: *const ThinkScan, buf: []const u8) usize {
         const upto = @min(self.checked_upto, buf.len);
         const substr_from = upto -| substr_overlap;
-        if (self.reading != .text) return substr_from;
+        if (!self.reading.asText()) return substr_from;
         const lt = self.last_lt orelse return substr_from;
         if (lt >= upto) return substr_from;
         const tail = buf[lt..upto];
@@ -2091,7 +2093,7 @@ pub const ThinkScan = struct {
             const from = self.resumeFrom(buf);
             self.last_scan_span = buf.len - from;
             const win = buf[from..];
-            if (self.reading == .text) if (std.mem.lastIndexOfScalar(u8, win, '<')) |rel| {
+            if (self.reading.asText()) if (std.mem.lastIndexOfScalar(u8, win, '<')) |rel| {
                 self.last_lt = from + rel;
             };
             if (self.reading.readsChannel()) {
@@ -2299,7 +2301,7 @@ pub fn streamThinkGateScan(
         scan.channel_open != null or
         scan.open != null or
         (scan.reading.readsChannel() and std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18) or
-        (scan.reading == .text and std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
+        (scan.reading.asText() and std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
         endsWithPartialThinkOpen(scan.reading, buf);
     if (!has_thinking) return .flush_text;
     if (!(scan.saw_channel_close or scan.close != null)) return .hold_thinking;

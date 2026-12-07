@@ -1274,6 +1274,31 @@ test "reasoningTokenCount: counts split thought tokens without tag/content colli
     try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, reading, false, &gen_h, "ab"));
 }
 
+test "reasoningTokenCount: .messages thought bills its own byte tokens, never the headers or the answer" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_model_end_sampling|>",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try testing.expectEqual(Reading.messages, readingOf(&tok));
+    const mm = tok.special_tokens.get("<|message_model|>").?;
+    const ct = tok.special_tokens.get("<|content_thinking|>").?;
+    const em = tok.special_tokens.get("<|end_message|>").?;
+    const ctx = tok.special_tokens.get("<|content_text|>").?;
+    const eos = tok.special_tokens.get("<|content_model_end_sampling|>").?;
+    // One thought message ("plan", four byte tokens) then one answer message ("hola").
+    const gen = [_]u32{ mm, ct, 'p', 'l', 'a', 'n', em, mm, ctx, 'h', 'o', 'l', 'a', eos };
+    // The translated text is a think block then the answer: only the thought's four byte tokens bill.
+    try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, .messages, false, &gen, "plan"));
+}
+
 test "thoughtBodySpans and reasoningTokenCount: template-opened thought containing an inner <think> token keeps leading text through close or end" {
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);

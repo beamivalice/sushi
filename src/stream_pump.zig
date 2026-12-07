@@ -106,6 +106,7 @@ pub fn run(
     var stop_gate = stop_seq_mod.Gate{ .stops = rs.cfg.stop_sequences };
     defer stop_gate.deinit(allocator);
     var reply_dec: reply_tags.ReplyDecoder = .{ .reading = rs.cfg.reading };
+    defer reply_dec.deinit(allocator);
     var stopped = false;
     var tail_flush = false;
     var reply_over = false;
@@ -176,9 +177,11 @@ pub fn run(
         }
         const token_text = if (reply_over)
             try allocator.alloc(u8, 0)
-        else if (tail_flush)
-            try stop_gate.finishWith(allocator, reply_dec.flush())
-        else blk: {
+        else if (tail_flush) blk: {
+            const tail = try reply_dec.flushOwned(allocator);
+            defer allocator.free(tail);
+            break :blk try stop_gate.finishWith(allocator, tail);
+        } else blk: {
             const raw_decoded = try reply_dec.decode(allocator, cfg.tok, token_id);
             defer allocator.free(raw_decoded);
             const span = if (ts.slot) |s| s.constraintPayloadStart() else null;

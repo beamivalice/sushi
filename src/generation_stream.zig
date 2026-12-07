@@ -747,7 +747,10 @@ pub fn nonStreamingViaScheduler(
         .completion_skip_special = stop.completion_skip_special,
         .decoder = .{ .reading = reading },
     } else null;
-    defer if (early) |*e| e.gate.deinit(allocator);
+    defer if (early) |*e| {
+        e.gate.deinit(allocator);
+        e.decoder.deinit(allocator);
+    };
     var end = try drainSettled(sch, active_slot, conn, allocator, &output_ids, if (early) |*e| e else null);
     if (end == .failed) return slotFailure(active_slot);
     // Snapshot head-slot scalar metadata before `continueAfterThought` atomically releases the head slot to cleanup.
@@ -2069,6 +2072,7 @@ fn expectSettledAfterEarlyStop(published: u32) !void {
     const stops = [_][]const u8{"S"};
     var early = EarlyStop{ .tok = &tok, .gate = .{ .stops = &stops }, .completion_skip_special = null };
     defer early.gate.deinit(a);
+    defer early.decoder.deinit(a);
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
     const end = try drainSettled(&sch, &slot, null, a, &out, &early);
@@ -2351,6 +2355,7 @@ fn expectNonStreamStopsAt(stop: []const u8, pieces: []const []const u8, stop_tok
     const stops = [_][]const u8{stop};
     var early = EarlyStop{ .tok = &tok, .gate = .{ .stops = &stops }, .completion_skip_special = null };
     defer early.gate.deinit(a);
+    defer early.decoder.deinit(a);
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
     const end = try drainSlotTokens(slot.asDrainSlot(), null, a, &out, &early);
@@ -2375,6 +2380,7 @@ test "a non-stream generation without a stop in its text runs to the end" {
     const stops = [_][]const u8{"END"};
     var early = EarlyStop{ .tok = &tok, .gate = .{ .stops = &stops }, .completion_skip_special = null };
     defer early.gate.deinit(a);
+    defer early.decoder.deinit(a);
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
     try std.testing.expectEqual(DrainEnd.done, try drainSlotTokens(slot.asDrainSlot(), null, a, &out, &early));
@@ -2394,6 +2400,7 @@ test "EarlyStop and reply.settle agree on a stop spanning a structural token lea
     const stops = [_][]const u8{"\n<tool_call>"};
     var early = EarlyStop{ .tok = &tok, .gate = .{ .stops = &stops }, .completion_skip_special = null, .decoder = .{ .reading = .call_token } };
     defer early.gate.deinit(a);
+    defer early.decoder.deinit(a);
     var out = std.ArrayList(u32).empty;
     defer out.deinit(a);
     try std.testing.expectEqual(DrainEnd.stopped, try drainSlotTokens(slot.asDrainSlot(), null, a, &out, &early));

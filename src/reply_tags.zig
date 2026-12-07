@@ -1,13 +1,16 @@
 //! Leaf primitives for reading a reply's structural tags and inline code spans:
 //! forward needle cursor (`Next`), inline backtick code spans (`Spans`), tag-lead
 //! marking and stripping (`tag_lead`, `Reading`, `ReplyDecoder`, `decodeReply`,
-//! `withoutLead`), and `Tags` search over think/channel tags. Imports only `std`
-//! and `tokenizer.zig` so `tool_syntax`, `tool_reading`, `stop_sequences`,
-//! `think_tags`, `tool_calls`, `tool_schema`, and `chat` layer strictly above it.
+//! `withoutLead`), and `Tags` search over think/channel tags. Imports `std`,
+//! `tokenizer.zig` and the Inkling-2 reply translator (`inkling2_reply.zig`, the
+//! `.messages` reading's decoder) so `tool_syntax`, `tool_reading`,
+//! `stop_sequences`, `think_tags`, `tool_calls`, `tool_schema`, and `chat` layer
+//! strictly above it.
 const std = @import("std");
 const testing = std.testing;
 const tokenizer_mod = @import("text/tokenizer.zig");
 const Tokenizer = tokenizer_mod.Tokenizer;
+const inkling2_reply = @import("inkling2/inkling2_reply.zig");
 
 /// Bytes every reading search has covered on this thread (the tool-call reading and the think-tag passes beside it): a
 /// test holds the work of a whole reply to a multiple of its text, so a pass that rereads the text per call shows.
@@ -207,10 +210,20 @@ pub const Reading = enum {
     /// `.token` on a model whose calls are DeepSeek's DSML: its opener is a plain `<` before the `｜DSML｜` token, so it
     /// is read as text, and inside a closed thought only a whole DSML call is markup.
     dsml,
+    /// Inkling-2's model messages are tokens: each message is a message-model token, a header, a content token
+    /// (a thinking, text, or tool-call one), its body, and an end-message token. `decodeReply`/`ReplyDecoder`
+    /// translate the ids through `inkling2_reply.Translator`, and the translated text reads exactly as `.text`.
+    messages,
+
+    /// Whether the reading takes its structure as plain text wherever it stands: `.text`, and `.messages` once its
+    /// ids are translated.
+    pub fn asText(self: Reading) bool {
+        return self == .text or self == .messages;
+    }
 
     pub fn lead(self: Reading) []const u8 {
         return switch (self) {
-            .text => "",
+            .text, .messages => "",
             .token, .call_token, .dsml => tag_lead,
         };
     }
@@ -218,6 +231,7 @@ pub const Reading = enum {
     /// The opener as the reply's text spells it.
     pub fn open(self: Reading) []const u8 {
         return switch (self) {
+            .messages => Reading.text.open(),
             .text => "<think>",
             .token, .call_token, .dsml => tag_lead ++ "<think>",
         };
@@ -226,6 +240,7 @@ pub const Reading = enum {
     /// The closer as the reply's text spells it.
     pub fn close(self: Reading) []const u8 {
         return switch (self) {
+            .messages => Reading.text.close(),
             .text => "</think>",
             .token, .call_token, .dsml => tag_lead ++ "</think>",
         };
@@ -234,7 +249,7 @@ pub const Reading = enum {
     /// Whether Gemma's channel thought (`<|channel>thought` … `<channel|>`) is structure: only where think tags are
     /// text. A model with think tokens opens no channel thought, so the channel's spellings are its prose.
     pub fn readsChannel(self: Reading) bool {
-        return self == .text;
+        return self.asText();
     }
 };
 
@@ -243,13 +258,46 @@ pub const Reading = enum {
 pub const call_opener_tokens = [_][]const u8{ "<tool_call>", "<tool_calls:opensource>", "<tool_call:opensource>" };
 const dsml_token = "｜DSML｜";
 
-/// The reading of a model's replies, from its tokenizer alone. `.text` unless both think tags are added tokens (Qwen,
+/// Inkling-2's message tokens as the release tokenizer added them: a tokenizer carrying the message-model and
+/// tool-call-json spellings speaks `.messages`; the rest resolve the translator's `Ids` (a spelling the tokenizer
+/// does not carry becomes an id no token can hold, so it never fires).
+const inkling_message_model = "<|message_model|>";
+const inkling_content_text = "<|content_text|>";
+const inkling_eos = "<|content_model_end_sampling|>";
+const inkling_content_thinking = "<|content_thinking|>";
+const inkling_end_message = "<|end_message|>";
+const inkling_content_tool_error = "<|content_tool_error|>";
+const inkling_invoke_tool_json = "<|content_invoke_tool_json|>";
+const inkling_invoke_tool_text = "<|content_invoke_tool_text|>";
+
+/// The reading of a model's replies, from its tokenizer alone. `.messages` when Inkling-2's message tokens are added
+/// tokens; `.text` unless both think tags are added tokens (Qwen,
 /// GLM, DeepSeek, MiMo; Hy4's `:opensource` pair aliases to them); then `.call_token` when a call opener is an added
 /// token, `.dsml` when the DSML marker is, else `.token`.
 pub fn readingOf(tok: *const Tokenizer) Reading {
+    if (addedToken(tok, inkling_message_model) != null and addedToken(tok, inkling_invoke_tool_json) != null) return .messages;
     if (thinkTokens(tok) == null) return .text;
     for (call_opener_tokens) |t| if (addedToken(tok, t) != null) return .call_token;
     return if (addedToken(tok, dsml_token) != null) .dsml else .token;
+}
+
+/// The translator's token ids as this tokenizer spells them.
+fn messageIds(tok: *const Tokenizer) inkling2_reply.Ids {
+    const id = struct {
+        fn f(t: *const Tokenizer, s: []const u8) u32 {
+            return addedToken(t, s) orelse std.math.maxInt(u32);
+        }
+    }.f;
+    return .{
+        .message_model = id(tok, inkling_message_model),
+        .content_text = id(tok, inkling_content_text),
+        .eos = id(tok, inkling_eos),
+        .content_thinking = id(tok, inkling_content_thinking),
+        .end_message = id(tok, inkling_end_message),
+        .content_tool_error = id(tok, inkling_content_tool_error),
+        .invoke_tool_json = id(tok, inkling_invoke_tool_json),
+        .invoke_tool_text = id(tok, inkling_invoke_tool_text),
+    };
 }
 
 /// The id of the added token whose text is `spelling`, or null.
@@ -276,6 +324,7 @@ fn markedSpelling(tok: *const Tokenizer, reading: Reading, think: ThinkTokens, i
 /// `.call_token` a call opener) is `tag_lead` and its spelling; a noncharacter a plain piece spells is the replacement
 /// character, so no plain text carries the lead.
 pub fn decodeReply(allocator: std.mem.Allocator, tok: *const Tokenizer, reading: Reading, ids: []const u32) ![]u8 {
+    if (reading == .messages) return decodeMessages(allocator, tok, ids);
     if (reading == .text) return tok.decode(allocator, ids);
     const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
     var out = std.ArrayList(u8).empty;
@@ -289,6 +338,22 @@ pub fn decodeReply(allocator: std.mem.Allocator, tok: *const Tokenizer, reading:
         run = i + 1;
     }
     try appendPlain(allocator, tok, &out, ids[run..]);
+    return out.toOwnedSlice(allocator);
+}
+
+/// The `.messages` reading's whole-reply decode: every id through the translator, then `flush` closes whatever the
+/// stream left open (an open thought, an unfinished call, held header bytes). The translated text reads as `.text`.
+fn decodeMessages(allocator: std.mem.Allocator, tok: *const Tokenizer, ids: []const u32) ![]u8 {
+    var tr = inkling2_reply.Translator{ .ids = messageIds(tok) };
+    defer tr.deinit(allocator);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (ids) |id| {
+        const text = try tok.decode(allocator, &.{id});
+        defer allocator.free(text);
+        try tr.push(allocator, id, text, &out);
+    }
+    try tr.flush(allocator, &out);
     return out.toOwnedSlice(allocator);
 }
 
@@ -312,9 +377,25 @@ pub const ReplyDecoder = struct {
     reading: Reading,
     carry: [tag_lead.len - 1]u8 = undefined,
     carry_len: u8 = 0,
+    /// The `.messages` reading's translator, created at the first token and freed by `deinit`.
+    translator: ?inkling2_reply.Translator = null,
+
+    /// Frees the `.messages` translator's buffers; a no-op for the older readings, which never create one.
+    pub fn deinit(self: *ReplyDecoder, allocator: std.mem.Allocator) void {
+        if (self.translator) |*t| t.deinit(allocator);
+        self.translator = null;
+    }
+
+    /// The `.messages` reading's translator, created at the first token with this tokenizer's own ids.
+    fn messagesTranslator(self: *ReplyDecoder, tok: *const Tokenizer) *inkling2_reply.Translator {
+        if (self.translator == null) self.translator = .{ .ids = messageIds(tok) };
+        return &self.translator.?;
+    }
 
     pub fn hasHeld(self: *const ReplyDecoder) bool {
-        return self.carry_len > 0;
+        if (self.carry_len > 0) return true;
+        if (self.translator) |*t| return t.holds();
+        return false;
     }
 
     /// Returns any held trailing plain bytes at end of stream and clears `carry`.
@@ -322,6 +403,20 @@ pub const ReplyDecoder = struct {
         const n = self.carry_len;
         self.carry_len = 0;
         return self.carry[0..n];
+    }
+
+    /// End-of-stream flush that also drains the `.messages` translator (an open thought's close, an unfinished
+    /// call's body, held header bytes): the carried bytes plus the translator's tail, owned. For the older
+    /// readings this is exactly `flush`'s bytes.
+    pub fn flushOwned(self: *ReplyDecoder, allocator: std.mem.Allocator) ![]u8 {
+        var out = std.ArrayList(u8).empty;
+        errdefer out.deinit(allocator);
+        if (self.carry_len > 0) {
+            try out.appendSlice(allocator, self.carry[0..self.carry_len]);
+            self.carry_len = 0;
+        }
+        if (self.translator) |*t| try t.flush(allocator, &out);
+        return out.toOwnedSlice(allocator);
     }
 
     /// Single-token append counterpart to `decode` reusing caller-owned `out` and `scratch` buffers.
@@ -336,6 +431,12 @@ pub const ReplyDecoder = struct {
         scratch: *std.ArrayList(u8),
     ) !struct { flush_end: usize, token_from: usize, token_to: usize } {
         const before = out.items.len;
+        if (self.reading == .messages) {
+            const text = try tok.decode(allocator, &.{id});
+            defer allocator.free(text);
+            try self.messagesTranslator(tok).push(allocator, id, text, out);
+            return .{ .flush_end = before, .token_from = before, .token_to = out.items.len };
+        }
         if (self.reading == .text) {
             try tok.decodeAppend(allocator, id, out);
             return .{ .flush_end = before, .token_from = before, .token_to = out.items.len };
@@ -390,6 +491,14 @@ pub const ReplyDecoder = struct {
     }
 
     pub fn decode(self: *ReplyDecoder, allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32) ![]u8 {
+        if (self.reading == .messages) {
+            const text = try tok.decode(allocator, &.{id});
+            defer allocator.free(text);
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            try self.messagesTranslator(tok).push(allocator, id, text, &out);
+            return out.toOwnedSlice(allocator);
+        }
         if (self.reading == .text) return tok.decode(allocator, &.{id});
         const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
         if (markedSpelling(tok, self.reading, think, id)) |spelling| {
@@ -542,7 +651,7 @@ pub const Tags = struct {
             const think = tag == .think_open or tag == .think_close;
             const lead = if (think) self.reading.lead() else "";
             // A special token is structure wherever it stands: only plain text needs its quoting read from backticks.
-            const quotable = think and self.reading == .text;
+            const quotable = think and self.reading.asText();
             if (p < lead.len or !std.mem.eql(u8, text[p - lead.len .. p], lead)) continue;
             const at = p - lead.len;
             if (quotable) switch (self.spans.read(text, at, self.complete)) {
@@ -637,4 +746,121 @@ test "decodeReply: a call opener token carries the lead where the tokenizer has 
     var plain = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
     defer tokenizer_mod.deinitTestTokenizer(&plain);
     try testing.expectEqual(Reading.token, readingOf(&plain));
+}
+
+/// A test tokenizer carrying Inkling-2's message tokens: the specials the release tokenizer added, at the ids
+/// `byteTokenizerForTests` gives them (the translator's `Ids` resolve from the tokenizer, not the release defaults).
+fn inklingTestTokenizer(a: std.mem.Allocator, arena: std.mem.Allocator) !tokenizer_mod.Tokenizer {
+    const specials = [_][]const u8{
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_model_end_sampling|>",
+    };
+    return tokenizer_mod.byteTokenizerForTests(a, arena, &specials);
+}
+
+fn inklingTestId(tok: *const tokenizer_mod.Tokenizer, spelling: []const u8) u32 {
+    return tok.special_tokens.get(spelling).?;
+}
+
+/// The think and tool tags as the translator writes them, built so no source line carries them whole.
+const think_open = "<" ++ "think>";
+const think_close = "</" ++ "think>";
+const tool_open = "<" ++ "tool_call>";
+const tool_close = "</" ++ "tool_call>";
+
+test "readingOf: Inkling-2's message tokens make the reading .messages" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try inklingTestTokenizer(a, arena_state.allocator());
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try testing.expectEqual(Reading.messages, readingOf(&tok));
+    // One of the pair missing leaves the reading where the think tags leave it: `.text`.
+    var lone = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|message_model|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&lone);
+    try testing.expectEqual(Reading.text, readingOf(&lone));
+    var lone2 = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|content_invoke_tool_json|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&lone2);
+    try testing.expectEqual(Reading.text, readingOf(&lone2));
+}
+
+test "decodeReply: .messages translates a thought then the answer, matching the translator directly" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try inklingTestTokenizer(a, arena_state.allocator());
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const ids = [_]u32{
+        inklingTestId(&tok, "<|message_model|>"),
+        inklingTestId(&tok, "<|content_thinking|>"),
+        'p', 'l', 'a', 'n',
+        inklingTestId(&tok, "<|end_message|>"),
+        inklingTestId(&tok, "<|message_model|>"),
+        inklingTestId(&tok, "<|content_text|>"),
+        'h', 'o', 'l', 'a',
+        inklingTestId(&tok, "<|content_model_end_sampling|>"),
+    };
+    const text = try decodeReply(a, &tok, .messages, &ids);
+    defer a.free(text);
+    // What the translator produces directly, byte for byte.
+    var tr = inkling2_reply.Translator{ .ids = messageIds(&tok) };
+    defer tr.deinit(a);
+    var direct = std.ArrayList(u8).empty;
+    defer direct.deinit(a);
+    for (ids) |id| {
+        const piece = try tok.decode(a, &.{id});
+        defer a.free(piece);
+        try tr.push(a, id, piece, &direct);
+    }
+    try tr.flush(a, &direct);
+    try testing.expectEqualStrings(direct.items, text);
+    const want = try std.mem.concat(a, u8, &.{ think_open, "plan", think_close, "hola" });
+    defer a.free(want);
+    try testing.expectEqualStrings(want, text);
+}
+
+test "decodeReply: .messages streamed token by token matches the whole decode, a tool call JSON included" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try inklingTestTokenizer(a, arena_state.allocator());
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    var ids = std.ArrayList(u32).empty;
+    defer ids.deinit(a);
+    // A header names the tool, then the call's JSON body, then the message and sampling ends.
+    try ids.appendSlice(a, &.{
+        inklingTestId(&tok, "<|message_model|>"),
+        'l', 'o', 'o', 'k', 'u', 'p',
+        inklingTestId(&tok, "<|content_invoke_tool_json|>"),
+    });
+    const body = "{\"name\":\"lookup\",\"args\":{\"q\":\"cats\"}}";
+    for (body) |c| try ids.append(a, c);
+    try ids.appendSlice(a, &.{
+        inklingTestId(&tok, "<|end_message|>"),
+        inklingTestId(&tok, "<|content_model_end_sampling|>"),
+    });
+
+    const whole = try decodeReply(a, &tok, .messages, ids.items);
+    defer a.free(whole);
+    const want = try std.mem.concat(a, u8, &.{ tool_open, "{\"name\":\"lookup\",\"arguments\":{\"q\":\"cats\"}}", tool_close });
+    defer a.free(want);
+    try testing.expectEqualStrings(want, whole);
+
+    var dec: ReplyDecoder = .{ .reading = .messages };
+    defer dec.deinit(a);
+    var streamed = std.ArrayList(u8).empty;
+    defer streamed.deinit(a);
+    for (ids.items) |id| {
+        const piece = try dec.decode(a, &tok, id);
+        defer a.free(piece);
+        try streamed.appendSlice(a, piece);
+    }
+    const tail = try dec.flushOwned(a);
+    defer a.free(tail);
+    try streamed.appendSlice(a, tail);
+    try testing.expectEqualStrings(whole, streamed.items);
 }

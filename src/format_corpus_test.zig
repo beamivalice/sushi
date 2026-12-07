@@ -5362,7 +5362,7 @@ test "format corpus fuzz Issue #391: backticked tool/DSML mentions match across 
             // `thoughtOpenAt` difference after `<think>` is stripped from `think_buf`, so fuzz closed thoughts
             // with `opened = true` in `.text` (matching `think_buf`) and both `opened` flags in token readings.
             const shape = rnd.uintLessThan(usize, 3);
-            const opened = if (shape == 0) false else if (reading == .text) true else rnd.boolean();
+            const opened = if (shape == 0) false else if (reading.asText()) true else rnd.boolean();
             if (shape == 2) {
                 // Closed thought (with random mentions/markup) followed by content (with random mentions/markup).
                 if (!opened) try raw.appendSlice(allocator, open_tok);
