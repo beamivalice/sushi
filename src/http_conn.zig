@@ -2965,17 +2965,49 @@ fn wsFragmentsOf(a: std.mem.Allocator, payload: usize, frag: usize) ![]u8 {
 test "ws: a message of exactly the cap is read whatever its fragment size" {
     // docs/server-lifecycle.md: "a message of exactly the cap is read"; docs/server-http-apis.md: a WebSocket message
     // over the limit closes with 1009, so one at it must not.
-    const a = std.testing.allocator;
     const cap: usize = 1 << 20;
-    var bad: usize = 0;
-    for ([_]usize{ 4096, 128, 64, 32, 1 }) |frag| {
-        const sent = try wsFragmentsOf(a, cap, frag);
-        defer a.free(sent);
-        const r = try wsReadAgainst(.{ .sent = sent, .limit_ms = 0, .ws_limit = cap, .half_close = true, .wait_ms = 10_000 });
-        if (r.messages != 1) {
-            std.debug.print("ws exact-cap message in {d}-byte fragments ({d} raw B): messages={d} err={s}\n", .{ frag, sent.len, r.messages, if (r.err) |e| @errorName(e) else "none" });
-            bad += 1;
+    const Ctx = struct {
+        frag: usize,
+        bad: usize = 0,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .{};
+            defer if (w_gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const wa = w_gpa.allocator();
+            const sent = wsFragmentsOf(wa, cap, self.frag) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer wa.free(sent);
+            const r = wsReadAgainst(.{ .sent = sent, .limit_ms = 0, .ws_limit = cap, .half_close = true, .wait_ms = 10_000 }) catch |e| {
+                self.err = e;
+                return;
+            };
+            self.bad = if (r.messages != 1) 1 else 0;
         }
+    };
+    var ctxs: [5]Ctx = undefined;
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    const frags = [_]usize{ 4096, 128, 64, 32, 1 };
+    for (frags, 0..) |frag, i| {
+        ctxs[i] = .{ .frag = frag };
+    }
+    for (0..4) |i| {
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    Ctx.run(&ctxs[4]);
+    for (threads[0..spawned]) |t| t.join();
+    var bad: usize = 0;
+    for (ctxs) |c| {
+        if (c.err) |e| return e;
+        bad += c.bad;
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
 }
