@@ -1252,7 +1252,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             const next_vi = if (visit_idx + 1 < total_visits) visitInfo(loop_rt, visit_idx + 1) else null;
             const need_flush_after = loop_rt != null and ((vi.in_core and (vi.is_core_exit or (loop_rt.?.meta.mixer_source == .layer_tap and vi.mixer_idx != null and vi.pass + 1 < loop_rt.?.depth))) or
                 (next_vi != null and next_vi.?.in_core and (next_vi.?.is_core_entry or (next_vi.?.pass >= 1 and next_vi.?.mixer_idx != null))));
-            const next_inject = if (next_vi != null and !need_flush_after) ml[next_vi.?.layer_idx].hc_attn.?.inject_flat else mlx.mlx_array{ .ctx = null };
+            const next_inject = if (!si.hc and next_vi != null and !need_flush_after) (if (ml[next_vi.?.layer_idx].hc_attn) |ha| ha.inject_flat else mlx.mlx_array{ .ctx = null }) else mlx.mlx_array{ .ctx = null };
             var mlp_out: mlx.mlx_array = .{};
             defer if (mlp_out.ctx != null) {
                 _ = mlx.mlx_array_free(mlp_out);

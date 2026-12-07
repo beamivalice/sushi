@@ -28,6 +28,7 @@ test "mimo2 prefix: diskLayoutKey salts streamed --expert-pick-tolerance and sta
     defer expert_plan.pick_tolerance = prev_tol;
 
     var xfm = @import("../test_support.zig").testTrunk("mimo_v2");
+    xfm.expert_stream = null;
     xfm.config.expert_layout = .exl3_k4;
     const cfg = xfm.config;
 
