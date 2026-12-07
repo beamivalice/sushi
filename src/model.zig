@@ -478,6 +478,7 @@ pub const ModelConfig = struct {
     dsv41: ?arch_config.OwnConfig("dsv41") = null,
     hy4flash: ?arch_config.OwnConfig("hy4flash") = null,
     step5: ?arch_config.OwnConfig("step5") = null,
+    inkling2: ?arch_config.OwnConfig("inkling2") = null,
     serve_defaults: ServeDefaults = .{},
 
     // Multi-head Latent Attention (GLM's full-attention layers,

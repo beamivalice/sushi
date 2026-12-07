@@ -1,8 +1,10 @@
-//! The test files of `src/inkling2/`, read by `src/tests_inkling2.zig` (and `src/tests_host_bills.zig` once the arch
-//! joins `arch/registry.zig`). One `@import("<file>.zig"),` a line: build.zig reads `host_tests` as text.
+//! The test files of `src/inkling2/`, read by `src/tests_inkling2.zig` and `src/tests_host_bills.zig`.
+//! One `@import("<file>.zig"),` a line: build.zig reads `host_tests` as text.
 
 /// The test files the MLX root runs for this arch.
-pub const tests = .{};
+pub const tests = .{
+    @import("arch.zig"),
+};
 
 /// The MLX-free test files the host tier runs for this arch.
 pub const host_tests = .{
