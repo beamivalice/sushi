@@ -27,6 +27,7 @@
   <symbol id="i-sliders" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 8h9m5 0h2M4 16h3m5 0h8"/><circle cx="15.5" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9.5" cy="16" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
   <symbol id="i-pulse" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l2.5-6 4 12 2.5-6h5"/></symbol>
   <symbol id="i-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 5h16v11H10l-5 4v-4H4Z"/></symbol>
+  <symbol id="i-board" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M7.5 9.5h9M7.5 14h6"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m11.3 11.7 8.2-8.2m-3 3 2.5 2.5m-5-.5 2 2"/></symbol>
 </svg>
 
@@ -58,6 +59,7 @@
     <a id="navChat" href="/chat" aria-label="Chat"><svg class="nav-i" aria-hidden="true"><use href="#i-chat"/></svg><span class="nav-l">Chat</span></a>
     <a id="navModels" href="/models" aria-label="Models"><svg class="nav-i" aria-hidden="true"><use href="#i-box"/></svg><span class="nav-l">Models</span><span class="nav-dot" id="navModelsDot" title="New model packs to download" hidden></span></a>
     <a id="navSettings" href="/settings" aria-label="Settings"><svg class="nav-i" aria-hidden="true"><use href="#i-sliders"/></svg><span class="nav-l">Settings</span></a>
+    <a id="navBoard" href="/board" aria-label="Board"><svg class="nav-i" aria-hidden="true"><use href="#i-board"/></svg><span class="nav-l">Board</span></a>
   </nav>
   <span class="spacer"></span>
   <div class="topbar-actions">
@@ -396,6 +398,57 @@
       <div class="card-b"><div class="kv"><span>Version</span><span id="aboutVersion">-</span></div>
         <div class="bulk" style="margin-top:12px"><button class="btn sm" id="forgetKeyButton" type="button" hidden>Forget the API key</button></div></div>
     </section>
+  </div>
+</section>
+<section id="boardPanel" class="panel page" aria-label="Board" hidden>
+  <div class="page-head">
+    <div class="in">
+      <div class="titles">
+        <h1>Board</h1>
+        <p class="sub">Centralized MCP message board &amp; live worker fleet</p>
+      </div>
+      <div class="board-head-actions">
+        <span class="board-status"><span class="dot" id="boardStatusDot"></span><span id="boardStatusLabel">Idle</span></span>
+        <button class="btn sm" id="boardRefresh" type="button"><svg width="13" height="13" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+      </div>
+    </div>
+  </div>
+  <div class="page-body board-body">
+    <section class="card" id="boardOffline" hidden>
+      <div class="card-h">MCP message board is off</div>
+      <div class="card-b board-offline-body">
+        <p id="boardOfflineDetail">Start sushi with <code>--mcp-port 12346</code> (or enable the HTTP MCP server in Settings) to use the live message board.</p>
+        <div class="bulk">
+          <button class="btn sm primary" id="boardOpenSettings" type="button">Open Settings</button>
+          <button class="btn sm" id="boardRetry" type="button">Retry</button>
+        </div>
+      </div>
+    </section>
+    <div id="boardContent" class="board-layout">
+      <section class="card" id="boardWorkersCard">
+        <div class="card-h">
+          <span>Workers</span>
+          <span class="sub muted num" id="boardWorkerCount">0 workers</span>
+        </div>
+        <div class="card-b">
+          <div id="boardWorkers" class="board-workers" aria-live="polite"></div>
+        </div>
+      </section>
+      <section class="card board-feed-card" id="boardFeedCard">
+        <div class="card-h">
+          <span>Messages</span>
+          <span class="sub muted" id="boardFeedback" aria-live="polite"></span>
+        </div>
+        <div class="board-feed-wrap">
+          <div id="boardEmpty" class="board-empty">No messages yet. Post below as <code>@user</code>, or mention <code>@all</code> / <code>@worker-name</code>.</div>
+          <div id="boardFeed" class="board-feed" aria-live="polite"></div>
+        </div>
+        <div id="boardComposer" class="board-composer">
+          <textarea id="boardInput" rows="2" placeholder="Post to board as @user (Enter to send, Shift+Enter for a new line; @name or @all steers live workers)" aria-label="Board message"></textarea>
+          <button class="btn primary" id="boardSend" type="button" aria-label="Post message"><svg width="15" height="15" aria-hidden="true"><use href="#i-send"/></svg>Post</button>
+        </div>
+      </section>
+    </div>
   </div>
 </section>
 </main>

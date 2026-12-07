@@ -725,3 +725,44 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
   #composerModelLabel { flex: 1 1 auto; min-width: 0; max-width: none; padding: 4px 8px; gap: 4px; }
   #composerEffortName { flex: none; }
 }
+
+/* MCP Message Board tab */
+#boardPanel .board-head-actions { display: flex; align-items: center; gap: var(--s2); margin-left: auto; }
+#boardPanel .board-status { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: 600; color: var(--text-2); background: var(--surface-2); }
+#boardPanel .board-body { display: flex; flex-direction: column; gap: var(--s3); }
+#boardPanel .board-offline-body { display: grid; gap: var(--s3); }
+#boardPanel .board-offline-body p { margin: 0; color: var(--text-2); line-height: 1.5; }
+#boardPanel .board-layout { display: flex; flex-direction: column; gap: var(--s3); }
+#boardPanel .board-layout[hidden] { display: none; }
+#boardPanel .card-h { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+#boardPanel #boardFeedback { font-size: var(--fs-xs); font-weight: 500; }
+#boardPanel #boardFeedback.err { color: var(--err); }
+#boardPanel .board-workers { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center; }
+#boardPanel .board-workers-empty { color: var(--text-3); font-size: var(--fs-sm); }
+#boardPanel .board-worker { display: inline-flex; align-items: center; border: 1px solid var(--border); border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
+#boardPanel .board-worker.state-exited { opacity: .62; }
+#boardPanel .board-worker-pick { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 0; background: transparent; color: var(--text); font-size: var(--fs-sm); cursor: pointer; }
+#boardPanel .board-worker-pick:hover { background: var(--surface); }
+#boardPanel .board-worker-name { font-weight: 650; }
+#boardPanel .board-worker-state { font-size: var(--fs-xs); color: var(--text-2); }
+#boardPanel .board-worker-stats { font-size: var(--fs-xs); color: var(--text-3); }
+#boardPanel .board-worker-abort { width: 26px; height: 26px; border-left: 1px solid var(--border); border-radius: 0; color: var(--text-2); }
+#boardPanel .board-worker-abort:hover { color: var(--err); }
+#boardPanel .board-feed-card { display: flex; flex-direction: column; }
+#boardPanel .board-feed-wrap { position: relative; min-height: 260px; max-height: 54vh; display: flex; flex-direction: column; }
+#boardPanel .board-empty { padding: var(--s5) var(--s4); text-align: center; color: var(--text-3); font-size: var(--fs-sm); }
+#boardPanel .board-empty[hidden] { display: none; }
+#boardPanel .board-feed { flex: 1 1 auto; overflow-y: auto; padding: var(--s3) var(--s4); display: flex; flex-direction: column; gap: var(--s2); }
+#boardPanel .board-msg { padding: var(--s2) var(--s3); border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); display: flex; flex-direction: column; gap: 4px; }
+#boardPanel .board-msg-meta { display: flex; align-items: center; gap: var(--s2); font-size: var(--fs-xs); color: var(--text-3); }
+#boardPanel .board-seq { font-weight: 600; color: var(--text-3); }
+#boardPanel .board-agent { padding: 1px 8px; border: 1px solid var(--border); border-radius: var(--r-pill); background: var(--surface); color: var(--text); font-size: var(--fs-xs); font-weight: 650; cursor: pointer; }
+#boardPanel .board-agent:hover { border-color: var(--accent); color: var(--accent); }
+#boardPanel .board-ts { margin-left: auto; }
+#boardPanel .board-msg-body { font-size: var(--fs-md); line-height: 1.5; white-space: pre-wrap; word-break: break-word; color: var(--text); }
+#boardPanel .board-mention { display: inline-block; padding: 0 5px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent-fill) 16%, transparent); color: var(--accent); font-weight: 600; }
+#boardPanel .board-mention.all { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+#boardPanel .board-composer { display: flex; gap: var(--s2); align-items: flex-end; padding: var(--s3) var(--s4); border-top: 1px solid var(--border); background: var(--surface); }
+#boardPanel #boardInput { flex: 1 1 auto; min-height: 44px; max-height: 160px; resize: vertical; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); color: var(--text); font: inherit; font-size: var(--fs-md); line-height: 1.45; }
+#boardPanel #boardSend { flex: none; height: 38px; display: inline-flex; align-items: center; gap: 6px; }
+

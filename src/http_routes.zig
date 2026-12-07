@@ -36,6 +36,11 @@ pub const RouteId = enum {
     downloads,
     downloads_cancel,
     slots_cancel,
+    board_messages,
+    board_wait,
+    board_post,
+    board_workers,
+    board_workers_abort,
     tools,
     update,
 };
@@ -93,6 +98,7 @@ pub const table = [_]Spec{
     .{ .id = .chat_page, .pattern = "/downloads", .allow = "GET, HEAD", .auth_exempt_get = true },
     .{ .id = .chat_page, .pattern = "/models", .allow = "GET, HEAD", .auth_exempt_get = true },
     .{ .id = .chat_page, .pattern = "/settings", .allow = "GET, HEAD", .auth_exempt_get = true },
+    .{ .id = .chat_page, .pattern = "/board", .allow = "GET, HEAD", .auth_exempt_get = true },
 
     // Health, metrics, props, tokenizer endpoints.
     .{ .id = .health, .pattern = "/health", .allow = "GET, HEAD", .auth_exempt_get = true },
@@ -125,6 +131,11 @@ pub const table = [_]Spec{
     .{ .id = .downloads, .pattern = "/v1/downloads", .allow = "GET, HEAD, POST", .cross_origin = .always },
     .{ .id = .downloads_cancel, .pattern = "/v1/downloads/cancel", .allow = "POST", .cross_origin = .always },
     .{ .id = .slots_cancel, .pattern = "/v1/slots/cancel", .allow = "POST", .cross_origin = .always },
+    .{ .id = .board_messages, .pattern = "/api/board/messages", .allow = "GET, HEAD", .cross_origin = .always },
+    .{ .id = .board_wait, .pattern = "/api/board/wait", .allow = "GET", .cross_origin = .always },
+    .{ .id = .board_post, .pattern = "/api/board/post", .allow = "POST", .cross_origin = .always },
+    .{ .id = .board_workers, .pattern = "/api/board/workers", .allow = "GET, HEAD", .cross_origin = .always },
+    .{ .id = .board_workers_abort, .pattern = "/api/board/workers/abort", .allow = "POST", .cross_origin = .always },
     .{ .id = .tools, .pattern = "/v1/tools", .allow = "POST" },
     .{ .id = .update, .pattern = "/v1/update", .allow = "POST" },
 
@@ -224,6 +235,18 @@ test "http_routes: exact sub-routes win over prefix routes and unknown paths ret
     try testing.expectEqual(RouteId.models_loop_check, find("/v1/models/loop/check").?.id);
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/models/loop/download"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/v1/models/loop/check"));
+    try testing.expectEqual(RouteId.chat_page, find("/board").?.id);
+    try testing.expectEqual(RouteId.board_messages, find("/api/board/messages").?.id);
+    try testing.expectEqual(RouteId.board_wait, find("/api/board/wait").?.id);
+    try testing.expectEqual(RouteId.board_post, find("/api/board/post").?.id);
+    try testing.expectEqual(RouteId.board_workers, find("/api/board/workers").?.id);
+    try testing.expectEqual(RouteId.board_workers_abort, find("/api/board/workers/abort").?.id);
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/messages"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/wait"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/post"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers"));
+    try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers/abort"));
+    try testing.expect(restrictsCorsPath("/api/board/post"));
     try testing.expectEqual(RouteId.models_item, find("/v1/models/some-model").?.id);
     try testing.expectEqual(RouteId.responses_compact, find("/v1/responses/compact").?.id);
     try testing.expectEqual(RouteId.responses_item, find("/v1/responses/resp_1").?.id);

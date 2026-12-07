@@ -90,6 +90,7 @@ pub const ServeEnv = struct {
     mcp_server: ?*mcp_http_server.HttpMcpServer = null,
 
     pub fn deinit(self: *ServeEnv, allocator: std.mem.Allocator) void {
+        server_state.global_mcp_server = null;
         if (self.mcp_server) |ms| ms.stopAndDeinit();
         if (self.discovery_storage) |*d| d.deinit();
         log.closeFile();
@@ -375,6 +376,7 @@ pub fn prepareServeEnv(
                 log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
                 std.process.exit(1);
             };
+            server_state.global_mcp_server = env.mcp_server;
             log.info("MCP HTTP listener: http://127.0.0.1:{d}/mcp (filesystem={s})\n", .{
                 launch.mcp_port,
                 if (launch.mcp_root != null) "confined" else "off",

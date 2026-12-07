@@ -51,6 +51,12 @@
     "file": "js/admin.js"
   },
   {
+    "text": "</script>\n<script id=\"boardScript\">\n"
+  },
+  {
+    "file": "js/board.js"
+  },
+  {
     "text": "</script>\n<script id=\"dashboardScript\">\n\n"
   },
   {

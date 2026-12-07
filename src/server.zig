@@ -684,6 +684,7 @@ fn stopServing(io: std.Io, accept_thread: *?std.Thread, listener: *?std.Io.net.S
     requestShutdown();
     downloads.stop();
     loop_download.stop();
+    if (server_state.global_mcp_server) |ms| ms.cancelAllWaits();
     if (accept_thread.*) |t| {
         t.join();
         accept_thread.* = null;
@@ -1112,6 +1113,24 @@ pub fn handleConnection(
         },
         .slots_cancel => {
             try handleSlotCancel(allocator, stream, request_body);
+            return;
+        },
+        .board_messages, .board_wait, .board_post, .board_workers, .board_workers_abort => {
+            const ms = server_state.global_mcp_server orelse {
+                try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "mcp_disabled", "MCP message board is off (start with --mcp-port 12346)", 503);
+                return;
+            };
+            const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
+            const res = switch (r.id) {
+                .board_messages => ms.handleBoardMessages(allocator, query),
+                .board_wait => ms.handleBoardWait(allocator, query),
+                .board_post => ms.handleBoardPost(allocator, request_body),
+                .board_workers => ms.handleBoardWorkers(allocator),
+                .board_workers_abort => ms.handleBoardWorkerAbort(allocator, request_body),
+                else => unreachable,
+            };
+            defer res.deinit(allocator);
+            try http_conn.sendResponseQuietWithHeaders(stream, res.status_line, "application/json", res.body, "Cache-Control: no-store\r\n");
             return;
         },
         .models_rescan => {

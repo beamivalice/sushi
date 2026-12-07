@@ -27,7 +27,7 @@ function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null 
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
   async function handle(route) {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
-    if (/^\/(chat|dashboard|models|settings|downloads)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+    if (/^\/(chat|dashboard|models|settings|downloads|board)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
     calls.push({ path: p, method: request.method() });
     if (apiKey && request.headers().authorization !== `Bearer ${apiKey}`) return route.fulfill(json({ error: { message: 'bad key' } }, 401));
     if (down) return route.abort();
@@ -41,6 +41,10 @@ function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null 
       case '/v1/downloads': return route.fulfill(json({ ram_bytes: 64 * 2 ** 30, ram_gb: 64, dest: { path: '/m', source: 'default', locked: false, volume: 'Disk', free_bytes: 2 ** 40, total_bytes: 2 ** 41 }, catalog: 'ready', refreshing: false, packs: [{ repo: 'beamster/A-Sushi-2bpw', name: 'a', tag: '2bpw', size_bytes: 2 ** 34, tier_gb: 48, fits: true, recommended: true, installed: false, path: null, partial_bytes: null, update: null, launch: null }], jobs: [] }));
       case '/metrics.json': return metrics === 200 ? route.fulfill(json({ counters: {}, gauges: {}, histograms: {}, sessions: [] })) : route.fulfill(json({ error: { message: 'off' } }, metrics));
       case '/metrics/enable': return route.fulfill(json({ metrics: true }));
+      case '/api/board/messages': return route.fulfill(json({ head: 1, messages: [{ seq: 1, agent: 'alice', ts_ms: Date.now(), text: 'hello @user' }] }));
+      case '/api/board/wait': await new Promise((r) => setTimeout(r, 400)); return route.fulfill(json({ head: 1, timed_out: true, cancelled: false, messages: [] }));
+      case '/api/board/workers': return route.fulfill(json({ workers: [{ worker_id: 'w1', name: 'alice', flavor: 'omp', pid: 123, state: 'idle', turns: 1, tool_calls: 2 }] }));
+      case '/api/board/post': return route.fulfill(json({ seq: 2, head: 2, ts_ms: Date.now(), steered: 0, woken: 1, failed: 0 }));
       default: return route.fulfill(json({}, 404));
     }
   }
@@ -76,7 +80,7 @@ async function main() {
     {
       // The phone: nothing scrolls sideways on any tab, and the More menu holds the view and theme switches.
       const server = makeServer();
-      for (const view of ['/chat', '/dashboard', '/models', '/settings', '/downloads']) {
+      for (const view of ['/chat', '/dashboard', '/models', '/settings', '/downloads', '/board']) {
         const { page, context } = await open(browser, server, view, { viewport: PHONE, mode: 'advanced' });
         await page.waitForTimeout(500);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, `${view} fits 390 px`);
@@ -114,9 +118,9 @@ async function main() {
     for (const viewport of [{ width: 1440, height: 900 }, { width: 2000, height: 1050 }]) {
       // Heading and content share one left edge on the tabs that use the page frame.
       const server = makeServer();
-      for (const view of ['/dashboard', '/models', '/settings', '/downloads']) {
+      for (const view of ['/dashboard', '/models', '/settings', '/downloads', '/board']) {
         const { page, context } = await open(browser, server, view, { viewport });
-        await page.waitForSelector(`#${{ '/dashboard': 'dashPanel', '/models': 'modelsPanel', '/settings': 'settingsPanel', '/downloads': 'modelsPanel' }[view]} .page-head h1`);
+        await page.waitForSelector(`#${{ '/dashboard': 'dashPanel', '/models': 'modelsPanel', '/settings': 'settingsPanel', '/downloads': 'modelsPanel', '/board': 'boardPanel' }[view]} .page-head h1`);
         await page.waitForTimeout(400);
         const edges = await page.evaluate(() => {
           const panel = [...document.querySelectorAll('.panel')].find((p) => !p.hidden);
@@ -133,7 +137,7 @@ async function main() {
       // The type scale: the sizes on screen are the seven of the design system (plus chat markdown headings).
       const allowed = new Set([11, 12, 13, 15, 17, 22, 28]);
       const server = makeServer();
-      for (const [view, mode] of [['/chat', 'advanced'], ['/dashboard', 'advanced'], ['/dashboard', 'compact'], ['/models', 'advanced'], ['/settings', 'advanced'], ['/downloads', 'advanced']]) {
+      for (const [view, mode] of [['/chat', 'advanced'], ['/dashboard', 'advanced'], ['/dashboard', 'compact'], ['/models', 'advanced'], ['/settings', 'advanced'], ['/downloads', 'advanced'], ['/board', 'advanced']]) {
         const { page, context } = await open(browser, server, view, { mode });
         await page.waitForTimeout(700);
         const sizes = await page.evaluate(() => {
@@ -226,21 +230,21 @@ async function main() {
       await page.waitForSelector('#dashPanel:not([hidden])');
       assert.equal(await page.getAttribute('#navDashboard', 'aria-current'), 'page', 'the root shows the Dashboard');
       assert.equal(await page.evaluate(() => document.getElementById('chatPanel').inert), true);
-      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.textContent)), ['Dashboard', 'Chat', 'Models', 'Settings']);
+      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.textContent)), ['Dashboard', 'Chat', 'Models', 'Settings', 'Board']);
       const shown = (p) => p.$$eval('#viewNav a', (links) => links.map((a) => [a.getAttribute('aria-label'), !!a.querySelector('.nav-i')?.getBoundingClientRect().width, !!a.querySelector('.nav-l')?.getBoundingClientRect().width]));
-      assert.deepEqual(await shown(page), [['Dashboard', true, true], ['Chat', true, true], ['Models', true, true], ['Settings', true, true]], 'icon and label on a wide screen');
+      assert.deepEqual(await shown(page), [['Dashboard', true, true], ['Chat', true, true], ['Models', true, true], ['Settings', true, true], ['Board', true, true]], 'icon and label on a wide screen');
       await page.click('#navChat');
       assert.equal(new URL(page.url()).pathname, '/chat');
       await page.goBack();
       assert.equal(await page.getAttribute('#navDashboard', 'aria-current'), 'page', 'Back from the chat returns to the Dashboard');
       await context.close();
       const phone = await open(browser, makeServer(), '/', { viewport: PHONE });
-      assert.deepEqual(await shown(phone.page), [['Dashboard', true, false], ['Chat', true, false], ['Models', true, false], ['Settings', true, false]], 'same order on a phone, as icons named by their labels');
+      assert.deepEqual(await shown(phone.page), [['Dashboard', true, false], ['Chat', true, false], ['Models', true, false], ['Settings', true, false], ['Board', true, false]], 'same order on a phone, as icons named by their labels');
       await phone.context.close();
     }
 
     {
-      // Cmd+1..4 (Ctrl+1..4 off a Mac) switch Dashboard, Chat, Models, Settings, even from the chat prompt, and each link names its key.
+      // Cmd+1..5 (Ctrl+1..5 off a Mac) switch Dashboard, Chat, Models, Settings, Board, even from the chat prompt, and each link names its key.
       const { page, context } = await open(browser, makeServer(), '/');
       await page.waitForSelector('#dashPanel:not([hidden])');
       const at = () => new URL(page.url()).pathname;
@@ -253,17 +257,19 @@ async function main() {
       await page.keyboard.press('Control+4');
       assert.equal(at(), '/settings', 'Ctrl+4 works too');
       await page.keyboard.press('Meta+5');
-      assert.equal(at(), '/settings', 'Cmd+5 is no tab');
+      assert.equal(at(), '/board', 'Cmd+5 opens the Board');
+      await page.keyboard.press('Meta+6');
+      assert.equal(at(), '/board', 'Cmd+6 is no tab');
       await page.keyboard.press('Meta+1');
       assert.equal(at(), '/dashboard', 'Cmd+1 returns to the Dashboard');
       await page.keyboard.press('Meta+Shift+2');
       assert.equal(at(), '/dashboard', 'a shifted digit is not a tab switch');
-      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Meta+1', 'Meta+2', 'Meta+3', 'Meta+4']);
+      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Meta+1', 'Meta+2', 'Meta+3', 'Meta+4', 'Meta+5']);
       await page.keyboard.press('Meta+2');
       assert.equal(await page.inputValue('#promptInput'), 'half a thought', 'the prompt survives the tab round trip');
       await context.close();
       const pc = await open(browser, makeServer(), '/', { platform: 'Win32' });
-      assert.deepEqual(await pc.page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Control+1', 'Control+2', 'Control+3', 'Control+4'], 'off a Mac the links name the key that works');
+      assert.deepEqual(await pc.page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Control+1', 'Control+2', 'Control+3', 'Control+4', 'Control+5'], 'off a Mac the links name the key that works');
       await pc.context.close();
       const keyed = await open(browser, makeServer({ apiKey: 'sekret' }), '/chat');
       await keyed.page.waitForSelector('#keyOverlay:not([hidden])');

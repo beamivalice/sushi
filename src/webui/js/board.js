@@ -1,0 +1,430 @@
+(() => {
+  "use strict";
+
+  const q = (id) => document.getElementById(id);
+  const WAIT_TIMEOUT_MS = 25000;
+  const MAX_DOM_MESSAGES = 500;
+
+  let active = false;
+  let headSeq = 0;
+  let seenSeqs = new Set();
+  let waitAbort = null;
+  let retryTimer = null;
+  let loopGen = 0;
+  let sending = false;
+  let offline = false;
+
+  const panel = () => q("boardPanel");
+  const isVisible = () => active && document.visibilityState === "visible";
+
+  function setStatus(tone, label) {
+    const dot = q("boardStatusDot");
+    const txt = q("boardStatusLabel");
+    if (dot) dot.className = "dot" + (tone ? " " + tone : "");
+    if (txt) txt.textContent = label;
+  }
+
+  function setFeedback(text, isError = false) {
+    const node = q("boardFeedback");
+    if (!node) return;
+    node.textContent = text || "";
+    node.classList.toggle("err", !!isError);
+  }
+
+  function setOffline(isOff, detail) {
+    offline = isOff;
+    const offCard = q("boardOffline");
+    const content = q("boardContent");
+    if (offCard) offCard.hidden = !isOff;
+    if (content) content.hidden = isOff;
+    if (isOff) {
+      const msg = q("boardOfflineDetail");
+      if (msg && detail) msg.textContent = detail;
+      setStatus("warn", "Offline");
+    }
+  }
+
+  function formatErrorBody(raw, fallback) {
+    if (!raw) return fallback;
+    try {
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.error === "string") return parsed.error;
+      if (typeof parsed?.error?.message === "string") return parsed.error.message;
+    } catch {}
+    return raw.trim() || fallback;
+  }
+
+  function formatTime(tsMs) {
+    if (!tsMs) return "";
+    const d = new Date(Number(tsMs));
+    if (Number.isNaN(d.getTime())) return "";
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  }
+
+  function insertMention(name) {
+    const input = q("boardInput");
+    if (!input || !name) return;
+    const token = "@" + name + " ";
+    const start = input.selectionStart ?? input.value.length;
+    const end = input.selectionEnd ?? input.value.length;
+    const before = input.value.slice(0, start);
+    const after = input.value.slice(end);
+    const pad = before.length > 0 && !/\s$/.test(before) ? " " : "";
+    const next = before + pad + token + after;
+    input.value = next;
+    const caret = (before + pad + token).length;
+    input.focus();
+    input.setSelectionRange(caret, caret);
+  }
+
+  // XSS-safe plain-text renderer with highlighted `@mention` badges matching backend boundary rules.
+  function renderMessageText(container, text) {
+    const s = String(text ?? "");
+    const re = /@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
+    let last = 0;
+    let m;
+    while ((m = re.exec(s)) !== null) {
+      const at = m.index;
+      const end = at + m[0].length;
+      const prevOk = at === 0 || !/[A-Za-z0-9_.]/.test(s[at - 1]);
+      const nextOk = end >= s.length || !/[A-Za-z0-9_(-]/.test(s[end]);
+      if (!prevOk || !nextOk) continue;
+      if (at > last) container.appendChild(document.createTextNode(s.slice(last, at)));
+      const pill = el("span", "board-mention" + (m[1].toLowerCase() === "all" ? " all" : ""), m[0]);
+      container.appendChild(pill);
+      last = end;
+    }
+    if (last < s.length) container.appendChild(document.createTextNode(s.slice(last)));
+  }
+
+  function buildMessageRow(msg) {
+    const row = el("article", "board-msg");
+    row.dataset.seq = String(msg.seq);
+
+    const meta = el("div", "board-msg-meta");
+    meta.appendChild(el("span", "board-seq num", "#" + msg.seq));
+
+    const agentBtn = el("button", "board-agent", "@" + (msg.agent || "unknown"));
+    agentBtn.type = "button";
+    agentBtn.title = "Insert @" + (msg.agent || "") + " into composer";
+    agentBtn.addEventListener("click", () => insertMention(msg.agent));
+    meta.appendChild(agentBtn);
+
+    const ts = el("time", "board-ts num", formatTime(msg.ts_ms));
+    if (msg.ts_ms) {
+      const d = new Date(Number(msg.ts_ms));
+      if (!Number.isNaN(d.getTime())) ts.title = d.toISOString();
+    }
+    meta.appendChild(ts);
+
+    const body = el("div", "board-msg-body");
+    renderMessageText(body, msg.text);
+
+    row.appendChild(meta);
+    row.appendChild(body);
+    return row;
+  }
+
+  function appendMessages(messages, { reset = false } = {}) {
+    const feed = q("boardFeed");
+    const empty = q("boardEmpty");
+    if (!feed) return;
+
+    const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 64;
+    if (reset) {
+      feed.replaceChildren();
+      seenSeqs.clear();
+    }
+
+    let added = 0;
+    for (const msg of messages || []) {
+      const seq = Number(msg.seq);
+      if (Number.isFinite(seq) && seq > headSeq) headSeq = seq;
+      if (seenSeqs.has(seq)) continue;
+      seenSeqs.add(seq);
+      feed.appendChild(buildMessageRow(msg));
+      added += 1;
+    }
+
+    while (feed.children.length > MAX_DOM_MESSAGES) {
+      const first = feed.firstElementChild;
+      if (!first) break;
+      seenSeqs.delete(Number(first.dataset.seq));
+      first.remove();
+    }
+
+    if (empty) empty.hidden = feed.children.length > 0;
+    if ((added > 0 || reset) && (nearBottom || reset)) {
+      feed.scrollTop = feed.scrollHeight;
+    }
+  }
+
+  function renderWorkers(workers) {
+    const strip = q("boardWorkers");
+    const countNode = q("boardWorkerCount");
+    if (!strip) return;
+    const list = Array.isArray(workers) ? workers : [];
+    const liveCount = list.filter((w) => w.state !== "exited").length;
+    if (countNode) countNode.textContent = list.length ? `${liveCount} active · ${list.length} total` : "0 workers";
+
+    strip.replaceChildren();
+    if (!list.length) {
+      strip.appendChild(el("span", "board-workers-empty", "No active RPC workers. Mention @name once workers are spawned via MCP."));
+      return;
+    }
+
+    for (const w of list) {
+      const state = String(w.state || "unknown");
+      const name = String(w.name || w.worker_id || "worker");
+      const wid = String(w.worker_id || name);
+      const card = el("div", "board-worker state-" + state);
+
+      const mentionBtn = el("button", "board-worker-pick");
+      mentionBtn.type = "button";
+      mentionBtn.title = `Click to insert @${name} (${wid}, pid ${w.pid ?? "?"})`;
+      mentionBtn.addEventListener("click", () => insertMention(name));
+
+      const dot = el("span", "dot " + (state === "running" ? "ok" : state === "idle" ? "warn" : state === "error" ? "err" : ""));
+      mentionBtn.appendChild(dot);
+      mentionBtn.appendChild(el("span", "board-worker-name", "@" + name));
+      mentionBtn.appendChild(el("span", "board-worker-state", state));
+      const stats = el("span", "board-worker-stats num", `${w.turns ?? 0}t · ${w.tool_calls ?? 0}c`);
+      mentionBtn.appendChild(stats);
+      card.appendChild(mentionBtn);
+
+      if (state !== "exited") {
+        const abortBtn = el("button", "icon-btn board-worker-abort");
+        abortBtn.type = "button";
+        abortBtn.title = `Terminate worker ${name} (${wid})`;
+        abortBtn.setAttribute("aria-label", `Terminate worker ${name}`);
+        abortBtn.appendChild(icon("stop", 12));
+        abortBtn.addEventListener("click", () => abortWorker(wid, name));
+        card.appendChild(abortBtn);
+      }
+
+      strip.appendChild(card);
+    }
+  }
+
+  async function abortWorker(wid, name) {
+    const ok = await confirmAction({
+      title: `Terminate worker @${name}?`,
+      body: "Sends abort and terminates the worker subprocess.",
+      rows: [["Worker", `@${name} (${wid})`]],
+      confirm: "Terminate",
+    });
+    if (!ok) return;
+    try {
+      const resp = await api("/api/board/workers/abort", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ worker_id: wid, terminate: true }),
+      });
+      const raw = await resp.text();
+      if (!resp.ok) {
+        toast(formatErrorBody(raw, `Abort failed (${resp.status})`), "err");
+        return;
+      }
+      toast(`Terminated @${name}`, "ok");
+      if (isVisible()) refreshWorkers();
+    } catch (err) {
+      toast("Failed to abort worker: " + (err?.message || err), "err");
+    }
+  }
+
+  async function refreshWorkers(signal) {
+    try {
+      const resp = await api("/api/board/workers", { signal });
+      if (resp.status === 503) return false;
+      if (!resp.ok) return true;
+      const data = await resp.json();
+      renderWorkers(data.workers);
+      return true;
+    } catch (err) {
+      if (err?.name === "AbortError") throw err;
+      return true;
+    }
+  }
+
+  function stopPolling() {
+    loopGen += 1;
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    if (waitAbort) {
+      waitAbort.abort();
+      waitAbort = null;
+    }
+  }
+
+  async function startLoop({ reset = false } = {}) {
+    stopPolling();
+    if (!isVisible()) return;
+
+    const gen = loopGen;
+    const ctrl = new AbortController();
+    waitAbort = ctrl;
+    const signal = ctrl.signal;
+
+    setStatus("warn", "Connecting…");
+    try {
+      const [msgResp, workersResp] = await Promise.all([
+        api(`/api/board/messages?since=${reset ? 0 : headSeq}&limit=100`, { signal }),
+        api("/api/board/workers", { signal }),
+      ]);
+      if (gen !== loopGen || signal.aborted) return;
+
+      if (msgResp.status === 503 || workersResp.status === 503) {
+        const raw = msgResp.status === 503 ? await msgResp.text() : await workersResp.text();
+        setOffline(true, formatErrorBody(raw, "MCP message board is off (start with --mcp-port 12346)."));
+        return;
+      }
+      if (msgResp.status === 401 || workersResp.status === 401) {
+        setStatus("warn", "Locked");
+        return;
+      }
+      if (!msgResp.ok) {
+        throw new Error(formatErrorBody(await msgResp.text(), `HTTP ${msgResp.status}`));
+      }
+
+      const msgData = await msgResp.json();
+      setOffline(false);
+      if (Number.isFinite(Number(msgData.head)) && Number(msgData.head) > headSeq) {
+        headSeq = Number(msgData.head);
+      }
+      appendMessages(msgData.messages, { reset });
+
+      if (workersResp.ok) {
+        const wData = await workersResp.json();
+        renderWorkers(wData.workers);
+      }
+      setStatus("ok", "Live");
+
+      // Zero-CPU kernel condvar long-poll loop while active and visible.
+      while (gen === loopGen && !signal.aborted && isVisible()) {
+        const waitStart = Date.now();
+        const waitResp = await api(`/api/board/wait?since=${headSeq}&timeout_ms=${WAIT_TIMEOUT_MS}`, { signal });
+        if (gen !== loopGen || signal.aborted) return;
+
+        if (waitResp.status === 503) {
+          setOffline(true, formatErrorBody(await waitResp.text(), "MCP message board is off (start with --mcp-port 12346)."));
+          return;
+        }
+        if (waitResp.status === 401) {
+          setStatus("warn", "Locked");
+          return;
+        }
+        if (!waitResp.ok) {
+          throw new Error(formatErrorBody(await waitResp.text(), `HTTP ${waitResp.status}`));
+        }
+
+        const waitData = await waitResp.json();
+        if (Number.isFinite(Number(waitData.head)) && Number(waitData.head) > headSeq) {
+          headSeq = Number(waitData.head);
+        }
+        if (Array.isArray(waitData.messages) && waitData.messages.length > 0) {
+          appendMessages(waitData.messages);
+        }
+        await refreshWorkers(signal);
+        if (waitData.cancelled) {
+          setStatus("warn", "Reconnecting…");
+          retryTimer = setTimeout(() => { if (gen === loopGen && isVisible()) startLoop(); }, 2000);
+          return;
+        }
+        setStatus("ok", "Live");
+        if (waitData.timed_out && Date.now() - waitStart < 200) {
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, 250);
+            signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+          });
+        }
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || gen !== loopGen) return;
+      setStatus("err", "Disconnected");
+      retryTimer = setTimeout(() => { if (gen === loopGen && isVisible()) startLoop(); }, 2000);
+    }
+  }
+
+  async function sendPost() {
+    const input = q("boardInput");
+    const btn = q("boardSend");
+    if (!input || sending || offline) return;
+    const text = input.value.trim();
+    if (!text) return;
+
+    sending = true;
+    if (btn) btn.disabled = true;
+    setFeedback("Sending…");
+    try {
+      const resp = await api("/api/board/post", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent: "user", text }),
+      });
+      const raw = await resp.text();
+      if (resp.status === 503) {
+        setOffline(true, formatErrorBody(raw, "MCP message board is off (start with --mcp-port 12346)."));
+        return;
+      }
+      if (!resp.ok) {
+        setFeedback(formatErrorBody(raw, `Post failed (${resp.status})`), true);
+        return;
+      }
+      const res = JSON.parse(raw);
+      input.value = "";
+      const parts = [`Sent #${res.seq}`];
+      if (res.steered) parts.push(`steered ${res.steered}`);
+      if (res.woken) parts.push(`woken ${res.woken}`);
+      if (res.failed) parts.push(`failed ${res.failed}`);
+      setFeedback(parts.join(" · "));
+      if (isVisible()) refreshWorkers();
+    } catch (err) {
+      setFeedback("Send failed: " + (err?.message || err), true);
+    } finally {
+      sending = false;
+      if (btn) btn.disabled = false;
+      input.focus();
+    }
+  }
+
+  q("boardSend")?.addEventListener("click", () => sendPost());
+  q("boardInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendPost();
+    }
+  });
+  q("boardRefresh")?.addEventListener("click", () => {
+    if (isVisible()) startLoop({ reset: true });
+  });
+  q("boardRetry")?.addEventListener("click", () => {
+    if (isVisible()) startLoop({ reset: true });
+  });
+  q("boardOpenSettings")?.addEventListener("click", () => {
+    q("navSettings")?.click();
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!active) return;
+    if (document.visibilityState === "visible") startLoop();
+    else stopPolling();
+  });
+  window.addEventListener("pagehide", () => stopPolling());
+
+  window.sushiBoard = {
+    show(view) {
+      const on = view === "board";
+      active = on;
+      const p = panel();
+      if (p) p.hidden = !on;
+      if (on && document.visibilityState === "visible") {
+        startLoop({ reset: headSeq === 0 });
+      } else {
+        stopPolling();
+      }
+    },
+    refresh() {
+      if (isVisible()) startLoop({ reset: true });
+    },
+  };
+})();
