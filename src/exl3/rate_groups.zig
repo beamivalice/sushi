@@ -2064,7 +2064,7 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
 
 /// `moeDecodeClamped` with explicit per-call routed-NAX options.
 pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int, opts: DecodeOpts) !mlx.mlx_array {
-    if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
+    if (!rg_kernels.validLimit(limit)) return error.InvalidExl3Clamp;
     if (rb.prefill_only) return error.Exl3SplitBankIsPrefillOnly;
     if (opts.expand != null and (shared == null or gate != null)) return error.BadExl3Shape;
     const geo = raggedGeometry(rb, topk);
@@ -2625,6 +2625,17 @@ const PlaneSource = union(enum) {
 
 const GateUp = struct { gate: GroupPlanes, up: GroupPlanes };
 
+/// `moeDecode` with Inkling-2's softcapped SwiGLU, `(gate_cap * tanh(g / gate_cap)) * sigmoid(g) * (up_cap * tanh(u / up_cap))`
+/// with the sigmoid on the uncapped gate; whole-number caps in `1..255` (`rg_kernels.softcapLimit`). No shared expert.
+pub fn moeDecodeSoftcapped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, gate_cap: f32, up_cap: f32) !mlx.mlx_array {
+    return moeDecodeClampedWith(s, x, rb, slots, scores, topk, out_dtype, null, null, try rg_kernels.softcapLimit(gate_cap, up_cap), .{ .routed_nax_off = true });
+}
+
+/// `moePrefill` with Inkling-2's softcapped SwiGLU (`moeDecodeSoftcapped`).
+pub fn moePrefillSoftcapped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, gate_cap: f32, up_cap: f32) !mlx.mlx_array {
+    return moePrefillClamped(s, x, rb, slots, scores, topk, try rg_kernels.softcapLimit(gate_cap, up_cap));
+}
+
 /// Routed SwiGLU over prefill rows `x` [rows, hidden]: the served prefill chain (token prepare, gate
 /// and up GEMMs, SwiGLU mid, down GEMM, inverse-indexed finish) with each GEMM run once per group.
 pub fn moePrefill(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int) !mlx.mlx_array {
@@ -2663,7 +2674,7 @@ fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: 
 }
 
 fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, out_dtype: ?mlx.mlx_dtype, force_bf16: bool, shared: ?mlx.mlx_array, expand: ?StreamExpand) !mlx.mlx_array {
-    if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
+    if (!rg_kernels.validLimit(limit)) return error.InvalidExl3Clamp;
     if (expand != null and shared == null) return error.BadExl3Shape;
     const rb = try src.bank();
     const rows = mlx.getShape(x)[0];

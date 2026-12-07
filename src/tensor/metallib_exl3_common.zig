@@ -1191,6 +1191,7 @@ pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT > 0) {", "if (CLAMP_LIMIT > 0) {");
     s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT <= 128) {", "if (CLAMP_LIMIT <= 128) {");
     s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT > 256) {", "if (CLAMP_LIMIT > 256) {");
+    s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT >= 65536) {", "if (CLAMP_LIMIT >= 65536) {");
     s = try replaceOptAlloc(a, s, "threadgroup float vals[uint(TOPK) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk}));
     s = try replaceOptAlloc(a, s, "threadgroup float vals[(uint(TOPK) + 1u) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk_fused + 1}));
     s = try replaceOptAlloc(a, s, "threadgroup uint counts[uint(EXPERTS)];", std.fmt.comptimePrint("threadgroup uint counts[{d}u];", .{tg_caps.experts}));
@@ -1218,7 +1219,9 @@ pub fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
 
 /// Adds FC_I41 (`EXL3_CLAMP_LIMIT`) SwiGLU clamping to `DECODE_MID_SOURCE` / `DOWN_FUSED_SOURCE`:
 /// `1..128` clamps gate pre-SiLU (`silu(min(g, L)) * clamp(u, -L, L)`),
-/// `256 + L` (`> 256`) clamps post-SiLU (`min(silu(g), L) * clamp(u, -L, L)`).
+/// `256 + L` (`> 256`) clamps post-SiLU (`min(silu(g), L) * clamp(u, -L, L)`),
+/// `65536 + gc * 256 + uc` softcaps both arms after the sigmoid of the uncapped gate
+/// (`(gc * metal::precise::tanh(g / gc)) * sigmoid(g) * (uc * metal::precise::tanh(u / uc))`, `rate_groups_kernels.SOFTCAP_BASE`).
 pub fn addFcClamp(a: std.mem.Allocator, base: []const u8) ![]u8 {
     var s = try a.dupe(u8, base);
     for ([_][]const u8{ "g", "u", "silu" }) |w| for (0..4) |k| {
@@ -1240,6 +1243,18 @@ pub fn addFcClamp(a: std.mem.Allocator, base: []const u8) ![]u8 {
         \\const float ysig0 =
     ;
     s = try replaceOnceAlloc(a, s, "const float ysig0 =", clamp_block);
+    const softcap_block =
+        \\if (FC_I41 >= 65536) {
+        \\  const float scg = float((FC_I41 - 65536) / 256);
+        \\  const float scu = float((FC_I41 - 65536) % 256);
+        \\  g0 = scg * metal::precise::tanh(g0 / scg); g1 = scg * metal::precise::tanh(g1 / scg);
+        \\  g2 = scg * metal::precise::tanh(g2 / scg); g3 = scg * metal::precise::tanh(g3 / scg);
+        \\  u0 = scu * metal::precise::tanh(u0 / scu); u1 = scu * metal::precise::tanh(u1 / scu);
+        \\  u2 = scu * metal::precise::tanh(u2 / scu); u3 = scu * metal::precise::tanh(u3 / scu);
+        \\}
+        \\float silu0 =
+    ;
+    s = try replaceOnceAlloc(a, s, "float silu0 =", softcap_block);
     const post_clamp_block =
         \\if (FC_I41 > 256) {
         \\  const float plim = float(FC_I41 - 256);

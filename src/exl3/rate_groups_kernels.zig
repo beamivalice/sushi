@@ -250,7 +250,25 @@ pub fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateCl
 /// `limit < 0` caps post-SiLU (`min(silu(g), -L) * clamp(u, L, -L)`).
 pub fn clampSwiglu(alloc: std.mem.Allocator, src: []const u8, limit: c_int) ![]u8 {
     var out = try alloc.dupe(u8, src);
-    if (limit > 0) {
+    if (isSoftcap(limit)) {
+        // Softcap: `silu` takes the capped gate times the UNcapped gate's sigmoid, and `h` the capped up.
+        const caps = softcapCaps(limit);
+        for (0..4) |k| {
+            var old_g: [64]u8 = undefined;
+            var new_g: [128]u8 = undefined;
+            var old_h: [64]u8 = undefined;
+            var new_h: [128]u8 = undefined;
+            const pairs = [_][2][]const u8{
+                .{ try std.fmt.bufPrint(&old_g, "const float silu{d} = g{d} * sig{d};", .{ k, k, k }), try std.fmt.bufPrint(&new_g, "const float silu{d} = ({d}.0f * metal::precise::tanh(g{d} / {d}.0f)) * sig{d};", .{ k, caps.gate, k, caps.gate, k }) },
+                .{ try std.fmt.bufPrint(&old_h, "const float h{d} = silu{d} * u{d};", .{ k, k, k }), try std.fmt.bufPrint(&new_h, "const float h{d} = silu{d} * ({d}.0f * metal::precise::tanh(u{d} / {d}.0f));", .{ k, k, caps.up, k, caps.up }) },
+            };
+            for (pairs) |p| {
+                const next = try replaceOnce(alloc, out, p[0], p[1]);
+                alloc.free(out);
+                out = next;
+            }
+        }
+    } else if (limit > 0) {
         for ([_]u8{ 'g', 'u' }) |which| for (0..4) |k| {
             var head_buf: [32]u8 = undefined;
             const head = try std.fmt.bufPrint(&head_buf, "const float {c}{d} = ", .{ which, k });
@@ -804,6 +822,14 @@ pub fn sharedMidLoraSource(comptime shared_nax: bool) [:0]const u8 {
         \\  const float sig1 = (g1 < 0.0f) ? ysig1 : (1.0f - ysig1);
         \\  const float sig2 = (g2 < 0.0f) ? ysig2 : (1.0f - ysig2);
         \\  const float sig3 = (g3 < 0.0f) ? ysig3 : (1.0f - ysig3);
+        \\  if (CLAMP_LIMIT >= 65536) {
+        \\    const float scg = float((CLAMP_LIMIT - 65536) / 256);
+        \\    const float scu = float((CLAMP_LIMIT - 65536) % 256);
+        \\    g0 = scg * metal::precise::tanh(g0 / scg); g1 = scg * metal::precise::tanh(g1 / scg);
+        \\    g2 = scg * metal::precise::tanh(g2 / scg); g3 = scg * metal::precise::tanh(g3 / scg);
+        \\    u0 = scu * metal::precise::tanh(u0 / scu); u1 = scu * metal::precise::tanh(u1 / scu);
+        \\    u2 = scu * metal::precise::tanh(u2 / scu); u3 = scu * metal::precise::tanh(u3 / scu);
+        \\  }
         \\  float silu0 = g0 * sig0;
         \\  float silu1 = g1 * sig1;
         \\  float silu2 = g2 * sig2;
@@ -1256,6 +1282,14 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
+    \\  if constexpr (CLAMP_LIMIT >= 65536) {
+    \\    const float scg = float((CLAMP_LIMIT - 65536) / 256);
+    \\    const float scu = float((CLAMP_LIMIT - 65536) % 256);
+    \\    g0 = scg * metal::precise::tanh(g0 / scg); g1 = scg * metal::precise::tanh(g1 / scg);
+    \\    g2 = scg * metal::precise::tanh(g2 / scg); g3 = scg * metal::precise::tanh(g3 / scg);
+    \\    u0 = scu * metal::precise::tanh(u0 / scu); u1 = scu * metal::precise::tanh(u1 / scu);
+    \\    u2 = scu * metal::precise::tanh(u2 / scu); u3 = scu * metal::precise::tanh(u3 / scu);
+    \\  }
     \\  float silu0 = g0 * sig0;
     \\  float silu1 = g1 * sig1;
     \\  float silu2 = g2 * sig2;
@@ -1370,6 +1404,14 @@ pub const SHARED_MID_MULTI_SOURCE: [:0]const u8 =
     \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
+    \\  if constexpr (CLAMP_LIMIT >= 65536) {
+    \\    const float scg = float((CLAMP_LIMIT - 65536) / 256);
+    \\    const float scu = float((CLAMP_LIMIT - 65536) % 256);
+    \\    g0 = scg * metal::precise::tanh(g0 / scg); g1 = scg * metal::precise::tanh(g1 / scg);
+    \\    g2 = scg * metal::precise::tanh(g2 / scg); g3 = scg * metal::precise::tanh(g3 / scg);
+    \\    u0 = scu * metal::precise::tanh(u0 / scu); u1 = scu * metal::precise::tanh(u1 / scu);
+    \\    u2 = scu * metal::precise::tanh(u2 / scu); u3 = scu * metal::precise::tanh(u3 / scu);
+    \\  }
     \\  float silu0 = g0 * sig0;
     \\  float silu1 = g1 * sig1;
     \\  float silu2 = g2 * sig2;
@@ -1477,3 +1519,37 @@ pub const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = blk: {
 pub const MID_PLANES_INS = planeNames("ig") ++ planeNames("iu") ++ [_][*:0]const u8{ "svhg", "svhu", "suhd", "slots", "meta" };
 
 pub const REDUCE_PLANES_INS = planeNames("inner") ++ [_][*:0]const u8{ "svh", "slots", "sc", "s_inner", "s_svh", "unit", "inverse", "meta" };
+
+/// `CLAMP_LIMIT` (and the signed `limit` the rate-group calls take) from this base up selects the softcapped SwiGLU
+/// `(gc * metal::precise::tanh(g / gc)) * sigmoid(g) * (uc * metal::precise::tanh(u / uc))`, the sigmoid on the uncapped gate (Inkling-2's
+/// `_capped_swiglu`). The caps are whole numbers in `1..255`: `limit = SOFTCAP_BASE + gc * 256 + uc`. The kernels'
+/// pre-SiLU branch (`<= 128`) never fires for it, and their post-SiLU branch (`> 256`) caps at `limit - 256`, which no
+/// capped value reaches (`|silu| < gc`, `|u| < uc`).
+pub const SOFTCAP_BASE: c_int = 65536;
+
+pub fn isSoftcap(limit: c_int) bool {
+    return limit >= SOFTCAP_BASE;
+}
+
+pub const SoftcapCaps = struct { gate: u32, up: u32 };
+
+pub fn softcapCaps(limit: c_int) SoftcapCaps {
+    const v: u32 = @intCast(limit - SOFTCAP_BASE);
+    return .{ .gate = v / 256, .up = v % 256 };
+}
+
+/// The rate-group `limit` for a softcapped SwiGLU with whole-number caps `gate_cap`, `up_cap` in `1..255`.
+pub fn softcapLimit(gate_cap: f32, up_cap: f32) !c_int {
+    inline for (.{ gate_cap, up_cap }) |c| {
+        if (!(c >= 1 and c <= 255) or @floor(c) != c) return error.InvalidExl3Softcap;
+    }
+    return SOFTCAP_BASE + @as(c_int, @intFromFloat(gate_cap)) * 256 + @as(c_int, @intFromFloat(up_cap));
+}
+
+/// Whether `limit` is one the rate-group decode and prefill take: `0`, a clamp in `-128..128`, or a softcap.
+pub fn validLimit(limit: c_int) bool {
+    if (limit >= -128 and limit <= 128) return true;
+    if (!isSoftcap(limit) or limit >= SOFTCAP_BASE + 256 * 256) return false;
+    const caps = softcapCaps(limit);
+    return caps.gate >= 1 and caps.up >= 1;
+}
