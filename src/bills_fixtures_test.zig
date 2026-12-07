@@ -173,11 +173,11 @@ pub const PinFx = struct {
     mimo: PinCfg,
     glm: PinCfg,
     dsv: PinCfg,
-    no_nax: @import("sushi_exl3").device.Scope,
+    no_nax: @import("sushi_device").Scope,
 
     // The NAX probe reads the device: the pins price the SIMD arm on every machine.
     pub fn init() !PinFx {
-        const no_nax = @import("sushi_exl3").device.forceMatrix(false);
+        const no_nax = @import("sushi_device").forceMatrix(false);
         errdefer no_nax.end();
         const a = std.testing.allocator;
         var qwen = try model_parse.parseConfigFromJson(a, @embedFile("fixtures/model-configs/qwen4_exp.json"));

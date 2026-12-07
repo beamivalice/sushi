@@ -97,6 +97,7 @@ pub fn build(b: *std.Build) void {
     build_options_mod.strip = strip;
     const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize, strip);
     const webp_mod = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize, strip);
+    const device_mod = addDeviceModule(b, target, optimize, strip);
 
     const mod = b.createModule(.{
         .root_source_file = b.path(if (tool != null) "src/tool_root.zig" else "src/main.zig"),
@@ -108,6 +109,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "version_options", .module = version_options_mod },
             .{ .name = "stb", .module = stb_mod },
             .{ .name = "webp", .module = webp_mod },
+            .{ .name = "sushi_device", .module = device_mod },
         },
     });
 
@@ -120,8 +122,8 @@ pub fn build(b: *std.Build) void {
 
     // The staged MLX library path must precede Homebrew's.
     addMlxLib(b, mod);
-    const exl3_mod = addExl3Module(b, mod, target, optimize, strip);
-    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3_mod, target, optimize, strip));
+    const exl3_mod = addExl3Module(b, mod, device_mod, target, optimize, strip);
+    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3_mod, device_mod, target, optimize, strip));
     // webp include/lib paths (homebrew)
     mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
@@ -169,6 +171,7 @@ pub fn build(b: *std.Build) void {
         .version_options_mod = version_options_mod,
         .stb_mod = stb_mod,
         .webp_mod = webp_mod,
+        .device_mod = device_mod,
     };
     const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false, null).exl3;
     const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true, null).encoder.?;
@@ -225,12 +228,13 @@ pub fn build(b: *std.Build) void {
             .strip = strip,
             .imports = &.{
                 .{ .name = "build_options", .module = host_options_mod },
+                .{ .name = "sushi_device", .module = device_mod },
             },
         });
         if (bucket.needs_version) host_mod.addImport("version_options", version_options_mod);
         if (bucket.needs_engine_deps) {
             // bills.zig and core helpers reach exl3/stb/webp/tp types; no MLX symbol is linked.
-            _ = addExl3Module(b, host_mod, target, optimize, strip);
+            _ = addExl3Module(b, host_mod, device_mod, target, optimize, strip);
             host_mod.addImport("stb", stb_mod);
             host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
             host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
@@ -267,6 +271,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .strip = strip,
             .link_libc = true,
+            .imports = &.{
+                .{ .name = "sushi_device", .module = device_mod },
+            },
         });
         linkApple(policy_host_mod, macos_sdk_frameworks);
         const policy_host_tests = b.addTest(.{
@@ -289,6 +296,28 @@ pub fn build(b: *std.Build) void {
     const ScheduledRun = struct { run: *std.Build.Step.Run, weight: u16 };
     var scheduled_runs: std.ArrayList(ScheduledRun) = .empty;
     var count_guards: std.ArrayList(*std.Build.Step) = .empty;
+    // Top-level `src/device.zig` (`sushi_device` module) unit tests: MLX-free, run in both `test-host` and `test`.
+    if (deviceHostFilters(b, test_filter)) |device_filters| {
+        const device_test_mod = addDeviceModule(b, target, optimize, strip);
+        linkApple(device_test_mod, macos_sdk_frameworks);
+        const device_tests = b.addTest(.{
+            .name = "test-host-device",
+            .root_module = device_test_mod,
+            .filters = device_filters,
+            .test_runner = testRunner(b),
+            .max_rss = 1 * gib,
+        });
+        test_build.dependOn(&b.addInstallArtifact(device_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        if (runs.add(device_tests, device_tests.name, &.{}, false, host_run_gib, false, .cpu, .{ "test-host", null, null })) |run_device_tests| {
+            test_host_step.dependOn(&run_device_tests.step);
+            scheduled_runs.append(b.allocator, .{ .run = run_device_tests, .weight = 1 }) catch @panic("OOM");
+            if (test_filter == null) {
+                const device_count = countGuard(b, count_guard, device_tests);
+                test_host_step.dependOn(device_count);
+                count_guards.append(b.allocator, device_count) catch @panic("OOM");
+            }
+        }
+    }
     const domains: []const DomainBuild = if (test_model == .exl3 or test_model == .enc)
         &.{}
     else
@@ -522,6 +551,19 @@ fn exl3PolicyHostFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []co
     return if (out.items.len == 0) null else out.items;
 }
 
+/// Filters for the MLX-free `src/device.zig` (`sushi_device`) host-tier test binary; null when the user's filter selects none.
+fn deviceHostFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []const u8 {
+    const path = "src/device.zig";
+    const source = buildRootHandle(b).readFileAlloc(b.graph.io, path, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ path, e });
+    b.dependOnFileContents(b.path(path));
+    var names: std.ArrayList([]const u8) = .empty;
+    appendTestNames(b, &names, "device", source);
+    const filters = user orelse return &.{"device.test."};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (names.items) |name| if (selectedByUser(filters, name)) out.append(b.allocator, nameFilter(name, names.items, filters)) catch @panic("OOM");
+    return if (out.items.len == 0) null else out.items;
+}
+
 /// `sushi-ubench`: the microbench harness and the bench bodies, a binary of its own. It stamps the commit it was
 /// built from so a stale or dirty binary refuses to take a number.
 fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.Build.ResolvedTarget, strip_opt: ?bool, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
@@ -536,6 +578,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.
     });
     const opts_mod = build_options.createModule();
     opts_mod.strip = ubench_strip;
+    const ubench_device = addDeviceModule(b, target, .ReleaseFast, ubench_strip);
     const mod = b.createModule(.{
         .root_source_file = b.path("src/ubench_main.zig"),
         .target = target,
@@ -545,11 +588,12 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.
         .imports = &.{
             .{ .name = "build_options", .module = opts_mod },
             .{ .name = "ubench_stamp", .module = stamp },
+            .{ .name = "sushi_device", .module = ubench_device },
         },
     });
     addMlxLib(b, mod);
-    const exl3 = addExl3Module(b, mod, target, .ReleaseFast, ubench_strip);
-    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, target, .ReleaseFast, ubench_strip));
+    const exl3 = addExl3Module(b, mod, ubench_device, target, .ReleaseFast, ubench_strip);
+    mod.addImport("sushi_encoder", addEncoderModule(b, mod, exl3, ubench_device, target, .ReleaseFast, ubench_strip));
     mod.addImport("sushi_exl3_ubench", b.createModule(.{
         .root_source_file = b.path("src/exl3_ubench/root.zig"),
         .target = target,
@@ -558,6 +602,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.
         .imports = &.{
             .{ .name = "mlx_host", .module = mod },
             .{ .name = "sushi_exl3", .module = exl3 },
+            .{ .name = "sushi_device", .module = ubench_device },
         },
     }));
     linkApple(mod, macos_sdk_frameworks);
@@ -1128,9 +1173,9 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
             const stem = entry.name[0 .. entry.name.len - ".zig".len];
             if (std.mem.startsWith(u8, stem, "ubench_")) continue;
-            // sushibar's own binary, `test-sushibar`, runs its tests; `tests_*.zig` root the host tier and per-domain binaries;
-            // `arch/slice_check.zig` roots `zig build arch-slice` against its own `arch_slice` module.
-            if (folder.len == 0 and (std.mem.eql(u8, stem, "sushibar_main") or std.mem.startsWith(u8, stem, "tests_"))) continue;
+            // sushibar's own binary (`test-sushibar`) and `sushi_device` (`test-host-device`) run their own tests;
+            // `tests_*.zig` root the host tier and per-domain binaries; `arch/slice_check.zig` roots `zig build arch-slice`.
+            if (folder.len == 0 and (std.mem.eql(u8, stem, "sushibar_main") or std.mem.eql(u8, stem, "device") or std.mem.startsWith(u8, stem, "tests_"))) continue;
             if (std.mem.eql(u8, folder, "arch") and std.mem.eql(u8, stem, "slice_check")) continue;
             const path = if (folder.len == 0) b.dupe(stem) else b.fmt("{s}/{s}", .{ folder, stem });
             b.dependOnFileContents(b.path(b.fmt("{s}/{s}", .{ dir_path, entry.name })));
@@ -1277,6 +1322,7 @@ const MlxTestEnv = struct {
     version_options_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
+    device_mod: *std.Build.Module,
 };
 
 const MlxTestBundle = struct {
@@ -1314,6 +1360,7 @@ fn makeMlxTestModule(
             .{ .name = "build_options", .module = domain_opts_mod },
             .{ .name = "stb", .module = env.stb_mod },
             .{ .name = "webp", .module = env.webp_mod },
+            .{ .name = "sushi_device", .module = env.device_mod },
         },
     });
     if (needs_version) m.addImport("version_options", env.version_options_mod);
@@ -1324,9 +1371,9 @@ fn makeMlxTestModule(
     m.addIncludePath(b.path("lib"));
     m.linkSystemLibrary("c++", .{});
     addMlxLib(b, m);
-    const exl3 = addExl3Module(b, m, env.target, env.optimize, env.strip);
+    const exl3 = addExl3Module(b, m, env.device_mod, env.target, env.optimize, env.strip);
     const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
-        const enc = addEncoderModule(b, m, exl3, env.target, env.optimize, env.strip);
+        const enc = addEncoderModule(b, m, exl3, env.device_mod, env.target, env.optimize, env.strip);
         m.addImport("sushi_encoder", enc);
         break :blk enc;
     } else null;
@@ -1800,7 +1847,7 @@ const exl3_test_bins = [_]Exl3Bin{
     },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 4, .cut = true, .weight = 26, .files = &.{ "linear", "trunk", "trunk_gemm" } },
     // Compiles 57 Metal kernels via `mlx_fast_metal_kernel` (cold shard up to ~24s).
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .lane = .pso, .weight = 20, .files = &.{ "root", "device", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .lane = .pso, .weight = 20, .files = &.{ "root", "policy", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
 };
 
 const Exl3Bin = struct {
@@ -2014,10 +2061,22 @@ fn buildRootHandle(b: *std.Build) std.Io.Dir {
     return b.root.root_dir.handle;
 }
 
+/// Top-level device profile (`src/device.zig`), shared as a zero-cycle module by the host root, `sushi_exl3`,
+/// `sushi_encoder`, and arch slices so process-global profile overrides (`withProfile`/`forceMatrix`) share one state.
+fn addDeviceModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/device.zig"),
+        .target = target,
+        .optimize = optimize,
+        .strip = strip,
+        .link_libc = true,
+    });
+}
+
 /// src/exl3: the EXL3 expert engine, a module so another MLX host (mlx-serve)
 /// can root it too. It reaches mlx, log and io_util through `mlx_host`, so the
 /// host root file must expose them as `pub const`.
-fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+fn addExl3Module(b: *std.Build, host: *std.Build.Module, device: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     const exl3 = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
         .target = target,
@@ -2026,6 +2085,7 @@ fn addExl3Module(b: *std.Build, host: *std.Build.Module, target: std.Build.Resol
         .link_libc = true,
         .imports = &.{
             .{ .name = "mlx_host", .module = host },
+            .{ .name = "sushi_device", .module = device },
         },
     });
     host.addImport("sushi_exl3", exl3);
@@ -2039,19 +2099,26 @@ fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: 
     const check_strip = resolveStrip(strip_opt, .Debug);
     const opts_mod = build_options.createModule();
     opts_mod.strip = check_strip;
+    const check_device = addDeviceModule(b, target, .Debug, check_strip);
     const files = b.createModule(.{
         .root_source_file = b.path("src/arch_host_stub.zig"),
         .target = target,
         .optimize = .Debug,
         .strip = check_strip,
-        .imports = &.{.{ .name = "build_options", .module = opts_mod }},
+        .imports = &.{
+            .{ .name = "build_options", .module = opts_mod },
+            .{ .name = "sushi_device", .module = check_device },
+        },
     });
     const host = b.createModule(.{
         .root_source_file = b.path("src/exl3/host_min.zig"),
         .target = target,
         .optimize = .Debug,
         .strip = check_strip,
-        .imports = &.{.{ .name = "host_files", .module = files }},
+        .imports = &.{
+            .{ .name = "host_files", .module = files },
+            .{ .name = "sushi_device", .module = check_device },
+        },
     });
     const exl3 = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
@@ -2061,6 +2128,7 @@ fn addExl3HostCheck(b: *std.Build, target: std.Build.ResolvedTarget, strip_opt: 
         .link_libc = true,
         .imports = &.{
             .{ .name = "mlx_host", .module = host },
+            .{ .name = "sushi_device", .module = check_device },
         },
     });
     host.addImport("sushi_exl3", exl3);
@@ -2220,15 +2288,19 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
     }
     const opts_mod = build_options.createModule();
     opts_mod.strip = strip;
+    const slice_device = addDeviceModule(b, target, optimize, strip);
     const host = b.createModule(.{
         .root_source_file = b.path("src/arch_host_stub.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .imports = &.{.{ .name = "build_options", .module = opts_mod }},
+        .imports = &.{
+            .{ .name = "build_options", .module = opts_mod },
+            .{ .name = "sushi_device", .module = slice_device },
+        },
     });
     addMlxLib(b, host);
-    const exl3 = addExl3Module(b, host, target, optimize, strip);
+    const exl3 = addExl3Module(b, host, slice_device, target, optimize, strip);
     const folder = b.createModule(.{
         .root_source_file = b.path(root),
         .target = target,
@@ -2238,6 +2310,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
             .{ .name = "build_options", .module = opts_mod },
             .{ .name = "arch_host", .module = host },
             .{ .name = "sushi_exl3", .module = exl3 },
+            .{ .name = "sushi_device", .module = slice_device },
         },
     });
     const check = b.createModule(.{
@@ -2251,7 +2324,7 @@ fn addArchSlice(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
 }
 
 /// The encoder behind `sushi convert exl3`, also tested alone as `test-encoder`.
-fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
+fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Module, device: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, strip: bool) *std.Build.Module {
     const encoder = b.createModule(.{
         .root_source_file = b.path("src/encoder/root.zig"),
         .target = target,
@@ -2261,6 +2334,7 @@ fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Mod
         .imports = &.{
             .{ .name = "mlx_host", .module = host },
             .{ .name = "sushi_exl3", .module = exl3 },
+            .{ .name = "sushi_device", .module = device },
         },
     });
     return encoder;
@@ -2398,11 +2472,19 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         .target = target,
         .optimize = .Debug,
     });
+    const gen_device_mod = b.createModule(.{
+        .root_source_file = b.path("src/device.zig"),
+        .target = target,
+        .optimize = .Debug,
+    });
     const exl3_gen_mod = b.createModule(.{
         .root_source_file = b.path("src/exl3/root.zig"),
         .target = target,
         .optimize = .Debug,
-        .imports = &.{.{ .name = "mlx_host", .module = exl3_host_stub }},
+        .imports = &.{
+            .{ .name = "mlx_host", .module = exl3_host_stub },
+            .{ .name = "sushi_device", .module = gen_device_mod },
+        },
     });
     const gen_options = b.addOptions();
     gen_options.addOption([]const []const u8, "archs", built_archs);
@@ -2417,6 +2499,7 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
             .imports = &.{
                 .{ .name = "build_options", .module = gen_options.createModule() },
                 .{ .name = "sushi_exl3", .module = exl3_gen_mod },
+                .{ .name = "sushi_device", .module = gen_device_mod },
             },
         }),
     });

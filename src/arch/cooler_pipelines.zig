@@ -7,7 +7,7 @@ const builtin = @import("builtin");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
 const io_util = @import("../io_util.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 const load_clock = @import("../load_clock.zig");
 const manifest = @import("../pipeline_manifest.zig");
 

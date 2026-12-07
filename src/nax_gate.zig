@@ -1,7 +1,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 const testing = std.testing;
 
 pub var verify_qmm_override: ?bool = null;

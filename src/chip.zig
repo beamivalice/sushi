@@ -8,9 +8,10 @@ var chip_brand_len: usize = 0;
 var chip_brand_state = std.atomic.Value(u8).init(0);
 
 /// Cached `machdep.cpu.brand_string` ("Apple M3 Ultra"); empty on failure, and
-/// callers then fall to their default row. THE accessor for every per-silicon
-/// table (MTP depth cap, DFlash block cap): the GPU arch string cannot tell
-/// Ultra from Max, and the sysctl runs exactly once.
+/// callers then fall to their default row. THE accessor for full SKU identity
+/// (cache keys like `round_cost` and per-SKU caps such as MTP depth / DFlash
+/// block caps); for die count / Ultra-vs-Max class detection, ask
+/// `device.current().isUltra()` (`class == .d`). The sysctl runs exactly once.
 pub fn chipBrand() []const u8 {
     if (chip_brand_state.load(.acquire) != 2) {
         if (chip_brand_state.cmpxchgStrong(0, 1, .acquire, .monotonic) == null) {

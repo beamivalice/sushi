@@ -35,6 +35,7 @@ const roots = [_][]const u8{
     "exl3/host_min.zig",
     "encoder/root.zig",
     "sushibar_main.zig",
+    "device.zig",
 };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
