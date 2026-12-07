@@ -23,6 +23,7 @@ test {
     _ = @import("cli_error.zig");
     _ = @import("http.zig");
     _ = @import("http_routes.zig");
+    _ = @import("mcp/board.zig");
     _ = @import("mcp/http_client.zig");
     _ = @import("mcp/http_server.zig");
     _ = @import("mcp/pi_bridge.zig");

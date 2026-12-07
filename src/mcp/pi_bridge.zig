@@ -65,6 +65,18 @@ pub const AgentFlavor = enum {
     }
 };
 
+/// Validates a human-friendly worker name: `1..=32` bytes, first byte `[a-z0-9]`,
+/// remaining bytes `[a-z0-9_-]`, and never the reserved broadcast name `"all"`.
+pub fn isValidWorkerName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 32) return false;
+    if (std.mem.eql(u8, name, "all")) return false;
+    if (!std.ascii.isLower(name[0]) and !std.ascii.isDigit(name[0])) return false;
+    for (name[1..]) |c| {
+        if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-' and c != '_') return false;
+    }
+    return true;
+}
+
 pub const SpawnRequest = struct {
     prompt: []const u8,
     agent: ?[]const u8 = null,
@@ -74,6 +86,8 @@ pub const SpawnRequest = struct {
     thinking: ?[]const u8 = null,
     system_prompt: ?[]const u8 = null,
     append_system_prompt: ?[]const u8 = null,
+    /// Optional human-friendly worker name (see `isValidWorkerName`); defaults to the worker id.
+    name: ?[]const u8 = null,
 };
 
 const DiscoveredModel = struct {
@@ -108,6 +122,7 @@ const Worker = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     id: []u8,
+    name: []u8,
     agent_exe: []u8,
     flavor: AgentFlavor,
     cwd: []u8,
@@ -134,6 +149,7 @@ const Worker = struct {
     state_mu: std.Io.Mutex = .init,
     state_cv: std.Io.Condition = .init,
     state: WorkerState = .running,
+    saw_agent_end: bool = false,
     run_had_error: bool = false,
     aborted: bool = false,
     exit_code: ?i32 = null,
@@ -164,16 +180,10 @@ const Worker = struct {
         try writeAllFd(fd, "\n");
     }
 
-    fn nextCmdId(self: *Worker, prefix: []const u8) ![]u8 {
-        self.stdin_mu.lockUncancelable(self.io);
+    /// Sends a JSONL command while caller already holds `self.stdin_mu`.
+    fn sendCommandLocked(self: *Worker, cmd_type: []const u8, message: ?[]const u8, streaming_behavior: ?[]const u8) ![]u8 {
         self.cmd_seq += 1;
-        const seq = self.cmd_seq;
-        self.stdin_mu.unlock(self.io);
-        return std.fmt.allocPrint(self.allocator, "{s}-{d}", .{ prefix, seq });
-    }
-
-    fn sendCommand(self: *Worker, cmd_type: []const u8, message: ?[]const u8, streaming_behavior: ?[]const u8) ![]u8 {
-        const cid = try self.nextCmdId(cmd_type);
+        const cid = try std.fmt.allocPrint(self.allocator, "{s}-{d}", .{ cmd_type, self.cmd_seq });
         errdefer self.allocator.free(cid);
         const payload = if (message) |m| blk: {
             if (streaming_behavior) |sb| {
@@ -199,8 +209,17 @@ const Worker = struct {
             .{ json_text.Str{ .s = cid }, json_text.Str{ .s = cmd_type } },
         );
         defer self.allocator.free(payload);
-        try self.writeStdinLine(payload);
+        const f = self.stdin_file orelse return error.WorkerNotRunning;
+        const fd = f.handle;
+        try writeAllFd(fd, payload);
+        try writeAllFd(fd, "\n");
         return cid;
+    }
+
+    fn sendCommand(self: *Worker, cmd_type: []const u8, message: ?[]const u8, streaming_behavior: ?[]const u8) ![]u8 {
+        self.stdin_mu.lockUncancelable(self.io);
+        defer self.stdin_mu.unlock(self.io);
+        return self.sendCommandLocked(cmd_type, message, streaming_behavior);
     }
 
     /// Appends an already-valid, bounded JSON event string to the ring buffer (never slices raw JSON).
@@ -303,6 +322,7 @@ const Worker = struct {
             }
         } else if (std.mem.eql(u8, typ, "agent_start")) {
             self.state = .running;
+            self.saw_agent_end = false;
             self.run_had_error = false;
             self.aborted = false;
             self.stream_text_buf.clearRetainingCapacity();
@@ -310,6 +330,7 @@ const Worker = struct {
             notify = true;
         } else if (std.mem.eql(u8, typ, "turn_start")) {
             self.state = .running;
+            self.saw_agent_end = false;
             self.turns += 1;
             const ev = std.fmt.allocPrint(a, "{{\"type\":\"turn_start\",\"turn\":{d}}}", .{self.turns}) catch null;
             if (ev) |s| {
@@ -413,6 +434,7 @@ const Worker = struct {
                     self.stream_text_buf.clearRetainingCapacity();
                 }
                 self.setActiveToolLocked(null);
+                self.saw_agent_end = true;
                 self.state = if (self.run_had_error) .@"error" else .idle;
                 self.pushEventLocked("{\"type\":\"agent_end\"}");
                 notify = true;
@@ -421,7 +443,11 @@ const Worker = struct {
             const aborted_v = if (obj.get("aborted")) |v| (v == .bool and v.bool) else false;
             self.aborted = aborted_v;
             self.setActiveToolLocked(null);
-            if (self.state == .running) {
+            // If `agent_end` already settled the prior turn and a caller has since woken the worker
+            // back to `.running` before this trailing `agent_settled` was drained, do not clobber `.running`.
+            const trailing_after_end = self.saw_agent_end and !aborted_v;
+            self.saw_agent_end = false;
+            if (!trailing_after_end and self.state == .running) {
                 self.state = if (self.run_had_error) .@"error" else .idle;
             }
             const ev = std.fmt.allocPrint(a, "{{\"type\":\"agent_settled\",\"aborted\":{s}}}", .{
@@ -684,6 +710,7 @@ const Worker = struct {
         const a = self.allocator;
         self.terminateAndJoin();
         a.free(self.id);
+        a.free(self.name);
         a.free(self.agent_exe);
         a.free(self.cwd);
         a.free(self.model);
@@ -712,6 +739,8 @@ pub const Bridge = struct {
     /// Atomic so `status(wid, wait_ms)` checks shutdown without taking `Bridge.mu` under `w.state_mu` (no AB-BA deadlock).
     shutting_down: std.atomic.Value(bool) = .init(false),
     workers: std.ArrayList(*Worker) = .empty,
+    /// Owned MCP endpoint URL exported to children as `SUSHI_MCP_URL` (guarded by `mu`).
+    mcp_url: ?[]u8 = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -768,19 +797,59 @@ pub const Bridge = struct {
         self.mu.lockUncancelable(self.io);
         const list = self.workers;
         self.workers = .empty;
+        const mcp_url = self.mcp_url;
+        self.mcp_url = null;
         self.mu.unlock(self.io);
         for (list.items) |w| w.deinit();
         var mutable = list;
         mutable.deinit(self.allocator);
+        if (mcp_url) |u| self.allocator.free(u);
     }
 
-    fn findWorker(self: *Bridge, worker_id: []const u8) ?*Worker {
+    /// Replaces (or clears when empty) the owned MCP endpoint URL exported to future children as `SUSHI_MCP_URL`.
+    pub fn setMcpUrl(self: *Bridge, url: []const u8) !void {
+        const copy: ?[]u8 = if (url.len > 0) try self.allocator.dupe(u8, url) else null;
+        self.mu.lockUncancelable(self.io);
+        if (self.mcp_url) |old| self.allocator.free(old);
+        self.mcp_url = copy;
+        self.mu.unlock(self.io);
+    }
+
+    /// Caller holds `self.mu`. Returns true if either `wid` or `worker_name` collides with any
+    /// existing worker's immutable `id` (even exited) or any live worker's `name`.
+    fn hasIdentityCollisionLocked(self: *Bridge, wid: []const u8, worker_name: []const u8) bool {
+        for (self.workers.items) |w| {
+            if (std.mem.eql(u8, w.id, wid) or std.mem.eql(u8, w.id, worker_name)) return true;
+            w.state_mu.lockUncancelable(self.io);
+            const live = w.state != .exited;
+            w.state_mu.unlock(self.io);
+            if (live and (std.mem.eql(u8, w.name, worker_name) or std.mem.eql(u8, w.name, wid))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Resolves a worker by id OR human-friendly name: exact `w.id` always wins, then live `w.name`,
+    /// then the most recently spawned exited worker matching `w.name`.
+    fn findWorker(self: *Bridge, id_or_name: []const u8) ?*Worker {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        var live_name_match: ?*Worker = null;
+        var exited_name_match: ?*Worker = null;
         for (self.workers.items) |w| {
-            if (std.mem.eql(u8, w.id, worker_id)) return w;
+            if (std.mem.eql(u8, w.id, id_or_name)) return w;
+            if (!std.mem.eql(u8, w.name, id_or_name)) continue;
+            w.state_mu.lockUncancelable(self.io);
+            const live = w.state != .exited;
+            w.state_mu.unlock(self.io);
+            if (live) {
+                live_name_match = w;
+            } else {
+                exited_name_match = w;
+            }
         }
-        return null;
+        return live_name_match orelse exited_name_match;
     }
 
     /// Spawns a new `omp` / `pi` `--mode rpc` worker and sends its initial `prompt` command.
@@ -801,6 +870,19 @@ pub const Bridge = struct {
             return error.UnsupportedAgent;
         } else self.default_agent;
 
+        // Optional human-friendly name: validate before allocating any resources.
+        const req_name: ?[]const u8 = if (req.name) |n| (if (n.len > 0) n else null) else null;
+        if (req_name) |n| if (!isValidWorkerName(n)) return error.InvalidWorkerName;
+
+        // Allocate the worker id + resolved name (and snapshot the MCP URL) atomically with the
+        // `shutting_down` / `MAX_WORKERS` re-check so the child environment can carry them.
+        var wid_owned: ?[]u8 = null;
+        errdefer if (wid_owned) |p| a.free(p);
+        var worker_name_owned: ?[]u8 = null;
+        errdefer if (worker_name_owned) |p| a.free(p);
+        var mcp_url_snapshot: ?[]u8 = null;
+        defer if (mcp_url_snapshot) |p| a.free(p);
+
         self.mu.lockUncancelable(self.io);
         if (self.shutting_down.load(.acquire)) {
             self.mu.unlock(self.io);
@@ -810,7 +892,56 @@ pub const Bridge = struct {
             self.mu.unlock(self.io);
             return error.TooManyWorkers;
         }
+        // Reject an explicit name matching any existing worker's immutable `id` (even exited)
+        // or any live worker's `name`.
+        if (req_name) |n| {
+            for (self.workers.items) |w| {
+                if (std.mem.eql(u8, w.id, n)) {
+                    self.mu.unlock(self.io);
+                    return error.DuplicateWorkerName;
+                }
+                w.state_mu.lockUncancelable(self.io);
+                const live = w.state != .exited;
+                w.state_mu.unlock(self.io);
+                if (live and std.mem.eql(u8, w.name, n)) {
+                    self.mu.unlock(self.io);
+                    return error.DuplicateWorkerName;
+                }
+            }
+        }
+        // Advance `next_id` past any existing worker's `id` or `name` so auto-generated IDs
+        // (and unnamed default names) never cross-collide with an earlier worker's name.
+        var id_buf: [32]u8 = undefined;
+        const wid_slice = while (true) {
+            self.next_id += 1;
+            const cand = std.fmt.bufPrint(&id_buf, "w{d}", .{self.next_id}) catch unreachable;
+            var clash = false;
+            for (self.workers.items) |w| {
+                if (std.mem.eql(u8, w.id, cand) or std.mem.eql(u8, w.name, cand)) {
+                    clash = true;
+                    break;
+                }
+            }
+            if (!clash) break cand;
+        };
+        wid_owned = a.dupe(u8, wid_slice) catch |err| {
+            self.mu.unlock(self.io);
+            return err;
+        };
+        worker_name_owned = blk: {
+            const src = req_name orelse wid_owned.?;
+            break :blk a.dupe(u8, src) catch |err| {
+                self.mu.unlock(self.io);
+                return err;
+            };
+        };
+        mcp_url_snapshot = if (self.mcp_url) |u| a.dupe(u8, u) catch |err| {
+            self.mu.unlock(self.io);
+            return err;
+        } else null;
         self.mu.unlock(self.io);
+        const wid = wid_owned.?;
+        const worker_name = worker_name_owned.?;
 
         // Confine cwd under workspace root and ensure it is an existing directory.
         var confined_cwd_owned: ?[]u8 = if (req.cwd) |raw_cwd| blk: {
@@ -894,7 +1025,7 @@ pub const Bridge = struct {
             try argv.appendSlice(a, &.{ "--append-system-prompt", asp });
         };
 
-        var env_map = try buildChildEnvironMap(a, ephemeral_dir, self.sushi_url);
+        var env_map = try buildChildEnvironMap(a, ephemeral_dir, self.sushi_url, worker_name, mcp_url_snapshot);
         defer env_map.deinit();
 
         var child = std.process.spawn(self.io, .{
@@ -930,7 +1061,7 @@ pub const Bridge = struct {
             _ = std.c.fcntl(stdin_f.handle, std.c.F.SETNOSIGPIPE, @as(c_int, 1));
         }
 
-        // Re-check `shutting_down` & `MAX_WORKERS` atomically with worker ID allocation.
+        // Re-check `shutting_down`, `MAX_WORKERS`, and name uniqueness under `self.mu` right before registering.
         self.mu.lockUncancelable(self.io);
         if (self.shutting_down.load(.acquire)) {
             self.mu.unlock(self.io);
@@ -942,16 +1073,14 @@ pub const Bridge = struct {
             cleanupRawChild(self.io, pid, stdin_f, stdout_f, stderr_f);
             return error.TooManyWorkers;
         }
-        self.next_id += 1;
-        const wid = std.fmt.allocPrint(a, "w{d}", .{self.next_id}) catch |err| {
+        if (self.hasIdentityCollisionLocked(wid, worker_name)) {
             self.mu.unlock(self.io);
             cleanupRawChild(self.io, pid, stdin_f, stdout_f, stderr_f);
-            return err;
-        };
+            return error.DuplicateWorkerName;
+        }
         self.mu.unlock(self.io);
 
         const worker = a.create(Worker) catch |err| {
-            a.free(wid);
             cleanupRawChild(self.io, pid, stdin_f, stdout_f, stderr_f);
             return err;
         };
@@ -959,6 +1088,7 @@ pub const Bridge = struct {
             .allocator = a,
             .io = self.io,
             .id = wid,
+            .name = worker_name,
             .agent_exe = agent_exe,
             .flavor = flavor,
             .cwd = confined_cwd,
@@ -974,6 +1104,8 @@ pub const Bridge = struct {
         agent_exe_owned = null;
         chosen_model_owned = null;
         ephemeral_dir_owned = null;
+        wid_owned = null;
+        worker_name_owned = null;
         var worker_owned: ?*Worker = worker;
         errdefer if (worker_owned) |w| w.deinit();
 
@@ -986,7 +1118,7 @@ pub const Bridge = struct {
         worker.stdout_file = null;
         worker.stdout_thread = out_t;
 
-        // Re-check `shutting_down` & `MAX_WORKERS` under `self.mu` right before registering.
+        // Re-check `shutting_down`, `MAX_WORKERS`, and name uniqueness under `self.mu` right before registering.
         self.mu.lockUncancelable(self.io);
         if (self.shutting_down.load(.acquire)) {
             self.mu.unlock(self.io);
@@ -995,6 +1127,10 @@ pub const Bridge = struct {
         if (self.workers.items.len >= MAX_WORKERS) {
             self.mu.unlock(self.io);
             return error.TooManyWorkers;
+        }
+        if (self.hasIdentityCollisionLocked(worker.id, worker.name)) {
+            self.mu.unlock(self.io);
+            return error.DuplicateWorkerName;
         }
         self.workers.append(a, worker) catch |err| {
             self.mu.unlock(self.io);
@@ -1012,9 +1148,10 @@ pub const Bridge = struct {
 
         return std.fmt.allocPrint(
             a,
-            "{{\"worker_id\":{f},\"pid\":{d},\"agent\":{f},\"flavor\":{f},\"cwd\":{f},\"model\":{f},\"state\":\"running\",\"command_id\":{f}}}",
+            "{{\"worker_id\":{f},\"name\":{f},\"pid\":{d},\"agent\":{f},\"flavor\":{f},\"cwd\":{f},\"model\":{f},\"state\":\"running\",\"command_id\":{f}}}",
             .{
                 json_text.Str{ .s = worker.id },
+                json_text.Str{ .s = worker.name },
                 worker.pid,
                 json_text.Str{ .s = worker.agent_exe },
                 json_text.Str{ .s = @tagName(worker.flavor) },
@@ -1032,8 +1169,8 @@ pub const Bridge = struct {
         defer self.allocator.free(cmd_id);
         return std.fmt.allocPrint(
             self.allocator,
-            "{{\"worker_id\":{f},\"command\":\"steer\",\"command_id\":{f},\"sent\":true}}",
-            .{ json_text.Str{ .s = worker_id }, json_text.Str{ .s = cmd_id } },
+            "{{\"worker_id\":{f},\"name\":{f},\"command\":\"steer\",\"command_id\":{f},\"sent\":true}}",
+            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, json_text.Str{ .s = cmd_id } },
         );
     }
 
@@ -1042,6 +1179,11 @@ pub const Bridge = struct {
     pub fn followUp(self: *Bridge, worker_id: []const u8, message: []const u8) ![]u8 {
         const w = self.findWorker(worker_id) orelse return error.WorkerNotFound;
         if (message.len == 0) return error.EmptyMessage;
+
+        // Hold `w.stdin_mu` across state transition + stdin write so a concurrent steer/wake
+        // cannot write `steer` to an idle worker ahead of our `prompt`.
+        w.stdin_mu.lockUncancelable(self.io);
+        defer w.stdin_mu.unlock(self.io);
 
         w.state_mu.lockUncancelable(self.io);
         const prev_state = w.state;
@@ -1052,7 +1194,7 @@ pub const Bridge = struct {
         }
         w.state_mu.unlock(self.io);
 
-        const cmd_id = w.sendCommand("prompt", message, "followUp") catch |err| {
+        const cmd_id = w.sendCommandLocked("prompt", message, "followUp") catch |err| {
             if (transitioned) {
                 w.state_mu.lockUncancelable(self.io);
                 if (w.state == .running) w.state = prev_state;
@@ -1064,9 +1206,109 @@ pub const Bridge = struct {
         defer self.allocator.free(cmd_id);
         return std.fmt.allocPrint(
             self.allocator,
-            "{{\"worker_id\":{f},\"command\":\"follow_up\",\"command_id\":{f},\"sent\":true}}",
-            .{ json_text.Str{ .s = worker_id }, json_text.Str{ .s = cmd_id } },
+            "{{\"worker_id\":{f},\"name\":{f},\"command\":\"follow_up\",\"command_id\":{f},\"sent\":true}}",
+            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, json_text.Str{ .s = cmd_id } },
         );
+    }
+
+    pub const DeliverySummary = struct {
+        steered: usize = 0,
+        woken: usize = 0,
+        failed: usize = 0,
+    };
+
+    /// Auto-steers running workers and wakes idle/errored ones with a centralized board `@mention`.
+    ///
+    /// Lock ordering: `Bridge.mu` is held only while snapshotting matching live `*Worker` pointers
+    /// (and `w.state_mu` is only ever taken under `Bridge.mu`, matching `status(null)`); every worker
+    /// stdin write happens after `Bridge.mu` is released. Snapshotted pointers stay valid because
+    /// `Bridge.workers` only frees `Worker` objects in `deinit()` after `waitAllWorkers()`.
+    pub fn deliverBoardNotification(
+        self: *Bridge,
+        sender: []const u8,
+        seq: u64,
+        text: []const u8,
+        targets: []const []const u8,
+        mention_all: bool,
+    ) DeliverySummary {
+        var summary: DeliverySummary = .{};
+        var matched: [MAX_WORKERS]*Worker = undefined;
+        var matched_len: usize = 0;
+
+        self.mu.lockUncancelable(self.io);
+        if (self.shutting_down.load(.acquire)) {
+            self.mu.unlock(self.io);
+            return summary;
+        }
+        for (self.workers.items) |w| {
+            if (matched_len >= MAX_WORKERS) break;
+            w.state_mu.lockUncancelable(self.io);
+            const exited = w.state == .exited;
+            w.state_mu.unlock(self.io);
+            if (exited) continue;
+            // Never echo a board notification back to its author.
+            if (std.mem.eql(u8, w.name, sender) or std.mem.eql(u8, w.id, sender)) continue;
+            var hit = mention_all;
+            if (!hit) {
+                for (targets) |t| {
+                    if (std.mem.eql(u8, t, w.name) or std.mem.eql(u8, t, w.id)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) continue;
+            matched[matched_len] = w;
+            matched_len += 1;
+        }
+        self.mu.unlock(self.io);
+
+        if (matched_len == 0) return summary;
+
+        const msg = std.fmt.allocPrint(self.allocator, "[Board #{d} from @{s}]\n{s}", .{ seq, sender, text }) catch {
+            summary.failed = matched_len;
+            return summary;
+        };
+        defer self.allocator.free(msg);
+
+        for (matched[0..matched_len]) |w| {
+            // Serialize state check/transition + stdin write per worker under `w.stdin_mu`
+            // (lock order: `w.stdin_mu` -> `w.state_mu`; `w.state_mu` never takes `w.stdin_mu`).
+            w.stdin_mu.lockUncancelable(self.io);
+            defer w.stdin_mu.unlock(self.io);
+
+            w.state_mu.lockUncancelable(self.io);
+            const st = w.state;
+            switch (st) {
+                .exited => {
+                    w.state_mu.unlock(self.io);
+                    continue;
+                },
+                .running => {
+                    w.state_mu.unlock(self.io);
+                    if (w.sendCommandLocked("steer", msg, null)) |cid| {
+                        self.allocator.free(cid);
+                        summary.steered += 1;
+                    } else |_| summary.failed += 1;
+                },
+                .idle, .@"error" => {
+                    w.state = .running;
+                    w.run_had_error = false;
+                    w.state_mu.unlock(self.io);
+                    if (w.sendCommandLocked("prompt", msg, "followUp")) |cid| {
+                        self.allocator.free(cid);
+                        summary.woken += 1;
+                    } else |_| {
+                        w.state_mu.lockUncancelable(self.io);
+                        if (w.state == .running) w.state = st;
+                        w.state_mu.unlock(self.io);
+                        w.state_cv.broadcast(self.io);
+                        summary.failed += 1;
+                    }
+                },
+            }
+        }
+        return summary;
     }
 
     pub fn abort(self: *Bridge, worker_id: []const u8, terminate: bool) ![]u8 {
@@ -1079,22 +1321,22 @@ pub const Bridge = struct {
             if (ec) |code| {
                 return std.fmt.allocPrint(
                     self.allocator,
-                    "{{\"worker_id\":{f},\"command\":\"abort\",\"terminated\":true,\"state\":\"exited\",\"exit_code\":{d}}}",
-                    .{ json_text.Str{ .s = worker_id }, code },
+                    "{{\"worker_id\":{f},\"name\":{f},\"command\":\"abort\",\"terminated\":true,\"state\":\"exited\",\"exit_code\":{d}}}",
+                    .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, code },
                 );
             }
             return std.fmt.allocPrint(
                 self.allocator,
-                "{{\"worker_id\":{f},\"command\":\"abort\",\"terminated\":true,\"state\":\"exited\"}}",
-                .{json_text.Str{ .s = worker_id }},
+                "{{\"worker_id\":{f},\"name\":{f},\"command\":\"abort\",\"terminated\":true,\"state\":\"exited\"}}",
+                .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name } },
             );
         }
         const cmd_id = try w.sendCommand("abort", null, null);
         defer self.allocator.free(cmd_id);
         return std.fmt.allocPrint(
             self.allocator,
-            "{{\"worker_id\":{f},\"command\":\"abort\",\"command_id\":{f},\"terminated\":false,\"sent\":true}}",
-            .{ json_text.Str{ .s = worker_id }, json_text.Str{ .s = cmd_id } },
+            "{{\"worker_id\":{f},\"name\":{f},\"command\":\"abort\",\"command_id\":{f},\"terminated\":false,\"sent\":true}}",
+            .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, json_text.Str{ .s = cmd_id } },
         );
     }
 
@@ -1118,15 +1360,16 @@ pub const Bridge = struct {
             for (self.workers.items, 0..) |w, idx| {
                 if (idx > 0) try out.append(a, ',');
                 w.state_mu.lockUncancelable(self.io);
-                try out.print(a, "{{\"worker_id\":{f},\"flavor\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d}}}", .{
+                defer w.state_mu.unlock(self.io);
+                try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d}}}", .{
                     json_text.Str{ .s = w.id },
+                    json_text.Str{ .s = w.name },
                     json_text.Str{ .s = @tagName(w.flavor) },
                     w.pid,
                     json_text.Str{ .s = w.state.name() },
                     w.turns,
                     w.tool_calls,
                 });
-                w.state_mu.unlock(self.io);
             }
             try out.appendSlice(a, "]}");
             return out.toOwnedSlice(a);
@@ -1167,9 +1410,10 @@ pub const Bridge = struct {
 
         try out.print(
             a,
-            "{{\"worker_id\":{f},\"agent\":{f},\"flavor\":{f},\"cwd\":{f},\"model\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d},\"aborted\":{s}",
+            "{{\"worker_id\":{f},\"name\":{f},\"agent\":{f},\"flavor\":{f},\"cwd\":{f},\"model\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d},\"aborted\":{s}",
             .{
                 json_text.Str{ .s = w.id },
+                json_text.Str{ .s = w.name },
                 json_text.Str{ .s = w.agent_exe },
                 json_text.Str{ .s = @tagName(w.flavor) },
                 json_text.Str{ .s = w.cwd },
@@ -1287,6 +1531,8 @@ fn buildChildEnvironMap(
     allocator: std.mem.Allocator,
     ephemeral_dir: []const u8,
     sushi_url: []const u8,
+    agent_name: []const u8,
+    mcp_url_opt: ?[]const u8,
 ) !std.process.Environ.Map {
     var env_map = std.process.Environ.Map.init(allocator);
     errdefer env_map.deinit();
@@ -1303,6 +1549,17 @@ fn buildChildEnvironMap(
     try env_map.put("PI_CODING_AGENT_DIR", ephemeral_dir);
     try env_map.put("OMP_CODING_AGENT_DIR", ephemeral_dir);
     try env_map.put("SUSHI_URL", sushi_url);
+    // Let the child identify itself to the board and reach the MCP endpoint for `@mention` delivery.
+    try env_map.put("SUSHI_AGENT_NAME", agent_name);
+    if (mcp_url_opt) |u| {
+        if (u.len > 0) {
+            try env_map.put("SUSHI_MCP_URL", u);
+        } else {
+            _ = env_map.swapRemove("SUSHI_MCP_URL");
+        }
+    } else {
+        _ = env_map.swapRemove("SUSHI_MCP_URL");
+    }
     return env_map;
 }
 
@@ -1594,6 +1851,76 @@ fn cleanupEphemeralDir(io: std.Io, dir_path: []const u8) void {
 
 // ── Host Unit Tests ─────────────────────────────────────────────────────
 
+/// Deterministic fake `omp`/`pi` `--mode rpc` executable used by the host tests.
+const mock_rpc_agent_script =
+    \\#!/usr/bin/env python3
+    \\import json, os, sys
+    \\assert "--mode" in sys.argv and "rpc" in sys.argv, f"bad argv: {sys.argv}"
+    \\cfg_dir = os.environ.get("PI_CODING_AGENT_DIR", "")
+    \\assert cfg_dir == os.environ.get("OMP_CODING_AGENT_DIR", ""), "missing OMP_CODING_AGENT_DIR"
+    \\assert "OMP_PROFILE" not in os.environ, "OMP_PROFILE not unset"
+    \\assert os.path.isfile(os.path.join(cfg_dir, "models.json")), "missing models.json"
+    \\assert os.path.isfile(os.path.join(cfg_dir, "models.yml")), "missing models.yml"
+    \\name = os.environ.get("SUSHI_AGENT_NAME", "")
+    \\if name:
+    \\    env_dst = os.path.join(os.getcwd(), "mock_env_" + name + ".json")
+    \\    env_tmp = env_dst + ".tmp." + str(os.getpid())
+    \\    with open(env_tmp, "w") as f:
+    \\        json.dump({"agent_name": name, "mcp_url": os.environ.get("SUSHI_MCP_URL")}, f)
+    \\        f.flush()
+    \\    os.replace(env_tmp, env_dst)
+    \\def emit(obj):
+    \\    sys.stdout.write(json.dumps(obj) + "\n")
+    \\    sys.stdout.flush()
+    \\emit({"type": "ready", "protocolVersion": 1})
+    \\for raw in sys.stdin:
+    \\    raw = raw.strip()
+    \\    if not raw:
+    \\        continue
+    \\    cmd = json.loads(raw)
+    \\    t = cmd.get("type")
+    \\    cid = cmd.get("id")
+    \\    sb = cmd.get("streamingBehavior")
+    \\    if t == "prompt" and sb == "followUp":
+    \\        emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+    \\        emit({"type": "agent_start"})
+    \\        emit({"type": "turn_start"})
+    \\        # Emit a long error response with many quotes/backslashes to verify recent_events JSON validity.
+    \\        emit({"id": "bad", "type": "response", "command": "x" * 300, "success": False, "error": '\"\\' * 200})
+    \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "followup:" + cmd["message"]}]}})
+    \\        emit({"type": "turn_end"})
+    \\        emit({"type": "agent_end", "willRetry": False})
+    \\        emit({"type": "agent_settled", "aborted": False})
+    \\    elif t == "prompt":
+    \\        emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+    \\        emit({"type": "agent_start"})
+    \\        emit({"type": "turn_start"})
+    \\        emit({"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "read", "args": {"path": "a.txt"}})
+    \\        emit({"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "read", "isError": False})
+    \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "init:" + cmd["message"]}})
+    \\    elif t == "steer":
+    \\        emit({"id": cid, "type": "response", "command": "steer", "success": True, "data": {"disposition": "queued"}})
+    \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "steered:" + cmd["message"]}]}})
+    \\        emit({"type": "turn_end"})
+    \\        emit({"type": "agent_end", "willRetry": False})
+    \\        emit({"type": "agent_settled", "aborted": False})
+    \\    elif t == "abort":
+    \\        emit({"id": cid, "type": "response", "command": "abort", "success": True})
+    \\        emit({"type": "agent_settled", "aborted": True})
+    \\
+;
+
+/// Writes the mock RPC agent into `dir_path` and returns its owned absolute path.
+fn writeMockRpcAgentScript(a: std.mem.Allocator, io: std.Io, dir_path: []const u8) ![]u8 {
+    const script_path = try std.fs.path.join(a, &.{ dir_path, "mock_rpc_agent.py" });
+    errdefer a.free(script_path);
+    try writePrivateFile(a, io, script_path, mock_rpc_agent_script);
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+    return script_path;
+}
+
 test "mcp_pi_bridge: formatPiModelsJson, formatOmpModelsYml, and truncateUtf8" {
     const a = std.testing.allocator;
     const disc = [_]DiscoveredModel{
@@ -1637,61 +1964,8 @@ test "mcp_pi_bridge: full mock-RPC lifecycle, security guards, valid long event 
     try std.testing.expect(!isExecutableFile(a, root_real));
 
     // Deterministic fake `omp`/`pi` `--mode rpc` executable using python3.
-    const script_path = try std.fs.path.join(a, &.{ root_real, "mock_rpc_agent.py" });
+    const script_path = try writeMockRpcAgentScript(a, io, root_real);
     defer a.free(script_path);
-    const script_body =
-        \\#!/usr/bin/env python3
-        \\import json, os, sys
-        \\assert "--mode" in sys.argv and "rpc" in sys.argv, f"bad argv: {sys.argv}"
-        \\cfg_dir = os.environ.get("PI_CODING_AGENT_DIR", "")
-        \\assert cfg_dir == os.environ.get("OMP_CODING_AGENT_DIR", ""), "missing OMP_CODING_AGENT_DIR"
-        \\assert "OMP_PROFILE" not in os.environ, "OMP_PROFILE not unset"
-        \\assert os.path.isfile(os.path.join(cfg_dir, "models.json")), "missing models.json"
-        \\assert os.path.isfile(os.path.join(cfg_dir, "models.yml")), "missing models.yml"
-        \\def emit(obj):
-        \\    sys.stdout.write(json.dumps(obj) + "\n")
-        \\    sys.stdout.flush()
-        \\emit({"type": "ready", "protocolVersion": 1})
-        \\for raw in sys.stdin:
-        \\    raw = raw.strip()
-        \\    if not raw:
-        \\        continue
-        \\    cmd = json.loads(raw)
-        \\    t = cmd.get("type")
-        \\    cid = cmd.get("id")
-        \\    sb = cmd.get("streamingBehavior")
-        \\    if t == "prompt" and sb == "followUp":
-        \\        emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
-        \\        emit({"type": "agent_start"})
-        \\        emit({"type": "turn_start"})
-        \\        # Emit a long error response with many quotes/backslashes to verify recent_events JSON validity.
-        \\        emit({"id": "bad", "type": "response", "command": "x" * 300, "success": False, "error": '\"\\' * 200})
-        \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "followup:" + cmd["message"]}]}})
-        \\        emit({"type": "turn_end"})
-        \\        emit({"type": "agent_end", "willRetry": False})
-        \\        emit({"type": "agent_settled", "aborted": False})
-        \\    elif t == "prompt":
-        \\        emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
-        \\        emit({"type": "agent_start"})
-        \\        emit({"type": "turn_start"})
-        \\        emit({"type": "tool_execution_start", "toolCallId": "tc1", "toolName": "read", "args": {"path": "a.txt"}})
-        \\        emit({"type": "tool_execution_end", "toolCallId": "tc1", "toolName": "read", "isError": False})
-        \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "init:" + cmd["message"]}})
-        \\    elif t == "steer":
-        \\        emit({"id": cid, "type": "response", "command": "steer", "success": True, "data": {"disposition": "queued"}})
-        \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "steered:" + cmd["message"]}]}})
-        \\        emit({"type": "turn_end"})
-        \\        emit({"type": "agent_end", "willRetry": False})
-        \\        emit({"type": "agent_settled", "aborted": False})
-        \\    elif t == "abort":
-        \\        emit({"id": cid, "type": "response", "command": "abort", "success": True})
-        \\        emit({"type": "agent_settled", "aborted": True})
-        \\
-    ;
-    try writePrivateFile(a, io, script_path, script_body);
-    const script_z = try a.dupeSentinel(u8, script_path, 0);
-    defer a.free(script_z);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
 
     var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", script_path);
     defer bridge.deinit();
@@ -1817,4 +2091,257 @@ test "mcp_pi_bridge: parseDiscoveredModels honors meta.default_max_tokens (25600
     try std.testing.expectEqual(@as(u64, 256000), models.items[1].max_tokens);
     // Clamped to context_window when default_max_tokens exceeds ctx.
     try std.testing.expectEqual(@as(u64, 32768), models.items[2].max_tokens);
+}
+
+test "mcp_pi_bridge: worker name validation, duplicate live-name rejection, and findWorker by name/id" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(isValidWorkerName("a"));
+    try std.testing.expect(isValidWorkerName("1"));
+    try std.testing.expect(isValidWorkerName("alpha-1_beta"));
+    const name32: [32]u8 = @splat('a');
+    const name33: [33]u8 = @splat('a');
+    try std.testing.expect(isValidWorkerName(&name32));
+    try std.testing.expect(!isValidWorkerName(""));
+    try std.testing.expect(!isValidWorkerName("all"));
+    try std.testing.expect(!isValidWorkerName("Alpha"));
+    try std.testing.expect(!isValidWorkerName("-alpha"));
+    try std.testing.expect(!isValidWorkerName("_alpha"));
+    try std.testing.expect(!isValidWorkerName("al pha"));
+    try std.testing.expect(!isValidWorkerName(&name33));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const script_path = try writeMockRpcAgentScript(a, io, root_real);
+    defer a.free(script_path);
+
+    var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", script_path);
+    defer bridge.deinit();
+
+    try std.testing.expectError(error.InvalidWorkerName, bridge.spawn(.{ .prompt = "hi", .name = "all" }, null));
+    try std.testing.expectError(error.InvalidWorkerName, bridge.spawn(.{ .prompt = "hi", .name = "Bad Name" }, null));
+
+    const spawn_json = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model", .name = "alpha" }, null);
+    defer a.free(spawn_json);
+    var spawn_p = try std.json.parseFromSlice(std.json.Value, a, spawn_json, .{});
+    defer spawn_p.deinit();
+    try std.testing.expectEqualStrings("alpha", spawn_p.value.object.get("name").?.string);
+    const wid = spawn_p.value.object.get("worker_id").?.string;
+
+    // A second live worker may not reuse the name.
+    try std.testing.expectError(error.DuplicateWorkerName, bridge.spawn(.{ .prompt = "hi", .model = "mock-model", .name = "alpha" }, null));
+
+    // Lookup by name and by id resolve the same worker.
+    const by_name = bridge.findWorker("alpha") orelse return error.TestUnexpectedResult;
+    const by_id = bridge.findWorker(wid) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(by_name, by_id);
+
+    // `status` accepts a name and echoes it in both the single and list views.
+    const st = try bridge.status("alpha", 0, 5, null);
+    defer a.free(st);
+    var st_p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+    defer st_p.deinit();
+    try std.testing.expectEqualStrings("alpha", st_p.value.object.get("name").?.string);
+
+    const list = try bridge.status(null, 0, 5, null);
+    defer a.free(list);
+    var list_p = try std.json.parseFromSlice(std.json.Value, a, list, .{});
+    defer list_p.deinit();
+    try std.testing.expectEqualStrings("alpha", list_p.value.object.get("workers").?.array.items[0].object.get("name").?.string);
+
+    // Canonical worker_id + name echoed by steer/followUp/abort even when addressed by name.
+    const ab = try bridge.abort("alpha", true);
+    defer a.free(ab);
+    var ab_p = try std.json.parseFromSlice(std.json.Value, a, ab, .{});
+    defer ab_p.deinit();
+    try std.testing.expectEqualStrings(wid, ab_p.value.object.get("worker_id").?.string);
+    try std.testing.expectEqualStrings("alpha", ab_p.value.object.get("name").?.string);
+
+    // Immutable worker_id (`w1`) cannot be shadowed as a new worker's name even after `w1` exited.
+    try std.testing.expectError(error.DuplicateWorkerName, bridge.spawn(.{ .prompt = "hi", .model = "mock-model", .name = wid }, null));
+
+    // An exited worker releases its name; `findWorker` then prefers the live replacement.
+    const respawn_json = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model", .name = "alpha" }, null);
+    defer a.free(respawn_json);
+    var respawn_p = try std.json.parseFromSlice(std.json.Value, a, respawn_json, .{});
+    defer respawn_p.deinit();
+    const new_wid = respawn_p.value.object.get("worker_id").?.string;
+    try std.testing.expect(!std.mem.eql(u8, new_wid, wid));
+    const live = bridge.findWorker("alpha") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(new_wid, live.id);
+
+    // After the 2nd "alpha" also exits, `findWorker("alpha")` returns the LATEST exited match (`new_wid`).
+    const ab2 = try bridge.abort("alpha", true);
+    defer a.free(ab2);
+    const latest_exited = bridge.findWorker("alpha") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(new_wid, latest_exited.id);
+
+    // Reverse ID-vs-name collision: naming a worker `"w4"` forces the next unnamed worker to skip `"w4"` -> `"w5"` with default `name == worker_id`.
+    const clash_json = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model", .name = "w4" }, null);
+    defer a.free(clash_json);
+    var clash_p = try std.json.parseFromSlice(std.json.Value, a, clash_json, .{});
+    defer clash_p.deinit();
+    try std.testing.expectEqualStrings("w3", clash_p.value.object.get("worker_id").?.string);
+    try std.testing.expectEqualStrings("w4", clash_p.value.object.get("name").?.string);
+
+    const unnamed_json = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model" }, null);
+    defer a.free(unnamed_json);
+    var unnamed_p = try std.json.parseFromSlice(std.json.Value, a, unnamed_json, .{});
+    defer unnamed_p.deinit();
+    try std.testing.expectEqualStrings("w5", unnamed_p.value.object.get("worker_id").?.string);
+    try std.testing.expectEqualStrings("w5", unnamed_p.value.object.get("name").?.string);
+}
+
+test "mcp_pi_bridge: SUSHI_AGENT_NAME and SUSHI_MCP_URL are exported, replaced, and scrubbed when unset" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const script_path = try writeMockRpcAgentScript(a, io, root_real);
+    defer a.free(script_path);
+
+    var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", script_path);
+    defer bridge.deinit();
+    try bridge.setMcpUrl("http://127.0.0.1:4321/mcp");
+    // Replace URL before spawning to confirm old URL is freed and updated.
+    try bridge.setMcpUrl("http://127.0.0.1:5432");
+
+    const spawn_json = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model", .name = "envcheck" }, null);
+    defer a.free(spawn_json);
+
+    // The mock agent atomically records its inherited env into `mock_env_<name>.json` at startup.
+    const env_path = try std.fs.path.join(a, &.{ root_real, "mock_env_envcheck.json" });
+    defer a.free(env_path);
+    var env_body: ?[]u8 = null;
+    defer if (env_body) |b| a.free(b);
+    for (0..100) |_| {
+        env_body = std.Io.Dir.cwd().readFileAlloc(io, env_path, a, .limited(4096)) catch null;
+        if (env_body != null) break;
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    const env_json = env_body orelse return error.TestUnexpectedResult;
+    var env_p = try std.json.parseFromSlice(std.json.Value, a, env_json, .{});
+    defer env_p.deinit();
+    try std.testing.expectEqualStrings("envcheck", env_p.value.object.get("agent_name").?.string);
+    try std.testing.expectEqualStrings("http://127.0.0.1:5432", env_p.value.object.get("mcp_url").?.string);
+
+    // Clearing `mcp_url` scrubs `SUSHI_MCP_URL` from newly spawned children.
+    try bridge.setMcpUrl("");
+    const spawn_unset = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model", .name = "envunset" }, null);
+    defer a.free(spawn_unset);
+    const unset_path = try std.fs.path.join(a, &.{ root_real, "mock_env_envunset.json" });
+    defer a.free(unset_path);
+    var unset_body: ?[]u8 = null;
+    defer if (unset_body) |b| a.free(b);
+    for (0..100) |_| {
+        unset_body = std.Io.Dir.cwd().readFileAlloc(io, unset_path, a, .limited(4096)) catch null;
+        if (unset_body != null) break;
+        std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+    }
+    const unset_json = unset_body orelse return error.TestUnexpectedResult;
+    var unset_p = try std.json.parseFromSlice(std.json.Value, a, unset_json, .{});
+    defer unset_p.deinit();
+    try std.testing.expectEqualStrings("envunset", unset_p.value.object.get("agent_name").?.string);
+    try std.testing.expect(unset_p.value.object.get("mcp_url").? == .null);
+
+    // Direct check: `buildChildEnvironMap` removes `SUSHI_MCP_URL` when `mcp_url_opt` is null/empty.
+    var clean_env = try buildChildEnvironMap(a, root_real, "http://127.0.0.1:1", "scrub", null);
+    defer clean_env.deinit();
+    try std.testing.expect(clean_env.get("SUSHI_MCP_URL") == null);
+    try std.testing.expectEqualStrings("scrub", clean_env.get("SUSHI_AGENT_NAME").?);
+}
+
+test "mcp_pi_bridge: deliverBoardNotification steers running, wakes idle, skips self, and broadcasts mention_all" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const script_path = try writeMockRpcAgentScript(a, io, root_real);
+    defer a.free(script_path);
+
+    var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", script_path);
+    defer bridge.deinit();
+
+    // `alpha` stays `.running` (the mock never ends a plain `prompt` turn); `beta` is driven to `.idle`.
+    const alpha_json = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model", .name = "alpha" }, null);
+    defer a.free(alpha_json);
+    const beta_json = try bridge.spawn(.{ .prompt = "hello", .model = "mock-model", .name = "beta" }, null);
+    defer a.free(beta_json);
+    const beta_fu = try bridge.followUp("beta", "settle");
+    defer a.free(beta_fu);
+    var beta_fu_p = try std.json.parseFromSlice(std.json.Value, a, beta_fu, .{});
+    defer beta_fu_p.deinit();
+    try std.testing.expectEqualStrings("w2", beta_fu_p.value.object.get("worker_id").?.string);
+    try std.testing.expectEqualStrings("beta", beta_fu_p.value.object.get("name").?.string);
+    const beta_idle = try bridge.status("beta", 3000, 5, null);
+    defer a.free(beta_idle);
+    var beta_idle_p = try std.json.parseFromSlice(std.json.Value, a, beta_idle, .{});
+    defer beta_idle_p.deinit();
+    try std.testing.expectEqualStrings("idle", beta_idle_p.value.object.get("state").?.string);
+
+    // 1. A running worker receives `steer` with the formatted board message.
+    const s1 = bridge.deliverBoardNotification("beta", 1, "pivot", &.{"alpha"}, false);
+    try std.testing.expectEqual(@as(usize, 1), s1.steered);
+    try std.testing.expectEqual(@as(usize, 0), s1.woken);
+    try std.testing.expectEqual(@as(usize, 0), s1.failed);
+    const alpha_after = try bridge.status("alpha", 3000, 5, null);
+    defer a.free(alpha_after);
+    var alpha_p = try std.json.parseFromSlice(std.json.Value, a, alpha_after, .{});
+    defer alpha_p.deinit();
+    try std.testing.expectEqualStrings("steered:[Board #1 from @beta]\npivot", alpha_p.value.object.get("latest_assistant_text").?.string);
+
+    // 2. Self-delivery is suppressed when `sender` equals the worker name.
+    const s2 = bridge.deliverBoardNotification("alpha", 2, "self", &.{"alpha"}, false);
+    try std.testing.expectEqual(@as(usize, 0), s2.steered + s2.woken + s2.failed);
+
+    // 3. An idle worker is woken with `prompt` + `streamingBehavior: "followUp"`.
+    const s3 = bridge.deliverBoardNotification("alpha", 3, "wake up", &.{"beta"}, false);
+    try std.testing.expectEqual(@as(usize, 0), s3.steered);
+    try std.testing.expectEqual(@as(usize, 1), s3.woken);
+    try std.testing.expectEqual(@as(usize, 0), s3.failed);
+    const beta_after = try bridge.status("beta", 3000, 5, null);
+    defer a.free(beta_after);
+    var beta_p = try std.json.parseFromSlice(std.json.Value, a, beta_after, .{});
+    defer beta_p.deinit();
+    try std.testing.expectEqualStrings("followup:[Board #3 from @alpha]\nwake up", beta_p.value.object.get("latest_assistant_text").?.string);
+    try std.testing.expectEqualStrings("idle", beta_p.value.object.get("state").?.string);
+
+    // 4. `mention_all` broadcasts to every other live worker (never the sender).
+    const s4 = bridge.deliverBoardNotification("alpha", 4, "everyone", &.{}, true);
+    try std.testing.expectEqual(@as(usize, 0), s4.steered);
+    try std.testing.expectEqual(@as(usize, 1), s4.woken);
+    try std.testing.expectEqual(@as(usize, 0), s4.failed);
+    const beta_all = try bridge.status("beta", 3000, 5, null);
+    defer a.free(beta_all);
+    var beta_all_p = try std.json.parseFromSlice(std.json.Value, a, beta_all, .{});
+    defer beta_all_p.deinit();
+    try std.testing.expectEqualStrings("followup:[Board #4 from @alpha]\neveryone", beta_all_p.value.object.get("latest_assistant_text").?.string);
+
+    // 5. Deduplicates targets referencing the same worker by both `name` and `worker_id` (`w2` == `beta`).
+    const s5 = bridge.deliverBoardNotification("alpha", 5, "dedup", &.{ "beta", "w2" }, false);
+    try std.testing.expectEqual(@as(usize, 0), s5.steered);
+    try std.testing.expectEqual(@as(usize, 1), s5.woken);
+    try std.testing.expectEqual(@as(usize, 0), s5.failed);
+    const beta_dedup = try bridge.status("beta", 3000, 5, null);
+    defer a.free(beta_dedup);
+
+    // 6. Skips exited workers (`alpha` terminated -> mention does not deliver).
+    const ab_alpha = try bridge.abort("alpha", true);
+    defer a.free(ab_alpha);
+    const s6 = bridge.deliverBoardNotification("beta", 6, "ghost", &.{"alpha"}, false);
+    try std.testing.expectEqual(@as(usize, 0), s6.steered + s6.woken + s6.failed);
+
+    // 7. Post-`shutdownAll` delivers nothing.
+    bridge.shutdownAll();
+    const s7 = bridge.deliverBoardNotification("coordinator", 7, "after-stop", &.{"beta"}, true);
+    try std.testing.expectEqual(@as(usize, 0), s7.steered + s7.woken + s7.failed);
 }
