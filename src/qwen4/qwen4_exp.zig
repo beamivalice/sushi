@@ -155,22 +155,14 @@ fn warmEnabled() bool {
     return v;
 }
 
-fn ngramCacheLimit() usize {
+/// Residency threshold (half of effective host RAM, capped by `test_ngram_cache_limit` in tests).
+/// Single source of truth shared between `ngramRowCacheBytes` (bill) and `NgramTable.open*` (runtime).
+pub fn ngramCacheLimitFor(ram_bytes: u64) usize {
+    const half: u64 = if (ram_bytes == 0) std.math.maxInt(u64) else ram_bytes / 2;
     if (@import("builtin").is_test) {
-        if (test_ngram_cache_limit) |limit| return limit;
+        if (test_ngram_cache_limit) |limit| return @intCast(@min(half, @as(u64, limit)));
     }
-    const S = struct {
-        var limit: ?usize = null;
-    };
-    if (S.limit) |limit| return limit;
-    var physical: u64 = 0;
-    if (@import("builtin").os.tag == .macos) {
-        var len: usize = @sizeOf(u64);
-        _ = std.c.sysctlbyname("hw.memsize", @ptrCast(&physical), &len, null, 0);
-    }
-    const limit: usize = if (physical == 0) std.math.maxInt(usize) else @intCast(physical / 2);
-    S.limit = limit;
-    return limit;
+    return @intCast(@min(half, std.math.maxInt(usize)));
 }
 
 /// What the background page-cache warm has read so far, and the table's total size. Published
@@ -236,6 +228,8 @@ pub const NgramTable = struct {
     /// Compact headroom-gated RAM row cache used when the table exceeds the OS page-cache residency cap
     /// (avoiding repeated 3-pread quantized lookups and uncached `F_NOCACHE` NVMe hits).
     row_cache: ?*NgramRowCache = null,
+    /// Effective host RAM ceiling (`--memory-budget-gb` capped) recorded at open time for residency/cache parity.
+    cache_ram_bytes: ?u64 = null,
 
     pub fn empty() NgramTable {
         return .{
@@ -253,6 +247,10 @@ pub const NgramTable = struct {
     }
 
     pub fn open(path: []const u8) !NgramTable {
+        return openWithRamBytes(path, status_mod.getTotalMemBytes());
+    }
+
+    pub fn openWithRamBytes(path: []const u8, ram_bytes: u64) !NgramTable {
         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
         if (path.len >= pbuf.len) return error.NameTooLong;
         @memcpy(pbuf[0..path.len], path);
@@ -270,18 +268,23 @@ pub const NgramTable = struct {
         if (hlen > size - 8) return error.NgramTableTruncated;
         var t = try parse(map, map[8 .. 8 + hlen], 8 + hlen);
         t.fd = fd;
+        t.cache_ram_bytes = ram_bytes;
         log.info("[qwen4] ngram table: {d} rows x {d} at {d} bits ({d:.1} GB)\n", .{ t.rows, t.dim, t.bits, asGb(size) });
         t.pool = PrefetchPool.create() catch null;
-        if (t.pastResidencyCap() or engram_store.noCacheEnabled()) {
+        if (t.pastResidencyCapFor(ram_bytes) or engram_store.noCacheEnabled()) {
             engram_store.setFdNoCache(t.fd, true);
             engram_store.setFdReadahead(t.fd, false);
-            _ = t.enableRowCache(std.heap.page_allocator, ngramRowCacheCapRows(status_mod.getTotalMemBytes()));
+            _ = t.enableRowCache(std.heap.page_allocator, effectiveNgramRowCacheCapRows(ram_bytes));
         }
         return t;
     }
 
     pub fn openBf16(allocator: std.mem.Allocator, model_dir: []const u8) !NgramTable {
-        const store = try ngram_store.Bf16NgramStore.openWithCacheLimit(allocator, model_dir, ngramCacheLimit());
+        return openBf16WithRamBytes(allocator, model_dir, status_mod.getTotalMemBytes());
+    }
+
+    pub fn openBf16WithRamBytes(allocator: std.mem.Allocator, model_dir: []const u8, ram_bytes: u64) !NgramTable {
+        const store = try ngram_store.Bf16NgramStore.openWithCacheLimit(allocator, model_dir, ngramCacheLimitFor(ram_bytes));
         var table = NgramTable{
             .map = empty_ngram_map[0..],
             .rows = store.rows,
@@ -294,11 +297,12 @@ pub const NgramTable = struct {
             .wcols = 0,
             .scols = 0,
             .bf16 = store,
+            .cache_ram_bytes = ram_bytes,
         };
         log.info("[qwen4] ngram table (bf16 safetensors): {d} rows x {d} across {d} shards ({d:.1} GB)\n", .{ table.rows, table.dim, store.shards.len, asGb(store.totalBytes()) });
         table.pool = PrefetchPool.create() catch null;
-        if (table.pastResidencyCap() or store.nocache) {
-            _ = table.enableRowCache(allocator, ngramRowCacheCapRows(status_mod.getTotalMemBytes()));
+        if (table.pastResidencyCapFor(ram_bytes) or store.nocache) {
+            _ = table.enableRowCache(allocator, effectiveNgramRowCacheCapRows(ram_bytes));
         }
         return table;
     }
@@ -601,8 +605,16 @@ pub const NgramTable = struct {
         return if (self.bf16) |*store| store.totalBytes() else self.map.len;
     }
 
+    fn residencyLimit(self: *const NgramTable) usize {
+        return ngramCacheLimitFor(self.cache_ram_bytes orelse status_mod.getTotalMemBytes());
+    }
+
+    fn pastResidencyCapFor(self: *const NgramTable, ram_bytes: u64) bool {
+        return self.totalTableBytes() > ngramCacheLimitFor(ram_bytes);
+    }
+
     fn pastResidencyCap(self: *const NgramTable) bool {
-        return self.totalTableBytes() > ngramCacheLimit();
+        return self.totalTableBytes() > self.residencyLimit();
     }
 
     fn usesDirectUncachedIo(self: *const NgramTable) bool {
@@ -630,7 +642,7 @@ pub const NgramTable = struct {
         }
         if (direct_uncached) {
             if (self.pastResidencyCap()) {
-                log.info("[qwen4] ngram table warm: skipped, {d:.1} GB exceeds the {d:.1} GB residency cap; prefill reads requested rows\n", .{ asGb(total), asGb(ngramCacheLimit()) });
+                log.info("[qwen4] ngram table warm: skipped, {d:.1} GB exceeds the {d:.1} GB residency cap; prefill reads requested rows\n", .{ asGb(total), asGb(self.residencyLimit()) });
             }
             return;
         }
@@ -1062,6 +1074,17 @@ pub fn ngramRowCacheCapRows(ram_bytes: u64) u64 {
     return 1 << 20;
 }
 
+/// Pure helper honoring `SUSHI_ENGRAM_CACHE_ROWS` (`env.cache_rows`) over the RAM-tiered default.
+pub fn ngramRowCacheCapRowsWithEnv(ram_bytes: u64, env: engram_store.EnvOverrides) u64 {
+    return env.cache_rows orelse ngramRowCacheCapRows(ram_bytes);
+}
+
+/// Effective `NgramRowCache` row capacity shared between the host-RAM bill (`ngramRowCacheBytes`)
+/// and runtime table open (`NgramTable.openWithRamBytes` / `openBf16WithRamBytes`).
+pub fn effectiveNgramRowCacheCapRows(ram_bytes: u64) u64 {
+    return ngramRowCacheCapRowsWithEnv(ram_bytes, engram_store.envOverrides());
+}
+
 /// Effective host RAM ceiling for Qwen4 PLE residency/caching, honoring `--memory-budget-gb` overrides.
 pub fn ngramCacheRamBytes(config: *const model_mod.ModelConfig) u64 {
     const total = status_mod.getTotalMemBytes();
@@ -1076,6 +1099,11 @@ pub fn ngramCacheRamBytes(config: *const model_mod.ModelConfig) u64 {
 
 /// Pure host-memory bill for Qwen4 PLE `NgramRowCache` when the table exceeds half RAM or `SUSHI_ENGRAM_NOCACHE=1`.
 pub fn ngramRowCacheBytes(config: *const model_mod.ModelConfig) u64 {
+    return ngramRowCacheBytesWithEnv(config, engram_store.envOverrides());
+}
+
+/// Pure host-memory bill for Qwen4 PLE `NgramRowCache` with explicit environment overrides.
+pub fn ngramRowCacheBytesWithEnv(config: *const model_mod.ModelConfig, env: engram_store.EnvOverrides) u64 {
     if (config.ple_layer_idx < 0) return 0;
     if (config.ngram_size < 2 or config.ngram_size > MAX_NGRAM_SIZE) return 0;
     if (config.heads_per_ngram == 0 or config.heads_per_ngram > MAX_HEADS / (config.ngram_size - 1)) return 0;
@@ -1086,7 +1114,7 @@ pub fn ngramRowCacheBytes(config: *const model_mod.ModelConfig) u64 {
     if (dim == 0) return 0;
 
     const ram_bytes = ngramCacheRamBytes(config);
-    const cap_rows = ngramRowCacheCapRows(ram_bytes);
+    const cap_rows = ngramRowCacheCapRowsWithEnv(ram_bytes, env);
     if (cap_rows == 0) return 0;
 
     const hash = NgramHash.init(
@@ -1113,14 +1141,8 @@ pub fn ngramRowCacheBytes(config: *const model_mod.ModelConfig) u64 {
     if (rb == 0 or rb > PrefetchPool.ROW_BUF) return 0;
 
     const total_bytes: u64 = hash.total_rows *| rb;
-    const limit: u64 = blk: {
-        const half: u64 = if (ram_bytes == 0) std.math.maxInt(u64) else ram_bytes / 2;
-        if (@import("builtin").is_test) {
-            if (test_ngram_cache_limit) |l| break :blk @min(half, l);
-        }
-        break :blk half;
-    };
-    if (total_bytes <= limit and !engram_store.noCacheEnabled()) return 0;
+    const limit: u64 = ngramCacheLimitFor(ram_bytes);
+    if (total_bytes <= limit and !(env.nocache orelse false)) return 0;
     return NgramRowCache.bytesFor(@min(cap_rows, hash.total_rows), @intCast(rb), 0);
 }
 
@@ -1314,6 +1336,8 @@ const PrefetchPool = struct {
     }
 
     const DispatchTask = struct {
+        const WIDE_INSERT_BATCH: usize = 32;
+
         pool: *PrefetchPool,
         table: *const NgramTable,
         rows: []const i64,
@@ -1326,20 +1350,23 @@ const PrefetchPool = struct {
             const table = self.table;
             if (self.wide_out) |output| {
                 const refs = self.refs;
-                var buf: [ROW_BUF]u8 = undefined;
+                const row_bytes: usize = @as(usize, table.dim) * 2;
+                std.debug.assert(row_bytes <= ROW_BUF);
+                var batch_rows: [WIDE_INSERT_BATCH]i64 = undefined;
+                var batch_raw: [WIDE_INSERT_BATCH * ROW_BUF]u8 = undefined;
+                var batch_len: usize = 0;
                 var reads: u64 = 0;
                 var ok = true;
-                const row_bytes: usize = @as(usize, table.dim) * 2;
                 var i = slot;
                 while (i < refs.len) : (i += stride) {
                     if (i > 0 and refs[i - 1].row == refs[i].row) continue;
                     reads += 1;
-                    if (table.preadSite(refs[i].row, 0, &buf)) {
-                        if (table.row_cache) |cache| cache.insertOneI64(refs[i].row, buf[0..row_bytes]);
+                    const row_dst = batch_raw[batch_len * row_bytes ..][0..row_bytes];
+                    if (table.preadSite(refs[i].row, 0, row_dst)) {
                         switch (output) {
                             .floats => |out| {
                                 var decoded: [ROW_BUF / 2]f32 = undefined;
-                                NgramTable.decodeBf16Row(buf[0..row_bytes], decoded[0..table.dim]);
+                                NgramTable.decodeBf16Row(row_dst, decoded[0..table.dim]);
                                 var j = i;
                                 while (j < refs.len and refs[j].row == refs[i].row) : (j += 1) {
                                     @memcpy(out[refs[j].dst * table.dim ..][0..table.dim], decoded[0..table.dim]);
@@ -1348,13 +1375,26 @@ const PrefetchPool = struct {
                             .words => |out| {
                                 var j = i;
                                 while (j < refs.len and refs[j].row == refs[i].row) : (j += 1) {
-                                    NgramTable.copyBf16Words(buf[0..row_bytes], out[refs[j].dst * table.dim ..][0..table.dim]);
+                                    NgramTable.copyBf16Words(row_dst, out[refs[j].dst * table.dim ..][0..table.dim]);
                                 }
                             },
+                        }
+                        if (table.row_cache) |cache| {
+                            batch_rows[batch_len] = refs[i].row;
+                            batch_len += 1;
+                            if (batch_len == WIDE_INSERT_BATCH) {
+                                cache.insertBatchI64(batch_rows[0..batch_len], batch_raw[0 .. batch_len * row_bytes], row_bytes);
+                                batch_len = 0;
+                            }
                         }
                     } else {
                         _ = self.pool.failed.fetchAdd(1, .acq_rel);
                         ok = false;
+                    }
+                }
+                if (table.row_cache) |cache| {
+                    if (batch_len > 0) {
+                        cache.insertBatchI64(batch_rows[0..batch_len], batch_raw[0 .. batch_len * row_bytes], row_bytes);
                     }
                 }
                 _ = self.pool.wide_preads.fetchAdd(reads, .monotonic);
@@ -3276,4 +3316,331 @@ test "qwen4 quantized NgramTable.open honors SUSHI_ENGRAM_NOCACHE with F_NOCACHE
     defer t.close();
     try testing.expect(Hook.called);
     try testing.expect(t.row_cache != null);
+}
+
+test "qwen4 ngram RowCache bill vs runtime parity under --memory-budget-gb tiers and SUSHI_ENGRAM_CACHE_ROWS" {
+    const gib: u64 = 1 << 30;
+    const saved_mem = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved_mem;
+    const saved_nc = engram_store.nocache_override;
+    defer engram_store.nocache_override = saved_nc;
+    const saved_cr = engram_store.cache_rows_override;
+    defer engram_store.cache_rows_override = saved_cr;
+    const saved_limit = test_ngram_cache_limit;
+    defer test_ngram_cache_limit = saved_limit;
+
+    status_mod.total_mem_override = 128 * gib;
+    engram_store.nocache_override = false;
+    engram_store.cache_rows_override = null;
+    test_ngram_cache_limit = null;
+
+    // Pure env helper parity: null falls back to RAM tiers; explicit cache_rows overrides every tier.
+    try testing.expectEqual(@as(u64, 0), ngramRowCacheCapRowsWithEnv(24 * gib, .{}));
+    try testing.expectEqual(@as(u64, 256 << 10), ngramRowCacheCapRowsWithEnv(48 * gib, .{}));
+    try testing.expectEqual(@as(u64, 512 << 10), ngramRowCacheCapRowsWithEnv(96 * gib, .{}));
+    try testing.expectEqual(@as(u64, 1 << 20), ngramRowCacheCapRowsWithEnv(128 * gib, .{}));
+    try testing.expectEqual(@as(u64, 32 << 10), ngramRowCacheCapRowsWithEnv(24 * gib, .{ .cache_rows = 32 << 10 }));
+    try testing.expectEqual(@as(u64, 32 << 10), ngramRowCacheCapRowsWithEnv(128 * gib, .{ .cache_rows = 32 << 10 }));
+    try testing.expectEqual(@as(usize, @intCast(12 * gib)), ngramCacheLimitFor(24 * gib));
+    try testing.expectEqual(@as(usize, @intCast(24 * gib)), ngramCacheLimitFor(48 * gib));
+    try testing.expectEqual(@as(usize, @intCast(64 * gib)), ngramCacheLimitFor(128 * gib));
+
+    // Release-like BF16 PLE config on a 128 GiB host under --memory-budget-gb tiers.
+    var rel: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .hidden_size = 2560,
+        .ple_embed_dim = 2560,
+        .num_hidden_layers = 48,
+        .ple_layer_idx = 1,
+        .ngram_size = 3,
+        .heads_per_ngram = 8,
+        .ngram_vocab_base = 20_000_000,
+        .ngram_vocab_divisor = 128,
+    };
+    try testing.expectEqual(NgramRowCache.bytesFor(1 << 20, 320, 0), ngramRowCacheBytes(&rel));
+    rel.expert_memory_budget_tenths = 960;
+    try testing.expectEqual(96 * gib, ngramCacheRamBytes(&rel));
+    try testing.expectEqual(NgramRowCache.bytesFor(512 << 10, 320, 0), ngramRowCacheBytes(&rel));
+    rel.expert_memory_budget_tenths = 480;
+    try testing.expectEqual(48 * gib, ngramCacheRamBytes(&rel));
+    try testing.expectEqual(NgramRowCache.bytesFor(256 << 10, 320, 0), ngramRowCacheBytes(&rel));
+    rel.expert_memory_budget_tenths = 240;
+    try testing.expectEqual(24 * gib, ngramCacheRamBytes(&rel));
+    try testing.expectEqual(@as(u64, 0), ngramRowCacheBytes(&rel));
+    try testing.expectEqual(NgramRowCache.bytesFor(32 << 10, 320, 0), ngramRowCacheBytesWithEnv(&rel, .{ .cache_rows = 32 << 10 }));
+
+    // Pure `env.nocache` handling: explicit `.nocache` controls whether a resident-sized table bills RowCache.
+    var small_cfg = rel;
+    small_cfg.expert_memory_budget_tenths = 0;
+    small_cfg.ngram_vocab_base = 1024;
+    small_cfg.ngram_vocab_divisor = 1;
+    const small_hash = try NgramHash.init(
+        small_cfg.vocab_size,
+        small_cfg.ngram_size,
+        small_cfg.heads_per_ngram,
+        small_cfg.ngram_vocab_base,
+        small_cfg.ngram_vocab_divisor,
+        small_cfg.ngram_seed,
+        0,
+        small_cfg.ngram_eos,
+    );
+    const want_small_bill = NgramRowCache.bytesFor(@min(@as(u64, 1 << 20), small_hash.total_rows), 320, 0);
+    engram_store.nocache_override = false;
+    try testing.expectEqual(@as(u64, 0), ngramRowCacheBytesWithEnv(&small_cfg, .{ .nocache = false }));
+    try testing.expectEqual(want_small_bill, ngramRowCacheBytesWithEnv(&small_cfg, .{ .nocache = true }));
+    engram_store.nocache_override = true;
+    try testing.expectEqual(want_small_bill, ngramRowCacheBytes(&small_cfg));
+    try testing.expectEqual(@as(u64, 0), ngramRowCacheBytesWithEnv(&small_cfg, .{ .nocache = false }));
+    engram_store.nocache_override = false;
+
+    // Build small quantized + sharded BF16 tables (64 rows each) to test runtime openWithRamBytes / openBf16WithRamBytes.
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const qbuf = try ResidencyImage.build();
+    defer a.free(qbuf);
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(io, .{ .sub_path = "ngram_table.bin", .data = qbuf });
+
+    const bf_rows: usize = 64;
+    const bf_dim: usize = 8;
+    const key0 = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const bf_data_bytes = bf_rows * bf_dim * 2;
+    const bf_hdr = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ key0, bf_rows, bf_dim, bf_data_bytes });
+    defer a.free(bf_hdr);
+    const bf_file = try a.alloc(u8, 8 + bf_hdr.len + bf_data_bytes);
+    defer a.free(bf_file);
+    std.mem.writeInt(u64, bf_file[0..8], bf_hdr.len, .little);
+    @memcpy(bf_file[8 .. 8 + bf_hdr.len], bf_hdr);
+    @memset(bf_file[8 + bf_hdr.len ..], 0x3F);
+    try td.dir.writeFile(io, .{ .sub_path = "shard0.safetensors", .data = bf_file });
+    const bf_index = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"{s}\":\"shard0.safetensors\"}}}}", .{key0});
+    defer a.free(bf_index);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = bf_index });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &root_buf);
+    const dir = root_buf[0..root_len];
+    var qfull: [std.fs.max_path_bytes]u8 = undefined;
+    const qpath = try std.fmt.bufPrint(&qfull, "{s}/ngram_table.bin", .{dir});
+
+    // 1. Residency cap directly honors passed `ram_bytes` (without test_ngram_cache_limit) on a 128 GiB host.
+    {
+        var q_over = try NgramTable.openWithRamBytes(qpath, qbuf.len); // half < qbuf.len -> oversized
+        defer q_over.close();
+        try testing.expect(q_over.pastResidencyCap());
+        try testing.expect(q_over.row_cache == null); // < 32 GiB -> 0 rows
+
+        var q_fit = try NgramTable.openWithRamBytes(qpath, qbuf.len * 2 + 2); // half > qbuf.len -> resident
+        defer q_fit.close();
+        try testing.expect(!q_fit.pastResidencyCap());
+        try testing.expect(q_fit.row_cache == null);
+
+        var b_over = try NgramTable.openBf16WithRamBytes(a, dir, bf_data_bytes); // half < bf_data_bytes -> oversized
+        defer b_over.close();
+        try testing.expect(b_over.pastResidencyCap());
+        try testing.expect(b_over.bf16.?.nocache);
+        try testing.expect(b_over.row_cache == null); // < 32 GiB -> 0 rows
+
+        var b_fit = try NgramTable.openBf16WithRamBytes(a, dir, bf_data_bytes * 2 + 2); // half > bf_data_bytes -> resident
+        defer b_fit.close();
+        try testing.expect(!b_fit.pastResidencyCap());
+        try testing.expect(!b_fit.bf16.?.nocache);
+        try testing.expect(b_fit.row_cache == null);
+    }
+
+    // 2. --memory-budget-gb=24 on 128 GiB host: oversized runtime allocates 0 B (null cache), matching bill=0.
+    //    --memory-budget-gb=48 on 128 GiB host: oversized runtime allocates RowCache matching 256K tier cap.
+    test_ngram_cache_limit = 1;
+    {
+        rel.expert_memory_budget_tenths = 240;
+        const ram_24 = ngramCacheRamBytes(&rel);
+        try testing.expectEqual(@as(u64, 0), ngramRowCacheBytes(&rel));
+        var q24 = try NgramTable.openWithRamBytes(qpath, ram_24);
+        defer q24.close();
+        try testing.expect(q24.row_cache == null);
+        var b24 = try NgramTable.openBf16WithRamBytes(a, dir, ram_24);
+        defer b24.close();
+        try testing.expect(b24.bf16.?.nocache);
+        try testing.expect(b24.row_cache == null);
+
+        rel.expert_memory_budget_tenths = 480;
+        const ram_48 = ngramCacheRamBytes(&rel);
+        try testing.expectEqual(NgramRowCache.bytesFor(256 << 10, 320, 0), ngramRowCacheBytes(&rel));
+        var q48 = try NgramTable.openWithRamBytes(qpath, ram_48);
+        defer q48.close();
+        try testing.expect(q48.row_cache != null);
+        try testing.expectEqual(@as(usize, @intCast(@min(effectiveNgramRowCacheCapRows(ram_48), q48.rows))), q48.row_cache.?.keys.len);
+        var b48 = try NgramTable.openBf16WithRamBytes(a, dir, ram_48);
+        defer b48.close();
+        try testing.expect(b48.row_cache != null);
+        try testing.expectEqual(@as(usize, @intCast(@min(effectiveNgramRowCacheCapRows(ram_48), b48.rows))), b48.row_cache.?.keys.len);
+    }
+
+    // 3. SUSHI_ENGRAM_CACHE_ROWS override (`cache_rows_override = 16`) matches identically across bill & runtime.
+    engram_store.cache_rows_override = 16;
+    {
+        const want_bill_16 = NgramRowCache.bytesFor(16, 320, 0);
+        rel.expert_memory_budget_tenths = 240;
+        try testing.expectEqual(want_bill_16, ngramRowCacheBytes(&rel));
+        var q24_ov = try NgramTable.openWithRamBytes(qpath, ngramCacheRamBytes(&rel));
+        defer q24_ov.close();
+        try testing.expect(q24_ov.row_cache != null);
+        try testing.expectEqual(@as(usize, 16), q24_ov.row_cache.?.keys.len);
+
+        var b24_ov = try NgramTable.openBf16WithRamBytes(a, dir, ngramCacheRamBytes(&rel));
+        defer b24_ov.close();
+        try testing.expect(b24_ov.row_cache != null);
+        try testing.expectEqual(@as(usize, 16), b24_ov.row_cache.?.keys.len);
+
+        rel.expert_memory_budget_tenths = 0;
+        try testing.expectEqual(want_bill_16, ngramRowCacheBytes(&rel));
+        var b128_ov = try NgramTable.openBf16WithRamBytes(a, dir, ngramCacheRamBytes(&rel));
+        defer b128_ov.close();
+        try testing.expect(b128_ov.row_cache != null);
+        try testing.expectEqual(@as(usize, 16), b128_ov.row_cache.?.keys.len);
+    }
+}
+
+test "qwen4 ngram wide bf16 batched RowCache insert populates cache across workers with 0 repeat preads and preserves doorkeeper" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const saved_limit = test_ngram_cache_limit;
+    defer test_ngram_cache_limit = saved_limit;
+    const saved_mem = status_mod.total_mem_override;
+    defer status_mod.total_mem_override = saved_mem;
+    const saved_threads = engram_store.par_threads_override;
+    defer engram_store.par_threads_override = saved_threads;
+    const saved_cr = engram_store.cache_rows_override;
+    defer engram_store.cache_rows_override = saved_cr;
+
+    // 1. Direct RowCache.insertBatchI64 edge cases: stride > wl, negative / EMPTY ids ignored, short raw safe.
+    {
+        var rc = try NgramRowCache.init(a, 16, 4, 0);
+        defer rc.deinit();
+        const batch_ids = [_]i64{ -1, 2, @intCast(NgramRowCache.EMPTY), 5 };
+        // Stride 8 (> wl=4) to verify explicit stride handling.
+        const raw = [_]u8{
+            0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, // ignored (-1)
+            0x11, 0x22, 0x33, 0x44, 0, 0, 0, 0, // row 2
+            0xEE, 0xEE, 0xEE, 0xEE, 0, 0, 0, 0, // ignored (EMPTY)
+            0x55, 0x66, 0x77, 0x88, 0, 0, 0, 0, // row 5
+        };
+        rc.insertBatchI64(&batch_ids, &raw, 8);
+        try testing.expect(rc.hasAll(&.{ 2, 5 }));
+        // Truncated `raw`: row 9 fits (off=0..4), row 10 is past EOF (off=8..12 > len=10) and must not be inserted.
+        const short_ids = [_]i64{ 9, 10 };
+        const short_raw = [_]u8{ 0xAA, 0xBB, 0xCC, 0xDD, 0, 0, 0, 0, 0x99, 0x88 };
+        rc.insertBatchI64(&short_ids, &short_raw, 8);
+        try testing.expect(rc.hasAll(&.{9}));
+        try testing.expect(!rc.hasAll(&.{10}));
+        // Overflow-safe huge stride: idx=0 fits (off=0), idx=1 overflows `idx * stride` and breaks cleanly.
+        const big_stride_ids = [_]i64{ 11, 12 };
+        const big_stride_raw = [_]u8{ 0x10, 0x20, 0x30, 0x40 };
+        rc.insertBatchI64(&big_stride_ids, &big_stride_raw, std.math.maxInt(usize));
+        try testing.expect(rc.hasAll(&.{11}));
+        try testing.expect(!rc.hasAll(&.{12}));
+        rc.lock();
+        defer rc.unlock();
+        try testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0x33, 0x44 }, rc.lookupI64Locked(2).?);
+        try testing.expectEqualSlices(u8, &.{ 0x55, 0x66, 0x77, 0x88 }, rc.lookupI64Locked(5).?);
+        try testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB, 0xCC, 0xDD }, rc.lookupI64Locked(9).?);
+        try testing.expectEqualSlices(u8, &.{ 0x10, 0x20, 0x30, 0x40 }, rc.lookupI64Locked(11).?);
+    }
+
+    // 2. Multi-threaded wide BF16 gather (> MAX_ROWS and spanning multiple WIDE_INSERT_BATCH flushes + tail).
+    const n_rows: usize = 300;
+    const dim: usize = 8;
+    const key0 = "model.language_model.layers.3.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    const data_bytes = n_rows * dim * 2;
+    const header = try std.fmt.allocPrint(a, "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}}}}", .{ key0, n_rows, dim, data_bytes });
+    defer a.free(header);
+    const file_bytes = try a.alloc(u8, 8 + header.len + data_bytes);
+    defer a.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], header.len, .little);
+    @memcpy(file_bytes[8 .. 8 + header.len], header);
+    for (0..n_rows) |r| {
+        for (0..dim) |d| {
+            const w: u16 = @truncate(0x3F80 +% r *% 17 +% d *% 3);
+            std.mem.writeInt(u16, file_bytes[8 + header.len + (r * dim + d) * 2 ..][0..2], w, .little);
+        }
+    }
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(io, .{ .sub_path = "shard0.safetensors", .data = file_bytes });
+    const index = try std.fmt.allocPrint(a, "{{\"weight_map\":{{\"{s}\":\"shard0.safetensors\"}}}}", .{key0});
+    defer a.free(index);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
+    var root: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &root);
+
+    test_ngram_cache_limit = 1;
+    status_mod.total_mem_override = 128 * (@as(u64, 1) << 30);
+    engram_store.par_threads_override = 8;
+    engram_store.cache_rows_override = null;
+
+    var tbl = try NgramTable.openBf16WithRamBytes(a, root[0..root_len], 128 * (@as(u64, 1) << 30));
+    defer tbl.close();
+    try testing.expect(tbl.bf16.?.nocache);
+    try testing.expect(tbl.enableRowCache(a, 512)); // 300 rows -> 37 sets x 8 ways = 296 slots; all 260 unique rows fit without eviction
+    const pool = tbl.pool orelse return error.TestExpectedPool;
+
+    // 400 requests covering 260 unique rows (with duplicates) -> crosses multiple 32-row batches per worker + tail.
+    const unique_count: usize = 260;
+    const req_count: usize = 400;
+    var req_ids: [req_count]i64 = undefined;
+    for (&req_ids, 0..) |*r, i| r.* = @intCast((i * 19 + 7) % unique_count);
+
+    const out_w1 = try a.alloc(u16, req_count * dim);
+    defer a.free(out_w1);
+    const out_w2 = try a.alloc(u16, req_count * dim);
+    defer a.free(out_w2);
+    const out_f = try a.alloc(f32, req_count * dim);
+    defer a.free(out_f);
+
+    const wp0 = pool.wide_preads.load(.monotonic);
+    try tbl.gatherBf16Checked(a, &req_ids, out_w1, 0);
+    try testing.expectEqual(wp0 + unique_count, pool.wide_preads.load(.monotonic));
+
+    // Verify every decoded word matches the written BF16 shard bytes.
+    for (req_ids, 0..) |row, i| {
+        const r: usize = @intCast(row);
+        for (0..dim) |d| {
+            const want: u16 = @truncate(0x3F80 +% r *% 17 +% d *% 3);
+            try testing.expectEqual(want, out_w1[i * dim + d]);
+        }
+    }
+
+    // Repeat wide gathers (both u16 words and f32): 100% RowCache hit, 0 new preads and 0 pool wakeups!
+    const runs1 = pool.runs.load(.monotonic);
+    const wp1 = pool.wide_preads.load(.monotonic);
+    try tbl.gatherBf16Checked(a, &req_ids, out_w2, 0);
+    try tbl.gatherChecked(&req_ids, out_f, 0);
+    try testing.expectEqual(runs1, pool.runs.load(.monotonic));
+    try testing.expectEqual(wp1, pool.wide_preads.load(.monotonic));
+    try testing.expectEqualSlices(u16, out_w1, out_w2);
+    for (out_w1, out_f) |w, f| try testing.expectEqual(bf16ToF32(w), f);
+
+    // 3. Doorkeeper preservation under wide BF16 batched insert: 1-set (8-way) cache resists a 96-row 1-hit scan burst.
+    try testing.expect(tbl.enableRowCache(a, NgramRowCache.WAYS));
+    const small_cache = tbl.row_cache.?;
+    const hot_ids = [_]i64{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var hot_out: [hot_ids.len * dim]u16 = undefined;
+    try tbl.gatherBf16Checked(a, &hot_ids, &hot_out, 0);
+    try testing.expect(small_cache.hasAll(&.{ 0, 1, 2, 3, 4, 5, 6, 7 }));
+
+    var cold_ids: [96]i64 = undefined; // > PrefetchPool.MAX_ROWS (64) -> exercises wide batched runPart
+    for (&cold_ids, 0..) |*r, i| r.* = @intCast(50 + i);
+    const cold_out = try a.alloc(u16, cold_ids.len * dim);
+    defer a.free(cold_out);
+    try tbl.gatherBf16Checked(a, &cold_ids, cold_out, 0);
+    // Across all 8! worker completion orders on the 1024-bit doorkeeper, at most 2 of 96 cold rows false-positive.
+    try testing.expect(small_cache.admit_rejects >= 90);
+    const admitted: usize = @intCast(cold_ids.len - small_cache.admit_rejects);
+    var kept: usize = 0;
+    for (0..8) |id| {
+        if (small_cache.hasAll(&.{@intCast(id)})) kept += 1;
+    }
+    try testing.expect(kept >= 6);
+    try testing.expectEqual(@as(usize, 8) - admitted, kept);
 }
