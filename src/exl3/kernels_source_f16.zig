@@ -1164,6 +1164,14 @@ pub const MID_SOURCE: [:0]const u8 =
     \\const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
+    \\if constexpr (CLAMP_LIMIT >= 65536) {
+    \\  const float scg = float((CLAMP_LIMIT - 65536) / 256);
+    \\  const float scu = float((CLAMP_LIMIT - 65536) % 256);
+    \\  g0 = scg * metal::precise::tanh(g0 / scg); g1 = scg * metal::precise::tanh(g1 / scg);
+    \\  g2 = scg * metal::precise::tanh(g2 / scg); g3 = scg * metal::precise::tanh(g3 / scg);
+    \\  u0 = scu * metal::precise::tanh(u0 / scu); u1 = scu * metal::precise::tanh(u1 / scu);
+    \\  u2 = scu * metal::precise::tanh(u2 / scu); u3 = scu * metal::precise::tanh(u3 / scu);
+    \\}
     \\float silu0 = g0 * sig0;
     \\float silu1 = g1 * sig1;
     \\float silu2 = g2 * sig2;
@@ -1288,6 +1296,14 @@ pub const MID_MULTI_SOURCE: [:0]const u8 =
     \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
     \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
     \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
+    \\  if constexpr (CLAMP_LIMIT >= 65536) {
+    \\    const float scg = float((CLAMP_LIMIT - 65536) / 256);
+    \\    const float scu = float((CLAMP_LIMIT - 65536) % 256);
+    \\    g0 = scg * metal::precise::tanh(g0 / scg); g1 = scg * metal::precise::tanh(g1 / scg);
+    \\    g2 = scg * metal::precise::tanh(g2 / scg); g3 = scg * metal::precise::tanh(g3 / scg);
+    \\    u0 = scu * metal::precise::tanh(u0 / scu); u1 = scu * metal::precise::tanh(u1 / scu);
+    \\    u2 = scu * metal::precise::tanh(u2 / scu); u3 = scu * metal::precise::tanh(u3 / scu);
+    \\  }
     \\  float silu0 = g0 * sig0;
     \\  float silu1 = g1 * sig1;
     \\  float silu2 = g2 * sig2;

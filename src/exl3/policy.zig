@@ -497,7 +497,7 @@ pub fn raggedDecodeArm(
     x_is_f16_or_bf16: bool,
     shared_dtypes_ok: bool,
 ) RaggedDecodeArm {
-    if (!dp.routed_nax_prefill or has_gate or limit < 0 or nslots != rows * topk or !slots_is_u32 or !x_is_f16_or_bf16 or !shared_dtypes_ok) {
+    if (!dp.routed_nax_prefill or has_gate or limit < 0 or limit > 128 or nslots != rows * topk or !slots_is_u32 or !x_is_f16_or_bf16 or !shared_dtypes_ok) {
         return .simd_decode;
     }
     if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) {

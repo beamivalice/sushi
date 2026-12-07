@@ -209,6 +209,15 @@ fn hostTruth(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decode) ![]f
 }
 
 fn hostTruthClamped(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decode, limit: f32) ![]f32 {
+    return hostTruthAct(alloc, f, dec, limit, null);
+}
+
+/// `hostTruth` with Inkling-2's softcapped SwiGLU: `(gc * tanh(g / gc)) * sigmoid(g) * (uc * tanh(u / uc))`.
+fn hostTruthSoftcapped(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decode, gate_cap: f32, up_cap: f32) ![]f32 {
+    return hostTruthAct(alloc, f, dec, 0, .{ gate_cap, up_cap });
+}
+
+fn hostTruthAct(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decode, limit: f32, caps: ?[2]f32) ![]f32 {
     const h = f.spec.hidden;
     const out = try alloc.alloc(f32, f.spec.rows * h);
     errdefer alloc.free(out);
@@ -256,6 +265,7 @@ fn hostTruthClamped(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decod
         f: *const Fixture,
         dec: exl3.Decode,
         limit: f32,
+        caps: ?[2]f32,
         offsets: []const usize,
         grouped: []const usize,
         active: []const u32,
@@ -363,7 +373,10 @@ fn hostTruthClamped(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decod
                 projBatch(x_buf, self.f.words[g][0][l * tiles * r[0] ..][0 .. tiles * r[0]], self.f.suh[g][0][l * hf ..][0..hf], self.f.svh[g][0][l * idf ..][0..idf], m, hf, idf, r[0], self.dec, sc_buf, gy_buf);
                 projBatch(x_buf, self.f.words[g][1][l * tiles * r[1] ..][0 .. tiles * r[1]], self.f.suh[g][1][l * hf ..][0..hf], self.f.svh[g][1][l * idf ..][0..idf], m, hf, idf, r[1], self.dec, sc_buf, uy_buf);
                 for (gy_buf[0 .. m * idf], uy_buf[0 .. m * idf]) |*gv, u_raw| {
-                    if (self.limit > 0) {
+                    if (self.caps) |c| {
+                        const gr = gv.*;
+                        gv.* = (c[0] * std.math.tanh(gr / c[0])) * (1.0 / (1.0 + @exp(-gr))) * (c[1] * std.math.tanh(u_raw / c[1]));
+                    } else if (self.limit > 0) {
                         const gc = @min(gv.*, self.limit);
                         const u = std.math.clamp(u_raw, -self.limit, self.limit);
                         gv.* = (gc / (1.0 + @exp(-gc))) * u;
@@ -387,6 +400,7 @@ fn hostTruthClamped(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decod
         .f = f,
         .dec = dec,
         .limit = limit,
+        .caps = caps,
         .offsets = offsets,
         .grouped = grouped,
         .active = active,
@@ -618,6 +632,107 @@ test "exl3 rate groups: a clamped SwiGLU holds the f32-truth bar at decode and p
         const err = relRms(got, want);
         if (err >= bar) std.debug.print("clamped rows {d}: relRms {d} (bar {d})\n", .{ rows, err, bar });
         try t.expect(err < bar);
+    }
+}
+
+test "exl3 rate groups: a softcap limit round-trips its caps and is told apart from the clamps" {
+    const t = std.testing;
+    const l = try rg_kernels.softcapLimit(4, 25);
+    try t.expect(rg_kernels.isSoftcap(l) and rg_kernels.validLimit(l));
+    try t.expectEqual(rg_kernels.SoftcapCaps{ .gate = 4, .up = 25 }, rg_kernels.softcapCaps(l));
+    try t.expect(!rg_kernels.isSoftcap(128) and !rg_kernels.isSoftcap(-128) and !rg_kernels.isSoftcap(0));
+    try t.expectError(error.InvalidExl3Softcap, rg_kernels.softcapLimit(4.5, 25));
+    try t.expectError(error.InvalidExl3Softcap, rg_kernels.softcapLimit(0, 25));
+    try t.expectError(error.InvalidExl3Softcap, rg_kernels.softcapLimit(4, 256));
+    try t.expect(!rg_kernels.validLimit(200) and !rg_kernels.validLimit(-129) and !rg_kernels.validLimit(rg_kernels.SOFTCAP_BASE + 25));
+}
+
+test "exl3 rate groups: the Inkling-2 softcapped SwiGLU holds the f32-truth bar at decode and prefill where both caps are live" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    defer kernels.setDecodeParams(.mul1);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 48, 48, 64 } };
+    const experts = [_]u32{ 5, 3, 4 };
+    // Inkling-2's caps (`mlp_gate_softcap`, `mlp_up_softcap`), then caps far above every value: plain SwiGLU.
+    const cases = [_][2]f32{ .{ 4, 25 }, .{ 255, 255 } };
+    for (cases) |caps| for ([_]usize{ 4, 40 }) |rows| {
+        // Large inputs put Inkling's caps to work; small ones keep caps of 255 out of play.
+        const x_scale: f32 = if (caps[0] == 4) 400 else 4;
+        var f = try Fixture.init(alloc, s, .{ .hidden = 512, .inter = 256, .rates = &rates, .experts = &experts, .rows = rows, .topk = 6, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = x_scale });
+        defer f.deinit();
+        const want = try hostTruthSoftcapped(alloc, &f, dec, caps[0], caps[1]);
+        const plain = try hostTruth(alloc, &f, dec);
+        // At these magnitudes Inkling's caps move the answer; caps of 255 leave it where plain SwiGLU is.
+        const moved = relRms(plain, want);
+        if ((caps[0] == 4) != (moved > 0.1)) std.debug.print("softcap caps {d}/{d} rows {d}: truth moved {d}\n", .{ caps[0], caps[1], rows, moved });
+        if (caps[0] == 4) try t.expect(moved > 0.1) else try t.expect(moved < 1e-3);
+        const y = if (rows <= kernels.DECODE_ROWS_MAX)
+            try rg.moeDecodeSoftcapped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), .float32, caps[0], caps[1])
+        else
+            try rg.moePrefillSoftcapped(s, f.x, &f.rb, f.slots, f.scores, f.topk(), caps[0], caps[1]);
+        defer _ = mlx.mlx_array_free(y);
+        var cy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cy);
+        const got = try toF32(s, y, &cy);
+        var nonfinite: usize = 0;
+        for (got) |v| nonfinite += @intFromBool(!std.math.isFinite(v));
+        if (nonfinite > 0) std.debug.print("softcapped rows {d}: {d} non-finite\n", .{ rows, nonfinite });
+        try t.expectEqual(@as(usize, 0), nonfinite);
+        const bar: f64 = if (rows > kernels.DECODE_ROWS_MAX and rg.rateGroupsInt8Serves(&f.rb, dec)) 0.05 else 0.01;
+        const err = relRms(got, want);
+        if (err >= bar) std.debug.print("softcapped caps {d}/{d} rows {d}: relRms {d} (bar {d})\n", .{ caps[0], caps[1], rows, err, bar });
+        try t.expect(err < bar);
+    };
+}
+
+test "exl3 rate groups: a softcapped SwiGLU runs on MLX JIT too and refuses caps that are not whole numbers in 1..255" {
+    const t = std.testing;
+    const ms = mlx.gpuStream();
+    if (!mlx.streamIsGpu(ms)) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = false;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    defer kernels.setDecodeParams(.mul1);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 } };
+    const experts = [_]u32{ 4, 4 };
+    for ([_]usize{ 1, 40 }) |rows| {
+        var f = try Fixture.init(alloc, ms, .{ .hidden = 512, .inter = 256, .rates = &rates, .experts = &experts, .rows = rows, .topk = 4, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 400 });
+        defer f.deinit();
+        const want = try hostTruthSoftcapped(alloc, &f, dec, 4, 25);
+        const y = if (rows <= kernels.DECODE_ROWS_MAX)
+            try rg.moeDecodeSoftcapped(ms, f.x, &f.rb, f.slots, f.scores, f.topk(), .float32, 4, 25)
+        else
+            try rg.moePrefillSoftcapped(ms, f.x, &f.rb, f.slots, f.scores, f.topk(), 4, 25);
+        defer _ = mlx.mlx_array_free(y);
+        var cy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cy);
+        const got = try toF32(ms, y, &cy);
+        var nonfinite: usize = 0;
+        for (got) |v| nonfinite += @intFromBool(!std.math.isFinite(v));
+        if (nonfinite > 0) std.debug.print("softcapped rows {d}: {d} non-finite\n", .{ rows, nonfinite });
+        try t.expectEqual(@as(usize, 0), nonfinite);
+        const bar: f64 = if (rows > kernels.DECODE_ROWS_MAX and rg.rateGroupsInt8Serves(&f.rb, dec)) 0.05 else 0.01;
+        const err = relRms(got, want);
+        if (err >= bar) std.debug.print("softcapped JIT rows {d}: relRms {d} (bar {d})\n", .{ rows, err, bar });
+        try t.expect(err < bar);
+        try t.expectError(error.InvalidExl3Softcap, rg.moeDecodeSoftcapped(ms, f.x, &f.rb, f.slots, f.scores, f.topk(), .float32, 4.5, 25));
     }
 }
 
