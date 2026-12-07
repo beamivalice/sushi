@@ -56,7 +56,7 @@ taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$COOLER" "
   || fail "one test of each domain runs green"
 want="cooler-load PASS cooler_contract_test.test.$COOLER
 test-deepseek-core PASS dsv41.dsv41_config.test.$DEEPSEEK
-test-glm PASS glm5.glm5_config.test.$GLM
+test-glm-core PASS glm5.glm5_config.test.$GLM
 test-kernels-core PASS mlx_util.test.$KERNELS
 test-load PASS pack_index.test.$LOAD
 test-mimo PASS mimo2.arch.test.$MIMO

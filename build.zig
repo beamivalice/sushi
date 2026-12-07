@@ -831,7 +831,19 @@ const test_domains = [_]TestDomain{
             },
         },
     },
-    .{ .name = "glm", .root = "src/tests_glm.zig", .scoped_arch = "glm5", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 58 },
+    .{
+        .name = "glm",
+        .root = "src/tests_glm.zig",
+        .scoped_arch = "glm5",
+        .folders = &.{"glm5"},
+        .compile_gib = 7,
+        .run_gib = 3,
+        .metallib = false,
+        .steps = &.{
+            .{ .name = "test-glm-capture", .files = &.{ "glm5/glm5_kld_capture", "glm5/glm5_regrow_test", "glm5/glm5_shared" }, .weight = 30 },
+            .{ .name = "test-glm-core", .rest = true, .weight = 35 },
+        },
+    },
     .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 14 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{
@@ -872,7 +884,9 @@ const test_domains = [_]TestDomain{
             "moe_router",      "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",    "nax_gate",            "sampler_draw", "verify_moe",   "verify_qmm",
         },
         .steps = &.{
-            .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 60 },
+            .{ .name = "test-kernels-stock", .files = &.{ "tensor/stock_test", "tensor/core_test" }, .run_gib = 4, .weight = 40 },
+            .{ .name = "test-kernels-nax", .files = &.{ "affine_int8_nax", "fp8_int8_nax", "verify_moe", "verify_qmm", "nax_gate" }, .run_gib = 4, .weight = 35 },
+            .{ .name = "test-kernels-core", .rest = true, .run_gib = 4, .weight = 30 },
             .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_f16_tests, .run_gib = 2, .weight = 16 },
             .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route_test"}, .tests = &kernels_affine_bf16_tests, .run_gib = 2, .weight = 25 },
             .{ .name = "test-kernels-route", .files = &.{"tensor/route_test"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 3, .weight = 22 },
