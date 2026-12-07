@@ -5511,7 +5511,7 @@ test "N391-02: stop_sequences.Gate prefix coalescing preserves ungated think and
         .reading = .text,
         .prompt_opened_think = false,
         .stop_sequences = &stops,
-    }, &.{ "Part 1.", "\n", "<|channel>", "thought", "plan", "<channel|>", "Part 2." }, &stops);
+    }, &.{ "Part 1.", "\n", "<|channel>", "thought", "\nplan", "<channel|>", "Part 2." }, &stops);
     defer a.free(ch_out.reasoning);
     defer a.free(ch_out.content);
     defer tool_syntax.freeParsedCalls(ch_out.calls);
@@ -5685,7 +5685,7 @@ test "N391-07B: ungated stream opens <|channel>thought after stray backtick matc
         .reading = .text,
         .prompt_opened_think = false,
         .has_tools = false,
-    }, &.{ "`` ", "<|channel>", "thought", "secret", "<channel|>", "answer" }, &.{});
+    }, &.{ "`` ", "<|channel>", "thought", "\nsecret", "<channel|>", "answer" }, &.{});
     defer a.free(out.reasoning);
     defer a.free(out.content);
     defer tool_syntax.freeParsedCalls(out.calls);
