@@ -3507,11 +3507,16 @@ fn rampBuf(comptime T: type, n: usize, scale: f32, shift: f32) ![]T {
 
 /// A bf16 array of `n` values, made by MLX from f32 ones.
 fn bf16Array(n: usize, dims: []const c_int, scale: f32, shift: f32) !A {
-    const values = try rampBuf(f32, n, scale, shift);
-    defer std.testing.allocator.free(values);
-    const wide = hostArray(f32, values, dims, .float32);
-    defer _ = mlx.mlx_array_free(wide);
-    return castByMlx(wide, .bfloat16);
+    const out = try std.testing.allocator.alloc(u16, n);
+    defer std.testing.allocator.free(out);
+    var state: u32 = 0x9e3779b9 ^ @as(u32, @truncate(n));
+    for (out) |*v| {
+        state = state *% 1664525 +% 1013904223;
+        const x: f32 = @as(f32, @floatFromInt(state >> 8)) / 16777216.0 * scale + shift;
+        const bits: u32 = @bitCast(x);
+        v.* = @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+    }
+    return hostArray(u16, out, dims, .bfloat16);
 }
 
 /// `expectSame`, and the engine's result has MLX's strides as well: a kernel after it picks its plan by them.
@@ -6930,6 +6935,29 @@ const AffineWeight = struct {
 
 /// A ramp of `n` values in `dtype`, cast by MLX.
 fn floatArray(n: usize, dims: []const c_int, scale: f32, shift: f32, dtype: mlx.mlx_dtype) !A {
+    if (dtype == .bfloat16) {
+        const out = try std.testing.allocator.alloc(u16, n);
+        defer std.testing.allocator.free(out);
+        var state: u32 = 0x9e3779b9 ^ @as(u32, @truncate(n));
+        for (out) |*v| {
+            state = state *% 1664525 +% 1013904223;
+            const x: f32 = @as(f32, @floatFromInt(state >> 8)) / 16777216.0 * scale + shift;
+            const bits: u32 = @bitCast(x);
+            v.* = @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+        }
+        return hostArray(u16, out, dims, .bfloat16);
+    }
+    if (dtype == .float16) {
+        const out = try std.testing.allocator.alloc(f16, n);
+        defer std.testing.allocator.free(out);
+        var state: u32 = 0x9e3779b9 ^ @as(u32, @truncate(n));
+        for (out) |*v| {
+            state = state *% 1664525 +% 1013904223;
+            const x: f32 = @as(f32, @floatFromInt(state >> 8)) / 16777216.0 * scale + shift;
+            v.* = @as(f16, @floatCast(x));
+        }
+        return hostArray(f16, out, dims, .float16);
+    }
     const v = try rampBuf(f32, n, scale, shift);
     defer std.testing.allocator.free(v);
     const wide = hostArray(f32, v, dims, .float32);
