@@ -2547,37 +2547,102 @@ const closer_in_value_calls = [_][]const u8{
 };
 
 test "format corpus: a closer a parameter value spells closes no call, in any dialect, at any cut" {
-    const allocator = testing.allocator;
-    for (closer_in_value_calls) |call| {
-        const text = try std.mem.concat(allocator, u8, &.{ "Let me check.\n", call });
-        defer allocator.free(text);
-        const whole = try settleCut(allocator, text);
-        defer whole.deinit(allocator);
-        errdefer std.debug.print("whole call: {f}\n", .{std.zig.fmtString(text)});
-        try testing.expectEqual(@as(usize, 1), (whole.reply orelse return error.WholeCallDropped).calls.len);
-        try testing.expect(whole.declined == null);
-        var cut: usize = "Let me check.\n".len;
-        while (cut < text.len) : (cut += 1) {
-            if (text[cut] & 0xC0 == 0x80) continue;
-            const got = try settleCut(allocator, text[0..cut]);
-            defer got.deinit(allocator);
-            errdefer std.debug.print("cut at {d}: {f}\n", .{ cut, std.zig.fmtString(text[0..cut]) });
-            if (wrapperClosed(text, cut)) {
-                try expectWholeCall(got);
-                continue;
-            }
-            try testing.expect(got.reply == null);
-            if (try tool_calls_mod.parseToolCalls(allocator, text[0..cut])) |read| {
-                defer {
-                    for (read) |c| {
-                        allocator.free(c.name);
-                        allocator.free(c.arguments);
+    const Ctx = struct {
+        offset: usize,
+        stride: usize,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (w_gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const allocator = w_gpa.allocator();
+            var i = self.offset;
+            while (i < closer_in_value_calls.len) : (i += self.stride) {
+                const call = closer_in_value_calls[i];
+                const text = std.mem.concat(allocator, u8, &.{ "Let me check.\n", call }) catch |e| {
+                    if (self.err == null) self.err = e;
+                    return;
+                };
+                defer allocator.free(text);
+                const whole = settleCut(allocator, text) catch |e| {
+                    if (self.err == null) self.err = e;
+                    return;
+                };
+                defer whole.deinit(allocator);
+                const whole_reply = whole.reply orelse {
+                    self.err = error.WholeCallDropped;
+                    return;
+                };
+                testing.expectEqual(@as(usize, 1), whole_reply.calls.len) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                testing.expect(whole.declined == null) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                var cut: usize = "Let me check.\n".len;
+                while (cut < text.len) : (cut += 1) {
+                    if (text[cut] & 0xC0 == 0x80) continue;
+                    const got = settleCut(allocator, text[0..cut]) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    defer got.deinit(allocator);
+                    if (wrapperClosed(text, cut)) {
+                        expectWholeCall(got) catch |e| {
+                            self.err = e;
+                            return;
+                        };
+                        continue;
                     }
-                    allocator.free(read);
+                    testing.expect(got.reply == null) catch |e| {
+                        self.err = e;
+                        return;
+                    };
+                    if (tool_calls_mod.parseToolCalls(allocator, text[0..cut]) catch |e| {
+                        self.err = e;
+                        return;
+                    }) |read| {
+                        defer {
+                            for (read) |c| {
+                                allocator.free(c.name);
+                                allocator.free(c.arguments);
+                            }
+                            allocator.free(read);
+                        }
+                        if (!read[0].inferred) {
+                            testing.expect(got.declined != null) catch |e| {
+                                self.err = e;
+                                return;
+                            };
+                        }
+                    }
                 }
-                if (!read[0].inferred) try testing.expect(got.declined != null);
             }
         }
+    };
+    const MAX = 8;
+    var ctxs: [MAX]Ctx = undefined;
+    var threads: [MAX]std.Thread = undefined;
+    var spawned: usize = 0;
+    const n_active = @min(MAX, closer_in_value_calls.len);
+    for (0..n_active) |i| {
+        ctxs[i] = .{ .offset = i, .stride = n_active };
+        if (i + 1 == n_active) {
+            ctxs[i].run();
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            ctxs[i].run();
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs[0..n_active]) |ctx| {
+        if (ctx.err) |e| return e;
     }
 }
 
@@ -3791,7 +3856,13 @@ test "format corpus: tool traffic renders through every served template, never t
     // GLM-5.3's `m.content.0.output` (numeric member access) raised in the parser on every tool
     // message and the whole class rendered in an untrained generic format. A raise is a SILENT
     // downgrade, so each family's own template must render the shapes a tool loop produces.
-    const allocator = testing.allocator;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+    var deinited = false;
+    defer if (!deinited) {
+        _ = fast_gpa.deinit();
+    };
+    {
+        const allocator = fast_gpa.allocator();
     const tools =
         \\[{"type":"function","function":{"name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
         \\ {"type":"function","function":{"name":"get_time","description":"Get time","parameters":{"type":"object","properties":{}}}}]
@@ -3855,6 +3926,8 @@ test "format corpus: tool traffic renders through every served template, never t
     for (cases) |c| {
         const tpl = c.tpl orelse continue;
         var config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = allocator };
+        try config.compile();
+        defer config.dropCompiled();
         for (shapes) |shape| for ([_]?[]const u8{ null, tools }) |tj| for ([_]bool{ true, false }) |thinking| for (efforts) |effort| {
             if (shape.media and !c.media) continue;
             const rendered = try chat.renderChatTemplate(allocator, shape.messages, &config, tj, null, thinking, effort, false);
@@ -3863,6 +3936,9 @@ test "format corpus: tool traffic renders through every served template, never t
             try testing.expectEqual(before, chat.template_fallbacks.load(.monotonic));
         };
     }
+    }
+    deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 test "format corpus: GLM-5.3 gives a reasoning-less assistant turn an empty think, never the earlier turn's thought" {
