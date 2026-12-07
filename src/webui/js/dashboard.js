@@ -32,7 +32,7 @@
   let startedMs = 0, srvNow = 0, modelsKnown = false; // process start and the newest server time seen, both server clock
   // The server keeps the history (one sample per sampler tick); the page asks for what it has not seen, so a tab that
   // was in the background fills in on return and every point is plotted at the server's own time.
-  let lastHistT = 0, histPrev = null, lastRates = { gen: 0, pre: 0 };
+  let lastHistT = 0, histPrev = null, preRun = null, lastRates = { gen: 0, pre: 0 };
   const HIST = { t: 0, gen: 1, pre: 2, run: 3, wait: 4, pref: 5, batch: 6, gpu: 7, mem: 8, act: 9, cache: 10, mhz: 11 };
   const HIST_FIELD = { t: 't_ms', gen: 'gen_tokens', pre: 'prefill_tokens', run: 'running', wait: 'waiting', pref: 'prefilling', batch: 'batched', gpu: 'gpu_pct', mem: 'memory_mb', act: 'mlx_active', cache: 'mlx_cache', mhz: 'gpu_mhz' };
   let clockMax = 0; // gpu_clock_max_mhz; 0 when the server cannot read the GPU clock
@@ -175,14 +175,17 @@
         const i = fields.indexOf(HIST_FIELD[k]);
         if (HIST[k] !== i) { HIST[k] = i; changed = true; }
       }
-      if (changed) histPrev = null;
+      if (changed) { histPrev = null; preRun = null; }
     }
     const at = (r, k) => (HIST[k] >= 0 ? r[HIST[k]] : 0) || 0;
     let rates = lastRates;
     for (const r of samples) {
       const t = at(r, 't');
       if (!(t > lastHistT)) continue;
-      const { gen: g, pre: p } = historyRates(histPrev, r, GAP_MS, HIST);
+      const { gen: g, pre: stepPre } = historyRates(histPrev, r, GAP_MS, HIST);
+      const tracked = nextPrefillRun(preRun, histPrev, r, stepPre, GAP_MS, HIST);
+      preRun = tracked.run;
+      const p = tracked.rate;
       const run = at(r, 'run'), pref = at(r, 'pref'), wait = at(r, 'wait'), mem = at(r, 'mem') / 1024, act = gib(at(r, 'act')), cache = gib(at(r, 'cache'));
       push('t', t); push('gen', g); push('pre', p);
       push('run', run); push('rep', Math.max(0, run - pref)); push('wait', wait); push('pref', pref); push('batch', at(r, 'batch'));
@@ -222,7 +225,7 @@
   }
   // A new process: its counters, request log and history start over, so nothing derived from the old one is kept.
   function forgetProcess() {
-    histPrev = null; lastGen.clear(); propsAt = 0; prevWrites = null; prevExperts = null;
+    histPrev = null; preRun = null; lastGen.clear(); propsAt = 0; prevWrites = null; prevExperts = null;
     finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastReq.pre = lastReq.dec = null;
   }
   // Mean speed since the server started, shown until a request has finished while the page was watching.
@@ -235,7 +238,7 @@
     const started = d.history?.started_ms || 0;
     if (full) {
       for (const k in series) series[k].length = 0;
-      finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastHistT = 0; histPrev = null;
+      finished.length = 0; reqs.length = 0; specReqs.length = 0; seenReq.clear(); lastHistT = 0; histPrev = null; preRun = null;
     }
     if (startedMs && started && started !== startedMs) {
       restarts.push(started); forgetProcess();
@@ -709,9 +712,11 @@
     setValue($(decId), dec ? fmt(dec.rate, 1) : '-', dec ? 'tok/s' : '');
     put($(decId + '-s'), !dec ? 'nothing generated yet' : dec.live ? 'live' : dec.avg ? 'average since start' : since(dec));
     putClass($(decId + '-s'), 's' + (dec?.live ? ' live' : ''));
-    const livePre = (g.requests_prefilling || 0) > 0 && pre > 0;
+    const sesPre = liveSessionPrefillRate(d.sessions);
+    const livePreRate = sesPre > 0 ? sesPre : pre;
+    const livePre = (g.requests_prefilling || 0) > 0 && livePreRate > 0;
     const last = lastReq.pre || meanRate(c, h, 'prefill_tokens_total', 'prefill_time_seconds');
-    setValue($(preId), livePre ? fmt(pre, 0) : last ? fmt(last.rate, 0) : '-', livePre || last ? 'tok/s' : '');
+    setValue($(preId), livePre ? fmt(livePreRate, 0) : last ? fmt(last.rate, 0) : '-', livePre || last ? 'tok/s' : '');
     put($(preId + '-s'), livePre ? (g.prefill_tokens_expected ? `live, ${compact(g.prefill_tokens_live)} / ${compact(g.prefill_tokens_expected)} tokens` : 'live')
       : !last ? 'no prompt read yet' : last.avg ? 'average since start' : `${since(last)}, ${fmtInt(last.tokens)} tokens${last.restored ? `, ${fmtInt(last.restored)} reused` : ''}`);
     putClass($(preId + '-s'), 's' + (livePre ? ' live' : ''));
