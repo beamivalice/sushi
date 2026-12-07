@@ -3,6 +3,7 @@
 
   const q = (id) => document.getElementById(id);
   const WAIT_TIMEOUT_MS = 25000;
+  const WORKER_POLL_MS = 4000;
   const MAX_DOM_MESSAGES = 500;
 
   let active = false;
@@ -13,6 +14,8 @@
   let loopGen = 0;
   let sending = false;
   let offline = false;
+  let workerTimer = null;
+  let workersFetching = false;
 
   const panel = () => q("boardPanel");
   const isVisible = () => active && document.visibilityState === "visible";
@@ -33,6 +36,7 @@
 
   function setOffline(isOff, detail, { title = "MCP message board is off", tone = "warn", statusLabel = "Offline" } = {}) {
     offline = isOff;
+    if (isOff) stopWorkerPoll();
     const offCard = q("boardOffline");
     const content = q("boardContent");
     if (offCard) offCard.hidden = !isOff;
@@ -161,6 +165,14 @@
     }
   }
 
+  function formatChars(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v <= 0) return null;
+    if (v < 1000) return String(Math.round(v));
+    const k = v / 1000;
+    return (k >= 10 ? Math.round(k) : Math.round(k * 10) / 10) + "k";
+  }
+
   function renderWorkers(workers) {
     const strip = q("boardWorkers");
     const countNode = q("boardWorkerCount");
@@ -179,18 +191,33 @@
       const state = String(w.state || "unknown");
       const name = String(w.name || w.worker_id || "worker");
       const wid = String(w.worker_id || name);
+      const crashed = state === "exited" && typeof w.exit_code === "number" && w.exit_code !== 0;
       const card = el("div", "board-worker state-" + state);
 
       const mentionBtn = el("button", "board-worker-pick");
       mentionBtn.type = "button";
-      mentionBtn.title = `Click to insert @${name} (${wid}, pid ${w.pid ?? "?"})`;
+      let title = `Click to insert @${name} (${wid}, pid ${w.pid ?? "?"})`;
+      if (crashed) {
+        title += ` · exit ${w.exit_code}`;
+        const stderr = typeof w.stderr_preview === "string" ? w.stderr_preview.trim() : "";
+        if (stderr) title += `\n${stderr}`;
+      }
+      mentionBtn.title = title;
       mentionBtn.addEventListener("click", () => insertMention(name));
 
       const dot = el("span", "dot " + (state === "running" ? "ok" : state === "idle" ? "warn" : state === "error" ? "err" : ""));
       mentionBtn.appendChild(dot);
       mentionBtn.appendChild(el("span", "board-worker-name", "@" + name));
-      mentionBtn.appendChild(el("span", "board-worker-state", state));
+      const stateLabel = crashed ? `exited · exit ${w.exit_code}` : state;
+      mentionBtn.appendChild(el("span", "board-worker-state" + (crashed ? " bad" : ""), stateLabel));
+
       const stats = el("span", "board-worker-stats num", `${w.turns ?? 0}t · ${w.tool_calls ?? 0}c`);
+      if (state === "running") {
+        const thinking = formatChars(w.thinking_chars);
+        const streaming = formatChars(w.streaming_chars);
+        if (thinking) stats.appendChild(el("span", "board-worker-live", ` · ${thinking} think`));
+        else if (streaming) stats.appendChild(el("span", "board-worker-live", ` · ${streaming} ch`));
+      }
       mentionBtn.appendChild(stats);
       card.appendChild(mentionBtn);
 
@@ -235,6 +262,8 @@
   }
 
   async function refreshWorkers(signal) {
+    if (workersFetching) return true;
+    workersFetching = true;
     try {
       const resp = await api("/api/board/workers", { signal });
       if (resp.status === 503) return false;
@@ -245,13 +274,29 @@
     } catch (err) {
       if (err?.name === "AbortError") throw err;
       return true;
+    } finally {
+      workersFetching = false;
     }
+  }
+
+  function stopWorkerPoll() {
+    clearInterval(workerTimer);
+    workerTimer = null;
+  }
+
+  function startWorkerPoll(gen, signal) {
+    stopWorkerPoll();
+    workerTimer = setInterval(() => {
+      if (!active || gen !== loopGen || signal.aborted || offline || !isVisible()) return;
+      refreshWorkers(signal).catch(() => {});
+    }, WORKER_POLL_MS);
   }
 
   function stopPolling() {
     loopGen += 1;
     clearTimeout(retryTimer);
     retryTimer = null;
+    stopWorkerPoll();
     if (waitAbort) {
       waitAbort.abort();
       waitAbort = null;
@@ -319,6 +364,7 @@
         renderWorkers(wData.workers);
       }
       setStatus("ok", "Live");
+      startWorkerPoll(gen, signal);
 
       // Zero-CPU kernel condvar long-poll loop while active and visible.
       while (gen === loopGen && !signal.aborted && isVisible()) {
@@ -393,10 +439,12 @@
     if (btn) btn.disabled = true;
     setFeedback("Sending…");
     try {
+      const body = { agent: "user", text };
+      if (q("boardSilent")?.checked) body.notify = false;
       const resp = await api("/api/board/post", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent: "user", text }),
+        body: JSON.stringify(body),
       });
       const raw = await resp.text();
       if (resp.status === 403) {

@@ -374,6 +374,71 @@ async function main() {
     }
 
     {
+      // Worker pills: thinking/streaming progress, a crash's exit code and stderr, and the silent post switch.
+      const workerCalls = [];
+      let postBody = null;
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const request = route.request();
+          const p = new URL(request.url()).pathname;
+          if (p === '/api/board/workers') {
+            workerCalls.push(p);
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [
+              { worker_id: 'w1', name: 'thinker', flavor: 'omp', pid: 1, state: 'running', turns: 3, tool_calls: 1, thinking_chars: 1234 },
+              { worker_id: 'w2', name: 'streamer', flavor: 'omp', pid: 2, state: 'running', turns: 0, tool_calls: 0, streaming_chars: 420 },
+              { worker_id: 'w3', name: 'crasher', flavor: 'omp', pid: 3, state: 'exited', turns: 1, tool_calls: 0, exit_code: 137, stderr_preview: 'killed by SIGKILL' },
+            ] }) });
+          }
+          if (p === '/api/board/post') {
+            postBody = request.postDataJSON();
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ seq: 9, head: 9, ts_ms: Date.now(), steered: 0, woken: 1, failed: 0 }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context } = await open(browser, customSrv, '/board', { clock: true });
+      await page.waitForSelector('#boardWorkers .board-worker');
+      const pills = await page.evaluate(() => [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => ({ text: b.textContent, title: b.title })));
+      assert.ok(pills[0].text.includes('1.2k think'), `thinking progress shows compactly (${pills[0].text})`);
+      assert.ok(pills[1].text.includes('420 ch'), `streaming progress shows compactly (${pills[1].text})`);
+      assert.ok(pills[2].text.includes('exit 137'), `the crash exit code shows in the state label (${pills[2].text})`);
+      assert.match(pills[2].title, /exit 137/);
+      assert.match(pills[2].title, /killed by SIGKILL/, `stderr preview is in the tooltip (${pills[2].title})`);
+      assert.equal(await page.locator('#boardWorkers .board-worker-abort').count(), 2, 'only live workers offer abort');
+
+      const before = workerCalls.length;
+      await page.clock.runFor(4500);
+      await page.waitForTimeout(300);
+      assert.ok(workerCalls.length > before, `the worker strip polls on its own timer (${before} -> ${workerCalls.length})`);
+
+      await page.click('#navDashboard');
+      await page.waitForTimeout(150);
+      const afterLeave = workerCalls.length;
+      await page.clock.runFor(5000);
+      await page.waitForTimeout(300);
+      assert.equal(workerCalls.length, afterLeave, 'the worker timer is cleared when the board tab is left');
+
+      await page.click('#navBoard');
+      await page.waitForSelector('#boardSilent');
+      assert.equal(await page.getAttribute('#boardSilent', 'type'), 'checkbox', 'the silent control is a checkbox');
+      assert.match(await page.textContent('#boardComposer .board-silent-toggle'), /Silent \(no wake\)/);
+      await page.check('#boardSilent');
+      await page.fill('#boardInput', 'silent hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'silent hello', notify: false }, 'a silent post sends notify: false');
+
+      await page.uncheck('#boardSilent');
+      await page.fill('#boardInput', 'loud hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'loud hello' }, 'an ordinary post omits notify');
+      await context.close();
+    }
+
+    {
       // With --api-key and no stored key, the overlay owns the keyboard: nothing typed or tabbed reaches the page behind it.
       const { page, context } = await open(browser, makeServer({ apiKey: 'sekret' }), '/chat');
       await page.waitForSelector('#keyOverlay:not([hidden])');

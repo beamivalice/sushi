@@ -746,6 +746,8 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
 #boardPanel .board-worker-name { font-weight: 650; }
 #boardPanel .board-worker-state { font-size: var(--fs-xs); color: var(--text-2); }
 #boardPanel .board-worker-stats { font-size: var(--fs-xs); color: var(--text-3); }
+#boardPanel .board-worker-stats .board-worker-live { color: var(--accent); font-weight: 600; }
+#boardPanel .board-worker-state.bad { color: var(--err); font-weight: 650; }
 #boardPanel .board-worker-abort { width: 26px; height: 26px; border-left: 1px solid var(--border); border-radius: 0; color: var(--text-2); }
 #boardPanel .board-worker-abort:hover { color: var(--err); }
 #boardPanel .board-feed-card { display: flex; flex-direction: column; }
@@ -763,6 +765,8 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
 #boardPanel .board-mention { display: inline-block; padding: 0 5px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--accent-fill) 16%, transparent); color: var(--accent); font-weight: 600; }
 #boardPanel .board-mention.all { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 #boardPanel .board-composer { display: flex; gap: var(--s2); align-items: flex-end; padding: var(--s3) var(--s4); border-top: 1px solid var(--border); background: var(--surface); }
+#boardPanel .board-silent-toggle { display: inline-flex; align-items: center; gap: 5px; padding: 0 2px 9px; font-size: var(--fs-xs); font-weight: 550; color: var(--text-2); white-space: nowrap; cursor: pointer; user-select: none; }
+#boardPanel .board-silent-toggle input { width: auto; height: auto; margin: 0; accent-color: var(--accent-fill); cursor: pointer; }
 #boardPanel #boardInput { flex: 1 1 auto; min-height: 44px; max-height: 160px; resize: vertical; padding: 8px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); color: var(--text); font: inherit; font-size: var(--fs-md); line-height: 1.45; }
 #boardPanel #boardSend { flex: none; height: 38px; display: inline-flex; align-items: center; gap: 6px; }
 
