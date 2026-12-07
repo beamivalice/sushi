@@ -5735,21 +5735,58 @@ test "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and 
     const rnd = prng.random();
 
     const experts: usize = 4;
+
+    const RowInputs = struct { ids: []u32, xh: []u16, want: []f32 };
+
+    // Pre-generate per-shape data ONCE (independent of codebook).
+    const ShapeData = struct {
+        shape: [2]usize,
+        it: usize,
+        ot: usize,
+        pack: []u16,
+        suh_h: []u16,
+        row_inputs: []RowInputs,
+    };
+    const all_row_counts = [_]usize{ 1, 7, 16, 17, 25, 32, 45, 96 };
+    const shapes = [_][2]usize{ .{ 256, 256 }, .{ 384, 512 } };
+    var shape_data: [2]ShapeData = undefined;
+    for (shapes, &shape_data) |shape, *sd| {
+        const it = shape[0] / 16;
+        const ot = shape[1] / 16;
+        const per = it * ot * 128;
+        const pack = try alloc.alloc(u16, experts * per);
+        for (pack) |*v| v.* = @truncate(rnd.int(u32));
+        const suh_h = try alloc.alloc(u16, experts * shape[0]);
+        for (suh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+        const row_inputs = try alloc.alloc(RowInputs, all_row_counts.len);
+        for (all_row_counts, row_inputs) |rows, *ri| {
+            const ids = try alloc.alloc(u32, rows);
+            for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(experts));
+            std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+            const xh = try alloc.alloc(u16, rows * shape[0]);
+            for (xh) |*v| {
+                const f = (rnd.float(f32) + rnd.float(f32) + rnd.float(f32) - 1.5) * 0.5;
+                v.* = exl3.f32ToF16Bits(f);
+            }
+            ri.* = .{ .ids = ids, .xh = xh, .want = &.{} };
+        }
+        sd.* = .{ .shape = shape, .it = it, .ot = ot, .pack = pack, .suh_h = suh_h, .row_inputs = row_inputs };
+    }
+
     for (cases) |c| {
         kernels.setDecodeParams(c.dec);
         for (c.rates) |n| {
             const shape = if (n == 48 or n == 96 or n == 128) [2]usize{ 384, 512 } else [2]usize{ 256, 256 };
-            const it = shape[0] / 16;
-            const ot = shape[1] / 16;
+            const sd = &shape_data[if (shape[0] == 384) 1 else 0];
+            const it = sd.it;
+            const ot = sd.ot;
             const per = it * ot * n;
-            const pack = try alloc.alloc(u16, experts * per);
-            for (pack) |*v| v.* = @truncate(rnd.int(u32));
+            const pack = sd.pack[0 .. experts * per];
             const major = try alloc.alloc(u16, pack.len);
             for (0..experts) |e| @import("layout.zig").tileMajor(u16, major[e * per ..][0..per], pack[e * per ..][0..per], it, ot, n);
 
             const dims = [_]c_int{ @intCast(experts), @intCast(it), @intCast(ot), @intCast(n) };
-            const suh_h = try alloc.alloc(u16, experts * shape[0]);
-            for (suh_h) |*v| v.* = if ((rnd.int(u8) & 1) == 0) exl3.f32ToF16Bits(1.0) else exl3.f32ToF16Bits(-1.0);
+            const suh_h = sd.suh_h;
 
             // Cooler (precompiled sushi.metallib) covers the full 6 codebooks x 22 rates x 2 tile orders x all row counts.
             // MLX JIT orthogonally covers all 3 decode header classes (pair1, tabled scalar spec1, algebraic scalar mcg),
@@ -5764,21 +5801,22 @@ test "exl3 int8 nax parity matches f16 nax across codebooks, rates, shapes, and 
             // Cover single-row tail (<16), exact 16 boundary, >16 (multi-SG), and multi-window (>64).
             const row_counts: []const usize = if (n == 40 or n == 96) &.{ 1, 7, 16, 17, 25, 32, 45, 96 } else &.{ 16, 25 };
 
-            // Pre-generate per-row-count inputs once so Cooler and MLX compare against identical activations/ids.
-            const RowInputs = struct { ids: []u32, xh: []u16, want: []f32 };
-            const row_inputs = try alloc.alloc(RowInputs, row_counts.len);
-            for (row_counts, row_inputs) |rows, *ri| {
-                const ids = try alloc.alloc(u32, rows);
-                for (ids) |*v| v.* = rnd.uintLessThan(u32, @intCast(experts));
-                std.mem.sort(u32, ids, {}, std.sort.asc(u32));
-                const xh = try alloc.alloc(u16, rows * shape[0]);
-                for (xh) |*v| {
-                    // Mix normal activation magnitudes (gaussian-like sum of uniforms).
-                    const f = (rnd.float(f32) + rnd.float(f32) + rnd.float(f32) - 1.5) * 0.5;
-                    v.* = exl3.f32ToF16Bits(f);
+            // Reuse pre-generated per-row-count inputs so Cooler and MLX compare against identical activations/ids.
+            const row_inputs = blk: {
+                if (row_counts.len == all_row_counts.len) break :blk sd.row_inputs;
+                var sel: [2]RowInputs = undefined;
+                for (row_counts, &sel) |rows, *ri| {
+                    var found: ?RowInputs = null;
+                    for (all_row_counts, sd.row_inputs) |ar, ari| {
+                        if (ar == rows) {
+                            found = ari;
+                            break;
+                        }
+                    }
+                    ri.* = found orelse unreachable;
                 }
-                ri.* = .{ .ids = ids, .xh = xh, .want = &.{} };
-            }
+                break :blk try alloc.dupe(RowInputs, &sel);
+            };
 
             // 1. Cooler full matrix (non-nested scope): compute f16 NAX reference ONCE (tr_major is identical
             //    weights to tr_pack), then check both .pack and .tile_major INT8 NAX against it.
