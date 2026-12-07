@@ -312,6 +312,10 @@ Moved to [glm5-clamped-experts](glm5-clamped-experts.md).
   512 experts (one window threadgroup). The folded DeepSeek chain (`moePrefillSharedFusedEarly`, up to 6 groups) skips the
   combine: its mid and finish kernels take every group's plane and read a row from the plane of its expert's group
   (`meta[eid * 8 + 3]`), the bytes the combine copied.
+- **A group's gate and up GEMMs run column tiles fastest once its window table holds >= 32768 padded rows**
+  (`kernels.gemmGridYx`, `nwin * win`; f16 and INT8 BN=64). Down and smaller tables keep windows fastest, and grid
+  order changes no byte. M5 Ultra, `d4597ffe`, 4096-row DeepSeek block on the pack's 325/37/17/5 split: f16 -2.3% to
+  -4.1%, INT8 BN=64 -6.8% to -12.9% against f16; an even 96x4 split stays within 1%. `SUSHI_EXL3_MOE_SHAPE_GRID=0` turns it off.
 - **Zero-bloat `9..16`-row routed-MoE BF16 NAX path (`policy.routedNaxPrefillOn`)**: on matrix-unit GPUs (`matrix_g17`),
   `rate_groups.moeDecodeClampedWith` and `moeDecodeClampedSharedFusedWith` redirect `rows = 9..16` (strictly past the
   `1..8` verify window) whenever `nslots = rows * topk >= 96`, `(hidden, inter)` are 128-multiples, and `experts <= 512`

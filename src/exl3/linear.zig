@@ -175,7 +175,21 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
     const rows = xs[1];
     const out = ts[2] * 16;
     if (@rem(xs[2], 128) != 0 or @rem(out, 128) != 0) return null;
-    if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
+    if (rows < 1) return null;
+    if (rows > project_rows.rowsMax(opts.rows)) {
+        if (p.columns != null or opts.rows.thru_bf16 or opts.rows.out_f32 or !kernels.denseI8FastServes(s)) return null;
+        try dec.requireTable();
+        const rate = try kernels.packedRate(ts[3]);
+        if (!kernels.int8NaxServes(dec, rate, out)) return null;
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ groups * rows, xs[2] }, 2, s));
+        const inputs = try gemmInputs(@intCast(groups), @intCast(rows), kernels.gemmWindowRows());
+        kernels.setDecodeParams(dec);
+        var prepared = try kernels.prepareIndexedI8(s, flat, p.suh, inputs.slots);
+        defer prepared.deinit();
+        return try kernels.denseNaxI8FastFused(s, prepared, p.trellis, p.svh, null, mlx.mlx_array_dtype(x), true);
+    }
     if (rows > project_rows.ROWS_NAX_BF16_MAX) {
         if (p.columns != null or mlx.mlx_array_dtype(p.trellis) != .uint16) return null;
         const dt = mlx.mlx_array_dtype(x);
@@ -581,6 +595,12 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const out_dim: c_int = (if (p.columns) |tiles| tiles.ot else tsh[2]) * 16;
     const rate = try kernels.packedRate(tsh[3]);
     const use_i8 = (force_arm orelse .gemm) == .gemm and @rem(in_dim, 128) == 0 and kernels.int8NaxServes(dec, rate, out_dim);
+    const out_dt = if (opts.rows.out_f32) .float32 else mlx.mlx_array_dtype(x);
+    if (use_i8 and kernels.denseI8FastServes(s)) {
+        var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
+        defer prepared.deinit();
+        return kernels.denseNaxI8FastFused(s, prepared, p.trellis, p.svh, p.columns, out_dt, false);
+    }
     var prepared_f16: ?mlx.mlx_array = null;
     defer if (prepared_f16) |a| {
         _ = mlx.mlx_array_free(a);
@@ -609,7 +629,6 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
         break :blk try kernels.indexedGemvCoopF16(s, prepared, p.trellis, slots);
     };
     defer _ = mlx.mlx_array_free(inner);
-    const out_dt = if (opts.rows.out_f32) .float32 else mlx.mlx_array_dtype(x);
     return kernels.finishIndexedAs(s, inner, p.svh, slots, out_dt);
 }
 

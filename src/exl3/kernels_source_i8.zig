@@ -1,5 +1,6 @@
 //! Pure Metal source templates for EXL3 INT8 NAX prefill GEMM (MoE & dense) and per-128-block
 //! Hadamard -> INT8 activation quantization. Imports only `kernels_source_f16.zig`.
+const std = @import("std");
 const src_f16 = @import("kernels_source_f16.zig");
 
 /// Direct `int8 x int8 -> int32` NAX MoE GEMM (`BM=64, BN=32`, 4 SGs collaboratively decoding 16 trellis
@@ -334,25 +335,76 @@ pub const TOKEN_PAIR_PREPARE_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplac
     i8QuantBlock("yu", "yu_s", "u", "IDIM", "yb", "x_pre"),
 );
 
-/// `PREPARE_SOURCE` emitting row-major `int8_t` (`y`) + per-128-block `float` scale (`scales`) with `HAD_SCALE` deferred into `scales`.
-pub const PREPARE_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
-    src_f16.metalReplaceFound(
-        src_f16.PREPARE_SOURCE,
-        \\  float4 v = float4(
-        \\    float(x[xb + lane]) * sh.x,
-        \\    float(x[xb + lane + 32u]) * sh.y,
-        \\    float(x[xb + lane + 64u]) * sh.z,
-        \\    float(x[xb + lane + 96u]) * sh.w);
-    ,
-        i8Load4Block("x_pre") ++ "\n  float4 v = float4(x0 * sh.x, x1 * sh.y, x2 * sh.z, x3 * sh.w);",
-    ),
-    \\  y[xb + lane] = half((s0 + s2) * sc);
-    \\  y[xb + lane + 32u] = half((s1 + s3) * sc);
-    \\  y[xb + lane + 64u] = half((s0 - s2) * sc);
-    \\  y[xb + lane + 96u] = half((s1 - s3) * sc);
-,
-    i8QuantBlock("y", "scales", "o", "IDIM", "xb", "x_pre"),
-);
+/// `PREPARE_SOURCE` emitting row-major `int8_t` (`y`) + per-128-block `float` scale (`scales`) with `HAD_SCALE` deferred into `scales`,
+/// using coalesced `H_32 x H_4` (`bf4`/`half4`/`float4` loads, single-pass `as_type<float>(u << 16)`, `fscale` multiply, `char4` store).
+pub const PREPARE_I8_SOURCE: [:0]const u8 =
+    \\const uint block = uint(threadgroup_position_in_grid.x);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const uint nslots = uint(slots_shape[0]);
+    \\const uint base = block * 128u;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const float sc = 0.08838834764831845f;
+    \\uint prev_eid = 0xffffffffu;
+    \\float4 sh = 0.0f;
+    \\for (uint r = 0u; r < 8u; r++) {
+    \\  const uint slot = slot0 + r * 4u;
+    \\  if (slot >= nslots) break;
+    \\  const uint eid = uint(slots[slot]);
+    \\  if (eid != prev_eid) {
+    \\    prev_eid = eid;
+    \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base + (size_t)lane * 4u;
+    \\    sh = float4(*(const device half4 *)(suh + sb));
+    \\  }
+    \\  const size_t xb = (size_t)slot * (size_t)(IDIM) + base + (size_t)lane * 4u;
+    \\  float4 x4;
+    \\  bool x_pre = false;
+    \\  if constexpr (sizeof(x[0]) == 2) {
+    \\    auto x_val = x[0];
+    \\    if constexpr (float(decltype(x_val)(1.00390625f)) == 1.0f) {
+    \\      const ushort4 u = *(const device ushort4 *)((const device ushort *)x + xb);
+    \\      const uint4 uu = uint4(u);
+    \\      const uint4 a = uu & 0x7FFFu;
+    \\      const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
+    \\      x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
+    \\      if (x_pre) {
+    \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
+    \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
+    \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
+    \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
+    \\      } else {
+    \\        x4 = as_type<float4>(uu << 16u);
+    \\      }
+    \\    } else {
+    \\      x4 = float4(*(const device half4 *)(x + xb));
+    \\    }
+    \\  } else {
+    \\    x4 = float4(*(const device float4 *)(x + xb));
+    \\  }
+    \\  float4 v = x4 * sh;
+    \\  const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\  v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float4 p = simd_shuffle_xor(v, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v = lower ? (v + p) : (p - v);
+    \\  }
+    \\  const float4 va = metal::abs(v);
+    \\  const float oa = max(max(va.x, va.y), max(va.z, va.w));
+    \\  const bool ofin = (simd_sum(uint(!metal::isfinite(oa))) == 0u);
+    \\  const float om = simd_max(oa);
+    \\  const bool otiny = ofin && !x_pre && (om > 0.0f) && (om < 0x1.0p-110f);
+    \\  const float omu = otiny ? ldexp(om, 64) : om;
+    \\  const float oi = (ofin && omu > 0.0f) ? (127.0f / omu) : 0.0f;
+    \\  float4 vq = v;
+    \\  if (otiny) vq = float4(ldexp(v.x, 64), ldexp(v.y, 64), ldexp(v.z, 64), ldexp(v.w, 64));
+    \\  *(device char4 *)(y + xb) = char4(clamp(int4(metal::rint(vq * oi)), int4(-127), int4(127)));
+    \\  if (lane == 0u) {
+    \\    const float ost = omu * (sc / 127.0f);
+    \\    scales[(size_t)slot * (size_t)(uint(IDIM) / 128u) + block] = ofin ? ((omu > 0.0f && (x_pre || otiny)) ? -ost : ost) : NAN;
+    \\  }
+    \\}
+;
 
 pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     src_f16.MID_MULTI_SOURCE,
@@ -755,3 +807,251 @@ pub const DENSE_ROW32_I8_COLUMNS = denseColumns(DENSE_ROW32_I8_SOURCE);
 pub const DENSE_I8_COLUMNS = denseColumns(GEMM_NAX_I8_DENSE_SOURCE);
 pub const DENSE_ROW32_I8_FOLD_COLUMNS = foldDenseColumns(DENSE_ROW32_I8_SOURCE);
 pub const DENSE_I8_FOLD_COLUMNS = foldDenseColumns(GEMM_NAX_I8_DENSE_SOURCE);
+
+/// Minimal NAX header for pre-decoded INT8 GEMMs (no codebook/trellis helpers needed).
+pub const GEMM_NAX_I8_HEADER: [:0]const u8 = src_f16.GEMM_NAX_INCLUDES ++
+    \\__attribute__((always_inline)) static inline short2 nax_origin(uint lane) {
+    \\  const short qid = short(lane >> 2u);
+    \\  return short2(short(((qid & 2) | short(lane & 1u)) * 4), short((qid & 4) | short((lane >> 1u) & 3u)));
+    \\}
+    \\__attribute__((always_inline)) static inline float nax_i8_deq(int c, float s, float acc) {
+    \\  return (s < 0.0f) ? (acc + ldexp(float(c) * (-s), -64)) : fma(float(c), s, acc);
+    \\}
+    \\template <typename Y>
+    \\static inline void nax_i8_store16(const thread float *acc, device Y *y, uint row, uint odim, uint obase, short2 origin, uint rem, float sw) {
+    \\  const size_t o0 = (size_t)(row + uint(origin.y)) * (size_t)odim;
+    \\  const size_t o1 = o0 + 8u * (size_t)odim;
+    \\  const bool l0 = uint(origin.y) < rem;
+    \\  const bool l1 = uint(origin.y) + 8u < rem;
+    \\  using y4 = vec<Y, 4>;
+    \\  for (uint ct = 0u; ct < 2u; ct++) {
+    \\    const uint col0 = obase + ct * 16u + uint(origin.x);
+    \\    if (col0 >= odim) continue;
+    \\    if (l0) *(device y4 *)(y + o0 + col0) = y4(Y(acc[ct * 8u] * sw), Y(acc[ct * 8u + 1u] * sw), Y(acc[ct * 8u + 2u] * sw), Y(acc[ct * 8u + 3u] * sw));
+    \\    if (l1) *(device y4 *)(y + o1 + col0) = y4(Y(acc[ct * 8u + 4u] * sw), Y(acc[ct * 8u + 5u] * sw), Y(acc[ct * 8u + 6u] * sw), Y(acc[ct * 8u + 7u] * sw));
+    \\  }
+    \\}
+;
+
+/// Decodes STQ trellis `[G, IDIM/16, OT_STRIDE, NHW]` once into NAX-swizzled `int8_t` weights
+/// `[G, ODIM/32, IDIM/32, 32 lane, 2 half, 16 B]` (same byte count as `[G, ODIM, IDIM]`): the `32 x 32` tile one SG's
+/// `16x32x32` MMA reads as its `right` fragment is one contiguous 1 KiB (`uint4` x 2 per lane). Each SG decodes two
+/// 16-wide K tiles, so a lane stores 32 contiguous bytes. Bit-exact with `nax_wfrag_i8_k<N>` in `GEMM_NAX_I8_DENSE_SOURCE`.
+pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\const uint OT_S = (OT_STRIDE != 0) ? uint(OT_STRIDE) : (uint(ODIM) / 16u);
+    \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\const uint pair = uint(threadgroup_position_in_grid.x) * 4u + uint(simdgroup_index_in_threadgroup);
+    \\if (pair >= uint(ODIM) / 32u) return;
+    \\const uint ks = uint(threadgroup_position_in_grid.y);
+    \\const size_t grp = size_t(threadgroup_position_in_grid.z);
+    \\const size_t bank_t = grp * (size_t(IDIM) / 16u) * (size_t)OT_S * PACKED_W;
+    \\uint4 tl[2];
+    \\for (uint h = 0u; h < 2u; h++) {
+    \\  const size_t tk = (size_t)ks * 2u + h;
+    \\  const device uint *words = (const device uint *)trellis + bank_t + (tk * (size_t)OT_S + uint(OT_LO) + pair * 2u) * PACKED_W;
+    \\  const uint2 t0 = nax_wfrag_i8_k<N>(words, lane, inv_sw_h);
+    \\  const uint2 t1 = nax_wfrag_i8_k<N>(words + PACKED_W, lane, inv_sw_h);
+    \\  tl[h] = uint4(t0.x, t0.y, t1.x, t1.y);
+    \\}
+    \\const size_t tile = ((grp * (size_t(ODIM) / 32u) + pair) * (size_t(IDIM) / 32u) + ks) * 1024u + (size_t)lane * 32u;
+    \\*(device uint4 *)(y + tile) = tl[0];
+    \\*(device uint4 *)(y + tile + 16u) = tl[1];
+;
+
+/// Tiling of the decode-once dense INT8 GEMM: `sgm x sgn` simdgroups, each owning `rps` rows (16 or 32) x 32 columns.
+/// A 32-row SG runs its two 16-row `16x32x32` MMAs one after the other (`cT[16]` live, B reloaded from L1), which keeps
+/// the accumulators at ~56 GPRs a lane.
+/// Floats of padding on an `ep_tg` row, so one SG's fragment writes do not share banks.
+const ep_pad: u32 = 4;
+
+pub const DenseI8Tile = struct {
+    sgm: u32,
+    sgn: u32,
+    rps: u32,
+
+    pub fn bm(t: DenseI8Tile) u32 {
+        return t.sgm * t.rps;
+    }
+    pub fn bn(t: DenseI8Tile) u32 {
+        return t.sgn * 32;
+    }
+    pub fn threads(t: DenseI8Tile) u32 {
+        return t.sgm * t.sgn * 32;
+    }
+};
+
+fn denseI8FastBody(comptime t: DenseI8Tile, comptime epilogue: []const u8) [:0]const u8 {
+    const defs = std.fmt.comptimePrint(
+        \\constexpr uint SGM = {d}u;
+        \\constexpr uint SGN = {d}u;
+        \\constexpr uint RPS = {d}u;
+        \\constexpr uint NP = RPS / 16u;
+        \\constexpr uint BM = SGM * RPS;
+        \\constexpr uint BN = SGN * 32u;
+        \\constexpr uint NSG = SGM * SGN;
+        \\
+    , .{ t.sgm, t.sgn, t.rps });
+    return defs ++
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint KB = uint(IDIM) / 128u;
+        \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
+        \\const float sw_f32 = 1.0f / float(inv_sw_h);
+        \\const short2 origin = nax_origin(lane);
+        \\const uint grp = uint(threadgroup_position_in_grid.z);
+        \\const uint groups = uint(threadgroups_per_grid.z);
+        \\const uint rows = uint(x_shape[0]) / groups;
+        \\const uint output_base = uint(threadgroup_position_in_grid.x) * BN;
+        \\const uint row_in_grp = uint(threadgroup_position_in_grid.y) * BM;
+        \\const uint sg_m = sg / SGN;
+        \\const uint sg_n = sg % SGN;
+        \\const uint sg_row_in_grp = row_in_grp + sg_m * RPS;
+        \\const bool active = sg_row_in_grp < rows;
+        \\const uint nlive = active ? min(RPS, rows - sg_row_in_grp) : 0u;
+        \\const uint row0 = grp * rows + sg_row_in_grp;
+        \\const uint rem_rows = active ? (rows - 1u - sg_row_in_grp) : 0u;
+        \\uint x_off[2u * NP];
+        \\size_t xsb[2u * NP];
+        \\#pragma clang loop unroll(full)
+        \\for (uint j = 0u; j < 2u * NP; j++) {
+        \\  const uint r_off = min(uint(origin.y) + (j & 1u) * 8u + (j >> 1u) * 16u, rem_rows);
+        \\  x_off[j] = r_off * uint(IDIM);
+        \\  xsb[j] = (size_t)(row0 + r_off) * (size_t)KB;
+        \\}
+        \\const device int8_t *x_base = x + (size_t)row0 * (size_t)IDIM + (size_t)uint(origin.x);
+        \\const device int8_t *w_lane = w + (((size_t)grp * ((size_t)ODIM / 32u) + (size_t)(output_base / 32u + sg_n)) * ((size_t)IDIM / 32u)) * 1024u + (size_t)lane * 32u;
+        \\constexpr auto desc_mul = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+        \\constexpr auto desc_acc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        \\matmul2d<desc_mul, execution_simdgroup> op_mul;
+        \\matmul2d<desc_acc, execution_simdgroup> op_acc;
+        \\float acc[16u * NP];
+        \\for (uint s = 0u; s < 16u * NP; s++) acc[s] = 0.0f;
+        \\if (active) {
+        \\  for (uint kb = 0u; kb < KB; kb++) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint ps = 0u; ps < NP; ps++) {
+        \\      const float s0 = xs[xsb[2u * ps] + kb], s1 = xs[xsb[2u * ps + 1u] + kb];
+        \\      const bool neg_s = __builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0);
+        \\      auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\      auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+        \\      auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+        \\      thread uint *ap = (thread uint *)&left;
+        \\      thread uint *bp = (thread uint *)&right;
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint sub = 0u; sub < 4u; sub++) {
+        \\        const uint k_off = kb * 128u + sub * 32u;
+        \\        ap[0] = *(const device uint *)(x_base + x_off[2u * ps] + k_off);
+        \\        ap[1] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off);
+        \\        ap[2] = *(const device uint *)(x_base + x_off[2u * ps] + k_off + 16u);
+        \\        ap[3] = *(const device uint *)(x_base + x_off[2u * ps + 1u] + k_off + 16u);
+        \\        const device int8_t *wk = w_lane + (size_t)(kb * 4u + sub) * 1024u;
+        \\        const uint4 b0 = *(const device uint4 *)(wk);
+        \\        const uint4 b1 = *(const device uint4 *)(wk + 16u);
+        \\        bp[0] = b0.x; bp[1] = b0.y; bp[2] = b0.z; bp[3] = b0.w;
+        \\        bp[4] = b1.x; bp[5] = b1.y; bp[6] = b1.z; bp[7] = b1.w;
+        \\        if (sub == 0u) op_mul.run(left, right, cT);
+        \\        else op_acc.run(left, right, cT);
+        \\      }
+        \\      const uint ao = ps * 16u;
+        \\      if (neg_s) {
+        \\        for (uint c = 0u; c < 4u; c++) {
+        \\          acc[ao + 0u + c] = nax_i8_deq(cT[0u + c], s0, acc[ao + 0u + c]);
+        \\          acc[ao + 4u + c] = nax_i8_deq(cT[4u + c], s1, acc[ao + 4u + c]);
+        \\          acc[ao + 8u + c] = nax_i8_deq(cT[8u + c], s0, acc[ao + 8u + c]);
+        \\          acc[ao + 12u + c] = nax_i8_deq(cT[12u + c], s1, acc[ao + 12u + c]);
+        \\        }
+        \\      } else {
+        \\        #pragma clang loop unroll(full)
+        \\        for (uint c = 0u; c < 4u; c++) {
+        \\          acc[ao + 0u + c] = fma(float(cT[0u + c]), s0, acc[ao + 0u + c]);
+        \\          acc[ao + 4u + c] = fma(float(cT[4u + c]), s1, acc[ao + 4u + c]);
+        \\          acc[ao + 8u + c] = fma(float(cT[8u + c]), s0, acc[ao + 8u + c]);
+        \\          acc[ao + 12u + c] = fma(float(cT[12u + c]), s1, acc[ao + 12u + c]);
+        \\        }
+        \\      }
+        \\    }
+        \\  }
+        \\}
+    ++ "\n" ++ epilogue;
+}
+
+/// Decode-once INT8 NAX GEMM reading `DENSE_I8_DECODE_SOURCE`'s swizzled weights, storing `inner: half [G*ROWS, ODIM]`
+/// (exact replacement for `GEMM_NAX_I8_DENSE_SOURCE`).
+pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
+    return denseI8FastBody(t,
+        \\if (active) {
+        \\  #pragma clang loop unroll(full)
+        \\  for (uint h = 0u; h < NP; h++) {
+        \\    if (nlive > 16u * h) nax_i8_store16(acc + 16u * h, y, row0 + 16u * h, uint(ODIM), output_base + sg_n * 32u, origin, nlive - 16u * h, sw_f32);
+        \\  }
+        \\}
+    );
+}
+
+/// `denseI8FastSource` plus the fused `H128 * svh` epilogue in f32 (`BN == 128`): the accumulators go through a
+/// threadgroup tile of `EPR` rows at a time, each row's Walsh-Hadamard butterfly runs in one SG.
+pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
+    if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
+    const epr: u32 = if (t.bm() <= 32) t.bm() else 16;
+    const defs = std.fmt.comptimePrint(
+        \\constexpr uint EPR = {d}u;
+        \\threadgroup float ep_tg[EPR][{d}];
+        \\
+    , .{ epr, 128 + ep_pad });
+    return denseI8FastBody(t, defs ++
+        \\const float sc = 0.08838834764831845f;
+        \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
+        \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
+        \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
+        \\using Out4 = vec<OutT, 4>;
+        \\constexpr uint NPASS = BM / EPR;
+        \\for (uint m_pass = 0u; m_pass < NPASS; m_pass++) {
+        \\  if (active) {
+        \\    #pragma clang loop unroll(full)
+        \\    for (uint h = 0u; h < NP; h++) {
+        \\      const uint blk = sg_m * NP + h;
+        \\      if (blk / (EPR / 16u) != m_pass) continue;
+        \\      const uint rb = (blk % (EPR / 16u)) * 16u;
+        \\      const uint half_live = (nlive > 16u * h) ? min(16u, nlive - 16u * h) : 0u;
+        \\      const bool l0 = uint(origin.y) < half_live;
+        \\      const bool l1 = uint(origin.y) + 8u < half_live;
+        \\      #pragma clang loop unroll(full)
+        \\      for (uint ct = 0u; ct < 2u; ct++) {
+        \\        const uint col = sg_n * 32u + ct * 16u + uint(origin.x);
+        \\        const uint aoff = h * 16u + ct * 8u;
+        \\        if (l0) *(threadgroup float4 *)&ep_tg[rb + uint(origin.y)][col] = float4(half4(float4(acc[aoff], acc[aoff + 1u], acc[aoff + 2u], acc[aoff + 3u]) * sw_f32));
+        \\        if (l1) *(threadgroup float4 *)&ep_tg[rb + uint(origin.y) + 8u][col] = float4(half4(float4(acc[aoff + 4u], acc[aoff + 5u], acc[aoff + 6u], acc[aoff + 7u]) * sw_f32));
+        \\      }
+        \\    }
+        \\  }
+        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\  const uint row_base_m = row_in_grp + m_pass * EPR;
+        \\  if (row_base_m < rows) {
+        \\    const uint m_live = min(EPR, rows - row_base_m);
+        \\    for (uint r = sg; r < m_live; r += NSG) {
+        \\      float4 v = *(const threadgroup float4 *)&ep_tg[r][lane * 4u];
+        \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+        \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\        const float4 p = simd_shuffle_xor(v, bit);
+        \\        const bool lower = (lane & bit) == 0u;
+        \\        v = lower ? (v + p) : (p - v);
+        \\      }
+        \\      const uint out_row = (ROW_MAJOR_OUT != 0) ? (row_base_m + r) : (grp * rows + row_base_m + r);
+        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\    }
+        \\  }
+        \\  if (m_pass + 1u < NPASS) threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\}
+    );
+}
+
+/// The shipped tilings: 8 SGs `BM=64, BN=128` unfused; 4 SGs `BM=32, BN=128` fused (`BN` is the Hadamard block).
+pub const dense_i8_tile: DenseI8Tile = .{ .sgm = 2, .sgn = 4, .rps = 32 };
+pub const dense_i8_fused_tile: DenseI8Tile = .{ .sgm = 1, .sgn = 4, .rps = 32 };
+
+pub const GEMM_NAX_I8_FAST_SOURCE: [:0]const u8 = denseI8FastSource(dense_i8_tile);
+pub const GEMM_NAX_I8_FAST_FUSED_SOURCE: [:0]const u8 = denseI8FastFusedSource(dense_i8_fused_tile);

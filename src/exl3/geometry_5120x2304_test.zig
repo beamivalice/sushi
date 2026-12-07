@@ -125,3 +125,106 @@ fn sharedChainCase(hidden: usize, inter: usize) !void {
         }
     }
 }
+
+test "exl3 prefill fast path: bit-exact parity at L=4096 on 5120x512, 5120x640, and 5120x1152" {
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const prev_i8 = kernels.int8_moe_force;
+    defer kernels.int8_moe_force = prev_i8;
+    kernels.int8_moe_force = false;
+    const prev_fast = kernels.prefill_fast_override;
+    defer kernels.prefill_fast_override = prev_fast;
+    kernels.setDecodeParams(PAIR1);
+    defer kernels.setDecodeParams(.mul1);
+
+    const hidden: usize = 5120;
+    const sdec = exl3.Decode.tabled(.spec1, .w15);
+    const Case = struct { rows: usize, inter: usize, topk: usize, limit: c_int, with_sentinel: bool };
+    const cases = [_]Case{
+        .{ .rows = 4096, .inter = 640, .topk = 6, .limit = 0, .with_sentinel = false },
+        .{ .rows = 4096, .inter = 512, .topk = 8, .limit = 10, .with_sentinel = true },
+        .{ .rows = 4096, .inter = 1152, .topk = 6, .limit = -10, .with_sentinel = false },
+        .{ .rows = 35, .inter = 640, .topk = 6, .limit = 0, .with_sentinel = true },
+    };
+
+    for (cases, 0..) |c, ci| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var prng = std.Random.DefaultPrng.init(0xF457_0001 + ci * 97);
+        const rnd = prng.random();
+
+        const groups = [_]Group{
+            .{ .n = .{ 56, 56, 56 }, .experts = 4 },
+            .{ .n = .{ 48, 48, 48 }, .experts = 4 },
+            .{ .n = .{ 40, 40, 40 }, .experts = 4 },
+        };
+        const n_experts: u32 = 12;
+        var banks: [groups.len]root.Bank = undefined;
+        for (groups, 0..) |g, i| {
+            banks[i] = try bench.makeBank(rnd, hidden, c.inter, g.n, g.experts, 0.0126, 1.03);
+        }
+        defer for (&banks) |*b| bench.freeBank(b);
+
+        var rb_pack = try rate_groups.Ragged.init(s, &banks);
+        defer rb_pack.deinit();
+        var rb = try rate_groups.tileMajorCopy(s, &rb_pack);
+        defer rb.deinit();
+
+        var sbank = try bench.makeBank(rnd, hidden, c.inter, .{ 80, 80, 80 }, 1, 0.0126, 1.03);
+        defer bench.freeBank(&sbank);
+        const se: rate_groups.SharedExpert = .{ .bank = sbank, .dec = sdec };
+
+        const xh = try alloc.alloc(u16, c.rows * hidden);
+        for (xh) |*v| v.* = @truncate(@as(u32, @bitCast((rnd.float(f32) * 2 - 1) * 0.5)) >> 16);
+        const x = try @import("host_side.zig").made(mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(c.rows), @intCast(hidden) }, 2, .bfloat16));
+        defer _ = mlx.mlx_array_free(x);
+
+        const nslots = c.rows * c.topk;
+        const ids_buf = try alloc.alloc(u32, nslots);
+        const sc_buf = try alloc.alloc(f32, nslots);
+        for (0..c.rows) |r| {
+            const row = ids_buf[r * c.topk ..][0..c.topk];
+            var k: usize = 0;
+            while (k < c.topk) {
+                const pick = rnd.uintLessThan(u32, n_experts);
+                if (std.mem.indexOfScalar(u32, row[0..k], pick) != null) continue;
+                row[k] = pick;
+                k += 1;
+            }
+            if (c.with_sentinel and r % 17 == 0) {
+                row[c.topk - 1] = n_experts + 3;
+            }
+        }
+        for (sc_buf, 0..) |*v, idx| {
+            if (c.with_sentinel and ids_buf[idx] >= n_experts) {
+                v.* = 0.0;
+            } else {
+                v.* = 0.05 + rnd.float(f32) * 0.2;
+            }
+        }
+        const slots = try @import("host_side.zig").made(mlx.mlx_array_new_data(ids_buf.ptr, &[_]c_int{@intCast(nslots)}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(slots);
+        const scores = try @import("host_side.zig").made(mlx.mlx_array_new_data(sc_buf.ptr, &[_]c_int{@intCast(nslots)}, 1, .float32));
+        defer _ = mlx.mlx_array_free(scores);
+
+        kernels.prefill_fast_override = false;
+        const y_base = (try rate_groups.moePrefillSharedFusedEarly(s, x, &rb, slots, scores, @intCast(c.topk), c.limit, se, null)).?;
+        defer _ = mlx.mlx_array_free(y_base);
+        try mlx.check(mlx.mlx_array_eval(y_base));
+
+        kernels.prefill_fast_override = true;
+        const y_fast = (try rate_groups.moePrefillSharedFusedEarly(s, x, &rb, slots, scores, @intCast(c.topk), c.limit, se, null)).?;
+        defer _ = mlx.mlx_array_free(y_fast);
+        try mlx.check(mlx.mlx_array_eval(y_fast));
+
+        const base_p = mlx.mlx_array_data_float32(y_base) orelse return error.TestUnexpectedResult;
+        const fast_p = mlx.mlx_array_data_float32(y_fast) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualSlices(f32, base_p[0 .. c.rows * hidden], fast_p[0 .. c.rows * hidden]);
+    }
+}

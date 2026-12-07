@@ -3708,7 +3708,10 @@ test "hy4 stq: wide SwiGLU fuses gate/up finish, swiglu and down prepare into on
         const fused_d = mlx.engine.stats().dispatches - d1;
 
         try expectSameRaw(&o, want, got);
-        const decoded = !hy4_stq.bankInt8Serves(sw.down.stq.?) and cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
+        const decoded = if (hy4_stq.bankInt8Serves(sw.down.stq.?))
+            exl3.kernels.denseI8FastServes(es)
+        else
+            cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
         const want_d: u64 = if (decoded) 11 else 8;
         try testing.expect(unfused_d > fused_d);
         try testing.expectEqual(want_d, fused_d);
@@ -3774,7 +3777,10 @@ test "hy4 stq: wide moeFinishBack fuses shared down and lat_up finish into backM
         _ = hck;
         for ([_]Arr{ x, routed, h, post, fn_w, scale, base, norm_w, m.combine }) |a| try mlx.check(mlx.mlx_array_eval(a));
         const g: fwd.MoeGeometry = .{ .top_k = 16, .inter = @intCast(cs.inter), .scale = 3.998, .swiglu_limit = 10, .eps = 1e-5 };
-        const decoded = !hy4_stq.bankInt8Serves(m.lat_up.stq.?) and cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
+        const decoded = if (hy4_stq.bankInt8Serves(m.lat_up.stq.?))
+            exl3.kernels.denseI8FastServes(es)
+        else
+            cs.rows >= exl3.trunk_gemm.DECODED_MIN_ROWS and exl3.trunk_gemm.decodedCanServe();
         const want_d: u64 = if (decoded) 13 else 9;
 
         for ([_]bool{ true, false }) |with_next| {

@@ -93,20 +93,75 @@ fn srcI8PrepFc(comptime raw: []const u8) ?custom.SourceFn {
     }.f;
 }
 
+fn srcI8PrepVec4Fc(comptime raw: []const u8) ?custom.SourceFn {
+    if (!custom.is_codegen) return null;
+    return struct {
+        fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
+            const old =
+                \\  if constexpr (sizeof(x[0]) == 2) {
+                \\    auto x_val = x[0];
+                \\    if constexpr (float(decltype(x_val)(1.00390625f)) == 1.0f) {
+                \\      const ushort4 u = *(const device ushort4 *)((const device ushort *)x + xb);
+                \\      const uint4 uu = uint4(u);
+                \\      const uint4 a = uu & 0x7FFFu;
+                \\      const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
+                \\      x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
+                \\      if (x_pre) {
+                \\        x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
+                \\        x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
+                \\        x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
+                \\        x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
+                \\      } else {
+                \\        x4 = as_type<float4>(uu << 16u);
+                \\      }
+                \\    } else {
+                \\      x4 = float4(*(const device half4 *)(x + xb));
+                \\    }
+                \\  } else {
+                \\    x4 = float4(*(const device float4 *)(x + xb));
+                \\  }
+            ;
+            const new =
+                \\  if (X_DT == SUSHI_DT_BF16) {
+                \\    const ushort4 u = *(const device ushort4 *)((const device ushort *)x + xb);
+                \\    const uint4 uu = uint4(u);
+                \\    const uint4 a = uu & 0x7FFFu;
+                \\    const uint max_ab = simd_max(max(max(a.x, a.y), max(a.z, a.w)));
+                \\    x_pre = (max_ab > 0u) && (max_ab < 0x0E00u);
+                \\    if (x_pre) {
+                \\      x4.x = (a.x == 0u) ? 0.0f : ((a.x < 0x0080u) ? (((uu.x & 0x8000u) ? -1.0f : 1.0f) * float(a.x) * 0x1.0p-69f) : as_type<float>(((uu.x & 0x8000u) << 16u) | ((a.x + 0x2000u) << 16u)));
+                \\      x4.y = (a.y == 0u) ? 0.0f : ((a.y < 0x0080u) ? (((uu.y & 0x8000u) ? -1.0f : 1.0f) * float(a.y) * 0x1.0p-69f) : as_type<float>(((uu.y & 0x8000u) << 16u) | ((a.y + 0x2000u) << 16u)));
+                \\      x4.z = (a.z == 0u) ? 0.0f : ((a.z < 0x0080u) ? (((uu.z & 0x8000u) ? -1.0f : 1.0f) * float(a.z) * 0x1.0p-69f) : as_type<float>(((uu.z & 0x8000u) << 16u) | ((a.z + 0x2000u) << 16u)));
+                \\      x4.w = (a.w == 0u) ? 0.0f : ((a.w < 0x0080u) ? (((uu.w & 0x8000u) ? -1.0f : 1.0f) * float(a.w) * 0x1.0p-69f) : as_type<float>(((uu.w & 0x8000u) << 16u) | ((a.w + 0x2000u) << 16u)));
+                \\    } else {
+                \\      x4 = as_type<float4>(uu << 16u);
+                \\    }
+                \\  } else if (X_DT == SUSHI_DT_F16) {
+                \\    x4 = float4(*(const device half4 *)((const device half *)x + xb));
+                \\  } else {
+                \\    x4 = *(const device float4 *)((const device float *)x + xb);
+                \\  }
+            ;
+            return common.replaceOnceAlloc(a, raw, old, new);
+        }
+    }.f;
+}
+
 fn srcFinishH128Fc(a: std.mem.Allocator, _: usize) ![]const u8 {
     var s = try a.dupe(u8, src_f16.FINISH_SOURCE);
+    s = try common.replaceOnceAlloc(a, s, "using Out4 = vec<OutT, 4>;\n", "");
     s = try common.replaceOnceAlloc(
         a,
         s,
-        \\  y[xb + lane] = OutT((s0 + s2) * sc * sh.x);
-        \\  y[xb + lane + 32u] = OutT((s1 + s3) * sc * sh.y);
-        \\  y[xb + lane + 64u] = OutT((s0 - s2) * sc * sh.z);
-        \\  y[xb + lane + 96u] = OutT((s1 - s3) * sc * sh.w);
-    ,
-        \\  sushi_fc_st(y, xb + lane, (s0 + s2) * sc * sh.x, OutT_DT);
-        \\  sushi_fc_st(y, xb + lane + 32u, (s1 + s3) * sc * sh.y, OutT_DT);
-        \\  sushi_fc_st(y, xb + lane + 64u, (s0 - s2) * sc * sh.z, OutT_DT);
-        \\  sushi_fc_st(y, xb + lane + 96u, (s1 - s3) * sc * sh.w, OutT_DT);
+        "  *(device Out4 *)(y + xb) = Out4((v * sc) * sh);",
+        \\  const float4 out4 = (v * sc) * sh;
+        \\  if (OutT_DT == SUSHI_DT_BF16) {
+        \\    *(device bfloat4 *)((device bfloat *)y + xb) = bfloat4(out4);
+        \\  } else if (OutT_DT == SUSHI_DT_F16) {
+        \\    *(device half4 *)((device half *)y + xb) = half4(out4);
+        \\  } else {
+        \\    *(device float4 *)((device float *)y + xb) = out4;
+        \\  }
     );
     return s;
 }
@@ -562,7 +617,7 @@ const static_simd_specs_base = [_]KernelSpec{
     },
     .{
         .name = "sushi_exl3_prepare_h128_i8",
-        .source_fn = srcI8PrepFc(src_i8.PREPARE_I8_SOURCE),
+        .source_fn = srcI8PrepVec4Fc(src_i8.PREPARE_I8_SOURCE),
         .inputs = &.{ common.inSlot("x", common.par("X")), common.inSlot("suh", common.fix(.float16)), common.idxSlot("slots") },
         .outputs = &.{ common.outSlot("y", common.fix(.int8)), common.outSlot("scales", common.fix(.float32)) },
         .params = &.{ .{ .name = "X", .kind = .fc_io_dtype, .dtypes = &common.floats }, common.fcInt("IDIM") },
@@ -737,8 +792,8 @@ const static_simd_specs_base = [_]KernelSpec{
         .name = "sushi_exl3_prefill_reduce_fused_shared_planes",
         .source_fn = common.srcClean(rg_kernels.PREFILL_REDUCE_PLANES_SOURCE),
         .inputs = &prefill_reduce_ins,
-        .outputs = &.{common.outSlot("y", common.fix(.float32))},
-        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, common.fcInt("ODIM"), common.fcInt("TOPK") },
+        .outputs = &.{common.outSlot("y", common.par("OutT"))},
+        .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &common.bf_f32 }, common.fcInt("ODIM"), common.fcInt("TOPK") },
         .fc_filter = common.capTopkFused,
     },
     // 4. Token / Pair / Lane prepare & scatter
