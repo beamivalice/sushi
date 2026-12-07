@@ -664,6 +664,17 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
 #dashPanel .phase.prefill { background: var(--info-soft); color: var(--info); }
 #dashPanel .phase.decode { background: var(--ok-soft); color: var(--ok); }
 #dashPanel .phase.cached { background: var(--surface-2); color: var(--text-2); }
+/* The cached conversations bar under the active table: a compact toggle over a bounded, scrollable table. */
+#dashPanel .cached-bar { margin-top: var(--s2); }
+#dashPanel .cached-bar[hidden], #dashPanel .cached-wrap[hidden] { display: none; }
+#dashPanel .cached-toggle { display: flex; align-items: center; gap: var(--s2); width: 100%; min-height: var(--h-ctl-sm); padding: 4px 10px; border: 1px solid var(--border); border-radius: var(--r-sm); background: var(--surface-2); color: var(--text-2); font-size: var(--fs-sm); font-weight: 550; text-align: left; cursor: pointer; }
+#dashPanel .cached-toggle:hover { border-color: var(--border-strong); color: var(--text); }
+#dashPanel .cached-toggle:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+#dashPanel .cached-toggle .chev { flex: none; transition: transform var(--dur-1) var(--ease-out); }
+#dashPanel .cached-toggle[aria-expanded="true"] .chev { transform: rotate(90deg); }
+#dashPanel .cached-toggle .phase.cached { background: var(--surface); border: 1px solid var(--border); }
+#dashPanel .cached-toggle .cached-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#dashPanel .cached-wrap { margin-top: var(--s1); max-height: 280px; overflow: auto; border-top: 1px solid var(--border); }
 #dashPanel .d-left { color: var(--info); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; margin-left: 4px; cursor: help; }
 #dashPanel .pbar { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
 #dashPanel .pbar .pbar-track { flex: 1; min-width: 36px; height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
