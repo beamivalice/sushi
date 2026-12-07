@@ -2985,6 +2985,7 @@ test "dsv41 rows: nine through sixteen joined queries and KV inputs keep their s
     defer exl3.synth.freeBank(&kv);
     const dec = exl3.format.Decode.tabled(.spec1, .w15);
     var ly: Layer = undefined;
+    ly.lora = null;
     ly.wq_a = .{ .w = none, .stq = .{ .p = q.gate, .dec = dec } };
     ly.wkv = .{ .w = none, .stq = .{ .p = kv.gate, .dec = dec } };
     ly.in_shared = .{ .count = 2, .cols = .{ 0, 1280, 1792, 1792, 1792 }, .p = .{
