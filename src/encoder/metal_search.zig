@@ -2449,12 +2449,16 @@ test "metal_search: full tensor LDLQ and global scale match the CPU quantizer co
 test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 and K2.5" {
     try mlx.requireGpu();
     const t = std.testing;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = true, .stack_trace_frames = 0 }) = .{};
+    var fast_gpa_deinited = false;
+    defer if (!fast_gpa_deinited) { _ = fast_gpa.deinit(); };
+    const alloc = fast_gpa.allocator();
+    {
     const s = mlx.gpuStream();
     const in = 2560;
     const out = 640;
-    const w = try t.allocator.alloc(f32, in * out);
-    defer t.allocator.free(w);
-    {
+    const w = try alloc.alloc(f32, in * out);
+    defer alloc.free(w);
         const n_chunks: usize = 8;
         const total = in * out;
         const chunk = (total + n_chunks - 1) / n_chunks;
@@ -2480,39 +2484,41 @@ test "metal_search: a Flash-Next sized tensor quantizes near its source at K1.5 
         const last_lo = (n_chunks - 1) * chunk;
         if (last_lo < total) Fill.run(w[last_lo..total], 2560 + (n_chunks - 1));
         for (threads[0..spawned]) |th| th.join();
-    }
-    const h = try t.allocator.alloc(f32, in * in);
-    defer t.allocator.free(h);
+    const h = try alloc.alloc(f32, in * in);
+    defer alloc.free(h);
     @memset(h, 0);
     for (0..in) |i| h[i * in + i] = 1;
     const dec = format.Decode{ .codebook = .mcg, .window = .w12 };
-    const both = try quantize.signs(t.allocator, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", in + out);
-    defer t.allocator.free(both);
+    const both = try quantize.signs(alloc, 7, "language_model.model.layers.0.mlp.switch_mlp.gate_proj.e0", in + out);
+    defer alloc.free(both);
     const jobs = [_]TensorJob{.{ .w = w, .h = h, .sign_in = both[0..in], .sign_out = both[in..] }};
-    const pool = try Pool.init(t.allocator, @min(std.Thread.getCpuCount() catch 4, 8));
+    const pool = try Pool.init(alloc, @min(std.Thread.getCpuCount() catch 4, 8));
     defer pool.deinit();
-    var prepared = try prepareBatch(t.allocator, pool, &jobs, in, out, .auto, .f64);
+    var prepared = try prepareBatch(alloc, pool, &jobs, in, out, .auto, .f64);
     defer prepared.deinit();
-    const orig_inner = try t.allocator.dupe(f32, prepared.reg[0].inner);
-    defer t.allocator.free(orig_inner);
-    const decoded = try t.allocator.alloc(u16, in * out);
-    defer t.allocator.free(decoded);
-    for ([_]u32{ 24, 40 }, 0..) |n, idx| {
-        if (idx > 0) @memcpy(prepared.reg[0].inner, orig_inner);
-        var out_q: [1]quantize.Quantized = undefined;
-        try finishBatch(t.allocator, s, pool, &prepared, .{ .n = n }, dec, encode.full_pin_pass, null, &out_q, null);
-        var q = out_q[0];
-        defer q.deinit(t.allocator);
-        try format.reconstructPublic(t.allocator, q.packed_out, q.suh, q.svh, in, out, .{ .n = n }, dec, decoded);
-        var num: f64 = 0;
-        var den: f64 = 0;
-        for (w, decoded) |wv, bits| {
-            const d = @as(f64, format.f16BitsToF32(bits)) - wv;
-            num += d * d;
-            den += @as(f64, wv) * wv;
+    const orig_inner = try alloc.dupe(f32, prepared.reg[0].inner);
+    defer alloc.free(orig_inner);
+    const decoded = try alloc.alloc(u16, in * out);
+    defer alloc.free(decoded);
+        for ([_]u32{ 24, 40 }, 0..) |n, idx| {
+            if (idx > 0) @memcpy(prepared.reg[0].inner, orig_inner);
+            var out_q: [1]quantize.Quantized = undefined;
+            try finishBatch(alloc, s, pool, &prepared, .{ .n = n }, dec, encode.full_pin_pass, null, &out_q, null);
+            var q = out_q[0];
+            defer q.deinit(alloc);
+            try format.reconstructPublic(alloc, q.packed_out, q.suh, q.svh, in, out, .{ .n = n }, dec, decoded);
+            var num: f64 = 0;
+            var den: f64 = 0;
+            for (w, decoded) |wv, bits| {
+                const d = @as(f64, format.f16BitsToF32(bits)) - wv;
+                num += d * d;
+                den += @as(f64, wv) * wv;
+            }
+            try t.expect(@sqrt(num / den) < 0.6);
         }
-        try t.expect(@sqrt(num / den) < 0.6);
     }
+    fast_gpa_deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 test "metal_search: a batch of tensors quantizes to the same bytes as one tensor at a time" {
