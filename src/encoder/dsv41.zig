@@ -18,6 +18,7 @@ const hessians = @import("hessians.zig");
 const metal_search = @import("metal_search.zig");
 const quantize = @import("quantize.zig");
 const pack = @import("pack.zig");
+const shard_mod = @import("shard.zig");
 const st = @import("safetensors.zig");
 const rate_plan = @import("rate_plan.zig");
 const stages_mod = @import("stages.zig");
@@ -768,8 +769,8 @@ fn calibrateStages(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: *c
     var dir = try std.Io.Dir.cwd().openDir(io, dspark_dir, .{});
     defer dir.close(io);
     try stap.write(io, dir, "sums.safetensors");
-    for (stap.ffn_fd, stap.route_fd) |f, r| for ([2]std.c.fd_t{ f, r }) |fd| if (fd >= 0) if (std.c.fsync(fd) != 0) return error.StageWriteFailed;
-    try dir.writeFile(io, .{ .sub_path = "done", .data = "" });
+    for (stap.ffn_fd, stap.route_fd) |f, r| for ([2]std.c.fd_t{ f, r }) |fd| if (fd >= 0) shard_mod.fullSync(fd) catch return error.StageWriteFailed;
+    try shard_mod.writeAtomicSynced(io, dir, "done", "");
 }
 
 // ── the pack ────────────────────────────────────────────────────────────────────────────────────────
@@ -826,8 +827,6 @@ fn buildConfig(a: std.mem.Allocator, source_config: []const u8, widest: format.R
     return std.json.Stringify.valueAlloc(a, std.json.Value{ .object = root }, .{ .whitespace = .indent_2 });
 }
 
-extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
-
 /// The Engram tables, untouched: each source shard holding one is cloned (copy-on-write) under a name the
 /// resident loader skips; the index points the table at it. Returns the summed tensor byte length.
 fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSource, opts: *const Options, out: std.Io.Dir, entries: *std.ArrayList(pack.IndexEntry)) !u64 {
@@ -842,25 +841,20 @@ fn cloneEngram(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsS
     while (it.next()) |e| {
         if (std.mem.indexOf(u8, e.key_ptr.*, ".engram.embed.") == null) continue;
         const shard_name = src.shards[e.value_ptr.shard_idx];
-        const gop = try cloned.getOrPut(shard_name);
-        if (!gop.found_existing) {
-            const dst_name = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
-            gop.value_ptr.* = dst_name;
-            if (!exists(io, out, dst_name)) {
-                const from = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ opts.model_dir, shard_name }, 0);
-                defer a.free(from);
-                const to = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ opts.out_dir, dst_name }, 0);
-                defer a.free(to);
-                if (clonefile(from.ptr, to.ptr, 0) != 0) {
-                    var sd = try std.Io.Dir.cwd().openDir(io, opts.model_dir, .{});
-                    defer sd.close(io);
-                    try sd.copyFile(shard_name, out, dst_name, io, .{});
-                }
+        const dst_name: []const u8 = cloned.get(shard_name) orelse blk: {
+            const name = try std.fmt.allocPrint(a, "engram-{s}", .{shard_name});
+            errdefer a.free(name);
+            if (!exists(io, out, name)) {
+                var sd = try std.Io.Dir.cwd().openDir(io, opts.model_dir, .{});
+                defer sd.close(io);
+                try pack.cloneOrCopyShard(io, sd, shard_name, out, name);
             }
-        }
+            try cloned.put(shard_name, name);
+            break :blk name;
+        };
         const tensor = try a.dupe(u8, e.key_ptr.*);
         errdefer a.free(tensor);
-        const file = try a.dupe(u8, gop.value_ptr.*);
+        const file = try a.dupe(u8, dst_name);
         errdefer a.free(file);
         try entries.append(a, .{ .tensor = tensor, .file = file });
         total += e.value_ptr.end - e.value_ptr.start;
@@ -942,8 +936,7 @@ fn writeIndex(a: std.mem.Allocator, io: std.Io, src: *const source.SafetensorsSo
     total += try cloneEngram(a, io, src, opts, out, &entries);
     const body = try pairMajorIndex(a, entries.items, pads.items, total);
     defer a.free(body);
-    try out.writeFile(io, .{ .sub_path = ".model.safetensors.index.json.tmp", .data = body });
-    try out.rename(".model.safetensors.index.json.tmp", out, "model.safetensors.index.json", io);
+    try shard_mod.writeAtomicSynced(io, out, "model.safetensors.index.json", body);
 }
 
 fn uniformClasses(a: std.mem.Allocator, experts: usize, rate: format.Rate) ![]convert.Class {
@@ -1012,7 +1005,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
         defer a.free(stored);
         if (!std.mem.eql(u8, stored, key)) return error.ResumePolicyMismatch;
     } else {
-        try out.writeFile(io, .{ .sub_path = progress_name, .data = key });
+        try shard_mod.writeAtomicSynced(io, out, progress_name, key);
     }
 
     const pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
@@ -1123,8 +1116,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, s: mlx.mlx_stream, opts: Options, s
 }
 
 fn finalizePackConfig(io: std.Io, out: std.Io.Dir, config: []const u8) !void {
-    try out.writeFile(io, .{ .sub_path = ".config.json.tmp", .data = config });
-    try out.rename(".config.json.tmp", out, "config.json", io);
+    try shard_mod.writeAtomicSynced(io, out, "config.json", config);
     out.deleteFile(io, progress_name) catch {};
     out.deleteTree(io, ".dspark") catch {};
 }
@@ -1778,6 +1770,8 @@ test "encoder v41: post-config.json finalization removes .dspark and progress fi
     try testing.expectEqualStrings("{\"model_type\":\"deepseek_v41\"}", written);
     try testing.expect(!exists(io, ok_dir, progress_name));
     try testing.expectError(error.FileNotFound, ok_dir.access(io, ".dspark", .{}));
+    // config.json is published atomically: its staging temp never survives.
+    try testing.expectError(error.FileNotFound, ok_dir.access(io, ".config.json.tmp", .{}));
 
     // Clean finalization when .dspark was never created (e.g. n_mtp == 0) also succeeds.
     try tmp.dir.createDirPath(io, "no-dspark");
@@ -1841,6 +1835,119 @@ test "encoder v41: writeIndex includes cloned Engram table bytes in metadata.tot
     try testing.expectEqual(@as(i64, 64 + 256), total);
     const wm = parsed.value.object.get("weight_map").?.object;
     try testing.expectEqualStrings("engram-model.safetensors", wm.get("layers.0.engram.embed.weight").?.string);
+    // Both the index and the Engram clone are published atomically: no staging temp survives.
+    try testing.expectError(error.FileNotFound, out_dir.access(io, ".model.safetensors.index.json.tmp", .{}));
+    try testing.expectError(error.FileNotFound, out_dir.access(io, ".engram-model.safetensors.tmp", .{}));
+}
+
+test "encoder v41: cloneEngram publishes engram shards through a synced temp file and leaves no .tmp behind" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "out");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const src_path = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    defer a.free(src_path);
+    const out_path = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    defer a.free(out_path);
+
+    var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var out_dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+    defer out_dir.close(io);
+
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const engram_bytes: [256]u8 = @splat(0x11);
+    try sb.add("layers.0.engram.embed.weight", "BF16", &.{ 8, 16 }, &engram_bytes);
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+    const opts = Options{ .model_dir = src_path, .capture_dir = "", .out_dir = out_path, .rate = .{ .n = 64 }, .version = "test" };
+
+    // A leftover staging temp from an interrupted run is overwritten cleanly.
+    try out_dir.writeFile(io, .{ .sub_path = ".engram-model.safetensors.tmp", .data = "STALE_TMP" });
+
+    var entries = std.ArrayList(pack.IndexEntry).empty;
+    defer {
+        for (entries.items) |e| {
+            a.free(e.tensor);
+            a.free(e.file);
+        }
+        entries.deinit(a);
+    }
+    try testing.expectEqual(@as(u64, 256), try cloneEngram(a, io, &src, &opts, out_dir, &entries));
+    try testing.expectEqual(@as(usize, 1), entries.items.len);
+    try testing.expectEqualStrings("layers.0.engram.embed.weight", entries.items[0].tensor);
+    try testing.expectEqualStrings("engram-model.safetensors", entries.items[0].file);
+
+    // The published shard is the source shard byte for byte, and no staging temp survives.
+    const published = try out_dir.readFileAlloc(io, "engram-model.safetensors", a, .limited(1 << 20));
+    defer a.free(published);
+    const original = try src_dir.readFileAlloc(io, "model.safetensors", a, .limited(1 << 20));
+    defer a.free(original);
+    try testing.expectEqualSlices(u8, original, published);
+    try testing.expectError(error.FileNotFound, out_dir.access(io, ".engram-model.safetensors.tmp", .{}));
+
+    // A resumed run reuses the published shard instead of cloning over it.
+    try out_dir.writeFile(io, .{ .sub_path = "engram-model.safetensors", .data = "KEPT" });
+    try testing.expectEqual(@as(u64, 256), try cloneEngram(a, io, &src, &opts, out_dir, &entries));
+    const kept = try out_dir.readFileAlloc(io, "engram-model.safetensors", a, .limited(1024));
+    defer a.free(kept);
+    try testing.expectEqualStrings("KEPT", kept);
+}
+
+test "encoder v41: cloneEngram unwinds cleanly with zero leaks on OOM" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, "out");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const src_path = try std.fmt.allocPrint(a, "{s}/src", .{root});
+    defer a.free(src_path);
+    const out_path = try std.fmt.allocPrint(a, "{s}/out", .{root});
+    defer a.free(out_path);
+
+    var src_dir = try tmp.dir.openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var out_dir = try tmp.dir.openDir(io, "out", .{ .iterate = true });
+    defer out_dir.close(io);
+
+    var sb = pack.ShardBuilder.init(a);
+    defer sb.deinit();
+    const engram_bytes: [256]u8 = @splat(0x11);
+    try sb.add("layers.0.engram.embed.weight", "BF16", &.{ 8, 16 }, &engram_bytes);
+    try sb.add("layers.1.engram.embed.weight", "BF16", &.{ 8, 16 }, &engram_bytes);
+    try sb.flush(io, src_dir, "model.safetensors", &.{});
+
+    var src = try source.SafetensorsSource.open(a, io, src_dir);
+    defer src.deinit();
+    const opts = Options{ .model_dir = src_path, .capture_dir = "", .out_dir = out_path, .rate = .{ .n = 64 }, .version = "test" };
+
+    const Run = struct {
+        fn call(alloc: std.mem.Allocator, io_arg: std.Io, src_arg: *const source.SafetensorsSource, opts_arg: *const Options, out_arg: std.Io.Dir) !void {
+            out_arg.deleteFile(io_arg, "engram-model.safetensors") catch {};
+            var entries = std.ArrayList(pack.IndexEntry).empty;
+            defer {
+                for (entries.items) |e| {
+                    alloc.free(e.tensor);
+                    alloc.free(e.file);
+                }
+                entries.deinit(alloc);
+            }
+            const total = try cloneEngram(alloc, io_arg, src_arg, opts_arg, out_arg, &entries);
+            try testing.expectEqual(@as(u64, 512), total);
+            try testing.expectEqual(@as(usize, 2), entries.items.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(a, Run.call, .{ io, @as(*const source.SafetensorsSource, &src), &opts, out_dir });
 }
 
 test "encoder v41: Sums.get rejects mismatched Gram dtype, length, rows dtype/length, and negative rows" {
