@@ -352,7 +352,7 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
-        const scope: ?GemmScope = if (probe.phase == .wide or probe.phase == .joined or probe.phase == .draft_batch or probe.phase == .finish_verify_joined or (probe.phase == .forward and probe.rows > 1)) try GemmScope.begin() else null;
+        const scope: ?GemmScope = if (probe.phase == .wide or probe.phase == .joined or probe.phase == .draft or probe.phase == .draft_batch or probe.phase == .finish_verify_joined or (probe.phase == .forward and probe.rows > 1)) try GemmScope.begin() else null;
         defer if (scope) |sc| sc.end();
 
         switch (probe.phase) {
@@ -630,9 +630,21 @@ fn narrowNeed(m: *Model, p: *Plans) !plan.region.Need {
             }
         }
         if (block_max >= 1 and reach >= block_max) {
-            const w_candidates = [_]usize{ 1, block_max };
+            const w_candidates = [_]usize{
+                1,
+                @min(plan.cliffs.project_rows_max, block_max),
+                @min(plan.cliffs.project_rows_max + 1, block_max),
+                block_max,
+            };
             for (w_candidates, 0..) |width, wi| {
-                if (wi > 0 and width == w_candidates[0]) continue;
+                var dup = false;
+                for (w_candidates[0..wi]) |prev| {
+                    if (prev == width) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
                 const n_deep = reach -| width;
                 const n_short = @min(1, reach -| 1);
                 try measureProbe(m, p, .{ .phase = .draft, .rows = width, .n = n_short, .draft_heads = .conf, .draft_short = true });
@@ -1634,7 +1646,11 @@ pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@
     const p = region.plans orelse return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
-    var drafted = try dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
+    var drafted = blk: {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        break :blk try dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
+    };
     errdefer drafted.deinit();
     try narrow.finish();
     return drafted;
