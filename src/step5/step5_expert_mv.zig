@@ -36,12 +36,21 @@ pub const mv_source: [:0]const u8 =
     \\int r_off[TM];
     \\#pragma clang loop unroll(full)
     \\for (int tm = 0; tm < TM; ++tm) r_off[tm] = (int(row0) + tm < NDIM) ? (tm * KDIM) : 0;
+    \\#ifdef SUSHI_METALLIB
+    \\size_t vec_off[NV];
+    \\#pragma clang loop unroll(full)
+    \\for (int v = 0; v < NV; ++v) {
+    \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
+    \\  vec_off[v] = (size_t)picks[pick * 2u] * (size_t)KDIM;
+    \\}
+    \\#else
     \\const device T* vec[NV];
     \\#pragma clang loop unroll(full)
     \\for (int v = 0; v < NV; ++v) {
     \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
     \\  vec[v] = rows + (size_t)picks[pick * 2u] * (size_t)KDIM;
     \\}
+    \\#endif
     \\float result[NV][TM];
     \\#pragma clang loop unroll(full)
     \\for (int v = 0; v < NV; ++v)
@@ -59,7 +68,11 @@ pub const mv_source: [:0]const u8 =
     \\  for (int v = 0; v < NV; ++v) {
     \\    float coeff[TN];
     \\    #pragma clang loop unroll(full)
+    \\#ifdef SUSHI_METALLIB
+    \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT);
+    \\#else
     \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = static_cast<float>(vec[v][bn + tn]);
+    \\#endif
     \\    #pragma clang loop unroll(full)
     \\    for (int tm = 0; tm < TM; ++tm)
     \\      #pragma clang loop unroll(full)
@@ -77,7 +90,11 @@ pub const mv_source: [:0]const u8 =
     \\  for (int v = 0; v < NV; ++v) {
     \\    float coeff[TN];
     \\    #pragma clang loop unroll(full)
+    \\#ifdef SUSHI_METALLIB
+    \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = (bn + tn < KDIM) ? sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT) : 0.0f;
+    \\#else
     \\    for (int tn = 0; tn < TN; ++tn) coeff[tn] = (bn + tn < KDIM) ? static_cast<float>(vec[v][bn + tn]) : 0.0f;
+    \\#endif
     \\    #pragma clang loop unroll(full)
     \\    for (int tm = 0; tm < TM; ++tm)
     \\      #pragma clang loop unroll(full)
@@ -94,11 +111,19 @@ pub const mv_source: [:0]const u8 =
     \\if (lane == 0u) {
     \\  #pragma clang loop unroll(full)
     \\  for (int v = 0; v < NV; ++v) if (uint(v) < count) {
+    \\#ifdef SUSHI_METALLIB
+    \\    const size_t o_off = (size_t)picks[(start + uint(v)) * 2u + 1u] * (size_t)NDIM + (size_t)row0;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int tm = 0; tm < TM; ++tm) {
+    \\      if (int(row0) + tm < NDIM) sushi_fc_st(out, o_off + size_t(tm), result[v][tm], OT_DT);
+    \\    }
+    \\#else
     \\    device OT* o = out + (size_t)picks[(start + uint(v)) * 2u + 1u] * (size_t)NDIM + (size_t)row0;
     \\    #pragma clang loop unroll(full)
     \\    for (int tm = 0; tm < TM; ++tm) {
     \\      if (int(row0) + tm < NDIM) o[tm] = static_cast<OT>(result[v][tm]);
     \\    }
+    \\#endif
     \\  }
     \\}
 ;
@@ -140,12 +165,21 @@ pub const gate_up_source: [:0]const u8 =
     \\int r_off[TM];
     \\#pragma clang loop unroll(full)
     \\for (int tm = 0; tm < TM; ++tm) r_off[tm] = (int(row0) + tm < NDIM) ? (tm * KDIM) : 0;
+    \\#ifdef SUSHI_METALLIB
+    \\size_t vec_off[NV];
+    \\#pragma clang loop unroll(full)
+    \\for (int v = 0; v < NV; ++v) {
+    \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
+    \\  vec_off[v] = (size_t)picks[pick * 2u] * (size_t)KDIM;
+    \\}
+    \\#else
     \\const device T* vec[NV];
     \\#pragma clang loop unroll(full)
     \\for (int v = 0; v < NV; ++v) {
     \\  const uint pick = start + (uint(v) < count ? uint(v) : 0u);
     \\  vec[v] = rows + (size_t)picks[pick * 2u] * (size_t)KDIM;
     \\}
+    \\#endif
     \\float g_res[NV][TM];
     \\float u_res[NV][TM];
     \\#pragma clang loop unroll(full)
@@ -159,7 +193,11 @@ pub const gate_up_source: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (int v = 0; v < NV; ++v)
     \\    #pragma clang loop unroll(full)
+    \\#ifdef SUSHI_METALLIB
+    \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT);
+    \\#else
     \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = static_cast<float>(vec[v][bn + tn]);
+    \\#endif
     \\  {
     \\    float inter[TM][TN];
     \\    #pragma clang loop unroll(full)
@@ -193,7 +231,11 @@ pub const gate_up_source: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (int v = 0; v < NV; ++v)
     \\    #pragma clang loop unroll(full)
+    \\#ifdef SUSHI_METALLIB
+    \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = (bn + tn < KDIM) ? sushi_fc_ld(rows, vec_off[v] + size_t(bn + tn), T_DT) : 0.0f;
+    \\#else
     \\    for (int tn = 0; tn < TN; ++tn) coeff[v][tn] = (bn + tn < KDIM) ? static_cast<float>(vec[v][bn + tn]) : 0.0f;
+    \\#endif
     \\  {
     \\    float inter[TM][TN];
     \\    #pragma clang loop unroll(full)
@@ -283,9 +325,17 @@ pub const gather_source: [:0]const u8 =
     \\const size_t base_off = (size_t)row * (size_t)TOP_K * (size_t)H + (size_t)col;
     \\const size_t w_off = (size_t)row * (size_t)TOP_K;
     \\for (int s = 0; s < TOP_K; ++s) {
-    \\  acc += static_cast<float>(slot_out[base_off + (size_t)s * (size_t)H]) * weights[w_off + (size_t)s];
+    \\#ifdef SUSHI_METALLIB
+    \\acc += sushi_fc_ld(slot_out, base_off + (size_t)s * (size_t)H, T_DT) * weights[w_off + (size_t)s];
+    \\#else
+    \\acc += static_cast<float>(slot_out[base_off + (size_t)s * (size_t)H]) * weights[w_off + (size_t)s];
+    \\#endif
     \\}
+    \\#ifdef SUSHI_METALLIB
+    \\sushi_fc_st(out, (size_t)row * (size_t)H + (size_t)col, acc, OT_DT);
+    \\#else
     \\out[(size_t)row * (size_t)H + (size_t)col] = static_cast<OT>(acc);
+    \\#endif
 ;
 
 var gather_kernel: ?mlx.mlx_fast_metal_kernel = null;

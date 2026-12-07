@@ -67,14 +67,22 @@ pub const rms_source: [:0]const u8 =
     \\threadgroup float local_sums[SIMD_SIZE];
     \\float acc = 0.0f;
     \\float thread_x[N_READS];
-    \\const device T* xr = x + size_t(gid) * size_t(x_strides[0]);
+    \\const size_t x_row = size_t(gid) * size_t(x_strides[0]);
+    \\#ifndef SUSHI_METALLIB
+    \\const device T* xr = x + x_row;
+    \\#endif
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < N_READS; ++i) {
     \\  const uint c = lid * N_READS + uint(i);
     \\  float v = 0.0f;
     \\  if (c < axis_size) {
+    \\#ifdef SUSHI_METALLIB
+    \\    v = sushi_fc_ld(x, x_row + size_t(c) * size_t(x_strides[1]), T_DT);
+    \\    if (NARROW_IN) v = sushi_fc_round(v, SUSHI_DT_BF16);
+    \\#else
     \\    v = static_cast<float>(xr[size_t(c) * size_t(x_strides[1])]);
     \\    if (NARROW_IN) v = static_cast<float>(static_cast<bfloat16_t>(v));
+    \\#endif
     \\  }
     \\  thread_x[i] = v;
     \\  acc += v * v;
@@ -93,13 +101,20 @@ pub const rms_source: [:0]const u8 =
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\const float inv_rms = local_inv_rms[0];
     \\const float w_bias = as_type<float>(W_BIAS);
-    \\device OT* o = out + size_t(gid) * size_t(axis_size);
+    \\const size_t out_base = size_t(gid) * size_t(axis_size);
+    \\#ifndef SUSHI_METALLIB
+    \\device OT* o = out + out_base;
+    \\#endif
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < N_READS; ++i) {
     \\  const uint c = lid * N_READS + uint(i);
     \\  if (c < axis_size) {
     \\    const float normed = thread_x[i] * inv_rms;
+    \\#ifdef SUSHI_METALLIB
+    \\    sushi_fc_st(out, out_base + size_t(c), normed * (sushi_fc_ld(w, size_t(c), TW_DT) + w_bias), OT_DT);
+    \\#else
     \\    o[c] = static_cast<OT>(normed * (static_cast<float>(w[c]) + w_bias));
+    \\#endif
     \\  }
     \\}
 ;
@@ -202,18 +217,28 @@ pub const add_rms_source: [:0]const u8 =
     \\float thread_x[N_READS];
     \\const size_t base = size_t(gid) * size_t(axis_size);
     \\const device float* rr = res + base;
+    \\#ifndef SUSHI_METALLIB
     \\const device TA* ar = a + base;
     \\const device TB* br = b + base;
+    \\#endif
     \\device float* ro = res_out + base;
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < N_READS; ++i) {
     \\  const uint c = lid * N_READS + uint(i);
     \\  float v = 0.0f;
     \\  if (c < axis_size) {
+    \\#ifdef SUSHI_METALLIB
+    \\    const float delta = HAS_B ? (sushi_fc_ld(a, base + size_t(c), TA_DT) + sushi_fc_ld(b, base + size_t(c), TB_DT)) : sushi_fc_ld(a, base + size_t(c), TA_DT);
+    \\#else
     \\    const float delta = HAS_B ? (static_cast<float>(ar[c]) + static_cast<float>(br[c])) : static_cast<float>(ar[c]);
+    \\#endif
     \\    const float r_new = rr[c] + delta;
     \\    ro[c] = r_new;
+    \\#ifdef SUSHI_METALLIB
+    \\    v = NARROW_IN ? sushi_fc_round(r_new, SUSHI_DT_BF16) : r_new;
+    \\#else
     \\    v = NARROW_IN ? static_cast<float>(static_cast<bfloat16_t>(r_new)) : r_new;
+    \\#endif
     \\  }
     \\  thread_x[i] = v;
     \\  acc += v * v;
@@ -232,13 +257,19 @@ pub const add_rms_source: [:0]const u8 =
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\const float inv_rms = local_inv_rms[0];
     \\const float w_bias = as_type<float>(W_BIAS);
+    \\#ifndef SUSHI_METALLIB
     \\device OT* no = norm_out + base;
+    \\#endif
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < N_READS; ++i) {
     \\  const uint c = lid * N_READS + uint(i);
     \\  if (c < axis_size) {
     \\    const float normed = thread_x[i] * inv_rms;
+    \\#ifdef SUSHI_METALLIB
+    \\    sushi_fc_st(norm_out, base + size_t(c), normed * (sushi_fc_ld(w, size_t(c), TW_DT) + w_bias), OT_DT);
+    \\#else
     \\    no[c] = static_cast<OT>(normed * (static_cast<float>(w[c]) + w_bias));
+    \\#endif
     \\  }
     \\}
 ;
@@ -356,13 +387,22 @@ pub const clamped_swiglu_source: [:0]const u8 =
     \\  const uint c = col0 + i;
     \\  if (c < uint(COLS)) {
     \\    const size_t idx = row_base + size_t(c);
+    \\#ifdef SUSHI_METALLIB
+    \\    const float g = sushi_fc_ld(gate, idx, T_DT);
+    \\    const float u = sushi_fc_ld(up, idx, T_DT);
+    \\#else
     \\    const float g = static_cast<float>(gate[idx]);
     \\    const float u = static_cast<float>(up[idx]);
+    \\#endif
     \\    const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(g)));
     \\    const float sig = (g < 0.0f) ? y : (1.0f - y);
     \\    const float act = metal::min(g * sig, lim);
     \\    const float bnd = metal::clamp(u, -lim, lim);
+    \\#ifdef SUSHI_METALLIB
+    \\    sushi_fc_st(out, idx, act * bnd, OT_DT);
+    \\#else
     \\    out[idx] = static_cast<OT>(act * bnd);
+    \\#endif
     \\  }
     \\}
 ;
@@ -447,7 +487,11 @@ pub const head_gate_source: [:0]const u8 =
     \\const uint d = thread_position_in_grid.x;
     \\const uint h = thread_position_in_grid.y;
     \\const uint t = thread_position_in_grid.z;
+    \\#ifdef SUSHI_METALLIB
+    \\const float gv = sushi_fc_ld(g, size_t(t) * size_t(H) + size_t(h), TG_DT);
+    \\#else
     \\const float gv = static_cast<float>(g[size_t(t) * size_t(H) + size_t(h)]);
+    \\#endif
     \\const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gv)));
     \\const float sig = (gv < 0.0f) ? y : (1.0f - y);
     \\const float gate_bf = static_cast<float>(static_cast<bfloat16_t>(sig));
