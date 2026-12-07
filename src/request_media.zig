@@ -292,15 +292,6 @@ pub fn towerFitFault(config: *const model_mod.ModelConfig, images: []const chat_
     return MediaFault.init(false, "This image or video needs {f} of GPU memory to encode, and {f} is available (its largest block is {d} patches).\nTo send it:\n- Send a smaller image or a shorter video, or fewer at once.\n- Quit other apps or unload another model on the Models page, then retry.", .{ bills_refusal.Mem.need(needed, u), bills_refusal.Mem.have(available, u), worst });
 }
 
-/// Qwen3-VL interleaved M-RoPE position-id table for a request. `pos` (owned) is
-/// the flat [3 × total] i32 table threaded to the slot; null for non-Qwen / no
-/// images. Pass-through bundle so sub-handlers thread one value, not three.
-pub const MropeData = struct {
-    pos: ?[]const i32 = null,
-    total: usize = 0,
-    delta: i32 = 0,
-};
-
 // 8x8 solid PNGs: red and blue.
 pub const test_png_red = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEUlEQVR42mP4z8CAFTEMLQkAKP8/wc53yE8AAAAASUVORK5CYII=";
 pub const test_png_blue = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEElEQVR42mNgYPiPAw0pCQCpcD/B/MtF/AAAAABJRU5ErkJggg==";
@@ -599,7 +590,7 @@ test "an undecoded image's chain key is the key its decoded pixels always had" {
             eager[i] = parseImageUrlContent(a, urls[i % urls.len], vp) orelse return error.DecodeFailed;
             held[i] = imageUrlContent(a, urls[i % urls.len], vp) orelse return error.DecodeFailed;
             try std.testing.expect(held[i].undecoded);
-            placed[i] = .{ .kind = .image, .start = 3 + 10 * i, .rows = 1 };
+            placed[i] = .{ .kind = .image, .start = 3 + 10 * i, .rows = 1, .token_len = 1 };
         }
         defer for (0..n) |i| {
             a.free(eager[i].pixels);
@@ -615,14 +606,36 @@ test "an undecoded image's chain key is the key its decoded pixels always had" {
     }
 }
 
-test "the chain key of a decoded image is pinned: existing prefix-cache records must keep matching" {
+test "the chain key of a decoded image is pinned and content-addressed (start-invariant)" {
     const a = std.testing.allocator;
     const vp = testVp("deepseek_v41") orelse return;
     const img = parseImageUrlContent(a, test_png_0, vp) orelse return error.DecodeFailed;
     defer a.free(img.pixels);
-    const chain = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 1 }}, &.{img}, &.{}, null);
+    const img2 = parseImageUrlContent(a, test_png_1, vp) orelse return error.DecodeFailed;
+    defer a.free(img2.pixels);
+
+    const chain = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }}, &.{img}, &.{}, null);
     defer a.free(chain);
-    try std.testing.expectEqual(@as(u64, 1721405797674843983), chain[0].key);
+    try std.testing.expectEqual(@as(u64, 15292858709811548653), chain[0].key);
+
+    // Moving `start` preserves the exact content-addressed key while updating `span.start`.
+    const moved = try mediaChain(a, &.{.{ .kind = .image, .start = 99, .rows = 1, .token_len = 1 }}, &.{img}, &.{}, null);
+    defer a.free(moved);
+    try std.testing.expectEqual(@as(usize, 99), moved[0].start);
+    try std.testing.expectEqual(chain[0].key, moved[0].key);
+
+    // Changing `rows`, `token_len`, or decoded pixels produces a distinct key.
+    const diff_rows = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 2, .token_len = 1 }}, &.{img}, &.{}, null);
+    defer a.free(diff_rows);
+    try std.testing.expect(diff_rows[0].key != chain[0].key);
+
+    const diff_len = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 3 }}, &.{img}, &.{}, null);
+    defer a.free(diff_len);
+    try std.testing.expect(diff_len[0].key != chain[0].key);
+
+    const diff_px = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }}, &.{img2}, &.{}, null);
+    defer a.free(diff_px);
+    try std.testing.expect(diff_px[0].key != chain[0].key);
 }
 
 test "a request whose image will not decode is refused naming it when it is keyed" {
@@ -634,7 +647,7 @@ test "a request whose image will not decode is refused naming it when it is keye
     var bad_file = good;
     bad_file.pixels = "not an image";
     const images = [_]chat_mod.ImageData{ good, bad_file };
-    const placed = [_]PlacedMedia{ .{ .kind = .image, .start = 3, .rows = 1 }, .{ .kind = .image, .start = 9, .rows = 1 } };
+    const placed = [_]PlacedMedia{ .{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }, .{ .kind = .image, .start = 9, .rows = 1, .token_len = 1 } };
     var bad: usize = 0;
     try std.testing.expectError(error.ImageUndecodable, keyMedia(a, &cfg, &placed, &images, &.{}, &bad));
     try std.testing.expectEqual(@as(usize, 1), bad);
@@ -892,7 +905,7 @@ pub fn visionEncodeAvailable(config: *const model_mod.ModelConfig) u64 {
 }
 
 /// One media block of the expanded prompt, in prompt order.
-const PlacedMedia = struct { kind: chat_mod.MediaPart.Kind, start: usize, rows: usize };
+const PlacedMedia = struct { kind: chat_mod.MediaPart.Kind, start: usize, rows: usize, token_len: usize = 0 };
 
 const MediaPlacement = struct {
     ids: []u32,
@@ -1056,15 +1069,16 @@ fn placeMedia(
                 continue;
             }
             const rows = arch_media.imageRows(config, merge, im.grid_h, im.grid_w);
-            try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = rows });
+            try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = rows, .token_len = rows });
             try out.appendNTimes(allocator, t, rows);
             rows_total += rows;
         } else {
             const vd = videos[next_video];
             next_video += 1;
             const rows = @as(usize, vd.grid_t) * arch_media.imageRows(config, merge, vd.grid_h, vd.grid_w);
-            try items.append(allocator, .{ .kind = .video, .start = out.items.len, .rows = rows });
+            const before = out.items.len;
             try arch_media.expandVideo(allocator, &out, config, tokenizer, vd, rows, t);
+            try items.append(allocator, .{ .kind = .video, .start = before, .rows = rows, .token_len = out.items.len - before });
             rows_total += rows;
         }
     }
@@ -1074,7 +1088,8 @@ fn placeMedia(
 }
 
 /// Prefix-cache identity of a request's media: per block in prompt order, a
-/// hash of that block and every block before it, pixels and positions both.
+/// content-addressed hash of that block and every block before it (kind, rows,
+/// token_len, dims, and pixels — invariant to pre-respell `start` offset).
 fn mediaChain(
     allocator: std.mem.Allocator,
     placed: []const PlacedMedia,
@@ -1090,7 +1105,10 @@ fn mediaChain(
     var next_video: usize = 0;
     for (placed, out) |p, *span| {
         var h = std.hash.Wyhash.init(prev);
-        h.update(std.mem.asBytes(&p.start));
+        const kind_byte: u8 = @backingInt(p.kind);
+        h.update(&.{kind_byte});
+        h.update(std.mem.asBytes(&p.rows));
+        h.update(std.mem.asBytes(&p.token_len));
         switch (p.kind) {
             .image => {
                 // An undecoded image is keyed by the pixels its decode makes, a window of them at a time.
@@ -1119,6 +1137,7 @@ fn mediaChain(
             },
         }
         prev = h.final() | 1;
+        // TODO(stage2): .len = p.token_len
         span.* = .{ .start = p.start, .key = prev };
     }
     return out;
@@ -1158,7 +1177,6 @@ fn keyMedia(
 pub const PreparedMedia = struct {
     deferred: ?*vision_queue.DeferredMedia = null,
     chain: []const prefix_cache_mod.MediaSpan = &.{},
-    mrope: MropeData = .{},
     /// Lazy expanded tile payloads borrowed by `deferred.images` (kept alive until `ArmedRequest.deinit`).
     owned_tiles: [][]u8 = &.{},
 
@@ -1167,7 +1185,6 @@ pub const PreparedMedia = struct {
         for (self.owned_tiles) |b| allocator.free(b);
         allocator.free(self.owned_tiles);
         allocator.free(self.chain);
-        if (self.mrope.pos) |p| allocator.free(p);
         self.* = .{};
     }
 };
@@ -1263,9 +1280,6 @@ pub fn prepareRequestMedia(
     const deferred = try allocator.create(vision_queue.DeferredMedia);
     deferred.* = .{ .allocator = allocator, .images = images, .videos = videos, .blocks = blocks, .decode_ns = takeMediaDecodeNs() };
     ready.deferred = deferred;
-    if (arch_media.mropePositions(allocator, placed.ids, key_images, flat.videos, config)) |m| {
-        ready.mrope = .{ .pos = m.pos, .total = m.total, .delta = m.delta };
-    } else |_| {}
     log.info("  Multimodal: {d} soft tokens placed in a {d}-token prompt\n", .{ placed.rows, placed.ids.len });
 
     allocator.free(ids.*);
@@ -2827,9 +2841,9 @@ test "placeMedia expands each placeholder to its block's rows, in prompt order" 
     try std.testing.expectEqualSlices(u32, &.{ 1, 7, 9, 9, 9, 9, 6, 2, 7, 8, 8, 6, 3, 7, 9, 9, 9, 6 }, placed.ids);
     try std.testing.expectEqual(@as(usize, 9), placed.rows);
     try std.testing.expectEqualSlices(PlacedMedia, &.{
-        .{ .kind = .image, .start = 2, .rows = 4 },
-        .{ .kind = .video, .start = 9, .rows = 2 },
-        .{ .kind = .image, .start = 14, .rows = 3 },
+        .{ .kind = .image, .start = 2, .rows = 4, .token_len = 4 },
+        .{ .kind = .video, .start = 9, .rows = 2, .token_len = 2 },
+        .{ .kind = .image, .start = 14, .rows = 3, .token_len = 3 },
     }, placed.items);
 }
 
@@ -2930,7 +2944,7 @@ test "deepseek_v41: the image token spelled in a text-only prompt is text, with 
     try std.testing.expectEqual(@as(usize, 1), found.images);
 }
 
-test "mediaChain keys every block by its pixels, its position and the blocks before it" {
+test "mediaChain keys every block by its content and the blocks before it (invariant to start)" {
     const a = testGridImage(2, 2, "pixels-a");
     const b = testGridImage(2, 2, "pixels-b");
     const chainOf = struct {
@@ -2938,22 +2952,24 @@ test "mediaChain keys every block by its pixels, its position and the blocks bef
             return mediaChain(std.testing.allocator, placed, images, &.{}, null);
         }
     }.f;
-    const one = try chainOf(&.{.{ .kind = .image, .start = 3, .rows = 1 }}, &.{a});
+    const one = try chainOf(&.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }}, &.{a});
     defer std.testing.allocator.free(one);
-    const two = try chainOf(&.{ .{ .kind = .image, .start = 3, .rows = 1 }, .{ .kind = .image, .start = 10, .rows = 1 } }, &.{ a, b });
+    const two = try chainOf(&.{ .{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }, .{ .kind = .image, .start = 10, .rows = 1, .token_len = 1 } }, &.{ a, b });
     defer std.testing.allocator.free(two);
-    const moved = try chainOf(&.{.{ .kind = .image, .start = 4, .rows = 1 }}, &.{a});
+    const moved = try chainOf(&.{.{ .kind = .image, .start = 4, .rows = 1, .token_len = 1 }}, &.{a});
     defer std.testing.allocator.free(moved);
-    const other = try chainOf(&.{.{ .kind = .image, .start = 3, .rows = 1 }}, &.{b});
+    const other = try chainOf(&.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }}, &.{b});
     defer std.testing.allocator.free(other);
-    const swapped = try chainOf(&.{ .{ .kind = .image, .start = 3, .rows = 1 }, .{ .kind = .image, .start = 10, .rows = 1 } }, &.{ b, a });
+    const swapped = try chainOf(&.{ .{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }, .{ .kind = .image, .start = 10, .rows = 1, .token_len = 1 } }, &.{ b, a });
     defer std.testing.allocator.free(swapped);
 
     // Appending a block keeps the earlier keys: the prefix cache matches on them.
     try std.testing.expectEqual(one[0], two[0]);
     try std.testing.expectEqual(@as(usize, 10), two[1].start);
     try std.testing.expect(two[1].key != one[0].key);
-    try std.testing.expect(moved[0].key != one[0].key);
+    // Moving `start` updates `span.start` while keeping `span.key` tokenization-invariant.
+    try std.testing.expectEqual(@as(usize, 4), moved[0].start);
+    try std.testing.expectEqual(one[0].key, moved[0].key);
     try std.testing.expect(other[0].key != one[0].key);
     try std.testing.expect(swapped[1].key != two[1].key);
     for ([_][]const prefix_cache_mod.MediaSpan{ one, two, moved, other, swapped }) |chain| {
@@ -2965,7 +2981,7 @@ test "mediaChain keys the same pixels apart under a bf16 tower and the requantiz
     const saved = vision_common.vision_bf16;
     defer vision_common.vision_bf16 = saved;
     const img = testGridImage(2, 2, "pixels-a");
-    const placed = [_]PlacedMedia{.{ .kind = .image, .start = 3, .rows = 1 }};
+    const placed = [_]PlacedMedia{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }};
     var keys: [2][2]u64 = undefined;
     for ([_]bool{ false, true }, &keys) |bf16, *pair| {
         vision_common.vision_bf16 = bf16;
@@ -3686,7 +3702,23 @@ test "Step-5 video_url: frames array and inline AVFoundation MP4 expand, bill, a
         try std.testing.expectEqual(@as(usize, 1), wire.messages.items[0].videos.?.len);
         try std.testing.expectEqual(@as(u32, 2), wire.messages.items[0].videos.?[0].grid_t);
 
-        var ids = try a.dupe(u32, &.{ 10, img_tok, 20, img_tok, 30 });
+        var raw_ids = [_]u32{ 10, img_tok, 20, img_tok, 30 };
+        {
+            var flat = try flattenMedia(a, wire.messages.items);
+            defer flat.deinit(a);
+            var placed = switch (try placeRequestMedia(a, &entry, wire.messages.items, flat, &raw_ids)) {
+                .placed => |pl| pl,
+                .refused => return error.UnexpectedVideoRefusal,
+            };
+            defer placed.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), placed.items.len);
+            try std.testing.expectEqual(@as(usize, 169), placed.items[0].rows);
+            try std.testing.expectEqual(@as(usize, 169), placed.items[0].token_len);
+            try std.testing.expectEqual(@as(usize, 2 * 169), placed.items[1].rows);
+            try std.testing.expectEqual(@as(usize, 2 * (1 + 169 + 1)), placed.items[1].token_len);
+        }
+
+        var ids = try a.dupe(u32, &raw_ids);
         defer a.free(ids);
         var ready = switch (try prepareRequestMedia(a, &entry, wire.messages.items, &ids, 1 << 20)) {
             .ready => |r| r,

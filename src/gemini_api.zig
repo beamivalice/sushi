@@ -40,7 +40,6 @@ const vision_queue = @import("vision_queue.zig");
 
 const Conn = http_conn.Conn;
 const LoadedModel = model_registry_mod.LoadedModel;
-const MropeData = request_media.MropeData;
 const Stopwatch = io_util.Stopwatch;
 const Tokenizer = tokenizer_mod.Tokenizer;
 
@@ -368,7 +367,7 @@ pub fn handleGemini(
     if (!admitted) return;
 
     sampling = armed.sampling;
-    const slot_media = armed.takeMediaForSlot();
+    const deferred_media = armed.takeMediaForSlot();
 
     log.info("POST {s} model={s} msgs={d} max_tokens={d} temp={d:.2} thinking={s} req={d}\n", .{
         route,
@@ -402,10 +401,9 @@ pub fn handleGemini(
                 spec_flags.enable_drafter,
                 armed.enable_mtp,
                 spec_flags.allow_batch_mtp,
-                slot_media.deferred,
+                deferred_media,
                 armed.media.chain,
                 cache_key,
-                slot_media.mrope,
                 kv_quant_override,
                 armed.thoughtPtr(),
                 req_id,
@@ -432,10 +430,9 @@ pub fn handleGemini(
                 spec_flags.enable_drafter,
                 armed.enable_mtp,
                 spec_flags.allow_batch_mtp,
-                slot_media.deferred,
+                deferred_media,
                 armed.media.chain,
                 cache_key,
-                slot_media.mrope,
                 kv_quant_override,
                 armed.thoughtPtr(),
                 req_id,
@@ -521,7 +518,6 @@ fn handleGeminiNonStreaming(
     deferred_media: ?*vision_queue.DeferredMedia,
     media_chain: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
-    mrope: MropeData,
     kv_quant_override: ?trunk.KVQuantConfig,
     thought: ?*const generation_stream.ThoughtResume,
     req_id: u64,
@@ -554,7 +550,6 @@ fn handleGeminiNonStreaming(
         slot_ve,
         media_chain,
         cache_key,
-        mrope,
         kv_quant_override,
         stream,
         .{ .stops = stop_sequences },
@@ -691,7 +686,6 @@ fn handleGeminiStreaming(
     deferred_media: ?*vision_queue.DeferredMedia,
     media_chain: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
-    mrope: MropeData,
     kv_quant_override: ?trunk.KVQuantConfig,
     thought: ?*const generation_stream.ThoughtResume,
     req_id: u64,
@@ -728,9 +722,6 @@ fn handleGeminiStreaming(
         .vision_key = prefix_cache_mod.chainKey(media_chain),
         .media_chain = media_chain,
         .cache_key = cache_key,
-        .mrope_pos = mrope.pos,
-        .mrope_total = mrope.total,
-        .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
     }, stream_mode, eos_token_ids, thought);
     defer submitted.deinit(allocator, sch);
