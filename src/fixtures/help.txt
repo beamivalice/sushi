@@ -238,8 +238,8 @@ Options:
                       Flash-Next) to save memory on smaller machines.
                       No effect on GLM or MiMo, which have no GDN arm.
   --qwen-mlx-engine   Qwen3.8 only: decode on MLX instead of Sushi Cooler,
-                      the engine of our own, on an STQ pack. An opt-out
-                      if Sushi Cooler misbehaves; report it at
+                      the engine of our own, on an STQ/EXL3 or BF16 pack. An
+                      opt-out if Sushi Cooler misbehaves; report it at
                       https://github.com/beamivalice/sushi/issues/new.
                       Outranks the model's qwen_cooler setting.
   --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
