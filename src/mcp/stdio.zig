@@ -398,7 +398,7 @@ pub const builtin_tools = [_]ToolDef{
     },
     .{
         .name = "agent_spawn",
-        .description = "Spawn an omp or pi coding-agent worker in --mode rpc pointed at the connected Sushi server, confined to a workspace cwd, and send its initial prompt.",
+        .description = "Spawn an omp or pi coding-agent worker in --mode rpc pointed at the connected Sushi server, confined to a workspace cwd, with `board-post`, `board-read`, and `board-wait` preinstalled on PATH for shared message-board communication, and send its initial prompt.",
         .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the agent worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"agent\":{\"type\":\"string\",\"enum\":[\"omp\",\"pi\"],\"description\":\"Agent harness override: 'omp' or 'pi'.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist passed to --tools.\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level passed to --thinking.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override (--system-prompt).\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt (--append-system-prompt).\"}}}",
         .handler = handleAgentSpawn,
     },
@@ -2328,7 +2328,8 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, and agent_spawn(nam
     defer a.free(bad_notify);
     try expectContains(bad_notify, "\"isError\":true", "board_post:bad_notify");
 
-    // Confirm `tools/list` advertises `delivery` and `notify` in `board_post` schema.
+    // Confirm `tools/list` advertises `delivery` and `notify` in `board_post` schema
+    // and mentions `board-post`/`board-read`/`board-wait` in `agent_spawn`.
     const list_resp = (try dispatchJsonRpcLineSync(
         &ctx,
         "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\"}",
@@ -2337,4 +2338,7 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, and agent_spawn(nam
     defer a.free(list_resp);
     try expectContains(list_resp, "\"delivery\"", "tools/list:board_post_delivery");
     try expectContains(list_resp, "\"notify\"", "tools/list:board_post_notify");
+    try expectContains(list_resp, "board-post", "tools/list:agent_spawn_board_post");
+    try expectContains(list_resp, "board-read", "tools/list:agent_spawn_board_read");
+    try expectContains(list_resp, "board-wait", "tools/list:agent_spawn_board_wait");
 }

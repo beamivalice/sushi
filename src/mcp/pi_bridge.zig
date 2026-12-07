@@ -1052,11 +1052,13 @@ pub const Bridge = struct {
         if (req.system_prompt) |sp| if (sp.len > 0) {
             try argv.appendSlice(a, &.{ "--system-prompt", sp });
         };
-        if (req.append_system_prompt) |asp| if (asp.len > 0) {
+        const effective_append_sp = try resolveAppendSystemPrompt(a, mcp_url_snapshot, req.system_prompt, req.append_system_prompt);
+        defer if (effective_append_sp) |s| a.free(s);
+        if (effective_append_sp) |asp| if (asp.len > 0) {
             try argv.appendSlice(a, &.{ "--append-system-prompt", asp });
         };
 
-        var env_map = try buildChildEnvironMap(a, ephemeral_dir, self.sushi_url, worker_name, mcp_url_snapshot);
+        var env_map = try buildChildEnvironMap(a, ephemeral_dir, self.sushi_url, self.api_key, worker_name, mcp_url_snapshot);
         defer env_map.deinit();
 
         var child = std.process.spawn(self.io, .{
@@ -1608,6 +1610,30 @@ pub fn resolveAgentExecutable(allocator: std.mem.Allocator, spec: []const u8) ![
     return error.AgentNotFound;
 }
 
+const board_cli_system_hint = "Shared message board CLI tools are preinstalled on PATH: `board-post` (text args or stdin; supports `--no-notify`, `--delivery auto|steer|follow_up|none`, `--agent`), `board-read [--since N] [--limit N]`, and `board-wait [--since N] [--mention NAME] [--timeout-ms N]`.";
+
+fn resolveAppendSystemPrompt(
+    allocator: std.mem.Allocator,
+    mcp_url_opt: ?[]const u8,
+    system_prompt_opt: ?[]const u8,
+    append_system_prompt_opt: ?[]const u8,
+) !?[]u8 {
+    const has_mcp = mcp_url_opt != null and mcp_url_opt.?.len > 0;
+    const has_sys = system_prompt_opt != null and system_prompt_opt.?.len > 0;
+    const caller_asp: ?[]const u8 = if (append_system_prompt_opt) |s| (if (s.len > 0) s else null) else null;
+
+    if (has_mcp and !has_sys) {
+        if (caller_asp) |asp| {
+            return try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ asp, board_cli_system_hint });
+        }
+        return try allocator.dupe(u8, board_cli_system_hint);
+    }
+    if (caller_asp) |asp| {
+        return try allocator.dupe(u8, asp);
+    }
+    return null;
+}
+
 fn appendWorkerBaseArgv(
     allocator: std.mem.Allocator,
     argv: *std.ArrayList([]const u8),
@@ -1623,6 +1649,7 @@ fn appendWorkerBaseArgv(
             try argv.appendSlice(allocator, &.{
                 "--no-lsp",
                 "--no-pty",
+                "--offline",
                 "--no-extensions",
                 "--no-skills",
                 "--auto-approve",
@@ -1645,6 +1672,7 @@ fn buildChildEnvironMap(
     allocator: std.mem.Allocator,
     ephemeral_dir: []const u8,
     sushi_url: []const u8,
+    api_key_opt: ?[]const u8,
     agent_name: []const u8,
     mcp_url_opt: ?[]const u8,
 ) !std.process.Environ.Map {
@@ -1664,6 +1692,15 @@ fn buildChildEnvironMap(
     try env_map.put("OMP_CODING_AGENT_DIR", ephemeral_dir);
     try env_map.put("PI_OFFLINE", "1");
     try env_map.put("SUSHI_URL", sushi_url);
+    if (api_key_opt) |k| {
+        if (k.len > 0) {
+            try env_map.put("SUSHI_API_KEY", k);
+        } else {
+            _ = env_map.swapRemove("SUSHI_API_KEY");
+        }
+    } else {
+        _ = env_map.swapRemove("SUSHI_API_KEY");
+    }
     // Let the child identify itself to the board and reach the MCP endpoint for `@mention` delivery.
     try env_map.put("SUSHI_AGENT_NAME", agent_name);
     if (mcp_url_opt) |u| {
@@ -2628,10 +2665,11 @@ test "mcp_pi_bridge: SUSHI_AGENT_NAME and SUSHI_MCP_URL are exported, replaced, 
     try std.testing.expectEqualStrings("envunset", unset_p.value.object.get("agent_name").?.string);
     try std.testing.expect(unset_p.value.object.get("mcp_url").? == .null);
 
-    // Direct check: `buildChildEnvironMap` removes `SUSHI_MCP_URL` when `mcp_url_opt` is null/empty.
-    var clean_env = try buildChildEnvironMap(a, root_real, "http://127.0.0.1:1", "scrub", null);
+    // Direct check: `buildChildEnvironMap` removes `SUSHI_MCP_URL` and `SUSHI_API_KEY` when null/empty.
+    var clean_env = try buildChildEnvironMap(a, root_real, "http://127.0.0.1:1", null, "scrub", null);
     defer clean_env.deinit();
     try std.testing.expect(clean_env.get("SUSHI_MCP_URL") == null);
+    try std.testing.expect(clean_env.get("SUSHI_API_KEY") == null);
     try std.testing.expectEqualStrings("scrub", clean_env.get("SUSHI_AGENT_NAME").?);
 }
 
@@ -2724,11 +2762,11 @@ test "mcp_pi_bridge: deliverBoardNotification steers running, wakes idle, skips 
     try std.testing.expectEqual(@as(usize, 0), s7.steered + s7.woken + s7.failed);
 }
 
-test "mcp_pi_bridge: omp argv omits --offline, PI_OFFLINE=1 & PATH prepend, and ephemeral bin helpers lifecycle" {
+test "mcp_pi_bridge: omp argv includes --offline, PI_OFFLINE=1, SUSHI_API_KEY forward/scrub, PATH prepend, CLI hint, and ephemeral bin lifecycle" {
     const a = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Verify `.omp` argv drops `--offline` and passes expected headless flags.
+    // 1. Verify `.omp` argv includes `--offline` (omp 19+) alongside headless isolation flags.
     var omp_argv: std.ArrayList([]const u8) = .empty;
     defer omp_argv.deinit(a);
     try appendWorkerBaseArgv(a, &omp_argv, "/usr/local/bin/omp", .omp, "/work/repo", "/tmp/eph", "sushi/qwen");
@@ -2748,7 +2786,7 @@ test "mcp_pi_bridge: omp argv omits --offline, PI_OFFLINE=1 & PATH prepend, and 
         if (std.mem.eql(u8, arg, "--auto-approve")) has_auto_approve = true;
         if (std.mem.eql(u8, arg, "--cwd")) has_cwd = true;
     }
-    try std.testing.expect(!has_offline);
+    try std.testing.expect(has_offline);
     try std.testing.expect(has_no_lsp);
     try std.testing.expect(has_no_pty);
     try std.testing.expect(has_no_ext);
@@ -2769,7 +2807,7 @@ test "mcp_pi_bridge: omp argv omits --offline, PI_OFFLINE=1 & PATH prepend, and 
     try std.testing.expect(pi_offline);
     try std.testing.expect(pi_agent_dir);
 
-    // 3. Ephemeral dir creates `bin/{board-post,board-read,board-wait}` with mode 0o755; env exports PI_OFFLINE=1 & prepends bin to PATH.
+    // 3. Ephemeral dir creates `bin/{board-post,board-read,board-wait}` with mode 0o755; env exports PI_OFFLINE=1, forwards/scrubs SUSHI_API_KEY, & prepends bin to PATH.
     const eph_dir = try createEphemeralAgentConfigDir(a, io, "http://127.0.0.1:12345", "sushi", "test-model", &.{});
     defer a.free(eph_dir);
 
@@ -2784,9 +2822,10 @@ test "mcp_pi_bridge: omp argv omits --offline, PI_OFFLINE=1 & PATH prepend, and 
         try std.testing.expect(isExecutableFile(a, p));
     }
 
-    var env_map = try buildChildEnvironMap(a, eph_dir, "http://127.0.0.1:12345", "w1", "http://127.0.0.1:12346");
+    var env_map = try buildChildEnvironMap(a, eph_dir, "http://127.0.0.1:12345", "tok-secret", "w1", "http://127.0.0.1:12346");
     defer env_map.deinit();
     try std.testing.expectEqualStrings("1", env_map.get("PI_OFFLINE").?);
+    try std.testing.expectEqualStrings("tok-secret", env_map.get("SUSHI_API_KEY").?);
     const bin_prefix = try std.fmt.allocPrint(a, "{s}/bin", .{eph_dir});
     defer a.free(bin_prefix);
     const child_path = env_map.get("PATH").?;
@@ -2795,7 +2834,34 @@ test "mcp_pi_bridge: omp argv omits --offline, PI_OFFLINE=1 & PATH prepend, and 
         try std.testing.expectEqual(@as(u8, ':'), child_path[bin_prefix.len]);
     }
 
-    // 4. `cleanupEphemeralDir` removes `bin/*`, `bin`, and `<ephemeral_dir>`.
+    var env_no_key = try buildChildEnvironMap(a, eph_dir, "http://127.0.0.1:12345", "", "w1", "http://127.0.0.1:12346");
+    defer env_no_key.deinit();
+    try std.testing.expect(env_no_key.get("SUSHI_API_KEY") == null);
+
+    // 4. Built-in board CLI discovery hint via `resolveAppendSystemPrompt`.
+    {
+        const h1 = (try resolveAppendSystemPrompt(a, "http://127.0.0.1:12346", null, null)).?;
+        defer a.free(h1);
+        try std.testing.expect(std.mem.indexOf(u8, h1, "board-post") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h1, "board-read") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h1, "board-wait") != null);
+
+        const h2 = (try resolveAppendSystemPrompt(a, "http://127.0.0.1:12346", null, "Custom rule.")).?;
+        defer a.free(h2);
+        try std.testing.expect(std.mem.startsWith(u8, h2, "Custom rule.\n\n"));
+        try std.testing.expect(std.mem.indexOf(u8, h2, "board-post") != null);
+
+        // Explicit `system_prompt` suppresses automatic board CLI hint; caller append still passes through.
+        try std.testing.expect((try resolveAppendSystemPrompt(a, "http://127.0.0.1:12346", "Full override", null)) == null);
+        const h3 = (try resolveAppendSystemPrompt(a, "http://127.0.0.1:12346", "Full override", "Extra")).?;
+        defer a.free(h3);
+        try std.testing.expectEqualStrings("Extra", h3);
+
+        // No MCP URL -> no automatic board CLI hint.
+        try std.testing.expect((try resolveAppendSystemPrompt(a, null, null, null)) == null);
+    }
+
+    // 5. `cleanupEphemeralDir` removes `bin/*`, `bin`, and `<ephemeral_dir>`.
     cleanupEphemeralDir(io, eph_dir);
     const eph_z = try a.dupeSentinel(u8, eph_dir, 0);
     defer a.free(eph_z);

@@ -1478,3 +1478,107 @@ test "mcp_http_server: POST /board/post delivery/notify control and worker bin C
         try std.testing.expect(std.mem.indexOf(u8, resp_sa, "\\\"turns\\\":1") != null);
     }
 }
+
+test "mcp_http_server: worker bin CLI helpers authenticate via forwarded SUSHI_API_KEY and receive board CLI prompt hint" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const script_path = try std.fs.path.join(a, &.{ root_real, "auth_cli_agent.py" });
+    defer a.free(script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, os, subprocess, sys
+            \\argv_joined = " ".join(sys.argv)
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\for raw in sys.stdin:
+            \\    raw = raw.strip()
+            \\    if not raw: continue
+            \\    c = json.loads(raw)
+            \\    if c.get("type") == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        # Inherited env must carry forwarded SUSHI_API_KEY so board-{post,read,wait} authenticate automatically.
+            \\        p_post = subprocess.run(["board-post", "--no-notify", "auth-ok"], text=True, capture_output=True, check=True)
+            \\        p_read = subprocess.run(["board-read", "--since", "0", "--limit", "10"], text=True, capture_output=True, check=True)
+            \\        p_wait = subprocess.run(["board-wait", "--since", "0", "--timeout-ms", "200"], text=True, capture_output=True, check=True)
+            \\        # Without SUSHI_API_KEY, the same CLI must be rejected with HTTP 401.
+            \\        unauth_env = dict(os.environ)
+            \\        unauth_env.pop("SUSHI_API_KEY", None)
+            \\        p_unauth = subprocess.run(["board-read", "--since", "0"], text=True, capture_output=True, env=unauth_env)
+            \\        out_obj = {
+            \\            "post": json.loads(p_post.stdout),
+            \\            "read": json.loads(p_read.stdout),
+            \\            "wait": json.loads(p_wait.stdout),
+            \\            "unauth_rc": p_unauth.returncode,
+            \\            "unauth_err": p_unauth.stderr,
+            \\            "has_hint": ("--append-system-prompt" in sys.argv and "board-post" in argv_joined),
+            \\        }
+            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": json.dumps(out_obj)}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif c.get("type") == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .api_key = "secret",
+        .mcp_root = root_real,
+        .default_agent = script_path,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    const spawn_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"authed\",\"prompt\":\"go\",\"model\":\"mock\"}}}";
+    const req_sp = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, spawn_body.len, spawn_body });
+    defer a.free(req_sp);
+    const resp_sp = try sendRawHttp(a, p, req_sp);
+    defer a.free(resp_sp);
+    try std.testing.expect(std.mem.startsWith(u8, resp_sp, "HTTP/1.1 200 "));
+
+    const wait_body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"authed\",\"wait_ms\":5000}}}";
+    const req_w = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, wait_body.len, wait_body });
+    defer a.free(req_w);
+    const resp_w = try sendRawHttp(a, p, req_w);
+    defer a.free(resp_w);
+    try std.testing.expect(std.mem.startsWith(u8, resp_w, "HTTP/1.1 200 "));
+
+    const body_sep = std.mem.indexOf(u8, resp_w, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+    var rpc_p = try std.json.parseFromSlice(std.json.Value, a, resp_w[body_sep + 4 ..], .{});
+    defer rpc_p.deinit();
+    const status_str = rpc_p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+    var st_p = try std.json.parseFromSlice(std.json.Value, a, status_str, .{});
+    defer st_p.deinit();
+    const assistant_txt = st_p.value.object.get("latest_assistant_text").?.string;
+    var out_p = try std.json.parseFromSlice(std.json.Value, a, assistant_txt, .{});
+    defer out_p.deinit();
+    const obj = out_p.value.object;
+    try std.testing.expectEqual(@as(i64, 1), obj.get("post").?.object.get("seq").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), obj.get("read").?.object.get("head").?.integer);
+    try std.testing.expectEqualStrings("auth-ok", obj.get("read").?.object.get("messages").?.array.items[0].object.get("text").?.string);
+    try std.testing.expectEqual(@as(i64, 1), obj.get("wait").?.object.get("head").?.integer);
+    try std.testing.expect(!obj.get("wait").?.object.get("timed_out").?.bool);
+    try std.testing.expect(obj.get("unauth_rc").?.integer != 0);
+    try std.testing.expect(std.mem.indexOf(u8, obj.get("unauth_err").?.string, "401") != null);
+    try std.testing.expect(obj.get("has_hint").?.bool);
+}
