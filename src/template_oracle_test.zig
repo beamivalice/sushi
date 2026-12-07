@@ -563,6 +563,11 @@ fn corpusRequests(arena: std.mem.Allocator) ![]const Request {
 
 /// Runs every request through every served template as the server does, `capture` watching the engine.
 fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, served: []const Served) !void {
+    _ = a;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .{};
+    var fast_gpa_deinited = false;
+    defer if (!fast_gpa_deinited) { _ = fast_gpa.deinit(); };
+    const fast_a = fast_gpa.allocator();
     const requests = try corpusRequests(arena);
     chat.engine_spy = .{ .ctx = capture, .see = Capture.see };
     defer chat.engine_spy = null;
@@ -575,7 +580,7 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
             iter_idx += 1;
             const use_gpa = iter_idx <= 4 or iter_idx % 64 == 0;
             if (!use_gpa) _ = scratch_state.reset(.{ .retain_with_limit = 2 * 1024 * 1024 });
-            const iter_a = if (use_gpa) a else scratch_state.allocator();
+            const iter_a = if (use_gpa) fast_a else scratch_state.allocator();
             capture.label = try std.fmt.allocPrint(arena, "{s} | {s} | thinking={} effort={s} preserve={?}{s}", .{
                 s.id, r.label, arm.thinking, arm.effort orelse "none", arm.preserve, if (r.continue_final) " continue" else "",
             });
@@ -586,13 +591,13 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
                     error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
                     else => return e,
                 };
-                defer if (use_gpa) a.free(ids);
+                defer if (use_gpa) fast_a.free(ids);
                 // The prompt the tokenizer encodes is the rendered text, byte for byte: the spans after the think-tag
                 // collapse, the thinking-off tail and the continuation cut join to what `renderChatTemplate` gives.
                 const text = try chat.renderChatTemplate(iter_a, r.messages, &cfg, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final);
-                defer if (use_gpa) a.free(text);
+                defer if (use_gpa) fast_a.free(text);
                 const decoded = try tok.decode(iter_a, ids);
-                defer if (use_gpa) a.free(decoded);
+                defer if (use_gpa) fast_a.free(decoded);
                 testing.expectEqualStrings(text, decoded) catch |e| {
                     std.debug.print("spans differ from the text: {s}\n", .{capture.label});
                     return e;
@@ -602,18 +607,20 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
                     error.ChatNeedsUserTurn, error.ChatTemplateUnusable => continue,
                     else => return e,
                 };
-                if (use_gpa) a.free(text);
+                if (use_gpa) fast_a.free(text);
             }
             if (capture.failure) |e| return e;
         };
         capture.label = try std.fmt.allocPrint(arena, "{s} | forced-call reader", .{s.id});
-        if (try chat.forcedCallText(a, &s.config, "get_time")) |fc| {
+        if (try chat.forcedCallText(fast_a, &s.config, "get_time")) |fc| {
             var owned = fc;
-            owned.deinit(a);
+            owned.deinit(fast_a);
         }
-        if (try chat.callOpener(a, &s.config)) |o| a.free(o);
+        if (try chat.callOpener(fast_a, &s.config)) |o| fast_a.free(o);
         if (capture.failure) |e| return e;
     }
+    fast_gpa_deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 const Dump = struct {
