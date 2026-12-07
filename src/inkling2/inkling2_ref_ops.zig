@@ -432,3 +432,91 @@ test "route: never picks the same expert twice when expert 0 wins first" {
     try route(&x, &router, &bias, 2, 1.0, &idx, &w);
     try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 1 }, &idx);
 }
+
+/// Depth attention (SGLang `block_attn_res` -> `kernels/ops/attention/inkling2_attn_res.py`): each token mixes its
+/// `sources` (the closed blocks, then the partial block) with a softmax over sources. Per token and source `n`:
+/// `s_n = rsqrt(mean(x_n^2) + 1e-6)`, `logit_n = (x_n · q) * s_n` with `q = query * hidden^-0.5` (`scale_queries`),
+/// and `out = sum_n softmax(logit)_n * x_n`, times `s_n` too when `normalize_values` (the release sets it).
+/// `addend`, when given, is added to the LAST source before anything else (`mlp_input` off a block boundary passes
+/// `(partial, attn_output)`). `sources` are `[tokens, hidden]` each; `query` is `[hidden]` (one query; a global
+/// layer's three queries are three calls); `out` is `[tokens, hidden]`.
+pub fn depthAttend(
+    sources: []const []const f32,
+    addend: ?[]const f32,
+    query: []const f32,
+    tokens: usize,
+    hidden: usize,
+    normalize_values: bool,
+    out: []f32,
+) Error!void {
+    if (sources.len == 0 or query.len != hidden or out.len != tokens * hidden) return error.ShapeMismatch;
+    for (sources) |s| if (s.len != tokens * hidden) return error.ShapeMismatch;
+    if (addend) |a| if (a.len != tokens * hidden) return error.ShapeMismatch;
+    const max_sources = 64;
+    if (sources.len > max_sources) return error.ShapeMismatch;
+    const q_scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hidden)));
+    const last = sources.len - 1;
+    for (0..tokens) |t| {
+        var stat: [max_sources]f32 = undefined;
+        var logit: [max_sources]f32 = undefined;
+        var top: f32 = -std.math.inf(f32);
+        for (sources, 0..) |s, n| {
+            var sum_sq: f32 = 0;
+            var dot: f32 = 0;
+            for (0..hidden) |i| {
+                var x = s[t * hidden + i];
+                if (n == last) if (addend) |a| {
+                    x += a[t * hidden + i];
+                };
+                sum_sq += x * x;
+                dot += x * query[i] * q_scale;
+            }
+            stat[n] = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(hidden)) + 1e-6);
+            logit[n] = dot * stat[n];
+            top = @max(top, logit[n]);
+        }
+        var total: f32 = 0;
+        for (0..sources.len) |n| {
+            logit[n] = @exp(logit[n] - top);
+            total += logit[n];
+        }
+        const row = out[t * hidden ..][0..hidden];
+        @memset(row, 0);
+        for (sources, 0..) |s, n| {
+            const p = logit[n] / total * (if (normalize_values) stat[n] else 1.0);
+            for (0..hidden) |i| {
+                var x = s[t * hidden + i];
+                if (n == last) if (addend) |a| {
+                    x += a[t * hidden + i];
+                };
+                row[i] += p * x;
+            }
+        }
+    }
+}
+
+test "depthAttend: a zero query averages the sources, normalize_values rescales each to unit rms" {
+    // tokens=1, hidden=2, sources a=[1,1] (rms 1), b=[3,3] (rms 3), q=0 -> equal weights 1/2.
+    const a = [_]f32{ 1, 1 };
+    const b = [_]f32{ 3, 3 };
+    const q = [_]f32{ 0, 0 };
+    var out: [2]f32 = undefined;
+    try depthAttend(&.{ &a, &b }, null, &q, 1, 2, false, &out);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), out[0], 1e-5);
+    // normalized: each source over its rms -> [1,1] and [1,1] -> mean 1 (eps 1e-6 moves it ~1e-6).
+    try depthAttend(&.{ &a, &b }, null, &q, 1, 2, true, &out);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), out[1], 1e-4);
+}
+
+test "depthAttend: the logit is the dot over the rms, the addend joins the last source" {
+    // hidden=2, q=[2,0]*sqrt(2) so q_scaled=[2,0]; a=[1,1] rms 1 -> logit 2; b=[0,0]+addend[3,3] rms 3 -> logit 6/3=2.
+    const a = [_]f32{ 1, 1 };
+    const b = [_]f32{ 0, 0 };
+    const add = [_]f32{ 3, 3 };
+    const q = [_]f32{ 2 * @sqrt(2.0), 0 };
+    var out: [2]f32 = undefined;
+    try depthAttend(&.{ &a, &b }, &add, &q, 1, 2, false, &out);
+    // equal logits -> (1 + 3) / 2 = 2.
+    try std.testing.expectApproxEqAbs(@as(f32, 2), out[0], 1e-4);
+    try std.testing.expectError(error.ShapeMismatch, depthAttend(&.{ &a, &b }, &add, &q, 1, 3, false, &out));
+}
