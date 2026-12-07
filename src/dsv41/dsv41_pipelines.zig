@@ -30,6 +30,10 @@ const recipe_env = [_][*:0]const u8{
 /// `model_load.beginPipelinesAsync` can overlap Metal pipeline preloading with trunk weight I/O.
 pub fn scopeKey(config: *const ModelConfig) [16]u8 {
     const c = config.dsv41 orelse return @splat('0');
+    const eff_dspark_block: u32 = if (config.drafterOn() and config.loop.folded_dspark_block_size > 0)
+        config.loop.folded_dspark_block_size
+    else
+        c.dspark.block;
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
@@ -65,7 +69,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         .{ "engram max ngram", c.engram.max_ngram },
         .{ "engram heads", c.engram.heads },
         .{ "n mtp", c.n_mtp },
-        .{ "dspark block", c.dspark.block },
+        .{ "dspark block", eff_dspark_block },
         .{ "dspark n targets", c.dspark.n_targets },
         .{ "dspark experts", c.dspark.experts },
         .{ "dspark top k", c.dspark.top_k },
@@ -113,7 +117,11 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         d.addInt("loop trained passes", config.loop.trained_passes);
         d.addInt("loop cd armed", @intFromBool(config.loop.cd_omega != 0 or config.loop.spec.cd_omega != 0));
         if (config.loop.folded_rate_n != 0) d.addInt("loop folded rate n", config.loop.folded_rate_n);
-        if (config.drafterOn() and config.loop.folded_dspark_rate_n != 0) d.addInt("loop folded dspark rate n", config.loop.folded_dspark_rate_n);
+        if (config.drafterOn() and config.loop.folded_dspark_rate_n != 0) {
+            d.addInt("loop folded dspark rate n", config.loop.folded_dspark_rate_n);
+            if (config.loop.folded_dspark_has_extras) d.addInt("loop folded dspark extras", 1);
+            if (config.loop.folded_dspark_block_size != 0) d.addInt("loop folded dspark block size", config.loop.folded_dspark_block_size);
+        }
         if (config.loop.delta_rms_match) d.addInt("loop delta rms match", 1);
         const early_exit_active = if (config.loop.active)
             (config.loop.exit_cos > 0 and config.loop.exit_cos < @import("../loop_spec.zig").default_exit_cos)

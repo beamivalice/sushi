@@ -123,6 +123,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     if (config.loop.active) return;
     config.loop.folded_rate_n = 0;
     config.loop.folded_dspark_rate_n = 0;
+    config.loop.folded_dspark_has_extras = false;
+    config.loop.folded_dspark_block_size = 0;
     config.loop.delta_rms_match = false;
     if (config.dsv41) |*c| c.setLoopStats(0, 0);
     if (!enabled or !config.loop.spec.isRequested()) return;
@@ -136,6 +138,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const extra_layers: u32 = @intCast(dsv41_loop.extraLayers(mt, eff_depth));
     var folded_rate_n: u32 = 0;
     var folded_dspark_rate_n: u32 = 0;
+    var folded_dspark_has_extras = false;
+    var folded_dspark_block_size: u32 = 0;
     const resident = if (planned) blk: {
         if (config.dsv41) |*c| {
             const est = dsv41_loop.estimateResidentBytesForLoad(
@@ -151,6 +155,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
             if (eff_depth > 1 and c.trunk_dec != null and c.dspark.block > 0 and c.n_mtp > 0 and (config.tp.size orelse 1) <= 1) {
                 if (dsv41_loop.probeFoldedDspark(gpa, io, dir, model_dir, dsv41_loop.DsparkGeometry.of(c))) |dp| {
                     folded_dspark_rate_n = dp.rate_n;
+                    folded_dspark_has_extras = dp.has_extras;
+                    folded_dspark_block_size = dp.block_size;
                 }
             }
             break :blk est.resident_bytes;
@@ -166,6 +172,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.resident_bytes = resident;
     config.loop.folded_rate_n = folded_rate_n;
     config.loop.folded_dspark_rate_n = folded_dspark_rate_n;
+    config.loop.folded_dspark_has_extras = folded_dspark_has_extras;
+    config.loop.folded_dspark_block_size = folded_dspark_block_size;
     config.loop.delta_rms_match = mt.delta_rms_match;
     if (config.dsv41) |*c| c.setLoopStats(extra_layers, resident);
 }
@@ -194,5 +202,6 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
 pub fn mtpDepthCap(config: *const model.ModelConfig) ?flags.MtpDepthCap {
     const c = config.dsv41 orelse return null;
     if (c.dspark.block == 0) return null;
-    return .{ .max_depth = c.dspark.block, .label = "deepseek_v41's DSpark block" };
+    const eff_block = if (config.loop.folded_dspark_block_size > 0) config.loop.folded_dspark_block_size else c.dspark.block;
+    return .{ .max_depth = eff_block, .label = "deepseek_v41's DSpark block" };
 }

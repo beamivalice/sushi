@@ -165,6 +165,8 @@ pub const Loop = struct {
     folded_rate_n: u32 = 0,
     folded_dspark_active: bool = false,
     folded_dspark_has_markov: bool = false,
+    folded_dspark_has_extras: bool = false,
+    folded_dspark_block_size: u32 = 0,
     folded_dspark_digest: u64 = 0,
     folded_dspark_rate_n: u32 = 0,
     digest: u64,
@@ -2177,7 +2179,9 @@ fn loadFoldedDspark(
     const c = &m.cfg;
     const ds = &(m.dspark orelse return error.Dsv41NoDspark);
     const n_mtp: usize = c.n_mtp;
-    if (n_mtp == 0 or dmeta.n_mtp != c.n_mtp or m.layers.len < c.layers + n_mtp) return error.Dsv41WeightLayout;
+    comptime std.debug.assert(loop_mod.folded_dspark_max_block == cfg_mod.ring_slack - 1);
+    if (n_mtp == 0 or dmeta.n_mtp != c.n_mtp or m.layers.len < c.layers + n_mtp or dmeta.block_size > loop_mod.folded_dspark_max_block)
+        return error.Dsv41WeightLayout;
 
     var ldir = try std.Io.Dir.cwd().openDir(io, loop_dir, .{});
     defer ldir.close(io);
@@ -2265,6 +2269,93 @@ fn loadFoldedDspark(
         new_markov_head = mh;
     }
 
+    // 3b. Load optional v2 DSpark extras (3 global + 13 per stage) with exact 1:1 owned-array parity.
+    const StageExtras = struct {
+        attn_norm: A,
+        ffn_norm: A,
+        q_norm: A,
+        kv_norm: A,
+        sink: A,
+        gate_w: A,
+        gate_bias: A,
+        hc_attn: w_mod.Hc,
+        hc_ffn: w_mod.Hc,
+    };
+    var new_conf: ?A = null;
+    var new_main_norm: ?A = null;
+    var new_norm: ?A = null;
+    var new_stage_extras: []StageExtras = &.{};
+    defer if (new_stage_extras.len > 0) m.gpa.free(new_stage_extras);
+    if (dmeta.has_extras) {
+        const last = n_mtp - 1;
+        const conf = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", last, "confidence_head.proj.weight"), .float32);
+        const main_norm = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", 0, "main_norm.weight"), m.act);
+        const final_norm = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", last, "norm.weight"), m.act);
+        try w_mod.expectRank(conf, 2);
+        try w_mod.expectRank(main_norm, 1);
+        try w_mod.expectRank(final_norm, 1);
+        if (dim(conf, 0) != 1 or dim(conf, 1) != c.dim + c.dspark.rank or
+            dim(main_norm, 0) != c.dim or dim(final_norm, 0) != c.dim)
+            return error.Dsv41WeightLayout;
+        for ([_]A{ conf, main_norm, final_norm }) |arr|
+            loaded_bytes += @intCast(mlx.mlx_array_size(arr) * mlx.mlx_array_itemsize(arr));
+        new_conf = conf;
+        new_main_norm = main_norm;
+        new_norm = final_norm;
+
+        new_stage_extras = try m.gpa.alloc(StageExtras, n_mtp);
+        const hc_mix = (2 + c.hc_mult) * c.hc_mult;
+        const hc_in = c.hc_mult * c.dim;
+        for (0..n_mtp) |si| {
+            const attn_norm = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn_norm.weight"), m.act);
+            const ffn_norm = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "ffn_norm.weight"), m.act);
+            const q_norm = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.q_norm.weight"), m.act);
+            const kv_norm = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.kv_norm.weight"), m.act);
+            const sink = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "attn.attn_sink"), .float32);
+            const gate_w = try w_mod.loadStored(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "ffn.gate.weight"));
+            if (mlx.mlx_array_dtype(gate_w) != .bfloat16) return error.Dsv41WeightLayout;
+            const gate_bias = try w_mod.loadDense(&lc, &folded_w, try w_mod.lkey(&kb, "mtp", si, "ffn.gate.bias"), .float32);
+            const hc_attn = try w_mod.loadHc(&lc, &folded_w, "mtp", si, "attn");
+            const hc_ffn = try w_mod.loadHc(&lc, &folded_w, "mtp", si, "ffn");
+
+            try w_mod.expectRank(attn_norm, 1);
+            try w_mod.expectRank(ffn_norm, 1);
+            try w_mod.expectRank(q_norm, 1);
+            try w_mod.expectRank(kv_norm, 1);
+            try w_mod.expectRank(sink, 3);
+            try w_mod.expectRank(gate_w, 2);
+            try w_mod.expectRank(gate_bias, 2);
+            if (dim(attn_norm, 0) != c.dim or dim(ffn_norm, 0) != c.dim or
+                dim(q_norm, 0) != c.q_lora or dim(kv_norm, 0) != c.head_dim or
+                dim(sink, 0) != 1 or dim(sink, 1) != c.heads or dim(sink, 2) != 1 or
+                dim(gate_w, 0) != c.dspark.experts or dim(gate_w, 1) != c.dim or
+                dim(gate_bias, 0) != 1 or dim(gate_bias, 1) != c.dspark.experts or
+                dim(hc_attn.fn_w, 0) != hc_mix or dim(hc_attn.fn_w, 1) != hc_in or
+                dim(hc_attn.scale, 0) != 3 or dim(hc_attn.base, 0) != hc_mix or
+                dim(hc_ffn.fn_w, 0) != hc_mix or dim(hc_ffn.fn_w, 1) != hc_in or
+                dim(hc_ffn.scale, 0) != 3 or dim(hc_ffn.base, 0) != hc_mix)
+                return error.Dsv41WeightLayout;
+
+            for ([_]A{
+                attn_norm,   ffn_norm,     q_norm,       kv_norm,       sink,
+                gate_w,      gate_bias,    hc_attn.fn_w, hc_attn.scale, hc_attn.base,
+                hc_ffn.fn_w, hc_ffn.scale, hc_ffn.base,
+            }) |arr| loaded_bytes += @intCast(mlx.mlx_array_size(arr) * mlx.mlx_array_itemsize(arr));
+
+            new_stage_extras[si] = .{
+                .attn_norm = attn_norm,
+                .ffn_norm = ffn_norm,
+                .q_norm = q_norm,
+                .kv_norm = kv_norm,
+                .sink = sink,
+                .gate_w = gate_w,
+                .gate_bias = gate_bias,
+                .hc_attn = hc_attn,
+                .hc_ffn = hc_ffn,
+            };
+        }
+    }
+
     // Flush all staged reshapes/casts before committing; everything past this line is infallible.
     try batch.flush();
     lc.init_batch = null;
@@ -2281,6 +2372,56 @@ fn loadFoldedDspark(
         ds.markov_head = new_markov_head.?;
         lc.disown(old_me);
         lc.disown(old_mh);
+    }
+
+    if (dmeta.has_extras) {
+        const old_conf = ds.conf;
+        const old_main_norm = ds.main_norm;
+        const old_norm = ds.norm;
+        ds.conf = new_conf.?;
+        ds.main_norm = new_main_norm.?;
+        ds.norm = new_norm.?;
+        lc.disown(old_conf);
+        lc.disown(old_main_norm);
+        lc.disown(old_norm);
+
+        for (0..n_mtp) |si| {
+            const ly = &m.layers[c.layers + si];
+            const ex = new_stage_extras[si];
+            const old_attn_norm = ly.attn_norm;
+            const old_ffn_norm = ly.ffn_norm;
+            const old_q_norm = ly.q_norm;
+            const old_kv_norm = ly.kv_norm;
+            const old_sink = ly.sink;
+            const old_gate_w = ly.gate_w;
+            const old_gate_bias = ly.gate_bias;
+            const old_hc_attn = ly.hc_attn;
+            const old_hc_ffn = ly.hc_ffn;
+
+            ly.attn_norm = ex.attn_norm;
+            ly.ffn_norm = ex.ffn_norm;
+            ly.q_norm = ex.q_norm;
+            ly.kv_norm = ex.kv_norm;
+            ly.sink = ex.sink;
+            ly.gate_w = ex.gate_w;
+            ly.gate_bias = ex.gate_bias;
+            ly.hc_attn = ex.hc_attn;
+            ly.hc_ffn = ex.hc_ffn;
+
+            lc.disown(old_attn_norm);
+            lc.disown(old_ffn_norm);
+            lc.disown(old_q_norm);
+            lc.disown(old_kv_norm);
+            lc.disown(old_sink);
+            lc.disown(old_gate_w);
+            lc.disown(old_gate_bias);
+            lc.disown(old_hc_attn.fn_w);
+            lc.disown(old_hc_attn.scale);
+            lc.disown(old_hc_attn.base);
+            lc.disown(old_hc_ffn.fn_w);
+            lc.disown(old_hc_ffn.scale);
+            lc.disown(old_hc_ffn.base);
+        }
     }
 
     for (0..n_mtp) |si| {
@@ -2300,6 +2441,10 @@ fn loadFoldedDspark(
         disownLin(&lc, old_slice.shared[2]);
         if (old_slice.in_shared) |sh| disownShared(&lc, sh);
         if (old_shared_gu) |sh| disownShared(&lc, sh);
+    }
+
+    if (dmeta.block_size > 0) {
+        m.cfg.dspark.block = dmeta.block_size;
     }
 
     return loaded_bytes;
@@ -2359,6 +2504,8 @@ pub fn attachLoopWithFolded(
     var folded_rate_n: u32 = 0;
     var folded_dspark_active = false;
     var folded_dspark_has_markov = false;
+    var folded_dspark_has_extras = false;
+    var folded_dspark_block_size: u32 = 0;
     var folded_dspark_digest: u64 = 0;
     var folded_dspark_rate_n: u32 = 0;
 
@@ -2467,12 +2614,16 @@ pub fn attachLoopWithFolded(
                     if (loadFoldedDspark(m, io, ldir, dmeta)) |loaded_bytes| {
                         folded_dspark_active = true;
                         folded_dspark_has_markov = dmeta.has_markov;
+                        folded_dspark_has_extras = dmeta.has_extras;
+                        folded_dspark_block_size = dmeta.block_size;
                         folded_dspark_digest = dmeta.digest();
                         folded_dspark_rate_n = dmeta.rate_n;
-                        log.info("[dsv41] loop: calibrated LDLQ folded_dspark.safetensors active (spec1-w15 rate_n={d}, {d} stage(s), markov={s}, {d:.1} MB)\n", .{
+                        log.info("[dsv41] loop: calibrated LDLQ folded_dspark.safetensors active (spec1-w15 rate_n={d}, {d} stage(s), block={d}, markov={s}, extras={s}, {d:.1} MB)\n", .{
                             dmeta.rate_n,
                             dmeta.n_mtp,
+                            m.cfg.dspark.block,
                             if (dmeta.has_markov) "merged" else "stock",
+                            if (dmeta.has_extras) "v2" else "none",
                             @as(f64, @floatFromInt(loaded_bytes)) / (1024.0 * 1024.0),
                         });
                     } else |err| {
@@ -2533,6 +2684,8 @@ pub fn attachLoopWithFolded(
         .folded_rate_n = folded_rate_n,
         .folded_dspark_active = folded_dspark_active,
         .folded_dspark_has_markov = folded_dspark_has_markov,
+        .folded_dspark_has_extras = folded_dspark_has_extras,
+        .folded_dspark_block_size = folded_dspark_block_size,
         .folded_dspark_digest = folded_dspark_digest,
         .folded_dspark_rate_n = folded_dspark_rate_n,
         .digest = ex.digestWithFoldedAll(

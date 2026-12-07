@@ -2056,6 +2056,7 @@ pub const EnvelopeKeyInput = struct {
     loop_folded_rate_n: u32 = 0,
     loop_folded_dspark: bool = false,
     loop_folded_dspark_rate_n: u32 = 0,
+    loop_folded_dspark_extras: bool = false,
     loop_early_exit: bool = false,
     loop_ring_window: u32 = 0,
 };
@@ -2164,6 +2165,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         if (in.loop_folded_dspark) {
             d.addInt("loop folded dspark", 1);
             d.addInt("loop folded dspark rate n", in.loop_folded_dspark_rate_n);
+            if (in.loop_folded_dspark_extras) d.addInt("loop folded dspark extras", 1);
         }
         if (in.loop_early_exit) d.addInt("loop early exit", 1);
         if (in.loop_ring_window != 0) d.addInt("loop ring window", in.loop_ring_window);
@@ -2259,6 +2261,7 @@ pub fn envelopeKeyFor(
         .loop_folded_rate_n = if (m.loop) |lp| lp.folded_rate_n else 0,
         .loop_folded_dspark = if (m.loop) |lp| lp.folded_dspark_active else false,
         .loop_folded_dspark_rate_n = if (m.loop) |lp| lp.folded_dspark_rate_n else 0,
+        .loop_folded_dspark_extras = if (m.loop) |lp| lp.folded_dspark_has_extras else false,
         .loop_early_exit = if (m.loop) |lp| lp.earlyExitActive() else false,
         .loop_ring_window = if (m.loop) |lp| lp.ring_window else 0,
     });
@@ -2419,6 +2422,13 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_loop_fdsp64 = m_loop_fdsp;
     m_loop_fdsp64.loop_folded_dspark_rate_n = 64;
     try t.expect(!std.mem.eql(u8, &k_fdsp, &envelopeKey(m_loop_fdsp64)));
+    var m_loop_fdsp_v2 = m_loop_fdsp;
+    m_loop_fdsp_v2.loop_folded_dspark_extras = true;
+    const k_fdsp_v2 = envelopeKey(m_loop_fdsp_v2);
+    try t.expect(!std.mem.eql(u8, &k_fdsp, &k_fdsp_v2));
+    var m_loop_fdsp_b15 = m_loop_fdsp_v2;
+    m_loop_fdsp_b15.dspark_block = 15;
+    try t.expect(!std.mem.eql(u8, &k_fdsp_v2, &envelopeKey(m_loop_fdsp_b15)));
 
     var m_loop_ee = m_loop_live;
     m_loop_ee.loop_early_exit = true;

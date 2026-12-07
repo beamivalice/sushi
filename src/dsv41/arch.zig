@@ -154,6 +154,7 @@ pub fn adoptLoaded(config: *Config, loaded: *const Config) void {
     if (config.dsv41) |*c| {
         c.wide_arms = loaded.dsv41.?.wide_arms;
         c.spill_pools = loaded.dsv41.?.spill_pools;
+        c.dspark.block = loaded.dsv41.?.dspark.block;
     }
 }
 pub const parseConfig = config_file.parseFamily;

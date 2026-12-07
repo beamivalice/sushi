@@ -178,6 +178,9 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.digest = mdl.loop.?.digest;
         shell.config.loop.folded_rate_n = mdl.loop.?.folded_rate_n;
         shell.config.loop.folded_dspark_rate_n = mdl.loop.?.folded_dspark_rate_n;
+        shell.config.loop.folded_dspark_has_extras = mdl.loop.?.folded_dspark_has_extras;
+        shell.config.loop.folded_dspark_block_size = mdl.loop.?.folded_dspark_block_size;
+        shell.config.dsv41.?.dspark.block = mdl.cfg.dspark.block;
         shell.config.loop.delta_rms_match = ex.meta.delta_rms_match;
         shell.config.loop.cd_omega = config.loop.spec.cd_omega;
         shell.config.loop.cd_ref = config.loop.spec.cd_ref;
@@ -199,6 +202,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         shell.config.loop.depth = 1;
         shell.config.loop.folded_rate_n = 0;
         shell.config.loop.folded_dspark_rate_n = 0;
+        shell.config.loop.folded_dspark_has_extras = false;
+        shell.config.loop.folded_dspark_block_size = 0;
         shell.config.loop.delta_rms_match = false;
         shell.config.loop.exit_cos = @import("../loop_spec.zig").default_exit_cos;
     }

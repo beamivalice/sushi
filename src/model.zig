@@ -183,6 +183,10 @@ pub const LoopConfig = struct {
     folded_rate_n: u32 = 0,
     /// Active calibrated LDLQ folded-DSpark packed rate `n` (0 when stock DSpark or inactive).
     folded_dspark_rate_n: u32 = 0,
+    /// True when the active/probed folded DSpark carries v2 extra weights (`dspark_extras.safetensors`).
+    folded_dspark_has_extras: bool = false,
+    /// Active/probed folded DSpark block size override (`0` = inherit base pack, `1..=15`).
+    folded_dspark_block_size: u32 = 0,
     /// True when the probed/loaded loop adapter uses `delta_rms_match` (Qwen4 / DeepSeek-V4.1).
     delta_rms_match: bool = false,
     /// Weight dtype tag of the probed/loaded adapter (0 = unset, 1 = bf16, 2 = f16).

@@ -471,7 +471,7 @@ fn parseFoldLoopArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     return o;
 }
 
-/// Internal encoder subcommand: `stq fold-dspark <pack-dir> --adapter <adapter-dir> [--loop <loop-dir>] [--base-model <src-dir>] [--grams <grams.safetensors>] [--out <path>] [--rate <n>]`
+/// Internal encoder subcommand: `stq fold-dspark <pack-dir> --adapter <adapter-dir> [--loop <loop-dir>] [--base-model <src-dir>] [--grams <grams.safetensors>] [--out <path>] [--rate <n>] [--block-size <B>]`
 fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options {
     var o = Options{ .subcommand = .stq_fold_dspark };
     var i: usize = 0;
@@ -510,6 +510,16 @@ fn parseFoldDsparkArgs(args: []const []const u8, diag: ?*Diag) ArgError!Options 
                 return error.BadFlagValue;
             }
             o.fold_dspark.rate = .{ .n = rn };
+        } else if (std.mem.eql(u8, a, "--block-size")) {
+            const bs = std.fmt.parseInt(u32, v, 10) catch {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            };
+            if (bs > host.dsv41_model.loop_mod.folded_dspark_max_block) {
+                if (diag) |d| d.flag = a;
+                return error.BadFlagValue;
+            }
+            o.fold_dspark.block_size = bs;
         } else if (std.mem.eql(u8, a, "--pin-pass")) {
             const pp = std.fmt.parseInt(u32, v, 10) catch {
                 if (diag) |d| d.flag = a;
@@ -1227,12 +1237,14 @@ fn convertFoldDspark(allocator: std.mem.Allocator, io: std.Io, opts: Options) !v
         printOut("sushi convert stq fold-dspark: {s}\n", .{@errorName(err)});
         return err;
     };
-    printOut("fold-dspark done: {d} stage(s) + main_proj ({d} matrices, {d} LoRA pairs, rate_n={d}, markov={s}, grams={s}, {d:.1} MB)\n", .{
+    printOut("fold-dspark done: {d} stage(s) + main_proj ({d} matrices, {d} LoRA pairs, rate_n={d}, markov={s}, extras={d}, block_size={d}, grams={s}, {d:.1} MB)\n", .{
         s.n_mtp,
         s.matrices_quantized,
         s.lora_pairs_applied,
         s.rate_n,
         if (s.has_markov) "merged" else "stock",
+        s.extras_tensors,
+        s.block_size,
         if (s.used_grams) "calibrated" else "identity",
         @as(f64, @floatFromInt(s.out_bytes)) / (1024.0 * 1024.0),
     });
@@ -1945,12 +1957,13 @@ test "convert cli: internal stq fold-loop parses pack, loop, base-model, calib, 
 test "convert cli: internal stq fold-dspark parses pack, adapter, loop, base-model, grams, out, and rate" {
     const t = std.testing;
     const o = try parseArgs(&.{
-        "stq",         "fold-dspark", "/tmp/pack",
-        "--adapter",   "/tmp/ad",     "--loop",
-        "/tmp/loop",   "--base-model", "/tmp/src",
-        "--grams",     "/tmp/g.st",   "--out",
-        "/tmp/fd.st",  "--rate",      "80",
-        "--pin-pass",  "64",
+        "stq",          "fold-dspark",  "/tmp/pack",
+        "--adapter",    "/tmp/ad",      "--loop",
+        "/tmp/loop",    "--base-model", "/tmp/src",
+        "--grams",      "/tmp/g.st",    "--out",
+        "/tmp/fd.st",   "--rate",       "80",
+        "--block-size", "15",           "--pin-pass",
+        "64",
     }, null);
     try t.expectEqual(Subcommand.stq_fold_dspark, o.subcommand);
     try t.expectEqualStrings("/tmp/pack", o.fold_dspark.pack_dir);
@@ -1960,23 +1973,34 @@ test "convert cli: internal stq fold-dspark parses pack, adapter, loop, base-mod
     try t.expectEqualStrings("/tmp/g.st", o.fold_dspark.grams_path.?);
     try t.expectEqualStrings("/tmp/fd.st", o.fold_dspark.out_path.?);
     try t.expectEqual(@as(u32, 80), o.fold_dspark.rate.n);
+    try t.expectEqual(@as(u32, 15), o.fold_dspark.block_size);
     try t.expectEqual(@as(u32, 64), o.fold_dspark.pin_pass);
 
-    // Defaults: rate_n = 80, optional flags null.
+    // Defaults: rate_n = 80, block_size = 0 (inherit base pack), optional flags null.
     const def = try parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad" }, null);
     try t.expectEqual(Subcommand.stq_fold_dspark, def.subcommand);
     try t.expectEqual(@as(u32, 80), def.fold_dspark.rate.n);
+    try t.expectEqual(@as(u32, 0), def.fold_dspark.block_size);
     try t.expect(def.fold_dspark.loop_dir == null);
     try t.expect(def.fold_dspark.base_model_dir == null);
     try t.expect(def.fold_dspark.grams_path == null);
     try t.expect(def.fold_dspark.out_path == null);
 
-    // Refusals: missing pack, missing adapter, bad rate, unknown flag.
+    const b0 = try parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "0" }, null);
+    try t.expectEqual(@as(u32, 0), b0.fold_dspark.block_size);
+    const b12 = try parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "12" }, null);
+    try t.expectEqual(@as(u32, 12), b12.fold_dspark.block_size);
+
+    // Refusals: missing pack, missing adapter, bad rate, bad block-size, unknown flag.
     try t.expectError(error.MissingModel, parseArgs(&.{ "stq", "fold-dspark" }, null));
     try t.expectError(error.MissingAdapter, parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack" }, null));
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--rate", "13" }, null));
     try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--rate", "16" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "16" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "17" }, null));
+    try t.expectError(error.BadFlagValue, parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--block-size", "abc" }, null));
     try t.expectError(error.UnknownFlag, parseArgs(&.{ "stq", "fold-dspark", "/tmp/pack", "--adapter", "/tmp/ad", "--bogus", "1" }, null));
     // Must stay strictly internal (never exposed in USAGE).
     try t.expect(std.mem.indexOf(u8, USAGE, "fold-dspark") == null);
+    try t.expect(std.mem.indexOf(u8, USAGE, "--block-size") == null);
 }

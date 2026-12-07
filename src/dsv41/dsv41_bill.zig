@@ -199,7 +199,11 @@ pub fn ablationWorkspace(config: *const model_mod.ModelConfig, prompt_len: usize
     const peer_end = @as(u64, if (context == 0) c.max_pos else context) + verify;
     var seqs: [@import("dsv41_store.zig").max_joined_slots]u64 = @splat(peer_end);
     seqs[0] = end;
-    const per_slot: u64 = @as(u64, c.dspark.block) + 1;
+    const eff_block: u32 = if (config.drafterOn() and config.loop.folded_dspark_block_size > 0)
+        config.loop.folded_dspark_block_size
+    else
+        c.dspark.block;
+    const per_slot: u64 = @as(u64, eff_block) + 1;
     const max_rows = @min(slots * per_slot, row_cap);
     // Check every reachable width: 17 joined rows already use the wide MoE bill, while scalar verify is narrow.
     for (2..max_rows + 1) |total| {
