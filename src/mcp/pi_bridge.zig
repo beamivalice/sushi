@@ -27,52 +27,33 @@ const posix = std.posix;
 const json_text = @import("../text/json_text.zig");
 const repl_tools = @import("../repl_tools.zig");
 const mcp_http = @import("http_client.zig");
+const native_worker = @import("native_worker.zig");
 
 pub const MAX_WORKERS: usize = 64;
-pub const MAX_RECENT_EVENTS: usize = 64;
-pub const MAX_EVENT_FIELD_BYTES: usize = 160;
-pub const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
-pub const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
+pub const MAX_RECENT_EVENTS: usize = native_worker.MAX_RECENT_EVENTS;
+pub const MAX_EVENT_FIELD_BYTES: usize = native_worker.MAX_EVENT_FIELD_BYTES;
+pub const MAX_ASSISTANT_TEXT_BYTES: usize = native_worker.MAX_ASSISTANT_TEXT_BYTES;
+pub const MAX_STDERR_TAIL_BYTES: usize = native_worker.MAX_STDERR_TAIL_BYTES;
 pub const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_WAIT_MS: u64 = 30_000;
 
-pub const WorkerState = enum {
-    running,
-    idle,
-    exited,
-    @"error",
-
-    pub fn name(self: WorkerState) []const u8 {
-        return switch (self) {
-            .running => "running",
-            .idle => "idle",
-            .exited => "exited",
-            .@"error" => "error",
-        };
-    }
-};
-
-pub const DeliveryMode = enum {
-    auto,
-    steer,
-    follow_up,
-    none,
-
-    pub fn parse(s: []const u8) ?DeliveryMode {
-        if (std.mem.eql(u8, s, "auto")) return .auto;
-        if (std.mem.eql(u8, s, "steer")) return .steer;
-        if (std.mem.eql(u8, s, "follow_up")) return .follow_up;
-        if (std.mem.eql(u8, s, "none")) return .none;
-        return null;
-    }
-};
+pub const WorkerState = native_worker.WorkerState;
+pub const DeliveryMode = native_worker.DeliveryMode;
+pub const BoardHooks = native_worker.BoardHooks;
 
 pub const AgentFlavor = enum {
+    sushi,
     omp,
     pi,
     generic,
 
     pub fn detect(exe_path: []const u8) AgentFlavor {
+        if (std.mem.eql(u8, exe_path, "builtin:sushi") or
+            std.mem.eql(u8, exe_path, "sushi") or
+            std.mem.eql(u8, exe_path, "native"))
+        {
+            return .sushi;
+        }
         const base = std.fs.path.basename(exe_path);
         if (std.mem.eql(u8, base, "omp")) return .omp;
         if (std.mem.eql(u8, base, "pi")) return .pi;
@@ -116,10 +97,7 @@ var ephemeral_seq: std.atomic.Value(u64) = .init(0);
 
 /// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 codepoint.
 fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
-    if (s.len <= max_bytes) return s;
-    var end = max_bytes;
-    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
-    return s[0..end];
+    return native_worker.truncateUtf8(s, max_bytes);
 }
 
 /// Returns the first non-empty trimmed line from `stderr_bytes`, truncated UTF-8 safely to <=160 bytes.
@@ -173,23 +151,8 @@ const Worker = struct {
     stdout_thread: ?std.Thread = null,
     stderr_thread: ?std.Thread = null,
 
-    state_mu: std.Io.Mutex = .init,
-    state_cv: std.Io.Condition = .init,
-    state: WorkerState = .running,
-    saw_agent_end: bool = false,
-    run_had_error: bool = false,
-    aborted: bool = false,
-    exit_code: ?i32 = null,
-    turns: u64 = 0,
-    tool_calls: u64 = 0,
-    thinking_chars: usize = 0,
-    last_event_ms: i64 = 0,
-    active_tool: ?[]u8 = null,
-    last_error: ?[]u8 = null,
-    latest_assistant_text: std.ArrayList(u8) = .empty,
-    stream_text_buf: std.ArrayList(u8) = .empty,
-    recent_events: std.ArrayList([]u8) = .empty,
-    stderr_tail: std.ArrayList(u8) = .empty,
+    native: ?*native_worker.NativeWorker = null,
+    tel: native_worker.Telemetry,
 
     fn closeStdin(self: *Worker) void {
         self.stdin_mu.lockUncancelable(self.io);
@@ -253,31 +216,19 @@ const Worker = struct {
 
     /// Appends an already-valid, bounded JSON event string to the ring buffer (never slices raw JSON).
     fn pushEventLocked(self: *Worker, valid_event_json: []const u8) void {
-        const copy = self.allocator.dupe(u8, valid_event_json) catch return;
-        if (self.recent_events.items.len >= MAX_RECENT_EVENTS) {
-            self.allocator.free(self.recent_events.items[0]);
-            _ = self.recent_events.orderedRemove(0);
-        }
-        self.recent_events.append(self.allocator, copy) catch {
-            self.allocator.free(copy);
-        };
+        self.tel.pushEventLocked(valid_event_json);
     }
 
     fn setLastErrorLocked(self: *Worker, msg: []const u8) void {
-        if (self.last_error) |old| self.allocator.free(old);
-        const capped = truncateUtf8(msg, 1024);
-        self.last_error = self.allocator.dupe(u8, capped) catch null;
+        self.tel.setLastErrorLocked(msg);
     }
 
     fn setActiveToolLocked(self: *Worker, tool_name: ?[]const u8) void {
-        if (self.active_tool) |old| self.allocator.free(old);
-        self.active_tool = if (tool_name) |tn| self.allocator.dupe(u8, truncateUtf8(tn, MAX_EVENT_FIELD_BYTES)) catch null else null;
+        self.tel.setActiveToolLocked(tool_name);
     }
 
     fn appendBounded(allocator: std.mem.Allocator, list: *std.ArrayList(u8), chunk: []const u8, cap: usize) void {
-        if (list.items.len >= cap) return;
-        const take = truncateUtf8(chunk, cap - list.items.len);
-        list.appendSlice(allocator, take) catch {};
+        native_worker.Telemetry.appendBounded(allocator, list, chunk, cap);
     }
 
     fn handleRpcLine(self: *Worker, line: []const u8) void {
@@ -292,9 +243,9 @@ const Worker = struct {
 
         // Auto-cancel blocking extension UI prompts so headless RPC workers never hang.
         if (std.mem.eql(u8, typ, "extension_ui_request")) {
-            self.state_mu.lockUncancelable(self.io);
-            self.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
-            self.state_mu.unlock(self.io);
+            self.tel.mu.lockUncancelable(self.io);
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.mu.unlock(self.io);
             const method_v = obj.get("method") orelse return;
             const id_v = obj.get("id") orelse return;
             if (method_v == .string and id_v == .string) {
@@ -314,10 +265,10 @@ const Worker = struct {
             return;
         }
 
-        self.state_mu.lockUncancelable(self.io);
-        self.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         if (std.mem.eql(u8, typ, "ready") or std.mem.eql(u8, typ, "available_commands_update")) {
-            self.state_mu.unlock(self.io);
+            self.tel.mu.unlock(self.io);
             return;
         }
         var notify = false;
@@ -329,7 +280,7 @@ const Worker = struct {
                 const err_raw = if (obj.get("error")) |v| (if (v == .string) v.string else "command failed") else "command failed";
                 self.setLastErrorLocked(err_raw);
                 if (std.mem.eql(u8, cmd_raw, "prompt")) {
-                    self.state = .@"error";
+                    self.tel.state = .@"error";
                     notify = true;
                 }
                 const ev = std.fmt.allocPrint(a, "{{\"type\":\"response\",\"command\":{f},\"success\":false,\"detail\":{f}}}", .{
@@ -345,8 +296,8 @@ const Worker = struct {
                 if (std.mem.eql(u8, cmd_raw, "prompt")) {
                     if (obj.get("data")) |dv| if (dv == .object) {
                         if (dv.object.get("disposition")) |disp| if (disp == .string and std.mem.eql(u8, disp.string, "handled")) {
-                            if (self.state == .running) {
-                                self.state = .idle;
+                            if (self.tel.state == .running) {
+                                self.tel.state = .idle;
                                 notify = true;
                             }
                         };
@@ -354,20 +305,20 @@ const Worker = struct {
                 }
             }
         } else if (std.mem.eql(u8, typ, "agent_start")) {
-            self.state = .running;
-            self.saw_agent_end = false;
-            self.run_had_error = false;
-            self.aborted = false;
-            self.thinking_chars = 0;
-            self.stream_text_buf.clearRetainingCapacity();
+            self.tel.state = .running;
+            self.tel.saw_agent_end = false;
+            self.tel.run_had_error = false;
+            self.tel.aborted = false;
+            self.tel.thinking_chars = 0;
+            self.tel.stream_text_buf.clearRetainingCapacity();
             self.pushEventLocked("{\"type\":\"agent_start\"}");
             notify = true;
         } else if (std.mem.eql(u8, typ, "turn_start")) {
-            self.state = .running;
-            self.saw_agent_end = false;
-            self.turns += 1;
-            self.thinking_chars = 0;
-            const ev = std.fmt.allocPrint(a, "{{\"type\":\"turn_start\",\"turn\":{d}}}", .{self.turns}) catch null;
+            self.tel.state = .running;
+            self.tel.saw_agent_end = false;
+            self.tel.turns += 1;
+            self.tel.thinking_chars = 0;
+            const ev = std.fmt.allocPrint(a, "{{\"type\":\"turn_start\",\"turn\":{d}}}", .{self.tel.turns}) catch null;
             if (ev) |s| {
                 defer a.free(s);
                 self.pushEventLocked(s);
@@ -377,23 +328,23 @@ const Worker = struct {
                 if (ame.object.get("type")) |at| if (at == .string) {
                     if (std.mem.eql(u8, at.string, "text_delta")) {
                         if (ame.object.get("delta")) |dv| if (dv == .string) {
-                            appendBounded(a, &self.stream_text_buf, dv.string, MAX_ASSISTANT_TEXT_BYTES);
+                            appendBounded(a, &self.tel.stream_text_buf, dv.string, MAX_ASSISTANT_TEXT_BYTES);
                         };
                     } else if (std.mem.eql(u8, at.string, "text_end")) {
                         if (ame.object.get("content")) |cv| if (cv == .string) {
-                            self.stream_text_buf.clearRetainingCapacity();
-                            appendBounded(a, &self.stream_text_buf, cv.string, MAX_ASSISTANT_TEXT_BYTES);
+                            self.tel.stream_text_buf.clearRetainingCapacity();
+                            appendBounded(a, &self.tel.stream_text_buf, cv.string, MAX_ASSISTANT_TEXT_BYTES);
                         };
                     } else if (std.mem.eql(u8, at.string, "thinking_delta")) {
                         if (ame.object.get("delta")) |dv| if (dv == .string) {
-                            self.thinking_chars += dv.string.len;
+                            self.tel.thinking_chars += dv.string.len;
                         };
                     } else if (std.mem.eql(u8, at.string, "thinking_end")) {
                         if (ame.object.get("content")) |cv| if (cv == .string) {
-                            self.thinking_chars = @max(self.thinking_chars, cv.string.len);
+                            self.tel.thinking_chars = @max(self.tel.thinking_chars, cv.string.len);
                         };
                     } else if (std.mem.eql(u8, at.string, "error")) {
-                        self.run_had_error = true;
+                        self.tel.run_had_error = true;
                         if (ame.object.get("error")) |ev| {
                             if (ev == .string) {
                                 self.setLastErrorLocked(ev.string);
@@ -426,25 +377,28 @@ const Worker = struct {
                         }
                     }
                     if (extracted.items.len > 0) {
-                        self.latest_assistant_text.clearRetainingCapacity();
-                        appendBounded(a, &self.latest_assistant_text, extracted.items, MAX_ASSISTANT_TEXT_BYTES);
-                        self.stream_text_buf.clearRetainingCapacity();
+                        self.tel.latest_assistant_text.clearRetainingCapacity();
+                        appendBounded(a, &self.tel.latest_assistant_text, extracted.items, MAX_ASSISTANT_TEXT_BYTES);
                     }
+                    // Unconditionally clear live streaming & thinking counters once an assistant message ends.
+                    self.tel.stream_text_buf.clearRetainingCapacity();
+                    self.tel.thinking_chars = 0;
                     if (mv.object.get("stopReason")) |sr| if (sr == .string) {
                         if (std.mem.eql(u8, sr.string, "error")) {
-                            self.run_had_error = true;
+                            self.tel.run_had_error = true;
                         } else if (std.mem.eql(u8, sr.string, "aborted")) {
-                            self.aborted = true;
+                            self.tel.aborted = true;
                         }
                     };
                     if (mv.object.get("errorMessage")) |em| if (em == .string and em.string.len > 0) {
-                        self.run_had_error = true;
+                        self.tel.run_had_error = true;
                         self.setLastErrorLocked(em.string);
                     };
                 }
             };
         } else if (std.mem.eql(u8, typ, "tool_execution_start")) {
-            self.tool_calls += 1;
+            self.tel.tool_calls += 1;
+            self.tel.thinking_chars = 0;
             const tn_raw = if (obj.get("toolName")) |v| (if (v == .string) v.string else "unknown") else "unknown";
             const tn = truncateUtf8(tn_raw, MAX_EVENT_FIELD_BYTES);
             self.setActiveToolLocked(tn);
@@ -471,27 +425,29 @@ const Worker = struct {
         } else if (std.mem.eql(u8, typ, "agent_end")) {
             const will_retry = if (obj.get("willRetry")) |v| (v == .bool and v.bool) else false;
             if (!will_retry) {
-                if (self.stream_text_buf.items.len > 0) {
-                    self.latest_assistant_text.clearRetainingCapacity();
-                    appendBounded(a, &self.latest_assistant_text, self.stream_text_buf.items, MAX_ASSISTANT_TEXT_BYTES);
-                    self.stream_text_buf.clearRetainingCapacity();
+                if (self.tel.stream_text_buf.items.len > 0) {
+                    self.tel.latest_assistant_text.clearRetainingCapacity();
+                    appendBounded(a, &self.tel.latest_assistant_text, self.tel.stream_text_buf.items, MAX_ASSISTANT_TEXT_BYTES);
+                    self.tel.stream_text_buf.clearRetainingCapacity();
                 }
+                self.tel.thinking_chars = 0;
                 self.setActiveToolLocked(null);
-                self.saw_agent_end = true;
-                self.state = if (self.run_had_error) .@"error" else .idle;
+                self.tel.saw_agent_end = true;
+                self.tel.state = if (self.tel.run_had_error) .@"error" else .idle;
                 self.pushEventLocked("{\"type\":\"agent_end\"}");
                 notify = true;
             }
         } else if (std.mem.eql(u8, typ, "agent_settled")) {
             const aborted_v = if (obj.get("aborted")) |v| (v == .bool and v.bool) else false;
-            self.aborted = aborted_v;
+            self.tel.aborted = aborted_v;
+            self.tel.thinking_chars = 0;
             self.setActiveToolLocked(null);
             // If `agent_end` already settled the prior turn and a caller has since woken the worker
             // back to `.running` before this trailing `agent_settled` was drained, do not clobber `.running`.
-            const trailing_after_end = self.saw_agent_end and !aborted_v;
-            self.saw_agent_end = false;
-            if (!trailing_after_end and self.state == .running) {
-                self.state = if (self.run_had_error) .@"error" else .idle;
+            const trailing_after_end = self.tel.saw_agent_end and !aborted_v;
+            self.tel.saw_agent_end = false;
+            if (!trailing_after_end and self.tel.state == .running) {
+                self.tel.state = if (self.tel.run_had_error) .@"error" else .idle;
             }
             const ev = std.fmt.allocPrint(a, "{{\"type\":\"agent_settled\",\"aborted\":{s}}}", .{
                 if (aborted_v) "true" else "false",
@@ -503,8 +459,8 @@ const Worker = struct {
             notify = true;
         }
 
-        self.state_mu.unlock(self.io);
-        if (notify) self.state_cv.broadcast(self.io);
+        self.tel.mu.unlock(self.io);
+        if (notify) self.tel.cv.broadcast(self.io);
     }
 
     /// Blocks in kernel `kqueue(EVFILT_PROC, NOTE_EXIT)` (0% CPU, instant exit wakeup) on Darwin,
@@ -592,23 +548,23 @@ const Worker = struct {
             }
             if (n == 0) break;
             const nu: usize = @intCast(n);
-            self.state_mu.lockUncancelable(self.io);
+            self.tel.mu.lockUncancelable(self.io);
             const slice = buf[0..nu];
-            if (self.stderr_tail.items.len + slice.len > MAX_STDERR_TAIL_BYTES) {
-                const excess = self.stderr_tail.items.len + slice.len - MAX_STDERR_TAIL_BYTES;
-                if (excess >= self.stderr_tail.items.len) {
-                    self.stderr_tail.clearRetainingCapacity();
+            if (self.tel.stderr_tail.items.len + slice.len > MAX_STDERR_TAIL_BYTES) {
+                const excess = self.tel.stderr_tail.items.len + slice.len - MAX_STDERR_TAIL_BYTES;
+                if (excess >= self.tel.stderr_tail.items.len) {
+                    self.tel.stderr_tail.clearRetainingCapacity();
                     const keep_from = slice.len - @min(slice.len, MAX_STDERR_TAIL_BYTES);
-                    self.stderr_tail.appendSlice(self.allocator, slice[keep_from..]) catch {};
+                    self.tel.stderr_tail.appendSlice(self.allocator, slice[keep_from..]) catch {};
                 } else {
-                    std.mem.copyForwards(u8, self.stderr_tail.items[0 .. self.stderr_tail.items.len - excess], self.stderr_tail.items[excess..]);
-                    self.stderr_tail.shrinkRetainingCapacity(self.stderr_tail.items.len - excess);
-                    self.stderr_tail.appendSlice(self.allocator, slice) catch {};
+                    std.mem.copyForwards(u8, self.tel.stderr_tail.items[0 .. self.tel.stderr_tail.items.len - excess], self.tel.stderr_tail.items[excess..]);
+                    self.tel.stderr_tail.shrinkRetainingCapacity(self.tel.stderr_tail.items.len - excess);
+                    self.tel.stderr_tail.appendSlice(self.allocator, slice) catch {};
                 }
             } else {
-                self.stderr_tail.appendSlice(self.allocator, slice) catch {};
+                self.tel.stderr_tail.appendSlice(self.allocator, slice) catch {};
             }
-            self.state_mu.unlock(self.io);
+            self.tel.mu.unlock(self.io);
         }
     }
 
@@ -663,21 +619,23 @@ const Worker = struct {
         self.closeStdin();
         cleanupEphemeralDir(self.io, self.ephemeral_dir);
 
-        self.state_mu.lockUncancelable(self.io);
-        if (self.stream_text_buf.items.len > 0 and self.latest_assistant_text.items.len == 0) {
-            appendBounded(self.allocator, &self.latest_assistant_text, self.stream_text_buf.items, MAX_ASSISTANT_TEXT_BYTES);
+        self.tel.mu.lockUncancelable(self.io);
+        if (self.tel.stream_text_buf.items.len > 0 and self.tel.latest_assistant_text.items.len == 0) {
+            appendBounded(self.allocator, &self.tel.latest_assistant_text, self.tel.stream_text_buf.items, MAX_ASSISTANT_TEXT_BYTES);
         }
+        self.tel.stream_text_buf.clearRetainingCapacity();
+        self.tel.thinking_chars = 0;
         self.setActiveToolLocked(null);
-        self.exit_code = exit_code;
-        self.state = .exited;
-        self.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.exit_code = exit_code;
+        self.tel.state = .exited;
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         const ev = std.fmt.allocPrint(self.allocator, "{{\"type\":\"exited\",\"exit_code\":{d}}}", .{exit_code}) catch null;
         if (ev) |s| {
             defer self.allocator.free(s);
             self.pushEventLocked(s);
         }
-        self.state_mu.unlock(self.io);
-        self.state_cv.broadcast(self.io);
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
     }
 
     fn signalGroup(self: *Worker, sig: posix.SIG) void {
@@ -691,6 +649,10 @@ const Worker = struct {
 
     /// Serialized, idempotent termination & reaping (safe under concurrent abort + EOF shutdown).
     fn terminateAndJoin(self: *Worker) void {
+        if (self.native) |nw| {
+            nw.terminateAndJoin();
+            return;
+        }
         self.terminate_mu.lockUncancelable(self.io);
         defer self.terminate_mu.unlock(self.io);
 
@@ -729,21 +691,21 @@ const Worker = struct {
             }
             self.reap_mu.unlock(self.io);
         }
-        cleanupEphemeralDir(self.io, self.ephemeral_dir);
+        if (self.ephemeral_dir.len > 0) cleanupEphemeralDir(self.io, self.ephemeral_dir);
     }
 
-    /// Sleeps for the full remaining timeout on `state_cv` (0% polling CPU; woken immediately by `stdoutReaderMain`).
+    /// Sleeps for the full remaining timeout on `tel.cv` (0% polling CPU; woken immediately by `stdoutReaderMain`).
     fn waitExited(self: *Worker, timeout_ms: u64) bool {
         const deadline_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds() +
             @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
-        self.state_mu.lockUncancelable(self.io);
-        defer self.state_mu.unlock(self.io);
-        while (self.state != .exited) {
+        self.tel.mu.lockUncancelable(self.io);
+        defer self.tel.mu.unlock(self.io);
+        while (self.tel.state != .exited) {
             const now_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
             if (now_ns >= deadline_ns) return false;
             const rem_ns = deadline_ns - now_ns;
             const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-            self.state_cv.waitTimeout(self.io, &self.state_mu, .{
+            self.tel.cv.waitTimeout(self.io, &self.tel.mu, .{
                 .duration = .{ .raw = .fromMilliseconds(rem_ms), .clock = .awake },
             }) catch {};
         }
@@ -752,20 +714,19 @@ const Worker = struct {
 
     fn deinit(self: *Worker) void {
         const a = self.allocator;
-        self.terminateAndJoin();
+        if (self.native) |nw| {
+            nw.deinit();
+            self.native = null;
+        } else {
+            self.terminateAndJoin();
+        }
         a.free(self.id);
         a.free(self.name);
         a.free(self.agent_exe);
         a.free(self.cwd);
         a.free(self.model);
         a.free(self.ephemeral_dir);
-        if (self.active_tool) |t| a.free(t);
-        if (self.last_error) |e| a.free(e);
-        self.latest_assistant_text.deinit(a);
-        self.stream_text_buf.deinit(a);
-        for (self.recent_events.items) |ev| a.free(ev);
-        self.recent_events.deinit(a);
-        self.stderr_tail.deinit(a);
+        self.tel.deinit();
         a.destroy(self);
     }
 };
@@ -785,6 +746,8 @@ pub const Bridge = struct {
     workers: std.ArrayList(*Worker) = .empty,
     /// Owned MCP endpoint URL exported to children as `SUSHI_MCP_URL` (guarded by `mu`).
     mcp_url: ?[]u8 = null,
+    /// Optional in-process board hooks used by built-in `.sushi` workers (guarded by `mu`).
+    board_hooks: ?BoardHooks = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -816,9 +779,9 @@ pub const Bridge = struct {
         if (snapshot) |list| {
             defer self.allocator.free(list);
             for (list) |w| {
-                w.state_mu.lockUncancelable(self.io);
-                w.state_cv.broadcast(self.io);
-                w.state_mu.unlock(self.io);
+                w.tel.mu.lockUncancelable(self.io);
+                w.tel.cv.broadcast(self.io);
+                w.tel.mu.unlock(self.io);
             }
             for (list) |w| w.terminateAndJoin();
         } else {
@@ -828,9 +791,9 @@ pub const Bridge = struct {
                 const w_opt: ?*Worker = if (idx < self.workers.items.len) self.workers.items[idx] else null;
                 self.mu.unlock(self.io);
                 const w = w_opt orelse break;
-                w.state_mu.lockUncancelable(self.io);
-                w.state_cv.broadcast(self.io);
-                w.state_mu.unlock(self.io);
+                w.tel.mu.lockUncancelable(self.io);
+                w.tel.cv.broadcast(self.io);
+                w.tel.mu.unlock(self.io);
                 w.terminateAndJoin();
             }
         }
@@ -859,14 +822,21 @@ pub const Bridge = struct {
         self.mu.unlock(self.io);
     }
 
+    /// Attaches (or clears) in-process message-board hooks for built-in `.sushi` native workers.
+    pub fn setBoardHooks(self: *Bridge, hooks: ?BoardHooks) void {
+        self.mu.lockUncancelable(self.io);
+        self.board_hooks = hooks;
+        self.mu.unlock(self.io);
+    }
+
     /// Caller holds `self.mu`. Returns true if either `wid` or `worker_name` collides with any
     /// existing worker's immutable `id` (even exited) or any live worker's `name`.
     fn hasIdentityCollisionLocked(self: *Bridge, wid: []const u8, worker_name: []const u8) bool {
         for (self.workers.items) |w| {
             if (std.mem.eql(u8, w.id, wid) or std.mem.eql(u8, w.id, worker_name)) return true;
-            w.state_mu.lockUncancelable(self.io);
-            const live = w.state != .exited;
-            w.state_mu.unlock(self.io);
+            w.tel.mu.lockUncancelable(self.io);
+            const live = w.tel.state != .exited;
+            w.tel.mu.unlock(self.io);
             if (live and (std.mem.eql(u8, w.name, worker_name) or std.mem.eql(u8, w.name, wid))) {
                 return true;
             }
@@ -884,9 +854,9 @@ pub const Bridge = struct {
         for (self.workers.items) |w| {
             if (std.mem.eql(u8, w.id, id_or_name)) return w;
             if (!std.mem.eql(u8, w.name, id_or_name)) continue;
-            w.state_mu.lockUncancelable(self.io);
-            const live = w.state != .exited;
-            w.state_mu.unlock(self.io);
+            w.tel.mu.lockUncancelable(self.io);
+            const live = w.tel.state != .exited;
+            w.tel.mu.unlock(self.io);
             if (live) {
                 live_name_match = w;
             } else {
@@ -896,8 +866,8 @@ pub const Bridge = struct {
         return live_name_match orelse exited_name_match;
     }
 
-    /// Spawns a new `omp` / `pi` `--mode rpc` worker and sends its initial `prompt` command.
-    /// Returns an owned JSON summary object.
+    /// Spawns a new `sushi` (built-in native 5-tool loop) or `omp` / `pi` `--mode rpc` worker
+    /// and sends its initial prompt. Returns an owned JSON summary object.
     pub fn spawn(self: *Bridge, req: SpawnRequest, cancel_slot: ?*mcp_http.CancelSlot) ![]u8 {
         const a = self.allocator;
         if (req.prompt.len == 0) return error.EmptyPrompt;
@@ -906,26 +876,33 @@ pub const Bridge = struct {
         if (req.tools) |tools| if (tools.len > 0 and tools[0] == '-') return error.InvalidToolArgument;
         if (req.thinking) |thinking| if (thinking.len > 0 and thinking[0] == '-') return error.InvalidThinkingArgument;
 
-        // Security: per-call `agent` override only allows `"omp"` or `"pi"`; custom executable paths
-        // are restricted to the trusted CLI `--agent` flag (`self.default_agent`).
+        // Security: per-call `agent` override only allows `"sushi"`, `"native"`, `"omp"`, or `"pi"`;
+        // custom executable paths are restricted to the trusted CLI `--agent` flag (`self.default_agent`).
         const agent_spec: []const u8 = if (req.agent) |ag| blk: {
             if (ag.len == 0) break :blk self.default_agent;
-            if (std.mem.eql(u8, ag, "omp") or std.mem.eql(u8, ag, "pi")) break :blk ag;
+            if (std.mem.eql(u8, ag, "sushi") or std.mem.eql(u8, ag, "native") or
+                std.mem.eql(u8, ag, "omp") or std.mem.eql(u8, ag, "pi"))
+            {
+                break :blk ag;
+            }
             return error.UnsupportedAgent;
         } else self.default_agent;
+
+        const is_native = std.mem.eql(u8, agent_spec, "sushi") or std.mem.eql(u8, agent_spec, "native");
 
         // Optional human-friendly name: validate before allocating any resources.
         const req_name: ?[]const u8 = if (req.name) |n| (if (n.len > 0) n else null) else null;
         if (req_name) |n| if (!isValidWorkerName(n)) return error.InvalidWorkerName;
 
-        // Allocate the worker id + resolved name (and snapshot the MCP URL) atomically with the
-        // `shutting_down` / `MAX_WORKERS` re-check so the child environment can carry them.
+        // Allocate the worker id + resolved name (and snapshot the MCP URL & board hooks) atomically with the
+        // `shutting_down` / `MAX_WORKERS` re-check so the child/worker can carry them.
         var wid_owned: ?[]u8 = null;
         errdefer if (wid_owned) |p| a.free(p);
         var worker_name_owned: ?[]u8 = null;
         errdefer if (worker_name_owned) |p| a.free(p);
         var mcp_url_snapshot: ?[]u8 = null;
         defer if (mcp_url_snapshot) |p| a.free(p);
+        var board_hooks_snapshot: ?BoardHooks = null;
 
         self.mu.lockUncancelable(self.io);
         if (self.shutting_down.load(.acquire)) {
@@ -944,9 +921,9 @@ pub const Bridge = struct {
                     self.mu.unlock(self.io);
                     return error.DuplicateWorkerName;
                 }
-                w.state_mu.lockUncancelable(self.io);
-                const live = w.state != .exited;
-                w.state_mu.unlock(self.io);
+                w.tel.mu.lockUncancelable(self.io);
+                const live = w.tel.state != .exited;
+                w.tel.mu.unlock(self.io);
                 if (live and std.mem.eql(u8, w.name, n)) {
                     self.mu.unlock(self.io);
                     return error.DuplicateWorkerName;
@@ -983,6 +960,7 @@ pub const Bridge = struct {
             self.mu.unlock(self.io);
             return err;
         } else null;
+        board_hooks_snapshot = self.board_hooks;
         self.mu.unlock(self.io);
         const wid = wid_owned.?;
         const worker_name = worker_name_owned.?;
@@ -1002,11 +980,6 @@ pub const Bridge = struct {
             dir.close(self.io);
         }
 
-        var agent_exe_owned: ?[]u8 = resolveAgentExecutable(a, agent_spec) catch return error.AgentNotFound;
-        errdefer if (agent_exe_owned) |p| a.free(p);
-        const agent_exe = agent_exe_owned.?;
-        const flavor = AgentFlavor.detect(agent_exe);
-
         // Best-effort discovery from Sushi's `/v1/models` to populate accurate context windows & model list.
         var discovered = discoverSushiModels(a, self.io, self.sushi_url, self.api_key, cancel_slot);
         defer {
@@ -1022,6 +995,94 @@ pub const Bridge = struct {
         };
         errdefer if (chosen_model_owned) |p| a.free(p);
         const chosen_model = chosen_model_owned.?;
+
+        if (is_native) {
+            var agent_exe_owned: ?[]u8 = try a.dupe(u8, "builtin:sushi");
+            errdefer if (agent_exe_owned) |p| a.free(p);
+            var ephemeral_dir_owned: ?[]u8 = try a.dupe(u8, "");
+            errdefer if (ephemeral_dir_owned) |p| a.free(p);
+
+            const worker = try a.create(Worker);
+            worker.* = .{
+                .allocator = a,
+                .io = self.io,
+                .id = wid,
+                .name = worker_name,
+                .agent_exe = agent_exe_owned.?,
+                .flavor = .sushi,
+                .cwd = confined_cwd,
+                .model = chosen_model,
+                .ephemeral_dir = ephemeral_dir_owned.?,
+                .pid = 0,
+                .reaped = true,
+                .tel = .{
+                    .allocator = a,
+                    .io = self.io,
+                    .last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+                },
+            };
+            confined_cwd_owned = null;
+            agent_exe_owned = null;
+            chosen_model_owned = null;
+            ephemeral_dir_owned = null;
+            wid_owned = null;
+            worker_name_owned = null;
+            var worker_owned: ?*Worker = worker;
+            errdefer if (worker_owned) |w| w.deinit();
+
+            worker.native = try native_worker.NativeWorker.start(a, self.io, &worker.tel, .{
+                .worker_id = worker.id,
+                .worker_name = worker.name,
+                .cwd = worker.cwd,
+                .model = worker.model,
+                .sushi_url = self.sushi_url,
+                .api_key = self.api_key,
+                .mcp_url = mcp_url_snapshot,
+                .tools = req.tools,
+                .thinking = req.thinking,
+                .system_prompt = req.system_prompt,
+                .append_system_prompt = req.append_system_prompt,
+                .initial_prompt = req.prompt,
+                .board_hooks = board_hooks_snapshot,
+            });
+
+            self.mu.lockUncancelable(self.io);
+            if (self.shutting_down.load(.acquire)) {
+                self.mu.unlock(self.io);
+                return error.ShuttingDown;
+            }
+            if (self.workers.items.len >= MAX_WORKERS) {
+                self.mu.unlock(self.io);
+                return error.TooManyWorkers;
+            }
+            if (self.hasIdentityCollisionLocked(worker.id, worker.name)) {
+                self.mu.unlock(self.io);
+                return error.DuplicateWorkerName;
+            }
+            self.workers.append(a, worker) catch |err| {
+                self.mu.unlock(self.io);
+                return err;
+            };
+            self.mu.unlock(self.io);
+            worker_owned = null;
+
+            return std.fmt.allocPrint(
+                a,
+                "{{\"worker_id\":{f},\"name\":{f},\"pid\":0,\"agent\":{f},\"flavor\":\"sushi\",\"cwd\":{f},\"model\":{f},\"state\":\"running\",\"command_id\":\"prompt-1\"}}",
+                .{
+                    json_text.Str{ .s = worker.id },
+                    json_text.Str{ .s = worker.name },
+                    json_text.Str{ .s = worker.agent_exe },
+                    json_text.Str{ .s = worker.cwd },
+                    json_text.Str{ .s = worker.model },
+                },
+            );
+        }
+
+        var agent_exe_owned: ?[]u8 = resolveAgentExecutable(a, agent_spec) catch return error.AgentNotFound;
+        errdefer if (agent_exe_owned) |p| a.free(p);
+        const agent_exe = agent_exe_owned.?;
+        const flavor = AgentFlavor.detect(agent_exe);
 
         var ephemeral_dir_owned: ?[]u8 = try createEphemeralAgentConfigDir(
             a,
@@ -1131,7 +1192,11 @@ pub const Bridge = struct {
             .stdin_file = stdin_f,
             .stdout_file = stdout_f,
             .stderr_file = stderr_f,
-            .last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+            .tel = .{
+                .allocator = a,
+                .io = self.io,
+                .last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
+            },
         };
         // Transfer ownership of strings & child resources into `worker`.
         confined_cwd_owned = null;
@@ -1199,7 +1264,7 @@ pub const Bridge = struct {
     pub fn steer(self: *Bridge, worker_id: []const u8, message: []const u8) ![]u8 {
         const w = self.findWorker(worker_id) orelse return error.WorkerNotFound;
         if (message.len == 0) return error.EmptyMessage;
-        const cmd_id = try w.sendCommand("steer", message, null);
+        const cmd_id = if (w.native) |nw| try nw.steer(message) else try w.sendCommand("steer", message, null);
         defer self.allocator.free(cmd_id);
         return std.fmt.allocPrint(
             self.allocator,
@@ -1214,26 +1279,36 @@ pub const Bridge = struct {
         const w = self.findWorker(worker_id) orelse return error.WorkerNotFound;
         if (message.len == 0) return error.EmptyMessage;
 
+        if (w.native) |nw| {
+            const cmd_id = try nw.followUp(message);
+            defer self.allocator.free(cmd_id);
+            return std.fmt.allocPrint(
+                self.allocator,
+                "{{\"worker_id\":{f},\"name\":{f},\"command\":\"follow_up\",\"command_id\":{f},\"sent\":true}}",
+                .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name }, json_text.Str{ .s = cmd_id } },
+            );
+        }
+
         // Hold `w.stdin_mu` across state transition + stdin write so a concurrent steer/wake
         // cannot write `steer` to an idle worker ahead of our `prompt`.
         w.stdin_mu.lockUncancelable(self.io);
         defer w.stdin_mu.unlock(self.io);
 
-        w.state_mu.lockUncancelable(self.io);
-        const prev_state = w.state;
+        w.tel.mu.lockUncancelable(self.io);
+        const prev_state = w.tel.state;
         const transitioned = (prev_state == .idle or prev_state == .@"error");
         if (transitioned) {
-            w.state = .running;
-            w.run_had_error = false;
+            w.tel.state = .running;
+            w.tel.run_had_error = false;
         }
-        w.state_mu.unlock(self.io);
+        w.tel.mu.unlock(self.io);
 
         const cmd_id = w.sendCommandLocked("prompt", message, "followUp") catch |err| {
             if (transitioned) {
-                w.state_mu.lockUncancelable(self.io);
-                if (w.state == .running) w.state = prev_state;
-                w.state_mu.unlock(self.io);
-                w.state_cv.broadcast(self.io);
+                w.tel.mu.lockUncancelable(self.io);
+                if (w.tel.state == .running) w.tel.state = prev_state;
+                w.tel.mu.unlock(self.io);
+                w.tel.cv.broadcast(self.io);
             }
             return err;
         };
@@ -1296,9 +1371,9 @@ pub const Bridge = struct {
         }
         for (self.workers.items) |w| {
             if (matched_len >= MAX_WORKERS) break;
-            w.state_mu.lockUncancelable(self.io);
-            const exited = w.state == .exited;
-            w.state_mu.unlock(self.io);
+            w.tel.mu.lockUncancelable(self.io);
+            const exited = w.tel.state == .exited;
+            w.tel.mu.unlock(self.io);
             if (exited) continue;
             // Never echo a board notification back to its author.
             if (std.mem.eql(u8, w.name, sender) or std.mem.eql(u8, w.id, sender)) continue;
@@ -1326,20 +1401,33 @@ pub const Bridge = struct {
         defer self.allocator.free(msg);
 
         for (matched[0..matched_len]) |w| {
+            if (w.native) |nw| {
+                if (nw.deliverBoardMessage(msg, mode)) |outcome| {
+                    switch (outcome) {
+                        .steered => summary.steered += 1,
+                        .woken => summary.woken += 1,
+                        .queued => summary.queued += 1,
+                        .exited => {},
+                    }
+                } else |_| {
+                    summary.failed += 1;
+                }
+                continue;
+            }
             // Serialize state check/transition + stdin write per worker under `w.stdin_mu`
-            // (lock order: `w.stdin_mu` -> `w.state_mu`; `w.state_mu` never takes `w.stdin_mu`).
+            // (lock order: `w.stdin_mu` -> `w.tel.mu`; `w.tel.mu` never takes `w.stdin_mu`).
             w.stdin_mu.lockUncancelable(self.io);
             defer w.stdin_mu.unlock(self.io);
 
-            w.state_mu.lockUncancelable(self.io);
-            const st = w.state;
+            w.tel.mu.lockUncancelable(self.io);
+            const st = w.tel.state;
             switch (st) {
                 .exited => {
-                    w.state_mu.unlock(self.io);
+                    w.tel.mu.unlock(self.io);
                     continue;
                 },
                 .running => {
-                    w.state_mu.unlock(self.io);
+                    w.tel.mu.unlock(self.io);
                     if (mode == .follow_up) {
                         if (w.sendCommandLocked("prompt", msg, "followUp")) |cid| {
                             self.allocator.free(cid);
@@ -1353,17 +1441,17 @@ pub const Bridge = struct {
                     }
                 },
                 .idle, .@"error" => {
-                    w.state = .running;
-                    w.run_had_error = false;
-                    w.state_mu.unlock(self.io);
+                    w.tel.state = .running;
+                    w.tel.run_had_error = false;
+                    w.tel.mu.unlock(self.io);
                     if (w.sendCommandLocked("prompt", msg, "followUp")) |cid| {
                         self.allocator.free(cid);
                         summary.woken += 1;
                     } else |_| {
-                        w.state_mu.lockUncancelable(self.io);
-                        if (w.state == .running) w.state = st;
-                        w.state_mu.unlock(self.io);
-                        w.state_cv.broadcast(self.io);
+                        w.tel.mu.lockUncancelable(self.io);
+                        if (w.tel.state == .running) w.tel.state = st;
+                        w.tel.mu.unlock(self.io);
+                        w.tel.cv.broadcast(self.io);
                         summary.failed += 1;
                     }
                 },
@@ -1376,9 +1464,9 @@ pub const Bridge = struct {
         const w = self.findWorker(worker_id) orelse return error.WorkerNotFound;
         if (terminate) {
             w.terminateAndJoin();
-            w.state_mu.lockUncancelable(self.io);
-            const ec = w.exit_code;
-            w.state_mu.unlock(self.io);
+            w.tel.mu.lockUncancelable(self.io);
+            const ec = w.tel.exit_code;
+            w.tel.mu.unlock(self.io);
             if (ec) |code| {
                 return std.fmt.allocPrint(
                     self.allocator,
@@ -1392,7 +1480,7 @@ pub const Bridge = struct {
                 .{ json_text.Str{ .s = w.id }, json_text.Str{ .s = w.name } },
             );
         }
-        const cmd_id = try w.sendCommand("abort", null, null);
+        const cmd_id = if (w.native) |nw| try nw.softAbort() else try w.sendCommand("abort", null, null);
         defer self.allocator.free(cmd_id);
         return std.fmt.allocPrint(
             self.allocator,
@@ -1420,25 +1508,32 @@ pub const Bridge = struct {
             defer self.mu.unlock(self.io);
             for (self.workers.items, 0..) |w, idx| {
                 if (idx > 0) try out.append(a, ',');
-                w.state_mu.lockUncancelable(self.io);
-                defer w.state_mu.unlock(self.io);
+                w.tel.mu.lockUncancelable(self.io);
+                defer w.tel.mu.unlock(self.io);
                 try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d}", .{
                     json_text.Str{ .s = w.id },
                     json_text.Str{ .s = w.name },
                     json_text.Str{ .s = @tagName(w.flavor) },
                     w.pid,
-                    json_text.Str{ .s = w.state.name() },
-                    w.turns,
-                    w.tool_calls,
-                    w.thinking_chars,
-                    w.stream_text_buf.items.len,
-                    w.last_event_ms,
+                    json_text.Str{ .s = w.tel.state.name() },
+                    w.tel.turns,
+                    w.tel.tool_calls,
+                    w.tel.thinking_chars,
+                    w.tel.stream_text_buf.items.len,
+                    w.tel.last_event_ms,
                 });
-                if (w.state == .exited) {
-                    if (w.exit_code) |ec| {
+                if (w.tel.prompt_tokens > 0 or w.tel.completion_tokens > 0) {
+                    try out.print(a, ",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}", .{
+                        w.tel.prompt_tokens,
+                        w.tel.completion_tokens,
+                        w.tel.cached_tokens,
+                    });
+                }
+                if (w.tel.state == .exited) {
+                    if (w.tel.exit_code) |ec| {
                         try out.print(a, ",\"exit_code\":{d}", .{ec});
                         if (ec != 0) {
-                            if (firstNonEmptyLinePreview(w.stderr_tail.items)) |prev| {
+                            if (firstNonEmptyLinePreview(w.tel.stderr_tail.items)) |prev| {
                                 try out.print(a, ",\"stderr_preview\":{f}", .{json_text.Str{ .s = prev }});
                             }
                         }
@@ -1456,32 +1551,32 @@ pub const Bridge = struct {
             const deadline_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds() +
                 @as(i96, @intCast(wait_ms)) * std.time.ns_per_ms;
 
-            // Bind `cancel_slot` to `w.state_cv` so cancellation wakes immediately without polling.
-            const wake_bound = if (cancel_slot) |cs| cs.bindWake(self.io, &w.state_mu, &w.state_cv) else true;
+            // Bind `cancel_slot` to `w.tel.cv` so cancellation wakes immediately without polling.
+            const wake_bound = if (cancel_slot) |cs| cs.bindWake(self.io, &w.tel.mu, &w.tel.cv) else true;
             defer if (cancel_slot) |cs| cs.clearWake(self.io);
 
             if (wake_bound) {
-                w.state_mu.lockUncancelable(self.io);
-                while (w.state == .running) {
+                w.tel.mu.lockUncancelable(self.io);
+                while (w.tel.state == .running) {
                     if (cancel_slot) |cs| if (cs.isCancelled(self.io)) break;
                     if (self.shutting_down.load(.acquire)) break;
                     const now_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
                     if (now_ns >= deadline_ns) break;
                     const rem_ns = deadline_ns - now_ns;
                     const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-                    w.state_cv.waitTimeout(self.io, &w.state_mu, .{
+                    w.tel.cv.waitTimeout(self.io, &w.tel.mu, .{
                         .duration = .{ .raw = .fromMilliseconds(rem_ms), .clock = .awake },
                     }) catch {};
                 }
-                w.state_mu.unlock(self.io);
+                w.tel.mu.unlock(self.io);
             }
         }
 
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
 
-        w.state_mu.lockUncancelable(self.io);
-        defer w.state_mu.unlock(self.io);
+        w.tel.mu.lockUncancelable(self.io);
+        defer w.tel.mu.unlock(self.io);
 
         try out.print(
             a,
@@ -1494,48 +1589,55 @@ pub const Bridge = struct {
                 json_text.Str{ .s = w.cwd },
                 json_text.Str{ .s = w.model },
                 w.pid,
-                json_text.Str{ .s = w.state.name() },
-                w.turns,
-                w.tool_calls,
-                w.thinking_chars,
-                w.stream_text_buf.items.len,
-                w.last_event_ms,
-                if (w.aborted) "true" else "false",
+                json_text.Str{ .s = w.tel.state.name() },
+                w.tel.turns,
+                w.tel.tool_calls,
+                w.tel.thinking_chars,
+                w.tel.stream_text_buf.items.len,
+                w.tel.last_event_ms,
+                if (w.tel.aborted) "true" else "false",
             },
         );
-        if (w.exit_code) |ec| {
+        if (w.tel.prompt_tokens > 0 or w.tel.completion_tokens > 0) {
+            try out.print(a, ",\"prompt_tokens\":{d},\"completion_tokens\":{d},\"cached_tokens\":{d}", .{
+                w.tel.prompt_tokens,
+                w.tel.completion_tokens,
+                w.tel.cached_tokens,
+            });
+        }
+        if (w.tel.exit_code) |ec| {
             try out.print(a, ",\"exit_code\":{d}", .{ec});
-            if (w.state == .exited and ec != 0) {
-                if (firstNonEmptyLinePreview(w.stderr_tail.items)) |prev| {
+            if (w.tel.state == .exited and ec != 0) {
+                if (firstNonEmptyLinePreview(w.tel.stderr_tail.items)) |prev| {
                     try out.print(a, ",\"stderr_preview\":{f}", .{json_text.Str{ .s = prev }});
                 }
             }
         }
-        if (w.active_tool) |at| {
+        if (w.tel.active_tool) |at| {
             try out.print(a, ",\"active_tool\":{f}", .{json_text.Str{ .s = at }});
         }
-        if (w.last_error) |le| {
+        if (w.tel.last_error) |le| {
             try out.print(a, ",\"last_error\":{f}", .{json_text.Str{ .s = le }});
         }
-        const assistant_text = if (w.latest_assistant_text.items.len > 0)
-            w.latest_assistant_text.items
+        const assistant_text = if (w.tel.latest_assistant_text.items.len > 0)
+            w.tel.latest_assistant_text.items
         else
-            w.stream_text_buf.items;
+            w.tel.stream_text_buf.items;
         try out.print(a, ",\"latest_assistant_text\":{f}", .{json_text.Str{ .s = assistant_text }});
 
         try out.appendSlice(a, ",\"recent_events\":[");
-        const start_idx = if (w.recent_events.items.len > max_events)
-            w.recent_events.items.len - max_events
+        const start_idx = if (w.tel.recent_events.items.len > max_events)
+            w.tel.recent_events.items.len - max_events
         else
             0;
-        for (w.recent_events.items[start_idx..], 0..) |ev, i| {
+        for (w.tel.recent_events.items[start_idx..], 0..) |ev, i| {
             if (i > 0) try out.append(a, ',');
             try out.appendSlice(a, ev);
         }
         try out.append(a, ']');
 
-        if (w.stderr_tail.items.len > 0) {
-            try out.print(a, ",\"stderr_tail\":{f}", .{json_text.Str{ .s = w.stderr_tail.items }});
+        if (w.tel.stderr_tail.items.len > 0) {
+            try out.print(a, ",\"stderr_tail\":{f}", .{json_text.Str{ .s = w.tel.stderr_tail.items }});
         }
         try out.append(a, '}');
         return out.toOwnedSlice(a);
@@ -1610,7 +1712,7 @@ pub fn resolveAgentExecutable(allocator: std.mem.Allocator, spec: []const u8) ![
     return error.AgentNotFound;
 }
 
-const board_cli_system_hint = "Shared message board CLI tools are preinstalled on PATH: `board-post` (text args or stdin; supports `--no-notify`, `--delivery auto|steer|follow_up|none`, `--agent`), `board-read [--since N] [--limit N]`, and `board-wait [--since N] [--mention NAME] [--timeout-ms N]`.";
+const board_cli_system_hint = "Shared message board CLI tools are preinstalled on PATH: `board-post` (supports `--no-notify`, `--delivery auto|steer|follow_up|none`, `--agent`; for messages containing markdown, backticks, `$`, or quotes, pass via single-quoted stdin heredoc `board-post << 'EOF' ... EOF` so bash does not expand backticks), `board-read [--since N] [--limit N]`, and `board-wait [--since N] [--mention NAME] [--timeout-ms N]`.";
 
 fn resolveAppendSystemPrompt(
     allocator: std.mem.Allocator,
@@ -1645,6 +1747,7 @@ fn appendWorkerBaseArgv(
 ) !void {
     try argv.appendSlice(allocator, &.{ agent_exe, "--mode", "rpc", "--no-session" });
     switch (flavor) {
+        .sushi => unreachable,
         .omp => {
             try argv.appendSlice(allocator, &.{
                 "--no-lsp",
@@ -2843,6 +2946,7 @@ test "mcp_pi_bridge: omp argv includes --offline, PI_OFFLINE=1, SUSHI_API_KEY fo
         const h1 = (try resolveAppendSystemPrompt(a, "http://127.0.0.1:12346", null, null)).?;
         defer a.free(h1);
         try std.testing.expect(std.mem.indexOf(u8, h1, "board-post") != null);
+        try std.testing.expect(std.mem.indexOf(u8, h1, "<< 'EOF'") != null);
         try std.testing.expect(std.mem.indexOf(u8, h1, "board-read") != null);
         try std.testing.expect(std.mem.indexOf(u8, h1, "board-wait") != null);
 
@@ -3022,7 +3126,7 @@ test "mcp_pi_bridge: thinking_chars, streaming_chars, last_event_ms, and crash s
         try std.testing.expectEqual(@as(i64, 12), w0.get("streaming_chars").?.integer);
         try std.testing.expect(w0.get("last_event_ms").?.integer >= prev_event_ms);
 
-        // Steer triggers a new `turn_start` -> resets thinking_chars to 0 then adds 3 ("abc"), clears streaming_chars.
+        // Steer triggers a new `turn_start` -> resets thinking_chars, adds 3 ("abc"), then `message_end` resets both thinking_chars and streaming_chars to 0 (#109/#111).
         const st_cmd = try bridge.steer("thinker", "finish");
         defer a.free(st_cmd);
         const after_j = try bridge.status("thinker", 3000, 10, null);
@@ -3030,7 +3134,7 @@ test "mcp_pi_bridge: thinking_chars, streaming_chars, last_event_ms, and crash s
         var ap = try std.json.parseFromSlice(std.json.Value, a, after_j, .{});
         defer ap.deinit();
         try std.testing.expectEqualStrings("idle", ap.value.object.get("state").?.string);
-        try std.testing.expectEqual(@as(i64, 3), ap.value.object.get("thinking_chars").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), ap.value.object.get("thinking_chars").?.integer);
         try std.testing.expectEqual(@as(i64, 0), ap.value.object.get("streaming_chars").?.integer);
         try std.testing.expect(ap.value.object.get("last_event_ms").?.integer >= prev_event_ms);
     }
@@ -3093,4 +3197,147 @@ test "mcp_pi_bridge: thinking_chars, streaming_chars, last_event_ms, and crash s
         try std.testing.expectEqual(@as(i64, 0), w0.get("exit_code").?.integer);
         try std.testing.expect(w0.get("stderr_preview") == null);
     }
+}
+
+test "mcp_pi_bridge: built-in sushi native flavor reports token telemetry in single and list status" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 8));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const MockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) void {
+            var buf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+            _ = std.c.write(cfd, "\r\n", 2);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var req_buf: [32768]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const req = req_buf[0..total];
+                if (std.mem.startsWith(u8, req, "GET /v1/models ")) {
+                    const body = "{\"data\":[{\"id\":\"sushi-test-model\",\"loaded\":true}]}";
+                    var hbuf: [256]u8 = undefined;
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+                    _ = std.c.write(cfd, h.ptr, h.len);
+                    _ = std.c.write(cfd, body.ptr, body.len);
+                } else if (std.mem.startsWith(u8, req, "POST /v1/chat/completions ")) {
+                    const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"native-bridge-ok\"}}]}\n\n");
+                    sendChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":420,\"completion_tokens\":18,\"prompt_tokens_details\":{\"cached_tokens\":300}}}\n\n");
+                    sendChunk(cfd, "data: [DONE]\n\n");
+                    sendChunk(cfd, "");
+                }
+            }
+        }
+    };
+
+    var srv = MockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, MockSrv.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var bridge = Bridge.init(a, io, url, root_real, null, "omp");
+    defer bridge.deinit();
+
+    const sp = try bridge.spawn(.{ .prompt = "hello native", .agent = "sushi", .name = "nat1" }, null);
+    defer a.free(sp);
+    var sp_p = try std.json.parseFromSlice(std.json.Value, a, sp, .{});
+    defer sp_p.deinit();
+    try std.testing.expectEqualStrings("sushi", sp_p.value.object.get("flavor").?.string);
+    try std.testing.expectEqualStrings("builtin:sushi", sp_p.value.object.get("agent").?.string);
+    try std.testing.expectEqual(@as(i64, 0), sp_p.value.object.get("pid").?.integer);
+    try std.testing.expectEqualStrings("sushi-test-model", sp_p.value.object.get("model").?.string);
+
+    const st = try bridge.status("nat1", 3000, 10, null);
+    defer a.free(st);
+    var st_p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+    defer st_p.deinit();
+    try std.testing.expectEqualStrings("idle", st_p.value.object.get("state").?.string);
+    try std.testing.expectEqualStrings("native-bridge-ok", st_p.value.object.get("latest_assistant_text").?.string);
+    try std.testing.expectEqual(@as(i64, 420), st_p.value.object.get("prompt_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 18), st_p.value.object.get("completion_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 300), st_p.value.object.get("cached_tokens").?.integer);
+
+    // List view (`status(null)`) also exposes token telemetry.
+    const list_j = try bridge.status(null, 0, 10, null);
+    defer a.free(list_j);
+    var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
+    defer lp.deinit();
+    const w0 = lp.value.object.get("workers").?.array.items[0].object;
+    try std.testing.expectEqualStrings("sushi", w0.get("flavor").?.string);
+    try std.testing.expectEqual(@as(i64, 420), w0.get("prompt_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 18), w0.get("completion_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 300), w0.get("cached_tokens").?.integer);
+
+    // Terminating abort exits cleanly with exit_code 0.
+    const ab = try bridge.abort("nat1", true);
+    defer a.free(ab);
+    try std.testing.expect(std.mem.indexOf(u8, ab, "\"terminated\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ab, "\"exit_code\":0") != null);
 }

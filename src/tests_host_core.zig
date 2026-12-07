@@ -26,6 +26,7 @@ test {
     _ = @import("mcp/board.zig");
     _ = @import("mcp/http_client.zig");
     _ = @import("mcp/http_server.zig");
+    _ = @import("mcp/native_worker.zig");
     _ = @import("mcp/pi_bridge.zig");
     _ = @import("mcp/stdio.zig");
     _ = @import("gemini.zig");

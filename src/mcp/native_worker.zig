@@ -1,0 +1,3218 @@
+//! Built-in minimal 5-tool native coding agent loop (`flavor = .sushi`, Pure Zig, MLX-free).
+//!
+//! Runs a single dedicated worker thread per active worker talking directly to Sushi's
+//! OpenAI-compatible `/v1/chat/completions` (`"stream": true`, `"stream_options": {"include_usage": true}`,
+//! `"prompt_cache_key": worker_id`) with strictly append-only message history for maximum KV prefix-cache reuse.
+//!
+//! Tools (compact OpenAI function schemas, filterable via `SpawnRequest.tools`):
+//! - `read_file`: workspace-confined line-numbered reads (<=300 lines, <=24 KiB, allows non-secret dotfiles like `.github/`).
+//! - `edit_file`: atomic workspace-confined file creation & unique/replace-all string edits (blocks symlinks & secrets).
+//! - `bash`: `/bin/sh -c` in dedicated process group (`pgid = 0`), deadlock-free `poll()` stdout+stderr capture
+//!   with 24 KiB head+tail UTF-8-safe bounding, and full process-group kill on timeout/abort/terminate.
+//! - `board_post` / `board_read`: direct in-process `BoardHooks` calls (zero HTTP hops, zero shell quoting bugs).
+const std = @import("std");
+const posix = std.posix;
+const json_text = @import("../text/json_text.zig");
+const repl_tools = @import("../repl_tools.zig");
+const mcp_http = @import("http_client.zig");
+
+pub const MAX_RECENT_EVENTS: usize = 64;
+pub const MAX_EVENT_FIELD_BYTES: usize = 160;
+pub const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
+pub const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
+
+pub const MAX_TURNS_PER_BURST: u64 = 64;
+pub const MAX_READ_LINES: usize = 300;
+pub const MAX_READ_OUTPUT_BYTES: usize = 24 * 1024;
+pub const MAX_FILE_LOAD_BYTES: usize = 16 * 1024 * 1024;
+pub const BASH_DEFAULT_TIMEOUT_MS: u64 = 60_000;
+pub const BASH_MIN_TIMEOUT_MS: u64 = 1_000;
+pub const BASH_MAX_TIMEOUT_MS: u64 = 300_000;
+pub const BASH_HEAD_BYTES: usize = 12 * 1024;
+pub const BASH_TAIL_BYTES: usize = 12 * 1024;
+pub const MAX_TOOL_CALLS_PER_TURN: usize = 64;
+
+pub const WorkerState = enum {
+    running,
+    idle,
+    exited,
+    @"error",
+
+    pub fn name(self: WorkerState) []const u8 {
+        return switch (self) {
+            .running => "running",
+            .idle => "idle",
+            .exited => "exited",
+            .@"error" => "error",
+        };
+    }
+};
+
+pub const DeliveryMode = enum {
+    auto,
+    steer,
+    follow_up,
+    none,
+
+    pub fn parse(s: []const u8) ?DeliveryMode {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "steer")) return .steer;
+        if (std.mem.eql(u8, s, "follow_up")) return .follow_up;
+        if (std.mem.eql(u8, s, "none")) return .none;
+        return null;
+    }
+};
+
+pub const BoardPostFn = *const fn (
+    ctx: *anyopaque,
+    allocator: std.mem.Allocator,
+    agent: []const u8,
+    text: []const u8,
+    mode: DeliveryMode,
+) anyerror![]u8;
+
+pub const BoardReadFn = *const fn (
+    ctx: *anyopaque,
+    allocator: std.mem.Allocator,
+    since: u64,
+    limit: usize,
+) anyerror![]u8;
+
+pub const UnreadInfo = struct {
+    head: u64 = 0,
+    unread_from_others: usize = 0,
+};
+
+pub const BoardUnreadFn = *const fn (
+    ctx: *anyopaque,
+    since_seq: u64,
+    self_agent: []const u8,
+) UnreadInfo;
+
+pub const BoardHooks = struct {
+    ctx: *anyopaque,
+    postFn: BoardPostFn,
+    readFn: BoardReadFn,
+    unreadInfoFn: ?BoardUnreadFn = null,
+};
+
+/// Truncates `s` to at most `max_bytes` without splitting a multi-byte UTF-8 codepoint.
+pub fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
+    if (s.len <= max_bytes) return s;
+    var end = max_bytes;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
+
+/// Advances past any leading UTF-8 continuation bytes so a tail slice starts on a valid codepoint boundary.
+fn trimLeadingUtf8Continuation(s: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < s.len and (s[start] & 0xC0) == 0x80) : (start += 1) {}
+    return s[start..];
+}
+
+/// Shared worker telemetry & status state embedded by `pi_bridge.Worker` (and usable standalone in tests).
+/// Lock order: `Telemetry.mu` is always a leaf lock (`Bridge.mu` -> `Telemetry.mu`, `stdin_mu` -> `Telemetry.mu`,
+/// `mailbox_mu` -> `Telemetry.mu`).
+pub const Telemetry = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    state: WorkerState = .running,
+    saw_agent_end: bool = false,
+    run_had_error: bool = false,
+    aborted: bool = false,
+    exit_code: ?i32 = null,
+    turns: u64 = 0,
+    tool_calls: u64 = 0,
+    thinking_chars: usize = 0,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    last_event_ms: i64 = 0,
+    active_tool: ?[]u8 = null,
+    last_error: ?[]u8 = null,
+    latest_assistant_text: std.ArrayList(u8) = .empty,
+    stream_text_buf: std.ArrayList(u8) = .empty,
+    recent_events: std.ArrayList([]u8) = .empty,
+    stderr_tail: std.ArrayList(u8) = .empty,
+
+    pub fn pushEventLocked(self: *Telemetry, valid_event_json: []const u8) void {
+        const copy = self.allocator.dupe(u8, valid_event_json) catch return;
+        if (self.recent_events.items.len >= MAX_RECENT_EVENTS) {
+            self.allocator.free(self.recent_events.items[0]);
+            _ = self.recent_events.orderedRemove(0);
+        }
+        self.recent_events.append(self.allocator, copy) catch {
+            self.allocator.free(copy);
+        };
+    }
+
+    pub fn setLastErrorLocked(self: *Telemetry, msg: []const u8) void {
+        if (self.last_error) |old| self.allocator.free(old);
+        const capped = truncateUtf8(msg, 1024);
+        self.last_error = self.allocator.dupe(u8, capped) catch null;
+    }
+
+    pub fn setActiveToolLocked(self: *Telemetry, tool_name: ?[]const u8) void {
+        if (self.active_tool) |old| self.allocator.free(old);
+        self.active_tool = if (tool_name) |tn| self.allocator.dupe(u8, truncateUtf8(tn, MAX_EVENT_FIELD_BYTES)) catch null else null;
+    }
+
+    pub fn appendBounded(allocator: std.mem.Allocator, list: *std.ArrayList(u8), chunk: []const u8, cap: usize) void {
+        if (list.items.len >= cap) return;
+        const take = truncateUtf8(chunk, cap - list.items.len);
+        list.appendSlice(allocator, take) catch {};
+    }
+
+    pub fn deinit(self: *Telemetry) void {
+        const a = self.allocator;
+        if (self.active_tool) |t| a.free(t);
+        if (self.last_error) |e| a.free(e);
+        self.latest_assistant_text.deinit(a);
+        self.stream_text_buf.deinit(a);
+        for (self.recent_events.items) |ev| a.free(ev);
+        self.recent_events.deinit(a);
+        self.stderr_tail.deinit(a);
+    }
+};
+
+// ── Workspace Confinement (Coding-Aware: Allows `.github/`, Blocks Secrets & Escapes) ──
+
+pub const Confined = union(enum) {
+    ok: []u8,
+    refused: []const u8,
+};
+
+const refuse_outside = "refused: path is outside workspace cwd";
+const refuse_secret = "refused: path references a secret/credential file or directory";
+const refuse_missing = "no such file or directory";
+const refuse_symlink_write = "refused: cannot write through a symlink";
+const refuse_not_a_file = "refused: path is a directory or invalid file name";
+
+fn withinRoot(root: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, path, root)) return "";
+    if (root.len == 1 and path.len > 0 and path[0] == '/') return path[1..];
+    if (path.len > root.len and std.mem.startsWith(u8, path, root) and path[root.len] == '/') {
+        return path[root.len + 1 ..];
+    }
+    return null;
+}
+
+fn codingComponentRefusal(rel: []const u8) ?[]const u8 {
+    if (std.mem.indexOfScalar(u8, rel, 0) != null) return refuse_outside;
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |c| {
+        if (std.mem.eql(u8, c, ".")) continue;
+        if (std.mem.eql(u8, c, "..")) return refuse_outside;
+        if (repl_tools.isSecretName(c)) return refuse_secret;
+    }
+    return null;
+}
+
+/// Resolves an existing file/directory path confined strictly inside `root` (a realpath).
+/// Blocks `..`, outside escapes, symlinks resolving outside `root`, and `repl_tools.isSecretName`
+/// components while allowing non-secret repo dotfiles such as `.github/` and `.gitignore`.
+pub fn confineCodingPath(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
+    const trimmed = std.mem.trim(u8, user_path, " \t\r\n");
+    if (trimmed.len == 0 or std.mem.indexOfScalar(u8, trimmed, 0) != null) return .{ .refused = refuse_outside };
+    const rel = if (std.fs.path.isAbsolute(trimmed))
+        withinRoot(root, trimmed) orelse return .{ .refused = refuse_outside }
+    else
+        trimmed;
+    if (codingComponentRefusal(rel)) |msg| return .{ .refused = msg };
+
+    const joined = try std.fs.path.join(allocator, &.{ root, rel });
+    defer allocator.free(joined);
+    const real_z = std.Io.Dir.realPathFileAbsoluteAlloc(io, joined, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .refused = refuse_missing },
+    };
+    defer allocator.free(real_z);
+
+    const real_rel = withinRoot(root, real_z) orelse return .{ .refused = refuse_outside };
+    if (codingComponentRefusal(real_rel)) |msg| return .{ .refused = msg };
+    return .{ .ok = try allocator.dupe(u8, real_z) };
+}
+
+/// Resolves a write target confined strictly inside `root` (a realpath).
+/// Rejects outside paths, `..`, secret names, directories, and BOTH existing and dangling symlinks.
+/// Permits brand-new files (including inside new non-secret subdirectories under `root`).
+pub fn confineCodingWriteTarget(allocator: std.mem.Allocator, io: std.Io, root: []const u8, user_path: []const u8) !Confined {
+    const trimmed = std.mem.trim(u8, user_path, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[trimmed.len - 1] == '/' or std.mem.indexOfScalar(u8, trimmed, 0) != null) {
+        return .{ .refused = refuse_not_a_file };
+    }
+    const rel = if (std.fs.path.isAbsolute(trimmed))
+        withinRoot(root, trimmed) orelse return .{ .refused = refuse_outside }
+    else
+        trimmed;
+    if (rel.len == 0 or rel[rel.len - 1] == '/') return .{ .refused = refuse_not_a_file };
+    if (codingComponentRefusal(rel)) |msg| return .{ .refused = msg };
+
+    var comps: std.ArrayList([]const u8) = .empty;
+    defer comps.deinit(allocator);
+    var it = std.mem.tokenizeScalar(u8, rel, '/');
+    while (it.next()) |c| {
+        if (std.mem.eql(u8, c, ".")) continue;
+        try comps.append(allocator, c);
+    }
+    if (comps.items.len == 0) return .{ .refused = refuse_not_a_file };
+
+    var cur_path = try allocator.dupe(u8, root);
+    errdefer allocator.free(cur_path);
+
+    for (comps.items, 0..) |comp, idx| {
+        const is_last = (idx + 1 == comps.items.len);
+        var dir = std.Io.Dir.openDirAbsolute(io, cur_path, .{}) catch {
+            allocator.free(cur_path);
+            return .{ .refused = refuse_outside };
+        };
+        defer dir.close(io);
+
+        const next_joined = try std.fs.path.join(allocator, &.{ cur_path, comp });
+        errdefer allocator.free(next_joined);
+
+        if (dir.statFile(io, comp, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) {
+                if (is_last) {
+                    allocator.free(next_joined);
+                    allocator.free(cur_path);
+                    return .{ .refused = refuse_symlink_write };
+                }
+                // Intermediate symlink: must resolve to an existing non-secret directory inside `root`.
+                const resolved = std.Io.Dir.realPathFileAbsoluteAlloc(io, next_joined, allocator) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => {
+                        allocator.free(next_joined);
+                        allocator.free(cur_path);
+                        return .{ .refused = refuse_symlink_write };
+                    },
+                };
+                defer allocator.free(resolved);
+                const res_rel = withinRoot(root, resolved) orelse {
+                    allocator.free(next_joined);
+                    allocator.free(cur_path);
+                    return .{ .refused = refuse_outside };
+                };
+                if (codingComponentRefusal(res_rel)) |msg| {
+                    allocator.free(next_joined);
+                    allocator.free(cur_path);
+                    return .{ .refused = msg };
+                }
+                var sub_d = std.Io.Dir.openDirAbsolute(io, resolved, .{}) catch {
+                    allocator.free(next_joined);
+                    allocator.free(cur_path);
+                    return .{ .refused = refuse_not_a_file };
+                };
+                sub_d.close(io);
+                allocator.free(next_joined);
+                allocator.free(cur_path);
+                cur_path = try allocator.dupe(u8, resolved);
+            } else if (st.kind == .directory) {
+                if (is_last) {
+                    allocator.free(next_joined);
+                    allocator.free(cur_path);
+                    return .{ .refused = refuse_not_a_file };
+                }
+                allocator.free(cur_path);
+                cur_path = next_joined;
+            } else {
+                if (!is_last) {
+                    allocator.free(next_joined);
+                    allocator.free(cur_path);
+                    return .{ .refused = refuse_not_a_file };
+                }
+                allocator.free(cur_path);
+                return .{ .ok = next_joined };
+            }
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                // Remaining components do not exist yet and have already passed `codingComponentRefusal`.
+                allocator.free(cur_path);
+                cur_path = next_joined;
+                for (comps.items[idx + 1 ..]) |rem_comp| {
+                    const extended = try std.fs.path.join(allocator, &.{ cur_path, rem_comp });
+                    allocator.free(cur_path);
+                    cur_path = extended;
+                }
+                return .{ .ok = cur_path };
+            },
+            else => {
+                allocator.free(next_joined);
+                allocator.free(cur_path);
+                return .{ .refused = refuse_outside };
+            },
+        }
+    }
+    return .{ .ok = cur_path };
+}
+
+// ── Tool Allowlist & Compact OpenAI Schemas ─────────────────────────────
+
+pub const ToolAllowlist = struct {
+    read_file: bool = true,
+    edit_file: bool = true,
+    bash: bool = true,
+    board_post: bool = true,
+    board_read: bool = true,
+
+    pub fn parse(tools_opt: ?[]const u8, has_board: bool) ToolAllowlist {
+        const raw = if (tools_opt) |s| std.mem.trim(u8, s, " \t\r\n") else "";
+        if (raw.len == 0) {
+            return .{
+                .read_file = true,
+                .edit_file = true,
+                .bash = true,
+                .board_post = has_board,
+                .board_read = has_board,
+            };
+        }
+        var out: ToolAllowlist = .{
+            .read_file = false,
+            .edit_file = false,
+            .bash = false,
+            .board_post = false,
+            .board_read = false,
+        };
+        var it = std.mem.splitScalar(u8, raw, ',');
+        while (it.next()) |tok| {
+            const name = std.mem.trim(u8, tok, " \t\r\n");
+            if (std.mem.eql(u8, name, "read_file") or std.mem.eql(u8, name, "read")) {
+                out.read_file = true;
+            } else if (std.mem.eql(u8, name, "edit_file") or std.mem.eql(u8, name, "edit")) {
+                out.edit_file = true;
+            } else if (std.mem.eql(u8, name, "bash")) {
+                out.bash = true;
+            } else if (std.mem.eql(u8, name, "board_post")) {
+                out.board_post = has_board;
+            } else if (std.mem.eql(u8, name, "board_read")) {
+                out.board_read = has_board;
+            }
+        }
+        return out;
+    }
+
+    pub fn isAllowed(self: ToolAllowlist, name: []const u8) bool {
+        if (std.mem.eql(u8, name, "read_file")) return self.read_file;
+        if (std.mem.eql(u8, name, "edit_file")) return self.edit_file;
+        if (std.mem.eql(u8, name, "bash")) return self.bash;
+        if (std.mem.eql(u8, name, "board_post")) return self.board_post;
+        if (std.mem.eql(u8, name, "board_read")) return self.board_read;
+        return false;
+    }
+
+    pub fn anyEnabled(self: ToolAllowlist) bool {
+        return self.read_file or self.edit_file or self.bash or self.board_post or self.board_read;
+    }
+};
+
+const schema_read_file =
+    \\{"type":"function","function":{"name":"read_file","description":"Read a workspace file with 1-based line numbers (<=300 lines, <=24KB per call).","parameters":{"type":"object","required":["path"],"properties":{"path":{"type":"string","description":"Path relative to cwd."},"start_line":{"type":"integer","minimum":1,"description":"First 1-based line to show."},"end_line":{"type":"integer","minimum":1,"description":"Last 1-based line to show."}}}}}
+;
+const schema_edit_file =
+    \\{"type":"function","function":{"name":"edit_file","description":"Edit an existing file by exact string replacement, or create a new file when old_string is empty.","parameters":{"type":"object","required":["path","old_string","new_string"],"properties":{"path":{"type":"string","description":"Path relative to cwd."},"old_string":{"type":"string","description":"Exact text to replace (empty to create a new file)."},"new_string":{"type":"string","description":"Replacement text (or full content for a new file)."},"replace_all":{"type":"boolean","description":"Replace every occurrence when true (default false requires unique match)."}}}}}
+;
+const schema_bash =
+    \\{"type":"function","function":{"name":"bash","description":"Run a shell command via /bin/sh -c in cwd and return exit code and bounded output.","parameters":{"type":"object","required":["command"],"properties":{"command":{"type":"string","description":"Shell command to execute."},"timeout_ms":{"type":"integer","minimum":1000,"maximum":300000,"description":"Timeout in ms (default 60000)."}}}}}
+;
+const schema_board_post =
+    \\{"type":"function","function":{"name":"board_post","description":"Post a message to the shared swarm board (use @name or @all to notify peers; set notify=false for silent summaries).","parameters":{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Message text."},"delivery":{"type":"string","enum":["auto","steer","follow_up","none"],"description":"Notification mode for @mentions."},"notify":{"type":"boolean","description":"Set false to post silently without waking/steering peers."}}}}}
+;
+const schema_board_read =
+    \\{"type":"function","function":{"name":"board_read","description":"Read recent messages from the shared swarm board with seq > since.","parameters":{"type":"object","properties":{"since":{"type":"integer","minimum":0,"description":"Return messages with seq > since (default 0)."},"limit":{"type":"integer","minimum":1,"maximum":100,"description":"Maximum messages to return (default 20)."}}}}}
+;
+
+fn appendToolsJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), allow: ToolAllowlist) !void {
+    if (!allow.anyEnabled()) return;
+    try out.appendSlice(allocator, ",\"tools\":[");
+    var first = true;
+    const entries = [_]struct { enabled: bool, schema: []const u8 }{
+        .{ .enabled = allow.read_file, .schema = schema_read_file },
+        .{ .enabled = allow.edit_file, .schema = schema_edit_file },
+        .{ .enabled = allow.bash, .schema = schema_bash },
+        .{ .enabled = allow.board_post, .schema = schema_board_post },
+        .{ .enabled = allow.board_read, .schema = schema_board_read },
+    };
+    for (entries) |e| {
+        if (!e.enabled) continue;
+        if (!first) try out.append(allocator, ',');
+        try out.appendSlice(allocator, e.schema);
+        first = false;
+    }
+    try out.append(allocator, ']');
+}
+
+/// Builds the compact (~200-token) default system prompt, or applies caller overrides.
+pub fn buildSystemPrompt(
+    allocator: std.mem.Allocator,
+    worker_name: []const u8,
+    cwd: []const u8,
+    allow: ToolAllowlist,
+    system_prompt_override: ?[]const u8,
+    append_system_prompt: ?[]const u8,
+) ![]u8 {
+    const has_override = system_prompt_override != null and system_prompt_override.?.len > 0;
+    const has_append = append_system_prompt != null and append_system_prompt.?.len > 0;
+    if (has_override) {
+        if (has_append) {
+            return std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ system_prompt_override.?, append_system_prompt.? });
+        }
+        return allocator.dupe(u8, system_prompt_override.?);
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "You are @{s}, a focused coding agent operating in workspace `{s}`.\n" ++
+            "Be concise, inspect code before editing, keep changes minimal, and verify your work.\n" ++
+            "Available tools:\n",
+        .{ worker_name, cwd },
+    );
+    if (allow.read_file) try out.appendSlice(allocator, "- `read_file`: read workspace files with line numbers (use start_line/end_line for large files).\n");
+    if (allow.edit_file) try out.appendSlice(allocator, "- `edit_file`: exact string replacement in existing files, or create new files with empty old_string.\n");
+    if (allow.bash) try out.appendSlice(allocator, "- `bash`: run shell commands in cwd (searches, git, tests, builds).\n");
+    if (allow.board_post) try out.appendSlice(allocator, "- `board_post`: post updates to the shared board (`delivery`: auto/steer/follow_up/none; `notify: false` records silently).\n");
+    if (allow.board_read) try out.appendSlice(allocator, "- `board_read`: read messages from the shared board since a sequence number.\n");
+    if (allow.board_post or allow.board_read) {
+        try out.appendSlice(
+            allocator,
+            "Team coordination:\n" ++
+                "- Share concrete leads, verified contracts, or cross-cutting risks early via `board_post` so peers do not duplicate work.\n" ++
+                "- When notified of unread peer messages (`[board] N unread...`), call `board_read` if relevant to your task.\n" ++
+                "- Ask targeted `@peer` questions on shared seams; use `board_post` with `notify: false` for final summaries citing peers so you do not re-wake finished peers.\n",
+        );
+    }
+
+    if (has_append) {
+        try out.print(allocator, "\n{s}", .{append_system_prompt.?});
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+// ── Append-Only Chat History ────────────────────────────────────────────
+
+const ToolCall = struct {
+    id: []u8,
+    name: []u8,
+    arguments: []u8,
+
+    fn deinit(self: ToolCall, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.arguments);
+    }
+};
+
+const HistoryMsg = union(enum) {
+    system: []u8,
+    user: []u8,
+    assistant: struct {
+        content: ?[]u8,
+        tool_calls: []ToolCall,
+    },
+    tool: struct {
+        tool_call_id: []u8,
+        content: []u8,
+    },
+
+    fn deinit(self: HistoryMsg, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .system => |s| allocator.free(s),
+            .user => |s| allocator.free(s),
+            .assistant => |asst| {
+                if (asst.content) |c| allocator.free(c);
+                for (asst.tool_calls) |tc| tc.deinit(allocator);
+                allocator.free(asst.tool_calls);
+            },
+            .tool => |t| {
+                allocator.free(t.tool_call_id);
+                allocator.free(t.content);
+            },
+        }
+    }
+};
+
+fn buildChatRequestJson(
+    allocator: std.mem.Allocator,
+    model: []const u8,
+    worker_id: []const u8,
+    thinking: ?[]const u8,
+    allow: ToolAllowlist,
+    history: []const HistoryMsg,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    try out.print(
+        allocator,
+        "{{\"model\":{f},\"stream\":true,\"stream_options\":{{\"include_usage\":true}},\"prompt_cache_key\":{f}",
+        .{ json_text.Str{ .s = model }, json_text.Str{ .s = worker_id } },
+    );
+    if (thinking) |th| if (th.len > 0) {
+        try out.print(allocator, ",\"reasoning_effort\":{f}", .{json_text.Str{ .s = th }});
+    };
+    try appendToolsJson(allocator, &out, allow);
+    try out.appendSlice(allocator, ",\"messages\":[");
+    for (history, 0..) |msg, idx| {
+        if (idx > 0) try out.append(allocator, ',');
+        switch (msg) {
+            .system => |s| try out.print(allocator, "{{\"role\":\"system\",\"content\":{f}}}", .{json_text.Str{ .s = s }}),
+            .user => |s| try out.print(allocator, "{{\"role\":\"user\",\"content\":{f}}}", .{json_text.Str{ .s = s }}),
+            .assistant => |asst| {
+                if (asst.tool_calls.len == 0) {
+                    try out.print(allocator, "{{\"role\":\"assistant\",\"content\":{f}}}", .{
+                        json_text.Str{ .s = asst.content orelse "" },
+                    });
+                } else {
+                    try out.appendSlice(allocator, "{\"role\":\"assistant\",\"content\":");
+                    if (asst.content) |c| {
+                        try out.print(allocator, "{f}", .{json_text.Str{ .s = c }});
+                    } else {
+                        try out.appendSlice(allocator, "null");
+                    }
+                    try out.appendSlice(allocator, ",\"tool_calls\":[");
+                    for (asst.tool_calls, 0..) |tc, ti| {
+                        if (ti > 0) try out.append(allocator, ',');
+                        try out.print(
+                            allocator,
+                            "{{\"id\":{f},\"type\":\"function\",\"function\":{{\"name\":{f},\"arguments\":{f}}}}}",
+                            .{
+                                json_text.Str{ .s = tc.id },
+                                json_text.Str{ .s = tc.name },
+                                json_text.Str{ .s = tc.arguments },
+                            },
+                        );
+                    }
+                    try out.appendSlice(allocator, "]}");
+                }
+            },
+            .tool => |t| {
+                try out.print(allocator, "{{\"role\":\"tool\",\"tool_call_id\":{f},\"content\":{f}}}", .{
+                    json_text.Str{ .s = t.tool_call_id },
+                    json_text.Str{ .s = t.content },
+                });
+            },
+        }
+    }
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
+}
+
+// ── Tool Implementations ────────────────────────────────────────────────
+
+fn getOptString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+const ToolExecResult = struct {
+    output: []u8,
+    is_error: bool,
+};
+
+fn execReadFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
+    const path = getOptString(args, "path") orelse {
+        return .{ .output = try allocator.dupe(u8, "error: 'path' must be a string"), .is_error = true };
+    };
+    var start_line: usize = 1;
+    if (args.get("start_line")) |sv| {
+        switch (sv) {
+            .null => {},
+            .integer => |iv| {
+                if (iv < 1) return .{ .output = try allocator.dupe(u8, "error: 'start_line' must be >= 1"), .is_error = true };
+                start_line = std.math.cast(usize, iv) orelse return .{ .output = try allocator.dupe(u8, "error: 'start_line' out of range"), .is_error = true };
+            },
+            else => return .{ .output = try allocator.dupe(u8, "error: 'start_line' must be an integer"), .is_error = true },
+        }
+    }
+    var end_line_opt: ?usize = null;
+    if (args.get("end_line")) |ev| {
+        switch (ev) {
+            .null => {},
+            .integer => |iv| {
+                if (iv < 1) return .{ .output = try allocator.dupe(u8, "error: 'end_line' must be >= 1"), .is_error = true };
+                end_line_opt = std.math.cast(usize, iv) orelse return .{ .output = try allocator.dupe(u8, "error: 'end_line' out of range"), .is_error = true };
+            },
+            else => return .{ .output = try allocator.dupe(u8, "error: 'end_line' must be an integer"), .is_error = true },
+        }
+    }
+    if (end_line_opt) |el| if (el < start_line) {
+        return .{ .output = try allocator.dupe(u8, "error: 'end_line' must be >= 'start_line'"), .is_error = true };
+    };
+
+    const abs_path = switch (try confineCodingPath(allocator, io, cwd, path)) {
+        .ok => |p| p,
+        .refused => |msg| return .{ .output = try std.fmt.allocPrint(allocator, "error: {s}", .{msg}), .is_error = true },
+    };
+    defer allocator.free(abs_path);
+
+    // Reject directories explicitly before reading.
+    {
+        const abs_z = try allocator.dupeSentinel(u8, abs_path, 0);
+        defer allocator.free(abs_z);
+        var st: std.c.Stat = undefined;
+        if (std.c.stat(abs_z.ptr, &st) == 0 and (st.mode & std.c.S.IFMT) == std.c.S.IFDIR) {
+            return .{ .output = try allocator.dupe(u8, "error: path is a directory, not a file"), .is_error = true };
+        }
+    }
+
+    var f = std.Io.Dir.openFileAbsolute(io, abs_path, .{}) catch |err| {
+        return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot open file: {s}", .{@errorName(err)}), .is_error = true };
+    };
+    defer f.close(io);
+
+    var rbuf: [8192]u8 = undefined;
+    var r = f.reader(io, &rbuf);
+    const data = r.interface.allocRemaining(allocator, .limited(MAX_FILE_LOAD_BYTES)) catch |err| {
+        return .{ .output = try std.fmt.allocPrint(allocator, "error: cannot read file: {s}", .{@errorName(err)}), .is_error = true };
+    };
+    defer allocator.free(data);
+
+    if (data.len == 0) {
+        return .{ .output = try allocator.dupe(u8, "[empty file: 0 lines]"), .is_error = false };
+    }
+
+    // Collect line slices (strip trailing `\r`; ignore a final empty slice after trailing `\n`).
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(allocator);
+    var pos: usize = 0;
+    while (pos < data.len) {
+        if (std.mem.indexOfScalarPos(u8, data, pos, '\n')) |nl| {
+            const raw_line = data[pos..nl];
+            const clean = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') raw_line[0 .. raw_line.len - 1] else raw_line;
+            try lines.append(allocator, clean);
+            pos = nl + 1;
+        } else {
+            const raw_line = data[pos..];
+            const clean = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r') raw_line[0 .. raw_line.len - 1] else raw_line;
+            try lines.append(allocator, clean);
+            break;
+        }
+    }
+
+    const total_lines = lines.items.len;
+    if (start_line > total_lines) {
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "[start_line {d} exceeds file length ({d} lines)]", .{ start_line, total_lines }),
+            .is_error = false,
+        };
+    }
+
+    const cap_end = @min(total_lines, start_line + MAX_READ_LINES - 1);
+    const target_end = if (end_line_opt) |el| @min(cap_end, el) else cap_end;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var shown_end: usize = start_line - 1;
+    var byte_truncated = false;
+    var line_no: usize = start_line;
+    while (line_no <= target_end) : (line_no += 1) {
+        const line_text = lines.items[line_no - 1];
+        var prefix_buf: [32]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&prefix_buf, "{d}: ", .{line_no}) catch unreachable;
+        const needed = prefix.len + line_text.len + 1;
+        if (out.items.len + needed > MAX_READ_OUTPUT_BYTES) {
+            if (out.items.len == 0) {
+                // Single oversized line: emit UTF-8 safe prefix so the call still makes progress.
+                const avail = MAX_READ_OUTPUT_BYTES -| (prefix.len + 1);
+                try out.appendSlice(allocator, prefix);
+                try out.appendSlice(allocator, truncateUtf8(line_text, avail));
+                try out.append(allocator, '\n');
+                shown_end = line_no;
+            }
+            byte_truncated = true;
+            break;
+        }
+        try out.appendSlice(allocator, prefix);
+        try out.appendSlice(allocator, line_text);
+        try out.append(allocator, '\n');
+        shown_end = line_no;
+    }
+
+    if (start_line > 1 or shown_end < total_lines or byte_truncated) {
+        try out.print(
+            allocator,
+            "[showing lines {d}-{d} of {d}; pass start_line/end_line for more]",
+            .{ start_line, shown_end, total_lines },
+        );
+    }
+    return .{ .output = try out.toOwnedSlice(allocator), .is_error = false };
+}
+
+fn execEditFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
+    const path = getOptString(args, "path") orelse {
+        return .{ .output = try allocator.dupe(u8, "error: 'path' must be a string"), .is_error = true };
+    };
+    const old_string = getOptString(args, "old_string") orelse {
+        return .{ .output = try allocator.dupe(u8, "error: 'old_string' must be a string"), .is_error = true };
+    };
+    const new_string = getOptString(args, "new_string") orelse {
+        return .{ .output = try allocator.dupe(u8, "error: 'new_string' must be a string"), .is_error = true };
+    };
+    var replace_all = false;
+    if (args.get("replace_all")) |rv| {
+        switch (rv) {
+            .null => {},
+            .bool => |b| replace_all = b,
+            else => return .{ .output = try allocator.dupe(u8, "error: 'replace_all' must be a boolean"), .is_error = true },
+        }
+    }
+
+    const abs_path = switch (try confineCodingWriteTarget(allocator, io, cwd, path)) {
+        .ok => |p| p,
+        .refused => |msg| return .{ .output = try std.fmt.allocPrint(allocator, "error: {s}", .{msg}), .is_error = true },
+    };
+    defer allocator.free(abs_path);
+
+    const open_res = std.Io.Dir.openFileAbsolute(io, abs_path, .{});
+    if (old_string.len == 0) {
+        if (open_res) |f| {
+            f.close(io);
+            return .{
+                .output = try allocator.dupe(u8, "error: file already exists; pass a non-empty old_string to edit an existing file"),
+                .is_error = true,
+            };
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return .{
+                .output = try std.fmt.allocPrint(allocator, "error: cannot inspect target file: {s}", .{@errorName(err)}),
+                .is_error = true,
+            },
+        }
+        mcp_http.writeFileAtomic(allocator, io, abs_path, new_string) catch |err| {
+            return .{
+                .output = try std.fmt.allocPrint(allocator, "error: failed to create file: {s}", .{@errorName(err)}),
+                .is_error = true,
+            };
+        };
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "Created {s} ({d} bytes)", .{ path, new_string.len }),
+            .is_error = false,
+        };
+    }
+
+    var f = open_res catch |err| {
+        if (err == error.FileNotFound) {
+            return .{
+                .output = try allocator.dupe(u8, "error: file does not exist (pass empty old_string to create a new file)"),
+                .is_error = true,
+            };
+        }
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "error: cannot open file: {s}", .{@errorName(err)}),
+            .is_error = true,
+        };
+    };
+    defer f.close(io);
+
+    var rbuf: [8192]u8 = undefined;
+    var r = f.reader(io, &rbuf);
+    const existing = r.interface.allocRemaining(allocator, .limited(MAX_FILE_LOAD_BYTES)) catch |err| {
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "error: cannot read file: {s}", .{@errorName(err)}),
+            .is_error = true,
+        };
+    };
+    defer allocator.free(existing);
+
+    var count: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, existing, scan, old_string)) |idx| {
+        count += 1;
+        scan = idx + old_string.len;
+    }
+
+    if (count == 0) {
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "error: old_string not found in {s}", .{path}),
+            .is_error = true,
+        };
+    }
+    if (count > 1 and !replace_all) {
+        return .{
+            .output = try std.fmt.allocPrint(
+                allocator,
+                "error: old_string matched {d} times in {s}; add more surrounding context or set replace_all=true",
+                .{ count, path },
+            ),
+            .is_error = true,
+        };
+    }
+
+    var updated: std.ArrayList(u8) = .empty;
+    defer updated.deinit(allocator);
+    var cursor: usize = 0;
+    var replaced: usize = 0;
+    while (std.mem.indexOfPos(u8, existing, cursor, old_string)) |idx| {
+        try updated.appendSlice(allocator, existing[cursor..idx]);
+        try updated.appendSlice(allocator, new_string);
+        cursor = idx + old_string.len;
+        replaced += 1;
+        if (!replace_all) break;
+    }
+    try updated.appendSlice(allocator, existing[cursor..]);
+
+    mcp_http.writeFileAtomic(allocator, io, abs_path, updated.items) catch |err| {
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "error: failed to write file: {s}", .{@errorName(err)}),
+            .is_error = true,
+        };
+    };
+    return .{
+        .output = try std.fmt.allocPrint(
+            allocator,
+            "Edited {s}: replaced {d} occurrence(s) ({d} -> {d} bytes)",
+            .{ path, replaced, existing.len, updated.items.len },
+        ),
+        .is_error = false,
+    };
+}
+
+/// Bounded O(24 KiB) head+tail capture buffer for `bash` stdout+stderr.
+const HeadTailCapture = struct {
+    allocator: std.mem.Allocator,
+    head: std.ArrayList(u8) = .empty,
+    tail: [BASH_TAIL_BYTES]u8 = undefined,
+    total_bytes: usize = 0,
+
+    fn deinit(self: *HeadTailCapture) void {
+        self.head.deinit(self.allocator);
+    }
+
+    fn append(self: *HeadTailCapture, chunk: []const u8) void {
+        for (chunk) |b| {
+            if (self.total_bytes < BASH_HEAD_BYTES) {
+                self.head.append(self.allocator, b) catch {};
+            } else {
+                const off = self.total_bytes - BASH_HEAD_BYTES;
+                self.tail[off % BASH_TAIL_BYTES] = b;
+            }
+            self.total_bytes += 1;
+        }
+    }
+
+    fn formatInto(self: *const HeadTailCapture, allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+        if (self.total_bytes <= BASH_HEAD_BYTES) {
+            try out.appendSlice(allocator, self.head.items);
+            return;
+        }
+        const tail_total = self.total_bytes - BASH_HEAD_BYTES;
+        if (tail_total <= BASH_TAIL_BYTES) {
+            try out.appendSlice(allocator, self.head.items);
+            try out.appendSlice(allocator, self.tail[0..tail_total]);
+            return;
+        }
+        const head_clean = truncateUtf8(self.head.items, BASH_HEAD_BYTES);
+        var tail_linear: [BASH_TAIL_BYTES]u8 = undefined;
+        const start_idx = tail_total % BASH_TAIL_BYTES;
+        const first_len = BASH_TAIL_BYTES - start_idx;
+        @memcpy(tail_linear[0..first_len], self.tail[start_idx..]);
+        @memcpy(tail_linear[first_len..], self.tail[0..start_idx]);
+        const tail_clean = trimLeadingUtf8Continuation(&tail_linear);
+        const omitted = self.total_bytes -| (head_clean.len + tail_clean.len);
+        try out.appendSlice(allocator, head_clean);
+        try out.print(allocator, "\n...[truncated {d} bytes]...\n", .{omitted});
+        try out.appendSlice(allocator, tail_clean);
+    }
+};
+
+fn decodeWaitStatus(status: c_int) i32 {
+    const ustatus: u32 = @bitCast(status);
+    if (std.c.W.IFEXITED(ustatus)) {
+        return @intCast(std.c.W.EXITSTATUS(ustatus));
+    }
+    if (std.c.W.IFSIGNALED(ustatus)) {
+        return -@as(i32, @intCast(@backingInt(std.c.W.TERMSIG(ustatus))));
+    }
+    return -1;
+}
+
+fn buildBashEnvironMap(
+    allocator: std.mem.Allocator,
+    worker_name: []const u8,
+    sushi_url: []const u8,
+    api_key_opt: ?[]const u8,
+    mcp_url_opt: ?[]const u8,
+) !std.process.Environ.Map {
+    var env_map = std.process.Environ.Map.init(allocator);
+    errdefer env_map.deinit();
+
+    var ep = std.c.environ;
+    while (ep[0]) |entry_ptr| : (ep += 1) {
+        const entry = std.mem.span(entry_ptr);
+        if (std.mem.indexOfScalar(u8, entry, '=')) |eq| {
+            if (eq > 0) try env_map.put(entry[0..eq], entry[eq + 1 ..]);
+        }
+    }
+    try env_map.put("SUSHI_AGENT_NAME", worker_name);
+    try env_map.put("SUSHI_URL", sushi_url);
+    if (mcp_url_opt) |u| {
+        if (u.len > 0) {
+            try env_map.put("SUSHI_MCP_URL", u);
+        } else {
+            _ = env_map.swapRemove("SUSHI_MCP_URL");
+        }
+    } else {
+        _ = env_map.swapRemove("SUSHI_MCP_URL");
+    }
+    if (api_key_opt) |k| {
+        if (k.len > 0) {
+            try env_map.put("SUSHI_API_KEY", k);
+        } else {
+            _ = env_map.swapRemove("SUSHI_API_KEY");
+        }
+    } else {
+        _ = env_map.swapRemove("SUSHI_API_KEY");
+    }
+    return env_map;
+}
+
+fn parseBoardDeliveryOptions(args: std.json.ObjectMap) error{ InvalidDeliveryMode, InvalidNotifyFlag }!DeliveryMode {
+    var mode: DeliveryMode = .auto;
+    if (args.get("delivery")) |dv| {
+        switch (dv) {
+            .null => {},
+            .string => |s| {
+                mode = DeliveryMode.parse(s) orelse return error.InvalidDeliveryMode;
+            },
+            else => return error.InvalidDeliveryMode,
+        }
+    }
+    if (args.get("notify")) |nv| {
+        switch (nv) {
+            .null => {},
+            .bool => |b| {
+                if (!b) mode = .none;
+            },
+            else => return error.InvalidNotifyFlag,
+        }
+    }
+    return mode;
+}
+
+// ── SSE Turn Accumulator ────────────────────────────────────────────────
+
+const PendingToolCall = struct {
+    id: std.ArrayList(u8) = .empty,
+    name: std.ArrayList(u8) = .empty,
+    arguments: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PendingToolCall, allocator: std.mem.Allocator) void {
+        self.id.deinit(allocator);
+        self.name.deinit(allocator);
+        self.arguments.deinit(allocator);
+    }
+};
+
+const SseTurnAcc = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tel: *Telemetry,
+    content: std.ArrayList(u8) = .empty,
+    tool_calls: std.ArrayList(PendingToolCall) = .empty,
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+
+    fn deinit(self: *SseTurnAcc) void {
+        self.content.deinit(self.allocator);
+        for (self.tool_calls.items) |*tc| tc.deinit(self.allocator);
+        self.tool_calls.deinit(self.allocator);
+    }
+
+    fn onLine(raw_ctx: *anyopaque, line: []const u8) anyerror!bool {
+        const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+        if (line.len == 0 or line[0] == ':') return true;
+        if (!std.mem.startsWith(u8, line, "data:")) return true;
+        const payload = std.mem.trim(u8, line["data:".len..], " \t");
+        if (payload.len == 0) return true;
+        if (std.mem.eql(u8, payload, "[DONE]")) return false;
+
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch return true;
+        defer parsed.deinit();
+        if (parsed.value != .object) return true;
+        const root = parsed.value.object;
+
+        if (root.get("usage")) |uv| if (uv == .object) {
+            const uobj = uv.object;
+            if (uobj.get("prompt_tokens")) |pv| if (pv == .integer) {
+                if (std.math.cast(u64, pv.integer)) |n| self.prompt_tokens = n;
+            };
+            if (uobj.get("completion_tokens")) |cv| if (cv == .integer) {
+                if (std.math.cast(u64, cv.integer)) |n| self.completion_tokens = n;
+            };
+            if (uobj.get("prompt_tokens_details")) |pdv| if (pdv == .object) {
+                if (pdv.object.get("cached_tokens")) |ctv| if (ctv == .integer) {
+                    if (std.math.cast(u64, ctv.integer)) |n| self.cached_tokens = n;
+                };
+            };
+            if (self.cached_tokens == 0) {
+                if (uobj.get("cached_tokens")) |ctv| if (ctv == .integer) {
+                    if (std.math.cast(u64, ctv.integer)) |n| self.cached_tokens = n;
+                };
+            }
+        };
+
+        const choices_v = root.get("choices") orelse return true;
+        if (choices_v != .array or choices_v.array.items.len == 0) return true;
+        if (choices_v.array.items[0] != .object) return true;
+        const ch0 = choices_v.array.items[0].object;
+        const delta_v = ch0.get("delta") orelse return true;
+        if (delta_v != .object) return true;
+        const delta = delta_v.object;
+
+        var notify = false;
+
+        const reasoning_delta: ?[]const u8 = blk: {
+            if (delta.get("reasoning_content")) |rv| if (rv == .string and rv.string.len > 0) break :blk rv.string;
+            if (delta.get("reasoning")) |rv| if (rv == .string and rv.string.len > 0) break :blk rv.string;
+            break :blk null;
+        };
+        if (reasoning_delta) |rd| {
+            self.tel.mu.lockUncancelable(self.io);
+            self.tel.thinking_chars += rd.len;
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.mu.unlock(self.io);
+            notify = true;
+        }
+
+        if (delta.get("content")) |cv| if (cv == .string and cv.string.len > 0) {
+            try self.content.appendSlice(self.allocator, cv.string);
+            self.tel.mu.lockUncancelable(self.io);
+            Telemetry.appendBounded(self.tel.allocator, &self.tel.stream_text_buf, cv.string, MAX_ASSISTANT_TEXT_BYTES);
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.mu.unlock(self.io);
+            notify = true;
+        };
+
+        if (delta.get("tool_calls")) |tcv| if (tcv == .array) {
+            for (tcv.array.items) |item| {
+                if (item != .object) continue;
+                const iobj = item.object;
+                var idx: usize = 0;
+                if (iobj.get("index")) |iv| if (iv == .integer) {
+                    idx = std.math.cast(usize, iv.integer) orelse continue;
+                };
+                if (idx >= MAX_TOOL_CALLS_PER_TURN) continue;
+                while (self.tool_calls.items.len <= idx) {
+                    try self.tool_calls.append(self.allocator, .{});
+                }
+                const slot = &self.tool_calls.items[idx];
+                if (iobj.get("id")) |idv| if (idv == .string and idv.string.len > 0) {
+                    slot.id.clearRetainingCapacity();
+                    try slot.id.appendSlice(self.allocator, idv.string);
+                };
+                if (iobj.get("function")) |fv| if (fv == .object) {
+                    if (fv.object.get("name")) |nv| if (nv == .string and nv.string.len > 0) {
+                        try slot.name.appendSlice(self.allocator, nv.string);
+                    };
+                    if (fv.object.get("arguments")) |av| if (av == .string and av.string.len > 0) {
+                        try slot.arguments.appendSlice(self.allocator, av.string);
+                    };
+                };
+            }
+            self.tel.mu.lockUncancelable(self.io);
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.mu.unlock(self.io);
+            notify = true;
+        };
+
+        if (notify) self.tel.cv.broadcast(self.io);
+        return true;
+    }
+};
+
+// ── NativeWorker ────────────────────────────────────────────────────────
+
+pub const SpawnConfig = struct {
+    worker_id: []const u8,
+    worker_name: []const u8,
+    cwd: []const u8,
+    model: []const u8,
+    sushi_url: []const u8,
+    api_key: ?[]const u8 = null,
+    mcp_url: ?[]const u8 = null,
+    tools: ?[]const u8 = null,
+    thinking: ?[]const u8 = null,
+    system_prompt: ?[]const u8 = null,
+    append_system_prompt: ?[]const u8 = null,
+    initial_prompt: []const u8,
+    board_hooks: ?BoardHooks = null,
+    max_turns: u64 = MAX_TURNS_PER_BURST,
+};
+
+pub const NativeWorker = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tel: *Telemetry,
+
+    worker_id: []u8,
+    worker_name: []u8,
+    cwd: []u8,
+    model: []u8,
+    sushi_url: []u8,
+    api_key: ?[]u8,
+    mcp_url: ?[]u8,
+    thinking: ?[]u8,
+    system_prompt_text: []u8,
+    allow: ToolAllowlist,
+    board_hooks: ?BoardHooks,
+    max_turns: u64,
+
+    // Worker-thread-only board unread cursor (no mutex needed).
+    last_seen_board_seq: u64 = 0,
+    last_notified_board_seq: u64 = 0,
+
+    // Self-pipe (`abort_pipe[0]` polled inside `bash`, `abort_pipe[1]` poked on abort/terminate).
+    abort_pipe: [2]posix.fd_t,
+    turn_cancel: mcp_http.CancelSlot = .{},
+
+    // Protects `active_bash_pgid` for immediate `-pgid` process-group signaling.
+    proc_mu: std.Io.Mutex = .init,
+    active_bash_pgid: posix.pid_t = 0,
+
+    // Serializes `terminateAndJoin` against concurrent `abort(true)` + `shutdownAll()`.
+    terminate_mu: std.Io.Mutex = .init,
+    thread: ?std.Thread = null,
+
+    // Mailbox (`mailbox_mu` -> `tel.mu` lock order; never reversed).
+    mailbox_mu: std.Io.Mutex = .init,
+    mailbox_cv: std.Io.Condition = .init,
+    steer_queue: std.ArrayList([]u8) = .empty,
+    follow_up_queue: std.ArrayList([]u8) = .empty,
+    abort_requested: bool = false,
+    terminating: bool = false,
+    cmd_seq: u64 = 0,
+
+    pub fn start(allocator: std.mem.Allocator, io: std.Io, tel: *Telemetry, cfg: SpawnConfig) !*NativeWorker {
+        var abort_pipe: [2]posix.fd_t = undefined;
+        if (std.c.pipe(&abort_pipe) != 0) return error.PipeFailed;
+        errdefer {
+            _ = std.c.close(abort_pipe[0]);
+            _ = std.c.close(abort_pipe[1]);
+        }
+        for (abort_pipe) |fd| {
+            _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+            const cur_fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+            if (cur_fl >= 0) {
+                const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+                _ = std.c.fcntl(fd, std.c.F.SETFL, cur_fl | nonblock);
+            }
+        }
+
+        const allow = ToolAllowlist.parse(cfg.tools, cfg.board_hooks != null);
+        const sys_prompt = try buildSystemPrompt(
+            allocator,
+            cfg.worker_name,
+            cfg.cwd,
+            allow,
+            cfg.system_prompt,
+            cfg.append_system_prompt,
+        );
+        errdefer allocator.free(sys_prompt);
+
+        const worker_id = try allocator.dupe(u8, cfg.worker_id);
+        errdefer allocator.free(worker_id);
+        const worker_name = try allocator.dupe(u8, cfg.worker_name);
+        errdefer allocator.free(worker_name);
+        const cwd = try allocator.dupe(u8, cfg.cwd);
+        errdefer allocator.free(cwd);
+        const model = try allocator.dupe(u8, cfg.model);
+        errdefer allocator.free(model);
+        const sushi_url = try allocator.dupe(u8, cfg.sushi_url);
+        errdefer allocator.free(sushi_url);
+        const api_key: ?[]u8 = if (cfg.api_key) |k| (if (k.len > 0) try allocator.dupe(u8, k) else null) else null;
+        errdefer if (api_key) |k| allocator.free(k);
+        const mcp_url: ?[]u8 = if (cfg.mcp_url) |u| (if (u.len > 0) try allocator.dupe(u8, u) else null) else null;
+        errdefer if (mcp_url) |u| allocator.free(u);
+        const thinking: ?[]u8 = if (cfg.thinking) |t| (if (t.len > 0) try allocator.dupe(u8, t) else null) else null;
+        errdefer if (thinking) |t| allocator.free(t);
+        const init_prompt = try allocator.dupe(u8, cfg.initial_prompt);
+        errdefer allocator.free(init_prompt);
+
+        const self = try allocator.create(NativeWorker);
+        errdefer allocator.destroy(self);
+
+        self.* = .{
+            .allocator = allocator,
+            .io = io,
+            .tel = tel,
+            .worker_id = worker_id,
+            .worker_name = worker_name,
+            .cwd = cwd,
+            .model = model,
+            .sushi_url = sushi_url,
+            .api_key = api_key,
+            .mcp_url = mcp_url,
+            .thinking = thinking,
+            .system_prompt_text = sys_prompt,
+            .allow = allow,
+            .board_hooks = cfg.board_hooks,
+            .max_turns = @max(@as(u64, 1), cfg.max_turns),
+            .abort_pipe = abort_pipe,
+        };
+        self.follow_up_queue.append(allocator, init_prompt) catch |err| {
+            // Cleanup handled by outer errdefers; `follow_up_queue` has 0 items.
+            return err;
+        };
+
+        // Mark running before thread spawns so an immediate `status(wait_ms=...)` blocks cleanly.
+        tel.mu.lockUncancelable(io);
+        tel.state = .running;
+        tel.last_event_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+        tel.mu.unlock(io);
+
+        self.thread = std.Thread.spawn(.{}, workerMain, .{self}) catch |err| {
+            // `init_prompt` is inside `self.follow_up_queue`; pop it so outer `errdefer` owns it once.
+            _ = self.follow_up_queue.pop();
+            self.follow_up_queue.deinit(allocator);
+            return err;
+        };
+        return self;
+    }
+
+    fn pokeAbortPipe(self: *NativeWorker) void {
+        const b = [1]u8{'a'};
+        _ = std.c.write(self.abort_pipe[1], &b, 1);
+    }
+
+    fn drainAbortPipe(self: *NativeWorker) void {
+        var drain: [64]u8 = undefined;
+        while (std.c.read(self.abort_pipe[0], &drain, drain.len) > 0) {}
+    }
+
+    fn signalActiveBash(self: *NativeWorker, sig: posix.SIG) void {
+        self.proc_mu.lockUncancelable(self.io);
+        const pgid = self.active_bash_pgid;
+        self.proc_mu.unlock(self.io);
+        if (pgid > 0) {
+            _ = std.c.kill(-pgid, sig);
+            _ = std.c.kill(pgid, sig);
+        }
+    }
+
+    pub fn steer(self: *NativeWorker, message: []const u8) ![]u8 {
+        const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
+
+        self.mailbox_mu.lockUncancelable(self.io);
+        if (self.terminating) {
+            self.mailbox_mu.unlock(self.io);
+            return error.WorkerNotRunning;
+        }
+        try self.steer_queue.append(self.allocator, msg_copy);
+        self.cmd_seq += 1;
+        const seq = self.cmd_seq;
+
+        self.tel.mu.lockUncancelable(self.io);
+        if (self.tel.state == .idle or self.tel.state == .@"error") {
+            self.tel.state = .running;
+            self.tel.run_had_error = false;
+            self.tel.aborted = false;
+        }
+        self.tel.mu.unlock(self.io);
+        self.mailbox_mu.unlock(self.io);
+
+        self.mailbox_cv.broadcast(self.io);
+        return std.fmt.allocPrint(self.allocator, "steer-{d}", .{seq});
+    }
+
+    pub fn followUp(self: *NativeWorker, message: []const u8) ![]u8 {
+        const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
+
+        self.mailbox_mu.lockUncancelable(self.io);
+        if (self.terminating) {
+            self.mailbox_mu.unlock(self.io);
+            return error.WorkerNotRunning;
+        }
+        try self.follow_up_queue.append(self.allocator, msg_copy);
+        self.cmd_seq += 1;
+        const seq = self.cmd_seq;
+
+        self.tel.mu.lockUncancelable(self.io);
+        if (self.tel.state == .idle or self.tel.state == .@"error") {
+            self.tel.state = .running;
+            self.tel.run_had_error = false;
+            self.tel.aborted = false;
+        }
+        self.tel.mu.unlock(self.io);
+        self.mailbox_mu.unlock(self.io);
+
+        self.mailbox_cv.broadcast(self.io);
+        return std.fmt.allocPrint(self.allocator, "prompt-{d}", .{seq});
+    }
+
+    /// Delivers a board mention atomically without races (`auto`/`steer` vs `follow_up`),
+    /// returning `.steered`, `.woken`, `.queued`, or `.exited`.
+    pub const DeliverOutcome = enum { steered, woken, queued, exited };
+
+    pub fn deliverBoardMessage(self: *NativeWorker, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
+        const msg_copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(msg_copy);
+
+        self.mailbox_mu.lockUncancelable(self.io);
+        if (self.terminating) {
+            self.mailbox_mu.unlock(self.io);
+            allocatorFreeSlice(self.allocator, msg_copy);
+            return .exited;
+        }
+
+        self.tel.mu.lockUncancelable(self.io);
+        const st = self.tel.state;
+        const outcome: DeliverOutcome = switch (st) {
+            .exited => .exited,
+            .running => if (mode == .follow_up) .queued else .steered,
+            .idle, .@"error" => blk: {
+                self.tel.state = .running;
+                self.tel.run_had_error = false;
+                self.tel.aborted = false;
+                break :blk .woken;
+            },
+        };
+        self.tel.mu.unlock(self.io);
+
+        if (outcome == .exited) {
+            self.mailbox_mu.unlock(self.io);
+            allocatorFreeSlice(self.allocator, msg_copy);
+            return .exited;
+        }
+
+        if (outcome == .steered) {
+            self.steer_queue.append(self.allocator, msg_copy) catch |err| {
+                self.mailbox_mu.unlock(self.io);
+                return err;
+            };
+        } else {
+            self.follow_up_queue.append(self.allocator, msg_copy) catch |err| {
+                if (outcome == .woken) {
+                    self.tel.mu.lockUncancelable(self.io);
+                    if (self.tel.state == .running) self.tel.state = st;
+                    self.tel.mu.unlock(self.io);
+                    self.tel.cv.broadcast(self.io);
+                }
+                self.mailbox_mu.unlock(self.io);
+                return err;
+            };
+        }
+        self.mailbox_mu.unlock(self.io);
+        self.mailbox_cv.broadcast(self.io);
+        return outcome;
+    }
+
+    fn allocatorFreeSlice(allocator: std.mem.Allocator, s: []u8) void {
+        allocator.free(s);
+    }
+
+    /// Soft abort (`terminate=false`): cancels the active SSE stream and kills any active `bash` process group,
+    /// unwinding the current run cleanly to `idle` while keeping the worker alive for future wakes.
+    pub fn softAbort(self: *NativeWorker) ![]u8 {
+        self.mailbox_mu.lockUncancelable(self.io);
+        if (self.terminating) {
+            self.mailbox_mu.unlock(self.io);
+            return error.WorkerNotRunning;
+        }
+        self.abort_requested = true;
+        // Drop any queued follow-ups/steers from before abort so the worker deterministically settles to `idle`.
+        for (self.steer_queue.items) |m| self.allocator.free(m);
+        self.steer_queue.clearRetainingCapacity();
+        for (self.follow_up_queue.items) |m| self.allocator.free(m);
+        self.follow_up_queue.clearRetainingCapacity();
+        self.cmd_seq += 1;
+        const seq = self.cmd_seq;
+        self.mailbox_mu.unlock(self.io);
+
+        self.turn_cancel.cancel(self.io);
+        self.pokeAbortPipe();
+        self.signalActiveBash(.TERM);
+        self.mailbox_cv.broadcast(self.io);
+        return std.fmt.allocPrint(self.allocator, "abort-{d}", .{seq});
+    }
+
+    /// Serialized, idempotent hard termination & thread join.
+    pub fn terminateAndJoin(self: *NativeWorker) void {
+        self.terminate_mu.lockUncancelable(self.io);
+        defer self.terminate_mu.unlock(self.io);
+
+        self.mailbox_mu.lockUncancelable(self.io);
+        self.terminating = true;
+        self.abort_requested = true;
+        self.mailbox_mu.unlock(self.io);
+
+        self.turn_cancel.cancel(self.io);
+        self.pokeAbortPipe();
+        self.signalActiveBash(.TERM);
+        self.mailbox_cv.broadcast(self.io);
+
+        if (self.thread) |th| {
+            th.join();
+            self.thread = null;
+        }
+
+        self.tel.mu.lockUncancelable(self.io);
+        if (self.tel.state != .exited) {
+            self.tel.thinking_chars = 0;
+            self.tel.stream_text_buf.clearRetainingCapacity();
+            self.tel.setActiveToolLocked(null);
+            self.tel.exit_code = 0;
+            self.tel.state = .exited;
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.pushEventLocked("{\"type\":\"exited\",\"exit_code\":0}");
+        }
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
+    }
+
+    pub fn deinit(self: *NativeWorker) void {
+        const a = self.allocator;
+        self.terminateAndJoin();
+        _ = std.c.close(self.abort_pipe[0]);
+        _ = std.c.close(self.abort_pipe[1]);
+        for (self.steer_queue.items) |m| a.free(m);
+        self.steer_queue.deinit(a);
+        for (self.follow_up_queue.items) |m| a.free(m);
+        self.follow_up_queue.deinit(a);
+        a.free(self.worker_id);
+        a.free(self.worker_name);
+        a.free(self.cwd);
+        a.free(self.model);
+        a.free(self.sushi_url);
+        if (self.api_key) |k| a.free(k);
+        if (self.mcp_url) |u| a.free(u);
+        if (self.thinking) |t| a.free(t);
+        a.free(self.system_prompt_text);
+        a.destroy(self);
+    }
+
+    fn isAbortedOrTerminating(self: *NativeWorker) bool {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.terminating or self.abort_requested;
+    }
+
+    fn isTerminating(self: *NativeWorker) bool {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.terminating;
+    }
+
+    fn popNextSteer(self: *NativeWorker) ?[]u8 {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        if (self.steer_queue.items.len == 0) return null;
+        return self.steer_queue.orderedRemove(0);
+    }
+
+    fn popNextFollowUp(self: *NativeWorker) ?[]u8 {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        if (self.follow_up_queue.items.len == 0) return null;
+        return self.follow_up_queue.orderedRemove(0);
+    }
+
+    fn execBash(self: *NativeWorker, args: std.json.ObjectMap) !ToolExecResult {
+        const a = self.allocator;
+        const command = getOptString(args, "command") orelse {
+            return .{ .output = try a.dupe(u8, "error: 'command' must be a string"), .is_error = true };
+        };
+        if (command.len == 0) {
+            return .{ .output = try a.dupe(u8, "error: 'command' must be non-empty"), .is_error = true };
+        }
+        var timeout_ms: u64 = BASH_DEFAULT_TIMEOUT_MS;
+        if (args.get("timeout_ms")) |tv| {
+            switch (tv) {
+                .null => {},
+                .integer => |iv| {
+                    if (iv <= 0) {
+                        timeout_ms = BASH_MIN_TIMEOUT_MS;
+                    } else {
+                        const raw = std.math.cast(u64, iv) orelse BASH_MAX_TIMEOUT_MS;
+                        timeout_ms = @max(BASH_MIN_TIMEOUT_MS, @min(raw, BASH_MAX_TIMEOUT_MS));
+                    }
+                },
+                else => return .{ .output = try a.dupe(u8, "error: 'timeout_ms' must be an integer"), .is_error = true },
+            }
+        }
+
+        if (self.isAbortedOrTerminating()) {
+            return .{ .output = try a.dupe(u8, "error: aborted"), .is_error = true };
+        }
+
+        var env_map = try buildBashEnvironMap(a, self.worker_name, self.sushi_url, self.api_key, self.mcp_url);
+        defer env_map.deinit();
+
+        const argv = [_][]const u8{ "/bin/sh", "-c", command };
+        var child = std.process.spawn(self.io, .{
+            .argv = &argv,
+            .cwd = .{ .path = self.cwd },
+            .environ_map = &env_map,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = 0,
+        }) catch |err| {
+            return .{
+                .output = try std.fmt.allocPrint(a, "error: failed to spawn /bin/sh: {s}", .{@errorName(err)}),
+                .is_error = true,
+            };
+        };
+
+        const pid = child.id orelse {
+            child.kill(self.io);
+            return .{ .output = try a.dupe(u8, "error: missing child pid"), .is_error = true };
+        };
+        const out_f = child.stdout orelse {
+            child.kill(self.io);
+            return .{ .output = try a.dupe(u8, "error: missing child stdout"), .is_error = true };
+        };
+        const err_f = child.stderr orelse {
+            out_f.close(self.io);
+            child.kill(self.io);
+            return .{ .output = try a.dupe(u8, "error: missing child stderr"), .is_error = true };
+        };
+        child.stdout = null;
+        child.stderr = null;
+
+        // Register child process group so `softAbort` / `terminateAndJoin` can kill `-pgid` immediately.
+        self.proc_mu.lockUncancelable(self.io);
+        self.active_bash_pgid = pid;
+        self.proc_mu.unlock(self.io);
+
+        var reaped = false;
+        defer {
+            self.proc_mu.lockUncancelable(self.io);
+            if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
+            self.proc_mu.unlock(self.io);
+            if (!reaped) {
+                _ = std.c.kill(-pid, .KILL);
+                _ = std.c.kill(pid, .KILL);
+                var st: c_int = 0;
+                _ = std.c.waitpid(pid, &st, 0);
+            }
+        }
+
+        // Make stdout/stderr pipes non-blocking so `poll()` never deadlocks on partial writes.
+        for ([_]posix.fd_t{ out_f.handle, err_f.handle }) |fd| {
+            const cur_fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+            if (cur_fl >= 0) {
+                const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+                _ = std.c.fcntl(fd, std.c.F.SETFL, cur_fl | nonblock);
+            }
+        }
+
+        var out_open = true;
+        var err_open = true;
+        defer {
+            if (out_open) out_f.close(self.io);
+            if (err_open) err_f.close(self.io);
+        }
+
+        var capture: HeadTailCapture = .{ .allocator = a };
+        defer capture.deinit();
+
+        const deadline_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds() +
+            @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+        var timed_out = false;
+        var aborted_run = false;
+        var rbuf: [4096]u8 = undefined;
+
+        while (out_open or err_open) {
+            if (self.isAbortedOrTerminating()) {
+                aborted_run = true;
+                break;
+            }
+            const now_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+            if (now_ns >= deadline_ns) {
+                timed_out = true;
+                break;
+            }
+            const rem_ns = deadline_ns - now_ns;
+            const rem_ms_i64: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+            const poll_ms: c_int = @intCast(@min(rem_ms_i64, std.math.maxInt(c_int)));
+
+            var fds: [3]posix.pollfd = undefined;
+            var nfds: usize = 0;
+            var out_slot: ?usize = null;
+            var err_slot: ?usize = null;
+            if (out_open) {
+                out_slot = nfds;
+                fds[nfds] = .{ .fd = out_f.handle, .events = posix.POLL.IN, .revents = 0 };
+                nfds += 1;
+            }
+            if (err_open) {
+                err_slot = nfds;
+                fds[nfds] = .{ .fd = err_f.handle, .events = posix.POLL.IN, .revents = 0 };
+                nfds += 1;
+            }
+            const wake_slot = nfds;
+            fds[nfds] = .{ .fd = self.abort_pipe[0], .events = posix.POLL.IN, .revents = 0 };
+            nfds += 1;
+
+            const rc = std.c.poll(&fds, @intCast(nfds), poll_ms);
+            if (rc < 0) {
+                if (posix.errno(rc) == .INTR) continue;
+                break;
+            }
+            if ((fds[wake_slot].revents & posix.POLL.IN) != 0) {
+                self.drainAbortPipe();
+                if (self.isAbortedOrTerminating()) {
+                    aborted_run = true;
+                    break;
+                }
+            }
+            if (out_slot) |si| {
+                if (fds[si].revents != 0) {
+                    while (true) {
+                        const n = std.c.read(out_f.handle, &rbuf, rbuf.len);
+                        if (n > 0) {
+                            capture.append(rbuf[0..@intCast(n)]);
+                        } else if (n == 0) {
+                            out_f.close(self.io);
+                            out_open = false;
+                            break;
+                        } else {
+                            const e = posix.errno(n);
+                            if (e == .INTR) continue;
+                            if (e == .AGAIN) break;
+                            out_f.close(self.io);
+                            out_open = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (err_slot) |si| {
+                if (fds[si].revents != 0) {
+                    while (true) {
+                        const n = std.c.read(err_f.handle, &rbuf, rbuf.len);
+                        if (n > 0) {
+                            capture.append(rbuf[0..@intCast(n)]);
+                        } else if (n == 0) {
+                            err_f.close(self.io);
+                            err_open = false;
+                            break;
+                        } else {
+                            const e = posix.errno(n);
+                            if (e == .INTR) continue;
+                            if (e == .AGAIN) break;
+                            err_f.close(self.io);
+                            err_open = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // On timeout or abort, terminate the entire process group (SIGTERM -> brief grace -> SIGKILL).
+        var wait_status: c_int = 0;
+        if (timed_out or aborted_run) {
+            _ = std.c.kill(-pid, .TERM);
+            _ = std.c.kill(pid, .TERM);
+            var waited_ms: usize = 0;
+            while (waited_ms < 150) : (waited_ms += 10) {
+                const wr = std.c.waitpid(pid, &wait_status, std.c.W.NOHANG);
+                if (wr == pid or wr < 0) {
+                    reaped = true;
+                    break;
+                }
+                std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
+            }
+            if (!reaped) {
+                _ = std.c.kill(-pid, .KILL);
+                _ = std.c.kill(pid, .KILL);
+            }
+            // Also ensure any lingering group members receive SIGKILL even if leader exited on SIGTERM.
+            _ = std.c.kill(-pid, .KILL);
+        }
+
+        if (!reaped) {
+            while (true) {
+                const wr = std.c.waitpid(pid, &wait_status, 0);
+                if (wr < 0 and posix.errno(wr) == .INTR) continue;
+                reaped = true;
+                break;
+            }
+        }
+
+        // Clear active_bash_pgid now that the child is reaped so its PID can never be signaled after reuse.
+        self.proc_mu.lockUncancelable(self.io);
+        if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
+        self.proc_mu.unlock(self.io);
+
+        // Drain any final buffered bytes from pipes before closing.
+        if (out_open) {
+            while (true) {
+                const n = std.c.read(out_f.handle, &rbuf, rbuf.len);
+                if (n > 0) capture.append(rbuf[0..@intCast(n)]) else break;
+            }
+        }
+        if (err_open) {
+            while (true) {
+                const n = std.c.read(err_f.handle, &rbuf, rbuf.len);
+                if (n > 0) capture.append(rbuf[0..@intCast(n)]) else break;
+            }
+        }
+
+        const exit_code = decodeWaitStatus(wait_status);
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        try out.print(a, "exit_code: {d}\n", .{exit_code});
+        try capture.formatInto(a, &out);
+        if (timed_out) {
+            try out.print(a, "\n[command timed out after {d}ms]", .{timeout_ms});
+        } else if (aborted_run) {
+            try out.appendSlice(a, "\n[command aborted]");
+        }
+        return .{
+            .output = try out.toOwnedSlice(a),
+            .is_error = (exit_code != 0) or timed_out or aborted_run,
+        };
+    }
+
+    fn execBoardPost(self: *NativeWorker, args: std.json.ObjectMap) !ToolExecResult {
+        const a = self.allocator;
+        const hooks = self.board_hooks orelse {
+            return .{ .output = try a.dupe(u8, "error: board is not attached"), .is_error = true };
+        };
+        const text = getOptString(args, "text") orelse {
+            return .{ .output = try a.dupe(u8, "error: 'text' must be a non-empty string"), .is_error = true };
+        };
+        if (text.len == 0) {
+            return .{ .output = try a.dupe(u8, "error: 'text' must be a non-empty string"), .is_error = true };
+        }
+        const mode = parseBoardDeliveryOptions(args) catch |err| {
+            const msg = switch (err) {
+                error.InvalidDeliveryMode => "error: 'delivery' must be one of: auto, steer, follow_up, none",
+                error.InvalidNotifyFlag => "error: 'notify' must be a boolean",
+            };
+            return .{ .output = try a.dupe(u8, msg), .is_error = true };
+        };
+        const res = hooks.postFn(hooks.ctx, a, self.worker_name, text, mode) catch |err| {
+            return .{
+                .output = try std.fmt.allocPrint(a, "error: board_post failed: {s}", .{@errorName(err)}),
+                .is_error = true,
+            };
+        };
+        self.observeBoardHeadFromJson(res);
+        return .{ .output = res, .is_error = false };
+    }
+
+    fn execBoardRead(self: *NativeWorker, args: std.json.ObjectMap) !ToolExecResult {
+        const a = self.allocator;
+        const hooks = self.board_hooks orelse {
+            return .{ .output = try a.dupe(u8, "error: board is not attached"), .is_error = true };
+        };
+        var since: u64 = 0;
+        var limit: usize = 20;
+        if (args.get("since")) |sv| {
+            switch (sv) {
+                .null => {},
+                .integer => |iv| {
+                    since = std.math.cast(u64, iv) orelse {
+                        return .{ .output = try a.dupe(u8, "error: 'since' must be a non-negative integer"), .is_error = true };
+                    };
+                },
+                else => return .{ .output = try a.dupe(u8, "error: 'since' must be a non-negative integer"), .is_error = true },
+            }
+        }
+        if (args.get("limit")) |lv| {
+            switch (lv) {
+                .null => {},
+                .integer => |iv| {
+                    if (iv <= 0) {
+                        return .{ .output = try a.dupe(u8, "error: 'limit' must be a positive integer"), .is_error = true };
+                    }
+                    limit = @min(std.math.cast(usize, iv) orelse 100, 100);
+                },
+                else => return .{ .output = try a.dupe(u8, "error: 'limit' must be a positive integer"), .is_error = true },
+            }
+        }
+        const res = hooks.readFn(hooks.ctx, a, since, limit) catch |err| {
+            return .{
+                .output = try std.fmt.allocPrint(a, "error: board_read failed: {s}", .{@errorName(err)}),
+                .is_error = true,
+            };
+        };
+        self.observeBoardHeadFromJson(res);
+        return .{ .output = res, .is_error = false };
+    }
+
+    fn observeBoardHeadFromJson(self: *NativeWorker, json_body: []const u8) void {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_body, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const hv = parsed.value.object.get("head") orelse return;
+        if (hv != .integer) return;
+        const head = std.math.cast(u64, hv.integer) orelse return;
+        if (head < self.last_seen_board_seq) {
+            self.last_seen_board_seq = head;
+            self.last_notified_board_seq = head;
+        } else {
+            self.last_seen_board_seq = head;
+            self.last_notified_board_seq = @max(self.last_notified_board_seq, head);
+        }
+    }
+
+    /// Injects a compact 1-line unread board notice into the trailing unsent message when peers
+    /// have posted since `last_seen_board_seq`, and handles `board_clear` (`head < last_seen_board_seq`).
+    fn maybeInjectUnreadBoardNotice(self: *NativeWorker, history: *std.ArrayList(HistoryMsg)) void {
+        if (!self.allow.board_read) return;
+        const hooks = self.board_hooks orelse return;
+        const unreadFn = hooks.unreadInfoFn orelse return;
+
+        var info = unreadFn(hooks.ctx, self.last_seen_board_seq, self.worker_name);
+        if (info.head < self.last_seen_board_seq) {
+            // Board was cleared (`head` reset to 0 or smaller seq); rebase cursors cleanly.
+            self.last_seen_board_seq = 0;
+            self.last_notified_board_seq = 0;
+            info = unreadFn(hooks.ctx, 0, self.worker_name);
+        }
+        if (info.unread_from_others == 0 or info.head <= self.last_notified_board_seq) return;
+
+        const a = self.allocator;
+        const notice = std.fmt.allocPrint(
+            a,
+            "[board] {d} unread peer message(s) (head #{d}) — call board_read(since={d}) if relevant to your task",
+            .{ info.unread_from_others, info.head, self.last_seen_board_seq },
+        ) catch return;
+        defer a.free(notice);
+
+        // Append to the trailing unsent `user` or `tool` message so prior turns remain immutable for KV prefix cache.
+        if (history.items.len > 0) {
+            const last = &history.items[history.items.len - 1];
+            switch (last.*) {
+                .user => |*u_ptr| {
+                    const combined = std.fmt.allocPrint(a, "{s}\n\n{s}", .{ u_ptr.*, notice }) catch return;
+                    a.free(u_ptr.*);
+                    u_ptr.* = combined;
+                    self.last_notified_board_seq = info.head;
+                    return;
+                },
+                .tool => |*t_ptr| {
+                    const combined = std.fmt.allocPrint(a, "{s}\n\n{s}", .{ t_ptr.content, notice }) catch return;
+                    a.free(t_ptr.content);
+                    t_ptr.content = combined;
+                    self.last_notified_board_seq = info.head;
+                    return;
+                },
+                else => {},
+            }
+        }
+        const dup = a.dupe(u8, notice) catch return;
+        history.append(a, .{ .user = dup }) catch {
+            a.free(dup);
+            return;
+        };
+        self.last_notified_board_seq = info.head;
+    }
+
+    fn dispatchTool(self: *NativeWorker, name: []const u8, arguments_json: []const u8) !ToolExecResult {
+        const a = self.allocator;
+        if (!self.allow.isAllowed(name)) {
+            return .{
+                .output = try std.fmt.allocPrint(a, "error: tool '{s}' is not allowed", .{name}),
+                .is_error = true,
+            };
+        }
+
+        const trimmed = std.mem.trim(u8, arguments_json, " \t\r\n");
+        const json_src = if (trimmed.len > 0) trimmed else "{}";
+        var parsed = std.json.parseFromSlice(std.json.Value, a, json_src, .{}) catch {
+            return .{
+                .output = try a.dupe(u8, "error: invalid JSON tool arguments"),
+                .is_error = true,
+            };
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            return .{
+                .output = try a.dupe(u8, "error: tool arguments must be a JSON object"),
+                .is_error = true,
+            };
+        }
+        const args = parsed.value.object;
+
+        if (std.mem.eql(u8, name, "read_file")) return execReadFile(a, self.io, self.cwd, args);
+        if (std.mem.eql(u8, name, "edit_file")) return execEditFile(a, self.io, self.cwd, args);
+        if (std.mem.eql(u8, name, "bash")) return self.execBash(args);
+        if (std.mem.eql(u8, name, "board_post")) return self.execBoardPost(args);
+        if (std.mem.eql(u8, name, "board_read")) return self.execBoardRead(args);
+        return .{
+            .output = try std.fmt.allocPrint(a, "error: unknown tool '{s}'", .{name}),
+            .is_error = true,
+        };
+    }
+
+    fn workerMain(self: *NativeWorker) void {
+        const a = self.allocator;
+        var history: std.ArrayList(HistoryMsg) = .empty;
+        defer {
+            for (history.items) |m| m.deinit(a);
+            history.deinit(a);
+        }
+
+        // Seed immutable system prompt once at history[0] for KV prefix-cache stability.
+        if (a.dupe(u8, self.system_prompt_text)) |sys_copy| {
+            history.append(a, .{ .system = sys_copy }) catch a.free(sys_copy);
+        } else |_| {}
+
+        // Initialize board unread cursor to the current board head at spawn time.
+        if (self.board_hooks) |hooks| {
+            if (hooks.unreadInfoFn) |unreadFn| {
+                const init_info = unreadFn(hooks.ctx, 0, self.worker_name);
+                self.last_seen_board_seq = init_info.head;
+                self.last_notified_board_seq = init_info.head;
+            }
+        }
+
+        outer: while (true) {
+            // Wait at 0% CPU on `mailbox_cv` until work arrives or `terminating` is set.
+            var next_prompt: ?[]u8 = null;
+            self.mailbox_mu.lockUncancelable(self.io);
+            while (true) {
+                if (self.terminating) {
+                    self.mailbox_mu.unlock(self.io);
+                    break :outer;
+                }
+                if (self.steer_queue.items.len > 0) {
+                    next_prompt = self.steer_queue.orderedRemove(0);
+                    break;
+                }
+                if (self.follow_up_queue.items.len > 0) {
+                    next_prompt = self.follow_up_queue.orderedRemove(0);
+                    break;
+                }
+                if (self.abort_requested) {
+                    self.abort_requested = false;
+                    self.tel.mu.lockUncancelable(self.io);
+                    if (self.tel.state == .running) {
+                        self.tel.aborted = true;
+                        self.tel.setActiveToolLocked(null);
+                        self.tel.thinking_chars = 0;
+                        self.tel.state = .idle;
+                        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                        self.tel.pushEventLocked("{\"type\":\"agent_settled\",\"aborted\":true}");
+                    }
+                    self.tel.mu.unlock(self.io);
+                    self.tel.cv.broadcast(self.io);
+                } else {
+                    self.tel.mu.lockUncancelable(self.io);
+                    if (self.tel.state == .running) {
+                        self.tel.setActiveToolLocked(null);
+                        self.tel.state = .idle;
+                        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                    }
+                    self.tel.mu.unlock(self.io);
+                    self.tel.cv.broadcast(self.io);
+                }
+                self.mailbox_cv.waitUncancelable(self.io, &self.mailbox_mu);
+            }
+            self.abort_requested = false;
+            self.mailbox_mu.unlock(self.io);
+
+            self.turn_cancel.reset(self.io);
+            self.drainAbortPipe();
+
+            const first_user = next_prompt.?;
+            history.append(a, .{ .user = first_user }) catch {
+                a.free(first_user);
+                continue;
+            };
+
+            self.tel.mu.lockUncancelable(self.io);
+            self.tel.state = .running;
+            self.tel.run_had_error = false;
+            self.tel.aborted = false;
+            self.tel.thinking_chars = 0;
+            self.tel.stream_text_buf.clearRetainingCapacity();
+            self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.tel.pushEventLocked("{\"type\":\"agent_start\"}");
+            self.tel.mu.unlock(self.io);
+            self.tel.cv.broadcast(self.io);
+
+            var burst_turns: u64 = 0;
+            while (burst_turns < self.max_turns) {
+                if (self.isTerminating()) break :outer;
+                if (self.isAbortedOrTerminating()) {
+                    self.settleAborted();
+                    break;
+                }
+                burst_turns += 1;
+
+                self.tel.mu.lockUncancelable(self.io);
+                self.tel.turns += 1;
+                const turn_no = self.tel.turns;
+                self.tel.thinking_chars = 0;
+                self.tel.stream_text_buf.clearRetainingCapacity();
+                self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                const ts_ev = std.fmt.allocPrint(a, "{{\"type\":\"turn_start\",\"turn\":{d}}}", .{turn_no}) catch null;
+                if (ts_ev) |s| {
+                    defer a.free(s);
+                    self.tel.pushEventLocked(s);
+                }
+                self.tel.mu.unlock(self.io);
+                self.tel.cv.broadcast(self.io);
+
+                self.maybeInjectUnreadBoardNotice(&history);
+
+                const req_body = buildChatRequestJson(
+                    a,
+                    self.model,
+                    self.worker_id,
+                    self.thinking,
+                    self.allow,
+                    history.items,
+                ) catch |err| {
+                    self.settleError("failed to serialize chat request", err);
+                    break;
+                };
+                defer a.free(req_body);
+
+                var acc: SseTurnAcc = .{
+                    .allocator = a,
+                    .io = self.io,
+                    .tel = self.tel,
+                };
+                defer acc.deinit();
+
+                const sse_res = mcp_http.postSseStream(
+                    a,
+                    self.io,
+                    self.sushi_url,
+                    "/v1/chat/completions",
+                    self.api_key,
+                    req_body,
+                    &self.turn_cancel,
+                    &acc,
+                    SseTurnAcc.onLine,
+                    .{},
+                ) catch |err| {
+                    if (err == error.Cancelled) {
+                        if (self.isTerminating()) break :outer;
+                        self.settleAborted();
+                        break;
+                    }
+                    self.settleError("chat completion stream failed", err);
+                    break;
+                };
+                defer sse_res.deinit(a);
+
+                if (sse_res.status < 200 or sse_res.status >= 300) {
+                    const detail = sse_res.error_body orelse "";
+                    const msg = std.fmt.allocPrint(a, "HTTP {d}: {s}", .{
+                        sse_res.status,
+                        truncateUtf8(detail, 512),
+                    }) catch null;
+                    defer if (msg) |m| a.free(m);
+                    self.settleErrorMessage(msg orelse "HTTP error from /v1/chat/completions");
+                    break;
+                }
+
+                // Commit turn token usage telemetry.
+                self.tel.mu.lockUncancelable(self.io);
+                self.tel.prompt_tokens += acc.prompt_tokens;
+                self.tel.completion_tokens += acc.completion_tokens;
+                self.tel.cached_tokens += acc.cached_tokens;
+                self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                self.tel.mu.unlock(self.io);
+
+                // Materialize tool calls (dropping empty slots if any).
+                var calls_list: std.ArrayList(ToolCall) = .empty;
+                errdefer {
+                    for (calls_list.items) |tc| tc.deinit(a);
+                    calls_list.deinit(a);
+                }
+                for (acc.tool_calls.items, 0..) |*ptc, idx| {
+                    if (ptc.name.items.len == 0) continue;
+                    const tc_id = if (ptc.id.items.len > 0)
+                        a.dupe(u8, ptc.id.items) catch break
+                    else
+                        std.fmt.allocPrint(a, "call_{d}_{d}", .{ turn_no, idx }) catch break;
+                    errdefer a.free(tc_id);
+                    const tc_name = a.dupe(u8, ptc.name.items) catch {
+                        a.free(tc_id);
+                        break;
+                    };
+                    const tc_args = a.dupe(u8, if (ptc.arguments.items.len > 0) ptc.arguments.items else "{}") catch {
+                        a.free(tc_id);
+                        a.free(tc_name);
+                        break;
+                    };
+                    calls_list.append(a, .{ .id = tc_id, .name = tc_name, .arguments = tc_args }) catch {
+                        a.free(tc_id);
+                        a.free(tc_name);
+                        a.free(tc_args);
+                        break;
+                    };
+                }
+                const owned_calls = calls_list.toOwnedSlice(a) catch {
+                    for (calls_list.items) |tc| tc.deinit(a);
+                    calls_list.deinit(a);
+                    self.settleErrorMessage("out of memory recording tool calls");
+                    break;
+                };
+
+                const asst_content: ?[]u8 = if (acc.content.items.len > 0)
+                    a.dupe(u8, acc.content.items) catch null
+                else if (owned_calls.len == 0)
+                    a.dupe(u8, "") catch null
+                else
+                    null;
+
+                history.append(a, .{ .assistant = .{
+                    .content = asst_content,
+                    .tool_calls = owned_calls,
+                } }) catch {
+                    if (asst_content) |c| a.free(c);
+                    for (owned_calls) |tc| tc.deinit(a);
+                    a.free(owned_calls);
+                    self.settleErrorMessage("out of memory appending assistant message");
+                    break;
+                };
+
+                if (owned_calls.len > 0) {
+                    // Execute each tool call in order (without holding `tel.mu` or `mailbox_mu`!).
+                    const saved_calls = history.items[history.items.len - 1].assistant.tool_calls;
+                    var aborted_mid_batch = false;
+                    for (saved_calls) |tc| {
+                        if (self.isAbortedOrTerminating()) {
+                            aborted_mid_batch = true;
+                            // Maintain valid OpenAI tool_call_id pairing in history.
+                            const id_c = a.dupe(u8, tc.id) catch continue;
+                            const body_c = a.dupe(u8, "error: aborted") catch {
+                                a.free(id_c);
+                                continue;
+                            };
+                            history.append(a, .{ .tool = .{ .tool_call_id = id_c, .content = body_c } }) catch {
+                                a.free(id_c);
+                                a.free(body_c);
+                            };
+                            continue;
+                        }
+
+                        // Reset `thinking_chars` on `tool_execution_start` (per #109 UI pill fix).
+                        self.tel.mu.lockUncancelable(self.io);
+                        self.tel.tool_calls += 1;
+                        self.tel.thinking_chars = 0;
+                        self.tel.stream_text_buf.clearRetainingCapacity();
+                        self.tel.setActiveToolLocked(tc.name);
+                        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                        const start_ev = std.fmt.allocPrint(a, "{{\"type\":\"tool_execution_start\",\"tool\":{f}}}", .{
+                            json_text.Str{ .s = truncateUtf8(tc.name, MAX_EVENT_FIELD_BYTES) },
+                        }) catch null;
+                        if (start_ev) |s| {
+                            defer a.free(s);
+                            self.tel.pushEventLocked(s);
+                        }
+                        self.tel.mu.unlock(self.io);
+                        self.tel.cv.broadcast(self.io);
+
+                        const exec_res = self.dispatchTool(tc.name, tc.arguments) catch |err| ToolExecResult{
+                            .output = std.fmt.allocPrint(a, "error: tool '{s}' failed: {s}", .{ tc.name, @errorName(err) }) catch a.dupe(u8, "error: tool failed") catch unreachable,
+                            .is_error = true,
+                        };
+
+                        self.tel.mu.lockUncancelable(self.io);
+                        self.tel.setActiveToolLocked(null);
+                        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                        const end_ev = std.fmt.allocPrint(a, "{{\"type\":\"tool_execution_end\",\"tool\":{f},\"isError\":{s}}}", .{
+                            json_text.Str{ .s = truncateUtf8(tc.name, MAX_EVENT_FIELD_BYTES) },
+                            if (exec_res.is_error) "true" else "false",
+                        }) catch null;
+                        if (end_ev) |s| {
+                            defer a.free(s);
+                            self.tel.pushEventLocked(s);
+                        }
+                        self.tel.mu.unlock(self.io);
+                        self.tel.cv.broadcast(self.io);
+
+                        const id_c = a.dupe(u8, tc.id) catch {
+                            a.free(exec_res.output);
+                            continue;
+                        };
+                        history.append(a, .{ .tool = .{ .tool_call_id = id_c, .content = exec_res.output } }) catch {
+                            a.free(id_c);
+                            a.free(exec_res.output);
+                        };
+                    }
+
+                    self.tel.mu.lockUncancelable(self.io);
+                    self.tel.thinking_chars = 0;
+                    self.tel.stream_text_buf.clearRetainingCapacity();
+                    self.tel.pushEventLocked("{\"type\":\"turn_end\"}");
+                    self.tel.mu.unlock(self.io);
+
+                    if (self.isTerminating()) break :outer;
+                    if (aborted_mid_batch or self.isAbortedOrTerminating()) {
+                        self.settleAborted();
+                        break;
+                    }
+
+                    // Check for live steering messages right after each tool batch.
+                    var steered_any = false;
+                    while (self.popNextSteer()) |steer_msg| {
+                        steered_any = true;
+                        history.append(a, .{ .user = steer_msg }) catch a.free(steer_msg);
+                    }
+                    if (steered_any) burst_turns = 0;
+                    continue;
+                }
+
+                // Assistant completed without tool calls: finalize assistant text & reset thinking_chars (per #109).
+                self.tel.mu.lockUncancelable(self.io);
+                self.tel.thinking_chars = 0;
+                self.tel.latest_assistant_text.clearRetainingCapacity();
+                Telemetry.appendBounded(a, &self.tel.latest_assistant_text, acc.content.items, MAX_ASSISTANT_TEXT_BYTES);
+                self.tel.stream_text_buf.clearRetainingCapacity();
+                self.tel.setActiveToolLocked(null);
+                self.tel.pushEventLocked("{\"type\":\"turn_end\"}");
+                self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                self.tel.mu.unlock(self.io);
+
+                if (self.isTerminating()) break :outer;
+                if (self.isAbortedOrTerminating()) {
+                    self.settleAborted();
+                    break;
+                }
+
+                // Check for pending steers or follow-ups atomically with transitioning to `.idle`.
+                self.mailbox_mu.lockUncancelable(self.io);
+                if (self.terminating) {
+                    self.mailbox_mu.unlock(self.io);
+                    break :outer;
+                }
+                if (self.steer_queue.items.len > 0) {
+                    const sm = self.steer_queue.orderedRemove(0);
+                    self.mailbox_mu.unlock(self.io);
+                    history.append(a, .{ .user = sm }) catch a.free(sm);
+                    burst_turns = 0;
+                    continue;
+                }
+                if (self.follow_up_queue.items.len > 0) {
+                    const fm = self.follow_up_queue.orderedRemove(0);
+                    self.mailbox_mu.unlock(self.io);
+                    history.append(a, .{ .user = fm }) catch a.free(fm);
+                    burst_turns = 0;
+                    continue;
+                }
+                self.tel.mu.lockUncancelable(self.io);
+                self.tel.state = .idle;
+                self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
+                self.tel.mu.unlock(self.io);
+                self.mailbox_mu.unlock(self.io);
+                self.tel.cv.broadcast(self.io);
+                break;
+            } else {
+                // Reached `max_turns` safety guard: settle cleanly to `idle`.
+                self.tel.mu.lockUncancelable(self.io);
+                self.tel.thinking_chars = 0;
+                self.tel.setActiveToolLocked(null);
+                self.tel.stream_text_buf.clearRetainingCapacity();
+                const mt_ev = std.fmt.allocPrint(a, "{{\"type\":\"max_turns_reached\",\"max_turns\":{d}}}", .{self.max_turns}) catch null;
+                if (mt_ev) |s| {
+                    defer a.free(s);
+                    self.tel.pushEventLocked(s);
+                }
+                if (self.tel.latest_assistant_text.items.len == 0) {
+                    Telemetry.appendBounded(a, &self.tel.latest_assistant_text, "[stopped: reached max_turns limit]", MAX_ASSISTANT_TEXT_BYTES);
+                }
+                self.tel.state = .idle;
+                self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+                self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
+                self.tel.mu.unlock(self.io);
+                self.tel.cv.broadcast(self.io);
+            }
+        }
+
+        // Clean worker exit.
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.thinking_chars = 0;
+        self.tel.stream_text_buf.clearRetainingCapacity();
+        self.tel.setActiveToolLocked(null);
+        self.tel.exit_code = 0;
+        self.tel.state = .exited;
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.pushEventLocked("{\"type\":\"exited\",\"exit_code\":0}");
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
+    }
+
+    fn settleAborted(self: *NativeWorker) void {
+        self.mailbox_mu.lockUncancelable(self.io);
+        self.abort_requested = false;
+        self.mailbox_mu.unlock(self.io);
+
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.thinking_chars = 0;
+        self.tel.aborted = true;
+        self.tel.setActiveToolLocked(null);
+        self.tel.stream_text_buf.clearRetainingCapacity();
+        self.tel.state = .idle;
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.pushEventLocked("{\"type\":\"agent_settled\",\"aborted\":true}");
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
+    }
+
+    fn settleError(self: *NativeWorker, prefix: []const u8, err: anyerror) void {
+        const msg = std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ prefix, @errorName(err) }) catch null;
+        defer if (msg) |m| self.allocator.free(m);
+        self.settleErrorMessage(msg orelse prefix);
+    }
+
+    fn settleErrorMessage(self: *NativeWorker, msg: []const u8) void {
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.thinking_chars = 0;
+        self.tel.stream_text_buf.clearRetainingCapacity();
+        self.tel.setActiveToolLocked(null);
+        self.tel.setLastErrorLocked(msg);
+        self.tel.run_had_error = true;
+        self.tel.state = .@"error";
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        const ev = std.fmt.allocPrint(self.allocator, "{{\"type\":\"error\",\"detail\":{f}}}", .{
+            json_text.Str{ .s = truncateUtf8(msg, MAX_EVENT_FIELD_BYTES) },
+        }) catch null;
+        if (ev) |s| {
+            defer self.allocator.free(s);
+            self.tel.pushEventLocked(s);
+        }
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
+    }
+};
+
+// ── Host Unit Tests ─────────────────────────────────────────────────────
+
+fn waitTelNotRunning(tel: *Telemetry, io: std.Io, timeout_ms: u64) WorkerState {
+    const deadline_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds() +
+        @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    tel.mu.lockUncancelable(io);
+    defer tel.mu.unlock(io);
+    while (tel.state == .running) {
+        const now_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+        if (now_ns >= deadline_ns) break;
+        const rem_ns = deadline_ns - now_ns;
+        const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+        tel.cv.waitTimeout(io, &tel.mu, .{
+            .duration = .{ .raw = .fromMilliseconds(rem_ms), .clock = .awake },
+        }) catch {};
+    }
+    return tel.state;
+}
+
+test "mcp_native_worker: security confinement allows .github/ and blocks .., symlink escapes, secrets, and symlink writes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var outside_tmp = std.testing.tmpDir(.{});
+    defer outside_tmp.cleanup();
+    const outside_real = try outside_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(outside_real);
+
+    // Create allowed files including `.github/workflows/ci.yml` and `.gitignore`.
+    try tmp.dir.createDirPath(io, ".github/workflows");
+    const ci_path = try std.fs.path.join(a, &.{ root_real, ".github", "workflows", "ci.yml" });
+    defer a.free(ci_path);
+    try mcp_http.writeFileAtomic(a, io, ci_path, "name: CI\n");
+
+    const gi_path = try std.fs.path.join(a, &.{ root_real, ".gitignore" });
+    defer a.free(gi_path);
+    try mcp_http.writeFileAtomic(a, io, gi_path, ".zig-cache/\n");
+
+    // Create secret files/dirs inside workspace.
+    const env_path = try std.fs.path.join(a, &.{ root_real, ".env" });
+    defer a.free(env_path);
+    try mcp_http.writeFileAtomic(a, io, env_path, "SECRET=1\n");
+
+    const env_local = try std.fs.path.join(a, &.{ root_real, ".env.local" });
+    defer a.free(env_local);
+    try mcp_http.writeFileAtomic(a, io, env_local, "SECRET=2\n");
+
+    const ssh_key = try std.fs.path.join(a, &.{ root_real, ".ssh", "id_rsa" });
+    defer a.free(ssh_key);
+    try mcp_http.writeFileAtomic(a, io, ssh_key, "KEY\n");
+
+    const outside_file = try std.fs.path.join(a, &.{ outside_real, "secret.txt" });
+    defer a.free(outside_file);
+    try mcp_http.writeFileAtomic(a, io, outside_file, "outside\n");
+
+    // Create symlink escaping outside workspace + dangling symlink + inside symlink.
+    const esc_link = try std.fs.path.join(a, &.{ root_real, "esc_link.txt" });
+    defer a.free(esc_link);
+    {
+        const target_z = try a.dupeSentinel(u8, outside_file, 0);
+        defer a.free(target_z);
+        const link_z = try a.dupeSentinel(u8, esc_link, 0);
+        defer a.free(link_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z.ptr, link_z.ptr));
+    }
+
+    const dangling_link = try std.fs.path.join(a, &.{ root_real, "dangling.txt" });
+    defer a.free(dangling_link);
+    {
+        const target = try std.fs.path.join(a, &.{ outside_real, "does_not_exist.txt" });
+        defer a.free(target);
+        const target_z = try a.dupeSentinel(u8, target, 0);
+        defer a.free(target_z);
+        const link_z = try a.dupeSentinel(u8, dangling_link, 0);
+        defer a.free(link_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z.ptr, link_z.ptr));
+    }
+
+    const inside_link = try std.fs.path.join(a, &.{ root_real, "inside_link.yml" });
+    defer a.free(inside_link);
+    {
+        const target_z = try a.dupeSentinel(u8, ci_path, 0);
+        defer a.free(target_z);
+        const link_z = try a.dupeSentinel(u8, inside_link, 0);
+        defer a.free(link_z);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z.ptr, link_z.ptr));
+    }
+
+    // 1. Non-secret repo dotfiles are allowed for read and write.
+    switch (try confineCodingPath(a, io, root_real, ".github/workflows/ci.yml")) {
+        .ok => |p| a.free(p),
+        .refused => return error.TestUnexpectedResult,
+    }
+    switch (try confineCodingWriteTarget(a, io, root_real, ".github/workflows/new.yml")) {
+        .ok => |p| a.free(p),
+        .refused => return error.TestUnexpectedResult,
+    }
+    switch (try confineCodingPath(a, io, root_real, ".gitignore")) {
+        .ok => |p| a.free(p),
+        .refused => return error.TestUnexpectedResult,
+    }
+
+    // 2. Traversal, outside absolute paths, secrets, and escaping symlinks are refused for reads.
+    for ([_][]const u8{
+        "../outside",
+        outside_file,
+        ".env",
+        ".env.local",
+        ".ssh/id_rsa",
+        "esc_link.txt",
+        "dangling.txt",
+    }) |bad| {
+        switch (try confineCodingPath(a, io, root_real, bad)) {
+            .ok => |p| {
+                a.free(p);
+                return error.TestUnexpectedResult;
+            },
+            .refused => {},
+        }
+    }
+
+    // 3. Writes also refuse traversal, secrets, existing symlinks (even internal), and dangling symlinks.
+    for ([_][]const u8{
+        "../escape.txt",
+        outside_file,
+        ".env",
+        ".ssh/config",
+        "certs/server.key",
+        "esc_link.txt",
+        "dangling.txt",
+        "inside_link.yml",
+        ".github/workflows",
+    }) |bad| {
+        switch (try confineCodingWriteTarget(a, io, root_real, bad)) {
+            .ok => |p| {
+                a.free(p);
+                return error.TestUnexpectedResult;
+            },
+            .refused => {},
+        }
+    }
+}
+
+test "mcp_native_worker: bash timeout kills entire process group and bounds output with head+tail UTF-8 truncation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    // Create a minimal NativeWorker (no thread started) to directly test `execBash`.
+    var abort_pipe: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+    for (abort_pipe) |fd| {
+        _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+        const cur_fl = std.c.fcntl(fd, std.c.F.GETFL, @as(c_int, 0));
+        if (cur_fl >= 0) {
+            const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+            _ = std.c.fcntl(fd, std.c.F.SETFL, cur_fl | nonblock);
+        }
+    }
+    var nw: NativeWorker = .{
+        .allocator = a,
+        .io = io,
+        .tel = &tel,
+        .worker_id = try a.dupe(u8, "w1"),
+        .worker_name = try a.dupe(u8, "basher"),
+        .cwd = try a.dupe(u8, root_real),
+        .model = try a.dupe(u8, "mock"),
+        .sushi_url = try a.dupe(u8, "http://127.0.0.1:1"),
+        .api_key = null,
+        .mcp_url = try a.dupe(u8, "http://127.0.0.1:12346"),
+        .thinking = null,
+        .system_prompt_text = try a.dupe(u8, "sys"),
+        .allow = .{},
+        .board_hooks = null,
+        .max_turns = 8,
+        .abort_pipe = abort_pipe,
+    };
+    defer {
+        _ = std.c.close(nw.abort_pipe[0]);
+        _ = std.c.close(nw.abort_pipe[1]);
+        a.free(nw.worker_id);
+        a.free(nw.worker_name);
+        a.free(nw.cwd);
+        a.free(nw.model);
+        a.free(nw.sushi_url);
+        if (nw.mcp_url) |u| a.free(u);
+        a.free(nw.system_prompt_text);
+    }
+
+    // 1. Timeout kills both `/bin/sh` AND background grandchild `sleep 30` in its process group!
+    {
+        const pid_file = try std.fs.path.join(a, &.{ root_real, "grandchild.pid" });
+        defer a.free(pid_file);
+        const cmd = try std.fmt.allocPrint(a, "sleep 30 & echo $! > \"{s}\"; wait", .{pid_file});
+        defer a.free(cmd);
+        const args_json = try std.fmt.allocPrint(a, "{{\"command\":{f},\"timeout_ms\":1000}}", .{json_text.Str{ .s = cmd }});
+        defer a.free(args_json);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{});
+        defer parsed.deinit();
+        const res = try nw.execBash(parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "[command timed out after 1000ms]") != null);
+
+        const pid_text = try std.Io.Dir.cwd().readFileAlloc(io, pid_file, a, .limited(64));
+        defer a.free(pid_text);
+        const gc_pid = try std.fmt.parseInt(posix.pid_t, std.mem.trim(u8, pid_text, " \t\r\n"), 10);
+        // Poll briefly for kernel to finish tearing down the SIGKILLed grandchild.
+        var dead = false;
+        for (0..30) |_| {
+            const probe = std.c.kill(gc_pid, @fromBackingInt(@intCast(0)));
+            if (probe != 0 and posix.errno(probe) == .SRCH) {
+                dead = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expect(dead);
+    }
+
+    // 2. Output >24 KiB is bounded to 12 KiB head + truncation marker + 12 KiB tail (valid UTF-8).
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            a,
+            "{\"command\":\"python3 -c 'import sys; sys.stdout.write(\\\"HEAD-\\\" + (\\\"A\\\" * 15000) + (\\\"B\\\" * 15000) + \\\"-TAIL\\\")'\"}",
+            .{},
+        );
+        defer parsed.deinit();
+        const res = try nw.execBash(parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.startsWith(u8, res.output, "exit_code: 0\nHEAD-"));
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "...[truncated ") != null);
+        try std.testing.expect(std.mem.endsWith(u8, res.output, "-TAIL"));
+        try std.testing.expect(res.output.len < 26 * 1024);
+    }
+
+    // 3. Environment forwards SUSHI_AGENT_NAME, SUSHI_URL, SUSHI_MCP_URL and scrubs unset SUSHI_API_KEY.
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            a,
+            "{\"command\":\"printf '%s|%s|%s|%s' \\\"$SUSHI_AGENT_NAME\\\" \\\"$SUSHI_URL\\\" \\\"$SUSHI_MCP_URL\\\" \\\"${SUSHI_API_KEY:-UNSET}\\\"\"}",
+            .{},
+        );
+        defer parsed.deinit();
+        const res = try nw.execBash(parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expectEqualStrings("exit_code: 0\nbasher|http://127.0.0.1:1|http://127.0.0.1:12346|UNSET", res.output);
+    }
+}
+
+test "mcp_native_worker: multi-turn 5-tool SSE loop, telemetry, allowlist, steer, follow_up, and <500ms soft/hard abort" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Seed workspace file for `read_file` & `edit_file`.
+    const sample_path = try std.fs.path.join(a, &.{ root_real, "hello.txt" });
+    defer a.free(sample_path);
+    try mcp_http.writeFileAtomic(a, io, sample_path, "line1\nreplace_me\nline3\n");
+
+    // Loopback mock OpenAI SSE server scripting multi-turn tool calls, allowlist check, steer/follow_up, and slow stream abort.
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const MockOpenAi = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        turn_count: std.atomic.Value(u32) = .init(0),
+        pause_stream: std.atomic.Value(bool) = .init(false),
+        stream_paused_at_delta: std.atomic.Value(bool) = .init(false),
+        release_pause: std.atomic.Value(bool) = .init(false),
+        saw_disallowed_schema: std.atomic.Value(bool) = .init(false),
+        saw_disallowed_tool_err: std.atomic.Value(bool) = .init(false),
+        saw_steer_in_history: std.atomic.Value(bool) = .init(false),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) void {
+            var buf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+            _ = std.c.write(cfd, "\r\n", 2);
+        }
+
+        fn sendSseHeaders(cfd: posix.socket_t) void {
+            const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var req_buf: [65536]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const sep = std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") orelse continue;
+                const body = req_buf[sep + 4 .. total];
+
+                // Mode A: Allowlist test worker (`"prompt_cache_key":"allow1"`).
+                if (std.mem.indexOf(u8, body, "\"prompt_cache_key\":\"allow1\"") != null) {
+                    const msgs_pos = std.mem.indexOf(u8, body, "\"messages\":") orelse body.len;
+                    const tools_section = body[0..msgs_pos];
+                    if (std.mem.indexOf(u8, tools_section, "\"name\":\"edit_file\"") != null) {
+                        self.saw_disallowed_schema.store(true, .release);
+                    }
+                    sendSseHeaders(cfd);
+                    if (std.mem.indexOf(u8, body, "is not allowed") != null) {
+                        self.saw_disallowed_tool_err.store(true, .release);
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"blocked-ok\"}}]}\n\n");
+                    } else {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_bad\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"old_string\\\":\\\"a\\\",\\\"new_string\\\":\\\"b\\\"}\"}}]}}]}\n\n");
+                    }
+                    sendChunk(cfd, "data: [DONE]\n\n");
+                    sendChunk(cfd, "");
+                    continue;
+                }
+
+                // Mode B: Slow SSE abort test (`"prompt_cache_key":"abort1"`).
+                if (std.mem.indexOf(u8, body, "\"prompt_cache_key\":\"abort1\"") != null) {
+                    sendSseHeaders(cfd);
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking-abort\"}}]}\n\n");
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"partial-stream\"}}]}\n\n");
+                    self.stream_paused_at_delta.store(true, .release);
+                    while (!self.release_pause.load(.acquire) and !self.stop.load(.acquire)) {
+                        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+                    }
+                    continue;
+                }
+
+                // Mode C: Full 5-tool + steer + follow_up worker (`"prompt_cache_key":"full1"`).
+                if (std.mem.indexOf(u8, body, "STEER_NOW") != null) {
+                    self.saw_steer_in_history.store(true, .release);
+                }
+                const turn = self.turn_count.fetchAdd(1, .acq_rel);
+                sendSseHeaders(cfd);
+                switch (turn) {
+                    0 => {
+                        // Turn 1: call `read_file` + `edit_file` (with chunked arguments & reasoning).
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step 1\"}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\"}\"}}]}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"old_string\\\":\"}}]}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"\\\"replace_me\\\",\\\"new_string\\\":\\\"UPDATED\\\"}\"}}]}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n");
+                    },
+                    1 => {
+                        // Turn 2: call `bash`, `board_post`, `board_read`.
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c3\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"cat hello.txt\\\"}\"}}]}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"c4\",\"function\":{\"name\":\"board_post\",\"arguments\":\"{\\\"text\\\":\\\"@peer hello\\\",\\\"notify\\\":false}\"}}]}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"c5\",\"function\":{\"name\":\"board_read\",\"arguments\":\"{\\\"since\\\":0,\\\"limit\\\":5}\"}}]}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":220,\"completion_tokens\":30,\"prompt_tokens_details\":{\"cached_tokens\":180}}}\n\n");
+                    },
+                    2 => {
+                        // Turn 3: final assistant text (with live streaming pause so test can inspect thinking_chars & streaming_chars!).
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"verifying\"}}]}\n\n");
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"all-5-tools-ok\"}}]}\n\n");
+                        if (self.pause_stream.load(.acquire)) {
+                            self.stream_paused_at_delta.store(true, .release);
+                            while (!self.release_pause.load(.acquire) and !self.stop.load(.acquire)) {
+                                std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+                            }
+                        }
+                        sendChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":260}}}\n\n");
+                    },
+                    else => {
+                        // Turn 4+: check STEER_NOW first (history is append-only, so FOLLOW_UP_MSG stays in earlier messages).
+                        if (std.mem.indexOf(u8, body, "STEER_NOW") != null) {
+                            sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"steer-reply-ok\"}}]}\n\n");
+                        } else {
+                            sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"followup-reply-ok\"}}]}\n\n");
+                        }
+                        sendChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":350,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":310}}}\n\n");
+                    },
+                }
+                sendChunk(cfd, "data: [DONE]\n\n");
+                sendChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock = MockOpenAi{ .lfd = listen_fd };
+    mock.pause_stream.store(true, .release);
+    const srv_t = try std.Thread.spawn(.{}, MockOpenAi.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        mock.release_pause.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    // Fake in-process board hooks to verify `board_post` (with `notify:false` -> `.none`) and `board_read`.
+    const FakeBoard = struct {
+        post_calls: std.atomic.Value(u32) = .init(0),
+        read_calls: std.atomic.Value(u32) = .init(0),
+        saw_none_mode: std.atomic.Value(bool) = .init(false),
+
+        fn post(raw: *anyopaque, alloc: std.mem.Allocator, agent: []const u8, text: []const u8, mode: DeliveryMode) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.post_calls.fetchAdd(1, .acq_rel);
+            if (mode == .none) self.saw_none_mode.store(true, .release);
+            return std.fmt.allocPrint(alloc, "{{\"seq\":1,\"head\":1,\"agent\":{f},\"len\":{d},\"steered\":0,\"woken\":0,\"queued\":0,\"failed\":0}}", .{
+                json_text.Str{ .s = agent },
+                text.len,
+            });
+        }
+
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, _: u64, _: usize) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.read_calls.fetchAdd(1, .acq_rel);
+            return alloc.dupe(u8, "{\"head\":1,\"messages\":[{\"seq\":1,\"agent\":\"coder\",\"text\":\"@peer hello\"}]}");
+        }
+    };
+    var fake_board: FakeBoard = .{};
+    const hooks: BoardHooks = .{
+        .ctx = &fake_board,
+        .postFn = FakeBoard.post,
+        .readFn = FakeBoard.read,
+    };
+
+    // 1. Full 5-tool multi-turn run + live thinking_chars/streaming_chars + token usage + follow_up + steer.
+    {
+        var tel: Telemetry = .{ .allocator = a, .io = io };
+        defer tel.deinit();
+
+        const nw = try NativeWorker.start(a, io, &tel, .{
+            .worker_id = "full1",
+            .worker_name = "coder",
+            .cwd = root_real,
+            .model = "mock-model",
+            .sushi_url = url,
+            .initial_prompt = "run all 5 tools",
+            .board_hooks = hooks,
+        });
+        defer nw.deinit();
+
+        // Wait until turn 3 pauses mid-stream so we can assert live `thinking_chars` & `streaming_chars`.
+        for (0..200) |_| {
+            if (mock.stream_paused_at_delta.load(.acquire)) break;
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expect(mock.stream_paused_at_delta.load(.acquire));
+
+        var saw_live_stream = false;
+        for (0..50) |_| {
+            tel.mu.lockUncancelable(io);
+            const tc = tel.thinking_chars;
+            const sc = tel.stream_text_buf.items.len;
+            tel.mu.unlock(io);
+            if (tc == "verifying".len and sc == "all-5-tools-ok".len) {
+                saw_live_stream = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+        }
+        try std.testing.expect(saw_live_stream);
+
+        // Release pause -> worker finishes turn 3 and settles to `idle` with thinking_chars reset to 0 (#109).
+        mock.release_pause.store(true, .release);
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            try std.testing.expectEqual(@as(u64, 3), tel.turns);
+            try std.testing.expectEqual(@as(u64, 5), tel.tool_calls);
+            try std.testing.expectEqual(@as(usize, 0), tel.thinking_chars);
+            try std.testing.expectEqual(@as(usize, 0), tel.stream_text_buf.items.len);
+            try std.testing.expectEqual(@as(u64, 620), tel.prompt_tokens);
+            try std.testing.expectEqual(@as(u64, 65), tel.completion_tokens);
+            try std.testing.expectEqual(@as(u64, 440), tel.cached_tokens);
+            try std.testing.expectEqualStrings("all-5-tools-ok", tel.latest_assistant_text.items);
+        }
+
+        try std.testing.expectEqual(@as(u32, 1), fake_board.post_calls.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 1), fake_board.read_calls.load(.acquire));
+        try std.testing.expect(fake_board.saw_none_mode.load(.acquire));
+
+        // Verify `edit_file` actually modified `hello.txt` on disk atomically.
+        const disk = try std.Io.Dir.cwd().readFileAlloc(io, sample_path, a, .limited(1024));
+        defer a.free(disk);
+        try std.testing.expectEqualStrings("line1\nUPDATED\nline3\n", disk);
+
+        // Follow-up wakes idle worker cleanly.
+        const fu_id = try nw.followUp("FOLLOW_UP_MSG");
+        a.free(fu_id);
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            try std.testing.expectEqualStrings("followup-reply-ok", tel.latest_assistant_text.items);
+            try std.testing.expectEqual(@as(u64, 4), tel.turns);
+        }
+
+        // Steer wakes idle worker cleanly.
+        const st_id = try nw.steer("STEER_NOW");
+        a.free(st_id);
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+        try std.testing.expect(mock.saw_steer_in_history.load(.acquire));
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            try std.testing.expectEqualStrings("steer-reply-ok", tel.latest_assistant_text.items);
+        }
+    }
+
+    // 2. Tool allowlist (`read_file,board_post`) omits `edit_file` from schema and rejects runtime dispatch.
+    {
+        var tel: Telemetry = .{ .allocator = a, .io = io };
+        defer tel.deinit();
+
+        const nw = try NativeWorker.start(a, io, &tel, .{
+            .worker_id = "allow1",
+            .worker_name = "reader",
+            .cwd = root_real,
+            .model = "mock-model",
+            .sushi_url = url,
+            .tools = "read_file,board_post",
+            .initial_prompt = "try edit",
+            .board_hooks = hooks,
+        });
+        defer nw.deinit();
+
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+        try std.testing.expect(!mock.saw_disallowed_schema.load(.acquire));
+        try std.testing.expect(mock.saw_disallowed_tool_err.load(.acquire));
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            try std.testing.expectEqualStrings("blocked-ok", tel.latest_assistant_text.items);
+        }
+    }
+
+    // 3. Soft abort cancels in-flight SSE stream in <500ms and settles to `idle`; hard terminate exits cleanly.
+    {
+        mock.stream_paused_at_delta.store(false, .release);
+        mock.release_pause.store(false, .release);
+
+        var tel: Telemetry = .{ .allocator = a, .io = io };
+        defer tel.deinit();
+
+        const nw = try NativeWorker.start(a, io, &tel, .{
+            .worker_id = "abort1",
+            .worker_name = "aborter",
+            .cwd = root_real,
+            .model = "mock-model",
+            .sushi_url = url,
+            .initial_prompt = "stall",
+        });
+        defer nw.deinit();
+
+        for (0..200) |_| {
+            if (mock.stream_paused_at_delta.load(.acquire)) break;
+            std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+        }
+        try std.testing.expect(mock.stream_paused_at_delta.load(.acquire));
+
+        const t0_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        const ab_id = try nw.softAbort();
+        a.free(ab_id);
+        try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 2000));
+        const elapsed_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0_ms;
+        try std.testing.expect(elapsed_ms < 500);
+
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            try std.testing.expect(tel.aborted);
+            try std.testing.expectEqual(@as(usize, 0), tel.thinking_chars);
+        }
+
+        nw.terminateAndJoin();
+        {
+            tel.mu.lockUncancelable(io);
+            defer tel.mu.unlock(io);
+            try std.testing.expectEqual(WorkerState.exited, tel.state);
+            try std.testing.expectEqual(@as(?i32, 0), tel.exit_code);
+        }
+
+        mock.release_pause.store(true, .release);
+    }
+}
+
+test "mcp_native_worker: unread board notice injects on next turn and resets cleanly after board clear" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 8));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const SimulatedBoard = struct {
+        head: std.atomic.Value(u64) = .init(5),
+        unread_count: std.atomic.Value(usize) = .init(0),
+
+        fn post(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8, _: DeliveryMode) anyerror![]u8 {
+            return alloc.dupe(u8, "{\"seq\":1,\"head\":1,\"steered\":0,\"woken\":0,\"queued\":0,\"failed\":0}");
+        }
+
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, _: u64, _: usize) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const h = self.head.load(.acquire);
+            return std.fmt.allocPrint(alloc, "{{\"head\":{d},\"messages\":[]}}", .{h});
+        }
+
+        fn unreadInfo(raw: *anyopaque, since_seq: u64, _: []const u8) UnreadInfo {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const h = self.head.load(.acquire);
+            if (h <= since_seq) return .{ .head = h, .unread_from_others = 0 };
+            return .{ .head = h, .unread_from_others = self.unread_count.load(.acquire) };
+        }
+    };
+    var sim_board: SimulatedBoard = .{};
+
+    const MockSrv = struct {
+        lfd: posix.socket_t,
+        board: *SimulatedBoard,
+        stop: std.atomic.Value(bool) = .init(false),
+        turn: std.atomic.Value(u32) = .init(0),
+        saw_first_notice: std.atomic.Value(bool) = .init(false),
+        saw_post_clear_notice: std.atomic.Value(bool) = .init(false),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) void {
+            var buf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+            _ = std.c.write(cfd, "\r\n", 2);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var req_buf: [65536]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const sep = std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") orelse continue;
+                const body = req_buf[sep + 4 .. total];
+                const t = self.turn.fetchAdd(1, .acq_rel);
+
+                const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                switch (t) {
+                    0 => {
+                        // Simulate a peer posting 2 messages while turn 1 runs (`head` advances 5 -> 7).
+                        self.board.head.store(7, .release);
+                        self.board.unread_count.store(2, .release);
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]}}]}\n\n");
+                    },
+                    1 => {
+                        if (std.mem.indexOf(u8, body, "[board] 2 unread peer message(s) (head #7)") != null and
+                            std.mem.indexOf(u8, body, "board_read(since=5)") != null)
+                        {
+                            self.saw_first_notice.store(true, .release);
+                        }
+                        // Call `board_read` to sync cursor to head 7.
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t2\",\"function\":{\"name\":\"board_read\",\"arguments\":\"{\\\"since\\\":5}\"}}]}}]}\n\n");
+                    },
+                    2 => {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"done-turn-3\"}}]}\n\n");
+                    },
+                    else => {
+                        if (std.mem.indexOf(u8, body, "[board] 1 unread peer message(s) (head #1)") != null and
+                            std.mem.indexOf(u8, body, "board_read(since=0)") != null)
+                        {
+                            self.saw_post_clear_notice.store(true, .release);
+                        }
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"after-clear-ok\"}}]}\n\n");
+                    },
+                }
+                sendChunk(cfd, "data: [DONE]\n\n");
+                sendChunk(cfd, "");
+            }
+        }
+    };
+
+    var srv = MockSrv{ .lfd = listen_fd, .board = &sim_board };
+    const srv_t = try std.Thread.spawn(.{}, MockSrv.run, .{&srv});
+    defer {
+        srv.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "unread1",
+        .worker_name = "alice",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "start",
+        .board_hooks = .{
+            .ctx = &sim_board,
+            .postFn = SimulatedBoard.post,
+            .readFn = SimulatedBoard.read,
+            .unreadInfoFn = SimulatedBoard.unreadInfo,
+        },
+    });
+    defer nw.deinit();
+
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    try std.testing.expect(srv.saw_first_notice.load(.acquire));
+
+    // Simulate `board_clear` resetting head 7 -> 0, then a peer posting seq #1.
+    sim_board.head.store(1, .release);
+    sim_board.unread_count.store(1, .release);
+
+    const fu_id = try nw.followUp("check again");
+    a.free(fu_id);
+    try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
+    try std.testing.expect(srv.saw_post_clear_notice.load(.acquire));
+}

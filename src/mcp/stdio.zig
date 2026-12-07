@@ -18,6 +18,7 @@ const repl_tools = @import("../repl_tools.zig");
 const json_text = @import("../text/json_text.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
+const native_worker = @import("native_worker.zig");
 const pi_bridge = @import("pi_bridge.zig");
 
 pub const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -256,6 +257,47 @@ pub const ServerCtx = struct {
         for (self.active_calls.items) |c| c.slot.cancel(self.io);
     }
 
+    /// Attaches in-process board hooks to `self.bridge` once `self` is pinned at its final address.
+    pub fn attachBoardHooks(self: *ServerCtx) void {
+        self.bridge.setBoardHooks(.{
+            .ctx = self,
+            .postFn = serverCtxBoardPostHook,
+            .readFn = serverCtxBoardReadHook,
+            .unreadInfoFn = serverCtxBoardUnreadHook,
+        });
+    }
+
+    fn serverCtxBoardPostHook(
+        raw_ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        agent: []const u8,
+        text: []const u8,
+        mode: pi_bridge.DeliveryMode,
+    ) anyerror![]u8 {
+        const self: *ServerCtx = @ptrCast(@alignCast(raw_ctx));
+        return self.postToBoardWithMode(allocator, agent, text, mode);
+    }
+
+    fn serverCtxBoardReadHook(
+        raw_ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        since: u64,
+        limit: usize,
+    ) anyerror![]u8 {
+        const self: *ServerCtx = @ptrCast(@alignCast(raw_ctx));
+        return self.board.readJson(allocator, since, limit);
+    }
+
+    fn serverCtxBoardUnreadHook(
+        raw_ctx: *anyopaque,
+        since_seq: u64,
+        self_agent: []const u8,
+    ) native_worker.UnreadInfo {
+        const self: *ServerCtx = @ptrCast(@alignCast(raw_ctx));
+        const info = self.board.unreadInfo(since_seq, self_agent);
+        return .{ .head = info.head, .unread_from_others = info.unread_from_others };
+    }
+
     /// Posts a message to the centralized board using `.auto` delivery mode (back-compat wrapper).
     pub fn postToBoard(self: *ServerCtx, allocator: std.mem.Allocator, agent: []const u8, text: []const u8) ![]u8 {
         return self.postToBoardWithMode(allocator, agent, text, .auto);
@@ -397,9 +439,15 @@ pub const builtin_tools = [_]ToolDef{
         .handler = handleBoardWait,
     },
     .{
+        .name = "board_clear",
+        .description = "Clear all messages from the centralized Sushi message board, reset sequence numbers to 0, and wake blocked board_wait listeners.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{}}",
+        .handler = handleBoardClear,
+    },
+    .{
         .name = "agent_spawn",
-        .description = "Spawn an omp or pi coding-agent worker in --mode rpc pointed at the connected Sushi server, confined to a workspace cwd, with `board-post`, `board-read`, and `board-wait` preinstalled on PATH for shared message-board communication, and send its initial prompt.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the agent worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"agent\":{\"type\":\"string\",\"enum\":[\"omp\",\"pi\"],\"description\":\"Agent harness override: 'omp' or 'pi'.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist passed to --tools.\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level passed to --thinking.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override (--system-prompt).\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt (--append-system-prompt).\"}}}",
+        .description = "Spawn a coding-agent worker pointed at the connected Sushi server: either Sushi's built-in minimal 5-tool native worker ('sushi': read_file, edit_file, bash, board_post, board_read in-process) or an external 'omp'/'pi' --mode rpc worker with `board-post`, `board-read`, and `board-wait` on PATH.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the agent worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"agent\":{\"type\":\"string\",\"enum\":[\"sushi\",\"omp\",\"pi\"],\"description\":\"Agent harness override: built-in 5-tool 'sushi' native loop, or external 'omp' / 'pi' RPC harness.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,bash,board_post,board_read' for sushi, or --tools for omp/pi).\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"}}}",
         .handler = handleAgentSpawn,
     },
     .{
@@ -429,7 +477,7 @@ pub const builtin_tools = [_]ToolDef{
 };
 
 /// Direct server-only subset (no filesystem/agent tools) used by HTTP MCP when `--mcp-root` is not set.
-pub const direct_only_tools: []const ToolDef = builtin_tools[0..6];
+pub const direct_only_tools: []const ToolDef = builtin_tools[0..7];
 
 pub fn formatToolsListJson(allocator: std.mem.Allocator, tools: []const ToolDef) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1208,10 +1256,19 @@ fn handleBoardWait(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Obj
     resp_out.sendToolText(res_json, false);
 }
 
-// ── Shared `omp` / `pi` RPC Worker Bridge Tools ─────────────────────────
+fn handleBoardClear(ctx: *ServerCtx, resp_out: Responder, _: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const dropped = ctx.board.clear();
+    const res_json = std.fmt.allocPrint(a, "{{\"cleared\":true,\"head\":0,\"dropped\":{d}}}", .{dropped}) catch return;
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+// ── Shared `sushi` / `omp` / `pi` Worker Bridge Tools ───────────────────
 
 fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
     const a = ctx.allocator;
+    ctx.attachBoardHooks();
     const args = args_opt orelse {
         resp_out.sendToolText("Missing arguments object ('prompt' is required)", true);
         return;
@@ -1555,7 +1612,7 @@ pub fn parseOptions(args: []const []const u8) !McpOptions {
 }
 
 pub const usage_text =
-    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>] [--agent omp|pi|<path>]
+    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>] [--agent sushi|omp|pi|<path>]
     \\
     \\Runs a workspace-confined stdio JSON-RPC 2.0 MCP server backed by a running `sushi serve`
     \\instance (zero GPU wake).
@@ -1567,7 +1624,8 @@ pub const usage_text =
     \\  board_post        Post a message to the centralized board (auto-steers/wakes @mentions)
     \\  board_read        Read messages after a sequence number from the centralized board
     \\  board_wait        Zero-CPU long-poll for new board messages (optional @mention filter)
-    \\  agent_spawn       Spawn an omp/pi --mode rpc worker pointed at --url
+    \\  board_clear       Clear all board messages, reset head to 0, and wake board_wait listeners
+    \\  agent_spawn       Spawn a sushi (built-in 5-tool) or omp/pi --mode rpc worker pointed at --url
     \\  agent_steer       Send mid-turn steering to a running worker
     \\  agent_follow_up   Send a follow-up prompt (immediate when idle, queued when busy)
     \\  agent_status      Poll worker state, counters, events, and latest assistant text
@@ -1612,6 +1670,7 @@ pub fn runWithFiles(
 
     var ctx = try ServerCtx.init(allocator, io, opts.url, root_real, api_key, opts.agent, tools, true, stdout_file);
     defer ctx.deinit();
+    ctx.attachBoardHooks();
 
     var rbuf: [65536]u8 = undefined;
     var stdin_r = stdin_file.readerStreaming(io, &rbuf);
@@ -2328,8 +2387,8 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, and agent_spawn(nam
     defer a.free(bad_notify);
     try expectContains(bad_notify, "\"isError\":true", "board_post:bad_notify");
 
-    // Confirm `tools/list` advertises `delivery` and `notify` in `board_post` schema
-    // and mentions `board-post`/`board-read`/`board-wait` in `agent_spawn`.
+    // Confirm `tools/list` advertises `delivery` and `notify` in `board_post` schema,
+    // `board_clear`, `"sushi"` in `agent_spawn`, and `board-post`/`board-read`/`board-wait`.
     const list_resp = (try dispatchJsonRpcLineSync(
         &ctx,
         "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\"}",
@@ -2338,7 +2397,194 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, and agent_spawn(nam
     defer a.free(list_resp);
     try expectContains(list_resp, "\"delivery\"", "tools/list:board_post_delivery");
     try expectContains(list_resp, "\"notify\"", "tools/list:board_post_notify");
+    try expectContains(list_resp, "\"board_clear\"", "tools/list:board_clear");
+    try expectContains(list_resp, "\"enum\":[\"sushi\",\"omp\",\"pi\"]", "tools/list:agent_spawn_sushi");
     try expectContains(list_resp, "board-post", "tools/list:agent_spawn_board_post");
     try expectContains(list_resp, "board-read", "tools/list:agent_spawn_board_read");
     try expectContains(list_resp, "board-wait", "tools/list:agent_spawn_board_wait");
+
+    // 7. `board_clear` drops all messages and resets head to 0.
+    const clear_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"board_clear\",\"arguments\":{}}}",
+        &cs,
+    )).?;
+    defer a.free(clear_resp);
+    try expectContains(clear_resp, "\\\"cleared\\\":true", "board_clear:cleared");
+    try expectContains(clear_resp, "\\\"head\\\":0", "board_clear:head");
+    try expectContains(clear_resp, "\\\"dropped\\\":4", "board_clear:dropped");
+}
+
+test "mcp_stdio: agent_spawn(agent='sushi') calls board_post in-process to wake a peer worker" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const PeerMockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        caller_turn: std.atomic.Value(u32) = .init(0),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) void {
+            var buf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+            _ = std.c.write(cfd, "\r\n", 2);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var req_buf: [65536]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const req = req_buf[0..total];
+                if (std.mem.startsWith(u8, req, "GET /v1/models ")) {
+                    const body = "{\"data\":[{\"id\":\"mock-sushi\",\"loaded\":true}]}";
+                    var hbuf: [256]u8 = undefined;
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+                    _ = std.c.write(cfd, h.ptr, h.len);
+                    _ = std.c.write(cfd, body.ptr, body.len);
+                    continue;
+                }
+                const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse continue;
+                const body = req[sep + 4 ..];
+                const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(cfd, hdr.ptr, hdr.len);
+
+                if (std.mem.indexOf(u8, body, "You are @peer") != null) {
+                    if (std.mem.indexOf(u8, body, "PING_FROM_CALLER") != null) {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"peer-woken-ok\"}}]}\n\n");
+                    } else {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"peer-boot-ok\"}}]}\n\n");
+                    }
+                } else {
+                    const ct = self.caller_turn.fetchAdd(1, .acq_rel);
+                    if (ct == 0) {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bp1\",\"function\":{\"name\":\"board_post\",\"arguments\":\"{\\\"text\\\":\\\"@peer PING_FROM_CALLER\\\"}\"}}]}}]}\n\n");
+                    } else {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"caller-posted-ok\"}}]}\n\n");
+                    }
+                }
+                sendChunk(cfd, "data: [DONE]\n\n");
+                sendChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock = PeerMockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, PeerMockSrv.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, "sushi", &builtin_tools, true, null);
+    defer ctx.deinit();
+    var cs: mcp_http.CancelSlot = .{};
+
+    // 1. Spawn idle `@peer` native sushi worker and wait for it to finish boot.
+    const sp_peer = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"agent\":\"sushi\",\"name\":\"peer\",\"prompt\":\"boot\"}}}",
+        &cs,
+    )).?;
+    defer a.free(sp_peer);
+    try expectContains(sp_peer, "\\\"flavor\\\":\\\"sushi\\\"", "spawn_peer:flavor");
+
+    const st_peer0 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"peer\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st_peer0);
+    try expectContains(st_peer0, "peer-boot-ok", "peer:boot");
+
+    // 2. Spawn `@caller` native sushi worker which invokes `board_post` in-process mentioning `@peer`!
+    const sp_caller = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"agent\":\"sushi\",\"name\":\"caller\",\"prompt\":\"ping peer\"}}}",
+        &cs,
+    )).?;
+    defer a.free(sp_caller);
+
+    const st_caller = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"caller\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st_caller);
+    try expectContains(st_caller, "caller-posted-ok", "caller:done");
+
+    // 3. `@peer` was woken automatically by `@caller`'s in-process `board_post` and processed the mention!
+    var peer_woken = false;
+    for (0..40) |_| {
+        const st_peer1 = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"peer\",\"wait_ms\":200}}}",
+            &cs,
+        )).?;
+        defer a.free(st_peer1);
+        if (std.mem.indexOf(u8, st_peer1, "peer-woken-ok") != null) {
+            peer_woken = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(peer_woken);
 }

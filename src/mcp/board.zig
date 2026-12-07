@@ -187,6 +187,7 @@ pub const Board = struct {
     shutting_down: std.atomic.Value(bool) = .init(false),
     next_seq: u64 = 1,
     head_seq: u64 = 0,
+    clear_gen: u64 = 0,
     messages: std.ArrayList(Message) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Board {
@@ -256,6 +257,43 @@ pub const Board = struct {
         };
     }
 
+    /// Drops all stored messages, resets `next_seq = 1` / `head_seq = 0`, and broadcasts `cv`
+    /// so blocked `waitJson` long-pollers wake immediately with `head: 0`. Returns dropped count.
+    pub fn clear(self: *Board) usize {
+        self.mu.lockUncancelable(self.io);
+        const dropped = self.messages.items.len;
+        for (self.messages.items) |m| {
+            self.allocator.free(m.agent);
+            self.allocator.free(m.text);
+        }
+        self.messages.clearRetainingCapacity();
+        self.next_seq = 1;
+        self.head_seq = 0;
+        self.clear_gen += 1;
+        self.mu.unlock(self.io);
+        self.cv.broadcast(self.io);
+        return dropped;
+    }
+
+    pub const UnreadSummary = struct {
+        head: u64 = 0,
+        unread_from_others: usize = 0,
+    };
+
+    /// Lightweight unread summary for cooperative workers: counts messages with `seq > since_seq`
+    /// authored by any agent other than `self_agent`.
+    pub fn unreadInfo(self: *Board, since_seq: u64, self_agent: []const u8) UnreadSummary {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var unread: usize = 0;
+        for (self.messages.items) |m| {
+            if (m.seq <= since_seq) continue;
+            if (std.mem.eql(u8, m.agent, self_agent)) continue;
+            unread += 1;
+        }
+        return .{ .head = self.head_seq, .unread_from_others = unread };
+    }
+
     /// Messages with `seq > since`, oldest first, capped at the clamped `limit`.
     pub fn readJson(self: *Board, allocator: std.mem.Allocator, since: u64, limit_raw: usize) ![]u8 {
         const limit = clampLimit(limit_raw);
@@ -321,9 +359,13 @@ pub const Board = struct {
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        const start_clear_gen = self.clear_gen;
 
         if (wake_bound) {
             while (!self.hasMatchingAfterLocked(since, mention)) {
+                if (self.clear_gen != start_clear_gen) {
+                    break;
+                }
                 if (self.shutting_down.load(.acquire)) {
                     // The board is gone: report the wait as cancelled so callers stop polling.
                     cancelled = true;
@@ -808,4 +850,59 @@ test "mcp_board: CancelSlot.cancel and shutdown wake a blocked waitJson promptly
 
     // Post after shutdown returns `error.ShuttingDown`.
     try testing.expectError(error.ShuttingDown, board.post("alice", "after shutdown"));
+}
+
+test "mcp_board: clear resets head to 0, wakes blocked waitJson immediately, and unreadInfo excludes self" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    var board = Board.init(a, io);
+    defer board.deinit();
+
+    var p1 = try board.post("alice", "hello");
+    p1.deinit(a);
+    var p2 = try board.post("bob", "world");
+    p2.deinit(a);
+
+    const u_alice = board.unreadInfo(0, "alice");
+    try testing.expectEqual(@as(u64, 2), u_alice.head);
+    try testing.expectEqual(@as(usize, 1), u_alice.unread_from_others);
+    const u_bob = board.unreadInfo(1, "bob");
+    try testing.expectEqual(@as(usize, 0), u_bob.unread_from_others);
+
+    const Clearer = struct {
+        board: *Board,
+        io: std.Io,
+        dropped: std.atomic.Value(usize) = .init(0),
+        fn run(self: *@This()) void {
+            std.Io.sleep(self.io, .fromMilliseconds(25), .awake) catch {};
+            self.dropped.store(self.board.clear(), .release);
+        }
+    };
+    var clearer: Clearer = .{ .board = &board, .io = io };
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    const ct = try std.Thread.spawn(.{}, Clearer.run, .{&clearer});
+    var ct_joined = false;
+    defer if (!ct_joined) ct.join();
+
+    const wait_json = try board.waitJson(a, 2, "alice", 10, 30_000, null);
+    const elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+    defer a.free(wait_json);
+    try testing.expect(elapsed < 2_000);
+    ct.join();
+    ct_joined = true;
+    try testing.expectEqual(@as(usize, 2), clearer.dropped.load(.acquire));
+
+    var parsed = try parseJson(a, wait_json);
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 0), parsed.value.object.get("head").?.integer);
+    try testing.expect(!parsed.value.object.get("timed_out").?.bool);
+    try testing.expect(!parsed.value.object.get("cancelled").?.bool);
+    try testing.expectEqual(@as(usize, 0), parsed.value.object.get("messages").?.array.items.len);
+
+    // Next post starts fresh at seq 1.
+    var p3 = try board.post("alice", "fresh");
+    defer p3.deinit(a);
+    try testing.expectEqual(@as(u64, 1), p3.seq);
+    try testing.expectEqual(@as(u64, 1), p3.head);
 }

@@ -143,10 +143,11 @@ pub const HttpMcpServer = struct {
         };
         errdefer self.ctx.deinit();
 
-        // Publish our own loopback URL to `pi_bridge` so every spawned worker receives `SUSHI_MCP_URL`.
+        // Publish our own loopback URL to `pi_bridge` and attach in-process board hooks for `.sushi` workers.
         var url_buf: [64]u8 = undefined;
         const self_url = std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{bound_port}) catch unreachable;
         try self.ctx.bridge.setMcpUrl(self_url);
+        self.ctx.attachBoardHooks();
 
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
         return self;
@@ -357,6 +358,14 @@ pub const HttpMcpServer = struct {
             error.MessageTooLarge => boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "message exceeds 32 KiB limit"),
             error.ShuttingDown => boardError(allocator, 503, "503 Service Unavailable", "server_error", "server shutting down"),
             else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"),
+        };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
+    }
+
+    pub fn handleBoardClear(self: *HttpMcpServer, allocator: std.mem.Allocator) BoardHttpResponse {
+        const dropped = self.ctx.board.clear();
+        const json = std.fmt.allocPrint(allocator, "{{\"cleared\":true,\"head\":0,\"dropped\":{d}}}", .{dropped}) catch {
+            return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
         };
         return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
     }
@@ -688,14 +697,15 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         }
     }
 
-    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,workers}`.
+    // 3. Route dispatch: `POST /mcp` + loopback-guarded `/board/{messages,wait,post,clear,workers}`.
     const is_mcp = std.mem.eql(u8, path, "/mcp");
     const is_board_messages = std.mem.eql(u8, path, "/board/messages");
     const is_board_wait = std.mem.eql(u8, path, "/board/wait");
     const is_board_post = std.mem.eql(u8, path, "/board/post");
+    const is_board_clear = std.mem.eql(u8, path, "/board/clear");
     const is_board_workers = std.mem.eql(u8, path, "/board/workers");
 
-    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_workers) {
+    if (!is_mcp and !is_board_messages and !is_board_wait and !is_board_post and !is_board_clear and !is_board_workers) {
         sendSimpleResponse(fd, "404 Not Found", "text/plain", "Not Found (use POST /mcp or /board/*)");
         return;
     }
@@ -716,9 +726,21 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         return;
     }
 
-    // Remaining routes (`POST /mcp` and `POST /board/post`) require POST + Content-Length.
+    // Remaining routes (`POST /mcp`, `POST /board/post`, `POST /board/clear`) require POST.
     if (!std.mem.eql(u8, method, "POST")) {
         sendSimpleResponse(fd, "405 Method Not Allowed", "text/plain", "Method Not Allowed (use POST)");
+        return;
+    }
+    if (is_board_clear) {
+        if (has_content_length and content_length > MAX_BOARD_POST_BYTES) {
+            const resp = HttpMcpServer.boardError(a, 413, "413 Payload Too Large", "invalid_request_error", "payload exceeds 64 KiB limit");
+            defer resp.deinit(a);
+            sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
+            return;
+        }
+        const resp = self.handleBoardClear(a);
+        defer resp.deinit(a);
+        sendSimpleResponse(fd, resp.status_line, "application/json", resp.body);
         return;
     }
     if (!has_content_length) {
@@ -1581,4 +1603,36 @@ test "mcp_http_server: worker bin CLI helpers authenticate via forwarded SUSHI_A
     try std.testing.expect(obj.get("unauth_rc").?.integer != 0);
     try std.testing.expect(std.mem.indexOf(u8, obj.get("unauth_err").?.string, "401") != null);
     try std.testing.expect(obj.get("has_hint").?.bool);
+
+    // POST /board/clear enforces auth, rejects GET with 405, clears messages, and resets head to 0.
+    {
+        const req_401 = try std.fmt.allocPrint(a, "POST /board/clear HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 0\r\n\r\n", .{p});
+        defer a.free(req_401);
+        const r_401 = try sendRawHttp(a, p, req_401);
+        defer a.free(r_401);
+        try std.testing.expect(std.mem.startsWith(u8, r_401, "HTTP/1.1 401 "));
+
+        const req_405 = try std.fmt.allocPrint(a, "GET /board/clear HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\n\r\n", .{p});
+        defer a.free(req_405);
+        const r_405 = try sendRawHttp(a, p, req_405);
+        defer a.free(r_405);
+        try std.testing.expect(std.mem.startsWith(u8, r_405, "HTTP/1.1 405 "));
+
+        const req_clr = try std.fmt.allocPrint(a, "POST /board/clear HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\nContent-Length: 0\r\n\r\n", .{p});
+        defer a.free(req_clr);
+        const r_clr = try sendRawHttp(a, p, req_clr);
+        defer a.free(r_clr);
+        try std.testing.expect(std.mem.startsWith(u8, r_clr, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, r_clr, "\"cleared\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_clr, "\"head\":0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_clr, "\"dropped\":1") != null);
+
+        const req_msgs = try std.fmt.allocPrint(a, "GET /board/messages?since=0 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer secret\r\n\r\n", .{p});
+        defer a.free(req_msgs);
+        const r_msgs = try sendRawHttp(a, p, req_msgs);
+        defer a.free(r_msgs);
+        try std.testing.expect(std.mem.startsWith(u8, r_msgs, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, r_msgs, "\"head\":0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, r_msgs, "\"messages\":[]") != null);
+    }
 }
