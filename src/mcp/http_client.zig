@@ -431,7 +431,7 @@ fn pumpStreamBody(
         }
         if (n == 0) {
             if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
-            return true;
+            return rem == null or rem.? == 0;
         }
         const nu: usize = @intCast(n);
         const keep = try sink.write(rbuf[0..nu]);
@@ -579,7 +579,7 @@ pub fn postSseStream(
     if (cancel_slot) |cs| if (cs.isCancelled(io)) return error.Cancelled;
     if (!line_sink.stopped_early) {
         try line_sink.flushTrailing();
-        if (is_chunked and !finished) return error.BadHttpResponse;
+        if ((is_chunked or content_length != null) and !finished) return error.BadHttpResponse;
     }
     return .{ .status = status, .error_body = null };
 }
@@ -1007,6 +1007,9 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
                     ) catch continue;
                     _ = std.c.write(cfd, hdr.ptr, hdr.len);
                     _ = std.c.write(cfd, body.ptr, body.len);
+                } else if (std.mem.startsWith(u8, req, "POST /sse-trunc ")) {
+                    const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: {\"n\":1}\n\n";
+                    _ = std.c.write(cfd, hdr.ptr, hdr.len);
                 } else if (std.mem.startsWith(u8, req, "POST /sse-cancel ")) {
                     const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
                     _ = std.c.write(cfd, hdr.ptr, hdr.len);
@@ -1128,5 +1131,17 @@ test "mcp_http: postSseStream handles chunked SSE incrementally, non-200 error b
         try std.testing.expectError(error.Cancelled, err_res);
         try std.testing.expect(cctx.seen_first.load(.acquire));
         try std.testing.expect(elapsed_ms < 500);
+    }
+
+    // (d) Truncated Content-Length SSE response returns error.BadHttpResponse cleanly.
+    {
+        const Dummy = struct {
+            fn onLine(_: *anyopaque, _: []const u8) anyerror!bool {
+                return true;
+            }
+        };
+        var dummy: u8 = 0;
+        const trunc_res = postSseStream(a, io, url, "/sse-trunc", null, "{}", null, &dummy, Dummy.onLine, .{});
+        try std.testing.expectError(error.BadHttpResponse, trunc_res);
     }
 }

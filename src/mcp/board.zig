@@ -278,6 +278,7 @@ pub const Board = struct {
     pub const UnreadSummary = struct {
         head: u64 = 0,
         unread_from_others: usize = 0,
+        clear_gen: u64 = 0,
     };
 
     /// Lightweight unread summary for cooperative workers: counts messages with `seq > since_seq`
@@ -291,7 +292,7 @@ pub const Board = struct {
             if (std.mem.eql(u8, m.agent, self_agent)) continue;
             unread += 1;
         }
-        return .{ .head = self.head_seq, .unread_from_others = unread };
+        return .{ .head = self.head_seq, .unread_from_others = unread, .clear_gen = self.clear_gen };
     }
 
     /// Messages with `seq > since`, oldest first, capped at the clamped `limit`.
@@ -363,7 +364,7 @@ pub const Board = struct {
 
         if (wake_bound) {
             while (!self.hasMatchingAfterLocked(since, mention)) {
-                if (self.clear_gen != start_clear_gen) {
+                if (self.clear_gen != start_clear_gen or since > self.head_seq) {
                     break;
                 }
                 if (self.shutting_down.load(.acquire)) {
@@ -899,6 +900,23 @@ test "mcp_board: clear resets head to 0, wakes blocked waitJson immediately, and
     try testing.expect(!parsed.value.object.get("timed_out").?.bool);
     try testing.expect(!parsed.value.object.get("cancelled").?.bool);
     try testing.expectEqual(@as(usize, 0), parsed.value.object.get("messages").?.array.items.len);
+
+    // Wait with stale `since > head_seq` AFTER clear returns immediately with `head: 0` (does not block full timeout).
+    {
+        const t1 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        const stale_json = try board.waitJson(a, 5, "alice", 10, 30_000, null);
+        const stale_elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t1;
+        defer a.free(stale_json);
+        try testing.expect(stale_elapsed < 1_000);
+        var sp = try parseJson(a, stale_json);
+        defer sp.deinit();
+        try testing.expectEqual(@as(i64, 0), sp.value.object.get("head").?.integer);
+        try testing.expect(!sp.value.object.get("timed_out").?.bool);
+        try testing.expect(!sp.value.object.get("cancelled").?.bool);
+    }
+
+    // `unreadInfo` reports updated `clear_gen` after clear.
+    try testing.expectEqual(@as(u64, 1), board.unreadInfo(0, "alice").clear_gen);
 
     // Next post starts fresh at seq 1.
     var p3 = try board.post("alice", "fresh");

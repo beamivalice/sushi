@@ -11,6 +11,7 @@
 //!   with 24 KiB head+tail UTF-8-safe bounding, and full process-group kill on timeout/abort/terminate.
 //! - `board_post` / `board_read`: direct in-process `BoardHooks` calls (zero HTTP hops, zero shell quoting bugs).
 const std = @import("std");
+const builtin = @import("builtin");
 const posix = std.posix;
 const json_text = @import("../text/json_text.zig");
 const repl_tools = @import("../repl_tools.zig");
@@ -81,6 +82,7 @@ pub const BoardReadFn = *const fn (
 pub const UnreadInfo = struct {
     head: u64 = 0,
     unread_from_others: usize = 0,
+    clear_gen: u64 = 0,
 };
 
 pub const BoardUnreadFn = *const fn (
@@ -109,6 +111,30 @@ fn trimLeadingUtf8Continuation(s: []const u8) []const u8 {
     var start: usize = 0;
     while (start < s.len and (s[start] & 0xC0) == 0x80) : (start += 1) {}
     return s[start..];
+}
+
+/// Trims any incomplete trailing multi-byte UTF-8 sequence from `s` (for bounded head buffers).
+fn trimTrailingIncompleteUtf8(s: []const u8) []const u8 {
+    if (s.len == 0) return s;
+    var i = s.len;
+    var cont: usize = 0;
+    while (i > 0 and cont < 3 and (s[i - 1] & 0xC0) == 0x80) : (cont += 1) {
+        i -= 1;
+    }
+    if (i == 0) return s[0..0];
+    const lead_idx = i - 1;
+    const lead = s[lead_idx];
+    const expected: usize = if (lead < 0x80)
+        1
+    else if ((lead & 0xE0) == 0xC0)
+        2
+    else if ((lead & 0xF0) == 0xE0)
+        3
+    else if ((lead & 0xF8) == 0xF0)
+        4
+    else
+        return s[0..lead_idx];
+    return if (s.len - lead_idx < expected) s[0..lead_idx] else s;
 }
 
 /// Shared worker telemetry & status state embedded by `pi_bridge.Worker` (and usable standalone in tests).
@@ -906,7 +932,7 @@ const HeadTailCapture = struct {
             try out.appendSlice(allocator, self.tail[0..tail_total]);
             return;
         }
-        const head_clean = truncateUtf8(self.head.items, BASH_HEAD_BYTES);
+        const head_clean = trimTrailingIncompleteUtf8(truncateUtf8(self.head.items, BASH_HEAD_BYTES));
         var tail_linear: [BASH_TAIL_BYTES]u8 = undefined;
         const start_idx = tail_total % BASH_TAIL_BYTES;
         const first_len = BASH_TAIL_BYTES - start_idx;
@@ -1014,6 +1040,7 @@ const SseTurnAcc = struct {
     tel: *Telemetry,
     content: std.ArrayList(u8) = .empty,
     tool_calls: std.ArrayList(PendingToolCall) = .empty,
+    finish_reason: std.ArrayList(u8) = .empty,
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
     cached_tokens: u64 = 0,
@@ -1022,6 +1049,7 @@ const SseTurnAcc = struct {
         self.content.deinit(self.allocator);
         for (self.tool_calls.items) |*tc| tc.deinit(self.allocator);
         self.tool_calls.deinit(self.allocator);
+        self.finish_reason.deinit(self.allocator);
     }
 
     fn onLine(raw_ctx: *anyopaque, line: []const u8) anyerror!bool {
@@ -1061,11 +1089,13 @@ const SseTurnAcc = struct {
         if (choices_v != .array or choices_v.array.items.len == 0) return true;
         if (choices_v.array.items[0] != .object) return true;
         const ch0 = choices_v.array.items[0].object;
+        if (ch0.get("finish_reason")) |frv| if (frv == .string and frv.string.len > 0) {
+            self.finish_reason.clearRetainingCapacity();
+            try self.finish_reason.appendSlice(self.allocator, frv.string);
+        };
         const delta_v = ch0.get("delta") orelse return true;
         if (delta_v != .object) return true;
         const delta = delta_v.object;
-
-        var notify = false;
 
         const reasoning_delta: ?[]const u8 = blk: {
             if (delta.get("reasoning_content")) |rv| if (rv == .string and rv.string.len > 0) break :blk rv.string;
@@ -1077,7 +1107,6 @@ const SseTurnAcc = struct {
             self.tel.thinking_chars += rd.len;
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.mu.unlock(self.io);
-            notify = true;
         }
 
         if (delta.get("content")) |cv| if (cv == .string and cv.string.len > 0) {
@@ -1086,7 +1115,6 @@ const SseTurnAcc = struct {
             Telemetry.appendBounded(self.tel.allocator, &self.tel.stream_text_buf, cv.string, MAX_ASSISTANT_TEXT_BYTES);
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.mu.unlock(self.io);
-            notify = true;
         };
 
         if (delta.get("tool_calls")) |tcv| if (tcv == .array) {
@@ -1118,10 +1146,8 @@ const SseTurnAcc = struct {
             self.tel.mu.lockUncancelable(self.io);
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.mu.unlock(self.io);
-            notify = true;
         };
 
-        if (notify) self.tel.cv.broadcast(self.io);
         return true;
     }
 };
@@ -1166,6 +1192,7 @@ pub const NativeWorker = struct {
     // Worker-thread-only board unread cursor (no mutex needed).
     last_seen_board_seq: u64 = 0,
     last_notified_board_seq: u64 = 0,
+    last_board_clear_gen: u64 = 0,
 
     // Self-pipe (`abort_pipe[0]` polled inside `bash`, `abort_pipe[1]` poked on abort/terminate).
     abort_pipe: [2]posix.fd_t,
@@ -1287,12 +1314,51 @@ pub const NativeWorker = struct {
 
     fn signalActiveBash(self: *NativeWorker, sig: posix.SIG) void {
         self.proc_mu.lockUncancelable(self.io);
+        defer self.proc_mu.unlock(self.io);
         const pgid = self.active_bash_pgid;
-        self.proc_mu.unlock(self.io);
         if (pgid > 0) {
             _ = std.c.kill(-pgid, sig);
             _ = std.c.kill(pgid, sig);
         }
+    }
+
+    fn waitPidGraceNoReap(self: *NativeWorker, pid: posix.pid_t, grace_ms: i64) void {
+        if (comptime builtin.os.tag.isDarwin()) {
+            const kq = std.c.kqueue();
+            if (kq >= 0) {
+                defer _ = std.c.close(kq);
+                _ = std.c.fcntl(kq, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+                var change = [_]std.c.Kevent{.{
+                    .ident = @intCast(pid),
+                    .filter = std.c.EVFILT.PROC,
+                    .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
+                    .fflags = std.c.NOTE.EXIT,
+                    .data = 0,
+                    .udata = 0,
+                }};
+                const ts: std.c.timespec = .{
+                    .sec = @divTrunc(grace_ms, 1000),
+                    .nsec = @rem(grace_ms, 1000) * std.time.ns_per_ms,
+                };
+                var out_ev: [1]std.c.Kevent = undefined;
+                _ = std.c.kevent(kq, &change, 1, &out_ev, 1, &ts);
+                return;
+            }
+        }
+        std.Io.sleep(self.io, .fromMilliseconds(grace_ms), .awake) catch {};
+    }
+
+    /// Attempts a non-blocking reap under `proc_mu`, clearing `active_bash_pgid = 0` atomically
+    /// BEFORE unlocking so concurrent `signalActiveBash` can never signal a recycled PID.
+    fn tryReapBashChild(self: *NativeWorker, pid: posix.pid_t, wait_status: *c_int) bool {
+        self.proc_mu.lockUncancelable(self.io);
+        defer self.proc_mu.unlock(self.io);
+        const wr = std.c.waitpid(pid, wait_status, std.c.W.NOHANG);
+        if (wr == pid or (wr < 0 and posix.errno(wr) != .INTR)) {
+            if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
+            return true;
+        }
+        return false;
     }
 
     pub fn steer(self: *NativeWorker, message: []const u8) ![]u8 {
@@ -1584,14 +1650,22 @@ pub const NativeWorker = struct {
 
         var reaped = false;
         defer {
-            self.proc_mu.lockUncancelable(self.io);
-            if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
-            self.proc_mu.unlock(self.io);
-            if (!reaped) {
-                _ = std.c.kill(-pid, .KILL);
-                _ = std.c.kill(pid, .KILL);
-                var st: c_int = 0;
-                _ = std.c.waitpid(pid, &st, 0);
+            var st: c_int = 0;
+            while (!reaped) {
+                self.proc_mu.lockUncancelable(self.io);
+                if (self.active_bash_pgid == pid) {
+                    _ = std.c.kill(-pid, .KILL);
+                    _ = std.c.kill(pid, .KILL);
+                }
+                const wr = std.c.waitpid(pid, &st, std.c.W.NOHANG);
+                if (wr == pid or (wr < 0 and posix.errno(wr) != .INTR)) {
+                    if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
+                    reaped = true;
+                    self.proc_mu.unlock(self.io);
+                    break;
+                }
+                self.proc_mu.unlock(self.io);
+                std.Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
             }
         }
 
@@ -1708,41 +1782,64 @@ pub const NativeWorker = struct {
             }
         }
 
-        // On timeout or abort, terminate the entire process group (SIGTERM -> brief grace -> SIGKILL).
+        // If child closed stdout/stderr early (e.g. `exec >/dev/null 2>&1; sleep 30`), wait with
+        // bounded deadline & abort_pipe wakeup instead of blocking unboundedly in `waitpid(..., 0)`.
         var wait_status: c_int = 0;
-        if (timed_out or aborted_run) {
-            _ = std.c.kill(-pid, .TERM);
-            _ = std.c.kill(pid, .TERM);
-            var waited_ms: usize = 0;
-            while (waited_ms < 150) : (waited_ms += 10) {
-                const wr = std.c.waitpid(pid, &wait_status, std.c.W.NOHANG);
-                if (wr == pid or wr < 0) {
-                    reaped = true;
-                    break;
-                }
-                std.Io.sleep(self.io, .fromMilliseconds(10), .awake) catch {};
+        while (!reaped and !timed_out and !aborted_run) {
+            if (self.isAbortedOrTerminating()) {
+                aborted_run = true;
+                break;
             }
-            if (!reaped) {
-                _ = std.c.kill(-pid, .KILL);
-                _ = std.c.kill(pid, .KILL);
-            }
-            // Also ensure any lingering group members receive SIGKILL even if leader exited on SIGTERM.
-            _ = std.c.kill(-pid, .KILL);
-        }
-
-        if (!reaped) {
-            while (true) {
-                const wr = std.c.waitpid(pid, &wait_status, 0);
-                if (wr < 0 and posix.errno(wr) == .INTR) continue;
+            if (self.tryReapBashChild(pid, &wait_status)) {
                 reaped = true;
                 break;
             }
+            const now_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+            if (now_ns >= deadline_ns) {
+                timed_out = true;
+                break;
+            }
+            const rem_ns = deadline_ns - now_ns;
+            const rem_ms_i64: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+            const step_ms: c_int = @intCast(@min(rem_ms_i64, @as(i64, 25)));
+            var pfd = [_]posix.pollfd{.{ .fd = self.abort_pipe[0], .events = posix.POLL.IN, .revents = 0 }};
+            const prc = std.c.poll(&pfd, 1, step_ms);
+            if (prc > 0 and (pfd[0].revents & posix.POLL.IN) != 0) {
+                self.drainAbortPipe();
+                if (self.isAbortedOrTerminating()) {
+                    aborted_run = true;
+                    break;
+                }
+            }
         }
 
-        // Clear active_bash_pgid now that the child is reaped so its PID can never be signaled after reuse.
-        self.proc_mu.lockUncancelable(self.io);
-        if (self.active_bash_pgid == pid) self.active_bash_pgid = 0;
-        self.proc_mu.unlock(self.io);
+        // On timeout or abort, terminate the entire process group while `pid` is STILL un-reaped
+        // (SIGTERM -> no-reap grace -> SIGKILL(-pid) -> reap under `proc_mu`), eliminating any PID-reuse race.
+        if ((timed_out or aborted_run) and !reaped) {
+            self.proc_mu.lockUncancelable(self.io);
+            if (self.active_bash_pgid == pid) {
+                _ = std.c.kill(-pid, .TERM);
+                _ = std.c.kill(pid, .TERM);
+            }
+            self.proc_mu.unlock(self.io);
+
+            self.waitPidGraceNoReap(pid, 150);
+
+            self.proc_mu.lockUncancelable(self.io);
+            if (self.active_bash_pgid == pid) {
+                _ = std.c.kill(-pid, .KILL);
+                _ = std.c.kill(pid, .KILL);
+            }
+            self.proc_mu.unlock(self.io);
+        }
+
+        while (!reaped) {
+            if (self.tryReapBashChild(pid, &wait_status)) {
+                reaped = true;
+                break;
+            }
+            std.Io.sleep(self.io, .fromMilliseconds(5), .awake) catch {};
+        }
 
         // Drain any final buffered bytes from pipes before closing.
         if (out_open) {
@@ -1866,8 +1963,9 @@ pub const NativeWorker = struct {
         const unreadFn = hooks.unreadInfoFn orelse return;
 
         var info = unreadFn(hooks.ctx, self.last_seen_board_seq, self.worker_name);
-        if (info.head < self.last_seen_board_seq) {
-            // Board was cleared (`head` reset to 0 or smaller seq); rebase cursors cleanly.
+        if (info.clear_gen != self.last_board_clear_gen or info.head < self.last_seen_board_seq) {
+            // Board was cleared (`clear_gen` incremented or `head` shrank); rebase cursors cleanly.
+            self.last_board_clear_gen = info.clear_gen;
             self.last_seen_board_seq = 0;
             self.last_notified_board_seq = 0;
             info = unreadFn(hooks.ctx, 0, self.worker_name);
@@ -1961,12 +2059,13 @@ pub const NativeWorker = struct {
             history.append(a, .{ .system = sys_copy }) catch a.free(sys_copy);
         } else |_| {}
 
-        // Initialize board unread cursor to the current board head at spawn time.
+        // Initialize board unread cursor to the current board head & clear generation at spawn time.
         if (self.board_hooks) |hooks| {
             if (hooks.unreadInfoFn) |unreadFn| {
                 const init_info = unreadFn(hooks.ctx, 0, self.worker_name);
                 self.last_seen_board_seq = init_info.head;
                 self.last_notified_board_seq = init_info.head;
+                self.last_board_clear_gen = init_info.clear_gen;
             }
         }
 
@@ -2120,6 +2219,12 @@ pub const NativeWorker = struct {
                 self.tel.cached_tokens += acc.cached_tokens;
                 self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 self.tel.mu.unlock(self.io);
+
+                // If generation hit max_tokens (`finish_reason == "length"`) mid-tool-call, do NOT execute truncated tool calls.
+                if (std.mem.eql(u8, acc.finish_reason.items, "length") and acc.tool_calls.items.len > 0) {
+                    self.settleErrorMessage("generation truncated (finish_reason=length) before tool call completed");
+                    break;
+                }
 
                 // Materialize tool calls (dropping empty slots if any).
                 var calls_list: std.ArrayList(ToolCall) = .empty;
@@ -2309,7 +2414,9 @@ pub const NativeWorker = struct {
                 self.tel.cv.broadcast(self.io);
                 break;
             } else {
-                // Reached `max_turns` safety guard: settle cleanly to `idle`.
+                // Reached `max_turns` safety guard: settle cleanly to `idle` only if mailbox is empty.
+                self.mailbox_mu.lockUncancelable(self.io);
+                const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
                 self.tel.mu.lockUncancelable(self.io);
                 self.tel.thinking_chars = 0;
                 self.tel.setActiveToolLocked(null);
@@ -2322,10 +2429,11 @@ pub const NativeWorker = struct {
                 if (self.tel.latest_assistant_text.items.len == 0) {
                     Telemetry.appendBounded(a, &self.tel.latest_assistant_text, "[stopped: reached max_turns limit]", MAX_ASSISTANT_TEXT_BYTES);
                 }
-                self.tel.state = .idle;
+                if (!has_queued) self.tel.state = .idle;
                 self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
                 self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
                 self.tel.mu.unlock(self.io);
+                self.mailbox_mu.unlock(self.io);
                 self.tel.cv.broadcast(self.io);
             }
         }
@@ -2346,17 +2454,17 @@ pub const NativeWorker = struct {
     fn settleAborted(self: *NativeWorker) void {
         self.mailbox_mu.lockUncancelable(self.io);
         self.abort_requested = false;
-        self.mailbox_mu.unlock(self.io);
-
+        const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         self.tel.thinking_chars = 0;
         self.tel.aborted = true;
         self.tel.setActiveToolLocked(null);
         self.tel.stream_text_buf.clearRetainingCapacity();
-        self.tel.state = .idle;
+        if (!has_queued) self.tel.state = .idle;
         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         self.tel.pushEventLocked("{\"type\":\"agent_settled\",\"aborted\":true}");
         self.tel.mu.unlock(self.io);
+        self.mailbox_mu.unlock(self.io);
         self.tel.cv.broadcast(self.io);
     }
 
@@ -2367,13 +2475,15 @@ pub const NativeWorker = struct {
     }
 
     fn settleErrorMessage(self: *NativeWorker, msg: []const u8) void {
+        self.mailbox_mu.lockUncancelable(self.io);
+        const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
         self.tel.mu.lockUncancelable(self.io);
         self.tel.thinking_chars = 0;
         self.tel.stream_text_buf.clearRetainingCapacity();
         self.tel.setActiveToolLocked(null);
         self.tel.setLastErrorLocked(msg);
         self.tel.run_had_error = true;
-        self.tel.state = .@"error";
+        if (!has_queued) self.tel.state = .@"error";
         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         const ev = std.fmt.allocPrint(self.allocator, "{{\"type\":\"error\",\"detail\":{f}}}", .{
             json_text.Str{ .s = truncateUtf8(msg, MAX_EVENT_FIELD_BYTES) },
@@ -2383,6 +2493,7 @@ pub const NativeWorker = struct {
             self.tel.pushEventLocked(s);
         }
         self.tel.mu.unlock(self.io);
+        self.mailbox_mu.unlock(self.io);
         self.tel.cv.broadcast(self.io);
     }
 };
@@ -2651,6 +2762,46 @@ test "mcp_native_worker: bash timeout kills entire process group and bounds outp
         defer a.free(res.output);
         try std.testing.expect(!res.is_error);
         try std.testing.expectEqualStrings("exit_code: 0\nbasher|http://127.0.0.1:1|http://127.0.0.1:12346|UNSET", res.output);
+    }
+
+    // 4. Child closing stdout/stderr early (`exec >/dev/null 2>&1; sleep 30`) still respects timeout and kills process cleanly.
+    {
+        var parsed = try std.json.parseFromSlice(
+            std.json.Value,
+            a,
+            "{\"command\":\"exec >/dev/null 2>&1; sleep 30\",\"timeout_ms\":1000}",
+            .{},
+        );
+        defer parsed.deinit();
+        const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+        const res = try nw.execBash(parsed.value.object);
+        const elapsed = std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0;
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "[command timed out after 1000ms]") != null);
+        try std.testing.expect(elapsed < 3_000);
+    }
+
+    // 5. HeadTailCapture with a 4-byte UTF-8 emoji straddling `BASH_HEAD_BYTES` produces 100% valid UTF-8.
+    {
+        var cap: HeadTailCapture = .{ .allocator = a };
+        defer cap.deinit();
+        // Place a 4-byte emoji `\xF0\x9F\x98\x80` starting at byte `BASH_HEAD_BYTES - 2` (2 bytes in head, 2 bytes in tail).
+        const pad = try a.alloc(u8, BASH_HEAD_BYTES - 2);
+        defer a.free(pad);
+        @memset(pad, 'x');
+        cap.append(pad);
+        cap.append("\xF0\x9F\x98\x80");
+        const extra = try a.alloc(u8, BASH_TAIL_BYTES + 128);
+        defer a.free(extra);
+        @memset(extra, 'y');
+        cap.append(extra);
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        try cap.formatInto(a, &out);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out.items));
+        try std.testing.expect(std.mem.indexOf(u8, out.items, "...[truncated ") != null);
     }
 }
 
@@ -3066,6 +3217,7 @@ test "mcp_native_worker: unread board notice injects on next turn and resets cle
     const SimulatedBoard = struct {
         head: std.atomic.Value(u64) = .init(5),
         unread_count: std.atomic.Value(usize) = .init(0),
+        clear_gen: std.atomic.Value(u64) = .init(0),
 
         fn post(_: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: []const u8, _: DeliveryMode) anyerror![]u8 {
             return alloc.dupe(u8, "{\"seq\":1,\"head\":1,\"steered\":0,\"woken\":0,\"queued\":0,\"failed\":0}");
@@ -3080,8 +3232,9 @@ test "mcp_native_worker: unread board notice injects on next turn and resets cle
         fn unreadInfo(raw: *anyopaque, since_seq: u64, _: []const u8) UnreadInfo {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const h = self.head.load(.acquire);
-            if (h <= since_seq) return .{ .head = h, .unread_from_others = 0 };
-            return .{ .head = h, .unread_from_others = self.unread_count.load(.acquire) };
+            const cg = self.clear_gen.load(.acquire);
+            if (h <= since_seq) return .{ .head = h, .unread_from_others = 0, .clear_gen = cg };
+            return .{ .head = h, .unread_from_others = self.unread_count.load(.acquire), .clear_gen = cg };
         }
     };
     var sim_board: SimulatedBoard = .{};
@@ -3150,7 +3303,7 @@ test "mcp_native_worker: unread board notice injects on next turn and resets cle
                         sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"done-turn-3\"}}]}\n\n");
                     },
                     else => {
-                        if (std.mem.indexOf(u8, body, "[board] 1 unread peer message(s) (head #1)") != null and
+                        if (std.mem.indexOf(u8, body, "[board] 3 unread peer message(s) (head #9)") != null and
                             std.mem.indexOf(u8, body, "board_read(since=0)") != null)
                         {
                             self.saw_post_clear_notice.store(true, .release);
@@ -3207,12 +3360,105 @@ test "mcp_native_worker: unread board notice injects on next turn and resets cle
     try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
     try std.testing.expect(srv.saw_first_notice.load(.acquire));
 
-    // Simulate `board_clear` resetting head 7 -> 0, then a peer posting seq #1.
-    sim_board.head.store(1, .release);
-    sim_board.unread_count.store(1, .release);
+    // Simulate `board_clear` incrementing `clear_gen` AND new posts reaching `head = 9 >= 7`!
+    // Even though `new_head >= last_seen_board_seq`, `clear_gen` rebase forces `since=0`.
+    sim_board.clear_gen.store(1, .release);
+    sim_board.head.store(9, .release);
+    sim_board.unread_count.store(3, .release);
 
     const fu_id = try nw.followUp("check again");
     a.free(fu_id);
     try std.testing.expectEqual(WorkerState.idle, waitTelNotRunning(&tel, io, 3000));
     try std.testing.expect(srv.saw_post_clear_notice.load(.acquire));
+}
+
+test "mcp_native_worker: finish_reason=length does not execute truncated tool calls" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 4));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const TruncSrv = struct {
+        lfd: posix.socket_t,
+        fn run(self: @This()) void {
+            const cfd = std.c.accept(self.lfd, null, null);
+            if (cfd < 0) return;
+            defer _ = std.c.close(cfd);
+            var req_buf: [16384]u8 = undefined;
+            var total: usize = 0;
+            while (total < req_buf.len) {
+                const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                    var cl: usize = 0;
+                    if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                        const rest = req_buf[ci + "content-length:".len .. sep];
+                        const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                        cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                    }
+                    if (total >= sep + 4 + cl) break;
+                }
+            }
+            const resp =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" ++
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"touch should_not_exist\\\"\"}}]}}]}\n\n" ++
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            _ = std.c.write(cfd, resp.ptr, resp.len);
+        }
+    };
+    const srv_t = try std.Thread.spawn(.{}, TruncSrv.run, .{TruncSrv{ .lfd = listen_fd }});
+    defer srv_t.join();
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    const nw = try NativeWorker.start(a, io, &tel, .{
+        .worker_id = "trunc1",
+        .worker_name = "trunc",
+        .cwd = root_real,
+        .model = "mock-model",
+        .sushi_url = url,
+        .initial_prompt = "run bash",
+    });
+    defer nw.deinit();
+
+    try std.testing.expectEqual(WorkerState.@"error", waitTelNotRunning(&tel, io, 3000));
+    {
+        tel.mu.lockUncancelable(io);
+        defer tel.mu.unlock(io);
+        try std.testing.expectEqual(@as(u64, 0), tel.tool_calls);
+        try std.testing.expect(tel.last_error != null);
+        try std.testing.expect(std.mem.indexOf(u8, tel.last_error.?, "finish_reason=length") != null);
+    }
+    const sentinel = try std.fs.path.join(a, &.{ root_real, "should_not_exist" });
+    defer a.free(sentinel);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, sentinel, .{}));
 }

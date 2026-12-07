@@ -295,7 +295,7 @@ pub const ServerCtx = struct {
     ) native_worker.UnreadInfo {
         const self: *ServerCtx = @ptrCast(@alignCast(raw_ctx));
         const info = self.board.unreadInfo(since_seq, self_agent);
-        return .{ .head = info.head, .unread_from_others = info.unread_from_others };
+        return .{ .head = info.head, .unread_from_others = info.unread_from_others, .clear_gen = info.clear_gen };
     }
 
     /// Posts a message to the centralized board using `.auto` delivery mode (back-compat wrapper).
