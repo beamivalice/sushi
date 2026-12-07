@@ -63,14 +63,15 @@ pub fn sort(t: *Tensor, axis_in: c_int, comptime arg: bool) Error!*Tensor {
 
 fn singleBlock(t: *Tensor, out: *Tensor, n: usize, bn: usize, comptime arg: bool) Error!void {
     const n_rows = t.size() / n;
-    var buf: [96]u8 = undefined;
-    const k = try stock.kernel(try stock.named(&buf, "c{s}_block_sort_{s}_{s}_bn{d}_tn{d}", .{
-        if (arg) "arg" else "",
+    var name_buf: [96]u8 = undefined;
+    const name = try stock.named(&name_buf, "c_block_sort_fc_{s}_bn{d}_tn{d}", .{
         try stock.typeName(t.dtype),
-        try stock.typeName(out.dtype),
         bn,
         tn,
-    }));
+    });
+    var hash_buf: [112]u8 = undefined;
+    const hash = try stock.named(&hash_buf, "{s}_arg{d}", .{ name, @intFromBool(arg) });
+    const k = try stock.kernelFlags(name, hash, &.{.{ .index = 0, .value = arg }});
     if (bn > k.max_threads) return error.TensorShape;
     const p = try core.pass();
     p.pipeline(k);

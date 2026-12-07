@@ -1,8 +1,7 @@
 // Sushi Cooler sort and searchsorted kernels — instantiates MLX's MIT-licensed
 // sort.h and searchsorted.h (Copyright (c) 2023-2026 Apple Inc., see NOTICE)
 // for the five active dtypes src/tensor/sort.zig dispatches (contiguous block
-// sorts + multi-block merge sorts; non-contiguous inputs materialize before
-// single-block sorting).
+// sorts folded via sort_fc.h + multi-block merge sorts).
 
 #include <metal_stdlib>
 
@@ -10,15 +9,10 @@
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/sort.h"
 #include "mlx/backend/metal/kernels/searchsorted.h"
+#include "sort_fc.h"
 
-#define instantiate_block_sort(                                            \
-    name, itname, itype, otname, otype, arg_sort, bn, tn)                  \
-  instantiate_kernel("c" #name "_" #itname "_" #otname "_bn" #bn "_tn" #tn, \
-                     block_sort, itype, otype, arg_sort, bn, tn)
-
-#define instantiate_block_sort_tn(itname, itype, bn)                                        \
-  instantiate_block_sort(_block_sort, itname, itype, itname, itype, false, bn, 4)           \
-  instantiate_block_sort(arg_block_sort, itname, itype, uint32, uint32_t, true, bn, 4)
+#define instantiate_block_sort_fc(itname, itype, bn) \
+  instantiate_kernel("c_block_sort_fc_" #itname "_bn" #bn "_tn4", block_sort_fc, itype, bn, 4)
 
 #define instantiate_multi_block_sort(vtname, vtype)                                         \
   instantiate_kernel("sort_mbsort_" #vtname "_uint32_bn512_tn4",                            \
@@ -29,11 +23,11 @@
                      mb_block_merge, vtype, uint32_t, true, 512, 4)
 
 #define instantiate_sushi_sort(tname, type)                       \
-  instantiate_block_sort_tn(tname, type, 32)                      \
-  instantiate_block_sort_tn(tname, type, 64)                      \
-  instantiate_block_sort_tn(tname, type, 128)                     \
-  instantiate_block_sort_tn(tname, type, 256)                     \
-  instantiate_block_sort_tn(tname, type, 512)                     \
+  instantiate_block_sort_fc(tname, type, 32)                      \
+  instantiate_block_sort_fc(tname, type, 64)                      \
+  instantiate_block_sort_fc(tname, type, 128)                     \
+  instantiate_block_sort_fc(tname, type, 256)                     \
+  instantiate_block_sort_fc(tname, type, 512)                     \
   instantiate_multi_block_sort(tname, type)
 
 instantiate_sushi_sort(uint32, uint32_t)
