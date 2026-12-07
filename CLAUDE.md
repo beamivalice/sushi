@@ -55,6 +55,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`, 
 | [docs/hy4-flash-arch.md](docs/hy4-flash-arch.md) | Hy4-Flash (served from 1.8.0): forward on Sushi Cooler, seams, bills, pack, parity, 1.8.0 parts |
 | [docs/hy4-parity.md](docs/hy4-parity.md) | Hy4-Flash against Qwen and DeepSeek: feature matrix, larger gaps, live checks |
 | [docs/step5-arch.md](docs/step5-arch.md) | Step-5 (`step5_vl`, experimental/unshipped): Cooler forward, precision contract, DSA sparse attn, MTP-3, prefix cache, static bill, capture |
+| [docs/inkling2-arch.md](docs/inkling2-arch.md) | Inkling-2 (`inkling2`, registered, forward not ported): status, SGLang reference, CPU oracle |
 | [docs/engine-exl3-experts.md](docs/engine-exl3-experts.md) | EXL3 rate/codebook/window, prefill GEMM, decode chain, f32 SwiGLU, parity bars |
 | [docs/encoder.md](docs/encoder.md) | `sushi convert exl3`: flags, what a pack holds, trunk rules, calibration, Hessians, resume, stamps |
 | [docs/engine-exl3-encoder.md](docs/engine-exl3-encoder.md) | EXL3 encoder core: trellis search, LDLQ, signs, shard writer, Qwen BF16 reader |

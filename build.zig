@@ -174,7 +174,7 @@ pub fn build(b: *std.Build) void {
     const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true, null).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
-    const test_model = b.option(TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
+    const test_model = b.option(TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4, step5: test-step5, inkling2: test-inkling2) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
     const qwen_preprocess_fixture = b.option(
         []const u8,
         "qwen-preprocess-fixture",
@@ -816,6 +816,15 @@ const test_domains = [_]TestDomain{
         .weight = 10,
     },
     .{
+        .name = "inkling2",
+        .root = "src/tests_inkling2.zig",
+        .scoped_arch = "inkling2",
+        .folders = &.{"inkling2"},
+        .compile_gib = 4,
+        .run_gib = 2,
+        .weight = 1,
+    },
+    .{
         .name = "kernels",
         .root = "src/tests_kernels.zig",
         .folders = &.{ "tensor", "tensor/plan" },
@@ -1012,10 +1021,10 @@ const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5" };
+const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/expert_stream", "src/model_load", "src/arch", "src/tensor", "src/tensor/plan", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash", "src/step5", "src/inkling2" };
 
 /// A test's model is its file's folder; the src root is shared.
-const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, exl3, enc };
+const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, step5, inkling2, exl3, enc };
 
 /// Zig keeps a test when its fully qualified name holds any filter, and filters OR, so a user's filter cannot narrow
 /// a domain's: the scan names each test in full and keeps those the user's filters select.
@@ -2714,6 +2723,8 @@ test "domainScopedArch scopes arch-owned domains only when global -Darchs is uns
             "hy4flash"
         else if (std.mem.eql(u8, d.name, "step5"))
             "step5"
+        else if (std.mem.eql(u8, d.name, "inkling2"))
+            "inkling2"
         else
             null;
         if (expected) |want| {
