@@ -1191,6 +1191,104 @@ async function prefillRows(browser) {
   }
 }
 
+// Cached conversations stay out of the active Sessions table, behind a toggle that survives the polls.
+async function cachedSessions(browser) {
+  const row = (request_id, phase, extra = {}) => ({ request_id, model: 'org/test-model', phase, context_length: 8192, context_tokens: 100, cached_tokens: 0, generated_tokens: 5, elapsed_seconds: 3, state_bytes: 1 << 20, ...extra });
+  const polls = (page) => page.evaluate(() => window.__stub.calls.filter((c) => c.path === '/metrics.json').length);
+  {
+    // One running request and fifteen cached conversations: the active table lists the request only.
+    const cached = Array.from({ length: 15 }, (_, i) => row(100 + i, 'cached', { cached_tokens: 1000 }));
+    const { page, errors, context } = await openPage(browser, '/dashboard', { sessions: [row(7, 'decode'), ...cached] });
+    await page.waitForSelector('#dashSessions button[data-cancel]');
+    assert.equal(await page.locator('#dashSessions tr').count(), 1, 'the active table lists only the running request');
+    assert.equal(await page.locator('#dashSessions .phase.cached').count(), 0, 'no cached row in the active table');
+    assert.equal(await page.isVisible('#dashCachedToggle'), true, 'the cached bar is shown');
+    assert.equal(await page.getAttribute('#dashCachedToggle', 'aria-expanded'), 'false', 'and starts closed');
+    assert.equal(await page.isVisible('#dashCachedWrap'), false, 'the cached table starts hidden');
+    assert.equal(await page.getAttribute('#dashCachedToggle .phase.cached', 'aria-hidden'), 'true', 'the toggle pill is aria-hidden');
+    const pillContrast = await page.evaluate(() => ({
+      btnBg: getComputedStyle(document.getElementById('dashCachedToggle')).backgroundColor,
+      pillBg: getComputedStyle(document.querySelector('#dashCachedToggle .phase.cached')).backgroundColor,
+    }));
+    assert.notEqual(pillContrast.pillBg, pillContrast.btnBg, 'the Cached pill contrasts with its toggle button');
+    const sum = await textOf(page, 'dashCachedSummary');
+    assert.match(sum, /^15 cached conversations · 15\.0 MiB · 15\.0k tokens$/, `the summary counts them (${sum})`);
+    // Opening it shows every cached row, with no Cancel button, height-bounded and scrollable, and a poll leaves it open.
+    await page.click('#dashCachedToggle');
+    await page.waitForFunction(() => !document.getElementById('dashCachedWrap').hidden);
+    assert.equal(await page.getAttribute('#dashCachedToggle', 'aria-expanded'), 'true');
+    assert.equal(await page.locator('#dashCachedSessions tr').count(), 15, 'all cached rows are listed');
+    assert.equal(await page.locator('#dashCachedSessions button').count(), 0, 'a cached conversation has no Cancel button');
+    const wrapBox = await page.$eval('#dashCachedWrap', (el) => ({
+      height: el.getBoundingClientRect().height,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    }));
+    assert.ok(wrapBox.height <= 281, `the cached table stays height-bounded (${wrapBox.height}px)`);
+    assert.ok(wrapBox.scrollHeight > wrapBox.clientHeight, `fifteen cached rows scroll inside it (${wrapBox.scrollHeight} > ${wrapBox.clientHeight})`);
+    const before = await polls(page);
+    await page.waitForFunction((n) => window.__stub.calls.filter((c) => c.path === '/metrics.json').length > n, before, { timeout: 5000 });
+    await page.waitForTimeout(150);
+    assert.equal(await page.isVisible('#dashCachedWrap'), true, 'a poll keeps it open');
+    assert.equal(await page.getAttribute('#dashCachedToggle', 'aria-expanded'), 'true');
+    assert.equal(await page.locator('#dashCachedSessions tr').count(), 15);
+    // A cached chip still explains itself; scrolling the cached table or collapsing via keyboard clears the tooltip.
+    await page.hover('#dashCachedSessions [data-phase="cached"]');
+    await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block');
+    assert.match(await page.textContent('#dashTip'), /Cached/);
+    assert.match(await page.textContent('#dashTip'), /Technical name:\s*cached/);
+    await page.$eval('#dashCachedWrap', (el) => { el.scrollTop = 40; });
+    await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'none');
+    await page.$eval('#dashCachedWrap', (el) => { el.scrollTop = 0; });
+    await page.hover('#dashCachedSessions [data-phase="cached"]');
+    await page.waitForFunction(() => document.getElementById('dashTip').style.display === 'block');
+    await page.focus('#dashCachedToggle');
+    await page.keyboard.press('Space');
+    assert.equal(await page.isVisible('#dashCachedWrap'), false, 'keyboard collapse closes it');
+    assert.equal(await page.getAttribute('#dashCachedToggle', 'aria-expanded'), 'false');
+    assert.equal(await page.evaluate(() => document.getElementById('dashTip').style.display), 'none', 'keyboard collapse clears the hovered phase tooltip');
+    // The live speed reads tok/s, short enough for its column.
+    await page.evaluate(() => { window.__stub.sessions = window.__stub.sessions.map((s) => s.phase === 'decode' ? { ...s, generated_tokens: 105 } : s); });
+    await page.waitForFunction(() => document.querySelector('#dashSessions tr')?.children[8]?.textContent.includes('tok/s'));
+    const speed = await page.$eval('#dashSessions tr', (tr) => { const td = tr.children[8]; return { text: td.textContent, fits: td.scrollWidth <= td.clientWidth }; });
+    assert.match(speed.text, / tok\/s$/, 'the speed unit fits the column');
+    assert.equal(speed.fits, true, 'the speed is not truncated');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
+    // No running request, one cached conversation: the active table says so and the cached bar stays.
+    const { page, errors, context } = await openPage(browser, '/dashboard', { sessions: [row(200, 'cached')] });
+    await page.waitForFunction(() => document.getElementById('dashSessions')?.textContent.includes('No requests running.'));
+    assert.equal(await page.locator('#dashSessions tr').count(), 1);
+    assert.equal((await textOf(page, 'dashSessions')).trim(), 'No requests running.');
+    assert.equal(await page.isVisible('#dashCachedToggle'), true, 'the cached bar stays');
+    assert.match(await textOf(page, 'dashCachedSummary'), /^1 cached conversation · 1\.0 MiB · 0 tokens$/, 'the singular reads cleanly');
+    // An open cached table auto-hides and resets aria-expanded when cached drops to [].
+    await page.click('#dashCachedToggle');
+    await page.waitForFunction(() => !document.getElementById('dashCachedWrap').hidden);
+    assert.equal(await page.getAttribute('#dashCachedToggle', 'aria-expanded'), 'true');
+    await page.evaluate(() => { window.__stub.sessions = []; });
+    await page.waitForFunction(() => document.getElementById('dashSessions')?.textContent.includes('No requests running and no saved conversations.'));
+    assert.equal(await page.isVisible('#dashCachedBar'), false, 'the cached bar hides when cached drops to []');
+    assert.equal(await page.isVisible('#dashCachedWrap'), false, 'an open cached table auto-hides when cached drops to []');
+    assert.equal(await page.getAttribute('#dashCachedToggle', 'aria-expanded'), 'false', 'and resets aria-expanded');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+  {
+    // Nothing cached: the bar is gone, and no requests at all keeps the old message.
+    const { page, errors, context } = await openPage(browser, '/dashboard', { sessions: [row(7, 'decode')] });
+    await page.waitForSelector('#dashSessions button[data-cancel]');
+    assert.equal(await page.isVisible('#dashCachedToggle'), false, 'no cached section without cached conversations');
+    await page.evaluate(() => { window.__stub.sessions = []; });
+    await page.waitForFunction(() => document.getElementById('dashSessions')?.textContent.includes('No requests running and no saved conversations.'));
+    assert.equal((await textOf(page, 'dashSessions')).trim(), 'No requests running and no saved conversations.');
+    assert.deepEqual(errors, []);
+    await context.close();
+  }
+}
+
 async function main() {
   const playwright = loadPlaywright();
   if (!playwright) { console.log('Web UI dashboard: skipped (Playwright is not installed)'); return; }
@@ -1204,6 +1302,7 @@ async function main() {
     await expertCard(browser);
     await dashboardBugs(browser);
     await prefillRows(browser);
+    await cachedSessions(browser);
     await chartPicker(browser);
     await chartExtras(browser);
     await chartAudit(browser);
