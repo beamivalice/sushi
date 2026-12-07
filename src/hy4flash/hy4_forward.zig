@@ -2858,6 +2858,59 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4879_5350);
     const rnd = prng.random();
+    const Fill = struct {
+        const Mode = enum { bf16_unif, u16_rand, bf16_norm };
+        const Ctx = struct {
+            slice: []u16,
+            seed: u64,
+            mode: Mode,
+            fn run(self: *Ctx) void {
+                var w_prng = std.Random.DefaultPrng.init(self.seed);
+                const wr = w_prng.random();
+                switch (self.mode) {
+                    .bf16_unif => for (self.slice) |*v| {
+                        v.* = @truncate(@as(u32, @bitCast(wr.float(f32) * 2 - 1)) >> 16);
+                    },
+                    .u16_rand => for (self.slice) |*v| {
+                        v.* = wr.int(u16);
+                    },
+                    .bf16_norm => for (self.slice) |*v| {
+                        v.* = @truncate(@as(u32, @bitCast(wr.floatNorm(f32) * 0.02)) >> 16);
+                    },
+                }
+            }
+        };
+        fn fill(slice: []u16, seed: u64, mode: Mode) void {
+            const n = slice.len;
+            if (n == 0) return;
+            const n_threads: usize = @min(@as(usize, 8), n);
+            var ctxs: [8]Ctx = undefined;
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            var i: usize = 0;
+            while (i < n_threads) : (i += 1) {
+                const lo = n * i / n_threads;
+                const hi = n * (i + 1) / n_threads;
+                ctxs[i] = .{ .slice = slice[lo..hi], .seed = seed +% i, .mode = mode };
+                if (i + 1 == n_threads) {
+                    ctxs[i].run();
+                    break;
+                }
+                threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                    ctxs[i].run();
+                    continue;
+                };
+                spawned += 1;
+            }
+            for (threads[0..spawned]) |t| t.join();
+        }
+    };
+    var weight_ops: Ops = .{ .s = es };
+    defer weight_ops.deinit();
+    var cached_in: c_int = 0;
+    var cached_out: c_int = 0;
+    var bank: hy4_stq.Bank = undefined;
+    var dense: Lin = undefined;
     // The sliding layers' gate and W_o (64 heads), the sparse layers' (32): a chunk past MLX's split-K bound on the
     // sliding W_o, one past the decoded trellis path's minimum on the sparse gate.
     const Case = struct { in: c_int, out: c_int, span: c_int, rows: c_int };
@@ -2873,27 +2926,33 @@ test "hy4 attention spans: at the release's gate and W_o shapes the whole spans'
         defer o.deinit();
         const xs = try gpa.alloc(u16, @as(usize, @intCast(c.rows)) * in);
         defer gpa.free(xs);
-        for (xs) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.float(f32) * 2 - 1)) >> 16);
+        Fill.fill(xs, 0x4879_5350, .bf16_unif);
         const x = try o.own(mlx.mlx_array_new_data(xs.ptr, &[_]c_int{ c.rows, c.in }, 2, .bfloat16));
-        const words = try gpa.alloc(u16, (in / 16) * (out / 16) * 64);
-        defer gpa.free(words);
-        for (words) |*v| v.* = rnd.int(u16);
-        const suh = try gpa.alloc(u16, in);
-        defer gpa.free(suh);
-        for (suh) |*v| v.* = exl3.format.f32ToF16Bits(0.01 + rnd.float(f32) * 0.05);
-        const svh = try gpa.alloc(u16, out);
-        defer gpa.free(svh);
-        for (svh) |*v| v.* = exl3.format.f32ToF16Bits(0.5 + rnd.float(f32));
-        const bank: hy4_stq.Bank = .{
-            .w = try o.own(mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @divExact(c.in, 16), @divExact(c.out, 16), 64 }, 4, .uint16)),
-            .suh = try o.own(mlx.mlx_array_new_data(suh.ptr, &[_]c_int{ 1, c.in }, 2, .float16)),
-            .svh = try o.own(mlx.mlx_array_new_data(svh.ptr, &[_]c_int{ 1, c.out }, 2, .float16)),
-            .dec = exl3.kernels.SPEC1_W15,
-        };
-        const w_bits = try gpa.alloc(u16, out * in);
-        defer gpa.free(w_bits);
-        for (w_bits) |*v| v.* = @truncate(@as(u32, @bitCast(rnd.floatNorm(f32) * 0.02)) >> 16);
-        const dense = Lin.dense(try o.own(mlx.mlx_array_new_data(w_bits.ptr, &[_]c_int{ c.out, c.in }, 2, .bfloat16)));
+        if (c.in != cached_in or c.out != cached_out) {
+            weight_ops.deinit();
+            weight_ops = .{ .s = es };
+            const words = try gpa.alloc(u16, (in / 16) * (out / 16) * 64);
+            defer gpa.free(words);
+            Fill.fill(words, 0x4879_5350, .u16_rand);
+            const suh = try gpa.alloc(u16, in);
+            defer gpa.free(suh);
+            for (suh) |*v| v.* = exl3.format.f32ToF16Bits(0.01 + rnd.float(f32) * 0.05);
+            const svh = try gpa.alloc(u16, out);
+            defer gpa.free(svh);
+            for (svh) |*v| v.* = exl3.format.f32ToF16Bits(0.5 + rnd.float(f32));
+            bank = .{
+                .w = try weight_ops.own(mlx.mlx_array_new_data(words.ptr, &[_]c_int{ 1, @divExact(c.in, 16), @divExact(c.out, 16), 64 }, 4, .uint16)),
+                .suh = try weight_ops.own(mlx.mlx_array_new_data(suh.ptr, &[_]c_int{ 1, c.in }, 2, .float16)),
+                .svh = try weight_ops.own(mlx.mlx_array_new_data(svh.ptr, &[_]c_int{ 1, c.out }, 2, .float16)),
+                .dec = exl3.kernels.SPEC1_W15,
+            };
+            const w_bits = try gpa.alloc(u16, out * in);
+            defer gpa.free(w_bits);
+            Fill.fill(w_bits, 0x4879_5350, .bf16_norm);
+            dense = Lin.dense(try weight_ops.own(mlx.mlx_array_new_data(w_bits.ptr, &[_]c_int{ c.out, c.in }, 2, .bfloat16)));
+            cached_in = c.in;
+            cached_out = c.out;
+        }
         for ([_]Lin{ .{ .w = dense.w, .stq = bank }, dense }) |lin| {
             // Each span's own launch, then the spans' shared ones.
             var got: [2]Arr = undefined;
