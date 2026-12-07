@@ -38,3 +38,10 @@ pub fn drafterDiag() drafter_rows.Diag {
 pub fn stageBlock(xfm: *const Trunk) u32 {
     return if (dsv41_state.modelOf(xfm)) |m| m.cfg.dspark.block else drafter_rows.default_block;
 }
+
+/// Resident DeepSeek-V4.1 STQ marginal verify cost is ~1.8–2.5 ms/row on M5 Ultra (vs 9 ms streamed prior);
+/// keep `drafter_rows.Cost`'s default priors when experts stream from SSD.
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    if (!xfm.config.expert_resident) return null;
+    return .{ .plain_ms = 24, .step_ms = 2.5, .draft_ms = 3.0 };
+}

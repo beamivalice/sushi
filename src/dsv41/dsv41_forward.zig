@@ -903,6 +903,12 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     const saved_profile = m.profile;
     m.profile = null;
     defer m.profile = saved_profile;
+    const armed = m.arm(.rows);
+    defer armed.end();
+    // Solo draft logits only feed argmax + confidences (verified by the target pass);
+    // at > 8 rows keep stage projections + lm_head on 1x NAX instead of falling off the
+    // `PROJECT_ROWS_MAX = 8` cliff into `Arm.gemm` (matching `draftBatch`).
+    m.rows.lm_head_nax = true;
     const with_conf = heads_wanted != .none;
     const with_heads = heads_wanted == .full;
     const c = &m.cfg;

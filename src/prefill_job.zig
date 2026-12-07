@@ -1029,7 +1029,7 @@ pub const PrefillJob = struct {
                 .prng = std.Random.DefaultPrng.init(self.sampling.seed orelse @intCast(std.Io.Timestamp.now(self.io, .real).toMilliseconds())),
                 .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
                 .drafter_diag = drafter.drafterDiag(xfm),
-                .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, drafter.stageBlock(xfm)),
+                .drafter_policy = drafter_rows.Policy.initWithPriors(depth_bounds.active, drafter.stageBlock(xfm), drafter.soloCostPriors(xfm)),
             };
             gen.pending = .{ .logits = logits };
             held = .{ .ctx = null };
@@ -1183,7 +1183,7 @@ pub const PrefillJob = struct {
                 .prompt_ids_alloc = allocator,
                 .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
                 .drafter_diag = drafter.drafterDiag(xfm),
-                .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, drafter.stageBlock(xfm)),
+                .drafter_policy = drafter_rows.Policy.initWithPriors(depth_bounds.active, drafter.stageBlock(xfm), drafter.soloCostPriors(xfm)),
                 .top_logprobs = options.top_logprobs,
                 .pending_logprob = pending_lp,
             };

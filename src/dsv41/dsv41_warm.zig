@@ -337,6 +337,10 @@ fn warmOwnFills(m: *Model, t1: u32) !void {
             var short = try dsv41_forward.draftMeasured(m, t1, .conf, @import("../drafter_rows.zig").Policy.short_drafts, null);
             short.deinit();
         }
+        if (m.cfg.dspark.block > @import("../drafter_rows.zig").default_block) {
+            var base = try dsv41_forward.draftMeasured(m, t1, .conf, @import("../drafter_rows.zig").default_block, null);
+            base.deinit();
+        }
     }
 }
 
