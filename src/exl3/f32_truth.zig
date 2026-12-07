@@ -85,19 +85,80 @@ pub fn matvec(w: []const f32, x: []const f32, out: usize, dst: []f64) void {
 pub const Dense = struct {
     w: [3][]f32,
 
+    const DecodeCtx = struct {
+        tr: []const u16,
+        su: []const u16,
+        sv: []const u16,
+        dst: []f32,
+        in_dim: usize,
+        out_dim: usize,
+        rate_n: u32,
+        dec: exl3.Decode,
+        err: ?anyerror = null,
+    };
+
     pub fn of(alloc: std.mem.Allocator, bank: root.Bank, e: usize, hidden: usize, inter: usize, n: [3]u32, dec: exl3.Decode) !Dense {
         var d: Dense = undefined;
+        var tr: [3][]const u16 = undefined;
+        var su: [3][]const u16 = undefined;
+        var sv: [3][]const u16 = undefined;
+        var ins: [3]usize = undefined;
+        var outs: [3]usize = undefined;
+        var pers: [3]usize = undefined;
         for ([_]root.Proj{ bank.gate, bank.up, bank.down }, 0..) |p, pi| {
             const in = if (pi == 2) inter else hidden;
             const out = if (pi == 2) hidden else inter;
-            const tr = try evalWords(p.trellis);
-            const su = try evalHalves(p.suh);
-            const sv = try evalHalves(p.svh);
-            const per = (in / 16) * (out / 16) * n[pi];
+            tr[pi] = try evalWords(p.trellis);
+            su[pi] = try evalHalves(p.suh);
+            sv[pi] = try evalHalves(p.svh);
+            ins[pi] = in;
+            outs[pi] = out;
+            pers[pi] = (in / 16) * (out / 16) * n[pi];
             d.w[pi] = try alloc.alloc(f32, in * out);
-            try linear.decodeDense(alloc, tr[e * per ..][0..per], su[e * in ..][0..in], sv[e * out ..][0..out], in, out, n[pi], dec, d.w[pi]);
+        }
+        if (hidden * inter >= 262_144) {
+            var ctxs: [3]DecodeCtx = undefined;
+            var threads: [2]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..3) |pi| {
+                ctxs[pi] = .{
+                    .tr = tr[pi][e * pers[pi] ..][0..pers[pi]],
+                    .su = su[pi][e * ins[pi] ..][0..ins[pi]],
+                    .sv = sv[pi][e * outs[pi] ..][0..outs[pi]],
+                    .dst = d.w[pi],
+                    .in_dim = ins[pi],
+                    .out_dim = outs[pi],
+                    .rate_n = n[pi],
+                    .dec = dec,
+                };
+            }
+            for (0..3) |pi| {
+                if (pi == 2) {
+                    runCtx(&ctxs[pi]);
+                    break;
+                }
+                threads[spawned] = std.Thread.spawn(.{}, runCtx, .{&ctxs[pi]}) catch {
+                    runCtx(&ctxs[pi]);
+                    continue;
+                };
+                spawned += 1;
+            }
+            for (threads[0..spawned]) |t| t.join();
+            for (ctxs) |c| if (c.err) |err| return err;
+        } else {
+            for (0..3) |pi| {
+                try linear.decodeDense(alloc, tr[pi][e * pers[pi] ..][0..pers[pi]], su[pi][e * ins[pi] ..][0..ins[pi]], sv[pi][e * outs[pi] ..][0..outs[pi]], ins[pi], outs[pi], n[pi], dec, d.w[pi]);
+            }
         }
         return d;
+    }
+
+    fn runCtx(ctx: *DecodeCtx) void {
+        var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .{};
+        linear.decodeDense(w_gpa.allocator(), ctx.tr, ctx.su, ctx.sv, ctx.in_dim, ctx.out_dim, ctx.rate_n, ctx.dec, ctx.dst) catch |err| {
+            ctx.err = err;
+        };
+        if (w_gpa.deinit() != .ok and ctx.err == null) ctx.err = error.MemoryLeakDetected;
     }
 
     /// The clamped SwiGLU expert on `x` [hidden] in f64: the reference for one routed slot.
