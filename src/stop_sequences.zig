@@ -494,6 +494,7 @@ test "streaming reply decode matches whole decodeReply on split tag_lead UTF-8 b
         const whole = try reply_tags.decodeReply(a, &tok, .call_token, ids);
         defer a.free(whole);
         var dec: reply_tags.ReplyDecoder = .{ .reading = .call_token };
+        defer dec.deinit(a);
         var gate = Gate{ .stops = &.{} };
         defer gate.deinit(a);
         var streamed = std.ArrayList(u8).empty;
@@ -512,4 +513,46 @@ test "streaming reply decode matches whole decodeReply on split tag_lead UTF-8 b
         }
         try std.testing.expectEqualStrings(whole, streamed.items);
     }
+}
+
+test "streaming reply decode matches whole decodeReply on an unclosed .messages thought" {
+    const a = std.testing.allocator;
+    const tokenizer_mod = @import("text/tokenizer.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|content_text|>",
+        "<|end_message|>",
+        "<|content_invoke_tool_json|>",
+        "<|content_model_end_sampling|>",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    // A thought that never closes: the stream ends inside it.
+    const ids = [_]u32{
+        tok.special_tokens.get("<|message_model|>").?,
+        tok.special_tokens.get("<|content_thinking|>").?,
+        'p', 'l', 'a', 'n',
+    };
+    const whole = try reply_tags.decodeReply(a, &tok, .messages, &ids);
+    defer a.free(whole);
+    const close = "</" ++ "think>";
+    try std.testing.expect(std.mem.endsWith(u8, whole, close));
+
+    var dec: reply_tags.ReplyDecoder = .{ .reading = .messages };
+    defer dec.deinit(a);
+    var streamed = std.ArrayList(u8).empty;
+    defer streamed.deinit(a);
+    for (ids) |id| {
+        const piece = try dec.decode(a, &tok, id);
+        defer a.free(piece);
+        try streamed.appendSlice(a, piece);
+    }
+    // The open thought is still held: only the end-of-stream flush closes it.
+    try std.testing.expect(dec.hasHeld());
+    const tail = try dec.flushOwned(a);
+    defer a.free(tail);
+    try streamed.appendSlice(a, tail);
+    try std.testing.expectEqualStrings(whole, streamed.items);
 }

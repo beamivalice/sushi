@@ -192,7 +192,7 @@ pub const ToolReply = struct {
 /// Where the leading closed thought of `text` ends when think tags are tokens (0 in `.text` or when no closed thought
 /// leads `text`): nothing inside a closed thought is a call, leaked markup, or a bare JSON call.
 fn leadingThoughtEnd(origin: Origin, text: []const u8) usize {
-    if (origin.reading == .text) return 0;
+    if (origin.reading.asText()) return 0;
     var leading = tool_reading.Reader.initIn(origin.reading, origin.opens_think, text, origin.model_ended);
     const prompt_end = leading.leadingThought();
     if (prompt_end > 0) return prompt_end;
@@ -513,6 +513,46 @@ test "parseToolCallsForRequest coerces args to the schema (server-side chokepoin
         allocator.free(cs);
     };
     try std.testing.expect(calls2 != null);
+}
+
+test "parseToolCallsForRequest reads a .messages reply's translated tool call" {
+    // Inkling-2's message tokens decode through `inkling2_reply.Translator` into the Hermes-shaped call text;
+    // the translated text must parse as exactly one call with the model's name and arguments.
+    const a = std.testing.allocator;
+    const tokenizer_mod = @import("text/tokenizer.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{
+        "<|message_model|>",
+        "<|content_invoke_tool_json|>",
+        "<|end_message|>",
+        "<|content_model_end_sampling|>",
+    });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const id = struct {
+        fn f(t: *const tokenizer_mod.Tokenizer, s: []const u8) u32 {
+            return t.special_tokens.get(s).?;
+        }
+    }.f;
+    var ids = std.ArrayList(u32).empty;
+    defer ids.deinit(a);
+    try ids.appendSlice(a, &.{ id(&tok, "<|message_model|>"), id(&tok, "<|content_invoke_tool_json|>") });
+    const body = "{\"name\":\"lookup\",\"args\":{\"q\":\"cats\"}}";
+    for (body) |c| try ids.append(a, c);
+    try ids.appendSlice(a, &.{ id(&tok, "<|end_message|>"), id(&tok, "<|content_model_end_sampling|>") });
+    const text = try reply_tags.decodeReply(a, &tok, .messages, ids.items);
+    defer a.free(text);
+    const calls = (try parseToolCallsForRequest(a, text, null, true, .{ .reading = .messages, .dialect = null })).?;
+    defer {
+        for (calls) |tc| {
+            a.free(tc.name);
+            a.free(tc.arguments);
+        }
+        a.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("lookup", calls[0].name);
+    try std.testing.expectEqualStrings("{\"q\":\"cats\"}", calls[0].arguments);
 }
 
 test "parseToolCallsForRequest: --no-tool-autocorrect leaves args verbatim" {

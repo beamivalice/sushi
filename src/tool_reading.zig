@@ -598,7 +598,7 @@ pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags:
             if (end > m.pos) {
                 // Where think tags are tokens the parse decides inside a thought: a call that opens in one ends before
                 // its close or is the thought's text, so an opener the thought mentions never takes the close.
-                if (tags.reading != .text and thought_open.isOpenAt(text, c.start)) {
+                if (!tags.reading.asText() and thought_open.isOpenAt(text, c.start)) {
                     q = c.start + c.open_len;
                     continue;
                 }
@@ -657,7 +657,7 @@ const ThoughtOpenCursor = struct {
             }
         }
         // Only where think tags are tokens: as text, a close a call's value spells could not be told from the thought's.
-        const o = self.open orelse return self.opened and self.reading != .text and self.close == null;
+        const o = self.open orelse return self.opened and !self.reading.asText() and self.close == null;
         return self.close == null or self.close.? < o;
     }
 };
@@ -882,7 +882,7 @@ fn isXmlElementToolTagAt(text: []const u8, at: usize) bool {
 
 fn isOwnOpener(reading: reply_tags.Reading, o: Opener) bool {
     return switch (reading) {
-        .text, .token => true,
+        .text, .messages, .token => true,
         .call_token => o.lead > 0,
         .dsml => o.family.values == .dsml,
     };
@@ -966,7 +966,7 @@ fn scanContainerForOwnCall(reading: reply_tags.Reading, container: *const Family
 /// least one complete non-container own call), so an opener the thought quotes, an empty/unfinished container, an
 /// example call of another dialect and a call the thought never finished are its text.
 pub fn closedThoughtMarkupStart(reading: reply_tags.Reading, thought: []const u8) ?usize {
-    if (reading == .text) return markupStart(reading, thought);
+    if (reading.asText()) return markupStart(reading, thought);
     var scan = Scan.init(reading);
     var pos: usize = 0;
     while (nextOpener(thought, pos, &scan)) |o| {
