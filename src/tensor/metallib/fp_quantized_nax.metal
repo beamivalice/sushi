@@ -1,46 +1,27 @@
-// Sushi Cooler NAX floating-point quantized kernels — instantiates MLX's
-// MIT-licensed fp_quantized_nax.h (Copyright (c) 2025-2026 Apple Inc., see
-// NOTICE) for half-precision mxfp4 and mxfp8 products (mxfp8 keeps batch_1
-// for DS41 wo_a; mxfp4 is batch_0 only; no gather_qmm_t_nax) in
-// src/tensor/quantized.zig.
+// Sushi Cooler NAX floating-point quantized kernels — function-constant
+// wrappers around MLX's MIT-licensed fp_quantized_nax.h (Copyright (c)
+// 2025-2026 Apple Inc., see NOTICE) for half-precision mxfp4 and mxfp8
+// products in src/tensor/quantized.zig.
 
 // clang-format off
-#include "mlx/backend/metal/kernels/utils.h"
-#include "mlx/backend/metal/kernels/steel/gemm/gemm.h"
-#include "mlx/backend/metal/kernels/quantized_utils.h"
-#include "mlx/backend/metal/kernels/steel/gemm/nax.h"
-#include "mlx/backend/metal/kernels/fp_quantized_nax.h"
+#include "fp_nax_fc.h"
 
-#define instantiate_fp_nax_aligned_batched(mode, name, type, bm, bn, bk, wm, wn, aligned, batched, group_size, bits) \
-  instantiate_kernel(                                                                                                \
-      #mode "_" #name "_" #type "_gs_" #group_size "_b_" #bits "_bm" #bm "_bn" #bn "_bk" #bk "_wm" #wm "_wn" #wn "_alN_" #aligned "_batch_" #batched, \
-      fp_##name, type, group_size, bits, aligned, batched, bm, bk, bn, wm, wn)
+#define instantiate_fp_nax_fc_qmm(type, bm, bn, bk, wm, wn)                                     \
+  instantiate_kernel(                                                                           \
+      "fp_qmm_t_nax_fc_" #type "_bm" #bm "_bn" #bn "_bk" #bk "_wm" #wm "_wn" #wn,               \
+      fp_qmm_t_nax_fc, type, bm, bk, bn, wm, wn)
 
-#define instantiate_fp_nax_rhs_nt(mode, type, bm, bn, bk, wm, wn, group_size, bits)                 \
-  instantiate_kernel(                                                                               \
-      #mode "_gather_qmm_rhs_nax_nt_" #type "_gs_" #group_size "_b_" #bits "_bm_" #bm "_bn_" #bn "_bk_" #bk "_wm_" #wm "_wn_" #wn, \
-      fp_gather_qmm_rhs_nax, type, group_size, bits, bm, bn, bk, wm, wn, true)
+#define instantiate_fp_nax_fc_rhs_nt(type, bm, bn, bk, wm, wn)                                  \
+  instantiate_kernel(                                                                           \
+      "fp_gather_qmm_rhs_nax_fc_nt_" #type "_bm_" #bm "_bn_" #bn "_bk_" #bk "_wm_" #wm "_wn_" #wn, \
+      fp_gather_qmm_rhs_nax_fc, type, bm, bn, bk, wm, wn, true)
 
-#define instantiate_mx_nax_mode_batch0(type, mode, group_size, bits)                                                 \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 64, 64, 64, 2, 2, true, 0, group_size, bits)             \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 64, 64, 64, 2, 2, false, 0, group_size, bits)            \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 32, 64, 64, 2, 2, true, 0, group_size, bits)             \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 32, 64, 64, 2, 2, false, 0, group_size, bits)            \
-  instantiate_fp_nax_rhs_nt(mode, type, 64, 64, 64, 2, 2, group_size, bits)                                          \
-  instantiate_fp_nax_rhs_nt(mode, type, 32, 64, 64, 2, 2, group_size, bits)
+#define instantiate_fp_nax_fc_types(type)                \
+  instantiate_fp_nax_fc_qmm(type, 64, 64, 64, 2, 2)      \
+  instantiate_fp_nax_fc_qmm(type, 32, 64, 64, 2, 2)      \
+  instantiate_fp_nax_fc_rhs_nt(type, 64, 64, 64, 2, 2)   \
+  instantiate_fp_nax_fc_rhs_nt(type, 32, 64, 64, 2, 2)
 
-// Batched weight (batch_1) kept only for mxfp8 (DeepSeek-V4.1 grouped wo_a).
-#define instantiate_mx_nax_mode_batch1(type, mode, group_size, bits)                                                 \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 64, 64, 64, 2, 2, true, 1, group_size, bits)             \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 64, 64, 64, 2, 2, false, 1, group_size, bits)            \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 32, 64, 64, 2, 2, true, 1, group_size, bits)             \
-  instantiate_fp_nax_aligned_batched(mode, qmm_t_nax, type, 32, 64, 64, 2, 2, false, 1, group_size, bits)
-
-#define instantiate_fp_nax_types(type)                    \
-  instantiate_mx_nax_mode_batch0(type, mxfp8, 32, 8)      \
-  instantiate_mx_nax_mode_batch1(type, mxfp8, 32, 8)      \
-  instantiate_mx_nax_mode_batch0(type, mxfp4, 32, 4)
-
-instantiate_fp_nax_types(bfloat16_t)
-instantiate_fp_nax_types(float16_t)
+instantiate_fp_nax_fc_types(bfloat16_t)
+instantiate_fp_nax_fc_types(float16_t)
 // clang-format on

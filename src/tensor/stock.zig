@@ -142,9 +142,9 @@ fn kernelFlagsMade(name: []const u8, hash: []const u8, flags: []const metal.Flag
         return core.dry_pipeline;
     }
     const dev = try metal.device();
+    if (registry.takeStock(hash)) |p| return installPreloaded(hash, p);
     var buf: [512]u8 = undefined;
     const function = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.TensorShape;
-    if (registry.takeStock(hash)) |p| return installPreloaded(hash, p);
     const t0 = core.nowNs();
     const p = try dev.pipelineOfFlags(try lib(dev), function, flags);
     errdefer p.release();
@@ -171,9 +171,9 @@ pub fn kernelConstantsMade(name: []const u8, hash: []const u8, flags: []const me
         return core.dry_pipeline;
     }
     const dev = try metal.device();
+    if (registry.takeStock(hash)) |p| return installPreloaded(hash, p);
     var buf: [512]u8 = undefined;
     const function = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.TensorShape;
-    if (registry.takeStock(hash)) |p| return installPreloaded(hash, p);
     const t0 = core.nowNs();
     const p = try dev.pipelineOfConstants(try lib(dev), function, flags, ints);
     errdefer p.release();
@@ -501,12 +501,13 @@ pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) 
 
 pub const QuantMode = enum { affine, mxfp4, mxfp8 };
 
-/// Function-constant slot indices shared by `src/tensor/metallib/affine_fc*.h`.
+/// Function-constant slot indices shared by `src/tensor/metallib/{affine,fp}_fc*.h`.
 pub const affine_fc_group: usize = 0;
 pub const affine_fc_bits: usize = 1;
 pub const affine_fc_aligned: usize = 2;
 pub const affine_fc_nv: usize = 3;
 pub const affine_fc_d: usize = 4;
+pub const fp_fc_batched: usize = 5;
 pub const affine_fc_align_n: usize = 201;
 pub const affine_fc_align_k: usize = 202;
 
@@ -557,7 +558,12 @@ pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group:
             },
         )
     else
-        try kernel(try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_false", .{ @tagName(mode), ct, group, bits }));
+        try kernelConstants(
+            try named(&fn_buf, "fp_dequantize_fc_{s}", .{ct}),
+            try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_false", .{ @tagName(mode), ct, group, bits }),
+            &.{},
+            &.{.{ .index = affine_fc_bits, .value = @intCast(bits) }},
+        );
     const out = try core.fresh(kernel_type, shape[0..w_in.ndim]);
     errdefer core.release(out);
     const packs: usize = if (bits == 3 or bits == 5) 8 else if (bits == 6) 4 else 8 / bits;
@@ -576,7 +582,7 @@ pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group:
     p.pipeline(k);
     core.bind(p, w, 0);
     core.bind(p, scales, 1);
-    if (biases) |b| core.bind(p, b, 2) else if (global) |g| core.bind(p, g, 2);
+    if (biases) |b| core.bind(p, b, 2);
     core.bindOut(p, out, 3);
     core.dispatch(p, .{ .x = threads }, .{ .x = @min(k.max_threads, threads) });
     if (kernel_type == out_type) return out;

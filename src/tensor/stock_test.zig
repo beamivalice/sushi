@@ -289,16 +289,10 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
 
     // quantized.zig + stock.zig quantize/dequantize
     check.has("gather_mm_offsets");
-    const mx_modes = [_]struct { name: []const u8, bits: usize, batched: bool }{
-        .{ .name = "mxfp4", .bits = 4, .batched = false },
-        .{ .name = "mxfp8", .bits = 8, .batched = true },
-    };
     for (c_floats) |ct| {
         check.fmt("affine_quantize_fc_{s}", .{ct});
         check.fmt("affine_dequantize_fc_{s}", .{ct});
-        for (mx_modes) |mx| {
-            check.fmt("{s}_dequantize_{s}_gs_32_b_{d}_hgs_false", .{ mx.name, ct, mx.bits });
-        }
+        check.fmt("fp_dequantize_fc_{s}", .{ct});
     }
     for (c_halfs) |ct| {
         check.fmt("affine_gather_qmv_fc_{s}", .{ct});
@@ -316,33 +310,20 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         for ([_]usize{ 32, 64 }) |bm| {
             check.fmt("affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
-        for (mx_modes) |mx| {
-            check.fmt("{s}_gather_qmv_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
-            check.fmt("{s}_gather_qmv_fast_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
-            check.fmt("{s}_gather_qmm_rhs_nt_{s}_gs_32_b_{d}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ mx.name, ct, mx.bits });
-            for ([_]usize{ 32, 64 }) |bm| {
-                check.fmt("{s}_gather_qmm_rhs_nax_nt_{s}_gs_32_b_{d}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ mx.name, ct, mx.bits, bm });
-            }
-            const batches: []const usize = if (mx.batched) &.{ 0, 1 } else &.{0};
-            for (batches) |b| {
-                check.fmt("{s}_qmv_{s}_gs_32_b_{d}_batch_{d}", .{ mx.name, ct, mx.bits, b });
-                check.fmt("{s}_qmv_fast_{s}_gs_32_b_{d}_batch_{d}", .{ mx.name, ct, mx.bits, b });
-                for ([_]usize{ 64, 128 }) |d| {
-                    check.fmt("{s}_qmv_quad_{s}_gs_32_b_{d}_d_{d}_batch_{d}", .{ mx.name, ct, mx.bits, d, b });
-                }
-                for ([_]usize{ 2, 3, 4, 5 }) |nv| {
-                    check.fmt("{s}_qmv_wide_{s}_gs_32_b_{d}_nv_{d}_kl_16_batch_{d}", .{ mx.name, ct, mx.bits, nv, b });
-                }
-            }
-            for ([_][]const u8{ "true", "false" }) |al| {
-                check.fmt("{s}_qmm_t_splitk_{s}_gs_32_b_{d}_alN_{s}", .{ mx.name, ct, mx.bits, al });
-                for (batches) |b| {
-                    check.fmt("{s}_qmm_t_{s}_gs_32_b_{d}_alN_{s}_batch_{d}", .{ mx.name, ct, mx.bits, al, b });
-                    for ([_]usize{ 32, 64 }) |bm| {
-                        check.fmt("{s}_qmm_t_nax_{s}_gs_32_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}_batch_{d}", .{ mx.name, ct, mx.bits, bm, al, b });
-                    }
-                }
-            }
+        check.fmt("fp_gather_qmv_fc_{s}", .{ct});
+        check.fmt("fp_gather_qmv_fast_fc_{s}", .{ct});
+        check.fmt("fp_gather_qmm_rhs_fc_nt_{s}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ct});
+        for ([_]usize{ 32, 64 }) |bm| {
+            check.fmt("fp_gather_qmm_rhs_nax_fc_nt_{s}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ ct, bm });
+        }
+        check.fmt("fp_qmv_fc_{s}", .{ct});
+        check.fmt("fp_qmv_fast_fc_{s}", .{ct});
+        check.fmt("fp_qmv_quad_fc_{s}", .{ct});
+        check.fmt("fp_qmv_wide_fc_{s}_kl_16", .{ct});
+        check.fmt("fp_qmm_t_splitk_fc_{s}", .{ct});
+        check.fmt("fp_qmm_t_fc_{s}", .{ct});
+        for ([_]usize{ 32, 64 }) |bm| {
+            check.fmt("fp_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
     }
 
