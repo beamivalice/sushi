@@ -673,10 +673,6 @@ test "template: repeating an empty string or list any number of times is immedia
 }
 
 test "template: the finder gives std.mem's first and last index on ordinary and adversarial text" {
-    var prng = std.Random.DefaultPrng.init(0x5eed);
-    const rand = prng.random();
-    var hay_buf: [64]u8 = undefined;
-    var needle_buf: [12]u8 = undefined;
     const fixed = [_][2][]const u8{
         .{ "", "" },           .{ "abc", "" },     .{ "", "a" },          .{ "a", "ab" },
         .{ "aaaaab", "aab" },  .{ "abababa", "aba" }, .{ "abcabcabd", "abcabd" }, .{ "xyz", "xyz" },
@@ -685,26 +681,65 @@ test "template: the finder gives std.mem's first and last index on ordinary and 
         .{ "<|im_start|>assistant\n<think>\n\n</think>\n\nPartial ans", "Partial ans" },
         .{ "<|im_start|>assistant\nPartial", "Partial answer" },
     };
-    for (fixed) |c| try expectFinderAgrees(c[0], c[1]);
-    for (0..20000) |_| {
-        // A two-letter alphabet makes the partial matches a naive search is slow on.
-        const hay = hay_buf[0..rand.uintAtMost(usize, hay_buf.len)];
-        const needle = needle_buf[0..rand.uintAtMost(usize, needle_buf.len)];
-        for (hay) |*c| c.* = 'a' + rand.uintAtMost(u8, 1);
-        for (needle) |*c| c.* = 'a' + rand.uintAtMost(u8, 1);
-        try expectFinderAgrees(hay, needle);
+    for (fixed) |c| try expectFinderAgrees(testing.allocator, c[0], c[1]);
+    const Ctx = struct {
+        tid: u64,
+        trials: usize,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            @setRuntimeSafety(true);
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (w_gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const wa = w_gpa.allocator();
+            var w_prng = std.Random.DefaultPrng.init(0x5eed +% self.tid);
+            const rand = w_prng.random();
+            var hay_buf: [64]u8 = undefined;
+            var needle_buf: [12]u8 = undefined;
+            for (0..self.trials) |_| {
+                // A two-letter alphabet makes the partial matches a naive search is slow on.
+                const hay = hay_buf[0..rand.uintAtMost(usize, hay_buf.len)];
+                const needle = needle_buf[0..rand.uintAtMost(usize, needle_buf.len)];
+                for (hay) |*c| c.* = 'a' + rand.uintAtMost(u8, 1);
+                for (needle) |*c| c.* = 'a' + rand.uintAtMost(u8, 1);
+                expectFinderAgrees(wa, hay, needle) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
+        }
+    };
+    const n_workers = 8;
+    var ctxs: [n_workers]Ctx = undefined;
+    var threads: [n_workers]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_workers) |i| {
+        ctxs[i] = .{ .tid = @intCast(i), .trials = 2500 };
+        if (i + 1 == n_workers) {
+            Ctx.run(&ctxs[i]);
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+            Ctx.run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
     }
+    for (threads[0..spawned]) |th| th.join();
+    for (ctxs) |ctx| if (ctx.err) |e| return e;
 }
 
-fn expectFinderAgrees(hay: []const u8, needle: []const u8) !void {
+fn expectFinderAgrees(allocator: std.mem.Allocator, hay: []const u8, needle: []const u8) !void {
     @setRuntimeSafety(true);
     var scanned: usize = 0;
-    const first = try value.Finder.init(testing.allocator, needle, false);
-    defer first.deinit(testing.allocator);
+    const first = try value.Finder.init(allocator, needle, false);
+    defer first.deinit(allocator);
     try testing.expectEqual(std.mem.indexOf(u8, hay, needle), first.find(hay, &scanned));
     try testing.expect(scanned <= hay.len);
-    const last = try value.Finder.init(testing.allocator, needle, true);
-    defer last.deinit(testing.allocator);
+    const last = try value.Finder.init(allocator, needle, true);
+    defer last.deinit(allocator);
     scanned = 0;
     try testing.expectEqual(std.mem.lastIndexOf(u8, hay, needle), last.find(hay, &scanned));
     try testing.expect(scanned <= hay.len);
