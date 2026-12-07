@@ -454,9 +454,8 @@ pub fn shedSurvivorBytes(positions: []const usize, bytes: []const u64, allowance
 
 /// Tokens two sequences share from the start, capped at `max`.
 pub fn commonPrefixLen(a: []const u32, b: []const u32, max: usize) usize {
-    var shared: usize = 0;
-    while (shared < max and a[shared] == b[shared]) shared += 1;
-    return shared;
+    const n = @min(@min(a.len, b.len), max);
+    return std.mem.indexOfDiff(u32, a[0..n], b[0..n]) orelse n;
 }
 
 /// What respelling asks of a tokenizer: which ids are specials, and the bytes a run of ids decodes to.
@@ -466,11 +465,108 @@ pub const Speller = struct {
     /// The bytes `ids` decode to, appended to `out`. Token by token: two sequences decode to the bytes of the first
     /// then those of the second.
     decode: *const fn (ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void,
+    /// Optional non-zero token IDs treated as hard specials in addition to `is_special`
+    /// (e.g. model media placeholder/delimiter IDs on vocabularies without `added_ids`).
+    extra_specials: [4]u32 = .{ 0, 0, 0, 0 },
+
+    /// True when `id` is a hard special token (either via `is_special` or a non-zero entry in `extra_specials`).
+    pub fn isSpecial(self: Speller, id: u32) bool {
+        if (id != 0) {
+            for (self.extra_specials) |x| {
+                if (x == id) return true;
+            }
+        }
+        return self.is_special(self.ctx, id);
+    }
+
+    /// Returns a copy of `base` that also treats every non-zero ID in `extras` as a hard special.
+    pub fn withExtraSpecials(base: Speller, extras: *const [4]u32) Speller {
+        var out = base;
+        out.extra_specials = extras.*;
+        return out;
+    }
 };
 
 /// How far a prompt follows a stored token record once its text is read by bytes: `record` tokens matched, the
 /// `prompt` tokens that match them, and whether any run was spelled differently.
 pub const Respelled = struct { record: usize = 0, prompt: usize = 0, changed: bool = false };
+
+/// How far a prompt follows a stored token record across text runs and opaque media spans.
+pub const RespelledSegmented = struct {
+    record: usize = 0,
+    prompt: usize = 0,
+    changed: bool = false,
+    matched_spans: usize = 0,
+
+    pub fn base(self: RespelledSegmented) Respelled {
+        return .{ .record = self.record, .prompt = self.prompt, .changed = self.changed };
+    }
+};
+
+/// Reusable scratch buffers across candidates in `respellMatchSegmented`: avoids per-candidate byte buffer churn
+/// and double-buffers relocated media span starts so a later losing candidate never clobbers the running winner.
+pub const RespellScratch = struct {
+    pub const inline_span_cap: usize = 8;
+
+    left: std.ArrayList(u8) = .empty,
+    right: std.ArrayList(u8) = .empty,
+    cand_inline: [inline_span_cap]usize = undefined,
+    best_inline: [inline_span_cap]usize = undefined,
+    cand_heap: std.ArrayList(usize) = .empty,
+    best_heap: std.ArrayList(usize) = .empty,
+    cand_on_heap: bool = false,
+    best_on_heap: bool = false,
+
+    pub fn deinit(self: *RespellScratch, a: std.mem.Allocator) void {
+        self.left.deinit(a);
+        self.right.deinit(a);
+        self.cand_heap.deinit(a);
+        self.best_heap.deinit(a);
+    }
+
+    pub fn prepareCand(self: *RespellScratch, a: std.mem.Allocator, span_count: usize) ![]usize {
+        if (span_count <= inline_span_cap) {
+            self.cand_on_heap = false;
+            return self.cand_inline[0..span_count];
+        }
+        try self.cand_heap.resize(a, span_count);
+        self.cand_on_heap = true;
+        return self.cand_heap.items[0..span_count];
+    }
+
+    pub fn candStarts(self: *const RespellScratch, matched_spans: usize) []const usize {
+        if (self.cand_on_heap) return self.cand_heap.items[0..matched_spans];
+        return self.cand_inline[0..matched_spans];
+    }
+
+    pub fn commitBest(self: *RespellScratch, a: std.mem.Allocator, matched_spans: usize) !void {
+        const src = self.candStarts(matched_spans);
+        if (matched_spans <= inline_span_cap) {
+            self.best_on_heap = false;
+            @memcpy(self.best_inline[0..matched_spans], src);
+        } else {
+            try self.best_heap.resize(a, matched_spans);
+            self.best_on_heap = true;
+            @memcpy(self.best_heap.items[0..matched_spans], src);
+        }
+    }
+
+    pub fn bestStarts(self: *const RespellScratch, matched_spans: usize) []const usize {
+        if (self.best_on_heap) return self.best_heap.items[0..matched_spans];
+        return self.best_inline[0..matched_spans];
+    }
+};
+
+/// Result of splicing a respelled prompt along with its relocated media spans.
+pub const RespelledWithSpans = struct {
+    tokens: []u32,
+    spans: []MediaSpan,
+
+    pub fn deinit(self: RespelledWithSpans, a: std.mem.Allocator) void {
+        a.free(self.tokens);
+        if (self.spans.len > 0) a.free(self.spans);
+    }
+};
 
 /// Tokens decoded at a time as two runs are compared: another conversation's record parts within a few bytes.
 const respell_step: usize = 16;
@@ -492,14 +588,14 @@ fn sameTextRun(a: std.mem.Allocator, sp: Speller, x: []const u32, y: []const u32
         if (!x_done and (left.items.len <= right.items.len or y_done)) {
             const cap = @min(xi + respell_step, x.len);
             var end = xi;
-            while (end < cap and !sp.is_special(sp.ctx, x[end])) end += 1;
+            while (end < cap and !sp.isSpecial(x[end])) end += 1;
             if (end > xi) try sp.decode(sp.ctx, a, x[xi..end], left);
             xi = end;
             if (end < cap or xi == x.len) x_done = true;
         } else {
             const cap = @min(yi + respell_step, y.len);
             var end = yi;
-            while (end < cap and !sp.is_special(sp.ctx, y[end])) end += 1;
+            while (end < cap and !sp.isSpecial(y[end])) end += 1;
             if (end > yi) try sp.decode(sp.ctx, a, y[yi..end], right);
             yi = end;
             if (end < cap or yi == y.len) y_done = true;
@@ -515,29 +611,93 @@ fn sameTextRun(a: std.mem.Allocator, sp: Speller, x: []const u32, y: []const u32
     return .{ .x = xi, .y = yi };
 }
 
+/// Segment-aware respell match of `prompt[0..p_cap]` against `record[0..r_cap]`, treating each span in
+/// `prompt_spans` (`[span.start .. span.start + span.len)`) as an opaque token-exact media atom and matching
+/// text segments between spans by bytes via `sameTextRun`. Relocated start offsets of matched spans are written
+/// into `scratch`'s candidate buffer (`scratch.candStarts(got.matched_spans)`).
+pub fn respellMatchSegmented(
+    a: std.mem.Allocator,
+    prompt: []const u32,
+    p_cap_in: usize,
+    record: []const u32,
+    r_cap_in: usize,
+    prompt_spans: []const MediaSpan,
+    sp: Speller,
+    scratch: *RespellScratch,
+) !RespelledSegmented {
+    const p_cap = @min(p_cap_in, prompt.len);
+    const r_cap = @min(r_cap_in, record.len);
+
+    // Validate spans are sorted, non-overlapping, and in bounds of `prompt`.
+    for (prompt_spans, 0..) |sp_item, idx| {
+        if (sp_item.start > prompt.len or sp_item.len > prompt.len - sp_item.start) return .{};
+        if (idx > 0) {
+            const prev = prompt_spans[idx - 1];
+            if (sp_item.start < prev.start + prev.len) return .{};
+        }
+    }
+
+    const cand_starts = try scratch.prepareCand(a, prompt_spans.len);
+    var got: RespelledSegmented = .{};
+    var s_idx: usize = 0;
+
+    while (true) {
+        // Check caps BEFORE entering a media span so a span sitting at `p_cap` is never crossed.
+        if (got.prompt >= p_cap or got.record >= r_cap) return got;
+
+        if (s_idx < prompt_spans.len and got.prompt == prompt_spans[s_idx].start) {
+            const span = prompt_spans[s_idx];
+            // Stop before legacy/unknown-length spans or any span not fully within both caps.
+            if (span.len == 0 or span.len > p_cap - span.start) return got;
+            if (span.len > r_cap - got.record) return got;
+            const p_atom = prompt[span.start .. span.start + span.len];
+            const r_atom = record[got.record .. got.record + span.len];
+            if (!std.mem.eql(u32, p_atom, r_atom)) return got;
+
+            // Partial-run guard: never slice mid-placeholder-run if `record` continues with the same
+            // special placeholder token while `prompt` moves on (or ends).
+            const r_next = got.record + span.len;
+            const p_next = span.start + span.len;
+            if (r_next < r_cap and record[r_next] == p_atom[0] and sp.isSpecial(record[r_next])) {
+                if (p_next >= prompt.len or prompt[p_next] != record[r_next]) return got;
+            }
+
+            cand_starts[s_idx] = got.record;
+            got.prompt += span.len;
+            got.record += span.len;
+            s_idx += 1;
+            got.matched_spans = s_idx;
+            continue;
+        }
+
+        const seg_end = if (s_idx < prompt_spans.len) @min(p_cap, prompt_spans[s_idx].start) else p_cap;
+        const shared = commonPrefixLen(
+            prompt[got.prompt..seg_end],
+            record[got.record..r_cap],
+            @min(seg_end - got.prompt, r_cap - got.record),
+        );
+        got.prompt += shared;
+        got.record += shared;
+        if (got.prompt == p_cap or got.record == r_cap) return got;
+        if (got.prompt == seg_end) continue;
+        if (sp.isSpecial(prompt[got.prompt]) or sp.isSpecial(record[got.record])) return got;
+        // The run's tokens before the stop are equal, so its bytes are: the rest decides.
+        const end = (try sameTextRun(a, sp, prompt[got.prompt..seg_end], record[got.record..r_cap], &scratch.left, &scratch.right)) orelse return got;
+        got.prompt += end.x;
+        got.record += end.y;
+        got.changed = true;
+    }
+}
+
 /// Follows `prompt` along `record`, an entry's own tokens. Where the two stop agreeing token for token, the rest of
 /// the run of text (to the next special, or the sequence's end) is decoded on both sides: equal bytes are the same
 /// text spelled with other tokens (a model writes `.` then two newlines where the tokenizer merges them), and the
 /// match goes on past the run. A special is only ever matched as a token.
 pub fn respellMatch(a: std.mem.Allocator, prompt: []const u32, record: []const u32, sp: Speller) !Respelled {
-    var got: Respelled = .{};
-    var left: std.ArrayList(u8) = .empty;
-    defer left.deinit(a);
-    var right: std.ArrayList(u8) = .empty;
-    defer right.deinit(a);
-    while (true) {
-        while (got.prompt < prompt.len and got.record < record.len and prompt[got.prompt] == record[got.record]) {
-            got.prompt += 1;
-            got.record += 1;
-        }
-        if (got.prompt == prompt.len or got.record == record.len) return got;
-        if (sp.is_special(sp.ctx, prompt[got.prompt]) or sp.is_special(sp.ctx, record[got.record])) return got;
-        // The run's tokens before the stop are equal, so its bytes are: the rest decides.
-        const end = (try sameTextRun(a, sp, prompt[got.prompt..], record[got.record..], &left, &right)) orelse return got;
-        got.prompt += end.x;
-        got.record += end.y;
-        got.changed = true;
-    }
+    var scratch: RespellScratch = .{};
+    defer scratch.deinit(a);
+    const got = try respellMatchSegmented(a, prompt, prompt.len, record, record.len, &.{}, sp, &scratch);
+    return got.base();
 }
 
 /// `prompt` with what it shares with `record` spelled as the record spells it (`respellMatch`'s `m`): the record's
@@ -547,6 +707,40 @@ pub fn respelled(a: std.mem.Allocator, prompt: []const u32, record: []const u32,
     @memcpy(out[0..m.record], record[0..m.record]);
     @memcpy(out[m.record..], prompt[m.prompt..]);
     return out;
+}
+
+/// Splices full `prompt` against `record` using `m` (`record[0..m.record] ++ prompt[m.prompt..]`) and relocates
+/// `old_spans` into the spliced token coordinates: matched spans (`j < m.matched_spans`) take `matched_starts[j]`,
+/// and tail spans (`j >= m.matched_spans`) shift by `old_spans[j].start - m.prompt + m.record`.
+/// Caller owns both `tokens` and `spans` (`spans` is empty `&.{}` when `old_spans.len == 0`).
+pub fn respelledWithSpans(
+    a: std.mem.Allocator,
+    prompt: []const u32,
+    record: []const u32,
+    m: RespelledSegmented,
+    old_spans: []const MediaSpan,
+    matched_starts: []const usize,
+) !RespelledWithSpans {
+    std.debug.assert(m.matched_spans <= old_spans.len);
+    std.debug.assert(matched_starts.len >= m.matched_spans);
+    const tokens = try respelled(a, prompt, record, m.base());
+    errdefer a.free(tokens);
+    if (old_spans.len == 0) return .{ .tokens = tokens, .spans = &.{} };
+    const spans = try a.alloc(MediaSpan, old_spans.len);
+    for (old_spans, 0..) |span, j| {
+        const new_start = if (j < m.matched_spans)
+            matched_starts[j]
+        else blk: {
+            std.debug.assert(span.start >= m.prompt);
+            break :blk span.start - m.prompt + m.record;
+        };
+        spans[j] = .{
+            .start = new_start,
+            .len = span.len,
+            .key = span.key,
+        };
+    }
+    return .{ .tokens = tokens, .spans = spans };
 }
 
 /// The lookup's running winner: the candidate with the highest EFFECTIVE restorable length, the
@@ -667,27 +861,62 @@ pub fn restoreWouldPinEntry(kv_bytes: u64, min_bytes: u64, entry_tokens: usize, 
     return entry_tokens > shared *| RESTORE_PIN_RATIO;
 }
 
-/// One media block of a prompt: where its placeholder rows start, and a key
-/// over that block and every block before it (pixels and positions).
-pub const MediaSpan = struct { start: usize, key: u64 };
+/// One media block of a prompt: where its placeholder rows start, its token span length,
+/// and a key over that block and every block before it (pixels, dims, kind, rows, token_len, and block order).
+pub const MediaSpan = struct {
+    /// Start token index in the prompt (inclusive).
+    start: usize,
+    /// Token span length in the prompt: `[start .. start + len)` is an opaque media atom.
+    /// 0 = legacy/unknown-length span (synthetic tests constructing `.{ .start = s, .key = k }`).
+    len: usize = 0,
+    /// Chained content key over blocks `0..=k` (pixels, dims, kind, rows, token_len, and block order).
+    key: u64,
+};
 
 /// The key of a whole media chain: its last block's (0 = no media).
 pub fn chainKey(chain: []const MediaSpan) u64 {
     return if (chain.len == 0) 0 else chain[chain.len - 1].key;
 }
 
-/// Rows an entry keyed `entry_key` may share with a request under a different
-/// key. An entry whose media is the request's first k blocks shares up to the
-/// request's block k+1; any other pair shares only the text before either
-/// side's first media row. Null = nothing is provably shared.
-pub fn crossKeyBoundary(entry_key: u64, entry_start: ?usize, request_start: ?usize, chain: []const MediaSpan) ?usize {
-    if (entry_key != 0 and chain.len > 1) {
-        for (chain[0 .. chain.len - 1], chain[1..]) |span, next| {
+/// Maximum leading tokens an entry keyed `(entry_key, entry_start)` may share with a request
+/// keyed `(req_key, req_start, req_chain)`, or null when nothing is provably shared.
+///
+/// Single owner of the media-sharing rule across RAM lookup/admission, SSD lookup/commit/donors,
+/// and checkpoint inheritance:
+/// - Both text-only (`0` and `0`): unbounded (`std.math.maxInt(usize)`).
+/// - Equal non-zero keys: unbounded unless both starts are non-null and disagree, in which case
+///   it falls through to the pre-media boundary (preserves legacy `null` `req_start` callers while
+///   blocking shifted content-addressed keys).
+/// - Prefix-`k` match (`entry_key == req_chain[k].key`, `k < req_chain.len - 1`): `req_chain[k + 1].start`
+///   when `entry_start == null or req_start == null or entry_start.? == req_start.?`.
+/// - Otherwise: null if either media side lacks a known start, else `@min` of whichever starts are non-null.
+pub fn mediaShareLimit(
+    entry_key: u64,
+    entry_start: ?usize,
+    req_key: u64,
+    req_start: ?usize,
+    req_chain: []const MediaSpan,
+) ?usize {
+    if (entry_key == 0 and req_key == 0) return std.math.maxInt(usize);
+    const starts_agree = entry_start == null or req_start == null or entry_start.? == req_start.?;
+    if (entry_key == req_key and starts_agree) return std.math.maxInt(usize);
+    if (entry_key != 0 and req_chain.len > 1 and starts_agree) {
+        for (req_chain[0 .. req_chain.len - 1], req_chain[1..]) |span, next| {
             if (span.key == entry_key) return next.start;
         }
     }
-    const es = entry_start orelse return request_start;
-    return if (request_start) |rs| @min(es, rs) else es;
+    if ((entry_key != 0 and entry_start == null) or (req_key != 0 and req_start == null)) return null;
+    if (entry_start) |es| {
+        return if (req_start) |rs| @min(es, rs) else es;
+    }
+    return req_start;
+}
+
+/// Rows an entry keyed `entry_key` may share with a request under a different
+/// key. Thin delegate over `mediaShareLimit`; prefer `mediaShareLimit` directly when both keys are known.
+pub fn crossKeyBoundary(entry_key: u64, entry_start: ?usize, request_start: ?usize, chain: []const MediaSpan) ?usize {
+    const req_key: u64 = if (entry_key == 0) 1 else if (request_start != null) (if (entry_key == 1) 2 else 1) else 0;
+    return mediaShareLimit(entry_key, entry_start, req_key, request_start, chain);
 }
 
 /// What a disk record claims about media: the chain's last covered key and the first placeholder,
@@ -1411,4 +1640,267 @@ test "prefix policy: lazy SSD lifecycle produces 0 writes while hot, spills bit-
     try h_ssd_only.commit(a, 1, toks_a[0..300], "ssd-only-turn1");
     try t.expectEqual(@as(usize, 1), h_ssd_only.ssd_writes);
     try t.expectEqualStrings("ssd-only-turn1", h_ssd_only.restoreDisk(1).?);
+}
+
+test "mediaShareLimit: single-source rules for equal keys, shifted starts, prefix-k chains, and null starts" {
+    const t = std.testing;
+    const max_u = std.math.maxInt(usize);
+    const chain = [_]MediaSpan{
+        .{ .start = 10, .len = 4, .key = 0xA1 },
+        .{ .start = 24, .len = 4, .key = 0xB2 },
+    };
+
+    // Text-only pair: unbounded.
+    try t.expectEqual(@as(?usize, max_u), mediaShareLimit(0, null, 0, null, &.{}));
+
+    // Equal non-zero keys: unbounded when starts agree or either is legacy null; blocked when known starts disagree.
+    try t.expectEqual(@as(?usize, max_u), mediaShareLimit(0xA1, 10, 0xA1, 10, &chain));
+    try t.expectEqual(@as(?usize, max_u), mediaShareLimit(0xA1, 10, 0xA1, null, &.{}));
+    try t.expectEqual(@as(?usize, max_u), mediaShareLimit(0xA1, null, 0xA1, 10, &chain));
+    try t.expectEqual(@as(?usize, max_u), mediaShareLimit(0xA1, null, 0xA1, null, &.{}));
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xA1, 10, 0xA1, 14, &chain));
+    try t.expectEqual(@as(?usize, 8), mediaShareLimit(0xA1, 14, 0xA1, 8, &chain));
+
+    // Prefix-k match: shares up to chain[k + 1].start when starts agree (or either is null); blocked on start mismatch.
+    try t.expectEqual(@as(?usize, 24), mediaShareLimit(0xA1, 10, 0xB2, 10, &chain));
+    try t.expectEqual(@as(?usize, 24), mediaShareLimit(0xA1, null, 0xB2, 10, &chain));
+    try t.expectEqual(@as(?usize, 24), mediaShareLimit(0xA1, 10, 0xB2, null, &chain));
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xA1, 10, 0xB2, 12, &chain));
+
+    // Unrelated non-zero keys: null if either side lacks a known start, else min(starts).
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xC3, 10, 0xB2, 15, &chain));
+    try t.expectEqual(@as(?usize, 12), mediaShareLimit(0xC3, 18, 0xB2, 12, &chain));
+    try t.expectEqual(@as(?usize, null), mediaShareLimit(0xC3, null, 0xB2, 15, &chain));
+    try t.expectEqual(@as(?usize, null), mediaShareLimit(0xC3, 10, 0xB2, null, &.{}));
+
+    // Text entry vs media request, and media entry vs text request.
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0, null, 0xA1, 10, &chain));
+    try t.expectEqual(@as(?usize, null), mediaShareLimit(0, null, 0xA1, null, &.{}));
+    try t.expectEqual(@as(?usize, 10), mediaShareLimit(0xA1, 10, 0, null, &.{}));
+    try t.expectEqual(@as(?usize, null), mediaShareLimit(0xA1, null, 0, null, &.{}));
+
+    // crossKeyBoundary delegate agrees and rejects null start on media entry.
+    try t.expectEqual(@as(?usize, 24), crossKeyBoundary(0xA1, 10, 10, &chain));
+    try t.expectEqual(@as(?usize, 10), crossKeyBoundary(0xA1, 10, 12, &chain));
+    try t.expectEqual(@as(?usize, null), crossKeyBoundary(0xC3, null, 15, &chain));
+    try t.expectEqual(@as(?usize, 10), crossKeyBoundary(0, null, 10, &chain));
+}
+
+test "Speller.withExtraSpecials treats non-zero extras as hard specials and ignores zero slots" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Base speller where id 0 is NOT special (verifies zero slots in `extras` are ignored).
+    const NoZeroSpecial = struct {
+        fn special(_: *const anyopaque, id: u32) bool {
+            return id == 1;
+        }
+        fn decode(_: *const anyopaque, alloc: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
+            for (ids) |id| try out.appendSlice(alloc, if (id < 10) "<s>" else TestWords.words[id - 10]);
+        }
+        const speller: Speller = .{ .ctx = undefined, .is_special = special, .decode = decode };
+    };
+
+    const base = NoZeroSpecial.speller;
+    try t.expect(!base.isSpecial(0));
+    try t.expect(base.isSpecial(1));
+    try t.expect(!base.isSpecial(13));
+    // Without extra specials, "ab" (17) respells against "a" (13), "b" (14).
+    const plain = try respellMatch(a, &.{ 1, 17 }, &.{ 1, 13, 14 }, base);
+    try t.expectEqual(Respelled{ .record = 3, .prompt = 2, .changed = true }, plain);
+
+    // Mark id 13 ("a") as an extra special; zero slots remain non-special.
+    const wrapped = base.withExtraSpecials(&.{ 13, 0, 15, 0 });
+    try t.expect(!wrapped.isSpecial(0));
+    try t.expect(wrapped.isSpecial(1));
+    try t.expect(wrapped.isSpecial(13));
+    try t.expect(!wrapped.isSpecial(14));
+    try t.expect(wrapped.isSpecial(15));
+    // Respell must stop before 13 because it is now a hard special on the record side.
+    const blocked = try respellMatch(a, &.{ 1, 17 }, &.{ 1, 13, 14 }, wrapped);
+    try t.expectEqual(Respelled{ .record = 1, .prompt = 1, .changed = false }, blocked);
+}
+
+test "respellMatchSegmented & respelledWithSpans: text-only, #640 pre-image cap, single/multi-image, partial-run guard, legacy len=0, double-buffer, and >8 heap fallback" {
+    const t = std.testing;
+    const a = t.allocator;
+    const P: u32 = 9; // special placeholder token (< 10 in TestWords)
+
+    // (1) Text-only matches respellMatch identically.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const record = [_]u32{ 1, 13, 10, 11, 14 };
+        const prompt = [_]u32{ 1, 13, 12, 14, 2 };
+        const m = try respellMatchSegmented(a, &prompt, prompt.len, &record, record.len, &.{}, TestWords.speller, &scratch);
+        try t.expectEqual(RespelledSegmented{ .record = 5, .prompt = 4, .changed = true, .matched_spans = 0 }, m);
+    }
+
+    // (2) p_cap == chain[0].start (#640 path): checks p_cap BEFORE span check, never crosses p_cap even when
+    //     record also happens to hold matching placeholder tokens right at the boundary.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const record = [_]u32{ 1, 10, 11, 13, P, P, 14 };
+        const prompt = [_]u32{ 1, 12, 13, P, P, 14, 2 };
+        const spans = [_]MediaSpan{.{ .start = 3, .len = 2, .key = 0xA1 }};
+        const m = try respellMatchSegmented(a, &prompt, spans[0].start, &record, record.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(RespelledSegmented{ .record = 4, .prompt = 3, .changed = true, .matched_spans = 0 }, m);
+        try scratch.commitBest(a, m.matched_spans);
+        const out = try respelledWithSpans(a, &prompt, &record, m, &spans, scratch.bestStarts(m.matched_spans));
+        defer out.deinit(a);
+        try t.expectEqualSlices(u32, &.{ 1, 10, 11, 13, P, P, 14, 2 }, out.tokens);
+        try t.expectEqual(@as(usize, 4), out.spans[0].start);
+        try t.expectEqual(@as(usize, 2), out.spans[0].len);
+        try t.expectEqual(@as(u64, 0xA1), out.spans[0].key);
+    }
+
+    // (3) Multi-image: crosses image 1 (with both pre-image and post-image text respell) and stops at p_cap == image 2.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        // record: <s> . \n\n P P ` ` a
+        const record = [_]u32{ 1, 10, 11, P, P, 15, 15, 13 };
+        // prompt: <s> .\n\n P P `` a P P b
+        const prompt = [_]u32{ 1, 12, P, P, 16, 13, P, P, 14 };
+        const spans = [_]MediaSpan{
+            .{ .start = 2, .len = 2, .key = 0xA1 },
+            .{ .start = 6, .len = 2, .key = 0xB2 },
+        };
+        const m = try respellMatchSegmented(a, &prompt, spans[1].start, &record, record.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(RespelledSegmented{ .record = 8, .prompt = 6, .changed = true, .matched_spans = 1 }, m);
+        try t.expectEqualSlices(usize, &.{3}, scratch.candStarts(m.matched_spans));
+        try scratch.commitBest(a, m.matched_spans);
+        const out = try respelledWithSpans(a, &prompt, &record, m, &spans, scratch.bestStarts(m.matched_spans));
+        defer out.deinit(a);
+        try t.expectEqualSlices(u32, &.{ 1, 10, 11, P, P, 15, 15, 13, P, P, 14 }, out.tokens);
+        // Span 0 relocated via best_starts[0] = 3; span 1 relocated via tail shift 6 - 6 + 8 = 8.
+        try t.expectEqual(@as(usize, 3), out.spans[0].start);
+        try t.expectEqual(@as(usize, 8), out.spans[1].start);
+        try t.expectEqualSlices(u32, &.{ P, P }, out.tokens[out.spans[0].start .. out.spans[0].start + out.spans[0].len]);
+        try t.expectEqualSlices(u32, &.{ P, P }, out.tokens[out.spans[1].start .. out.spans[1].start + out.spans[1].len]);
+    }
+
+    // (4) Partial-run guard: never slices mid-placeholder-run when `record` continues with `P` while `prompt` moves on or ends.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const record = [_]u32{ 1, 10, 11, P, P, P, 13 };
+        const prompt_more = [_]u32{ 1, 12, P, P, 13 };
+        const spans_more = [_]MediaSpan{.{ .start = 2, .len = 2, .key = 0xA1 }};
+        const m_more = try respellMatchSegmented(a, &prompt_more, prompt_more.len, &record, record.len, &spans_more, TestWords.speller, &scratch);
+        try t.expectEqual(RespelledSegmented{ .record = 3, .prompt = 2, .changed = true, .matched_spans = 0 }, m_more);
+
+        const prompt_end = [_]u32{ 1, 12, P, P };
+        const m_end = try respellMatchSegmented(a, &prompt_end, prompt_end.len, &record, record.len, &spans_more, TestWords.speller, &scratch);
+        try t.expectEqual(RespelledSegmented{ .record = 3, .prompt = 2, .changed = true, .matched_spans = 0 }, m_end);
+
+        // Two adjacent spans of P in prompt matching record's [P, P, P, P] ARE allowed to match both spans.
+        const record_adj = [_]u32{ 1, 10, 11, P, P, P, P, 13 };
+        const prompt_adj = [_]u32{ 1, 12, P, P, P, P, 13 };
+        const spans_adj = [_]MediaSpan{
+            .{ .start = 2, .len = 2, .key = 0xA1 },
+            .{ .start = 4, .len = 2, .key = 0xB2 },
+        };
+        const m_adj = try respellMatchSegmented(a, &prompt_adj, prompt_adj.len, &record_adj, record_adj.len, &spans_adj, TestWords.speller, &scratch);
+        try t.expectEqual(RespelledSegmented{ .record = 8, .prompt = 7, .changed = true, .matched_spans = 2 }, m_adj);
+        try t.expectEqualSlices(usize, &.{ 3, 5 }, scratch.candStarts(2));
+    }
+
+    // (5) Legacy span.len == 0: stops cleanly before span without crossing, and shifts span in respelledWithSpans.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const record = [_]u32{ 1, 10, 11, P, P, 13 };
+        const prompt = [_]u32{ 1, 12, P, P, 13 };
+        const spans = [_]MediaSpan{.{ .start = 2, .len = 0, .key = 0xA1 }};
+        const m = try respellMatchSegmented(a, &prompt, prompt.len, &record, record.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(RespelledSegmented{ .record = 3, .prompt = 2, .changed = true, .matched_spans = 0 }, m);
+        const out = try respelledWithSpans(a, &prompt, &record, m, &spans, &.{});
+        defer out.deinit(a);
+        try t.expectEqual(@as(usize, 3), out.spans[0].start);
+    }
+
+    // (6) Malformed spans (unsorted, overlapping, OOB) return empty match safely.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        const toks = [_]u32{ 1, 13, P, P, 14, P, P };
+        const unsorted = [_]MediaSpan{ .{ .start = 5, .len = 2, .key = 1 }, .{ .start = 2, .len = 2, .key = 2 } };
+        const overlap = [_]MediaSpan{ .{ .start = 2, .len = 3, .key = 1 }, .{ .start = 4, .len = 2, .key = 2 } };
+        const oob = [_]MediaSpan{.{ .start = 6, .len = 2, .key = 1 }};
+        try t.expectEqual(RespelledSegmented{}, try respellMatchSegmented(a, &toks, toks.len, &toks, toks.len, &unsorted, TestWords.speller, &scratch));
+        try t.expectEqual(RespelledSegmented{}, try respellMatchSegmented(a, &toks, toks.len, &toks, toks.len, &overlap, TestWords.speller, &scratch));
+        try t.expectEqual(RespelledSegmented{}, try respellMatchSegmented(a, &toks, toks.len, &toks, toks.len, &oob, TestWords.speller, &scratch));
+    }
+
+    // (7) Double-buffered starts: a later losing candidate that crosses span 0 at a different offset never clobbers the winner.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        // prompt: <s> .\n\n `` P P a b
+        const prompt = [_]u32{ 1, 12, 16, P, P, 13, 14 };
+        const spans = [_]MediaSpan{.{ .start = 3, .len = 2, .key = 0xA1 }};
+        // Winner: splits .\n\n -> . \n\n (+1) and matches through end (span 0 at record offset 4, reaches prompt=7).
+        const rec_win = [_]u32{ 1, 10, 11, 16, P, P, 13, 14 };
+        // Loser: splits BOTH .\n\n and `` (+2, span 0 at record offset 5) but diverges at 'b' (reaches prompt=6 < 7).
+        const rec_lose = [_]u32{ 1, 10, 11, 15, 15, P, P, 13, 13 };
+
+        const m_win = try respellMatchSegmented(a, &prompt, prompt.len, &rec_win, rec_win.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 7), m_win.prompt);
+        try t.expectEqual(@as(usize, 1), m_win.matched_spans);
+        try scratch.commitBest(a, m_win.matched_spans);
+
+        const m_lose = try respellMatchSegmented(a, &prompt, prompt.len, &rec_lose, rec_lose.len, &spans, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 6), m_lose.prompt);
+        try t.expectEqual(@as(usize, 1), m_lose.matched_spans);
+        try t.expectEqualSlices(usize, &.{5}, scratch.candStarts(1));
+        // Winner buffer must still hold 4, not 5!
+        try t.expectEqualSlices(usize, &.{4}, scratch.bestStarts(1));
+    }
+
+    // (8) Heap fallback for >8 spans (10 spans), including partial match (2 <= 8) while cand lives on heap.
+    {
+        var scratch: RespellScratch = .{};
+        defer scratch.deinit(a);
+        var prompt_buf: std.ArrayList(u32) = .empty;
+        defer prompt_buf.deinit(a);
+        var rec_full: std.ArrayList(u32) = .empty;
+        defer rec_full.deinit(a);
+        var rec_short: std.ArrayList(u32) = .empty;
+        defer rec_short.deinit(a);
+        var spans10: [10]MediaSpan = undefined;
+
+        try prompt_buf.appendSlice(a, &.{ 1, 12 }); // <s> .\n\n
+        try rec_full.appendSlice(a, &.{ 1, 10, 11 }); // <s> . \n\n (+1 shift)
+        try rec_short.appendSlice(a, &.{ 1, 10, 11 });
+        for (0..10) |j| {
+            spans10[j] = .{ .start = prompt_buf.items.len, .len = 2, .key = @as(u64, j + 1) };
+            try prompt_buf.appendSlice(a, &.{ P, P, 13 });
+            try rec_full.appendSlice(a, &.{ P, P, 13 });
+            if (j < 2) {
+                try rec_short.appendSlice(a, &.{ P, P, 13 });
+            } else if (j == 2) {
+                try rec_short.appendSlice(a, &.{14}); // diverge before span 2
+            }
+        }
+        // First match short candidate (2 spans matched while cand_on_heap == true).
+        const m_short = try respellMatchSegmented(a, prompt_buf.items, prompt_buf.items.len, rec_short.items, rec_short.items.len, &spans10, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 2), m_short.matched_spans);
+        try scratch.commitBest(a, m_short.matched_spans);
+        try t.expectEqualSlices(usize, &.{ 3, 6 }, scratch.bestStarts(2));
+
+        // Now match full candidate (10 spans -> best_on_heap == true).
+        const m_full = try respellMatchSegmented(a, prompt_buf.items, prompt_buf.items.len, rec_full.items, rec_full.items.len, &spans10, TestWords.speller, &scratch);
+        try t.expectEqual(@as(usize, 10), m_full.matched_spans);
+        try scratch.commitBest(a, m_full.matched_spans);
+        for (0..10) |j| {
+            try t.expectEqual(spans10[j].start + 1, scratch.bestStarts(10)[j]);
+        }
+
+        // Re-running short loser must not clobber heap bestStarts(10).
+        _ = try respellMatchSegmented(a, prompt_buf.items, prompt_buf.items.len, rec_short.items, rec_short.items.len, &spans10, TestWords.speller, &scratch);
+        for (0..10) |j| {
+            try t.expectEqual(spans10[j].start + 1, scratch.bestStarts(10)[j]);
+        }
+    }
 }

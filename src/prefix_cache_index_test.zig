@@ -2562,3 +2562,305 @@ test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore
         cache.lookupImpl(&kv, &moe_off, .none, .{ .ctx = null }, &.{ 1, 2, 3 }, false, 0, null, &.{}, null, null, null, false, &.{}, .stepped),
     );
 }
+
+test "HotPrefixCache: #640 respelledPromptWithMedia continues a respelled text record, crosses image 1 with post-image drift, and stops at image 2" {
+    const tokenizer_mod = @import("text/tokenizer.zig");
+    const prefix_policy = @import("prefix_policy.zig");
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Byte tokenizer with <|im_start|>=256, <|im_end|>=257, <image>=258, plus merged token 300 = ".\n\n".
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena, &.{ "<|im_start|>", "<|im_end|>", "<image>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const IM_S: u32 = 256;
+    const IM_E: u32 = 257;
+    const IMG: u32 = 258;
+    const MERGED: u32 = 300;
+    var merged_name: std.ArrayList(u8) = .empty;
+    for (".\n\n") |b| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+        try merged_name.appendSlice(arena, buf[0..n]);
+    }
+    try tok.id_to_token.put(MERGED, merged_name.items);
+    const dense = kv_quant.KVQuantConfig.dense;
+
+    // (1) #640: Turn 1 text-only record with split '.', '\n', '\n'; Turn 2 appends a tool-result image.
+    {
+        const turn1_record = [_]u32{ IM_S, 'h', 'i', IM_E, IM_S, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
+        // Turn 2: re-tokenized Turn 1 (merged ".\n\n") + </s> <s> user + 4 image placeholders + tail.
+        const turn2_prompt = [_]u32{ IM_S, 'h', 'i', IM_E, IM_S, 'o', 'k', MERGED, 'd', 'o', 'n', 'e', IM_E, IM_S, IMG, IMG, IMG, IMG, 'g', 'o' };
+        const turn2_chain = [_]MediaSpan{.{ .start = 14, .len = 4, .key = 0xA1 }};
+        const turn2_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = 14, .chain = &turn2_chain };
+
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        try cache.entries.append(a, .{
+            .tokens = try a.dupe(u32, &turn1_record),
+            .has_tools = false,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+            .last_used = 1,
+            .quant_config = dense,
+            .kv_bytes = 0,
+        });
+
+        const res = (try cache.respelledPromptWithMedia(a, &turn2_prompt, false, dense, turn2_rule, tok.speller())) orelse return error.TestExpectedRespell;
+        defer res.deinit(a);
+        try testing.expectEqual(turn2_prompt.len + 2, res.tokens.len);
+        try testing.expectEqualSlices(u32, &turn1_record, res.tokens[0..turn1_record.len]);
+        try testing.expectEqual(@as(?usize, 16), res.media_start);
+        const next_chain = res.media_chain orelse return error.TestExpectedChain;
+        try testing.expectEqual(@as(usize, 1), next_chain.len);
+        try testing.expectEqual(@as(usize, 16), next_chain[0].start);
+        try testing.expectEqual(@as(usize, 4), next_chain[0].len);
+        try testing.expectEqual(@as(u64, 0xA1), next_chain[0].key);
+        try testing.expectEqualSlices(u32, &.{ IMG, IMG, IMG, IMG }, res.tokens[16..20]);
+
+        // Now RAM lookup against Turn 1 hits the entire Turn 1 record (14 tokens, not 7!).
+        const m = cache.findBestRestorableMatch(res.tokens, false, 0xA1, res.media_start, next_chain, dense, false, null).?;
+        try testing.expectEqual(turn1_record.len, m.shared);
+
+        // Second pass on already-respelled prompt is a no-op (returns null).
+        const next_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = res.media_start, .chain = next_chain };
+        try testing.expectEqual(@as(?pc.RespelledPrompt, null), try cache.respelledPromptWithMedia(a, res.tokens, false, dense, next_rule, tok.speller()));
+
+        // Video pad_offset = 1 (`media_start = chain[0].start + 1`) shifts both preserving the +1 offset.
+        const vid_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = 15, .chain = &turn2_chain };
+        const vid_res = (try cache.respelledPromptWithMedia(a, &turn2_prompt, false, dense, vid_rule, tok.speller())) orelse return error.TestExpectedRespell;
+        defer vid_res.deinit(a);
+        try testing.expectEqual(@as(?usize, 17), vid_res.media_start);
+        try testing.expectEqual(@as(usize, 16), vid_res.media_chain.?[0].start);
+    }
+
+    // (2) Turn 3 crossing image 1 with BOTH pre-image and post-image BPE drift.
+    {
+        // Turn 2 committed record (already respelled pre-image, plus image 1 at index 10, plus split post-image reply).
+        const turn2_rec = [_]u32{ IM_S, 'o', 'k', '.', '\n', '\n', 'a', IM_E, IM_S, 'u', IMG, IMG, IMG, IMG, 'x', '.', '\n', '\n', 'y' };
+        // Turn 3 prompt: re-tokenized pre-image (merged), image 1 at index 8, re-tokenized post-image (merged), new user text.
+        const turn3_prompt = [_]u32{ IM_S, 'o', 'k', MERGED, 'a', IM_E, IM_S, 'u', IMG, IMG, IMG, IMG, 'x', MERGED, 'y', IM_E, IM_S, 'z' };
+        const turn3_chain = [_]MediaSpan{.{ .start = 8, .len = 4, .key = 0xA1 }};
+        const turn3_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = 8, .chain = &turn3_chain };
+
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        try cache.entries.append(a, .{
+            .tokens = try a.dupe(u32, &turn2_rec),
+            .has_tools = false,
+            .vision_key = 0xA1,
+            .media_start = 10,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+            .last_used = 1,
+            .quant_config = dense,
+            .kv_bytes = 0,
+        });
+
+        const res = (try cache.respelledPromptWithMedia(a, &turn3_prompt, false, dense, turn3_rule, tok.speller())) orelse return error.TestExpectedRespell;
+        defer res.deinit(a);
+        try testing.expectEqual(turn3_prompt.len + 4, res.tokens.len);
+        try testing.expectEqualSlices(u32, &turn2_rec, res.tokens[0..turn2_rec.len]);
+        try testing.expectEqual(@as(?usize, 10), res.media_start);
+        try testing.expectEqual(@as(usize, 10), res.media_chain.?[0].start);
+        const m = cache.findBestRestorableMatch(res.tokens, false, 0xA1, res.media_start, res.media_chain.?, dense, false, null).?;
+        try testing.expectEqual(turn2_rec.len, m.shared);
+    }
+
+    // (3) Multi-image Turn 3: crosses image 1 and stops strictly at image 2 (even when record holds IMG tokens past it).
+    {
+        const turn2_rec = [_]u32{ IM_S, '.', '\n', '\n', IMG, IMG, 'a', '.', '\n', '\n', IM_E, IMG, IMG, 'q' };
+        const turn3_prompt = [_]u32{ IM_S, MERGED, IMG, IMG, 'a', MERGED, IM_E, IMG, IMG, 'r' };
+        const chain = [_]MediaSpan{
+            .{ .start = 2, .len = 2, .key = 0xA1 },
+            .{ .start = 7, .len = 2, .key = 0xB2 },
+        };
+        const rule: pc.MediaRule = .{ .vision_key = 0xB2, .media_start = 2, .chain = &chain };
+
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        try cache.entries.append(a, .{
+            .tokens = try a.dupe(u32, &turn2_rec),
+            .has_tools = false,
+            .vision_key = 0xA1,
+            .media_start = 4,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+            .last_used = 1,
+            .quant_config = dense,
+            .kv_bytes = 0,
+        });
+
+        const res = (try cache.respelledPromptWithMedia(a, &turn3_prompt, false, dense, rule, tok.speller())) orelse return error.TestExpectedRespell;
+        defer res.deinit(a);
+        // Matched through index 7 (IM_E) in prompt -> index 11 in record; image 2 shifted 7 -> 11 and NOT crossed.
+        try testing.expectEqual(@as(?usize, 4), res.media_start);
+        const nc = res.media_chain.?;
+        try testing.expectEqual(@as(usize, 4), nc[0].start);
+        try testing.expectEqual(@as(usize, 11), nc[1].start);
+        try testing.expectEqualSlices(u32, &.{ IMG, IMG, 'r' }, res.tokens[11..]);
+        // Lookup against Turn 2 (key=0xA1, start=4) shares exactly up to image 2 (11 tokens).
+        const m = cache.findBestRestorableMatch(res.tokens, false, 0xB2, res.media_start, nc, dense, false, null).?;
+        try testing.expectEqual(@as(usize, 11), m.shared);
+    }
+
+    // (4) Ordinary-vocab placeholder ID guarded by `Speller.withExtraSpecials`.
+    {
+        const ORD_IMG: u32 = 'P'; // ordinary byte token, NOT in added_ids
+        try testing.expect(!tok.isAddedId(ORD_IMG));
+        // Merged token 301 decodes to "PP" — without extra specials, [301] would erroneously match [ORD_IMG, ORD_IMG]!
+        const MERGED_PP: u32 = 301;
+        var pp_name: std.ArrayList(u8) = .empty;
+        for ("PP") |b| {
+            var buf: [4]u8 = undefined;
+            const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+            try pp_name.appendSlice(arena, buf[0..n]);
+        }
+        try tok.id_to_token.put(MERGED_PP, pp_name.items);
+
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        const rec = [_]u32{ IM_S, 'a', ORD_IMG, ORD_IMG, 'b' };
+        try cache.entries.append(a, .{
+            .tokens = try a.dupe(u32, &rec),
+            .has_tools = false,
+            .vision_key = 0xAA,
+            .media_start = 2,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+            .last_used = 1,
+            .quant_config = dense,
+            .kv_bytes = 0,
+        });
+        const prompt = [_]u32{ IM_S, 'a', MERGED_PP, 'b' };
+        const rule: pc.MediaRule = .{ .vision_key = 0xAA, .media_start = 2, .chain = &.{.{ .start = 2, .len = 1, .key = 0xAA }} };
+        const sp_extra = prefix_policy.Speller.withExtraSpecials(tok.speller(), &.{ ORD_IMG, 0, 0, 0 });
+        try testing.expectEqual(@as(?pc.RespelledPrompt, null), try cache.respelledPromptWithMedia(a, &prompt, false, dense, rule, sp_extra));
+    }
+
+    // (5) Empty-chain synthetic media cap: never crosses media_start even when keys match, still respells pre-media text.
+    {
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        // Record has matching key 0xA1 and split tokens AFTER media_start=4, none before.
+        const rec_post = [_]u32{ IM_S, 'a', 'b', 'c', IMG, IMG, '.', '\n', '\n', 'z' };
+        try cache.entries.append(a, .{
+            .tokens = try a.dupe(u32, &rec_post),
+            .has_tools = false,
+            .vision_key = 0xA1,
+            .media_start = 4,
+            .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+            .last_used = 1,
+            .quant_config = dense,
+            .kv_bytes = 0,
+        });
+        const prompt_post = [_]u32{ IM_S, 'a', 'b', 'c', IMG, IMG, MERGED, 'z' };
+        const empty_chain_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = 4, .chain = &.{} };
+        try testing.expectEqual(@as(?pc.RespelledPrompt, null), try cache.respelledPromptWithMedia(a, &prompt_post, false, dense, empty_chain_rule, tok.speller()));
+
+        // Null media_start + empty chain + non-zero key -> 0 cap (returns null).
+        const null_ms_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = null, .chain = &.{} };
+        try testing.expectEqual(@as(?pc.RespelledPrompt, null), try cache.respelledPromptWithMedia(a, &prompt_post, false, dense, null_ms_rule, tok.speller()));
+
+        // Pre-media text IS respelled and media_start shifts cleanly with media_chain == null.
+        const rec_pre = [_]u32{ IM_S, '.', '\n', '\n', IMG, IMG, 'z' };
+        a.free(cache.entries.items[0].tokens);
+        cache.entries.items[0].tokens = try a.dupe(u32, &rec_pre);
+        const prompt_pre = [_]u32{ IM_S, MERGED, IMG, IMG, 'z' };
+        const pre_rule: pc.MediaRule = .{ .vision_key = 0xA1, .media_start = 2, .chain = &.{} };
+        const res = (try cache.respelledPromptWithMedia(a, &prompt_pre, false, dense, pre_rule, tok.speller())) orelse return error.TestExpectedRespell;
+        defer res.deinit(a);
+        try testing.expectEqual(@as(?[]MediaSpan, null), res.media_chain);
+        try testing.expectEqual(@as(?usize, 4), res.media_start);
+        try testing.expectEqualSlices(u32, &rec_pre, res.tokens);
+    }
+}
+
+test "HotPrefixCache: recordsStamp moves on post-media edits and tracks SSD tokens_hash across cutEntryTo and loadEntryAt" {
+    const disk_format = @import("disk_format.zig");
+    const a = testing.allocator;
+    const io = testing.io;
+    const dense = kv_quant.KVQuantConfig.dense;
+
+    // (a) RAM media record: mutating a token AFTER media_start moves recordsStamp().
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    const ram_toks = try a.dupe(u32, &.{ 1, 2, 3, 4, 99, 99, 10, 11, 12 });
+    try cache.entries.append(a, .{
+        .tokens = ram_toks,
+        .has_tools = false,
+        .vision_key = 0xBEEF,
+        .media_start = 4,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = 0,
+    });
+    const s_ram0 = cache.recordsStamp();
+    cache.entries.items[0].tokens[8] = 777; // post-media token edit!
+    const s_ram1 = cache.recordsStamp();
+    try testing.expect(s_ram0 != s_ram1);
+
+    // (b) Real DiskTier (host-only, zero GPU): cutEntryTo updates tokens_hash and moves recordsStamp(),
+    //     and reloading via DiskTier.init (loadEntryAt) populates tokens_hash accurately.
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const root_base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var tier = try kv_disk_cache.DiskTier.init(a, io, root_base, "fp-records-stamp", 0, 128);
+    const e_dir = try std.fmt.allocPrint(a, "{s}/e1", .{tier.root});
+    defer a.free(e_dir);
+    try tier.fs.mkdirp(e_dir);
+
+    var initial_toks: [20]u32 = undefined;
+    for (&initial_toks, 0..) |*t, i| t.* = @intCast(100 + i);
+    const owned_toks = try a.dupe(u32, &initial_toks);
+    const tok_path = try std.fmt.allocPrint(a, "{s}/tokens.bin", .{e_dir});
+    defer a.free(tok_path);
+    const tok_bytes = std.mem.sliceAsBytes(owned_toks);
+    try tier.fs.writeAt(tok_path, true, 0, tok_bytes, tok_bytes.len);
+    const chunk0_path = try std.fmt.allocPrint(a, "{s}/c000000.safetensors", .{e_dir});
+    defer a.free(chunk0_path);
+    const dummy_chunk: [16]u8 = @splat(0);
+    try tier.fs.writeAt(chunk0_path, true, 0, &dummy_chunk, dummy_chunk.len);
+
+    const disk_entry: kv_disk_cache.IndexEntry = .{
+        .id = 1,
+        .tokens = owned_toks,
+        .tokens_hash = disk_format.hashTokens(owned_toks),
+        .kv_len = 20,
+        .has_tools = false,
+        .quant = dense,
+        .bytes = tok_bytes.len + dummy_chunk.len,
+        .chunk_bytes = try a.dupe(u64, &.{dummy_chunk.len}),
+        .ssm_positions = try a.alloc(u32, 0),
+        .ssm_bytes = try a.alloc(u64, 0),
+        .vision_key = 0xCAFE,
+        .media_start = 4,
+        .last_used = 1,
+    };
+    try tier.entries.append(a, disk_entry);
+    tier.total_bytes = disk_entry.bytes;
+    try tier.writeMeta(disk_entry);
+    cache.disk = tier;
+
+    const s_before_cut = cache.recordsStamp();
+    // Cut entry to 12 tokens (still > media_start = 4): trims post-media tail, recomputes tokens_hash, moves stamp.
+    cache.disk.?.cutEntryTo(0, 12);
+    const e_after = &cache.disk.?.entries.items[0];
+    try testing.expectEqual(@as(usize, 12), e_after.tokens.len);
+    try testing.expectEqual(disk_format.hashTokens(e_after.tokens), e_after.tokens_hash);
+    try testing.expect(e_after.tokens_hash != disk_format.hashTokens(&initial_toks));
+    const s_after_cut = cache.recordsStamp();
+    try testing.expect(s_before_cut != s_after_cut);
+
+    // Close the first tier before reopening the VFS root to verify `loadEntryAt` populates `tokens_hash`.
+    const cut_hash = e_after.tokens_hash;
+    cache.disk.?.deinit();
+    cache.disk = null;
+
+    var reloaded = try kv_disk_cache.DiskTier.init(a, io, root_base, "fp-records-stamp", 0, 128);
+    defer reloaded.deinit();
+    try testing.expectEqual(@as(usize, 1), reloaded.entries.items.len);
+    try testing.expectEqual(@as(usize, 12), reloaded.entries.items[0].tokens.len);
+    try testing.expectEqual(cut_hash, reloaded.entries.items[0].tokens_hash);
+    try testing.expectEqual(disk_format.hashTokens(reloaded.entries.items[0].tokens), reloaded.entries.items[0].tokens_hash);
+}
