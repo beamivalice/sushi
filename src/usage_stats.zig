@@ -129,20 +129,31 @@ pub const DayBucket = struct {
 
     pub fn record(self: *DayBucket, model_name: []const u8, stats: ModelStats) void {
         self.total.add(stats);
+        const key = model_name[0..@min(model_name.len, MAX_MODEL_NAME_LEN)];
         for (self.models[0..self.models_len]) |*m| {
-            if (std.mem.eql(u8, m.getName(), model_name)) {
+            if (std.mem.eql(u8, m.getName(), key)) {
                 m.stats.add(stats);
                 return;
             }
         }
         if (self.models_len < MAX_MODELS_PER_DAY) {
             var entry = &self.models[self.models_len];
-            const copy_len = @min(model_name.len, entry.name.len);
-            @memcpy(entry.name[0..copy_len], model_name[0..copy_len]);
-            entry.name_len = @intCast(copy_len);
+            @memcpy(entry.name[0..key.len], key);
+            entry.name_len = @intCast(key.len);
             entry.stats = stats;
             self.models_len += 1;
         }
+    }
+
+    fn matchesModelFilter(stored: []const u8, filter: []const u8) bool {
+        if (stored.len == 0) return false;
+        const norm = filter[0..@min(filter.len, MAX_MODEL_NAME_LEN)];
+        if (std.mem.eql(u8, stored, norm)) return true;
+        if (std.mem.lastIndexOfScalar(u8, filter, '/')) |slash| {
+            const base = filter[slash + 1 ..];
+            if (base.len > 0 and std.mem.eql(u8, stored, base[0..@min(base.len, MAX_MODEL_NAME_LEN)])) return true;
+        }
+        return false;
     }
 
     pub fn query(self: *const DayBucket, model_filter: ?[]const u8) ModelStats {
@@ -151,7 +162,7 @@ pub const DayBucket = struct {
                 return self.total;
             }
             for (self.models[0..self.models_len]) |*m| {
-                if (std.mem.eql(u8, m.getName(), filter) or std.mem.endsWith(u8, filter, m.getName())) {
+                if (matchesModelFilter(m.getName(), filter)) {
                     return m.stats;
                 }
             }
@@ -424,10 +435,23 @@ pub const UsageStore = struct {
         if (fd < 0) return;
         defer _ = std.c.close(fd);
 
-        var buf: [1024 * 1024]u8 = undefined;
-        const n = std.c.read(fd, &buf, buf.len);
-        if (n <= 0) return;
-        self.loadFromJson(buf[0..@intCast(n)]) catch return;
+        const max_bytes: usize = 4 * 1024 * 1024;
+        const buf = std.heap.page_allocator.alloc(u8, max_bytes) catch return;
+        defer std.heap.page_allocator.free(buf);
+        var total: usize = 0;
+        while (total < buf.len) {
+            const rc = std.c.read(fd, buf.ptr + total, buf.len - total);
+            if (rc > 0) {
+                total += @intCast(rc);
+            } else if (rc == 0) {
+                break;
+            } else {
+                if (std.posix.errno(rc) == .INTR) continue;
+                return;
+            }
+        }
+        if (total == 0) return;
+        self.loadFromJson(buf[0..total]) catch return;
     }
 
     pub fn storeDefault(self: *UsageStore) void {
@@ -442,7 +466,8 @@ pub const UsageStore = struct {
 
         var tmp_path_buf: [512]u8 = undefined;
         var final_path_buf: [512]u8 = undefined;
-        const tmp_slice = std.fmt.bufPrint(&tmp_path_buf, "{s}/.sushi/usage_history.json.tmp\x00", .{home}) catch return;
+        const pid = std.c.getpid();
+        const tmp_slice = std.fmt.bufPrint(&tmp_path_buf, "{s}/.sushi/usage_history.json.{d}.tmp\x00", .{ home, pid }) catch return;
         const final_slice = std.fmt.bufPrint(&final_path_buf, "{s}/.sushi/usage_history.json\x00", .{home}) catch return;
 
         var out: std.Io.Writer.Allocating = .init(std.heap.page_allocator);
@@ -451,10 +476,30 @@ pub const UsageStore = struct {
 
         const fd = std.c.open(@ptrCast(tmp_slice.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
         if (fd < 0) return;
-        const written = std.c.write(fd, out.written().ptr, out.written().len);
+        const data = out.written();
+        var written: usize = 0;
+        var write_ok = true;
+        while (written < data.len) {
+            const rc = std.c.write(fd, data.ptr + written, data.len - written);
+            if (rc > 0) {
+                written += @intCast(rc);
+            } else if (rc < 0 and std.posix.errno(rc) == .INTR) {
+                continue;
+            } else {
+                write_ok = false;
+                break;
+            }
+        }
         const closed = std.c.close(fd);
-        if (written != out.written().len or closed != 0) return;
-        saved = std.c.rename(@ptrCast(tmp_slice.ptr), @ptrCast(final_slice.ptr)) == 0;
+        if (!write_ok or closed != 0) {
+            _ = std.c.unlink(@ptrCast(tmp_slice.ptr));
+            return;
+        }
+        if (std.c.rename(@ptrCast(tmp_slice.ptr), @ptrCast(final_slice.ptr)) == 0) {
+            saved = true;
+        } else {
+            _ = std.c.unlink(@ptrCast(tmp_slice.ptr));
+        }
     }
 };
 
@@ -544,4 +589,23 @@ test "UsageStore preserves model IDs containing JSON escapes" {
     var restored: UsageStore = .{};
     try restored.loadFromJson(out.written());
     try std.testing.expectEqual(@as(u64, 1), restored.query(now, .today, name).requests);
+}
+
+test "UsageStore deduplicates >64B model names and avoids false suffix matches" {
+    var store: UsageStore = .{};
+    const now: i64 = 1764547200;
+    const long_name = "organization/very-long-model-name-that-exceeds-sixty-four-bytes-v1-stq-4bpw";
+    store.recordRequest(now * 1000, long_name, 100, 50, 20, 0, 0);
+    store.recordRequest(now * 1000, long_name, 200, 100, 40, 0, 0);
+    try testing.expectEqual(@as(usize, 1), store.days[0].models_len);
+    try testing.expectEqual(@as(u64, 2), store.query(now, .today, long_name).requests);
+    try testing.expectEqual(@as(u64, 300), store.query(now, .today, long_name).prompt_tokens);
+
+    // Empty stored name or short suffix must not falsely match an unrelated model filter.
+    store.recordRequest(now * 1000, "", 10, 0, 5, 0, 0);
+    store.recordRequest(now * 1000, "4bpw", 30, 0, 10, 0, 0);
+    store.recordRequest(now * 1000, "qwen4", 70, 0, 15, 0, 0);
+    try testing.expectEqual(@as(u64, 0), store.query(now, .today, "Qwen4-35B-STQ-4bpw").requests);
+    try testing.expectEqual(@as(u64, 1), store.query(now, .today, "beamster/qwen4").requests);
+    try testing.expectEqual(@as(u64, 1), store.query(now, .today, "4bpw").requests);
 }
