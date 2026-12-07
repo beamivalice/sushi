@@ -185,8 +185,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     const floats = [_][]const u8{ "float16", "bfloat16", "float32" };
     const c_floats = [_][]const u8{ "float", "float16_t", "bfloat16_t" };
     const c_halfs = [_][]const u8{ "float16_t", "bfloat16_t" };
-    const non_float_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32" };
-    const all_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float16", "bfloat16", "float32" };
     const sortable = [_][]const u8{ "uint32", "int32", "float16", "float32", "bfloat16" };
     const argmax_types = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float16", "float32", "bfloat16" };
 
@@ -210,25 +208,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("looped_softmax_precise_{s}", .{t});
     }
 
-    // stock.zig / ops.zig / route.zig: unary & binary
-    for ([_][]const u8{ "Erf", "Tanh", "Cos", "Sin", "Log1p" }) |op| for (floats) |t| {
-        check.fmt("v_{s}{s}{s}", .{ op, t, t });
-        check.fmt("vn_{s}{s}{s}", .{ op, t, t });
-    };
-    for (all_elem) |t| {
-        check.fmt("v_Sign{s}{s}", .{ t, t });
-        check.fmt("vn_Sign{s}{s}", .{ t, t });
-    }
-    for ([_][]const u8{ "Abs", "Floor" }) |op| for (non_float_elem) |t| {
-        check.fmt("v_{s}{s}{s}", .{ op, t, t });
-        check.fmt("vn_{s}{s}{s}", .{ op, t, t });
-    };
-    for (floats) |t| for ([_][]const u8{ "ss", "sv", "vs", "vv", "svn", "vsn", "vvn" }) |k| {
-        check.fmt("{s}_LogAddExp{s}", .{ k, t });
-    };
-    for ([_][]const u8{ "Power", "Remainder" }) |op| for (all_elem) |t| for ([_][]const u8{ "ss", "sv", "vs", "vv", "svn", "vsn", "vvn" }) |k| {
-        check.fmt("{s}_{s}{s}", .{ k, op, t });
-    };
 
     // matmul.zig: dot, gemv, gemv_wide, steel_gemm_fused{,_nax}, steel_gemm_splitk{,_nax}
     for (floats) |t| {

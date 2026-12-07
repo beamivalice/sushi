@@ -2471,10 +2471,8 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         "gemv",
         "steel_attention_nax",
         "stock_small_a",
-        "binary",
         "sdpa_vector",
         "reduce",
-        "unary",
         "stock_small_b",
     };
     // Post-FC rebalanced unit layout: heaviest generated shards FIRST so Zig schedules them on P-cores immediately

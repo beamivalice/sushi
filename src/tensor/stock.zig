@@ -638,113 +638,27 @@ pub fn quantize(w_in: *Tensor, group: usize, bits: usize) Error![3]*Tensor {
     return .{ codes, scales, biases };
 }
 
-/// `Erf::eval_gpu` (`unary_op_gpu_inplace`) over a row-contiguous float tensor: MLX's `erf`, not `metal::erf`.
-pub fn erf(x_in: *Tensor) Error!*Tensor {
-    return unaryOf("Erf", .float, x_in);
+/// MLX's unary ops, now folded into the shared elementwise unit (`ops_all`).
+pub fn erf(x: *Tensor) Error!*Tensor {
+    return ops.unary(.erf, x);
 }
-
 pub fn tanh(x: *Tensor) Error!*Tensor {
-    return unaryOf("Tanh", .float, x);
+    return ops.unary(.tanh, x);
 }
 pub fn cos(x: *Tensor) Error!*Tensor {
-    return unaryOf("Cos", .float, x);
+    return ops.unary(.cos, x);
 }
 pub fn sin(x: *Tensor) Error!*Tensor {
-    return unaryOf("Sin", .float, x);
+    return ops.unary(.sin, x);
 }
 pub fn log1p(x: *Tensor) Error!*Tensor {
-    return unaryOf("Log1p", .float, x);
+    return ops.unary(.log1p, x);
 }
 pub fn sign(x: *Tensor) Error!*Tensor {
-    return unaryOf("Sign", .all, x);
+    return ops.unary(.sign, x);
 }
 
-/// The dtypes `src/tensor/metallib/unary.metal` instantiates an op for: float-only, non-float-only, or all.
-pub const UnaryTypes = enum { float, non_float, all };
 
-/// A unary op of `sushi.metallib` over a row-major input, as `unary_op_gpu` launches its contiguous kernels: `v` under
-/// 65536 elements, `vn` (eight bytes a thread) from there. MLX's own kernel, so MLX's bytes.
-pub fn unaryOf(comptime op: []const u8, comptime types: UnaryTypes, x_in: *Tensor) Error!*Tensor {
-    switch (x_in.dtype) {
-        .float32, .float16, .bfloat16 => if (types == .non_float) return core.refusing("a non-float stock unary op over a float: floats route through ops_all", error.TensorDtype),
-        .bool_, .uint8, .uint16, .uint32, .int8, .int16, .int32 => if (types == .float) return core.refusing("a float-only unary op over an integer or bool: the seam casts it first", error.TensorDtype),
-        else => return core.refusing("a unary op over a dtype MLX's kernels do not take", error.TensorDtype),
-    }
-    // MLX gives a contiguous input that is not row-major an output of its strides; this port makes row-major ones only.
-    if (!x_in.rowContiguous()) return core.refusing("a unary input that is not row-major", error.TensorUnsupported);
-    const x = try core.share(x_in);
-    defer core.release(x);
-    const out = try core.fresh(x.dtype, x.dims());
-    errdefer core.release(out);
-    const size = x.size();
-    if (size == 0) return out;
-    // `get_work_per_thread`: 8 bytes a thread from 65536 elements.
-    const per_thread: usize = if (size < 1 << 16) 1 else @max(1, 8 / core.itemSize(x.dtype));
-    if (size > std.math.maxInt(u32) - per_thread) return core.refusing("a unary op over more than 2^32 elements", error.TensorUnsupported);
-    const type_name = try typeName(x.dtype);
-    var buf: [64]u8 = undefined;
-    const k = try kernel(try named(&buf, "{s}_" ++ op ++ "{s}{s}", .{ if (per_thread > 1) "vn" else "v", type_name, type_name }));
-    // Until the load seals the pipelines, the other size's kernel is made with it: a request's length picks it.
-    if (!core.sealed) _ = kernel(try named(&buf, "{s}_" ++ op ++ "{s}{s}", .{ if (per_thread > 1) "v" else "vn", type_name, type_name })) catch {};
-    const threads = (size + per_thread - 1) / per_thread;
-    const p = try core.pass();
-    p.pipeline(k);
-    core.bind(p, x, 0);
-    core.bindOut(p, out, 1);
-    p.constant(@as(u32, @intCast(size)), 2);
-    core.dispatch(p, .{ .x = threads }, .{ .x = @min(k.max_threads, threads) });
-    return out;
-}
-
-/// A binary op of `sushi.metallib` over two operands of one dtype (`types` the ones MLX instantiates it for), under
-/// `binary_op_gpu_inplace`: the scalar and vector kernels of one flat run. An operand pair MLX would run through its
-/// strided kernels is refused.
-pub fn binaryOf(comptime op: []const u8, comptime types: UnaryTypes, a: *Tensor, b: *Tensor) Error!*Tensor {
-    if (a.dtype != b.dtype) return core.refusing("a binary op of the metallib over two dtypes: the seam promotes them first", error.TensorDtype);
-    switch (a.dtype) {
-        .float16, .bfloat16, .float32 => if (types == .non_float) return core.refusing("a non-float binary op of the metallib over a float", error.TensorDtype),
-        .bool_, .uint8, .uint16, .uint32, .int8, .int16, .int32 => if (types == .float) return core.refusing("a float-only binary op of the metallib over an integer or bool", error.TensorDtype),
-        else => return core.refusing("a binary op of the metallib over a dtype its kernels do not take", error.TensorDtype),
-    }
-    const lead = @max(a.ndim, b.ndim);
-    var shape: [core.max_dims]c_int = undefined;
-    for (0..lead) |i| {
-        const da: c_int = if (i + a.ndim >= lead) a.shape[i + a.ndim - lead] else 1;
-        const db: c_int = if (i + b.ndim >= lead) b.shape[i + b.ndim - lead] else 1;
-        if (da != db and da != 1 and db != 1) return error.TensorShape;
-        shape[i] = if (da == 1) db else da;
-    }
-    const out = try core.fresh(a.dtype, shape[0..lead]);
-    errdefer core.release(out);
-    const size = out.size();
-    if (size == 0) return out;
-    const kind: []const u8 = if (a.size() == 1 and b.size() == 1)
-        "ss"
-    else if (a.size() == 1 and b.rowContiguous() and b.size() == size)
-        "sv"
-    else if (b.size() == 1 and a.rowContiguous() and a.size() == size)
-        "vs"
-    else if (a.rowContiguous() and b.rowContiguous() and a.size() == size and b.size() == size)
-        "vv"
-    else
-        return core.refusing("a binary op on broadcast or strided inputs (only the scalar and row-major arms are ported)", error.TensorUnsupported);
-    const flat = !std.mem.eql(u8, kind, "ss");
-    // Eight bytes of a row per thread once it is wide, as `get_work_per_thread`.
-    const per_thread: usize = if (flat and size >= 1 << 16) @max(1, 8 / core.itemSize(a.dtype)) else 1;
-    if (size > std.math.maxInt(u32) - per_thread) return core.refusing("a binary op over more than 2^32 elements", error.TensorUnsupported);
-    var buf: [96]u8 = undefined;
-    const k = try kernel(try named(&buf, "{s}{s}_" ++ op ++ "{s}", .{ kind, if (flat and per_thread > 1) "n" else "", try typeName(a.dtype) }));
-    if (!core.sealed and flat) _ = kernel(try named(&buf, "{s}{s}_" ++ op ++ "{s}", .{ kind, if (per_thread > 1) "" else "n", try typeName(a.dtype) })) catch {};
-    const threads = (size + per_thread - 1) / per_thread;
-    const p = try core.pass();
-    p.pipeline(k);
-    core.bind(p, a, 0);
-    core.bind(p, b, 1);
-    core.bindOut(p, out, 2);
-    if (!std.mem.eql(u8, kind, "ss")) p.constant(@as(u32, @intCast(size)), 3);
-    core.dispatch(p, .{ .x = threads }, .{ .x = @min(k.max_threads, threads) });
-    return out;
-}
 
 /// Test-only hooks for `src/tensor/stock_test.zig`; empty in non-test builds so private pipeline installation stays hidden.
 pub const test_hooks = if (@import("builtin").is_test) struct {

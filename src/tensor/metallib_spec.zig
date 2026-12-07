@@ -242,6 +242,9 @@ pub const BinSameOp = enum(i32) {
     logical_or = 8,
     chain_sigmoid_gate = 9,
     chain_ple_gate = 10,
+    logaddexp = 11,
+    power = 12,
+    remainder = 13,
 };
 
 /// `FC_OP` selector values for `sushi_ops_bin_cmp_{v,i32,w}_{T}` (`(T, T) -> bool`).
@@ -268,6 +271,12 @@ pub const UnSameOp = enum(i32) {
     floor = 9,
     chain_twice_sigmoid = 10,
     chain_silu = 11,
+    erf = 12,
+    tanh = 13,
+    cos = 14,
+    sin = 15,
+    log1p = 16,
+    sign = 17,
 };
 
 /// `FC_OP` selector values for `sushi_ops_tern_same_{v,i32,w}_{T}` (`(T, T, T) -> T`, floats).
@@ -313,6 +322,9 @@ pub const bin_same_cases = [_]FoldedCase{
     .{ .op_id = @intFromEnum(BinSameOp.logical_or), .tag = "bin_logical_or", .expr = "x || y", .rule = .all_same },
     .{ .op_id = @intFromEnum(BinSameOp.chain_sigmoid_gate), .tag = "chain_" ++ chains.sigmoid_gate.tag, .expr = chains.sigmoid_gate.expr, .rule = .float_same },
     .{ .op_id = @intFromEnum(BinSameOp.chain_ple_gate), .tag = "chain_" ++ chains.ple_gate.tag, .expr = chains.ple_gate.expr, .rule = .float_same },
+    .{ .op_id = @intFromEnum(BinSameOp.logaddexp), .tag = "bin_logaddexp", .expr = "sushi_logaddexp(x, y)", .rule = .float_same },
+    .{ .op_id = @intFromEnum(BinSameOp.power), .tag = "bin_power", .expr = "sushi_power(x, y)", .rule = .all_same },
+    .{ .op_id = @intFromEnum(BinSameOp.remainder), .tag = "bin_remainder", .expr = "sushi_remainder(x, y)", .rule = .all_same },
 };
 
 pub const bin_cmp_cases = [_]FoldedCase{
@@ -330,13 +342,19 @@ pub const un_same_cases = [_]FoldedCase{
     .{ .op_id = @intFromEnum(UnSameOp.negative), .tag = "un_negative", .expr = "-x", .rule = .numeric_same },
     .{ .op_id = @intFromEnum(UnSameOp.exp), .tag = "un_exp", .expr = "$O(metal::precise::exp(x))", .rule = .float_same },
     .{ .op_id = @intFromEnum(UnSameOp.log), .tag = "un_log", .expr = "$O(metal::precise::log(x))", .rule = .float_same },
-    .{ .op_id = @intFromEnum(UnSameOp.abs), .tag = "un_abs", .expr = "$O(metal::abs(float(x)))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.abs), .tag = "un_abs", .expr = "sushi_abs(x)", .rule = .all_same },
     .{ .op_id = @intFromEnum(UnSameOp.sigmoid), .tag = "un_sigmoid", .expr = "sushi_sigmoid(x)", .rule = .float_same },
     .{ .op_id = @intFromEnum(UnSameOp.sqrt), .tag = "un_sqrt", .expr = "$O(metal::precise::sqrt(x))", .rule = .float_same },
     .{ .op_id = @intFromEnum(UnSameOp.rsqrt), .tag = "un_rsqrt", .expr = "$O(metal::precise::rsqrt(x))", .rule = .float_same },
-    .{ .op_id = @intFromEnum(UnSameOp.floor), .tag = "un_floor", .expr = "$O(floor(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.floor), .tag = "un_floor", .expr = "sushi_floor(x)", .rule = .all_same },
     .{ .op_id = @intFromEnum(UnSameOp.chain_twice_sigmoid), .tag = "chain_" ++ chains.twice_sigmoid.tag, .expr = chains.twice_sigmoid.expr, .rule = .float_same },
     .{ .op_id = @intFromEnum(UnSameOp.chain_silu), .tag = "chain_" ++ chains.silu.tag, .expr = chains.silu.expr, .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.erf), .tag = "un_erf", .expr = "sushi_erf(x)", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.tanh), .tag = "un_tanh", .expr = "$O(metal::precise::tanh(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.cos), .tag = "un_cos", .expr = "$O(metal::precise::cos(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.sin), .tag = "un_sin", .expr = "$O(metal::precise::sin(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.log1p), .tag = "un_log1p", .expr = "sushi_log1p(x)", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.sign), .tag = "un_sign", .expr = "sushi_sign(x)", .rule = .all_same },
 };
 
 pub const tern_same_cases = [_]FoldedCase{
@@ -844,5 +862,161 @@ pub const ops_metal_helpers =
     \\  if (metal::isnan(x)) return x;
     \\  return x < y ? x : y;
     \\}
+    \\// MLX's expm1f (mlx/backend/metal/kernels/expm1f.h), verbatim: erf's tail uses it.
+    \\inline float sushi_expm1f_scaled_unchecked(float a, float b) {
+    \\  float f, j, r, s, t, u, v, x, y;
+    \\  int i;
+    \\  j = metal::fma(1.442695f, a, 12582912.f);
+    \\  j = j - 12582912.0f;
+    \\  i = (int)j;
+    \\  f = metal::fma(j, -6.93145752e-1f, a);
+    \\  s = f * f;
+    \\  if (a == 0.0f)
+    \\    s = a;
+    \\  r = 1.97350979e-4f;
+    \\  r = metal::fma(r, f, 1.39309070e-3f);
+    \\  r = metal::fma(r, f, 8.33343994e-3f);
+    \\  r = metal::fma(r, f, 4.16668020e-2f);
+    \\  r = metal::fma(r, f, 1.66666716e-1f);
+    \\  r = metal::fma(r, f, 4.99999970e-1f);
+    \\  u = (j == 1) ? (f + 0.5f) : f;
+    \\  v = metal::fma(r, s, u);
+    \\  s = 0.5f * b;
+    \\  t = metal::ldexp(s, i);
+    \\  y = t - s;
+    \\  x = (t - y) - s;
+    \\  r = metal::fma(v, t, x) + y;
+    \\  r = r + r;
+    \\  if (j == 0)
+    \\    r = v;
+    \\  if (j == 1)
+    \\    r = v + v;
+    \\  return r;
+    \\}
+    \\inline float sushi_expm1f(float a) {
+    \\  float r = sushi_expm1f_scaled_unchecked(a, 1.0f);
+    \\  if (metal::abs(a - 1.0f) > 88.0f) {
+    \\    r = metal::pow(2.0f, a);
+    \\    r = metal::fma(r, r, -1.0f);
+    \\  }
+    \\  return r;
+    \\}
+    \\// MLX's erf (mlx/backend/metal/kernels/erf.h), verbatim.
+    \\inline float sushi_erf(float a) {
+    \\  float r, s, t, u;
+    \\  t = metal::abs(a);
+    \\  s = a * a;
+    \\  if (t > 0.927734375f) {
+    \\    r = metal::fma(-1.72853470e-5f, t, 3.83197126e-4f);
+    \\    u = metal::fma(-3.88396438e-3f, t, 2.42546219e-2f);
+    \\    r = metal::fma(r, s, u);
+    \\    r = metal::fma(r, t, -1.06777877e-1f);
+    \\    r = metal::fma(r, t, -6.34846687e-1f);
+    \\    r = metal::fma(r, t, -1.28717512e-1f);
+    \\    r = metal::fma(r, t, -t);
+    \\    r = -sushi_expm1f(r);
+    \\    r = metal::copysign(r, a);
+    \\  } else {
+    \\    r = -5.96761703e-4f;
+    \\    r = metal::fma(r, s, 4.99119423e-3f);
+    \\    r = metal::fma(r, s, -2.67681349e-2f);
+    \\    r = metal::fma(r, s, 1.12819925e-1f);
+    \\    r = metal::fma(r, s, -3.76125336e-1f);
+    \\    r = metal::fma(r, s, 1.28379166e-1f);
+    \\    r = metal::fma(r, a, a);
+    \\  }
+    \\  return r;
+    \\}
+    \\inline float16_t sushi_erf(float16_t x) { return float16_t(sushi_erf(float(x))); }
+    \\inline bfloat16_t sushi_erf(bfloat16_t x) { return bfloat16_t(sushi_erf(float(x))); }
+    \\// MLX's log1p (mlx/backend/metal/kernels/utils.h), verbatim (`Limits<T>::max` is `+inf` for floats).
+    \\inline float sushi_log1p(float x) {
+    \\  float xp1 = 1.0f + x;
+    \\  if (xp1 == metal::numeric_limits<float>::infinity()) return metal::numeric_limits<float>::infinity();
+    \\  if (xp1 == 1.0f) return x;
+    \\  return x * (metal::log(xp1) / (xp1 - 1.0f));
+    \\}
+    \\inline bfloat16_t sushi_log1p(bfloat16_t x) {
+    \\  float xp1 = 1.0f + float(x);
+    \\  if (xp1 == metal::numeric_limits<float>::infinity()) return metal::numeric_limits<bfloat16_t>::infinity();
+    \\  if (xp1 == 1.0f) return x;
+    \\  return bfloat16_t(float(x) * (metal::log(xp1) / (xp1 - 1.0f)));
+    \\}
+    \\inline float16_t sushi_log1p(float16_t x) { return float16_t(sushi_log1p(float(x))); }
+    \\// MLX's LogAddExp (mlx/backend/metal/kernels/binary_ops.h), statement for statement.
+    \\template <typename T> inline T sushi_logaddexp(T x, T y) {
+    \\  if (metal::isnan(x) || metal::isnan(y)) return metal::numeric_limits<T>::quiet_NaN();
+    \\  constexpr T inf = metal::numeric_limits<T>::infinity();
+    \\  T maxval = (x > y) ? x : y;
+    \\  T minval = (x < y) ? x : y;
+    \\  return (minval == -inf || maxval == inf)
+    \\      ? maxval
+    \\      : T(maxval + sushi_log1p(T(metal::exp(minval - maxval))));
+    \\}
+    \\// Power, remaining and sign overloads over all 12 dtypes (bool handled apart, unsigned never compared to 0).
+    \\inline float sushi_power(float x, float y) { return metal::pow(x, y); }
+    \\inline float16_t sushi_power(float16_t x, float16_t y) { return float16_t(metal::pow(x, y)); }
+    \\inline bfloat16_t sushi_power(bfloat16_t x, bfloat16_t y) { return bfloat16_t(metal::pow(float(x), float(y))); }
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && metal::is_signed_v<T>, T> sushi_power(T x, T y) {
+    \\  if (y < T(0)) return T(0);
+    \\  T res = T(1);
+    \\  while (y) {
+    \\    if (y & T(1)) res *= x;
+    \\    y >>= T(1);
+    \\    x *= x;
+    \\  }
+    \\  return res;
+    \\}
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && !metal::is_signed_v<T>, T> sushi_power(T x, T y) {
+    \\  T res = T(1);
+    \\  while (y) {
+    \\    if (y & T(1)) res *= x;
+    \\    y >>= T(1);
+    \\    x *= x;
+    \\  }
+    \\  return res;
+    \\}
+    \\inline bool sushi_power(bool x, bool y) { return !y || x; }
+    \\inline float sushi_remainder(float x, float y) {
+    \\  float r = metal::fmod(x, y);
+    \\  if (r != 0.0f && ((r < 0.0f) != (y < 0.0f))) r += y;
+    \\  return r;
+    \\}
+    \\inline float16_t sushi_remainder(float16_t x, float16_t y) {
+    \\  float16_t r = metal::fmod(x, y);
+    \\  if (r != float16_t(0) && ((r < float16_t(0)) != (y < float16_t(0)))) r += y;
+    \\  return r;
+    \\}
+    \\inline bfloat16_t sushi_remainder(bfloat16_t x, bfloat16_t y) {
+    \\  bfloat16_t r = bfloat16_t(metal::fmod(float(x), float(y)));
+    \\  if (r != bfloat16_t(0) && ((r < bfloat16_t(0)) != (y < bfloat16_t(0)))) r += y;
+    \\  return r;
+    \\}
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && metal::is_signed_v<T>, T> sushi_remainder(T x, T y) {
+    \\  T r = x % y;
+    \\  if (r != T(0) && ((r < T(0)) != (y < T(0)))) r += y;
+    \\  return r;
+    \\}
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && !metal::is_signed_v<T>, T> sushi_remainder(T x, T y) {
+    \\  return x % y;
+    \\}
+    \\inline bool sushi_remainder(bool x, bool y) { return x % y; }
+    \\inline float sushi_sign(float x) { return float((x > 0.0f) - (x < 0.0f)); }
+    \\inline float16_t sushi_sign(float16_t x) { return float16_t((x > float16_t(0)) - (x < float16_t(0))); }
+    \\inline bfloat16_t sushi_sign(bfloat16_t x) { return bfloat16_t((x > bfloat16_t(0)) - (x < bfloat16_t(0))); }
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && metal::is_signed_v<T>, T> sushi_sign(T x) { return T((x > T(0)) - (x < T(0))); }
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && !metal::is_signed_v<T>, T> sushi_sign(T x) { return T(x != T(0)); }
+    \\inline bool sushi_sign(bool x) { return x; }
+    \\inline float sushi_abs(float x) { return metal::abs(x); }
+    \\inline float16_t sushi_abs(float16_t x) { return float16_t(metal::abs(float(x))); }
+    \\inline bfloat16_t sushi_abs(bfloat16_t x) { return bfloat16_t(metal::abs(float(x))); }
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && metal::is_signed_v<T>, T> sushi_abs(T x) { return metal::abs(x); }
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && !metal::is_signed_v<T>, T> sushi_abs(T x) { return x; }
+    \\inline bool sushi_abs(bool x) { return x; }
+    \\inline float sushi_floor(float x) { return metal::floor(x); }
+    \\inline float16_t sushi_floor(float16_t x) { return float16_t(metal::floor(float(x))); }
+    \\inline bfloat16_t sushi_floor(bfloat16_t x) { return bfloat16_t(metal::floor(float(x))); }
+    \\template <typename T> metal::enable_if_t<metal::is_integral_v<T>, T> sushi_floor(T x) { return x; }
+    \\inline bool sushi_floor(bool x) { return x; }
     \\
 ;
