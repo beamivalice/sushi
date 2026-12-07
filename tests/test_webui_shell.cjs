@@ -516,8 +516,14 @@ async function main() {
     }
 
     {
-      // Board Clear button: inline Yes / Cancel confirmation bar (Cancel does nothing; Yes posts /api/board/clear and clears feed).
+      // Board Clear button: inline Yes / Cancel confirmation bar (Cancel does nothing; Yes posts /api/board/clear,
+      // aborts any in-flight pre-clear /api/board/wait, clears feed, and restarts loop so post-clear #1 renders).
       let clearCalls = 0;
+      let capturePreClearWait = false;
+      let preClearWaitInFlightResolve = null;
+      const preClearWaitInFlight = new Promise((r) => { preClearWaitInFlightResolve = r; });
+      let releasePreClearWait = null;
+      const preClearWaitGate = new Promise((r) => { releasePreClearWait = r; });
       let boardMsgs = [
         { seq: 1, agent: 'alice', ts_ms: Date.now(), text: 'first message' },
         { seq: 2, agent: 'bob', ts_ms: Date.now(), text: 'second message' },
@@ -527,15 +533,37 @@ async function main() {
       const customSrv = {
         async handle(route) {
           const request = route.request();
-          const p = new URL(request.url()).pathname;
+          const url = new URL(request.url());
+          const p = url.pathname;
           if (p === '/api/board/messages') {
+            const since = Number(url.searchParams.get('since') || '0');
             const head = boardMsgs.length ? boardMsgs[boardMsgs.length - 1].seq : 0;
-            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, messages: boardMsgs }) });
+            const slice = boardMsgs.filter((m) => m.seq > since);
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, messages: slice }) });
           }
           if (p === '/api/board/wait') {
-            await new Promise((r) => setTimeout(r, 400));
+            const since = Number(url.searchParams.get('since') || '0');
+            if (capturePreClearWait && since === 2 && clearCalls === 0) {
+              capturePreClearWait = false;
+              preClearWaitInFlightResolve();
+              await preClearWaitGate;
+              try {
+                await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head: 1, timed_out: true, cancelled: false, messages: [] }) });
+              } catch {}
+              return;
+            }
+            const sliceNow = boardMsgs.filter((m) => m.seq > since);
+            if (sliceNow.length > 0) {
+              const head = boardMsgs[boardMsgs.length - 1].seq;
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: false, cancelled: false, messages: sliceNow }) });
+            }
+            await new Promise((r) => setTimeout(r, 150));
+            const sliceAfter = boardMsgs.filter((m) => m.seq > since);
             const head = boardMsgs.length ? boardMsgs[boardMsgs.length - 1].seq : 0;
-            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: true, cancelled: false, messages: [] }) });
+            try {
+              await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: sliceAfter.length === 0, cancelled: false, messages: sliceAfter }) });
+            } catch {}
+            return;
           }
           if (p === '/api/board/clear') {
             assert.equal(request.method(), 'POST', '/api/board/clear must use POST');
@@ -548,6 +576,13 @@ async function main() {
         },
       };
       const { page, context, errors } = await open(browser, customSrv, '/board');
+      const abortedPreClearWaits = [];
+      page.on('requestfailed', (req) => {
+        const u = new URL(req.url());
+        if (u.pathname === '/api/board/wait' && u.searchParams.get('since') === '2') {
+          abortedPreClearWaits.push(req.url());
+        }
+      });
       await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 2, null, { timeout: 5000 });
       assert.equal(await page.isHidden('#boardClearConfirm'), true, 'confirmation bar starts hidden');
 
@@ -569,19 +604,35 @@ async function main() {
       await page.click('#boardClear');
       await page.waitForSelector('#boardClearConfirm:not([hidden])');
       await page.click('#navDashboard');
+      capturePreClearWait = true;
       await page.click('#navBoard');
       assert.equal(await page.isHidden('#boardClearConfirm'), true, 'switching tabs hides confirmation bar');
+      await preClearWaitInFlight;
+      const abortedBeforeClear = abortedPreClearWaits.length;
 
-      // 3. Clicking #boardClear then #boardClearYes sends POST /api/board/clear and clears DOM messages.
+      // 3. Clicking #boardClear then #boardClearYes sends POST /api/board/clear, aborts the in-flight pre-clear wait,
+      //    clears DOM messages, and restarts the loop so post-clear message #1 renders cleanly.
       await page.click('#boardClear');
       await page.waitForSelector('#boardClearConfirm:not([hidden])');
       await page.click('#boardClearYes');
       await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 0, null, { timeout: 5000 });
+      releasePreClearWait();
       assert.equal(clearCalls, 1, 'Yes sends POST /api/board/clear once');
+      assert.ok(abortedPreClearWaits.length > abortedBeforeClear, 'clearBoard aborts the in-flight pre-clear /api/board/wait');
       assert.equal(await page.isHidden('#boardClearConfirm'), true, 'confirmation bar hides after clear');
       assert.equal(await page.isVisible('#boardEmpty'), true, 'empty state shows after clear');
       assert.equal(await page.textContent('#boardFeedback'), 'Board cleared');
-      assert.deepEqual(errors, [], 'no uncaught errors during board clear');
+
+      // Post-clear message #1 arrives on the restarted loop (since=0) and renders without being skipped.
+      boardMsgs = [{ seq: 1, agent: 'carol', ts_ms: Date.now(), text: 'post-clear #1' }];
+      await page.waitForFunction(
+        () => document.querySelectorAll('#boardFeed .board-msg').length === 1
+          && document.getElementById('boardFeed').textContent.includes('post-clear #1'),
+        null,
+        { timeout: 5000 },
+      );
+      assert.equal(await page.isHidden('#boardEmpty'), true, 'empty state hides once post-clear #1 renders');
+      assert.deepEqual(errors, [], 'no uncaught errors during board clear and restart');
       await context.close();
     }
 

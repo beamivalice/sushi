@@ -551,10 +551,14 @@
         setFeedback(formatErrorBody(raw, `Clear failed (${resp.status})`), true);
         return;
       }
-      headSeq = 0;
       appendMessages([], { reset: true });
       setClearConfirmOpen(false);
       setFeedback("Board cleared");
+      if (isVisible()) startLoop({ reset: true });
+      else {
+        stopPolling();
+        headSeq = 0;
+      }
     } catch (err) {
       setFeedback("Clear failed: " + (err?.message || err), true);
     } finally {
