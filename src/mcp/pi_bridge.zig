@@ -1313,7 +1313,6 @@ fn discoverSushiModels(
     api_key: ?[]const u8,
     cancel_slot: ?*mcp_http.CancelSlot,
 ) std.ArrayList(DiscoveredModel) {
-    var out: std.ArrayList(DiscoveredModel) = .empty;
     const resp = mcp_http.requestWithOptions(
         allocator,
         io,
@@ -1326,11 +1325,16 @@ fn discoverSushiModels(
         &.{},
         cancel_slot,
         .{ .send_timeout_sec = 2, .recv_timeout_sec = 3, .max_response_bytes = 2 * 1024 * 1024 },
-    ) catch return out;
+    ) catch return .empty;
     defer resp.deinit(allocator);
-    if (resp.status != 200) return out;
+    if (resp.status != 200) return .empty;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{}) catch return out;
+    return parseDiscoveredModels(allocator, resp.body);
+}
+
+fn parseDiscoveredModels(allocator: std.mem.Allocator, body: []const u8) std.ArrayList(DiscoveredModel) {
+    var out: std.ArrayList(DiscoveredModel) = .empty;
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return out;
     defer parsed.deinit();
     if (parsed.value != .object) return out;
     const data = parsed.value.object.get("data") orelse return out;
@@ -1355,7 +1359,14 @@ fn discoverSushiModels(
                     ctx = u;
                 };
             }
-            const max_tok: u64 = @min(@as(u64, 65536), @max(@as(u64, 1024), ctx / 2));
+            var max_tok: u64 = @min(@as(u64, 256000), @max(@as(u64, 1024), ctx / 2));
+            if (item.object.get("meta")) |meta_v| if (meta_v == .object) {
+                if (meta_v.object.get("default_max_tokens")) |v| {
+                    if (v == .integer) if (std.math.cast(u64, v.integer)) |u| if (u > 0) {
+                        max_tok = @min(u, ctx);
+                    };
+                }
+            };
             var vision = false;
             if (item.object.get("capabilities")) |caps| if (caps == .array) {
                 for (caps.array.items) |c| {
@@ -1784,4 +1795,26 @@ test "mcp_pi_bridge: full mock-RPC lifecycle, security guards, valid long event 
     const probe = std.c.kill(child_pid, @fromBackingInt(@intCast(0)));
     try std.testing.expect(probe != 0);
     try std.testing.expectEqual(posix.E.SRCH, posix.errno(probe));
+}
+
+test "mcp_pi_bridge: parseDiscoveredModels honors meta.default_max_tokens (256000) and ctx fallback" {
+    const a = std.testing.allocator;
+    const body =
+        \\{"object":"list","data":[
+        \\  {"id":"dsv41","loaded":true,"context_length":1000000,"max_model_len":1000000,"meta":{"default_max_tokens":256000}},
+        \\  {"id":"fallback-1m","loaded":false,"context_length":1000000},
+        \\  {"id":"small-32k","loaded":false,"context_length":32768,"meta":{"default_max_tokens":131072}}
+        \\]}
+    ;
+    var models = parseDiscoveredModels(a, body);
+    defer {
+        for (models.items) |m| a.free(m.id);
+        models.deinit(a);
+    }
+    try std.testing.expectEqual(@as(usize, 3), models.items.len);
+    try std.testing.expectEqualStrings("dsv41", models.items[0].id);
+    try std.testing.expectEqual(@as(u64, 256000), models.items[0].max_tokens);
+    try std.testing.expectEqual(@as(u64, 256000), models.items[1].max_tokens);
+    // Clamped to context_window when default_max_tokens exceeds ctx.
+    try std.testing.expectEqual(@as(u64, 32768), models.items[2].max_tokens);
 }
