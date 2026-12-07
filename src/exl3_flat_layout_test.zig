@@ -698,52 +698,52 @@ test "EXL3 streaming GPU slab matches resident decode prefill hits misses and un
     const hidden = 128;
     const intermediate = 256;
     for ([_]u32{ 32, 40, 42, 48, 64 }) |n| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var keys: [9][192]u8 = undefined;
+        var shapes: [9][4]u64 = undefined;
+        var specs: [9]TensorSpec = undefined;
+        var entries: [9]IndexSpec = undefined;
+        var resident: [9]mlx.mlx_array = @splat(.{});
+        defer for (resident) |arr| {
+            if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+        };
+        for (0..9) |ci| {
+            const c: expert_quant.Component = @fromBackingInt(@intCast(ci));
+            const input: u32 = if (expert_quant.projectionOf(c) == .down) intermediate else hidden;
+            const output: u32 = if (expert_quant.projectionOf(c) == .down) hidden else intermediate;
+            const weight = expert_quant.partOf(c) == .weight;
+            const rank: usize = if (weight) 4 else 2;
+            shapes[ci] = if (weight) .{ experts, input / 16, output / 16, n } else .{ experts, if (expert_quant.partOf(c) == .scales) input else output, 0, 0 };
+            var elements: usize = 1;
+            for (shapes[ci][0..rank]) |d| elements *= @intCast(d);
+            const key = try expert_quant.exl3TensorKey(&keys[ci], 0, c);
+            specs[ci] = .{ .key = key, .dtype = if (weight) "U16" else "F16", .shape = shapes[ci][0..rank], .bytes = elements * 2 };
+            entries[ci] = .{ .key = key, .file = "experts.safetensors" };
+        }
+        try writeSafetensors(io, a, tmp.dir, "experts.safetensors", &specs);
+        try writeIndex(io, a, tmp.dir, &entries);
+        const file = try tmp.dir.readFileAlloc(io, "experts.safetensors", a, .limited(1 << 24));
+        defer a.free(file);
+        var at: usize = 8 + @as(usize, @intCast(std.mem.readInt(u64, file[0..8], .little)));
+        for (specs, 0..) |spec, ci| {
+            const words = try a.alloc(u16, spec.bytes / 2);
+            defer a.free(words);
+            for (words, 0..) |*word, j| {
+                word.* = if (ci % 3 == 0) @truncate(j *% 3571 +% ci *% 997 +% n) else exl3.format.f32ToF16Bits(if ((j + ci) % 3 == 0) -0.25 else 0.375);
+                std.mem.writeInt(u16, file[at + j * 2 ..][0..2], word.*, .little);
+            }
+            var shape: [4]c_int = undefined;
+            for (spec.shape, 0..) |d, j| shape[j] = @intCast(d);
+            resident[ci] = mlx.mlx_array_new_data(words.ptr, &shape, @intCast(spec.shape.len), if (ci % 3 == 0) .uint16 else .float16);
+            at += spec.bytes;
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "experts.safetensors", .data = file });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = try tmp.dir.realPath(io, &path_buf);
+        const geom: expert_plan.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = intermediate, .exl3_n = n };
+        const per = try expert_plan.exl3ExpertBytes(geom);
         for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dtype| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var keys: [9][192]u8 = undefined;
-            var shapes: [9][4]u64 = undefined;
-            var specs: [9]TensorSpec = undefined;
-            var entries: [9]IndexSpec = undefined;
-            var resident: [9]mlx.mlx_array = @splat(.{});
-            defer for (resident) |arr| {
-                if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
-            };
-            for (0..9) |ci| {
-                const c: expert_quant.Component = @fromBackingInt(@intCast(ci));
-                const input: u32 = if (expert_quant.projectionOf(c) == .down) intermediate else hidden;
-                const output: u32 = if (expert_quant.projectionOf(c) == .down) hidden else intermediate;
-                const weight = expert_quant.partOf(c) == .weight;
-                const rank: usize = if (weight) 4 else 2;
-                shapes[ci] = if (weight) .{ experts, input / 16, output / 16, n } else .{ experts, if (expert_quant.partOf(c) == .scales) input else output, 0, 0 };
-                var elements: usize = 1;
-                for (shapes[ci][0..rank]) |d| elements *= @intCast(d);
-                const key = try expert_quant.exl3TensorKey(&keys[ci], 0, c);
-                specs[ci] = .{ .key = key, .dtype = if (weight) "U16" else "F16", .shape = shapes[ci][0..rank], .bytes = elements * 2 };
-                entries[ci] = .{ .key = key, .file = "experts.safetensors" };
-            }
-            try writeSafetensors(io, a, tmp.dir, "experts.safetensors", &specs);
-            try writeIndex(io, a, tmp.dir, &entries);
-            const file = try tmp.dir.readFileAlloc(io, "experts.safetensors", a, .limited(1 << 24));
-            defer a.free(file);
-            var at: usize = 8 + @as(usize, @intCast(std.mem.readInt(u64, file[0..8], .little)));
-            for (specs, 0..) |spec, ci| {
-                const words = try a.alloc(u16, spec.bytes / 2);
-                defer a.free(words);
-                for (words, 0..) |*word, j| {
-                    word.* = if (ci % 3 == 0) @truncate(j *% 3571 +% ci *% 997 +% n) else exl3.format.f32ToF16Bits(if ((j + ci) % 3 == 0) -0.25 else 0.375);
-                    std.mem.writeInt(u16, file[at + j * 2 ..][0..2], word.*, .little);
-                }
-                var shape: [4]c_int = undefined;
-                for (spec.shape, 0..) |d, j| shape[j] = @intCast(d);
-                resident[ci] = mlx.mlx_array_new_data(words.ptr, &shape, @intCast(spec.shape.len), if (ci % 3 == 0) .uint16 else .float16);
-                at += spec.bytes;
-            }
-            try tmp.dir.writeFile(io, .{ .sub_path = "experts.safetensors", .data = file });
-            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const len = try tmp.dir.realPath(io, &path_buf);
-            const geom: expert_plan.Geometry = .{ .layers = 1, .experts = experts, .hidden = hidden, .intermediate = intermediate, .exl3_n = n };
-            const per = try expert_plan.exl3ExpertBytes(geom);
             var engine = try stream.Engine.initWithOptions(a, path_buf[0..len], geom, 3 * per, s, .{ .layout = .exl3_k4, .bounce_size = 1 << 20 });
             defer engine.deinit();
             try engine.warmCache();
