@@ -386,7 +386,7 @@ async function main() {
           if (p === '/api/board/workers') {
             workerCalls.push(p);
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [
-              { worker_id: 'w1', name: 'thinker', flavor: 'omp', pid: 1, state: 'running', turns: 3, tool_calls: 1, thinking_chars: 1234 },
+              { worker_id: 'w1', name: 'thinker', flavor: 'omp', pid: 1, state: 'running', turns: 3, tool_calls: 1, thinking_chars: 1200, streaming_chars: 420 },
               { worker_id: 'w2', name: 'streamer', flavor: 'omp', pid: 2, state: 'running', turns: 0, tool_calls: 0, streaming_chars: 420 },
               { worker_id: 'w3', name: 'crasher', flavor: 'omp', pid: 3, state: 'exited', turns: 1, tool_calls: 0, exit_code: 137, stderr_preview: 'killed by SIGKILL' },
             ] }) });
@@ -401,7 +401,8 @@ async function main() {
       const { page, context } = await open(browser, customSrv, '/board', { clock: true });
       await page.waitForSelector('#boardWorkers .board-worker');
       const pills = await page.evaluate(() => [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => ({ text: b.textContent, title: b.title })));
-      assert.ok(pills[0].text.includes('1.2k think'), `thinking progress shows compactly (${pills[0].text})`);
+      assert.ok(pills[0].text.includes('420 ch'), `an answer streaming after thinking shows the stream count (${pills[0].text})`);
+      assert.ok(!pills[0].text.includes('1.2k think'), `streaming takes precedence while thinking_chars stays set (${pills[0].text})`);
       assert.ok(pills[1].text.includes('420 ch'), `streaming progress shows compactly (${pills[1].text})`);
       assert.ok(pills[2].text.includes('exit 137'), `the crash exit code shows in the state label (${pills[2].text})`);
       assert.match(pills[2].title, /exit 137/);
@@ -435,6 +436,28 @@ async function main() {
       await page.click('#boardSend');
       await page.waitForTimeout(300);
       assert.deepEqual(postBody, { agent: 'user', text: 'loud hello' }, 'an ordinary post omits notify');
+      await context.close();
+    }
+
+    {
+      // A mid-session 401 on the long poll hands the page back to the key overlay and stops the worker timer.
+      const workerCalls = [];
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const p = new URL(route.request().url()).pathname;
+          if (p === '/api/board/workers') workerCalls.push(p);
+          if (p === '/api/board/wait') return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'locked' } }) });
+          return baseHandle(route);
+        },
+      };
+      const { page, context } = await open(browser, customSrv, '/board');
+      await page.waitForSelector('#boardWorkers .board-worker');
+      await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Locked', null, { timeout: 5000 });
+      const afterLock = workerCalls.length;
+      await page.waitForTimeout(4500);
+      assert.equal(workerCalls.length, afterLock, 'a 401 on /api/board/wait stops the worker timer');
       await context.close();
     }
 

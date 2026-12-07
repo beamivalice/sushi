@@ -213,10 +213,10 @@
 
       const stats = el("span", "board-worker-stats num", `${w.turns ?? 0}t · ${w.tool_calls ?? 0}c`);
       if (state === "running") {
-        const thinking = formatChars(w.thinking_chars);
         const streaming = formatChars(w.streaming_chars);
-        if (thinking) stats.appendChild(el("span", "board-worker-live", ` · ${thinking} think`));
-        else if (streaming) stats.appendChild(el("span", "board-worker-live", ` · ${streaming} ch`));
+        const thinking = formatChars(w.thinking_chars);
+        if (streaming) stats.appendChild(el("span", "board-worker-live", ` · ${streaming} ch`));
+        else if (thinking) stats.appendChild(el("span", "board-worker-live", ` · ${thinking} think`));
       }
       mentionBtn.appendChild(stats);
       card.appendChild(mentionBtn);
@@ -367,59 +367,64 @@
       startWorkerPoll(gen, signal);
 
       // Zero-CPU kernel condvar long-poll loop while active and visible.
-      while (gen === loopGen && !signal.aborted && isVisible()) {
-        const waitStart = Date.now();
-        const waitResp = await api(`/api/board/wait?since=${headSeq}&limit=100&timeout_ms=${WAIT_TIMEOUT_MS}`, { signal });
-        if (gen !== loopGen || signal.aborted) return;
+      try {
+        while (gen === loopGen && !signal.aborted && isVisible()) {
+          const waitStart = Date.now();
+          const waitResp = await api(`/api/board/wait?since=${headSeq}&limit=100&timeout_ms=${WAIT_TIMEOUT_MS}`, { signal });
+          if (gen !== loopGen || signal.aborted) return;
 
-        if (waitResp.status === 403) {
-          setOffline(true, formatErrorBody(await waitResp.text(), "MCP message board access is restricted."), {
-            title: "Board access restricted",
-            tone: "err",
-            statusLabel: "Forbidden",
-          });
-          return;
-        }
-        if (waitResp.status === 503) {
-          setOffline(true, formatErrorBody(await waitResp.text(), "MCP message board is off (start with --mcp-port 12346)."));
-          return;
-        }
-        if (waitResp.status === 401) {
-          setStatus("warn", "Locked");
-          return;
-        }
-        if (!waitResp.ok) {
-          throw new Error(formatErrorBody(await waitResp.text(), `HTTP ${waitResp.status}`));
-        }
+          if (waitResp.status === 403) {
+            setOffline(true, formatErrorBody(await waitResp.text(), "MCP message board access is restricted."), {
+              title: "Board access restricted",
+              tone: "err",
+              statusLabel: "Forbidden",
+            });
+            return;
+          }
+          if (waitResp.status === 503) {
+            setOffline(true, formatErrorBody(await waitResp.text(), "MCP message board is off (start with --mcp-port 12346)."));
+            return;
+          }
+          if (waitResp.status === 401) {
+            setStatus("warn", "Locked");
+            return;
+          }
+          if (!waitResp.ok) {
+            throw new Error(formatErrorBody(await waitResp.text(), `HTTP ${waitResp.status}`));
+          }
 
-        const waitData = await waitResp.json();
-        const serverHead = Number(waitData.head);
-        const waitMsgs = Array.isArray(waitData.messages) ? waitData.messages : [];
-        if (Number.isFinite(serverHead) && serverHead < headSeq) {
-          startLoop({ reset: true });
-          return;
+          const waitData = await waitResp.json();
+          const serverHead = Number(waitData.head);
+          const waitMsgs = Array.isArray(waitData.messages) ? waitData.messages : [];
+          if (Number.isFinite(serverHead) && serverHead < headSeq) {
+            startLoop({ reset: true });
+            return;
+          }
+          if (waitMsgs.length > 0) {
+            appendMessages(waitMsgs);
+          } else if (Number.isFinite(serverHead) && serverHead > headSeq) {
+            headSeq = serverHead;
+          }
+          const caughtUp = !Number.isFinite(serverHead) || headSeq >= serverHead || waitMsgs.length === 0;
+          if (caughtUp) {
+            await refreshWorkers(signal);
+          }
+          if (waitData.cancelled) {
+            setStatus("warn", "Reconnecting…");
+            retryTimer = setTimeout(() => { if (gen === loopGen && isVisible()) startLoop(); }, 2000);
+            return;
+          }
+          setStatus("ok", "Live");
+          if (waitData.timed_out && Date.now() - waitStart < 200) {
+            await new Promise((resolve) => {
+              const t = setTimeout(resolve, 250);
+              signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+          }
         }
-        if (waitMsgs.length > 0) {
-          appendMessages(waitMsgs);
-        } else if (Number.isFinite(serverHead) && serverHead > headSeq) {
-          headSeq = serverHead;
-        }
-        const caughtUp = !Number.isFinite(serverHead) || headSeq >= serverHead || waitMsgs.length === 0;
-        if (caughtUp) {
-          await refreshWorkers(signal);
-        }
-        if (waitData.cancelled) {
-          setStatus("warn", "Reconnecting…");
-          retryTimer = setTimeout(() => { if (gen === loopGen && isVisible()) startLoop(); }, 2000);
-          return;
-        }
-        setStatus("ok", "Live");
-        if (waitData.timed_out && Date.now() - waitStart < 200) {
-          await new Promise((resolve) => {
-            const t = setTimeout(resolve, 250);
-            signal.addEventListener("abort", () => { clearTimeout(t); resolve(); }, { once: true });
-          });
-        }
+      } finally {
+        // Only the generation that owns this loop may clear the periodic worker poll.
+        if (gen === loopGen) stopWorkerPoll();
       }
     } catch (err) {
       if (err?.name === "AbortError" || gen !== loopGen) return;
