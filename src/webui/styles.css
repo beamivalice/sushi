@@ -102,8 +102,9 @@ label.field { display: flex; flex-direction: column; gap: 6px; font-size: var(--
 .perf-rows { display: flex; flex-direction: column; }
 .perf-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px dashed var(--border); font-size: var(--fs-sm); }
 .perf-row:last-child { border-bottom: 0; }
-.perf-row .k { color: var(--text-2); }
+.perf-row .k { color: var(--text-2); flex-shrink: 0; }
 .perf-row .v { font-weight: 650; font-variant-numeric: tabular-nums; text-align: right; }
+#perfTools { font-weight: 500; overflow-wrap: anywhere; }
 .perf-row .v em { font-style: normal; font-weight: 500; font-size: var(--fs-xs); color: var(--text-3); margin-left: 3px; }
 .meter { height: 8px; border-radius: var(--r-pill); background: var(--surface); border: 1px solid var(--border); overflow: hidden; }
 .meter > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width var(--dur-3) var(--ease-out); }

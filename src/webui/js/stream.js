@@ -486,8 +486,9 @@ function interrupted(error, view) {
   return error;
 }
 async function streamReply(model, history, signal, tools = null) {
+  const reqBody = buildRequest(model, history, tools);
   const view = createStreamingView();
-  perfMon.begin();
+  perfMon.begin(reqBody.tools ?? null);
   const toolCalls = [];
   let usage = null;
   let timings = null;
@@ -503,7 +504,7 @@ async function streamReply(model, history, signal, tools = null) {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal,
-      body: JSON.stringify(buildRequest(model, history, tools)),
+      body: JSON.stringify(reqBody),
     }).catch((error) => { throw error.name === "AbortError" ? error : new Error("Can't reach the sushi server. Check that it is running, then Retry."); });
     if (!response.ok) {
       const raw = await response.text().catch((error) => {

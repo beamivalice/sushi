@@ -873,4 +873,24 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   const reforked = ctx.forkChatAt(3);
   assert.equal(reforked.title, 'Design doc (fork)', 're-forking does not stack (fork) suffix');
   console.log('Web UI forkChatAt: passed');
+
+  // Last request sidebar lists tools offered on the request (or "none").
+  const perfStart = script.indexOf('const perfMon = {');
+  const perfEnd = script.indexOf('function renderComposerAttachments(', perfStart);
+  const perfEls = {};
+  const perfEl = (id) => (perfEls[id] ??= { textContent: '', style: {}, appendChild() {} });
+  const perfCtx = vm.createContext({
+    $: perfEl,
+    el: (tag, cls, text) => ({ tag, cls, textContent: text ?? '' }),
+    fmtInt: (n) => String(n),
+    performance: { now: () => 1000 },
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+  const perfMon = vm.runInContext(`${script.slice(perfStart, perfEnd)}\nperfMon;`, perfCtx);
+  perfMon.begin([{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'edit_file' } }]);
+  assert.equal(perfEl('perfTools').textContent, 'read_file, edit_file', 'Last request shows comma-separated tool names');
+  perfMon.begin(null);
+  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when no tools are sent');
+  console.log('Web UI perfMon perfTools: passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
