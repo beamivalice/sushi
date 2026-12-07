@@ -1897,6 +1897,10 @@ test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode
             }
         }
 
+        var got_arrs: [8]A = undefined;
+        var ref_arrs: [8]A = undefined;
+        var ev_arrs: [16]A = undefined;
+        var combo_idx: usize = 0;
         for ([_]bool{ false, true }) |packed_mode| {
             for ([_]bool{ true, false }) |qat_fp8| {
                 for ([_]usize{ geo.og, 0 }) |groups| {
@@ -1932,20 +1936,30 @@ test "dsv41_mla_joined: attnDecodeSpan MQ KV-sharing matches single-Q attnDecode
                         row_off += seg_rows[i];
                     }
                     const ref_cat = try sc.concat(&ref_parts, if (groups > 0) 1 else 0);
-                    const got_f = try sc_mod.hostF32(try sc.astype(span_out, .float32));
-                    const ref_f = try sc_mod.hostF32(try sc.astype(ref_cat, .float32));
-                    try testing.expectEqual(ref_f.len, got_f.len);
-                    var peak: f64 = 1e-6;
-                    var max_err: f64 = 0.0;
-                    for (ref_f, got_f) |r, g| {
-                        try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
-                        peak = @max(peak, @abs(@as(f64, r)));
-                        max_err = @max(max_err, @abs(@as(f64, r) - @as(f64, g)));
-                    }
-                    // BF16 outputs differ at most ~1 BF16 ULP from tile-boundary / NSG reduction order.
-                    try testing.expect(max_err / peak <= 0.015);
+                    got_arrs[combo_idx] = try sc.astype(span_out, .float32);
+                    ref_arrs[combo_idx] = try sc.astype(ref_cat, .float32);
+                    ev_arrs[combo_idx] = got_arrs[combo_idx];
+                    ev_arrs[8 + combo_idx] = ref_arrs[combo_idx];
+                    combo_idx += 1;
                 }
             }
+        }
+        const ev_vec = mlx.mlx_vector_array_new_data(&ev_arrs, ev_arrs.len);
+        defer _ = mlx.mlx_vector_array_free(ev_vec);
+        try mlx.check(mlx.mlx_eval(ev_vec));
+        for (0..8) |idx| {
+            const got_f = try sc_mod.hostF32(got_arrs[idx]);
+            const ref_f = try sc_mod.hostF32(ref_arrs[idx]);
+            try testing.expectEqual(ref_f.len, got_f.len);
+            var peak: f64 = 1e-6;
+            var max_err: f64 = 0.0;
+            for (ref_f, got_f) |r, g| {
+                try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+                peak = @max(peak, @abs(@as(f64, r)));
+                max_err = @max(max_err, @abs(@as(f64, r) - @as(f64, g)));
+            }
+            // BF16 outputs differ at most ~1 BF16 ULP from tile-boundary / NSG reduction order.
+            try testing.expect(max_err / peak <= 0.015);
         }
     }
 }
