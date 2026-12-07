@@ -3512,22 +3512,26 @@ test "decodeTickWith: interleaved prefill preserves per-model DecodeShare baseli
 test "drainSlots handles more than 16 distinct model configs without OOB or UAF on overflow OOM" {
     const allocator = testing.allocator;
     const n_models = 20;
+    const cfgs = try allocator.alloc(ModelConfig, n_models);
+    defer allocator.free(cfgs);
+    @memset(cfgs, .{ .num_hidden_layers = 0 });
+    const models = try allocator.alloc(LoadedModel, n_models);
+    defer allocator.free(models);
+    @memset(models, testSlotModel().*);
+
     var sch = submitTestScheduler(allocator, n_models);
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-
-    var cfgs: [n_models]ModelConfig = @splat(.{ .num_hidden_layers = 0 });
-    var models: [n_models]LoadedModel = @splat(testSlotModel().*);
-    for (&models, &cfgs, 0..) |*m, *cfg, i| {
+    for (models, cfgs, 0..) |*m, *cfg, i| {
         // Exercise duplicate config deduplication alongside >16 distinct configs.
         m.config = if (i == 17) &cfgs[0] else cfg;
         m.vision_encoder = null;
     }
 
     var drained: [n_models]*Slot = undefined;
-    for (&models, &drained) |*m, *out| {
+    for (models, &drained) |*m, *out| {
         const slot = try sch.submit(.{ .model = m, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
         _ = sch.pending.orderedRemove(0);
         sch.complete(slot);
@@ -3538,7 +3542,7 @@ test "drainSlots handles more than 16 distinct model configs without OOB or UAF 
     drainSlots(&sch, &drained);
 
     // OOM on extra.append after the 16-entry stack buffer fills: must not UAF freed slots or leak.
-    for (&models, &drained) |*m, *out| {
+    for (models, &drained) |*m, *out| {
         const slot = try sch.submit(.{ .model = m, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
         _ = sch.pending.orderedRemove(0);
         sch.complete(slot);

@@ -876,10 +876,6 @@ test "TailGuard: every tick's verdict is degenerateTail's, through a healthy sta
         rng = rng *% 1664525 +% 1013904223;
         try restating.appendSlice(al, phrasings[(rng >> 16) % phrasings.len]);
     }
-    try guardTicksAgree(restating.items, 0, 1);
-    // A reset guard start (a reasoning boundary) leaves the earlier tokens out of the judged span.
-    try guardTicksAgree(restating.items, 1337, 3);
-
     var grid = std.ArrayList(u32).empty;
     defer grid.deinit(al);
     var seed: u32 = 777;
@@ -891,21 +887,52 @@ test "TailGuard: every tick's verdict is degenerateTail's, through a healthy sta
         }
         try grid.appendSlice(al, &[_]u32{ 200, 201, 202 });
     }
-    try guardTicksAgree(grid.items, 0, 4);
-
     var cycle = std.ArrayList(u32).empty;
     defer cycle.deinit(al);
     try cycle.appendSlice(al, &[_]u32{ 7, 8, 9, 10 });
     for (0..degenerate_loop_min_span) |_| try cycle.appendSlice(al, &[_]u32{ 101, 102, 103 });
-    try guardTicksAgree(cycle.items, 0, 5);
-
     var narrow = std.ArrayList(u32).empty;
     defer narrow.deinit(al);
     for (0..3000) |_| {
         rng = rng *% 1664525 +% 1013904223;
         try narrow.append(al, 50 + (rng >> 16) % 90);
     }
-    try guardTicksAgree(narrow.items, 0, 6);
+    const Ctx = struct {
+        items: []const u32,
+        start: usize,
+        seed: u32,
+        err: ?anyerror = null,
+    };
+    var ctxs: [5]Ctx = undefined;
+    ctxs[0] = .{ .items = restating.items, .start = 0, .seed = 1 };
+    ctxs[1] = .{ .items = restating.items, .start = 1337, .seed = 3 };
+    ctxs[2] = .{ .items = grid.items, .start = 0, .seed = 4 };
+    ctxs[3] = .{ .items = cycle.items, .start = 0, .seed = 5 };
+    ctxs[4] = .{ .items = narrow.items, .start = 0, .seed = 6 };
+    const run = struct {
+        fn go(ctx: *Ctx) void {
+            guardTicksAgree(ctx.items, ctx.start, ctx.seed) catch |e| {
+                ctx.err = e;
+            };
+        }
+    }.go;
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..5) |i| {
+        if (i + 1 == 5) {
+            run(&ctxs[i]);
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, run, .{&ctxs[i]}) catch {
+            run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    for (ctxs) |ctx| {
+        if (ctx.err) |e| return e;
+    }
 }
 
 test "TailGuard: a list that shrank or changed under it is judged afresh" {
