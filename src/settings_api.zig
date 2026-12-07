@@ -475,6 +475,14 @@ pub fn render(
     try w.print(",\"default\":{d},\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
         default_port.port, if (port_pinned) "flag" else if (srv.port != null) "file" else "default", port_pinned, port_applies,
     });
+    const mcp_port_pinned = locks.mcp_port.set;
+    try w.writeAll(",\"mcp_port\":{\"file\":");
+    try writeJson(w, srv.mcp_port);
+    try w.writeAll(",\"flag\":");
+    if (mcp_port_pinned) try writeJson(w, locks.mcp_port.text()) else try w.writeAll("null");
+    try w.print(",\"default\":0,\"suggested\":12346,\"min\":0,\"max\":65535,\"source\":\"{s}\",\"locked\":{},\"applies\":\"{s}\"}}", .{
+        if (mcp_port_pinned) "flag" else if (srv.mcp_port != null) "file" else "default", mcp_port_pinned, port_applies,
+    });
     try w.writeAll("}");
     try writeEffort(w, view);
     try writeGpuLimit(w, view);
@@ -1113,6 +1121,7 @@ fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_
     }
     if (eql(u8, e.key, "wired_margin_gib")) return applyWiredMargin(locks, e.value, moved);
     if (eql(u8, e.key, "port")) return portMessage(locks);
+    if (eql(u8, e.key, "mcp_port")) return mcpPortMessage(locks);
     if (eql(u8, e.key, "max_concurrent")) return applyMaxConcurrent(locks, e.value);
     if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
     return host.modelsDir(arena);
@@ -1202,7 +1211,7 @@ test "settings api: every saved key is classified, and the ones a load reads cle
     for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "wired_margin_gib", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
-    for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
+    for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
         try std.testing.expect(!reachesLoad(key));
     }
     // A new key must be classified above before it ships.
@@ -1219,7 +1228,7 @@ test "settings api: only the SSD size keys re-arm a declined SSD tier, and all r
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "prefix_cache_mem_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "mcp_port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache", "loop", "loop_depth", "loop_cd_omega", "loop_cd_ref", "loop_exit_cos" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1362,6 +1371,10 @@ fn applyMaxConcurrent(locks: *const model_settings.LaunchLocks, value: ?std.json
 
 fn portMessage(locks: *const model_settings.LaunchLocks) []const u8 {
     return if (locks.port.set) "saved; the --port flag still sets the port until a start without it" else "saved; applies at the next start";
+}
+
+fn mcpPortMessage(locks: *const model_settings.LaunchLocks) []const u8 {
+    return if (locks.mcp_port.set) "saved; the --mcp-port flag still sets the MCP port until a start without it" else "saved; applies at the next start";
 }
 
 fn modelsDirMessage(buf: []u8, rescan: anyerror!u32) []const u8 {
@@ -1546,6 +1559,44 @@ test "settings api: server.port takes a whole port from 1 to 65535 or null, and 
     try testing.expect(std.mem.indexOf(u8, portMessage(&locks), "next start") != null);
     locks.port.pin("9000", .{});
     try testing.expect(std.mem.indexOf(u8, portMessage(&locks), "--port flag still sets") != null);
+}
+
+test "settings api: server.mcp_port defaults off (0), validates 0..65535, and honors --mcp-port lock" {
+    var locks: model_settings.LaunchLocks = .{};
+    var empty = try model_settings.parse(testing.allocator, "{}");
+    defer empty.deinit();
+    const view: ServerView = .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 };
+    {
+        const body = try render(testing.allocator, "/h/s.json", &empty, &.{}, &locks, view);
+        defer testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const mp = parsed.value.object.get("server").?.object.get("mcp_port").?.object;
+        try testing.expect(mp.get("file").? == .null);
+        try testing.expectEqual(@as(i64, 0), mp.get("default").?.integer);
+        try testing.expectEqual(@as(i64, 12346), mp.get("suggested").?.integer);
+        try testing.expect(!mp.get("locked").?.bool);
+    }
+    var enabled = try model_settings.parse(testing.allocator, "{\"server\":{\"mcp_port\":12346}}");
+    defer enabled.deinit();
+    {
+        const body = try render(testing.allocator, "/h/s.json", &enabled, &.{}, &locks, view);
+        defer testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const mp = parsed.value.object.get("server").?.object.get("mcp_port").?.object;
+        try testing.expectEqual(@as(i64, 12346), mp.get("file").?.integer);
+        try testing.expectEqualStrings("file", mp.get("source").?.string);
+    }
+    for ([_][]const u8{ "-1", "65536", "\"12346\"" }) |bad| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const body = try std.fmt.allocPrint(arena_state.allocator(), "{{\"server\":{{\"mcp_port\":{s}}}}}", .{bad});
+        try expectRejected(body, 400, "invalid_setting");
+    }
+    try testing.expect(std.mem.indexOf(u8, mcpPortMessage(&locks), "next start") != null);
+    locks.mcp_port.pin("12346", .{});
+    try testing.expect(std.mem.indexOf(u8, mcpPortMessage(&locks), "--mcp-port flag still sets") != null);
 }
 
 test "settings api: a toggle reaches the loops at once, and a pinning flag keeps the key off" {

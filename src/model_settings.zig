@@ -556,6 +556,14 @@ pub fn load(alloc: std.mem.Allocator, io: std.Io, path: []const u8) Settings {
     };
 }
 
+/// The HTTP MCP port a server binds without `--mcp-port`: `server.mcp_port`, else `0` (off).
+pub fn defaultMcpPort(allocator: std.mem.Allocator, io: std.Io) u16 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var s = load(allocator, io, defaultPath(&path_buf));
+    defer s.deinit();
+    return server(&s).mcp_port orelse 0;
+}
+
 /// The port a server binds and a client targets without `--port`: the file's `server.port`, else the built-in one.
 pub fn defaultPort(alloc: std.mem.Allocator, io: std.Io) u16 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -776,6 +784,7 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "pack_update_check", .kind = .bool },
     .{ .name = "skip_mem_preflight", .kind = .bool },
     .{ .name = "port", .kind = .int, .min = 1, .max = 65535 },
+    .{ .name = "mcp_port", .kind = .int, .min = 0, .max = 65535 },
     .{ .name = "max_request_mb", .kind = .int, .min = 1, .max = max_request_mb_limit },
     .{ .name = "wired_margin_gib", .kind = .int, .min = wired_margin_gib_min, .max = wired_margin_gib_max },
     .{ .name = "continue_after_thought", .kind = .bool },
@@ -1359,6 +1368,8 @@ pub const Server = struct {
     skip_mem_preflight: ?bool = null,
     /// The port a server binds and the clients target without `--port`.
     port: ?u16 = null,
+    /// Optional loopback HTTP MCP listener port (`0` = off [default]; `1..65535` = enabled).
+    mcp_port: ?u16 = null,
     max_request_mb: ?u32 = null,
     /// GiB kept unplanned under the wired GPU limit (`--wired-margin-gib` outranks it).
     wired_margin_gib: ?u32 = null,
@@ -1422,6 +1433,9 @@ pub fn server(self: *const Settings) Server {
         out.skip_mem_preflight = v.bool;
     };
     if (sec.get("port")) |v| out.port = default_port.fromValue(v);
+    if (sec.get("mcp_port")) |v| if (v == .integer and v.integer >= 0 and v.integer <= 65535) {
+        out.mcp_port = @intCast(v.integer);
+    };
     if (sec.get("max_request_mb")) |v| if (v == .integer and v.integer >= 1 and v.integer <= max_request_mb_limit) {
         out.max_request_mb = @intCast(v.integer);
     };
@@ -1527,6 +1541,7 @@ pub const LaunchLocks = struct {
     pack_update_check: Lock = .{},
     skip_mem_preflight: Lock = .{},
     port: Lock = .{},
+    mcp_port: Lock = .{},
     wired_margin_gib: Lock = .{},
     continue_after_thought: Lock = .{},
     max_concurrent: Lock = .{},

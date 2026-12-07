@@ -414,7 +414,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   const isOff = (flag) => flag === "off" || flag === "false" || flag === "--loop off" || flag === "--loop-depth 1" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
-  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", mcp_port: "--mcp-port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" || key === "loop" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
@@ -430,7 +430,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     get cache() { return this.stores.cache.value; },
     // The cache's failure counts only while the page wants the cache.
     get error() { const e = this.stores.settings.error ?? (needCache() ? this.stores.cache.error : null); return e && adminErrorText(e); },
-    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
+    sel: null, auto: null, leaving: false, passNav: false, form: null, per: new Map(), props: new Map(), propsSig: new Map(), propsBusy: new Set(), previews: new Map(), previewSig: "", previewBusy: false, cacheText: null, cacheMemText: null, dirText: null, portText: null, mcpPortText: null, wiredText: null, requestText: null, concurrentText: null, marginText: null, serr: {}, timer: null, retry: null, loopTimer: null, loopWatching: new Map(), tbody: "",
     busy: new Set(), wsample: null, rates: new Map() };
   const per = (id) => { if (!A.per.has(id)) A.per.set(id, { texts: {}, errors: {}, refused: {}, badInput: {}, moreOpen: null, saveError: "" }); return A.per.get(id); };
   // Fields owned by live `/v1/settings` (polled for all models) that must never be shadowed by a stale `/props` snapshot.
@@ -1390,6 +1390,30 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   portRow.ctl.append(h("div", { class: "row-in" }, portIn, portSave), portRow.bad, portWarn);
   q("portSet").replaceWith(portRow.row);
 
+  // Optional loopback HTTP MCP listener (`--mcp-port`): off by default (0); suggested port 12346 when enabled (shifted if server.port collides).
+  const MCP_PORT_SPEC = { type: "int", min: 0, max: 65535 };
+  const mcpServerPort = () => Number(A.settings?.server?.port?.flag ?? A.settings?.server?.port?.file ?? A.settings?.server?.port?.default ?? 12345);
+  const mcpSuggestedPort = (p) => {
+    const base = p?.suggested ?? 12346, srvPort = mcpServerPort();
+    return base === srvPort ? (base === 65535 ? 12345 : base + 1) : base;
+  };
+  const mcpPortRow = setRow("mcp_port", "HTTP MCP listener port", "mcpPortNum", "Optional loopback HTTP MCP endpoint (http://127.0.0.1:<port>/mcp). Off by default (0) so it uses zero threads and 0% CPU until enabled.", keyTerm("mcp_port", "HTTP MCP server port"));
+  const mcpPortIn = h("input", { id: "mcpPortNum", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (Off · 12346)", "aria-label": "HTTP MCP server port (0 for off)", oninput: () => { A.mcpPortText = mcpPortIn.value; typed("mcp_port"); renderMcpPort(A.settings.server.mcp_port); }, onkeydown: (e) => enterTo(mcpPortSave)(e) });
+  const mcpPortSave = h("button", { class: "btn sm primary", id: "mcpPortSave", type: "button", text: "Save", onclick: () => {
+    const v = adminControlValue(MCP_PORT_SPEC, mcpPortIn.value);
+    if (v.ok) saveServer("mcp_port", v.value, v.value ? "Saved." : "MCP server turned off.", mcpPortSave, "Saving…");
+  } });
+  const mcpPortToggle = h("button", { class: "btn sm", id: "mcpPortToggle", type: "button", text: "Enable (12346)", onclick: () => {
+    const p = A.settings?.server?.mcp_port;
+    const active = p && p.file != null && p.file > 0;
+    const suggested = mcpSuggestedPort(p);
+    const nextVal = active ? 0 : suggested;
+    saveServer("mcp_port", nextVal, active ? "MCP server turned off." : `MCP server enabled on port ${suggested}.`, mcpPortToggle, "Saving…");
+  } });
+  const mcpPortWarn = h("div", { class: "warn", role: "status", hidden: true });
+  mcpPortRow.ctl.append(h("div", { class: "row-in" }, mcpPortIn, mcpPortSave, mcpPortToggle), mcpPortRow.bad, mcpPortWarn);
+  q("mcpPortSet").replaceWith(mcpPortRow.row);
+
   // The range is the server's, so the page never refuses a value the server takes or the reverse.
   const requestSpec = (p) => ({ type: "int", min: p.min, max: p.max });
   const requestRow = setRow("max_request_mb", "Request size limit", "requestMb", "The largest request sushi accepts, in MiB. Every message resends the whole conversation, images included, so a long chat with many images can be refused as too large. 128 fits most; raise it only after such a refusal.", keyTerm("max_request_mb", "HTTP request size limit"));
@@ -1597,7 +1621,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         const r = await postJson("/v1/settings", { server: { [key]: value } });
         typed(key);
         toast(typeof r.applied?.[key] === "string" && r.applied[key] ? sentence(r.applied[key]) : text);
-        if (key === "port") A.portText = null; else if (key === "prefix_cache_disk_gb") A.cacheText = null; else if (key === "prefix_cache_mem_gb") A.cacheMemText = null; else if (key === "max_request_mb") A.requestText = null; else if (key === "max_concurrent") A.concurrentText = null; else if (key === "wired_margin_gib") A.marginText = null;
+        if (key === "port") A.portText = null; else if (key === "mcp_port") A.mcpPortText = null; else if (key === "prefix_cache_disk_gb") A.cacheText = null; else if (key === "prefix_cache_mem_gb") A.cacheMemText = null; else if (key === "max_request_mb") A.requestText = null; else if (key === "max_concurrent") A.concurrentText = null; else if (key === "wired_margin_gib") A.marginText = null;
         saved = true;
       } catch (e) {
         A.serr[key] = adminErrorText(e);
@@ -1634,6 +1658,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     if (c) renderCache(c, s.server.prefix_cache_disk_gb);
     if (s.server.prefix_cache_mem_gb) renderCacheMem(s.server.prefix_cache_mem_gb);
     if (s.server.port) renderPort(s.server.port);
+    setHidden(q("mcpCard"), !s.server.mcp_port);
+    if (s.server.mcp_port) renderMcpPort(s.server.mcp_port);
     if (s.server.max_request_mb) renderRequestLimit(s.server.max_request_mb);
     if (s.server.max_concurrent) renderConcurrent(s.server.max_concurrent);
     renderToggles(s.server);
@@ -1798,13 +1824,38 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setText(portWarn, low ? "Ports below 1024 need administrator rights; sushi cannot listen there when started normally." : "");
     setHidden(portWarn, !low);
   }
+  function renderMcpPort(p) {
+    const locked = !!p.locked, file = adminFileText(p.file), shown = locked ? adminFileText(p.flag) : file;
+    const srvPort = mcpServerPort(), suggested = mcpSuggestedPort(p);
+    const enabled = !locked && p.file != null && p.file > 0;
+    badges(mcpPortRow.badge, p, p.applies);
+    if (A.mcpPortText === shown) A.mcpPortText = null;
+    if ((locked || A.mcpPortText === null) && mcpPortIn.value !== shown) mcpPortIn.value = shown;
+    const hint = `Default (Off · ${suggested})`;
+    if (mcpPortIn.placeholder !== hint) mcpPortIn.placeholder = hint;
+    setText(mcpPortRow.help, locked ? flagHelp("mcp_port", p.flag) : `Loopback-only POST /mcp listener on 127.0.0.1. Set 0 or leave empty to keep off (zero sockets, 0% idle CPU), or enable on port ${suggested}. Applies at the next start.`);
+    const text = mcpPortIn.value.trim(), parsed = adminControlValue(MCP_PORT_SPEC, text), dirty = !locked && text !== file, busy = (b) => b.getAttribute("aria-busy") === "true";
+    const samePort = parsed.ok && parsed.value !== null && parsed.value > 0 && parsed.value === srvPort;
+    mcpPortIn.disabled = locked;
+    setHidden(mcpPortSave, !dirty);
+    mcpPortSave.disabled = !dirty || !parsed.ok || samePort || busy(mcpPortSave);
+    if (!busy(mcpPortSave)) setText(mcpPortSave, text === "" || parsed.value === 0 ? "Turn off" : "Save");
+    setHidden(mcpPortToggle, locked || dirty);
+    mcpPortToggle.disabled = locked || busy(mcpPortToggle);
+    if (!busy(mcpPortToggle)) setText(mcpPortToggle, enabled ? "Turn off" : `Enable (${suggested})`);
+    setText(mcpPortRow.bad, (samePort ? `Must differ from the server port (${srvPort}).` : dirty && text && !parsed.ok ? "Enter 0 (off) or a port from 1 to 65535." : "") || A.serr.mcp_port || "");
+    mcpPortIn.setAttribute("aria-invalid", String(!!mcpPortRow.bad.textContent));
+    const low = dirty && parsed.ok && parsed.value !== null && parsed.value > 0 && parsed.value < 1024;
+    setText(mcpPortWarn, low ? "Ports below 1024 need administrator rights; sushi cannot listen there when started normally." : "");
+    setHidden(mcpPortWarn, !low);
+  }
 
   function renderAll({ settingsSeq = 0 } = {}) {
     const msg = modelStore.online === false ? "Can't reach the sushi server. Retrying…" : modelStore.error ? `Couldn't load models: ${modelStore.error}` : A.error ? `Couldn't load: ${A.error}` : "";
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
     const off = !!msg && !!A.settings;
-    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "concurrencyCard", "portCard", "mcpCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }
