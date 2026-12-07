@@ -1463,13 +1463,50 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
 
     // 1 x 1 scales up to the 546 px square (1,521 patches); 5000 x 50 is the thin canvas; 2000 x 1500 a large one;
     // 561 x 2790 gives 8,200 patches, a last query chunk of 8 rows over more than 8,192 keys.
-    for ([_][2]u32{ .{ 1, 1 }, .{ 5000, 50 }, .{ 2000, 1500 }, .{ 561, 2790 } }) |size| {
-        const rgb = try testing.allocator.alloc(u8, @as(usize, size[0]) * size[1] * 3);
-        defer testing.allocator.free(rgb);
-        var prng = std.Random.DefaultPrng.init(size[0]);
-        prng.random().bytes(rgb);
-        const px = try preprocess(testing.allocator, rgb, size[1], size[0], Processor.of(v));
-        defer testing.allocator.free(px.bytes);
+    const sizes = [_][2]u32{ .{ 1, 1 }, .{ 5000, 50 }, .{ 2000, 1500 }, .{ 561, 2790 } };
+    const PreCtx = struct {
+        size: [2]u32,
+        proc: Processor,
+        px: ?@typeInfo(@typeInfo(@TypeOf(preprocess)).@"fn".return_type.?).error_union.payload = null,
+        err: ?anyerror = null,
+    };
+    var pre_ctxs: [sizes.len]PreCtx = undefined;
+    var pre_init: usize = 0;
+    defer for (pre_ctxs[0..pre_init]) |c| if (c.px) |px| testing.allocator.free(px.bytes);
+    const PreWorker = struct {
+        fn run(self: *PreCtx) void {
+            const rgb = testing.allocator.alloc(u8, @as(usize, self.size[0]) * self.size[1] * 3) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer testing.allocator.free(rgb);
+            var w_prng = std.Random.DefaultPrng.init(self.size[0]);
+            w_prng.random().bytes(rgb);
+            self.px = preprocess(testing.allocator, rgb, self.size[1], self.size[0], self.proc) catch |e| {
+                self.err = e;
+                return;
+            };
+        }
+    };
+    var pre_threads: [sizes.len]std.Thread = undefined;
+    var pre_spawned: usize = 0;
+    for (sizes, 0..) |size, i| {
+        pre_ctxs[i] = .{ .size = size, .proc = Processor.of(v) };
+        pre_init = i + 1;
+        if (i + 1 == sizes.len) {
+            PreWorker.run(&pre_ctxs[i]);
+            break;
+        }
+        pre_threads[pre_spawned] = std.Thread.spawn(.{}, PreWorker.run, .{&pre_ctxs[i]}) catch {
+            PreWorker.run(&pre_ctxs[i]);
+            continue;
+        };
+        pre_spawned += 1;
+    }
+    for (pre_threads[0..pre_spawned]) |t| t.join();
+    for (pre_ctxs) |c| if (c.err) |e| return e;
+    for (pre_ctxs) |c| {
+        const px = c.px.?;
         const n: usize = @as(usize, px.grid_h) * px.grid_w;
         const patches = mlx.mlx_array_new_data(px.bytes.ptr, &[_]c_int{ ci(n), 588 }, 2, .float32);
         defer _ = mlx.mlx_array_free(patches);
