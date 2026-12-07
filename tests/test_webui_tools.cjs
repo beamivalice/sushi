@@ -778,4 +778,60 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   const reloadedWithLocal = chatRemote.messages.map((m) => ctx.sanitizeMessage(JSON.parse(JSON.stringify(m))));
   assert.equal(ctx.chatHasFileContent(reloadedWithLocal), true, 'local view_image stays armed after reload');
   console.log('Web UI H4-01/H4-02 exfil gate chat-reset and remote view_image: passed');
+
+  // Last request sidebar lists tools offered on the request (or "none").
+  const perfStart = script.indexOf('const perfMon = {');
+  const perfEnd = script.indexOf('function renderComposerAttachments(', perfStart);
+  const perfEls = {};
+  const perfEl = (id) => (perfEls[id] ??= { textContent: '', style: {}, appendChild() {} });
+  const perfCtx = vm.createContext({
+    $: perfEl,
+    el: (tag, cls, text) => ({ tag, cls, textContent: text ?? '' }),
+    fmtInt: (n) => String(n),
+    performance: { now: () => 1000 },
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+  const perfMon = vm.runInContext(`${script.slice(perfStart, perfEnd)}\nperfMon;`, perfCtx);
+  perfMon.begin([{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'edit_file' } }]);
+  assert.equal(perfEl('perfTools').textContent, 'read_file, edit_file', 'Last request shows comma-separated tool names');
+  perfMon.begin(null);
+  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when no tools are sent');
+  perfMon.begin(undefined);
+  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when tools is undefined');
+  perfMon.begin([]);
+  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when tools is empty');
+
+  // streamReply passes reqBody.tools ?? null into perfMon.begin.
+  const reqBodyToolsSeen = [];
+  const streamPerfCtx = vm.createContext({
+    $: () => ({ value: '' }),
+    TextDecoder,
+    Uint8Array,
+    performance,
+    refreshPrefixCache: () => {},
+    perfMon: { begin(offered) { reqBodyToolsSeen.push(offered); }, finish() {}, delta() {} },
+    createStreamingView: () => ({ text: '', reasoning: '', schedule() {}, finalize() {} }),
+    replyMeta: () => null,
+    api: async () => ({
+      ok: true,
+      headers: new Headers(),
+      body: {
+        getReader: () => {
+          let sent = false;
+          return {
+            read: async () => (sent ? { done: true } : (sent = true, { done: false, value: Buffer.from('data: [DONE]\n\n') })),
+          };
+        },
+      },
+    }),
+  });
+  vm.runInContext(script.slice(start, end), streamPerfCtx);
+  vm.runInContext(script.slice(sseStart, script.indexOf('\n/*', sseStart)), streamPerfCtx);
+  vm.runInContext(script.slice(streamStart, script.indexOf('function setChatBusy(', streamStart)), streamPerfCtx);
+  await streamPerfCtx.streamReply('test', [], { aborted: false }, tools);
+  await streamPerfCtx.streamReply('test', [], { aborted: false }, null);
+  await streamPerfCtx.streamReply('test', [], { aborted: false }, []);
+  assert.deepEqual(reqBodyToolsSeen, [tools, null, null], 'streamReply forwards reqBody.tools or null to perfMon.begin');
+  console.log('Web UI perfMon perfTools: passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });
