@@ -15,6 +15,27 @@ const exl3_ubench = @import("sushi_exl3_ubench").ubench;
 const shared = @import("ubench_shared.zig");
 const encoder = @import("sushi_encoder");
 const arch_registry = @import("arch/registry.zig");
+const metallib_path = @import("metallib_path.zig");
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+
+/// Point `SUSHI_METALLIB` at `../lib/sushi-ubench.metallib` beside `sushi-ubench` when the caller
+/// has not set `SUSHI_METALLIB`, so ubench-only link kernels resolve without shipping in `sushi.metallib`.
+fn initUbenchMetallib() void {
+    if (std.c.getenv("SUSHI_METALLIB")) |v| if (v[0] != 0) return;
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = metallib_path.exePath(&exe_buf) orelse return;
+    const dir = std.fs.path.dirname(exe) orelse return;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rels = [_][]const u8{ "../lib/sushi-ubench.metallib", "lib/sushi-ubench.metallib", "sushi-ubench.metallib" };
+    for (rels) |rel| {
+        const path = std.fmt.bufPrintSentinel(&path_buf, "{s}/{s}", .{ dir, rel }, 0) catch continue;
+        if (std.c.access(path.ptr, std.c.F_OK) == 0) {
+            _ = setenv("SUSHI_METALLIB", path.ptr, 0);
+            return;
+        }
+    }
+}
 
 /// The microbenches the built archs declare (`ubench` in their `arch.zig`).
 const arch_benches = blk: {
@@ -127,7 +148,10 @@ pub fn main(init: std.process.Init) !void {
             try writeStdout(io, aw.written());
         },
         .compare => |files| try runCompare(a, io, files),
-        .run => |ra| try runBenches(a, io, ra),
+        .run => |ra| {
+            initUbenchMetallib();
+            try runBenches(a, io, ra);
+        },
     }
 }
 

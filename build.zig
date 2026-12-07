@@ -79,7 +79,10 @@ pub fn build(b: *std.Build) void {
         .mlx_sha = mlx_sha,
         .git_sha = git_sha,
     };
-    const build_options = addBuildOptions(b, opts_cfg, archs, false);
+    const build_options = addBuildOptions(b, opts_cfg, archs, false, false);
+    const test_options_mod = addBuildOptions(b, opts_cfg, archs, false, true).createModule();
+    test_options_mod.strip = strip;
+    const ubench_options = addBuildOptions(b, opts_cfg, archs, false, true);
     const git_describe = b.option([]const u8, "git-describe", "Build-time git describe string for --version (default: git describe --tags --always --dirty)") orelse readGitDescribe(b);
     // Keep `.version` and `.git_describe` in a dedicated options module imported only by `src/version.zig`
     // (and attached only to targets that reach it: `sushi`, `test-host-core`, `test-server`), so bumping
@@ -90,7 +93,7 @@ pub fn build(b: *std.Build) void {
     const version_options_mod = version_options.createModule();
     version_options_mod.strip = strip;
     // The host test roots link no MLX, so gpu_mem.zig refuses a live GPU read under them.
-    const host_options_mod = addBuildOptions(b, opts_cfg, archs, true).createModule();
+    const host_options_mod = addBuildOptions(b, opts_cfg, archs, true, false).createModule();
     host_options_mod.strip = strip;
 
     const build_options_mod = build_options.createModule();
@@ -141,8 +144,9 @@ pub fn build(b: *std.Build) void {
     // release tarball rewires @rpath/libmlxc.dylib to @executable_path.
     exe.headerpad_max_install_names = true;
 
-    const sushi_metallib = addSushiMetallib(b, target);
-    const install_metallib = b.addInstallFileWithDir(sushi_metallib, .lib, "sushi.metallib");
+    const sushi_metallibs = addSushiMetallib(b, target);
+    const install_metallib = b.addInstallFileWithDir(sushi_metallibs.ship, .lib, "sushi.metallib");
+    const install_ubench_metallib = b.addInstallFileWithDir(sushi_metallibs.with_tests, .lib, "sushi-ubench.metallib");
     b.getInstallStep().dependOn(&install_metallib.step);
     const metallib_step = b.step("sushi-metallib", "Compile and install zig-out/lib/sushi.metallib");
     metallib_step.dependOn(&install_metallib.step);
@@ -167,7 +171,7 @@ pub fn build(b: *std.Build) void {
         .macos_sdk = macos_sdk,
         .macos_sdk_frameworks = macos_sdk_frameworks,
         .opts_cfg = opts_cfg,
-        .build_options_mod = build_options_mod,
+        .build_options_mod = test_options_mod,
         .version_options_mod = version_options_mod,
         .stb_mod = stb_mod,
         .webp_mod = webp_mod,
@@ -333,7 +337,7 @@ pub fn build(b: *std.Build) void {
             const uses_metallib = domain.domain.metallib;
             const run = runs.add(domain.compile, step.name, env.items, step.holds_cut orelse domain.domain.cut, step.run_gib orelse domain.domain.run_gib, uses_metallib, step.lane, .{ step.group, step.domain_group, step.alias_group }) orelse continue;
             if (uses_metallib) {
-                run.addFileArg2(sushi_metallib, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
+                run.addFileArg2(sushi_metallibs.with_tests, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
             } else {
                 // Fail loudly if a non-metallib domain ever tries to load sushi.metallib (keeps test_keys.py sound).
                 run.addArg("--env=SUSHI_METALLIB=/dev/null");
@@ -373,7 +377,7 @@ pub fn build(b: *std.Build) void {
                 .{ step.group, step.domain_group, null },
             ) orelse continue;
             if (exl3.area.metallib) {
-                run_exl3.addFileArg2(sushi_metallib, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
+                run_exl3.addFileArg2(sushi_metallibs.with_tests, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
             } else {
                 run_exl3.addArg("--env=SUSHI_METALLIB=/dev/null");
             }
@@ -437,7 +441,8 @@ pub fn build(b: *std.Build) void {
     guardBenchFiles(b, build_roots);
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, build_options, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&install_ubench_metallib.step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, ubench_options, target, strip_opt, macos_sdk, macos_sdk_frameworks), .{}).step);
 
     const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
     for (addExl3HostCheck(b, target, strip_opt, build_options)) |check| host_check_step.dependOn(&check.step);
@@ -465,6 +470,7 @@ fn addBuildOptions(
     cfg: BuildOptionsConfig,
     archs: []const []const u8,
     host_tier: bool,
+    include_test_kernels: bool,
 ) *std.Build.Step.Options {
     const opts = b.addOptions();
     if (!host_tier) opts.addOption([]const u8, "tool", cfg.tool);
@@ -474,6 +480,7 @@ fn addBuildOptions(
     opts.addOption([]const []const u8, "archs", archs);
     opts.addOption(bool, "host_tier", host_tier);
     opts.addOption(bool, "metallib_codegen", false);
+    opts.addOption(bool, "include_test_kernels", include_test_kernels);
     return opts;
 }
 
@@ -1362,7 +1369,7 @@ fn makeMlxTestModule(
     const b = env.b;
     const domain_opts_mod = if (scoped_arch) |arch| blk: {
         const single = b.allocator.dupe([]const u8, &.{arch}) catch @panic("OOM");
-        const m_opts = addBuildOptions(b, env.opts_cfg, single, false).createModule();
+        const m_opts = addBuildOptions(b, env.opts_cfg, single, false, true).createModule();
         m_opts.strip = env.strip;
         break :blk m_opts;
     } else env.build_options_mod;
@@ -2421,7 +2428,14 @@ fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
 /// flags; generated custom units use `-fmetal-math-mode=safe` so their math mode
 /// and FP32 transcendental functions match `MTLCompileOptions.mathMode = Safe`
 /// (used by MLX's `fast::metal_kernel`) byte for byte.
-fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyPath {
+const SushiMetallibs = struct {
+    /// Shipping library installed to `zig-out/lib/sushi.metallib` (excludes test & ubench-only kernels).
+    ship: std.Build.LazyPath,
+    /// Test/ubench library stitching the exact same precompiled shipping parts plus `test_kernels` (~16 fns).
+    with_tests: std.Build.LazyPath,
+};
+
+fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) SushiMetallibs {
     const metal_flags = [_][]const u8{
         "xcrun",
         "-sdk",
@@ -2471,21 +2485,20 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         "gemv",
         "steel_attention_nax",
         "stock_small_a",
-        "binary",
         "sdpa_vector",
         "reduce",
-        "unary",
         "stock_small_b",
     };
     // Post-FC rebalanced unit layout: heaviest generated shards FIRST so Zig schedules them on P-cores immediately
-    // after `gen-metallib`, while keeping shrunk units collapsed (`exl3_fz_simd` 3, `exl3_rg_simd` 2,
-    // `exl3_simd` 1, `exl3_rows_simd` 1) to avoid redundant `metal` + `air-lld` launches. Each `.metal` unit
-    // compiles directly to its own `.metallib` in parallel, then `xcrun metallib --split-module-without-linking` stitches all parts.
+    // after `gen-metallib`, while keeping shrunk EXL3 units collapsed (`exl3_fz_nax` 2, `exl3_rows_nax` 2,
+    // `exl3_fz_simd` 2, `exl3_rg_simd` 1, `exl3_simd` 1, `exl3_rows_simd` 1) to avoid redundant `metal` + `air-lld`
+    // launches. Each `.metal` unit compiles directly to its own `.metallib` in parallel, then
+    // `xcrun metallib --split-module-without-linking` stitches all parts.
     const gen_unit_specs = [_]struct { base: []const u8, shards: usize }{
-        .{ .base = "exl3_fz_nax", .shards = 5 },
-        .{ .base = "exl3_rows_nax", .shards = 3 },
-        .{ .base = "exl3_fz_simd", .shards = 3 },
-        .{ .base = "exl3_rg_simd", .shards = 2 },
+        .{ .base = "exl3_fz_simd", .shards = 2 },
+        .{ .base = "exl3_fz_nax", .shards = 2 },
+        .{ .base = "exl3_rows_nax", .shards = 2 },
+        .{ .base = "exl3_rg_simd", .shards = 1 },
         .{ .base = "nax_small", .shards = 1 },
         .{ .base = "shared_simd", .shards = 1 },
         .{ .base = "ops_all", .shards = 1 },
@@ -2536,6 +2549,7 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
     gen_options.addOption([]const []const u8, "archs", built_archs);
     gen_options.addOption(bool, "host_tier", true);
     gen_options.addOption(bool, "metallib_codegen", true);
+    gen_options.addOption(bool, "include_test_kernels", true);
     const gen_exe = b.addExecutable(.{
         .name = "gen-metallib",
         .root_module = b.createModule(.{
@@ -2554,6 +2568,8 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
 
     const link = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
     link.setName("metallib stitch sushi.metallib");
+    const link_tests = b.addSystemCommand(&.{ "xcrun", "-sdk", "macosx", "metallib", "--split-module-without-linking" });
+    link_tests.setName("metallib stitch sushi.metallib (tests)");
 
     for (sushi_units) |stem| {
         const compile = b.addSystemCommand(&metal_flags);
@@ -2566,6 +2582,7 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         compile.addArg("-o");
         const part = compile.addOutputFileArg2(b.fmt("sushi_{s}.metallib", .{stem}), .{});
         link.addFileArg2(part, .{});
+        link_tests.addFileArg2(part, .{});
     }
     for (gen_units.items) |unit| {
         gen_run.addArg(unit);
@@ -2579,6 +2596,7 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         compile.addArg("-o");
         const part = compile.addOutputFileArg2(b.fmt("sushi_gen_{s}.metallib", .{unit}), .{});
         link.addFileArg2(part, .{});
+        link_tests.addFileArg2(part, .{});
     }
 
     for (mlx_whole_files) |stem| {
@@ -2592,10 +2610,29 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         compile.addArg("-o");
         const part = compile.addOutputFileArg2(b.fmt("mlx_{s}.metallib", .{stem}), .{});
         link.addFileArg2(part, .{});
+        link_tests.addFileArg2(part, .{});
     }
 
+    // Dedicated tiny unit for test & ubench-only kernels (~16 fns): compiled and stitched only for
+    // `zig build test` / `zig build ubench`, never shipped in `zig-out/lib/sushi.metallib`.
+    const gen_test_run = b.addRunArtifact(gen_exe);
+    gen_test_run.setName("generate sushi_test_kernels.metal");
+    gen_test_run.addArg("test_kernels");
+    const test_metal_src = gen_test_run.addOutputFileArg2("sushi_test_kernels.metal", .{});
+    const compile_test = b.addSystemCommand(&custom_metal_flags);
+    compile_test.setName("metal sushi_test_kernels.metal");
+    compile_test.addArgs(&.{ "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-sign-compare", "-Wno-unused-function", "-Wno-unused-but-set-variable", "-Wno-unused-but-set-parameter", "-Wno-sometimes-uninitialized" });
+    compile_test.addFileArg2(test_metal_src, .{});
+    compile_test.addArg("-o");
+    const test_part = compile_test.addOutputFileArg2("sushi_gen_test_kernels.metallib", .{});
+    link_tests.addFileArg2(test_part, .{});
+
     link.addArg("-o");
-    return link.addOutputFileArg2("sushi.metallib", .{});
+    link_tests.addArg("-o");
+    return .{
+        .ship = link.addOutputFileArg2("sushi.metallib", .{}),
+        .with_tests = link_tests.addOutputFileArg2("sushi.metallib", .{}),
+    };
 }
 
 /// Fail before linking if the local MLX stage or kernel headers are missing.

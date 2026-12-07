@@ -1007,6 +1007,82 @@ pub const HC_FUSED_N_SOURCE =
 // ROWS input rows sharing each weight word; inject rows (n >= R) just reduce
 // N's partials.
 pub const HC_FUSED_D_SOURCE =
+    \\#ifdef SUSHI_METALLIB
+    \\uint tid = thread_index_in_threadgroup;
+    \\uint lane = thread_index_in_simdgroup;
+    \\uint sg = simdgroup_index_in_threadgroup;
+    \\uint n = threadgroup_position_in_grid.y;
+    \\const uint row0 = threadgroup_position_in_grid.z * uint(ROWS);
+    \\threadgroup float part[64];
+    \\const int K = HC * H;
+    \\const int VPW = 32 / BITS;
+    \\const int K_by_p = K / VPW;
+    \\const int K_by_gs = K / GS;
+    \\const int SLICE = K_by_p / 8;
+    \\const int ITERS = SLICE / 32;
+    \\const uint mask = (1u << BITS) - 1u;
+    \\if (n < uint(R)) {
+    \\  const size_t wbase = (size_t)n * (size_t)K_by_p;
+    \\  const size_t gbase = (size_t)n * (size_t)K_by_gs;
+    \\  const int p0 = int(sg) * SLICE + int(lane);
+    \\  uint32_t pw[16];
+    \\  for (int i = 0; i < ITERS; ++i) pw[i] = dw_q[wbase + (size_t)(p0 + 32 * i)];
+    \\  float a0[8], a1[8], a2[8], a3[8];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    a0[r] = 0.0f; a1[r] = 0.0f; a2[r] = 0.0f; a3[r] = 0.0f;
+    \\  }
+    \\  for (int i = 0; i < ITERS; ++i) {
+    \\    const int k_base = (p0 + 32 * i) * VPW;
+    \\    const int gi = k_base / GS;
+    \\    const float sj = sushi_fc_ld(dw_s, gbase + (size_t)gi, T_DT);
+    \\    const float bj = sushi_fc_ld(dw_b, gbase + (size_t)gi, T_DT);
+    \\    const uint32_t word = pw[i];
+    \\    for (int ki = 0; ki < VPW; ki += 4) {
+    \\      const int k = k_base + ki;
+    \\      const uint32_t q = word >> (ki * BITS);
+    \\      const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\      const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\      const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\      const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < 8; ++r) {
+    \\        if (r >= ROWS) break;
+    \\        const int rr = metal::min(int(row0) + r, NROWS - 1);
+    \\        const float4 xv = sushi_fc_ld4(xn_in, (size_t)rr * K + (size_t)k, T_DT);
+    \\        a0[r] += xv.x * w0;
+    \\        a1[r] += xv.y * w1;
+    \\        a2[r] += xv.z * w2;
+    \\        a3[r] += xv.w * w3;
+    \\      }
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    float acc = simd_sum((a0[r] + a1[r]) + (a2[r] + a3[r]));
+    \\    if (lane == 0) part[r * 8 + int(sg)] = acc;
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  if (tid < uint(ROWS) && row0 + tid < uint(NROWS)) {
+    \\    float t = 0.0f;
+    \\    for (int g = 0; g < 8; ++g) t += part[tid * 8 + uint(g)];
+    \\    const float v = sushi_fc_round(t, T_DT);
+    \\    const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-v)), T_DT);
+    \\    sushi_fc_st(act_out, (size_t)(row0 + tid) * (size_t)R + n, sushi_fc_round(v * sig, T_DT), T_DT);
+    \\  }
+    \\} else if (tid < uint(ROWS) && row0 + tid < uint(NROWS)) {
+    \\  const uint row = row0 + tid;
+    \\  const device float* ipart = ipart_in + (size_t)row * (size_t)(HC * HC);
+    \\  int c = int(n) - R;
+    \\  float t = 0.0f;
+    \\  for (int hh = 0; hh < HC; ++hh) t += ipart[hh * HC + c];
+    \\  const float v = sushi_fc_round(t, T_DT);
+    \\  const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-v)), T_DT);
+    \\  sushi_fc_st(inj_out, (size_t)row * (size_t)HC + c, sushi_fc_round(sig * 2.0f, T_DT), T_DT);
+    \\}
+    \\#else
     \\uint tid = thread_index_in_threadgroup;
     \\uint lane = thread_index_in_simdgroup;
     \\uint sg = simdgroup_index_in_threadgroup;
@@ -1080,11 +1156,131 @@ pub const HC_FUSED_D_SOURCE =
     \\  T sig = T(1.0f / (1.0f + metal::exp(-float(v))));
     \\  inj_out[(size_t)row * (size_t)HC + c] = sig * T(2.0f);
     \\}
+    \\#endif
 ;
 
 // One simdgroup per hidden column j and per group of ROWS rows sharing each
 // weight word, the HC streams unrolled.
 pub const HC_FUSED_U_SOURCE =
+    \\#ifdef SUSHI_METALLIB
+    \\uint lane = thread_index_in_simdgroup;
+    \\uint j = thread_position_in_grid.y;
+    \\const uint row0 = threadgroup_position_in_grid.z * uint(ROWS);
+    \\const int VPW = 32 / BITS;
+    \\const int R_by_p = R / VPW;
+    \\const int R_by_gs = R / GS;
+    \\const int RIT = (R_by_p + 31) / 32;
+    \\const uint mask = (1u << BITS) - 1u;
+    \\float sum[8];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < 8; ++r) {
+    \\  if (r >= ROWS) break;
+    \\  sum[r] = 0.0f;
+    \\}
+    \\for (int h = 0; h < HC; ++h) {
+    \\  const size_t row = (size_t)h * (size_t)H + (size_t)j;
+    \\  const size_t wbase = row * (size_t)R_by_p;
+    \\  const size_t gbase = row * (size_t)R_by_gs;
+    \\  float a0[8], a1[8], a2[8], a3[8];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    a0[r] = 0.0f; a1[r] = 0.0f; a2[r] = 0.0f; a3[r] = 0.0f;
+    \\  }
+    \\  if (RIT <= 4) {
+    \\    uint32_t pw_buf[4];
+    \\    float sj_buf[4], bj_buf[4];
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      if (i >= RIT) break;
+    \\      const int pack = int(lane) + 32 * i;
+    \\      if (pack < R_by_p) {
+    \\        pw_buf[i] = uw_q[wbase + (size_t)pack];
+    \\        const int gi = (pack * VPW) / GS;
+    \\        sj_buf[i] = sushi_fc_ld(uw_s, gbase + (size_t)gi, T_DT);
+    \\        bj_buf[i] = sushi_fc_ld(uw_b, gbase + (size_t)gi, T_DT);
+    \\      }
+    \\    }
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      if (i >= RIT) break;
+    \\      const int pack = int(lane) + 32 * i;
+    \\      if (pack < R_by_p) {
+    \\        const uint32_t pw = pw_buf[i];
+    \\        const float sj = sj_buf[i];
+    \\        const float bj = bj_buf[i];
+    \\        const int k_base = pack * VPW;
+    \\        for (int ki = 0; ki < VPW; ki += 4) {
+    \\          const int k = k_base + ki;
+    \\          const uint32_t q = pw >> (ki * BITS);
+    \\          const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\          const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\          const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\          const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
+    \\          #pragma clang loop unroll(full)
+    \\          for (int r = 0; r < 8; ++r) {
+    \\            if (r >= ROWS) break;
+    \\            const uint rr = (ROWS == 1) ? row0 : uint(metal::min(int(row0) + r, NROWS - 1));
+    \\            const float4 xv = sushi_fc_ld4(act_in, (size_t)rr * (size_t)R + (size_t)k, T_DT);
+    \\            a0[r] += xv.x * w0;
+    \\            a1[r] += xv.y * w1;
+    \\            a2[r] += xv.z * w2;
+    \\            a3[r] += xv.w * w3;
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  } else {
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      if (i >= RIT) break;
+    \\      const int pack = int(lane) + 32 * i;
+    \\      if (pack < R_by_p) {
+    \\        const uint32_t pw = uw_q[wbase + (size_t)pack];
+    \\        const int k_base = pack * VPW;
+    \\        const int gi = k_base / GS;
+    \\        const float sj = sushi_fc_ld(uw_s, gbase + (size_t)gi, T_DT);
+    \\        const float bj = sushi_fc_ld(uw_b, gbase + (size_t)gi, T_DT);
+    \\        for (int ki = 0; ki < VPW; ki += 4) {
+    \\          const int k = k_base + ki;
+    \\          const uint32_t q = pw >> (ki * BITS);
+    \\          const float w0 = float((q >> (0 * BITS)) & mask) * sj + bj;
+    \\          const float w1 = float((q >> (1 * BITS)) & mask) * sj + bj;
+    \\          const float w2 = float((q >> (2 * BITS)) & mask) * sj + bj;
+    \\          const float w3 = float((q >> (3 * BITS)) & mask) * sj + bj;
+    \\          #pragma clang loop unroll(full)
+    \\          for (int r = 0; r < 8; ++r) {
+    \\            if (r >= ROWS) break;
+    \\            const uint rr = (ROWS == 1) ? row0 : uint(metal::min(int(row0) + r, NROWS - 1));
+    \\            const float4 xv = sushi_fc_ld4(act_in, (size_t)rr * (size_t)R + (size_t)k, T_DT);
+    \\            a0[r] += xv.x * w0;
+    \\            a1[r] += xv.y * w1;
+    \\            a2[r] += xv.z * w2;
+    \\            a3[r] += xv.w * w3;
+    \\          }
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    const uint rr = (ROWS == 1) ? row0 : uint(metal::min(int(row0) + r, NROWS - 1));
+    \\    const float acc = simd_sum((a0[r] + a1[r]) + (a2[r] + a3[r]));
+    \\    const float sg = sushi_fc_round(acc, T_DT);
+    \\    const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-sg)), T_DT);
+    \\    sum[r] += sushi_fc_round(sig * sushi_fc_ld(xn_in, (size_t)rr * (size_t)(HC * H) + (size_t)(h * H + int(j)), T_DT), T_DT);
+    \\  }
+    \\}
+    \\if (lane == 0) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    if (row0 + uint(r) < uint(NROWS)) {
+    \\      const float sv = sushi_fc_round(sum[r], T_DT);
+    \\      const float inv = sushi_fc_round(1.0f / float(HC), T_DT);
+    \\      sushi_fc_st(mixed_out, (size_t)(row0 + uint(r)) * (size_t)H + j, sushi_fc_round(sv * inv, T_DT), T_DT);
+    \\    }
+    \\  }
+    \\}
+    \\#else
     \\uint lane = thread_index_in_simdgroup;
     \\uint j = thread_position_in_grid.y;
     \\const uint row0 = thread_position_in_grid.z * uint(ROWS);
@@ -1190,6 +1386,7 @@ pub const HC_FUSED_U_SOURCE =
     \\    if (row0 + uint(r) < uint(NROWS)) mixed_out[(size_t)(row0 + uint(r)) * (size_t)H + j] = T(float(T(sum[r])) * float(T(1.0f / float(HC))));
     \\  }
     \\}
+    \\#endif
 ;
 
 // ── Fast 8-bit HC=4 fused decode (vectorized 1-pass N8 -> uint4 D8 with zero-tail distributed INJ -> 8-lane U8) ──
@@ -1279,6 +1476,159 @@ pub const HC_FUSED8_N_SOURCE =
 // ROWS>=2: Grid (128, R, groups), TG (128, 1, 1) -> 1 down row/TG sharing dw_q and iw across ROWS.
 // Both paths use the exact same 128-thread uint4 reduction tree so ROWS==1 and ROWS>=2 are bit-identical.
 pub const HC_FUSED8_D_SOURCE =
+    \\#ifdef SUSHI_METALLIB
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint blk = threadgroup_position_in_grid.y;
+    \\const uint row0 = threadgroup_position_in_grid.z * uint(ROWS);
+    \\const int K = 4 * H;
+    \\const int K_by_p = K / 4;
+    \\const int K_by_gs = K / GS;
+    \\const int NSTEPS = H / 512;
+    \\const int NIPART = NSTEPS * 16;
+    \\const int inj_sg = int(blk & 3u);
+    \\const int inj_q = int((blk >> 2) & 3u);
+    \\const int inj_s = int(blk >> 4);
+    \\if (ROWS == 1) {
+    \\  if (row0 >= uint(NROWS)) return;
+    \\  const size_t xn_off = (size_t)row0 * (size_t)K;
+    \\  const uint n0 = blk * 2u;
+    \\  float acc0 = 0.0f, acc1 = 0.0f;
+    \\  for (int s = 0; s < NSTEPS; ++s) {
+    \\    const int k = (s * 128 + int(tid)) * 16;
+    \\    const int p = k / 4;
+    \\    const int gi = k / GS;
+    \\    const float4 xa0 = sushi_fc_ld4(xn_in, xn_off + (size_t)k, T_DT);
+    \\    const float4 xa1 = sushi_fc_ld4(xn_in, xn_off + (size_t)k + 4u, T_DT);
+    \\    const float4 xa2 = sushi_fc_ld4(xn_in, xn_off + (size_t)k + 8u, T_DT);
+    \\    const float4 xa3 = sushi_fc_ld4(xn_in, xn_off + (size_t)k + 12u, T_DT);
+    \\    if (INJ && blk < uint(NIPART) && int(sg) == inj_sg && s == inj_s) {
+    \\      const size_t iw_off = (size_t)(k + inj_q * 4) * 4;
+    \\      const float4 w0 = sushi_fc_ld4(iw, iw_off, T_DT);
+    \\      const float4 w1 = sushi_fc_ld4(iw, iw_off + 4u, T_DT);
+    \\      const float4 w2 = sushi_fc_ld4(iw, iw_off + 8u, T_DT);
+    \\      const float4 w3 = sushi_fc_ld4(iw, iw_off + 12u, T_DT);
+    \\      const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
+    \\      const float4 ip = hc8_inj_dot4(nv, w0, w1, w2, w3);
+    \\      const float s0 = metal::simd_sum(ip.x);
+    \\      const float s1 = metal::simd_sum(ip.y);
+    \\      const float s2 = metal::simd_sum(ip.z);
+    \\      const float s3 = metal::simd_sum(ip.w);
+    \\      if (lane == 0) {
+    \\        const size_t base_ip = (size_t)row0 * (size_t)(NIPART * 4) + (size_t)blk * 4u;
+    \\        ipart_out[base_ip + 0u] = s0;
+    \\        ipart_out[base_ip + 1u] = s1;
+    \\        ipart_out[base_ip + 2u] = s2;
+    \\        ipart_out[base_ip + 3u] = s3;
+    \\      }
+    \\    }
+    \\    const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
+    \\                     + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
+    \\    {
+    \\      const uint4 w = *(const device uint4*)(dw_q + (size_t)(n0 + 0u) * (size_t)K_by_p + (size_t)p);
+    \\      const size_t go = (size_t)(n0 + 0u) * (size_t)K_by_gs + (size_t)gi;
+    \\      const float dq = metal::dot(xa0, float4(as_type<uchar4>(w.x))) + metal::dot(xa1, float4(as_type<uchar4>(w.y)))
+    \\                     + metal::dot(xa2, float4(as_type<uchar4>(w.z))) + metal::dot(xa3, float4(as_type<uchar4>(w.w)));
+    \\      acc0 = metal::fma(dq, sushi_fc_ld(dw_s, go, T_DT), metal::fma(xsum, sushi_fc_ld(dw_b, go, T_DT), acc0));
+    \\    }
+    \\    {
+    \\      const uint4 w = *(const device uint4*)(dw_q + (size_t)(n0 + 1u) * (size_t)K_by_p + (size_t)p);
+    \\      const size_t go = (size_t)(n0 + 1u) * (size_t)K_by_gs + (size_t)gi;
+    \\      const float dq = metal::dot(xa0, float4(as_type<uchar4>(w.x))) + metal::dot(xa1, float4(as_type<uchar4>(w.y)))
+    \\                     + metal::dot(xa2, float4(as_type<uchar4>(w.z))) + metal::dot(xa3, float4(as_type<uchar4>(w.w)));
+    \\      acc1 = metal::fma(dq, sushi_fc_ld(dw_s, go, T_DT), metal::fma(xsum, sushi_fc_ld(dw_b, go, T_DT), acc1));
+    \\    }
+    \\  }
+    \\  threadgroup float part[8];
+    \\  const float r0 = metal::simd_sum(acc0);
+    \\  const float r1 = metal::simd_sum(acc1);
+    \\  if (lane == 0) {
+    \\    part[0 * 4 + int(sg)] = r0;
+    \\    part[1 * 4 + int(sg)] = r1;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (tid < 2u) {
+    \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
+    \\    const float v = sushi_fc_round(tt, T_DT);
+    \\    const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-v)), T_DT);
+    \\    sushi_fc_st(act_out, (size_t)row0 * (size_t)R + n0 + tid, sushi_fc_round(v * sig, T_DT), T_DT);
+    \\  }
+    \\} else {
+    \\  const size_t wbase = (size_t)blk * (size_t)K_by_p;
+    \\  const size_t gbase = (size_t)blk * (size_t)K_by_gs;
+    \\  float acc[8];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    acc[r] = 0.0f;
+    \\  }
+    \\  for (int s = 0; s < NSTEPS; ++s) {
+    \\    const int k = (s * 128 + int(tid)) * 16;
+    \\    const int p = k / 4;
+    \\    const int gi = k / GS;
+    \\    const uint4 w = *(const device uint4*)(dw_q + wbase + (size_t)p);
+    \\    const float sj = sushi_fc_ld(dw_s, gbase + (size_t)gi, T_DT);
+    \\    const float bj = sushi_fc_ld(dw_b, gbase + (size_t)gi, T_DT);
+    \\    const float4 q0 = float4(as_type<uchar4>(w.x));
+    \\    const float4 q1 = float4(as_type<uchar4>(w.y));
+    \\    const float4 q2 = float4(as_type<uchar4>(w.z));
+    \\    const float4 q3 = float4(as_type<uchar4>(w.w));
+    \\    const bool do_inj = (INJ && blk < uint(NIPART) && int(sg) == inj_sg && s == inj_s);
+    \\    float4 iw0, iw1, iw2, iw3;
+    \\    if (do_inj) {
+    \\      const size_t iw_off = (size_t)(k + inj_q * 4) * 4;
+    \\      iw0 = sushi_fc_ld4(iw, iw_off, T_DT);
+    \\      iw1 = sushi_fc_ld4(iw, iw_off + 4u, T_DT);
+    \\      iw2 = sushi_fc_ld4(iw, iw_off + 8u, T_DT);
+    \\      iw3 = sushi_fc_ld4(iw, iw_off + 12u, T_DT);
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 8; ++r) {
+    \\      if (r >= ROWS) break;
+    \\      const int rr = (ROWS == 1) ? int(row0) : metal::min(int(row0) + r, NROWS - 1);
+    \\      const size_t xp_off = (size_t)rr * (size_t)K + (size_t)k;
+    \\      const float4 xa0 = sushi_fc_ld4(xn_in, xp_off, T_DT);
+    \\      const float4 xa1 = sushi_fc_ld4(xn_in, xp_off + 4u, T_DT);
+    \\      const float4 xa2 = sushi_fc_ld4(xn_in, xp_off + 8u, T_DT);
+    \\      const float4 xa3 = sushi_fc_ld4(xn_in, xp_off + 12u, T_DT);
+    \\      if (do_inj) {
+    \\        const float4 nv = (inj_q == 0) ? xa0 : (inj_q == 1) ? xa1 : (inj_q == 2) ? xa2 : xa3;
+    \\        const float4 ip = hc8_inj_dot4(nv, iw0, iw1, iw2, iw3);
+    \\        const float s0 = metal::simd_sum(ip.x);
+    \\        const float s1 = metal::simd_sum(ip.y);
+    \\        const float s2 = metal::simd_sum(ip.z);
+    \\        const float s3 = metal::simd_sum(ip.w);
+    \\        if (lane == 0 && row0 + uint(r) < uint(NROWS)) {
+    \\          const size_t base_ip = (size_t)(row0 + uint(r)) * (size_t)(NIPART * 4) + (size_t)blk * 4u;
+    \\          ipart_out[base_ip + 0u] = s0;
+    \\          ipart_out[base_ip + 1u] = s1;
+    \\          ipart_out[base_ip + 2u] = s2;
+    \\          ipart_out[base_ip + 3u] = s3;
+    \\        }
+    \\      }
+    \\      const float xsum = (xa0.x + xa0.y + xa0.z + xa0.w) + (xa1.x + xa1.y + xa1.z + xa1.w)
+    \\                       + (xa2.x + xa2.y + xa2.z + xa2.w) + (xa3.x + xa3.y + xa3.z + xa3.w);
+    \\      const float dq = metal::dot(xa0, q0) + metal::dot(xa1, q1) + metal::dot(xa2, q2) + metal::dot(xa3, q3);
+    \\      acc[r] = metal::fma(dq, sj, metal::fma(xsum, bj, acc[r]));
+    \\    }
+    \\  }
+    \\  threadgroup float part[64];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    const float v = metal::simd_sum(acc[r]);
+    \\    if (lane == 0) part[r * 4 + int(sg)] = v;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (tid < uint(ROWS) && row0 + tid < uint(NROWS)) {
+    \\    const float tt = (part[tid * 4u + 0u] + part[tid * 4u + 1u]) + (part[tid * 4u + 2u] + part[tid * 4u + 3u]);
+    \\    const float v = sushi_fc_round(tt, T_DT);
+    \\    const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-v)), T_DT);
+    \\    sushi_fc_st(act_out, (size_t)(row0 + tid) * (size_t)R + blk, sushi_fc_round(v * sig, T_DT), T_DT);
+    \\  }
+    \\}
+    \\#else
     \\const uint tid = thread_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint sg = simdgroup_index_in_threadgroup;
@@ -1425,11 +1775,137 @@ pub const HC_FUSED8_D_SOURCE =
     \\    act_out[(size_t)(row0 + tid) * (size_t)R + blk] = v * sig;
     \\  }
     \\}
+    \\#endif
 ;
 
 // Fast 8-lane-per-column U + ipart->inj_out reduction for HC=4, BITS=8, H%512==0, R%64==0, ROWS in 1..8.
 // Grid: (32, H/4, groups), TG: (32, 4, 1) (4 sgs/TG, 4 cols/sg = 16 cols/TG).
 pub const HC_FUSED8_U_SOURCE =
+    \\#ifdef SUSHI_METALLIB
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint tg_y = threadgroup_position_in_grid.y;
+    \\const uint row0 = threadgroup_position_in_grid.z * uint(ROWS);
+    \\const int NIPART = H / 32;
+    \\if (INJ && tg_y == 0 && tid < uint(ROWS * 4)) {
+    \\  const uint r = tid >> 2;
+    \\  const uint c = tid & 3u;
+    \\  if (ROWS == 1 || row0 + r < uint(NROWS)) {
+    \\    const uint rr = (ROWS == 1) ? row0 : (row0 + r);
+    \\    const size_t base_ip = (size_t)rr * (size_t)(NIPART * 4);
+    \\    float tt = 0.0f;
+    \\    for (int b = 0; b < NIPART; ++b) tt += ipart_in[base_ip + (size_t)b * 4u + c];
+    \\    const float v = sushi_fc_round(tt, T_DT);
+    \\    const float sig = sushi_fc_round(1.0f / (1.0f + metal::exp(-v)), T_DT);
+    \\    sushi_fc_st(inj_out, (size_t)rr * 4u + c, sushi_fc_round(sig * 2.0f, T_DT), T_DT);
+    \\  }
+    \\}
+    \\const int R_by_p = R / 4;
+    \\const int R_by_gs = R / GS;
+    \\const int NSTEPS = R / 64;
+    \\const int sub_col = int(lane) >> 3;
+    \\const int sub_lane = int(lane) & 7;
+    \\const uint j = (tg_y * 4u + sg) * 4u + uint(sub_col);
+    \\if (j >= uint(H)) return;
+    \\float sum[8];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < 8; ++r) {
+    \\  if (r >= ROWS) break;
+    \\  sum[r] = 0.0f;
+    \\}
+    \\if (ROWS == 1 && NSTEPS <= 5) {
+    \\  float4 a0[5], a1[5];
+    \\  float asum[5];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int s = 0; s < 5; ++s) {
+    \\    if (s < NSTEPS) {
+    \\      const int k0 = (s * 8 + sub_lane) * 8;
+    \\      a0[s] = sushi_fc_ld4(act_in, (size_t)row0 * (size_t)R + (size_t)k0, T_DT);
+    \\      a1[s] = sushi_fc_ld4(act_in, (size_t)row0 * (size_t)R + (size_t)k0 + 4u, T_DT);
+    \\      asum[s] = (a0[s].x + a0[s].y + a0[s].z + a0[s].w) + (a1[s].x + a1[s].y + a1[s].z + a1[s].w);
+    \\    }
+    \\  }
+    \\  for (int h = 0; h < 4; ++h) {
+    \\    const size_t row = (size_t)h * (size_t)H + (size_t)j;
+    \\    const device uint2* wq2 = (const device uint2*)(uw_q + row * (size_t)R_by_p);
+    \\    float acc = 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int s = 0; s < 5; ++s) {
+    \\      if (s < NSTEPS) {
+    \\        const int p2 = s * 8 + sub_lane;
+    \\        const int gi = (p2 * 8) / GS;
+    \\        const uint2 w = wq2[p2];
+    \\        const float dq = metal::dot(a0[s], float4(as_type<uchar4>(w.x))) + metal::dot(a1[s], float4(as_type<uchar4>(w.y)));
+    \\        acc = metal::fma(dq, sushi_fc_ld(uw_s, row * (size_t)R_by_gs + (size_t)gi, T_DT), metal::fma(asum[s], sushi_fc_ld(uw_b, row * (size_t)R_by_gs + (size_t)gi, T_DT), acc));
+    \\      }
+    \\    }
+    \\    acc += metal::simd_shuffle_xor(acc, ushort(4));
+    \\    acc += metal::simd_shuffle_xor(acc, ushort(2));
+    \\    acc += metal::simd_shuffle_xor(acc, ushort(1));
+    \\    if (sub_lane == 0) {
+    \\      const float u = sushi_fc_round(acc, T_DT);
+    \\      const float sgv = sushi_fc_round(1.0f / (1.0f + metal::exp(-u)), T_DT);
+    \\      sum[0] += sushi_fc_round(sgv * sushi_fc_ld(xn_in, (size_t)row0 * (size_t)(4 * H) + row, T_DT), T_DT);
+    \\    }
+    \\  }
+    \\} else {
+    \\  for (int h = 0; h < 4; ++h) {
+    \\    const size_t row = (size_t)h * (size_t)H + (size_t)j;
+    \\    const device uint2* wq2 = (const device uint2*)(uw_q + row * (size_t)R_by_p);
+    \\    float acc[8];
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 8; ++r) {
+    \\      if (r >= ROWS) break;
+    \\      acc[r] = 0.0f;
+    \\    }
+    \\    for (int s = 0; s < NSTEPS; ++s) {
+    \\      const int p2 = s * 8 + sub_lane;
+    \\      const int k0 = p2 * 8;
+    \\      const int gi = k0 / GS;
+    \\      const uint2 w = wq2[p2];
+    \\      const float sj = sushi_fc_ld(uw_s, row * (size_t)R_by_gs + (size_t)gi, T_DT);
+    \\      const float bj = sushi_fc_ld(uw_b, row * (size_t)R_by_gs + (size_t)gi, T_DT);
+    \\      const float4 q0 = float4(as_type<uchar4>(w.x));
+    \\      const float4 q1 = float4(as_type<uchar4>(w.y));
+    \\      #pragma clang loop unroll(full)
+    \\      for (int r = 0; r < 8; ++r) {
+    \\        if (r >= ROWS) break;
+    \\        const int rr = (ROWS == 1) ? int(row0) : metal::min(int(row0) + r, NROWS - 1);
+    \\        const float4 x0 = sushi_fc_ld4(act_in, (size_t)rr * (size_t)R + (size_t)k0, T_DT);
+    \\        const float4 x1 = sushi_fc_ld4(act_in, (size_t)rr * (size_t)R + (size_t)k0 + 4u, T_DT);
+    \\        const float xs = (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w);
+    \\        acc[r] = metal::fma(metal::dot(x0, q0) + metal::dot(x1, q1), sj, metal::fma(xs, bj, acc[r]));
+    \\      }
+    \\    }
+    \\    #pragma clang loop unroll(full)
+    \\    for (int r = 0; r < 8; ++r) {
+    \\      if (r >= ROWS) break;
+    \\      float a = acc[r];
+    \\      a += metal::simd_shuffle_xor(a, ushort(4));
+    \\      a += metal::simd_shuffle_xor(a, ushort(2));
+    \\      a += metal::simd_shuffle_xor(a, ushort(1));
+    \\      if (sub_lane == 0) {
+    \\        const int rr = (ROWS == 1) ? int(row0) : metal::min(int(row0) + r, NROWS - 1);
+    \\        const float u = sushi_fc_round(a, T_DT);
+    \\        const float sgv = sushi_fc_round(1.0f / (1.0f + metal::exp(-u)), T_DT);
+    \\        sum[r] += sushi_fc_round(sgv * sushi_fc_ld(xn_in, (size_t)rr * (size_t)(4 * H) + row, T_DT), T_DT);
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\if (sub_lane == 0) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < 8; ++r) {
+    \\    if (r >= ROWS) break;
+    \\    if (ROWS == 1 || row0 + uint(r) < uint(NROWS)) {
+    \\      const float sv = sushi_fc_round(sum[r], T_DT);
+    \\      const float inv = sushi_fc_round(0.25f, T_DT);
+    \\      sushi_fc_st(mixed_out, (size_t)(row0 + uint(r)) * (size_t)H + j, sushi_fc_round(sv * inv, T_DT), T_DT);
+    \\    }
+    \\  }
+    \\}
+    \\#else
     \\const uint tid = thread_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint sg = simdgroup_index_in_threadgroup;
@@ -1548,6 +2024,7 @@ pub const HC_FUSED8_U_SOURCE =
     \\    }
     \\  }
     \\}
+    \\#endif
 ;
 
 pub const HcFusedKey = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype, rows: c_int };

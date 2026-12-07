@@ -622,10 +622,15 @@ fn gemvWide(c: Call) Error!bool {
     const has_batch = c.batches.n != 1;
 
     var name_buf: [96]u8 = undefined;
-    const name = try stock.named(&name_buf, "gemv_wide_{s}_nv{d}_kl{d}", .{ try stock.typeName(c.out.dtype), vecs, lanes });
+    const name = try stock.named(&name_buf, "gemv_wide_fc_{s}_kl{d}", .{ try stock.typeName(c.out.dtype), lanes });
     var hash_buf: [128]u8 = undefined;
-    const hash = try stock.named(&hash_buf, "{s}_nc{d}_axpby0", .{ name, @intFromBool(has_batch) });
-    const kern = try stock.kernelFlags(name, hash, &.{ .{ .index = 0, .value = has_batch }, .{ .index = 1, .value = false } });
+    const hash = try stock.named(&hash_buf, "{s}_nv{d}_nc{d}_axpby0", .{ name, vecs, @intFromBool(has_batch) });
+    const kern = try stock.kernelConstants(
+        name,
+        hash,
+        &.{ .{ .index = 0, .value = has_batch }, .{ .index = 1, .value = false } },
+        &.{.{ .index = 2, .value = @intCast(vecs) }},
+    );
     const p = try core.pass();
     p.pipeline(kern);
     core.bind(p, mat.t, 0);
@@ -688,8 +693,12 @@ fn gemvTile(c: Call) GemvTile {
 fn gemvKernel(c: Call, t: GemvTile) Error!metal.Pipeline {
     const b_is_matrix = c.n != 1;
     const transpose_mat = if (b_is_matrix) !c.b.transposed else c.a.transposed;
-    var buf: [96]u8 = undefined;
-    return stock.kernel(try stock.named(&buf, "gemv_{s}{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc{d}_axpby0", .{ if (transpose_mat) "t_" else "", try stock.typeName(c.out.dtype), t.bm, t.bn, t.sm, t.sn, t.tm, t.tn, @intFromBool(c.batches.n != 1) }));
+    const nc = c.batches.n != 1;
+    var name_buf: [96]u8 = undefined;
+    const name = try stock.named(&name_buf, "gemv_{s}fc_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_axpby0", .{ if (transpose_mat) "t_" else "", try stock.typeName(c.out.dtype), t.bm, t.bn, t.sm, t.sn, t.tm, t.tn });
+    var hash_buf: [112]u8 = undefined;
+    const hash = try stock.named(&hash_buf, "{s}_nc{d}", .{ name, @intFromBool(nc) });
+    return stock.kernelFlags(name, hash, &.{.{ .index = 0, .value = nc }});
 }
 
 fn gemv(c: Call) Error!void {
@@ -1054,8 +1063,11 @@ fn nextPowerOfTwo(v: usize) usize {
 }
 
 fn splitKKernel(c: Call, t: Tile, aligned_mn: bool, aligned_k: bool) Error!metal.Pipeline {
-    var buf: [160]u8 = undefined;
-    return stock.kernel(try stock.named(&buf, "steel_gemm_splitk_{c}{c}_{s}_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}_MN_{c}aligned_K_{c}aligned", .{ letter(c.a.transposed), letter(c.b.transposed), try stock.typeName(c.out.dtype), t.bm, t.bn, t.bk, t.wm, t.wn, letter(aligned_mn), letter(aligned_k) }));
+    var name_buf: [128]u8 = undefined;
+    const name = try stock.named(&name_buf, "steel_gemm_splitk_fc_{c}{c}_{s}_float32_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ letter(c.a.transposed), letter(c.b.transposed), try stock.typeName(c.out.dtype), t.bm, t.bn, t.bk, t.wm, t.wn });
+    var hash_buf: [160]u8 = undefined;
+    const hash = try stock.named(&hash_buf, "{s}_MN_{c}aligned_K_{c}aligned", .{ name, letter(aligned_mn), letter(aligned_k) });
+    return stock.kernelFlags(name, hash, &.{ .{ .index = 200, .value = aligned_mn }, .{ .index = 201, .value = aligned_k } });
 }
 
 fn splitKTile(c: Call) Tile {

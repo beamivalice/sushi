@@ -9,14 +9,20 @@ const Arr = mlx.mlx_array;
 const kcfg = @import("hy4_kcfg.zig");
 
 pub const source: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4R_IN(idx) sushi_fc_ld(x, (size_t)a * (size_t)x_strides[0] + (size_t)t * (size_t)x_strides[1] + (idx), T_DT)
+    \\#define HY4R_OUT(idx, val) sushi_fc_st(out, dst_base + (idx), (val), OT_DT)
+    \\#else
+    \\#define HY4R_IN(idx) float(x[(size_t)a * (size_t)x_strides[0] + (size_t)t * (size_t)x_strides[1] + (idx)])
+    \\#define HY4R_OUT(idx, val) out[dst_base + (idx)] = static_cast<OT>(val)
+    \\#endif
     \\uint j = thread_position_in_grid.x;
     \\uint t = thread_position_in_grid.y;
     \\uint a = thread_position_in_grid.z;
-    \\const device T* row = x + (size_t)a * (size_t)x_strides[0] + (size_t)t * (size_t)x_strides[1];
-    \\device OT* dst = out + (ROW_MAJOR ? ((size_t)t * (size_t)threads_per_grid.z + (size_t)a) : ((size_t)a * (size_t)threads_per_grid.y + (size_t)t)) * (size_t)(NOPE + 2 * HALF);
+    \\const size_t dst_base = (ROW_MAJOR ? ((size_t)t * (size_t)threads_per_grid.z + (size_t)a) : ((size_t)a * (size_t)threads_per_grid.y + (size_t)t)) * (size_t)(NOPE + 2 * HALF);
     \\size_t s2 = (size_t)x_strides[2];
     \\if (j < uint(NOPE)) {
-    \\  dst[j] = static_cast<OT>(row[(size_t)j * s2]);
+    \\  HY4R_OUT(j, HY4R_IN((size_t)j * s2));
     \\  return;
     \\}
     \\uint i = j - uint(NOPE);
@@ -26,12 +32,14 @@ pub const source: [:0]const u8 =
     \\float theta = L * inv_freq;
     \\float costheta = metal::fast::cos(theta);
     \\float sintheta = metal::fast::sin(theta);
-    \\float x1 = static_cast<float>(row[(size_t)(NOPE + 2 * i) * s2]);
-    \\float x2 = static_cast<float>(row[(size_t)(NOPE + 2 * i + 1) * s2]);
+    \\float x1 = HY4R_IN((size_t)(NOPE + 2 * i) * s2);
+    \\float x2 = HY4R_IN((size_t)(NOPE + 2 * i + 1) * s2);
     \\float rx1 = x1 * costheta - x2 * sintheta;
     \\float rx2 = x1 * sintheta + x2 * costheta;
-    \\dst[NOPE + 2 * i] = static_cast<OT>(rx1);
-    \\dst[NOPE + 2 * i + 1] = static_cast<OT>(rx2);
+    \\HY4R_OUT(NOPE + 2 * i, rx1);
+    \\HY4R_OUT(NOPE + 2 * i + 1, rx2);
+    \\#undef HY4R_IN
+    \\#undef HY4R_OUT
 ;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;

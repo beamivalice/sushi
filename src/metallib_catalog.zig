@@ -8,10 +8,14 @@
 //! - `src/tensor/stock.zig` (completeness test verifying every function in `sushi.metallib` by construction).
 
 const std = @import("std");
+const build_options = @import("build_options");
 const registry = @import("arch/registry.zig");
 const custom = @import("tensor/metallib_custom.zig");
 const shared = @import("tensor/metallib_shared.zig");
 const exl3 = @import("tensor/metallib_exl3.zig");
+
+/// True in test and ubench builds; false in shipping `sushi` so test/ubench-only kernels stay out of shipping `sushi.metallib`.
+pub const include_test_kernels: bool = @hasDecl(build_options, "include_test_kernels") and build_options.include_test_kernels;
 
 pub const Dtype = custom.Dtype;
 pub const CtVal = custom.CtVal;
@@ -38,6 +42,17 @@ pub fn resolve(
             if (custom.resolveSpecs(M.specs, name, inputs, out_dtypes, targs, out)) return true;
         }
     }
+    if (comptime include_test_kernels) {
+        if (custom.resolveSpecs(shared.test_specs, name, inputs, out_dtypes, targs, out)) return true;
+        inline for (comptime std.meta.tags(registry.Tag)) |t| {
+            if (comptime registry.hasMetallib(t)) {
+                const M = registry.Metallib(t);
+                if (comptime @hasDecl(M, "test_specs")) {
+                    if (custom.resolveSpecs(M.test_specs, name, inputs, out_dtypes, targs, out)) return true;
+                }
+            }
+        }
+    }
     return false;
 }
 
@@ -51,12 +66,38 @@ pub fn visitAll(ctx: anytype, comptime onName: fn (@TypeOf(ctx), []const u8) any
             try custom.visitSpecs(registry.Metallib(t).specs, ctx, onName);
         }
     }
+    if (comptime include_test_kernels) {
+        try custom.visitSpecs(shared.test_specs, ctx, onName);
+        inline for (comptime std.meta.tags(registry.Tag)) |t| {
+            if (comptime registry.hasMetallib(t)) {
+                const M = registry.Metallib(t);
+                if (comptime @hasDecl(M, "test_specs")) {
+                    try custom.visitSpecs(M.test_specs, ctx, onName);
+                }
+            }
+        }
+    }
 }
 
-/// Emits one custom `.metal` unit (`shared_{simd,nax}`, `exl3_*`, `arch_<name>_{simd,nax}`, `nax_small`),
+/// Emits one custom `.metal` unit (`shared_{simd,nax}`, `test_kernels`, `exl3_*`, `arch_<name>_{simd,nax}`, `nax_small`),
 /// optionally sharded via `_p<idx>of<count>` for parallel Metal compilation.
 pub fn emitCustomUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []const u8) !bool {
     const sh = custom.parseShardUnit(unit_name);
+    if (std.mem.eql(u8, sh.base, "test_kernels")) {
+        var lists: std.ArrayList([]const custom.KernelSpec) = .empty;
+        defer lists.deinit(a);
+        try lists.append(a, shared.test_specs);
+        inline for (comptime std.meta.tags(registry.Tag)) |t| {
+            if (comptime registry.hasMetallib(t)) {
+                const M = registry.Metallib(t);
+                if (comptime @hasDecl(M, "test_specs")) {
+                    try lists.append(a, M.test_specs);
+                }
+            }
+        }
+        try custom.emitSpecListsSharded(out, a, false, lists.items, .by_spec, sh.idx, sh.count);
+        return true;
+    }
     if (std.mem.eql(u8, sh.base, "nax_small")) {
         // Combine small NAX units (shared_nax, exl3_gemm_nax, enabled arch_*_nax) into one `.air`
         // to avoid paying per-module `air-lld` link overhead on sub-second units.
