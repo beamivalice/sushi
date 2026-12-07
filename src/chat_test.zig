@@ -1931,7 +1931,13 @@ test "chat: the V4.1 effort words map onto the encoder's 1-100 ladder, medium at
 test "renderChatTemplate: the largest served conversation renders on every served template within a quarter of each limit" {
     // About 8 MB of messages over 4,000 turns, as a 1M-token context holds: the engine's limits must refuse
     // hostile templates, never an honest prompt this size.
-    const a = testing.allocator;
+    var fast_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+    var deinited = false;
+    defer if (!deinited) {
+        _ = fast_gpa.deinit();
+    };
+    {
+    const a = fast_gpa.allocator();
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2006,6 +2012,9 @@ test "renderChatTemplate: the largest served conversation renders on every serve
         try testing.expect(seen.worst.memory < limits.max_memory / 4);
         try testing.expect(seen.worst.largest_string < limits.max_string / 4);
     }
+    }
+    deinited = true;
+    if (fast_gpa.deinit() != .ok) return error.MemoryLeakDetected;
 }
 
 test "renderChatTemplate: a tool schema nested 120 levels under $defs renders on every served template" {
