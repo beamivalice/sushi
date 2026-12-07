@@ -193,6 +193,8 @@ pub fn stampLoopAvailability(io: std.Io, config: *ModelConfig, model_dir: []cons
         config.loop.digest = 0;
         config.loop.folded_rate_n = 0;
         config.loop.folded_dspark_rate_n = 0;
+        config.loop.folded_dspark_has_extras = false;
+        config.loop.folded_dspark_block_size = 0;
         config.loop.delta_rms_match = false;
         config.loop.w_dtype_tag = 0;
         config.loop.exit_cos = loop_spec.default_exit_cos;

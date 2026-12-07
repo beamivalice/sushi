@@ -31,10 +31,11 @@ const dsv_lora = host.dsv41_model.lora_mod;
 pub const lora_adapter_format = "sushi-dsv41-dspark-lora-v1";
 pub const lora_filename = "dspark_lora.safetensors";
 pub const markov_filename = "dspark_markov.safetensors";
+pub const extras_filename = "dspark_extras.safetensors";
 
 pub const Options = struct {
     pack_dir: []const u8,
-    /// Directory containing `dspark_lora.safetensors` and optional `dspark_markov.safetensors`.
+    /// Directory containing `dspark_lora.safetensors` and optional `dspark_markov.safetensors` / `dspark_extras.safetensors`.
     adapter_dir: []const u8,
     /// Optional explicit loop directory (defaults to `<pack_dir>/loop`).
     loop_dir: ?[]const u8 = null,
@@ -46,6 +47,8 @@ pub const Options = struct {
     out_path: ?[]const u8 = null,
     /// Target STQ packed rate `n` (default `80` = 5.0 bpw).
     rate: format.Rate = .{ .n = dsv_loop.folded_dspark_default_rate_n },
+    /// Optional active DSpark block size override (`0` = inherit base pack, `1..=15`).
+    block_size: u32 = 0,
     /// Trellis search pin_pass width.
     pin_pass: u32 = encode.default_pin_pass,
     version: []const u8 = "sushi-encoder-1",
@@ -56,6 +59,9 @@ pub const Summary = struct {
     matrices_quantized: usize = 0,
     lora_pairs_applied: usize = 0,
     has_markov: bool = false,
+    has_extras: bool = false,
+    extras_tensors: usize = 0,
+    block_size: u32 = 0,
     used_grams: bool = false,
     identity_grams: usize = 0,
     used_base_model: bool = false,
@@ -452,6 +458,155 @@ pub fn checkBf16Finite(bytes: []const u8) !void {
     }
 }
 
+/// IEEE 754 round-to-nearest-even F32 -> BF16 conversion.
+pub fn f32ToBf16(x: f32) u16 {
+    const bits: u32 = @bitCast(x);
+    if ((bits & 0x7FFF_FFFF) > 0x7F80_0000) return @intCast((bits >> 16) | 0x0040);
+    const lsb: u32 = (bits >> 16) & 1;
+    const rounded: u32 = bits +% (0x7FFF + lsb);
+    return @intCast(rounded >> 16);
+}
+
+/// Geometry required to validate and emit v2 `dspark_extras.safetensors` (`3 + 13 * n_mtp` tensors).
+pub const ExtrasGeom = struct {
+    n_mtp: usize,
+    dim: usize,
+    q_lora: usize,
+    head_dim: usize,
+    heads: usize,
+    hc_mult: usize,
+    dspark_experts: usize,
+    markov_rank: usize,
+};
+
+fn shapeMatches(got: []const usize, want: []const usize) bool {
+    if (got.len != want.len) return false;
+    for (got, want) |g, w| if (g != w) return false;
+    return true;
+}
+
+fn shapeElems(shape: []const usize) !usize {
+    var total: usize = 1;
+    for (shape) |d| total = std.math.mul(usize, total, d) catch return error.DsparkExtrasShape;
+    return total;
+}
+
+fn addExtraTensor(
+    a: std.mem.Allocator,
+    extras_st: *const st.File,
+    builder: ?*pack.ShardBuilder,
+    src_key: []const u8,
+    dst_key: []const u8,
+    dst_dtype: []const u8,
+    out_shape: []const usize,
+    alt_in_shape: ?[]const usize,
+) !void {
+    const tv = extras_st.tensors.get(src_key) orelse return error.DsparkExtrasIncomplete;
+    const shape_ok = shapeMatches(tv.shape, out_shape) or
+        (if (alt_in_shape) |alt| shapeMatches(tv.shape, alt) else false);
+    if (!shape_ok) return error.DsparkExtrasShape;
+    const elems = try shapeElems(out_shape);
+    const src_is_f32 = std.mem.eql(u8, tv.dtype, "F32");
+    const src_is_bf16 = std.mem.eql(u8, tv.dtype, "BF16");
+    const dst_is_bf16 = std.mem.eql(u8, dst_dtype, "BF16");
+    if (dst_is_bf16) {
+        if (!src_is_f32 and !src_is_bf16) return error.DsparkExtrasDtype;
+    } else {
+        if (!src_is_f32) return error.DsparkExtrasDtype;
+    }
+    const src_item: usize = if (src_is_f32) 4 else 2;
+    const want_in_bytes = std.math.mul(usize, elems, src_item) catch return error.DsparkExtrasShape;
+    if (tv.bytes.len != want_in_bytes) return error.DsparkExtrasShape;
+
+    if (src_is_f32 and !dst_is_bf16) {
+        // Validate every F32 element is finite; copy raw little-endian F32 bytes directly.
+        var i: usize = 0;
+        while (i < tv.bytes.len) : (i += 4) {
+            const x: f32 = @bitCast(std.mem.readInt(u32, tv.bytes[i..][0..4], .little));
+            if (!std.math.isFinite(x)) return error.DsparkExtrasNonFinite;
+        }
+        if (builder) |b| try b.add(dst_key, "F32", out_shape, tv.bytes);
+    } else if (src_is_bf16 and dst_is_bf16) {
+        var i: usize = 0;
+        while (i < tv.bytes.len) : (i += 2) {
+            const bits = std.mem.readInt(u16, tv.bytes[i..][0..2], .little);
+            if ((bits & 0x7F80) == 0x7F80) return error.DsparkExtrasNonFinite;
+        }
+        if (builder) |b| try b.add(dst_key, "BF16", out_shape, tv.bytes);
+    } else {
+        // F32 -> BF16 conversion with finiteness guard.
+        if (builder) |b| {
+            const out_u16 = try a.alloc(u16, elems);
+            defer a.free(out_u16);
+            for (out_u16, 0..) |*dst, k| {
+                const x: f32 = @bitCast(std.mem.readInt(u32, tv.bytes[k * 4 ..][0..4], .little));
+                if (!std.math.isFinite(x)) return error.DsparkExtrasNonFinite;
+                const bf = f32ToBf16(x);
+                if ((bf & 0x7F80) == 0x7F80) return error.DsparkExtrasNonFinite;
+                dst.* = std.mem.nativeToLittle(u16, bf);
+            }
+            try b.add(dst_key, "BF16", out_shape, std.mem.sliceAsBytes(out_u16));
+        } else {
+            var i: usize = 0;
+            while (i < tv.bytes.len) : (i += 4) {
+                const x: f32 = @bitCast(std.mem.readInt(u32, tv.bytes[i..][0..4], .little));
+                if (!std.math.isFinite(x)) return error.DsparkExtrasNonFinite;
+                const bf = f32ToBf16(x);
+                if ((bf & 0x7F80) == 0x7F80) return error.DsparkExtrasNonFinite;
+            }
+        }
+    }
+}
+
+/// Validates (when `builder == null`) or validates and emits all `3 + 13 * n_mtp` v2 DSpark extra
+/// tensors from `dspark_extras.safetensors` into `builder` under canonical `mtp.*` names/dtypes/shapes.
+/// Returns the number of tensors processed (`3 + 13 * n_mtp`).
+pub fn processExtras(
+    a: std.mem.Allocator,
+    extras_st: *const st.File,
+    geom: ExtrasGeom,
+    builder: ?*pack.ShardBuilder,
+) !usize {
+    if (geom.n_mtp == 0 or geom.dim == 0 or geom.q_lora == 0 or geom.head_dim == 0 or
+        geom.heads == 0 or geom.hc_mult == 0 or geom.dspark_experts == 0 or geom.markov_rank == 0)
+        return error.DsparkExtrasShape;
+    const last = geom.n_mtp - 1;
+    const conf_in = std.math.add(usize, geom.dim, geom.markov_rank) catch return error.DsparkExtrasShape;
+    const hc_mix = std.math.mul(usize, std.math.add(usize, 2, geom.hc_mult) catch return error.DsparkExtrasShape, geom.hc_mult) catch return error.DsparkExtrasShape;
+    const hc_in = std.math.mul(usize, geom.hc_mult, geom.dim) catch return error.DsparkExtrasShape;
+
+    var sb: [128]u8 = undefined;
+    var db: [128]u8 = undefined;
+    var count: usize = 0;
+
+    // 3 global extras: conf_proj (F32 [1, dim + rank]), main_norm (BF16 [dim]), final_norm (BF16 [dim]).
+    try addExtraTensor(a, extras_st, builder, "conf_proj", try std.fmt.bufPrint(&db, "mtp.{d}.confidence_head.proj.weight", .{last}), "F32", &.{ 1, conf_in }, null);
+    count += 1;
+    try addExtraTensor(a, extras_st, builder, "main_norm", "mtp.0.main_norm.weight", "BF16", &.{geom.dim}, null);
+    count += 1;
+    try addExtraTensor(a, extras_st, builder, "final_norm", try std.fmt.bufPrint(&db, "mtp.{d}.norm.weight", .{last}), "BF16", &.{geom.dim}, null);
+    count += 1;
+
+    // 13 per-stage extras for si in 0..n_mtp.
+    for (0..geom.n_mtp) |si| {
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.attn_norm", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.attn_norm.weight", .{si}), "BF16", &.{geom.dim}, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.ffn_norm", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.ffn_norm.weight", .{si}), "BF16", &.{geom.dim}, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.q_norm", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.attn.q_norm.weight", .{si}), "BF16", &.{geom.q_lora}, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.kv_norm", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.attn.kv_norm.weight", .{si}), "BF16", &.{geom.head_dim}, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.attn_sink", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.attn.attn_sink", .{si}), "F32", &.{ 1, geom.heads, 1 }, &.{geom.heads});
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.gate_w", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.ffn.gate.weight", .{si}), "BF16", &.{ geom.dspark_experts, geom.dim }, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.gate_bias", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.ffn.gate.bias", .{si}), "F32", &.{ 1, geom.dspark_experts }, &.{geom.dspark_experts});
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.hc_attn_fn", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.hc_attn_fn", .{si}), "F32", &.{ hc_mix, hc_in }, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.hc_attn_scale", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.hc_attn_scale", .{si}), "F32", &.{3}, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.hc_attn_base", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.hc_attn_base", .{si}), "F32", &.{hc_mix}, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.hc_ffn_fn", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.hc_ffn_fn", .{si}), "F32", &.{ hc_mix, hc_in }, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.hc_ffn_scale", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.hc_ffn_scale", .{si}), "F32", &.{3}, null);
+        try addExtraTensor(a, extras_st, builder, try std.fmt.bufPrint(&sb, "stages.{d}.hc_ffn_base", .{si}), try std.fmt.bufPrint(&db, "mtp.{d}.hc_ffn_base", .{si}), "F32", &.{hc_mix}, null);
+        count += 13;
+    }
+    return count;
+}
+
 /// Parses and validates `dspark_lora.safetensors` metadata (`format="sushi-dsv41-dspark-lora-v1"`, finite positive `scale`).
 pub fn parseAdapterScale(meta: *const std.StringHashMap([]const u8)) !f32 {
     const fmt = meta.get("format") orelse return error.DsparkAdapterFormat;
@@ -545,6 +700,7 @@ fn adapterTailForMatrix(mi: usize) []const u8 {
 pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summary {
     if (!encode.validPinPass(opts.pin_pass)) return error.PinPassUnsupported;
     if (!encode.runnableRate(opts.rate) or !encode.searchable(dsv41.trunk_dec, opts.rate)) return error.FoldRateUnsupported;
+    if (opts.block_size > dsv_loop.folded_dspark_max_block) return error.DsparkBlockSizeUnsupported;
 
     var mcfg = try host.model_parse.parseConfig(io, a, opts.pack_dir);
     defer mcfg.deinit(a);
@@ -554,6 +710,16 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     const geom = dsv_lora.Geometry.of(&dcfg);
     const n_mtp: usize = dcfg.n_mtp;
     const main_in: usize = @as(usize, dcfg.dspark.n_targets) * geom.dim;
+    const extras_geom: ExtrasGeom = .{
+        .n_mtp = n_mtp,
+        .dim = geom.dim,
+        .q_lora = geom.q_lora,
+        .head_dim = dcfg.head_dim,
+        .heads = dcfg.heads,
+        .hc_mult = dcfg.hc_mult,
+        .dspark_experts = dcfg.dspark.experts,
+        .markov_rank = dcfg.dspark.rank,
+    };
 
     // 1. Load DSpark LoRA adapter (`<adapter_dir>/dspark_lora.safetensors`).
     const lora_path = try std.fs.path.join(a, &.{ opts.adapter_dir, lora_filename });
@@ -607,6 +773,27 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     }
     const has_markov = markov_embed_view != null and markov_head_view != null;
 
+    // 2b. Check optional v2 DSpark extras (`<adapter_dir>/dspark_extras.safetensors`) and validate upfront.
+    var extras_raw: ?[]u8 = null;
+    defer if (extras_raw) |er| a.free(er);
+    var extras_st: ?st.File = null;
+    defer if (extras_st) |*es| es.deinit(a);
+    var extras_tensors: usize = 0;
+    {
+        const ep = try std.fs.path.join(a, &.{ opts.adapter_dir, extras_filename });
+        defer a.free(ep);
+        if (readWholeFile(a, io, ep)) |raw| {
+            extras_raw = raw;
+            extras_st = try st.parse(a, raw);
+            if (extras_st.?.tensors.count() > 0) {
+                extras_tensors = try processExtras(a, &extras_st.?, extras_geom, null);
+            }
+        } else |e| {
+            if (e != error.FileNotFound) return e;
+        }
+    }
+    const has_extras = extras_tensors > 0;
+
     // 3. Open optional precomputed Loop3 DSpark Grams file.
     var gram_reader: ?GramReader = null;
     defer if (gram_reader) |*gr| gr.deinit();
@@ -628,12 +815,14 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         pack_reader = try PackDsparkReader.init(a, io, opts.pack_dir, trunk_dec);
     }
 
-    say(sink, "folding DSpark: {d} stage(s) + main_proj (spec1-w15, rate.n={d}, base={s}, grams={s}, markov={s})", .{
+    say(sink, "folding DSpark: {d} stage(s) + main_proj (spec1-w15, rate.n={d}, base={s}, grams={s}, markov={s}, extras={s}, block_size={d})", .{
         n_mtp,
         opts.rate.n,
         if (opts.base_model_dir != null) "unquantized source" else "pack STQ dequant",
         if (gram_reader != null) "calibrated" else "identity",
         if (has_markov) "merged" else "stock",
+        if (has_extras) "v2" else "none",
+        opts.block_size,
     });
 
     const cpu_pool = try pool_mod.Pool.init(a, @max(1, @min(pool_mod.cpuCount(), 16) - 1));
@@ -818,8 +1007,8 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         say(sink, "  folded mtp stage {d}/{d}", .{ si + 1, n_mtp });
     }
 
-    // 7. Reject silent no-op folds where no LoRA pair matched and no Markov head was supplied.
-    if (lora_pairs_applied == 0 and !has_markov) return error.DsparkAdapterEmpty;
+    // 7. Reject silent no-op folds where no LoRA pair matched and no Markov/extras were supplied.
+    if (lora_pairs_applied == 0 and !has_markov and !has_extras) return error.DsparkAdapterEmpty;
 
     // 8. Copy optional merged BF16 Markov head weights.
     if (has_markov) {
@@ -835,13 +1024,20 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         say(sink, "  copied merged BF16 markov_head ({d}x{d})", .{ dcfg.vocab, dcfg.dspark.rank });
     }
 
-    // 8. Compute self-verifying hashes and write atomically.
+    // 8b. Emit optional v2 DSpark extras (`3 + 13 * n_mtp` canonical tensors).
+    if (has_extras) {
+        const emitted = try processExtras(a, &extras_st.?, extras_geom, &builder);
+        say(sink, "  copied {d} v2 DSpark extra tensors (canonical mtp.* dtypes/shapes)", .{emitted});
+    }
+
+    // 9. Compute self-verifying hashes and write atomically.
     const base_sha = try dsv_loop.computeBaseDsparkSha256(a, io, opts.pack_dir, dcfg.n_mtp);
     const base_sha_hex = std.fmt.bytesToHex(base_sha, .lower);
 
     var ah = std.crypto.hash.sha2.Sha256.init(.{});
     ah.update(lora_raw);
     if (has_markov) if (markov_raw) |mr| ah.update(mr);
+    if (has_extras) if (extras_raw) |er| ah.update(er);
     var adapter_sha: [32]u8 = undefined;
     ah.final(&adapter_sha);
     const adapter_sha_hex = std.fmt.bytesToHex(adapter_sha, .lower);
@@ -849,6 +1045,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var rate_buf: [16]u8 = undefined;
     var nmtp_buf: [16]u8 = undefined;
     var scale_buf: [32]u8 = undefined;
+    var block_buf: [16]u8 = undefined;
     const used_grams = grams_used_count > 0;
     const out_bytes = builder.size();
 
@@ -866,26 +1063,47 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
     var out_dir = try std.Io.Dir.cwd().openDir(io, out_dir_path, .{});
     defer out_dir.close(io);
 
-    try builder.flush(io, out_dir, out_file_name, &.{
-        .{ "format", dsv_loop.folded_dspark_format },
-        .{ "codec", dsv_loop.folded_codec },
-        .{ "quantizer", dsv_loop.folded_quantizer },
-        .{ "rate_n", try std.fmt.bufPrint(&rate_buf, "{d}", .{opts.rate.n}) },
-        .{ "n_mtp", try std.fmt.bufPrint(&nmtp_buf, "{d}", .{dcfg.n_mtp}) },
-        .{ "base_dspark_sha256", &base_sha_hex },
-        .{ "adapter_sha256", &adapter_sha_hex },
-        .{ "has_markov", if (has_markov) "true" else "false" },
-        .{ "lora_scale", try std.fmt.bufPrint(&scale_buf, "{d}", .{lora_scale}) },
-        .{ "used_grams", if (used_grams) "true" else "false" },
-        .{ "encoder", opts.version },
-    });
+    var meta_buf: [13][2][]const u8 = undefined;
+    var meta_n: usize = 0;
+    meta_buf[meta_n] = .{ "format", dsv_loop.folded_dspark_format };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "codec", dsv_loop.folded_codec };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "quantizer", dsv_loop.folded_quantizer };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "rate_n", try std.fmt.bufPrint(&rate_buf, "{d}", .{opts.rate.n}) };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "n_mtp", try std.fmt.bufPrint(&nmtp_buf, "{d}", .{dcfg.n_mtp}) };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "base_dspark_sha256", &base_sha_hex };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "adapter_sha256", &adapter_sha_hex };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "has_markov", if (has_markov) "true" else "false" };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "has_extras", if (has_extras) "true" else "false" };
+    meta_n += 1;
+    if (opts.block_size > 0) {
+        meta_buf[meta_n] = .{ "block_size", try std.fmt.bufPrint(&block_buf, "{d}", .{opts.block_size}) };
+        meta_n += 1;
+    }
+    meta_buf[meta_n] = .{ "lora_scale", try std.fmt.bufPrint(&scale_buf, "{d}", .{lora_scale}) };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "used_grams", if (used_grams) "true" else "false" };
+    meta_n += 1;
+    meta_buf[meta_n] = .{ "encoder", opts.version };
+    meta_n += 1;
 
-    say(sink, "wrote {s} ({d:.1} MB, {d} matrices, {d} LoRA pairs, markov={s})", .{
+    try builder.flush(io, out_dir, out_file_name, meta_buf[0..meta_n]);
+
+    say(sink, "wrote {s} ({d:.1} MB, {d} matrices, {d} LoRA pairs, markov={s}, extras={d}, block_size={d})", .{
         out_full,
         @as(f64, @floatFromInt(out_bytes)) / (1024.0 * 1024.0),
         matrices_quantized,
         lora_pairs_applied,
         if (has_markov) "merged" else "stock",
+        extras_tensors,
+        opts.block_size,
     });
 
     return .{
@@ -893,6 +1111,9 @@ pub fn run(a: std.mem.Allocator, io: std.Io, opts: Options, sink: ?Sink) !Summar
         .matrices_quantized = matrices_quantized,
         .lora_pairs_applied = lora_pairs_applied,
         .has_markov = has_markov,
+        .has_extras = has_extras,
+        .extras_tensors = extras_tensors,
+        .block_size = opts.block_size,
         .used_grams = used_grams,
         .identity_grams = identity_grams,
         .used_base_model = opts.base_model_dir != null,
@@ -1003,4 +1224,129 @@ test "dspark fold: parseAdapterScale and applyLoraIfPresent validate metadata, s
     try testing.expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&inf_bf16)));
     try testing.expectError(error.DsparkMarkovNonFinite, checkBf16Finite(std.mem.sliceAsBytes(&nan_bf16)));
     try testing.expectError(error.DsparkMarkovShape, checkBf16Finite(&[_]u8{ 0x00, 0x3F, 0x80 }));
+}
+
+test "dspark fold: f32ToBf16 RNE and processExtras convert all v2 extras to canonical dtypes/shapes and reject corrupt inputs" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // RNE check: 1.0 -> 0x3F80, -2.5 -> 0xC020, tie-to-even at ULP midpoint.
+    try testing.expectEqual(@as(u16, 0x3F80), f32ToBf16(1.0));
+    try testing.expectEqual(@as(u16, 0xC020), f32ToBf16(-2.5));
+    try testing.expectEqual(@as(u16, 0x3F80), f32ToBf16(@bitCast(@as(u32, 0x3F80_8000)))); // even stays even
+    try testing.expectEqual(@as(u16, 0x3F82), f32ToBf16(@bitCast(@as(u32, 0x3F81_8000)))); // odd rounds up to even
+
+    const geom: ExtrasGeom = .{
+        .n_mtp = 2,
+        .dim = 8,
+        .q_lora = 4,
+        .head_dim = 4,
+        .heads = 2,
+        .hc_mult = 2, // hc_mix = 8, hc_in = 16
+        .dspark_experts = 4,
+        .markov_rank = 4,
+    };
+
+    const makeExtras = struct {
+        fn run(
+            alloc: std.mem.Allocator,
+            test_io: std.Io,
+            dir: std.Io.Dir,
+            fname: []const u8,
+            g: ExtrasGeom,
+            use_1d_alt: bool,
+            drop_sink: bool,
+            inject_nan: bool,
+        ) ![]u8 {
+            var b = pack.ShardBuilder.init(alloc);
+            defer b.deinit();
+            const hc_mix = (2 + g.hc_mult) * g.hc_mult;
+            const hc_in = g.hc_mult * g.dim;
+            var scratch = try alloc.alloc(f32, @max(hc_mix * hc_in, g.dim + g.markov_rank));
+            defer alloc.free(scratch);
+            for (scratch, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.25 - 0.5;
+
+            try b.add("conf_proj", "F32", &.{ 1, g.dim + g.markov_rank }, std.mem.sliceAsBytes(scratch[0 .. g.dim + g.markov_rank]));
+            try b.add("main_norm", "F32", &.{g.dim}, std.mem.sliceAsBytes(scratch[0..g.dim]));
+            try b.add("final_norm", "F32", &.{g.dim}, std.mem.sliceAsBytes(scratch[0..g.dim]));
+
+            var kb: [64]u8 = undefined;
+            for (0..g.n_mtp) |si| {
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.attn_norm", .{si}), "F32", &.{g.dim}, std.mem.sliceAsBytes(scratch[0..g.dim]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.ffn_norm", .{si}), "F32", &.{g.dim}, std.mem.sliceAsBytes(scratch[0..g.dim]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.q_norm", .{si}), "F32", &.{g.q_lora}, std.mem.sliceAsBytes(scratch[0..g.q_lora]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.kv_norm", .{si}), "F32", &.{g.head_dim}, std.mem.sliceAsBytes(scratch[0..g.head_dim]));
+                if (!drop_sink or si == 0) {
+                    const sink_sh: []const usize = if (use_1d_alt) &.{g.heads} else &.{ 1, g.heads, 1 };
+                    try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.attn_sink", .{si}), "F32", sink_sh, std.mem.sliceAsBytes(scratch[0..g.heads]));
+                }
+                if (inject_nan and si == 1) scratch[0] = std.math.nan(f32);
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.gate_w", .{si}), "F32", &.{ g.dspark_experts, g.dim }, std.mem.sliceAsBytes(scratch[0 .. g.dspark_experts * g.dim]));
+                if (inject_nan and si == 1) scratch[0] = 0.0;
+                const gb_sh: []const usize = if (use_1d_alt) &.{g.dspark_experts} else &.{ 1, g.dspark_experts };
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.gate_bias", .{si}), "F32", gb_sh, std.mem.sliceAsBytes(scratch[0..g.dspark_experts]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.hc_attn_fn", .{si}), "F32", &.{ hc_mix, hc_in }, std.mem.sliceAsBytes(scratch[0 .. hc_mix * hc_in]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.hc_attn_scale", .{si}), "F32", &.{3}, std.mem.sliceAsBytes(scratch[0..3]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.hc_attn_base", .{si}), "F32", &.{hc_mix}, std.mem.sliceAsBytes(scratch[0..hc_mix]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.hc_ffn_fn", .{si}), "F32", &.{ hc_mix, hc_in }, std.mem.sliceAsBytes(scratch[0 .. hc_mix * hc_in]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.hc_ffn_scale", .{si}), "F32", &.{3}, std.mem.sliceAsBytes(scratch[0..3]));
+                try b.add(try std.fmt.bufPrint(&kb, "stages.{d}.hc_ffn_base", .{si}), "F32", &.{hc_mix}, std.mem.sliceAsBytes(scratch[0..hc_mix]));
+            }
+            try b.flush(test_io, dir, fname, &.{});
+            const full = try dir.realPathFileAlloc(test_io, fname, alloc);
+            defer alloc.free(full);
+            return readWholeFile(alloc, test_io, full);
+        }
+    }.run;
+
+    // 1. Full 29-tensor (3 + 13*2) roundtrip with 3D/2D shapes, plus 1D alt shapes normalized to canonical shapes.
+    for ([_]bool{ false, true }) |use_1d| {
+        const raw = try makeExtras(a, io, tmp.dir, "ok.st", geom, use_1d, false, false);
+        defer a.free(raw);
+        var sf = try st.parse(a, raw);
+        defer sf.deinit(a);
+
+        try testing.expectEqual(@as(usize, 3 + 13 * geom.n_mtp), try processExtras(a, &sf, geom, null));
+
+        var out_b = pack.ShardBuilder.init(a);
+        defer out_b.deinit();
+        try testing.expectEqual(@as(usize, 3 + 13 * geom.n_mtp), try processExtras(a, &sf, geom, &out_b));
+        try out_b.flush(io, tmp.dir, "out.st", &.{});
+        const out_p = try tmp.dir.realPathFileAlloc(io, "out.st", a);
+        defer a.free(out_p);
+        const out_raw = try readWholeFile(a, io, out_p);
+        defer a.free(out_raw);
+        var out_sf = try st.parse(a, out_raw);
+        defer out_sf.deinit(a);
+
+        try testing.expectEqual(@as(usize, 29), out_sf.tensors.count());
+        try testing.expectEqualStrings("F32", out_sf.tensors.get("mtp.1.confidence_head.proj.weight").?.dtype);
+        try testing.expectEqualStrings("BF16", out_sf.tensors.get("mtp.0.main_norm.weight").?.dtype);
+        try testing.expectEqualStrings("BF16", out_sf.tensors.get("mtp.1.norm.weight").?.dtype);
+        try testing.expectEqualStrings("BF16", out_sf.tensors.get("mtp.0.ffn.gate.weight").?.dtype);
+        const sink_v = out_sf.tensors.get("mtp.0.attn.attn_sink").?;
+        try testing.expectEqualStrings("F32", sink_v.dtype);
+        try testing.expectEqualSlices(usize, &.{ 1, 2, 1 }, sink_v.shape);
+        const gb_v = out_sf.tensors.get("mtp.0.ffn.gate.bias").?;
+        try testing.expectEqualStrings("F32", gb_v.dtype);
+        try testing.expectEqualSlices(usize, &.{ 1, 4 }, gb_v.shape);
+    }
+
+    // 2. Reject missing tensor and NaN values.
+    {
+        const raw = try makeExtras(a, io, tmp.dir, "miss.st", geom, false, true, false);
+        defer a.free(raw);
+        var sf = try st.parse(a, raw);
+        defer sf.deinit(a);
+        try testing.expectError(error.DsparkExtrasIncomplete, processExtras(a, &sf, geom, null));
+    }
+    {
+        const raw = try makeExtras(a, io, tmp.dir, "nan.st", geom, false, false, true);
+        defer a.free(raw);
+        var sf = try st.parse(a, raw);
+        defer sf.deinit(a);
+        try testing.expectError(error.DsparkExtrasNonFinite, processExtras(a, &sf, geom, null));
+    }
 }

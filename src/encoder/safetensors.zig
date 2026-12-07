@@ -58,6 +58,7 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8) !File {
     var it = parsed.value.object.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "__metadata__")) {
+            if (entry.value_ptr.* == .null) continue;
             if (entry.value_ptr.* != .object) return error.BadSafetensorsHeader;
             var meta = entry.value_ptr.*.object.iterator();
             while (meta.next()) |m| {
@@ -123,4 +124,20 @@ test "safetensors: parse frees already-parsed tensors and metadata on mid-parse 
         try buf.appendSlice(t.allocator, &.{ 0, 0, 0, 0 });
         try t.expectError(error.TruncatedSafetensors, parse(t.allocator, buf.items));
     }
+}
+
+test "safetensors: parse accepts null __metadata__ emitted by MLX save_safetensors" {
+    const t = std.testing;
+    const hdr = "{\"__metadata__\":null,\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(t.allocator);
+    var len_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &len_buf, hdr.len, .little);
+    try buf.appendSlice(t.allocator, &len_buf);
+    try buf.appendSlice(t.allocator, hdr);
+    try buf.appendSlice(t.allocator, &.{ 0, 0, 0, 0 });
+    var f = try parse(t.allocator, buf.items);
+    defer f.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 0), f.metadata.count());
+    try t.expectEqual(@as(usize, 1), f.tensors.count());
 }
