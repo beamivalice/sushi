@@ -254,7 +254,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             a,
                             s,
                             "y[yb + c] = T(float(T(a)) + float(T(sig * float(shared[yb + c]))));",
-                            "sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + c, T_DT), T_DT), T_DT);",
+                            "if (T_DT == SUSHI_DT_F32) ((device float *)y)[yb + c] = a + sig * ((const device float *)shared)[yb + c]; else sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + c, T_DT), T_DT), T_DT);",
                         );
                         s = try common.replaceOnceAlloc(
                             a,
@@ -264,10 +264,17 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             \\  y[yb + lane + 64u] = T(float(T(a2)) + float(T(sig * float(shared[yb + lane + 64u]))));
                             \\  y[yb + lane + 96u] = T(float(T(a3)) + float(T(sig * float(shared[yb + lane + 96u]))));
                         ,
-                            \\  sushi_fc_st(y, yb + lane, sushi_fc_round(a0, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane, T_DT), T_DT), T_DT);
-                            \\  sushi_fc_st(y, yb + lane + 32u, sushi_fc_round(a1, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane + 32u, T_DT), T_DT), T_DT);
-                            \\  sushi_fc_st(y, yb + lane + 64u, sushi_fc_round(a2, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane + 64u, T_DT), T_DT), T_DT);
-                            \\  sushi_fc_st(y, yb + lane + 96u, sushi_fc_round(a3, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane + 96u, T_DT), T_DT), T_DT);
+                            \\  if (T_DT == SUSHI_DT_F32) {
+                            \\    ((device float *)y)[yb + lane] = a0 + sig * ((const device float *)shared)[yb + lane];
+                            \\    ((device float *)y)[yb + lane + 32u] = a1 + sig * ((const device float *)shared)[yb + lane + 32u];
+                            \\    ((device float *)y)[yb + lane + 64u] = a2 + sig * ((const device float *)shared)[yb + lane + 64u];
+                            \\    ((device float *)y)[yb + lane + 96u] = a3 + sig * ((const device float *)shared)[yb + lane + 96u];
+                            \\  } else {
+                            \\    sushi_fc_st(y, yb + lane, sushi_fc_round(a0, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane, T_DT), T_DT), T_DT);
+                            \\    sushi_fc_st(y, yb + lane + 32u, sushi_fc_round(a1, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane + 32u, T_DT), T_DT), T_DT);
+                            \\    sushi_fc_st(y, yb + lane + 64u, sushi_fc_round(a2, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane + 64u, T_DT), T_DT), T_DT);
+                            \\    sushi_fc_st(y, yb + lane + 96u, sushi_fc_round(a3, T_DT) + sushi_fc_round(sig * sushi_fc_ld(shared, yb + lane + 96u, T_DT), T_DT), T_DT);
+                            \\  }
                         );
                     } else {
                         s = try common.replaceOnceAlloc(a, s, "threadgroup T shv[128];", "threadgroup float shv[128];");
@@ -288,7 +295,7 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             a,
                             s,
                             "y[yb + c] = T(float(T(a)) + float(T(sig * float(shv[c]))));",
-                            "sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * shv[c], T_DT), T_DT);",
+                            "if (T_DT == SUSHI_DT_F32) ((device float *)y)[yb + c] = a + sig * shv[c]; else sushi_fc_st(y, yb + c, sushi_fc_round(a, T_DT) + sushi_fc_round(sig * shv[c], T_DT), T_DT);",
                         );
                         s = try common.replaceOnceAlloc(
                             a,
@@ -298,10 +305,17 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                             \\  y[yb + lane + 64u] = T(float(T(a2)) + float(T(sig * float(shv[lane + 64u]))));
                             \\  y[yb + lane + 96u] = T(float(T(a3)) + float(T(sig * float(shv[lane + 96u]))));
                         ,
-                            \\  sushi_fc_st(y, yb + lane, sushi_fc_round(a0, T_DT) + sushi_fc_round(sig * shv[lane], T_DT), T_DT);
-                            \\  sushi_fc_st(y, yb + lane + 32u, sushi_fc_round(a1, T_DT) + sushi_fc_round(sig * shv[lane + 32u], T_DT), T_DT);
-                            \\  sushi_fc_st(y, yb + lane + 64u, sushi_fc_round(a2, T_DT) + sushi_fc_round(sig * shv[lane + 64u], T_DT), T_DT);
-                            \\  sushi_fc_st(y, yb + lane + 96u, sushi_fc_round(a3, T_DT) + sushi_fc_round(sig * shv[lane + 96u], T_DT), T_DT);
+                            \\  if (T_DT == SUSHI_DT_F32) {
+                            \\    ((device float *)y)[yb + lane] = a0 + sig * shv[lane];
+                            \\    ((device float *)y)[yb + lane + 32u] = a1 + sig * shv[lane + 32u];
+                            \\    ((device float *)y)[yb + lane + 64u] = a2 + sig * shv[lane + 64u];
+                            \\    ((device float *)y)[yb + lane + 96u] = a3 + sig * shv[lane + 96u];
+                            \\  } else {
+                            \\    sushi_fc_st(y, yb + lane, sushi_fc_round(a0, T_DT) + sushi_fc_round(sig * shv[lane], T_DT), T_DT);
+                            \\    sushi_fc_st(y, yb + lane + 32u, sushi_fc_round(a1, T_DT) + sushi_fc_round(sig * shv[lane + 32u], T_DT), T_DT);
+                            \\    sushi_fc_st(y, yb + lane + 64u, sushi_fc_round(a2, T_DT) + sushi_fc_round(sig * shv[lane + 64u], T_DT), T_DT);
+                            \\    sushi_fc_st(y, yb + lane + 96u, sushi_fc_round(a3, T_DT) + sushi_fc_round(sig * shv[lane + 96u], T_DT), T_DT);
+                            \\  }
                         );
                     }
                 },

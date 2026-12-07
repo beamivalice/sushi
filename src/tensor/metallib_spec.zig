@@ -930,33 +930,52 @@ pub const ops_metal_helpers =
     \\inline float16_t sushi_erf(float16_t x) { return float16_t(sushi_erf(float(x))); }
     \\inline bfloat16_t sushi_erf(bfloat16_t x) { return bfloat16_t(sushi_erf(float(x))); }
     \\// MLX's log1p (mlx/backend/metal/kernels/utils.h), verbatim (`Limits<T>::max` is `+inf` for floats).
+    \\// Uses `metal::precise::log` because `ops_all` compiles with `-fmetal-math-mode=safe` (unlike stock `-fno-fast-math`).
     \\inline float sushi_log1p(float x) {
     \\  float xp1 = 1.0f + x;
     \\  if (xp1 == metal::numeric_limits<float>::infinity()) return metal::numeric_limits<float>::infinity();
     \\  if (xp1 == 1.0f) return x;
-    \\  return x * (metal::log(xp1) / (xp1 - 1.0f));
+    \\  return x * (metal::precise::log(xp1) / (xp1 - 1.0f));
     \\}
     \\inline bfloat16_t sushi_log1p(bfloat16_t x) {
     \\  float xp1 = 1.0f + float(x);
     \\  if (xp1 == metal::numeric_limits<float>::infinity()) return metal::numeric_limits<bfloat16_t>::infinity();
     \\  if (xp1 == 1.0f) return x;
-    \\  return bfloat16_t(float(x) * (metal::log(xp1) / (xp1 - 1.0f)));
+    \\  return bfloat16_t(float(x) * (metal::precise::log(xp1) / (xp1 - 1.0f)));
     \\}
     \\inline float16_t sushi_log1p(float16_t x) { return float16_t(sushi_log1p(float(x))); }
     \\// MLX's LogAddExp (mlx/backend/metal/kernels/binary_ops.h), statement for statement.
-    \\template <typename T> inline T sushi_logaddexp(T x, T y) {
-    \\  if (metal::isnan(x) || metal::isnan(y)) return metal::numeric_limits<T>::quiet_NaN();
-    \\  constexpr T inf = metal::numeric_limits<T>::infinity();
-    \\  T maxval = (x > y) ? x : y;
-    \\  T minval = (x < y) ? x : y;
+    \\inline float sushi_logaddexp(float x, float y) {
+    \\  if (metal::isnan(x) || metal::isnan(y)) return metal::numeric_limits<float>::quiet_NaN();
+    \\  constexpr float inf = metal::numeric_limits<float>::infinity();
+    \\  float maxval = metal::max(x, y);
+    \\  float minval = metal::min(x, y);
     \\  return (minval == -inf || maxval == inf)
     \\      ? maxval
-    \\      : T(maxval + sushi_log1p(T(metal::exp(minval - maxval))));
+    \\      : (maxval + sushi_log1p(metal::precise::exp(minval - maxval)));
+    \\}
+    \\inline float16_t sushi_logaddexp(float16_t x, float16_t y) {
+    \\  if (metal::isnan(x) || metal::isnan(y)) return metal::numeric_limits<float16_t>::quiet_NaN();
+    \\  constexpr float16_t inf = metal::numeric_limits<float16_t>::infinity();
+    \\  float16_t maxval = metal::max(x, y);
+    \\  float16_t minval = metal::min(x, y);
+    \\  return (minval == -inf || maxval == inf)
+    \\      ? maxval
+    \\      : float16_t(float(maxval) + sushi_log1p(float(float16_t(metal::precise::exp(minval - maxval)))));
+    \\}
+    \\inline bfloat16_t sushi_logaddexp(bfloat16_t x, bfloat16_t y) {
+    \\  if (metal::isnan(x) || metal::isnan(y)) return metal::numeric_limits<bfloat16_t>::quiet_NaN();
+    \\  constexpr bfloat16_t inf = metal::numeric_limits<bfloat16_t>::infinity();
+    \\  bfloat16_t maxval = (x > y) ? x : y;
+    \\  bfloat16_t minval = (x < y) ? x : y;
+    \\  return (minval == -inf || maxval == inf)
+    \\      ? maxval
+    \\      : bfloat16_t(maxval + sushi_log1p(bfloat16_t(metal::precise::exp(float(minval - maxval)))));
     \\}
     \\// Power, remaining and sign overloads over all 12 dtypes (bool handled apart, unsigned never compared to 0).
-    \\inline float sushi_power(float x, float y) { return metal::pow(x, y); }
-    \\inline float16_t sushi_power(float16_t x, float16_t y) { return float16_t(metal::pow(x, y)); }
-    \\inline bfloat16_t sushi_power(bfloat16_t x, bfloat16_t y) { return bfloat16_t(metal::pow(float(x), float(y))); }
+    \\inline float sushi_power(float x, float y) { return metal::precise::pow(x, y); }
+    \\inline float16_t sushi_power(float16_t x, float16_t y) { return metal::precise::pow(x, y); }
+    \\inline bfloat16_t sushi_power(bfloat16_t x, bfloat16_t y) { return bfloat16_t(metal::precise::pow(float(x), float(y))); }
     \\template <typename T> metal::enable_if_t<metal::is_integral_v<T> && metal::is_signed_v<T>, T> sushi_power(T x, T y) {
     \\  if (y < T(0)) return T(0);
     \\  T res = T(1);
