@@ -341,17 +341,56 @@ pub fn attn256Reference(
 }
 
 pub fn attn256RandBf16(rnd: std.Random, shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    _ = s;
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
-    const data = try std.testing.allocator.alloc(f32, n);
-    defer std.testing.allocator.free(data);
-    for (data) |*x| x.* = rnd.float(f32) - 0.5;
-    const f32arr = mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32);
-    defer _ = mlx.mlx_array_free(f32arr);
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_astype(&out, f32arr, .bfloat16, s));
-    return out;
+    const bf_data = try std.testing.allocator.alloc(u16, n);
+    defer std.testing.allocator.free(bf_data);
+    if (n < 65536) {
+        for (bf_data) |*v| {
+            const f: f32 = rnd.float(f32) - 0.5;
+            const bits: u32 = @bitCast(f);
+            v.* = @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+        }
+    } else {
+        const Ctx = struct {
+            seed: u64,
+            out: []u16,
+            fn run(self: *const @This()) void {
+                var prng = std.Random.DefaultPrng.init(self.seed);
+                const w_rnd = prng.random();
+                for (self.out) |*v| {
+                    const f: f32 = w_rnd.float(f32) - 0.5;
+                    const bits: u32 = @bitCast(f);
+                    v.* = @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+                }
+            }
+        };
+        const max_workers: usize = @max(@min(std.Thread.getCpuCount() catch 8, 8), 1);
+        const n_workers: usize = @min(max_workers, n);
+        var ctxs: [8]Ctx = undefined;
+        var threads: [8]std.Thread = undefined;
+        var spawned: usize = 0;
+        const chunk = n / n_workers;
+        const rem = n % n_workers;
+        var off: usize = 0;
+        for (0..n_workers) |i| {
+            const len = chunk + (if (i < rem) @as(usize, 1) else @as(usize, 0));
+            ctxs[i] = .{ .seed = rnd.int(u64), .out = bf_data[off..off + len] };
+            off += len;
+            if (i + 1 == n_workers) {
+                Ctx.run(&ctxs[i]);
+                break;
+            }
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]}) catch {
+                Ctx.run(&ctxs[i]);
+                continue;
+            };
+            spawned += 1;
+        }
+        for (threads[0..spawned]) |t| t.join();
+    }
+    return try mlx.newData(bf_data.ptr, shape, .bfloat16);
 }
 
 /// Uniform [lo, hi) drawn by MLX: a host fill of a vocab-sized weight in a
