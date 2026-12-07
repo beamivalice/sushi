@@ -44,6 +44,9 @@ Commands:
                       local server (claude, pi, omp, opencode, dsh,
                       codex, hermes, zcode, grok, agy). `sushi launch <agent> -h`
                       for options
+  mcp                 Run a workspace-confined stdio JSON-RPC 2.0 MCP server
+                      exposing Sushi chat/status tools and omp/pi RPC workers.
+                      `sushi mcp --help` for options
   kld capture|compare Write a teacher fixture (full-vocab logits at
                       every greedy position), or teacher-force one
                       through a model and report KLD / top-1 / NLL.
@@ -91,6 +94,11 @@ Options:
                       0.0.0.0 opens it to the local network)
   --port <n>          Bind port, 1..65535 (default: 12345, or `server.port` in
                         ~/.sushi/model-settings.json)
+  --mcp-port <n>      Optional loopback HTTP MCP port on 127.0.0.1 (`POST /mcp`),
+                        0..65535 (default: 0 = off; 12346 when enabled via
+                        `server.mcp_port` in ~/.sushi/model-settings.json)
+  --mcp-root <dir>    Workspace root enabling confined file reads and omp/pi
+                        RPC agent tools on the HTTP MCP listener (off by default)
   --ctx-size <n>      Maximum context length (default and 0: the model's max).
                         A value above the model's window is refused.
   --config-overrides <json>   JSON object deep-merged into EVERY

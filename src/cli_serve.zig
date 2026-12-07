@@ -38,6 +38,7 @@ const metrics_mod = @import("metrics.zig");
 const sleep_inhibit_mod = @import("sleep_inhibit.zig");
 const parent_watch = @import("parent_watch.zig");
 const update_mod = @import("update.zig");
+const mcp_http_server = @import("mcp/http_server.zig");
 
 const isGgufPath = model_discovery.isGgufModelPath;
 
@@ -86,8 +87,10 @@ pub const ServeEnv = struct {
     discovery_storage: ?model_discovery.DiscoveryResult = null,
     prompt_body: ?[]u8 = null,
     prompt_state: ?PromptClient = null,
+    mcp_server: ?*mcp_http_server.HttpMcpServer = null,
 
     pub fn deinit(self: *ServeEnv, allocator: std.mem.Allocator) void {
+        if (self.mcp_server) |ms| ms.stopAndDeinit();
         if (self.discovery_storage) |*d| d.deinit();
         log.closeFile();
         prompt_client = null;
@@ -347,6 +350,36 @@ pub fn prepareServeEnv(
             }
             return err;
         };
+        if (launch.mcp_port > 0) {
+            var url_buf: [320]u8 = undefined;
+            const upstream_host: []const u8 = if (launch.host.len == 0 or
+                std.mem.eql(u8, launch.host, "0.0.0.0") or
+                std.mem.eql(u8, launch.host, "127.0.0.1") or
+                std.mem.eql(u8, launch.host, "localhost") or
+                std.mem.eql(u8, launch.host, "::") or
+                std.mem.eql(u8, launch.host, "::1"))
+                "127.0.0.1"
+            else
+                launch.host;
+            const is_bare_ipv6 = std.mem.indexOfScalar(u8, upstream_host, ':') != null and upstream_host[0] != '[';
+            const local_url = if (is_bare_ipv6)
+                std.fmt.bufPrint(&url_buf, "http://[{s}]:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345"
+            else
+                std.fmt.bufPrint(&url_buf, "http://{s}:{d}", .{ upstream_host, launch.port }) catch "http://127.0.0.1:12345";
+            env.mcp_server = mcp_http_server.HttpMcpServer.start(allocator, io, .{
+                .listen_port = launch.mcp_port,
+                .sushi_url = local_url,
+                .api_key = server_state.g_api_key,
+                .mcp_root = launch.mcp_root,
+            }) catch |err| {
+                log.err("--mcp-port {d}: failed to bind loopback HTTP MCP listener: {s}\n", .{ launch.mcp_port, @errorName(err) });
+                std.process.exit(1);
+            };
+            log.info("MCP HTTP listener: http://127.0.0.1:{d}/mcp (filesystem={s})\n", .{
+                launch.mcp_port,
+                if (launch.mcp_root != null) "confined" else "off",
+            });
+        }
     }
 
     // `sushi run` on a TTY: chat REPL on a side thread. It polls

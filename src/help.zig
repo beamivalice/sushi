@@ -47,6 +47,9 @@ const shared =
     \\                      local server (claude, pi, omp, opencode, dsh,
     \\                      codex, hermes, zcode, grok, agy). `sushi launch <agent> -h`
     \\                      for options
+    \\  mcp                 Run a workspace-confined stdio JSON-RPC 2.0 MCP server
+    \\                      exposing Sushi chat/status tools and omp/pi RPC workers.
+    \\                      `sushi mcp --help` for options
     \\  kld capture|compare Write a teacher fixture (full-vocab logits at
     \\                      every greedy position), or teacher-force one
     \\                      through a model and report KLD / top-1 / NLL.
@@ -94,6 +97,11 @@ const shared =
     \\                      0.0.0.0 opens it to the local network)
     \\  --port <n>          Bind port, 1..65535 (default: 12345, or `server.port` in
     \\                        ~/.sushi/model-settings.json)
+    \\  --mcp-port <n>      Optional loopback HTTP MCP port on 127.0.0.1 (`POST /mcp`),
+    \\                        0..65535 (default: 0 = off; 12346 when enabled via
+    \\                        `server.mcp_port` in ~/.sushi/model-settings.json)
+    \\  --mcp-root <dir>    Workspace root enabling confined file reads and omp/pi
+    \\                        RPC agent tools on the HTTP MCP listener (off by default)
     \\  --ctx-size <n>      Maximum context length (default and 0: the model's max).
     \\                        A value above the model's window is refused.
     \\  --config-overrides <json>   JSON object deep-merged into EVERY
@@ -512,7 +520,7 @@ pub const memory_bill_usage =
 pub const think_values = thinkParts("think_refusal", ", ");
 
 /// The commands the launcher takes: its own, the archs', and the rest.
-pub const known_commands = "run, pull, list, launch, kld, bench, convert, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
+pub const known_commands = "run, pull, list, launch, mcp, kld, bench, convert, repack, memory-bill, " ++ archCommands() ++ "update, or serve";
 
 fn archCommands() []const u8 {
     comptime {
@@ -586,5 +594,5 @@ test "the arch gate order and the packs' product names make the refusal lists" {
     try std.testing.expectEqualStrings("qwen4_exp, mimo_v2, glm5_next, deepseek_v41, hy_v4_flash or step5_vl", packs.served_types_or);
     try std.testing.expectEqualStrings("GLM low|high|max, Hy4 off|high|max, Step-5 low|medium|high|xhigh|max, Qwen off|low|medium|xhigh, MiMo off or any level (on)", think_values);
     try std.testing.expectEqualStrings("qwen3.8-flash-next[:tag], qwen4-35b-a3b[:tag], glm-5.3-flash[:tag], deepseek-v4.1-flash[:tag], hy4-flash[:tag]", packs.pull_short_names);
-    try std.testing.expectEqualStrings("run, pull, list, launch, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
+    try std.testing.expectEqualStrings("run, pull, list, launch, mcp, kld, bench, convert, repack, memory-bill, update, or serve", known_commands);
 }
