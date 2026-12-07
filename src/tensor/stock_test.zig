@@ -9,7 +9,7 @@ const stock = @import("stock.zig");
 const matmul = @import("matmul.zig");
 const registry = @import("pipeline_registry.zig");
 const manifest = @import("../pipeline_manifest.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 
 const Tensor = core.Tensor;
 const Dtype = core.Dtype;
@@ -671,7 +671,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
         .{ .name = "suhd", .dtype = .float16, .scalar = false },
         .{ .name = "slots", .dtype = .uint32, .scalar = false },
     };
-    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    const has_nax = device.current().has(.matrix_g17);
     const coop_ins = [_]catalog.RuntimeInput{
         .{ .name = "x", .dtype = .float16, .scalar = false },
         .{ .name = "trellis", .dtype = .uint16, .scalar = false },
@@ -790,7 +790,7 @@ test "stock metallib: precompiled FC_NHW readers match host bit-for-bit across s
     const kernel_mod = @import("kernel.zig");
     const exl3_mod = @import("sushi_exl3");
     const format = exl3_mod.format;
-    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    const has_nax = device.current().has(.matrix_g17);
 
     // 16x16 identity in f16 for GEMM (y = I * W = W bit-for-bit) and lane-ordered [16, 128] identity prefix for down_prepared.
     var eye16: [16 * 16]u16 = @splat(0);
@@ -1011,7 +1011,7 @@ test "stock metallib: shared SIMD FC specs resolve valid parameters, reject OOB,
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const catalog = @import("../metallib_catalog.zig");
-    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    const has_nax = device.current().has(.matrix_g17);
     const min_threads: usize = if (has_nax) 1024 else 640;
     // Kernels whose launches ask at most 256 threads a group (QSA's split core, the FP8 block gemvs, the gathered
     // down-reduce): an M1 Max grants them 384 to 576, so a GPU without matrix units holds them to what they ask.
@@ -1335,7 +1335,7 @@ test "stock metallib: fused EXL3 FC resolution, slot disjointness, PSO headroom,
         }
     }.check;
 
-    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    const has_nax = device.current().has(.matrix_g17);
     var res: catalog.Resolved = undefined;
     var nbuf: [192]u8 = undefined;
 
@@ -2773,7 +2773,7 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
     const dev = try metal.device();
     const l = try stock.lib(dev);
     const catalog = @import("../metallib_catalog.zig");
-    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    const has_nax = device.current().has(.matrix_g17);
 
     var pso_batch: PsoBatch = .{};
     defer pso_batch.deinit(testing.allocator);
@@ -3522,7 +3522,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const l = try stock.lib(dev);
     const catalog = @import("../metallib_catalog.zig");
     const exl3_mod = @import("metallib_exl3_common.zig");
-    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    const has_nax = device.current().has(.matrix_g17);
     var res: catalog.Resolved = undefined;
 
     // Collect every resolved PSO check across sections 1..15 and specialize them in parallel so
@@ -4870,7 +4870,7 @@ test "stock metallib: sushi_rg_fold pair_split, pair_prepared, and down_prepared
         }
     }.check;
 
-    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    const has_nax = device.current().has(.matrix_g17);
     var res: catalog.Resolved = undefined;
     var nbuf: [224]u8 = undefined;
 

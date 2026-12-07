@@ -956,8 +956,7 @@ expect_red "the OS version read outside the device profile" "\[device-probe\] os
 expect_red "the GPU's name read outside the device profile" "\[device-probe\] arch: \"architecture\" is read here"
 
 tree
-mkdir -p "$TMP/t/src/exl3"
-printf '%s\n' 'const std = @import("std");' 'pub fn withheld() bool {' '    return std.c.getenv("SUSHI_FORCE_GPU_FAMILY_FALLBACK") != null;' '}' > "$TMP/t/src/exl3/device.zig"
+printf '%s\n' 'const std = @import("std");' 'pub fn withheld() bool {' '    return std.c.getenv("SUSHI_FORCE_GPU_FAMILY_FALLBACK") != null;' '}' > "$TMP/t/src/device.zig"
 printf '%s\n' 'const names = [_][]const u8{ "SUSHI_FORCE_GPU_FAMILY_FALLBACK", "MLX_METAL_GPU_ARCH" };' \
   'pub fn count() usize {' '    const text = "architecture";' '    return names.len + text.len;' '}' > "$TMP/t/src/p.zig"
 expect_green "the device profile's own reads, and the names in a list or a constant"
@@ -1652,7 +1651,7 @@ printf '%s\n' 'const std = @import("std");' 'pub fn ok() usize { return @sizeOf(
 printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/exl3/kernels_source_i8.zig"
 printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'pub fn ok() void { _ = f16; }' > "$TMP/t/src/exl3/kernels_source_fused.zig"
 printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const i8s = @import("kernels_source_i8.zig");' 'const fsd = @import("kernels_source_fused.zig");' 'pub fn ok() void { _ = f16; _ = i8s; _ = fsd; }' > "$TMP/t/src/exl3/rate_groups_kernels.zig"
-printf '%s\n' 'const dev = @import("device.zig");' 'pub fn ok() void { _ = dev; }' > "$TMP/t/src/exl3/policy.zig"
+printf '%s\n' 'const dev = @import("sushi_device");' 'pub fn ok() void { _ = dev; }' > "$TMP/t/src/exl3/policy.zig"
 printf '%s\n' 'const f16 = @import("kernels_source_f16.zig");' 'const pol = @import("policy.zig");' 'pub fn ok() void { _ = f16; _ = pol; }' > "$TMP/t/src/exl3/expert_exl3_kernels.zig"
 printf '%s\n' 'const rgk = @import("rate_groups_kernels.zig");' 'const k = @import("expert_exl3_kernels.zig");' 'pub fn ok() void { _ = rgk; _ = k; }' > "$TMP/t/src/exl3/rate_groups.zig"
 printf '%s\n' 'const c = @import("metallib_custom.zig");' 'const e = @import("sushi_exl3");' 'pub fn ok() void { _ = c; _ = e; }' > "$TMP/t/src/tensor/metallib_exl3_common.zig"

@@ -8,9 +8,9 @@
 //!             `src/exl3/kernels_source_fused.zig` -> Tier 0 (disjoint from `kernels_source_i8.zig`)
 //!     Tier 2: `src/exl3/rate_groups_kernels.zig`  -> Tiers 0..1 only
 //!
-//!   EXL3 pure host policy/device leaves (MLX-free, zero `expert_exl3.zig`, zero codegen/dispatch):
-//!     `src/exl3/device.zig` -> `std` / `builtin` only
-//!     `src/exl3/policy.zig` -> `std` / `builtin` / `device.zig` only
+//!   Pure host device/policy leaves (MLX-free, zero `expert_exl3.zig`, zero codegen/dispatch):
+//!     `src/device.zig`      -> `std` / `builtin` only
+//!     `src/exl3/policy.zig` -> `std` / `builtin` / `sushi_device` only
 //!
 //!   EXL3 host dispatch & rate groups:
 //!     `src/exl3/expert_exl3_kernels.zig` -> never imports `rate_groups*`, `project_rows.zig`, `root.zig`,
@@ -50,7 +50,7 @@ fn roleOf(file: []const u8) ?Role {
     if (std.mem.eql(u8, file, "src/exl3/kernels_source_i8.zig")) return .source_i8;
     if (std.mem.eql(u8, file, "src/exl3/kernels_source_fused.zig")) return .source_fused;
     if (std.mem.eql(u8, file, "src/exl3/rate_groups_kernels.zig")) return .rg_kernels;
-    if (std.mem.eql(u8, file, "src/exl3/device.zig")) return .device_leaf;
+    if (std.mem.eql(u8, file, "src/device.zig")) return .device_leaf;
     if (std.mem.eql(u8, file, "src/exl3/policy.zig")) return .policy_leaf;
     if (std.mem.eql(u8, file, "src/exl3/expert_exl3_kernels.zig")) return .kernels_dispatch;
     if (std.mem.eql(u8, file, "src/exl3/rate_groups.zig")) return .rate_groups_dispatch;
@@ -75,9 +75,7 @@ const allowed_rg_kernels = [_][]const u8{
     "src/exl3/kernels_source_fused.zig",
 };
 
-const allowed_policy_leaf = [_][]const u8{
-    "src/exl3/device.zig",
-};
+const allowed_policy_modules = [_][]const u8{ "std", "builtin", "sushi_device" };
 
 const forbidden_kernels_dispatch = [_][]const u8{
     "src/exl3/rate_groups.zig",
@@ -113,7 +111,7 @@ const forbidden_rate_groups_dispatch = [_][]const u8{
     "src/exl3/prefill_grid.zig",
 };
 
-const allowed_metallib_modules = [_][]const u8{ "std", "builtin", "sushi_exl3" };
+const allowed_metallib_modules = [_][]const u8{ "std", "builtin", "sushi_exl3", "sushi_device" };
 
 const allowed_metallib_common = [_][]const u8{
     "src/tensor/metallib_custom.zig",
@@ -194,15 +192,12 @@ fn violationFor(arena: std.mem.Allocator, role: Role, dir: []const u8, target: [
         },
         .policy_leaf => {
             if (!is_zig) {
-                if (!contains(&std_only_modules, target)) {
-                    return "exl3/policy.zig must stay MLX-free (only std/builtin/device.zig)";
+                if (!contains(&allowed_policy_modules, target)) {
+                    return "exl3/policy.zig must stay MLX-free (only std/builtin/sushi_device)";
                 }
                 return null;
             }
-            if (!contains(&allowed_policy_leaf, resolved)) {
-                return "exl3/policy.zig may only import device.zig (no codegen, expert_exl3, dispatch, or arch imports)";
-            }
-            return null;
+            return "exl3/policy.zig may only import sushi_device (no .zig, codegen, expert_exl3, dispatch, or arch imports)";
         },
         .kernels_dispatch => {
             if (!is_zig) return null;

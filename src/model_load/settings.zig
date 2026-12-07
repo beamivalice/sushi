@@ -717,7 +717,7 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
     var joins = ModelConfig{ .model_type = "hy_v4_flash" };
     joins.expert_resident = true;
     joins.cooler.for_test = true;
-    const scope = @import("sushi_exl3").device.forceMatrix(false);
+    const scope = @import("sushi_device").forceMatrix(false);
     defer scope.end();
     try testing.expect(!arch_config.exclusiveDecode(&joins));
     try testing.expectEqual(@as(u32, 16), arch_flags.settingsFit(&joins).max_concurrent_cap);

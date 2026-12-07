@@ -1,8 +1,7 @@
 //! Machine limits, declared wired ceiling, GPU floor, command-buffer cadence, raw/fit memory readings,
 //! promised active bytes, available bytes, and settle waits (MLX-free, host tier).
 const std = @import("std");
-const sushi_exl3 = @import("sushi_exl3");
-const device = sushi_exl3.device;
+const device = @import("sushi_device");
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
 const model_settings = @import("model_settings.zig");

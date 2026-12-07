@@ -1,7 +1,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const side_cache = @import("sushi_exl3").side_cache;
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 const dense_rows = @import("mtp_dense_rows.zig");
 const kv_quant_config = @import("kv_quant_config.zig");
 

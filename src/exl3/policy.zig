@@ -4,7 +4,7 @@
 //! lives here as a single source of truth, parameterized strictly by tensor geometry, `SharedMode`,
 //! row/slot counts, `device.Profile`, and explicit test/bench overrides — zero architecture names.
 const std = @import("std");
-const device = @import("device.zig");
+const device = @import("sushi_device");
 
 /// Maximum rows routed to the decode GEMV chain before switching to the prefill GEMM arm.
 pub const DECODE_ROWS_MAX: usize = 16;

@@ -1,4 +1,4 @@
-const device = @import("device.zig");
+const device = @import("sushi_device");
 const policy = @import("policy.zig");
 const exl3 = @import("expert_exl3.zig");
 const kernel_src = @import("kernel_source.zig");

@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const device = @import("sushi_exl3").device;
+const device = @import("sushi_device");
 const route = @import("route.zig");
 const core = @import("core.zig");
 const ops = @import("ops.zig");

@@ -1,7 +1,8 @@
-//! The GPU this process runs on, read once: its generation and class letter, the compute units its kernels may use, and
-//! the OS it runs under. Every kernel arm is chosen from this profile; nothing else reads the GPU's name, the OS version
-//! or the QA switch (`zig build lint`, rule `device-probe`).
+//! The device this process runs on, read once: the GPU's generation, class letter, compute units and core count,
+//! physical RAM, and the OS version it runs under. Every kernel arm and machine-fact decision asks this profile;
+//! nothing else reads the GPU's name, the OS version or the QA switch (`zig build lint`, rule `device-probe`).
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// A compute unit of a GPU that a kernel arm is written for. A later chip's own unit is a new tag here and a row in
 /// `unit_rows`: no generation number implies a unit anywhere else.
@@ -15,7 +16,7 @@ pub const Unit = enum {
 pub const Units = std.EnumSet(Unit);
 
 /// The letter that ends an architecture name (`applegpu_g17s`). MLX's tile choices switch on it, so the stock ops held
-/// to MLX's bytes do too: `p` is a phone, `d` the widest desktop class, and an M5 Max reports `s`.
+/// to MLX's bytes do too: `p` is a phone, `d` the widest desktop class (dual-die Ultra), and an M5 Max reports `s`.
 pub const Class = enum {
     g,
     s,
@@ -40,10 +41,12 @@ pub const Os = struct {
     major: u32 = 0,
     minor: u32 = 0,
 
-    /// "26.4" or "26.4.1". A part that is not a number reads as 0, so garbage never meets a floor.
+    /// "26", "26.4", or "26.4.1". A part that is not a number reads as 0; when major is 0, minor is clamped to 0 so
+    /// garbage like "x.5" never yields a partial version and never meets a floor.
     pub fn parse(text: []const u8) Os {
         var it = std.mem.splitScalar(u8, text, '.');
         const major = std.fmt.parseInt(u32, it.first(), 10) catch 0;
+        if (major == 0) return .{};
         const minor: u32 = if (it.next()) |part| (std.fmt.parseInt(u32, part, 10) catch 0) else 0;
         return .{ .major = major, .minor = minor };
     }
@@ -79,6 +82,15 @@ fn row(unit: Unit) ?UnitRow {
     return null;
 }
 
+/// Raw hardware and OS probe readings for pure `Profile.fromProbes` construction (no syscalls, IOKit, Metal, or env).
+pub const Probes = struct {
+    arch: []const u8 = "",
+    os: []const u8 = "",
+    withheld: bool = false,
+    ram_bytes: u64 = 0,
+    gpu_cores: u32 = 0,
+};
+
 pub const Profile = struct {
     /// 0 when the name names no Apple GPU generation.
     generation: u32,
@@ -90,10 +102,24 @@ pub const Profile = struct {
     os: Os,
     /// The QA switch: every unit past `simd` is withheld, so an M5 runs the arms an M1 to M4 runs.
     withheld: bool,
+    /// Total physical RAM in bytes (`hw.memsize`), read once. 0 = unknown, never "tiny".
+    ram_bytes: u64 = 0,
+    /// Physical Apple Silicon GPU core count (`AGXAccelerator` `gpu-core-count`), read once without waking the GPU.
+    /// 0 = unknown / unavailable.
+    gpu_cores: u32 = 0,
 
     /// `arch` is Metal's architecture name, any case: `applegpu_g` or `g`, the generation's digits, at most one class
     /// letter. Anything else (a compiler target such as `air64_v27`) names no generation.
     pub fn from(arch: []const u8, os: Os, withheld: bool) Profile {
+        return fromParts(arch, os, withheld, 0, 0);
+    }
+
+    /// Pure construction from raw probe inputs (`arch` string, `os` version string, QA switch, RAM bytes, GPU cores).
+    pub fn fromProbes(probes: Probes) Profile {
+        return fromParts(probes.arch, Os.parse(probes.os), probes.withheld, probes.ram_bytes, probes.gpu_cores);
+    }
+
+    fn fromParts(arch: []const u8, os: Os, withheld: bool, ram_bytes: u64, gpu_cores: u32) Profile {
         const parsed = parseArch(arch);
         var chip = Units.initOne(.simd);
         var units = Units.initOne(.simd);
@@ -104,11 +130,30 @@ pub const Profile = struct {
             chip.insert(r.unit);
             if (!withheld and os.atLeast(r.os.major, r.os.minor)) units.insert(r.unit);
         }
-        return .{ .generation = parsed.generation, .class = parsed.class, .chip = chip, .units = units, .os = os, .withheld = withheld };
+        return .{
+            .generation = parsed.generation,
+            .class = parsed.class,
+            .chip = chip,
+            .units = units,
+            .os = os,
+            .withheld = withheld,
+            .ram_bytes = ram_bytes,
+            .gpu_cores = gpu_cores,
+        };
     }
 
     pub fn has(self: Profile, unit: Unit) bool {
         return self.units.contains(unit);
+    }
+
+    /// Number of GPU dies: 2 for Ultra (`class == .d` on a recognized Apple GPU generation), 1 otherwise.
+    pub fn dies(self: Profile) u8 {
+        return if (self.generation > 0 and self.class == .d) 2 else 1;
+    }
+
+    /// True for dual-die Ultra silicon (`class == .d` on a recognized Apple GPU generation).
+    pub fn isUltra(self: Profile) bool {
+        return self.dies() == 2;
     }
 
     /// The chip has `unit` and only this OS keeps a kernel from it.
@@ -168,7 +213,7 @@ var state = std.atomic.Value(State).init(.unread);
 var known: Profile = undefined;
 var replaced: ?Profile = null;
 
-/// The profile of this process's GPU. The first call reads the device; any thread may make it.
+/// The profile of this process's device. The first call reads the hardware; any thread may make it.
 pub fn current() Profile {
     if (replaced) |p| return p;
     while (true) switch (state.load(.acquire)) {
@@ -181,7 +226,7 @@ pub fn current() Profile {
     };
 }
 
-/// A test's GPU: `current` answers `p` until the returned scope ends. Tests only, one thread.
+/// A test's device: `current` answers `p` until the returned scope ends. Tests only, one thread.
 pub fn withProfile(p: Profile) Scope {
     const before = replaced;
     replaced = p;
@@ -215,16 +260,24 @@ pub fn forceMatrix(on: ?bool) Scope {
     return .{ .before = before };
 }
 
-/// This process's GPU with every unit past `simd` withheld, as the QA switch gives it.
+/// This process's device with every unit past `simd` withheld, as the QA switch gives it.
 pub fn simdOnly() Profile {
-    const p = current();
-    return .{ .generation = p.generation, .class = p.class, .chip = p.chip, .units = Units.initOne(.simd), .os = p.os, .withheld = true };
+    var p = current();
+    p.units = Units.initOne(.simd);
+    p.withheld = true;
+    return p;
 }
 
 fn read() Profile {
     var arch_buf: [64]u8 = undefined;
     var os_buf: [64]u8 = undefined;
-    return .from(archName(&arch_buf), Os.parse(osVersion(&os_buf)), envIsOne("SUSHI_FORCE_GPU_FAMILY_FALLBACK"));
+    return Profile.fromProbes(.{
+        .arch = archName(&arch_buf),
+        .os = osVersion(&os_buf),
+        .withheld = envIsOne("SUSHI_FORCE_GPU_FAMILY_FALLBACK"),
+        .ram_bytes = readRamBytes(),
+        .gpu_cores = readGpuCores(),
+    });
 }
 
 fn envIsOne(name: [*:0]const u8) bool {
@@ -244,6 +297,16 @@ extern "c" fn objc_autoreleasePoolPop(pool: ?*anyopaque) void;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;
+extern "c" fn IOServiceMatching(name: [*:0]const u8) ?*anyopaque;
+extern "c" fn IOServiceGetMatchingServices(port: u32, matching: ?*anyopaque, iter: *u32) i32;
+extern "c" fn IOIteratorNext(iter: u32) u32;
+extern "c" fn IORegistryEntryCreateCFProperty(entry: u32, key: ?*const anyopaque, alloc: ?*anyopaque, opts: u32) ?*anyopaque;
+extern "c" fn IOObjectRelease(obj: u32) i32;
+extern "c" fn CFGetTypeID(cf: ?*const anyopaque) usize;
+extern "c" fn CFNumberGetTypeID() usize;
+extern "c" fn CFStringCreateWithCString(alloc: ?*anyopaque, s: [*:0]const u8, enc: u32) ?*const anyopaque;
+extern "c" fn CFNumberGetValue(num: ?*const anyopaque, typ: u32, out: *anyopaque) u8;
+extern "c" fn CFRelease(cf: ?*const anyopaque) void;
 
 fn canonicalEncodingMatches(raw: [*:0]const u8, expected: []const u8) bool {
     var out_i: usize = 0;
@@ -315,6 +378,38 @@ pub fn osVersion(buf: []u8) []const u8 {
     return std.mem.sliceTo(buf[0..@min(len, buf.len)], 0);
 }
 
+/// Total physical RAM in bytes (`hw.memsize`). 0 on failure.
+fn readRamBytes() u64 {
+    var total_mem: u64 = 0;
+    var len: usize = @sizeOf(u64);
+    if (sysctlbyname("hw.memsize", @ptrCast(&total_mem), &len, null, 0) != 0) return 0;
+    if (len != @sizeOf(u64)) return 0;
+    return total_mem;
+}
+
+/// Physical Apple Silicon GPU core count from IORegistry (`AGXAccelerator` `gpu-core-count`),
+/// without waking the GPU. 0 on failure or non-macOS.
+fn readGpuCores() u32 {
+    if (comptime builtin.os.tag != .macos) return 0;
+    const matching = IOServiceMatching("AGXAccelerator") orelse return 0;
+    var iter: u32 = 0;
+    if (IOServiceGetMatchingServices(0, matching, &iter) != 0) return 0;
+    defer _ = IOObjectRelease(iter);
+    const entry = IOIteratorNext(iter);
+    if (entry == 0) return 0;
+    defer _ = IOObjectRelease(entry);
+    const utf8: u32 = 0x08000100;
+    const k_cores = CFStringCreateWithCString(null, "gpu-core-count", utf8) orelse return 0;
+    defer CFRelease(k_cores);
+    const prop = IORegistryEntryCreateCFProperty(entry, k_cores, null, 0) orelse return 0;
+    defer CFRelease(prop);
+    if (CFGetTypeID(prop) != CFNumberGetTypeID()) return 0;
+    var cores_i64: i64 = 0;
+    if (CFNumberGetValue(prop, 4, @ptrCast(&cores_i64)) == 0) return 0;
+    if (cores_i64 <= 0 or cores_i64 > 4096) return 0;
+    return @intCast(cores_i64);
+}
+
 fn copyInto(buf: []u8, text: []const u8) []const u8 {
     const n = @min(text.len, buf.len);
     @memcpy(buf[0..n], text[0..n]);
@@ -375,6 +470,80 @@ test "device: the generation and the class letter are read off the name" {
     try testing.expectEqual(@as(u32, 17), Profile.from("applegpu_g17x", ok_os, false).generation);
 }
 
+test "device: dies and isUltra distinguish Ultra from Max, Pro, base, phone, VM, and generation-less names" {
+    const cases = [_]struct { arch: []const u8, dies: u8, ultra: bool }{
+        .{ .arch = "applegpu_g17d", .dies = 2, .ultra = true },
+        .{ .arch = "applegpu_g13d", .dies = 2, .ultra = true },
+        .{ .arch = "AppleGPU_G15D", .dies = 2, .ultra = true },
+        .{ .arch = "g17d", .dies = 2, .ultra = true },
+        .{ .arch = "G17D", .dies = 2, .ultra = true },
+        .{ .arch = "applegpu_g17s", .dies = 1, .ultra = false },
+        .{ .arch = "applegpu_g16s", .dies = 1, .ultra = false },
+        .{ .arch = "applegpu_g17c", .dies = 1, .ultra = false },
+        .{ .arch = "applegpu_g15c", .dies = 1, .ultra = false },
+        .{ .arch = "applegpu_g17g", .dies = 1, .ultra = false },
+        .{ .arch = "applegpu_g17p", .dies = 1, .ultra = false },
+        .{ .arch = "g18p", .dies = 1, .ultra = false },
+        .{ .arch = "", .dies = 1, .ultra = false },
+        .{ .arch = "air64_v27", .dies = 1, .ultra = false },
+        .{ .arch = "applegpu_g17", .dies = 1, .ultra = false },
+        .{ .arch = "metal_d", .dies = 1, .ultra = false },
+        .{ .arch = "d", .dies = 1, .ultra = false },
+        .{ .arch = "g0d", .dies = 1, .ultra = false },
+        .{ .arch = "applegpu_g0d", .dies = 1, .ultra = false },
+    };
+    for (cases) |c| {
+        const p = Profile.fromProbes(.{ .arch = c.arch, .os = "26.4" });
+        try testing.expectEqual(c.dies, p.dies());
+        try testing.expectEqual(c.ultra, p.isUltra());
+    }
+}
+
+test "device: fromProbes builds pure profiles with RAM, GPU cores, OS, and QA switch" {
+    const empty = Profile.fromProbes(.{});
+    try testing.expectEqual(@as(u32, 0), empty.generation);
+    try testing.expectEqual(Class.other, empty.class);
+    try testing.expectEqual(@as(u32, 0), empty.os.major);
+    try testing.expectEqual(@as(u32, 0), empty.os.minor);
+    try testing.expectEqual(@as(u64, 0), empty.ram_bytes);
+    try testing.expectEqual(@as(u32, 0), empty.gpu_cores);
+    try testing.expectEqual(@as(u8, 1), empty.dies());
+    try testing.expect(!empty.isUltra());
+    try testing.expect(empty.units.eql(Units.initOne(.simd)));
+
+    const gib: u64 = 1 << 30;
+    const ultra = Profile.fromProbes(.{
+        .arch = "AppleGPU_G17D",
+        .os = "26.2.1",
+        .withheld = false,
+        .ram_bytes = 256 * gib,
+        .gpu_cores = 64,
+    });
+    try testing.expectEqual(@as(u32, 17), ultra.generation);
+    try testing.expectEqual(Class.d, ultra.class);
+    try testing.expectEqual(@as(u32, 26), ultra.os.major);
+    try testing.expectEqual(@as(u32, 2), ultra.os.minor);
+    try testing.expectEqual(@as(u64, 256 * gib), ultra.ram_bytes);
+    try testing.expectEqual(@as(u32, 64), ultra.gpu_cores);
+    try testing.expectEqual(@as(u8, 2), ultra.dies());
+    try testing.expect(ultra.isUltra());
+    try testing.expect(ultra.has(.matrix_g17));
+
+    const held = Profile.fromProbes(.{
+        .arch = "applegpu_g17d",
+        .os = "26.4",
+        .withheld = true,
+        .ram_bytes = 512 * gib,
+        .gpu_cores = 80,
+    });
+    try testing.expect(held.withheld);
+    try testing.expect(!held.has(.matrix_g17));
+    try testing.expect(held.chip.contains(.matrix_g17));
+    try testing.expectEqual(@as(u64, 512 * gib), held.ram_bytes);
+    try testing.expectEqual(@as(u32, 80), held.gpu_cores);
+    try testing.expect(held.isUltra());
+}
+
 test "device: an OS older than a unit's floor keeps the chip's unit from its kernels, and the profile says which leg is missing" {
     try testing.expect(matrix("applegpu_g17d", Os.parse("26.2"), false));
     try testing.expect(matrix("applegpu_g17d", Os.parse("27.0"), false));
@@ -395,14 +564,20 @@ test "device: the QA switch withholds every unit past SIMD and leaves the chip's
     try testing.expect(!p.osTooOldFor(.matrix_g17));
 }
 
-test "device: an OS version reads major and minor, and a part that is no number is 0" {
+test "device: an OS version reads major and minor, and clamps minor to 0 when major is 0" {
+    try testing.expectEqual(Os{ .major = 26, .minor = 0 }, Os.parse("26"));
+    try testing.expectEqual(Os{ .major = 26, .minor = 2 }, Os.parse("26.2.1"));
+    try testing.expectEqual(Os{ .major = 0, .minor = 0 }, Os.parse("x.5"));
+    try testing.expectEqual(Os{ .major = 0, .minor = 0 }, Os.parse("0.5"));
+    try testing.expectEqual(Os{ .major = 26, .minor = 0 }, Os.parse("26.x"));
+    try testing.expectEqual(Os{ .major = 0, .minor = 0 }, Os.parse(""));
     try testing.expect(Os.parse("26.2").atLeast(26, 2));
     try testing.expect(Os.parse("26.4.1").atLeast(26, 2));
     try testing.expect(Os.parse("27").atLeast(26, 2));
     try testing.expect(!Os.parse("26.1").atLeast(26, 2));
     try testing.expect(!Os.parse("26").atLeast(26, 2));
     try testing.expect(!Os.parse("25.5").atLeast(26, 2));
-    for ([_][]const u8{ "", "garbage", "26.x" }) |text| try testing.expect(!Os.parse(text).atLeast(26, 2));
+    for ([_][]const u8{ "", "garbage", "26.x", "x.5" }) |text| try testing.expect(!Os.parse(text).atLeast(26, 2));
     try testing.expect(Os.parse("26.3").atLeast(26, 3));
     try testing.expect(!Os.parse("26.2").atLeast(26, 3));
 }
@@ -416,23 +591,33 @@ test "device: a generation past the newest known keeps its units and is reported
 
 test "device: a test's profile answers until its scope ends, and scopes nest" {
     const real = current();
-    const m1 = Profile.from("applegpu_g13c", ok_os, false);
+    const gib: u64 = 1 << 30;
+    const m1 = Profile.fromProbes(.{ .arch = "applegpu_g13c", .os = "26.6", .ram_bytes = 32 * gib, .gpu_cores = 16 });
     {
         const outer = withProfile(m1);
         defer outer.end();
         try testing.expectEqual(@as(u32, 13), current().generation);
+        try testing.expectEqual(@as(u64, 32 * gib), current().ram_bytes);
+        try testing.expectEqual(@as(u32, 16), current().gpu_cores);
+        try testing.expect(!current().isUltra());
         {
-            const inner = withProfile(Profile.from("applegpu_g17s", ok_os, false));
+            const inner = withProfile(Profile.fromProbes(.{ .arch = "applegpu_g17d", .os = "26.6", .ram_bytes = 256 * gib, .gpu_cores = 64 }));
             defer inner.end();
             try testing.expect(current().has(.matrix_g17));
+            try testing.expect(current().isUltra());
+            try testing.expectEqual(@as(u64, 256 * gib), current().ram_bytes);
+            try testing.expectEqual(@as(u32, 64), current().gpu_cores);
         }
         try testing.expect(!current().has(.matrix_g17));
+        try testing.expectEqual(@as(u64, 32 * gib), current().ram_bytes);
     }
     try testing.expectEqual(real.generation, current().generation);
+    try testing.expectEqual(real.ram_bytes, current().ram_bytes);
+    try testing.expectEqual(real.gpu_cores, current().gpu_cores);
     try testing.expect(real.units.eql(current().units));
 }
 
-test "device: on a box with a GPU the process's profile holds the generation of its name and the OS it runs" {
+test "device: on a box with a GPU the process's profile holds the generation of its name, the OS, RAM, and GPU cores" {
     var buf: [64]u8 = undefined;
     const name = archName(&buf);
     if (name.len == 0) return error.SkipZigTest;
@@ -440,14 +625,18 @@ test "device: on a box with a GPU the process's profile holds the generation of 
     try testing.expectEqual(parseArch(name).generation, p.generation);
     try testing.expect(p.generation >= 13);
     try testing.expect(p.os.major >= 26);
+    try testing.expect(p.ram_bytes > 0);
+    if (comptime builtin.os.tag == .macos) try testing.expect(p.gpu_cores > 0);
     try testing.expect(p.has(.simd));
 }
 
-test "device: the process's own profile with its units withheld keeps the chip and the OS" {
+test "device: the process's own profile with its units withheld keeps the chip, OS, RAM, and GPU cores" {
     const p = simdOnly();
     try testing.expect(p.withheld);
     try testing.expect(p.units.eql(Units.initOne(.simd)));
     try testing.expectEqual(current().generation, p.generation);
+    try testing.expectEqual(current().ram_bytes, p.ram_bytes);
+    try testing.expectEqual(current().gpu_cores, p.gpu_cores);
     try testing.expect(p.chip.eql(current().chip));
 }
 
