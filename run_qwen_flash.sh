@@ -264,24 +264,25 @@ case "$QUANT_CHOICE" in
         MODEL_NAME="Qwen4-35B-A3B-Sushi-STQ-4bpw"
         IS_QWEN4_35B=true
         ;;
-    stq-4|stq-4bpw|4|4bpw|stq-4-uncensored|4-uncensored|4bpw-uncensored)
+    1|stq-4|stq-4bpw|4bpw)
         TARGET_LIMIT=88000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-4bpw"
-        case "$QUANT_CHOICE" in
-            stq-4-uncensored|4-uncensored|4bpw-uncensored)
-                CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
-                ;;
-        esac
         ;;
-    2.75|2.75bpw|2.75-v2|2.75bpw-v2|2.75-v2-uncensored|*)
+    2|stq-4-uncensored|4-uncensored|4bpw-uncensored)
+        TARGET_LIMIT=88000
+        MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-4bpw"
+        CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
+        ;;
+    4|2.75-v2-uncensored)
         TARGET_LIMIT=69000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"
         STQ_V2=true
-        case "$QUANT_CHOICE" in
-            2.75-v2-uncensored)
-                CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
-                ;;
-        esac
+        CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
+        ;;
+    3|2.75|2.75bpw|2.75-v2|2.75bpw-v2|*)
+        TARGET_LIMIT=69000
+        MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"
+        STQ_V2=true
         ;;
 esac
 
@@ -358,6 +359,13 @@ if (( ${#CVECTOR_FLAG[@]} )) && [[ "$SUSHI_HELP" != *"--control-vector "* ]]; th
     exit 1
 fi
 
+is_valid_loop_dir() {
+    local d=$1
+    [ -n "$d" ] || return 1
+    { [ -f "$d/loop_adapter_mlx.safetensors" ] && [ -f "$d/loop_adapter_mlx.json" ]; } ||
+    { [ -f "$d/loop.json" ] && [ -f "$d/entry.safetensors" ]; }
+}
+
 LOOP_DEPTH="${LOOP_DEPTH:-}"
 LOOP_FLAGS=()
 if [ -n "$LOOP_DEPTH" ] && ! [[ "$LOOP_DEPTH" =~ ^[1-9][0-9]*$ ]]; then
@@ -365,14 +373,17 @@ if [ -n "$LOOP_DEPTH" ] && ! [[ "$LOOP_DEPTH" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 if [ -z "$LOOP_DEPTH" ]; then
-    if [[ "$SUSHI_HELP" =~ --loop-depth([[:space:]]|=|$) ]]; then
-        LOOP_DEPTH=2
-    else
-        LOOP_DEPTH=1
-    fi
     if [ -n "$LOOP_DIR_OVERRIDE" ]; then
         LOOP_EXPLICIT=true
+        case "$LOOP_DIR_OVERRIDE" in
+            mlx-t3|35b-mlx-t3|sushi-t3|35b-sushi-t3) LOOP_DEPTH=3 ;;
+            *) LOOP_DEPTH=2 ;;
+        esac
+    elif [[ "$SUSHI_HELP" =~ --loop-depth([[:space:]]|=|$) ]]; then
+        LOOP_DEPTH=2
+        LOOP_EXPLICIT=false
     else
+        LOOP_DEPTH=1
         LOOP_EXPLICIT=false
     fi
 else
@@ -392,11 +403,11 @@ if [ "$LOOP_DEPTH" -ge 2 ]; then
         sushi-t2|35b-sushi-t2) LOOP_DIR="$QWEN4_35B_LOOP_ROOT/sushi/default_t2" ;;
         "")
             if [ "$IS_QWEN4_35B" = true ]; then
-                if [ "$LOOP_DEPTH" -eq 2 ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t2/loop_adapter_mlx.safetensors" ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t2/loop_adapter_mlx.json" ]; then
+                if [ "$LOOP_DEPTH" -eq 2 ] && is_valid_loop_dir "$QWEN4_35B_LOOP_ROOT/mlx/default_t2"; then
                     LOOP_DIR="$QWEN4_35B_LOOP_ROOT/mlx/default_t2"
-                elif [ "$LOOP_DEPTH" -ge 3 ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t3/loop_adapter_mlx.safetensors" ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t3/loop_adapter_mlx.json" ]; then
+                elif [ "$LOOP_DEPTH" -ge 3 ] && is_valid_loop_dir "$QWEN4_35B_LOOP_ROOT/mlx/default_t3"; then
                     LOOP_DIR="$QWEN4_35B_LOOP_ROOT/mlx/default_t3"
-                elif [ -f "$MODEL_PATH/loop/loop_adapter_mlx.safetensors" ] && [ -f "$MODEL_PATH/loop/loop_adapter_mlx.json" ]; then
+                elif is_valid_loop_dir "$MODEL_PATH/loop"; then
                     LOOP_DIR="$MODEL_PATH/loop"
                 elif [ "$LOOP_EXPLICIT" = false ]; then
                     LOOP_DEPTH=1
@@ -405,9 +416,9 @@ if [ "$LOOP_DEPTH" -ge 2 ]; then
                     echo "❌ 错误: 未找到 Qwen4-35B-A3B loop 适配器文件（已检查 $QWEN4_35B_LOOP_ROOT 和 $MODEL_PATH/loop）" >&2
                     exit 1
                 fi
-            elif [ -f "$MODEL_PATH/loop/loop_adapter_mlx.safetensors" ] && [ -f "$MODEL_PATH/loop/loop_adapter_mlx.json" ]; then
+            elif is_valid_loop_dir "$MODEL_PATH/loop"; then
                 LOOP_DIR="$MODEL_PATH/loop"
-            elif [ -f "$SHARED_LOOP_DIR/loop_adapter_mlx.safetensors" ] && [ -f "$SHARED_LOOP_DIR/loop_adapter_mlx.json" ]; then
+            elif is_valid_loop_dir "$SHARED_LOOP_DIR"; then
                 LOOP_DIR="$SHARED_LOOP_DIR"
             elif [ "$LOOP_EXPLICIT" = false ]; then
                 LOOP_DEPTH=1
@@ -419,7 +430,7 @@ if [ "$LOOP_DEPTH" -ge 2 ]; then
             ;;
         *) LOOP_DIR="$LOOP_DIR_OVERRIDE" ;;
     esac
-    if [ -n "$LOOP_DIR" ] && { [ ! -f "$LOOP_DIR/loop_adapter_mlx.safetensors" ] || [ ! -f "$LOOP_DIR/loop_adapter_mlx.json" ]; }; then
+    if [ -n "$LOOP_DIR" ] && ! is_valid_loop_dir "$LOOP_DIR"; then
         echo "❌ 错误: loop 适配器目录无效或缺少文件: $LOOP_DIR" >&2
         exit 1
     fi

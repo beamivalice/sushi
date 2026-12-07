@@ -66,3 +66,43 @@ grep -Fxq -- '2' "$TEST_ARGV"
 rm "$TEST_ARGV"
 expect_refusal 35b --perf --loop="$scratch/missing-loop"
 expect_refusal 35b --perf --loop-depth=abc
+
+# Preset *-t3 implies --loop-depth 3, and split-bundle (loop.json + entry.safetensors) is accepted.
+loop_35b_root="$scratch/home/.sushi/models/sliderforthewin/Looped-Qwen4-35B-A3B"
+mkdir -p "$loop_35b_root/mlx/default_t3" "$loop_35b_root/sushi/default_t3"
+: > "$loop_35b_root/mlx/default_t3/loop_adapter_mlx.json"
+: > "$loop_35b_root/mlx/default_t3/loop_adapter_mlx.safetensors"
+: > "$loop_35b_root/sushi/default_t3/loop.json"
+: > "$loop_35b_root/sushi/default_t3/entry.safetensors"
+launch 35b --perf --loop=mlx-t3
+grep -Fxq -- "$loop_35b_root/mlx/default_t3" "$TEST_ARGV"
+grep -Fxq -- '3' "$TEST_ARGV"
+rm "$TEST_ARGV"
+launch 35b --perf --loop=sushi-t3
+grep -Fxq -- "$loop_35b_root/sushi/default_t3" "$TEST_ARGV"
+grep -Fxq -- '3' "$TEST_ARGV"
+rm "$TEST_ARGV"
+
+# Explicit --loop=<dir> must be refused (not silently ignored) on binaries lacking --loop-depth.
+TEST_LOOP=0 expect_refusal 35b --perf --loop="$custom_loop"
+
+# Numeric CLI positional choices 1..5 match the interactive menu.
+launch 1 --perf --no-loop
+grep -Fxq -- "$model_root/Qwen3.8-Flash-Next-Sushi-STQ-4bpw" "$TEST_ARGV"
+if grep -Fxq -- '--control-vector' "$TEST_ARGV"; then echo "unexpected --control-vector for choice 1" >&2; exit 1; fi
+rm "$TEST_ARGV"
+launch 2 --perf --no-loop
+grep -Fxq -- "$model_root/Qwen3.8-Flash-Next-Sushi-STQ-4bpw" "$TEST_ARGV"
+grep -Fxq -- '--control-vector' "$TEST_ARGV"
+rm "$TEST_ARGV"
+launch 3 --perf --no-loop
+grep -Fxq -- "$model_root/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw" "$TEST_ARGV"
+if grep -Fxq -- '--control-vector' "$TEST_ARGV"; then echo "unexpected --control-vector for choice 3" >&2; exit 1; fi
+rm "$TEST_ARGV"
+launch 4 --perf --no-loop
+grep -Fxq -- "$model_root/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw" "$TEST_ARGV"
+grep -Fxq -- '--control-vector' "$TEST_ARGV"
+rm "$TEST_ARGV"
+launch 5 --perf --no-loop
+grep -Fxq -- "$model_root/Qwen4-35B-A3B-Sushi-STQ-4bpw" "$TEST_ARGV"
+rm "$TEST_ARGV"
