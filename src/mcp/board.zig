@@ -18,6 +18,9 @@ pub const DEFAULT_WAIT_MS: u64 = 30_000;
 /// `all` is reserved for `@all` broadcasts, so no agent may claim it.
 const BROADCAST_NAME = "all";
 
+/// The shared coordinator/client presence name; a client blocked waiting on it is the `@coordinator` pill.
+pub const COORDINATOR_NAME = "coordinator";
+
 fn isNameStart(c: u8) bool {
     return (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9');
 }
@@ -191,8 +194,42 @@ pub const Board = struct {
     clear_gen: u64 = 0,
     messages: std.ArrayList(Message) = .empty,
 
+    /// Clients currently blocked inside `waitJson`/`waitJsonWithPeer` awaiting `@coordinator`.
+    /// Both fields are only mutated and read under `mu`.
+    coordinator_waiters: u32 = 0,
+    /// Last wall-clock ms at which a coordinator wait started or a coordinator post landed.
+    coordinator_last_seen_ms: i64 = 0,
+
     pub fn init(allocator: std.mem.Allocator, io: std.Io) Board {
         return .{ .allocator = allocator, .io = io };
+    }
+
+    /// True when at least one client is blocked in a board wait for `@coordinator` right now,
+    /// i.e. the `@coordinator` presence pill in the worker board UI should be live.
+    pub fn isCoordinatorOnline(self: *Board) bool {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.coordinator_waiters > 0;
+    }
+
+    /// Wall-clock ms at which a coordinator wait/post was last observed, or 0 if never.
+    pub fn coordinatorLastSeenMs(self: *Board) i64 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.coordinator_last_seen_ms;
+    }
+
+    /// Caller holds `mu`. Tracks a client entering (`entering = true`) or leaving a wait for `mention`:
+    /// only `@coordinator` waits feed the presence counter and the last-seen stamp.
+    fn accountWaiterLocked(self: *Board, mention: ?[]const u8, entering: bool) void {
+        const m = mention orelse return;
+        if (!std.mem.eql(u8, m, COORDINATOR_NAME)) return;
+        if (entering) {
+            self.coordinator_waiters += 1;
+            self.coordinator_last_seen_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        } else if (self.coordinator_waiters > 0) {
+            self.coordinator_waiters -= 1;
+        }
     }
 
     /// Wakes every blocked `waitJson` waiter so they observe `shutting_down` and return.
@@ -241,6 +278,10 @@ pub const Board = struct {
             // never reports a `head` for a message that was not kept or skips a sequence number.
             self.next_seq += 1;
             self.head_seq = seq;
+            // `coordinator` activity is a presence hint too (post/wait both count).
+            if (std.mem.eql(u8, agent, COORDINATOR_NAME)) {
+                self.coordinator_last_seen_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            }
             const clear_gen = self.clear_gen;
             if (self.messages.items.len > MAX_MESSAGES) {
                 const oldest = self.messages.orderedRemove(0);
@@ -381,6 +422,12 @@ pub const Board = struct {
         defer self.mu.unlock(self.io);
         const start_clear_gen = self.clear_gen;
 
+        // Coordinator presence: count a *blocking* waiter only once we know we are actually
+        // going to sleep on `cv`, so immediate exits (timeout_ms=0, stale cursor, cancelled)
+        // never flicker the pill on. `defer` runs before `self.mu.unlock` (LIFO).
+        var presence_held = false;
+        defer if (presence_held) self.accountWaiterLocked(mention, false);
+
         if (wake_bound) {
             while (!self.hasMatchingAfterLocked(since, mention)) {
                 if (self.clear_gen != start_clear_gen or since > self.head_seq) {
@@ -403,6 +450,10 @@ pub const Board = struct {
                 if (now_ns >= deadline_ns) {
                     timed_out = true;
                     break;
+                }
+                if (!presence_held) {
+                    self.accountWaiterLocked(mention, true);
+                    presence_held = true;
                 }
                 const rem_ns = deadline_ns - now_ns;
                 const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
@@ -1072,4 +1123,86 @@ test "mcp_board: clear_gen starts at 0, increments on clear, and appears in read
         try testing.expectEqual(@as(i64, 0), pw2.value.object.get("head").?.integer);
         try testing.expectEqual(@as(i64, 2), pw2.value.object.get("clear_gen").?.integer);
     }
+}
+test "mcp_board: coordinator presence is online while a client is blocked on a coordinator wait" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var board = Board.init(a, io);
+    defer board.deinit();
+
+    try std.testing.expect(!board.isCoordinatorOnline());
+    try std.testing.expectEqual(@as(i64, 0), board.coordinatorLastSeenMs());
+
+    // A non-coordinator mention wait never marks coordinator presence, even while blocking.
+    {
+        const other = try board.waitJson(a, 0, "alice", 10, 20, null);
+        defer a.free(other);
+        try std.testing.expect(!board.isCoordinatorOnline());
+        try std.testing.expectEqual(@as(u32, 0), board.coordinator_waiters);
+        try std.testing.expectEqual(@as(i64, 0), board.coordinatorLastSeenMs());
+    }
+
+    // A timeout_ms=0 coordinator wait returns immediately without flickering presence or last-seen.
+    {
+        const zero_wait = try board.waitJson(a, 0, "coordinator", 10, 0, null);
+        defer a.free(zero_wait);
+        try std.testing.expect(!board.isCoordinatorOnline());
+        try std.testing.expectEqual(@as(u32, 0), board.coordinator_waiters);
+        try std.testing.expectEqual(@as(i64, 0), board.coordinatorLastSeenMs());
+    }
+
+    // Spawn a real thread blocked on `@coordinator` wait and verify `isCoordinatorOnline() == true`
+    // while it is parked, then wake it via a `@coordinator` post and confirm clean release.
+    const Waiter = struct {
+        board: *Board,
+        a: std.mem.Allocator,
+        ok: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn run(self: *@This()) void {
+            const out = self.board.waitJson(self.a, 0, "coordinator", 10, 5_000, null) catch return;
+            defer self.a.free(out);
+            const parsed = parseJson(self.a, out) catch return;
+            defer parsed.deinit();
+            const timed_out = parsed.value.object.get("timed_out").?.bool;
+            const cancelled = parsed.value.object.get("cancelled").?.bool;
+            const msgs = parsed.value.object.get("messages").?.array.items;
+            if (!timed_out and !cancelled and msgs.len == 1) {
+                self.ok.store(true, .release);
+            }
+        }
+    };
+
+    var waiter = Waiter{ .board = &board, .a = a };
+    const t = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+
+    // Wait up to 2s for the waiter thread to enter the condvar sleep.
+    var saw_online = false;
+    var wait_iters: usize = 0;
+    while (wait_iters < 400) : (wait_iters += 1) {
+        if (board.isCoordinatorOnline()) {
+            saw_online = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(saw_online);
+    try std.testing.expect(board.coordinatorLastSeenMs() > 0);
+    const seen_while_waiting = board.coordinatorLastSeenMs();
+
+    // Wake the coordinator waiter by posting a `@coordinator` mention.
+    var wake = try board.post("alice", "@coordinator wake");
+    defer wake.deinit(a);
+    t.join();
+
+    try std.testing.expect(waiter.ok.load(.acquire));
+    try std.testing.expect(!board.isCoordinatorOnline());
+    try std.testing.expectEqual(@as(u32, 0), board.coordinator_waiters);
+    try std.testing.expect(board.coordinatorLastSeenMs() >= seen_while_waiting);
+
+    // Posting as `coordinator` also updates the last-seen stamp without marking online.
+    var p1 = try board.post("coordinator", "ack");
+    defer p1.deinit(a);
+    try std.testing.expect(board.coordinatorLastSeenMs() >= seen_while_waiting);
+    try std.testing.expect(!board.isCoordinatorOnline());
 }

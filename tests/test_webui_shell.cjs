@@ -1308,6 +1308,114 @@ async function main() {
       assert.deepEqual(errors, []);
       await context.close();
     }
+
+    {
+      // The @coordinator pill: a distinct pill leading #boardWorkers. Online shows a green dot and "online",
+      // standby a muted dot and "standby"; either way a true boolean or a @coordinator mention keeps it present.
+      // Clicking the pill or its @ button mentions the composer; it is external, so no abort and no worker count.
+      for (const online of [true, false]) {
+        const srv = makeServer();
+        const baseHandle = srv.handle;
+        const coordSrv = {
+          async handle(route) {
+            if (new URL(route.request().url()).pathname === '/api/board/workers') {
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+                coordinator_online: online,
+                workers: [{ worker_id: 'w1', name: 'alice', flavor: 'omp', pid: 42, state: 'idle', turns: 1, tool_calls: 0 }],
+              }) });
+            }
+            return baseHandle(route);
+          },
+        };
+        const { page, context } = await open(browser, coordSrv, '/board');
+        await page.waitForSelector('#boardWorkers .board-coordinator');
+        const info = await page.evaluate(() => {
+          const coord = document.querySelector('#boardWorkers .board-coordinator');
+          const workers = [...document.querySelectorAll('#boardWorkers .board-worker')];
+          return {
+            firstChild: document.getElementById('boardWorkers').firstElementChild === coord,
+            allCoord: workers.filter((c) => c.classList.contains('board-coordinator')).length,
+            name: coord.querySelector('.board-worker-name').textContent,
+            state: coord.querySelector('.board-worker-state').textContent,
+            dot: coord.querySelector('.dot').className,
+            aborts: coord.querySelectorAll('.board-worker-abort').length,
+            terminates: coord.querySelectorAll('button[title="Terminate"], [aria-label*="erminate"], .danger').length,
+            count: document.getElementById('boardWorkerCount').textContent,
+          };
+        });
+        assert.equal(info.firstChild, true, 'the coordinator pill leads the workers strip');
+        assert.deepEqual(info.allCoord, 1, 'the coordinator is rendered once');
+        assert.equal(info.name, '@coordinator', 'the coordinator pill names the coordinator');
+        assert.equal(info.state, online ? 'online' : 'standby', `a coordinator_online=${online} pill says ${online ? 'online' : 'standby'} (${info.state})`);
+        assert.ok(info.dot.includes(online ? 'ok' : 'off'), `the online dot is green, the standby dot muted (${info.dot})`);
+        assert.equal(info.aborts, 0, 'the coordinator pill never offers abort');
+        assert.equal(info.terminates, 0, 'the coordinator pill offers no terminate/stop button');
+        assert.equal(info.count, '1 active · 1 total', 'the coordinator is not counted as a worker');
+
+        await page.click('#boardWorkers .board-coordinator .board-worker-pick');
+        assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator pill mentions it in the composer');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'boardInput', 'and focuses the composer');
+        await page.fill('#boardInput', '');
+        await page.click('#boardWorkers .board-coordinator .board-worker-mention');
+        assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator @ button mentions it too');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'boardInput', 'and focuses the composer');
+
+        // Keyboard focus on a regular native worker pill survives a worker-strip re-render
+        // (dispatching click without stealing focus simulates the periodic 4s worker poll).
+        await page.focus('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+        const refreshDone = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/board/workers');
+        await page.evaluate(() => document.getElementById('boardRefresh').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await refreshDone;
+        await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
+        const keptFocus = await page.evaluate(() => {
+          const ae = document.activeElement;
+          const card = ae && ae.closest('.board-worker');
+          return !!(card && card.dataset.workerId === 'w1' && ae.classList.contains('board-worker-pick'));
+        });
+        assert.equal(keptFocus, true, 'keyboard focus stays on the regular worker pill across refresh');
+        await context.close();
+      }
+
+      // No boolean on the wire and no mention means no pill at all; a @coordinator post brings it back as standby.
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const sparseSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [] }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context } = await open(browser, sparseSrv, '/board');
+      await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
+      const sparseResp = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/board/workers');
+      await page.click('#boardRefresh');
+      await sparseResp;
+      await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
+      assert.equal(await page.locator('#boardWorkers .board-coordinator').count(), 0, 'no coordinator_online and no mention leaves no coordinator pill');
+      await context.close();
+
+      const feedSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [] }) });
+          }
+          if (url.pathname === '/api/board/messages') {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head: 1, messages: [{ seq: 1, agent: 'alice', ts_ms: Date.now(), text: 'morning @coordinator can you check the queue?' }] }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const posted = await open(browser, feedSrv, '/board');
+      await posted.page.waitForSelector('#boardWorkers .board-coordinator');
+      assert.equal(await posted.page.textContent('#boardWorkers .board-coordinator .board-worker-state'), 'standby', 'a mention-only coordinator reads standby until it replies');
+      assert.ok((await posted.page.textContent('#boardWorkers')).includes('No active native workers'), 'the empty worker list still explains itself beside the coordinator');
+      await posted.context.close();
+    }
+
     console.log('Web UI shell: passed');
   } finally {
     await browser.close();

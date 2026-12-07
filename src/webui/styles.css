@@ -762,6 +762,14 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
 #boardPanel .board-worker-mention { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; height: 26px; padding: 0 7px; border: 0; border-left: 1px solid var(--border); background: transparent; color: var(--text-2); font-size: var(--fs-xs); font-weight: 650; cursor: pointer; }
 #boardPanel .board-worker-mention:hover { background: var(--surface); color: var(--accent); }
 #boardPanel .board-worker-abort { width: 26px; height: 26px; border-left: 1px solid var(--border); border-radius: 0; color: var(--text-2); }
+#boardPanel .board-coordinator { border-color: var(--border-strong); }
+#boardPanel .board-coordinator.state-online { border-color: color-mix(in srgb, var(--ok) 45%, var(--border)); }
+#boardPanel .board-coordinator .board-worker-name { color: var(--accent); letter-spacing: -0.01em; }
+#boardPanel .board-coordinator .board-worker-pick:focus-visible, #boardPanel .board-coordinator .board-worker-mention:focus-visible { outline-offset: -2px; }
+#boardPanel .board-coordinator .board-worker-pick:focus-visible { background: var(--surface); }
+#boardPanel .board-coordinator .board-worker-mention:focus-visible { color: var(--accent); }
+#boardPanel .board-coordinator.state-standby { opacity: .78; }
+#boardPanel .board-coordinator.state-standby .dot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-3); }
 #boardPanel .board-worker-abort:hover { color: var(--err); }
 #boardPanel .board-log-drawer { display: flex; flex-direction: column; min-width: 0; }
 #boardPanel .board-log-drawer[hidden] { display: none; }

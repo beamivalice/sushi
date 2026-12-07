@@ -359,16 +359,18 @@ pub const HttpMcpServer = struct {
         return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
     }
 
+    /// `GET /board/workers`: the worker list plus the live `@coordinator` presence flag.
+    /// The pool status is `{"workers":[...]}`; we splice `coordinator_online` in right after the brace.
     pub fn handleBoardWorkers(self: *HttpMcpServer, allocator: std.mem.Allocator) BoardHttpResponse {
         var cancel_slot: mcp_http.CancelSlot = .{};
         const raw = self.ctx.pool.status(null, 0, 10, &cancel_slot) catch {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
         };
         defer self.allocator.free(raw);
-        const dup = allocator.dupe(u8, raw) catch {
+        const json = spliceCoordinatorOnline(allocator, raw, self.ctx.board.isCoordinatorOnline()) catch {
             return boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error");
         };
-        return .{ .status_code = 200, .status_line = "200 OK", .body = dup, .owned = true };
+        return .{ .status_code = 200, .status_line = "200 OK", .body = json, .owned = true };
     }
 
     pub fn handleBoardWorkerAbort(self: *HttpMcpServer, allocator: std.mem.Allocator, body: []const u8) BoardHttpResponse {
@@ -893,7 +895,53 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
     }
 }
 
+/// Splices the `@coordinator` presence flag into the pool's `{"workers":[...]}` status object,
+/// yielding `{"coordinator_online":true|false,"workers":[...]}`. Never mutates or frees `raw`.
+fn spliceCoordinatorOnline(allocator: std.mem.Allocator, raw: []const u8, online: bool) ![]u8 {
+    const flag = if (online) "true" else "false";
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+        const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+        if (inner.len > 0) {
+            return std.fmt.allocPrint(allocator, "{{\"coordinator_online\":{s},{s}}}", .{ flag, inner });
+        }
+    }
+    return std.fmt.allocPrint(allocator, "{{\"coordinator_online\":{s}}}", .{flag});
+}
+
 // ── Host Unit Tests ─────────────────────────────────────────────────────
+
+test "mcp_http_server: spliceCoordinatorOnline preserves workers and yields a valid boolean flag" {
+    const a = std.testing.allocator;
+    inline for (.{ true, false }) |online| {
+        const json = try spliceCoordinatorOnline(a, "{\"workers\":[{\"worker_id\":\"w1\",\"name\":\"alice\"}]}", online);
+        defer a.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(@as(usize, 2), obj.count());
+        try std.testing.expectEqual(online, obj.get("coordinator_online").?.bool);
+        const workers = obj.get("workers").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), workers.len);
+        try std.testing.expectEqualStrings("alice", workers[0].object.get("name").?.string);
+        try std.testing.expect(obj.get("worker_id") == null);
+    }
+
+    // Empty worker list & surrounding whitespace keep both keys valid.
+    const empty_json = try spliceCoordinatorOnline(a, " {\"workers\":[]} ", true);
+    defer a.free(empty_json);
+    try std.testing.expectEqualStrings("{\"coordinator_online\":true,\"workers\":[]}", empty_json);
+
+    // Empty JSON objects (`{}` / `{ }`), truncated braces, and malformed/empty bodies never emit trailing commas.
+    inline for (.{ "{}", "{ }", "{", "{garbage", "workers:[]", "" }) |input| {
+        const out = try spliceCoordinatorOnline(a, input, false);
+        defer a.free(out);
+        try std.testing.expectEqualStrings("{\"coordinator_online\":false}", out);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, out, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(false, parsed.value.object.get("coordinator_online").?.bool);
+    }
+}
 
 test "mcp_http_server: isLoopbackOrigin accepts loopback and rejects remote/smuggled origins" {
     try std.testing.expect(isLoopbackOrigin("http://127.0.0.1:12345"));

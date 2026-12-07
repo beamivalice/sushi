@@ -568,11 +568,32 @@ pub fn buildSystemPrompt(
     try out.print(
         allocator,
         "You are @{s}, a focused coding agent operating in workspace `{s}`.\n" ++
-            "Be concise, inspect code before editing, keep changes minimal, and verify your work.\n" ++
-            "Available tools:\n",
+            "Be concise, inspect code before editing, keep changes minimal, and verify your work.\n",
         .{ worker_name, cwd },
     );
-    if (allow.read_file) try out.appendSlice(allocator, "- `read_file`: read workspace files with line numbers (use start_line/end_line for large files).\n");
+    if (allow.read_file and allow.bash) {
+        try out.appendSlice(
+            allocator,
+            "Reading files: prefer the `read_file` tool over bash readers (`cat`, `sed`, `head`, `tail`, `less`, `awk`) —\n" ++
+                "it returns line-numbered, size-bounded output that will not truncate in the stream.\n",
+        );
+    }
+    if (allow.bash) {
+        try out.print(
+            allocator,
+            "Bash already runs in the workspace (`{s}`): never prefix commands with `cd {s} &&`; use paths relative to cwd.\n",
+            .{ cwd, cwd },
+        );
+    }
+    if (allow.board_post) {
+        try out.appendSlice(
+            allocator,
+            "Stay focused: pursue one concrete lead until it is fixed or confirmed, and post findings on the board promptly —\n" ++
+                "avoid long (20+ minute) rabbit holes; escalate to @coordinator instead of digging alone.\n",
+        );
+    }
+    try out.appendSlice(allocator, "Available tools:\n");
+    if (allow.read_file) try out.appendSlice(allocator, "- `read_file`: read workspace files with line numbers <=300 lines, <=24 KiB; pass a path relative to cwd.\n");
     if (allow.edit_file) try out.appendSlice(allocator, "- `edit_file`: exact string replacement in existing files, or create new files with empty old_string.\n");
     if (allow.bash) try out.appendSlice(allocator, "- `bash`: run shell commands in cwd (searches, git, tests, builds).\n");
     if (allow.board_post) try out.appendSlice(allocator, "- `board_post`: post updates to the shared board (`delivery`: auto/steer/follow_up/none; `notify: false` records silently).\n");
@@ -582,6 +603,7 @@ pub fn buildSystemPrompt(
             allocator,
             "Team coordination:\n" ++
                 "- Share concrete leads, verified contracts, or cross-cutting risks early via `board_post` so peers do not duplicate work.\n" ++
+                "- Ask `@coordinator` via `board_post` when you need a centralized orchestrator decision or action (sequencing, conflicts, peer notification).\n" ++
                 "- When notified of unread peer messages (`[board] N unread...`), call `board_read` if relevant to your task.\n" ++
                 "- Ask targeted `@peer` questions on shared seams; use `board_post` with `notify: false` for final summaries citing peers so you do not re-wake finished peers.\n",
         );

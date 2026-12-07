@@ -42,6 +42,8 @@
   let logTimer = null;
   let logAbort = null;
   let logFetchingGen = null;
+  let coordOnline = null;
+  let coordMentioned = false;
 
   const panel = () => q("boardPanel");
   const isVisible = () => active && document.visibilityState === "visible";
@@ -145,6 +147,10 @@
   function buildMessageRow(msg) {
     const row = el("article", "board-msg");
     row.dataset.seq = String(msg.seq);
+    if (!coordMentioned) {
+      const agent = String(msg.agent || "").toLowerCase();
+      if (agent === "coordinator" || /(^|[^A-Za-z0-9_.])@coordinator(?![A-Za-z0-9_(-])/i.test(String(msg.text || ""))) coordMentioned = true;
+    }
 
     const meta = el("div", "board-msg-meta");
     meta.appendChild(el("span", "board-seq num", "#" + msg.seq));
@@ -179,6 +185,7 @@
     if (reset) {
       feed.replaceChildren();
       seenSeqs.clear();
+      coordMentioned = false; // it is the only trace of a coordinator post
     }
 
     let added = 0;
@@ -218,7 +225,61 @@
     return (k >= 10 ? Math.round(k) : Math.round(k * 10) / 10) + "k";
   }
 
-  function renderWorkers(workers) {
+  function captureWorkerFocus() {
+    const strip = q("boardWorkers");
+    const ae = document.activeElement;
+    if (!strip || !ae || !strip.contains(ae)) return null;
+    const card = ae.closest(".board-worker");
+    if (!card) return null;
+    const role = ae.classList.contains("board-worker-mention")
+      ? "mention"
+      : ae.classList.contains("board-worker-abort")
+        ? "abort"
+        : "pick";
+    if (card.dataset.coordinator === "1") return { coordinator: true, role };
+    if (card.dataset.workerId) return { workerId: card.dataset.workerId, role };
+    return null;
+  }
+
+  function restoreWorkerFocus(ref) {
+    if (!ref) return;
+    const strip = q("boardWorkers");
+    if (!strip) return;
+    const card = ref.coordinator
+      ? strip.querySelector('.board-worker[data-coordinator="1"]')
+      : [...strip.querySelectorAll(".board-worker")].find((c) => c.dataset.workerId === ref.workerId);
+    if (!card) return;
+    const sel = ref.role === "mention" ? ".board-worker-mention" : ref.role === "abort" ? ".board-worker-abort" : ".board-worker-pick";
+    const target = card.querySelector(sel);
+    if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
+  }
+
+  function renderCoordinatorPill(online) {
+    const card = el("div", "board-worker board-coordinator state-" + (online ? "online" : "standby"));
+    card.dataset.coordinator = "1";
+
+    const pickBtn = el("button", "board-worker-pick board-coordinator-pick");
+    pickBtn.type = "button";
+    pickBtn.title = online
+      ? "Coordinator is online. Click to mention @coordinator."
+      : "Coordinator is on standby: posting @coordinator wakes it.";
+    pickBtn.addEventListener("click", () => insertMention("coordinator"));
+    const dot = el("span", "dot " + (online ? "ok" : "off"));
+    pickBtn.appendChild(dot);
+    pickBtn.appendChild(el("span", "board-worker-name", "@coordinator"));
+    pickBtn.appendChild(el("span", "board-worker-state", online ? "online" : "standby"));
+    card.appendChild(pickBtn);
+
+    const mentionBtn = el("button", "board-worker-mention", "@");
+    mentionBtn.type = "button";
+    mentionBtn.title = "Insert @coordinator into board composer";
+    mentionBtn.setAttribute("aria-label", "Insert @coordinator into board composer");
+    mentionBtn.addEventListener("click", () => insertMention("coordinator"));
+    card.appendChild(mentionBtn);
+    return card;
+  }
+
+  function renderWorkers(workers, coordinatorOnline = null) {
     const strip = q("boardWorkers");
     const countNode = q("boardWorkerCount");
     if (!strip) return;
@@ -226,9 +287,14 @@
     const liveCount = list.filter((w) => w.state !== "exited").length;
     if (countNode) countNode.textContent = list.length ? `${liveCount} active · ${list.length} total` : "0 workers";
 
+    // The coordinator is external to the worker pool: its own pill first, never counted as a worker.
+    const focusRef = captureWorkerFocus();
+    coordOnline = typeof coordinatorOnline === "boolean" ? coordinatorOnline : null;
     strip.replaceChildren();
+    if (coordOnline !== null || coordMentioned) strip.appendChild(renderCoordinatorPill(coordOnline === true));
     if (!list.length) {
       strip.appendChild(el("span", "board-workers-empty", "No active native workers. Mention @name once workers are spawned via MCP."));
+      restoreWorkerFocus(focusRef);
       return;
     }
 
@@ -337,6 +403,8 @@
 
       strip.appendChild(card);
     }
+
+    restoreWorkerFocus(focusRef);
   }
 
   function updateWorkerLogActive() {
@@ -1042,7 +1110,7 @@
       if (!resp.ok) return true;
       const data = await resp.json();
       if (signal?.aborted || gen !== loopGen) return true;
-      renderWorkers(data.workers);
+      renderWorkers(data.workers, data.coordinator_online);
       return true;
     } catch (err) {
       if (err?.name === "AbortError") throw err;
@@ -1146,7 +1214,7 @@
       if (workersResp.ok) {
         const wData = await workersResp.json();
         if (gen !== loopGen || signal.aborted) return;
-        renderWorkers(wData.workers);
+        renderWorkers(wData.workers, wData.coordinator_online);
       }
       setStatus("ok", "Live");
       startWorkerPoll(gen, signal);
