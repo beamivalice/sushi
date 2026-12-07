@@ -351,6 +351,10 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
         config.qv_temporal_patch = 1;
     }
     config.hy4flash = c;
+    // The prompt-visible image delimiters are also what generic respelling/caching reads: fill the
+    // shared vision fields when the release's own keys left them at 0.
+    if (config.vision_start_token_id == 0) config.vision_start_token_id = c.image_start_id;
+    if (config.vision_end_token_id == 0) config.vision_end_token_id = c.image_end_id;
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
 }
 

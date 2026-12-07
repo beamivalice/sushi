@@ -23,6 +23,51 @@ const trunk = @import("../trunk.zig");
 const ModelConfig = model_mod.ModelConfig;
 const LoadedModel = model_registry_mod.LoadedModel;
 
+/// Appends a non-zero media token ID to `extras` without duplicating an entry already collected.
+fn pushMediaExtra(extras: *[8]u32, n: *usize, id: u32) void {
+    if (id == 0 or n.* >= extras.len) return;
+    for (extras[0..n.*]) |x| if (x == id) return;
+    extras[n.*] = id;
+    n.* += 1;
+}
+
+fn isOptionalStruct(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .@"struct" => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Every prompt-visible media placeholder/delimiter ID a config declares: the shared vision/video
+/// fields plus any arch `OwnConfig` image delimiters, deduplicated. Arch-specific fields are found by
+/// reflection so this leaf never names an architecture.
+fn collectMediaExtraSpecials(cfg: *const ModelConfig, extras: *[8]u32, n: *usize) void {
+    pushMediaExtra(extras, n, cfg.image_token_id);
+    pushMediaExtra(extras, n, cfg.video_token_id);
+    pushMediaExtra(extras, n, cfg.vision_start_token_id);
+    pushMediaExtra(extras, n, cfg.vision_end_token_id);
+    const sinfo = @typeInfo(ModelConfig).@"struct";
+    inline for (sinfo.field_names, sinfo.field_types) |fname, FType| {
+        if (comptime isOptionalStruct(FType)) {
+            if (@field(cfg, fname)) |v| {
+                inline for (.{ "image_id", "image_start_id", "image_end_id", "image_newline_id", "video_id" }) |name| {
+                    if (comptime @hasField(@TypeOf(v), name)) {
+                        const F = @FieldType(@TypeOf(v), name);
+                        if (F == u32) {
+                            pushMediaExtra(extras, n, @field(v, name));
+                        } else if (F == ?u32) {
+                            if (@field(v, name)) |id| pushMediaExtra(extras, n, id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub const TO_PREFILL_MAX = 16;
 
 pub const GaugeState = struct {
@@ -474,17 +519,11 @@ pub fn QueueOpsFor(comptime Deps: type) type {
             slot.setRespellStamp(stamp | 1);
             const tok = slot.model.tokenizer orelse return;
             const cfg = slot.model.config;
-            const extras: [4]u32 = if (cfg) |c| .{
-                c.image_token_id,
-                c.video_token_id,
-                c.vision_start_token_id,
-                c.vision_end_token_id,
-            } else .{ 0, 0, 0, 0 };
+            var extras: [8]u32 = @splat(0);
+            var n: usize = 0;
+            if (cfg) |c| collectMediaExtraSpecials(c, &extras, &n);
             const base_sp = tok.speller();
-            const sp = if (extras[0] != 0 or extras[1] != 0 or extras[2] != 0 or extras[3] != 0)
-                base_sp.withExtraSpecials(&extras)
-            else
-                base_sp;
+            const sp = base_sp.withExtraSpecials(extras[0..n]);
             const media_rule: prefix_cache_mod.MediaRule = .{
                 .vision_key = slot.vision_key,
                 .media_start = slot.media_start,

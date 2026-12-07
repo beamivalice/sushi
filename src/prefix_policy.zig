@@ -467,7 +467,7 @@ pub const Speller = struct {
     decode: *const fn (ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void,
     /// Optional non-zero token IDs treated as hard specials in addition to `is_special`
     /// (e.g. model media placeholder/delimiter IDs on vocabularies without `added_ids`).
-    extra_specials: [4]u32 = .{ 0, 0, 0, 0 },
+    extra_specials: [8]u32 = @splat(0),
 
     /// True when `id` is a hard special token (either via `is_special` or a non-zero entry in `extra_specials`).
     pub fn isSpecial(self: Speller, id: u32) bool {
@@ -479,10 +479,24 @@ pub const Speller = struct {
         return self.is_special(self.ctx, id);
     }
 
-    /// Returns a copy of `base` that also treats every non-zero ID in `extras` as a hard special.
-    pub fn withExtraSpecials(base: Speller, extras: *const [4]u32) Speller {
+    /// Returns a copy of `base` that also treats every non-zero, deduplicated ID in `extras` as a hard
+    /// special, unioned onto any IDs `base` already carries.
+    pub fn withExtraSpecials(base: Speller, extras: []const u32) Speller {
         var out = base;
-        out.extra_specials = extras.*;
+        for (extras) |id| {
+            if (id == 0) continue;
+            var seen = false;
+            var free: ?usize = null;
+            for (&out.extra_specials, 0..) |*slot, i| {
+                if (slot.* == id) {
+                    seen = true;
+                    break;
+                }
+                if (slot.* == 0 and free == null) free = i;
+            }
+            if (seen) continue;
+            if (free) |i| out.extra_specials[i] = id;
+        }
         return out;
     }
 };
@@ -1718,6 +1732,33 @@ test "Speller.withExtraSpecials treats non-zero extras as hard specials and igno
     // Respell must stop before 13 because it is now a hard special on the record side.
     const blocked = try respellMatch(a, &.{ 1, 17 }, &.{ 1, 13, 14 }, wrapped);
     try t.expectEqual(Respelled{ .record = 1, .prompt = 1, .changed = false }, blocked);
+}
+
+test "Speller.withExtraSpecials unions chained calls without dropping IDs or duplicating entries" {
+    const t = std.testing;
+    const None = struct {
+        fn special(_: *const anyopaque, _: u32) bool {
+            return false;
+        }
+        fn decode(_: *const anyopaque, _: std.mem.Allocator, _: []const u32, _: *std.ArrayList(u8)) anyerror!void {}
+    };
+    const base: Speller = .{ .ctx = undefined, .is_special = None.special, .decode = None.decode };
+
+    const first = base.withExtraSpecials(&.{ 100, 0, 101 });
+    try t.expectEqualSlices(u32, &.{ 100, 101, 0, 0, 0, 0, 0, 0 }, &first.extra_specials);
+    try t.expect(first.isSpecial(100));
+    try t.expect(first.isSpecial(101));
+    try t.expect(!first.isSpecial(0));
+
+    // The second call unions 102/103 and repeats 101/100; no earlier ID is dropped and no duplicate takes a slot.
+    const second = first.withExtraSpecials(&.{ 101, 102, 100, 103 });
+    try t.expectEqualSlices(u32, &.{ 100, 101, 102, 103, 0, 0, 0, 0 }, &second.extra_specials);
+    try t.expect(second.isSpecial(100) and second.isSpecial(101) and second.isSpecial(102) and second.isSpecial(103));
+
+    // All eight widened slots hold distinct IDs.
+    const full = base.withExtraSpecials(&.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    try t.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &full.extra_specials);
+    try t.expect(full.isSpecial(8));
 }
 
 test "respellMatchSegmented & respelledWithSpans: text-only, #640 pre-image cap, single/multi-image, partial-run guard, legacy len=0, double-buffer, and >8 heap fallback" {

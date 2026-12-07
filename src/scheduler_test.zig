@@ -1007,6 +1007,82 @@ test "admission respells a #640 media slot against a text-only record, shifts me
     try testing.expectEqual(@as(u32, 3), with_ve.max_tokens);
 }
 
+test "respellPrompt treats Hy4Flash media delimiters as hard specials and never splices them across text runs" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    // The prompt spells "hi" and "ok" as one merged token each; the record spells both with byte tokens.
+    try tok.id_to_token.put(300, "hi");
+    try tok.id_to_token.put(301, "ok");
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0, .image_token_id = 120120 };
+    const Own = @typeInfo(@TypeOf(cfg.hy4flash)).optional.child;
+    if (comptime @hasField(Own, "image_newline_id")) {
+        cfg.hy4flash = Own{
+            .image_id = 120120,
+            .image_start_id = 120118,
+            .image_end_id = 120119,
+            .image_newline_id = 120121,
+        };
+    }
+    cfg.pinned_context = 64;
+
+    // Turn 1's record: text, image delimiters, the newline delimiter, then trailing text.
+    const record = [_]u32{ 'h', 'i', 120118, 120120, 120120, 120119, 120121, 'o', 'k' };
+    // Turn 2's prompt spells "hi" and "ok" as merged tokens; it ends after the media span with no newline token.
+    const prompt = [_]u32{ 300, 120118, 120120, 120120, 120119, 301 };
+    const chain = [_]prefix_cache_mod.MediaSpan{.{ .start = 1, .len = 4, .key = 0x1234 }};
+
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.tokenizer = &tok;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(a, 4);
+    defer model.prefix_cache.?.deinit();
+    var sch = submitTestScheduler(a, 4);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+    defer sch.prefilling.deinit(a);
+
+    const slot = try sch.submit(.{
+        .model = &model,
+        .prompt_ids = &prompt,
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 8,
+        .vision_key = 0x1234,
+        .media_chain = &chain,
+    });
+    _ = sch.pending.orderedRemove(0);
+    defer slot.deinit();
+    try model.prefix_cache.?.entries.append(a, .{
+        .tokens = try a.dupe(u32, &record),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = a, .config = slot.cache.config },
+        .last_used = 1,
+        .quant_config = slot.cache.config,
+        .vision_key = 0x1234,
+        .media_start = 2,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    scheduler.respellPrompt(slot);
+    if (cfg.hy4flash == null) return;
+
+    // "hi" is respelled to the record's two tokens. The record's image_newline (120121) must stay out of the
+    // prompt: it is a hard special, so the trailing text run is not merged across it.
+    try testing.expectEqualSlices(u32, &.{ 'h', 'i', 120118, 120120, 120120, 120119, 301 }, slot.full_prompt);
+    try testing.expectEqual(@as(usize, 7), slot.full_prompt.len);
+    try testing.expectEqual(@as(u32, 0), std.mem.count(u32, slot.full_prompt, &.{120121}));
+    try testing.expectEqual(@as(usize, 1), slot.media_chain.len);
+    try testing.expectEqual(prefix_cache_mod.MediaSpan{ .start = 2, .len = 4, .key = 0x1234 }, slot.media_chain[0]);
+}
+
 test "admission respells a Turn 3 multi-image slot across image 1 against a Turn 2 image-1 record, preserving relocated image 1 and shifting image 2" {
     const a = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
