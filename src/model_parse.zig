@@ -583,11 +583,26 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
                 },
             }
         }
-        // Scan predicate / per-tensor override entries for mixed-quant billing prior to weight load.
+        // Scan predicate / per-tensor override entries for mixed-quant billing prior to weight load
+        // and fold an order-independent digest into `config.quant_overrides_hash` for Cooler manifest scoping.
+        const hashOverride = struct {
+            fn entry(key: []const u8, kind: u8, mode: u8, bits: u32, gs: u32) u64 {
+                var h = std.hash.Wyhash.init(0x9e37_79b9_7f4a_7c15);
+                h.update(key);
+                h.update(&[_]u8{ 0xff, kind, mode });
+                h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, bits)));
+                h.update(std.mem.asBytes(&std.mem.nativeToLittle(u32, gs)));
+                return h.final();
+            }
+        }.entry;
         var q_it = q.iterator();
         while (q_it.next()) |entry| {
             const key = entry.key_ptr.*;
             if (std.mem.eql(u8, key, "bits") or std.mem.eql(u8, key, "group_size") or std.mem.eql(u8, key, "mode")) continue;
+            if (entry.value_ptr.* == .bool) {
+                config.quant_overrides_hash +%= hashOverride(key, 0, 0, @intFromBool(entry.value_ptr.bool), 0);
+                continue;
+            }
             if (entry.value_ptr.* != .object) continue;
             const ov = entry.value_ptr.object;
             if (ov.get("bits") == null and ov.get("group_size") == null and ov.get("mode") == null) continue;
@@ -605,6 +620,7 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
                     .affine
                 else
                     config.quant_mode;
+            config.quant_overrides_hash +%= hashOverride(key, 1, @backingInt(ov_mode), ov_bits, ov_gs);
             if (ov_mode == .affine and ov_bits > 0) {
                 if ((ov_gs == 64 or ov_gs == 128) and (ov_bits == 4 or ov_bits == 5 or ov_bits == 6 or ov_bits == 8)) {
                     config.affine_prefill.has_int8_dense = true;

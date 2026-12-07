@@ -346,6 +346,9 @@ pub const ModelConfig = struct {
     quant_bits: u32 = 0,
     quant_group_size: u32 = 64,
     quant_mode: QuantMode = .affine,
+    /// Order-independent digest of per-tensor entries in `config.json`'s `quantization` object (0 when none),
+    /// so Cooler pipeline manifests and warm markers distinguish uniform vs mixed-group-size affine trunks.
+    quant_overrides_hash: u64 = 0,
     affine_prefill: AffinePrefillProfile = .{},
     expert_streaming: bool = false,
     /// The streaming plan holds every routed expert (`CachePlan.resident`): no union workspace, no misses.
