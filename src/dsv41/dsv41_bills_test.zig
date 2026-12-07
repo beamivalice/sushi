@@ -508,7 +508,9 @@ test "DeepSeek: the iogpu.wired_limit_mb a refused ssd budget names admits that 
 /// its need from the headroom and the decoder pools. On a Cooler load the engine keeps `free_pct`% of the last forward's
 /// cap as free buffers at a chunk boundary (its free cap), trimmed to the next forward's cap as it begins, and starts
 /// with the decode pool parked as free buffers. The forward the borrow cannot cover, if one is, and by how much.
-fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?struct { rows: u64, end: u64, short: u64 } {
+const BorrowRefusal = struct { rows: u64, end: u64, short: u64 };
+
+fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?BorrowRefusal {
     // `--prefill-chunk-max`, as admission reads it.
     const sr = @import("../settings_resolve.zig");
     const saved_chunk = sr.launch;
@@ -518,7 +520,7 @@ fn borrowRefusal(config: *const model_mod.ModelConfig, seq: u64, avail: u64, exp
 }
 
 /// Same as `borrowRefusal`, but assumes the caller has already set `sr.launch` for `explicit`.
-fn borrowRefusalAtLaunch(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?struct { rows: u64, end: u64, short: u64 } {
+fn borrowRefusalAtLaunch(config: *const model_mod.ModelConfig, seq: u64, avail: u64, explicit: u32, max_tokens: u32, free_pct: u64) ?BorrowRefusal {
     const c = &config.dsv41.?;
     const cooler = @import("../cooler_side.zig").onEngine(config);
     const bits = bills_policy.defaultKvBits(config);
