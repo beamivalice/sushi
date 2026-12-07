@@ -48,6 +48,8 @@ test "dsv41 geometry: the grouped chain at 5120x2304 over n24, n26 and a mixed c
     var dense: [groups.len]Dense = undefined;
     for (groups, 0..) |g, i| {
         banks[i] = try bench.makeBank(rnd, hidden, inter, g.n, g.experts, 0.0126, 1.03);
+    }
+    for (groups, 0..) |g, i| {
         dense[i] = try Dense.of(alloc, banks[i], 0, hidden, inter, g.n, PAIR1);
     }
     var rb = try rate_groups.Ragged.init(s, &banks);
