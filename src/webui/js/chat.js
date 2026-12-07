@@ -832,6 +832,49 @@ function endEdit(restore) {
   (target ?? $("promptInput")).focus();
 }
 $("editCancel").onclick = () => endEdit(true);
+function cloneChatMessage(message) {
+  const copy = { ...message };
+  if (Array.isArray(message.images)) copy.images = message.images.slice();
+  if (Array.isArray(message.tool_calls)) {
+    copy.tool_calls = message.tool_calls.map((call) => ({
+      ...call,
+      ...(call.function ? { function: { ...call.function } } : {}),
+    }));
+  }
+  return copy;
+}
+function forkChatAt(index) {
+  if (chatAbort || !currentChat) return null;
+  const messages = currentChat.messages;
+  if (!Number.isInteger(index) || index < 0 || index >= messages.length) return null;
+  let end = index + 1;
+  if (messages[index]?.tool_calls?.length) {
+    while (end < messages.length && (messages[end]?.role === "tool" || messages[end]?.toolImages)) end += 1;
+  }
+  const baseTitle = chatTitle(currentChat);
+  const forked = {
+    id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`,
+    title: !baseTitle ? "" : /\(fork\)$/.test(baseTitle) ? baseTitle : `${baseTitle} (fork)`,
+    updated: Date.now(),
+    messages: messages.slice(0, end).map(cloneChatMessage),
+    directory: currentChat.directory || "",
+    edit: !!currentChat.edit,
+  };
+  if (typeof endEdit === "function") endEdit(false);
+  chats = [forked, ...chats];
+  saveChats();
+  openChat(forked.id);
+  return forked;
+}
+function forkButton() {
+  const fork = el("button", "icon-btn");
+  fork.type = "button";
+  fork.setAttribute("aria-label", "Fork conversation here");
+  fork.title = "Fork";
+  fork.appendChild(icon("fork", 14));
+  fork.onclick = () => forkChatAt(Number(fork.closest(".msg").dataset.mi));
+  return fork;
+}
 function regenerateButton() {
   const regen = el("button", "icon-btn");
   regen.setAttribute("aria-label", "Regenerate the reply");
@@ -914,6 +957,7 @@ function appendMessageNode(message, { last = false, toolCall = null } = {}) {
     node.appendChild(content);
     const extras = [];
     if (message.meta) extras.push(el("span", "msg-meta", message.meta));
+    if (!chatAbort) extras.push(forkButton());
     if (last && !chatAbort) extras.push(regenerateButton());
     node.appendChild(messageTools(message, extras));
   }
