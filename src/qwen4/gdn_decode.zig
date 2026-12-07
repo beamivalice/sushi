@@ -2046,6 +2046,33 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
     }
 }
 
+fn expectPairsAllEqual(pairs: []const [2]mlx.mlx_array, st: mlx.mlx_stream) !void {
+    var eqs: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    try testing.expect(pairs.len <= eqs.len);
+    defer for (eqs) |e| {
+        if (e.ctx != null) _ = mlx.mlx_array_free(e);
+    };
+    var alls: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (alls) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (pairs, 0..) |pair, i| {
+        try testing.expectEqual(mlx.mlx_array_ndim(pair[0]), mlx.mlx_array_ndim(pair[1]));
+        try testing.expectEqual(mlx.mlx_array_dtype(pair[0]), mlx.mlx_array_dtype(pair[1]));
+        try testing.expectEqualSlices(c_int, mlx.getShape(pair[0]), mlx.getShape(pair[1]));
+        try mlx.check(mlx.mlx_equal(&eqs[i], pair[0], pair[1], st));
+        try mlx.check(mlx.mlx_all(&alls[i], eqs[i], false, st));
+    }
+    const vec = mlx.mlx_vector_array_new_data(&alls, pairs.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    try mlx.check(mlx.mlx_eval(vec));
+    for (pairs, 0..) |_, i| {
+        var ok: bool = false;
+        try mlx.check(mlx.mlx_array_item_bool(&ok, alls[i]));
+        try testing.expect(ok);
+    }
+}
+
 test "gdn decode fold and verify nocap fold match unfolded recur + normgate + conv_in bit-for-bit" {
     try mlx.requireGpu();
     const qgdn = @import("qwen4_gdn.zig");
@@ -2062,15 +2089,21 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
         fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, shape: []const c_int, dt: mlx.mlx_dtype, scale: f32, off: f32) !mlx.mlx_array {
             var n: usize = 1;
             for (shape) |d| n *= @intCast(d);
+            if (dt == .bfloat16) {
+                const b16 = try a.alloc(u16, n);
+                defer a.free(b16);
+                for (b16) |*v| {
+                    const bits: u32 = @bitCast((r.float(f32) - 0.5) * scale + off);
+                    v.* = @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+                }
+                _ = st;
+                return mlx.mlx_array_new_data(b16.ptr, shape.ptr, @intCast(shape.len), .bfloat16);
+            }
             const buf = try a.alloc(f32, n);
             defer a.free(buf);
             for (buf) |*v| v.* = (r.float(f32) - 0.5) * scale + off;
-            const a32 = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
-            defer _ = mlx.mlx_array_free(a32);
-            var out = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_astype(&out, a32, dt, st));
-            return out;
+            _ = st;
+            return mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
         }
     }.f;
 
@@ -2090,6 +2123,52 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
         const eps = try mlx.newFloat(1e-6);
         defer _ = mlx.mlx_array_free(eps);
 
+        const conv_state = try randArr(allocator, rnd, s, &.{ 1, 3, c }, .bfloat16, 1.5, 0.0);
+        defer _ = mlx.mlx_array_free(conv_state);
+        const conv_w = try randArr(allocator, rnd, s, &.{ c, 4, 1 }, .bfloat16, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(conv_w);
+        const a_log = try randArr(allocator, rnd, s, &.{g.hv}, .float32, 1.0, -1.0);
+        defer _ = mlx.mlx_array_free(a_log);
+        const dt_bias = try randArr(allocator, rnd, s, &.{g.hv}, .bfloat16, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(dt_bias);
+        const norm_w = try randArr(allocator, rnd, s, &.{g.dv}, .bfloat16, 0.5, 1.0);
+        defer _ = mlx.mlx_array_free(norm_w);
+        const ssm_state_bf16 = try randArr(allocator, rnd, s, &.{ 1, g.hv, g.dv, g.dk }, .bfloat16, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(ssm_state_bf16);
+        const ssm_state_f32 = try randArr(allocator, rnd, s, &.{ 1, g.hv, g.dv, g.dk }, .float32, 0.5, 0.0);
+        defer _ = mlx.mlx_array_free(ssm_state_f32);
+        const qkv1 = try randArr(allocator, rnd, s, &.{ 1, 1, c }, .bfloat16, 1.5, 0.0);
+        defer _ = mlx.mlx_array_free(qkv1);
+        const a1 = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
+        defer _ = mlx.mlx_array_free(a1);
+        const b1 = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
+        defer _ = mlx.mlx_array_free(b1);
+        const z1 = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
+        defer _ = mlx.mlx_array_free(z1);
+        const t_lens = [_]c_int{ 2, 3, 4, 9 };
+        var qkv_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (qkv_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        var a_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (a_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        var b_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (b_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        var z_t: [4]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (z_t) |v| {
+            if (v.ctx != null) _ = mlx.mlx_array_free(v);
+        };
+        for (t_lens, 0..) |t_len, ti| {
+            qkv_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, c }, .bfloat16, 1.5, 0.0);
+            a_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
+            b_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
+            z_t[ti] = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
+        }
+
         const nts: []const c_int = if (mlx.engine.isStream(s)) &.{ 512, 256 } else &.{512};
         for (nts) |nt| {
             fold_nocap_nt_override = nt;
@@ -2098,29 +2177,14 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
                 const st_dt = dts[0];
                 const gate_dt = dts[1];
                 for ([_]bool{ false, true }) |swish| {
-                    const conv_state = try randArr(allocator, rnd, s, &.{ 1, 3, c }, .bfloat16, 1.5, 0.0);
-                    defer _ = mlx.mlx_array_free(conv_state);
-                    const ssm_state = try randArr(allocator, rnd, s, &.{ 1, g.hv, g.dv, g.dk }, st_dt, 0.5, 0.0);
-                    defer _ = mlx.mlx_array_free(ssm_state);
-                    const conv_w = try randArr(allocator, rnd, s, &.{ c, 4, 1 }, .bfloat16, 0.5, 0.0);
-                    defer _ = mlx.mlx_array_free(conv_w);
-                    const a_log = try randArr(allocator, rnd, s, &.{g.hv}, .float32, 1.0, -1.0);
-                    defer _ = mlx.mlx_array_free(a_log);
-                    const dt_bias = try randArr(allocator, rnd, s, &.{g.hv}, .bfloat16, 0.5, 0.0);
-                    defer _ = mlx.mlx_array_free(dt_bias);
-                    const norm_w = try randArr(allocator, rnd, s, &.{g.dv}, .bfloat16, 0.5, 1.0);
-                    defer _ = mlx.mlx_array_free(norm_w);
+                    const ssm_state = if (st_dt == .bfloat16) ssm_state_bf16 else ssm_state_f32;
 
                     // S=1 decode fold vs step + gdnNormGateFused
                     {
-                        const qkv = try randArr(allocator, rnd, s, &.{ 1, 1, c }, .bfloat16, 1.5, 0.0);
-                        defer _ = mlx.mlx_array_free(qkv);
-                        const a_in = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
-                        defer _ = mlx.mlx_array_free(a_in);
-                        const b_in = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
-                        defer _ = mlx.mlx_array_free(b_in);
-                        const z = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
-                        defer _ = mlx.mlx_array_free(z);
+                        const qkv = qkv1;
+                        const a_in = a1;
+                        const b_in = b1;
+                        const z = z1;
                         const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = gate_dt };
 
                         var ref = (try step(g, 1, in, false, s)) orelse return error.GdnStepDeclined;
@@ -2130,26 +2194,15 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
                         var got = (try stepFoldDecode(g, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldDecodeDeclined;
                         defer got.deinit();
 
-                        // Batch-evaluate all six arrays in one GPU sync before comparing.
-                        const eval_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ ref_gated, got.gated, ref.conv_state, got.conv_state, ref.ssm_state, got.ssm_state }, 6);
-                        defer _ = mlx.mlx_vector_array_free(eval_vec);
-                        try mlx.check(mlx.mlx_eval(eval_vec));
-
-                        try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
-                        try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));
-                        try testing.expect(try qsaArraysAllEqual(ref.ssm_state, got.ssm_state, s));
+                        try expectPairsAllEqual(&.{ .{ ref_gated, got.gated }, .{ ref.conv_state, got.conv_state }, .{ ref.ssm_state, got.ssm_state } }, s);
                     }
 
                     // S=2,3,4,9 verify nocap fold vs step(nocap) + gdnNormGateFused + concat2 + replayState
-                    for ([_]c_int{ 2, 3, 4, 9 }) |t_len| {
-                        const qkv = try randArr(allocator, rnd, s, &.{ 1, t_len, c }, .bfloat16, 1.5, 0.0);
-                        defer _ = mlx.mlx_array_free(qkv);
-                        const a_in = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
-                        defer _ = mlx.mlx_array_free(a_in);
-                        const b_in = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
-                        defer _ = mlx.mlx_array_free(b_in);
-                        const z = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
-                        defer _ = mlx.mlx_array_free(z);
+                    for (t_lens, 0..) |t_len, ti| {
+                        const qkv = qkv_t[ti];
+                        const a_in = a_t[ti];
+                        const b_in = b_t[ti];
+                        const z = z_t[ti];
                         const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = gate_dt };
 
                         var ref = (try step(g, t_len, in, false, s)) orelse return error.GdnStepDeclined;
@@ -2166,15 +2219,7 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
                         var got = (try stepFoldNocap(g, t_len, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldNocapDeclined;
                         defer got.deinit();
 
-                        // Batch-evaluate all eight arrays in one GPU sync before comparing.
-                        const eval_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ ref_gated, got.gated, ref.conv_state, got.conv_state, ref.ssm_state, got.ssm_state, ref_cin, got.conv_input }, 8);
-                        defer _ = mlx.mlx_vector_array_free(eval_vec);
-                        try mlx.check(mlx.mlx_eval(eval_vec));
-
-                        try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
-                        try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));
-                        try testing.expect(try qsaArraysAllEqual(ref.ssm_state, got.ssm_state, s));
-                        try testing.expect(try qsaArraysAllEqual(ref_cin, got.conv_input, s));
+                        try expectPairsAllEqual(&.{ .{ ref_gated, got.gated }, .{ ref.conv_state, got.conv_state }, .{ ref.ssm_state, got.ssm_state }, .{ ref_cin, got.conv_input } }, s);
 
                         // Partial-accept rollback via replayState matches cap-step state_seq[1] bit-for-bit.
                         if (t_len >= 3 and nt == 512 and !swish) {
