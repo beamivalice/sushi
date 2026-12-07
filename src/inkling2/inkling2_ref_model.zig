@@ -45,7 +45,8 @@
 //! :376, máscara :424 `logits[..., config.vocab_size:]`; en `configs/inkling.py`:128-140 `vocab_size` es el
 //! unpadded y `padded_vocab_size` el ancho de lm_head, así que la máscara corta en `unpadded_vocab_size`).
 //!
-//! Decode incremental: NO implementado — solo prefill de la secuencia completa.
+//! Decode incremental: `State`/`initState`/`step` guardan por capa k/v YA convolucionadas y los cortes
+//! de cada conv corta; `forward` es `initState` + un `step` con toda la secuencia (una sola ruta).
 const std = @import("std");
 const ref_ops = @import("inkling2_ref_ops.zig");
 const ref_attn = @import("inkling2_ref_attn.zig");
@@ -283,10 +284,111 @@ fn extentOf(cfg: Config, l: usize) usize {
     return if (cfg.local[l]) cfg.sliding_window else cfg.rel_extent;
 }
 
-/// Forward de prefill: logits `[tokens, cfg.vocab]` (ids >= unpadded a -inf, softcap aplicado antes).
-/// `positions` son 0..tokens-1. Todo f32; sin decode incremental.
-pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []const u32, logits_out: []f32) Error!void {
+/// Estado del decode incremental: lo que hay que guardar por capa para procesar token a token.
+/// Formas (fila-major), con `n` = n_layers, `kvhd` = kv_heads * head_dim, `H` = hidden, `K` = kernel:
+///   k_hist[l] / v_hist[l]: [cap * kvhd] k y v YA convolucionadas (lo que recibe `ref_attn`) de las
+///     `pos` posiciones anteriores; la fila i es la posición absoluta i. Siempre `cap >= pos`.
+///   k_state[l] / v_state[l]: [(K - 1) * kvhd] últimas K - 1 entradas de la conv de k/v (lo que
+///     `shortConv`/`dynamicConv` devuelven en `state_out`); en ceros al inicio de la secuencia.
+///   attn_state[l] / mlp_state[l]: [(K - 1) * H] igual, para `attn_sconv` y `mlp_sconv`.
+///   pos: tokens ya procesados; la próxima posición absoluta es `pos`.
+/// La atención en profundidad (`depthAttend`) mezcla capas del MISMO token, así que no necesita
+/// historia: solo lo de arriba, más la posición absoluta para tau (capas globales) y el sesgo
+/// relativo / ventana de `ref_attn`.
+pub const State = struct {
+    pos: u32,
+    cap: usize,
+    kvhd: usize,
+    k_hist: [][]f32,
+    v_hist: [][]f32,
+    k_state: [][]f32,
+    v_state: [][]f32,
+    attn_state: [][]f32,
+    mlp_state: [][]f32,
+
+    pub fn deinit(self: State, allocator: std.mem.Allocator) void {
+        const lists = [_][][]f32{ self.k_hist, self.v_hist, self.k_state, self.v_state, self.attn_state, self.mlp_state };
+        for (lists) |list| {
+            for (list) |slice| allocator.free(slice);
+            allocator.free(list);
+        }
+    }
+};
+
+fn mkZeros(allocator: std.mem.Allocator, count: usize, len: usize) ![][]f32 {
+    const list = try allocator.alloc([]f32, count);
+    errdefer allocator.free(list);
+    for (list) |*slice| {
+        slice.* = try allocator.alloc(f32, len);
+        @memset(slice.*, 0);
+    }
+    return list;
+}
+
+/// Estado vacío listo para el primer trozo: `pos = 0`, historias de capacidad 0 y cortes de conv en
+/// ceros (equivalen a `prev = null` en las convs: el inicio de la secuencia se rellena con ceros).
+pub fn initState(allocator: std.mem.Allocator, cfg: Config) Error!State {
+    const n = cfg.n_layers;
+    if (n == 0 or cfg.local.len < n or cfg.n_layers_per_block == 0 or cfg.sconv_kernel == 0) return error.ShapeMismatch;
+    const kvhd = cfg.kv_heads * cfg.head_dim;
+    const tail = cfg.sconv_kernel - 1;
+    var s = State{
+        .pos = 0,
+        .cap = 0,
+        .kvhd = kvhd,
+        .k_hist = try mkZeros(allocator, n, 0),
+        .v_hist = try mkZeros(allocator, n, 0),
+        .k_state = try mkZeros(allocator, n, tail * kvhd),
+        .v_state = try mkZeros(allocator, n, tail * kvhd),
+        .attn_state = try mkZeros(allocator, n, tail * cfg.hidden),
+        .mlp_state = try mkZeros(allocator, n, tail * cfg.hidden),
+    };
+    errdefer s.deinit(allocator);
+    return s;
+}
+
+/// Copia `old` (cada fila `[cap_old * rowlen]`, las primeras `used` en uso) a capacidad `newcap` y
+/// libera lo viejo. Si algo falla a mitad, las nuevas entradas parciales se liberan y `old` queda
+/// intacto.
+fn growList(allocator: std.mem.Allocator, old: [][]f32, rowlen: usize, used: usize, newcap: usize) Error![][]f32 {
+    const fresh = try allocator.alloc([]f32, old.len);
+    var done: usize = 0;
+    errdefer {
+        for (fresh[0..done]) |s| allocator.free(s);
+        allocator.free(fresh);
+    }
+    for (old, 0..) |o, l| {
+        fresh[l] = try allocator.alloc(f32, newcap * rowlen);
+        done = l + 1;
+        @memcpy(fresh[l][0..used], o[0..used]);
+    }
+    for (old) |o| allocator.free(o);
+    allocator.free(old);
+    return fresh;
+}
+
+/// Duplica la capacidad de `k_hist`/`v_hist` hasta tener `need` filas por capa. `cap` solo crece
+/// cuando ambas historias crecen; si la segunda falla, la primera queda sobredimensionada pero el
+/// estado sigue siendo válido (`cap` viejo <= tamaño real).
+fn ensureCap(allocator: std.mem.Allocator, state: *State, need: usize) Error!void {
+    if (need <= state.cap) return;
+    var newcap = if (state.cap == 0) need else state.cap;
+    while (newcap < need) newcap *= 2;
+    const used = @as(usize, state.pos) * state.kvhd;
+    state.k_hist = try growList(allocator, state.k_hist, state.kvhd, used, newcap);
+    state.v_hist = try growList(allocator, state.v_hist, state.kvhd, used, newcap);
+    state.cap = newcap;
+}
+
+/// Decode incremental: procesa `ids` (1 o más tokens) a continuación de lo que ya hay en `state`,
+/// escribe los logits `[ids.len, cfg.vocab]` en `logits_out` (ids >= unpadded a -inf, softcap antes)
+/// y deja `state` listo para el siguiente trozo. La posición absoluta del primer id es `state.pos`.
+/// Si devuelve error a mitad, `state` puede quedar parcialmente actualizado: no reutilizar.
+/// `forward` es `initState` + un `step` con toda la secuencia (una sola ruta de código).
+pub fn step(allocator: std.mem.Allocator, cfg: Config, w: Weights, state: *State, ids: []const u32, logits_out: []f32) Error!void {
     const tokens = ids.len;
+    if (tokens == 0) return;
+    const base: usize = state.pos;
     const H = cfg.hidden;
     const n = cfg.n_layers;
     const K = cfg.sconv_kernel;
@@ -301,7 +403,11 @@ pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []con
     const a = arena.allocator();
 
     const positions = try a.alloc(u32, tokens);
-    for (positions, 0..) |*p, t| p.* = @intCast(t);
+    for (positions, 0..) |*p, t| p.* = @intCast(base + t);
+    const total = base + tokens;
+    const kv_positions = try a.alloc(u32, total);
+    for (kv_positions, 0..) |*p, i| p.* = @intCast(i);
+    try ensureCap(allocator, state, total);
 
     // embed_norm(embed[ids]) — inkling2.py:485.
     var partial = try a.alloc(f32, tokens * H);
@@ -373,20 +479,27 @@ pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []con
         gatherCols(projected, tokens, split_sum, kvhd, kvhd, vc);
 
         // Conv de k y v: local estática; global dinámica con taps = weight_proj · stream de entrada.
+        // `prev` son las últimas K-1 entradas de la conv del trozo anterior (estado de `State`);
+        // el `state_out` nuevo se copia de vuelta a `State` con un scratch aparte.
         const k_conv = try a.alloc(f32, tokens * kvhd);
         const v_conv = try a.alloc(f32, tokens * kvhd);
-        const cstate = try a.alloc(f32, (K - 1) * kvhd);
+        const k_tail = try a.alloc(f32, (K - 1) * kvhd);
+        const v_tail = try a.alloc(f32, (K - 1) * kvhd);
         if (is_local) {
-            try ref_ops.shortConv(kc, tokens, kvhd, w.k_sconv_static[l], K, null, k_conv, cstate);
-            try ref_ops.shortConv(vc, tokens, kvhd, w.v_sconv_static[l], K, null, v_conv, cstate);
+            try ref_ops.shortConv(kc, tokens, kvhd, w.k_sconv_static[l], K, state.k_state[l], k_conv, k_tail);
+            try ref_ops.shortConv(vc, tokens, kvhd, w.v_sconv_static[l], K, state.v_state[l], v_conv, v_tail);
         } else {
             const taps_k = try a.alloc(f32, tokens * cfg.kv_heads * K);
             const taps_v = try a.alloc(f32, tokens * cfg.kv_heads * K);
             try linear(streams[1], w.k_sconv_proj[l], tokens, cfg.kv_heads * K, H, taps_k);
             try linear(streams[2], w.v_sconv_proj[l], tokens, cfg.kv_heads * K, H, taps_v);
-            try ref_ops.dynamicConv(kc, tokens, kvhd, cfg.kv_heads, taps_k, w.k_sconv_static[l], K, null, k_conv, cstate);
-            try ref_ops.dynamicConv(vc, tokens, kvhd, cfg.kv_heads, taps_v, w.v_sconv_static[l], K, null, v_conv, cstate);
+            try ref_ops.dynamicConv(kc, tokens, kvhd, cfg.kv_heads, taps_k, w.k_sconv_static[l], K, state.k_state[l], k_conv, k_tail);
+            try ref_ops.dynamicConv(vc, tokens, kvhd, cfg.kv_heads, taps_v, w.v_sconv_static[l], K, state.v_state[l], v_conv, v_tail);
         }
+        @memcpy(state.k_state[l], k_tail);
+        @memcpy(state.v_state[l], v_tail);
+        @memcpy(state.k_hist[l][base * kvhd ..][0 .. tokens * kvhd], k_conv);
+        @memcpy(state.v_hist[l][base * kvhd ..][0 .. tokens * kvhd], v_conv);
 
         // attend: prologue (tau, clips, v_norm) + softmax con sink + gate, dentro de ref_attn.
         const layer = ref_attn.Layer{
@@ -403,13 +516,17 @@ pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []con
             .v_norm_eps = cfg.rms_norm_eps,
         };
         const attn_out = try a.alloc(f32, tokens * qdim);
-        try ref_attn.attend(a, layer, q_buf, k_conv, v_conv, r_buf, gate_buf, sinks_buf, w.q_l2_scale[l], null, w.r_l2_scale[l], w.rel_proj[l], positions, attn_out);
+        // q/r/gate/sinks del trozo nuevo; k/v de TODA la historia (posiciones absolutas 0..total-1).
+        // El prologue (tau, clips, v_norm) lo aplica `attendRows` fila por fila, igual que en prefill.
+        try ref_attn.attendRows(a, layer, q_buf, state.k_hist[l][0 .. total * kvhd], state.v_hist[l][0 .. total * kvhd], r_buf, gate_buf, sinks_buf, w.q_l2_scale[l], null, w.r_l2_scale[l], w.rel_proj[l], positions, kv_positions, attn_out);
 
         // wo_ud + attn_sconv.
         const attn_o = try a.alloc(f32, tokens * H);
         try linear(attn_out, w.wo[l], tokens, H, qdim, attn_o);
         const attention = try a.alloc(f32, tokens * H);
-        try ref_ops.shortConv(attn_o, tokens, H, w.attn_sconv[l], K, null, attention, try a.alloc(f32, (K - 1) * H));
+        const attn_tail = try a.alloc(f32, (K - 1) * H);
+        try ref_ops.shortConv(attn_o, tokens, H, w.attn_sconv[l], K, state.attn_state[l], attention, attn_tail);
+        @memcpy(state.attn_state[l], attn_tail);
 
         // 4. mlp_input + mlp_norm.
         const boundary = l % cfg.n_layers_per_block == 0;
@@ -466,7 +583,9 @@ pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []con
 
         // 6. mlp_sconv.
         const mlp_o = try a.alloc(f32, tokens * H);
-        try ref_ops.shortConv(mlp_out, tokens, H, w.mlp_sconv[l], K, null, mlp_o, try a.alloc(f32, (K - 1) * H));
+        const mlp_tail = try a.alloc(f32, (K - 1) * H);
+        try ref_ops.shortConv(mlp_out, tokens, H, w.mlp_sconv[l], K, state.mlp_state[l], mlp_o, mlp_tail);
+        @memcpy(state.mlp_state[l], mlp_tail);
 
         // 7. finalize_layer.
         if (boundary) {
@@ -496,6 +615,15 @@ pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []con
             out[t * cfg.vocab + v] = if (v >= cfg.unpadded_vocab) -std.math.inf(f32) else c * std.math.tanh(z / c);
         }
     }
+    state.pos = @intCast(total);
+}
+
+/// Forward de prefill: `initState` + un `step` con todos los ids. Logits `[tokens, cfg.vocab]`
+/// (ids >= unpadded a -inf, softcap aplicado antes); posiciones 0..tokens-1.
+pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []const u32, logits_out: []f32) Error!void {
+    var state = try initState(allocator, cfg);
+    defer state.deinit(allocator);
+    return step(allocator, cfg, w, &state, ids, logits_out);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -591,4 +719,99 @@ test "prefijo: forward(6) en 0..3 == forward(4)" {
     try runTiny(&six, full);
     try runTiny(six[0..4], four);
     try testing.expectEqualSlices(f32, four, full[0 .. 4 * tiny.vocab]);
+}
+
+/// Corre `forward` sobre `ids` con pesos semilla `seed` y devuelve los logits (el llamador libera).
+fn prefill(seed: u64, ids: []const u32) ![]f32 {
+    const out = try testing.allocator.alloc(f32, ids.len * tiny.vocab);
+    errdefer testing.allocator.free(out);
+    const w = try randomWeights(testing.allocator, tiny, seed);
+    defer w.deinit(testing.allocator);
+    try forward(testing.allocator, tiny, w, ids, out);
+    return out;
+}
+
+/// Corre `step` trozo a trozo sobre los tamaños de `chunks` (la suma debe ser ids.len) y devuelve
+/// los logits concatenados `[ids.len, vocab]` (el llamador libera).
+fn decode(seed: u64, ids: []const u32, chunks: []const usize) ![]f32 {
+    var total: usize = 0;
+    for (chunks) |c| total += c;
+    if (total != ids.len) return error.ShapeMismatch;
+    const out = try testing.allocator.alloc(f32, ids.len * tiny.vocab);
+    errdefer testing.allocator.free(out);
+    const w = try randomWeights(testing.allocator, tiny, seed);
+    defer w.deinit(testing.allocator);
+    var state = try initState(testing.allocator, tiny);
+    defer state.deinit(testing.allocator);
+    var off: usize = 0;
+    for (chunks) |c| {
+        try step(testing.allocator, tiny, w, &state, ids[off .. off + c], out[off * tiny.vocab ..][0 .. c * tiny.vocab]);
+        off += c;
+    }
+    return out;
+}
+
+/// Máximo error absoluto entre dos buffers de logits; las posiciones >= unpadded son -inf en ambos
+/// (se exigen iguales, no se mide error ahí).
+fn maxLogitErr(a: []const f32, b: []const f32) !f32 {
+    if (a.len != b.len) return error.ShapeMismatch;
+    var m: f32 = 0;
+    for (a, b) |x, y| {
+        if (x == -std.math.inf(f32) or y == -std.math.inf(f32)) {
+            if (x != y) return error.ShapeMismatch;
+            continue;
+        }
+        m = @max(m, @abs(x - y));
+    }
+    return m;
+}
+
+test "decode = prefill: step de 1 en 1 sobre 6 tokens" {
+    const ids = [_]u32{ 0, 5, 17, 29, 3, 28 };
+    const chunks = [_]usize{ 1, 1, 1, 1, 1, 1 };
+    const a = try prefill(1, &ids);
+    defer testing.allocator.free(a);
+    const b = try decode(1, &ids, &chunks);
+    defer testing.allocator.free(b);
+    // Máximo error observado: 0 (bit a bit idénticos); tolerancia 1e-4 de todas formas.
+    try testing.expectEqual(@as(f32, 0), try maxLogitErr(a, b));
+}
+
+test "trozos mixtos: step de 2, 1 y 3 == forward de los 6" {
+    const ids = [_]u32{ 0, 5, 17, 29, 3, 28 };
+    const chunks = [_]usize{ 2, 1, 3 };
+    const a = try prefill(1, &ids);
+    defer testing.allocator.free(a);
+    const b = try decode(1, &ids, &chunks);
+    defer testing.allocator.free(b);
+    try testing.expectEqual(@as(f32, 0), try maxLogitErr(a, b));
+}
+
+test "ventana local: 10 tokens (> sliding_window 4 y > rel_extent 8) decode == prefill" {
+    // Ejercita la ventana deslizante de las capas locales y el sesgo relativo fuera de extent en
+    // las globales, en los dos modos.
+    const ids = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3 };
+    const chunks = [_]usize{ 3, 4, 3 };
+    const a = try prefill(7, &ids);
+    defer testing.allocator.free(a);
+    const b = try decode(7, &ids, &chunks);
+    defer testing.allocator.free(b);
+    try testing.expectEqual(@as(f32, 0), try maxLogitErr(a, b));
+}
+
+test "deinit sin fugas: initState + steps + deinit con el allocator de testing" {
+    const ids = [_]u32{ 0, 5, 17, 29, 3, 28 };
+    const w = try randomWeights(testing.allocator, tiny, 1);
+    defer w.deinit(testing.allocator);
+    var state = try initState(testing.allocator, tiny);
+    // El allocator de testing falla el test si algo queda sin liberar al terminar.
+    var logits = try testing.allocator.alloc(f32, ids.len * tiny.vocab);
+    defer testing.allocator.free(logits);
+    var off: usize = 0;
+    for (ids, 0..) |_, i| {
+        try step(testing.allocator, tiny, w, &state, ids[i .. i + 1], logits[off * tiny.vocab ..][0..tiny.vocab]);
+        off += 1;
+    }
+    try testing.expectEqual(@as(u32, 6), state.pos);
+    state.deinit(testing.allocator);
 }
