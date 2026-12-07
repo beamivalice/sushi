@@ -171,10 +171,10 @@ pub const Policy = struct {
     /// starting at rung 1 (5 drafts) so prose/cold starts pay low draft latency and widening up
     /// to full block only on high-acceptance streaks.
     pub const draft_ladder = [_]u32{ 2, 5, 8, 12, 15 };
-    const ladder_up_thresh = [_]u32{ 2, 4, 6, 9, std.math.maxInt(u32) };
-    const ladder_down_thresh = [_]u32{ 0, 2, 4, 6, 9 };
+    const ladder_up_thresh = [_]u32{ 2, 3, 5, 8, std.math.maxInt(u32) };
+    const ladder_down_thresh = [_]u32{ 0, 1, 3, 5, 8 };
     const ladder_start_rung: u8 = 1;
-    const ladder_down_streak: u8 = 2;
+    const ladder_down_streak: u8 = 3;
 
     pub const gate_cfg: spec_cost_gate.EpisodeConfig = .{
         .episode_reprice = true,
@@ -312,6 +312,7 @@ pub const Policy = struct {
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
         self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
+        self.updateDraftLadder(accepted);
         if (verified > 1) self.calib.observeRound(p[0..n], verified - 1, accepted);
     }
 
@@ -949,7 +950,7 @@ test "drafter rows: draftCap clamps solo drafting to --mtp-max-depth, remaining 
     try testing.expectEqual(@as(?u32, null), tighter.draftCap(.sweep, 5, 5, null));
 }
 
-test "drafter rows: wide block (B=15) adaptive draftLimit ladder starts at 5, climbs on high acceptance, and steps down after 2 misses" {
+test "drafter rows: wide block (B=15) adaptive draftLimit ladder starts at 5, climbs on high acceptance, and steps down after 3 misses" {
     var p = Policy.init(.{}, 15);
     const conf = [_]f32{ 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0 };
     // Starts at rung 1 (5 drafts) so prose & cold starts pay low draft cost.
@@ -958,46 +959,65 @@ test "drafter rows: wide block (B=15) adaptive draftLimit ladder starts at 5, cl
     try testing.expectEqual(@as(?u32, null), p.draftCap(.{ .rows = 16 }, 16, 15, null));
     try testing.expectEqual(@as(?u32, null), p.draftCap(.sweep, 16, 15, null));
 
-    // Plateau at rung 5 (accepted = 2..3) holds at 5 and clears low streak.
+    // Plateau at rung 5 (accepted = 1..2) holds at 5 and clears low streak; 3 consecutive 0-accept rounds drop to 2.
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit()); // 2 low rounds do not drop
     p.observeRound(&conf, 6, 1, 2.1, 20);
-    try testing.expectEqual(@as(?u32, 5), p.draftLimit()); // 1 low round does not drop
-    p.observeRound(&conf, 6, 2, 2.1, 20);
     try testing.expectEqual(@as(?u32, 5), p.draftLimit()); // resets streak
-    p.observeRound(&conf, 6, 1, 2.1, 20);
-    try testing.expectEqual(@as(?u32, 5), p.draftLimit()); // 1 low round again
-    p.observeRound(&conf, 6, 1, 2.1, 20);
-    try testing.expectEqual(@as(?u32, 2), p.draftLimit()); // 2 consecutive < 2 -> drops to 2
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit());
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    try testing.expectEqual(@as(?u32, 2), p.draftLimit()); // 3 consecutive < 1 -> drops to 2
 
     // Climb back up: 2 -> 5 -> 8 -> 12 -> null (full 15).
     p.observeRound(&conf, 3, 1, 1.8, 18);
     try testing.expectEqual(@as(?u32, 2), p.draftLimit()); // < 2 stays at 2
     p.observeRound(&conf, 3, 2, 1.8, 18);
     try testing.expectEqual(@as(?u32, 5), p.draftLimit());
-    p.observeRound(&conf, 6, 4, 2.2, 22);
+    p.observeRound(&conf, 6, 3, 2.2, 22);
     try testing.expectEqual(@as(?u32, 8), p.draftLimit());
-    p.observeRound(&conf, 9, 6, 2.6, 26);
+    p.observeRound(&conf, 9, 5, 2.6, 26);
     try testing.expectEqual(@as(?u32, 12), p.draftLimit());
-    p.observeRound(&conf, 13, 9, 3.1, 32);
+    p.observeRound(&conf, 13, 8, 3.1, 32);
     try testing.expectEqual(@as(?u32, null), p.draftLimit()); // top rung = full 15
 
-    // Step down 1 rung per 2 consecutive rounds below prev threshold: 15 -> 12 -> 8 -> 5.
-    p.observeRound(&conf, 16, 8, 3.5, 36);
+    // Step down 1 rung per 3 consecutive rounds below prev threshold: 15 -> 12 -> 8 -> 5.
+    p.observeRound(&conf, 16, 7, 3.5, 36);
+    p.observeRound(&conf, 16, 7, 3.5, 36);
     try testing.expectEqual(@as(?u32, null), p.draftLimit());
-    p.observeRound(&conf, 16, 8, 3.5, 36);
+    p.observeRound(&conf, 16, 7, 3.5, 36);
     try testing.expectEqual(@as(?u32, 12), p.draftLimit());
 
-    p.observeRound(&conf, 13, 5, 3.1, 32);
-    p.observeRound(&conf, 13, 5, 3.1, 32);
+    p.observeRound(&conf, 13, 4, 3.1, 32);
+    p.observeRound(&conf, 13, 4, 3.1, 32);
+    p.observeRound(&conf, 13, 4, 3.1, 32);
     try testing.expectEqual(@as(?u32, 8), p.draftLimit());
 
-    p.observeRound(&conf, 9, 3, 2.6, 26);
-    p.observeRound(&conf, 9, 3, 2.6, 26);
+    p.observeRound(&conf, 9, 2, 2.6, 26);
+    p.observeRound(&conf, 9, 2, 2.6, 26);
+    p.observeRound(&conf, 9, 2, 2.6, 26);
     try testing.expectEqual(@as(?u32, 5), p.draftLimit());
 
-    // Intermediate block (B=8): starts at 5, climbs to null (full 8) on accepted >= 4.
+    // Grouped rounds also advance and step down the adaptive ladder (never frozen at 5 in grouped mode).
+    var pg = Policy.init(.{}, 15);
+    try testing.expectEqual(@as(?u32, 5), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 6, 3);
+    try testing.expectEqual(@as(?u32, 8), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 9, 5);
+    try testing.expectEqual(@as(?u32, 12), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 13, 8);
+    try testing.expectEqual(@as(?u32, null), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 16, 7);
+    pg.observeGroupedRound(&conf, 16, 7);
+    pg.observeGroupedRound(&conf, 16, 7);
+    try testing.expectEqual(@as(?u32, 12), pg.draftLimit());
+
+    // Intermediate block (B=8): starts at 5, climbs to null (full 8) on accepted >= 3.
     var p8 = Policy.init(.{}, 8);
     try testing.expectEqual(@as(?u32, 5), p8.draftLimit());
-    p8.observeRound(&conf, 6, 4, 2.2, 22);
+    p8.observeRound(&conf, 6, 3, 2.2, 22);
     try testing.expectEqual(@as(?u32, null), p8.draftLimit());
 
     // Floored min depth disables adaptive draftLimit shrinking.
