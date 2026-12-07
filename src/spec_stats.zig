@@ -45,7 +45,7 @@ const mode_count = exported.len;
 const block_drafter_names: []const u8 = blk: {
     var out: []const u8 = "";
     for (@typeInfo(Mode).@"enum".field_names, 0..) |name, value| {
-        if (!@as(Mode, @enumFromInt(value)).block()) continue;
+        if (!@as(Mode, @fromBackingInt(@intCast(value))).block()) continue;
         if (out.len != 0) out = out ++ ", ";
         out = out ++ name;
     }
@@ -63,6 +63,7 @@ pub const Totals = struct {
     /// Drafted tokens the verifier kept; the always-committed first token of a round is not counted.
     accepted: u64 = 0,
     /// A block drafter: rounds with one verifier row (inside `rounds`). MTP: planner ticks that ran without a draft (outside it).
+    /// A grouped block-drafter request can tick plain slots without ever running a round, so `plain` may be non-zero while `rounds == 0`.
     plain: u64 = 0,
 
     pub fn acceptance(self: Totals) f64 {
@@ -106,9 +107,11 @@ pub const Stats = struct {
     modes: [mode_count]ModeStats = @splat(.{}),
 
     /// Adds one finished request. `rows[r]` is the number of its rounds that carried `r` verifier rows.
+    /// A request counts when it ran a round or ticked a plain slot: a grouped block-drafter request can
+    /// finish with `rounds == 0` and `plain > 0`, and its plain ticks are still speculation worth exporting.
     pub fn record(self: *Stats, mode: Mode, t: Totals, rows: []const u32) void {
-        if (mode == .none or t.rounds == 0) return;
-        const m = &self.modes[@intFromEnum(mode) - 1];
+        if (mode == .none or (t.rounds == 0 and t.plain == 0)) return;
+        const m = &self.modes[@backingInt(mode) - 1];
         _ = m.requests.fetchAdd(1, .monotonic);
         _ = m.rounds.fetchAdd(t.rounds, .monotonic);
         _ = m.drafted.fetchAdd(t.drafted, .monotonic);
@@ -137,7 +140,7 @@ pub var process: Stats = .{};
 
 pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
     inline for (.{
-        .{ "sushi:spec_requests_total", "Requests that ran at least one speculative round, by drafting mode", "requests" },
+        .{ "sushi:spec_requests_total", "Requests that ran speculative work (a round or a plain tick), by drafting mode", "requests" },
         .{ "sushi:spec_rounds_total", "Speculative rounds (one verify forward each), by drafting mode", "rounds" },
         .{ "sushi:spec_drafted_tokens_total", "Tokens drafted for verification, by drafting mode", "drafted" },
         .{ "sushi:spec_accepted_tokens_total", "Drafted tokens the verifier accepted, by drafting mode", "accepted" },
@@ -173,7 +176,7 @@ pub fn writeJson(snap: Snapshot, w: *std.Io.Writer) !void {
 
 const testing = std.testing;
 
-test "Stats: a request lands in its mode, and a request with no rounds is not counted" {
+test "Stats: a request lands in its mode, and a request with no rounds and no plain is not counted" {
     var s: Stats = .{};
     s.record(.mtp, .{ .rounds = 10, .drafted = 30, .accepted = 21, .plain = 2 }, &.{});
     s.record(.mtp, .{ .rounds = 4, .drafted = 8, .accepted = 5 }, &.{});
@@ -182,24 +185,45 @@ test "Stats: a request lands in its mode, and a request with no rounds is not co
     s.record(.dflash, .{}, &.{});
     s.record(.none, .{ .rounds = 9 }, &.{});
     const snap = s.snapshot();
-    const mtp = snap.modes[@intFromEnum(Mode.mtp) - 1];
+    const mtp = snap.modes[@backingInt(Mode.mtp) - 1];
     try testing.expectEqual(@as(u64, 2), mtp.requests);
     try testing.expectEqual(@as(u64, 14), mtp.rounds);
     try testing.expectEqual(@as(u64, 38), mtp.drafted);
     try testing.expectEqual(@as(u64, 26), mtp.accepted);
     try testing.expectEqual(@as(u64, 2), mtp.plain);
-    const dspark = snap.modes[@intFromEnum(Mode.dspark) - 1];
+    const dspark = snap.modes[@backingInt(Mode.dspark) - 1];
     try testing.expectEqual(@as(u64, 2), dspark.requests);
     try testing.expectEqual(@as(u64, 1), dspark.rows[2]);
     try testing.expectEqual(@as(u64, 4), dspark.rows[3]);
-    try testing.expectEqual(@as(u64, 0), snap.modes[@intFromEnum(Mode.dflash) - 1].requests);
+    try testing.expectEqual(@as(u64, 0), snap.modes[@backingInt(Mode.dflash) - 1].requests);
+}
+
+test "Stats: a grouped plain-only request is recorded, and one with nothing at all is not" {
+    var s: Stats = .{};
+    // A grouped block-drafter request that ticked plain slots and never ran a round.
+    s.record(.dspark, .{ .plain = 5 }, &.{});
+    s.record(.dfly2, .{ .rounds = 0, .plain = 0 }, &.{});
+    const snap = s.snapshot();
+    const dspark = snap.modes[@backingInt(Mode.dspark) - 1];
+    try testing.expectEqual(@as(u64, 1), dspark.requests);
+    try testing.expectEqual(@as(u64, 0), dspark.rounds);
+    try testing.expectEqual(@as(u64, 5), dspark.plain);
+    const dfly2 = snap.modes[@backingInt(Mode.dfly2) - 1];
+    try testing.expectEqual(@as(u64, 0), dfly2.requests);
+    try testing.expectEqual(@as(u64, 0), dfly2.plain);
+    // The plain ticks reach both exported surfaces, not just `[spec-stats]`.
+    var buf: [8192]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writePrometheus(snap, &w);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:spec_requests_total{mode=\"dspark\"} 1\n") != null);
+    try testing.expect(std.mem.indexOf(u8, w.buffered(), "sushi:spec_plain_rounds_total{mode=\"dspark\"} 5\n") != null);
 }
 
 test "the Prometheus and JSON renderings carry every counter of every mode" {
     var snap: Snapshot = .{};
     for (&snap.modes, 1..) |*m, i| m.* = .{ .requests = i, .rounds = 10 * i, .drafted = 100 * i, .accepted = 1000 * i, .plain = 7 * i };
-    snap.modes[@intFromEnum(Mode.dspark) - 1].rows[3] = 42;
-    snap.modes[@intFromEnum(Mode.dfly2) - 1].rows[5] = 9;
+    snap.modes[@backingInt(Mode.dspark) - 1].rows[3] = 42;
+    snap.modes[@backingInt(Mode.dfly2) - 1].rows[5] = 9;
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writePrometheus(snap, &w);
@@ -236,7 +260,7 @@ test "the Prometheus and JSON renderings carry every counter of every mode" {
 
 test "the rows metric's help names both block drafters" {
     var snap: Snapshot = .{};
-    snap.modes[@intFromEnum(Mode.dfly2) - 1].rows[2] = 5;
+    snap.modes[@backingInt(Mode.dfly2) - 1].rows[2] = 5;
     var buf: [8192]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writePrometheus(snap, &w);
