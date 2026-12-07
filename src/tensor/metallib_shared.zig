@@ -265,9 +265,15 @@ fn vqmmNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
     return gs > 0 and vqmmBitsOk(bits) and kconst > 0 and @rem(kconst, gs) == 0;
 }
 
-fn routerGateFilter(vals: []const CtVal) bool {
-    // vals: [TX, TOUT, LT]
-    return vals[0].dtype == vals[1].dtype;
+fn routerGateFcFilter(targs: []const custom.RuntimeTarg) bool {
+    var tx: ?Dtype = null;
+    var tout: ?Dtype = null;
+    for (targs) |t| {
+        if (t.value != .dtype) continue;
+        if (std.mem.eql(u8, t.name, "TX")) tx = t.value.dtype;
+        if (std.mem.eql(u8, t.name, "TOUT")) tout = t.value.dtype;
+    }
+    return tx != null and tout != null and tx.? == tout.?;
 }
 
 fn fp8GemvFcFilter(targs: []const custom.RuntimeTarg) bool {
@@ -858,7 +864,7 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }},
     },
 
-    // ── src/moe_router.zig (4 kernels) ──
+    // ── src/moe_router.zig (4 fc_dtype kernels; collapsed from 75 typed variants) ──
     .{
         .name = "sushi_moe_router_softmax",
         .source = router.ROUTER_SOURCES[0],
@@ -868,12 +874,12 @@ const static_specs = [_]KernelSpec{
             .{ .name = "scores", .ty = par("TOUT") },
         },
         .params = &.{
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
     },
     .{
@@ -889,13 +895,13 @@ const static_specs = [_]KernelSpec{
             .{ .name = "scores", .ty = par("TOUT") },
         },
         .params = &.{
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
-            .{ .name = "BT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
+            .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
     },
     .{
@@ -911,7 +917,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "scores", .ty = par("TOUT") },
         },
         .params = &.{
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
@@ -919,8 +925,8 @@ const static_specs = [_]KernelSpec{
             .{ .name = "NG", .kind = .fc_int },
             .{ .name = "GSZ", .kind = .fc_int },
             .{ .name = "TOPKG", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
-            .{ .name = "BT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
+            .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
     },
     .{
@@ -938,15 +944,15 @@ const static_specs = [_]KernelSpec{
         },
         .params = &.{
             .{ .name = "GK", .kind = .fc_int },
-            .{ .name = "TX", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "TX", .kind = .fc_dtype, .dtypes = &f16s },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &f16s },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
-        .filter = routerGateFilter,
+        .fc_filter = routerGateFcFilter,
     },
 
     // ── src/moe_stream_compute.zig (1 kernel) ──
@@ -1691,7 +1697,7 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 4, 5, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },
@@ -1714,7 +1720,7 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 4, 5, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },

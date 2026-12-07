@@ -602,13 +602,13 @@ pub const GATHER_OFFSETS_SOURCE: [:0]const u8 =
 pub const NAX_HEADER: [:0]const u8 =
     \\#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
     \\
-    \\template <typename T, int BITS>
+    \\template <typename T>
     \\struct AffineInt8Loader {
-    \\  static constant constexpr const int half_bytes = (32 * BITS) >> 3;
-    \\  static constant constexpr const int group_bytes = (64 * BITS) >> 3;
-    \\  static constant constexpr const short n_words = half_bytes / 4;
-    \\  static constant constexpr const int offset = 1 << (BITS - 1);
-    \\  static_assert(BITS == 4 || BITS == 5 || BITS == 6 || BITS == 8, "4, 5, 6 and 8 bits");
+    \\  const int bits;
+    \\  const int half_bytes;
+    \\  const int group_bytes;
+    \\  const short n_words;
+    \\  const int offset;
     \\
     \\  short bi;
     \\  short bj;
@@ -616,7 +616,7 @@ pub const NAX_HEADER: [:0]const u8 =
     \\  const device uint8_t* src;
     \\  const device T* s_base;
     \\  const device T* b_base;
-    \\  uint32_t raw[n_words];
+    \\  uint32_t raw[8];
     \\  T scale;
     \\  T bias;
     \\
@@ -630,13 +630,19 @@ pub const NAX_HEADER: [:0]const u8 =
     \\      uint simd_gid,
     \\      uint simd_lid,
     \\      bool aligned_n,
-    \\      int GS) thread {
+    \\      int GS,
+    \\      int bits_) thread
+    \\      : bits(bits_),
+    \\        half_bytes((32 * bits_) >> 3),
+    \\        group_bytes((64 * bits_) >> 3),
+    \\        n_words(short(((32 * bits_) >> 3) / 4)),
+    \\        offset(1 << (bits_ - 1)) {
     \\    const short tidx = short(simd_gid) * 32 + short(simd_lid);
     \\    bi = tidx >> 1;
     \\    bj = tidx & 1;
     \\    const int nrow = y_col + bi;
     \\    row_ok = aligned_n || (nrow < N);
-    \\    const int K_bytes = (K * BITS) >> 3;
+    \\    const int K_bytes = (K * bits) >> 3;
     \\    const int KG_w = (GS == 128) ? (K >> 7) : (K >> 6);
     \\    const int safe_row = row_ok ? nrow : 0;
     \\    src = (const device uint8_t*)w + int64_t(safe_row) * K_bytes + bj * half_bytes;
@@ -648,12 +654,12 @@ pub const NAX_HEADER: [:0]const u8 =
     \\    if (row_ok) {
     \\      const device uint32_t* p = (const device uint32_t*)(src + int64_t(g64) * group_bytes);
     \\      #pragma clang loop unroll(full)
-    \\      for (short i = 0; i < n_words; i++) {
-    \\        raw[i] = p[i];
+    \\      for (short i = 0; i < 8; i++) {
+    \\        raw[i] = (i < n_words) ? p[i] : 0u;
     \\      }
     \\    } else {
     \\      #pragma clang loop unroll(full)
-    \\      for (short i = 0; i < n_words; i++) {
+    \\      for (short i = 0; i < 8; i++) {
     \\        raw[i] = 0u;
     \\      }
     \\    }
@@ -675,7 +681,7 @@ pub const NAX_HEADER: [:0]const u8 =
     \\  void store_w(threadgroup int8_t* dst) const thread {
     \\    dst += bi * 80 + bj * 32;
     \\    uint32_t q[8];
-    \\    if constexpr (BITS == 4) {
+    \\    if (bits == 4) {
     \\      #pragma clang loop unroll(full)
     \\      for (short i = 0; i < 4; i++) {
     \\        const uint32_t u = raw[i];
@@ -686,7 +692,7 @@ pub const NAX_HEADER: [:0]const u8 =
     \\        q[2 * i] = (lo + 0x78787878u) ^ 0x80808080u;
     \\        q[2 * i + 1] = (hi + 0x78787878u) ^ 0x80808080u;
     \\      }
-    \\    } else if constexpr (BITS == 5) {
+    \\    } else if (bits == 5) {
     \\      const uint32_t w0 = raw[0];
     \\      const uint32_t w1 = raw[1];
     \\      const uint32_t w2 = raw[2];
@@ -707,7 +713,7 @@ pub const NAX_HEADER: [:0]const u8 =
     \\        const uint32_t b = (v & 0x1fu) | ((v << 3) & 0x1f00u) | ((v << 6) & 0x1f0000u) | ((v << 9) & 0x1f000000u);
     \\        q[j] = (b + 0x70707070u) ^ 0x80808080u;
     \\      }
-    \\    } else if constexpr (BITS == 6) {
+    \\    } else if (bits == 6) {
     \\      #pragma clang loop unroll(full)
     \\      for (short i = 0; i < 2; i++) {
     \\        const uint32_t w0 = raw[3 * i];
@@ -793,7 +799,7 @@ pub const NAX_HEADER: [:0]const u8 =
     \\  }
     \\}
     \\
-    \\template <typename T, int OFFSET, typename CT>
+    \\template <typename T, typename CT>
     \\inline void affine_int8_accum_step(
     \\    thread float4* d0,
     \\    thread float4* d1,
@@ -803,10 +809,11 @@ pub const NAX_HEADER: [:0]const u8 =
     \\    float xg0,
     \\    float xg1,
     \\    float xs0,
-    \\    float xs1) {
+    \\    float xs1,
+    \\    int offset) {
     \\  const threadgroup vec<T, 4>* sv = (const threadgroup vec<T, 4>*)sb_fn;
     \\  const threadgroup vec<T, 4>* fv = (const threadgroup vec<T, 4>*)fb_fn;
-    \\  constexpr float off_f = float(OFFSET);
+    \\  const float off_f = float(offset);
     \\  const bool tiny0 = (xg0 < 0.0f);
     \\  const bool tiny1 = (xg1 < 0.0f);
     \\  const float m0 = tiny0 ? 0x1.0p-64f : 1.0f;
@@ -827,7 +834,7 @@ pub const NAX_HEADER: [:0]const u8 =
     \\  }
     \\}
     \\
-    \\template <typename T, int BITS>
+    \\template <typename T>
     \\inline void affine_int8_nax_gemm_tile(
     \\    const device int8_t* xq,
     \\    const device float* xs,
@@ -846,7 +853,8 @@ pub const NAX_HEADER: [:0]const u8 =
     \\    threadgroup T* Sb,
     \\    threadgroup T* Fb,
     \\    bool aligned_n,
-    \\    int GS) {
+    \\    int GS,
+    \\    int bits) {
     \\  constexpr int BK = 64;
     \\  constexpr int BN = 64;
     \\  constexpr int SM = 16;
@@ -854,8 +862,8 @@ pub const NAX_HEADER: [:0]const u8 =
     \\  constexpr int tile_size = BN * BK_padded;
     \\  const int KG = (GS == 128) ? (K >> 7) : (K >> 6);
     \\  const int sm = SM * int(simd_gid);
-    \\  using loader_t = AffineInt8Loader<T, BITS>;
-    \\  loader_t loader_w(w, scales, biases, K, N, y_col, simd_gid, simd_lid, aligned_n, GS);
+    \\  using loader_t = AffineInt8Loader<T>;
+    \\  loader_t loader_w(w, scales, biases, K, N, y_col, simd_gid, simd_lid, aligned_n, GS, bits);
     \\
     \\  const short qid = short(simd_lid) >> 2;
     \\  const short fm = (qid & 4) | ((short(simd_lid) >> 1) & 3);
@@ -950,8 +958,8 @@ pub const NAX_HEADER: [:0]const u8 =
     \\        }
     \\        const threadgroup T* sb = Sb + sb_cur * BN;
     \\        const threadgroup T* fb = Fb + sb_cur * BN;
-    \\        affine_int8_accum_step<T, loader_t::offset>(
-    \\            d0, d1, ct_c, sb + 4 * fn, fb + 4 * fn, xg0, xg1, xs0, xs1);
+    \\        affine_int8_accum_step<T>(
+    \\            d0, d1, ct_c, sb + 4 * fn, fb + 4 * fn, xg0, xg1, xs0, xs1, loader_w.offset);
     \\      }
     \\      if (more) {
     \\        const int sb_next = sb_cur ^ 1;
@@ -995,8 +1003,8 @@ pub const NAX_HEADER: [:0]const u8 =
     \\          a_cur[0] = a_next[0];
     \\          a_cur[1] = a_next[1];
     \\        }
-    \\        affine_int8_accum_step<T, loader_t::offset>(
-    \\            d0, d1, ct_c, sb + 4 * fn, fb + 4 * fn, xg0, xg1, xs0, xs1);
+    \\        affine_int8_accum_step<T>(
+    \\            d0, d1, ct_c, sb + 4 * fn, fb + 4 * fn, xg0, xg1, xs0, xs1, loader_w.offset);
     \\      }
     \\      if (more) {
     \\        const int next_buf = (it + 1) & 1;
@@ -1058,8 +1066,8 @@ pub const QMM_SOURCE: [:0]const u8 =
     \\const int y_row = int(threadgroup_position_in_grid.y) * BM;
     \\const int y_col = int(threadgroup_position_in_grid.x) * BN;
     \\const int rows = min(SM, M - y_row - SM * int(simd_gid));
-    \\affine_int8_nax_gemm_tile<T, BITS>(
-    \\    xq, xs, w, scales, biases, y, K, N, y_row, y_col, rows, simd_gid, simd_lid, Ws, Sb, Fb, ALIGNED_N, GS);
+    \\affine_int8_nax_gemm_tile<T>(
+    \\    xq, xs, w, scales, biases, y, K, N, y_row, y_col, rows, simd_gid, simd_lid, Ws, Sb, Fb, ALIGNED_N, GS, BITS);
 ;
 
 pub const GATHER_QMM_SOURCE: [:0]const u8 =
@@ -1090,8 +1098,8 @@ pub const GATHER_QMM_SOURCE: [:0]const u8 =
     \\const device uint32_t* w_g = w + int64_t(group) * int64_t(N) * K_w;
     \\const device T* sc_g = scales + int64_t(group) * int64_t(N) * KG_w;
     \\const device T* bi_g = biases + int64_t(group) * int64_t(N) * KG_w;
-    \\affine_int8_nax_gemm_tile<T, BITS>(
-    \\    xq, xs, w_g, sc_g, bi_g, y, K, N, y_row, y_col, rows, simd_gid, simd_lid, Ws, Sb, Fb, ALIGNED_N, GS);
+    \\affine_int8_nax_gemm_tile<T>(
+    \\    xq, xs, w_g, sc_g, bi_g, y, K, N, y_row, y_col, rows, simd_gid, simd_lid, Ws, Sb, Fb, ALIGNED_N, GS, BITS);
 ;
 
 var quant_kernel: ?mlx.mlx_fast_metal_kernel = null;
