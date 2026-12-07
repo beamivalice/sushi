@@ -65,9 +65,11 @@ need = [
     "test-deepseek-core", "test-deepseek-core-model",
     "test-qwen-core", "test-qwen-qsa",
     "test-hy4-plan", "test-hy4-request", "test-hy4-stq", "test-hy4-core",
-    "test-kernels-core", "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
+    "test-kernels-core", "test-kernels-stock", "test-kernels-nax",
+    "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
     "test-exl3-experts-kernels", "test-exl3-experts-kernels-nax",
     "test-exl3-experts-groups", "test-exl3-experts-groups-rows",
+    "test-glm-core", "test-glm-capture",
     "cooler-requests-fault-spec", "cooler-requests-fault-rows",
     "cooler-load-fault-mlx", "cooler-load-fault-pool",
 ]
@@ -75,14 +77,15 @@ missing = [s for s in need if s not in plan]
 if missing:
     print(f"  FAIL: test-plan missing split steps: {missing}")
     sys.exit(1)
-no_mlib = ["test-host-text", "test-host-bills", "test-host-core", "test-sushibar", "test-encoder", "test-glm", "test-mimo", "test-exl3-format"]
+no_mlib = ["test-host-text", "test-host-bills", "test-host-core", "test-sushibar", "test-encoder", "test-glm-core", "test-glm-capture", "test-mimo", "test-exl3-format"]
 bad_no = [s for s in no_mlib if plan[s].get("metallib") is not False]
 if bad_no:
     print(f"  FAIL: expected metallib=false for {bad_no}")
     sys.exit(1)
 yes_mlib = ["test-server", "cooler-load", "test-deepseek-core", "test-deepseek-core-model", "test-hy4-plan",
             "test-qwen-core", "test-qwen-qsa",
-            "test-kernels-core", "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
+            "test-kernels-core", "test-kernels-stock", "test-kernels-nax",
+            "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
             "test-exl3-experts-kernels", "test-exl3-experts-kernels-nax",
             "test-exl3-experts-groups", "test-exl3-experts-groups-rows", "test-exl3-trunk"]
 bad_yes = [s for s in yes_mlib if plan[s].get("metallib") is not True]
@@ -110,6 +113,7 @@ for args in \
   "-Dmodel=dsv41 -Dtest-step=test-deepseek-core" \
   "-Dmodel=qwen4 -Dtest-step=test-qwen" \
   "-Dmodel=hy4flash -Dtest-step=test-hy4" \
+  "-Dmodel=glm5 -Dtest-step=test-glm" \
   "-Dtest-step=test-kernels" \
   "-Dmodel=exl3 -Dtest-step=test-exl3-experts" \
   "-Dmodel=exl3 -Dtest-step=test-exl3-experts-kernels" \
