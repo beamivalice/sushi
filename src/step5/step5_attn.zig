@@ -1641,27 +1641,79 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
     var prng = std.Random.DefaultPrng.init(202604);
     const rnd = prng.random();
 
+    // Hoist ALL read-only random input tensors ONCE before the bits loop.
+    var inputs_o: Ops = .{ .s = s };
+    defer inputs_o.deinit();
+
+    const n_dec: usize = 320;
+    const q_h = try testing.allocator.alloc(f32, hq * d);
+    defer testing.allocator.free(q_h);
+    const k_h = try testing.allocator.alloc(f32, n_dec * g * d);
+    defer testing.allocator.free(k_h);
+    const v_h = try testing.allocator.alloc(f32, n_dec * g * d);
+    defer testing.allocator.free(v_h);
+    for (q_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+    for (k_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+    for (v_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+
+    const q_dec = try inputs_o.cast(try inputs_o.own(try mlx.newData(q_h.ptr, &.{ 1, hq, d }, .float32)), .bfloat16);
+    const k_bf = try inputs_o.cast(try inputs_o.own(try mlx.newData(k_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
+    const v_bf = try inputs_o.cast(try inputs_o.own(try mlx.newData(v_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
+    const k_bf_23 = try inputs_o.slice(k_bf, 0, 0, 23);
+    const v_bf_23 = try inputs_o.slice(v_bf, 0, 0, 23);
+
+    const t_w: usize = 12;
+    const qw_h = try testing.allocator.alloc(f32, t_w * hq * d);
+    defer testing.allocator.free(qw_h);
+    for (qw_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+    const q_wrap = try inputs_o.cast(try inputs_o.own(try mlx.newData(qw_h.ptr, &.{ t_w, hq, d }, .float32)), .bfloat16);
+
+    const n_tok: usize = 512;
+    const rsize: usize = 8;
+    const topk_stride: usize = 41; // 40 history + 1 current -> max_regions=41 >= 32 -> splits=3 at T=2!
+    const kd_h = try testing.allocator.alloc(f32, n_tok * g * d);
+    defer testing.allocator.free(kd_h);
+    const vd_h = try testing.allocator.alloc(f32, n_tok * g * d);
+    defer testing.allocator.free(vd_h);
+    for (kd_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+    for (vd_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+    const k_dsa = try inputs_o.cast(try inputs_o.own(try mlx.newData(kd_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
+    const v_dsa = try inputs_o.cast(try inputs_o.own(try mlx.newData(vd_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
+
+    var q_sp: [2]mlx.mlx_array = undefined;
+    var pk: [2]mlx.mlx_array = undefined;
+    var ct: [2]mlx.mlx_array = undefined;
+    for ([_]usize{ 2, 6 }, 0..) |t_sp, si| {
+        const qh = try testing.allocator.alloc(f32, t_sp * hq * d);
+        defer testing.allocator.free(qh);
+        for (qh) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
+        q_sp[si] = try inputs_o.cast(try inputs_o.own(try mlx.newData(qh.ptr, &.{ @intCast(t_sp), hq, d }, .float32)), .bfloat16);
+
+        const pk_h = try testing.allocator.alloc(i32, g * t_sp * topk_stride);
+        defer testing.allocator.free(pk_h);
+        const ct_h = try testing.allocator.alloc(i32, g * t_sp);
+        defer testing.allocator.free(ct_h);
+        for (0..g) |gi| for (0..t_sp) |ti| {
+            const row = gi * t_sp + ti;
+            ct_h[row] = @intCast(topk_stride);
+            for (0..topk_stride - 1) |slot| {
+                const rid: i32 = @intCast((slot + gi * 3 + ti) % 63);
+                pk_h[row * topk_stride + slot] = rid | (@as(i32, rsize) << 24);
+            }
+            const valid_tail: i32 = @intCast((ti % rsize) + 1);
+            pk_h[row * topk_stride + (topk_stride - 1)] = 63 | (valid_tail << 24);
+        };
+        pk[si] = try inputs_o.own(try mlx.newData(pk_h.ptr, &.{ @intCast(g * t_sp), @intCast(topk_stride) }, .int32));
+        ct[si] = try inputs_o.own(try mlx.newData(ct_h.ptr, &.{@intCast(g * t_sp)}, .int32));
+    }
+
     for ([_]u8{ 8, 6, 4 }) |bits| {
         const kv_cfg = kv_quant.KVQuantConfig.affine(bits);
 
         // (a) Sliding decode (T=1) with split-K (n_kv=320 -> splits=5) and wrapped ring causal (window=16, pos=23, start_slot=7).
         {
-            const n_dec: usize = 320;
-            const q_h = try testing.allocator.alloc(f32, hq * d);
-            defer testing.allocator.free(q_h);
-            const k_h = try testing.allocator.alloc(f32, n_dec * g * d);
-            defer testing.allocator.free(k_h);
-            const v_h = try testing.allocator.alloc(f32, n_dec * g * d);
-            defer testing.allocator.free(v_h);
-            for (q_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-            for (k_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-            for (v_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-
             var o: Ops = .{ .s = s };
             defer o.deinit();
-            const q_dec = try o.cast(try o.own(try mlx.newData(q_h.ptr, &.{ 1, hq, d }, .float32)), .bfloat16);
-            const k_bf = try o.cast(try o.own(try mlx.newData(k_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
-            const v_bf = try o.cast(try o.own(try mlx.newData(v_h.ptr, &.{ @intCast(n_dec), g, d }, .float32)), .bfloat16);
 
             var sl_dec = step5_store.SlidingState.init(512, g, d, kv_cfg);
             defer sl_dec.deinit();
@@ -1670,88 +1722,79 @@ test "step5 attn: in-kernel kv8/kv6/kv4 sliding (split-K + wrapped ring) and spa
             try testing.expect(appliesQuant(s, q_dec, qkv_dec));
             const deq_dec = try sl_dec.readBf16(&o, false);
 
-            for (arms) |is_nax| {
-                force_nax = is_nax;
-                const want = try o.own(try slidingRange(s, q_dec, deq_dec.k, deq_dec.v, 0, -1, scale));
-                const got = try o.own(try slidingRangeQuant(s, q_dec, qkv_dec, 0, -1, 0, 0, scale));
-                try expectBf16Close(s, got, want, 1e-4);
-            }
-
             // Wrapped ring causal: window=16, append 23 rows -> oldestSlot == 7; causal T=12 starting at p0=4.
             var sl_wrap = step5_store.SlidingState.init(16, g, d, kv_cfg);
             defer sl_wrap.deinit();
-            try sl_wrap.append(try o.slice(k_bf, 0, 0, 23), try o.slice(v_bf, 0, 0, 23), s);
+            try sl_wrap.append(k_bf_23, v_bf_23, s);
             try testing.expectEqual(@as(usize, 7), sl_wrap.oldestSlot());
             const qkv_wrap = sl_wrap.rawQuantKv() orelse return error.UnexpectedNull;
             const deq_wrap = try sl_wrap.readBf16(&o, true);
 
-            const t_w: usize = 12;
-            const qw_h = try testing.allocator.alloc(f32, t_w * hq * d);
-            defer testing.allocator.free(qw_h);
-            for (qw_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-            const q_wrap = try o.cast(try o.own(try mlx.newData(qw_h.ptr, &.{ t_w, hq, d }, .float32)), .bfloat16);
-
+            // Batch all (a) outputs across arms, then ONE eval + per-pair compare.
+            var pairs_a: [4][2]mlx.mlx_array = undefined;
+            var n_a: usize = 0;
             for (arms) |is_nax| {
                 force_nax = is_nax;
-                const want = try o.own(try slidingRange(s, q_wrap, deq_wrap.k, deq_wrap.v, 4, 16, scale));
-                const got = try o.own(try slidingRangeQuant(s, q_wrap, qkv_wrap, 4, 16, @intCast(sl_wrap.oldestSlot()), 16, scale));
-                try expectBf16Close(s, got, want, 1e-4);
+                pairs_a[n_a][0] = try o.own(try slidingRange(s, q_dec, deq_dec.k, deq_dec.v, 0, -1, scale));
+                pairs_a[n_a][1] = try o.own(try slidingRangeQuant(s, q_dec, qkv_dec, 0, -1, 0, 0, scale));
+                n_a += 1;
+            }
+            for (arms) |is_nax| {
+                force_nax = is_nax;
+                pairs_a[n_a][0] = try o.own(try slidingRange(s, q_wrap, deq_wrap.k, deq_wrap.v, 4, 16, scale));
+                pairs_a[n_a][1] = try o.own(try slidingRangeQuant(s, q_wrap, qkv_wrap, 4, 16, @intCast(sl_wrap.oldestSlot()), 16, scale));
+                n_a += 1;
+            }
+            {
+                var arrs: [8]mlx.mlx_array = undefined;
+                for (pairs_a[0..n_a], 0..) |pair, pi| {
+                    arrs[pi * 2] = pair[0];
+                    arrs[pi * 2 + 1] = pair[1];
+                }
+                const ev_vec = mlx.mlx_vector_array_new_data(&arrs, @intCast(n_a * 2));
+                defer _ = mlx.mlx_vector_array_free(ev_vec);
+                try mlx.check(mlx.mlx_eval(ev_vec));
+            }
+            for (pairs_a[0..n_a]) |pair| {
+                try expectBf16Close(s, pair[1], pair[0], 1e-4);
             }
         }
 
         // (b) DSA sparse regions on DsaState backing row_store (cap > pos): T=2 (split-K, splits=3) and T=6 (splits=1).
         {
-            const n_tok: usize = 512;
-            const rsize: usize = 8;
-            const topk_stride: usize = 41; // 40 history + 1 current -> max_regions=41 >= 32 -> splits=3 at T=2!
-            const k_h = try testing.allocator.alloc(f32, n_tok * g * d);
-            defer testing.allocator.free(k_h);
-            const v_h = try testing.allocator.alloc(f32, n_tok * g * d);
-            defer testing.allocator.free(v_h);
-            for (k_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-            for (v_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-
             var o: Ops = .{ .s = s };
             defer o.deinit();
-            const k_bf = try o.cast(try o.own(try mlx.newData(k_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
-            const v_bf = try o.cast(try o.own(try mlx.newData(v_h.ptr, &.{ n_tok, g, d }, .float32)), .bfloat16);
 
             var dsa = step5_store.DsaState.init(g, d, 64, rsize, kv_cfg);
             defer dsa.deinit();
             try dsa.reserveFor(600, s); // Force cap > pos to test rawQuantKv stride directly.
-            try dsa.appendKv(k_bf, v_bf, s);
+            try dsa.appendKv(k_dsa, v_dsa, s);
             const qkv_dsa = dsa.rawQuantKv() orelse return error.UnexpectedNull;
             const deq_dsa = try dsa.readAllKvBf16(&o);
 
-            for ([_]usize{ 2, 6 }) |t_sp| {
-                const q_h = try testing.allocator.alloc(f32, t_sp * hq * d);
-                defer testing.allocator.free(q_h);
-                for (q_h) |*x| x.* = bf16Round(@floatCast(rnd.floatNorm(f64) * 0.4));
-                const q_sp = try o.cast(try o.own(try mlx.newData(q_h.ptr, &.{ @intCast(t_sp), hq, d }, .float32)), .bfloat16);
-
-                const pk_h = try testing.allocator.alloc(i32, g * t_sp * topk_stride);
-                defer testing.allocator.free(pk_h);
-                const ct_h = try testing.allocator.alloc(i32, g * t_sp);
-                defer testing.allocator.free(ct_h);
-                for (0..g) |gi| for (0..t_sp) |ti| {
-                    const row = gi * t_sp + ti;
-                    ct_h[row] = @intCast(topk_stride);
-                    for (0..topk_stride - 1) |slot| {
-                        const rid: i32 = @intCast((slot + gi * 3 + ti) % 63);
-                        pk_h[row * topk_stride + slot] = rid | (@as(i32, rsize) << 24);
-                    }
-                    const valid_tail: i32 = @intCast((ti % rsize) + 1);
-                    pk_h[row * topk_stride + (topk_stride - 1)] = 63 | (valid_tail << 24);
-                };
-                const pk = try o.own(try mlx.newData(pk_h.ptr, &.{ @intCast(g * t_sp), @intCast(topk_stride) }, .int32));
-                const ct = try o.own(try mlx.newData(ct_h.ptr, &.{@intCast(g * t_sp)}, .int32));
-
+            // Batch all (b) outputs across t_sp and arms, then ONE eval + per-pair compare.
+            var pairs_b: [4][2]mlx.mlx_array = undefined;
+            var n_b: usize = 0;
+            for ([_]usize{ 2, 6 }, 0..) |_, si| {
                 for (arms) |is_nax| {
                     force_nax = is_nax;
-                    const want = try o.own(try sparseRegions(s, q_sp, deq_dsa.k, deq_dsa.v, pk, ct, rsize, scale));
-                    const got = try o.own(try sparseRegionsQuant(s, q_sp, qkv_dsa, pk, ct, rsize, scale));
-                    try expectBf16Close(s, got, want, 1e-4);
+                    pairs_b[n_b][0] = try o.own(try sparseRegions(s, q_sp[si], deq_dsa.k, deq_dsa.v, pk[si], ct[si], rsize, scale));
+                    pairs_b[n_b][1] = try o.own(try sparseRegionsQuant(s, q_sp[si], qkv_dsa, pk[si], ct[si], rsize, scale));
+                    n_b += 1;
                 }
+            }
+            {
+                var arrs: [8]mlx.mlx_array = undefined;
+                for (pairs_b[0..n_b], 0..) |pair, pi| {
+                    arrs[pi * 2] = pair[0];
+                    arrs[pi * 2 + 1] = pair[1];
+                }
+                const ev_vec = mlx.mlx_vector_array_new_data(&arrs, @intCast(n_b * 2));
+                defer _ = mlx.mlx_vector_array_free(ev_vec);
+                try mlx.check(mlx.mlx_eval(ev_vec));
+            }
+            for (pairs_b[0..n_b]) |pair| {
+                try expectBf16Close(s, pair[1], pair[0], 1e-4);
             }
         }
     }

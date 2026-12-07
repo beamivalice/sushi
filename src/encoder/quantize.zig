@@ -469,6 +469,33 @@ fn gScaleSteps(low: f64, high: f64, resphi: f64) usize {
     return steps;
 }
 
+const GlobalScaleWorker = struct {
+    enc: *encode.Encoder,
+    tiles: []const [encode.tile_len]f32,
+    scratch: []u16,
+    out_sse: []f64,
+    g: f32,
+    err: ?anyerror = null,
+
+    fn run(self: *@This()) void {
+        for (self.tiles, 0..) |tile, j| {
+            var scaled: [encode.tile_len]f32 = undefined;
+            var recon: [encode.tile_len]f32 = undefined;
+            for (&scaled, tile) |*o, v| o.* = v * self.g;
+            _ = self.enc.encodeTile(&scaled, self.scratch, &recon) catch |e| {
+                self.err = e;
+                return;
+            };
+            var t_sse: f64 = 0;
+            for (recon, tile) |r, v| {
+                const d = r / self.g - v;
+                t_sse += @as(f64, d * d);
+            }
+            self.out_sse[j] = t_sse;
+        }
+    }
+};
+
 /// One global scale for a tensor: golden section over the codebook's bracket, scoring the squared
 /// error of a wrapped diagonal of sample tiles searched at inner * g and read back at 1/g.
 pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook: format.Codebook, inner: []const f32, rows: usize, cols: usize) !f32 {
@@ -492,29 +519,64 @@ pub fn globalScale(allocator: std.mem.Allocator, enc: *encode.Encoder, codebook:
         for (0..16) |r| @memcpy(tile[r * 16 ..][0..16], inner[(r0 + r) * cols + c0 ..][0..16]);
         try tiles.append(allocator, tile);
     }
-    const packed_scratch = try allocator.alloc(u16, enc.rate.n);
-    defer allocator.free(packed_scratch);
+    if (tiles.items.len == 0) return error.EmptyTensor;
+    const n_workers: usize = @min(@as(usize, 8), tiles.items.len);
+    var extra_encs: [7]encode.Encoder = undefined;
+    var extra_made: usize = 0;
+    defer for (extra_encs[0..extra_made]) |*e| e.deinit();
+    for (1..n_workers) |wi| {
+        extra_encs[wi - 1] = try encode.Encoder.initPinned(allocator, enc.rate, enc.dec, enc.pin_pass);
+        extra_made += 1;
+    }
+    const all_scratch = try allocator.alloc(u16, n_workers * enc.rate.n);
+    defer allocator.free(all_scratch);
+    const per_tile_sse = try allocator.alloc(f64, tiles.items.len);
+    defer allocator.free(per_tile_sse);
+    var enc_ptrs: [8]*encode.Encoder = undefined;
+    enc_ptrs[0] = enc;
+    for (1..n_workers) |wi| enc_ptrs[wi] = &extra_encs[wi - 1];
 
     const score_ctx = struct {
-        enc: *encode.Encoder,
+        enc_ptrs: []const *encode.Encoder,
         tiles: []const [encode.tile_len]f32,
-        scratch: []u16,
+        all_scratch: []u16,
+        per_tile_sse: []f64,
+        n_workers: usize,
+        rate_n: usize,
 
         fn at(self: @This(), g: f32) !f64 {
-            var sse: f64 = 0;
-            var scaled: [encode.tile_len]f32 = undefined;
-            var recon: [encode.tile_len]f32 = undefined;
-            for (self.tiles) |tile| {
-                for (&scaled, tile) |*o, v| o.* = v * g;
-                _ = try self.enc.encodeTile(&scaled, self.scratch, &recon);
-                for (recon, tile) |r, v| {
-                    const d = r / g - v;
-                    sse += @as(f64, d * d);
-                }
+            const n = self.tiles.len;
+            var ctxs: [8]GlobalScaleWorker = undefined;
+            var threads: [8]std.Thread = undefined;
+            var spawned: usize = 0;
+            for (0..self.n_workers) |wi| {
+                const lo = wi * n / self.n_workers;
+                const hi = (wi + 1) * n / self.n_workers;
+                ctxs[wi] = .{
+                    .enc = self.enc_ptrs[wi],
+                    .tiles = self.tiles[lo..hi],
+                    .scratch = self.all_scratch[wi * self.rate_n ..][0..self.rate_n],
+                    .out_sse = self.per_tile_sse[lo..hi],
+                    .g = g,
+                };
             }
+            for (1..self.n_workers) |wi| {
+                threads[spawned] = std.Thread.spawn(.{}, GlobalScaleWorker.run, .{&ctxs[wi]}) catch {
+                    GlobalScaleWorker.run(&ctxs[wi]);
+                    continue;
+                };
+                spawned += 1;
+            }
+            GlobalScaleWorker.run(&ctxs[0]);
+            for (threads[0..spawned]) |t| t.join();
+            for (ctxs[0..self.n_workers]) |c| {
+                if (c.err) |e| return e;
+            }
+            var sse: f64 = 0;
+            for (self.per_tile_sse) |v| sse += v;
             return sse / @as(f64, @floatFromInt(self.tiles.len * encode.tile_len));
         }
-    }{ .enc = enc, .tiles = tiles.items, .scratch = packed_scratch };
+    }{ .enc_ptrs = &enc_ptrs, .tiles = tiles.items, .all_scratch = all_scratch, .per_tile_sse = per_tile_sse, .n_workers = n_workers, .rate_n = enc.rate.n };
 
     const resphi64: f64 = 2.0 - (1.0 + @sqrt(5.0)) / 2.0;
     const resphi: f32 = @floatCast(resphi64);
