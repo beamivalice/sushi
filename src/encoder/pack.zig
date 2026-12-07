@@ -559,6 +559,7 @@ pub fn writeNgramTable(
 
     const tmp_name = ".ngram_table.bin.tmp";
     var file = try dir.createFile(io, tmp_name, .{});
+    errdefer dir.deleteFile(io, tmp_name) catch {};
     {
         defer file.close(io);
         try file.writeStreamingAll(io, &len_buf);
@@ -1281,6 +1282,34 @@ test "pack: an n-gram key shorter than the prefix is refused, not sliced backwar
     const parsed = (try ngramShardIndex("model.language_model.layers.7.ple.ple_embedding.ngram_embedding.shard_3.weight")).?;
     try t.expectEqual(@as(usize, 7), parsed.layer);
     try t.expectEqual(@as(usize, 3), parsed.shard);
+}
+
+test "pack: an n-gram table write that fails removes its temp file" {
+    const t = std.testing;
+    const io = t.io;
+    const specs = [_]fixture.Spec{
+        .{ .name = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", .dtype = "BF16", .shape = &.{ 24, 64 } },
+    };
+    var src_dir = t.tmpDir(.{});
+    defer src_dir.cleanup();
+    try fixture.write(t.allocator, io, src_dir.dir, &specs);
+    var src = try source.SafetensorsSource.open(t.allocator, io, src_dir.dir);
+    defer src.deinit();
+
+    var out_dir = t.tmpDir(.{});
+    defer out_dir.cleanup();
+
+    // A file-size limit makes the first write fail after the temp file exists.
+    const saved = try std.posix.getrlimit(.FSIZE);
+    defer std.posix.setrlimit(.FSIZE, saved) catch {};
+    const ignore = std.posix.Sigaction{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved_act: std.posix.Sigaction = undefined;
+    std.posix.sigaction(std.posix.SIG.XFSZ, &ignore, &saved_act);
+    defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_act, null);
+    try std.posix.setrlimit(.FSIZE, .{ .cur = 4, .max = saved.max });
+
+    try t.expectError(error.FileTooBig, writeNgramTable(t.allocator, io, out_dir.dir, &src, .{}));
+    try t.expectError(error.FileNotFound, out_dir.dir.access(io, ".ngram_table.bin.tmp", .{}));
 }
 
 test "pack: a shard write that fails removes its temp file" {

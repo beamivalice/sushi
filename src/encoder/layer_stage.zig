@@ -35,6 +35,8 @@ pub const PackMap = struct {
             var len_buf: [8]u8 = undefined;
             if (try f.readPositionalAll(io, &len_buf, 0) != 8) return error.TruncatedSafetensors;
             const header_len = std.mem.readInt(u64, &len_buf, .little);
+            const file_size = (try f.stat(io)).size;
+            if (file_size < 8 or header_len > file_size - 8) return error.TruncatedSafetensors;
             const header = try allocator.alloc(u8, header_len);
             defer allocator.free(header);
             if (try f.readPositionalAll(io, header, 8) != header_len) return error.TruncatedSafetensors;
@@ -54,16 +56,20 @@ pub const PackMap = struct {
                 const shape = try allocator.alloc(usize, shape_v.array.items.len);
                 errdefer allocator.free(shape);
                 for (shape_v.array.items, shape) |d, *o| {
-                    if (d != .integer) return error.BadSafetensorsHeader;
-                    o.* = @intCast(d.integer);
+                    if (d != .integer or d.integer < 0) return error.BadSafetensorsHeader;
+                    o.* = std.math.cast(usize, d.integer) orelse return error.BadSafetensorsHeader;
                 }
                 const dtype = try allocator.dupe(u8, dtype_v.string);
                 errdefer allocator.free(dtype);
                 if (offs[0] != .integer or offs[1] != .integer) return error.BadSafetensorsHeader;
-                const start: u64 = @intCast(offs[0].integer);
-                const end: u64 = @intCast(offs[1].integer);
+                const start = std.math.cast(u64, offs[0].integer) orelse return error.BadSafetensorsHeader;
+                const end = std.math.cast(u64, offs[1].integer) orelse return error.BadSafetensorsHeader;
                 if (end < start) return error.BadSafetensorsHeader;
-                const entry = PackTensor{ .file = fi, .at = 8 + header_len + start, .len = end - start, .dtype = dtype, .shape = shape };
+                const data_at = std.math.add(u64, 8, header_len) catch return error.BadSafetensorsHeader;
+                const at = std.math.add(u64, data_at, start) catch return error.BadSafetensorsHeader;
+                const len = end - start;
+                if (at > file_size or len > file_size - at) return error.TruncatedSafetensors;
+                const entry = PackTensor{ .file = fi, .at = at, .len = len, .dtype = dtype, .shape = shape };
                 try self.map.ensureUnusedCapacity(1);
                 const slot = self.map.getOrPutAssumeCapacity(e.key_ptr.*);
                 if (slot.found_existing) {
@@ -618,6 +624,51 @@ test "layer_stage: a pack shard whose header is not an object is refused" {
     try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
     try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[8,0]}}");
     try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+}
+
+test "layer_stage: a pack shard with a negative shape dim or data offset is refused" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const write = struct {
+        fn call(dir: std.Io.Dir, io_: std.Io, header: []const u8) !void {
+            var bytes: [8 + 256]u8 = undefined;
+            std.mem.writeInt(u64, bytes[0..8], header.len, .little);
+            @memcpy(bytes[8 .. 8 + header.len], header);
+            try dir.writeFile(io_, .{ .sub_path = "model.safetensors", .data = bytes[0 .. 8 + header.len] });
+        }
+    }.call;
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[-1],\"data_offsets\":[0,2]}}");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[-1,-1]}}");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,-1]}}");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    // An offset beyond i64 range parses as `.number_string` rather than `.integer` and is refused as a bad header.
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[18446744073709551615,18446744073709551615]}}");
+    try t.expectError(error.BadSafetensorsHeader, PackMap.scan(t.allocator, io, tmp.dir));
+    // A maximum-i64 offset exceeds file_size and names a truncated shard.
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[9223372036854775807,9223372036854775807]}}");
+    try t.expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
+    // Offsets that run past the shard's bytes name a truncated shard.
+    try write(tmp.dir, io, "{\"a\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}");
+    try t.expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
+}
+
+test "layer_stage: a pack shard whose header length runs past the file is refused without unbounded allocation" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    // Claim an impossibly large header (1 TiB and maxInt(u64)) in an 8-byte shard:
+    // PackMap.scan must reject it against file_size before attempting to allocate.
+    for ([_]u64{ @as(u64, 1) << 40, std.math.maxInt(u64) }) |huge_len| {
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, huge_len, .little);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &len_buf });
+        try t.expectError(error.TruncatedSafetensors, PackMap.scan(t.allocator, io, tmp.dir));
+    }
 }
 
 test "layer_stage: one layer of a pack becomes a one-layer model whose names, index and config say so" {
