@@ -288,6 +288,22 @@ pub const Board = struct {
         timeout_ms_raw: u64,
         cancel_slot: ?*mcp_http.CancelSlot,
     ) ![]u8 {
+        return self.waitJsonWithPeer(allocator, since, mention_opt, limit_raw, timeout_ms_raw, cancel_slot, null);
+    }
+
+    /// Like `waitJson`, additionally checking `peer_fd` (when non-null) on a 1s cadence so
+    /// disconnected HTTP long-poll clients release their server thread/FD promptly instead of
+    /// staying pinned in `CLOSE_WAIT` for the full `timeout_ms`.
+    pub fn waitJsonWithPeer(
+        self: *Board,
+        allocator: std.mem.Allocator,
+        since: u64,
+        mention_opt: ?[]const u8,
+        limit_raw: usize,
+        timeout_ms_raw: u64,
+        cancel_slot: ?*mcp_http.CancelSlot,
+        peer_fd: ?std.posix.socket_t,
+    ) ![]u8 {
         const mention: ?[]const u8 = if (mention_opt) |m| (if (m.len == 0) null else m) else null;
         if (mention) |m| if (!isValidName(m)) return error.InvalidAgentName;
 
@@ -317,6 +333,10 @@ pub const Board = struct {
                     cancelled = true;
                     break;
                 };
+                if (peer_fd) |pfd| if (isPeerSocketClosed(pfd)) {
+                    cancelled = true;
+                    break;
+                };
                 const now_ns = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
                 if (now_ns >= deadline_ns) {
                     timed_out = true;
@@ -324,8 +344,9 @@ pub const Board = struct {
                 }
                 const rem_ns = deadline_ns - now_ns;
                 const rem_ms: i64 = @intCast(@max(@as(i96, 1), @divTrunc(rem_ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+                const step_ms: i64 = if (peer_fd != null) @min(rem_ms, 1_000) else rem_ms;
                 self.cv.waitTimeout(self.io, &self.mu, .{
-                    .duration = .{ .raw = .fromMilliseconds(rem_ms), .clock = .awake },
+                    .duration = .{ .raw = .fromMilliseconds(step_ms), .clock = .awake },
                 }) catch |err| switch (err) {
                     error.Timeout => {},
                     error.Canceled => {
@@ -368,6 +389,31 @@ pub const Board = struct {
         return false;
     }
 };
+
+/// Non-blocking peer disconnect probe for HTTP long-poll sockets: returns true on peer EOF (FIN),
+/// socket reset/error (`POLLERR`/`POLLNVAL`/non-`EAGAIN` `recv`), leaving unread bytes untouched.
+pub fn isPeerSocketClosed(fd: std.posix.socket_t) bool {
+    var pfd = [_]std.posix.pollfd{.{
+        .fd = fd,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    const rc = std.c.poll(&pfd, 1, 0);
+    if (rc <= 0) return false;
+    const revents = pfd[0].revents;
+    if ((revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL | std.posix.POLL.HUP)) != 0) return true;
+    if ((revents & std.posix.POLL.IN) != 0) {
+        var peek: [1]u8 = undefined;
+        const flags: c_int = std.posix.MSG.PEEK | std.posix.MSG.DONTWAIT;
+        const n = std.c.recv(fd, &peek, peek.len, flags);
+        if (n == 0) return true;
+        if (n < 0) {
+            const err = std.posix.errno(n);
+            if (err != .AGAIN and err != .INTR) return true;
+        }
+    }
+    return false;
+}
 
 fn appendMessageJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), m: Message) !void {
     try out.print(allocator, "{{\"seq\":{d},\"agent\":{f},\"ts_ms\":{d},\"text\":{f}}}", .{
@@ -676,7 +722,7 @@ test "mcp_board: a failed post commits no sequence number or head" {
     try testing.checkAllAllocationFailures(testing.allocator, postWithFailures, .{});
 }
 
-test "mcp_board: CancelSlot.cancel and shutdown wake a blocked waitJson in under 200ms" {
+test "mcp_board: CancelSlot.cancel and shutdown wake a blocked waitJson promptly" {
     const a = testing.allocator;
     const io = testing.io;
 

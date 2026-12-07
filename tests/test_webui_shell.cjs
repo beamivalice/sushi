@@ -279,6 +279,101 @@ async function main() {
     }
 
     {
+      // Board tab: 503 offline & 403 forbidden cards stop polling; XSS-safe @mention rendering; multi-page catch-up & restart reset; tab-switch aborts long-poll.
+      for (const [status, expectedTitle] of [[503, 'MCP message board is off'], [403, 'Board access restricted']]) {
+        const calls = [];
+        const srv = makeServer();
+        const baseHandle = srv.handle;
+        const customSrv = {
+          async handle(route) {
+            const p = new URL(route.request().url()).pathname;
+            if (p.startsWith('/api/board/')) {
+              calls.push(p);
+              return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error: { message: `board ${status}` } }) });
+            }
+            return baseHandle(route);
+          },
+        };
+        const { page, context } = await open(browser, customSrv, '/board');
+        await page.waitForSelector('#boardOffline:not([hidden])');
+        assert.equal(await page.textContent('#boardOfflineTitle'), expectedTitle);
+        assert.equal(await page.isHidden('#boardContent'), true);
+        const beforeWait = calls.length;
+        await page.waitForTimeout(350);
+        assert.equal(calls.length, beforeWait, `Board ${status} stops polling instead of retrying`);
+        await context.close();
+      }
+
+      // Multi-page >100 catch-up, XSS-safe @mention pills, server restart cursor reset, and tab-switch AbortController stop.
+      const boardCalls = [];
+      let allMsgs = Array.from({ length: 120 }, (_, i) => ({
+        seq: i + 1,
+        agent: 'alice',
+        ts_ms: 1700000000000 + i * 1000,
+        text: i === 119 ? '<img src=x onerror="window.__boardXss=1"> ping @bob and @all' : `msg #${i + 1}`,
+      }));
+      let restarted = false;
+      const srv2 = makeServer();
+      const baseHandle2 = srv2.handle;
+      const liveSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          const p = url.pathname;
+          if (p === '/api/board/messages' || p === '/api/board/wait') {
+            boardCalls.push(p + url.search);
+            const since = Number(url.searchParams.get('since') || '0');
+            const limit = Number(url.searchParams.get('limit') || '20');
+            const head = allMsgs.length ? allMsgs[allMsgs.length - 1].seq : 0;
+            const slice = allMsgs.filter((m) => m.seq > since).slice(0, limit);
+            if (p === '/api/board/wait' && slice.length === 0 && head >= since) {
+              await new Promise((r) => setTimeout(r, 400));
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: true, cancelled: false, messages: [] }) });
+            }
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: false, cancelled: false, messages: slice }) });
+          }
+          if (p === '/api/board/workers') {
+            boardCalls.push(p);
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [{ worker_id: 'w1', name: 'bob', flavor: 'omp', pid: 42, state: 'idle', turns: 1, tool_calls: 0 }] }) });
+          }
+          return baseHandle2(route);
+        },
+      };
+      const { page, context } = await open(browser, liveSrv, '/board');
+      // Wait for all 120 messages to drain across 2 pages (100 + 20) without skipping #101..#120!
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 120, null, { timeout: 5000 });
+      const xssCheck = await page.evaluate(() => ({
+        xss: window.__boardXss ?? null,
+        imgs: document.querySelectorAll('#boardFeed img').length,
+        mentions: [...document.querySelectorAll('#boardFeed .board-msg:last-child .board-mention')].map((n) => n.textContent),
+        lastText: document.querySelector('#boardFeed .board-msg:last-child .board-msg-body').textContent,
+      }));
+      assert.equal(xssCheck.xss, null, 'XSS payload must not execute');
+      assert.equal(xssCheck.imgs, 0, 'HTML tags must render as plain text');
+      assert.deepEqual(xssCheck.mentions, ['@bob', '@all']);
+      assert.ok(xssCheck.lastText.includes('<img src=x'));
+
+      // Simulate server restart (head drops from 120 -> 2): next wait detects head < headSeq and resets cleanly!
+      if (!restarted) {
+        restarted = true;
+        allMsgs = [
+          { seq: 1, agent: 'bob', ts_ms: 1700000500000, text: 'after restart 1' },
+          { seq: 2, agent: 'bob', ts_ms: 1700000501000, text: 'after restart 2' },
+        ];
+      }
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 2, null, { timeout: 5000 });
+      assert.ok((await page.textContent('#boardFeed')).includes('after restart 2'));
+
+      // Switching away from /board aborts the active long-poll and sends zero further /api/board/* requests.
+      await page.click('#navDashboard');
+      await page.waitForSelector('#dashPanel:not([hidden])');
+      await page.waitForTimeout(100);
+      const afterLeave = boardCalls.length;
+      await page.waitForTimeout(600);
+      assert.equal(boardCalls.length, afterLeave, 'leaving /board stops all /api/board/* polling');
+      await context.close();
+    }
+
+    {
       // With --api-key and no stored key, the overlay owns the keyboard: nothing typed or tabbed reaches the page behind it.
       const { page, context } = await open(browser, makeServer({ apiKey: 'sekret' }), '/chat');
       await page.waitForSelector('#keyOverlay:not([hidden])');

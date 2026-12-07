@@ -196,6 +196,12 @@ pub fn isTextGenRoute(method: []const u8, path: []const u8) bool {
     return if (find(path)) |r| r.isTextGen(method) else false;
 }
 
+/// True when `/api/board/*` must be refused on `:12345`: without `--api-key`, only loopback
+/// peers may read/post to the message board or steer/abort MCP workers.
+pub fn boardRemoteRefused(peer_is_loopback: bool, has_api_key: bool) bool {
+    return !peer_is_loopback and !has_api_key;
+}
+
 // ── Tests (MLX-free, host tier) ──
 
 const testing = std.testing;
@@ -247,6 +253,10 @@ test "http_routes: exact sub-routes win over prefix routes and unknown paths ret
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers"));
     try testing.expectEqual(CrossOriginGuard.always, crossOriginGuard("/api/board/workers/abort"));
     try testing.expect(restrictsCorsPath("/api/board/post"));
+    try testing.expect(!boardRemoteRefused(true, false));
+    try testing.expect(!boardRemoteRefused(false, true));
+    try testing.expect(!boardRemoteRefused(true, true));
+    try testing.expect(boardRemoteRefused(false, false));
     try testing.expectEqual(RouteId.models_item, find("/v1/models/some-model").?.id);
     try testing.expectEqual(RouteId.responses_compact, find("/v1/responses/compact").?.id);
     try testing.expectEqual(RouteId.responses_item, find("/v1/responses/resp_1").?.id);

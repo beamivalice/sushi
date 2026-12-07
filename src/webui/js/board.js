@@ -31,16 +31,18 @@
     node.classList.toggle("err", !!isError);
   }
 
-  function setOffline(isOff, detail) {
+  function setOffline(isOff, detail, { title = "MCP message board is off", tone = "warn", statusLabel = "Offline" } = {}) {
     offline = isOff;
     const offCard = q("boardOffline");
     const content = q("boardContent");
     if (offCard) offCard.hidden = !isOff;
     if (content) content.hidden = isOff;
     if (isOff) {
+      const heading = q("boardOfflineTitle");
+      if (heading) heading.textContent = title;
       const msg = q("boardOfflineDetail");
       if (msg && detail) msg.textContent = detail;
-      setStatus("warn", "Offline");
+      setStatus(tone, statusLabel);
     }
   }
 
@@ -260,6 +262,8 @@
     stopPolling();
     if (!isVisible()) return;
 
+    if (reset) headSeq = 0;
+
     const gen = loopGen;
     const ctrl = new AbortController();
     waitAbort = ctrl;
@@ -268,11 +272,20 @@
     setStatus("warn", "Connecting…");
     try {
       const [msgResp, workersResp] = await Promise.all([
-        api(`/api/board/messages?since=${reset ? 0 : headSeq}&limit=100`, { signal }),
+        api(`/api/board/messages?since=${headSeq}&limit=100`, { signal }),
         api("/api/board/workers", { signal }),
       ]);
       if (gen !== loopGen || signal.aborted) return;
 
+      if (msgResp.status === 403 || workersResp.status === 403) {
+        const raw = msgResp.status === 403 ? await msgResp.text() : await workersResp.text();
+        setOffline(true, formatErrorBody(raw, "MCP message board access is restricted."), {
+          title: "Board access restricted",
+          tone: "err",
+          statusLabel: "Forbidden",
+        });
+        return;
+      }
       if (msgResp.status === 503 || workersResp.status === 503) {
         const raw = msgResp.status === 503 ? await msgResp.text() : await workersResp.text();
         setOffline(true, formatErrorBody(raw, "MCP message board is off (start with --mcp-port 12346)."));
@@ -287,11 +300,19 @@
       }
 
       const msgData = await msgResp.json();
-      setOffline(false);
-      if (Number.isFinite(Number(msgData.head)) && Number(msgData.head) > headSeq) {
-        headSeq = Number(msgData.head);
+      const initHead = Number(msgData.head);
+      const initMsgs = Array.isArray(msgData.messages) ? msgData.messages : [];
+      if (!reset && Number.isFinite(initHead) && initHead < headSeq) {
+        startLoop({ reset: true });
+        return;
       }
-      appendMessages(msgData.messages, { reset });
+      setOffline(false);
+      appendMessages(initMsgs, { reset });
+      // Advance `headSeq` from actually received messages so >100 initial histories drain via wait;
+      // only jump to `initHead` when no messages were returned (empty board or evicted past `since`).
+      if (initMsgs.length === 0 && Number.isFinite(initHead) && initHead > headSeq) {
+        headSeq = initHead;
+      }
 
       if (workersResp.ok) {
         const wData = await workersResp.json();
@@ -302,9 +323,17 @@
       // Zero-CPU kernel condvar long-poll loop while active and visible.
       while (gen === loopGen && !signal.aborted && isVisible()) {
         const waitStart = Date.now();
-        const waitResp = await api(`/api/board/wait?since=${headSeq}&timeout_ms=${WAIT_TIMEOUT_MS}`, { signal });
+        const waitResp = await api(`/api/board/wait?since=${headSeq}&limit=100&timeout_ms=${WAIT_TIMEOUT_MS}`, { signal });
         if (gen !== loopGen || signal.aborted) return;
 
+        if (waitResp.status === 403) {
+          setOffline(true, formatErrorBody(await waitResp.text(), "MCP message board access is restricted."), {
+            title: "Board access restricted",
+            tone: "err",
+            statusLabel: "Forbidden",
+          });
+          return;
+        }
         if (waitResp.status === 503) {
           setOffline(true, formatErrorBody(await waitResp.text(), "MCP message board is off (start with --mcp-port 12346)."));
           return;
@@ -318,13 +347,21 @@
         }
 
         const waitData = await waitResp.json();
-        if (Number.isFinite(Number(waitData.head)) && Number(waitData.head) > headSeq) {
-          headSeq = Number(waitData.head);
+        const serverHead = Number(waitData.head);
+        const waitMsgs = Array.isArray(waitData.messages) ? waitData.messages : [];
+        if (Number.isFinite(serverHead) && serverHead < headSeq) {
+          startLoop({ reset: true });
+          return;
         }
-        if (Array.isArray(waitData.messages) && waitData.messages.length > 0) {
-          appendMessages(waitData.messages);
+        if (waitMsgs.length > 0) {
+          appendMessages(waitMsgs);
+        } else if (Number.isFinite(serverHead) && serverHead > headSeq) {
+          headSeq = serverHead;
         }
-        await refreshWorkers(signal);
+        const caughtUp = !Number.isFinite(serverHead) || headSeq >= serverHead || waitMsgs.length === 0;
+        if (caughtUp) {
+          await refreshWorkers(signal);
+        }
         if (waitData.cancelled) {
           setStatus("warn", "Reconnecting…");
           retryTimer = setTimeout(() => { if (gen === loopGen && isVisible()) startLoop(); }, 2000);
@@ -362,7 +399,17 @@
         body: JSON.stringify({ agent: "user", text }),
       });
       const raw = await resp.text();
+      if (resp.status === 403) {
+        stopPolling();
+        setOffline(true, formatErrorBody(raw, "MCP message board access is restricted."), {
+          title: "Board access restricted",
+          tone: "err",
+          statusLabel: "Forbidden",
+        });
+        return;
+      }
       if (resp.status === 503) {
+        stopPolling();
         setOffline(true, formatErrorBody(raw, "MCP message board is off (start with --mcp-port 12346)."));
         return;
       }

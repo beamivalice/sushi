@@ -23,6 +23,7 @@ pub const DEFAULT_ENABLED_PORT: u16 = 12346;
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BOARD_POST_BYTES: usize = 64 * 1024;
+pub const WEBUI_MAX_WAIT_MS: u64 = mcp_board.DEFAULT_WAIT_MS;
 pub const MAX_CONCURRENT_HTTP_CALLS: usize = 64;
 
 pub const Config = struct {
@@ -297,6 +298,16 @@ pub const HttpMcpServer = struct {
     }
 
     pub fn handleBoardWait(self: *HttpMcpServer, allocator: std.mem.Allocator, query: []const u8) BoardHttpResponse {
+        return self.handleBoardWaitWithPeer(allocator, query, null, mcp_board.MAX_WAIT_MS);
+    }
+
+    pub fn handleBoardWaitWithPeer(
+        self: *HttpMcpServer,
+        allocator: std.mem.Allocator,
+        query: []const u8,
+        peer_fd: ?posix.socket_t,
+        max_timeout_ms: u64,
+    ) BoardHttpResponse {
         const q = parseBoardQuery(query) catch |err| return switch (err) {
             error.InvalidAgentName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid mention name"),
             else => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid query parameter"),
@@ -307,7 +318,8 @@ pub const HttpMcpServer = struct {
         };
         defer self.ctx.unregisterCall(&cancel_slot);
 
-        const json = self.ctx.board.waitJson(allocator, q.since, q.mention(), q.limit, q.timeout_ms, &cancel_slot) catch |err| return switch (err) {
+        const clamped_timeout = @min(q.timeout_ms, max_timeout_ms);
+        const json = self.ctx.board.waitJsonWithPeer(allocator, q.since, q.mention(), q.limit, clamped_timeout, &cancel_slot, peer_fd) catch |err| return switch (err) {
             error.InvalidAgentName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid mention name"),
             else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "internal error"),
         };
@@ -692,7 +704,7 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
         const resp = if (is_board_messages)
             self.handleBoardMessages(a, query)
         else if (is_board_wait)
-            self.handleBoardWait(a, query)
+            self.handleBoardWaitWithPeer(a, query, fd, mcp_board.MAX_WAIT_MS)
         else
             self.handleBoardWorkers(a);
         defer resp.deinit(a);
@@ -1181,4 +1193,55 @@ test "mcp_http_server: blocked GET /board/wait exits promptly (<1s) on stopAndDe
     try std.testing.expect(dt_ms < 1000);
     try std.testing.expect(client.done.load(.acquire));
     try std.testing.expect(client.got_cancelled.load(.acquire));
+}
+
+test "mcp_http_server: disconnected GET /board/wait client releases server slot promptly (<2.5s)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // Connect and send a 60s wait request, then immediately close the client socket.
+    const s_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(s_raw >= 0);
+    const s: posix.socket_t = @intCast(s_raw);
+    var addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = std.mem.nativeToBig(u16, p),
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.connect(s, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)));
+    const req = try std.fmt.allocPrint(a, "GET /board/wait?since=0&mention=nobody&timeout_ms=60000 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{p});
+    defer a.free(req);
+    writeAllSock(s, req);
+
+    // Wait briefly until the handler enters waitJsonWithPeer, then close the peer socket.
+    for (0..40) |_| {
+        srv.conn_mu.lockUncancelable(io);
+        const active = srv.active_conns;
+        srv.conn_mu.unlock(io);
+        if (active > 0) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    _ = std.c.close(s);
+
+    // Server connection slot must drain well before the 60s timeout (<= 1s peer-EOF poll cadence).
+    const t0 = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+    var drained = false;
+    while (std.Io.Timestamp.now(io, .awake).toMilliseconds() - t0 < 2_500) {
+        srv.conn_mu.lockUncancelable(io);
+        const active = srv.active_conns;
+        srv.conn_mu.unlock(io);
+        if (active == 0) {
+            drained = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(drained);
 }

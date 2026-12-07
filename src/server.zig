@@ -1116,6 +1116,10 @@ pub fn handleConnection(
             return;
         },
         .board_messages, .board_wait, .board_post, .board_workers, .board_workers_abort => {
+            if (http_routes.boardRemoteRefused(http_conn.peerIsLoopback(stream), server_state.g_api_key != null)) {
+                try http_conn.sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "MCP message board access from another machine requires --api-key", 403);
+                return;
+            }
             const ms = server_state.global_mcp_server orelse {
                 try http_conn.sendErrorResponse(allocator, stream, "503 Service Unavailable", "mcp_disabled", "MCP message board is off (start with --mcp-port 12346)", 503);
                 return;
@@ -1123,7 +1127,7 @@ pub fn handleConnection(
             const query = if (std.mem.indexOfScalar(u8, raw_path, '?')) |qpos| raw_path[qpos + 1 ..] else "";
             const res = switch (r.id) {
                 .board_messages => ms.handleBoardMessages(allocator, query),
-                .board_wait => ms.handleBoardWait(allocator, query),
+                .board_wait => ms.handleBoardWaitWithPeer(allocator, query, stream.stream.socket.handle, @import("mcp/http_server.zig").WEBUI_MAX_WAIT_MS),
                 .board_post => ms.handleBoardPost(allocator, request_body),
                 .board_workers => ms.handleBoardWorkers(allocator),
                 .board_workers_abort => ms.handleBoardWorkerAbort(allocator, request_body),
