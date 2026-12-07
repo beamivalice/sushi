@@ -727,7 +727,12 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
 }
 
 /* MCP Message Board tab */
-#boardPanel .board-head-actions { display: flex; align-items: center; gap: var(--s2); margin-left: auto; }
+#boardPanel .board-head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-left: auto; }
+#boardPanel .board-clear-confirm { border-top: 1px solid color-mix(in srgb, var(--err) 30%, var(--border)); background: var(--err-soft); }
+#boardPanel .board-clear-confirm[hidden] { display: none; }
+#boardPanel .board-clear-confirm .in { min-height: 44px; padding-top: var(--s2); padding-bottom: var(--s2); justify-content: space-between; }
+#boardPanel .board-clear-prompt { font-size: var(--fs-sm); font-weight: 600; color: var(--err); }
+#boardPanel .board-clear-actions { display: flex; align-items: center; gap: var(--s2); margin-left: auto; }
 #boardPanel .board-status { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border: 1px solid var(--border); border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: 600; color: var(--text-2); background: var(--surface-2); }
 #boardPanel .board-body { display: flex; flex-direction: column; gap: var(--s3); }
 #boardPanel .board-offline-body { display: grid; gap: var(--s3); }

@@ -410,6 +410,16 @@
       <div class="board-head-actions">
         <span class="board-status"><span class="dot" id="boardStatusDot"></span><span id="boardStatusLabel">Idle</span></span>
         <button class="btn sm" id="boardRefresh" type="button"><svg width="13" height="13" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+        <button class="btn sm danger" id="boardClear" type="button" aria-expanded="false" aria-controls="boardClearConfirm"><svg width="13" height="13" aria-hidden="true"><use href="#i-trash"/></svg>Clear</button>
+      </div>
+    </div>
+    <div id="boardClearConfirm" class="board-clear-confirm" role="region" aria-label="Confirm clear board" hidden>
+      <div class="in">
+        <span class="board-clear-prompt">Clear all board messages?</span>
+        <div class="board-clear-actions">
+          <button class="btn sm danger-fill" id="boardClearYes" type="button">Yes</button>
+          <button class="btn sm" id="boardClearCancel" type="button">Cancel</button>
+        </div>
       </div>
     </div>
   </div>

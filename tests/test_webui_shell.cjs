@@ -45,6 +45,7 @@ function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null 
       case '/api/board/wait': await new Promise((r) => setTimeout(r, 400)); return route.fulfill(json({ head: 1, timed_out: true, cancelled: false, messages: [] }));
       case '/api/board/workers': return route.fulfill(json({ workers: [{ worker_id: 'w1', name: 'alice', flavor: 'omp', pid: 123, state: 'idle', turns: 1, tool_calls: 2 }] }));
       case '/api/board/post': return route.fulfill(json({ seq: 2, head: 2, ts_ms: Date.now(), steered: 0, woken: 1, failed: 0 }));
+      case '/api/board/clear': return route.fulfill(json({ cleared: true, head: 0, dropped: 1 }));
       default: return route.fulfill(json({}, 404));
     }
   }
@@ -389,6 +390,7 @@ async function main() {
               { worker_id: 'w1', name: 'thinker', flavor: 'omp', pid: 1, state: 'running', turns: 3, tool_calls: 1, thinking_chars: 1200, streaming_chars: 420 },
               { worker_id: 'w2', name: 'streamer', flavor: 'omp', pid: 2, state: 'running', turns: 0, tool_calls: 0, streaming_chars: 420 },
               { worker_id: 'w3', name: 'crasher', flavor: 'omp', pid: 3, state: 'exited', turns: 1, tool_calls: 0, exit_code: 137, stderr_preview: 'killed by SIGKILL' },
+              { worker_id: 'w4', name: 'signaled', flavor: 'omp', pid: 4, state: 'exited', turns: 2, tool_calls: 1, exit_code: -9, stderr_preview: 'terminated by SIGKILL' },
             ] }) });
           }
           if (p === '/api/board/post') {
@@ -407,6 +409,11 @@ async function main() {
       assert.ok(pills[2].text.includes('exit 137'), `the crash exit code shows in the state label (${pills[2].text})`);
       assert.match(pills[2].title, /exit 137/);
       assert.match(pills[2].title, /killed by SIGKILL/, `stderr preview is in the tooltip (${pills[2].title})`);
+      assert.ok(pills[3].text.includes('exited · signal 9'), `signal death renders signal N in state label (${pills[3].text})`);
+      assert.ok(!pills[3].text.includes('exit -9'), `signal death must not render exit -9 in state label (${pills[3].text})`);
+      assert.match(pills[3].title, /signal 9/);
+      assert.doesNotMatch(pills[3].title, /exit -9/);
+      assert.match(pills[3].title, /terminated by SIGKILL/);
       assert.equal(await page.locator('#boardWorkers .board-worker-abort').count(), 2, 'only live workers offer abort');
 
       const before = workerCalls.length;
@@ -440,24 +447,141 @@ async function main() {
     }
 
     {
-      // A mid-session 401 on the long poll hands the page back to the key overlay and stops the worker timer.
+      // A mid-session 401 on the long poll hands the page back to the key overlay, stops the worker timer,
+      // and aborts any in-flight /api/board/workers fetch without stale re-render.
       const workerCalls = [];
+      let locked = false;
+      let waitRelease = null;
+      let workerInFlightResolve = null;
+      const workerInFlight = new Promise((r) => { workerInFlightResolve = r; });
+      let staleWorkerRelease = null;
+      const staleWorkerGate = new Promise((r) => { staleWorkerRelease = r; });
       const srv = makeServer();
       const baseHandle = srv.handle;
       const customSrv = {
         async handle(route) {
           const p = new URL(route.request().url()).pathname;
-          if (p === '/api/board/workers') workerCalls.push(p);
-          if (p === '/api/board/wait') return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'locked' } }) });
+          if (p === '/api/board/workers') {
+            workerCalls.push(p);
+            if (workerCalls.length === 1) {
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [
+                { worker_id: 'w1', name: 'alice', flavor: 'omp', pid: 123, state: 'idle', turns: 1, tool_calls: 2 },
+              ] }) });
+            }
+            workerInFlightResolve();
+            await staleWorkerGate;
+            try {
+              await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [
+                { worker_id: 'w99', name: 'stale-ghost', flavor: 'omp', pid: 999, state: 'running', turns: 9, tool_calls: 9 },
+              ] }) });
+            } catch {}
+            return;
+          }
+          if (p === '/api/board/wait') {
+            await new Promise((r) => { waitRelease = r; });
+            return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'locked' } }) });
+          }
+          if (locked && !/^\/(chat|dashboard|models|settings|downloads|board)?$/.test(p)) {
+            return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'locked' } }) });
+          }
           return baseHandle(route);
         },
       };
-      const { page, context } = await open(browser, customSrv, '/board');
+      const { page, context, errors } = await open(browser, customSrv, '/board', { clock: true });
+      const abortedWorkerUrls = [];
+      page.on('requestfailed', (req) => {
+        if (new URL(req.url()).pathname === '/api/board/workers') abortedWorkerUrls.push(req.url());
+      });
       await page.waitForSelector('#boardWorkers .board-worker');
+      // Advance clock so the 4s worker poll fires while /api/board/wait is still pending.
+      await page.clock.runFor(4100);
+      await workerInFlight;
+      assert.equal(workerCalls.length, 2, 'the 4s worker poll is in flight');
+      // Now lock the server and resolve /api/board/wait with 401 while the worker fetch is in flight.
+      locked = true;
+      waitRelease();
       await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Locked', null, { timeout: 5000 });
-      const afterLock = workerCalls.length;
-      await page.waitForTimeout(4500);
-      assert.equal(workerCalls.length, afterLock, 'a 401 on /api/board/wait stops the worker timer');
+      await page.waitForSelector('#keyOverlay:not([hidden])');
+      // Release the stale worker response and confirm the in-flight request was aborted and never re-rendered.
+      staleWorkerRelease();
+      await page.clock.runFor(4500);
+      assert.ok(abortedWorkerUrls.length >= 1, 'mid-session 401 aborts the in-flight /api/board/workers fetch');
+      assert.equal(workerCalls.length, 2, 'a 401 on /api/board/wait stops the worker timer');
+      const workersText = await page.textContent('#boardWorkers');
+      assert.ok(workersText.includes('@alice'), `initial worker remains visible (${workersText})`);
+      assert.ok(!workersText.includes('stale-ghost'), `aborted worker fetch must not re-render stale workers (${workersText})`);
+      assert.equal(await page.isVisible('#keyOverlay'), true, 'key overlay remains visible after 401');
+      assert.deepEqual(errors, [], 'no uncaught errors from aborting in-flight worker fetch');
+      await context.close();
+    }
+
+    {
+      // Board Clear button: inline Yes / Cancel confirmation bar (Cancel does nothing; Yes posts /api/board/clear and clears feed).
+      let clearCalls = 0;
+      let boardMsgs = [
+        { seq: 1, agent: 'alice', ts_ms: Date.now(), text: 'first message' },
+        { seq: 2, agent: 'bob', ts_ms: Date.now(), text: 'second message' },
+      ];
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const request = route.request();
+          const p = new URL(request.url()).pathname;
+          if (p === '/api/board/messages') {
+            const head = boardMsgs.length ? boardMsgs[boardMsgs.length - 1].seq : 0;
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, messages: boardMsgs }) });
+          }
+          if (p === '/api/board/wait') {
+            await new Promise((r) => setTimeout(r, 400));
+            const head = boardMsgs.length ? boardMsgs[boardMsgs.length - 1].seq : 0;
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: true, cancelled: false, messages: [] }) });
+          }
+          if (p === '/api/board/clear') {
+            assert.equal(request.method(), 'POST', '/api/board/clear must use POST');
+            clearCalls += 1;
+            const dropped = boardMsgs.length;
+            boardMsgs = [];
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ cleared: true, head: 0, dropped }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context, errors } = await open(browser, customSrv, '/board');
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 2, null, { timeout: 5000 });
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'confirmation bar starts hidden');
+
+      // 1. Clicking #boardClear reveals #boardClearConfirm with Yes and Cancel.
+      await page.click('#boardClear');
+      await page.waitForSelector('#boardClearConfirm:not([hidden])');
+      assert.equal(await page.getAttribute('#boardClear', 'aria-expanded'), 'true');
+      assert.equal(await page.textContent('#boardClearYes'), 'Yes');
+      assert.equal(await page.textContent('#boardClearCancel'), 'Cancel');
+
+      // 2. Clicking #boardClearCancel hides confirmation and sends 0 POST /api/board/clear requests (messages remain).
+      await page.click('#boardClearCancel');
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'Cancel hides confirmation bar');
+      assert.equal(await page.getAttribute('#boardClear', 'aria-expanded'), 'false');
+      assert.equal(clearCalls, 0, 'Cancel sends 0 /api/board/clear requests');
+      assert.equal(await page.locator('#boardFeed .board-msg').count(), 2, 'messages remain after Cancel');
+
+      // Switching tabs hides confirmation bar cleanly.
+      await page.click('#boardClear');
+      await page.waitForSelector('#boardClearConfirm:not([hidden])');
+      await page.click('#navDashboard');
+      await page.click('#navBoard');
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'switching tabs hides confirmation bar');
+
+      // 3. Clicking #boardClear then #boardClearYes sends POST /api/board/clear and clears DOM messages.
+      await page.click('#boardClear');
+      await page.waitForSelector('#boardClearConfirm:not([hidden])');
+      await page.click('#boardClearYes');
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 0, null, { timeout: 5000 });
+      assert.equal(clearCalls, 1, 'Yes sends POST /api/board/clear once');
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'confirmation bar hides after clear');
+      assert.equal(await page.isVisible('#boardEmpty'), true, 'empty state shows after clear');
+      assert.equal(await page.textContent('#boardFeedback'), 'Board cleared');
+      assert.deepEqual(errors, [], 'no uncaught errors during board clear');
       await context.close();
     }
 
