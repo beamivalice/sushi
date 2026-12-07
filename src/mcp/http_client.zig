@@ -11,14 +11,16 @@ const posix = std.posix;
 pub const CancelSlot = struct {
     mu: std.Io.Mutex = .init,
     fd: i32 = -1,
-    cancelled: bool = false,
+    /// Atomic so `isCancelled()` is lock-free (preventing AB-BA lock inversion when called
+    /// while holding `wake_mu`, while `cancel()` holds `self.mu` across `wake_mu` lock/broadcast).
+    cancelled: std.atomic.Value(bool) = .init(false),
     wake_mu: ?*std.Io.Mutex = null,
     wake_cv: ?*std.Io.Condition = null,
 
     pub fn bind(self: *CancelSlot, io: std.Io, sock: posix.socket_t) !void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.cancelled) return error.Cancelled;
+        if (self.cancelled.load(.acquire)) return error.Cancelled;
         self.fd = @intCast(sock);
     }
 
@@ -34,7 +36,7 @@ pub const CancelSlot = struct {
     pub fn bindWake(self: *CancelSlot, io: std.Io, wake_mu: *std.Io.Mutex, wake_cv: *std.Io.Condition) bool {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (self.cancelled) return false;
+        if (self.cancelled.load(.acquire)) return false;
         self.wake_mu = wake_mu;
         self.wake_cv = wake_cv;
         return true;
@@ -49,15 +51,15 @@ pub const CancelSlot = struct {
 
     pub fn cancel(self: *CancelSlot, io: std.Io) void {
         self.mu.lockUncancelable(io);
-        self.cancelled = true;
+        defer self.mu.unlock(io);
+        self.cancelled.store(true, .release);
         if (self.fd >= 0) {
             _ = std.c.shutdown(self.fd, std.c.SHUT.RDWR);
         }
-        const wm = self.wake_mu;
-        const wcv = self.wake_cv;
-        self.mu.unlock(io);
-        if (wm) |m| {
-            if (wcv) |cv| {
+        // Keep `self.mu` locked across `wake_mu` lock + broadcast so a concurrent `clearWake()`
+        // cannot return and release/destroy `wake_mu` / `wake_cv` while we are still using them.
+        if (self.wake_mu) |m| {
+            if (self.wake_cv) |cv| {
                 m.lockUncancelable(io);
                 cv.broadcast(io);
                 m.unlock(io);
@@ -65,16 +67,14 @@ pub const CancelSlot = struct {
         }
     }
 
-    pub fn isCancelled(self: *CancelSlot, io: std.Io) bool {
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        return self.cancelled;
+    pub fn isCancelled(self: *const CancelSlot, _: std.Io) bool {
+        return self.cancelled.load(.acquire);
     }
 
     pub fn reset(self: *CancelSlot, io: std.Io) void {
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        self.cancelled = false;
+        self.cancelled.store(false, .release);
         self.fd = -1;
     }
 };

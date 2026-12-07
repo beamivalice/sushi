@@ -169,6 +169,7 @@ pub const Message = struct {
 pub const PostResult = struct {
     seq: u64,
     head: u64,
+    clear_gen: u64 = 0,
     ts_ms: i64,
     mention_all: bool,
     targets: [][]u8,
@@ -240,17 +241,19 @@ pub const Board = struct {
             // never reports a `head` for a message that was not kept or skips a sequence number.
             self.next_seq += 1;
             self.head_seq = seq;
+            const clear_gen = self.clear_gen;
             if (self.messages.items.len > MAX_MESSAGES) {
                 const oldest = self.messages.orderedRemove(0);
                 self.allocator.free(oldest.agent);
                 self.allocator.free(oldest.text);
             }
-            break :blk .{ .seq = seq, .ts_ms = ts_ms };
+            break :blk .{ .seq = seq, .ts_ms = ts_ms, .clear_gen = clear_gen };
         };
         self.cv.broadcast(self.io);
         return .{
             .seq = posted.seq,
             .head = posted.seq,
+            .clear_gen = posted.clear_gen,
             .ts_ms = posted.ts_ms,
             .mention_all = mentions.mention_all,
             .targets = mentions.targets,

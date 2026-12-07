@@ -315,7 +315,7 @@ pub const ServerCtx = struct {
     ) ![]u8 {
         var res = try self.board.post(agent, text);
         defer res.deinit(self.allocator);
-        const delivery = self.pool.deliverBoardNotificationWithMode(agent, res.seq, text, res.targets, res.mention_all, mode);
+        const delivery = self.pool.deliverBoardNotificationWithMode(agent, res.seq, res.clear_gen, text, res.targets, res.mention_all, mode);
         return std.fmt.allocPrint(
             allocator,
             "{{\"seq\":{d},\"head\":{d},\"ts_ms\":{d},\"steered\":{d},\"woken\":{d},\"queued\":{d},\"failed\":{d}}}",

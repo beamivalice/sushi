@@ -427,7 +427,6 @@ pub const WorkerLog = struct {
             defer self.allocator.free(fname);
 
             const full_path = std.fs.path.join(self.allocator, &.{ log_dir, fname }) catch return;
-            errdefer self.allocator.free(full_path);
 
             const open_res = if (std.fs.path.isAbsolute(full_path))
                 std.Io.Dir.createFileAbsolute(self.io, full_path, .{ .exclusive = true, .truncate = true })
@@ -477,17 +476,28 @@ pub const WorkerLog = struct {
         const disk_text_slice: ?[]const u8 = if (input.text) |t| (if (t.len > 0) truncateUtf8(t, MAX_DISK_TEXT_BYTES) else null) else null;
 
         // Allocate owned ring copies outside the lock so lock hold time stays tiny.
+        // Because `append` returns `void`, use an explicit `committed` guard instead of `errdefer`.
         const kind_owned = a.dupe(u8, kind_slice) catch return;
-        errdefer a.free(kind_owned);
-        const tool_owned: ?[]u8 = if (tool_slice) |t| a.dupe(u8, t) catch return else null;
-        errdefer if (tool_owned) |t| a.free(t);
-        const summary_owned: ?[]u8 = if (summary_slice) |s| a.dupe(u8, s) catch return else null;
-        errdefer if (summary_owned) |s| a.free(s);
-        const text_owned: ?[]u8 = if (mem_text_slice) |t| a.dupe(u8, t) catch return else null;
-        errdefer if (text_owned) |t| a.free(t);
+        var tool_owned: ?[]u8 = null;
+        var summary_owned: ?[]u8 = null;
+        var text_owned: ?[]u8 = null;
+        var committed = false;
+        defer if (!committed) {
+            a.free(kind_owned);
+            if (tool_owned) |t| a.free(t);
+            if (summary_owned) |s| a.free(s);
+            if (text_owned) |t| a.free(t);
+        };
+        if (tool_slice) |t| tool_owned = a.dupe(u8, t) catch return;
+        if (summary_slice) |s| summary_owned = a.dupe(u8, s) catch return;
+        if (mem_text_slice) |t| text_owned = a.dupe(u8, t) catch return;
 
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+
+        if (self.entries.items.len < MAX_LOG_ENTRIES) {
+            self.entries.ensureUnusedCapacity(a, 1) catch return;
+        }
 
         self.next_seq += 1;
         const seq = self.next_seq;
@@ -507,15 +517,13 @@ pub const WorkerLog = struct {
         };
 
         if (self.entries.items.len < MAX_LOG_ENTRIES) {
-            self.entries.append(a, entry) catch {
-                entry.deinit(a);
-                return;
-            };
+            self.entries.appendAssumeCapacity(entry);
         } else {
             self.entries.items[self.ring_start].deinit(a);
             self.entries.items[self.ring_start] = entry;
             self.ring_start = (self.ring_start + 1) % MAX_LOG_ENTRIES;
         }
+        committed = true;
 
         // Write full-detail JSONL line (up to 64 KiB text) to disk under `self.mu` so lines stay seq-ordered.
         if (self.file) |f| {
@@ -855,4 +863,32 @@ test "worker_log: ring eviction, category filtering, lifetime counts, and JSONL 
     var line_count: usize = 1;
     while (line_it.next() != null) line_count += 1;
     try std.testing.expectEqual(@as(usize, 522), line_count);
+}
+
+test "worker_log: append leaks zero memory on allocation failures" {
+    const io = std.testing.io;
+    var succeeded = false;
+    for (0..10) |fail_idx| {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_idx });
+        var wl = WorkerLog{ .allocator = fa.allocator(), .io = io };
+        defer wl.deinit();
+        wl.append(.{
+            .turn = 1,
+            .category = .tool,
+            .kind = "tool_start",
+            .tool = "bash",
+            .summary = "git status",
+            .text = "full command payload",
+        });
+        if (fa.has_induced_failure) {
+            try std.testing.expectEqual(@as(u64, 0), wl.next_seq);
+            try std.testing.expectEqual(@as(usize, 0), wl.entries.items.len);
+        } else {
+            try std.testing.expectEqual(@as(u64, 1), wl.next_seq);
+            try std.testing.expectEqual(@as(usize, 1), wl.entries.items.len);
+            succeeded = true;
+            break;
+        }
+    }
+    try std.testing.expect(succeeded);
 }

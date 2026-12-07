@@ -365,13 +365,17 @@ pub const WorkerPool = struct {
             defer self.mu.unlock(self.io);
 
             if (self.shutting_down.load(.acquire)) return error.ShuttingDown;
-            if (self.workers.items.len >= self.max_workers) {
-                pruned = self.pruneOldestExitedLocked() orelse return error.TooManyWorkers;
-            }
             if (self.hasIdentityCollisionLocked(worker.id, worker.name)) {
                 return error.DuplicateWorkerName;
             }
-            try self.workers.append(a, worker);
+            if (self.workers.items.len >= self.max_workers) {
+                if (!self.hasExitedWorkerLocked()) return error.TooManyWorkers;
+                pruned = self.pruneOldestExitedLocked() orelse return error.TooManyWorkers;
+                self.workers.appendAssumeCapacity(worker);
+            } else {
+                try self.workers.ensureUnusedCapacity(a, 1);
+                self.workers.appendAssumeCapacity(worker);
+            }
             worker.retain();
             retained = worker;
             worker_owned = null;
@@ -475,11 +479,12 @@ pub const WorkerPool = struct {
         self: *WorkerPool,
         sender: []const u8,
         seq: u64,
+        clear_gen: u64,
         text: []const u8,
         targets: []const []const u8,
         mention_all: bool,
     ) DeliverySummary {
-        return self.deliverBoardNotificationWithMode(sender, seq, text, targets, mention_all, .auto);
+        return self.deliverBoardNotificationWithMode(sender, seq, clear_gen, text, targets, mention_all, .auto);
     }
 
     /// Delivers a centralized board `@mention` to matching live workers according to `mode`:
@@ -490,6 +495,7 @@ pub const WorkerPool = struct {
         self: *WorkerPool,
         sender: []const u8,
         seq: u64,
+        clear_gen: u64,
         text: []const u8,
         targets: []const []const u8,
         mention_all: bool,
@@ -540,7 +546,7 @@ pub const WorkerPool = struct {
 
         for (matched[0..matched_len]) |w| {
             const nw = w.native orelse continue;
-            if (nw.deliverBoardMessageWithSeq(seq, msg, mode)) |outcome| {
+            if (nw.deliverBoardMessageWithSeq(seq, clear_gen, msg, mode)) |outcome| {
                 switch (outcome) {
                     .steered => summary.steered += 1,
                     .woken => summary.woken += 1,
@@ -1242,6 +1248,11 @@ test "worker_pool: auto-pruning oldest exited worker at capacity and safe refcou
     const held_first = pool.findWorker("first") orelse return error.TestUnexpectedResult;
     defer held_first.release();
 
+    // A duplicate-name spawn while at capacity with an exited worker MUST NOT evict `first`!
+    try testing.expectError(error.DuplicateWorkerName, pool.spawn(.{ .prompt = "dup", .model = "m", .name = "second" }, null));
+    const still_first = try pool.status("first", 0, 10, null);
+    defer a.free(still_first);
+
     // Spawning `third` auto-prunes exited `first` instead of failing with TooManyWorkers!
     const s3 = try pool.spawn(.{ .prompt = "three", .model = "m", .name = "third" }, null);
     defer a.free(s3);
@@ -1288,12 +1299,12 @@ test "worker_pool: deliverBoardNotificationWithMode handles wake, none, self-ski
     defer a.free(st_b);
 
     // DeliveryMode.none skips all workers.
-    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 1, "BOARD_PING", &.{"alpha"}, false, .none);
+    const none_res = pool.deliverBoardNotificationWithMode("coordinator", 1, 0, "BOARD_PING", &.{"alpha"}, false, .none);
     try testing.expectEqual(@as(usize, 0), none_res.woken);
     try testing.expectEqual(@as(usize, 0), none_res.steered);
 
     // Self-mention is skipped, while broadcast wakes peer only.
-    const bc_res = pool.deliverBoardNotificationWithMode("alpha", 2, "BOARD_PING @all", &.{}, true, .auto);
+    const bc_res = pool.deliverBoardNotificationWithMode("alpha", 2, 0, "BOARD_PING @all", &.{}, true, .auto);
     try testing.expectEqual(@as(usize, 1), bc_res.woken);
 
     const st_b2 = try pool.status("beta", 3000, 10, null);

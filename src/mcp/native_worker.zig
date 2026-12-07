@@ -1265,6 +1265,9 @@ const QueuedPrompt = struct {
     /// Non-zero when delivered verbatim from a board `@mention` at this sequence number,
     /// so `maybeInjectUnreadBoardNotice` never double-notifies for the exact same message.
     board_seq: u64 = 0,
+    /// Board `clear_gen` at the time `board_seq` was posted, so stale pre-clear mentions
+    /// never advance the post-clear cursor.
+    board_clear_gen: u64 = 0,
 };
 
 pub const NativeWorker = struct {
@@ -1563,12 +1566,13 @@ pub const NativeWorker = struct {
     pub const DeliverOutcome = enum { steered, woken, queued, exited };
 
     pub fn deliverBoardMessage(self: *NativeWorker, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
-        return self.deliverBoardMessageWithSeq(0, message, mode);
+        return self.deliverBoardMessageWithSeq(0, 0, message, mode);
     }
 
     /// Like `deliverBoardMessage`, additionally tagging the queued message with its board `seq`
-    /// so `maybeInjectUnreadBoardNotice` never double-notifies for a message already delivered verbatim.
-    pub fn deliverBoardMessageWithSeq(self: *NativeWorker, seq: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
+    /// and `clear_gen` so `maybeInjectUnreadBoardNotice` never double-notifies for a message
+    /// already delivered verbatim and ignores stale pre-clear mentions after `board_clear`.
+    pub fn deliverBoardMessageWithSeq(self: *NativeWorker, seq: u64, clear_gen: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
         const msg_copy = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(msg_copy);
 
@@ -1601,12 +1605,12 @@ pub const NativeWorker = struct {
         }
 
         if (outcome == .steered) {
-            self.steer_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq }) catch |err| {
+            self.steer_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq, .board_clear_gen = clear_gen }) catch |err| {
                 self.mailbox_mu.unlock(self.io);
                 return err;
             };
         } else {
-            self.follow_up_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq }) catch |err| {
+            self.follow_up_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq, .board_clear_gen = clear_gen }) catch |err| {
                 if (outcome == .woken) {
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state == .running) self.tel.state = st;
@@ -2226,6 +2230,10 @@ pub const NativeWorker = struct {
                     self.delivered_mention_seqs[i] = self.delivered_mention_seqs[self.delivered_mention_len];
                     changed = true;
                 } else {
+                    if (s == self.last_notified_board_seq + 1) {
+                        self.last_notified_board_seq = s;
+                        changed = true;
+                    }
                     i += 1;
                 }
             }
@@ -2234,9 +2242,11 @@ pub const NativeWorker = struct {
 
     /// Bug 3 fix: records a board `seq` delivered verbatim via `@mention` so `maybeInjectUnreadBoardNotice`
     /// never injects a duplicate `[board] N unread peer message(s)` notice for that exact message.
-    fn recordDeliveredBoardSeq(self: *NativeWorker, seq: u64) void {
+    /// Skips stale mentions from an earlier `clear_gen` after a `board_clear`.
+    fn recordDeliveredBoardSeq(self: *NativeWorker, seq: u64, clear_gen: u64) void {
         if (seq == 0) return;
         self.syncBoardClearGen();
+        if (clear_gen != self.last_board_clear_gen) return;
         if (seq <= self.last_seen_board_seq) return;
         if (seq == self.last_seen_board_seq + 1) {
             self.last_seen_board_seq = seq;
@@ -2244,17 +2254,29 @@ pub const NativeWorker = struct {
             self.compactDeliveredMentionSeqs();
             return;
         }
+        var already = false;
         for (self.delivered_mention_seqs[0..self.delivered_mention_len]) |existing| {
-            if (existing == seq) return;
+            if (existing == seq) {
+                already = true;
+                break;
+            }
         }
-        if (self.delivered_mention_len < self.delivered_mention_seqs.len) {
-            self.delivered_mention_seqs[self.delivered_mention_len] = seq;
-            self.delivered_mention_len += 1;
-        } else {
-            // Bounded set full: evict oldest slot to make room for the newest seq.
-            std.mem.copyForwards(u64, self.delivered_mention_seqs[0 .. self.delivered_mention_seqs.len - 1], self.delivered_mention_seqs[1..]);
-            self.delivered_mention_seqs[self.delivered_mention_seqs.len - 1] = seq;
+        if (!already) {
+            if (self.delivered_mention_len < self.delivered_mention_seqs.len) {
+                self.delivered_mention_seqs[self.delivered_mention_len] = seq;
+                self.delivered_mention_len += 1;
+            } else {
+                // Bounded set full: evict oldest slot to make room for the newest seq.
+                std.mem.copyForwards(u64, self.delivered_mention_seqs[0 .. self.delivered_mention_seqs.len - 1], self.delivered_mention_seqs[1..]);
+                self.delivered_mention_seqs[self.delivered_mention_seqs.len - 1] = seq;
+            }
         }
+        // If this delivered mention directly extends `last_notified_board_seq`, advance it so
+        // older already-notified unread messages are not re-announced just because `head` moved.
+        if (seq == self.last_notified_board_seq + 1) {
+            self.last_notified_board_seq = seq;
+        }
+        self.compactDeliveredMentionSeqs();
     }
 
     /// Injects a compact 1-line unread board notice into the trailing unsent message when peers
@@ -2451,7 +2473,7 @@ pub const NativeWorker = struct {
             self.drainAbortPipe();
 
             const first_item = next_prompt.?;
-            if (first_item.board_seq > 0) self.recordDeliveredBoardSeq(first_item.board_seq);
+            if (first_item.board_seq > 0) self.recordDeliveredBoardSeq(first_item.board_seq, first_item.board_clear_gen);
             history.append(a, .{ .user = first_item.text }) catch {
                 a.free(first_item.text);
                 continue;
@@ -2470,7 +2492,7 @@ pub const NativeWorker = struct {
             self.tel.cv.broadcast(self.io);
 
             var burst_turns: u64 = 0;
-            while (burst_turns < self.max_turns) {
+            burst: while (burst_turns < self.max_turns) {
                 if (self.isTerminating()) break :outer;
                 if (self.isAbortedOrTerminating()) {
                     self.settleAborted();
@@ -2790,11 +2812,29 @@ pub const NativeWorker = struct {
                         break;
                     }
 
-                    // Check for live steering messages right after each tool batch.
+                    // Check for live steering messages right after each tool batch, checking
+                    // `abort_requested` atomically under `mailbox_mu` so an abort breaks to `outer:`
+                    // and resets `turn_cancel` / `abort_pipe` before popping any newly queued message.
                     var steered_any = false;
-                    while (self.popNextSteer()) |steer_item| {
+                    while (true) {
+                        self.mailbox_mu.lockUncancelable(self.io);
+                        if (self.terminating) {
+                            self.mailbox_mu.unlock(self.io);
+                            break :outer;
+                        }
+                        if (self.abort_requested) {
+                            self.mailbox_mu.unlock(self.io);
+                            self.settleAborted();
+                            break :burst;
+                        }
+                        if (self.steer_queue.items.len == 0) {
+                            self.mailbox_mu.unlock(self.io);
+                            break;
+                        }
+                        const steer_item = self.steer_queue.orderedRemove(0);
+                        self.mailbox_mu.unlock(self.io);
                         steered_any = true;
-                        if (steer_item.board_seq > 0) self.recordDeliveredBoardSeq(steer_item.board_seq);
+                        if (steer_item.board_seq > 0) self.recordDeliveredBoardSeq(steer_item.board_seq, steer_item.board_clear_gen);
                         history.append(a, .{ .user = steer_item.text }) catch a.free(steer_item.text);
                     }
                     if (steered_any) burst_turns = 0;
@@ -2837,10 +2877,15 @@ pub const NativeWorker = struct {
                     self.mailbox_mu.unlock(self.io);
                     break :outer;
                 }
+                if (self.abort_requested) {
+                    self.mailbox_mu.unlock(self.io);
+                    self.settleAborted();
+                    break :burst;
+                }
                 if (self.steer_queue.items.len > 0) {
                     const sm = self.steer_queue.orderedRemove(0);
                     self.mailbox_mu.unlock(self.io);
-                    if (sm.board_seq > 0) self.recordDeliveredBoardSeq(sm.board_seq);
+                    if (sm.board_seq > 0) self.recordDeliveredBoardSeq(sm.board_seq, sm.board_clear_gen);
                     history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
                     burst_turns = 0;
                     continue;
@@ -2848,7 +2893,7 @@ pub const NativeWorker = struct {
                 if (self.follow_up_queue.items.len > 0) {
                     const fm = self.follow_up_queue.orderedRemove(0);
                     self.mailbox_mu.unlock(self.io);
-                    if (fm.board_seq > 0) self.recordDeliveredBoardSeq(fm.board_seq);
+                    if (fm.board_seq > 0) self.recordDeliveredBoardSeq(fm.board_seq, fm.board_clear_gen);
                     history.append(a, .{ .user = fm.text }) catch a.free(fm.text);
                     burst_turns = 0;
                     continue;
@@ -4303,13 +4348,13 @@ test "mcp_native_worker: board cursor fixes (post preserves unread, limited read
         var p4 = try board.post("bob", "@alice check this");
         defer p4.deinit(a);
         try std.testing.expectEqual(@as(u64, 4), p4.seq);
-        const out4 = try nw.deliverBoardMessageWithSeq(p4.seq, "[Board #4 from @bob]\n@alice check this", .auto);
+        const out4 = try nw.deliverBoardMessageWithSeq(p4.seq, p4.clear_gen, "[Board #4 from @bob]\n@alice check this", .auto);
         try std.testing.expectEqual(NativeWorker.DeliverOutcome.steered, out4);
         try std.testing.expectEqual(@as(usize, 1), nw.queuedSteers());
 
         const popped4 = nw.popNextSteer().?;
         try std.testing.expectEqual(@as(u64, 4), popped4.board_seq);
-        nw.recordDeliveredBoardSeq(popped4.board_seq);
+        nw.recordDeliveredBoardSeq(popped4.board_seq, popped4.board_clear_gen);
         try history.append(a, .{ .user = popped4.text });
         nw.maybeInjectUnreadBoardNotice(&history);
         const msg2 = history.items[history.items.len - 1].user;
@@ -4321,16 +4366,46 @@ test "mcp_native_worker: board cursor fixes (post preserves unread, limited read
         defer p5.deinit(a);
         var p6 = try board.post("bob", "@alice urgent");
         defer p6.deinit(a);
-        const out6 = try nw.deliverBoardMessageWithSeq(p6.seq, "[Board #6 from @bob]\n@alice urgent", .follow_up);
+        const out6 = try nw.deliverBoardMessageWithSeq(p6.seq, p6.clear_gen, "[Board #6 from @bob]\n@alice urgent", .follow_up);
         try std.testing.expectEqual(NativeWorker.DeliverOutcome.queued, out6);
         try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
 
         const popped6 = nw.popNextFollowUp().?;
-        nw.recordDeliveredBoardSeq(popped6.board_seq);
+        nw.recordDeliveredBoardSeq(popped6.board_seq, popped6.board_clear_gen);
         try history.append(a, .{ .user = popped6.text });
         nw.maybeInjectUnreadBoardNotice(&history);
         const msg3 = history.items[history.items.len - 1].user;
         try std.testing.expect(std.mem.indexOf(u8, msg3, "[board] 1 unread peer message(s) (head #6)") != null);
         try std.testing.expect(std.mem.indexOf(u8, msg3, "board_read(since=4)") != null);
+
+        // Case 3c: another @mention (#7) directly after already-notified head #6 advances `last_notified_board_seq`
+        // so already-notified #5 is NOT re-announced!
+        var p7 = try board.post("bob", "@alice follow-up ping");
+        defer p7.deinit(a);
+        const out7 = try nw.deliverBoardMessageWithSeq(p7.seq, p7.clear_gen, "[Board #7 from @bob]\n@alice follow-up ping", .auto);
+        try std.testing.expectEqual(NativeWorker.DeliverOutcome.steered, out7);
+        const popped7 = nw.popNextSteer().?;
+        nw.recordDeliveredBoardSeq(popped7.board_seq, popped7.board_clear_gen);
+        try history.append(a, .{ .user = popped7.text });
+        nw.maybeInjectUnreadBoardNotice(&history);
+        const msg4 = history.items[history.items.len - 1].user;
+        try std.testing.expect(std.mem.indexOf(u8, msg4, "[board] ") == null);
+        try std.testing.expectEqual(@as(u64, 7), nw.last_notified_board_seq);
+
+        // Case 3d: stale pre-clear mention (clear_gen=0, seq=1) arriving AFTER board_clear (clear_gen=1)
+        // must NOT poison the new generation's cursor when peer posts new #1!
+        const clr = board.clearWithGen();
+        try std.testing.expectEqual(@as(u64, 1), clr.clear_gen);
+        var p_new1 = try board.post("carol", "fresh post-clear message");
+        defer p_new1.deinit(a);
+        try std.testing.expectEqual(@as(u64, 1), p_new1.seq);
+        try std.testing.expectEqual(@as(u64, 1), p_new1.clear_gen);
+
+        nw.recordDeliveredBoardSeq(1, 0); // stale pre-clear mention!
+        try std.testing.expectEqual(@as(u64, 0), nw.last_seen_board_seq);
+        try history.append(a, .{ .user = try a.dupe(u8, "post-clear-turn") });
+        nw.maybeInjectUnreadBoardNotice(&history);
+        const msg5 = history.items[history.items.len - 1].user;
+        try std.testing.expect(std.mem.indexOf(u8, msg5, "[board] 1 unread peer message(s) (head #1)") != null);
     }
 }

@@ -741,6 +741,7 @@
     const cat = logCategory;
     const url = `/api/board/workers/${encodeURIComponent(wid)}/log?category=${encodeURIComponent(cat)}&since=${since}&limit=${LOG_LIMIT}`;
     let retryReset = false;
+    let stopOn404 = false;
     try {
       const resp = await api(url, signal ? { signal } : {});
       if (gen !== logGen || signal?.aborted || !logWorker || logWorker.wid !== wid) return;
@@ -761,6 +762,16 @@
       if (resp.status === 401) {
         stopPolling();
         setStatus("warn", "Locked");
+        return;
+      }
+      if (resp.status === 404) {
+        stopOn404 = true;
+        stopLogPoll();
+        renderSessionLive(null);
+        const list = q("boardLogList");
+        if (list) {
+          list.replaceChildren(el("div", "board-log-empty", "Worker session no longer available (pruned)."));
+        }
         return;
       }
       if (!resp.ok) {
@@ -799,7 +810,9 @@
       }
     } finally {
       if (logFetchingGen === gen) logFetchingGen = null;
-      if (retryReset) {
+      if (stopOn404) {
+        // Worker was pruned; keep polling stopped.
+      } else if (retryReset) {
         fetchWorkerLogs({ reset: true, gen, signal });
       } else {
         scheduleNextLogPoll(gen, signal);

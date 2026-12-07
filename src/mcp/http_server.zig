@@ -402,6 +402,7 @@ pub const HttpMcpServer = struct {
 
         const raw = self.ctx.pool.abort(wid_v.string, terminate) catch |err| return switch (err) {
             error.WorkerNotFound => boardError(allocator, 404, "404 Not Found", "not_found_error", "worker not found"),
+            error.WorkerNotRunning => boardError(allocator, 409, "409 Conflict", "conflict_error", "worker is not running"),
             else => boardError(allocator, 500, "500 Internal Server Error", "server_error", "worker abort failed"),
         };
         defer self.allocator.free(raw);
@@ -1797,6 +1798,13 @@ test "mcp_http_server: POST /board/workers/abort enforces auth/origin/root/metho
         try std.testing.expect(std.mem.startsWith(u8, resp_term, "HTTP/1.1 200 "));
         try std.testing.expect(std.mem.indexOf(u8, resp_term, "\"terminated\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp_term, "\"state\":\"exited\"") != null);
+
+        // Soft-aborting an already-exited worker returns 409 Conflict (not 500 Internal Server Error).
+        const r_409 = try std.fmt.allocPrint(a, "POST /board/workers/abort HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer abort-key\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, soft_b.len, soft_b });
+        defer a.free(r_409);
+        const resp_409 = try sendRawHttp(a, p, r_409);
+        defer a.free(resp_409);
+        try std.testing.expect(std.mem.startsWith(u8, resp_409, "HTTP/1.1 409 "));
     }
 }
 

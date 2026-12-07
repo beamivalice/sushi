@@ -841,20 +841,11 @@ async function main() {
             });
           }
           if (p === '/api/board/workers/w2/log') {
+            logRequests.push({ wid: 'w2', search: url.search });
             return route.fulfill({
-              status: 200,
+              status: 404,
               contentType: 'application/json',
-              body: JSON.stringify({
-                worker_id: 'w2',
-                name: 'old-worker',
-                state: 'exited',
-                turns: 4,
-                tool_calls: 5,
-                log_path: '/Users/dev/.sushi/logs/workers/old-worker-w2.jsonl',
-                head: 0,
-                counts: { lifecycle: 0, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
-                entries: [],
-              }),
+              body: JSON.stringify({ error: { message: 'worker not found' } }),
             });
           }
           if (p === '/api/board/workers/abort') {
@@ -1053,6 +1044,20 @@ async function main() {
       const reqsAfterTabLeave = logRequests.length;
       await page.clock.runFor(4000);
       assert.equal(logRequests.length, reqsAfterTabLeave, 'switching away from Board tab stops log timer polling');
+
+      // 9. Opening a pruned worker whose /log endpoint returns 404 shows a clear notice and stops polling.
+      await page.click('#navBoard');
+      await page.waitForSelector('#boardPanel:not([hidden])');
+      await page.click('#boardWorkers .board-worker:nth-child(2) .board-worker-pick');
+      await page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await page.waitForFunction(
+        () => /no longer available/i.test(document.querySelector('#boardLogList .board-log-empty')?.textContent || ''),
+        null,
+        { timeout: 5000 }
+      );
+      const reqsAfter404 = logRequests.length;
+      await page.clock.runFor(5000);
+      assert.equal(logRequests.length, reqsAfter404, '404 on worker log stops further log timer polling');
 
       assert.deepEqual(errors, [], 'no uncaught errors in live worker session flows');
       await context.close();
