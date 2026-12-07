@@ -632,7 +632,7 @@ pub fn forward(allocator: std.mem.Allocator, cfg: Config, w: Weights, ids: []con
 
 const testing = std.testing;
 
-const tiny = Config{
+pub const tiny = Config{
     .hidden = 16,
     .n_layers = 4,
     .local = &[_]bool{ true, true, false, true },
