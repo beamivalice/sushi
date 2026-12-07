@@ -45,7 +45,6 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const LoadedModel = model_registry_mod.LoadedModel;
 const Conn = http_conn.Conn;
 const WsBridge = http_conn.WsBridge;
-const MropeData = request_media.MropeData;
 const ReadContent = request_media.ReadContent;
 const WireMessages = request_media.WireMessages;
 const WirePos = request_media.WirePos;
@@ -534,14 +533,14 @@ pub fn handleAnthropicMessages(
     }, &armed)) return;
 
     const prompt_ids = prompt.rendered.ids;
-    const slot_media = armed.takeMediaForSlot();
+    const deferred_media = armed.takeMediaForSlot();
     if (is_stream) {
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, @intCast(prompt_ids.len), spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
+        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, @intCast(prompt_ids.len), spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             generation_stream.sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, slot_media.deferred, armed.media.chain, cache_key, slot_media.mrope, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, armed.effective_max_tokens, armed.sampling, armed.eosIds(), stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, armed.surface_budget, spec_flags.enable_drafter, armed.enable_mtp, spec_flags.allow_batch_mtp, deferred_media, armed.media.chain, cache_key, kv_quant_override, tokenize_ns, armed.thoughtPtr().?, req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             generation_stream.sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -832,7 +831,6 @@ fn handleAnthropicNonStreaming(
     deferred_media: ?*vision_queue.DeferredMedia,
     media_chain: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
-    mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override.
     kv_quant_override: ?trunk.KVQuantConfig,
     /// Iteration 1 instrumentation: nanoseconds of render+tokenize measured
@@ -863,7 +861,7 @@ fn handleAnthropicNonStreaming(
         break :blk v;
     };
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
+    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), slot_ve, media_chain, cache_key, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
     defer result.deinit(allocator);
 
     if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {
@@ -1046,7 +1044,6 @@ fn handleAnthropicStreaming(
     deferred_media: ?*vision_queue.DeferredMedia,
     media_chain: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
-    mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override.
     kv_quant_override: ?trunk.KVQuantConfig,
     /// Iteration 1: tokenize_ns from parent handler. Anthropic streaming
@@ -1098,9 +1095,6 @@ fn handleAnthropicStreaming(
         .vision_key = prefix_cache_mod.chainKey(media_chain),
         .media_chain = media_chain,
         .cache_key = cache_key,
-        .mrope_pos = mrope.pos,
-        .mrope_total = mrope.total,
-        .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
     }, stream_mode, eos_token_ids, thought);
     defer submitted.deinit(allocator, sch);
@@ -1738,9 +1732,9 @@ test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not c
         var driver = Driver{ .sch = &sch, .eos = eos_id };
         const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
         if (streaming) {
-            try handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, @intCast(prompt.len), false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 1);
+            try handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, @intCast(prompt.len), false, false, false, null, &.{}, 0, null, 0, &thought, 1);
         } else {
-            try handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 1);
+            try handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, false, false, false, null, &.{}, 0, null, 0, &thought, 1);
         }
         _ = std.c.close(sv[0]);
         t.join();
@@ -2521,7 +2515,7 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
     var driver = Driver{ .sch = &sch, .tokens = seq.items };
     const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, true, -1, 15, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 201) catch |err| {
+    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, true, -1, 15, false, false, false, null, &.{}, 0, null, 0, &thought, 201) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         t.join();
@@ -2669,7 +2663,7 @@ test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #
     Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
     var driver = Driver{ .sch = &sch, .tokens = seq.items };
     const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, false, -1, 8, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 202) catch |err| {
+    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, false, -1, 8, false, false, false, null, &.{}, 0, null, 0, &thought, 202) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         t.join();
@@ -2882,7 +2876,7 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
     const think_seq = [_]u32{ open_id, 'h', 'm', 'm', close_id };
     var driver = Driver{ .sch = &sch, .gen1 = &gen1, .first_ref = &first_slot_ref, .think_tokens = &think_seq };
     const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleAnthropicStreaming(a, &conn, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 203) catch |err| {
+    handleAnthropicStreaming(a, &conn, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, null, 0, &thought, 203) catch |err| {
         driver.shutdown();
         _ = std.c.close(sv[0]);
         th.join();
@@ -2964,7 +2958,7 @@ test "anthropic stream arms may_continue and single-counts metrics across contin
     Conn.init(&conn2, .{ .socket = .{ .handle = sv2[0], .address = undefined } }, std.testing.io);
     var drv2 = NoContDriver{ .sch = &sch, .gen2 = &gen2, .second_ref = &second_slot_ref, .tokens = &normal_seq };
     const th2 = try std.Thread.spawn(.{}, NoContDriver.run, .{&drv2});
-    handleAnthropicStreaming(a, &conn2, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 204) catch |err| {
+    handleAnthropicStreaming(a, &conn2, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, null, 0, &thought, 204) catch |err| {
         drv2.shutdown();
         _ = std.c.close(sv2[0]);
         th2.join();
@@ -3080,7 +3074,7 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = c.seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", c.has_tools, if (c.has_tools) tools else null, true, true, c.budget, 8, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, @intCast(204 + idx)) catch |err| {
+        handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", c.has_tools, if (c.has_tools) tools else null, true, true, c.budget, 8, false, false, false, null, &.{}, 0, null, 0, &thought, @intCast(204 + idx)) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();
@@ -3203,7 +3197,7 @@ test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
         Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
         var driver = Driver{ .sch = &sch, .tokens = seq };
         const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-        handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, true, 0, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, @intCast(300 + idx)) catch |err| {
+        handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, true, 0, false, false, false, null, &.{}, 0, null, 0, &thought, @intCast(300 + idx)) catch |err| {
             driver.shutdown();
             _ = std.c.close(sv[0]);
             th.join();

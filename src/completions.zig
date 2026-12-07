@@ -274,7 +274,7 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
     const enable_mtp = request_admission.admitMtpForCtx(spec_request.mtp, ids.len);
     const spec = request_admission.requestSpecModes(spec_request.drafter, enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), sampling);
 
-    return generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, ids, ids, request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, request_parse.requestCacheKey(root), .{}, request_parse.parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
+    return generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, ids, ids, request_policy.clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, request_parse.requestCacheKey(root), request_parse.parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
 }
 
 fn handleNonStreamingCompletion(
@@ -307,7 +307,7 @@ fn handleNonStreamingCompletion(
     const use_drafter = spec.use_drafter;
 
     // Every failure class propagates to the surface's one error arm (`sendGenerationError`), shared with the streaming twin.
-    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, cache_key, .{}, kv_quant_override, stream, .{ .stops = stop_sequences, .completion_skip_special = skip_special, .keep_ids = prompt_is_ids, .top_logprobs = top_logprobs }, null, req_id);
+    const result = try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_drafter, use_mtp, allow_batch_mtp, request_admission.getTimeoutNs(), null, &.{}, cache_key, kv_quant_override, stream, .{ .stops = stop_sequences, .completion_skip_special = skip_special, .keep_ids = prompt_is_ids, .top_logprobs = top_logprobs }, null, req_id);
     defer result.deinit(allocator);
 
     if (std.mem.eql(u8, result.finish_reason, "client_disconnect")) {

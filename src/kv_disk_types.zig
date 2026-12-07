@@ -172,10 +172,7 @@ pub fn clampAdd(base: u64, delta: i64) u64 {
 
 /// Length of the longest common prefix of two token slices.
 pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return i;
+    return prefix_policy.commonPrefixLen(a, b, @min(a.len, b.len));
 }
 
 pub const Growth = struct { axis: usize, div: u32 };
@@ -194,9 +191,9 @@ pub const StoreTarget = struct { superseded: bool = false, extend_idx: ?usize = 
 /// A commit's media identity, as `CommitParams` carries it.
 pub const CommitMedia = struct { key: u64, start: ?u32 };
 
-/// Leading rows of `e` that are also a commit's rows: `prefix_policy.crossKeyBoundary` with no
-/// chain. An equal key shares everything; any other pair only the text before either side's
-/// first media row, since two same-size images render the same placeholder ids.
+/// Leading rows of `e` that are also a commit's rows: `prefix_policy.mediaShareLimit` with no
+/// chain. An equal key shares everything (when starts do not disagree); any other pair only the
+/// text before either side's first media row, since two same-size images render the same placeholder ids.
 pub fn commitShares(e: *const IndexEntry, media: CommitMedia) u32 {
     return commitSharesWithChain(e, media, &.{});
 }
@@ -205,10 +202,9 @@ pub fn commitShares(e: *const IndexEntry, media: CommitMedia) u32 {
 /// first k blocks shares through block k+1's start, letting chunk and row-segment donors link
 /// past earlier images when a follow-up turn appends a new one.
 pub fn commitSharesWithChain(e: *const IndexEntry, media: CommitMedia, chain: []const prefix_policy.MediaSpan) u32 {
-    if (e.vision_key == media.key) return MediaLimits.UNBOUNDED;
     const es: ?usize = if (e.media_start) |v| @as(usize, v) else null;
     const ms: ?usize = if (media.start) |v| @as(usize, v) else null;
-    const boundary = prefix_policy.crossKeyBoundary(e.vision_key, es, ms, chain) orelse return 0;
+    const boundary = prefix_policy.mediaShareLimit(e.vision_key, es, media.key, ms, chain) orelse return 0;
     return std.math.cast(u32, boundary) orelse MediaLimits.UNBOUNDED;
 }
 

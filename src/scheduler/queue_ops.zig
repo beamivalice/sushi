@@ -23,6 +23,64 @@ const trunk = @import("../trunk.zig");
 const ModelConfig = model_mod.ModelConfig;
 const LoadedModel = model_registry_mod.LoadedModel;
 
+/// Appends a non-zero media token ID to `extras` without duplicating an entry already collected.
+fn pushMediaExtra(extras: *[16]u32, n: *usize, id: u32) void {
+    if (id == 0 or n.* >= extras.len) return;
+    for (extras[0..n.*]) |x| if (x == id) return;
+    extras[n.*] = id;
+    n.* += 1;
+}
+
+fn isOptionalStruct(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |o| switch (@typeInfo(o.child)) {
+            .@"struct" => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Every prompt-visible media placeholder/delimiter ID a config declares: the shared vision/video
+/// fields plus any arch `OwnConfig` image/video delimiters, deduplicated. Arch-specific fields are found by
+/// reflection so this leaf never names an architecture.
+fn collectMediaExtraSpecials(cfg: *const ModelConfig, extras: *[16]u32, n: *usize) void {
+    pushMediaExtra(extras, n, cfg.image_token_id);
+    pushMediaExtra(extras, n, cfg.video_token_id);
+    pushMediaExtra(extras, n, cfg.vision_start_token_id);
+    pushMediaExtra(extras, n, cfg.vision_end_token_id);
+    const sinfo = @typeInfo(ModelConfig).@"struct";
+    inline for (sinfo.field_names, sinfo.field_types) |fname, FType| {
+        if (comptime isOptionalStruct(FType)) {
+            if (@field(cfg, fname)) |v| {
+                inline for (.{
+                    "image_id",
+                    "image_token_id",
+                    "image_start_id",
+                    "image_start_token_id",
+                    "image_end_id",
+                    "image_end_token_id",
+                    "image_newline_id",
+                    "image_newline_token_id",
+                    "video_id",
+                    "video_token_id",
+                    "video_start_token_id",
+                    "video_end_token_id",
+                }) |name| {
+                    if (comptime @hasField(@TypeOf(v), name)) {
+                        const F = @FieldType(@TypeOf(v), name);
+                        if (F == u32) {
+                            pushMediaExtra(extras, n, @field(v, name));
+                        } else if (F == ?u32) {
+                            if (@field(v, name)) |id| pushMediaExtra(extras, n, id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub const TO_PREFILL_MAX = 16;
 
 pub const GaugeState = struct {
@@ -454,38 +512,54 @@ pub fn QueueOpsFor(comptime Deps: type) type {
                 sch.rearm.forced.load(.acquire);
         }
 
-        /// A waiting request's prompt as the conversation it continues spelled it (`HotPrefixCache.respelledPrompt`).
+        fn canRespellSlot(slot: *const Slot) bool {
+            if (slot.keepIds() or slot.skipPrefixCache() or slot.vision_embeddings != null or slot.mrope.pos != null) return false;
+            const has_media = slot.vision_key != 0 or slot.media_start != null or slot.media_chain.len > 0 or slot.deferred_media != null;
+            if (has_media and slot.media_start == null and slot.media_chain.len == 0) return false;
+            return true;
+        }
+
+        /// A waiting request's prompt as the conversation it continues spelled it (`HotPrefixCache.respelledPromptWithMedia`).
         pub fn respellPrompt(slot: *Slot) void {
+            if (!canRespellSlot(slot)) return;
             const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
             respellAgainst(slot, hc, hc.recordsStamp());
         }
 
         fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64) void {
+            if (!canRespellSlot(slot)) return;
             if (slot.respellStamp() == stamp | 1) return;
             slot.setRespellStamp(stamp | 1);
-            if (slot.keepIds() or slot.skipPrefixCache()) return;
-            if (slot.media_start != null or slot.vision_key != 0 or slot.media_chain.len > 0 or slot.vision_embeddings != null or slot.deferred_media != null or slot.mrope.pos != null) return;
             const tok = slot.model.tokenizer orelse return;
-            const next = (hc.respelledPrompt(slot.allocator, slot.full_prompt, slot.has_tools, slot.cache.config, tok.speller()) catch return) orelse return;
+            const cfg = slot.model.config;
+            var extras: [16]u32 = @splat(0);
+            var n: usize = 0;
+            if (cfg) |c| collectMediaExtraSpecials(c, &extras, &n);
+            const base_sp = tok.speller();
+            const sp = base_sp.withExtraSpecials(extras[0..n]);
+            const media_rule: prefix_cache_mod.MediaRule = .{
+                .vision_key = slot.vision_key,
+                .media_start = slot.media_start,
+                .chain = slot.media_chain,
+            };
+            const res = (hc.respelledPromptWithMedia(slot.allocator, slot.full_prompt, slot.has_tools, slot.cache.config, media_rule, sp) catch return) orelse return;
             // A longer spelling takes its tokens from `max_tokens` where the request already filled the context, so the
             // request never asks for more than it was admitted with.
-            if (next.len > slot.full_prompt.len) {
-                const cfg = slot.model.config;
+            var next_max_tokens = slot.max_tokens;
+            if (res.tokens.len > slot.full_prompt.len) {
                 var limit: u64 = if (cfg) |c| bills_mlx.getEffectiveContextLength(c) else std.math.maxInt(u64);
                 if (cfg) |c| if (c.max_kv_tokens > 0) {
                     limit = @min(limit, c.max_kv_tokens);
                 };
-                const over = (@as(u64, next.len) +| slot.max_tokens) -| @min(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
+                const over = (@as(u64, res.tokens.len) +| slot.max_tokens) -| @min(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
                 if (over >= slot.max_tokens) {
-                    slot.allocator.free(next);
+                    res.deinit(slot.allocator);
                     return;
                 }
-                slot.max_tokens -= @intCast(over);
+                next_max_tokens -= @intCast(over);
             }
-            log.debug("[prefix] prompt respelled as its conversation's record: {d} -> {d} tokens req={d}\n", .{ slot.full_prompt.len, next.len, slot.request_id });
-            slot.allocator.free(slot.full_prompt);
-            slot.full_prompt = next;
-            slot.prefill_progress.total.store(next.len, .release);
+            log.debug("[prefix] prompt respelled as its conversation's record: {d} -> {d} tokens req={d}\n", .{ slot.full_prompt.len, res.tokens.len, slot.request_id });
+            slot.installRespelledPrompt(res.tokens, res.media_chain, res.media_start, next_max_tokens);
         }
 
         /// `respellPrompt` for the requests admission reads this pass, the records' stamp read once a cache.
@@ -493,6 +567,7 @@ pub fn QueueOpsFor(comptime Deps: type) type {
             var cache: ?*prefix_cache_mod.HotPrefixCache = null;
             var stamp: u64 = 0;
             for (sch.pending.items[0..@min(sch.pending.items.len, Deps.cand_max)]) |slot| {
+                if (!canRespellSlot(slot)) continue;
                 const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else continue;
                 if (cache != hc) {
                     cache = hc;

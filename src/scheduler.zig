@@ -36,6 +36,7 @@ const builtin = @import("builtin");
 const arch_handle = @import("arch/handle.zig");
 const sched_policy = @import("sched_policy.zig");
 const mlx = @import("mlx.zig");
+const arch_media = @import("arch/media.zig");
 const arch_state = @import("arch/arch_state.zig");
 const model_handle = @import("model_handle.zig");
 const trunk = @import("trunk.zig");
@@ -369,7 +370,7 @@ fn slotPrefillView(slot: *Slot) prefill_driver.PrefillSlot {
         .return_progress = slot.return_progress,
         .mtp = slot.mtp,
         .spec_cfg = slot.spec_cfg,
-        .mrope = slot.mrope,
+        .mrope = &slot.mrope,
         .admission = &slot.admission,
         .vision_embeddings = &slot.vision_embeddings,
         .deferred_media = slot.deferred_media,
@@ -577,8 +578,18 @@ const PrefillBridge = struct {
         }
         try @import("static_bill.zig").admitProtecting(slot, protect.items());
     }
-    fn setMrope(ctx: *ForwardCtx, pos: ?[]const i32, total: usize, delta: i32) void {
-        arch_state.setMrope(&ctx.arch_ctx, pos, total, delta);
+    fn bindMrope(slot_raw: *anyopaque) anyerror!void {
+        const slot: *Slot = @ptrCast(@alignCast(slot_raw));
+        if (slot.mrope.pos == null) {
+            if (slot.deferred_media) |d| if (slot.model.config) |cfg| {
+                if (arch_media.mropePositions(slot.allocator, slot.full_prompt, d.images, d.videos, cfg)) |m| {
+                    slot.mrope = .{ .pos = m.pos, .total = m.total, .delta = m.delta };
+                } else |err| if (@as(anyerror, err) == error.OutOfMemory) {
+                    return error.OutOfMemory;
+                }
+            };
+        }
+        arch_state.setMrope(&slot.ctx.arch_ctx, slot.mrope.pos, slot.mrope.total, slot.mrope.delta);
     }
     fn releaseGroup(xfm: *Trunk, ctx: *ForwardCtx) anyerror!void {
         return arch_state.releaseGroup(xfm, ctx);
@@ -669,7 +680,7 @@ const prefill_hooks: prefill_driver.PrefillHooks = .{
     .free_vision_array = PrefillBridge.freeVisionArray,
     .begin_media_encode = PrefillBridge.beginMediaEncode,
     .admit_static_ledger = PrefillBridge.admitStaticLedger,
-    .set_mrope = PrefillBridge.setMrope,
+    .bind_mrope = PrefillBridge.bindMrope,
     .release_group = PrefillBridge.releaseGroup,
     .native_dflash_armed = PrefillBridge.nativeDflashArmed,
     .add_live_shared = PrefillBridge.addLiveShared,

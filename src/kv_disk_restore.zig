@@ -158,9 +158,7 @@ pub fn bestMatchEntries(
         if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
-        const max_shared = @min(e.tokens.len, prompt_ids.len);
-        var shared: usize = 0;
-        while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+        const shared = commonPrefixLen(e.tokens, prompt_ids);
         const usable: u32 = @intCast(@min(@min(shared, e.kv_len), @as(usize, cap)));
         if (usable > best_usable) {
             best_usable = usable;
@@ -191,9 +189,7 @@ pub fn bestHybridMatchEntries(
         if (e.has_tools != has_tools) continue;
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
-        const max_shared = @min(e.tokens.len, prompt_ids.len);
-        var shared: usize = 0;
-        while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+        const shared = commonPrefixLen(e.tokens, prompt_ids);
         const usable: u32 = @intCast(@min(@min(shared, e.kv_len), @min(@as(usize, limit), @as(usize, cap))));
         const cp_limit: u32 = @intCast(@min(usable, prompt_ids.len -| 1));
         const cp = kv_disk_index.highestSsmPosInSlice(e.ssm_positions, cp_limit) orelse continue;

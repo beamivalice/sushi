@@ -822,7 +822,7 @@ fn runResponsesGeneration(
 ) !?generate_mod.GenerationResult {
     const eos_slice = armed.eosIds();
     const thought = armed.thoughtPtr().?;
-    const slot_media = armed.takeMediaForSlot();
+    const deferred_media = armed.takeMediaForSlot();
 
     if (cfg.is_stream) {
         const stream_mode = request_admission.pickStreamMode(cfg.spec_flags.enable_drafter, armed.enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), armed.sampling);
@@ -850,13 +850,10 @@ fn runResponsesGeneration(
             .enable_mtp = stream_mode == .mtp,
             .mtp = if (stream_mode == .mtp) lm.mtp else null,
             .mtp_depth = lm.mtp_depth,
-            .deferred_media = slot_media.deferred,
+            .deferred_media = deferred_media,
             .vision_key = prefix_cache_mod.chainKey(armed.media.chain),
             .media_chain = armed.media.chain,
             .cache_key = cfg.cache_key,
-            .mrope_pos = slot_media.mrope.pos,
-            .mrope_total = slot_media.mrope.total,
-            .mrope_delta = slot_media.mrope.delta,
             .kv_quant_config = cfg.kv_quant_override,
         }, stream_mode, eos_slice, thought);
         defer submitted.deinit(allocator, sch);
@@ -911,7 +908,7 @@ fn runResponsesGeneration(
     // gets the same speedup as /v1/chat/completions.
     const spec = request_admission.requestSpecModes(cfg.spec_flags.enable_drafter, armed.enable_mtp, lm.dflash != null, request_admission.mtpCapable(lm), armed.sampling);
     // Propagates to `handleResponses`' one error arm, shared with the streaming half.
-    return try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, armed.effective_max_tokens, armed.sampling, eos_slice, 0, cfg.active_has_tools, cfg.enable_thinking, spec.use_drafter, spec.use_mtp, cfg.spec_flags.allow_batch_mtp, request_admission.getTimeoutNs(), slot_media.deferred, armed.media.chain, cfg.cache_key, slot_media.mrope, cfg.kv_quant_override, stream, .{ .stops = cfg.stop_sequences.items }, thought, req_id);
+    return try generation_stream.nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, armed.effective_max_tokens, armed.sampling, eos_slice, 0, cfg.active_has_tools, cfg.enable_thinking, spec.use_drafter, spec.use_mtp, cfg.spec_flags.allow_batch_mtp, request_admission.getTimeoutNs(), deferred_media, armed.media.chain, cfg.cache_key, cfg.kv_quant_override, stream, .{ .stops = cfg.stop_sequences.items }, thought, req_id);
 }
 
 /// Settle generation output, build `output[]` and the final envelope, persist to the

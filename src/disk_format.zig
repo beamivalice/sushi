@@ -53,6 +53,8 @@ pub const IndexEntry = struct {
     id: u64,
     /// Full committed token sequence (prompt ++ generated). Owned.
     tokens: []u32,
+    /// Cached non-zero Wyhash of `tokens` (`hashTokens(tokens)`); 0 = uninitialized / synthetic literal.
+    tokens_hash: u64 = 0,
     /// KV positions actually persisted (== snapshot `step` at commit; may be
     /// tokens.len - 1 when the final sampled token was never forwarded).
     kv_len: u32,
@@ -123,7 +125,17 @@ pub const IndexEntry = struct {
     last_used: u64,
     /// Read-only hit bumped `last_used` in memory without rewriting `meta.json`; flushed as a VFS `.touch` on shutdown.
     meta_dirty: bool = false,
+
+    /// Cached hash of `self.tokens` (O(1) when populated by load/persist/cut; falls back to `hashTokens` for synthetic literals).
+    pub fn tokensHash(self: *const IndexEntry) u64 {
+        return if (self.tokens_hash != 0) self.tokens_hash else hashTokens(self.tokens);
+    }
 };
+
+/// Non-zero Wyhash of a token sequence (OR'd with 1 so 0 remains the uninitialized sentinel on `IndexEntry.tokens_hash`).
+pub fn hashTokens(tokens: []const u32) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens)) | 1;
+}
 
 /// Returns the full backing allocation for an owned slice whose logical length may have been shrunk in place
 /// after a failed shrink `realloc`. `cap == 0` means `slice.len` is the exact backing capacity.
@@ -982,4 +994,35 @@ test "R3S-01: parseSpecMeta rejects step exceeding maxInt(c_int)" {
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, raw, .{});
     defer parsed.deinit();
     try testing.expect(parseSpecMeta(parsed.value.object, "mtp") == null);
+}
+
+test "IndexEntry.tokensHash: non-zero hashTokens and cached vs fallback behavior" {
+    var toks_a = [_]u32{ 1, 2, 3, 4 };
+    var toks_b = [_]u32{ 1, 2, 3, 5 };
+    const ha = hashTokens(&toks_a);
+    const hb = hashTokens(&toks_b);
+    try testing.expect(ha != 0 and hb != 0 and ha != hb);
+    try testing.expect(hashTokens(&.{}) != 0);
+
+    var entry: IndexEntry = .{
+        .id = 1,
+        .tokens = &toks_a,
+        .kv_len = 4,
+        .has_tools = false,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .bytes = 16,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 1,
+    };
+    // Default tokens_hash == 0 falls back to live hashTokens(tokens).
+    try testing.expectEqual(@as(u64, 0), entry.tokens_hash);
+    try testing.expectEqual(ha, entry.tokensHash());
+    // Cached tokens_hash is returned directly in O(1).
+    entry.tokens_hash = ha;
+    try testing.expectEqual(ha, entry.tokensHash());
+    entry.tokens = &toks_b;
+    entry.tokens_hash = hashTokens(entry.tokens);
+    try testing.expectEqual(hb, entry.tokensHash());
 }

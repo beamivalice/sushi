@@ -449,7 +449,7 @@ pub fn expandImage(
         for (0..plan.num_patches_y) |row| {
             for (0..plan.num_patches_x) |col| {
                 try out.append(allocator, patch_start);
-                try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = crop_rows });
+                try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = crop_rows, .token_len = crop_rows });
                 try out.appendNTimes(allocator, token, crop_rows);
                 try out.append(allocator, patch_end);
                 if (col + 1 == plan.num_patches_x and row + 1 < plan.num_patches_y) {
@@ -460,7 +460,7 @@ pub fn expandImage(
     }
 
     try out.append(allocator, im_start);
-    try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = ov_rows });
+    try items.append(allocator, .{ .kind = .image, .start = out.items.len, .rows = ov_rows, .token_len = ov_rows });
     try out.appendNTimes(allocator, token, ov_rows);
     try out.append(allocator, im_end);
 
@@ -1002,7 +1002,7 @@ test "step5 media: expandImage wraps overview with <im_start>/<im_end> and place
         tok.special_tokens.putAssumeCapacity(key, sp[1]);
     }
 
-    const Span = struct { kind: chat.MediaPart.Kind, start: usize, rows: usize };
+    const Span = struct { kind: chat.MediaPart.Kind, start: usize, rows: usize, token_len: usize = 0 };
 
     // 1. Overview-only (512x512 -> 0 crops): <im_start> + 169*<im_patch> + <im_end>.
     {
@@ -1019,6 +1019,7 @@ test "step5 media: expandImage wraps overview with <im_start>/<im_end> and place
         try testing.expectEqual(@as(usize, 1), items.items.len);
         try testing.expectEqual(@as(usize, 1), items.items[0].start);
         try testing.expectEqual(@as(usize, 169), items.items[0].rows);
+        try testing.expectEqual(@as(usize, 169), items.items[0].token_len);
     }
 
     // 2. 1500x1500 -> 3x3 = 9 crops (2 <patch_newline>s) before overview = 898 visual tokens, 920 total tokens.
@@ -1032,8 +1033,12 @@ test "step5 media: expandImage wraps overview with <im_start>/<im_end> and place
         try testing.expectEqual(@as(usize, 9 * (1 + 81 + 1) + 2 + (1 + 169 + 1)), out.items.len);
         try testing.expectEqual(@as(usize, 10), items.items.len);
         // First 9 spans are 81-row crops, last span is 169-row overview.
-        for (items.items[0..9]) |sp| try testing.expectEqual(@as(usize, 81), sp.rows);
+        for (items.items[0..9]) |sp| {
+            try testing.expectEqual(@as(usize, 81), sp.rows);
+            try testing.expectEqual(@as(usize, 81), sp.token_len);
+        }
         try testing.expectEqual(@as(usize, 169), items.items[9].rows);
+        try testing.expectEqual(@as(usize, 169), items.items[9].token_len);
         // Check exact delimiter counts and ordering (<patch_start> before <im_start>).
         try testing.expectEqual(@as(usize, 9), std.mem.count(u32, out.items, &.{128003}));
         try testing.expectEqual(@as(usize, 9), std.mem.count(u32, out.items, &.{128005}));
@@ -1101,7 +1106,7 @@ test "step5 media: detail low emits overview-only (169 rows) vs high/auto local 
         tok.special_tokens.putAssumeCapacity(key, sp[1]);
     }
 
-    const Span = struct { kind: chat.MediaPart.Kind, start: usize, rows: usize };
+    const Span = struct { kind: chat.MediaPart.Kind, start: usize, rows: usize, token_len: usize = 0 };
     // detail: "low" -> 1 span (169 rows), zero <patch_start>/<patch_end>/<patch_newline>.
     {
         var out: std.ArrayList(u32) = .empty;
@@ -1113,6 +1118,7 @@ test "step5 media: detail low emits overview-only (169 rows) vs high/auto local 
         try testing.expectEqual(@as(usize, 171), out.items.len);
         try testing.expectEqual(@as(usize, 1), items.items.len);
         try testing.expectEqual(@as(usize, 169), items.items[0].rows);
+        try testing.expectEqual(@as(usize, 169), items.items[0].token_len);
         try testing.expectEqual(@as(usize, 0), std.mem.count(u32, out.items, &.{128003}));
         try testing.expectEqual(@as(usize, 1), std.mem.count(u32, out.items, &.{128000}));
         try testing.expectEqual(@as(usize, 1), std.mem.count(u32, out.items, &.{128002}));
