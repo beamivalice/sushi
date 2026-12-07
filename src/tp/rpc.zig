@@ -29,7 +29,7 @@ pub const Book = enum(u32) {
 };
 
 pub const wire_magic: [4]u8 = .{ 'S', 'T', 'P', '1' };
-pub const protocol_version: u32 = 2;
+pub const protocol_version: u32 = 3;
 pub const max_body_words: usize = 64 * 1024 * 1024;
 
 pub fn decodeOp(raw: u32) error{SushiTpInvalidOp}!Op {
@@ -717,10 +717,12 @@ test "rpc: StreamState.queue reserves its whole record so a failed append leaves
     try t.expectEqual(before, st.book.items.len);
 }
 
-test "v1 peers cannot join a group using six-word adaptive forward rows" {
+test "v1 and v2 peers cannot join a v3 group using wide RDMA collectives" {
     const current = Handshake.init(0, 2, @splat(0));
-    var legacy = current;
-    legacy.protocol_version = 1;
-    legacy.rank = 1;
-    try @import("std").testing.expectError(error.SushiTpVersionMismatch, current.verifyCluster(&(current.encode() ++ legacy.encode())));
+    for ([_]u32{ 1, 2 }) |old_ver| {
+        var legacy = current;
+        legacy.protocol_version = old_ver;
+        legacy.rank = 1;
+        try @import("std").testing.expectError(error.SushiTpVersionMismatch, current.verifyCluster(&(current.encode() ++ legacy.encode())));
+    }
 }
