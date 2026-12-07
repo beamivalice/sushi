@@ -3477,6 +3477,18 @@ test "qwen4_bill: rerankCoarseBill covers BF16 and 4D STQ heads on both qwen4_ex
 
     cooler_side.forTest(&exp_stq, true);
     try t.expectEqual(exp_pool3, bills_policy.rerankCoarseBill(stq_split, &exp_stq, true, 3));
+
+    // 3. Qwen3.8-Flash-Next EXL3 (.mcg / .mul1) with affine-8 trunk also runs on Cooler and bills identical pooled coarse rerank bytes.
+    for ([_]@TypeOf(exp_stq.expert_quant_codebook){ .mcg, .mul1 }) |cb| {
+        var exp_exl3 = exp_stq;
+        exp_exl3.expert_quant_codebook = cb;
+        exp_exl3.expert_quant_window = .w15;
+        exp_exl3.trunk_quant = null;
+        cooler_side.forTest(&exp_exl3, true);
+        try t.expect(cooler_side.onEngine(&exp_exl3));
+        try t.expectEqual(exp_pool3, bills_policy.rerankCoarseBill(stq_split, &exp_exl3, true, 3));
+        try t.expectEqual(exp_pool3, bills_policy.rerankCoarseBill(bf16_split, &exp_exl3, true, 3));
+    }
 }
 
 test "issue #483: qwen4_bill loopExtraLayerCounts, ledgerTerms, and thoughtPoint use stamped core bounds and bill extra QSA KV/history" {
@@ -3564,4 +3576,162 @@ test "issue #483: qwen4_bill loopExtraLayerCounts, ledgerTerms, and thoughtPoint
     try t.expect(tp_stamped >= min_actual_cp_64);
     // Must exceed GDN-only billing because extra-pass QSA K/V & history are now included.
     try t.expect(tp_stamped > base_cfg.ssmCheckpointBytes() + 2 * gdn_layer_bytes);
+}
+
+test "qwen4 cooler: host-tier EXL3/STQ/BF16 routing, config, flags, contract, and pipeline scope" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const cooler_side = @import("../cooler_side.zig");
+    const arch_flags = @import("../arch/flags.zig");
+    const qwen4_cooler = @import("qwen4_cooler.zig");
+    const qwen4_contract = @import("qwen4_contract.zig");
+    const qwen4_arch = @import("arch.zig");
+    const qwen4_fixtures = @import("qwen4_fixtures.zig");
+
+    // 1. Format routing: EXL3 (.mcg/.mul1) and STQ (.spec1/.std1/.pair1) + BF16 run on Cooler;
+    //    pure affine/MXFP4, `.alpha`, non-STQ `trunk_quant`, and DFlash2 stay on `.mlx_gap`.
+    var c: model_mod.ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 48,
+        .hidden_size = 2560,
+        .num_experts = 512,
+        .moe_intermediate_size = 640,
+        .quant_bits = 8,
+        .quant_group_size = 64,
+        .expert_layout = .exl3_k4,
+        .expert_quant_codebook = .mcg,
+        .expert_quant_window = .w15,
+        .expert_quant_rate = .{ .n = 32 },
+        .cooler = .{ .for_test = true },
+    };
+    try t.expectEqual(@as(?qwen4_cooler.Format, .exl3), qwen4_cooler.formatOf(&c));
+    try t.expect(cooler_side.sideOf(&c) == .engine);
+    try t.expect(qwen4_contract.specIsGreedy(&c));
+    try t.expect(arch_flags.supportsLoop(&c));
+    try t.expect(arch_flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }) == null);
+
+    c.expert_quant_codebook = .mul1;
+    c.expert_quant_window = .w16;
+    try t.expectEqual(@as(?qwen4_cooler.Format, .exl3), qwen4_cooler.formatOf(&c));
+    try t.expect(cooler_side.sideOf(&c) == .engine);
+    try t.expect(qwen4_contract.specIsGreedy(&c));
+    try t.expect(arch_flags.supportsLoop(&c));
+
+    c.expert_quant_codebook = .spec1;
+    try t.expectEqual(@as(?qwen4_cooler.Format, .stq), qwen4_cooler.formatOf(&c));
+    try t.expect(cooler_side.sideOf(&c) == .engine);
+    try t.expect(qwen4_contract.specIsGreedy(&c));
+
+    // Non-STQ trunk_quant routes off Cooler (`trunk_stq` is STQ-only).
+    c.trunk_quant = .{ .codebook = .mcg };
+    try t.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    c.trunk_quant = null;
+
+    // EXL3 mtp_expert_quant (.mcg/.mul1) runs on Cooler; `.alpha` stays off.
+    c.expert_quant_codebook = .mcg;
+    c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .mcg, .window = .w15 };
+    try t.expect(cooler_side.sideOf(&c) == .engine);
+    c.mtp_expert_quant = .{ .rate = .{ .n = 64 }, .codebook = .alpha, .window = .w15 };
+    try t.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    c.mtp_expert_quant = null;
+
+    // DFlash2 (--drafter) still routes off Cooler cleanly.
+    c.dflash.loaded = true;
+    try t.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    c.dflash.loaded = false;
+
+    // Pure affine & MXFP4 stay on `.mlx_gap` and refuse `--loop`.
+    c.expert_layout = .quantized_split;
+    try t.expect(cooler_side.sideOf(&c) == .mlx_gap);
+    try t.expect(!qwen4_contract.specIsGreedy(&c));
+    try t.expect(!arch_flags.supportsLoop(&c));
+    try t.expect(std.mem.indexOf(u8, arch_flags.archFlagRefusal(&c, .{ .loop = .{ .enabled = true } }).?, "STQ/EXL3") != null);
+    c.expert_layout = .mxfp4_split;
+    try t.expect(cooler_side.sideOf(&c) == .mlx_gap);
+
+    // BF16 checkpoint runs on Cooler, not greedy-identical across verify widths.
+    c.expert_layout = .bf16_fused;
+    c.quant_bits = 0;
+    try t.expectEqual(@as(?qwen4_cooler.Format, .bf16), qwen4_cooler.formatOf(&c));
+    try t.expect(cooler_side.sideOf(&c) == .engine);
+    try t.expect(!qwen4_contract.specIsGreedy(&c));
+
+    // 2. Config parsing: EXL3 expert_quant + EXL3 mtp_quant parse cleanly, while non-STQ trunk_quant and `.alpha` mtp_quant are refused.
+    const mcg_json = qwen4_fixtures.goodJson(",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\"},\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15},\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}");
+    var parsed_mcg = try model_parse.parseConfigFromJson(t.allocator, mcg_json);
+    try t.expect(parsed_mcg.trunk_quant == null);
+    try t.expectEqual(@as(u32, 64), parsed_mcg.mtp_expert_quant.?.rate.n);
+    try t.expectEqual(@as(@TypeOf(parsed_mcg.expert_quant_codebook), .mcg), parsed_mcg.mtp_expert_quant.?.codebook);
+    // Simulate directory-level `parseConfig` adoption of `.exl3_k4` + `expert_quant` fields from the safetensors index.
+    parsed_mcg.expert_layout = .exl3_k4;
+    parsed_mcg.expert_quant_codebook = .mcg;
+    parsed_mcg.expert_quant_window = .w15;
+    parsed_mcg.expert_quant_rate = .{ .n = 32 };
+    parsed_mcg.cooler.for_test = true;
+    try t.expectEqual(@as(?qwen4_cooler.Format, .exl3), qwen4_cooler.formatOf(&parsed_mcg));
+    try t.expect(cooler_side.sideOf(&parsed_mcg) == .engine);
+
+    try t.expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qwen4_fixtures.goodJson(",\"trunk_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\"}")));
+    try t.expectError(error.InvalidQwen4ConfigField, model_parse.parseConfigFromJson(t.allocator, qwen4_fixtures.goodJson(",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}")));
+
+    // 3. Pipeline manifest scope keys never collide across EXL3 (.mcg/.mul1), STQ, windows,
+    //    affine vs STQ trunk, per-tensor quantization overrides (uniform gs=64 vs mixed gs=64/128), and expert_rate_groups.
+    const s_mcg_w15 = qwen4_arch.coolerPipelineScope(&parsed_mcg);
+    var cfg_w16 = parsed_mcg;
+    cfg_w16.expert_quant_window = .w16;
+    const s_mcg_w16 = qwen4_arch.coolerPipelineScope(&cfg_w16);
+    var cfg_mul1 = parsed_mcg;
+    cfg_mul1.expert_quant_codebook = .mul1;
+    const s_mul1 = qwen4_arch.coolerPipelineScope(&cfg_mul1);
+    var cfg_spec1 = parsed_mcg;
+    cfg_spec1.expert_quant_codebook = .spec1;
+    cfg_spec1.expert_quant_table = 0;
+    const s_spec1_aff = qwen4_arch.coolerPipelineScope(&cfg_spec1);
+    var cfg_spec1_stq = cfg_spec1;
+    cfg_spec1_stq.trunk_quant = .{ .codebook = .spec1, .window = .w15, .table = 0 };
+    cfg_spec1_stq.trunk_quant_rate = .{ .n = 96 };
+    const s_spec1_stq = qwen4_arch.coolerPipelineScope(&cfg_spec1_stq);
+
+    // Order-independent `quant_overrides_hash` separates uniform gs=64 from mixed gs=64/128 overrides.
+    const mixed_a = qwen4_fixtures.goodJson(",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\",\"language_model.lm_head\":{\"bits\":8,\"group_size\":128},\"language_model.model.layers.0.mlp.shared_expert.down_proj\":{\"bits\":8,\"group_size\":128}},\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}");
+    const mixed_b = qwen4_fixtures.goodJson(",\"quantization\":{\"bits\":8,\"group_size\":64,\"mode\":\"affine\",\"language_model.model.layers.0.mlp.shared_expert.down_proj\":{\"bits\":8,\"group_size\":128},\"language_model.lm_head\":{\"bits\":8,\"group_size\":128}},\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}");
+    var cfg_mixed_a = try model_parse.parseConfigFromJson(t.allocator, mixed_a);
+    var cfg_mixed_b = try model_parse.parseConfigFromJson(t.allocator, mixed_b);
+    try t.expectEqual(@as(u64, 0), parsed_mcg.quant_overrides_hash);
+    try t.expect(cfg_mixed_a.quant_overrides_hash != 0);
+    try t.expectEqual(cfg_mixed_a.quant_overrides_hash, cfg_mixed_b.quant_overrides_hash);
+    for ([_]*model_mod.ModelConfig{ &cfg_mixed_a, &cfg_mixed_b }) |m| {
+        m.expert_layout = .exl3_k4;
+        m.expert_quant_codebook = .mcg;
+        m.expert_quant_window = .w15;
+        m.expert_quant_rate = .{ .n = 32 };
+    }
+    const s_mixed_a = qwen4_arch.coolerPipelineScope(&cfg_mixed_a);
+    const s_mixed_b = qwen4_arch.coolerPipelineScope(&cfg_mixed_b);
+    try t.expectEqualSlices(u8, &s_mixed_a, &s_mixed_b);
+
+    var cfg_rg2 = parsed_mcg;
+    cfg_rg2.expert_rate_groups = 2;
+    const s_rg2 = qwen4_arch.coolerPipelineScope(&cfg_rg2);
+
+    const scopes = [_][16]u8{ s_mcg_w15, s_mcg_w16, s_mul1, s_spec1_aff, s_spec1_stq, s_mixed_a, s_rg2 };
+    for (scopes, 0..) |a, i| {
+        for (scopes[i + 1 ..]) |b| {
+            try t.expect(!std.mem.eql(u8, &a, &b));
+        }
+    }
+
+    // 4. `StubMeta` fails closed on legacy/invalid `expert_quant`, invalid `trunk_quant`, and `.alpha`/invalid/`pair_major` `mtp_quant`.
+    const md = @import("../model_discovery.zig");
+    const sm_exs = md.parseStubMeta(t.allocator, "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exs\",\"k\":2.5,\"codebook\":\"spec1\"}}", true);
+    try t.expect(sm_exs.expert_quant_present and sm_exs.expert_quant_codebook == null);
+    const sm_bad_tq = md.parseStubMeta(t.allocator, "{\"model_type\":\"qwen4_exp\",\"trunk_quant\":{\"format\":\"stq\"}}", true);
+    try t.expect(sm_bad_tq.trunk_quant_present and sm_bad_tq.trunk_quant_codebook == null);
+    const sm_alpha_mtp = md.parseStubMeta(t.allocator, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"alpha\",\"window\":15}}", true);
+    try t.expect(sm_alpha_mtp.mtp_quant_present and sm_alpha_mtp.mtp_quant_codebook == .alpha);
+    const sm_pm_mtp = md.parseStubMeta(t.allocator, "{\"model_type\":\"qwen4_exp\",\"mtp_quant\":{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\",\"tile_order\":\"pair_major\"}}", true);
+    try t.expect(sm_pm_mtp.mtp_quant_present and sm_pm_mtp.mtp_quant_codebook == null);
+    const sm_ok_mcg = md.parseStubMeta(t.allocator, "{\"model_type\":\"qwen4_exp\",\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15},\"mtp_quant\":{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\",\"window\":15}}", true);
+    try t.expect(sm_ok_mcg.expert_quant_present and sm_ok_mcg.expert_quant_codebook == .mcg);
+    try t.expect(sm_ok_mcg.mtp_quant_present and sm_ok_mcg.mtp_quant_codebook == .mcg);
 }
