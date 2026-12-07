@@ -275,7 +275,7 @@ fn readFrame(conn: Transport, allocator: std.mem.Allocator, limit: usize, frame_
     const rsv = (hdr[0] & 0x70) != 0;
     if (rsv) return error.WsProtocol;
     const op_raw: u4 = @intCast(hdr[0] & 0x0F);
-    const opcode: Opcode = @enumFromInt(op_raw);
+    const opcode: Opcode = @fromBackingInt(@intCast(op_raw));
     if (isReservedOpcode(opcode)) return error.WsProtocol;
     const masked = (hdr[1] & 0x80) != 0;
     if (!masked) return error.WsProtocol; // Client→server MUST be masked.
@@ -312,7 +312,7 @@ fn readFrame(conn: Transport, allocator: std.mem.Allocator, limit: usize, frame_
 fn writeFrame(conn: Transport, opcode: Opcode, fin: bool, payload: []const u8) !void {
     var hdr_buf: [10]u8 = undefined;
     var off: usize = 0;
-    hdr_buf[off] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @intFromEnum(opcode));
+    hdr_buf[off] = (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode));
     off += 1;
     if (payload.len <= 125) {
         hdr_buf[off] = @intCast(payload.len);
@@ -346,7 +346,6 @@ pub fn computeAccept(out: *[28]u8, key: []const u8) void {
     _ = enc.encode(out, &digest);
 }
 
-
 /// Returns true if the given headers represent a WebSocket upgrade request.
 pub fn isUpgrade(headers: []const u8) bool {
     return http_head.hasToken(headers, "upgrade", "websocket") and http_head.hasToken(headers, "connection", "upgrade");
@@ -359,8 +358,11 @@ pub const version = "13";
 /// (RFC 6455 §4.2.1, §4.4), which names the one it does.
 pub fn handshake(conn: Transport, headers: []const u8) !void {
     const key = http_head.value(headers, "Sec-WebSocket-Key") orelse return error.WsHandshake;
-    const asked = http_head.value(headers, "Sec-WebSocket-Version") orelse "";
-    if (!std.mem.eql(u8, asked, version)) {
+    // `Sec-WebSocket-Version` is a single field, not a list (RFC 6455 §4.1, RFC 9110 §5.3): a second one — even the
+    // same version twice — is no request this server speaks, so it is refused like any other version.
+    var versions = http_head.fields(headers, "Sec-WebSocket-Version");
+    const asked = versions.next() orelse "";
+    if (!std.mem.eql(u8, asked, version) or versions.next() != null) {
         try conn.writeAll("HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: " ++ version ++ "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return error.WsVersion;
     }
@@ -411,6 +413,35 @@ test "handshake answers 101 for version 13, and 426 naming 13 for any other" {
     }
 }
 
+test "handshake refuses duplicate Sec-WebSocket-Version fields with 426" {
+    const a = testing.allocator;
+    const head = "GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+    // RFC 6455 §4.1 / RFC 9110 §5.3: the version is one field, so a second one is refused — the same version twice
+    // included — with the 426 that names the one this server speaks.
+    for ([_][]const u8{
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 8\r\n",
+        "Sec-WebSocket-Version: 8\r\nSec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Version: 13\r\n",
+        "Sec-WebSocket-Version: 13\r\nsec-websocket-version: 13\r\n",
+    }) |dup| {
+        var mock = MockConn.init(a, "");
+        defer mock.deinit();
+        var wire_buf: [512]u8 = undefined;
+        const wire = try std.fmt.bufPrint(&wire_buf, "{s}{s}\r\n", .{ head, dup });
+        try testing.expectError(error.WsVersion, handshake(Transport.from(MockConn, &mock), wire));
+        try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 426 Upgrade Required\r\n"));
+        try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "\r\nSec-WebSocket-Version: 13\r\n") != null);
+        try testing.expect(std.mem.indexOf(u8, mock.write_buf.items, "101 Switching Protocols") == null);
+    }
+    // One field, and it is the version this server speaks: the handshake goes through.
+    {
+        var mock = MockConn.init(a, "");
+        defer mock.deinit();
+        try handshake(Transport.from(MockConn, &mock), head ++ "Sec-WebSocket-Version: 13\r\n\r\n");
+        try testing.expect(std.mem.startsWith(u8, mock.write_buf.items, "HTTP/1.1 101 Switching Protocols\r\n"));
+    }
+}
+
 var test_limit = std.atomic.Value(usize).init(1 << 20);
 
 // MockConn — exercises the framing path without a real socket.
@@ -452,7 +483,7 @@ const MockConn = struct {
 fn buildClientFrame(allocator: std.mem.Allocator, opcode: Opcode, fin: bool, payload: []const u8) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);
-    try buf.append(allocator, (if (fin) @as(u8, 0x80) else 0) | @as(u8, @intFromEnum(opcode)));
+    try buf.append(allocator, (if (fin) @as(u8, 0x80) else 0) | @as(u8, @backingInt(opcode)));
     if (payload.len <= 125) {
         try buf.append(allocator, 0x80 | @as(u8, @intCast(payload.len)));
     } else if (payload.len <= 0xFFFF) {
