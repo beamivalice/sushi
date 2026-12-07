@@ -24,7 +24,7 @@ const ModelConfig = model_mod.ModelConfig;
 const LoadedModel = model_registry_mod.LoadedModel;
 
 /// Appends a non-zero media token ID to `extras` without duplicating an entry already collected.
-fn pushMediaExtra(extras: *[8]u32, n: *usize, id: u32) void {
+fn pushMediaExtra(extras: *[16]u32, n: *usize, id: u32) void {
     if (id == 0 or n.* >= extras.len) return;
     for (extras[0..n.*]) |x| if (x == id) return;
     extras[n.*] = id;
@@ -42,9 +42,9 @@ fn isOptionalStruct(comptime T: type) bool {
 }
 
 /// Every prompt-visible media placeholder/delimiter ID a config declares: the shared vision/video
-/// fields plus any arch `OwnConfig` image delimiters, deduplicated. Arch-specific fields are found by
+/// fields plus any arch `OwnConfig` image/video delimiters, deduplicated. Arch-specific fields are found by
 /// reflection so this leaf never names an architecture.
-fn collectMediaExtraSpecials(cfg: *const ModelConfig, extras: *[8]u32, n: *usize) void {
+fn collectMediaExtraSpecials(cfg: *const ModelConfig, extras: *[16]u32, n: *usize) void {
     pushMediaExtra(extras, n, cfg.image_token_id);
     pushMediaExtra(extras, n, cfg.video_token_id);
     pushMediaExtra(extras, n, cfg.vision_start_token_id);
@@ -53,7 +53,20 @@ fn collectMediaExtraSpecials(cfg: *const ModelConfig, extras: *[8]u32, n: *usize
     inline for (sinfo.field_names, sinfo.field_types) |fname, FType| {
         if (comptime isOptionalStruct(FType)) {
             if (@field(cfg, fname)) |v| {
-                inline for (.{ "image_id", "image_start_id", "image_end_id", "image_newline_id", "video_id" }) |name| {
+                inline for (.{
+                    "image_id",
+                    "image_token_id",
+                    "image_start_id",
+                    "image_start_token_id",
+                    "image_end_id",
+                    "image_end_token_id",
+                    "image_newline_id",
+                    "image_newline_token_id",
+                    "video_id",
+                    "video_token_id",
+                    "video_start_token_id",
+                    "video_end_token_id",
+                }) |name| {
                     if (comptime @hasField(@TypeOf(v), name)) {
                         const F = @FieldType(@TypeOf(v), name);
                         if (F == u32) {
@@ -519,7 +532,7 @@ pub fn QueueOpsFor(comptime Deps: type) type {
             slot.setRespellStamp(stamp | 1);
             const tok = slot.model.tokenizer orelse return;
             const cfg = slot.model.config;
-            var extras: [8]u32 = @splat(0);
+            var extras: [16]u32 = @splat(0);
             var n: usize = 0;
             if (cfg) |c| collectMediaExtraSpecials(c, &extras, &n);
             const base_sp = tok.speller();

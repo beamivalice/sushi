@@ -467,7 +467,7 @@ pub const Speller = struct {
     decode: *const fn (ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void,
     /// Optional non-zero token IDs treated as hard specials in addition to `is_special`
     /// (e.g. model media placeholder/delimiter IDs on vocabularies without `added_ids`).
-    extra_specials: [8]u32 = @splat(0),
+    extra_specials: [16]u32 = @splat(0),
 
     /// True when `id` is a hard special token (either via `is_special` or a non-zero entry in `extra_specials`).
     pub fn isSpecial(self: Speller, id: u32) bool {
@@ -1745,20 +1745,25 @@ test "Speller.withExtraSpecials unions chained calls without dropping IDs or dup
     const base: Speller = .{ .ctx = undefined, .is_special = None.special, .decode = None.decode };
 
     const first = base.withExtraSpecials(&.{ 100, 0, 101 });
-    try t.expectEqualSlices(u32, &.{ 100, 101, 0, 0, 0, 0, 0, 0 }, &first.extra_specials);
+    try t.expectEqualSlices(u32, &.{ 100, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &first.extra_specials);
     try t.expect(first.isSpecial(100));
     try t.expect(first.isSpecial(101));
     try t.expect(!first.isSpecial(0));
 
     // The second call unions 102/103 and repeats 101/100; no earlier ID is dropped and no duplicate takes a slot.
     const second = first.withExtraSpecials(&.{ 101, 102, 100, 103 });
-    try t.expectEqualSlices(u32, &.{ 100, 101, 102, 103, 0, 0, 0, 0 }, &second.extra_specials);
+    try t.expectEqualSlices(u32, &.{ 100, 101, 102, 103, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, &second.extra_specials);
     try t.expect(second.isSpecial(100) and second.isSpecial(101) and second.isSpecial(102) and second.isSpecial(103));
 
-    // All eight widened slots hold distinct IDs.
-    const full = base.withExtraSpecials(&.{ 1, 2, 3, 4, 5, 6, 7, 8 });
-    try t.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &full.extra_specials);
-    try t.expect(full.isSpecial(8));
+    // >8 distinct IDs (12) all fit without silently dropping delimiter IDs, and all 16 widened slots hold distinct IDs.
+    const twelve = base.withExtraSpecials(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
+    try t.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 0, 0, 0 }, &twelve.extra_specials);
+    for (1..13) |id| try t.expect(twelve.isSpecial(@intCast(id)));
+    try t.expect(!twelve.isSpecial(13));
+
+    const full = twelve.withExtraSpecials(&.{ 12, 13, 14, 15, 16 });
+    try t.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, &full.extra_specials);
+    try t.expect(full.isSpecial(16));
 }
 
 test "respellMatchSegmented & respelledWithSpans: text-only, #640 pre-image cap, single/multi-image, partial-run guard, legacy len=0, double-buffer, and >8 heap fallback" {
