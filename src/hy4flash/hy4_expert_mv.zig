@@ -187,12 +187,44 @@ const testing = std.testing;
 
 fn randomBf16(gpa: std.mem.Allocator, rnd: std.Random, n: usize) ![]u16 {
     const out = try gpa.alloc(u16, n);
+    if (n >= 65536) {
+        const Ctx = struct {
+            slice: []u16,
+            seed: u64,
+            fn run(self: *@This()) void {
+                var prng = std.Random.DefaultPrng.init(self.seed);
+                const r = prng.random();
+                for (self.slice) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(r.floatNorm(f64) * 0.5)))) >> 16);
+            }
+        };
+        const n_workers: usize = 8;
+        var ctxs: [8]Ctx = undefined;
+        const chunk = n / n_workers;
+        for (0..n_workers) |w| {
+            const lo = w * chunk;
+            const hi = if (w + 1 == n_workers) n else lo + chunk;
+            ctxs[w] = .{ .slice = out[lo..hi], .seed = rnd.int(u64) };
+        }
+        var threads: [7]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_workers - 1) |w| {
+            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{&ctxs[w]}) catch {
+                ctxs[w].run();
+                continue;
+            };
+            spawned += 1;
+        }
+        ctxs[n_workers - 1].run();
+        for (threads[0..spawned]) |t| t.join();
+        return out;
+    }
     for (out) |*v| v.* = @intCast(@as(u32, @bitCast(@as(f32, @floatCast(rnd.floatNorm(f64) * 0.5)))) >> 16);
     return out;
 }
 
-/// The product on random bytes in the shape the layers run, against `gather_mm`, byte for byte.
-fn parityCase(s: mlx.mlx_stream, dtype: mlx.mlx_dtype, n: usize, k: usize, slots: usize, picks: usize, seed: u64) !void {
+/// The product on random bytes in the shape the layers run, against `gather_mm`, byte for byte,
+/// at both f32 and BF16 rows, sharing the random inputs across the two dtypes.
+fn parityCaseBoth(s: mlx.mlx_stream, n: usize, k: usize, slots: usize, picks: usize, seed: u64) !void {
     const gpa = testing.allocator;
     var prng = std.Random.DefaultPrng.init(seed);
     const rnd = prng.random();
@@ -211,7 +243,6 @@ fn parityCase(s: mlx.mlx_stream, dtype: mlx.mlx_dtype, n: usize, k: usize, slots
     for (rows_wide, rows_bits, 0..) |*d, bits, i| d.* = @as(f32, @bitCast(@as(u32, bits) << 16)) * (1.0 + @as(f32, @floatFromInt(i % 7)) * 0.0001234);
     const rows_f32 = mlx.mlx_array_new_data(rows_wide.ptr, &[_]c_int{ @intCast(rows_n), @intCast(k) }, 2, .float32);
     defer _ = mlx.mlx_array_free(rows_f32);
-    const rows = if (dtype == .float32) rows_f32 else rows_bf16;
     const e = try gpa.alloc(u32, picks);
     defer gpa.free(e);
     const src = try gpa.alloc(u32, picks);
@@ -220,19 +251,6 @@ fn parityCase(s: mlx.mlx_stream, dtype: mlx.mlx_dtype, n: usize, k: usize, slots
         d.* = rnd.uintLessThan(u32, @intCast(slots));
         r.* = rnd.uintLessThan(u32, @intCast(rows_n));
     }
-    // The old path: one gemv per pick, `[P, 1, K]` against the transposed bank.
-    var o: @import("../mlx_ops.zig").Ops = .{ .s = s };
-    defer o.deinit();
-    const lhs = try o.own(mlx.mlx_array_new_data(src.ptr, &[_]c_int{@intCast(picks)}, 1, .uint32));
-    const rhs = try o.own(mlx.mlx_array_new_data(e.ptr, &[_]c_int{@intCast(picks)}, 1, .uint32));
-    const x = try o.reshape(rows, &.{ @intCast(rows_n), 1, @intCast(k) });
-    // At f32 the product runs over the bank widened to f32, as the layer's does.
-    const w = try o.transpose(try o.cast(bank, dtype), &.{ 0, 2, 1 });
-    const want = try o.slot();
-    try mlx.check(mlx.mlx_gather_mm(want, x, w, lhs, rhs, false, s));
-    const want_flat = try o.reshape(want.*, &.{ @intCast(picks), @intCast(n) });
-    try mlx.check(mlx.mlx_array_eval(want_flat));
-
     const order = try gpa.alloc(u32, picks);
     defer gpa.free(order);
     for (order, 0..) |*d, i| d.* = @intCast(i);
@@ -246,17 +264,32 @@ fn parityCase(s: mlx.mlx_stream, dtype: mlx.mlx_dtype, n: usize, k: usize, slots
     for (order, operand) |i, *d| d.* = src[i];
     const pl = try plan(gpa, e, order, operand, order);
     defer pl.deinit();
-    const got = try product(s, bank, rows, pl, @intCast(picks));
-    defer _ = mlx.mlx_array_free(got);
-    try mlx.check(mlx.mlx_array_eval(got));
-    if (dtype == .float32) {
-        const a = (mlx.mlx_array_data_float32(want_flat) orelse return error.MlxArrayDataNull)[0 .. picks * n];
-        const b = (mlx.mlx_array_data_float32(got) orelse return error.MlxArrayDataNull)[0 .. picks * n];
-        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
-    } else {
-        const a = (mlx.mlx_array_data_bfloat16(want_flat) orelse return error.MlxArrayDataNull)[0 .. picks * n];
-        const b = (mlx.mlx_array_data_bfloat16(got) orelse return error.MlxArrayDataNull)[0 .. picks * n];
-        try testing.expectEqualSlices(u16, a, b);
+    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
+        const rows = if (dtype == .float32) rows_f32 else rows_bf16;
+        // The old path: one gemv per pick, `[P, 1, K]` against the transposed bank.
+        var o: @import("../mlx_ops.zig").Ops = .{ .s = s };
+        defer o.deinit();
+        const lhs = try o.own(mlx.mlx_array_new_data(src.ptr, &[_]c_int{@intCast(picks)}, 1, .uint32));
+        const rhs = try o.own(mlx.mlx_array_new_data(e.ptr, &[_]c_int{@intCast(picks)}, 1, .uint32));
+        const x = try o.reshape(rows, &.{ @intCast(rows_n), 1, @intCast(k) });
+        // At f32 the product runs over the bank widened to f32, as the layer's does.
+        const w = try o.transpose(try o.cast(bank, dtype), &.{ 0, 2, 1 });
+        const want = try o.slot();
+        try mlx.check(mlx.mlx_gather_mm(want, x, w, lhs, rhs, false, s));
+        const want_flat = try o.reshape(want.*, &.{ @intCast(picks), @intCast(n) });
+        try mlx.check(mlx.mlx_array_eval(want_flat));
+        const got = try product(s, bank, rows, pl, @intCast(picks));
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(got));
+        if (dtype == .float32) {
+            const a = (mlx.mlx_array_data_float32(want_flat) orelse return error.MlxArrayDataNull)[0 .. picks * n];
+            const b = (mlx.mlx_array_data_float32(got) orelse return error.MlxArrayDataNull)[0 .. picks * n];
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+        } else {
+            const a = (mlx.mlx_array_data_bfloat16(want_flat) orelse return error.MlxArrayDataNull)[0 .. picks * n];
+            const b = (mlx.mlx_array_data_bfloat16(got) orelse return error.MlxArrayDataNull)[0 .. picks * n];
+            try testing.expectEqualSlices(u16, a, b);
+        }
     }
 }
 
@@ -264,10 +297,8 @@ test "hy4 expert mv: the product is gather_mm's bytes, at f32 and BF16 rows, at 
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
-    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
-        try parityCase(s, dtype, 64, 32, 8, 100, 1);
-        try parityCase(s, dtype, 32, 32, 8, 37, 2);
-        try parityCase(s, dtype, 3072, 1536, 16, 700, 3);
-        try parityCase(s, dtype, 1536, 1536, 16, 700, 4);
-    }
+    try parityCaseBoth(s, 64, 32, 8, 100, 1);
+    try parityCaseBoth(s, 32, 32, 8, 37, 2);
+    try parityCaseBoth(s, 3072, 1536, 16, 700, 3);
+    try parityCaseBoth(s, 1536, 1536, 16, 700, 4);
 }
