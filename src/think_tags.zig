@@ -202,8 +202,9 @@ pub const ContentStream = struct {
     look_for: ?usize = null,
     /// Trailing partial prefix of an orphan closer (`</think>` / `<channel|>`) or of an opener (`<think>` /
     /// `<|channel>thought`) held in `.text` reading until the next chunk either completes the tag (so it is structure)
-    /// or diverges (flushing as text).
-    partial: [16]u8 = undefined,
+    /// or diverges (flushing as text). `<|channel>thought` is 17 bytes: the whole opener is held, since the byte that
+    /// tells a real opener from a word like `"thoughts"` is the one after it.
+    partial: [17]u8 = undefined,
     partial_len: u8 = 0,
 
     const Queued = struct { len: usize, literal: bool = false };
@@ -261,8 +262,11 @@ pub const ContentStream = struct {
             while (std.mem.indexOfPos(u8, s, ch_from, "<|channel>")) |p| : (ch_from = p + "<|channel>".len) {
                 const after = p + "<|channel>".len;
                 const rest = s[after..];
+                // The byte after `"thought"` decides: a real opener (`"<|channel>thought\n"`) or a word that only
+                // starts with it (`"<|channel>thoughts"`). A chunk may end on the whole opener, so no byte follows
+                // yet: that tail waits in `partial` until the next chunk (or the reply's end) settles it.
                 const opens_thought = std.mem.startsWith(u8, rest, "thought") and
-                    (after + "thought".len == s.len or !std.ascii.isAlphanumeric(s[after + "thought".len]));
+                    after + "thought".len < s.len and !std.ascii.isAlphanumeric(s[after + "thought".len]);
                 // Strip a bare content-channel `<|channel>` only when leading a part and already disambiguated
                 // from `"thought"` (matching `splitThinkBlockKeepingMarkup`); mid-prose `<|channel>` not
                 // followed by `"thought"` stays literal text, and undecided tails wait in `partial`.
@@ -299,9 +303,13 @@ pub const ContentStream = struct {
     /// Trailing partial prefix of an opener (`<think>`, `<|channel>thought`) a chunk ends on: a BPE token may split
     /// the opener across chunks (`"<t"` + `"hink>"`, `"<|chan"` + `"nel>thought"`, or `"<|channel>"` + `"thou"` +
     /// `"ght"`), and shipping the first half as content leaks the tag and the thought behind it. Holds every strict
-    /// prefix `1..16` (including `"<|channel>"` itself) until the next chunk completes the opener or diverges.
+    /// prefix `1..16` (including `"<|channel>"` itself) until the next chunk completes the opener or diverges, and the
+    /// whole 17-byte `"<|channel>thought"`: the byte that tells a real opener from a word like `"thoughts"` is the one
+    /// after it, so the opener waits for that byte (or the reply's end).
     fn partialOpenerTailLen(s: []const u8) usize {
-        return reply_tags.partialTagTailLen(s, &.{ BARE_THINK_OPENER, "<|channel>thought" });
+        const n = reply_tags.partialTagTailLen(s, &.{ BARE_THINK_OPENER, "<|channel>thought" });
+        if (n == 0 and std.mem.endsWith(u8, s, "<|channel>thought")) return "<|channel>thought".len;
+        return n;
     }
 
     fn queuePiece(self: *ContentStream, allocator: std.mem.Allocator, piece: []const u8) !void {
@@ -317,9 +325,16 @@ pub const ContentStream = struct {
     pub fn flushPartial(self: *ContentStream, allocator: std.mem.Allocator) !void {
         if (self.partial_len == 0) return;
         const plen = self.partial_len;
-        var pbuf: [16]u8 = undefined;
+        var pbuf: [17]u8 = undefined;
         @memcpy(pbuf[0..plen], self.partial[0..plen]);
         self.partial_len = 0;
+        // A reply that ends on the whole `"<|channel>thought"` opener has no byte after it to read: the split reads
+        // such a tail as the opener it spells, so the marker and the word open the thought here too.
+        if (plen == "<|channel>thought".len and std.mem.eql(u8, pbuf[0..plen], "<|channel>thought")) {
+            try self.queuePiece(allocator, "<|channel>");
+            try self.queuePiece(allocator, "thought");
+            return;
+        }
         try self.queuePieceLiteral(allocator, pbuf[0..plen], !self.atPartLead());
     }
 
@@ -368,21 +383,23 @@ pub const ContentStream = struct {
                 if (self.reading == .text) {
                     const hold = @max(partialCloserTailLen(rem), partialOpenerTailLen(rem));
                     if (hold > 0) {
-                        if (rem.len > hold) try self.queuePiece(allocator, rem[0 .. rem.len - hold]);
+                        if (rem.len > hold) try self.queuePieceLiteral(allocator, rem[0 .. rem.len - hold], true);
                         @memcpy(self.partial[0..hold], rem[rem.len - hold ..]);
                         self.partial_len = @intCast(hold);
                         return;
                     }
                 }
-                try self.queuePiece(allocator, rem);
+                try self.queuePieceLiteral(allocator, rem, true);
                 return;
             };
-            if (m.start > 0) try self.queuePiece(allocator, rem[0..m.start]);
+            // `nextEmbeddedMarker` found no structural marker in the text before this one, so a `<|channel>` in it is
+            // prose the reply spells: it stays visible instead of being stripped as a marker.
+            if (m.start > 0) try self.queuePieceLiteral(allocator, rem[0..m.start], true);
             try self.queuePiece(allocator, rem[m.start .. m.start + m.len]);
             var next_pos = m.start + m.len;
             if (m.is_channel_open and std.mem.startsWith(u8, rem[next_pos..], "thought")) {
                 const after_thought = next_pos + "thought".len;
-                if (after_thought == rem.len or !std.ascii.isAlphanumeric(rem[after_thought])) {
+                if (after_thought < rem.len and !std.ascii.isAlphanumeric(rem[after_thought])) {
                     try self.queuePiece(allocator, "thought");
                     next_pos = after_thought;
                 }
@@ -483,7 +500,7 @@ pub const ContentStream = struct {
     pub fn deliver(self: *ContentStream, allocator: std.mem.Allocator, tt: []const u8) !ContentStep {
         if (self.partial_len > 0) {
             const plen: usize = self.partial_len;
-            var pbuf: [16]u8 = undefined;
+            var pbuf: [17]u8 = undefined;
             @memcpy(pbuf[0..plen], self.partial[0..plen]);
             self.partial_len = 0;
             const joined = try std.mem.concat(allocator, u8, &.{ pbuf[0..plen], tt });
@@ -540,7 +557,7 @@ pub const ContentStream = struct {
     pub fn finish(self: *ContentStream, allocator: std.mem.Allocator, trim_tail: bool) ![]const u8 {
         if (self.partial_len > 0) {
             const plen: usize = self.partial_len;
-            var pbuf: [16]u8 = undefined;
+            var pbuf: [17]u8 = undefined;
             @memcpy(pbuf[0..plen], self.partial[0..plen]);
             self.partial_len = 0;
             const step = try self.deliverAs(allocator, pbuf[0..plen], false, !self.lead);
