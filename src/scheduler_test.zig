@@ -859,6 +859,285 @@ test "the admission pass respells a waiting prompt as its conversation's record 
     try testing.expectEqual(@as(u32, 8), full.max_tokens);
 }
 
+test "admission respells a #640 media slot against a text-only record, shifts media_start and media_chain, aborts cleanly on tight max_tokens without leaking, and skips explicit mrope or vision_embeddings" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const merged: u32 = 300;
+    var name: std.ArrayList(u8) = .empty;
+    for (".\n\n") |b| {
+        var buf: [4]u8 = undefined;
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+    }
+    try tok.id_to_token.put(merged, name.items);
+
+    const img_tok: u32 = 500;
+    const vis_start: u32 = 501;
+    const vis_end: u32 = 502;
+    const k_img1: u64 = 0x1111_2222_3333_4444;
+
+    // Turn 1 text-only cache entry (14 tokens, spelled apart with '.', '\n', '\n').
+    const record = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
+    // Turn 2 media prompt (20 tokens): pre-image text has `merged` (12 tokens) + turn/vision markers (3) +
+    // 3 image placeholders at index 15..18 + vision_end + 'q'.
+    const prompt = [_]u32{
+        256,       'h', 'i',     257,     256, 'o', 'k', merged, 'd', 'o', 'n', 'e',
+        257,       256, vis_start, img_tok, img_tok, img_tok, vis_end, 'q',
+    };
+    const mchain = [_]prefix_cache_mod.MediaSpan{.{ .start = 15, .len = 3, .key = k_img1 }};
+
+    var cfg = ModelConfig{
+        .num_hidden_layers = 0,
+        .image_token_id = img_tok,
+        .vision_start_token_id = vis_start,
+        .vision_end_token_id = vis_end,
+    };
+    cfg.pinned_context = @intCast(prompt.len + 10);
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.tokenizer = &tok;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(a, 4);
+    defer model.prefix_cache.?.deinit();
+    var sch = submitTestScheduler(a, 6);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+    defer sch.prefilling.deinit(a);
+
+    const makeDeferred = struct {
+        fn run(alloc: std.mem.Allocator) !*vision_queue.DeferredMedia {
+            const dm = try alloc.create(vision_queue.DeferredMedia);
+            errdefer alloc.destroy(dm);
+            const imgs = try alloc.dupe(chat_mod.ImageData, &.{.{ .pixels = "\x01", .width = 1, .height = 1 }});
+            errdefer alloc.free(imgs);
+            const vids = try alloc.alloc(chat_mod.VideoData, 0);
+            errdefer alloc.free(vids);
+            const blks = try alloc.dupe(vision_queue.MediaBlock, &.{.{ .kind = .image, .rows = 3 }});
+            dm.* = .{ .allocator = alloc, .images = imgs, .videos = vids, .blocks = blks };
+            return dm;
+        }
+    }.run;
+
+    const base: SubmitParams = .{
+        .model = &model,
+        .prompt_ids = &prompt,
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 3,
+        .vision_key = k_img1,
+        .media_chain = &mchain,
+    };
+
+    var p_ok = base;
+    p_ok.deferred_media = try makeDeferred(a);
+    const media_ok = try sch.submit(p_ok);
+
+    var p_tight = base;
+    p_tight.max_tokens = 2; // over = 2 >= max_tokens -> must abort without mutating or leaking
+    p_tight.deferred_media = try makeDeferred(a);
+    const media_tight = try sch.submit(p_tight);
+
+    var p_mrope = base;
+    const mrope_table = try a.alloc(i32, 3 * prompt.len);
+    @memset(mrope_table, 0);
+    p_mrope.mrope_pos = mrope_table;
+    p_mrope.mrope_total = prompt.len;
+    p_mrope.deferred_media = try makeDeferred(a);
+    const with_mrope = try sch.submit(p_mrope);
+
+    var p_ve = base;
+    p_ve.deferred_media = try makeDeferred(a);
+    const with_ve = try sch.submit(p_ve);
+    with_ve.vision_embeddings = .{ .ctx = @ptrFromInt(0x100) };
+
+    try model.prefix_cache.?.entries.append(a, .{
+        .tokens = try a.dupe(u32, &record),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = a, .config = media_ok.cache.config },
+        .last_used = 1,
+        .quant_config = media_ok.cache.config,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    sch.queue_mu.lockUncancelable(sch.io);
+    _ = admitPendingLocked(&sch);
+    var admitted: [TO_PREFILL_MAX]*Slot = undefined;
+    const n_admitted = sch.prefilling.items.len;
+    @memcpy(admitted[0..n_admitted], sch.prefilling.items);
+    sch.queue_mu.unlock(sch.io);
+    defer {
+        with_ve.vision_embeddings = null;
+        for (admitted[0..n_admitted]) |s| endPrefillPass(&sch, s);
+        for ([_]*Slot{ media_ok, media_tight, with_mrope, with_ve }) |s| sch.complete(s);
+        sch.deinitCleanupQueueForTest();
+    }
+
+    // 1. Core #640 media slot: pre-image text respelled (+2 tokens), media_start & media_chain[0].start shifted
+    //    15 -> 17, vision_key & span.len preserved, max_tokens adjusted 3 -> 1, prefill_progress.total updated.
+    try testing.expectEqual(prompt.len + 2, media_ok.full_prompt.len);
+    try testing.expectEqualSlices(u32, &record, media_ok.full_prompt[0..record.len]);
+    try testing.expectEqualSlices(u32, prompt[12..], media_ok.full_prompt[record.len..]);
+    try testing.expectEqual(@as(?usize, 17), media_ok.media_start);
+    try testing.expectEqual(@as(usize, 1), media_ok.media_chain.len);
+    try testing.expectEqual(prefix_cache_mod.MediaSpan{ .start = 17, .len = 3, .key = k_img1 }, media_ok.media_chain[0]);
+    try testing.expectEqual(k_img1, media_ok.vision_key);
+    try testing.expectEqual(@as(u32, 1), media_ok.max_tokens);
+    try testing.expectEqual(@as(u64, prompt.len + 2), media_ok.prefill_progress.total.load(.acquire));
+
+    // 2. Tight max_tokens rollback: leaves prompt, media_start, media_chain, max_tokens, and progress intact
+    //    (testing.allocator verifies both res.tokens and res.media_chain were freed).
+    try testing.expectEqualSlices(u32, &prompt, media_tight.full_prompt);
+    try testing.expectEqual(@as(?usize, 15), media_tight.media_start);
+    try testing.expectEqual(@as(usize, 1), media_tight.media_chain.len);
+    try testing.expectEqual(prefix_cache_mod.MediaSpan{ .start = 15, .len = 3, .key = k_img1 }, media_tight.media_chain[0]);
+    try testing.expectEqual(@as(u32, 2), media_tight.max_tokens);
+    try testing.expectEqual(@as(u64, prompt.len), media_tight.prefill_progress.total.load(.acquire));
+
+    // 3. Synthetic explicit mrope.pos != null and vision_embeddings != null slots skip cleanly.
+    try testing.expectEqualSlices(u32, &prompt, with_mrope.full_prompt);
+    try testing.expectEqual(@as(?usize, 15), with_mrope.media_start);
+    try testing.expectEqual(@as(u32, 3), with_mrope.max_tokens);
+    try testing.expectEqualSlices(u32, &prompt, with_ve.full_prompt);
+    try testing.expectEqual(@as(?usize, 15), with_ve.media_start);
+    try testing.expectEqual(@as(u32, 3), with_ve.max_tokens);
+}
+
+test "admission respells a Turn 3 multi-image slot across image 1 against a Turn 2 image-1 record, preserving relocated image 1 and shifting image 2" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const merged: u32 = 300;
+    var name: std.ArrayList(u8) = .empty;
+    for (".\n\n") |b| {
+        var buf: [4]u8 = undefined;
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+    }
+    try tok.id_to_token.put(merged, name.items);
+
+    const img_tok: u32 = 500;
+    const vis_start: u32 = 501;
+    const vis_end: u32 = 502;
+    const k_img1: u64 = 0x1111_2222_3333_4444;
+    const k_img2: u64 = 0x5555_6666_7777_8888;
+
+    // Turn 2 cache entry (18 tokens): pre-image-1 text (9 tokens) + image 1 (3 tokens at start=9) +
+    // post-image-1 text (6 tokens, also spelled apart with '.', '\n', '\n').
+    const record2 = [_]u32{
+        256, 'a', '.', '\n', '\n', 'b', 257, 256, vis_start,
+        img_tok, img_tok, img_tok,
+        vis_end, 'c', '.', '\n', '\n', 'd',
+    };
+    // Turn 3 prompt (21 tokens): pre-image-1 has `merged` (image 1 at 7..10), post-image-1 has `merged`,
+    // then image 2 at 17..19.
+    const prompt3 = [_]u32{
+        256, 'a', merged, 'b', 257, 256, vis_start,
+        img_tok, img_tok, img_tok,
+        vis_end, 'c', merged, 'd',
+        257, 256, vis_start,
+        img_tok, img_tok,
+        vis_end, 'e',
+    };
+    const mchain3 = [_]prefix_cache_mod.MediaSpan{
+        .{ .start = 7, .len = 3, .key = k_img1 },
+        .{ .start = 17, .len = 2, .key = k_img2 },
+    };
+
+    var cfg = ModelConfig{
+        .num_hidden_layers = 0,
+        .image_token_id = img_tok,
+        .vision_start_token_id = vis_start,
+        .vision_end_token_id = vis_end,
+    };
+    cfg.pinned_context = 64;
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.tokenizer = &tok;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(a, 4);
+    defer model.prefix_cache.?.deinit();
+    var sch = submitTestScheduler(a, 4);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
+    defer sch.prefilling.deinit(a);
+
+    const dm = blk: {
+        const d = try a.create(vision_queue.DeferredMedia);
+        errdefer a.destroy(d);
+        const imgs = try a.dupe(chat_mod.ImageData, &.{
+            .{ .pixels = "\x01", .width = 1, .height = 1 },
+            .{ .pixels = "\x02", .width = 1, .height = 1 },
+        });
+        errdefer a.free(imgs);
+        const vids = try a.alloc(chat_mod.VideoData, 0);
+        errdefer a.free(vids);
+        const blks = try a.dupe(vision_queue.MediaBlock, &.{
+            .{ .kind = .image, .rows = 3 },
+            .{ .kind = .image, .rows = 2 },
+        });
+        d.* = .{ .allocator = a, .images = imgs, .videos = vids, .blocks = blks };
+        break :blk d;
+    };
+
+    const slot = try sch.submit(.{
+        .model = &model,
+        .prompt_ids = &prompt3,
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 10,
+        .deferred_media = dm,
+        .vision_key = k_img2,
+        .media_chain = &mchain3,
+    });
+
+    try model.prefix_cache.?.entries.append(a, .{
+        .tokens = try a.dupe(u32, &record2),
+        .has_tools = false,
+        .vision_key = k_img1,
+        .media_start = 9,
+        .snapshot = .{ .entries = try a.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = a, .config = slot.cache.config },
+        .last_used = 1,
+        .quant_config = slot.cache.config,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    sch.queue_mu.lockUncancelable(sch.io);
+    _ = admitPendingLocked(&sch);
+    var admitted: [TO_PREFILL_MAX]*Slot = undefined;
+    const n_admitted = sch.prefilling.items.len;
+    @memcpy(admitted[0..n_admitted], sch.prefilling.items);
+    sch.queue_mu.unlock(sch.io);
+    defer {
+        for (admitted[0..n_admitted]) |s| endPrefillPass(&sch, s);
+        sch.complete(slot);
+        sch.deinitCleanupQueueForTest();
+    }
+
+    // Both text runs before and after image 1 expanded (+2 each = +4 total):
+    // image 1 relocated from 7 -> 9 (matching record2), image 2 shifted from 17 -> 21.
+    try testing.expectEqual(prompt3.len + 4, slot.full_prompt.len);
+    try testing.expectEqualSlices(u32, &record2, slot.full_prompt[0..record2.len]);
+    try testing.expectEqualSlices(u32, prompt3[14..], slot.full_prompt[record2.len..]);
+    try testing.expectEqual(@as(?usize, 9), slot.media_start);
+    try testing.expectEqual(@as(usize, 2), slot.media_chain.len);
+    try testing.expectEqual(prefix_cache_mod.MediaSpan{ .start = 9, .len = 3, .key = k_img1 }, slot.media_chain[0]);
+    try testing.expectEqual(prefix_cache_mod.MediaSpan{ .start = 21, .len = 2, .key = k_img2 }, slot.media_chain[1]);
+    try testing.expectEqualSlices(u32, &.{ img_tok, img_tok, img_tok }, slot.full_prompt[9..12]);
+    try testing.expectEqualSlices(u32, &.{ img_tok, img_tok }, slot.full_prompt[21..23]);
+    try testing.expectEqual(k_img2, slot.vision_key);
+    try testing.expectEqual(@as(u32, 6), slot.max_tokens);
+    try testing.expectEqual(@as(u64, prompt3.len + 4), slot.prefill_progress.total.load(.acquire));
+}
+
 test "shutdown cancels a slot whose prefill is running, so the prefill stops at its next chunk" {
     const allocator = testing.allocator;
     var cfg = ModelConfig{ .num_hidden_layers = 0 };

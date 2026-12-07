@@ -616,12 +616,15 @@ test "the chain key of a decoded image is pinned and content-addressed (start-in
 
     const chain = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }}, &.{img}, &.{}, null);
     defer a.free(chain);
-    try std.testing.expectEqual(@as(u64, 15292858709811548653), chain[0].key);
+    try std.testing.expectEqual(@as(usize, 3), chain[0].start);
+    try std.testing.expectEqual(@as(usize, 1), chain[0].len);
+    try std.testing.expectEqual(@as(u64, 16399211001707593167), chain[0].key);
 
     // Moving `start` preserves the exact content-addressed key while updating `span.start`.
     const moved = try mediaChain(a, &.{.{ .kind = .image, .start = 99, .rows = 1, .token_len = 1 }}, &.{img}, &.{}, null);
     defer a.free(moved);
     try std.testing.expectEqual(@as(usize, 99), moved[0].start);
+    try std.testing.expectEqual(@as(usize, 1), moved[0].len);
     try std.testing.expectEqual(chain[0].key, moved[0].key);
 
     // Changing `rows`, `token_len`, or decoded pixels produces a distinct key.
@@ -631,6 +634,7 @@ test "the chain key of a decoded image is pinned and content-addressed (start-in
 
     const diff_len = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 3 }}, &.{img}, &.{}, null);
     defer a.free(diff_len);
+    try std.testing.expectEqual(@as(usize, 3), diff_len[0].len);
     try std.testing.expect(diff_len[0].key != chain[0].key);
 
     const diff_px = try mediaChain(a, &.{.{ .kind = .image, .start = 3, .rows = 1, .token_len = 1 }}, &.{img2}, &.{}, null);
@@ -1137,8 +1141,7 @@ fn mediaChain(
             },
         }
         prev = h.final() | 1;
-        // TODO(stage2): .len = p.token_len
-        span.* = .{ .start = p.start, .key = prev };
+        span.* = .{ .start = p.start, .len = p.token_len, .key = prev };
     }
     return out;
 }
@@ -2966,14 +2969,19 @@ test "mediaChain keys every block by its content and the blocks before it (invar
     // Appending a block keeps the earlier keys: the prefix cache matches on them.
     try std.testing.expectEqual(one[0], two[0]);
     try std.testing.expectEqual(@as(usize, 10), two[1].start);
+    try std.testing.expectEqual(@as(usize, 1), two[1].len);
     try std.testing.expect(two[1].key != one[0].key);
     // Moving `start` updates `span.start` while keeping `span.key` tokenization-invariant.
     try std.testing.expectEqual(@as(usize, 4), moved[0].start);
+    try std.testing.expectEqual(@as(usize, 1), moved[0].len);
     try std.testing.expectEqual(one[0].key, moved[0].key);
     try std.testing.expect(other[0].key != one[0].key);
     try std.testing.expect(swapped[1].key != two[1].key);
     for ([_][]const prefix_cache_mod.MediaSpan{ one, two, moved, other, swapped }) |chain| {
-        for (chain) |span| try std.testing.expect(span.key != 0);
+        for (chain) |span| {
+            try std.testing.expectEqual(@as(usize, 1), span.len);
+            try std.testing.expect(span.key != 0);
+        }
     }
 }
 
@@ -3561,11 +3569,12 @@ test "Step-5 vision serving: crops + delimiters expand into lazy tiles, detail l
 
     const want_grids = [_]u32{ 52, 36, 36, 52 };
     const want_rows = [_]usize{ 169, 81, 81, 169 };
-    for (def.images, def.blocks, want_grids, want_rows) |tile, blk, g, r| {
+    for (def.images, def.blocks, ready.chain, want_grids, want_rows) |tile, blk, span, g, r| {
         try std.testing.expect(tile.undecoded);
         try std.testing.expectEqual(g, tile.grid_h);
         try std.testing.expectEqual(g, tile.grid_w);
         try std.testing.expectEqual(r, blk.rows);
+        try std.testing.expectEqual(r, span.len);
         const decoded = decodeEncodedImage(a, tile.pixels, &cfg) orelse return error.TileDecodeFailed;
         defer a.free(decoded.pixels);
         try std.testing.expectEqual(g, decoded.grid_h);

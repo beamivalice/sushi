@@ -824,6 +824,27 @@ pub fn SlotFor(comptime Deps: type) type {
             }
         }
 
+        /// Atomically installs a respelled prompt along with its relocated media coordinates
+        /// and adjusted `max_tokens`, freeing the replaced owned buffers and updating
+        /// `prefill_progress.total`.
+        pub fn installRespelledPrompt(
+            self: *Self,
+            next_tokens: []u32,
+            next_chain: ?[]prefix_policy.MediaSpan,
+            next_media_start: ?usize,
+            next_max_tokens: u32,
+        ) void {
+            self.allocator.free(self.full_prompt);
+            self.full_prompt = next_tokens;
+            if (next_chain) |chain| {
+                if (self.media_chain.len > 0) self.allocator.free(self.media_chain);
+                self.media_chain = chain;
+            }
+            self.media_start = next_media_start;
+            self.max_tokens = next_max_tokens;
+            self.prefill_progress.total.store(next_tokens.len, .release);
+        }
+
         pub fn isQueueLogged(self: *const Self) bool {
             return switch (self.exec_phase) {
                 .pending => |p| p.queue_logged,
@@ -2051,4 +2072,54 @@ test "slot: finalizeSlotOnce preserves heldExclusive, record_held/may_continue, 
         try testing.expect(sync.finalized_before_wake);
         try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     }
+}
+
+test "slot: installRespelledPrompt replaces prompt and media coordinates without leaking" {
+    const a = testing.allocator;
+    var model = HostModel{};
+    const cfg = HostDeps.ModelConfig{ .image_token_id = 500 };
+    const orig_chain = [_]prefix_policy.MediaSpan{
+        .{ .start = 4, .len = 2, .key = 0x1111 },
+        .{ .start = 9, .len = 3, .key = 0x2222 },
+    };
+    const slot = try HostSlot.init(a, testing.io, &cfg, .{
+        .model = &model,
+        .prompt_ids = &.{ 1, 2, 3, 4, 500, 500, 7, 8, 9, 500, 500, 500 },
+        .sampling = .{},
+        .eos_token_ids = &.{},
+        .max_tokens = 10,
+        .vision_key = 0x2222,
+        .media_chain = &orig_chain,
+    }, .{});
+    defer slot.deinit();
+    slot.media_start = 4;
+
+    // 1. Replacing prompt + media_chain + media_start + max_tokens frees old buffers and updates total.
+    const next_tokens = try a.dupe(u32, &.{ 1, 2, 30, 31, 4, 500, 500, 7, 8, 9, 500, 500, 500 });
+    const next_chain = try a.dupe(prefix_policy.MediaSpan, &.{
+        .{ .start = 5, .len = 2, .key = 0x1111 },
+        .{ .start = 10, .len = 3, .key = 0x2222 },
+    });
+    slot.installRespelledPrompt(next_tokens, next_chain, 5, 9);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 30, 31, 4, 500, 500, 7, 8, 9, 500, 500, 500 }, slot.full_prompt);
+    try testing.expectEqual(@as(usize, 2), slot.media_chain.len);
+    try testing.expectEqual(@as(usize, 5), slot.media_chain[0].start);
+    try testing.expectEqual(@as(usize, 2), slot.media_chain[0].len);
+    try testing.expectEqual(@as(u64, 0x1111), slot.media_chain[0].key);
+    try testing.expectEqual(@as(usize, 10), slot.media_chain[1].start);
+    try testing.expectEqual(@as(usize, 3), slot.media_chain[1].len);
+    try testing.expectEqual(@as(u64, 0x2222), slot.media_chain[1].key);
+    try testing.expectEqual(@as(?usize, 5), slot.media_start);
+    try testing.expectEqual(@as(u64, 0x2222), slot.vision_key);
+    try testing.expectEqual(@as(u32, 9), slot.max_tokens);
+    try testing.expectEqual(@as(u64, 13), slot.prefill_progress.total.load(.acquire));
+
+    // 2. Passing null `next_chain` keeps the existing `media_chain` intact while updating prompt & media_start.
+    const third_tokens = try a.dupe(u32, &.{ 1, 2, 30, 31, 32, 4, 500, 500, 7, 8, 9, 500, 500, 500 });
+    slot.installRespelledPrompt(third_tokens, null, 6, 8);
+    try testing.expectEqual(@as(usize, 14), slot.full_prompt.len);
+    try testing.expectEqual(@as(usize, 2), slot.media_chain.len);
+    try testing.expectEqual(@as(?usize, 6), slot.media_start);
+    try testing.expectEqual(@as(u32, 8), slot.max_tokens);
+    try testing.expectEqual(@as(u64, 14), slot.prefill_progress.total.load(.acquire));
 }

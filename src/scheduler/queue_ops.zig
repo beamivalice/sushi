@@ -454,38 +454,60 @@ pub fn QueueOpsFor(comptime Deps: type) type {
                 sch.rearm.forced.load(.acquire);
         }
 
-        /// A waiting request's prompt as the conversation it continues spelled it (`HotPrefixCache.respelledPrompt`).
+        fn canRespellSlot(slot: *const Slot) bool {
+            if (slot.keepIds() or slot.skipPrefixCache() or slot.vision_embeddings != null or slot.mrope.pos != null) return false;
+            const has_media = slot.vision_key != 0 or slot.media_start != null or slot.media_chain.len > 0 or slot.deferred_media != null;
+            if (has_media and slot.media_start == null and slot.media_chain.len == 0) return false;
+            return true;
+        }
+
+        /// A waiting request's prompt as the conversation it continues spelled it (`HotPrefixCache.respelledPromptWithMedia`).
         pub fn respellPrompt(slot: *Slot) void {
+            if (!canRespellSlot(slot)) return;
             const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
             respellAgainst(slot, hc, hc.recordsStamp());
         }
 
         fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64) void {
+            if (!canRespellSlot(slot)) return;
             if (slot.respellStamp() == stamp | 1) return;
             slot.setRespellStamp(stamp | 1);
-            if (slot.keepIds() or slot.skipPrefixCache()) return;
-            if (slot.media_start != null or slot.vision_key != 0 or slot.media_chain.len > 0 or slot.vision_embeddings != null or slot.deferred_media != null or slot.mrope.pos != null) return;
             const tok = slot.model.tokenizer orelse return;
-            const next = (hc.respelledPrompt(slot.allocator, slot.full_prompt, slot.has_tools, slot.cache.config, tok.speller()) catch return) orelse return;
+            const cfg = slot.model.config;
+            const extras: [4]u32 = if (cfg) |c| .{
+                c.image_token_id,
+                c.video_token_id,
+                c.vision_start_token_id,
+                c.vision_end_token_id,
+            } else .{ 0, 0, 0, 0 };
+            const base_sp = tok.speller();
+            const sp = if (extras[0] != 0 or extras[1] != 0 or extras[2] != 0 or extras[3] != 0)
+                base_sp.withExtraSpecials(&extras)
+            else
+                base_sp;
+            const media_rule: prefix_cache_mod.MediaRule = .{
+                .vision_key = slot.vision_key,
+                .media_start = slot.media_start,
+                .chain = slot.media_chain,
+            };
+            const res = (hc.respelledPromptWithMedia(slot.allocator, slot.full_prompt, slot.has_tools, slot.cache.config, media_rule, sp) catch return) orelse return;
             // A longer spelling takes its tokens from `max_tokens` where the request already filled the context, so the
             // request never asks for more than it was admitted with.
-            if (next.len > slot.full_prompt.len) {
-                const cfg = slot.model.config;
+            var next_max_tokens = slot.max_tokens;
+            if (res.tokens.len > slot.full_prompt.len) {
                 var limit: u64 = if (cfg) |c| bills_mlx.getEffectiveContextLength(c) else std.math.maxInt(u64);
                 if (cfg) |c| if (c.max_kv_tokens > 0) {
                     limit = @min(limit, c.max_kv_tokens);
                 };
-                const over = (@as(u64, next.len) +| slot.max_tokens) -| @min(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
+                const over = (@as(u64, res.tokens.len) +| slot.max_tokens) -| @min(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
                 if (over >= slot.max_tokens) {
-                    slot.allocator.free(next);
+                    res.deinit(slot.allocator);
                     return;
                 }
-                slot.max_tokens -= @intCast(over);
+                next_max_tokens -= @intCast(over);
             }
-            log.debug("[prefix] prompt respelled as its conversation's record: {d} -> {d} tokens req={d}\n", .{ slot.full_prompt.len, next.len, slot.request_id });
-            slot.allocator.free(slot.full_prompt);
-            slot.full_prompt = next;
-            slot.prefill_progress.total.store(next.len, .release);
+            log.debug("[prefix] prompt respelled as its conversation's record: {d} -> {d} tokens req={d}\n", .{ slot.full_prompt.len, res.tokens.len, slot.request_id });
+            slot.installRespelledPrompt(res.tokens, res.media_chain, res.media_start, next_max_tokens);
         }
 
         /// `respellPrompt` for the requests admission reads this pass, the records' stamp read once a cache.
@@ -493,6 +515,7 @@ pub fn QueueOpsFor(comptime Deps: type) type {
             var cache: ?*prefix_cache_mod.HotPrefixCache = null;
             var stamp: u64 = 0;
             for (sch.pending.items[0..@min(sch.pending.items.len, Deps.cand_max)]) |slot| {
+                if (!canRespellSlot(slot)) continue;
                 const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else continue;
                 if (cache != hc) {
                     cache = hc;
