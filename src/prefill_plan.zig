@@ -395,6 +395,16 @@ pub fn effectiveSsmCheckpointStride(base: usize, prefill_chunk: usize) usize {
     return @max(base, prefill_chunk);
 }
 
+/// Aligns an arch-requested minimum interior checkpoint capture stride (`min_capture_stride`) to a
+/// multiple of the base `ssm_cp_stride`. Preserves `0` (checkpointing disabled) and never shrinks below
+/// `ssm_cp_stride`.
+pub fn effectiveCaptureGrid(ssm_cp_stride: usize, min_capture_stride: usize) usize {
+    if (ssm_cp_stride == 0) return 0;
+    if (min_capture_stride <= ssm_cp_stride) return ssm_cp_stride;
+    const rem = min_capture_stride % ssm_cp_stride;
+    return if (rem == 0) min_capture_stride else min_capture_stride +| (ssm_cp_stride - rem);
+}
+
 /// Tokens of KV capacity this prefill reserves up front (#353): removes the grow transient a
 /// long prefill pays, at the price of allocating generation headroom early. Gated on
 /// `reservesKvCapacity`; every other arch keeps proportional growth (`reserve_tokens` stays 0).
@@ -946,7 +956,6 @@ test "clear cadence survives variable spec strides" {
 }
 
 test "the allocator pool is returned at the prefill/decode handover, on archs that reserve their KV" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2" });
     // The per-chunk clear runs BEFORE the last chunks' transient is freed, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top
@@ -986,4 +995,42 @@ test "a given min above the model's default max raises the width the forward run
     defer settings_resolve.launch = saved;
     settings_resolve.launch = .{ .prefill_chunk_min = 4096 };
     try t.expectEqual(@as(usize, 4096), widestPrefillWidth(&cfg));
+}
+
+test "prefill_plan: effectiveCaptureGrid lifts CED interior checkpoints to 32768/65536 and skips decoder on interior 8192 chunks" {
+    const t = testing;
+    try t.expectEqual(@as(usize, 0), effectiveCaptureGrid(0, 32768));
+    try t.expectEqual(@as(usize, 32768), effectiveCaptureGrid(8192, 32768));
+    try t.expectEqual(@as(usize, 65536), effectiveCaptureGrid(8192, 65536));
+    try t.expectEqual(@as(usize, 24576), effectiveCaptureGrid(8192, 20000));
+    try t.expectEqual(@as(usize, 65536), effectiveCaptureGrid(65536, 32768));
+
+    // Walk a 100,000-token prompt in 8,192-row chunks with cp_grid = 32,768:
+    // interior chunks at 8192, 16384, 24576 have holds_point = false (encoder-only wideState),
+    // checkpoints fire only at 32768, 65536, 98304, and prompt-end checkpoint stays intact.
+    const prompt_len: usize = 100_000;
+    const back = snapshotBackoffOf(true, prompt_len - 1, false, SSM_SNAPSHOT_BACKOFF);
+    const loop_end = prompt_len - 1 - back;
+    const chunk: usize = 8192;
+    const cp_grid = effectiveCaptureGrid(effectiveSsmCheckpointStride(256, chunk), 32768);
+    try t.expectEqual(@as(usize, 32768), cp_grid);
+
+    var pos: usize = 0;
+    var skipped_decoder_chunks: usize = 0;
+    var captured_points: [8]usize = undefined;
+    var n_points: usize = 0;
+    while (pos < loop_end) {
+        const end = chunkEndFor(true, pos, loop_end, chunk, true, cp_grid, 0, false);
+        const holds_point = end % cp_grid == 0;
+        if (holds_point) {
+            captured_points[n_points] = end;
+            n_points += 1;
+        } else if (end < loop_end) {
+            skipped_decoder_chunks += 1;
+        }
+        pos = end;
+    }
+    try t.expectEqualSlices(usize, &.{ 32768, 65536, 98304 }, captured_points[0..n_points]);
+    try t.expectEqual(@as(usize, 9), skipped_decoder_chunks);
+    try t.expect(endSnapshotTaken(prompt_len, false, SSM_SNAPSHOT_BACKOFF));
 }

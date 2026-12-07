@@ -70,6 +70,10 @@ pub const RdmaSync = struct {
     input_coherent: metal.Pipeline,
     fence_update: metal.Pipeline,
     wait_fn: *const fn (ctx: *anyopaque, seq: u64) Error!void,
+    /// Optional hook invoked by `discardOpenPass` and failed-pass `waitFor` before advancing
+    /// completion fences when an open or earlier pass fails with queued RDMA jobs, so the RDMA
+    /// worker aborts them instead of transmitting stale or unproduced bytes.
+    discard_fn: ?*const fn (ctx: *anyopaque, up_to_seq: u64) void = null,
     ctx: *anyopaque,
 
     pub fn epochBase(self: RdmaSync) u64 {
@@ -1023,25 +1027,30 @@ pub const Scheduler = struct {
         self.pass_level_hi = 0;
         self.pass_freed = 0;
         if (self.rdma.pass_rdma_ops > 0) {
-            if (rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
-                const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
-                // Wait for already-flying passes oldest-first before signaling `gpu_done_ptr` so a
-                // flying `fence_update` cannot overwrite `gpu_done_ptr` backwards and the RDMA worker
-                // never reads a buffer still being written on GPU.
-                var flying_failed = false;
-                for (self.flying.items) |f| {
-                    f.cmd.waitDone();
-                    if (!flying_failed and f.cmd.failed()) {
-                        flying_failed = true;
-                        rs.gpu_done_ptr.store(tok, .release);
-                        rs.rdma_done_ptr.store(tok, .release);
+            if (rdma_cfg) |rs| {
+                // Latch RDMA worker cancellation BEFORE advancing `gpu_done_ptr` so jobs belonging
+                // to this discarded pass never transmit stale bytes from producers that never ran.
+                if (rs.discard_fn) |dfn| dfn(rs.ctx, self.rdma.rdma_seq_submitted);
+                if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
+                    const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
+                    // Wait for already-flying passes oldest-first before signaling `gpu_done_ptr` so a
+                    // flying `fence_update` cannot overwrite `gpu_done_ptr` backwards and the RDMA worker
+                    // never reads a buffer still being written on GPU.
+                    var flying_failed = false;
+                    for (self.flying.items) |f| {
+                        f.cmd.waitDone();
+                        if (!flying_failed and f.cmd.failed()) {
+                            flying_failed = true;
+                            rs.gpu_done_ptr.store(tok, .release);
+                            rs.rdma_done_ptr.store(tok, .release);
+                        }
                     }
+                    // On the healthy path, advance ONLY `gpu_done_ptr` so queued RDMA jobs from this
+                    // discarded pass do not stall; leave `rdma_done_ptr` untouched so GPU `fence_wait`
+                    // still synchronizes against real RDMA worker completions.
+                    if (!flying_failed) rs.gpu_done_ptr.store(tok, .release);
                 }
-                // On the healthy path, advance ONLY `gpu_done_ptr` so queued RDMA jobs from this
-                // discarded pass do not stall; leave `rdma_done_ptr` untouched so GPU `fence_wait`
-                // still synchronizes against real RDMA worker completions.
-                if (!flying_failed) rs.gpu_done_ptr.store(tok, .release);
-            };
+            }
             self.rdma.pass_rdma_ops = 0;
         }
         if (self.rdma.gpu_waited_rdma > self.rdma.pass_start_gpu_waited_rdma) {
@@ -1333,11 +1342,16 @@ pub const Scheduler = struct {
         // A failed pass ends the rest for the caller, not for the GPU: the passes behind it run on, and each still binds
         // its buffers until it ends.
         if (failed != null) {
-            if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
-                const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
-                rs.gpu_done_ptr.store(tok, .release);
-                rs.rdma_done_ptr.store(tok, .release);
-            };
+            if (env.rdma_cfg) |rs| {
+                // Latch RDMA cancellation BEFORE publishing completion fences so any queued job
+                // from an uncommitted open pass (e.g. under CB stride > 1) never transmits bytes.
+                if (rs.discard_fn) |dfn| dfn(rs.ctx, self.rdma.rdma_seq_submitted);
+                if (self.rdma.rdma_seq_submitted > rs.epochBase()) {
+                    const tok = rs.fenceToken(self.rdma.rdma_seq_submitted);
+                    rs.gpu_done_ptr.store(tok, .release);
+                    rs.rdma_done_ptr.store(tok, .release);
+                }
+            }
             for (self.flying.items) |f| f.cmd.waitDone();
             if (env.rdma_cfg) |rs| if (self.rdma.rdma_seq_submitted > 0) {
                 rs.wait_fn(rs.ctx, self.rdma.rdma_seq_submitted) catch {};

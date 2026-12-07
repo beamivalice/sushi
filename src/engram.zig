@@ -16,6 +16,263 @@ const engram_store = @import("engram_store.zig");
 /// Unified small-row SSD table offload namespace (`src/engram_store.zig`).
 pub const EngramStore = engram_store;
 
+pub const ShardExchange = struct {
+    rank: u32,
+    size: u32,
+    ctx: ?*anyopaque = null,
+    all_gather: *const fn (?*anyopaque, std.mem.Allocator, []const u8, usize, *[8]usize, *[8]usize) anyerror![]u8,
+
+    fn validate(self: ShardExchange) !void {
+        if (self.rank >= self.size or self.size > 8) return error.EngramShard;
+    }
+
+    const Status = enum(u8) { cold, warm, failed, deferred_cold, deferred_warm };
+    const Decision = enum { use_cache, send, prepare };
+
+    // All ranks enter even after a local read or allocation failure.
+    fn vote(self: ShardExchange, gpa: std.mem.Allocator, state: Status) !Decision {
+        var offsets: [8]usize = undefined;
+        var lens: [8]usize = undefined;
+        const votes = try self.all_gather(self.ctx, gpa, &.{@backingInt(state)}, 1, &offsets, &lens);
+        defer gpa.free(votes);
+        var warm = true;
+        var prepared = true;
+        for (offsets[0..self.size], lens[0..self.size]) |off, len| {
+            if (len != 1 or off >= votes.len) return error.EngramRead;
+            const peer = std.enums.fromInt(Status, votes[off]) orelse return error.EngramRead;
+            if (peer == .failed) return error.EngramRead;
+            warm = warm and (peer == .warm or peer == .deferred_warm);
+            prepared = prepared and (peer == .warm or peer == .cold);
+        }
+        return if (warm) .use_cache else if (prepared) .send else .prepare;
+    }
+};
+
+pub fn tpShardExchange() ?ShardExchange {
+    const tp = @import("tp.zig");
+    if (!@hasDecl(tp, "allGatherBytes")) return null;
+    if (!tp.on() or !tp.configured()) return null;
+    return .{ .rank = tp.rank, .size = tp.size, .all_gather = gatherTpBytes };
+}
+
+fn gatherTpBytes(_: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
+    const tp = @import("tp.zig");
+    try tp.waitWorkerIdle();
+    var gathered = try tp.allGatherBytes(gpa, local, max_peer_bytes);
+    if (gathered.size != tp.size) {
+        gathered.deinit(gpa);
+        return error.EngramShard;
+    }
+    offsets.* = gathered.offsets;
+    lens.* = gathered.lens;
+    return gathered.data;
+}
+
+const Shard = struct {
+    ids: []u32,
+    stripe: ?Stripe,
+
+    fn init(table: *const Table, gpa: std.mem.Allocator, ids: []const u32, ex: ShardExchange, ctx: Table.ReadCtx) !Shard {
+        return initOwned(table, gpa, try gpa.dupe(u32, ids), ex, ctx);
+    }
+
+    fn initOwned(table: *const Table, gpa: std.mem.Allocator, ids: []u32, ex: ShardExchange, ctx: Table.ReadCtx) !Shard {
+        errdefer gpa.free(ids);
+        const cached = blk: {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            if (ctx.table_mu) |mu| mu.lockUncancelable(io);
+            defer if (ctx.table_mu) |mu| mu.unlock(io);
+            if (ctx.stop) |stop| if (stop.load(.acquire)) return error.EngramRead;
+            break :blk if (table.cache) |cache| cache.hasAll(ids) else false;
+        };
+        return .{ .ids = ids, .stripe = if (cached) null else try Stripe.init(table, gpa, ids, ex, ctx) };
+    }
+
+    fn deinit(self: Shard, gpa: std.mem.Allocator) void {
+        if (self.stripe) |stripe| stripe.deinit(gpa);
+        gpa.free(self.ids);
+    }
+
+    fn exchange(self: Shard, table: *const Table, gpa: std.mem.Allocator, ex: ShardExchange) !Table.Raw {
+        const raw = table.allocRaw(gpa, self.ids.len) catch |err| {
+            _ = try ex.vote(gpa, .failed);
+            return err;
+        };
+        errdefer raw.deinit(gpa);
+        try self.fill(table, gpa, ex, raw);
+        return raw;
+    }
+
+    fn fill(self: Shard, table: *const Table, gpa: std.mem.Allocator, ex: ShardExchange, raw: Table.Raw) !void {
+        const scales_ram: ?[]const u8 = if (table.scales_buf) |sb| sb.data else null;
+        const warm = if (table.cache) |cache| cache.tryLookupAllWithScales(self.ids, raw.w, raw.s, scales_ram, table.sdim) else false;
+        const state: ShardExchange.Status = if (self.stripe == null)
+            (if (warm) .deferred_warm else .deferred_cold)
+        else if (warm) .warm else .cold;
+        var late: ?Stripe = null;
+        defer if (late) |stripe| stripe.deinit(gpa);
+        switch (try ex.vote(gpa, state)) {
+            .use_cache => return,
+            .prepare => {
+                // A peer missed, or a read-ahead hit was evicted. Agree on preparation errors before any payload.
+                if (self.stripe == null) late = Stripe.init(table, gpa, self.ids, ex, null) catch null;
+                _ = try ex.vote(gpa, if (self.stripe != null or late != null) .cold else .failed);
+            },
+            .send => {},
+        }
+        try (self.stripe orelse late.?).exchangeInto(table, gpa, ex, self.ids, raw);
+    }
+};
+
+const Stripe = struct {
+    order: []u32,
+    unique: usize,
+    wire: []u8,
+    /// The unique-row index at the first position of each of the `hostParts(order.len)` slices of `order`.
+    marks: [HOST_PARTS_MAX]u32,
+
+    fn less(ids: []const u32, a: u32, b: u32) bool {
+        return ids[a] < ids[b];
+    }
+
+    fn init(table: *const Table, gpa: std.mem.Allocator, ids: []const u32, ex: ShardExchange, ctx: ?Table.ReadCtx) !Stripe {
+        const order = try gpa.alloc(u32, ids.len);
+        errdefer gpa.free(order);
+        sortById(gpa, ids, order);
+        const owned = try gpa.alloc(u32, std.math.divCeil(usize, ids.len, ex.size) catch unreachable);
+        defer gpa.free(owned);
+        const parts = hostParts(ids.len);
+        var marks: [HOST_PARTS_MAX]u32 = @splat(0);
+        var marked: usize = 0;
+        var unique: usize = 0;
+        var n: usize = 0;
+        for (order, 0..) |pos, i| {
+            const repeat = i > 0 and ids[order[i - 1]] == ids[pos];
+            if (i == marked * ids.len / parts) {
+                marks[marked] = @intCast(unique - @intFromBool(repeat));
+                marked += 1;
+            }
+            if (repeat) continue;
+            if (unique % ex.size == ex.rank) {
+                owned[n] = ids[pos];
+                n += 1;
+            }
+            unique += 1;
+        }
+        const raw = if (ctx) |worker| try table.readWithCtx(gpa, owned[0..n], worker) else try readDeferred(table, gpa, owned[0..n]);
+        defer raw.deinit(gpa);
+        const wire = try std.mem.concat(gpa, u8, &.{ raw.w, raw.s });
+        return .{ .order = order, .unique = unique, .wire = wire, .marks = marks };
+    }
+
+    /// Positions of `ids` ordered by id, ties by position (`less`'s stable order): an LSD radix sort over the bits the
+    /// ids use, 11 a pass.
+    fn sortById(gpa: std.mem.Allocator, ids: []const u32, order: []u32) void {
+        for (order, 0..) |*pos, i| pos.* = @intCast(i);
+        const keys = if (ids.len < WIDE_READ_ROWS) null else gpa.alloc(u64, 2 * ids.len) catch null;
+        const both = keys orelse return std.mem.sort(u32, order, ids, less);
+        defer gpa.free(both);
+        const bits = 11;
+        var src = both[0..ids.len];
+        var dst = both[ids.len..];
+        var max: u32 = 0;
+        for (src, ids, 0..) |*key, id, i| {
+            key.* = @as(u64, id) << 32 | i;
+            max = @max(max, id);
+        }
+        var shift: u7 = 32;
+        while (shift < 64 and max >> @intCast(shift - 32) != 0) : (shift += bits) {
+            var count: [1 << bits]u32 = @splat(0);
+            for (src) |key| count[@intCast(key >> @intCast(shift) & (count.len - 1))] += 1;
+            var sum: u32 = 0;
+            for (&count) |*c| {
+                const k = c.*;
+                c.* = sum;
+                sum += k;
+            }
+            for (src) |key| {
+                const d: usize = @intCast(key >> @intCast(shift) & (count.len - 1));
+                dst[count[d]] = key;
+                count[d] += 1;
+            }
+            std.mem.swap([]u64, &src, &dst);
+        }
+        for (order, src) |*pos, key| pos.* = @truncate(key);
+    }
+
+    fn readDeferred(table: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Table.Raw {
+        if (ids.len == 0) return table.allocRaw(gpa, 0);
+        if (try table.tryReadCached(gpa, ids)) |raw| return raw;
+        // Eviction during lookahead must still leave SSD reads on a worker with a bounded wait.
+        const pf = try Prefetch.startWithPool(table.pool, gpa, &.{table}, &.{.{ .at = 0, .ids = ids, .len = ids.len }}, 1, ids.len);
+        defer pf.finish();
+        return pf.take(0, 0, 0);
+    }
+
+    fn deinit(self: Stripe, gpa: std.mem.Allocator) void {
+        gpa.free(self.wire);
+        gpa.free(self.order);
+    }
+
+    fn rankRows(self: Stripe, rank: usize, size: usize) usize {
+        return self.unique / size + @intFromBool(rank < self.unique % size);
+    }
+
+    fn exchangeInto(self: Stripe, table: *const Table, gpa: std.mem.Allocator, ex: ShardExchange, ids: []const u32, raw: Table.Raw) !void {
+        var offsets: [8]usize = undefined;
+        var lens: [8]usize = undefined;
+        const w: usize = table.w_row;
+        const s: usize = table.sdim;
+        const max_rows = (self.unique + ex.size - 1) / ex.size;
+        const max_peer_bytes = std.math.mul(usize, max_rows, w + s) catch return error.EngramShard;
+        const data = try ex.all_gather(ex.ctx, gpa, self.wire, max_peer_bytes, &offsets, &lens);
+        defer gpa.free(data);
+        for (0..ex.size) |r| {
+            const len = self.rankRows(r, ex.size) * (w + s);
+            if (lens[r] != len or offsets[r] > data.len or len > data.len - offsets[r]) return error.EngramShard;
+        }
+        var scales: [8]usize = undefined;
+        for (scales[0..ex.size], offsets[0..ex.size], 0..) |*scale, off, r| scale.* = off + self.rankRows(r, ex.size) * w;
+        const scatter: Scatter = .{ .stripe = &self, .ids = ids, .data = data, .weights = offsets, .scales = scales, .size = ex.size, .w = w, .s = s, .raw = raw };
+        fanOut(hostParts(self.order.len), &scatter, Scatter.run);
+        if (table.cache) |cache| cache.insert(ids, self.order, raw.w, raw.s);
+    }
+};
+
+/// A slice of a stripe's sorted positions per thread: each position takes the gathered row of its id, the unique
+/// rows dealt round-robin over the ranks.
+const Scatter = struct {
+    stripe: *const Stripe,
+    ids: []const u32,
+    data: []const u8,
+    weights: [8]usize,
+    scales: [8]usize,
+    size: usize,
+    w: usize,
+    s: usize,
+    raw: Table.Raw,
+
+    fn run(c: *const Scatter, part: usize, parts: usize) void {
+        const order = c.stripe.order;
+        const lo = part * order.len / parts;
+        const hi = (part + 1) * order.len / parts;
+        var rank = c.stripe.marks[part] % c.size;
+        var row = c.stripe.marks[part] / c.size;
+        for (order[lo..hi], lo..) |pos32, i| {
+            const pos: usize = pos32;
+            if (i > lo and c.ids[order[i - 1]] != c.ids[pos]) {
+                rank += 1;
+                if (rank == c.size) {
+                    rank = 0;
+                    row += 1;
+                }
+            }
+            @memcpy(c.raw.w[pos * c.w ..][0..c.w], c.data[c.weights[rank] + row * c.w ..][0..c.w]);
+            @memcpy(c.raw.s[pos * c.s ..][0..c.s], c.data[c.scales[rank] + row * c.s ..][0..c.s]);
+        }
+    }
+};
+
 /// The most Engram modules a model carries, the longest n-gram and the most hash heads an n-gram size takes.
 pub const max_modules = engram_store.max_modules;
 pub const max_ngram = engram_store.max_ngram;
@@ -457,6 +714,82 @@ pub const Table = struct {
         }
     };
 
+    /// Caller-owned Cooler buffers whose packed bytes the cache or TP exchange fills in place.
+    const Packed = struct {
+        w: mlx.mlx_array,
+        s: mlx.mlx_array,
+
+        pub fn deinit(self: Packed) void {
+            _ = mlx.mlx_array_free(self.w);
+            _ = mlx.mlx_array_free(self.s);
+        }
+
+        pub fn dequant(self: Packed, dt: mlx.mlx_dtype, stream: mlx.mlx_stream) !mlx.mlx_array {
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_dequantize(&out, self.w, self.s, .{ .ctx = null }, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, .{ .value = dt, .has_value = true }, stream));
+            return out;
+        }
+    };
+
+    pub const Input = union(enum) {
+        raw: Raw,
+        packed_rows: Packed,
+
+        pub fn deinit(self: Input, gpa: std.mem.Allocator) void {
+            switch (self) {
+                .raw => |raw| raw.deinit(gpa),
+                .packed_rows => |rows| rows.deinit(),
+            }
+        }
+
+        pub fn dequant(self: Input, table: *const Table, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+            return switch (self) {
+                .raw => |raw| table.dequantAs(raw, n, dt, s),
+                .packed_rows => |rows| if (n == mlx.getShape(rows.w)[0]) rows.dequant(dt, s) else error.EngramShard,
+            };
+        }
+    };
+
+    fn stagingArray(dtype: mlx.mlx_dtype, shape: []const c_int, len: usize, bytes: *[]align(4) u8) !mlx.mlx_array {
+        const core = @import("tensor/core.zig");
+        const page = std.heap.pageSize();
+        var allocation: ?*anyopaque = null;
+        if (std.c.posix_memalign(&allocation, page, std.mem.alignForward(usize, @max(len, 1), page)) != 0) return error.OutOfMemory;
+        errdefer std.c.free(allocation);
+        const ptr: [*]align(4) u8 = @ptrCast(@alignCast(allocation.?));
+        const arr = try core.wrapMapped(ptr, dtype, shape, allocation, std.c.free);
+        bytes.* = ptr[0..len];
+        return core.handle(arr);
+    }
+
+    fn allocPacked(self: *const Table, n: usize, raw: *Raw) !Packed {
+        const rows: c_int = @intCast(n);
+        // Both layers can wait here. Wrap their host staging itself, outside the planned forward arena.
+        const wa = try stagingArray(.uint32, &.{ rows, @intCast(self.head_dim / 4) }, n * self.w_row, &raw.w);
+        errdefer _ = mlx.mlx_array_free(wa);
+        const sa = try stagingArray(.uint8, &.{ rows, @intCast(self.sdim) }, n * self.sdim, &raw.s);
+        return .{ .w = wa, .s = sa };
+    }
+
+    fn allocRaw(self: *const Table, gpa: std.mem.Allocator, n: usize) !Raw {
+        const w = try gpa.alignedAlloc(u8, .@"4", n * self.w_row);
+        errdefer gpa.free(w);
+        return .{ .w = w, .s = try gpa.alignedAlloc(u8, .@"4", n * self.sdim) };
+    }
+
+    /// Collective on the calling thread. Every rank supplies the same ids at a drained TP boundary.
+    pub fn readSharded(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, ex: ShardExchange) !Raw {
+        try ex.validate();
+        if (ex.size == 1) return self.read(gpa, ids);
+        const shard = Shard.init(self, gpa, ids, ex, .{}) catch |err| {
+            _ = try ex.vote(gpa, .failed);
+            return err;
+        };
+        defer shard.deinit(gpa);
+        return shard.exchange(self, gpa, ex);
+    }
+
     /// Fast inline path: if every row of `ids` is already in `RowCache`, copies them immediately without waking
     /// `ReadPool` or touching SSD. Returns `null` on any miss (or if caching is disabled), leaving cache stats
     /// untouched so the caller can fall back to `read` without double-counting.
@@ -682,10 +1015,7 @@ pub const Table = struct {
         defer _ = mlx.mlx_array_free(wa);
         const sa = try mlx.newData(raw.s.ptr, &[_]c_int{ rows, @intCast(self.sdim) }, .uint8);
         defer _ = mlx.mlx_array_free(sa);
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_dequantize(&out, wa, sa, .{ .ctx = null }, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, .{ .value = dt, .has_value = true }, s));
-        return out;
+        return (Packed{ .w = wa, .s = sa }).dequant(dt, s);
     }
 
     /// The first `n` rows of `raw` dequantized: f32 `[n, head_dim]` (the caller frees).
@@ -960,6 +1290,7 @@ pub const Prefetch = struct {
     gpa: std.mem.Allocator,
     tables: []const *const Table,
     grids: []Grid,
+    shard_exchange: ?ShardExchange = null,
     span: usize,
     nc: usize,
     /// Reference count: 1 for caller (`finish`), +1 for worker while scheduled/running.
@@ -1027,14 +1358,44 @@ pub const Prefetch = struct {
     /// `ids` is `[len][tables.len][nc]` row ids (`Hash.rows`).
     pub const Spec = struct { at: usize, len: usize, ids: []const u32 };
 
+    /// The row ids (`Spec.ids`' layout, `stride` ids a token) of the tokens in the `[lo, hi)` ranges of `slices`, in
+    /// order, which the caller frees. A rank that applies only its own shard of a chunk reads these as one `Spec`
+    /// (`len` the tokens in the ranges): no exchange, and `take` returns the rows in the order of the ranges.
+    pub fn sliceIds(gpa: std.mem.Allocator, ids: []const u32, stride: usize, slices: []const [2]usize) ![]u32 {
+        var tokens: usize = 0;
+        for (slices) |sl| {
+            if (sl[0] > sl[1] or sl[1] * stride > ids.len) return error.EngramRead;
+            tokens += sl[1] - sl[0];
+        }
+        const out = try gpa.alloc(u32, tokens * stride);
+        var at: usize = 0;
+        for (slices) |sl| {
+            const n = (sl[1] - sl[0]) * stride;
+            @memcpy(out[at..][0..n], ids[sl[0] * stride ..][0..n]);
+            at += n;
+        }
+        return out;
+    }
+
     const Grid = struct {
         at: usize,
         len: usize,
         ids: []u32,
         items: []Item,
+        exchanged: bool = false,
+    };
+    const Result = union(enum) {
+        raw: Table.Raw,
+        shard: Shard,
+
+        fn deinit(self: Result, gpa: std.mem.Allocator) void {
+            switch (self) {
+                inline else => |v| v.deinit(gpa),
+            }
+        }
     };
     const Item = struct {
-        raw: ?Table.Raw = null,
+        result: ?Result = null,
         state: std.atomic.Value(u8) = .init(pending),
     };
     const pending = 0;
@@ -1048,6 +1409,15 @@ pub const Prefetch = struct {
 
     /// Reads `specs` in order on `pool`'s persistent worker thread when non-null, else spawns a dedicated thread.
     pub fn startWithPool(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
+        return startImpl(pool, gpa, tables, specs, nc, span, null);
+    }
+
+    pub fn startSharded(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ShardExchange) !*Prefetch {
+        try ex.validate();
+        return startImpl(pool, gpa, tables, specs, nc, span, ex);
+    }
+
+    fn startImpl(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize, ex: ?ShardExchange) !*Prefetch {
         std.debug.assert(!mlx.engine.dryOn());
         if (tables.len == 0 or span == 0) return error.EngramRead;
         for (specs) |sp| {
@@ -1080,6 +1450,7 @@ pub const Prefetch = struct {
         self.* = .{
             .gpa = gpa,
             .tables = own_tables,
+            .shard_exchange = ex,
             .grids = grids,
             .span = span,
             .nc = nc,
@@ -1120,7 +1491,7 @@ pub const Prefetch = struct {
     }
 
     fn freeGrid(gpa: std.mem.Allocator, g: Grid) void {
-        for (g.items) |*item| if (item.raw) |r| r.deinit(gpa);
+        for (g.items) |*item| if (item.result) |r| r.deinit(gpa);
         gpa.free(g.items);
         gpa.free(g.ids);
     }
@@ -1160,7 +1531,7 @@ pub const Prefetch = struct {
                     if (raw) |r| r.deinit(self.gpa);
                     return;
                 }
-                item.raw = raw;
+                item.result = raw;
                 item.state.store(if (raw != null) done else failed, .release);
                 self.item_cv.broadcast(io);
                 self.item_mu.unlock(io);
@@ -1168,19 +1539,21 @@ pub const Prefetch = struct {
         }
     }
 
-    fn readSpan(self: *Prefetch, core: ?*PoolCore, g: *const Grid, table: *const Table, layer: usize, k: usize) !Table.Raw {
+    fn readSpan(self: *Prefetch, core: ?*PoolCore, g: *const Grid, table: *const Table, layer: usize, k: usize) !Result {
         const lo = k * self.span;
         const hi = @min(g.len, lo + self.span);
         const mine = try self.gpa.alloc(u32, (hi - lo) * self.nc);
-        defer self.gpa.free(mine);
         for (lo..hi) |t| @memcpy(mine[(t - lo) * self.nc ..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
-        return table.readWithCtx(self.gpa, mine, .{
+        const ctx: Table.ReadCtx = .{
             .core = core,
             .stop = &self.stop,
             .table_mu = &self.table_mu,
             .diag = &self.diag,
             .layer = layer,
-        });
+        };
+        if (self.shard_exchange) |ex| if (ex.size > 1) return .{ .shard = try Shard.initOwned(table, self.gpa, mine, ex, ctx) };
+        defer self.gpa.free(mine);
+        return .{ .raw = try table.readWithCtx(self.gpa, mine, ctx) };
     }
 
     /// Does a grid start at `at` and cover `len` tokens?
@@ -1192,7 +1565,12 @@ pub const Prefetch = struct {
     /// Does a grid start at `at` with `ids` (row ids, `Spec.ids`' layout) as its first tokens' rows? Row ids decide what
     /// the reads hold, so a grid that matches serves exactly the rows a fresh read of `ids` would.
     pub fn matches(self: *const Prefetch, at: usize, ids: []const u32) bool {
-        for (self.grids) |g| if (g.at == at and g.ids.len >= ids.len and std.mem.eql(u32, g.ids[0..ids.len], ids)) return true;
+        for (self.grids) |g| {
+            if (g.at != at or g.ids.len < ids.len) continue;
+            // A peer can miss this lookahead and arm a fresh read. Both must partition the same unique rows.
+            if (self.shard_exchange != null and g.len * self.tables.len * self.nc != ids.len) continue;
+            if (std.mem.eql(u32, g.ids[0..ids.len], ids)) return true;
+        }
         return false;
     }
 
@@ -1256,14 +1634,71 @@ pub const Prefetch = struct {
     /// Waits in diagnostic heartbeat slices up to `timeout_ns`; on deadline expiry quarantines/detaches
     /// the wedged worker and returns `error.EngramReadTimeout`.
     pub fn take(self: *Prefetch, at: usize, layer: usize, k: usize) !Table.Raw {
+        if (self.shard_exchange != null) {
+            for (self.grids) |g| if (g.at == at and !g.exchanged) return error.EngramShard;
+        }
+        return (try self.takeLocal(at, layer, k)).raw;
+    }
+
+    /// Materialize this chunk on the inference thread before layer 0. Later layers use ordinary take().
+    pub fn exchangeChunk(self: *Prefetch, at: usize) !void {
+        if (self.shard_exchange == null) return;
+        for (self.grids) |*g| if (g.at == at) {
+            if (g.exchanged) return;
+            const spans = g.items.len / self.tables.len;
+            for (self.tables, 0..) |_, layer| for (0..spans) |k| {
+                const raw = try self.exchangeSharded(at, layer, k);
+                g.items[layer * spans + k].result = .{ .raw = raw };
+            };
+            g.exchanged = true;
+            return;
+        };
+        return error.EngramRead;
+    }
+
+    /// Consume on every rank, in identical order, after draining TP and before submitting GPU work.
+    /// finish() can discard any remaining local shards without entering a collective.
+    pub fn exchangeSharded(self: *Prefetch, at: usize, layer: usize, k: usize) !Table.Raw {
+        const ex = self.shard_exchange orelse return error.EngramShard;
+        const result = try self.takeForExchange(at, layer, k, ex);
+        if (result == .raw) return result.raw;
+        defer result.deinit(self.gpa);
+        return result.shard.exchange(self.tables[layer], self.gpa, ex);
+    }
+
+    /// Consume a span on the Cooler inference thread, in the same order as exchangeChunk.
+    pub fn exchangeInput(self: *Prefetch, at: usize, layer: usize, k: usize) !Table.Input {
+        const ex = self.shard_exchange orelse return error.EngramShard;
+        const result = try self.takeForExchange(at, layer, k, ex);
+        if (result == .raw) return .{ .raw = result.raw };
+        defer result.deinit(self.gpa);
+        const shard = result.shard;
+        const table = self.tables[layer];
+        if (shard.stripe != null or table.sdim == 0) return .{ .raw = try shard.exchange(table, self.gpa, ex) };
+        var raw: Table.Raw = undefined;
+        const packed_rows = table.allocPacked(shard.ids.len, &raw) catch
+            return .{ .raw = try shard.exchange(table, self.gpa, ex) };
+        errdefer packed_rows.deinit();
+        try shard.fill(table, self.gpa, ex, raw);
+        return .{ .packed_rows = packed_rows };
+    }
+
+    fn takeForExchange(self: *Prefetch, at: usize, layer: usize, k: usize, ex: ShardExchange) !Result {
+        return self.takeLocal(at, layer, k) catch |err| {
+            if (ex.size > 1) _ = try ex.vote(self.gpa, .failed);
+            return err;
+        };
+    }
+
+    fn takeLocal(self: *Prefetch, at: usize, layer: usize, k: usize) !Result {
         if (self.abandoned.load(.acquire)) return error.EngramReadTimeout;
         for (self.grids) |*g| if (g.at == at) {
             const n_spans = g.items.len / self.tables.len;
             if (layer >= self.tables.len or k >= n_spans) return error.EngramRead;
             const item = &g.items[layer * n_spans + k];
             if (item.state.load(.acquire) == done) {
-                const raw = item.raw orelse return error.EngramRead;
-                item.raw = null;
+                const raw = item.result orelse return error.EngramRead;
+                item.result = null;
                 return raw;
             }
             if (item.state.load(.acquire) == pending and !self.ended.load(.acquire)) {
@@ -1301,8 +1736,8 @@ pub const Prefetch = struct {
                 const was_abandoned = self.abandoned.load(.acquire);
                 const st = item.state.load(.acquire);
                 const raw_opt = if (!was_abandoned and st == done) blk: {
-                    const r = item.raw;
-                    item.raw = null;
+                    const r = item.result;
+                    item.result = null;
                     break :blk r;
                 } else null;
                 self.item_mu.unlock(io);
@@ -1312,8 +1747,8 @@ pub const Prefetch = struct {
             }
             if (self.abandoned.load(.acquire)) return error.EngramReadTimeout;
             if (item.state.load(.acquire) != done) return error.EngramRead;
-            const raw = item.raw orelse return error.EngramRead;
-            item.raw = null;
+            const raw = item.result orelse return error.EngramRead;
+            item.result = null;
             return raw;
         };
         return error.EngramRead;
@@ -1378,6 +1813,23 @@ const ADVISE_BELOW = engram_store.ADVISE_BELOW;
 const ADVISE_BELOW_DISK = engram_store.ADVISE_BELOW_DISK;
 const partBounds = engram_store.partBounds;
 const elapsedSince = engram_store.elapsedSince;
+
+/// Most threads a host pass over one chunk's rows takes, and the rows that earn each one past the caller's.
+const HOST_PARTS_MAX = 8;
+const HOST_PART_ROWS = 16384;
+
+fn hostParts(rows: usize) usize {
+    return std.math.clamp(rows / HOST_PART_ROWS, 1, HOST_PARTS_MAX);
+}
+
+/// Runs `run(ctx, part, parts)` for every part: the caller takes part 0, a thread of its own each of the rest (or the
+/// caller, when one does not start). Returns once every part is done.
+fn fanOut(parts: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize, usize) void) void {
+    var threads: [HOST_PARTS_MAX]?std.Thread = @splat(null);
+    for (threads[1..parts], 1..) |*thread, part| thread.* = std.Thread.spawn(.{ .stack_size = 256 << 10 }, run, .{ ctx, part, parts }) catch null;
+    run(ctx, 0, parts);
+    for (threads[1..parts], 1..) |thread, part| if (thread) |t| t.join() else run(ctx, part, parts);
+}
 threadlocal var peak_readers_for_test: usize = 0;
 
 fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
@@ -1389,6 +1841,65 @@ fn preadAll(fd: c_int, dst: []u8, off: u64) bool {
 }
 
 const testing = std.testing;
+
+test "engram: TP shard reads, exchange, cache and cancellation" {
+    try @import("dsv41/dsv41_engram_tp_test.zig").run(writePatternShard);
+}
+
+test "engram: warm TP staging dequantizes to the same bytes as a table read" {
+    try mlx.requireGpu();
+    var cache = try RowCache.init(testing.allocator, 8, 256, 8);
+    defer cache.deinit();
+    const table: Table = .{ .fd = -1, .rows = 8, .head_dim = 256, .w_off = 0, .s_off = 0, .w_row = 256, .sdim = 8, .cache = &cache };
+    const seed_ids = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var weights: [8 * 256]u8 = undefined;
+    var scales: [8 * 8]u8 = undefined;
+    for (&weights, 0..) |*code, i| code.* = patternByte(0, i / 256, i % 256);
+    for (&scales, 0..) |*scale, i| scale.* = patternByte(1, i / 8, i % 8);
+    cache.insert(&seed_ids, &seed_ids, &weights, &scales);
+    var ids: [WIDE_READ_ROWS + 3]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 5 + 1) % seed_ids.len);
+    const reference = try table.read(testing.allocator, &ids);
+    defer reference.deinit(testing.allocator);
+    mlx.engine.enable();
+    const stream = mlx.engine.stream();
+    const host = mlx.engine.enter(stream);
+    defer host.end();
+    try mlx.engine.sync();
+    const before = mlx.engine.stats().mapped_bytes;
+    for ([_]u32{ 1, 2, 4 }) |size| for ([_]usize{ 1, ids.len }) |n| {
+        const votes = struct {
+            fn gather(ctx: ?*anyopaque, gpa: std.mem.Allocator, vote: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
+                try testing.expectEqual(@as(usize, 1), max_peer_bytes);
+                const peers: *const u32 = @ptrCast(@alignCast(ctx.?));
+                try testing.expectEqualSlices(u8, &.{@backingInt(ShardExchange.Status.deferred_warm)}, vote);
+                const out = try gpa.alloc(u8, peers.*);
+                @memset(out, vote[0]);
+                for (0..peers.*) |i| {
+                    offsets[i] = i;
+                    lens[i] = 1;
+                }
+                return out;
+            }
+        }.gather;
+        var peers = size;
+        const ex: ShardExchange = .{ .rank = 0, .size = size, .ctx = &peers, .all_gather = votes };
+        const pf = try Prefetch.startSharded(null, testing.allocator, &.{&table}, &.{.{ .at = 0, .len = n, .ids = ids[0..n] }}, 1, n, ex);
+        defer pf.finish();
+        const input = try pf.exchangeInput(0, 0, 0);
+        defer input.deinit(testing.allocator);
+        try testing.expectEqual(size > 1, input == .packed_rows);
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+            const want = try table.dequantAs(reference, n, dt, stream);
+            defer _ = mlx.mlx_array_free(want);
+            const got = try input.dequant(&table, n, dt, stream);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqualSlices(u8, try mlx.engine.hostResult(u8, want, null), try mlx.engine.hostResult(u8, got, null));
+        }
+    };
+    try mlx.engine.sync();
+    try testing.expectEqual(before, mlx.engine.stats().mapped_bytes);
+}
 
 const layer1: Table.Names = .{ .weight = "layers.1.engram.embed.weight", .scale = "layers.1.engram.embed.scale" };
 const layer3: Table.Names = .{ .weight = "layers.3.engram.embed.weight", .scale = "layers.3.engram.embed.scale" };
@@ -1708,6 +2219,163 @@ test "engram: a full row-cache set gates eviction on 2-hit doorkeeper and gives 
     try testing.expectEqual(@as(u8, 8), w[0]);
 }
 
+test "engram: wide row-cache batches split over threads return exact payload bytes" {
+    const gpa = testing.allocator;
+    const wl = 4;
+    const sl = 1;
+    const rows = 64 * RowCache.WAYS;
+    const n = 140_000;
+    var cache = try RowCache.init(gpa, rows, wl, sl);
+    defer cache.deinit();
+    const ids = try gpa.alloc(u32, n);
+    defer gpa.free(ids);
+    const missed = try gpa.alloc(u32, n);
+    defer gpa.free(missed);
+    const w = try gpa.alloc(u8, n * wl);
+    defer gpa.free(w);
+    const s = try gpa.alloc(u8, n * sl);
+    defer gpa.free(s);
+    var prng = std.Random.DefaultPrng.init(23);
+    const rnd = prng.random();
+    for (0..4) |round| {
+        for (ids) |*id| id.* = if (rnd.uintLessThan(u32, 64) == 0) RowCache.EMPTY else rnd.uintLessThan(u32, 6 * rows);
+        for (ids, 0..) |id, i| {
+            for (w[i * wl ..][0..wl], 0..) |*b, c| b.* = patternByte(0, id, c);
+            s[i] = patternByte(1, id, 0);
+        }
+        for (missed, 0..) |*pos, i| pos.* = @intCast(i);
+        if (round % 2 == 1) std.mem.sort(u32, missed, @as([]const u32, ids), struct {
+            fn less(by: []const u32, x: u32, y: u32) bool {
+                return by[x] < by[y];
+            }
+        }.less);
+        cache.insert(ids, missed, w, s);
+        var held: usize = 0;
+        for (cache.keys) |k| if (k != RowCache.EMPTY) {
+            ids[held] = k;
+            held += 1;
+        };
+        try testing.expect(held > 0);
+        for (ids[held..]) |*id| id.* = ids[rnd.uintLessThan(usize, held)];
+        rnd.shuffle(u32, ids);
+        try testing.expect(cache.hasAll(ids));
+        @memset(w, 0);
+        @memset(s, 0);
+        try testing.expect(cache.tryLookupAll(ids, w, s));
+        for (ids, 0..) |id, i| {
+            for (w[i * wl ..][0..wl], 0..) |b, c| try testing.expectEqual(patternByte(0, id, c), b);
+            try testing.expectEqual(patternByte(1, id, 0), s[i]);
+        }
+    }
+}
+
+/// Stands in for every peer of one rank: votes as the rank does, and serves each peer's stripe from a plain read.
+const StripePeers = struct {
+    plain: *const Table,
+    uniq: []const u32,
+    size: u32,
+    rank: u32,
+
+    fn gather(ctx: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize, offsets: *[8]usize, lens: *[8]usize) ![]u8 {
+        try testing.expect(local.len <= max_peer_bytes);
+        const self: *const StripePeers = @ptrCast(@alignCast(ctx.?));
+        const row = self.plain.w_row + self.plain.sdim;
+        if (local.len % row != 0) {
+            const out = try gpa.alloc(u8, self.size);
+            @memset(out, local[0]);
+            for (0..self.size) |r| {
+                offsets[r] = r;
+                lens[r] = 1;
+            }
+            return out;
+        }
+        const out = try gpa.alloc(u8, self.uniq.len * row);
+        errdefer gpa.free(out);
+        const mine = try gpa.alloc(u32, self.uniq.len / self.size + 1);
+        defer gpa.free(mine);
+        var at: usize = 0;
+        for (0..self.size) |r| {
+            var k: usize = 0;
+            var i = r;
+            while (i < self.uniq.len) : (i += self.size) {
+                mine[k] = self.uniq[i];
+                k += 1;
+            }
+            const raw = try self.plain.read(gpa, mine[0..k]);
+            defer raw.deinit(gpa);
+            offsets[r] = at;
+            lens[r] = raw.w.len + raw.s.len;
+            @memcpy(out[at..][0..raw.w.len], raw.w);
+            @memcpy(out[at + raw.w.len ..][0..raw.s.len], raw.s);
+            if (r == self.rank) try testing.expectEqualSlices(u8, out[at..][0..lens[r]], local);
+            at += lens[r];
+        }
+        return out;
+    }
+};
+
+test "engram: a wide TP exchange puts every rank's rows at each position of their id, cold and warm" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const gpa = testing.allocator;
+    const rows = 40_000;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var plain = try Table.open(gpa, dir, layer1, rows, 64);
+    defer plain.close();
+    const ids = try gpa.alloc(u32, 140_000);
+    defer gpa.free(ids);
+    var prng = std.Random.DefaultPrng.init(31);
+    for (ids) |*id| id.* = prng.random().uintLessThan(u32, rows);
+    const want = try plain.read(gpa, ids);
+    defer want.deinit(gpa);
+    const uniq = try gpa.dupe(u32, ids);
+    defer gpa.free(uniq);
+    std.mem.sort(u32, uniq, {}, std.sort.asc(u32));
+    var distinct: usize = 0;
+    for (uniq, 0..) |id, i| if (i == 0 or id != uniq[i - 1]) {
+        uniq[distinct] = id;
+        distinct += 1;
+    };
+    for ([_][2]u32{ .{ 2, 0 }, .{ 4, 3 } }) |world| {
+        // Each set of the cache holds exactly its 8 ids of the table, so the cold pass leaves every row warm.
+        var cache = try RowCache.init(gpa, rows, plain.w_row, plain.sdim);
+        defer cache.deinit();
+        var table = plain;
+        table.cache = &cache;
+        var peers: StripePeers = .{ .plain = &plain, .uniq = uniq[0..distinct], .size = world[0], .rank = world[1] };
+        const ex: ShardExchange = .{ .rank = world[1], .size = world[0], .ctx = &peers, .all_gather = StripePeers.gather };
+        for ([_]bool{ false, true }) |warm| {
+            try testing.expectEqual(warm, cache.hasAll(ids));
+            const got = try table.readSharded(gpa, ids, ex);
+            defer got.deinit(gpa);
+            try testing.expectEqualSlices(u8, want.w, got.w);
+            try testing.expectEqualSlices(u8, want.s, got.s);
+        }
+    }
+}
+
+test "engram: a stripe orders a wide batch by id, then position, at every id width" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(5);
+    const ids = try gpa.alloc(u32, 3 * WIDE_READ_ROWS + 1);
+    defer gpa.free(ids);
+    const got = try gpa.alloc(u32, ids.len);
+    defer gpa.free(got);
+    const want = try gpa.alloc(u32, ids.len);
+    defer gpa.free(want);
+    for ([_]u32{ 0, 7, 2047, 1 << 22, std.math.maxInt(u32) }) |top| {
+        for (ids) |*id| id.* = prng.random().uintAtMost(u32, top);
+        ids[0] = top;
+        for (want, 0..) |*pos, i| pos.* = @intCast(i);
+        std.mem.sort(u32, want, @as([]const u32, ids), Stripe.less);
+        Stripe.sortById(gpa, ids, got);
+        try testing.expectEqualSlices(u32, want, got);
+    }
+}
+
 test "engram: a prefetch hands each span's rows as a gather of the same ids would" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -1741,6 +2409,40 @@ test "engram: a prefetch hands each span's rows as a gather of the same ids woul
         const n = (hi - lo) * 2 * 64;
         try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..n], mlx.mlx_array_data_float32(got).?[0..n]);
     };
+}
+
+test "engram: a prefetch of a rank's slices reads exactly those tokens' rows, in the order of the slices" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeFp8Fixture(io, td.dir, true);
+    var buf: [512]u8 = undefined;
+    var t = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, 4, 64);
+    defer t.close();
+    // 6 tokens, 2 layers, 2 columns, ids [(token * 2 + layer) * 2 + column]; a rank's slices are tokens 1..3 and 4..6.
+    var ids: [6 * 2 * 2]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 3 + 1) % 4);
+    const slices = [_][2]usize{ .{ 1, 3 }, .{ 4, 6 } };
+    const mine = try Prefetch.sliceIds(testing.allocator, &ids, 2 * 2, &slices);
+    defer testing.allocator.free(mine);
+    try testing.expectEqualSlices(u32, ids[4..12], mine[0..8]);
+    try testing.expectEqualSlices(u32, ids[16..24], mine[8..16]);
+    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 4, &.{.{ 5, 7 }}));
+    try testing.expectError(error.EngramRead, Prefetch.sliceIds(testing.allocator, &ids, 4, &.{.{ 3, 2 }}));
+    const tables = [_]*const Table{ &t, &t };
+    var pf = try Prefetch.start(testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = mine }}, 2, 4);
+    defer pf.finish();
+    try testing.expect(pf.matches(0, mine) and !pf.matches(0, &ids));
+    for (0..2) |layer| {
+        var want_ids: [8]u32 = undefined;
+        for ([_]usize{ 1, 2, 4, 5 }, 0..) |tok, j| @memcpy(want_ids[j * 2 ..][0..2], ids[(tok * 2 + layer) * 2 ..][0..2]);
+        const want = try t.read(testing.allocator, want_ids[0..8]);
+        defer want.deinit(testing.allocator);
+        const got = try pf.take(0, layer, 0);
+        defer got.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, want.w, got.w);
+        try testing.expectEqualSlices(u8, want.s, got.s);
+    }
 }
 
 test "engram: an id repeated within a batch is read from the shard once and fills every place it sits" {

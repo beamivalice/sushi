@@ -9,6 +9,12 @@ pub const Table = engram.Table;
 pub const RowCache = engram.RowCache;
 pub const ReadPool = engram.ReadPool;
 pub const Prefetch = engram.Prefetch;
+pub const ShardExchange = engram.ShardExchange;
+
+pub fn tpShardExchange(tokens: usize) ?ShardExchange {
+    if (tokens <= cfg_mod.narrow_rows) return null;
+    return engram.tpShardExchange();
+}
 pub const cache_rows = engram.cache_rows;
 pub const cacheBytes = engram.cacheBytes;
 pub const MAX_COLS = engram.MAX_COLS;
