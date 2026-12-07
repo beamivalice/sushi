@@ -15,6 +15,7 @@ const repl_tools = @import("../repl_tools.zig");
 const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
 const native_worker = @import("native_worker.zig");
+const worker_log = @import("worker_log.zig");
 
 pub const MAX_WORKERS: usize = 64;
 pub const MAX_WAIT_MS: u64 = 30_000;
@@ -106,8 +107,6 @@ pub const WorkerPool = struct {
     /// Atomic so `status(wid, wait_ms)` observes shutdown without taking `WorkerPool.mu` under `w.tel.mu`.
     shutting_down: std.atomic.Value(bool) = .init(false),
     workers: std.ArrayList(*Worker) = .empty,
-    /// Optional loopback MCP URL exported to worker `bash` tools as `SUSHI_MCP_URL` (guarded by `mu`).
-    mcp_url: ?[]u8 = null,
     /// Optional in-process board hooks attached to spawned native workers (guarded by `mu`).
     board_hooks: ?BoardHooks = null,
 
@@ -125,15 +124,6 @@ pub const WorkerPool = struct {
             .root = root,
             .api_key = api_key,
         };
-    }
-
-    /// Replaces (or clears when empty) the owned MCP endpoint URL exported to future workers as `SUSHI_MCP_URL`.
-    pub fn setMcpUrl(self: *WorkerPool, url: []const u8) !void {
-        const copy: ?[]u8 = if (url.len > 0) try self.allocator.dupe(u8, url) else null;
-        self.mu.lockUncancelable(self.io);
-        if (self.mcp_url) |old| self.allocator.free(old);
-        self.mcp_url = copy;
-        self.mu.unlock(self.io);
     }
 
     /// Attaches (or clears) in-process message-board hooks for future native workers.
@@ -176,13 +166,10 @@ pub const WorkerPool = struct {
         self.mu.lockUncancelable(self.io);
         var list = self.workers;
         self.workers = .empty;
-        const mcp_url = self.mcp_url;
-        self.mcp_url = null;
         self.mu.unlock(self.io);
 
         for (list.items) |w| w.release();
         list.deinit(self.allocator);
-        if (mcp_url) |u| self.allocator.free(u);
     }
 
     /// Caller holds `self.mu`. Returns true if `wid` or `worker_name` collides with any
@@ -267,8 +254,6 @@ pub const WorkerPool = struct {
         errdefer if (wid_owned) |p| a.free(p);
         var worker_name_owned: ?[]u8 = null;
         errdefer if (worker_name_owned) |p| a.free(p);
-        var mcp_url_snapshot: ?[]u8 = null;
-        defer if (mcp_url_snapshot) |p| a.free(p);
         var board_hooks_snapshot: ?BoardHooks = null;
 
         // 1. Pre-check capacity, shutdown, and name collisions; reserve monotonic worker id.
@@ -305,7 +290,6 @@ pub const WorkerPool = struct {
             };
             wid_owned = try a.dupe(u8, wid_slice);
             worker_name_owned = try a.dupe(u8, req_name orelse wid_owned.?);
-            mcp_url_snapshot = if (self.mcp_url) |u| try a.dupe(u8, u) else null;
             board_hooks_snapshot = self.board_hooks;
         }
 
@@ -353,6 +337,7 @@ pub const WorkerPool = struct {
         var worker_owned: ?*Worker = worker;
         errdefer if (worker_owned) |w| w.deinit();
 
+        worker.tel.initLog(worker.id, worker.name) catch {};
         worker.native = try native_worker.NativeWorker.start(a, self.io, &worker.tel, .{
             .worker_id = worker.id,
             .worker_name = worker.name,
@@ -360,7 +345,6 @@ pub const WorkerPool = struct {
             .model = worker.model,
             .sushi_url = self.sushi_url,
             .api_key = self.api_key,
-            .mcp_url = mcp_url_snapshot,
             .tools = req.tools,
             .thinking = req.thinking,
             .system_prompt = req.system_prompt,
@@ -556,12 +540,7 @@ pub const WorkerPool = struct {
 
         for (matched[0..matched_len]) |w| {
             const nw = w.native orelse continue;
-            // Phase 2 wires `seq` directly into `NativeWorker` to deduplicate unread notices.
-            const outcome_res = if (@hasDecl(native_worker.NativeWorker, "deliverBoardMessageWithSeq"))
-                nw.deliverBoardMessageWithSeq(msg, seq, mode)
-            else
-                nw.deliverBoardMessage(msg, mode);
-            if (outcome_res) |outcome| {
+            if (nw.deliverBoardMessageWithSeq(seq, msg, mode)) |outcome| {
                 switch (outcome) {
                     .steered => summary.steered += 1,
                     .woken => summary.woken += 1,
@@ -729,6 +708,13 @@ pub const WorkerPool = struct {
                 w.tel.cached_tokens,
             });
         }
+        const think_prev = w.tel.thinkingPreviewLocked();
+        if (think_prev.len > 0) {
+            try out.print(a, ",\"thinking_preview\":{f}", .{json_text.Str{ .s = think_prev }});
+        }
+        if (w.tel.logPath()) |lp| {
+            try out.print(a, ",\"log_path\":{f}", .{json_text.Str{ .s = lp }});
+        }
         if (w.tel.state == .exited or include_details) {
             if (w.tel.exit_code) |ec| {
                 try out.print(a, ",\"exit_code\":{d}", .{ec});
@@ -755,6 +741,87 @@ pub const WorkerPool = struct {
             try out.append(a, ']');
         }
         try out.append(a, '}');
+    }
+
+    /// Queries a worker's categorized action + thinking log (and live turn streaming snapshot)
+    /// by worker `id` OR `name`.
+    pub fn workerLog(
+        self: *WorkerPool,
+        allocator: std.mem.Allocator,
+        worker_id_or_name: []const u8,
+        category_opt: ?[]const u8,
+        since: u64,
+        limit_opt: ?usize,
+    ) ![]u8 {
+        const category = try worker_log.parseCategoryFilter(category_opt);
+        const w = self.findWorker(worker_id_or_name) orelse return error.WorkerNotFound;
+        defer w.release();
+        const limit = limit_opt orelse worker_log.DEFAULT_QUERY_LIMIT;
+
+        // Snapshot live stream & session telemetry under `w.tel.mu`, then release BEFORE locking `WorkerLog.mu`.
+        var state_name: []const u8 = "running";
+        var turns: u64 = 0;
+        var tool_calls: u64 = 0;
+        var prompt_tokens: u64 = 0;
+        var completion_tokens: u64 = 0;
+        var cached_tokens: u64 = 0;
+        var thinking_chars: usize = 0;
+        var streaming_chars: usize = 0;
+        var live_thinking: []u8 = &.{};
+        defer if (live_thinking.len > 0) allocator.free(live_thinking);
+        var live_assistant: []u8 = &.{};
+        defer if (live_assistant.len > 0) allocator.free(live_assistant);
+        var active_tool_copy: ?[]u8 = null;
+        defer if (active_tool_copy) |s| allocator.free(s);
+        var active_tool_args_copy: ?[]u8 = null;
+        defer if (active_tool_args_copy) |s| allocator.free(s);
+
+        w.tel.mu.lockUncancelable(self.io);
+        state_name = w.tel.state.name();
+        turns = w.tel.turns;
+        tool_calls = w.tel.tool_calls;
+        prompt_tokens = w.tel.prompt_tokens;
+        completion_tokens = w.tel.completion_tokens;
+        cached_tokens = w.tel.cached_tokens;
+        thinking_chars = w.tel.thinking_chars;
+        streaming_chars = w.tel.stream_text_buf.items.len;
+        const lt_slice = w.tel.liveThinkingTextLocked();
+        if (lt_slice.len > 0) {
+            live_thinking = allocator.dupe(u8, lt_slice) catch &.{};
+        }
+        const la_slice = w.tel.liveAssistantTextLocked();
+        if (la_slice.len > 0) {
+            live_assistant = allocator.dupe(u8, la_slice) catch &.{};
+        }
+        if (w.tel.active_tool) |at| {
+            active_tool_copy = allocator.dupe(u8, at) catch null;
+        }
+        if (w.tel.active_tool_args) |ata| {
+            active_tool_args_copy = allocator.dupe(u8, ata) catch null;
+        }
+        w.tel.mu.unlock(self.io);
+
+        const snap: worker_log.LiveSnapshot = .{
+            .state = state_name,
+            .turns = turns,
+            .tool_calls = tool_calls,
+            .prompt_tokens = prompt_tokens,
+            .completion_tokens = completion_tokens,
+            .cached_tokens = cached_tokens,
+            .thinking_text = live_thinking,
+            .thinking_chars = thinking_chars,
+            .assistant_text = live_assistant,
+            .streaming_chars = streaming_chars,
+            .active_tool = active_tool_copy,
+            .active_tool_args = active_tool_args_copy,
+        };
+
+        if (w.tel.log) |wl| {
+            return wl.queryJsonWithLive(allocator, w.id, w.name, category, since, limit, snap);
+        }
+        var empty_log = worker_log.WorkerLog{ .allocator = allocator, .io = self.io };
+        defer empty_log.deinit();
+        return empty_log.queryJsonWithLive(allocator, w.id, w.name, category, since, limit, snap);
     }
 };
 
@@ -816,6 +883,7 @@ const MockSushiServer = struct {
     port: u16,
     stop: std.atomic.Value(bool) = .init(false),
     pause_on_marker: ?[]const u8 = null,
+    usage_chunk: ?[]const u8 = null,
     paused: std.atomic.Value(bool) = .init(false),
     release_pause: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
@@ -925,7 +993,7 @@ const MockSushiServer = struct {
                     }
                 }
                 _ = sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"-done\"}}]}\n\n");
-                _ = sendChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n");
+                if (self.usage_chunk) |uc| _ = sendChunk(cfd, uc);
                 _ = sendChunk(cfd, "data: [DONE]\n\n");
                 _ = sendChunk(cfd, "");
                 return;
@@ -942,7 +1010,7 @@ const MockSushiServer = struct {
         var chunk_buf: [256]u8 = undefined;
         const delta = std.fmt.bufPrint(&chunk_buf, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}\n\n", .{reply}) catch return;
         _ = sendChunk(cfd, delta);
-        _ = sendChunk(cfd, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n");
+        if (self.usage_chunk) |uc| _ = sendChunk(cfd, uc);
         _ = sendChunk(cfd, "data: [DONE]\n\n");
         _ = sendChunk(cfd, "");
     }
@@ -996,7 +1064,19 @@ test "worker_pool: spawn, streaming_text separation, queued counters, interrupt 
     const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
     defer a.free(root_real);
 
-    var srv: MockSushiServer = .{ .lfd = -1, .port = 0, .pause_on_marker = "PAUSE_TURN_2" };
+    var log_tmp = testing.tmpDir(.{});
+    defer log_tmp.cleanup();
+    const log_dir = try log_tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(log_dir);
+    var env_guard = try worker_log.EnvLogDirGuard.set(a, log_dir);
+    defer env_guard.restore();
+
+    var srv: MockSushiServer = .{
+        .lfd = -1,
+        .port = 0,
+        .pause_on_marker = "PAUSE_TURN_2",
+        .usage_chunk = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":15,\"prompt_tokens_details\":{\"cached_tokens\":80}}}\n\n",
+    };
     try srv.start();
     defer srv.shutdown();
 
@@ -1075,6 +1155,21 @@ test "worker_pool: spawn, streaming_text separation, queued counters, interrupt 
     try testing.expectEqual(@as(i64, 1), w0.get("queued_steers").?.integer);
     try testing.expectEqual(@as(i64, 1), w0.get("queued_follow_ups").?.integer);
     try testing.expect(w0.get("pid") == null);
+    try testing.expect(std.mem.startsWith(u8, w0.get("log_path").?.string, log_dir));
+    try testing.expect(std.mem.startsWith(u8, st2_p.value.object.get("log_path").?.string, log_dir));
+
+    // Verify `workerLog` returns live streaming snapshot (`live.assistant_text`, `counts`, `entries`, `log_path`).
+    try testing.expectError(error.InvalidCategory, pool.workerLog(a, "bee", "bogus", 0, 50));
+    try testing.expectError(error.WorkerNotFound, pool.workerLog(a, "missing", null, 0, 50));
+    const log_j = try pool.workerLog(a, "bee", null, 0, 50);
+    defer a.free(log_j);
+    var log_p = try std.json.parseFromSlice(std.json.Value, a, log_j, .{});
+    defer log_p.deinit();
+    try testing.expectEqualStrings("running", log_p.value.object.get("state").?.string);
+    const live_obj = log_p.value.object.get("live").?.object;
+    try testing.expectEqualStrings("turn-2-live", live_obj.get("assistant_text").?.string);
+    try testing.expect(std.mem.startsWith(u8, log_p.value.object.get("log_path").?.string, log_dir));
+    try testing.expect(log_p.value.object.get("counts").?.object.get("lifecycle").?.integer >= 1);
 
     // 3. CancelSlot.bindWake wakes a 30s `status(wait_ms)` promptly at 0% CPU.
     {

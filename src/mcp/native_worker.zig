@@ -138,9 +138,8 @@ fn trimTrailingIncompleteUtf8(s: []const u8) []const u8 {
     return if (s.len - lead_idx < expected) s[0..lead_idx] else s;
 }
 
-/// Shared worker telemetry & status state embedded by `pi_bridge.Worker` (and usable standalone in tests).
-/// Lock order: `Telemetry.mu` is always a leaf lock (`Bridge.mu` -> `Telemetry.mu`, `stdin_mu` -> `Telemetry.mu`,
-/// `mailbox_mu` -> `Telemetry.mu`).
+/// Shared worker telemetry & status state embedded by `worker_pool.Worker` (and usable standalone in tests).
+/// Lock order: `Telemetry.mu` is always a leaf lock (`WorkerPool.mu` -> `mailbox_mu` -> `Telemetry.mu`).
 pub const Telemetry = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1038,7 +1037,6 @@ fn buildBashEnvironMap(
     worker_name: []const u8,
     sushi_url: []const u8,
     api_key_opt: ?[]const u8,
-    mcp_url_opt: ?[]const u8,
 ) !std.process.Environ.Map {
     var env_map = std.process.Environ.Map.init(allocator);
     errdefer env_map.deinit();
@@ -1052,15 +1050,6 @@ fn buildBashEnvironMap(
     }
     try env_map.put("SUSHI_AGENT_NAME", worker_name);
     try env_map.put("SUSHI_URL", sushi_url);
-    if (mcp_url_opt) |u| {
-        if (u.len > 0) {
-            try env_map.put("SUSHI_MCP_URL", u);
-        } else {
-            _ = env_map.swapRemove("SUSHI_MCP_URL");
-        }
-    } else {
-        _ = env_map.swapRemove("SUSHI_MCP_URL");
-    }
     if (api_key_opt) |k| {
         if (k.len > 0) {
             try env_map.put("SUSHI_API_KEY", k);
@@ -1262,7 +1251,6 @@ pub const SpawnConfig = struct {
     model: []const u8,
     sushi_url: []const u8,
     api_key: ?[]const u8 = null,
-    mcp_url: ?[]const u8 = null,
     tools: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
     system_prompt: ?[]const u8 = null,
@@ -1270,6 +1258,13 @@ pub const SpawnConfig = struct {
     initial_prompt: []const u8,
     board_hooks: ?BoardHooks = null,
     max_turns: u64 = MAX_TURNS_PER_BURST,
+};
+
+const QueuedPrompt = struct {
+    text: []u8,
+    /// Non-zero when delivered verbatim from a board `@mention` at this sequence number,
+    /// so `maybeInjectUnreadBoardNotice` never double-notifies for the exact same message.
+    board_seq: u64 = 0,
 };
 
 pub const NativeWorker = struct {
@@ -1283,7 +1278,6 @@ pub const NativeWorker = struct {
     model: []u8,
     sushi_url: []u8,
     api_key: ?[]u8,
-    mcp_url: ?[]u8,
     thinking: ?[]u8,
     system_prompt_text: []u8,
     allow: ToolAllowlist,
@@ -1295,6 +1289,8 @@ pub const NativeWorker = struct {
     last_notified_board_seq: u64 = 0,
     last_board_clear_gen: u64 = 0,
     current_turn: u64 = 0,
+    delivered_mention_seqs: [64]u64 = @splat(0),
+    delivered_mention_len: usize = 0,
 
     // Self-pipe (`abort_pipe[0]` polled inside `bash`, `abort_pipe[1]` poked on abort/terminate).
     abort_pipe: [2]posix.fd_t,
@@ -1311,8 +1307,8 @@ pub const NativeWorker = struct {
     // Mailbox (`mailbox_mu` -> `tel.mu` lock order; never reversed).
     mailbox_mu: std.Io.Mutex = .init,
     mailbox_cv: std.Io.Condition = .init,
-    steer_queue: std.ArrayList([]u8) = .empty,
-    follow_up_queue: std.ArrayList([]u8) = .empty,
+    steer_queue: std.ArrayList(QueuedPrompt) = .empty,
+    follow_up_queue: std.ArrayList(QueuedPrompt) = .empty,
     abort_requested: bool = false,
     terminating: bool = false,
     cmd_seq: u64 = 0,
@@ -1356,8 +1352,6 @@ pub const NativeWorker = struct {
         errdefer allocator.free(sushi_url);
         const api_key: ?[]u8 = if (cfg.api_key) |k| (if (k.len > 0) try allocator.dupe(u8, k) else null) else null;
         errdefer if (api_key) |k| allocator.free(k);
-        const mcp_url: ?[]u8 = if (cfg.mcp_url) |u| (if (u.len > 0) try allocator.dupe(u8, u) else null) else null;
-        errdefer if (mcp_url) |u| allocator.free(u);
         const thinking: ?[]u8 = if (cfg.thinking) |t| (if (t.len > 0) try allocator.dupe(u8, t) else null) else null;
         errdefer if (thinking) |t| allocator.free(t);
         const init_prompt = try allocator.dupe(u8, cfg.initial_prompt);
@@ -1376,7 +1370,6 @@ pub const NativeWorker = struct {
             .model = model,
             .sushi_url = sushi_url,
             .api_key = api_key,
-            .mcp_url = mcp_url,
             .thinking = thinking,
             .system_prompt_text = sys_prompt,
             .allow = allow,
@@ -1384,12 +1377,12 @@ pub const NativeWorker = struct {
             .max_turns = @max(@as(u64, 1), cfg.max_turns),
             .abort_pipe = abort_pipe,
         };
-        self.follow_up_queue.append(allocator, init_prompt) catch |err| {
+        self.follow_up_queue.append(allocator, .{ .text = init_prompt }) catch |err| {
             // Cleanup handled by outer errdefers; `follow_up_queue` has 0 items.
             return err;
         };
 
-        // Ensure worker log is initialized (shared with `pi_bridge.Worker` if already initialized there).
+        // Ensure worker log is initialized (shared with `worker_pool.Worker` if already initialized there).
         tel.initLog(cfg.worker_id, cfg.worker_name) catch {};
         {
             const spawn_sum = std.fmt.allocPrint(allocator, "spawned sushi worker (model={s} cwd={s})", .{ cfg.model, cfg.cwd }) catch null;
@@ -1477,6 +1470,18 @@ pub const NativeWorker = struct {
         return false;
     }
 
+    pub fn queuedSteers(self: *NativeWorker) usize {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.steer_queue.items.len;
+    }
+
+    pub fn queuedFollowUps(self: *NativeWorker) usize {
+        self.mailbox_mu.lockUncancelable(self.io);
+        defer self.mailbox_mu.unlock(self.io);
+        return self.follow_up_queue.items.len;
+    }
+
     pub fn steer(self: *NativeWorker, message: []const u8) ![]u8 {
         const msg_copy = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(msg_copy);
@@ -1486,7 +1491,7 @@ pub const NativeWorker = struct {
             self.mailbox_mu.unlock(self.io);
             return error.WorkerNotRunning;
         }
-        try self.steer_queue.append(self.allocator, msg_copy);
+        try self.steer_queue.append(self.allocator, .{ .text = msg_copy });
         self.cmd_seq += 1;
         const seq = self.cmd_seq;
 
@@ -1524,7 +1529,7 @@ pub const NativeWorker = struct {
             self.mailbox_mu.unlock(self.io);
             return error.WorkerNotRunning;
         }
-        try self.follow_up_queue.append(self.allocator, msg_copy);
+        try self.follow_up_queue.append(self.allocator, .{ .text = msg_copy });
         self.cmd_seq += 1;
         const seq = self.cmd_seq;
 
@@ -1558,6 +1563,12 @@ pub const NativeWorker = struct {
     pub const DeliverOutcome = enum { steered, woken, queued, exited };
 
     pub fn deliverBoardMessage(self: *NativeWorker, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
+        return self.deliverBoardMessageWithSeq(0, message, mode);
+    }
+
+    /// Like `deliverBoardMessage`, additionally tagging the queued message with its board `seq`
+    /// so `maybeInjectUnreadBoardNotice` never double-notifies for a message already delivered verbatim.
+    pub fn deliverBoardMessageWithSeq(self: *NativeWorker, seq: u64, message: []const u8, mode: DeliveryMode) !DeliverOutcome {
         const msg_copy = try self.allocator.dupe(u8, message);
         errdefer self.allocator.free(msg_copy);
 
@@ -1590,12 +1601,12 @@ pub const NativeWorker = struct {
         }
 
         if (outcome == .steered) {
-            self.steer_queue.append(self.allocator, msg_copy) catch |err| {
+            self.steer_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq }) catch |err| {
                 self.mailbox_mu.unlock(self.io);
                 return err;
             };
         } else {
-            self.follow_up_queue.append(self.allocator, msg_copy) catch |err| {
+            self.follow_up_queue.append(self.allocator, .{ .text = msg_copy, .board_seq = seq }) catch |err| {
                 if (outcome == .woken) {
                     self.tel.mu.lockUncancelable(self.io);
                     if (self.tel.state == .running) self.tel.state = st;
@@ -1636,9 +1647,9 @@ pub const NativeWorker = struct {
         }
         self.abort_requested = true;
         // Drop any queued follow-ups/steers from before abort so the worker deterministically settles to `idle`.
-        for (self.steer_queue.items) |m| self.allocator.free(m);
+        for (self.steer_queue.items) |m| self.allocator.free(m.text);
         self.steer_queue.clearRetainingCapacity();
-        for (self.follow_up_queue.items) |m| self.allocator.free(m);
+        for (self.follow_up_queue.items) |m| self.allocator.free(m.text);
         self.follow_up_queue.clearRetainingCapacity();
         self.cmd_seq += 1;
         const seq = self.cmd_seq;
@@ -1703,9 +1714,9 @@ pub const NativeWorker = struct {
         self.terminateAndJoin();
         _ = std.c.close(self.abort_pipe[0]);
         _ = std.c.close(self.abort_pipe[1]);
-        for (self.steer_queue.items) |m| a.free(m);
+        for (self.steer_queue.items) |m| a.free(m.text);
         self.steer_queue.deinit(a);
-        for (self.follow_up_queue.items) |m| a.free(m);
+        for (self.follow_up_queue.items) |m| a.free(m.text);
         self.follow_up_queue.deinit(a);
         a.free(self.worker_id);
         a.free(self.worker_name);
@@ -1713,7 +1724,6 @@ pub const NativeWorker = struct {
         a.free(self.model);
         a.free(self.sushi_url);
         if (self.api_key) |k| a.free(k);
-        if (self.mcp_url) |u| a.free(u);
         if (self.thinking) |t| a.free(t);
         a.free(self.system_prompt_text);
         a.destroy(self);
@@ -1731,14 +1741,14 @@ pub const NativeWorker = struct {
         return self.terminating;
     }
 
-    fn popNextSteer(self: *NativeWorker) ?[]u8 {
+    fn popNextSteer(self: *NativeWorker) ?QueuedPrompt {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
         if (self.steer_queue.items.len == 0) return null;
         return self.steer_queue.orderedRemove(0);
     }
 
-    fn popNextFollowUp(self: *NativeWorker) ?[]u8 {
+    fn popNextFollowUp(self: *NativeWorker) ?QueuedPrompt {
         self.mailbox_mu.lockUncancelable(self.io);
         defer self.mailbox_mu.unlock(self.io);
         if (self.follow_up_queue.items.len == 0) return null;
@@ -1773,7 +1783,7 @@ pub const NativeWorker = struct {
             return .{ .output = try a.dupe(u8, "error: aborted"), .is_error = true };
         }
 
-        var env_map = try buildBashEnvironMap(a, self.worker_name, self.sushi_url, self.api_key, self.mcp_url);
+        var env_map = try buildBashEnvironMap(a, self.worker_name, self.sushi_url, self.api_key);
         defer env_map.deinit();
 
         const argv = [_][]const u8{ "/bin/sh", "-c", command };
@@ -2066,7 +2076,9 @@ pub const NativeWorker = struct {
             });
             return .{ .output = out_err, .is_error = true };
         };
-        self.observeBoardHeadFromJson(res);
+        // Bug 1 fix: do NOT advance `last_seen_board_seq` to `head` on `board_post`!
+        // `Board.unreadInfo` already excludes own messages (`m.agent == self_agent`), so
+        // unread peer messages posted before our post stay unread until we actually read them.
         {
             const preview = worker_log.makeCompactSummary(a, text, 180) catch null;
             defer if (preview) |p| a.free(p);
@@ -2129,9 +2141,9 @@ pub const NativeWorker = struct {
             });
             return .{ .output = out_err, .is_error = true };
         };
-        self.observeBoardHeadFromJson(res);
+        self.observeBoardReadFromJson(res);
         {
-            const sum = std.fmt.allocPrint(a, "since={d} limit={d} head={d}", .{ since, limit, self.last_seen_board_seq }) catch null;
+            const sum = std.fmt.allocPrint(a, "since={d} limit={d} seen={d}", .{ since, limit, self.last_seen_board_seq }) catch null;
             defer if (sum) |s| a.free(s);
             self.tel.appendLog(.{
                 .turn = self.current_turn,
@@ -2145,24 +2157,109 @@ pub const NativeWorker = struct {
         return .{ .output = res, .is_error = false };
     }
 
-    fn observeBoardHeadFromJson(self: *NativeWorker, json_body: []const u8) void {
+    /// Bug 2 fix: advances `last_seen_board_seq` ONLY to the last returned message's `seq`
+    /// (never jumping past unread messages on `limit=N` or empty `messages`), while rebasing
+    /// cleanly if `clear_gen` changed.
+    fn observeBoardReadFromJson(self: *NativeWorker, json_body: []const u8) void {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, json_body, .{}) catch return;
         defer parsed.deinit();
         if (parsed.value != .object) return;
-        const hv = parsed.value.object.get("head") orelse return;
-        if (hv != .integer) return;
-        const head = std.math.cast(u64, hv.integer) orelse return;
-        if (head < self.last_seen_board_seq) {
-            self.last_seen_board_seq = head;
-            self.last_notified_board_seq = head;
+        const obj = parsed.value.object;
+
+        if (obj.get("clear_gen")) |cgv| if (cgv == .integer) {
+            if (std.math.cast(u64, cgv.integer)) |cg| {
+                if (cg != self.last_board_clear_gen) {
+                    self.last_board_clear_gen = cg;
+                    self.last_seen_board_seq = 0;
+                    self.last_notified_board_seq = 0;
+                    self.delivered_mention_len = 0;
+                }
+            }
+        };
+
+        const msgs_v = obj.get("messages") orelse return;
+        if (msgs_v != .array or msgs_v.array.items.len == 0) return;
+
+        var max_seq: u64 = 0;
+        for (msgs_v.array.items) |item| {
+            if (item != .object) continue;
+            const sv = item.object.get("seq") orelse continue;
+            if (sv != .integer) continue;
+            if (std.math.cast(u64, sv.integer)) |s| {
+                if (s > max_seq) max_seq = s;
+            }
+        }
+        if (max_seq > self.last_seen_board_seq) {
+            self.last_seen_board_seq = max_seq;
+            self.last_notified_board_seq = @max(self.last_notified_board_seq, max_seq);
+            self.compactDeliveredMentionSeqs();
+        }
+    }
+
+    fn syncBoardClearGen(self: *NativeWorker) void {
+        const hooks = self.board_hooks orelse return;
+        const unreadFn = hooks.unreadInfoFn orelse return;
+        const info = unreadFn(hooks.ctx, self.last_seen_board_seq, self.worker_name);
+        if (info.clear_gen != self.last_board_clear_gen or info.head < self.last_seen_board_seq) {
+            self.last_board_clear_gen = info.clear_gen;
+            self.last_seen_board_seq = 0;
+            self.last_notified_board_seq = 0;
+            self.delivered_mention_len = 0;
+        }
+    }
+
+    fn compactDeliveredMentionSeqs(self: *NativeWorker) void {
+        var changed = true;
+        while (changed) {
+            changed = false;
+            var i: usize = 0;
+            while (i < self.delivered_mention_len) {
+                const s = self.delivered_mention_seqs[i];
+                if (s <= self.last_seen_board_seq) {
+                    self.delivered_mention_len -= 1;
+                    self.delivered_mention_seqs[i] = self.delivered_mention_seqs[self.delivered_mention_len];
+                    changed = true;
+                } else if (s == self.last_seen_board_seq + 1) {
+                    self.last_seen_board_seq = s;
+                    self.last_notified_board_seq = @max(self.last_notified_board_seq, s);
+                    self.delivered_mention_len -= 1;
+                    self.delivered_mention_seqs[i] = self.delivered_mention_seqs[self.delivered_mention_len];
+                    changed = true;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Bug 3 fix: records a board `seq` delivered verbatim via `@mention` so `maybeInjectUnreadBoardNotice`
+    /// never injects a duplicate `[board] N unread peer message(s)` notice for that exact message.
+    fn recordDeliveredBoardSeq(self: *NativeWorker, seq: u64) void {
+        if (seq == 0) return;
+        self.syncBoardClearGen();
+        if (seq <= self.last_seen_board_seq) return;
+        if (seq == self.last_seen_board_seq + 1) {
+            self.last_seen_board_seq = seq;
+            self.last_notified_board_seq = @max(self.last_notified_board_seq, seq);
+            self.compactDeliveredMentionSeqs();
+            return;
+        }
+        for (self.delivered_mention_seqs[0..self.delivered_mention_len]) |existing| {
+            if (existing == seq) return;
+        }
+        if (self.delivered_mention_len < self.delivered_mention_seqs.len) {
+            self.delivered_mention_seqs[self.delivered_mention_len] = seq;
+            self.delivered_mention_len += 1;
         } else {
-            self.last_seen_board_seq = head;
-            self.last_notified_board_seq = @max(self.last_notified_board_seq, head);
+            // Bounded set full: evict oldest slot to make room for the newest seq.
+            std.mem.copyForwards(u64, self.delivered_mention_seqs[0 .. self.delivered_mention_seqs.len - 1], self.delivered_mention_seqs[1..]);
+            self.delivered_mention_seqs[self.delivered_mention_seqs.len - 1] = seq;
         }
     }
 
     /// Injects a compact 1-line unread board notice into the trailing unsent message when peers
-    /// have posted since `last_seen_board_seq`, and handles `board_clear` (`head < last_seen_board_seq`).
+    /// have posted since `last_seen_board_seq`, skipping messages already delivered verbatim via
+    /// `@mention`, and handles `board_clear` (`clear_gen` change or `head < last_seen_board_seq`).
     fn maybeInjectUnreadBoardNotice(self: *NativeWorker, history: *std.ArrayList(HistoryMsg)) void {
         if (!self.allow.board_read) return;
         const hooks = self.board_hooks orelse return;
@@ -2174,15 +2271,23 @@ pub const NativeWorker = struct {
             self.last_board_clear_gen = info.clear_gen;
             self.last_seen_board_seq = 0;
             self.last_notified_board_seq = 0;
+            self.delivered_mention_len = 0;
             info = unreadFn(hooks.ctx, 0, self.worker_name);
         }
-        if (info.unread_from_others == 0 or info.head <= self.last_notified_board_seq) return;
+        var already_delivered: usize = 0;
+        for (self.delivered_mention_seqs[0..self.delivered_mention_len]) |s| {
+            if (s > self.last_seen_board_seq and s <= info.head) {
+                already_delivered += 1;
+            }
+        }
+        const effective_unread = info.unread_from_others -| already_delivered;
+        if (effective_unread == 0 or info.head <= self.last_notified_board_seq) return;
 
         const a = self.allocator;
         const notice = std.fmt.allocPrint(
             a,
             "[board] {d} unread peer message(s) (head #{d}) — call board_read(since={d}) if relevant to your task",
-            .{ info.unread_from_others, info.head, self.last_seen_board_seq },
+            .{ effective_unread, info.head, self.last_seen_board_seq },
         ) catch return;
         defer a.free(notice);
 
@@ -2287,7 +2392,7 @@ pub const NativeWorker = struct {
 
         outer: while (true) {
             // Wait at 0% CPU on `mailbox_cv` until work arrives or `terminating` is set.
-            var next_prompt: ?[]u8 = null;
+            var next_prompt: ?QueuedPrompt = null;
             self.mailbox_mu.lockUncancelable(self.io);
             while (true) {
                 if (self.terminating) {
@@ -2345,9 +2450,10 @@ pub const NativeWorker = struct {
             self.turn_cancel.reset(self.io);
             self.drainAbortPipe();
 
-            const first_user = next_prompt.?;
-            history.append(a, .{ .user = first_user }) catch {
-                a.free(first_user);
+            const first_item = next_prompt.?;
+            if (first_item.board_seq > 0) self.recordDeliveredBoardSeq(first_item.board_seq);
+            history.append(a, .{ .user = first_item.text }) catch {
+                a.free(first_item.text);
                 continue;
             };
 
@@ -2686,9 +2792,10 @@ pub const NativeWorker = struct {
 
                     // Check for live steering messages right after each tool batch.
                     var steered_any = false;
-                    while (self.popNextSteer()) |steer_msg| {
+                    while (self.popNextSteer()) |steer_item| {
                         steered_any = true;
-                        history.append(a, .{ .user = steer_msg }) catch a.free(steer_msg);
+                        if (steer_item.board_seq > 0) self.recordDeliveredBoardSeq(steer_item.board_seq);
+                        history.append(a, .{ .user = steer_item.text }) catch a.free(steer_item.text);
                     }
                     if (steered_any) burst_turns = 0;
                     continue;
@@ -2733,14 +2840,16 @@ pub const NativeWorker = struct {
                 if (self.steer_queue.items.len > 0) {
                     const sm = self.steer_queue.orderedRemove(0);
                     self.mailbox_mu.unlock(self.io);
-                    history.append(a, .{ .user = sm }) catch a.free(sm);
+                    if (sm.board_seq > 0) self.recordDeliveredBoardSeq(sm.board_seq);
+                    history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
                     burst_turns = 0;
                     continue;
                 }
                 if (self.follow_up_queue.items.len > 0) {
                     const fm = self.follow_up_queue.orderedRemove(0);
                     self.mailbox_mu.unlock(self.io);
-                    history.append(a, .{ .user = fm }) catch a.free(fm);
+                    if (fm.board_seq > 0) self.recordDeliveredBoardSeq(fm.board_seq);
+                    history.append(a, .{ .user = fm.text }) catch a.free(fm.text);
                     burst_turns = 0;
                     continue;
                 }
@@ -3058,7 +3167,6 @@ test "mcp_native_worker: bash timeout kills entire process group and bounds outp
         .model = try a.dupe(u8, "mock"),
         .sushi_url = try a.dupe(u8, "http://127.0.0.1:1"),
         .api_key = null,
-        .mcp_url = try a.dupe(u8, "http://127.0.0.1:12346"),
         .thinking = null,
         .system_prompt_text = try a.dupe(u8, "sys"),
         .allow = .{},
@@ -3074,7 +3182,6 @@ test "mcp_native_worker: bash timeout kills entire process group and bounds outp
         a.free(nw.cwd);
         a.free(nw.model);
         a.free(nw.sushi_url);
-        if (nw.mcp_url) |u| a.free(u);
         a.free(nw.system_prompt_text);
     }
 
@@ -3128,19 +3235,19 @@ test "mcp_native_worker: bash timeout kills entire process group and bounds outp
         try std.testing.expect(res.output.len < 26 * 1024);
     }
 
-    // 3. Environment forwards SUSHI_AGENT_NAME, SUSHI_URL, SUSHI_MCP_URL and scrubs unset SUSHI_API_KEY.
+    // 3. Environment forwards SUSHI_AGENT_NAME, SUSHI_URL and scrubs unset SUSHI_API_KEY.
     {
         var parsed = try std.json.parseFromSlice(
             std.json.Value,
             a,
-            "{\"command\":\"printf '%s|%s|%s|%s' \\\"$SUSHI_AGENT_NAME\\\" \\\"$SUSHI_URL\\\" \\\"$SUSHI_MCP_URL\\\" \\\"${SUSHI_API_KEY:-UNSET}\\\"\"}",
+            "{\"command\":\"printf '%s|%s|%s' \\\"$SUSHI_AGENT_NAME\\\" \\\"$SUSHI_URL\\\" \\\"${SUSHI_API_KEY:-UNSET}\\\"\"}",
             .{},
         );
         defer parsed.deinit();
         const res = try nw.execBash(parsed.value.object);
         defer a.free(res.output);
         try std.testing.expect(!res.is_error);
-        try std.testing.expectEqualStrings("exit_code: 0\nbasher|http://127.0.0.1:1|http://127.0.0.1:12346|UNSET", res.output);
+        try std.testing.expectEqualStrings("exit_code: 0\nbasher|http://127.0.0.1:1|UNSET", res.output);
     }
 
     // 4. Child closing stdout/stderr early (`exec >/dev/null 2>&1; sleep 30`) still respects timeout and kills process cleanly.
@@ -3605,7 +3712,8 @@ test "mcp_native_worker: unread board notice injects on next turn and resets cle
         fn read(raw: *anyopaque, alloc: std.mem.Allocator, _: u64, _: usize) anyerror![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const h = self.head.load(.acquire);
-            return std.fmt.allocPrint(alloc, "{{\"head\":{d},\"messages\":[]}}", .{h});
+            const cg = self.clear_gen.load(.acquire);
+            return std.fmt.allocPrint(alloc, "{{\"head\":{d},\"clear_gen\":{d},\"messages\":[{{\"seq\":{d},\"agent\":\"peer\",\"text\":\"msg\"}}]}}", .{ h, cg, h });
         }
 
         fn unreadInfo(raw: *anyopaque, since_seq: u64, _: []const u8) UnreadInfo {
@@ -4056,4 +4164,173 @@ test "mcp_native_worker: emits all 6 worker_log categories, thinking_preview, an
     try std.testing.expect(std.mem.indexOf(u8, qjson, "all-six-categories-logged") != null);
     try std.testing.expect(std.mem.indexOf(u8, qjson, "hello-log") != null);
     try std.testing.expect(std.mem.indexOf(u8, qjson, "\"duration_ms\":") != null);
+}
+
+test "mcp_native_worker: board cursor fixes (post preserves unread, limited read advances to last seq, mention dedup)" {
+    const mcp_board = @import("board.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var board = mcp_board.Board.init(a, io);
+    defer board.deinit();
+
+    const HooksBridge = struct {
+        b: *mcp_board.Board,
+        fn post(raw: *anyopaque, alloc: std.mem.Allocator, agent: []const u8, text: []const u8, _: DeliveryMode) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var r = try self.b.post(agent, text);
+            defer r.deinit(self.b.allocator);
+            return std.fmt.allocPrint(alloc, "{{\"seq\":{d},\"head\":{d},\"steered\":0,\"woken\":0,\"queued\":0,\"failed\":0}}", .{ r.seq, r.head });
+        }
+        fn read(raw: *anyopaque, alloc: std.mem.Allocator, since: u64, limit: usize) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.b.readJson(alloc, since, limit);
+        }
+        fn unread(raw: *anyopaque, since_seq: u64, self_agent: []const u8) UnreadInfo {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const info = self.b.unreadInfo(since_seq, self_agent);
+            return .{ .head = info.head, .unread_from_others = info.unread_from_others, .clear_gen = info.clear_gen };
+        }
+    };
+    var hb: HooksBridge = .{ .b = &board };
+    const hooks: BoardHooks = .{
+        .ctx = &hb,
+        .postFn = HooksBridge.post,
+        .readFn = HooksBridge.read,
+        .unreadInfoFn = HooksBridge.unread,
+    };
+
+    var abort_pipe: [2]posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&abort_pipe));
+    var tel: Telemetry = .{ .allocator = a, .io = io };
+    defer tel.deinit();
+
+    var nw: NativeWorker = .{
+        .allocator = a,
+        .io = io,
+        .tel = &tel,
+        .worker_id = try a.dupe(u8, "wcur"),
+        .worker_name = try a.dupe(u8, "alice"),
+        .cwd = try a.dupe(u8, "/tmp"),
+        .model = try a.dupe(u8, "mock"),
+        .sushi_url = try a.dupe(u8, "http://127.0.0.1:1"),
+        .api_key = null,
+        .thinking = null,
+        .system_prompt_text = try a.dupe(u8, "sys"),
+        .allow = .{},
+        .board_hooks = hooks,
+        .max_turns = 8,
+        .abort_pipe = abort_pipe,
+    };
+    defer {
+        _ = std.c.close(nw.abort_pipe[0]);
+        _ = std.c.close(nw.abort_pipe[1]);
+        for (nw.steer_queue.items) |m| a.free(m.text);
+        nw.steer_queue.deinit(a);
+        for (nw.follow_up_queue.items) |m| a.free(m.text);
+        nw.follow_up_queue.deinit(a);
+        a.free(nw.worker_id);
+        a.free(nw.worker_name);
+        a.free(nw.cwd);
+        a.free(nw.model);
+        a.free(nw.sushi_url);
+        a.free(nw.system_prompt_text);
+    }
+
+    var history: std.ArrayList(HistoryMsg) = .empty;
+    defer {
+        for (history.items) |m| m.deinit(a);
+        history.deinit(a);
+    }
+
+    // Bug 1 regression: peer posts #1 and #2; alice calls board_post (#3) without reading -> #1 and #2 stay unread!
+    {
+        var p1 = try board.post("bob", "peer msg 1");
+        defer p1.deinit(a);
+        var p2 = try board.post("carol", "peer msg 2");
+        defer p2.deinit(a);
+
+        var post_args = try std.json.parseFromSlice(std.json.Value, a, "{\"text\":\"my status\",\"notify\":false}", .{});
+        defer post_args.deinit();
+        const post_res = try nw.execBoardPost(post_args.value.object);
+        defer a.free(post_res.output);
+        try std.testing.expect(!post_res.is_error);
+        try std.testing.expectEqual(@as(u64, 0), nw.last_seen_board_seq);
+
+        try history.append(a, .{ .user = try a.dupe(u8, "turn1") });
+        nw.maybeInjectUnreadBoardNotice(&history);
+        const msg0 = history.items[history.items.len - 1].user;
+        try std.testing.expect(std.mem.indexOf(u8, msg0, "[board] 2 unread peer message(s) (head #3)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg0, "board_read(since=0)") != null);
+    }
+
+    // Bug 2 regression: board_read(since=0, limit=1) returns only #1 (head=3) -> cursor becomes 1, NOT 3; #2 stays unread!
+    {
+        // Reset notification mark to verify #2 is still unread after partial read.
+        nw.last_notified_board_seq = 0;
+
+        var read_args = try std.json.parseFromSlice(std.json.Value, a, "{\"since\":0,\"limit\":1}", .{});
+        defer read_args.deinit();
+        const read_res = try nw.execBoardRead(read_args.value.object);
+        defer a.free(read_res.output);
+        try std.testing.expect(!read_res.is_error);
+        try std.testing.expectEqual(@as(u64, 1), nw.last_seen_board_seq);
+
+        // Empty read (since=99) must NOT jump cursor past unread #2!
+        var empty_args = try std.json.parseFromSlice(std.json.Value, a, "{\"since\":99,\"limit\":10}", .{});
+        defer empty_args.deinit();
+        const empty_res = try nw.execBoardRead(empty_args.value.object);
+        defer a.free(empty_res.output);
+        try std.testing.expectEqual(@as(u64, 1), nw.last_seen_board_seq);
+
+        try history.append(a, .{ .user = try a.dupe(u8, "turn2") });
+        nw.maybeInjectUnreadBoardNotice(&history);
+        const msg1 = history.items[history.items.len - 1].user;
+        try std.testing.expect(std.mem.indexOf(u8, msg1, "[board] 1 unread peer message(s) (head #3)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg1, "board_read(since=1)") != null);
+
+        // Now read the rest (since=1) -> advances to #3.
+        var rest_args = try std.json.parseFromSlice(std.json.Value, a, "{\"since\":1,\"limit\":10}", .{});
+        defer rest_args.deinit();
+        const rest_res = try nw.execBoardRead(rest_args.value.object);
+        defer a.free(rest_res.output);
+        try std.testing.expectEqual(@as(u64, 3), nw.last_seen_board_seq);
+    }
+
+    // Bug 3 regression: @mention delivered verbatim via `deliverBoardMessageWithSeq` does NOT double-notify!
+    {
+        // Case 3a: contiguous mention #4 delivered verbatim -> zero duplicate unread notice.
+        var p4 = try board.post("bob", "@alice check this");
+        defer p4.deinit(a);
+        try std.testing.expectEqual(@as(u64, 4), p4.seq);
+        const out4 = try nw.deliverBoardMessageWithSeq(p4.seq, "[Board #4 from @bob]\n@alice check this", .auto);
+        try std.testing.expectEqual(NativeWorker.DeliverOutcome.steered, out4);
+        try std.testing.expectEqual(@as(usize, 1), nw.queuedSteers());
+
+        const popped4 = nw.popNextSteer().?;
+        try std.testing.expectEqual(@as(u64, 4), popped4.board_seq);
+        nw.recordDeliveredBoardSeq(popped4.board_seq);
+        try history.append(a, .{ .user = popped4.text });
+        nw.maybeInjectUnreadBoardNotice(&history);
+        const msg2 = history.items[history.items.len - 1].user;
+        try std.testing.expect(std.mem.indexOf(u8, msg2, "[board] ") == null);
+        try std.testing.expectEqual(@as(u64, 4), nw.last_seen_board_seq);
+
+        // Case 3b: gapped mention (#5 peer unmentioned, #6 @alice) -> notice reports ONLY 1 unread (#5), not 2!
+        var p5 = try board.post("carol", "general update");
+        defer p5.deinit(a);
+        var p6 = try board.post("bob", "@alice urgent");
+        defer p6.deinit(a);
+        const out6 = try nw.deliverBoardMessageWithSeq(p6.seq, "[Board #6 from @bob]\n@alice urgent", .follow_up);
+        try std.testing.expectEqual(NativeWorker.DeliverOutcome.queued, out6);
+        try std.testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
+
+        const popped6 = nw.popNextFollowUp().?;
+        nw.recordDeliveredBoardSeq(popped6.board_seq);
+        try history.append(a, .{ .user = popped6.text });
+        nw.maybeInjectUnreadBoardNotice(&history);
+        const msg3 = history.items[history.items.len - 1].user;
+        try std.testing.expect(std.mem.indexOf(u8, msg3, "[board] 1 unread peer message(s) (head #6)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg3, "board_read(since=4)") != null);
+    }
 }
