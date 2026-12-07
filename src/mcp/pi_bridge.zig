@@ -52,6 +52,21 @@ pub const WorkerState = enum {
     }
 };
 
+pub const DeliveryMode = enum {
+    auto,
+    steer,
+    follow_up,
+    none,
+
+    pub fn parse(s: []const u8) ?DeliveryMode {
+        if (std.mem.eql(u8, s, "auto")) return .auto;
+        if (std.mem.eql(u8, s, "steer")) return .steer;
+        if (std.mem.eql(u8, s, "follow_up")) return .follow_up;
+        if (std.mem.eql(u8, s, "none")) return .none;
+        return null;
+    }
+};
+
 pub const AgentFlavor = enum {
     omp,
     pi,
@@ -107,6 +122,18 @@ fn truncateUtf8(s: []const u8, max_bytes: usize) []const u8 {
     return s[0..end];
 }
 
+/// Returns the first non-empty trimmed line from `stderr_bytes`, truncated UTF-8 safely to <=160 bytes.
+fn firstNonEmptyLinePreview(stderr_bytes: []const u8) ?[]const u8 {
+    var it = std.mem.splitScalar(u8, stderr_bytes, '\n');
+    while (it.next()) |raw_line| {
+        const trimmed = std.mem.trim(u8, raw_line, " \t\r");
+        if (trimmed.len > 0) {
+            return truncateUtf8(trimmed, MAX_EVENT_FIELD_BYTES);
+        }
+    }
+    return null;
+}
+
 fn decodeWaitStatus(status: c_int) i32 {
     const ustatus: u32 = @bitCast(status);
     if (std.c.W.IFEXITED(ustatus)) {
@@ -155,6 +182,8 @@ const Worker = struct {
     exit_code: ?i32 = null,
     turns: u64 = 0,
     tool_calls: u64 = 0,
+    thinking_chars: usize = 0,
+    last_event_ms: i64 = 0,
     active_tool: ?[]u8 = null,
     last_error: ?[]u8 = null,
     latest_assistant_text: std.ArrayList(u8) = .empty,
@@ -263,6 +292,9 @@ const Worker = struct {
 
         // Auto-cancel blocking extension UI prompts so headless RPC workers never hang.
         if (std.mem.eql(u8, typ, "extension_ui_request")) {
+            self.state_mu.lockUncancelable(self.io);
+            self.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+            self.state_mu.unlock(self.io);
             const method_v = obj.get("method") orelse return;
             const id_v = obj.get("id") orelse return;
             if (method_v == .string and id_v == .string) {
@@ -282,11 +314,12 @@ const Worker = struct {
             return;
         }
 
+        self.state_mu.lockUncancelable(self.io);
+        self.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         if (std.mem.eql(u8, typ, "ready") or std.mem.eql(u8, typ, "available_commands_update")) {
+            self.state_mu.unlock(self.io);
             return;
         }
-
-        self.state_mu.lockUncancelable(self.io);
         var notify = false;
 
         if (std.mem.eql(u8, typ, "response")) {
@@ -325,6 +358,7 @@ const Worker = struct {
             self.saw_agent_end = false;
             self.run_had_error = false;
             self.aborted = false;
+            self.thinking_chars = 0;
             self.stream_text_buf.clearRetainingCapacity();
             self.pushEventLocked("{\"type\":\"agent_start\"}");
             notify = true;
@@ -332,6 +366,7 @@ const Worker = struct {
             self.state = .running;
             self.saw_agent_end = false;
             self.turns += 1;
+            self.thinking_chars = 0;
             const ev = std.fmt.allocPrint(a, "{{\"type\":\"turn_start\",\"turn\":{d}}}", .{self.turns}) catch null;
             if (ev) |s| {
                 defer a.free(s);
@@ -348,6 +383,14 @@ const Worker = struct {
                         if (ame.object.get("content")) |cv| if (cv == .string) {
                             self.stream_text_buf.clearRetainingCapacity();
                             appendBounded(a, &self.stream_text_buf, cv.string, MAX_ASSISTANT_TEXT_BYTES);
+                        };
+                    } else if (std.mem.eql(u8, at.string, "thinking_delta")) {
+                        if (ame.object.get("delta")) |dv| if (dv == .string) {
+                            self.thinking_chars += dv.string.len;
+                        };
+                    } else if (std.mem.eql(u8, at.string, "thinking_end")) {
+                        if (ame.object.get("content")) |cv| if (cv == .string) {
+                            self.thinking_chars = @max(self.thinking_chars, cv.string.len);
                         };
                     } else if (std.mem.eql(u8, at.string, "error")) {
                         self.run_had_error = true;
@@ -627,6 +670,7 @@ const Worker = struct {
         self.setActiveToolLocked(null);
         self.exit_code = exit_code;
         self.state = .exited;
+        self.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
         const ev = std.fmt.allocPrint(self.allocator, "{{\"type\":\"exited\",\"exit_code\":{d}}}", .{exit_code}) catch null;
         if (ev) |s| {
             defer self.allocator.free(s);
@@ -996,22 +1040,9 @@ pub const Bridge = struct {
         // Build argv for the detected flavor (`omp`, `pi`, or generic mock/custom executable).
         var argv: std.ArrayList([]const u8) = .empty;
         defer argv.deinit(a);
-        try argv.appendSlice(a, &.{ agent_exe, "--mode", "rpc", "--no-session" });
-
         const provider_model = try std.fmt.allocPrint(a, "sushi/{s}", .{chosen_model});
         defer a.free(provider_model);
-
-        switch (flavor) {
-            .omp => {
-                try argv.appendSlice(a, &.{ "--offline", "--no-lsp", "--no-pty", "--cwd", confined_cwd, "--model", provider_model });
-            },
-            .pi => {
-                try argv.appendSlice(a, &.{ "--offline", "--no-extensions", "--no-skills", "--agent-dir", ephemeral_dir, "--model", provider_model });
-            },
-            .generic => {
-                try argv.appendSlice(a, &.{ "--model", provider_model });
-            },
-        }
+        try appendWorkerBaseArgv(a, &argv, agent_exe, flavor, confined_cwd, ephemeral_dir, provider_model);
         if (req.tools) |tools| if (tools.len > 0) {
             try argv.appendSlice(a, &.{ "--tools", tools });
         };
@@ -1098,6 +1129,7 @@ pub const Bridge = struct {
             .stdin_file = stdin_f,
             .stdout_file = stdout_f,
             .stderr_file = stderr_f,
+            .last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds(),
         };
         // Transfer ownership of strings & child resources into `worker`.
         confined_cwd_owned = null;
@@ -1214,15 +1246,12 @@ pub const Bridge = struct {
     pub const DeliverySummary = struct {
         steered: usize = 0,
         woken: usize = 0,
+        queued: usize = 0,
         failed: usize = 0,
     };
 
-    /// Auto-steers running workers and wakes idle/errored ones with a centralized board `@mention`.
-    ///
-    /// Lock ordering: `Bridge.mu` is held only while snapshotting matching live `*Worker` pointers
-    /// (and `w.state_mu` is only ever taken under `Bridge.mu`, matching `status(null)`); every worker
-    /// stdin write happens after `Bridge.mu` is released. Snapshotted pointers stay valid because
-    /// `Bridge.workers` only frees `Worker` objects in `deinit()` after `waitAllWorkers()`.
+    /// Auto-steers running workers and wakes idle/errored ones with a centralized board `@mention`
+    /// using `.auto` delivery mode (back-compat wrapper over `deliverBoardNotificationWithMode`).
     pub fn deliverBoardNotification(
         self: *Bridge,
         sender: []const u8,
@@ -1231,7 +1260,30 @@ pub const Bridge = struct {
         targets: []const []const u8,
         mention_all: bool,
     ) DeliverySummary {
+        return self.deliverBoardNotificationWithMode(sender, seq, text, targets, mention_all, .auto);
+    }
+
+    /// Delivers a centralized board `@mention` to matching live workers according to `mode`:
+    /// - `.auto` / `.steer`: steer running workers, wake idle/errored workers.
+    /// - `.follow_up`: queue `"prompt"` with `"streamingBehavior":"followUp"` on running workers
+    ///   (never mid-turn interrupt) and wake idle/errored workers.
+    /// - `.none`: skip all worker delivery (`steered: 0, woken: 0, queued: 0, failed: 0`).
+    ///
+    /// Lock ordering: `Bridge.mu` is held only while snapshotting matching live `*Worker` pointers
+    /// (and `w.state_mu` is only ever taken under `Bridge.mu`, matching `status(null)`); every worker
+    /// stdin write happens after `Bridge.mu` is released. Snapshotted pointers stay valid because
+    /// `Bridge.workers` only frees `Worker` objects in `deinit()` after `waitAllWorkers()`.
+    pub fn deliverBoardNotificationWithMode(
+        self: *Bridge,
+        sender: []const u8,
+        seq: u64,
+        text: []const u8,
+        targets: []const []const u8,
+        mention_all: bool,
+        mode: DeliveryMode,
+    ) DeliverySummary {
         var summary: DeliverySummary = .{};
+        if (mode == .none) return summary;
         var matched: [MAX_WORKERS]*Worker = undefined;
         var matched_len: usize = 0;
 
@@ -1286,10 +1338,17 @@ pub const Bridge = struct {
                 },
                 .running => {
                     w.state_mu.unlock(self.io);
-                    if (w.sendCommandLocked("steer", msg, null)) |cid| {
-                        self.allocator.free(cid);
-                        summary.steered += 1;
-                    } else |_| summary.failed += 1;
+                    if (mode == .follow_up) {
+                        if (w.sendCommandLocked("prompt", msg, "followUp")) |cid| {
+                            self.allocator.free(cid);
+                            summary.queued += 1;
+                        } else |_| summary.failed += 1;
+                    } else {
+                        if (w.sendCommandLocked("steer", msg, null)) |cid| {
+                            self.allocator.free(cid);
+                            summary.steered += 1;
+                        } else |_| summary.failed += 1;
+                    }
                 },
                 .idle, .@"error" => {
                     w.state = .running;
@@ -1361,7 +1420,7 @@ pub const Bridge = struct {
                 if (idx > 0) try out.append(a, ',');
                 w.state_mu.lockUncancelable(self.io);
                 defer w.state_mu.unlock(self.io);
-                try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d}}}", .{
+                try out.print(a, "{{\"worker_id\":{f},\"name\":{f},\"flavor\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d}", .{
                     json_text.Str{ .s = w.id },
                     json_text.Str{ .s = w.name },
                     json_text.Str{ .s = @tagName(w.flavor) },
@@ -1369,7 +1428,21 @@ pub const Bridge = struct {
                     json_text.Str{ .s = w.state.name() },
                     w.turns,
                     w.tool_calls,
+                    w.thinking_chars,
+                    w.stream_text_buf.items.len,
+                    w.last_event_ms,
                 });
+                if (w.state == .exited) {
+                    if (w.exit_code) |ec| {
+                        try out.print(a, ",\"exit_code\":{d}", .{ec});
+                        if (ec != 0) {
+                            if (firstNonEmptyLinePreview(w.stderr_tail.items)) |prev| {
+                                try out.print(a, ",\"stderr_preview\":{f}", .{json_text.Str{ .s = prev }});
+                            }
+                        }
+                    }
+                }
+                try out.append(a, '}');
             }
             try out.appendSlice(a, "]}");
             return out.toOwnedSlice(a);
@@ -1410,7 +1483,7 @@ pub const Bridge = struct {
 
         try out.print(
             a,
-            "{{\"worker_id\":{f},\"name\":{f},\"agent\":{f},\"flavor\":{f},\"cwd\":{f},\"model\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d},\"aborted\":{s}",
+            "{{\"worker_id\":{f},\"name\":{f},\"agent\":{f},\"flavor\":{f},\"cwd\":{f},\"model\":{f},\"pid\":{d},\"state\":{f},\"turns\":{d},\"tool_calls\":{d},\"thinking_chars\":{d},\"streaming_chars\":{d},\"last_event_ms\":{d},\"aborted\":{s}",
             .{
                 json_text.Str{ .s = w.id },
                 json_text.Str{ .s = w.name },
@@ -1422,11 +1495,19 @@ pub const Bridge = struct {
                 json_text.Str{ .s = w.state.name() },
                 w.turns,
                 w.tool_calls,
+                w.thinking_chars,
+                w.stream_text_buf.items.len,
+                w.last_event_ms,
                 if (w.aborted) "true" else "false",
             },
         );
         if (w.exit_code) |ec| {
             try out.print(a, ",\"exit_code\":{d}", .{ec});
+            if (w.state == .exited and ec != 0) {
+                if (firstNonEmptyLinePreview(w.stderr_tail.items)) |prev| {
+                    try out.print(a, ",\"stderr_preview\":{f}", .{json_text.Str{ .s = prev }});
+                }
+            }
         }
         if (w.active_tool) |at| {
             try out.print(a, ",\"active_tool\":{f}", .{json_text.Str{ .s = at }});
@@ -1527,6 +1608,39 @@ pub fn resolveAgentExecutable(allocator: std.mem.Allocator, spec: []const u8) ![
     return error.AgentNotFound;
 }
 
+fn appendWorkerBaseArgv(
+    allocator: std.mem.Allocator,
+    argv: *std.ArrayList([]const u8),
+    agent_exe: []const u8,
+    flavor: AgentFlavor,
+    confined_cwd: []const u8,
+    ephemeral_dir: []const u8,
+    provider_model: []const u8,
+) !void {
+    try argv.appendSlice(allocator, &.{ agent_exe, "--mode", "rpc", "--no-session" });
+    switch (flavor) {
+        .omp => {
+            try argv.appendSlice(allocator, &.{
+                "--no-lsp",
+                "--no-pty",
+                "--no-extensions",
+                "--no-skills",
+                "--auto-approve",
+                "--cwd",
+                confined_cwd,
+                "--model",
+                provider_model,
+            });
+        },
+        .pi => {
+            try argv.appendSlice(allocator, &.{ "--offline", "--no-extensions", "--no-skills", "--agent-dir", ephemeral_dir, "--model", provider_model });
+        },
+        .generic => {
+            try argv.appendSlice(allocator, &.{ "--model", provider_model });
+        },
+    }
+}
+
 fn buildChildEnvironMap(
     allocator: std.mem.Allocator,
     ephemeral_dir: []const u8,
@@ -1548,6 +1662,7 @@ fn buildChildEnvironMap(
     _ = env_map.swapRemove("OMP_PROFILE");
     try env_map.put("PI_CODING_AGENT_DIR", ephemeral_dir);
     try env_map.put("OMP_CODING_AGENT_DIR", ephemeral_dir);
+    try env_map.put("PI_OFFLINE", "1");
     try env_map.put("SUSHI_URL", sushi_url);
     // Let the child identify itself to the board and reach the MCP endpoint for `@mention` delivery.
     try env_map.put("SUSHI_AGENT_NAME", agent_name);
@@ -1560,6 +1675,15 @@ fn buildChildEnvironMap(
     } else {
         _ = env_map.swapRemove("SUSHI_MCP_URL");
     }
+    // Prepend `<ephemeral_dir>/bin` to `PATH` so workers can run `board-post`, `board-read`, `board-wait` directly.
+    const bin_dir = try std.fs.path.join(allocator, &.{ ephemeral_dir, "bin" });
+    defer allocator.free(bin_dir);
+    const new_path = if (env_map.get("PATH")) |existing| (if (existing.len > 0)
+        try std.fmt.allocPrint(allocator, "{s}:{s}", .{ bin_dir, existing })
+    else
+        try allocator.dupe(u8, bin_dir)) else try allocator.dupe(u8, bin_dir);
+    defer allocator.free(new_path);
+    try env_map.put("PATH", new_path);
     return env_map;
 }
 
@@ -1785,6 +1909,216 @@ pub fn formatOmpModelsYml(
     return out.toOwnedSlice(allocator);
 }
 
+const board_post_script =
+    \\#!/usr/bin/env python3
+    \\import argparse
+    \\import json
+    \\import os
+    \\import sys
+    \\import urllib.error
+    \\import urllib.request
+    \\
+    \\
+    \\def resolve_board_url(endpoint):
+    \\    mcp_url = os.environ.get("SUSHI_MCP_URL", "").strip()
+    \\    if mcp_url:
+    \\        base = mcp_url.rstrip("/")
+    \\        if base.endswith("/mcp"):
+    \\            base = base[:-4].rstrip("/")
+    \\        return f"{base}/board/{endpoint}"
+    \\    sushi_url = os.environ.get("SUSHI_URL", "").strip()
+    \\    if sushi_url:
+    \\        base = sushi_url.rstrip("/")
+    \\        return f"{base}/api/board/{endpoint}"
+    \\    sys.stderr.write("board-post: neither SUSHI_MCP_URL nor SUSHI_URL is set\n")
+    \\    sys.exit(1)
+    \\
+    \\
+    \\def main():
+    \\    p = argparse.ArgumentParser(prog="board-post", description="Post a message to the Sushi message board.")
+    \\    p.add_argument("--agent", default=os.environ.get("SUSHI_AGENT_NAME", ""), help="Sender agent name (default: $SUSHI_AGENT_NAME)")
+    \\    p.add_argument("--delivery", choices=["auto", "steer", "follow_up", "none"], default=None, help="Notification delivery mode")
+    \\    p.add_argument("--no-notify", action="store_true", help="Record on board without steering or waking mentioned workers")
+    \\    p.add_argument("text", nargs="*", help="Message text (reads stdin if omitted)")
+    \\    args = p.parse_args()
+    \\
+    \\    agent = (args.agent or "").strip()
+    \\    if not agent:
+    \\        sys.stderr.write("board-post: --agent or SUSHI_AGENT_NAME is required\n")
+    \\        sys.exit(1)
+    \\
+    \\    if args.text:
+    \\        text = " ".join(args.text)
+    \\    elif not sys.stdin.isatty():
+    \\        text = sys.stdin.read()
+    \\        if text.endswith("\r\n"):
+    \\            text = text[:-2]
+    \\        elif text.endswith("\n"):
+    \\            text = text[:-1]
+    \\    else:
+    \\        text = ""
+    \\
+    \\    if not text:
+    \\        sys.stderr.write("board-post: message text is required (pass as args or stdin)\n")
+    \\        sys.exit(1)
+    \\
+    \\    payload = {"agent": agent, "text": text}
+    \\    if args.no_notify:
+    \\        payload["notify"] = False
+    \\    elif args.delivery is not None:
+    \\        payload["delivery"] = args.delivery
+    \\
+    \\    data = json.dumps(payload).encode("utf-8")
+    \\    headers = {"Content-Type": "application/json"}
+    \\    api_key = os.environ.get("SUSHI_API_KEY", "").strip()
+    \\    if api_key:
+    \\        headers["Authorization"] = f"Bearer {api_key}"
+    \\
+    \\    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    \\    req = urllib.request.Request(resolve_board_url("post"), data=data, headers=headers, method="POST")
+    \\    try:
+    \\        with opener.open(req, timeout=30) as resp:
+    \\            body = resp.read().decode("utf-8", errors="replace")
+    \\            sys.stdout.write(body + ("" if body.endswith("\n") else "\n"))
+    \\    except urllib.error.HTTPError as e:
+    \\        err_body = e.read().decode("utf-8", errors="replace")
+    \\        sys.stderr.write(f"board-post: HTTP {e.code}: {err_body}\n")
+    \\        sys.exit(1)
+    \\    except Exception as e:
+    \\        sys.stderr.write(f"board-post: {e}\n")
+    \\        sys.exit(1)
+    \\
+    \\
+    \\if __name__ == "__main__":
+    \\    main()
+    \\
+;
+
+const board_read_script =
+    \\#!/usr/bin/env python3
+    \\import argparse
+    \\import os
+    \\import sys
+    \\import urllib.error
+    \\import urllib.parse
+    \\import urllib.request
+    \\
+    \\
+    \\def resolve_board_url(endpoint):
+    \\    mcp_url = os.environ.get("SUSHI_MCP_URL", "").strip()
+    \\    if mcp_url:
+    \\        base = mcp_url.rstrip("/")
+    \\        if base.endswith("/mcp"):
+    \\            base = base[:-4].rstrip("/")
+    \\        return f"{base}/board/{endpoint}"
+    \\    sushi_url = os.environ.get("SUSHI_URL", "").strip()
+    \\    if sushi_url:
+    \\        base = sushi_url.rstrip("/")
+    \\        return f"{base}/api/board/{endpoint}"
+    \\    sys.stderr.write("board-read: neither SUSHI_MCP_URL nor SUSHI_URL is set\n")
+    \\    sys.exit(1)
+    \\
+    \\
+    \\def main():
+    \\    p = argparse.ArgumentParser(prog="board-read", description="Read messages from the Sushi message board.")
+    \\    p.add_argument("--since", type=int, default=0, help="Return messages with seq > since")
+    \\    p.add_argument("--limit", type=int, default=20, help="Maximum messages to return")
+    \\    args = p.parse_args()
+    \\
+    \\    qs = urllib.parse.urlencode({"since": args.since, "limit": args.limit})
+    \\    url = f"{resolve_board_url('messages')}?{qs}"
+    \\    headers = {}
+    \\    api_key = os.environ.get("SUSHI_API_KEY", "").strip()
+    \\    if api_key:
+    \\        headers["Authorization"] = f"Bearer {api_key}"
+    \\
+    \\    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    \\    req = urllib.request.Request(url, headers=headers, method="GET")
+    \\    try:
+    \\        with opener.open(req, timeout=30) as resp:
+    \\            body = resp.read().decode("utf-8", errors="replace")
+    \\            sys.stdout.write(body + ("" if body.endswith("\n") else "\n"))
+    \\    except urllib.error.HTTPError as e:
+    \\        err_body = e.read().decode("utf-8", errors="replace")
+    \\        sys.stderr.write(f"board-read: HTTP {e.code}: {err_body}\n")
+    \\        sys.exit(1)
+    \\    except Exception as e:
+    \\        sys.stderr.write(f"board-read: {e}\n")
+    \\        sys.exit(1)
+    \\
+    \\
+    \\if __name__ == "__main__":
+    \\    main()
+    \\
+;
+
+const board_wait_script =
+    \\#!/usr/bin/env python3
+    \\import argparse
+    \\import os
+    \\import sys
+    \\import urllib.error
+    \\import urllib.parse
+    \\import urllib.request
+    \\
+    \\
+    \\def resolve_board_url(endpoint):
+    \\    mcp_url = os.environ.get("SUSHI_MCP_URL", "").strip()
+    \\    if mcp_url:
+    \\        base = mcp_url.rstrip("/")
+    \\        if base.endswith("/mcp"):
+    \\            base = base[:-4].rstrip("/")
+    \\        return f"{base}/board/{endpoint}"
+    \\    sushi_url = os.environ.get("SUSHI_URL", "").strip()
+    \\    if sushi_url:
+    \\        base = sushi_url.rstrip("/")
+    \\        return f"{base}/api/board/{endpoint}"
+    \\    sys.stderr.write("board-wait: neither SUSHI_MCP_URL nor SUSHI_URL is set\n")
+    \\    sys.exit(1)
+    \\
+    \\
+    \\def main():
+    \\    p = argparse.ArgumentParser(prog="board-wait", description="Long-poll the Sushi message board.")
+    \\    p.add_argument("--since", type=int, default=0, help="Wait for messages with seq > since")
+    \\    p.add_argument("--mention", default=None, help="Optional target agent name (wakes on @<mention> or @all)")
+    \\    p.add_argument("--limit", type=int, default=None, help="Maximum messages to return")
+    \\    p.add_argument("--timeout-ms", type=int, default=30000, dest="timeout_ms", help="Maximum wait duration in ms")
+    \\    args = p.parse_args()
+    \\
+    \\    params = {"since": args.since, "timeout_ms": args.timeout_ms}
+    \\    if args.mention:
+    \\        params["mention"] = args.mention
+    \\    if args.limit is not None:
+    \\        params["limit"] = args.limit
+    \\
+    \\    qs = urllib.parse.urlencode(params)
+    \\    url = f"{resolve_board_url('wait')}?{qs}"
+    \\    headers = {}
+    \\    api_key = os.environ.get("SUSHI_API_KEY", "").strip()
+    \\    if api_key:
+    \\        headers["Authorization"] = f"Bearer {api_key}"
+    \\
+    \\    sock_timeout = max(35.0, (max(0, args.timeout_ms) / 1000.0) + 10.0)
+    \\    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    \\    req = urllib.request.Request(url, headers=headers, method="GET")
+    \\    try:
+    \\        with opener.open(req, timeout=sock_timeout) as resp:
+    \\            body = resp.read().decode("utf-8", errors="replace")
+    \\            sys.stdout.write(body + ("" if body.endswith("\n") else "\n"))
+    \\    except urllib.error.HTTPError as e:
+    \\        err_body = e.read().decode("utf-8", errors="replace")
+    \\        sys.stderr.write(f"board-wait: HTTP {e.code}: {err_body}\n")
+    \\        sys.exit(1)
+    \\    except Exception as e:
+    \\        sys.stderr.write(f"board-wait: {e}\n")
+    \\        sys.exit(1)
+    \\
+    \\
+    \\if __name__ == "__main__":
+    \\    main()
+    \\
+;
+
 fn writePrivateFile(allocator: std.mem.Allocator, io: std.Io, abs_path: []const u8, content: []const u8) !void {
     const path_z = try allocator.dupeSentinel(u8, abs_path, 0);
     defer allocator.free(path_z);
@@ -1794,6 +2128,18 @@ fn writePrivateFile(allocator: std.mem.Allocator, io: std.Io, abs_path: []const 
     defer _ = std.c.close(fd);
     _ = io;
     try writeAllFd(fd, content);
+}
+
+fn writeExecutableFile(allocator: std.mem.Allocator, io: std.Io, abs_path: []const u8, content: []const u8) !void {
+    const path_z = try allocator.dupeSentinel(u8, abs_path, 0);
+    defer allocator.free(path_z);
+    const flags: posix.O = .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true };
+    const fd = std.c.open(path_z.ptr, flags, @as(c_uint, 0o755));
+    if (fd < 0) return error.FileCreateFailed;
+    defer _ = std.c.close(fd);
+    _ = io;
+    try writeAllFd(fd, content);
+    if (std.c.chmod(path_z.ptr, 0o755) != 0) return error.FileCreateFailed;
 }
 
 fn resolveTmpRoot() []const u8 {
@@ -1839,10 +2185,42 @@ fn createEphemeralAgentConfigDir(
     defer allocator.free(omp_path);
     try writePrivateFile(allocator, io, omp_path, omp_yml);
 
+    // Create `<ephemeral_dir>/bin/{board-post,board-read,board-wait}` (0o755) for native worker CLI board access.
+    const bin_dir = try std.fs.path.join(allocator, &.{ dir_path, "bin" });
+    defer allocator.free(bin_dir);
+    const bin_dir_z = try allocator.dupeSentinel(u8, bin_dir, 0);
+    defer allocator.free(bin_dir_z);
+    if (std.c.mkdir(bin_dir_z.ptr, 0o755) != 0) return error.DirCreateFailed;
+
+    const post_path = try std.fs.path.join(allocator, &.{ bin_dir, "board-post" });
+    defer allocator.free(post_path);
+    try writeExecutableFile(allocator, io, post_path, board_post_script);
+
+    const read_path = try std.fs.path.join(allocator, &.{ bin_dir, "board-read" });
+    defer allocator.free(read_path);
+    try writeExecutableFile(allocator, io, read_path, board_read_script);
+
+    const wait_path = try std.fs.path.join(allocator, &.{ bin_dir, "board-wait" });
+    defer allocator.free(wait_path);
+    try writeExecutableFile(allocator, io, wait_path, board_wait_script);
+
     return dir_path;
 }
 
 fn cleanupEphemeralDir(io: std.Io, dir_path: []const u8) void {
+    // Explicitly remove `<ephemeral_dir>/bin/*` and `<ephemeral_dir>/bin` before removing `<ephemeral_dir>`.
+    if (std.Io.Dir.openDirAbsolute(io, dir_path, .{})) |dir_val| {
+        var dir = dir_val;
+        defer dir.close(io);
+        if (dir.openDir(io, "bin", .{})) |bin_val| {
+            var bin_dir = bin_val;
+            defer bin_dir.close(io);
+            bin_dir.deleteFile(io, "board-post") catch {};
+            bin_dir.deleteFile(io, "board-read") catch {};
+            bin_dir.deleteFile(io, "board-wait") catch {};
+        } else |_| {}
+        dir.deleteDir(io, "bin") catch {};
+    } else |_| {}
     var parent = std.Io.Dir.openDirAbsolute(io, std.fs.path.dirname(dir_path) orelse return, .{}) catch return;
     defer parent.close(io);
     const base = std.fs.path.basename(dir_path);
@@ -2344,4 +2722,309 @@ test "mcp_pi_bridge: deliverBoardNotification steers running, wakes idle, skips 
     bridge.shutdownAll();
     const s7 = bridge.deliverBoardNotification("coordinator", 7, "after-stop", &.{"beta"}, true);
     try std.testing.expectEqual(@as(usize, 0), s7.steered + s7.woken + s7.failed);
+}
+
+test "mcp_pi_bridge: omp argv omits --offline, PI_OFFLINE=1 & PATH prepend, and ephemeral bin helpers lifecycle" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Verify `.omp` argv drops `--offline` and passes expected headless flags.
+    var omp_argv: std.ArrayList([]const u8) = .empty;
+    defer omp_argv.deinit(a);
+    try appendWorkerBaseArgv(a, &omp_argv, "/usr/local/bin/omp", .omp, "/work/repo", "/tmp/eph", "sushi/qwen");
+    var has_offline = false;
+    var has_no_lsp = false;
+    var has_no_pty = false;
+    var has_no_ext = false;
+    var has_no_skills = false;
+    var has_auto_approve = false;
+    var has_cwd = false;
+    for (omp_argv.items) |arg| {
+        if (std.mem.eql(u8, arg, "--offline")) has_offline = true;
+        if (std.mem.eql(u8, arg, "--no-lsp")) has_no_lsp = true;
+        if (std.mem.eql(u8, arg, "--no-pty")) has_no_pty = true;
+        if (std.mem.eql(u8, arg, "--no-extensions")) has_no_ext = true;
+        if (std.mem.eql(u8, arg, "--no-skills")) has_no_skills = true;
+        if (std.mem.eql(u8, arg, "--auto-approve")) has_auto_approve = true;
+        if (std.mem.eql(u8, arg, "--cwd")) has_cwd = true;
+    }
+    try std.testing.expect(!has_offline);
+    try std.testing.expect(has_no_lsp);
+    try std.testing.expect(has_no_pty);
+    try std.testing.expect(has_no_ext);
+    try std.testing.expect(has_no_skills);
+    try std.testing.expect(has_auto_approve);
+    try std.testing.expect(has_cwd);
+
+    // 2. Verify `.pi` argv retains `--offline` and `--agent-dir`.
+    var pi_argv: std.ArrayList([]const u8) = .empty;
+    defer pi_argv.deinit(a);
+    try appendWorkerBaseArgv(a, &pi_argv, "/usr/local/bin/pi", .pi, "/work/repo", "/tmp/eph", "sushi/qwen");
+    var pi_offline = false;
+    var pi_agent_dir = false;
+    for (pi_argv.items) |arg| {
+        if (std.mem.eql(u8, arg, "--offline")) pi_offline = true;
+        if (std.mem.eql(u8, arg, "--agent-dir")) pi_agent_dir = true;
+    }
+    try std.testing.expect(pi_offline);
+    try std.testing.expect(pi_agent_dir);
+
+    // 3. Ephemeral dir creates `bin/{board-post,board-read,board-wait}` with mode 0o755; env exports PI_OFFLINE=1 & prepends bin to PATH.
+    const eph_dir = try createEphemeralAgentConfigDir(a, io, "http://127.0.0.1:12345", "sushi", "test-model", &.{});
+    defer a.free(eph_dir);
+
+    for ([_][]const u8{ "board-post", "board-read", "board-wait" }) |tool_name| {
+        const p = try std.fs.path.join(a, &.{ eph_dir, "bin", tool_name });
+        defer a.free(p);
+        const pz = try a.dupeSentinel(u8, p, 0);
+        defer a.free(pz);
+        var st: std.c.Stat = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.stat(pz.ptr, &st));
+        try std.testing.expectEqual(@as(std.c.mode_t, 0o755), st.mode & 0o777);
+        try std.testing.expect(isExecutableFile(a, p));
+    }
+
+    var env_map = try buildChildEnvironMap(a, eph_dir, "http://127.0.0.1:12345", "w1", "http://127.0.0.1:12346");
+    defer env_map.deinit();
+    try std.testing.expectEqualStrings("1", env_map.get("PI_OFFLINE").?);
+    const bin_prefix = try std.fmt.allocPrint(a, "{s}/bin", .{eph_dir});
+    defer a.free(bin_prefix);
+    const child_path = env_map.get("PATH").?;
+    try std.testing.expect(std.mem.startsWith(u8, child_path, bin_prefix));
+    if (child_path.len > bin_prefix.len) {
+        try std.testing.expectEqual(@as(u8, ':'), child_path[bin_prefix.len]);
+    }
+
+    // 4. `cleanupEphemeralDir` removes `bin/*`, `bin`, and `<ephemeral_dir>`.
+    cleanupEphemeralDir(io, eph_dir);
+    const eph_z = try a.dupeSentinel(u8, eph_dir, 0);
+    defer a.free(eph_z);
+    var st_after: std.c.Stat = undefined;
+    try std.testing.expect(std.c.stat(eph_z.ptr, &st_after) != 0);
+}
+
+test "mcp_pi_bridge: deliverBoardNotificationWithMode supports auto, steer, follow_up, and none" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+    const script_path = try writeMockRpcAgentScript(a, io, root_real);
+    defer a.free(script_path);
+
+    var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", script_path);
+    defer bridge.deinit();
+
+    // `alpha` stays `.running`, `beta` transitions to `.idle`.
+    const alpha_j = try bridge.spawn(.{ .prompt = "boot", .model = "mock", .name = "alpha" }, null);
+    defer a.free(alpha_j);
+    const beta_j = try bridge.spawn(.{ .prompt = "boot", .model = "mock", .name = "beta" }, null);
+    defer a.free(beta_j);
+    const beta_fu = try bridge.followUp("beta", "settle");
+    defer a.free(beta_fu);
+    const beta_s = try bridge.status("beta", 3000, 5, null);
+    defer a.free(beta_s);
+
+    // 1. `.none` skips both running and idle workers (zero steers, wakes, or queues).
+    const s_none = bridge.deliverBoardNotificationWithMode("coordinator", 1, "silent @alpha @beta", &.{ "alpha", "beta" }, true, .none);
+    try std.testing.expectEqual(@as(usize, 0), s_none.steered);
+    try std.testing.expectEqual(@as(usize, 0), s_none.woken);
+    try std.testing.expectEqual(@as(usize, 0), s_none.queued);
+    try std.testing.expectEqual(@as(usize, 0), s_none.failed);
+
+    // 2. `.follow_up` on running `alpha` queues `prompt` with `streamingBehavior: "followUp"` (never steers!),
+    //    and wakes idle `beta`.
+    const s_fu = bridge.deliverBoardNotificationWithMode("coordinator", 2, "next @alpha @beta", &.{ "alpha", "beta" }, false, .follow_up);
+    try std.testing.expectEqual(@as(usize, 0), s_fu.steered);
+    try std.testing.expectEqual(@as(usize, 1), s_fu.queued);
+    try std.testing.expectEqual(@as(usize, 1), s_fu.woken);
+    try std.testing.expectEqual(@as(usize, 0), s_fu.failed);
+
+    const alpha_after = try bridge.status("alpha", 3000, 5, null);
+    defer a.free(alpha_after);
+    var alpha_p = try std.json.parseFromSlice(std.json.Value, a, alpha_after, .{});
+    defer alpha_p.deinit();
+    try std.testing.expectEqualStrings("followup:[Board #2 from @coordinator]\nnext @alpha @beta", alpha_p.value.object.get("latest_assistant_text").?.string);
+
+    const beta_after = try bridge.status("beta", 3000, 5, null);
+    defer a.free(beta_after);
+    var beta_p = try std.json.parseFromSlice(std.json.Value, a, beta_after, .{});
+    defer beta_p.deinit();
+    try std.testing.expectEqualStrings("followup:[Board #2 from @coordinator]\nnext @alpha @beta", beta_p.value.object.get("latest_assistant_text").?.string);
+}
+
+test "mcp_pi_bridge: thinking_chars, streaming_chars, last_event_ms, and crash stderr_preview in list and single status" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Script 1: emits thinking_delta, thinking_end, text_delta, then settles on steer with a new turn_start.
+    const think_script = try std.fs.path.join(a, &.{ root_real, "think_agent.py" });
+    defer a.free(think_script);
+    try writeExecutableFile(a, io, think_script,
+        \\#!/usr/bin/env python3
+        \\import json, sys
+        \\def emit(o):
+        \\    sys.stdout.write(json.dumps(o) + "\n")
+        \\    sys.stdout.flush()
+        \\for raw in sys.stdin:
+        \\    raw = raw.strip()
+        \\    if not raw: continue
+        \\    c = json.loads(raw)
+        \\    t = c.get("type")
+        \\    if t == "prompt":
+        \\        emit({"type": "agent_start"})
+        \\        emit({"type": "turn_start"})
+        \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "step 1 "}})
+        \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "step 2"}})
+        \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_end", "content": "step 1 step 2"}})
+        \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "hello stream"}})
+        \\    elif t == "steer":
+        \\        emit({"type": "turn_start"})
+        \\        emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "delta": "abc"}})
+        \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}})
+        \\        emit({"type": "turn_end"})
+        \\        emit({"type": "agent_end", "willRetry": False})
+        \\
+    );
+
+    // Script 2: crashes immediately with exit code 2 and a long (>160 byte) stderr line after blank lines.
+    const crash_script = try std.fs.path.join(a, &.{ root_real, "crash_agent.py" });
+    defer a.free(crash_script);
+    try writeExecutableFile(a, io, crash_script,
+        \\#!/usr/bin/env python3
+        \\import sys
+        \\sys.stderr.write("\n   \nError: unknown option --offline " + ("Z" * 200) + "\nsecond line\n")
+        \\sys.stderr.flush()
+        \\sys.exit(2)
+        \\
+    );
+
+    // Script 3: exits cleanly with exit code 0 despite stderr noise (must NOT emit stderr_preview).
+    const ok_script = try std.fs.path.join(a, &.{ root_real, "ok_agent.py" });
+    defer a.free(ok_script);
+    try writeExecutableFile(a, io, ok_script,
+        \\#!/usr/bin/env python3
+        \\import sys
+        \\sys.stderr.write("harmless warning\n")
+        \\sys.stderr.flush()
+        \\sys.exit(0)
+        \\
+    );
+
+    // 1. Verify thinking_chars, streaming_chars, and last_event_ms in both status(wid) and status(null).
+    {
+        var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", think_script);
+        defer bridge.deinit();
+
+        const sj = try bridge.spawn(.{ .prompt = "think", .model = "mock", .name = "thinker" }, null);
+        defer a.free(sj);
+
+        var saw_streaming = false;
+        var prev_event_ms: i64 = 0;
+        for (0..80) |_| {
+            const st = try bridge.status("thinker", 0, 10, null);
+            defer a.free(st);
+            var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+            defer p.deinit();
+            const tc = p.value.object.get("thinking_chars").?.integer;
+            const sc = p.value.object.get("streaming_chars").?.integer;
+            const lm = p.value.object.get("last_event_ms").?.integer;
+            if (tc == 13 and sc == 12) {
+                try std.testing.expect(lm > 0);
+                prev_event_ms = lm;
+                saw_streaming = true;
+                break;
+            }
+            std.Io.sleep(io, .fromMilliseconds(20), .awake) catch {};
+        }
+        try std.testing.expect(saw_streaming);
+
+        // Check `status(null)` summary also reports thinking_chars, streaming_chars, last_event_ms.
+        const list_j = try bridge.status(null, 0, 10, null);
+        defer a.free(list_j);
+        var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
+        defer lp.deinit();
+        const w0 = lp.value.object.get("workers").?.array.items[0].object;
+        try std.testing.expectEqual(@as(i64, 13), w0.get("thinking_chars").?.integer);
+        try std.testing.expectEqual(@as(i64, 12), w0.get("streaming_chars").?.integer);
+        try std.testing.expect(w0.get("last_event_ms").?.integer >= prev_event_ms);
+
+        // Steer triggers a new `turn_start` -> resets thinking_chars to 0 then adds 3 ("abc"), clears streaming_chars.
+        const st_cmd = try bridge.steer("thinker", "finish");
+        defer a.free(st_cmd);
+        const after_j = try bridge.status("thinker", 3000, 10, null);
+        defer a.free(after_j);
+        var ap = try std.json.parseFromSlice(std.json.Value, a, after_j, .{});
+        defer ap.deinit();
+        try std.testing.expectEqualStrings("idle", ap.value.object.get("state").?.string);
+        try std.testing.expectEqual(@as(i64, 3), ap.value.object.get("thinking_chars").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), ap.value.object.get("streaming_chars").?.integer);
+        try std.testing.expect(ap.value.object.get("last_event_ms").?.integer >= prev_event_ms);
+    }
+
+    // 2. Verify crash exit_code + truncated stderr_preview (<=160 bytes) in both list and single status.
+    {
+        var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", crash_script);
+        defer bridge.deinit();
+
+        const sj = bridge.spawn(.{ .prompt = "boom", .model = "mock", .name = "crasher" }, null) catch |err| blk: {
+            // If child exits before prompt write finishes, the worker is already registered and terminated; inspect it below.
+            if (err == error.PromptWriteFailed) break :blk try a.dupe(u8, "{}");
+            return err;
+        };
+        defer a.free(sj);
+
+        const st = try bridge.status("crasher", 3000, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try std.testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
+        try std.testing.expectEqual(@as(i64, 2), p.value.object.get("exit_code").?.integer);
+        const prev = p.value.object.get("stderr_preview").?.string;
+        try std.testing.expect(std.mem.startsWith(u8, prev, "Error: unknown option --offline "));
+        try std.testing.expect(prev.len <= MAX_EVENT_FIELD_BYTES);
+
+        const list_j = try bridge.status(null, 0, 10, null);
+        defer a.free(list_j);
+        var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
+        defer lp.deinit();
+        const w0 = lp.value.object.get("workers").?.array.items[0].object;
+        try std.testing.expectEqual(@as(i64, 2), w0.get("exit_code").?.integer);
+        try std.testing.expectEqualStrings(prev, w0.get("stderr_preview").?.string);
+    }
+
+    // 3. Clean exit (exit_code == 0) exposes exit_code == 0 and omits stderr_preview.
+    {
+        var bridge = Bridge.init(a, io, "http://127.0.0.1:1", root_real, "test-key", ok_script);
+        defer bridge.deinit();
+
+        const sj = bridge.spawn(.{ .prompt = "ok", .model = "mock", .name = "clean" }, null) catch |err| blk: {
+            if (err == error.PromptWriteFailed) break :blk try a.dupe(u8, "{}");
+            return err;
+        };
+        defer a.free(sj);
+
+        const st = try bridge.status("clean", 3000, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try std.testing.expectEqualStrings("exited", p.value.object.get("state").?.string);
+        try std.testing.expectEqual(@as(i64, 0), p.value.object.get("exit_code").?.integer);
+        try std.testing.expect(p.value.object.get("stderr_preview") == null);
+
+        const list_j = try bridge.status(null, 0, 10, null);
+        defer a.free(list_j);
+        var lp = try std.json.parseFromSlice(std.json.Value, a, list_j, .{});
+        defer lp.deinit();
+        const w0 = lp.value.object.get("workers").?.array.items[0].object;
+        try std.testing.expectEqual(@as(i64, 0), w0.get("exit_code").?.integer);
+        try std.testing.expect(w0.get("stderr_preview") == null);
+    }
 }

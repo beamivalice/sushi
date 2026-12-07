@@ -256,19 +256,30 @@ pub const ServerCtx = struct {
         for (self.active_calls.items) |c| c.slot.cancel(self.io);
     }
 
-    /// Posts a message to the centralized board and triggers mid-turn auto-steer / wake delivery
-    /// to any mentioned live `pi_bridge` workers.
+    /// Posts a message to the centralized board using `.auto` delivery mode (back-compat wrapper).
+    pub fn postToBoard(self: *ServerCtx, allocator: std.mem.Allocator, agent: []const u8, text: []const u8) ![]u8 {
+        return self.postToBoardWithMode(allocator, agent, text, .auto);
+    }
+
+    /// Posts a message to the centralized board and triggers mention delivery according to `mode`
+    /// (`.auto`/`.steer`, `.follow_up`, or `.none`).
     ///
     /// Lock hierarchy: `board.post()` releases `board.mu` BEFORE returning, so `board.mu` and
     /// `bridge.mu` are NEVER held simultaneously.
-    pub fn postToBoard(self: *ServerCtx, allocator: std.mem.Allocator, agent: []const u8, text: []const u8) ![]u8 {
+    pub fn postToBoardWithMode(
+        self: *ServerCtx,
+        allocator: std.mem.Allocator,
+        agent: []const u8,
+        text: []const u8,
+        mode: pi_bridge.DeliveryMode,
+    ) ![]u8 {
         var res = try self.board.post(agent, text);
         defer res.deinit(self.allocator);
-        const delivery = self.bridge.deliverBoardNotification(agent, res.seq, text, res.targets, res.mention_all);
+        const delivery = self.bridge.deliverBoardNotificationWithMode(agent, res.seq, text, res.targets, res.mention_all, mode);
         return std.fmt.allocPrint(
             allocator,
-            "{{\"seq\":{d},\"head\":{d},\"ts_ms\":{d},\"steered\":{d},\"woken\":{d},\"failed\":{d}}}",
-            .{ res.seq, res.head, res.ts_ms, delivery.steered, delivery.woken, delivery.failed },
+            "{{\"seq\":{d},\"head\":{d},\"ts_ms\":{d},\"steered\":{d},\"woken\":{d},\"queued\":{d},\"failed\":{d}}}",
+            .{ res.seq, res.head, res.ts_ms, delivery.steered, delivery.woken, delivery.queued, delivery.failed },
         );
     }
 
@@ -369,8 +380,8 @@ pub const builtin_tools = [_]ToolDef{
     },
     .{
         .name = "board_post",
-        .description = "Post a message to the centralized Sushi message board and auto-steer/wake any mentioned live agent workers (@name or @all).",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"agent\",\"text\"],\"properties\":{\"agent\":{\"type\":\"string\",\"description\":\"Sender agent identifier ([a-z0-9][a-z0-9_-]{0,31}, not 'all').\"},\"text\":{\"type\":\"string\",\"description\":\"Message body (up to 32 KiB; include @name or @all to notify other agents).\"}}}",
+        .description = "Post a message to the centralized Sushi message board and optionally notify mentioned live agent workers (@name or @all) via auto/steer, follow_up, or none.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"agent\",\"text\"],\"properties\":{\"agent\":{\"type\":\"string\",\"description\":\"Sender agent identifier ([a-z0-9][a-z0-9_-]{0,31}, not 'all').\"},\"text\":{\"type\":\"string\",\"description\":\"Message body (up to 32 KiB; include @name or @all to notify other agents).\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"auto\",\"steer\",\"follow_up\",\"none\"],\"default\":\"auto\",\"description\":\"Notification mode for mentioned workers: 'auto'/'steer' steers running and wakes idle, 'follow_up' queues without interrupting running and wakes idle, 'none' records silently without waking workers.\"},\"notify\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Set false as shorthand for delivery='none' (record on board without steering or waking workers).\"}}}",
         .handler = handleBoardPost,
     },
     .{
@@ -1052,6 +1063,29 @@ fn handleChat(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMa
 
 // ── Centralized Message Board Tools ─────────────────────────────────────
 
+pub fn parseDeliveryOptions(obj: std.json.ObjectMap) error{ InvalidDeliveryMode, InvalidNotifyFlag }!pi_bridge.DeliveryMode {
+    var mode: pi_bridge.DeliveryMode = .auto;
+    if (obj.get("delivery")) |dv| {
+        switch (dv) {
+            .null => {},
+            .string => |s| {
+                mode = pi_bridge.DeliveryMode.parse(s) orelse return error.InvalidDeliveryMode;
+            },
+            else => return error.InvalidDeliveryMode,
+        }
+    }
+    if (obj.get("notify")) |nv| {
+        switch (nv) {
+            .null => {},
+            .bool => |b| {
+                if (!b) mode = .none;
+            },
+            else => return error.InvalidNotifyFlag,
+        }
+    }
+    return mode;
+}
+
 fn handleBoardPost(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
     const a = ctx.allocator;
     const args = args_opt orelse {
@@ -1066,7 +1100,15 @@ fn handleBoardPost(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Obj
         resp_out.sendToolText("'text' must be a string", true);
         return;
     };
-    const res_json = ctx.postToBoard(a, agent, text) catch |err| {
+    const mode = parseDeliveryOptions(args) catch |err| {
+        const msg = switch (err) {
+            error.InvalidDeliveryMode => "'delivery' must be one of: auto, steer, follow_up, none",
+            error.InvalidNotifyFlag => "'notify' must be a boolean",
+        };
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    const res_json = ctx.postToBoardWithMode(a, agent, text, mode) catch |err| {
         const msg = std.fmt.allocPrint(a, "board_post failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
         resp_out.sendToolText(msg, true);
@@ -2248,4 +2290,51 @@ test "mcp_stdio: board_post, board_read, board_wait, cancel, and agent_spawn(nam
     )).?;
     defer a.free(bad_agent);
     try expectContains(bad_agent, "\"isError\":true", "board_post:bad_agent");
+
+    // 6. Silent delivery (`notify: false` and `delivery: "none"`) records on board without waking idle `alice`,
+    //    and invalid `delivery`/`notify` returns clean MCP tool errors.
+    const silent_notify = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@alice final summary\",\"notify\":false}}}",
+        &cs,
+    )).?;
+    defer a.free(silent_notify);
+    try expectContains(silent_notify, "\"isError\":false", "board_post:notify_false_ok");
+    try expectContains(silent_notify, "\\\"woken\\\":0", "board_post:notify_false_no_wake");
+    try expectContains(silent_notify, "\\\"steered\\\":0", "board_post:notify_false_no_steer");
+
+    const silent_delivery = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@alice archive\",\"delivery\":\"none\"}}}",
+        &cs,
+    )).?;
+    defer a.free(silent_delivery);
+    try expectContains(silent_delivery, "\"isError\":false", "board_post:delivery_none_ok");
+    try expectContains(silent_delivery, "\\\"woken\\\":0", "board_post:delivery_none_no_wake");
+
+    const bad_delivery = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"hi\",\"delivery\":\"bogus\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_delivery);
+    try expectContains(bad_delivery, "\"isError\":true", "board_post:bad_delivery");
+
+    const bad_notify = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"hi\",\"notify\":\"false\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_notify);
+    try expectContains(bad_notify, "\"isError\":true", "board_post:bad_notify");
+
+    // Confirm `tools/list` advertises `delivery` and `notify` in `board_post` schema.
+    const list_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\"}",
+        &cs,
+    )).?;
+    defer a.free(list_resp);
+    try expectContains(list_resp, "\"delivery\"", "tools/list:board_post_delivery");
+    try expectContains(list_resp, "\"notify\"", "tools/list:board_post_notify");
 }

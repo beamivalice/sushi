@@ -346,8 +346,12 @@ pub const HttpMcpServer = struct {
         if (agent_v != .string or text_v != .string) {
             return boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'agent' and 'text' must be strings");
         }
+        const mode = mcp_stdio.parseDeliveryOptions(parsed.value.object) catch |err| return switch (err) {
+            error.InvalidDeliveryMode => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'delivery' must be one of: auto, steer, follow_up, none"),
+            error.InvalidNotifyFlag => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "'notify' must be a boolean"),
+        };
 
-        const json = self.ctx.postToBoard(allocator, agent_v.string, text_v.string) catch |err| return switch (err) {
+        const json = self.ctx.postToBoardWithMode(allocator, agent_v.string, text_v.string, mode) catch |err| return switch (err) {
             error.InvalidAgentName => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "invalid agent name"),
             error.EmptyMessage => boardError(allocator, 400, "400 Bad Request", "invalid_request_error", "empty message"),
             error.MessageTooLarge => boardError(allocator, 413, "413 Payload Too Large", "invalid_request_error", "message exceeds 32 KiB limit"),
@@ -758,6 +762,13 @@ fn handleConnection(self: *HttpMcpServer, fd: posix.socket_t) void {
 
     // 5. Dispatch `POST /mcp` through shared `mcp_stdio.dispatchJsonRpcLineSync`.
     var cancel_slot: mcp_http.CancelSlot = .{};
+    self.ctx.registerCall("http-mcp", &cancel_slot) catch {
+        const err_line = http.formatJsonRpcError(a, "null", -32603, "Internal MCP server error") catch return;
+        defer a.free(err_line);
+        sendSimpleResponse(fd, "500 Internal Server Error", "application/json", err_line);
+        return;
+    };
+    defer self.ctx.unregisterCall(&cancel_slot);
     const resp_opt = mcp_stdio.dispatchJsonRpcLineSync(&self.ctx, body, &cancel_slot) catch {
         const err_line = http.formatJsonRpcError(a, "null", -32603, "Internal MCP server error") catch return;
         defer a.free(err_line);
@@ -1244,4 +1255,226 @@ test "mcp_http_server: disconnected GET /board/wait client releases server slot 
         std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
     }
     try std.testing.expect(drained);
+}
+
+test "mcp_http_server: stopAndDeinit unblocks in-flight POST /mcp board_wait in <500ms" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+    });
+    const p = srv.port();
+
+    const McpWaitClient = struct {
+        alloc: std.mem.Allocator,
+        port: u16,
+        done: std.atomic.Value(bool) = .init(false),
+        got_cancelled: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            const body = "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"tools/call\",\"params\":{\"name\":\"board_wait\",\"arguments\":{\"since\":0,\"mention\":\"nobody\",\"timeout_ms\":30000}}}";
+            const req = std.fmt.allocPrint(
+                self.alloc,
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+                .{ self.port, body.len, body },
+            ) catch return;
+            defer self.alloc.free(req);
+            if (sendRawHttp(self.alloc, self.port, req)) |resp| {
+                defer self.alloc.free(resp);
+                if (std.mem.indexOf(u8, resp, "\\\"cancelled\\\":true") != null) {
+                    self.got_cancelled.store(true, .release);
+                }
+            } else |_| {}
+            self.done.store(true, .release);
+        }
+    };
+
+    var client = McpWaitClient{ .alloc = a, .port = p };
+    const wt = try std.Thread.spawn(.{}, McpWaitClient.run, .{&client});
+
+    // Wait deterministically until the POST /mcp call is registered in `ctx.active_calls`.
+    var registered = false;
+    for (0..100) |_| {
+        srv.ctx.calls_mu.lockUncancelable(io);
+        const n = srv.ctx.active_calls.items.len;
+        srv.ctx.calls_mu.unlock(io);
+        if (n >= 2) {
+            registered = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(registered);
+    // Allow handler to enter condvar wait inside `board.waitJson`.
+    std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+
+    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    srv.stopAndDeinit();
+    const dt_ms = @divTrunc(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0, std.time.ns_per_ms);
+    wt.join();
+
+    try std.testing.expect(dt_ms < 500);
+    try std.testing.expect(client.done.load(.acquire));
+    try std.testing.expect(client.got_cancelled.load(.acquire));
+}
+
+test "mcp_http_server: POST /board/post delivery/notify control and worker bin CLI helpers (board-post, board-read, board-wait)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Mock agent that settles immediately to idle on prompt and records its PATH/ephemeral bin dir.
+    const script_path = try std.fs.path.join(a, &.{ root_real, "cli_board_agent.py" });
+    defer a.free(script_path);
+    {
+        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
+        defer f.close(io);
+        var wbuf: [1024]u8 = undefined;
+        var w = f.writer(io, &wbuf);
+        try w.interface.writeAll(
+            \\#!/usr/bin/env python3
+            \\import json, os, subprocess, sys
+            \\def emit(o):
+            \\    sys.stdout.write(json.dumps(o) + "\n")
+            \\    sys.stdout.flush()
+            \\for raw in sys.stdin:
+            \\    raw = raw.strip()
+            \\    if not raw: continue
+            \\    c = json.loads(raw)
+            \\    t = c.get("type")
+            \\    if t == "prompt":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
+            \\        emit({"type": "agent_start"})
+            \\        emit({"type": "turn_start"})
+            \\        if c["message"] == "run-cli":
+            \\            # Exercise board-post via stdin with tricky markdown/quotes/backticks + --no-notify, then board-read & board-wait!
+            \\            md = "### Report for @alice\nUse `zig build test-host` and \"double\" + 'single' quotes.\n"
+            \\            env = dict(os.environ)
+            \\            env["SUSHI_MCP_URL"] = env["SUSHI_MCP_URL"].rstrip("/") + "/mcp"
+            \\            p1 = subprocess.run(["board-post", "--no-notify"], input=md, text=True, capture_output=True, env=env, check=True)
+            \\            p2 = subprocess.run(["board-post", "--delivery", "none", "@alice", "arg-msg"], text=True, capture_output=True, env=env, check=True)
+            \\            p3 = subprocess.run(["board-read", "--since", "0", "--limit", "10"], text=True, capture_output=True, env=env, check=True)
+            \\            p4 = subprocess.run(["board-wait", "--since", "0", "--timeout-ms", "200"], text=True, capture_output=True, env=env, check=True)
+            \\            out_txt = json.dumps({"p1": json.loads(p1.stdout), "p2": json.loads(p2.stdout), "p3": json.loads(p3.stdout), "p4": json.loads(p4.stdout)})
+            \\            emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": out_txt}]}})
+            \\        else:
+            \\            emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "got:" + c["message"]}]}})
+            \\        emit({"type": "turn_end"})
+            \\        emit({"type": "agent_end", "willRetry": False})
+            \\    elif t == "abort":
+            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
+            \\
+        );
+        try w.interface.flush();
+    }
+    const script_z = try a.dupeSentinel(u8, script_path, 0);
+    defer a.free(script_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
+
+    const srv = try HttpMcpServer.start(a, io, .{
+        .listen_port = 0,
+        .sushi_url = "http://127.0.0.1:1",
+        .mcp_root = root_real,
+        .default_agent = script_path,
+    });
+    defer srv.stopAndDeinit();
+    const p = srv.port();
+
+    // 1. Spawn `alice` (settles idle) and `bob` (runs `board-post`, `board-read`, `board-wait` from PATH).
+    {
+        const spawn_a = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"alice\",\"prompt\":\"boot\",\"model\":\"mock\"}}}";
+        const req_a = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, spawn_a.len, spawn_a });
+        defer a.free(req_a);
+        const resp_a = try sendRawHttp(a, p, req_a);
+        defer a.free(resp_a);
+
+        const wait_a = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":3000}}}";
+        const req_wa = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, wait_a.len, wait_a });
+        defer a.free(req_wa);
+        const resp_wa = try sendRawHttp(a, p, req_wa);
+        defer a.free(resp_wa);
+        try std.testing.expect(std.mem.indexOf(u8, resp_wa, "got:boot") != null);
+    }
+
+    // 2. HTTP POST /board/post with `notify: false` & `delivery: "none"` records on board without waking idle `alice`.
+    {
+        const silent1 = "{\"agent\":\"coordinator\",\"text\":\"@alice silent-1\",\"notify\":false}";
+        const req1 = try std.fmt.allocPrint(a, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, silent1.len, silent1 });
+        defer a.free(req1);
+        const resp1 = try sendRawHttp(a, p, req1);
+        defer a.free(resp1);
+        try std.testing.expect(std.mem.startsWith(u8, resp1, "HTTP/1.1 200 "));
+        try std.testing.expect(std.mem.indexOf(u8, resp1, "\"woken\":0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp1, "\"steered\":0") != null);
+
+        const bad_del = "{\"agent\":\"coordinator\",\"text\":\"hi\",\"delivery\":\"invalid\"}";
+        const req_bd = try std.fmt.allocPrint(a, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bad_del.len, bad_del });
+        defer a.free(req_bd);
+        const resp_bd = try sendRawHttp(a, p, req_bd);
+        defer a.free(resp_bd);
+        try std.testing.expect(std.mem.startsWith(u8, resp_bd, "HTTP/1.1 400 "));
+
+        const bad_notif = "{\"agent\":\"coordinator\",\"text\":\"hi\",\"notify\":\"nope\"}";
+        const req_bn = try std.fmt.allocPrint(a, "POST /board/post HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, bad_notif.len, bad_notif });
+        defer a.free(req_bn);
+        const resp_bn = try sendRawHttp(a, p, req_bn);
+        defer a.free(resp_bn);
+        try std.testing.expect(std.mem.startsWith(u8, resp_bn, "HTTP/1.1 400 "));
+    }
+
+    // 3. Spawn `bob` to run native `board-post`, `board-read`, `board-wait` from its `<ephemeral_dir>/bin` on PATH!
+    {
+        const spawn_b = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"bob\",\"prompt\":\"run-cli\",\"model\":\"mock\"}}}";
+        const req_b = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, spawn_b.len, spawn_b });
+        defer a.free(req_b);
+        const resp_b = try sendRawHttp(a, p, req_b);
+        defer a.free(resp_b);
+
+        const wait_b = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"bob\",\"wait_ms\":5000}}}";
+        const req_wb = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, wait_b.len, wait_b });
+        defer a.free(req_wb);
+        const resp_wb = try sendRawHttp(a, p, req_wb);
+        defer a.free(resp_wb);
+        const body_sep = std.mem.indexOf(u8, resp_wb, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+        var rpc_p = try std.json.parseFromSlice(std.json.Value, a, resp_wb[body_sep + 4 ..], .{});
+        defer rpc_p.deinit();
+        const status_str = rpc_p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+        var st_p = try std.json.parseFromSlice(std.json.Value, a, status_str, .{});
+        defer st_p.deinit();
+        const assistant_txt = st_p.value.object.get("latest_assistant_text").?.string;
+        var cli_p = try std.json.parseFromSlice(std.json.Value, a, assistant_txt, .{});
+        defer cli_p.deinit();
+        const p1 = cli_p.value.object.get("p1").?.object;
+        const p2 = cli_p.value.object.get("p2").?.object;
+        const p3 = cli_p.value.object.get("p3").?.object;
+        const p4 = cli_p.value.object.get("p4").?.object;
+        try std.testing.expectEqual(@as(i64, 2), p1.get("seq").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), p1.get("woken").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), p2.get("seq").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), p2.get("woken").?.integer);
+        try std.testing.expectEqual(@as(i64, 3), p3.get("head").?.integer);
+        const p3_msgs = p3.get("messages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), p3_msgs.len);
+        try std.testing.expectEqualStrings(
+            "### Report for @alice\nUse `zig build test-host` and \"double\" + 'single' quotes.",
+            p3_msgs[1].object.get("text").?.string,
+        );
+        try std.testing.expectEqualStrings("@alice arg-msg", p3_msgs[2].object.get("text").?.string);
+        try std.testing.expectEqual(@as(i64, 3), p4.get("head").?.integer);
+        try std.testing.expect(!p4.get("timed_out").?.bool);
+        try std.testing.expectEqual(@as(usize, 3), p4.get("messages").?.array.items.len);
+
+        // Confirm `alice` was NEVER woken by any of the 3 silent posts (`turns == 1`).
+        const st_a = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":0}}}";
+        const req_sa = try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ p, st_a.len, st_a });
+        defer a.free(req_sa);
+        const resp_sa = try sendRawHttp(a, p, req_sa);
+        defer a.free(resp_sa);
+        try std.testing.expect(std.mem.indexOf(u8, resp_sa, "\\\"turns\\\":1") != null);
+    }
 }
