@@ -817,7 +817,8 @@ const test_domains = [_]TestDomain{
         .compile_gib = 7,
         .run_gib = 6,
         .steps = &.{
-            .{ .name = "test-qwen-core", .rest = true, .weight = 65 },
+            .{ .name = "test-qwen-shared", .group = "test-qwen-core", .files = &.{ "qwen4/qwen4_shared", "qwen4/qwen4_hc", "qwen4/qwen4_hc_prefill_test", "qwen4/qwen4_trunk_stq_test" }, .holds_cut = false, .run_gib = 4, .weight = 34 },
+            .{ .name = "test-qwen-core", .group = "test-qwen-core", .rest = true, .weight = 38 },
             .{
                 .name = "test-qwen-qsa",
                 .files = &.{
@@ -841,7 +842,8 @@ const test_domains = [_]TestDomain{
         .metallib = false,
         .steps = &.{
             .{ .name = "test-glm-capture", .files = &.{ "glm5/glm5_kld_capture", "glm5/glm5_regrow_test", "glm5/glm5_shared" }, .weight = 30 },
-            .{ .name = "test-glm-core", .rest = true, .weight = 35 },
+            .{ .name = "test-glm-attn", .group = "test-glm-core", .files = &.{ "glm5/glm5_attention", "glm5/glm5_dflash_ffn", "glm5/glm5_kda_prework", "glm5/glm5_kda_value_rows", "glm5/glm5_hc_prefill" }, .weight = 34 },
+            .{ .name = "test-glm-core", .group = "test-glm-core", .rest = true, .weight = 42 },
         },
     },
     .{ .name = "mimo", .root = "src/tests_mimo.zig", .scoped_arch = "mimo2", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 14 },
@@ -1948,7 +1950,37 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
     var out: std.ArrayList(Exl3Build) = .empty;
     for (exl3_test_bins, 0..) |area, i| {
         var filters: std.ArrayList([]const u8) = .empty;
-        for (tests.items) |t| if (t.bin == i) filters.append(b.allocator, t.filter) catch @panic("OOM");
+        if (user != null) {
+            for (tests.items) |t| if (t.bin == i) filters.append(b.allocator, t.filter) catch @panic("OOM");
+        } else {
+            var others: std.ArrayList([]const u8) = .empty;
+            for (all_names.items, all_bins.items) |other, bin| {
+                if (bin != i) others.append(b.allocator, other) catch @panic("OOM");
+            }
+            for (area.files) |stem| {
+                const file_prefix = b.fmt("{s}.test.", .{stem});
+                var exclusive = true;
+                for (others.items) |o| {
+                    if (std.mem.indexOf(u8, o, file_prefix) != null) {
+                        exclusive = false;
+                        break;
+                    }
+                }
+                if (exclusive) {
+                    for (tests.items) |t| {
+                        if (t.bin == i and std.mem.startsWith(u8, t.full, file_prefix)) {
+                            filters.append(b.allocator, file_prefix) catch @panic("OOM");
+                            break;
+                        }
+                    }
+                } else {
+                    for (tests.items) |t| {
+                        if (t.bin == i and std.mem.startsWith(u8, t.full, file_prefix))
+                            filters.append(b.allocator, domainFilter(t.full, others.items)) catch @panic("OOM");
+                    }
+                }
+            }
+        }
         if (filters.items.len == 0) continue;
 
         const bin_name = b.fmt("test-exl3-{s}", .{area.area});
