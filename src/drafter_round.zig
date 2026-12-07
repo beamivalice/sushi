@@ -133,7 +133,7 @@ pub fn Rounds(comptime A: type) type {
         fn extendStage(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize) !usize {
             if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return rows;
             const arm = A.copyArm(self.xfm) orelse return rows;
-            if (rows != block_len or rows <= mtp_lookup.NGRAM) return rows;
+            if ((rows != block_len and rows < drafter_rows.default_block + 1) or rows <= mtp_lookup.NGRAM) return rows;
             var cap = @min(ids.len, self.drafter_copy_rows orelse max_verify_rows, arm.exact_rows, self.max_tokens - self.completion_tokens);
             if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
             const extra = @min(cap -| rows, rows - 1);
@@ -1137,9 +1137,17 @@ test "drafter_round: block=15 keeps prompt-copy drafts active above default_bloc
     try testing.expect(ext6 > 6);
     try testing.expectEqual(@as(u32, 23), stage6[6]);
 
-    // A pruned verify width below block_len does not extend.
+    // A pruned verify width below both block_len and default_block + 1 does not extend.
     const no_ext = try R.extendStage(&gen, testing.allocator, &stage6, 5, 6);
     try testing.expectEqual(@as(usize, 5), no_ext);
+
+    // A wider ladder block (block_len == 9) whose verify policy picked rows == 6 (>= default_block + 1)
+    // still extends from context past rows == 6 (unlocking rows == 11 on verbatim suffixes).
+    var stage9_pruned: [16]u32 = @splat(0);
+    stage9_pruned[0..9].* = .{ 17, 18, 19, 20, 21, 22, 99, 99, 99 };
+    const ext9_from6 = try R.extendStage(&gen, testing.allocator, &stage9_pruned, 6, 9);
+    try testing.expect(ext9_from6 > 6);
+    try testing.expectEqual(@as(u32, 23), stage9_pruned[6]);
 
     var stage9: [16]u32 = @splat(0);
     stage9[0..9].* = .{ 17, 18, 19, 20, 21, 22, 23, 24, 25 };
