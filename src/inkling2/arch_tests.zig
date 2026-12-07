@@ -11,4 +11,5 @@ pub const host_tests = .{
     @import("inkling2_chat.zig"),
     @import("inkling2_reply.zig"),
     @import("inkling2_ref_ops.zig"),
+    @import("inkling2_ref_attn.zig"),
 };
