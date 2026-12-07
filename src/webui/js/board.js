@@ -4,7 +4,21 @@
   const q = (id) => document.getElementById(id);
   const WAIT_TIMEOUT_MS = 25000;
   const WORKER_POLL_MS = 4000;
+  const LOG_POLL_FAST_MS = 750;
+  const LOG_POLL_IDLE_MS = 2500;
+  const LOG_LIMIT = 200;
   const MAX_DOM_MESSAGES = 500;
+  const MAX_DOM_LOG_ENTRIES = 500;
+  const LOG_CATEGORIES = [
+    { id: "all", label: "All" },
+    { id: "thinking", label: "Thinking" },
+    { id: "tool", label: "Tool" },
+    { id: "board", label: "Board" },
+    { id: "assistant", label: "Assistant" },
+    { id: "usage", label: "Usage" },
+    { id: "lifecycle", label: "Lifecycle" },
+  ];
+  const VALID_LOG_CATEGORIES = new Set(["thinking", "tool", "board", "assistant", "usage", "lifecycle"]);
 
   let active = false;
   let headSeq = 0;
@@ -13,10 +27,19 @@
   let retryTimer = null;
   let loopGen = 0;
   let sending = false;
+  let sessionSending = false;
   let clearing = false;
   let offline = false;
   let workerTimer = null;
   let workersFetchGen = null;
+  let logWorker = null;
+  let logCategory = "all";
+  let logHead = 0;
+  let logSeenSeqs = new Set();
+  let logGen = 0;
+  let logTimer = null;
+  let logAbort = null;
+  let logFetchingGen = null;
 
   const panel = () => q("boardPanel");
   const isVisible = () => active && document.visibilityState === "visible";
@@ -46,6 +69,7 @@
     offline = isOff;
     if (isOff) {
       stopWorkerPoll();
+      stopLogPoll();
       setClearConfirmOpen(false);
     }
     const clearBtn = q("boardClear");
@@ -209,23 +233,38 @@
         ? (w.exit_code < 0 ? `signal ${Math.abs(w.exit_code)}` : `exit ${w.exit_code}`)
         : "";
       const card = el("div", "board-worker state-" + state);
+      card.dataset.workerId = wid;
+      if (logWorker && logWorker.wid === wid) {
+        card.classList.add("log-active");
+        if (!logWorker.logPath && typeof w.log_path === "string" && w.log_path.trim()) {
+          logWorker.logPath = w.log_path.trim();
+          setLogPathDisplay(logWorker.logPath);
+        }
+      }
 
-      const mentionBtn = el("button", "board-worker-pick");
-      mentionBtn.type = "button";
-      let title = `Click to insert @${name} (${wid}, pid ${w.pid ?? "?"})`;
+      const pickBtn = el("button", "board-worker-pick");
+      pickBtn.type = "button";
+      let title = `Click to open @${name} live session (${wid}, pid ${w.pid ?? "?"})`;
+      if (state === "running") {
+        const thinkPreview = typeof w.thinking_preview === "string" ? w.thinking_preview.trim() : "";
+        if (thinkPreview) title += `\nThinking: …${thinkPreview}`;
+      }
       if (crashed) {
         title += ` · ${exitDetail}`;
         const stderr = typeof w.stderr_preview === "string" ? w.stderr_preview.trim() : "";
         if (stderr) title += `\n${stderr}`;
       }
-      mentionBtn.title = title;
-      mentionBtn.addEventListener("click", () => insertMention(name));
+      pickBtn.title = title;
+      pickBtn.addEventListener("click", () => {
+        const lp = typeof w.log_path === "string" ? w.log_path : "";
+        openLogDrawer(wid, name, lp, state, w);
+      });
 
       const dot = el("span", "dot " + (state === "running" ? "ok" : state === "idle" ? "warn" : state === "error" ? "err" : ""));
-      mentionBtn.appendChild(dot);
-      mentionBtn.appendChild(el("span", "board-worker-name", "@" + name));
+      pickBtn.appendChild(dot);
+      pickBtn.appendChild(el("span", "board-worker-name", "@" + name));
       const stateLabel = crashed ? `exited · ${exitDetail}` : state;
-      mentionBtn.appendChild(el("span", "board-worker-state" + (crashed ? " bad" : ""), stateLabel));
+      pickBtn.appendChild(el("span", "board-worker-state" + (crashed ? " bad" : ""), stateLabel));
 
       const stats = el("span", "board-worker-stats num", `${w.turns ?? 0}t · ${w.tool_calls ?? 0}c`);
       if (state === "running") {
@@ -234,7 +273,14 @@
         if (streaming) stats.appendChild(el("span", "board-worker-live", ` · ${streaming} ch`));
         else if (thinking) stats.appendChild(el("span", "board-worker-live", ` · ${thinking} think`));
       }
-      mentionBtn.appendChild(stats);
+      pickBtn.appendChild(stats);
+      card.appendChild(pickBtn);
+
+      const mentionBtn = el("button", "board-worker-mention", "@");
+      mentionBtn.type = "button";
+      mentionBtn.title = `Insert @${name} into board composer`;
+      mentionBtn.setAttribute("aria-label", `Insert @${name} into board composer`);
+      mentionBtn.addEventListener("click", () => insertMention(name));
       card.appendChild(mentionBtn);
 
       if (state !== "exited") {
@@ -248,6 +294,617 @@
       }
 
       strip.appendChild(card);
+    }
+  }
+
+  function updateWorkerLogActive() {
+    const strip = q("boardWorkers");
+    if (!strip) return;
+    const activeWid = logWorker ? logWorker.wid : null;
+    for (const card of strip.querySelectorAll(".board-worker")) {
+      card.classList.toggle("log-active", !!activeWid && card.dataset.workerId === activeWid);
+    }
+  }
+
+  function setLogPathDisplay(logPath) {
+    const node = q("boardLogPath");
+    if (!node) return;
+    const clean = typeof logPath === "string" ? logPath.trim() : "";
+    node.textContent = clean;
+    node.title = clean;
+    node.hidden = !clean;
+  }
+
+  function updateSessionHeader(data = {}) {
+    if (!logWorker) return;
+    if (typeof data.name === "string" && data.name) logWorker.name = data.name;
+    if (typeof data.state === "string" && data.state) logWorker.state = data.state;
+    if (typeof data.log_path === "string" && data.log_path.trim()) logWorker.logPath = data.log_path.trim();
+
+    const titleNode = q("boardLogTitle");
+    if (titleNode) titleNode.textContent = `@${logWorker.name}`;
+
+    const stateNode = q("boardLogState");
+    const stateDot = q("boardLogStateDot");
+    const stateLabel = q("boardLogStateLabel");
+    if (stateNode && stateDot && stateLabel) {
+      const st = logWorker.state || "";
+      if (st) {
+        stateDot.className = "dot " + (st === "running" ? "ok" : st === "idle" ? "warn" : st === "error" ? "err" : "");
+        stateLabel.textContent = st;
+        stateNode.hidden = false;
+      } else {
+        stateNode.hidden = true;
+      }
+    }
+
+    const statsNode = q("boardLogStats");
+    if (statsNode) {
+      const parts = [];
+      if (typeof data.turns === "number" || typeof data.tool_calls === "number") {
+        parts.push(`${data.turns ?? 0}t · ${data.tool_calls ?? 0}c`);
+      }
+      const ptok = Number(data.prompt_tokens);
+      const ctok = Number(data.completion_tokens);
+      const cached = Number(data.cached_tokens);
+      if (Number.isFinite(ptok) && ptok > 0) {
+        let pt = `${formatChars(ptok)} ptok`;
+        if (Number.isFinite(cached) && cached > 0) {
+          const pct = Math.min(100, Math.round((cached / ptok) * 100));
+          pt += ` (${pct}% cached)`;
+        }
+        parts.push(pt);
+      }
+      if (Number.isFinite(ctok) && ctok > 0) {
+        parts.push(`${formatChars(ctok)} ctok`);
+      }
+      if (parts.length > 0) {
+        statsNode.textContent = parts.join(" · ");
+        statsNode.hidden = false;
+      } else if (data.resetStats) {
+        statsNode.textContent = "";
+        statsNode.hidden = true;
+      }
+    }
+
+    setLogPathDisplay(logWorker.logPath);
+
+    const input = q("boardSessionInput");
+    if (input) {
+      input.placeholder = `Message @${logWorker.name}… (Enter to steer/wake)`;
+      input.setAttribute("aria-label", `Message @${logWorker.name}`);
+    }
+  }
+
+  function renderLogFilters(counts) {
+    const bar = q("boardLogFilters");
+    if (!bar) return;
+    const map = counts && typeof counts === "object" ? counts : null;
+    let total = 0;
+    if (map) {
+      for (const cat of VALID_LOG_CATEGORIES) {
+        const n = Number(map[cat]);
+        if (Number.isFinite(n) && n > 0) total += n;
+      }
+    }
+    for (const btn of bar.querySelectorAll(".board-log-filter")) {
+      const cat = btn.dataset.category || "all";
+      const meta = LOG_CATEGORIES.find((c) => c.id === cat);
+      const baseLabel = meta ? meta.label : cat;
+      let count = 0;
+      if (map) {
+        if (cat === "all") count = total;
+        else {
+          const n = Number(map[cat]);
+          if (Number.isFinite(n) && n > 0) count = n;
+        }
+      }
+      btn.textContent = count > 0 ? `${baseLabel} (${count})` : baseLabel;
+      const isActive = cat === logCategory;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+    }
+  }
+
+  function buildLogEntryRow(entry) {
+    const isErr = entry.is_error === true;
+    const rawCat = String(entry.category || "other").toLowerCase();
+    const safeCat = VALID_LOG_CATEGORIES.has(rawCat) ? rawCat : "other";
+    const isInline = safeCat === "usage" || safeCat === "lifecycle";
+    const row = el(
+      "article",
+      `board-log-entry entry-${safeCat}` + (isInline ? " entry-inline" : "") + (isErr ? " is-error" : ""),
+    );
+    if (entry.seq !== undefined && entry.seq !== null) row.dataset.seq = String(entry.seq);
+
+    const head = el("div", "board-log-row-head");
+
+    const ts = el("time", "board-log-ts num", formatTime(entry.ts_ms));
+    if (entry.ts_ms) {
+      const d = new Date(Number(entry.ts_ms));
+      if (!Number.isNaN(d.getTime())) ts.title = d.toISOString();
+    }
+    head.appendChild(ts);
+
+    if (entry.turn !== undefined && entry.turn !== null && entry.turn !== "") {
+      head.appendChild(el("span", "board-log-turn num", "t" + String(entry.turn)));
+    }
+
+    head.appendChild(el("span", "board-log-cat cat-" + safeCat, rawCat));
+
+    if (typeof entry.tool === "string" && entry.tool) {
+      head.appendChild(el("span", "board-log-tool mono", entry.tool));
+    }
+
+    if (typeof entry.kind === "string" && entry.kind) {
+      head.appendChild(el("span", "board-log-kind", entry.kind));
+    }
+
+    if (typeof entry.duration_ms === "number" && Number.isFinite(entry.duration_ms)) {
+      head.appendChild(el("span", "board-log-dur num", `${Math.round(entry.duration_ms)}ms`));
+    }
+
+    if (isErr) {
+      head.appendChild(el("span", "board-log-err", "error"));
+    } else if (safeCat === "tool" && entry.is_error === false) {
+      head.appendChild(el("span", "board-log-ok", "ok"));
+    }
+
+    const summaryText = typeof entry.summary === "string" ? entry.summary : "";
+    const fullText = typeof entry.text === "string" ? entry.text : "";
+
+    if (isInline) {
+      if (summaryText) head.appendChild(el("span", "board-log-inline-text", summaryText));
+      row.appendChild(head);
+      if (fullText && fullText !== summaryText) {
+        const details = el("details", "board-log-detail");
+        details.appendChild(el("summary", "", "Details"));
+        details.appendChild(el("pre", "mono", fullText));
+        row.appendChild(details);
+      }
+      return row;
+    }
+
+    row.appendChild(head);
+
+    if (safeCat === "thinking") {
+      const thoughtBody = fullText || summaryText;
+      if (thoughtBody) {
+        const lenLabel = formatChars(thoughtBody.length) || String(thoughtBody.length);
+        const details = el("details", "board-log-detail");
+        details.appendChild(el("summary", "", `Thought · ${lenLabel} ch`));
+        details.appendChild(el("pre", "mono", thoughtBody));
+        row.appendChild(details);
+      }
+      return row;
+    }
+
+    if (safeCat === "assistant") {
+      const msgBody = fullText || summaryText;
+      if (msgBody) row.appendChild(el("div", "board-log-assistant-body", msgBody));
+      return row;
+    }
+
+    if (summaryText) {
+      row.appendChild(el("div", "board-log-summary" + (safeCat === "tool" ? " mono" : ""), summaryText));
+    }
+
+    if (fullText && fullText !== summaryText) {
+      const details = el("details", "board-log-detail");
+      details.appendChild(el("summary", "", safeCat === "tool" ? "Output" : "Details"));
+      details.appendChild(el("pre", "mono", fullText));
+      row.appendChild(details);
+    }
+
+    return row;
+  }
+
+  function renderSessionLive(live) {
+    const container = q("boardSessionLive");
+    if (!container) return false;
+    const obj = live && typeof live === "object" ? live : null;
+    const activeTool = obj && typeof obj.active_tool === "string" ? obj.active_tool.trim() : "";
+    const activeToolArgs = obj && typeof obj.active_tool_args === "string" ? obj.active_tool_args.trim() : "";
+    const thinkingText = obj && typeof obj.thinking_text === "string" ? obj.thinking_text : "";
+    const assistantText = obj && typeof obj.assistant_text === "string" ? obj.assistant_text : "";
+    const hasAny = !!(activeTool || thinkingText || assistantText);
+
+    if (!hasAny) {
+      container.hidden = true;
+      container.replaceChildren();
+      return false;
+    }
+
+    const scrollBox = q("boardSessionBody");
+    const bodyNearBottom = scrollBox ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 64 : false;
+    container.hidden = false;
+
+    // 1. Active tool card
+    let toolCard = container.querySelector(".live-tool");
+    if (activeTool) {
+      if (!toolCard) {
+        toolCard = el("div", "board-live-card live-tool");
+        container.prepend(toolCard);
+      }
+      const head = el("div", "board-live-head");
+      head.appendChild(el("span", "board-live-pulse"));
+      head.appendChild(el("span", "", "Running"));
+      head.appendChild(el("span", "board-log-tool mono", activeTool));
+      if (activeToolArgs) {
+        head.appendChild(el("span", "board-live-args mono", activeToolArgs));
+      }
+      toolCard.replaceChildren(head);
+    } else if (toolCard) {
+      toolCard.remove();
+    }
+
+    // 2. Live thinking stream card (preserve <pre> scroll position when user scrolls up)
+    let thinkCard = container.querySelector(".live-thinking");
+    if (thinkingText) {
+      let pre = thinkCard?.querySelector(".board-live-pre");
+      const wasNearBottom = !pre || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+      if (!thinkCard) {
+        thinkCard = el("div", "board-live-card live-thinking");
+        const head = el("div", "board-live-head");
+        head.appendChild(el("span", "board-live-pulse"));
+        head.appendChild(el("span", "board-live-label"));
+        pre = el("pre", "board-live-pre mono");
+        thinkCard.appendChild(head);
+        thinkCard.appendChild(pre);
+        const existingAsst = container.querySelector(".live-assistant");
+        if (existingAsst) container.insertBefore(thinkCard, existingAsst);
+        else container.appendChild(thinkCard);
+      }
+      const tChars = Number(obj.thinking_chars);
+      const tCount = Number.isFinite(tChars) && tChars > 0 ? tChars : thinkingText.length;
+      const tFmt = formatChars(tCount) || String(tCount);
+      const label = thinkCard.querySelector(".board-live-label");
+      if (label) {
+        const turnTag = obj.turn !== undefined && obj.turn !== null && obj.turn !== "" ? ` · t${obj.turn}` : "";
+        label.textContent = `Thinking… (${tFmt} ch${turnTag})`;
+      }
+      if (pre) {
+        pre.textContent = thinkingText;
+        if (wasNearBottom) pre.scrollTop = pre.scrollHeight;
+      }
+    } else if (thinkCard) {
+      thinkCard.remove();
+    }
+
+    // 3. Live assistant stream card (preserve <pre> scroll position when user scrolls up)
+    let asstCard = container.querySelector(".live-assistant");
+    if (assistantText) {
+      let pre = asstCard?.querySelector(".board-live-pre");
+      const wasNearBottom = !pre || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+      if (!asstCard) {
+        asstCard = el("div", "board-live-card live-assistant");
+        const head = el("div", "board-live-head");
+        head.appendChild(el("span", "board-live-pulse"));
+        head.appendChild(el("span", "board-live-label"));
+        pre = el("pre", "board-live-pre");
+        asstCard.appendChild(head);
+        asstCard.appendChild(pre);
+        container.appendChild(asstCard);
+      }
+      const sChars = Number(obj.streaming_chars);
+      const sCount = Number.isFinite(sChars) && sChars > 0 ? sChars : assistantText.length;
+      const sFmt = formatChars(sCount) || String(sCount);
+      const label = asstCard.querySelector(".board-live-label");
+      if (label) label.textContent = `Streaming… (${sFmt} ch)`;
+      if (pre) {
+        pre.textContent = assistantText;
+        if (wasNearBottom) pre.scrollTop = pre.scrollHeight;
+      }
+    } else if (asstCard) {
+      asstCard.remove();
+    }
+
+    if (scrollBox && bodyNearBottom) {
+      scrollBox.scrollTop = scrollBox.scrollHeight;
+    }
+    return true;
+  }
+
+  function appendLogEntries(entries, { reset = false, hasLive = false } = {}) {
+    const list = q("boardLogList");
+    const scrollBox = q("boardSessionBody");
+    if (!list) return;
+
+    const nearBottom = scrollBox ? scrollBox.scrollHeight - scrollBox.scrollTop - scrollBox.clientHeight < 64 : false;
+    if (reset) {
+      list.replaceChildren();
+      logSeenSeqs.clear();
+    }
+
+    let added = 0;
+    for (const entry of entries || []) {
+      const seq = Number(entry.seq);
+      if (Number.isFinite(seq)) {
+        if (seq > logHead) logHead = seq;
+        if (logSeenSeqs.has(seq)) continue;
+        logSeenSeqs.add(seq);
+      }
+      if (added === 0) {
+        const emptyNode = list.querySelector(".board-log-empty");
+        if (emptyNode) emptyNode.remove();
+      }
+      list.appendChild(buildLogEntryRow(entry));
+      added += 1;
+    }
+
+    while (list.querySelectorAll(".board-log-entry").length > MAX_DOM_LOG_ENTRIES) {
+      const first = list.querySelector(".board-log-entry");
+      if (!first) break;
+      if (first.dataset.seq !== undefined) logSeenSeqs.delete(Number(first.dataset.seq));
+      first.remove();
+    }
+
+    const hasEntries = !!list.querySelector(".board-log-entry");
+    if (!hasEntries && (!hasLive || logCategory !== "all")) {
+      list.replaceChildren(el(
+        "div",
+        "board-log-empty",
+        logCategory === "all"
+          ? "No session events yet for this worker."
+          : `No ${logCategory} events yet.`,
+      ));
+    } else if (hasEntries || hasLive) {
+      const emptyNode = list.querySelector(".board-log-empty");
+      if (emptyNode && (hasEntries || (hasLive && logCategory === "all"))) emptyNode.remove();
+      if (scrollBox && (added > 0 || reset) && (nearBottom || reset)) {
+        scrollBox.scrollTop = scrollBox.scrollHeight;
+      }
+    }
+  }
+
+  function stopLogPoll() {
+    logGen += 1;
+    clearTimeout(logTimer);
+    logTimer = null;
+    if (logAbort) {
+      logAbort.abort();
+      logAbort = null;
+    }
+    logFetchingGen = null;
+  }
+
+  function scheduleNextLogPoll(gen, signal) {
+    if (!logWorker || !isVisible() || offline || gen !== logGen || signal?.aborted) return;
+    const d = q("boardLogDrawer");
+    if (!d || d.hidden) return;
+    clearTimeout(logTimer);
+    const delay = logWorker.state === "running" ? LOG_POLL_FAST_MS : LOG_POLL_IDLE_MS;
+    logTimer = setTimeout(() => {
+      logTimer = null;
+      if (!logWorker || !isVisible() || offline || gen !== logGen || signal?.aborted) return;
+      const drawer = q("boardLogDrawer");
+      if (!drawer || drawer.hidden) return;
+      fetchWorkerLogs({ reset: false, gen, signal });
+    }, delay);
+  }
+
+  async function fetchWorkerLogs({ reset = false, gen = logGen, signal = logAbort?.signal } = {}) {
+    if (!logWorker || gen !== logGen || signal?.aborted || offline || !isVisible()) return;
+    const drawer = q("boardLogDrawer");
+    if (!drawer || drawer.hidden) return;
+    if (logFetchingGen === gen) return;
+    logFetchingGen = gen;
+    const since = reset ? 0 : logHead;
+    const wid = logWorker.wid;
+    const cat = logCategory;
+    const url = `/api/board/workers/${encodeURIComponent(wid)}/log?category=${encodeURIComponent(cat)}&since=${since}&limit=${LOG_LIMIT}`;
+    let retryReset = false;
+    try {
+      const resp = await api(url, signal ? { signal } : {});
+      if (gen !== logGen || signal?.aborted || !logWorker || logWorker.wid !== wid) return;
+      if (resp.status === 403) {
+        stopPolling();
+        setOffline(true, formatErrorBody(await resp.text(), "MCP message board access is restricted."), {
+          title: "Board access restricted",
+          tone: "err",
+          statusLabel: "Forbidden",
+        });
+        return;
+      }
+      if (resp.status === 503) {
+        stopPolling();
+        setOffline(true, formatErrorBody(await resp.text(), "MCP message board is off (start with --mcp-port 12346)."));
+        return;
+      }
+      if (resp.status === 401) {
+        stopPolling();
+        setStatus("warn", "Locked");
+        return;
+      }
+      if (!resp.ok) {
+        const errText = formatErrorBody(await resp.text(), `HTTP ${resp.status}`);
+        if (gen !== logGen || signal?.aborted || !logWorker) return;
+        const list = q("boardLogList");
+        if (list && (reset || !list.querySelector(".board-log-entry"))) {
+          list.replaceChildren(el("div", "board-log-empty", `Failed to load session: ${errText}`));
+        }
+        return;
+      }
+      const data = await resp.json();
+      if (gen !== logGen || signal?.aborted || !logWorker || logWorker.wid !== wid) return;
+
+      updateSessionHeader(data);
+      renderLogFilters(data.counts);
+      const hasLive = renderSessionLive(data.live);
+
+      const entries = Array.isArray(data.entries) ? data.entries : [];
+      const serverHead = Number(data.head);
+      if (!reset && Number.isFinite(serverHead) && serverHead < logHead) {
+        logHead = 0;
+        logSeenSeqs.clear();
+        retryReset = true;
+        return;
+      }
+      appendLogEntries(entries, { reset, hasLive });
+      if (entries.length < LOG_LIMIT && Number.isFinite(serverHead) && serverHead > logHead) {
+        logHead = serverHead;
+      }
+    } catch (err) {
+      if (err?.name === "AbortError" || gen !== logGen) return;
+      const list = q("boardLogList");
+      if (list && (reset || !list.querySelector(".board-log-entry"))) {
+        list.replaceChildren(el("div", "board-log-empty", "Failed to load session."));
+      }
+    } finally {
+      if (logFetchingGen === gen) logFetchingGen = null;
+      if (retryReset) {
+        fetchWorkerLogs({ reset: true, gen, signal });
+      } else {
+        scheduleNextLogPoll(gen, signal);
+      }
+    }
+  }
+
+  function startLogPoll({ reset = false } = {}) {
+    if (!logWorker || !isVisible() || offline) return;
+    const drawer = q("boardLogDrawer");
+    if (!drawer || drawer.hidden) return;
+    stopLogPoll();
+    const gen = logGen;
+    const ctrl = new AbortController();
+    logAbort = ctrl;
+    const signal = ctrl.signal;
+    fetchWorkerLogs({ reset, gen, signal });
+  }
+
+  function openLogDrawer(wid, name, logPath = "", state = "", workerSnap = null) {
+    if (!wid) return;
+    const drawer = q("boardLogDrawer");
+    if (!drawer) return;
+    const sameWorker = logWorker && logWorker.wid === wid && !drawer.hidden;
+    if (sameWorker) {
+      updateSessionHeader({
+        name,
+        state: state || logWorker.state,
+        log_path: logPath || logWorker.logPath,
+        turns: workerSnap?.turns,
+        tool_calls: workerSnap?.tool_calls,
+      });
+      if (!logTimer && logFetchingGen === null && isVisible() && !offline) startLogPoll({ reset: false });
+      return;
+    }
+    stopLogPoll();
+    logWorker = {
+      wid,
+      name: name || wid,
+      logPath: typeof logPath === "string" ? logPath.trim() : "",
+      state: typeof state === "string" ? state : "",
+    };
+    logCategory = "all";
+    logHead = 0;
+    logSeenSeqs.clear();
+
+    updateSessionHeader({
+      name: logWorker.name,
+      state: logWorker.state,
+      log_path: logWorker.logPath,
+      turns: workerSnap?.turns,
+      tool_calls: workerSnap?.tool_calls,
+      resetStats: true,
+    });
+    renderLogFilters(null);
+    const list = q("boardLogList");
+    if (list) list.replaceChildren();
+    renderSessionLive(null);
+    drawer.hidden = false;
+    updateWorkerLogActive();
+    startLogPoll({ reset: true });
+  }
+
+  function closeLogDrawer() {
+    stopLogPoll();
+    logWorker = null;
+    logHead = 0;
+    logSeenSeqs.clear();
+    const drawer = q("boardLogDrawer");
+    if (drawer) drawer.hidden = true;
+    renderSessionLive(null);
+    updateWorkerLogActive();
+  }
+
+  function selectLogCategory(cat) {
+    if (!logWorker) return;
+    const next = cat === "all" || VALID_LOG_CATEGORIES.has(cat) ? cat : "all";
+    if (next === logCategory) return;
+    logCategory = next;
+    const bar = q("boardLogFilters");
+    if (bar) {
+      for (const btn of bar.querySelectorAll(".board-log-filter")) {
+        const on = btn.dataset.category === logCategory;
+        btn.classList.toggle("active", on);
+        btn.setAttribute("aria-pressed", on ? "true" : "false");
+      }
+    }
+    stopLogPoll();
+    logHead = 0;
+    logSeenSeqs.clear();
+    const list = q("boardLogList");
+    if (list) list.replaceChildren();
+    startLogPoll({ reset: true });
+  }
+
+  async function sendSessionMessage() {
+    const input = q("boardSessionInput");
+    const btn = q("boardSessionSend");
+    if (!input || !logWorker || sessionSending || offline) return;
+    const raw = input.value.trim();
+    if (!raw) return;
+
+    const targetName = logWorker.name;
+    const prefix = `@${targetName}`;
+    const text = raw === prefix || raw.startsWith(prefix + " ") ? raw : `${prefix} ${raw}`;
+
+    sessionSending = true;
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await api("/api/board/post", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent: "user", text }),
+      });
+      const bodyRaw = await resp.text();
+      if (resp.status === 403) {
+        stopPolling();
+        setOffline(true, formatErrorBody(bodyRaw, "MCP message board access is restricted."), {
+          title: "Board access restricted",
+          tone: "err",
+          statusLabel: "Forbidden",
+        });
+        return;
+      }
+      if (resp.status === 503) {
+        stopPolling();
+        setOffline(true, formatErrorBody(bodyRaw, "MCP message board is off (start with --mcp-port 12346)."));
+        return;
+      }
+      if (!resp.ok) {
+        toast(formatErrorBody(bodyRaw, `Post failed (${resp.status})`), "err");
+        return;
+      }
+      const res = JSON.parse(bodyRaw);
+      input.value = "";
+      const parts = [`Sent #${res.seq} to @${targetName}`];
+      if (res.steered) parts.push(`steered ${res.steered}`);
+      if (res.woken) parts.push(`woken ${res.woken}`);
+      if (res.failed) parts.push(`failed ${res.failed}`);
+      setFeedback(parts.join(" · "));
+      if (isVisible()) {
+        refreshWorkers(waitAbort?.signal, loopGen).catch(() => {});
+        if (logWorker && !q("boardLogDrawer")?.hidden) {
+          startLogPoll({ reset: false });
+        }
+      }
+    } catch (err) {
+      toast("Send failed: " + (err?.message || err), "err");
+    } finally {
+      sessionSending = false;
+      if (btn) btn.disabled = false;
+      input.focus();
     }
   }
 
@@ -316,6 +973,7 @@
     clearTimeout(retryTimer);
     retryTimer = null;
     stopWorkerPoll();
+    stopLogPoll();
     if (waitAbort) {
       waitAbort.abort();
       waitAbort = null;
@@ -386,6 +1044,7 @@
       }
       setStatus("ok", "Live");
       startWorkerPoll(gen, signal);
+      if (logWorker && !q("boardLogDrawer")?.hidden) startLogPoll({ reset: false });
 
       // Zero-CPU kernel condvar long-poll loop while active and visible.
       while (gen === loopGen && !signal.aborted && isVisible()) {
@@ -451,6 +1110,7 @@
       // Only the generation that owns this loop may clear the periodic worker poll and abort its controller.
       if (gen === loopGen) {
         stopWorkerPoll();
+        stopLogPoll();
         if (!signal.aborted) ctrl.abort();
         if (waitAbort === ctrl) waitAbort = null;
       }
@@ -595,6 +1255,20 @@
   });
   q("boardOpenSettings")?.addEventListener("click", () => {
     q("navSettings")?.click();
+  });
+  q("boardLogClose")?.addEventListener("click", () => closeLogDrawer());
+  q("boardLogFilters")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".board-log-filter");
+    if (!btn) return;
+    const cat = btn.dataset.category;
+    if (cat) selectLogCategory(cat);
+  });
+  q("boardSessionSend")?.addEventListener("click", () => sendSessionMessage());
+  q("boardSessionInput")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendSessionMessage();
+    }
   });
 
   document.addEventListener("visibilitychange", () => {

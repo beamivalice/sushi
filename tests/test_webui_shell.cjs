@@ -637,6 +637,320 @@ async function main() {
     }
 
     {
+      // Live interactive Worker Session (#boardLogDrawer): clicking @name opens live session,
+      // @ button inserts mention into #boardInput, thinking_preview tooltip, harness-style history cards,
+      // live thinking/assistant/active_tool streaming in #boardSessionLive, 750ms fast polling while running,
+      // category filtering (?category=thinking&since=0), direct session composer (#boardSessionInput),
+      // XSS safety, and clean teardown on #boardLogClose & tab switch.
+      const logRequests = [];
+      const postedMessages = [];
+      const logPath1 = '/Users/dev/.sushi/logs/workers/rev-sushi-641-w1-1796654000000.jsonl';
+      let extraEntries = [];
+      let livePayload = {
+        turn: 21,
+        thinking_text: 'Inspecting lock order <img src=x onerror="window.__liveXss=1"> in queue.zig...',
+        thinking_chars: 19118,
+        assistant_text: 'Checking the mutex acquisition sequence now.',
+        streaming_chars: 420,
+        active_tool: 'bash',
+        active_tool_args: 'gh pr diff 641',
+      };
+      let workerState = 'running';
+      const baseEntries = [
+        {
+          seq: 1,
+          ts_ms: 1796654000123,
+          turn: 1,
+          category: 'tool',
+          kind: 'tool_end',
+          tool: 'bash',
+          is_error: false,
+          duration_ms: 142,
+          summary: 'gh pr diff 641',
+          text: 'exit_code: 0\ndiff --git a/src/a.zig b/src/a.zig',
+        },
+        {
+          seq: 2,
+          ts_ms: 1796654001456,
+          turn: 1,
+          category: 'thinking',
+          kind: 'thinking_delta',
+          summary: 'Analyzing diff <img src=x onerror="window.__logXss=1">',
+          text: 'Analyzing diff <img src=x onerror="window.__logXss=1">\nFull chain of thought across 3 files.',
+        },
+        {
+          seq: 3,
+          ts_ms: 1796654002100,
+          turn: 1,
+          category: 'assistant',
+          kind: 'assistant_message',
+          summary: 'Found a race in queue.zig',
+          text: 'Found a race in queue.zig when draining waiters.',
+        },
+        {
+          seq: 4,
+          ts_ms: 1796654002789,
+          turn: 2,
+          category: 'tool',
+          kind: 'tool_end',
+          tool: 'read_file',
+          is_error: true,
+          duration_ms: 19,
+          summary: 'ENOENT: missing.zig',
+          text: 'ENOENT: missing.zig',
+        },
+        {
+          seq: 5,
+          ts_ms: 1796654003100,
+          turn: 2,
+          category: 'board',
+          kind: 'board_steer',
+          summary: 'Steered by @user',
+          text: '@rev-sushi-641 focus on queue.zig',
+        },
+        {
+          seq: 6,
+          ts_ms: 1796654003400,
+          turn: 2,
+          category: 'lifecycle',
+          kind: 'turn_start',
+          summary: 'Turn 2 started',
+        },
+      ];
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const request = route.request();
+          const url = new URL(request.url());
+          const p = url.pathname;
+          if (p === '/api/board/workers') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                workers: [
+                  {
+                    worker_id: 'w1',
+                    name: 'rev-sushi-641',
+                    flavor: 'omp',
+                    pid: 101,
+                    state: workerState,
+                    turns: 21,
+                    tool_calls: 20,
+                    thinking_chars: 19118,
+                    thinking_preview: 'checking lock order in queue.zig',
+                    log_path: logPath1,
+                  },
+                  {
+                    worker_id: 'w2',
+                    name: 'old-worker',
+                    flavor: 'omp',
+                    pid: 102,
+                    state: 'exited',
+                    turns: 4,
+                    tool_calls: 5,
+                    exit_code: 0,
+                    log_path: '/Users/dev/.sushi/logs/workers/old-worker-w2.jsonl',
+                  },
+                ],
+              }),
+            });
+          }
+          if (p === '/api/board/workers/w1/log') {
+            const category = url.searchParams.get('category') || 'all';
+            const since = Number(url.searchParams.get('since') || '0');
+            const limit = Number(url.searchParams.get('limit') || '200');
+            logRequests.push({ category, since, limit, search: url.search });
+            const all = [...baseEntries, ...extraEntries];
+            const counts = { lifecycle: 0, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 };
+            for (const e of all) {
+              if (Object.prototype.hasOwnProperty.call(counts, e.category)) counts[e.category] += 1;
+            }
+            const filtered = all
+              .filter((e) => (category === 'all' || e.category === category) && e.seq > since)
+              .slice(0, limit);
+            const head = all.length ? all[all.length - 1].seq : 0;
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'rev-sushi-641',
+                state: workerState,
+                turns: 21,
+                tool_calls: 20,
+                prompt_tokens: 337975,
+                completion_tokens: 4529,
+                cached_tokens: 309355,
+                log_path: logPath1,
+                head,
+                counts,
+                live: livePayload,
+                entries: filtered,
+              }),
+            });
+          }
+          if (p === '/api/board/post') {
+            postedMessages.push(request.postDataJSON());
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ seq: 55, head: 55, ts_ms: Date.now(), steered: 1, woken: 0, failed: 0 }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const { page, context, errors } = await open(browser, customSrv, '/board', { clock: true });
+      await page.waitForSelector('#boardWorkers .board-worker');
+
+      // 1. Running worker pill tooltip includes thinking_preview; both live & exited workers offer quick @ mention buttons.
+      const pillInfo = await page.evaluate(() => ({
+        pickTitles: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.title),
+        mentionTitles: [...document.querySelectorAll('#boardWorkers .board-worker-mention')].map((b) => b.title),
+      }));
+      assert.match(pillInfo.pickTitles[0], /Thinking: …checking lock order in queue\.zig/, `thinking_preview in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.deepEqual(
+        pillInfo.mentionTitles,
+        ['Insert @rev-sushi-641 into board composer', 'Insert @old-worker into board composer'],
+        'both live and exited workers offer quick @ mention buttons',
+      );
+      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'session drawer starts hidden');
+
+      // Clicking @ button inserts @mention into #boardInput without opening the session drawer.
+      await page.click('#boardWorkers .board-worker:first-child .board-worker-mention');
+      assert.equal(await page.inputValue('#boardInput'), '@rev-sushi-641 ', '@ button inserts mention into board composer');
+      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'clicking @ does not open session drawer');
+      await page.fill('#boardInput', '');
+
+      // 2. Clicking the worker's @name pill (.board-worker-pick) opens its live Session panel (#boardLogDrawer),
+      //    marks .log-active, renders header counters + log_path, history cards, and live stream (zero XSS).
+      await page.click('#boardWorkers .board-worker:first-child .board-worker-pick');
+      await page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 6, null, { timeout: 5000 });
+
+      assert.equal(await page.inputValue('#boardInput'), '', 'clicking @name opens session without inserting into #boardInput');
+      assert.equal(await page.evaluate(() => document.querySelector('#boardWorkers .board-worker:first-child').classList.contains('log-active')), true);
+      assert.equal(await page.textContent('#boardLogTitle'), '@rev-sushi-641');
+      assert.equal(await page.textContent('#boardLogStateLabel'), 'running');
+      assert.match(await page.textContent('#boardLogStats'), /21t · 20c · 338k ptok \(92% cached\) · 4\.5k ctok/);
+      assert.equal(await page.textContent('#boardLogPath'), logPath1);
+
+      const initialState = await page.evaluate(() => ({
+        xss: window.__logXss ?? window.__liveXss ?? null,
+        imgs: document.querySelectorAll('#boardLogDrawer img').length,
+        filterTexts: [...document.querySelectorAll('#boardLogFilters .board-log-filter')].map((b) => b.textContent),
+        entries: [...document.querySelectorAll('#boardLogList .board-log-entry')].map((row) => ({
+          cls: row.className,
+          turn: row.querySelector('.board-log-turn')?.textContent || null,
+          cat: row.querySelector('.board-log-cat')?.textContent || null,
+          tool: row.querySelector('.board-log-tool')?.textContent || null,
+          dur: row.querySelector('.board-log-dur')?.textContent || null,
+          ok: row.querySelector('.board-log-ok')?.textContent || null,
+          err: row.querySelector('.board-log-err')?.textContent || null,
+          summary: row.querySelector('.board-log-summary')?.textContent || null,
+          asstBody: row.querySelector('.board-log-assistant-body')?.textContent || null,
+          detailSummary: row.querySelector('.board-log-detail > summary')?.textContent || null,
+          detailText: row.querySelector('.board-log-detail pre')?.textContent || null,
+        })),
+        liveHidden: document.getElementById('boardSessionLive').hidden,
+        liveText: document.getElementById('boardSessionLive').textContent,
+      }));
+      assert.equal(initialState.xss, null, 'XSS payload in log/live stream must not execute');
+      assert.equal(initialState.imgs, 0, 'HTML tags in log/live stream must render as plain text');
+      assert.deepEqual(initialState.filterTexts, ['All (6)', 'Thinking (1)', 'Tool (2)', 'Board (1)', 'Assistant (1)', 'Usage', 'Lifecycle (1)']);
+      assert.equal(initialState.entries[0].turn, 't1');
+      assert.equal(initialState.entries[0].tool, 'bash');
+      assert.equal(initialState.entries[0].dur, '142ms');
+      assert.equal(initialState.entries[0].ok, 'ok');
+      assert.ok(initialState.entries[0].detailText.includes('diff --git'), 'tool output with distinct text renders expandable <details>');
+      assert.match(initialState.entries[1].detailSummary, /^Thought · /, 'thinking entry renders collapsible Thought details block');
+      assert.ok(initialState.entries[1].detailText.includes('Full chain of thought across 3 files.'));
+      assert.equal(initialState.entries[2].asstBody, 'Found a race in queue.zig when draining waiters.');
+      assert.equal(initialState.entries[3].err, 'error', 'is_error === true shows error badge');
+      assert.equal(initialState.entries[3].detailText, null, 'tool entry where text === summary omits redundant <details>');
+      assert.equal(initialState.liveHidden, false, '#boardSessionLive renders when live stream is active');
+      assert.ok(initialState.liveText.includes('Running') && initialState.liveText.includes('bash') && initialState.liveText.includes('gh pr diff 641'));
+      assert.ok(initialState.liveText.includes('Thinking… (19k ch · t21)') && initialState.liveText.includes('Inspecting lock order'));
+      assert.ok(initialState.liveText.includes('Streaming… (420 ch)') && initialState.liveText.includes('Checking the mutex acquisition sequence now.'));
+
+      // 3. Fast 750ms live polling while running updates #boardSessionLive and appends new history entries incrementally.
+      livePayload = {
+        ...livePayload,
+        thinking_text: 'Updated live reasoning chunk #2',
+        thinking_chars: 20500,
+      };
+      extraEntries = [
+        {
+          seq: 7,
+          ts_ms: 1796654005000,
+          turn: 21,
+          category: 'thinking',
+          kind: 'thinking_delta',
+          summary: 'Follow-up thought',
+          text: 'Follow-up thought\nExpanded reasoning body.',
+        },
+      ];
+      await page.clock.runFor(850);
+      await page.waitForFunction(
+        () => document.querySelectorAll('#boardLogList .board-log-entry').length === 7
+          && document.getElementById('boardSessionLive').textContent.includes('Updated live reasoning chunk #2'),
+        null,
+        { timeout: 5000 },
+      );
+      assert.equal(logRequests[logRequests.length - 1].since, 6, 'fast 750ms poll advances since cursor to previous head');
+      assert.equal(await page.textContent('#boardLogFilters .board-log-filter[data-category="thinking"]'), 'Thinking (2)');
+
+      // 4. Clicking the Thinking filter chip requests ?category=thinking&since=0 and renders only thinking entries with <details>.
+      const reqCountBeforeFilter = logRequests.length;
+      await page.click('#boardLogFilters .board-log-filter[data-category="thinking"]');
+      await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 2, null, { timeout: 5000 });
+      const filterReq = logRequests[reqCountBeforeFilter];
+      assert.equal(filterReq.category, 'thinking', 'Thinking chip requests category=thinking');
+      assert.equal(filterReq.since, 0, 'Thinking chip resets since=0');
+      assert.equal(await page.evaluate(() => document.querySelector('#boardLogFilters .board-log-filter[data-category="thinking"]').classList.contains('active')), true);
+      assert.equal(await page.locator('#boardLogList details.board-log-detail').count(), 2);
+
+      // Empty category renders empty state cleanly.
+      await page.click('#boardLogFilters .board-log-filter[data-category="usage"]');
+      await page.waitForSelector('#boardLogList .board-log-empty');
+      assert.match(await page.textContent('#boardLogList .board-log-empty'), /No usage events/);
+
+      // 5. Direct Session composer (#boardSessionInput + #boardSessionSend) posts "@<name> <text>" to POST /api/board/post.
+      await page.fill('#boardSessionInput', 'please check lock order');
+      await page.click('#boardSessionSend');
+      await page.waitForFunction(() => document.getElementById('boardSessionInput').value === '', null, { timeout: 5000 });
+      assert.deepEqual(
+        postedMessages[postedMessages.length - 1],
+        { agent: 'user', text: '@rev-sushi-641 please check lock order' },
+        'direct session composer prefixes message with @<name>',
+      );
+
+      // 6. Clicking #boardLogClose hides #boardLogDrawer, clears .log-active, and stops log timer polling.
+      await page.click('#boardLogClose');
+      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'Close button hides #boardLogDrawer');
+      assert.equal(await page.evaluate(() => document.querySelectorAll('#boardWorkers .board-worker.log-active').length), 0, 'Close clears .log-active');
+      const reqsAfterClose = logRequests.length;
+      await page.clock.runFor(4000);
+      assert.equal(logRequests.length, reqsAfterClose, 'closing #boardLogDrawer stops log timer polling');
+
+      // 7. Re-opening and leaving the Board tab also stops log timer polling.
+      await page.click('#boardWorkers .board-worker:first-child .board-worker-pick');
+      await page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 7, null, { timeout: 5000 });
+      await page.click('#navDashboard');
+      await page.waitForSelector('#dashPanel:not([hidden])');
+      const reqsAfterTabLeave = logRequests.length;
+      await page.clock.runFor(4000);
+      assert.equal(logRequests.length, reqsAfterTabLeave, 'switching away from Board tab stops log timer polling');
+
+      assert.deepEqual(errors, [], 'no uncaught errors in live worker session flows');
+      await context.close();
+    }
+
+    {
       // With --api-key and no stored key, the overlay owns the keyboard: nothing typed or tabbed reaches the page behind it.
       const { page, context } = await open(browser, makeServer({ apiKey: 'sekret' }), '/chat');
       await page.waitForSelector('#keyOverlay:not([hidden])');
