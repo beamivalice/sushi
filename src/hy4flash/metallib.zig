@@ -187,24 +187,24 @@ fn hcSpec(comptime f: hy4_hc.Form, comptime wide: bool) KernelSpec {
     };
     const dt_params: []const ParamSpec = switch (f) {
         .plain, .back_inner, .expand_parts, .expand_rows => &.{
-            .{ .name = "TBASE", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TBASE", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
         },
         .expand => &.{
-            .{ .name = "TY", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TBASE", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TY", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TBASE", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
         },
         .expand_norm => &.{
-            .{ .name = "TA", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TBASE", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TA", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TBASE", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
         },
         .back => &.{
-            .{ .name = "TA", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TB", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TBASE", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TA", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TB", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TBASE", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
         },
     };
     const ctr_params: []const ParamSpec = if (wide) &.{.{ .name = "CTR", .kind = .fc_int }} else &.{};
@@ -446,8 +446,8 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
         .params = &.{
             .{ .name = "R", .kind = .fc_int },
-            .{ .name = "XT", .kind = .io_dtype, .dtypes = f32_bf16 },
-            .{ .name = "OT", .kind = .ct_dtype, .dtypes = f32_bf16 },
+            .{ .name = "XT", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
             .{ .name = "K", .kind = .fc_int },
             .{ .name = "N", .kind = .fc_int },
         },
@@ -495,7 +495,7 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
             .{ .name = "D", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "HC", .kind = .fc_int },
@@ -513,8 +513,8 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = f32_bf16 },
-            .{ .name = "OT", .kind = .ct_dtype, .dtypes = f32_bf16 },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
             .{ .name = "NOPE", .kind = .fc_int },
             .{ .name = "HALF", .kind = .fc_int },
             .{ .name = "BASE", .kind = .fc_int },
@@ -582,7 +582,7 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "TW", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
             .{ .name = "RT", .kind = .fc_int },
-            .{ .name = "TG", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TG", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
             .{ .name = "NSG", .kind = .ignored },
             .{ .name = "HEADS", .kind = .fc_int },
             .{ .name = "ROWS", .kind = .fc_int },
@@ -635,8 +635,8 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .param = "OT" } }},
         .params = &.{
-            .{ .name = "OT", .kind = .ct_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TG", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TG", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
             .{ .name = "HEADS", .kind = .fc_int },
             .{ .name = "ROWS", .kind = .fc_int },
             .{ .name = "NOPE", .kind = .fc_int },
@@ -657,7 +657,7 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float16 } }},
         .params = &.{
-            .{ .name = "TG", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TG", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
             .{ .name = "HEADS", .kind = .fc_int },
             .{ .name = "ROWS", .kind = .fc_int },
             .{ .name = "NOPE", .kind = .fc_int },
@@ -1169,9 +1169,9 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "k_out", .ty = .{ .fixed = .bfloat16 } },
         },
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = f32_bf16 },
-            .{ .name = "OT", .kind = .ct_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = f32_bf16 },
+            .{ .name = "OT", .kind = .fc_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
             .{ .name = "LAT", .kind = .fc_int },
             .{ .name = "CKW", .kind = .fc_int },
             .{ .name = "HALF", .kind = .fc_int },
@@ -1194,8 +1194,8 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "k_dst", .ty = .{ .fixed = .bfloat16 } },
         },
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
             .{ .name = "LAT", .kind = .fc_int },
             .{ .name = "CKW", .kind = .fc_int },
             .{ .name = "HALF", .kind = .fc_int },
@@ -1219,8 +1219,8 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "k_dst", .ty = .{ .fixed = .bfloat16 } },
         },
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = f32_bf16 },
-            .{ .name = "TW", .kind = .io_dtype, .dtypes = f32_bf16 },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = f32_bf16 },
+            .{ .name = "TW", .kind = .fc_io_dtype, .dtypes = f32_bf16 },
             .{ .name = "LAT", .kind = .fc_int },
             .{ .name = "CKW", .kind = .fc_int },
             .{ .name = "HALF", .kind = .fc_int },
@@ -1330,11 +1330,10 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "q", .ty = .{ .fixed = .uint32 } },
             .{ .name = "scales", .ty = .{ .fixed = .bfloat16 } },
             .{ .name = "biases", .ty = .{ .fixed = .bfloat16 } },
-            .{ .name = "idx", .ty = .{ .param = "TI" } },
+            .{ .name = "idx", .ty = .{ .fixed = .uint32 }, .allow_i32_as_u32 = true },
         },
         .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
         .params = &.{
-            .{ .name = "TI", .kind = .io_dtype, .dtypes = u32_i32 },
             .{ .name = "GATHER", .kind = .fc_bool },
             .{ .name = "WORDS", .kind = .fc_int },
             .{ .name = "GS_WORDS", .kind = .fc_int },

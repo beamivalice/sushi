@@ -193,6 +193,11 @@ const v_out_plain: [:0]const u8 =
 ;
 
 const v_out_gated: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4A_GRD(idx) sushi_fc_ld(gate, (idx), TG_DT)
+    \\#else
+    \\#define HY4A_GRD(idx) float(gate[(idx)])
+    \\#endif
     \\threadgroup float tg_res[4][32];
     \\if (lane == 0u) {
     \\  #pragma clang loop unroll(full)
@@ -210,13 +215,14 @@ const v_out_gated: [:0]const u8 =
     \\  if (full_tile || rr < R) {
     \\    const size_t row_off = ((size_t)rr * (size_t)HEADS + (size_t)h) * (size_t)VDIM + (size_t)(out_row + tm);
     \\    const size_t g_off = (size_t)rr * (size_t)gate_strides[0] + (size_t)h * (size_t)VDIM + (size_t)(out_row + tm);
-    \\    out[row_off] = tg_res[sg][lane] * hy4_sigmoid(static_cast<float>(gate[g_off]));
+    \\    out[row_off] = tg_res[sg][lane] * hy4_sigmoid(HY4A_GRD(g_off));
     \\  }
     \\}
+    \\#undef HY4A_GRD
 ;
 
 pub const v_source = v_main ++ v_out_plain;
-pub const v_source_gated = v_main ++ v_out_gated;
+pub const v_source_gated = v_main ++ "\n" ++ v_out_gated;
 
 pub const sigmoid_header: [:0]const u8 =
     \\inline float hy4_sigmoid(float x) {
@@ -521,7 +527,17 @@ pub const v_sg_source: [:0]const u8 = v_sg_core ++ "\n" ++
 
 /// Fused wide-span `u_lat @ W_v^T` + `hy4_sigmoid(gate)` written directly row-major to `out[row0 + m, h·VDIM + n]`
 /// as `OT` (bf16 or f32): eliminates both the `[H, R, VDIM]` f32 buffer and the `hy4_chain.gated`/`gatedInto` launch.
-pub const v_sg_gated_source: [:0]const u8 = "#pragma clang fp contract(off)\n" ++ v_sg_core ++ "\n" ++
+const v_sg_gated_header: [:0]const u8 = "#pragma clang fp contract(off)\n" ++
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4A_GRD(idx) sushi_fc_ld(gate, (idx), TG_DT)
+    \\#define HY4A_GWR(idx, val) sushi_fc_st(out, (idx), (val), OT_DT)
+    \\#else
+    \\#define HY4A_GRD(idx) float(gate[(idx)])
+    \\#define HY4A_GWR(idx, val) out[(idx)] = static_cast<OT>(val)
+    \\#endif
+;
+
+pub const v_sg_gated_source: [:0]const u8 = v_sg_gated_header ++ "\n" ++ v_sg_core ++ "\n" ++
     \\const int c4 = (int(tid) & 15) * 4;
     \\const int base_row = row0[0];
     \\const size_t hv = size_t(HEADS) * size_t(VDIM);
@@ -544,13 +560,15 @@ pub const v_sg_gated_source: [:0]const u8 = "#pragma clang fp contract(off)\n" +
     \\      #pragma clang loop unroll(full)
     \\      for (int e = 0; e < 4; ++e) {
     \\        const float uv = sm[r * BN + c4 + e];
-    \\        const float gv = static_cast<float>(gate[g_off + size_t(e) * gs1]);
-    \\        out[out_off + e] = static_cast<OT>(uv * hy4_sigmoid(gv));
+    \\        const float gv = HY4A_GRD(g_off + size_t(e) * gs1);
+    \\        HY4A_GWR(out_off + e, uv * hy4_sigmoid(gv));
     \\      }
     \\    }
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\}
+    \\#undef HY4A_GRD
+    \\#undef HY4A_GWR
 ;
 
 /// Fused wide-span `u_lat @ W_v^T` + `hy4_sigmoid(gate)` + bf16 round + `suh` Hadamard-128 written directly into
@@ -559,6 +577,11 @@ pub const v_sg_gated_source: [:0]const u8 = "#pragma clang fp contract(off)\n" +
 /// traffic vs BM=32, and a 2-pass 32×128 (16 KB) parallel 8-SG Hadamard-128 epilogue.
 pub const v_sg_prepared_into_source: [:0]const u8 =
     \\#pragma clang fp contract(off)
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4P_GRD(idx) sushi_fc_ld(gate, (idx), TG_DT)
+    \\#else
+    \\#define HY4P_GRD(idx) float(gate[(idx)])
+    \\#endif
     \\using B4 = metal::vec<bfloat16_t, 4>;
     \\using F4 = metal::vec<float, 4>;
     \\constexpr int BM = 64, BN = 128, BK = 16;
@@ -697,10 +720,10 @@ pub const v_sg_prepared_into_source: [:0]const u8 =
     \\      const int mr = m0 + half_m * 32 + r;
     \\      if (mr >= R) break;
     \\      const size_t g_row = size_t(mr) * gs0;
-    \\      const float g0 = static_cast<float>(gate[g_row + (base_col + lane) * gs1]);
-    \\      const float g1 = static_cast<float>(gate[g_row + (base_col + lane + 32u) * gs1]);
-    \\      const float g2 = static_cast<float>(gate[g_row + (base_col + lane + 64u) * gs1]);
-    \\      const float g3 = static_cast<float>(gate[g_row + (base_col + lane + 96u) * gs1]);
+    \\      const float g0 = HY4P_GRD(g_row + (base_col + lane) * gs1);
+    \\      const float g1 = HY4P_GRD(g_row + (base_col + lane + 32u) * gs1);
+    \\      const float g2 = HY4P_GRD(g_row + (base_col + lane + 64u) * gs1);
+    \\      const float g3 = HY4P_GRD(g_row + (base_col + lane + 96u) * gs1);
     \\      float4 v = float4(
     \\        float(bfloat16_t(sm[r * BN + lane] * hy4_sigmoid(g0))) * s_0,
     \\        float(bfloat16_t(sm[r * BN + lane + 32u] * hy4_sigmoid(g1))) * s_1,
@@ -730,6 +753,7 @@ pub const v_sg_prepared_into_source: [:0]const u8 =
     \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  }
     \\}
+    \\#undef HY4P_GRD
 ;
 
 var q_kernel: ?mlx.mlx_fast_metal_kernel = null;
