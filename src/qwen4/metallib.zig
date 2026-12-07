@@ -17,7 +17,6 @@ const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
 const InputSlot = custom.InputSlot;
 const OutputSlot = custom.OutputSlot;
-const CtVal = custom.CtVal;
 const Dtype = custom.Dtype;
 
 const floats = [_]Dtype{ .bfloat16, .float16, .float32 };
@@ -44,39 +43,36 @@ fn findIntTarg(targs: []const custom.RuntimeTarg, name: []const u8) ?i32 {
     return null;
 }
 
-fn gdnStepFilter(vals: []const CtVal) bool {
-    // vals: [InT, StT, OutT, GT, BT]
-    const in_t = vals[0].dtype;
-    const st_t = vals[1].dtype;
-    const out_t = vals[2].dtype;
-    const gt = vals[3].dtype;
-    const bt = vals[4].dtype;
-    if (st_t == .float16) return false;
-    if (out_t != .bfloat16 and out_t != in_t) return false;
-    // g and beta are either f32 or match InT (KDA also admits InT=f32 with bf16 beta).
-    const g_ok = gt == .float32 or gt == in_t;
-    const b_ok = bt == .float32 or bt == in_t or (in_t == .float32 and bt == .bfloat16);
-    return g_ok and b_ok;
-}
-
-fn gdnStepSeqFilter(vals: []const CtVal) bool {
-    // vals: [InT, StT, OutT, GT, BT] (OutT fixed to .bfloat16)
-    const in_t = vals[0].dtype;
-    const st_t = vals[1].dtype;
-    const gt = vals[3].dtype;
-    const bt = vals[4].dtype;
-    if (st_t == .float16) return false;
-    const g_ok = gt == .float32 or gt == in_t;
-    const b_ok = bt == .float32 or bt == in_t or (in_t == .float32 and bt == .bfloat16);
-    return g_ok and b_ok;
+fn findDtypeTarg(targs: []const custom.RuntimeTarg, name: []const u8) ?Dtype {
+    for (targs) |ta| {
+        if (std.mem.eql(u8, ta.name, name)) {
+            return switch (ta.value) {
+                .dtype => |d| d,
+                else => null,
+            };
+        }
+    }
+    return null;
 }
 
 fn gdnStepFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const in_t = findDtypeTarg(targs, "InT") orelse return false;
+    const st_t = findDtypeTarg(targs, "StT") orelse return false;
+    const out_t = findDtypeTarg(targs, "OutT") orelse return false;
+    if (st_t == .float16) return false;
+    if (out_t != .bfloat16 and out_t != in_t) return false;
     const dv = findIntTarg(targs, "Dv") orelse return false;
     const hk = findIntTarg(targs, "Hk") orelse return false;
     const hv = findIntTarg(targs, "Hv") orelse return false;
     return dv > 0 and hk > 0 and hv > 0 and @rem(hv, hk) == 0;
 }
+
+fn gdnStepSeqFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const st_t = findDtypeTarg(targs, "StT") orelse return false;
+    if (st_t == .float16) return false;
+    return gdnStepFcFilter(targs);
+}
+
 
 fn gdnDecodeRecurFilter(targs: []const custom.RuntimeTarg) bool {
     const hk = findIntTarg(targs, "HK") orelse return false;
@@ -139,7 +135,9 @@ fn hcReadDFilter(targs: []const custom.RuntimeTarg) bool {
     const hc = findIntTarg(targs, "HC") orelse return false;
     const h = findIntTarg(targs, "H") orelse return false;
     const r = findIntTarg(targs, "R") orelse return false;
+    const rows = findIntTarg(targs, "ROWS") orelse return false;
     const nrows = findIntTarg(targs, "NROWS") orelse return false;
+    if (rows < 1 or rows > 8) return false;
     if (gs <= 0 or h <= 0 or r <= 0 or nrows <= 0) return false;
     if (bits != 2 and bits != 4 and bits != 8) return false;
     const vpw: i32 = @divExact(32, bits);
@@ -154,7 +152,9 @@ fn hcReadUFilter(targs: []const custom.RuntimeTarg) bool {
     const bits = findIntTarg(targs, "BITS") orelse return false;
     const h = findIntTarg(targs, "H") orelse return false;
     const r = findIntTarg(targs, "R") orelse return false;
+    const rows = findIntTarg(targs, "ROWS") orelse return false;
     const nrows = findIntTarg(targs, "NROWS") orelse return false;
+    if (rows < 1 or rows > 8) return false;
     if (gs <= 0 or h <= 0 or r <= 0 or nrows <= 0) return false;
     if (bits != 2 and bits != 4 and bits != 8) return false;
     const vpw: i32 = @divExact(32, bits);
@@ -170,7 +170,9 @@ fn hcReadD8Filter(targs: []const custom.RuntimeTarg) bool {
     const gs = findIntTarg(targs, "GS") orelse return false;
     const h = findIntTarg(targs, "H") orelse return false;
     const r = findIntTarg(targs, "R") orelse return false;
+    const rows = findIntTarg(targs, "ROWS") orelse return false;
     const nrows = findIntTarg(targs, "NROWS") orelse return false;
+    if (rows < 1 or rows > 8) return false;
     return gs >= 16 and @rem(gs, 16) == 0 and
         h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
         r >= 64 and @rem(r, 64) == 0 and @as(i64, r) * 16 >= @as(i64, h) and
@@ -181,7 +183,9 @@ fn hcReadU8Filter(targs: []const custom.RuntimeTarg) bool {
     const gs = findIntTarg(targs, "GS") orelse return false;
     const h = findIntTarg(targs, "H") orelse return false;
     const r = findIntTarg(targs, "R") orelse return false;
+    const rows = findIntTarg(targs, "ROWS") orelse return false;
     const nrows = findIntTarg(targs, "NROWS") orelse return false;
+    if (rows < 1 or rows > 8) return false;
     return gs >= 16 and @rem(gs, 16) == 0 and
         h >= 512 and h <= 4096 and @rem(h, 512) == 0 and
         r >= 64 and @rem(r, 64) == 0 and @rem(r, gs) == 0 and
@@ -219,27 +223,27 @@ fn attnGateInt8FcFilter(targs: []const custom.RuntimeTarg) bool {
 }
 
 const gdn_params = [_]ParamSpec{
-    .{ .name = "InT", .kind = .ct_dtype, .dtypes = &floats },
-    .{ .name = "StT", .kind = .ct_dtype, .dtypes = &bf_f32 },
-    .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &floats },
+    .{ .name = "InT", .kind = .fc_dtype, .dtypes = &floats },
+    .{ .name = "StT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+    .{ .name = "OutT", .kind = .fc_dtype, .dtypes = &floats },
     .{ .name = "Dk", .kind = .fc_int, .ints = &.{ 32, 64, 96, 128, 160, 192, 224, 256 } },
     .{ .name = "Dv", .kind = .fc_int },
     .{ .name = "Hk", .kind = .fc_int },
     .{ .name = "Hv", .kind = .fc_int },
-    .{ .name = "GT", .kind = .io_dtype, .dtypes = &floats },
-    .{ .name = "BT", .kind = .io_dtype, .dtypes = &floats },
+    .{ .name = "GT", .kind = .fc_io_dtype, .dtypes = &floats },
+    .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
 };
 
 const gdn_seq_params = [_]ParamSpec{
-    .{ .name = "InT", .kind = .ct_dtype, .dtypes = &floats },
-    .{ .name = "StT", .kind = .ct_dtype, .dtypes = &bf_f32 },
-    .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+    .{ .name = "InT", .kind = .fc_dtype, .dtypes = &floats },
+    .{ .name = "StT", .kind = .fc_dtype, .dtypes = &bf_f32 },
+    .{ .name = "OutT", .kind = .fc_dtype, .dtypes = &.{.bfloat16} },
     .{ .name = "Dk", .kind = .fc_int, .ints = &.{ 32, 64, 96, 128, 160, 192, 224, 256 } },
     .{ .name = "Dv", .kind = .fc_int },
     .{ .name = "Hk", .kind = .fc_int },
     .{ .name = "Hv", .kind = .fc_int },
-    .{ .name = "GT", .kind = .io_dtype, .dtypes = &floats },
-    .{ .name = "BT", .kind = .io_dtype, .dtypes = &floats },
+    .{ .name = "GT", .kind = .fc_io_dtype, .dtypes = &floats },
+    .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
 };
 
 const gdn_ins_plain = [_]InputSlot{
@@ -323,13 +327,13 @@ const qsa_select_params = [_]ParamSpec{
 };
 
 const hc_du_params = [_]ParamSpec{
-    .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+    .{ .name = "T", .kind = .fc_dtype, .dtypes = &f16s },
     .{ .name = "GS", .kind = .fc_int },
     .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 4, 8 } },
     .{ .name = "HC", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
     .{ .name = "H", .kind = .fc_int },
     .{ .name = "R", .kind = .fc_int },
-    .{ .name = "ROWS", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+    .{ .name = "ROWS", .kind = .fc_int },
     .{ .name = "NROWS", .kind = .fc_int },
 };
 
@@ -341,7 +345,6 @@ pub const specs: []const KernelSpec = &.{
         .inputs = &gdn_ins_plain,
         .outputs = &gdn_outs_plain,
         .params = &gdn_params,
-        .filter = gdnStepFilter,
         .fc_filter = gdnStepFcFilter,
     },
     .{
@@ -350,7 +353,6 @@ pub const specs: []const KernelSpec = &.{
         .inputs = &gdn_ins_plain,
         .outputs = &gdn_outs_plain,
         .params = &gdn_params,
-        .filter = gdnStepFilter,
         .fc_filter = gdnStepFcFilter,
     },
     .{
@@ -359,8 +361,7 @@ pub const specs: []const KernelSpec = &.{
         .inputs = &gdn_ins_seq,
         .outputs = &gdn_outs_seq,
         .params = &gdn_seq_params,
-        .filter = gdnStepSeqFilter,
-        .fc_filter = gdnStepFcFilter,
+        .fc_filter = gdnStepSeqFcFilter,
     },
     .{
         .name = "gated_delta_step_seq_vec",
@@ -368,8 +369,7 @@ pub const specs: []const KernelSpec = &.{
         .inputs = &gdn_ins_seq,
         .outputs = &gdn_outs_seq,
         .params = &gdn_seq_params,
-        .filter = gdnStepSeqFilter,
-        .fc_filter = gdnStepFcFilter,
+        .fc_filter = gdnStepSeqFcFilter,
     },
 
     // ── gdn_decode.zig (6 SIMD kernels) ──
@@ -1042,12 +1042,12 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "ipart_out", .ty = fix(.float32) },
         },
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &f16s },
             .{ .name = "GS", .kind = .fc_int },
             .{ .name = "H", .kind = .fc_int },
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
-            .{ .name = "ROWS", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "ROWS", .kind = .fc_int },
             .{ .name = "NROWS", .kind = .fc_int },
         },
         .fc_filter = hcReadD8Filter,
@@ -1069,12 +1069,12 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "inj_out", .ty = par("T") },
         },
         .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &f16s },
             .{ .name = "GS", .kind = .fc_int },
             .{ .name = "H", .kind = .fc_int },
             .{ .name = "R", .kind = .fc_int },
             .{ .name = "INJ", .kind = .fc_int, .ints = &.{ 0, 1 } },
-            .{ .name = "ROWS", .kind = .ct_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+            .{ .name = "ROWS", .kind = .fc_int },
             .{ .name = "NROWS", .kind = .fc_int },
         },
         .fc_filter = hcReadU8Filter,
