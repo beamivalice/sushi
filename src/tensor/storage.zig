@@ -416,14 +416,22 @@ pub const dry_ptr: [*]u8 = @ptrFromInt(page_bytes);
 const dry_paged_min: usize = 64 << 10;
 
 pub fn dryScratch(len: usize) Error![]u8 {
-    if (len >= dry_paged_min) return std.heap.page_allocator.alloc(u8, len) catch error.OutOfMemory;
+    if (len >= dry_paged_min) {
+        const page_sz = std.heap.pageSize();
+        if (len > std.math.maxInt(usize) - (page_sz - 1)) return error.OutOfMemory;
+        const aligned_len = std.mem.alignForward(usize, len, page_sz);
+        const mapped = std.posix.mmap(null, aligned_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+        return mapped[0..len];
+    }
     const b = gpa.alloc(u8, len) catch return error.OutOfMemory;
     @memset(b, 0);
     return b;
 }
 
 pub fn freeDryScratch(b: []u8) void {
-    if (b.len >= dry_paged_min) std.heap.page_allocator.free(b) else gpa.free(b);
+    if (b.len >= dry_paged_min) {
+        std.posix.munmap(@alignCast(b.ptr[0..std.mem.alignForward(usize, b.len, std.heap.pageSize())]));
+    } else gpa.free(b);
 }
 
 pub fn dryStore(len: usize, for_host: bool) Error!*Store {

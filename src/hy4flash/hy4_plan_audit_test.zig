@@ -315,14 +315,11 @@ test "hy4 plan audit: a dry model of the release builds the plans of its one-row
 /// `regionAt`'s `.none` probes at depth 0 across all chunk widths.
 fn expectRegionHolds(a: std.mem.Allocator, m: *Model, chunk: usize, reach: usize, shapes: []const [2]usize) !void {
     const hy4_plan = @import("hy4_plan.zig");
-    var plan_arena = std.heap.ArenaAllocator.init(a);
-    defer plan_arena.deinit();
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
-    const pa = plan_arena.allocator();
-    const p = try pa.create(hy4_plan.Plans);
-    p.* = .{ .gpa = pa, .reach = reach, .kv = .engine_default, .guard = 0 };
-    defer p.deinit(pa);
+    const p = try a.create(hy4_plan.Plans);
+    p.* = .{ .gpa = a, .reach = reach, .kv = .engine_default, .guard = 0 };
+    defer p.deinit(a);
     const region = try hy4_plan.regionAt(m, p, chunk);
     const thr: usize = @as(usize, m.config.indexer.group_topk) * m.config.indexer.group;
     for (shapes, 0..) |sh, idx| {
