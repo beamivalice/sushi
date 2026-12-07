@@ -690,10 +690,14 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
 (async () => {
   const nodes = {};
   const mkEl = (id) => (nodes[id] ??= {
-    id, textContent: '', title: '', hidden: false, disabled: false, attrs: {},
+    id, value: '', textContent: '', title: '', hidden: false, disabled: false, attrs: {},
     setAttribute(k, v) { this.attrs[k] = v; },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
     focus() {},
   });
+  let composerAttachRenders = 0;
+  let autosizeCalls = 0;
   const chatA = { id: 'chat-a', directory: '/proj', edit: false, messages: [] };
   const chatB = { id: 'chat-b', directory: '/proj', edit: false, messages: [] };
   const ctx = vm.createContext({
@@ -703,6 +707,7 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
     chats: [chatA, chatB],
     readStore: () => null,
     currentChat: chatA,
+    pendingImages: [],
     draftDirectory: '',
     draftEdit: false,
     editDefault: false,
@@ -715,6 +720,8 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
     renderConversationList: () => {},
     closeChatDrawersOnMobile: () => {},
     refreshModels: () => {},
+    renderComposerAttachments: () => { composerAttachRenders += 1; },
+    autosizePrompt: () => { autosizeCalls += 1; },
     callResearchTools: async () => ({ text: 'ok' }),
   });
   vm.runInContext(script.slice(urlStart, script.indexOf('const imagePreviewCache =', urlStart)), ctx);
@@ -827,6 +834,9 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   const titleStart = script.indexOf('function chatTitle(');
   const titleEnd = script.indexOf('function renderConversationList(', titleStart);
   vm.runInContext(script.slice(titleStart, titleEnd), ctx);
+  const msgEditStart = script.indexOf('let editing = null;');
+  const msgEditEnd = script.indexOf('$("editCancel").onclick', msgEditStart);
+  vm.runInContext(script.slice(msgEditStart, msgEditEnd), ctx);
   const forkStart = script.indexOf('function cloneChatMessage(');
   const forkEnd = script.indexOf('function regenerateButton(', forkStart);
   vm.runInContext(script.slice(forkStart, forkEnd), ctx);
@@ -872,6 +882,24 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   ctx.currentChat = forked;
   const reforked = ctx.forkChatAt(3);
   assert.equal(reforked.title, 'Design doc (fork)', 're-forking does not stack (fork) suffix');
+
+  // Regression: forking while editing a user message clears editing and composer text/images.
+  ctx.currentChat = origChat;
+  nodes.promptInput.value = 'pre-edit draft';
+  ctx.pendingImages = ['data:image/png;base64,DRAFT'];
+  ctx.beginEdit(0);
+  assert.ok(vm.runInContext('editing', ctx), 'beginEdit activates editing state');
+  assert.equal(nodes.promptInput.value, 'Read file', 'beginEdit fills composer with edited text');
+  const attachBefore = composerAttachRenders;
+  const autosizeBefore = autosizeCalls;
+  const forkedWhileEditing = ctx.forkChatAt(3);
+  assert.ok(forkedWhileEditing && ctx.currentChat.id === forkedWhileEditing.id, 'forkChatAt switches to forked chat while editing');
+  assert.equal(vm.runInContext('editing', ctx), null, 'forking while editing clears editing state');
+  assert.equal(nodes.editBanner.hidden, true, 'forking while editing hides edit banner');
+  assert.equal(nodes.promptInput.value, '', 'forking while editing clears edited composer input');
+  assert.deepEqual(Array.from(ctx.pendingImages), [], 'forking while editing clears edited pendingImages');
+  assert.ok(composerAttachRenders > attachBefore, 'forking while editing refreshes composer attachments');
+  assert.ok(autosizeCalls > autosizeBefore, 'forking while editing resizes composer prompt');
   console.log('Web UI forkChatAt: passed');
 
   // Last request sidebar lists tools offered on the request (or "none").

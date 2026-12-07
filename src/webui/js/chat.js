@@ -860,7 +860,6 @@ function forkChatAt(index) {
     directory: currentChat.directory || "",
     edit: !!currentChat.edit,
   };
-  if (typeof endEdit === "function") endEdit(false);
   chats = [forked, ...chats];
   saveChats();
   openChat(forked.id);
