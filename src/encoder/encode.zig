@@ -558,37 +558,86 @@ test "encode: the half-tile warm-up pin reaches the exact tail-biting optimum on
     var prng = std.Random.DefaultPrng.init(23);
     var table: [512]f64 = undefined;
     for (&table, 0..) |*v, cw| v.* = format.f16BitsToF32(format.decodeCodeword(@intCast(cw), .mcg));
-    for ([_]u32{ 24, 40, 44, 56 }) |n| {
-        const rate = format.Rate{ .n = n };
-        var ks: [256]u8 = undefined;
-        var kmin: u5 = 31;
-        for (&ks, 0..) |*k, i| {
-            k.* = @intCast(rate.freshBits(i));
-            kmin = @min(kmin, @as(u5, @intCast(k.*)));
+    var all_tiles: [4][4][tile_len]f32 = undefined;
+    for (0..4) |n| {
+        for (0..4) |ti| {
+            testTile(&prng, &all_tiles[n][ti]);
         }
-        var work = try Work.init(t.allocator, 9, 256, kmin);
-        defer work.deinit(t.allocator);
-        var perm: [tile_len]usize = undefined;
-        format.tensorCorePerm(&perm);
-        const k0: u5 = @intCast(ks[0]);
-        for (0..4) |_| {
-            var tile: [tile_len]f32 = undefined;
-            testTile(&prng, &tile);
-            var x: [256]f64 = undefined;
-            var rolled_x: [256]f64 = undefined;
-            var rolled_k: [256]u8 = undefined;
-            for (&x, 0..) |*v, i| {
-                v.* = tile[perm[i]];
-                rolled_x[i] = tile[perm[(i + 128) % 256]];
-                rolled_k[i] = ks[(i + 128) % 256];
+    }
+    const ns = [_]u32{ 24, 40, 44, 56 };
+    const Ctx = struct {
+        n: u32,
+        tiles: [4][tile_len]f32,
+        table: *const [512]f64,
+        err: ?anyerror = null,
+    };
+    var ctxs: [4]Ctx = undefined;
+    for (0..4) |i| {
+        ctxs[i] = .{ .n = ns[i], .tiles = all_tiles[i], .table = &table };
+    }
+    const run = struct {
+        fn f(self: *Ctx) void {
+            var w_gpa: std.heap.DebugAllocator(.{ .safety = true, .thread_safe = false, .stack_trace_frames = 0 }) = .init;
+            defer if (w_gpa.deinit() != .ok and self.err == null) {
+                self.err = error.MemoryLeakDetected;
+            };
+            const wa = w_gpa.allocator();
+            const rate = format.Rate{ .n = self.n };
+            var ks: [256]u8 = undefined;
+            var kmin: u5 = 31;
+            for (&ks, 0..) |*k, i| {
+                k.* = @intCast(rate.freshBits(i));
+                kmin = @min(kmin, @as(u5, @intCast(k.*)));
             }
-            var path: [256]u16 = undefined;
-            _ = viterbiPass(&work, &rolled_x, &rolled_k, &table, 9, null, &path);
-            const reg: u32 = path[127] & ((@as(u32, 1) << (9 - k0)) - 1);
-            const cost = viterbiPass(&work, &x, &ks, &table, 9, reg, &path);
-            const exact = try exactTailBiting(t.allocator, &work, &x, &ks, &table, 9, &path);
-            try t.expectEqual(exact, cost);
+            var work = Work.init(wa, 9, 256, kmin) catch |e| {
+                self.err = e;
+                return;
+            };
+            defer work.deinit(wa);
+            var perm: [tile_len]usize = undefined;
+            format.tensorCorePerm(&perm);
+            const k0: u5 = @intCast(ks[0]);
+            for (0..4) |ti| {
+                const tile = self.tiles[ti];
+                var x: [256]f64 = undefined;
+                var rolled_x: [256]f64 = undefined;
+                var rolled_k: [256]u8 = undefined;
+                for (&x, 0..) |*v, i| {
+                    v.* = tile[perm[i]];
+                    rolled_x[i] = tile[perm[(i + 128) % 256]];
+                    rolled_k[i] = ks[(i + 128) % 256];
+                }
+                var path: [256]u16 = undefined;
+                _ = viterbiPass(&work, &rolled_x, &rolled_k, self.table, 9, null, &path);
+                const reg: u32 = path[127] & ((@as(u32, 1) << (9 - k0)) - 1);
+                const cost = viterbiPass(&work, &x, &ks, self.table, 9, reg, &path);
+                const exact = exactTailBiting(wa, &work, &x, &ks, self.table, 9, &path) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                t.expectEqual(exact, cost) catch |e| {
+                    self.err = e;
+                    return;
+                };
+            }
         }
+    }.f;
+    var threads: [3]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..4) |i| {
+        if (i + 1 == 4) {
+            run(&ctxs[i]);
+            break;
+        }
+        threads[spawned] = std.Thread.spawn(.{}, run, .{&ctxs[i]}) catch {
+            run(&ctxs[i]);
+            continue;
+        };
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |th| th.join();
+    for (0..4) |i| {
+        if (ctxs[i].err) |e| return e;
     }
 }
 
