@@ -9,4 +9,6 @@ pub const host_tests = .{
     @import("inkling2_config.zig"),
     @import("inkling2_census.zig"),
     @import("inkling2_chat.zig"),
+    @import("inkling2_reply.zig"),
+    @import("inkling2_ref_ops.zig"),
 };
