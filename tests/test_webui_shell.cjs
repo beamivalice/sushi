@@ -393,6 +393,34 @@ async function main() {
               { worker_id: 'w4', name: 'signaled', flavor: 'omp', pid: 4, state: 'exited', turns: 2, tool_calls: 1, exit_code: -9, stderr_preview: 'terminated by SIGKILL' },
             ] }) });
           }
+          if (p === '/api/board/workers/w2/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w2',
+                name: 'old-worker',
+                state: 'exited',
+                turns: 4,
+                tool_calls: 5,
+                log_path: '/Users/dev/.sushi/logs/workers/old-worker-w2.jsonl',
+                head: 0,
+                counts: { lifecycle: 0, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
+                entries: [],
+              }),
+            });
+          }
+          if (p === '/api/board/workers/abort') {
+            const body = request.postDataJSON();
+            abortRequests.push(body);
+            workerState = body.terminate ? 'exited' : 'idle';
+            if (body.terminate) livePayload = null;
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ ok: true, worker_id: body.worker_id, terminate: !!body.terminate }),
+            });
+          }
           if (p === '/api/board/post') {
             postBody = request.postDataJSON();
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ seq: 9, head: 9, ts_ms: Date.now(), steered: 0, woken: 1, failed: 0 }) });
@@ -429,20 +457,35 @@ async function main() {
       assert.equal(workerCalls.length, afterLeave, 'the worker timer is cleared when the board tab is left');
 
       await page.click('#navBoard');
-      await page.waitForSelector('#boardSilent');
-      assert.equal(await page.getAttribute('#boardSilent', 'type'), 'checkbox', 'the silent control is a checkbox');
-      assert.match(await page.textContent('#boardComposer .board-silent-toggle'), /Silent \(no wake\)/);
-      await page.check('#boardSilent');
+      await page.waitForSelector('#boardDelivery');
+      assert.deepEqual(
+        await page.$$eval('#boardDelivery option', (opts) => opts.map((o) => [o.value, o.textContent])),
+        [['auto', 'Auto'], ['steer', 'Steer'], ['follow_up', 'Follow-up'], ['none', 'Silent (no wake)']],
+        'delivery selector exposes auto, steer, follow_up, and none',
+      );
+      await page.selectOption('#boardDelivery', 'none');
       await page.fill('#boardInput', 'silent hello');
       await page.click('#boardSend');
       await page.waitForTimeout(300);
-      assert.deepEqual(postBody, { agent: 'user', text: 'silent hello', notify: false }, 'a silent post sends notify: false');
+      assert.deepEqual(postBody, { agent: 'user', text: 'silent hello', notify: false }, 'none delivery sends notify: false');
 
-      await page.uncheck('#boardSilent');
+      await page.selectOption('#boardDelivery', 'follow_up');
+      await page.fill('#boardInput', 'follow up hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'follow up hello', delivery: 'follow_up' }, 'follow_up delivery sends delivery: follow_up');
+
+      await page.selectOption('#boardDelivery', 'steer');
+      await page.fill('#boardInput', 'steer hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'steer hello', delivery: 'steer' }, 'steer delivery sends delivery: steer');
+
+      await page.selectOption('#boardDelivery', 'auto');
       await page.fill('#boardInput', 'loud hello');
       await page.click('#boardSend');
       await page.waitForTimeout(300);
-      assert.deepEqual(postBody, { agent: 'user', text: 'loud hello' }, 'an ordinary post omits notify');
+      assert.deepEqual(postBody, { agent: 'user', text: 'loud hello' }, 'auto delivery omits delivery and notify');
       await context.close();
     }
 
@@ -638,12 +681,14 @@ async function main() {
 
     {
       // Live interactive Worker Session (#boardLogDrawer): clicking @name opens live session,
-      // @ button inserts mention into #boardInput, thinking_preview tooltip, harness-style history cards,
-      // live thinking/assistant/active_tool streaming in #boardSessionLive, 750ms fast polling while running,
-      // category filtering (?category=thinking&since=0), direct session composer (#boardSessionInput),
-      // XSS safety, and clean teardown on #boardLogClose & tab switch.
+      // @ button inserts mention into #boardInput, thinking_preview tooltip, active_tool + KV% + last_error badges,
+      // no "pid 0" noise, harness-style history cards, live thinking/assistant/active_tool streaming in #boardSessionLive,
+      // 750ms fast polling while running, category filtering (?category=thinking&since=0), direct session composer
+      // (#boardSessionInput), session Stop (terminate: false) vs Terminate (terminate: true), XSS safety,
+      // and clean teardown on #boardLogClose & tab switch.
       const logRequests = [];
       const postedMessages = [];
+      const abortRequests = [];
       const logPath1 = '/Users/dev/.sushi/logs/workers/rev-sushi-641-w1-1796654000000.jsonl';
       let extraEntries = [];
       let livePayload = {
@@ -733,20 +778,24 @@ async function main() {
                   {
                     worker_id: 'w1',
                     name: 'rev-sushi-641',
-                    flavor: 'omp',
-                    pid: 101,
+                    flavor: 'sushi',
+                    pid: 0,
                     state: workerState,
                     turns: 21,
                     tool_calls: 20,
                     thinking_chars: 19118,
                     thinking_preview: 'checking lock order in queue.zig',
+                    active_tool: workerState === 'running' ? 'bash' : null,
+                    prompt_tokens: 337975,
+                    completion_tokens: 4529,
+                    cached_tokens: 309355,
+                    last_error: 'SSE read timeout',
                     log_path: logPath1,
                   },
                   {
                     worker_id: 'w2',
                     name: 'old-worker',
-                    flavor: 'omp',
-                    pid: 102,
+                    flavor: 'sushi',
                     state: 'exited',
                     turns: 4,
                     tool_calls: 5,
@@ -791,6 +840,34 @@ async function main() {
               }),
             });
           }
+          if (p === '/api/board/workers/w2/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w2',
+                name: 'old-worker',
+                state: 'exited',
+                turns: 4,
+                tool_calls: 5,
+                log_path: '/Users/dev/.sushi/logs/workers/old-worker-w2.jsonl',
+                head: 0,
+                counts: { lifecycle: 0, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
+                entries: [],
+              }),
+            });
+          }
+          if (p === '/api/board/workers/abort') {
+            const body = request.postDataJSON();
+            abortRequests.push(body);
+            workerState = body.terminate ? 'exited' : 'idle';
+            if (body.terminate) livePayload = null;
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ ok: true, worker_id: body.worker_id, terminate: !!body.terminate }),
+            });
+          }
           if (p === '/api/board/post') {
             postedMessages.push(request.postDataJSON());
             return route.fulfill({
@@ -806,12 +883,26 @@ async function main() {
       const { page, context, errors } = await open(browser, customSrv, '/board', { clock: true });
       await page.waitForSelector('#boardWorkers .board-worker');
 
-      // 1. Running worker pill tooltip includes thinking_preview; both live & exited workers offer quick @ mention buttons.
+      // 1. Running worker pill shows active_tool, KV%, last_error, thinking_preview tooltip, and zero "pid 0" noise;
+      //    both live & exited workers offer quick @ mention buttons.
       const pillInfo = await page.evaluate(() => ({
+        pickTexts: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.textContent),
         pickTitles: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.title),
         mentionTitles: [...document.querySelectorAll('#boardWorkers .board-worker-mention')].map((b) => b.title),
+        hasErrClass: document.querySelector('#boardWorkers .board-worker:first-child').classList.contains('has-error'),
+        errBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-err')?.textContent || null,
+        toolBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-tool')?.textContent || null,
+        kvBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-kv')?.textContent || null,
       }));
+      assert.doesNotMatch(pillInfo.pickTitles[0], /pid 0|pid \?/, `native worker tooltip omits pid 0 (${pillInfo.pickTitles[0]})`);
+      assert.doesNotMatch(pillInfo.pickTitles[1], /pid 0|pid \?/, `exited native worker tooltip omits pid ? (${pillInfo.pickTitles[1]})`);
       assert.match(pillInfo.pickTitles[0], /Thinking: …checking lock order in queue\.zig/, `thinking_preview in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.match(pillInfo.pickTitles[0], /Error: SSE read timeout/, `last_error in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.match(pillInfo.pickTitles[0], /Tokens: 338k ptok \(92% cached\) · 4\.5k ctok/, `token telemetry in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.equal(pillInfo.hasErrClass, true, 'last_error marks worker card with .has-error');
+      assert.equal(pillInfo.errBadge, 'err', 'last_error renders compact err badge');
+      assert.equal(pillInfo.toolBadge, ' · bash', 'running worker shows active_tool badge');
+      assert.equal(pillInfo.kvBadge, ' · 92% kv', 'worker with prompt_tokens shows KV cache-hit % badge');
       assert.deepEqual(
         pillInfo.mentionTitles,
         ['Insert @rev-sushi-641 into board composer', 'Insert @old-worker into board composer'],
@@ -928,7 +1019,24 @@ async function main() {
         'direct session composer prefixes message with @<name>',
       );
 
-      // 6. Clicking #boardLogClose hides #boardLogDrawer, clears .log-active, and stops log timer polling.
+      // 6. Session header Stop (terminate: false) and Terminate (terminate: true) buttons.
+      assert.equal(await page.isVisible('#boardSessionStop'), true, 'Stop button visible while worker is running');
+      assert.equal(await page.isVisible('#boardSessionTerminate'), true, 'Terminate button visible while worker is not exited');
+      await page.click('#boardSessionStop');
+      await page.waitForFunction(() => document.getElementById('boardLogStateLabel').textContent === 'idle', null, { timeout: 5000 });
+      assert.deepEqual(abortRequests[0], { worker_id: 'w1', terminate: false }, 'Stop sends terminate: false');
+      assert.equal(await page.isHidden('#boardSessionStop'), true, 'Stop hides once worker is idle');
+      assert.equal(await page.isVisible('#boardSessionTerminate'), true, 'Terminate stays visible while idle');
+
+      await page.click('#boardSessionTerminate');
+      await page.waitForSelector('#confirmDialog[open]');
+      await page.click('#cdOk');
+      await page.waitForFunction(() => document.getElementById('boardLogStateLabel').textContent === 'exited', null, { timeout: 5000 });
+      assert.deepEqual(abortRequests[1], { worker_id: 'w1', terminate: true }, 'Terminate sends terminate: true');
+      assert.equal(await page.isHidden('#boardSessionStop'), true, 'Stop hidden when exited');
+      assert.equal(await page.isHidden('#boardSessionTerminate'), true, 'Terminate hidden when exited');
+
+      // 7. Clicking #boardLogClose hides #boardLogDrawer, clears .log-active, and stops log timer polling.
       await page.click('#boardLogClose');
       assert.equal(await page.isHidden('#boardLogDrawer'), true, 'Close button hides #boardLogDrawer');
       assert.equal(await page.evaluate(() => document.querySelectorAll('#boardWorkers .board-worker.log-active').length), 0, 'Close clears .log-active');
@@ -936,7 +1044,7 @@ async function main() {
       await page.clock.runFor(4000);
       assert.equal(logRequests.length, reqsAfterClose, 'closing #boardLogDrawer stops log timer polling');
 
-      // 7. Re-opening and leaving the Board tab also stops log timer polling.
+      // 8. Re-opening and leaving the Board tab also stops log timer polling.
       await page.click('#boardWorkers .board-worker:first-child .board-worker-pick');
       await page.waitForSelector('#boardLogDrawer:not([hidden])');
       await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 7, null, { timeout: 5000 });
@@ -947,6 +1055,76 @@ async function main() {
       assert.equal(logRequests.length, reqsAfterTabLeave, 'switching away from Board tab stops log timer polling');
 
       assert.deepEqual(errors, [], 'no uncaught errors in live worker session flows');
+      await context.close();
+    }
+
+    {
+      // Board clear_gen bump: even when serverHead === headSeq after clear + repost, clear_gen mismatch
+      // triggers startLoop({ reset: true }) and renders the post-clear messages cleanly.
+      let clearGen = 0;
+      let msgs = [
+        { seq: 1, agent: 'alice', ts_ms: 1700000001000, text: 'pre-clear one' },
+        { seq: 2, agent: 'bob', ts_ms: 1700000002000, text: 'pre-clear two' },
+      ];
+      let bumped = false;
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const clearGenSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          const p = url.pathname;
+          if (p === '/api/board/messages') {
+            const since = Number(url.searchParams.get('since') || '0');
+            const head = msgs.length ? msgs[msgs.length - 1].seq : 0;
+            const slice = msgs.filter((m) => m.seq > since);
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ head, clear_gen: clearGen, messages: slice }),
+            });
+          }
+          if (p === '/api/board/wait') {
+            const since = Number(url.searchParams.get('since') || '0');
+            if (!bumped && since === 2) {
+              // Simulate clear + 2 immediate reposts: head stays 2 (=== headSeq!), only clear_gen bumps 0 -> 1.
+              bumped = true;
+              clearGen = 1;
+              msgs = [
+                { seq: 1, agent: 'carol', ts_ms: 1700000011000, text: 'post-clear-gen one' },
+                { seq: 2, agent: 'dave', ts_ms: 1700000012000, text: 'post-clear-gen two' },
+              ];
+              return route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({ head: 2, clear_gen: clearGen, timed_out: false, cancelled: false, messages: [] }),
+              });
+            }
+            await new Promise((r) => setTimeout(r, 250));
+            const head = msgs.length ? msgs[msgs.length - 1].seq : 0;
+            const slice = msgs.filter((m) => m.seq > since);
+            try {
+              await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({ head, clear_gen: clearGen, timed_out: slice.length === 0, cancelled: false, messages: slice }),
+              });
+            } catch {}
+            return;
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context, errors } = await open(browser, clearGenSrv, '/board');
+      await page.waitForFunction(
+        () => document.getElementById('boardFeed').textContent.includes('post-clear-gen two'),
+        null,
+        { timeout: 5000 },
+      );
+      const feedText = await page.textContent('#boardFeed');
+      assert.ok(feedText.includes('post-clear-gen one') && feedText.includes('post-clear-gen two'), 'post-clear messages rendered after clear_gen reset');
+      assert.ok(!feedText.includes('pre-clear one'), 'pre-clear messages were replaced on clear_gen reset');
+      assert.equal(await page.locator('#boardFeed .board-msg').count(), 2);
+      assert.deepEqual(errors, [], 'no uncaught errors on clear_gen reset');
       await context.close();
     }
 

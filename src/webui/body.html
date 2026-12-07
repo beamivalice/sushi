@@ -454,7 +454,11 @@
             </div>
             <span id="boardLogPath" class="board-log-path mono muted" hidden></span>
           </div>
-          <button class="icon-btn board-log-close" id="boardLogClose" type="button" aria-label="Close worker session" title="Close"><svg><use href="#i-x"/></svg></button>
+          <div class="board-log-actions">
+            <button class="btn xs" id="boardSessionStop" type="button" title="Stop current turn (keeps worker alive)" hidden>Stop</button>
+            <button class="btn xs danger" id="boardSessionTerminate" type="button" title="Terminate worker" hidden>Terminate</button>
+            <button class="icon-btn board-log-close" id="boardLogClose" type="button" aria-label="Close worker session" title="Close"><svg><use href="#i-x"/></svg></button>
+          </div>
         </div>
         <div id="boardLogFilters" class="board-log-filters" role="group" aria-label="Log categories">
           <button type="button" class="board-log-filter active" data-category="all" aria-pressed="true">All</button>
@@ -485,7 +489,12 @@
         </div>
         <div id="boardComposer" class="board-composer">
           <textarea id="boardInput" rows="2" placeholder="Post to board as @user (Enter to send, Shift+Enter for a new line; @name or @all steers live workers)" aria-label="Board message"></textarea>
-          <label class="board-silent-toggle"><input id="boardSilent" type="checkbox">Silent (no wake)</label>
+          <select id="boardDelivery" class="board-delivery" aria-label="Delivery mode" title="How mentioned workers receive this post">
+            <option value="auto" selected>Auto</option>
+            <option value="steer">Steer</option>
+            <option value="follow_up">Follow-up</option>
+            <option value="none">Silent (no wake)</option>
+          </select>
           <button class="btn primary" id="boardSend" type="button" aria-label="Post message"><svg width="15" height="15" aria-hidden="true"><use href="#i-send"/></svg>Post</button>
         </div>
       </section>

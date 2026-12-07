@@ -22,12 +22,14 @@
 
   let active = false;
   let headSeq = 0;
+  let boardClearGen = null;
   let seenSeqs = new Set();
   let waitAbort = null;
   let retryTimer = null;
   let loopGen = 0;
   let sending = false;
   let sessionSending = false;
+  let stoppingTurn = false;
   let clearing = false;
   let offline = false;
   let workerTimer = null;
@@ -202,6 +204,12 @@
     }
   }
 
+  function parseClearGen(value) {
+    if (value === undefined || value === null || value === "") return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  }
+
   function formatChars(n) {
     const v = Number(n);
     if (!Number.isFinite(v) || v <= 0) return null;
@@ -220,7 +228,7 @@
 
     strip.replaceChildren();
     if (!list.length) {
-      strip.appendChild(el("span", "board-workers-empty", "No active RPC workers. Mention @name once workers are spawned via MCP."));
+      strip.appendChild(el("span", "board-workers-empty", "No active native workers. Mention @name once workers are spawned via MCP."));
       return;
     }
 
@@ -232,7 +240,17 @@
       const exitDetail = crashed
         ? (w.exit_code < 0 ? `signal ${Math.abs(w.exit_code)}` : `exit ${w.exit_code}`)
         : "";
-      const card = el("div", "board-worker state-" + state);
+      const lastError = typeof w.last_error === "string" ? w.last_error.trim() : "";
+      const activeTool = state === "running" && typeof w.active_tool === "string" ? w.active_tool.trim() : "";
+      const ptok = Number(w.prompt_tokens);
+      const ctok = Number(w.completion_tokens);
+      const cached = Number(w.cached_tokens);
+      const hasPtok = Number.isFinite(ptok) && ptok > 0;
+      const kvPct = hasPtok && Number.isFinite(cached) && cached > 0
+        ? Math.min(100, Math.round((cached / ptok) * 100))
+        : null;
+
+      const card = el("div", "board-worker state-" + state + (lastError ? " has-error" : ""));
       card.dataset.workerId = wid;
       if (logWorker && logWorker.wid === wid) {
         card.classList.add("log-active");
@@ -244,10 +262,21 @@
 
       const pickBtn = el("button", "board-worker-pick");
       pickBtn.type = "button";
-      let title = `Click to open @${name} live session (${wid}, pid ${w.pid ?? "?"})`;
+      const pidSuffix = typeof w.pid === "number" && w.pid > 0 ? `, pid ${w.pid}` : "";
+      let title = `Click to open @${name} live session (${wid}${pidSuffix})`;
+      if (activeTool) title += `\nRunning: ${activeTool}`;
       if (state === "running") {
         const thinkPreview = typeof w.thinking_preview === "string" ? w.thinking_preview.trim() : "";
         if (thinkPreview) title += `\nThinking: …${thinkPreview}`;
+      }
+      if (hasPtok) {
+        let tokLine = `\nTokens: ${formatChars(ptok)} ptok`;
+        if (kvPct !== null) tokLine += ` (${kvPct}% cached)`;
+        if (Number.isFinite(ctok) && ctok > 0) tokLine += ` · ${formatChars(ctok)} ctok`;
+        title += tokLine;
+      }
+      if (lastError) {
+        title += `\nError: ${lastError}`;
       }
       if (crashed) {
         title += ` · ${exitDetail}`;
@@ -267,13 +296,26 @@
       pickBtn.appendChild(el("span", "board-worker-state" + (crashed ? " bad" : ""), stateLabel));
 
       const stats = el("span", "board-worker-stats num", `${w.turns ?? 0}t · ${w.tool_calls ?? 0}c`);
+      if (activeTool) {
+        stats.appendChild(el("span", "board-worker-tool mono", ` · ${activeTool}`));
+      }
       if (state === "running") {
         const streaming = formatChars(w.streaming_chars);
         const thinking = formatChars(w.thinking_chars);
         if (streaming) stats.appendChild(el("span", "board-worker-live", ` · ${streaming} ch`));
         else if (thinking) stats.appendChild(el("span", "board-worker-live", ` · ${thinking} think`));
       }
+      if (hasPtok) {
+        stats.appendChild(el(
+          "span",
+          "board-worker-kv num",
+          kvPct !== null ? ` · ${kvPct}% kv` : ` · ${formatChars(ptok)} ptok`,
+        ));
+      }
       pickBtn.appendChild(stats);
+      if (lastError) {
+        pickBtn.appendChild(el("span", "board-worker-err", "err"));
+      }
       card.appendChild(pickBtn);
 
       const mentionBtn = el("button", "board-worker-mention", "@");
@@ -368,6 +410,11 @@
     }
 
     setLogPathDisplay(logWorker.logPath);
+
+    const stopBtn = q("boardSessionStop");
+    if (stopBtn) stopBtn.hidden = logWorker.state !== "running";
+    const termBtn = q("boardSessionTerminate");
+    if (termBtn) termBtn.hidden = !logWorker.state || logWorker.state === "exited";
 
     const input = q("boardSessionInput");
     if (input) {
@@ -891,6 +938,7 @@
       const parts = [`Sent #${res.seq} to @${targetName}`];
       if (res.steered) parts.push(`steered ${res.steered}`);
       if (res.woken) parts.push(`woken ${res.woken}`);
+      if (res.queued) parts.push(`queued ${res.queued}`);
       if (res.failed) parts.push(`failed ${res.failed}`);
       setFeedback(parts.join(" · "));
       if (isVisible()) {
@@ -908,10 +956,41 @@
     }
   }
 
+  async function stopWorkerTurn(wid, name) {
+    if (!wid || stoppingTurn || offline) return;
+    const stopBtn = q("boardSessionStop");
+    stoppingTurn = true;
+    if (stopBtn) stopBtn.disabled = true;
+    try {
+      const resp = await api("/api/board/workers/abort", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ worker_id: wid, terminate: false }),
+      });
+      const raw = await resp.text();
+      if (!resp.ok) {
+        toast(formatErrorBody(raw, `Stop failed (${resp.status})`), "err");
+        return;
+      }
+      toast(`Stopped current turn for @${name}`, "ok");
+      if (isVisible()) {
+        refreshWorkers(waitAbort?.signal, loopGen).catch(() => {});
+        if (logWorker && logWorker.wid === wid && !q("boardLogDrawer")?.hidden) {
+          startLogPoll({ reset: false });
+        }
+      }
+    } catch (err) {
+      toast("Failed to stop worker turn: " + (err?.message || err), "err");
+    } finally {
+      stoppingTurn = false;
+      if (stopBtn) stopBtn.disabled = false;
+    }
+  }
+
   async function abortWorker(wid, name) {
     const ok = await confirmAction({
       title: `Terminate worker @${name}?`,
-      body: "Sends abort and terminates the worker subprocess.",
+      body: "Sends abort and terminates the worker.",
       rows: [["Worker", `@${name} (${wid})`]],
       confirm: "Terminate",
     });
@@ -928,7 +1007,12 @@
         return;
       }
       toast(`Terminated @${name}`, "ok");
-      if (isVisible()) refreshWorkers(waitAbort?.signal, loopGen).catch(() => {});
+      if (isVisible()) {
+        refreshWorkers(waitAbort?.signal, loopGen).catch(() => {});
+        if (logWorker && logWorker.wid === wid && !q("boardLogDrawer")?.hidden) {
+          startLogPoll({ reset: false });
+        }
+      }
     } catch (err) {
       toast("Failed to abort worker: " + (err?.message || err), "err");
     }
@@ -984,7 +1068,10 @@
     stopPolling();
     if (!isVisible()) return;
 
-    if (reset) headSeq = 0;
+    if (reset) {
+      headSeq = 0;
+      boardClearGen = null;
+    }
 
     const gen = loopGen;
     const ctrl = new AbortController();
@@ -1024,11 +1111,17 @@
       const msgData = await msgResp.json();
       if (gen !== loopGen || signal.aborted) return;
       const initHead = Number(msgData.head);
+      const initClearGen = parseClearGen(msgData.clear_gen);
       const initMsgs = Array.isArray(msgData.messages) ? msgData.messages : [];
-      if (!reset && Number.isFinite(initHead) && initHead < headSeq) {
+      if (
+        !reset &&
+        ((initClearGen !== null && boardClearGen !== null && initClearGen !== boardClearGen) ||
+          (Number.isFinite(initHead) && initHead < headSeq))
+      ) {
         startLoop({ reset: true });
         return;
       }
+      if (initClearGen !== null) boardClearGen = initClearGen;
       setOffline(false);
       appendMessages(initMsgs, { reset });
       // Advance `headSeq` from actually received messages so >100 initial histories drain via wait;
@@ -1075,11 +1168,16 @@
         const waitData = await waitResp.json();
         if (gen !== loopGen || signal.aborted) return;
         const serverHead = Number(waitData.head);
+        const serverClearGen = parseClearGen(waitData.clear_gen);
         const waitMsgs = Array.isArray(waitData.messages) ? waitData.messages : [];
-        if (Number.isFinite(serverHead) && serverHead < headSeq) {
+        if (
+          (serverClearGen !== null && boardClearGen !== null && serverClearGen !== boardClearGen) ||
+          (Number.isFinite(serverHead) && serverHead < headSeq)
+        ) {
           startLoop({ reset: true });
           return;
         }
+        if (serverClearGen !== null) boardClearGen = serverClearGen;
         if (waitMsgs.length > 0) {
           appendMessages(waitMsgs);
         } else if (Number.isFinite(serverHead) && serverHead > headSeq) {
@@ -1129,7 +1227,9 @@
     setFeedback("Sending…");
     try {
       const body = { agent: "user", text };
-      if (q("boardSilent")?.checked) body.notify = false;
+      const delivery = q("boardDelivery")?.value || "auto";
+      if (delivery === "none") body.notify = false;
+      else if (delivery === "steer" || delivery === "follow_up") body.delivery = delivery;
       const resp = await api("/api/board/post", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1159,6 +1259,7 @@
       const parts = [`Sent #${res.seq}`];
       if (res.steered) parts.push(`steered ${res.steered}`);
       if (res.woken) parts.push(`woken ${res.woken}`);
+      if (res.queued) parts.push(`queued ${res.queued}`);
       if (res.failed) parts.push(`failed ${res.failed}`);
       setFeedback(parts.join(" · "));
       if (isVisible()) refreshWorkers(waitAbort?.signal, loopGen).catch(() => {});
@@ -1218,6 +1319,7 @@
       else {
         stopPolling();
         headSeq = 0;
+        boardClearGen = null;
       }
     } catch (err) {
       setFeedback("Clear failed: " + (err?.message || err), true);
@@ -1257,6 +1359,12 @@
     q("navSettings")?.click();
   });
   q("boardLogClose")?.addEventListener("click", () => closeLogDrawer());
+  q("boardSessionStop")?.addEventListener("click", () => {
+    if (logWorker) stopWorkerTurn(logWorker.wid, logWorker.name);
+  });
+  q("boardSessionTerminate")?.addEventListener("click", () => {
+    if (logWorker) abortWorker(logWorker.wid, logWorker.name);
+  });
   q("boardLogFilters")?.addEventListener("click", (e) => {
     const btn = e.target.closest(".board-log-filter");
     if (!btn) return;
