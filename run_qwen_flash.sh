@@ -7,14 +7,17 @@ OFFICIAL_BIN="$(which sushi 2>/dev/null || echo "/opt/homebrew/bin/sushi")"
 
 # 支持命令行参数指定，如:
 #   ./run_qwen_flash.sh stq-4-uncensored --local --perf --256k
-#   ./run_qwen_flash.sh stq-4 --official --perf --clean --public --500k
-#   ./run_qwen_flash.sh 2.75-v2 --local --cool --256k
-#   ./run_qwen_flash.sh 2.75-v2-uncensored --local --perf --256k
+#   ./run_qwen_flash.sh stq-4 --official --perf --clean --public --500k --no-loop
+#   ./run_qwen_flash.sh 2.75-v2 --local --cool --256k --loop=3
+#   ./run_qwen_flash.sh 2.75-v2-uncensored --local --perf --256k --loop=2
+#   ./run_qwen_flash.sh 35b --local --perf --256k --loop=3
 CLEAR_CACHE=false
 THERMAL_MODE=""
 BIN_CHOICE=""
 BIND_ALL=""
 CTX_SIZE=""
+LOOP_DEPTH=""
+LOOP_DIR_OVERRIDE=""
 FILTERED_ARGS=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -57,6 +60,45 @@ while [ $# -gt 0 ]; do
         --ctx=*|--ctx-size=*)
             CTX_SIZE="${1#*=}"
             ;;
+        --no-loop|--loop-off|--loop-1|--loop-t1)
+            LOOP_DEPTH=1
+            ;;
+        --loop-2|--loop-t2)
+            LOOP_DEPTH=2
+            ;;
+        --loop-3|--loop-t3)
+            LOOP_DEPTH=3
+            ;;
+        --loop=*)
+            val="${1#*=}"
+            case "$val" in
+                off|none|no|1|t1|T1) LOOP_DEPTH=1 ;;
+                2|t2|T2) LOOP_DEPTH=2 ;;
+                3|t3|T3) LOOP_DEPTH=3 ;;
+                *) LOOP_DIR_OVERRIDE="$val" ;;
+            esac
+            ;;
+        --loop)
+            if [ -n "$2" ] && [[ "$2" != -* ]]; then
+                case "$2" in
+                    off|none|no|1|t1|T1) LOOP_DEPTH=1; shift ;;
+                    2|t2|T2) LOOP_DEPTH=2; shift ;;
+                    3|t3|T3) LOOP_DEPTH=3; shift ;;
+                    *) LOOP_DIR_OVERRIDE="$2"; shift ;;
+                esac
+            else
+                LOOP_DEPTH="${LOOP_DEPTH:-2}"
+            fi
+            ;;
+        --loop-depth)
+            if [ -n "$2" ]; then
+                LOOP_DEPTH="$2"
+                shift
+            fi
+            ;;
+        --loop-depth=*)
+            LOOP_DEPTH="${1#*=}"
+            ;;
         *)
             FILTERED_ARGS+=("$1")
             ;;
@@ -78,13 +120,14 @@ fi
 
 if [ -z "$QUANT_CHOICE" ]; then
     echo "=========================================="
-    echo "请选择要启动的 Qwen3.8-Flash-Next 版本:"
-    echo "  1) STQ-4bpw                (新版 4bpw，Cooler 原生支持，96GB+ 机器)"
-    echo "  2) STQ-4bpw-uncensored     (新版 STQ-4bpw + 去除审查向量 china-v1)"
-    echo "  3) 2.75bpw v2.0            (STQ，需要 Sushi 1.5.1 或更新版本)"
-    echo "  4) 2.75bpw v2.0            (STQ + 去除审查向量 china-v1)"
+    echo "请选择要启动的 Qwen4 / Qwen3.8-Flash-Next 版本:"
+    echo "  1) Qwen3.8 STQ-4bpw            (新版 4bpw，Cooler 原生支持，96GB+ 机器)"
+    echo "  2) Qwen3.8 STQ-4bpw-uncensored (新版 STQ-4bpw + 去除审查向量 china-v1)"
+    echo "  3) Qwen3.8 2.75bpw v2.0        (STQ，需要 Sushi 1.5.1 或更新版本)"
+    echo "  4) Qwen3.8 2.75bpw v2.0        (STQ + 去除审查向量 china-v1)"
+    echo "  5) Qwen4-35B-A3B STQ-4bpw      (35B MoE，Cooler 原生支持 + Looped-Qwen4-35B-A3B)"
     echo "=========================================="
-    read -rp "输入选项 [1–4，默认 4]: " USER_INPUT
+    read -rp "输入选项 [1–5，默认 4]: " USER_INPUT
     case "$USER_INPUT" in
         1|stq-4|stq-4bpw)
             QUANT_CHOICE="stq-4"
@@ -94,6 +137,9 @@ if [ -z "$QUANT_CHOICE" ]; then
             ;;
         3|2.75|2.75bpw|2.75-v2|2.75bpw-v2)
             QUANT_CHOICE="2.75-v2"
+            ;;
+        5|35b|35b-4|35b-4bpw|qwen4-35b|qwen4-35b-a3b)
+            QUANT_CHOICE="35b"
             ;;
         4|2.75-v2-uncensored|"")
             QUANT_CHOICE="2.75-v2-uncensored"
@@ -172,6 +218,30 @@ if [ -z "$QUANT_CHOICE" ]; then
         esac
     fi
 
+    if [ -z "$LOOP_DEPTH" ]; then
+        echo "------------------------------------------"
+        echo "请选择 Looped Reasoning 循环深度 (3档):"
+        echo "  1) 关闭     (T=1, 原版单轮推理, 满速无额外开销)"
+        echo "  2) 2 轮循环 (T=2, 默认推荐: 推理显著增强 + 思维链更短, 速度与智能最佳平衡)"
+        echo "  3) 3 轮循环 (T=3, 满血训练深度, 最强复杂推理能力, 速度约降半)"
+        echo "------------------------------------------"
+        read -rp "输入循环深度选项 [1, 2 或 3，默认 2]: " LOOP_INPUT
+        case "$LOOP_INPUT" in
+            1|off|none|no|t1|T1)
+                LOOP_DEPTH=1
+                ;;
+            3|t3|T3)
+                LOOP_DEPTH=3
+                ;;
+            2|t2|T2|"")
+                LOOP_DEPTH=2
+                ;;
+            *)
+                LOOP_DEPTH=2
+                ;;
+        esac
+    fi
+
     if [ -z "$BIND_ALL" ]; then
         echo "------------------------------------------"
         read -rp "是否绑定到 0.0.0.0 开放局域网访问？[y/N，默认 N (仅限本机 127.0.0.1)]: " USER_BIND_INPUT
@@ -186,8 +256,14 @@ THERMAL_MODE="${THERMAL_MODE:-perf}"
 
 MODEL_ROOT="$HOME/.sushi/models"
 STQ_V2=false
+IS_QWEN4_35B=false
 CVECTOR_FLAG=()
 case "$QUANT_CHOICE" in
+    5|35b|35b-4|35b-4bpw|qwen4-35b|qwen4-35b-a3b)
+        TARGET_LIMIT=88000
+        MODEL_NAME="Qwen4-35B-A3B-Sushi-STQ-4bpw"
+        IS_QWEN4_35B=true
+        ;;
     stq-4|stq-4bpw|4|4bpw|stq-4-uncensored|4-uncensored|4bpw-uncensored)
         TARGET_LIMIT=88000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-4bpw"
@@ -239,7 +315,10 @@ else
     fi
 fi
 
-if [ "$STQ_V2" = true ]; then
+if [ "$IS_QWEN4_35B" = true ]; then
+    min_minor=9
+    min_patch=1
+elif [ "$STQ_V2" = true ]; then
     min_minor=5
     min_patch=1
 else
@@ -279,6 +358,82 @@ if (( ${#CVECTOR_FLAG[@]} )) && [[ "$SUSHI_HELP" != *"--control-vector "* ]]; th
     exit 1
 fi
 
+LOOP_DEPTH="${LOOP_DEPTH:-}"
+LOOP_FLAGS=()
+if [ -n "$LOOP_DEPTH" ] && ! [[ "$LOOP_DEPTH" =~ ^[1-9][0-9]*$ ]]; then
+    echo "❌ 无效的 loop 深度: $LOOP_DEPTH (应为正整数 1/2/3)" >&2
+    exit 1
+fi
+if [ -z "$LOOP_DEPTH" ]; then
+    if [[ "$SUSHI_HELP" =~ --loop-depth([[:space:]]|=|$) ]]; then
+        LOOP_DEPTH=2
+    else
+        LOOP_DEPTH=1
+    fi
+    if [ -n "$LOOP_DIR_OVERRIDE" ]; then
+        LOOP_EXPLICIT=true
+    else
+        LOOP_EXPLICIT=false
+    fi
+else
+    LOOP_EXPLICIT=true
+fi
+if [ "$LOOP_DEPTH" -ge 2 ]; then
+    if ! [[ "$SUSHI_HELP" =~ --loop-depth([[:space:]]|=|$) ]]; then
+        echo "❌ Looped Reasoning (T=${LOOP_DEPTH}) 需要 Sushi 1.9.0-dev3 或更新版本，请使用本地内核（--local）或关闭 loop（--no-loop）。" >&2
+        exit 1
+    fi
+    SHARED_LOOP_DIR="$MODEL_ROOT/beamster/Qwen3.8-Flash-Next/loop"
+    QWEN4_35B_LOOP_ROOT="$MODEL_ROOT/sliderforthewin/Looped-Qwen4-35B-A3B"
+    case "$LOOP_DIR_OVERRIDE" in
+        mlx-t3|35b-mlx-t3) LOOP_DIR="$QWEN4_35B_LOOP_ROOT/mlx/default_t3" ;;
+        mlx-t2|35b-mlx-t2) LOOP_DIR="$QWEN4_35B_LOOP_ROOT/mlx/default_t2" ;;
+        sushi-t3|35b-sushi-t3) LOOP_DIR="$QWEN4_35B_LOOP_ROOT/sushi/default_t3" ;;
+        sushi-t2|35b-sushi-t2) LOOP_DIR="$QWEN4_35B_LOOP_ROOT/sushi/default_t2" ;;
+        "")
+            if [ "$IS_QWEN4_35B" = true ]; then
+                if [ "$LOOP_DEPTH" -eq 2 ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t2/loop_adapter_mlx.safetensors" ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t2/loop_adapter_mlx.json" ]; then
+                    LOOP_DIR="$QWEN4_35B_LOOP_ROOT/mlx/default_t2"
+                elif [ "$LOOP_DEPTH" -ge 3 ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t3/loop_adapter_mlx.safetensors" ] && [ -f "$QWEN4_35B_LOOP_ROOT/mlx/default_t3/loop_adapter_mlx.json" ]; then
+                    LOOP_DIR="$QWEN4_35B_LOOP_ROOT/mlx/default_t3"
+                elif [ -f "$MODEL_PATH/loop/loop_adapter_mlx.safetensors" ] && [ -f "$MODEL_PATH/loop/loop_adapter_mlx.json" ]; then
+                    LOOP_DIR="$MODEL_PATH/loop"
+                elif [ "$LOOP_EXPLICIT" = false ]; then
+                    LOOP_DEPTH=1
+                    LOOP_DIR=""
+                else
+                    echo "❌ 错误: 未找到 Qwen4-35B-A3B loop 适配器文件（已检查 $QWEN4_35B_LOOP_ROOT 和 $MODEL_PATH/loop）" >&2
+                    exit 1
+                fi
+            elif [ -f "$MODEL_PATH/loop/loop_adapter_mlx.safetensors" ] && [ -f "$MODEL_PATH/loop/loop_adapter_mlx.json" ]; then
+                LOOP_DIR="$MODEL_PATH/loop"
+            elif [ -f "$SHARED_LOOP_DIR/loop_adapter_mlx.safetensors" ] && [ -f "$SHARED_LOOP_DIR/loop_adapter_mlx.json" ]; then
+                LOOP_DIR="$SHARED_LOOP_DIR"
+            elif [ "$LOOP_EXPLICIT" = false ]; then
+                LOOP_DEPTH=1
+                LOOP_DIR=""
+            else
+                echo "❌ 错误: 未找到 loop 适配器文件（已检查 $MODEL_PATH/loop 和 $SHARED_LOOP_DIR）" >&2
+                exit 1
+            fi
+            ;;
+        *) LOOP_DIR="$LOOP_DIR_OVERRIDE" ;;
+    esac
+    if [ -n "$LOOP_DIR" ] && { [ ! -f "$LOOP_DIR/loop_adapter_mlx.safetensors" ] || [ ! -f "$LOOP_DIR/loop_adapter_mlx.json" ]; }; then
+        echo "❌ 错误: loop 适配器目录无效或缺少文件: $LOOP_DIR" >&2
+        exit 1
+    fi
+    if [ "$LOOP_DEPTH" -ge 2 ] && [ -n "$LOOP_DIR" ]; then
+        LOOP_FLAGS=(--loop "$LOOP_DIR" --loop-depth "$LOOP_DEPTH")
+    fi
+fi
+if [ "$LOOP_DEPTH" -lt 2 ]; then
+    LOOP_DEPTH=1
+    if [[ "$SUSHI_HELP" =~ --no-loop([[:space:]]|$) ]]; then
+        LOOP_FLAGS=(--no-loop)
+    fi
+fi
+
 # 3. 检查并按需设置 macOS 显存上限 (wired_limit_mb)
 CURRENT_LIMIT=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 0)
 
@@ -302,6 +457,11 @@ fi
 CTX_SIZE="${CTX_SIZE:-262144}"
 echo "🚀 启动 sushi 服务 ($MODEL_LABEL | 内核: $BIN_DESC)..."
 echo "🧠 上下文容量: $((CTX_SIZE / 1024))K (${CTX_SIZE} tokens)"
+if [ "$LOOP_DEPTH" -ge 2 ]; then
+    echo "🔁 Looped Reasoning: 已开启 (T=${LOOP_DEPTH} 档 | 适配器: $LOOP_DIR)"
+else
+    echo "🔁 Looped Reasoning: 关闭 (T=1 原版单轮)"
+fi
 
 # 5. 组装网络绑定参数
 BIND_ALL="${BIND_ALL:-false}"
@@ -337,6 +497,7 @@ exec "${RUN_CMD[@]}" \
   ${HOST_FLAGS[@]+"${HOST_FLAGS[@]}"} \
   --qwen-gdn 16 \
   ${CVECTOR_FLAG[@]+"${CVECTOR_FLAG[@]}"} \
+  ${LOOP_FLAGS[@]+"${LOOP_FLAGS[@]}"} \
   --mtp \
   --kv-quant 8 \
   --mtp-head-kv-quant \
