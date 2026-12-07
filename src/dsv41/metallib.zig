@@ -3118,37 +3118,6 @@ pub const specs: []const KernelSpec = &.{
         },
     },
 
-    // ── dsv41/ubench.zig (2 SIMD link helpers) ──
-    .{
-        .name = "dsv41_ubench_picks_link",
-        .source = if (custom.is_codegen) ub.LINK_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "topk", .ty = fix(.int32) },
-            .{ .name = "rows", .ty = par("R") },
-            .{ .name = "ids", .ty = fix(.int32) },
-        },
-        .outputs = &.{.{ .name = "out", .ty = fix(.int32) }},
-        .params = &.{
-            .{ .name = "R", .kind = .io_dtype, .dtypes = &bf_f32 },
-        },
-    },
-    .{
-        .name = "dsv41_ubench_fusion_link",
-        .source = if (custom.is_codegen) ub.FUSION_LINK_SOURCE else "",
-        .inputs = &.{
-            .{ .name = "base", .ty = par("T") },
-            .{ .name = "dep_a", .ty = par("DA") },
-            .{ .name = "dep_b", .ty = par("DB") },
-        },
-        .outputs = &.{.{ .name = "out", .ty = par("T") }},
-        .params = &.{
-            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
-            .{ .name = "DA", .kind = .io_dtype, .dtypes = &bf_f32 },
-            .{ .name = "DB", .kind = .io_dtype, .dtypes = &bf_f32 },
-            .{ .name = "N", .kind = .fc_int },
-        },
-    },
-
     // ── dsv41_mla_joined.zig: zero-copy strided MLA decode + batched KV ring (4 SIMD + 2 NAX) ──
     .{
         .name = "dsv41_kv_row_ring_ip_batch",
@@ -3366,6 +3335,40 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f32 },
             .{ .name = "G", .kind = .fc_int },
             .{ .name = "MODE", .kind = .fc_int },
+        },
+    },
+};
+
+/// Microbench-only SIMD link helpers from `src/dsv41/ubench.zig` (excluded from shipping
+/// `sushi.metallib`; stitched only into test/ubench metallibs when `include_test_kernels = true`).
+pub const test_specs: []const KernelSpec = &.{
+    .{
+        .name = "dsv41_ubench_picks_link",
+        .source = if (custom.is_codegen) ub.LINK_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "topk", .ty = fix(.int32) },
+            .{ .name = "rows", .ty = par("R") },
+            .{ .name = "ids", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.int32) }},
+        .params = &.{
+            .{ .name = "R", .kind = .io_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
+        .name = "dsv41_ubench_fusion_link",
+        .source = if (custom.is_codegen) ub.FUSION_LINK_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "base", .ty = par("T") },
+            .{ .name = "dep_a", .ty = par("DA") },
+            .{ .name = "dep_b", .ty = par("DB") },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "DA", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "DB", .kind = .io_dtype, .dtypes = &bf_f32 },
+            .{ .name = "N", .kind = .fc_int },
         },
     },
 };
