@@ -1611,6 +1611,15 @@ pub fn Runtime(comptime Traits: type) type {
                 views[0..n],
             );
             defer _ = mlx.mlx_array_free(fwd_anchor);
+            // Capture streamed SSD fill telemetry for this exact verify forward before any post-verify
+            // work runs (strictly null on full-resident loads).
+            const verify_fill_ms: ?f64 = if (!builtin.is_test and !xfm.config.expert_resident)
+                if (xfm.expert_stream) |engine| blk: {
+                    const bd = engine.breakdown();
+                    break :blk if (bd.rows == total_rows) @as(f64, @floatFromInt(bd.fill_ns)) / 1e6 else null;
+                } else null
+            else
+                null;
 
             // If confidence pruning kept every slot at 1 row, fuse plain sampling into one eval when allowed
             // (eliminating the second GPU wait in `decode_tick`), else evaluate once and return plain views.
@@ -1877,7 +1886,7 @@ pub fn Runtime(comptime Traits: type) type {
                     // Any kept plain slot emits its row in `decode_tick` after this tick: defer the observation
                     // through `pending_tick_obs` so the whole-tick wall time includes that emit.
                     if (verifyTickObsImmediate(kept)) {
-                        gs.observeVerifyWithLookup(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
+                        gs.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
                     } else {
                         gs.pending_tick_obs = .{ .verify = .{
                             .n = n,
@@ -1885,6 +1894,7 @@ pub fn Runtime(comptime Traits: type) type {
                             .draft_ms = draft_ms,
                             .verify_only_ms = verify_only_ms,
                             .finish_overhead_ms = finish_overhead_ms,
+                            .fill_ms = verify_fill_ms,
                             .pre_ns = draft_ns + finish_ns,
                             .total_tokens = total_tokens,
                             .any_forced = any_forced,
@@ -1893,7 +1903,7 @@ pub fn Runtime(comptime Traits: type) type {
                         } };
                     }
                 } else {
-                    gs.observeVerifyWithLookup(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
+                    gs.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, verify_fill_ms, total_tokens, any_forced, lookup_only, post_epoch_moved);
                 }
             }
             batch.* = batch.*[0..kept];
