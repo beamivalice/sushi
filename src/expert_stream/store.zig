@@ -337,9 +337,10 @@ pub fn profiledAllotForVisits(
         const g = if (store.hasExpertLayer(@intCast(li))) q.groupsOf(@intCast(li)).? else continue;
         var raw_full: u64 = 0;
         for (0..g.count) |gi| raw_full += @as(u64, g.keptOf(gi)) * g.expertBytes(gi, geometry.hidden, geometry.intermediate);
-        // Under `--loop`, include `padBytes()` in `full[r]` (`g.allBytes`) so `GroupedLayer.sizePools(full[r])`
-        // awards every rate group all `keptOf(gi)` slots (100% resident). Non-loop keeps exact historical bytes.
-        full[r] = if (has_loop) g.allBytes(geometry.hidden, geometry.intermediate) else raw_full;
+        // Include `padBytes()` in `full[r]` (`g.allBytes`) unconditionally so `GroupedLayer.sizePools(full[r])`
+        // awards every rate group all `keptOf(gi)` slots (100% resident) and enables per-layer resident GPU bypass
+        // (`buildFullLayerResidentMaps`) on both looped and non-looped profiled loads within the same cache budget.
+        full[r] = g.allBytes(geometry.hidden, geometry.intermediate);
         mean[r] = raw_full / geometry.kept();
         // A quarter of the uniform share keeps a cold layer from thrashing on a prompt unlike the calibration routes.
         floor[r] = @max(g.floorBytes(geometry.hidden, geometry.intermediate), uniform / 4);
@@ -493,4 +494,68 @@ test "a uniform EXL3 layout reaches its shards: only grouped or pruned packs ref
         s.deinit();
         return error.TestUnexpectedResult;
     } else |err| try t.expect(err != error.Exl3RaggedStreamingUnsupported and err != error.Exl3RateGroupsStreamingUnsupported);
+}
+
+test "expert stream profiledAllotForVisits: non-loop full layer includes padBytes within total budget" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Heavily skewed profile: routed layer 0 reaches full capacity, layer 1 takes the remainder.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = plan_mod.cache_profile_file,
+        .data = "{\"version\":1,\"layers\":[[1000,1000,1000,1000,0],[10,1,0,0,0]]}",
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var lg: quant.LayerGroups = .{ .count = 2, .align_bytes = 16384 };
+    lg.base[0..2].* = .{ 0, 2 };
+    lg.experts[0..2].* = .{ 2, 2 };
+    lg.n[0] = .{ 48, 48, 48 };
+    lg.n[1] = .{ 32, 32, 32 };
+
+    const geometry: Geometry = .{ .layers = 2, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 0 };
+    var raw_full: u64 = 0;
+    for (0..lg.count) |gi| raw_full += @as(u64, lg.keptOf(gi)) * lg.expertBytes(gi, geometry.hidden, geometry.intermediate);
+    const full_with_pad = lg.allBytes(geometry.hidden, geometry.intermediate);
+    try t.expect(full_with_pad > raw_full);
+
+    var layer_groups = [_]quant.LayerGroups{ lg, lg };
+    const qstore: quant.QuantStore = .{
+        .allocator = t.allocator,
+        .geometry = geometry,
+        .layout = .exl3_k4,
+        .files = &.{},
+        .spans = &.{},
+        .slot_bytes = @splat(0),
+        .rows = @splat(0),
+        .cols = @splat(0),
+        .dtypes = @splat(.u16),
+        .geoms = @splat(.{ .bits = 4, .group_size = 16 }),
+        .layer_groups = &layer_groups,
+    };
+    const store: ExpertStore = .{
+        .allocator = t.allocator,
+        .geometry = geometry,
+        .files = &.{},
+        .spans = &.{},
+        .quantized = qstore,
+    };
+    const expert_bytes = raw_full / geometry.kept();
+    // 3 slots/layer uniform budget across 2 layers (6 * expert_bytes): enough to give layer 0 all 4 experts + padBytes
+    // while keeping layer 1 above its floor, without exceeding `uniform * routed`.
+    const plan: plan_mod.CachePlan = .{
+        .slots_per_layer = 3,
+        .expert_bytes = expert_bytes,
+        .cache_bytes = 6 * expert_bytes,
+        .workspace_bytes = 0,
+        .bounce_bytes = 0,
+        .layer_bytes = 3 * expert_bytes,
+        .prefill_peak_bytes = 0,
+    };
+    const out = (try profiledAllotForVisits(t.allocator, path, &store, geometry, plan, null)).?;
+    defer t.allocator.free(out);
+    try t.expectEqual(full_with_pad, out[0]);
+    try t.expect(out[0] + out[1] <= 6 * expert_bytes);
 }

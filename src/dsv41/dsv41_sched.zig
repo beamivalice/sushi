@@ -328,8 +328,12 @@ const GroupTraits = struct {
         draft_ns: u64 = 0,
         planned: bool = false,
         wide: ?@import("../tensor/core.zig").Wide = null,
+        /// Non-blocking early Engram Table 0 warm-up launched right after drafting; finished in `deinit`.
+        engram_warm: ?*@import("dsv41_engram.zig").Prefetch = null,
 
         pub fn deinit(self: *DraftScope) void {
+            if (self.engram_warm) |pf| pf.finish();
+            self.engram_warm = null;
             if (self.wide) |w| w.end();
             for (self.blocks[0..self.n_dspark_blocks]) |*b| b.deinit();
             self.wide = null;
@@ -595,6 +599,7 @@ const GroupTraits = struct {
             scope.n_drafting = n_copy;
             scope.n_dspark_blocks = 0;
             scope.draft_ns = 0;
+            warmDraftScopeEngram(m, batch, reqs, scope);
             return null;
         }
 
@@ -654,7 +659,32 @@ const GroupTraits = struct {
             }
         }
         scope.n_drafting = n_copy + n_dspark;
+        warmDraftScopeEngram(m, batch, reqs, scope);
         return null;
+    }
+
+    fn warmDraftScopeEngram(m: Model, batch: []const *Slot, reqs: []const Request, scope: *DraftScope) void {
+        if (m.engram_pool == null or m.engrams.len == 0 or !m.decode_engram_ahead) return;
+        if (scope.engram_warm != null) return;
+        var req_ptrs: [max_rows]*const dsv41_model.Request = undefined;
+        var plain_toks: [max_rows][1]u32 = undefined;
+        var tok_slices: [max_rows][]const u32 = undefined;
+        var cnt: usize = 0;
+        for (batch, reqs, 0..) |slot, req, i| {
+            if (cnt >= max_rows) break;
+            const toks: []const u32 = if (scope.slot_draft_idx[i]) |d|
+                scope.idsFor(d)
+            else if (slot.legacy_gen) |*g| blk: {
+                plain_toks[cnt] = .{g.next_token_id};
+                break :blk &plain_toks[cnt];
+            } else continue;
+            if (toks.len == 0) continue;
+            req_ptrs[cnt] = req;
+            tok_slices[cnt] = toks;
+            cnt += 1;
+        }
+        if (cnt == 0) return;
+        scope.engram_warm = dsv41_serving.warmJoinedEngramEarly(m, req_ptrs[0..cnt], tok_slices[0..cnt]);
     }
 
     pub fn fillSlotBounds(

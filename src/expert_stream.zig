@@ -981,6 +981,79 @@ pub const Engine = struct {
         return self.specGrouped(layer);
     }
 
+    fn touchCacheSlot(cache: *GroupCache, slot: u16) void {
+        cache.tick +%= 1;
+        if (cache.tick == 0) cache.tick = 1;
+        cache.ages[slot] = cache.tick;
+    }
+
+    /// Zero-lock, zero-`fill_marks`, zero-allocation fast path confirming a speculative route hit on a rate-grouped
+    /// layer. Waits only for any active prefetch on `layer_index`, verifies every pick in `occurrences` sits ready
+    /// in its rate-group cache at the exact flat slot recorded in `map` (`specPickHeld`), updates LRU ages and
+    /// layer hit/group stats identically to `prepareGrouped`, and returns `true`. Returns `false` (leaving caches
+    /// and stats completely untouched) on any miss, stale map entry, borrowed/inactive/non-grouped layer, or
+    /// dropped/out-of-range pick so the caller falls back to `prepareHost`.
+    pub fn tryConfirmSpecHit(self: *Engine, layer_index: u16, occurrences: []const u16, map: []const i32) bool {
+        if (layer_index >= self.layers.len) return false;
+        const layer = &self.layers[layer_index];
+        if (!layer.active) return false;
+        self.prefetchWait(layer_index);
+        if (fill_marks.live.load(.acquire) != 0) return false;
+        if (layer.borrowed or (self.warm_cache_only and !self.plan.resident)) return false;
+        const gl = layer.grouped orelse return false;
+        if (layer.slabs.len != quant.component_count) return false;
+
+        for (occurrences) |expert| {
+            if (expert >= self.geometry.experts or self.isDropped(layer_index, expert)) return false;
+            const g = gl.groups.groupOf(expert);
+            const local = expert - gl.groups.base[g];
+            const cache = &gl.caches[g];
+            if (local >= cache.expert_to_slot.len) return false;
+            const raw = cache.expert_to_slot[local];
+            if (raw < 0 or !cache.ready[@intCast(raw)]) return false;
+            const global_slot: u16 = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
+            if (!cache_mod.specPickHeld(map, expert, global_slot)) return false;
+        }
+
+        // Touch each distinct expert's slot once in last-occurrence order (exact equivalence to `GroupCache.resolveInto`).
+        var distinct: u64 = 0;
+        if (self.geometry.experts <= 2048 and occurrences.len <= 256) {
+            var seen: [32]u64 = @splat(0);
+            var is_last: [256]bool = undefined;
+            var i: usize = occurrences.len;
+            while (i > 0) {
+                i -= 1;
+                const e = occurrences[i];
+                const bit = @as(u64, 1) << @intCast(e & 63);
+                if ((seen[e >> 6] & bit) == 0) {
+                    seen[e >> 6] |= bit;
+                    is_last[i] = true;
+                } else {
+                    is_last[i] = false;
+                }
+            }
+            for (occurrences, is_last[0..occurrences.len]) |expert, last| {
+                if (!last) continue;
+                const g = gl.groups.groupOf(expert);
+                const slot: u16 = @intCast(gl.caches[g].expert_to_slot[expert - gl.groups.base[g]]);
+                touchCacheSlot(&gl.caches[g], slot);
+                distinct += 1;
+            }
+        } else {
+            for (occurrences, 0..) |expert, i| {
+                if (std.mem.indexOfScalar(u16, occurrences[i + 1 ..], expert) != null) continue;
+                const g = gl.groups.groupOf(expert);
+                const slot: u16 = @intCast(gl.caches[g].expert_to_slot[expert - gl.groups.base[g]]);
+                touchCacheSlot(&gl.caches[g], slot);
+                distinct += 1;
+            }
+        }
+        layer.stats.union_members += distinct;
+        layer.stats.hits += distinct;
+        layer.stats.groups += 1;
+        return true;
+    }
+
     /// Pre-allocates and fixes every active layer's GPU cache map at load so planned decode executions overwrite it in
     /// place (`hostWritable`) without touching the arena or pool.
     pub fn fixSpecMaps(self: *Engine) !void {
@@ -1234,6 +1307,303 @@ pub const Engine = struct {
         self.prefetchWait(layer_index);
         self.drainPendingReaders();
         return self.prepareSlab(layer_index, occurrences, false);
+    }
+
+    /// In-flight non-speculative decode HIT/MISS overlap state (`beginDecodeOverlap` -> GPU HITs on `cache_ragged`
+    /// -> `finishDecodeOverlap` -> GPU MISS redo on `union_ragged`). Keeps `layer.slabs` completely unmarked while
+    /// `FillPool` reads misses asynchronously into disjoint `grouped_union` slabs (zero `ReadsFillingSlab` collision).
+    pub const DecodeOverlap = struct {
+        pub const max_picks: usize = 256;
+
+        const AdmittedMiss = struct {
+            g: u8,
+            cache_slot: u16,
+            union_pos: u16,
+        };
+
+        layer_index: u16,
+        gl: *GroupedLayer,
+        txn: FillTxn,
+        union_set_idx: usize = 0,
+        task: *PrefillTask,
+        joined: bool = true,
+        hit_slots: [max_picks]u16 = undefined,
+        union_slots: [max_picks]u16 = undefined,
+        cache_slots: [max_picks]u16 = undefined,
+        miss_positions: [max_picks]u32 = undefined,
+        n_picks: usize = 0,
+        n_miss_positions: usize = 0,
+        admitted: [max_picks]AdmittedMiss = undefined,
+        n_admitted: usize = 0,
+        scale_reads: [max_picks]ScaleRead = undefined,
+        n_scale_reads: usize = 0,
+        total_hits: u64 = 0,
+        total_misses: u64 = 0,
+        total_union_members: u64 = 0,
+        fill_bytes: u64 = 0,
+
+        pub fn cacheBank(self: *const DecodeOverlap) *const Ragged {
+            return &self.gl.cache_ragged;
+        }
+
+        pub fn hitSlots(self: *const DecodeOverlap) []const u16 {
+            return self.hit_slots[0..self.n_picks];
+        }
+
+        pub fn cacheSlots(self: *const DecodeOverlap) []const u16 {
+            return self.cache_slots[0..self.n_picks];
+        }
+
+        pub fn missPositions(self: *const DecodeOverlap) []const u32 {
+            return self.miss_positions[0..self.n_miss_positions];
+        }
+
+        pub fn deinit(self: *DecodeOverlap) void {
+            if (!self.joined) {
+                _ = self.task.waitAndTake();
+                self.joined = true;
+            }
+            self.txn.deinit();
+        }
+    };
+
+    /// Whether `layer_index` is eligible for non-speculative decode HIT/MISS async `pread` overlap using the
+    /// pre-allocated `grouped_union` slabs (zero runtime Metal allocation, Cooler D97 static-bill safe).
+    pub fn canDecodeOverlap(self: *const Engine, layer_index: u16) bool {
+        if (self.plan.resident or self.warm_cache_only or self.geometry.union_within_cache) return false;
+        if (layer_index >= self.layers.len) return false;
+        const layer = &self.layers[layer_index];
+        if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) return false;
+        if (layer.grouped == null) return false;
+        const n = quant.component_count;
+        return layer.slabs.len == n and self.grouped_union.len == n;
+    }
+
+    /// Starts an asynchronous `FillPool` read of ONLY the missed experts in `occurrences` into `self.grouped_union`
+    /// when `0 < misses < occurrences.len` and no rate group overflows its pool. `layer.slabs` is neither locked
+    /// nor marked in `fill_marks`, so the caller can immediately dispatch HITs on `ov.cacheBank()` (`cache_ragged`)
+    /// without triggering `error.ReadsFillingSlab`. Returns `null` (leaving caches untouched) when all picks hit,
+    /// all picks miss, any group overflows, `grouped_union` is absent, or the async coordinator is busy.
+    pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16) !?DecodeOverlap {
+        if (!self.canDecodeOverlap(layer_index)) return null;
+        if (occurrences.len < 2 or occurrences.len > DecodeOverlap.max_picks) return null;
+        if (self.io_pool == null or self.prefill_prep != null) return null;
+        self.prefetchWait(layer_index);
+        self.drainPendingReaders();
+
+        const layer = &self.layers[layer_index];
+        if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) return null;
+        const gl = layer.grouped orelse return null;
+        const n = quant.component_count;
+        const count: usize = gl.groups.count;
+        if (layer.slabs.len != n or self.grouped_union.len != n) return null;
+        for (layer.slabs) |op| {
+            const slab = op.slab orelse return null;
+            const st = slab.stateOf();
+            if (st != .free and st != .reclaimable) return null;
+        }
+
+        // Read-only pre-partition: bail out cleanly before mutating any cache when 0 misses, 0 hits,
+        // dropped/out-of-range picks, or any rate group would overflow into `use_union`.
+        var first_hit_slot: ?u16 = null;
+        var n_hit_picks: usize = 0;
+        var n_miss_picks: usize = 0;
+        var distinct_per_group: [quant.rate_group_limit]usize = @splat(0);
+        for (occurrences, 0..) |expert, i| {
+            if (expert >= self.geometry.experts or self.isDropped(layer_index, expert)) return null;
+            const g = gl.groups.groupOf(expert);
+            const local = expert - gl.groups.base[g];
+            const cache = &gl.caches[g];
+            if (local >= cache.expert_to_slot.len) return null;
+            const raw = cache.expert_to_slot[local];
+            if (raw >= 0 and cache.ready[@intCast(raw)]) {
+                const slot: u16 = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
+                if (first_hit_slot == null) first_hit_slot = slot;
+                n_hit_picks += 1;
+            } else {
+                n_miss_picks += 1;
+            }
+            if (std.mem.indexOfScalar(u16, occurrences[0..i], expert) == null) {
+                distinct_per_group[g] += 1;
+            }
+        }
+        if (n_hit_picks == 0 or n_miss_picks == 0) return null;
+        for (0..count) |g| {
+            if (distinct_per_group[g] > gl.caches[g].slot_to_expert.len) return null;
+        }
+
+        const task = self.ensurePrefillTask() catch return null;
+        var ov: DecodeOverlap = .{
+            .layer_index = layer_index,
+            .gl = gl,
+            .txn = FillTxn.init(self.allocator, &self.age_log),
+            .task = task,
+            .joined = true,
+            .n_picks = occurrences.len,
+        };
+        errdefer ov.deinit();
+
+        // Record `hit_slots` (using `fallback_hit` for miss positions so GPU HIT dispatch NEVER reads an evicted
+        // victim slot!) and `miss_positions` before `resolveInto` assigns victim slots.
+        const fallback_hit = first_hit_slot.?;
+        for (occurrences, 0..) |expert, i| {
+            const g = gl.groups.groupOf(expert);
+            const local = expert - gl.groups.base[g];
+            const cache = &gl.caches[g];
+            const raw = cache.expert_to_slot[local];
+            if (raw >= 0 and cache.ready[@intCast(raw)]) {
+                ov.hit_slots[i] = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
+            } else {
+                ov.hit_slots[i] = fallback_hit;
+                ov.miss_positions[ov.n_miss_positions] = @intCast(i);
+                ov.n_miss_positions += 1;
+            }
+        }
+
+        self.age_log.clearRetainingCapacity();
+        try self.route_scratch.begin(self.allocator, occurrences.len, self.geometry.experts);
+        defer self.route_scratch.end();
+        self.fill_scratch.clear();
+
+        var resolutions: [quant.rate_group_limit]GroupResolution = undefined;
+        var resolved: usize = 0;
+        var use_union = false;
+        while (resolved < count) {
+            self.route_scratch.local.clearRetainingCapacity();
+            for (occurrences) |expert| {
+                if (gl.groups.groupOf(expert) == resolved) {
+                    self.route_scratch.local.appendAssumeCapacity(expert - gl.groups.base[resolved]);
+                }
+            }
+            try ov.txn.captureUndo(&gl.caches[resolved], self.route_scratch.local.items, &self.cache_snapshots);
+            resolutions[resolved] = try gl.caches[resolved].resolveInto(&self.route_scratch, self.route_scratch.local.items, false);
+            use_union = use_union or resolutions[resolved].workspace;
+            resolved += 1;
+        }
+        std.debug.assert(!use_union);
+
+        // Mark ONLY `grouped_union` as filling — `layer.slabs` stays unmarked and readable by GPU HIT kernels!
+        ov.union_set_idx = try ov.txn.beginSlabs(self.grouped_union, .all);
+
+        // Component index of `down.svh` (`slabs_mod.slabTriple(..., 2)[2]`, part 2 = svh, projection 2 = down).
+        const down_svh_ci: usize = 6 + 2;
+        const position = self.route_scratch.position[0..self.geometry.experts];
+        var copy_clock = Clock.init();
+        for (resolutions[0..count], 0..) |resolution, g| {
+            ov.total_hits += resolution.hits;
+            ov.total_misses += resolution.misses;
+            ov.total_union_members += resolution.union_ids.len;
+            for (resolution.bindings, 0..) |binding, pos| {
+                const global = gl.groups.base[g] + binding.expert;
+                position[global] = @intCast(gl.union_base[g] + pos);
+                const cache_slot = binding.slot orelse return error.ExpertBindingMissing;
+                if (binding.hit) {
+                    // `stqRoutedRedo` (`reduceFused`) reads `union_ragged.svh[2]` for every pick (including HITs
+                    // whose down-inner plane comes from `kept.down`); copy only that small scale vector.
+                    const dst = gl.unionRegion(&self.grouped_union[down_svh_ci], g, down_svh_ci, pos);
+                    @memcpy(dst, gl.cacheRegion(&layer.slabs[down_svh_ci], g, down_svh_ci, cache_slot));
+                    self.copy_bytes_total += dst.len;
+                    continue;
+                }
+                ov.admitted[ov.n_admitted] = .{ .g = @intCast(g), .cache_slot = cache_slot, .union_pos = @intCast(pos) };
+                ov.n_admitted += 1;
+                var read: ScaleRead = .{ .expert = global };
+                for (0..n) |ci| {
+                    const source = self.store.spanAt(layer_index, global, ci);
+                    const dst = gl.unionRegion(&self.grouped_union[ci], g, ci, pos);
+                    if (ci % 3 != 0) {
+                        if (self.copyKeptScale(&ov.txn, false, layer_index, global, ci, dst[0..source.len])) continue;
+                        read.dst[ci] = dst[0..source.len];
+                    }
+                    try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                }
+                if (self.kept != null and read.dst[1].len > 0) {
+                    ov.scale_reads[ov.n_scale_reads] = read;
+                    ov.n_scale_reads += 1;
+                }
+            }
+        }
+        const copied = copy_clock.lap();
+        layer.stats.copy_ns += copied;
+        self.copy_ns_total += copied;
+
+        for (occurrences, 0..) |expert, i| {
+            ov.union_slots[i] = @intCast(position[expert]);
+            const g = gl.groups.groupOf(expert);
+            const local = expert - gl.groups.base[g];
+            const raw = gl.caches[g].expert_to_slot[local];
+            if (raw < 0) return error.ExpertBindingMissing;
+            ov.cache_slots[i] = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
+        }
+        for (self.fill_scratch.spans.items) |span_value| ov.fill_bytes += span_value.len;
+        std.debug.assert(self.fill_scratch.spans.items.len > 0);
+
+        const pool = self.io_pool orelse return error.MissingFillPool;
+        var plan = try io_mod.FillPlan.init(self.allocator, self.fill_scratch.spans.items, COALESCE_MAX, pool.opts.workers, false);
+        if (!task.trySubmitIfIdle(plan)) {
+            plan.deinit();
+            ov.deinit();
+            return null;
+        }
+        ov.joined = false;
+        return ov;
+    }
+
+    /// Joins the background miss `pread` started by `beginDecodeOverlap`, publishes and leases `self.grouped_union`
+    /// (`gl.union_ragged`), admits the newly read misses into `layer.slabs` (safe because GPU HITs only indexed
+    /// non-victim HIT slots), and returns a `Prepared` over `&gl.union_ragged` for `stqRoutedRedo`.
+    pub fn finishDecodeOverlap(self: *Engine, ov: *DecodeOverlap) !Prepared {
+        const layer = &self.layers[ov.layer_index];
+        const gl = ov.gl;
+        const n = quant.component_count;
+
+        var wait_clock = Clock.init();
+        const res = ov.task.waitAndTake();
+        ov.joined = true;
+        const wait_wall = wait_clock.lap();
+        self.fill_ns_total += res.elapsed_ns;
+        layer.stats.fill_ns += res.elapsed_ns;
+        layer.stats.fill_wait_ns += wait_wall;
+        if (res.err) |e| return e;
+
+        try self.keepRead(ov.layer_index, ov.scale_reads[0..ov.n_scale_reads]);
+        try ov.txn.publishAndLease(ov.union_set_idx);
+
+        var copy_clock = Clock.init();
+        const cache_set_idx = try ov.txn.beginSlabs(layer.slabs, .all);
+        ov.txn.markIoStarted();
+        for (ov.admitted[0..ov.n_admitted]) |entry| {
+            for (0..n) |ci| {
+                const dst = gl.cacheRegion(&layer.slabs[ci], entry.g, ci, entry.cache_slot);
+                @memcpy(dst, gl.unionRegion(&self.grouped_union[ci], entry.g, ci, entry.union_pos));
+                self.copy_bytes_total += dst.len;
+            }
+            gl.caches[entry.g].markReady(entry.cache_slot);
+        }
+        try ov.txn.retireSet(cache_set_idx);
+        const back = copy_clock.lap();
+        layer.stats.copy_ns += back;
+        self.copy_ns_total += back;
+
+        const remapped = try self.allocator.alloc(u16, ov.n_picks);
+        @memcpy(remapped, ov.union_slots[0..ov.n_picks]);
+
+        self.fill_experts_total += ov.total_misses;
+        self.fill_bytes_total += ov.fill_bytes;
+        layer.stats.union_members += ov.total_union_members;
+        layer.stats.hits += ov.total_hits;
+        layer.stats.misses += ov.total_misses;
+        layer.stats.groups += 1;
+        layer.stats.fill_bytes += ov.fill_bytes;
+        return .{
+            .allocator = self.allocator,
+            .remapped = remapped,
+            .quantized = true,
+            .workspace = true,
+            .ragged = &gl.union_ragged,
+            .held = ov.txn.commit(),
+            .defer_to = self,
+        };
     }
 
     /// `prepareHost` for a route only the per-group prefill GEMMs read (`rate_groups.moePrefill`): a rate-grouped layer
@@ -3088,73 +3458,79 @@ pub const Engine = struct {
         if (use_union and self.grouped_union.len != n) return error.MissingExpertSlab;
         if (wide) return self.prepareSplit(&txn, layer_index, gl, occurrences, resolutions[0..count]);
 
-        const read_set = if (use_union) self.grouped_union else layer.slabs;
-        const read_set_idx = try txn.beginSlabs(read_set, .all);
-        const cache_set_idx: ?usize = if (use_union) try txn.beginSlabs(layer.slabs, .all) else null;
-
         var misses: u64 = 0;
-        var copy_clock = Clock.init();
-        for (resolutions[0..count], 0..) |resolution, g| {
-            for (resolution.bindings, 0..) |binding, position| {
-                if (binding.hit and use_union) {
-                    const slot = binding.slot orelse return error.ExpertBindingMissing;
-                    for (0..n) |ci| {
-                        const dst = gl.unionRegion(&read_set[ci], g, ci, position);
-                        @memcpy(dst, gl.cacheRegion(&layer.slabs[ci], g, ci, slot));
-                        self.copy_bytes_total += dst.len;
-                    }
-                    continue;
-                }
-                if (binding.hit) continue;
-                misses += 1;
-                const global = gl.groups.base[g] + binding.expert;
-                var read: ScaleRead = .{ .expert = global };
-                for (0..n) |ci| {
-                    const source = self.store.spanAt(layer_index, global, ci);
-                    const dst = if (use_union)
-                        gl.unionRegion(&read_set[ci], g, ci, position)
-                    else
-                        gl.cacheRegion(&layer.slabs[ci], g, ci, binding.slot orelse return error.ExpertBindingMissing);
-                    if (ci % 3 != 0) {
-                        if (self.copyKeptScale(&txn, !use_union, layer_index, global, ci, dst[0..source.len])) continue;
-                        read.dst[ci] = dst[0..source.len];
-                    }
-                    try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
-                }
-                if (self.kept != null and read.dst[1].len > 0) try self.fill_scratch.scale_reads.append(self.allocator, read);
-            }
-        }
-        const copied = copy_clock.lap();
-        layer.stats.copy_ns += copied;
-        self.copy_ns_total += copied;
-        if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
-        try self.runFill(layer_index, self.fill_scratch.spans.items);
-        try self.keepRead(layer_index, self.fill_scratch.scale_reads.items);
+        for (resolutions[0..count]) |resolution| misses += resolution.misses;
 
-        if (use_union) {
-            _ = copy_clock.lap();
-            defer {
-                const back = copy_clock.lap();
-                layer.stats.copy_ns += back;
-                self.copy_ns_total += back;
-            }
+        // Defer slab fill-locks and `fill_marks` until a miss, union spill, or active fill mark requires them,
+        // so steady-state 0-miss non-speculative routes skip all `PageSlab.mu` locks and `fill_marks` traffic
+        // while still rejecting currently `.filling` slabs with `error.SlabFilling`.
+        if (use_union or misses > 0 or fill_marks.live.load(.acquire) != 0) {
+            const read_set = if (use_union) self.grouped_union else layer.slabs;
+            const read_set_idx = try txn.beginSlabs(read_set, .all);
+            const cache_set_idx: ?usize = if (use_union) try txn.beginSlabs(layer.slabs, .all) else null;
+
+            var copy_clock = Clock.init();
             for (resolutions[0..count], 0..) |resolution, g| {
                 for (resolution.bindings, 0..) |binding, position| {
-                    if (binding.hit) continue;
-                    const slot = binding.slot orelse continue;
-                    txn.markIoStarted();
-                    for (0..n) |ci| {
-                        const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, slot);
-                        @memcpy(dst, gl.unionRegion(&read_set[ci], g, ci, position));
-                        self.copy_bytes_total += dst.len;
+                    if (binding.hit and use_union) {
+                        const slot = binding.slot orelse return error.ExpertBindingMissing;
+                        for (0..n) |ci| {
+                            const dst = gl.unionRegion(&read_set[ci], g, ci, position);
+                            @memcpy(dst, gl.cacheRegion(&layer.slabs[ci], g, ci, slot));
+                            self.copy_bytes_total += dst.len;
+                        }
+                        continue;
                     }
-                    gl.caches[g].markReady(slot);
+                    if (binding.hit) continue;
+                    const global = gl.groups.base[g] + binding.expert;
+                    var read: ScaleRead = .{ .expert = global };
+                    for (0..n) |ci| {
+                        const source = self.store.spanAt(layer_index, global, ci);
+                        const dst = if (use_union)
+                            gl.unionRegion(&read_set[ci], g, ci, position)
+                        else
+                            gl.cacheRegion(&layer.slabs[ci], g, ci, binding.slot orelse return error.ExpertBindingMissing);
+                        if (ci % 3 != 0) {
+                            if (self.copyKeptScale(&txn, !use_union, layer_index, global, ci, dst[0..source.len])) continue;
+                            read.dst[ci] = dst[0..source.len];
+                        }
+                        try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                    }
+                    if (self.kept != null and read.dst[1].len > 0) try self.fill_scratch.scale_reads.append(self.allocator, read);
                 }
             }
-            try txn.retireSet(cache_set_idx.?);
-        }
+            const copied = copy_clock.lap();
+            layer.stats.copy_ns += copied;
+            self.copy_ns_total += copied;
+            if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
+            try self.runFill(layer_index, self.fill_scratch.spans.items);
+            try self.keepRead(layer_index, self.fill_scratch.scale_reads.items);
 
-        try txn.publishAndLease(read_set_idx);
+            if (use_union) {
+                _ = copy_clock.lap();
+                defer {
+                    const back = copy_clock.lap();
+                    layer.stats.copy_ns += back;
+                    self.copy_ns_total += back;
+                }
+                for (resolutions[0..count], 0..) |resolution, g| {
+                    for (resolution.bindings, 0..) |binding, position| {
+                        if (binding.hit) continue;
+                        const slot = binding.slot orelse continue;
+                        txn.markIoStarted();
+                        for (0..n) |ci| {
+                            const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, slot);
+                            @memcpy(dst, gl.unionRegion(&read_set[ci], g, ci, position));
+                            self.copy_bytes_total += dst.len;
+                        }
+                        gl.caches[g].markReady(slot);
+                    }
+                }
+                try txn.retireSet(cache_set_idx.?);
+            }
+
+            try txn.publishAndLease(read_set_idx);
+        }
 
         const remapped = try self.allocator.alloc(u16, occurrences.len);
         errdefer self.allocator.free(remapped);
@@ -6663,4 +7039,225 @@ test "expert stream: loop visit_layers allotment promotes core layer to per-laye
             try t.expectEqual(@as(i32, @intCast(gl.slot_base[g])) + local, host_map[e]);
         }
     }
+}
+
+test "expert stream: non-loop profiled allotment includes padBytes and triggers per-layer resident GPU bypass" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3Fixture(tmp.dir);
+    try tmp.dir.writeFile(t.io, .{
+        .sub_path = plan_mod.cache_profile_file,
+        .data = "{\"version\":1,\"layers\":[[1000,1000,1000,1000,0],[10,1,0,0,0]]}",
+    });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    const full_bytes = full.plan.cache_bytes;
+    full.deinit();
+
+    // 75% streamed budget with visit_layers = null (non-loop): skewed profile promotes layer 1 to 100% resident.
+    const streamed_budget = full_bytes * 3 / 4;
+    var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    defer eng.deinit();
+    try t.expect(!eng.plan.resident);
+    try t.expect(eng.layerFitsAll(1));
+    try t.expect(!eng.layerFitsAll(2));
+    try eng.warmCache();
+    try t.expect(eng.layerResident(1));
+    try t.expect(!eng.layerResident(2));
+}
+
+test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip fill_marks and preserve exact LRU/stats" {
+    const t = std.testing;
+    const base_marks = fill_marks.live.load(.acquire);
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{});
+    var fx: OneSlotPools = undefined;
+    try fx.open(failing.allocator());
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // Warm experts 1 (group 0) and 3 (group 1) and drain any pending readers.
+    {
+        var p = try eng.prepareHost(1, &.{ 1, 3 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // Build exact flat slot map matching `refreshGroupedSpecMap`.
+    var map = [_]i32{ -1, -1, -1, -1 };
+    const slot1: u16 = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[1])));
+    const slot3: u16 = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[1])));
+    map[1] = slot1;
+    map[3] = slot3;
+
+    // 1. Confirmed spec hit with duplicates: 0 heap allocations, 0 fill_marks, 0 pendingReaders, exact LRU & stats.
+    const stats_before = layer.stats;
+    const tick0_before = gl.caches[0].tick;
+    const tick1_before = gl.caches[1].tick;
+    const allocs_before = failing.alloc_index;
+    failing.fail_index = failing.alloc_index;
+    const confirmed = eng.tryConfirmSpecHit(1, &.{ 1, 3, 1 }, &map);
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expect(confirmed);
+    try t.expectEqual(allocs_before, failing.alloc_index);
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    try t.expectEqual(stats_before.hits + 2, layer.stats.hits);
+    try t.expectEqual(stats_before.union_members + 2, layer.stats.union_members);
+    try t.expectEqual(stats_before.groups + 1, layer.stats.groups);
+    try t.expectEqual(tick0_before + 1, gl.caches[0].tick);
+    try t.expectEqual(tick1_before + 1, gl.caches[1].tick);
+
+    // 2. Stale map entry, miss, out-of-range, and borrowed layer all return false without mutating stats or ticks.
+    const stats_mid = layer.stats;
+    const t0_mid = gl.caches[0].tick;
+    var stale_map = map;
+    stale_map[1] = slot1 + 1;
+    try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &stale_map));
+    try t.expect(!eng.tryConfirmSpecHit(1, &.{ 0, 3 }, &map));
+    try t.expect(!eng.tryConfirmSpecHit(1, &.{ 99 }, &map));
+    try t.expect(!eng.tryConfirmSpecHit(99, &.{ 1 }, &map));
+    try t.expectEqual(stats_mid.groups, layer.stats.groups);
+    try t.expectEqual(t0_mid, gl.caches[0].tick);
+
+    // 3. prepareGrouped 0-miss non-spec route skips beginSlabs/publishAndLease (0 pendingReaders, 0 fill_marks).
+    {
+        var hit = try eng.prepareHost(1, &.{ 1, 3 });
+        defer hit.deinit();
+        try t.expect(!hit.workspace);
+        try t.expectEqualSlices(u16, &.{ slot1, slot3 }, hit.remapped);
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    }
+    try t.expectEqual(@as(usize, 0), eng.pendingReaders());
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 4. Active `.filling` slab causes tryConfirmSpecHit to bail out (no stat/tick mutation) and
+    //    0-miss prepareHost to return error.SlabFilling with zero extra CacheSnapshots.
+    {
+        const stats_pre = layer.stats;
+        const tick_pre = gl.caches[0].tick;
+        const snaps_pre = eng.cache_snapshots;
+        const slab = layer.slabs[0].slab.?;
+        _ = try slab.tryBeginFill();
+        defer {
+            _ = slab.publish() catch {};
+            slab.retire() catch {};
+        }
+        try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &map));
+        try t.expectEqual(stats_pre.groups, layer.stats.groups);
+        try t.expectEqual(tick_pre, gl.caches[0].tick);
+        try t.expectError(error.SlabFilling, eng.prepareHost(1, &.{ 1, 3 }));
+        try t.expectEqual(snaps_pre, eng.cache_snapshots);
+        try t.expectEqual(tick_pre, gl.caches[0].tick);
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 5. Borrowed layer returns false from tryConfirmSpecHit.
+    _ = try eng.borrowLayer(1);
+    try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &map));
+}
+
+test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union pread, admits misses, and rolls back cleanly" {
+    const t = std.testing;
+    const base_marks = fill_marks.live.load(.acquire);
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // Warm experts 0 (g0) and 2 (g1).
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // All-hit, all-miss, and overflowing routes cleanly return null from beginDecodeOverlap.
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 3 })) == null);
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1, 2 })) == null);
+
+    // Partial hit+miss route with duplicate hits and misses {0 (HIT g0), 3 (MISS g1), 0 (HIT g0), 3 (MISS g1)}:
+    {
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 3, 0, 3 })).?;
+        defer ov.deinit();
+
+        // CRITICAL INVARIANT: grouped_union is marked filling, while layer.slabs has ZERO fill_marks (ReadsFillingSlab-safe!).
+        const snap = fill_marks.snapshot();
+        for (eng.grouped_union) |op| try t.expect(snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
+        for (layer.slabs) |op| try t.expect(!snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
+
+        // Both miss positions (1 and 3) use hit slot 0 in hitSlots() (never a victim slot!) and appear in missPositions().
+        try t.expectEqualSlices(u32, &.{ 1, 3 }, ov.missPositions());
+        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[1]);
+        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[2]);
+        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[3]);
+
+        var prepared = try eng.finishDecodeOverlap(&ov);
+        defer prepared.deinit();
+        try t.expect(prepared.workspace);
+        try t.expectEqual(&gl.union_ragged, prepared.ragged.?);
+        try t.expectEqual(prepared.remapped[0], prepared.remapped[2]);
+        try t.expectEqual(prepared.remapped[1], prepared.remapped[3]);
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+        // Verify missed expert 3 landed byte-exact in both grouped_union and admitted layer.slabs, and cache is ready.
+        const g1_slot = gl.caches[1].expert_to_slot[1];
+        try t.expect(g1_slot >= 0 and gl.caches[1].ready[@intCast(g1_slot)]);
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 3, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.cacheRegion(&layer.slabs[ci], 1, ci, @intCast(g1_slot)));
+        }
+        // Verify HIT expert 0's down_svh (ci == 8) was copied to grouped_union for stqRoutedRedo's reduceFused.
+        const svh_ci: usize = 6 + 2;
+        const g0_slot = gl.caches[0].expert_to_slot[0];
+        const u0_pos = prepared.remapped[0] - gl.union_base[0];
+        try t.expectEqualSlices(
+            u8,
+            gl.cacheRegion(&layer.slabs[svh_ci], 0, svh_ci, @intCast(g0_slot)),
+            gl.unionRegion(&eng.grouped_union[svh_ci], 0, svh_ci, u0_pos),
+        );
+    }
+    eng.drainPendingReaders();
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // Filling slab in layer.slabs causes beginDecodeOverlap to return null cleanly without mutating caches.
+    {
+        const slab = layer.slabs[0].slab.?;
+        _ = try slab.tryBeginFill();
+        defer {
+            _ = slab.publish() catch {};
+            slab.retire() catch {};
+        }
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // Abort before finishDecodeOverlap: joins background task, clears all fill_marks, and restores GroupCache.
+    var snap0 = try CacheSnapshot.take(t.allocator, &gl.caches[0]);
+    defer snap0.deinit(t.allocator);
+    var snap1 = try CacheSnapshot.take(t.allocator, &gl.caches[1]);
+    defer snap1.deinit(t.allocator);
+    {
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 2 })).?;
+        ov.deinit();
+    }
+    try expectCacheIs(&snap0, &gl.caches[0]);
+    try expectCacheIs(&snap1, &gl.caches[1]);
+    for (eng.grouped_union) |op| try t.expect(op.slab.?.stateOf() != .filling);
+    for (layer.slabs) |op| try t.expect(op.slab.?.stateOf() != .filling);
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 }

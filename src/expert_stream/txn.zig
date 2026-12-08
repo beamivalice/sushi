@@ -211,6 +211,13 @@ pub const FillTxn = struct {
         return idx;
     }
 
+    /// Whether slab set `set_idx` is currently held in `.filling` (not yet retired or leased).
+    pub fn isSetFilling(self: *const FillTxn, set_idx: usize) bool {
+        if (set_idx >= self.set_count) return false;
+        const set = self.sets[set_idx];
+        return set.begun > 0 and !set.retired and !set.leased;
+    }
+
     /// Write barrier: call immediately before overwriting any cache-slot byte or kept scale.
     pub fn markIoStarted(self: *FillTxn) void {
         self.io_started = true;
@@ -745,4 +752,77 @@ test "FillTxn captureSnapshot and captureUndo increment shared snapshot counter 
     for (threads) |th| th.join();
     for (errs) |maybe_err| if (maybe_err) |e| return e;
     try t.expectEqual(@as(u64, n_threads * iters), @atomicLoad(u64, &shared_counter, .acquire));
+}
+
+test "FillTxn: two-stage decode overlap keeps cache slabs unmarked while union fills and rolls back cleanly" {
+    const t = std.testing;
+    const base_marks = fill_marks.live.load(.acquire);
+
+    var union_slabs: [2]SlabOperand = undefined;
+    var cache_slabs: [2]SlabOperand = undefined;
+    var u_made: usize = 0;
+    var c_made: usize = 0;
+    defer {
+        for (union_slabs[0..u_made]) |*op| op.slab.?.destroy();
+        for (cache_slabs[0..c_made]) |*op| op.slab.?.destroy();
+    }
+    while (u_made < union_slabs.len) : (u_made += 1) {
+        const s = try io_mod.PageSlab.create(t.allocator, io_mod.align_bytes);
+        union_slabs[u_made] = .{ .present = true, .slab = s, .stride = io_mod.align_bytes, .count = 1 };
+    }
+    while (c_made < cache_slabs.len) : (c_made += 1) {
+        const s = try io_mod.PageSlab.create(t.allocator, io_mod.align_bytes);
+        cache_slabs[c_made] = .{ .present = true, .slab = s, .stride = io_mod.align_bytes, .count = 1 };
+    }
+
+    var cache = try GroupCache.init(t.allocator, 2, 4);
+    defer cache.deinit();
+    var warm = try cache.resolve(t.allocator, &.{ 0, 1 });
+    defer warm.deinit(t.allocator);
+    markResolvedReady(&cache, &warm);
+    var before = try CacheSnapshot.take(t.allocator, &cache);
+    defer before.deinit(t.allocator);
+
+    // 1. Happy two-stage overlap: stage 1 marks ONLY union_slabs (cache_slabs unmarked -> zero ReadsFillingSlab);
+    //    stage 2 publishes/leases union_slabs, then fills/retires cache_slabs and commits.
+    {
+        var txn = FillTxn.init(t.allocator, null);
+        defer txn.deinit();
+        const u_idx = try txn.beginSlabs(&union_slabs, .all);
+        try t.expect(txn.isSetFilling(u_idx));
+        const snap = fill_marks.snapshot();
+        for (&union_slabs) |op| try t.expect(snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
+        for (&cache_slabs) |op| try t.expect(!snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
+
+        try txn.publishAndLease(u_idx);
+        try t.expect(!txn.isSetFilling(u_idx));
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+        const c_idx = try txn.beginSlabs(&cache_slabs, .all);
+        try t.expect(txn.isSetFilling(c_idx));
+        txn.markIoStarted();
+        try txn.retireSet(c_idx);
+        try t.expect(!txn.isSetFilling(c_idx));
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+        const held = txn.commit();
+        defer slabs_mod.releaseHeld(&held);
+        for (&union_slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        for (&cache_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 2. Abort after stage 1 restores cache snapshot, clears union marks, and never touches cache_slabs.
+    {
+        var txn = FillTxn.init(t.allocator, null);
+        defer txn.deinit();
+        try txn.captureUndo(&cache, &.{ 0, 2 }, null);
+        var miss = try cache.resolve(t.allocator, &.{ 0, 2 });
+        miss.deinit(t.allocator);
+        _ = try txn.beginSlabs(&union_slabs, .all);
+    }
+    try expectCacheIs(&before, &cache);
+    for (&union_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    for (&cache_slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 }
