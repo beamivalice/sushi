@@ -285,6 +285,10 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
         const raw_eng = if (plan_api.session.mode == .dry)
             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
         else if (rows.engram_pf) |pf| blk: {
+            // Hand off the open GPU pass before `pf.take` may wait on Engram table rows from SSD, so the layers already
+            // queued run while the host blocks; the plain gather path below does the same (`take` is only async when
+            // prefetch answers the ids from its plan).
+            if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
             const raw = try pf.take(0, ei, 0);
             defer raw.deinit(m.gpa);
             break :blk try e.table.dequantAs(raw, total_tokens * cols, m.act, m.s);
@@ -725,7 +729,12 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         joined.spec = null;
     }
     if (rows.unresolved) |u| try ev.append(gpa, u.idx);
-    if (li > 0 and (tp.on() or (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(m.moeCtx(), li) and rows.unresolved == null) return;
+    // A run of consecutive resident layers (Loop-3 core `24..35` under `layerResident`) goes out as one command buffer,
+    // so the GPU gets one long uninterrupted burst per core pass instead of three fences through it. Streamed loads
+    // only (`residentRidesCB`): a full-resident pass keeps the 4-layer stride it was tuned to, and under TP the
+    // collective commits each layer.
+    const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, li) else (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(m.moeCtx(), li) and rows.unresolved == null) return;
     try ev.append(gpa, rows.x);
     try ev.append(gpa, rows.pre);
     for (ps) |*p| {

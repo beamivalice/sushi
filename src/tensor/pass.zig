@@ -1304,11 +1304,33 @@ pub const Scheduler = struct {
         self.drainRetired(env);
     }
 
+    /// The cold-start and steady-state choice every wait makes: a wait whose forward keeps queuing behind it stays in
+    /// the burst's steady state, and a wait that drains the queue to idle starts again from cold.
+    fn afterWait(self: *Scheduler, keep_warm: bool) void {
+        if (!keep_warm) self.resetKickAfter();
+    }
+
+    /// Back to a cold start: the next early hand-over waits for 4 dispatches, then doubles.
+    fn resetKickAfter(self: *Scheduler) void {
+        self.kick_after = kick_first;
+        self.burst = false;
+    }
+
     /// Waits until pass `upto` and every pass before it have run; the open pass is submitted first when it is one of
     /// them. Later passes keep running. Even if committing the open pass fails (e.g. OOM or `ReadsFillingSlab`, which
     /// discards the open pass), every already-committed pass up to `upto` is still waited on so callers releasing a
     /// buffer on an OOM fallback never free memory still bound by live GPU passes.
     pub fn waitFor(self: *Scheduler, upto_in: u64, env: ExecEnv) Error!void {
+        return self.waitUpto(upto_in, env, false);
+    }
+
+    /// `waitFor` of the pass that last wrote a tensor mid-forward (`waitWritten`): the host waits on the oldest passes
+    /// but the forward is still queuing layers behind it, so the burst's steady state is kept rather than reset.
+    pub fn waitForKeepWarm(self: *Scheduler, upto_in: u64, env: ExecEnv) Error!void {
+        return self.waitUpto(upto_in, env, true);
+    }
+
+    fn waitUpto(self: *Scheduler, upto_in: u64, env: ExecEnv, keep_warm: bool) Error!void {
         std.debug.assert(!self.committing_open or upto_in < self.seq);
         var commit_err: ?Error = null;
         if (self.pass) |open| {
@@ -1326,8 +1348,10 @@ pub const Scheduler = struct {
             return;
         }
         env.stats.waits += 1;
-        self.kick_after = kick_first;
-        self.burst = false;
+        // A streamed forward's mid-forward wait drains one layer's pass and keeps queuing behind it, so it keeps the
+        // burst's steady state instead of shattering the layers after it into 4-dispatch micro-command buffers. A
+        // `waitFor` drains the queue to idle, which is where a burst ends.
+        self.afterWait(keep_warm);
         var failed: ?Error = null;
         const t0 = nowNs();
         // Oldest first: the passes behind one that failed may never run, and it is found before they are waited for.
@@ -1444,9 +1468,9 @@ pub const Scheduler = struct {
     pub fn waitWritten(self: *Scheduler, t: *const Tensor, env: ExecEnv) Error!void {
         if (t.store.seq > self.done) {
             if (self.pass != null and self.pass_writes.contains(t.store)) {
-                try self.waitFor(self.seq, env);
+                try self.waitForKeepWarm(self.seq, env);
             } else if (self.writers.get(t.store)) |w| {
-                if (w.seq > self.done) try self.waitFor(w.seq, env);
+                if (w.seq > self.done) try self.waitForKeepWarm(w.seq, env);
             }
         }
         try self.waitRdmaForStore(t.store, env);
@@ -1482,6 +1506,24 @@ test "the double switch is off at 0, off or empty, names a kernel by its text, a
     try std.testing.expectEqualStrings("exl3_k4_gemm", (try KernelProfiler.doubleSwitch("exl3_k4_gemm")).?);
     try std.testing.expectEqualStrings("k4", (try KernelProfiler.doubleSwitch("k4")).?);
     for ([_][*:0]const u8{ "1", "00", "gemm,rms", "rms ", "gemm*" }) |v| try std.testing.expectError(error.EnvUnparsed, KernelProfiler.doubleSwitch(v));
+}
+
+test "pass Scheduler: a mid-forward waitWritten keeps kick_after and burst, a wait to idle resets them" {
+    const t = std.testing;
+    // Cold start: the next early hand-over waits for 4 dispatches, then each one after takes twice as many.
+    var sched: Scheduler = .{};
+    try t.expectEqual(kick_first, sched.kick_after);
+    try t.expect(!sched.burst);
+    // A streamed forward's layers have grown the burst to 32-dispatches passes.
+    sched.kick_after = 32;
+    sched.burst = true;
+    sched.afterWait(true);
+    try t.expectEqual(@as(u32, 32), sched.kick_after);
+    try t.expect(sched.burst);
+    // A wait that drains the queue to idle (`waitFor`) ends the burst and starts again from cold.
+    sched.afterWait(false);
+    try t.expectEqual(kick_first, sched.kick_after);
+    try t.expect(!sched.burst);
 }
 
 test "GPU time is the union of the command buffers' spans, and a short pause between two is idle time" {

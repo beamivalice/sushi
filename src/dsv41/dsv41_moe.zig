@@ -905,10 +905,28 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
     return sc.astype(try sc.add(y, try sc.astype(sy, .float32)), ctx.act);
 }
 
+/// Whether layer `li` of a forward that rebuilt `rollbacks` layers so far has missed densely enough to stop queuing its
+/// routed chain speculatively. The budget is a miss *rate*, not a count: `limit` rebuilds beyond the allowance the layer
+/// has earned (`li / 2`), so a few prelude misses never latch speculation off for the rest of the forward. Resident
+/// layers map their picks on the GPU and rebuild nothing, so they add to `li` and never to `rollbacks`: the rate thins
+/// across a resident band and speculation re-engages there.
 pub fn specCapReached(rollbacks: usize, limit: usize, li: usize) bool {
-    const cap = limit + li / 3;
     if (plan_api.session.mode == .dry) return false;
+    const cap = limit + li / 2;
     return rollbacks >= cap;
+}
+
+/// Resident layers a streamed forward coalesces into one command buffer before handing it over: `12` layers per CB is
+/// one uninterrupted burst through a Loop-3 core pass instead of three, and the GPU DVFS governor ramps on a queue that
+/// never drains. Streamed loads only (a full-resident pass keeps the 4-layer stride it was tuned to), and only when the
+/// experts stream, since a resident expert layer submits no per-layer command buffer to wait on.
+pub const resident_cb_run: usize = 12;
+
+/// Whether a streamed forward's resident layer `li` rides the open command buffer instead of submitting one. A layer
+/// hands over when it ends the run (`(li + 1) % resident_cb_run == 0`) or when it is the last layer the forward has;
+/// `layers` is the model's layer count.
+pub fn residentRidesCB(layers: usize, li: usize) bool {
+    return li + 1 < layers and (li + 1) % resident_cb_run != 0;
 }
 
 /// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
@@ -1559,4 +1577,42 @@ fn gate(sc: *Scope, c: *const Config, qk: A, x: A, kv: A, active: ?@import("../a
     const mag = try sc.op1(mlx.mlx_sqrt, try sc.maximum(try sc.op1(mlx.mlx_abs, dot), try sc.f(1e-6)));
     const gate_value = try sc.sigmoid(try sc.where(try sc.lt(dot, try sc.f(0)), try sc.op1(mlx.mlx_negative, mag), mag));
     return sc.astype(try sc.add(hf, try sc.mul(try sc.expand(gate_value, -1), try sc.expand(value, 1))), mlx.mlx_array_dtype(x));
+}
+
+test "dsv41 specCapReached: prelude misses do not latch speculation off for the whole forward" {
+    const t = std.testing;
+    // Four prelude rebuilds against the stock budget of three: speculation still stops where the misses outran it.
+    try t.expect(!specCapReached(0, 3, 0));
+    try t.expect(!specCapReached(2, 3, 0));
+    try t.expect(specCapReached(3, 3, 0));
+    try t.expect(specCapReached(4, 3, 0));
+    // The allowance grows with the layer, so four misses at layer 8 do not trip it, and one more at layer 10 does.
+    try t.expect(!specCapReached(4, 3, 8));
+    try t.expect(!specCapReached(6, 3, 8));
+    try t.expect(specCapReached(8, 3, 10));
+    // A resident layer's picks map on the GPU and never rebuild: the count at a resident layer only buys more
+    // allowance, so speculation stays on (or re-engages) through a resident band.
+    try t.expect(!specCapReached(5, 3, 24));
+    try t.expect(!specCapReached(8, 3, 35));
+    try t.expect(specCapReached(21, 3, 36));
+    // A forward that never rebuilt never trips it.
+    for (0..40) |li| try t.expect(!specCapReached(0, 3, li));
+}
+
+test "dsv41 residentRidesCB: a streamed Loop-3 core pass rides one command buffer and hands over at its end" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 12), resident_cb_run);
+    // Prelude `0..23`: layer 23 ends the first run, so `0..23` goes out as two command buffers and layer 23 submits.
+    try t.expect(residentRidesCB(40, 0));
+    try t.expect(!residentRidesCB(40, 11));
+    try t.expect(residentRidesCB(40, 12));
+    try t.expect(!residentRidesCB(40, 23));
+    // Core pass 1 `24..35`: all twelve ride the same command buffer, so no fence cuts through the burst.
+    for (24..35) |li| try t.expect(residentRidesCB(40, li));
+    // The core's last layer ends the run and submits, before coda `36..39` starts a new one.
+    try t.expect(!residentRidesCB(40, 35));
+    for (36..39) |li| try t.expect(residentRidesCB(40, li));
+    // The last layer a forward has always submits, whatever its index.
+    try t.expect(!residentRidesCB(40, 39));
+    try t.expect(!residentRidesCB(13, 12));
 }
