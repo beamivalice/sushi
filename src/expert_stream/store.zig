@@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
 const io_mod = @import("../expert_io.zig");
 const quant = @import("../expert_quant.zig");
 const plan_mod = @import("../expert_plan.zig");
+const cache_mod = @import("cache.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const fixtures = @import("../expert_stream_fixtures_test.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
@@ -266,9 +267,28 @@ pub const ExpertStore = struct {
     }
 };
 
+pub const visitWeightsFromSchedule = cache_mod.visitWeightsFromSchedule;
+pub const visitWeightedAllot = cache_mod.visitWeightedAllot;
+
 /// Each layer's cache bytes under the pack's profile, indexed by layer, or null for the uniform split: no valid profile,
 /// or a routed layer that is not rate-grouped. The layers share the uniform total, so the ledger's bill holds.
 pub fn profiledAllot(allocator: std.mem.Allocator, model_dir: []const u8, store: *const ExpertStore, geometry: Geometry, plan: plan_mod.CachePlan) !?[]u64 {
+    return profiledAllotForVisits(allocator, model_dir, store, geometry, plan, null);
+}
+
+/// Each layer's cache bytes under the pack's profile and optional `--loop` visit schedule (`visit_layers`), indexed by
+/// layer, or null for the uniform split. When `visit_layers` is null or every routed layer is visited equally (`depth <= 1`),
+/// behavior is identical to `profiledAllot`. When `--loop` visits core layers multiple times (`depth >= 2`), weights
+/// per-layer demand by visit count (both with and without `expert_cache_profile.json`) so core layers promote toward
+/// 100% residency within the same total cache byte budget.
+pub fn profiledAllotForVisits(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    store: *const ExpertStore,
+    geometry: Geometry,
+    plan: plan_mod.CachePlan,
+    visit_layers: ?[]const u16,
+) !?[]u64 {
     const q = if (store.quantized) |*q| q else return null;
     var routed: usize = 0;
     for (0..geometry.layers) |li| {
@@ -276,8 +296,35 @@ pub fn profiledAllot(allocator: std.mem.Allocator, model_dir: []const u8, store:
         if (q.groupsOf(@intCast(li)) == null) return null;
         routed += 1;
     }
-    var profile = plan_mod.readCacheProfile(allocator, model_dir, routed, geometry.experts) orelse return null;
-    defer profile.deinit(allocator);
+    if (routed == 0) return null;
+
+    const routed_visits = try allocator.alloc(u32, routed);
+    defer allocator.free(routed_visits);
+    const has_loop = blk: {
+        const vl = visit_layers orelse {
+            @memset(routed_visits, 1);
+            break :blk false;
+        };
+        const layer_visits = try allocator.alloc(u32, geometry.layers);
+        defer allocator.free(layer_visits);
+        _ = visitWeightsFromSchedule(layer_visits, vl);
+        var min_v: u32 = std.math.maxInt(u32);
+        var max_v: u32 = 0;
+        var ri: usize = 0;
+        for (0..geometry.layers) |li| {
+            if (!store.hasExpertLayer(@intCast(li))) continue;
+            routed_visits[ri] = layer_visits[li];
+            min_v = @min(min_v, routed_visits[ri]);
+            max_v = @max(max_v, routed_visits[ri]);
+            ri += 1;
+        }
+        break :blk max_v > min_v;
+    };
+
+    var profile_opt = plan_mod.readCacheProfile(allocator, model_dir, routed, geometry.experts);
+    defer if (profile_opt) |*p| p.deinit(allocator);
+    if (!has_loop and profile_opt == null) return null;
+
     const uniform = @as(u64, plan.slots_per_layer) * plan.expert_bytes;
     const per = try allocator.alloc(u64, 4 * routed);
     defer allocator.free(per);
@@ -288,14 +335,18 @@ pub fn profiledAllot(allocator: std.mem.Allocator, model_dir: []const u8, store:
     var r: usize = 0;
     for (0..geometry.layers) |li| {
         const g = if (store.hasExpertLayer(@intCast(li))) q.groupsOf(@intCast(li)).? else continue;
-        full[r] = 0;
-        for (0..g.count) |gi| full[r] += @as(u64, g.keptOf(gi)) * g.expertBytes(gi, geometry.hidden, geometry.intermediate);
-        mean[r] = full[r] / geometry.kept();
+        var raw_full: u64 = 0;
+        for (0..g.count) |gi| raw_full += @as(u64, g.keptOf(gi)) * g.expertBytes(gi, geometry.hidden, geometry.intermediate);
+        // Under `--loop`, include `padBytes()` in `full[r]` (`g.allBytes`) so `GroupedLayer.sizePools(full[r])`
+        // awards every rate group all `keptOf(gi)` slots (100% resident). Non-loop keeps exact historical bytes.
+        full[r] = if (has_loop) g.allBytes(geometry.hidden, geometry.intermediate) else raw_full;
+        mean[r] = raw_full / geometry.kept();
         // A quarter of the uniform share keeps a cold layer from thrashing on a prompt unlike the calibration routes.
         floor[r] = @max(g.floorBytes(geometry.hidden, geometry.intermediate), uniform / 4);
         r += 1;
     }
-    if (!plan_mod.profileAllot(split, profile.counts, mean, full, floor, uniform * routed)) return null;
+    const counts: ?[]const []const u64 = if (profile_opt) |p| p.counts else null;
+    if (!visitWeightedAllot(split, counts, routed_visits, mean, full, floor, uniform, uniform * routed)) return null;
     const out = try allocator.alloc(u64, geometry.layers);
     @memset(out, 0);
     r = 0;

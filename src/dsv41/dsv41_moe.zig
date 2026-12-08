@@ -795,8 +795,9 @@ pub fn residentLayer(ctx: MoeCtx, li: usize) bool {
         .hook => |hk| hk,
         .resident => return false,
     };
-    const f = hk.slot_map orelse return false;
-    return f(hk.ctx, li, false).ctx != null;
+    if (hk.layer_resident) |lr| return lr(hk.ctx, li);
+    if (hk.slot_map) |f| return f(hk.ctx, li, false).ctx != null;
+    return if (hk.all_resident) |ar| ar(hk.ctx) else false;
 }
 
 /// Whether the layer's routed chain, queued from the cache map or mapped on a resident layer, writes the new

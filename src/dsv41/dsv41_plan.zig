@@ -2076,6 +2076,7 @@ pub const EnvelopeKeyInput = struct {
     borrow_from: usize = std.math.maxInt(usize),
     cache_bias_on: bool = false,
     pick_tolerance_on: bool = false,
+    resident_layer_hash: u64 = 0,
     has_engram: bool = false,
     stq_experts: bool = false,
     tp_rank: u32 = 0,
@@ -2198,6 +2199,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
         .cache_bias_on = in.cache_bias_on,
         .pick_tolerance_on = in.pick_tolerance_on,
         .borrow_from = in.borrow_from,
+        .resident_layer_hash = in.resident_layer_hash,
     });
     d.addInt("keeps scales", @intFromBool(in.keeps_scales));
     d.addInt("has engram", @intFromBool(in.has_engram));
@@ -2314,6 +2316,7 @@ pub fn envelopeKeyFor(
         .borrow_from = es.borrow_from,
         .cache_bias_on = es.cache_bias_on,
         .pick_tolerance_on = es.pick_tolerance_on,
+        .resident_layer_hash = es.resident_layer_hash,
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
         .tp_rank = if (tp.on()) tp.rank else 0,

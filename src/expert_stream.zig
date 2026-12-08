@@ -432,7 +432,7 @@ pub const Engine = struct {
             engine.visit_layers = try allocator.dupe(u16, vl);
             engine.visit_spec = try VisitSpecCache.init(allocator, vl.len);
         }
-        const allot = if (plan.resident) null else try store_mod.profiledAllot(allocator, model_dir, &engine.store, geometry, plan);
+        const allot = if (plan.resident) null else try store_mod.profiledAllotForVisits(allocator, model_dir, &engine.store, geometry, plan, opts.visit_layers);
         defer if (allot) |bytes| allocator.free(bytes);
         var any_uniform = false;
         for (layers, 0..) |*layer, layer_index| {
@@ -1771,7 +1771,7 @@ pub const Engine = struct {
         }
         for (self.layers, 0..) |*layer, li| {
             const gl = layer.grouped orelse continue;
-            if (!layer.active or layer.borrowed) continue;
+            if (!layer.active or layer.borrowed or layer.resident_map.ctx != null) continue;
             var entry: Held = .{ .layer = @intCast(li), .caches = undefined, .count = 0, .stats = layer.stats };
             errdefer for (entry.caches[0..entry.count]) |*snapshot| snapshot.deinit(self.allocator);
             while (entry.count < gl.groups.count) : (entry.count += 1) entry.caches[entry.count] = try self.snapshotCache(&gl.caches[entry.count]);
@@ -1869,6 +1869,13 @@ pub const Engine = struct {
 
     fn groupedWarmPicks(self: *const Engine, out: *std.ArrayList(u16), gl: *const GroupedLayer, routed: usize, layer_index: u16, warm_count: usize) !void {
         out.clearRetainingCapacity();
+        if (self.layerFitsAll(layer_index)) {
+            for (0..self.geometry.experts) |e| {
+                if (self.isDropped(layer_index, @intCast(e))) continue;
+                try out.append(self.allocator, @intCast(e));
+            }
+            return;
+        }
         if (self.warm_usage) |u| {
             try plan_mod.rankedWarm(self.allocator, out, gl.groups, &gl.slots, u.counts[routed], self.geometry.drop, layer_index);
             if (out.items.len != 0) return;
@@ -1887,7 +1894,7 @@ pub const Engine = struct {
         if (!self.canBulkFillGrouped()) return false;
         const n = quant.component_count;
         const warm_count = if (mode == .warm_cache) self.warmSlotsPerLayer() else 0;
-        if (mode == .warm_cache and warm_count == 0) return true;
+        if (mode == .warm_cache and warm_count == 0 and !self.hasAnyFullLayer()) return true;
 
         var active_count: usize = 0;
         for (self.layers) |*layer| {
@@ -2101,7 +2108,7 @@ pub const Engine = struct {
     /// Starts `bulkFillGrouped(.warm_cache)` on a background thread so SSD reads overlap with pipeline preload,
     /// model init, and vision encoder init. Joined by `warmCache()`, `awaitAsyncWarmCache()`, or `deinit()`.
     pub fn startAsyncWarmCache(self: *Engine) !void {
-        if (self.plan.resident or self.async_task != null or self.warm_done_async or self.warmSlotsPerLayer() == 0 or !self.canBulkFillGrouped()) return;
+        if (self.plan.resident or self.async_task != null or self.warm_done_async or (self.warmSlotsPerLayer() == 0 and !self.hasAnyFullLayer()) or !self.canBulkFillGrouped()) return;
         const task = try self.allocator.create(AsyncTask);
         errdefer self.allocator.destroy(task);
         task.* = .{ .thread = undefined, .kind = .warm_cache };
@@ -2118,7 +2125,10 @@ pub const Engine = struct {
         self.allocator.destroy(task);
         self.async_task = null;
         if (err) |e| return e;
-        if (handled) self.warm_done_async = true;
+        if (handled) {
+            try self.buildFullLayerResidentMaps();
+            self.warm_done_async = true;
+        }
     }
 
     pub fn awaitAsyncWarmCache(self: *Engine) !void {
@@ -2177,9 +2187,12 @@ pub const Engine = struct {
         }
         self.prefetchQuiesce();
         const warm_count = self.warmSlotsPerLayer();
-        if (warm_count == 0) return;
+        if (warm_count == 0 and !self.hasAnyFullLayer()) return;
         self.drainPendingReaders();
-        if (try self.bulkFillGrouped(.warm_cache)) return;
+        if (try self.bulkFillGrouped(.warm_cache)) {
+            try self.buildFullLayerResidentMaps();
+            return;
+        }
 
         const occurrences = try self.allocator.alloc(u16, warm_count);
         defer self.allocator.free(occurrences);
@@ -2208,6 +2221,7 @@ pub const Engine = struct {
             var prepared = try self.prepareHost(@intCast(layer_index), picks);
             prepared.deinit();
         }
+        try self.buildFullLayerResidentMaps();
     }
 
     /// MLX bytes of layer `li`'s pool (its slabs and its bank's meta table), 0 when it is released or not rate-grouped.
@@ -2356,10 +2370,11 @@ pub const Engine = struct {
             if (local < 0 or !gl.caches[g].ready[@intCast(local)]) return error.ResidentExpertMissing;
             slot.* = @as(i32, @intCast(gl.slot_base[g])) + local;
         }
-        if (layer.resident_map.ctx != null) _ = mlx.mlx_array_free(layer.resident_map);
         const scope = mlx.engine.enter(self.s);
         defer scope.end();
-        layer.resident_map = try mlx.newData(host.ptr, &[_]c_int{@intCast(host.len)}, .int32);
+        const map = try mlx.newData(host.ptr, &[_]c_int{@intCast(host.len)}, .int32);
+        if (layer.resident_map.ctx != null) _ = mlx.mlx_array_free(layer.resident_map);
+        layer.resident_map = map;
     }
 
     /// The lossy pick on a rate-grouped layer: a missed expert may take any expert already in one of the layer's pools,
@@ -2394,6 +2409,67 @@ pub const Engine = struct {
             log.info("[expert-swap] swapped {d} of {d} routed ids so far\n", .{ self.swapped_ids, self.swap_seen_ids });
         }
         return swapped;
+    }
+
+    /// True when active rate-grouped layer `li` has cache pool slots for every kept (non-dropped) expert in every
+    /// rate group, so once warmed no expert of `li` can ever be evicted.
+    pub fn layerFitsAll(self: *const Engine, li: u16) bool {
+        if (li >= self.layers.len) return false;
+        const layer = &self.layers[li];
+        if (!layer.active or layer.borrowed) return false;
+        const gl = layer.grouped orelse return false;
+        if (layer.slabs.len != quant.component_count) return false;
+        for (0..gl.groups.count) |g| {
+            if (gl.slots[g] < gl.groups.keptOf(g)) return false;
+        }
+        return true;
+    }
+
+    fn hasAnyFullLayer(self: *const Engine) bool {
+        for (0..self.layers.len) |li| {
+            if (self.layerFitsAll(@intCast(li))) return true;
+        }
+        return false;
+    }
+
+    /// True when active rate-grouped layer `li` fits all kept experts AND every kept expert is loaded and marked ready
+    /// in its pool cache, guaranteeing `buildResidentMap(li)` has exact verified slots for every non-dropped expert.
+    pub fn layerAllKeptReady(self: *const Engine, li: u16) bool {
+        if (!self.layerFitsAll(li)) return false;
+        const gl = self.layers[li].grouped.?;
+        for (0..self.geometry.experts) |e| {
+            const eid: u16 = @intCast(e);
+            if (self.isDropped(li, eid)) continue;
+            const g = gl.groups.groupOf(eid);
+            const local = gl.caches[g].expert_to_slot[eid - gl.groups.base[g]];
+            if (local < 0 or !gl.caches[g].ready[@intCast(local)]) return false;
+        }
+        return true;
+    }
+
+    /// Builds GPU `resident_map` tables on the inference thread for any streamed rate-grouped layer whose pools hold
+    /// every kept expert loaded and ready, enabling zero-`idswait` GPU-only routing on those layers while keeping
+    /// partial layers on the streamed path.
+    fn buildFullLayerResidentMaps(self: *Engine) !void {
+        var promoted: usize = 0;
+        for (self.layers, 0..) |*layer, li| {
+            const idx: u16 = @intCast(li);
+            if (layer.resident_map.ctx != null) continue;
+            if (!self.layerAllKeptReady(idx)) continue;
+            try self.buildResidentMap(idx);
+            promoted += 1;
+        }
+        if (promoted > 0) {
+            log.info("[expert-stream] per-layer resident bypass: {d}/{d} active layers pinned on GPU (zero idswait)\n", .{
+                promoted, plan_mod.moeLayerCount(self.geometry),
+            });
+        }
+    }
+
+    /// Whether active layer `li` routes through its GPU resident map (`residentRoute`), bypassing CPU `idswait` and
+    /// host routing even when the engine as a whole is streamed (`!plan.resident`).
+    pub fn layerResident(self: *const Engine, li: u16) bool {
+        return li < self.layers.len and self.layers[li].active and self.residentRoute(li) != null;
     }
 
     /// Every active layer routes through its resident map (`residentRoute`): no route fills a slab from the SSD.
@@ -2540,7 +2616,7 @@ pub const Engine = struct {
             var prepared = try self.prepareHost(li, layer.saved);
             prepared.deinit();
         }
-        if (self.plan.resident) try self.buildResidentMap(li);
+        if (self.plan.resident or self.layerAllKeptReady(li)) try self.buildResidentMap(li);
         self.allocator.free(layer.saved);
         layer.saved = &.{};
         self.publishBorrowable();
@@ -2576,6 +2652,7 @@ pub const Engine = struct {
         var count: u16 = 0;
         for (self.layers, 0..) |*layer, li| {
             if (li < borrow_from or !layer.active) continue;
+            if (!self.plan.resident and layer.resident_map.ctx != null) continue;
             const gl = layer.grouped orelse continue;
             const need = slabs_mod.layerSlabBytes(gl);
             if (budget) |cap| if (total + need > cap) break;
@@ -2621,6 +2698,7 @@ pub const Engine = struct {
         var offset: usize = 0;
         for (self.layers, 0..) |*layer, li| {
             if (li < borrow_from or !layer.active or layer.borrowed or layer.aliased) continue;
+            if (!self.plan.resident and layer.resident_map.ctx != null) continue;
             const gl = layer.grouped orelse continue;
             const need: usize = @intCast(slabs_mod.layerSlabBytes(gl));
             if (need > tail.len - offset) break;
@@ -2792,7 +2870,7 @@ pub const Engine = struct {
                 self.allocator.free(layer.saved);
                 layer.saved = &.{};
             }
-            if (self.plan.resident and refilled) {
+            if ((self.plan.resident or self.layerAllKeptReady(entry.layer_index)) and refilled) {
                 self.buildResidentMap(entry.layer_index) catch |e| {
                     log.warn("[expert-stream] layer {d} resident map rebuild after unaliasToOwnedPools failed ({s})\n", .{ entry.layer_index, @errorName(e) });
                 };
@@ -6302,5 +6380,96 @@ test "expert stream isolates lent_total and Engine.hosted_ticks_total on dedicat
         "prefill_task",
     }) |field_name| {
         try t.expect(ticks_line != @offsetOf(Engine, field_name) / cl);
+    }
+}
+
+test "expert stream: loop visit_layers allotment promotes core layer to per-layer resident bypass with exact GPU slot map" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    const s = mlx.gpuStream();
+    const geometry: Geometry = .{ .layers = 3, .experts = 8, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const resident_bytes = blk: {
+        var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer full.deinit();
+        try t.expect(full.plan.resident);
+        break :blk full.plan.cache_bytes;
+    };
+    const streamed_budget = (resident_bytes * 3) / 4;
+
+    // 1. Non-loop (`visit_layers == null`): uniform split keeps both active layers partial and non-resident.
+    {
+        var non_loop = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        defer non_loop.deinit();
+        try t.expect(!non_loop.plan.resident);
+        try t.expect(!non_loop.layerFitsAll(1));
+        try t.expect(!non_loop.layerFitsAll(2));
+        try non_loop.warmCache();
+        try t.expect(!non_loop.layerResident(1));
+        try t.expect(!non_loop.layerResident(2));
+        try t.expect(!non_loop.allResident());
+        try t.expectEqual(@as(u16, 2), non_loop.aliasPlan(1, null).layer_count);
+    }
+
+    // 2. Loop-3 schedule (layer 2 visited 3x, layer 1 visited 1x): sync and async warm both pin layer 2 on GPU.
+    const visit_sched = [_]u16{ 1, 2, 2, 2 };
+    for ([_]bool{ false, true }) |use_async| {
+        const leaks0 = slabs_mod.slab_release_timeouts.load(.monotonic);
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{
+            .layout = .exl3_k4,
+            .visit_layers = &visit_sched,
+        });
+        defer {
+            eng.deinit();
+            std.debug.assert(slabs_mod.slab_release_timeouts.load(.monotonic) == leaks0);
+        }
+        try t.expect(!eng.plan.resident);
+        try t.expect(!eng.layerFitsAll(1));
+        try t.expect(eng.layerFitsAll(2));
+        // Must NEVER report resident before warm loads all experts.
+        try t.expect(!eng.layerResident(2));
+        try t.expect(eng.residentRoute(2) == null);
+
+        if (use_async) {
+            try eng.startAsyncWarmCache();
+            try eng.awaitAsyncWarmCache();
+            try eng.warmCache();
+        } else {
+            try eng.warmCache();
+        }
+
+        // Layer 2 is 100% resident on GPU; layer 1 remains streamed.
+        try t.expect(!eng.layerResident(1));
+        try t.expect(eng.residentRoute(1) == null);
+        try t.expect(eng.prefetchable(1));
+        try t.expect((try eng.specGrouped(1)) != null);
+        try t.expect(eng.layerResident(2));
+        try t.expect(eng.residentRoute(2) != null);
+        try t.expect(!eng.prefetchable(2));
+        try t.expect((try eng.specGrouped(2)) == null);
+        try t.expect(!eng.allResident());
+        // Wide-arena tail aliasing must skip per-layer resident layer 2 so wide prefill never wipes it off GPU.
+        const ap = eng.aliasPlan(1, null);
+        try t.expectEqual(@as(u16, 1), ap.layer_count);
+        try t.expectEqual(slabs_mod.layerSlabBytes(eng.layers[1].grouped.?), ap.total_bytes);
+
+        // Verify GPU resident_map on layer 2 matches the exact verified pool slots (never assuming identity blindly).
+        const rr = eng.residentRoute(2).?;
+        const gl = eng.layers[2].grouped.?;
+        const host_map = try mlx.hostResult(i32, rr.map, null);
+        try t.expectEqual(@as(usize, geometry.experts), host_map.len);
+        for (0..geometry.experts) |e| {
+            const eid: u16 = @intCast(e);
+            const g = gl.groups.groupOf(eid);
+            const local = gl.caches[g].expert_to_slot[eid - gl.groups.base[g]];
+            try t.expect(local >= 0);
+            try t.expect(gl.caches[g].ready[@intCast(local)]);
+            try t.expectEqual(@as(i32, @intCast(gl.slot_base[g])) + local, host_map[e]);
+        }
     }
 }

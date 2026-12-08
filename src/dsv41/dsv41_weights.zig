@@ -558,6 +558,9 @@ pub const Experts = union(enum) {
         /// Whether every layer routes through its resident slots right now, so no route writes a slab from the host.
         /// Null: the hook may stream (`streamsExperts`).
         all_resident: ?*const fn (ctx: *anyopaque) bool = null,
+        /// Whether layer `layer`'s experts are all resident on GPU (skipping CPU `idswait` and host routing).
+        /// Null: defaults to `slot_map(ctx, layer, false) != null` or `all_resident(ctx)`.
+        layer_resident: ?*const fn (ctx: *anyopaque, layer: usize) bool = null,
         /// The layer's pick-score penalty (`--expert-cache-bias`), f32 `[experts]`, added to the router's bias at decode
         /// widths. Null leaves the pick exact.
         penalty: ?*const fn (ctx: *anyopaque, layer: usize) anyerror!?A = null,
