@@ -604,6 +604,7 @@ pub fn encodeScratchBytes(config: *const ModelConfig, n_patches: u64) u64 {
 /// `window`: `mask` is [nb, B, 3B], `key0` is [nb, 3B], `index` is [nb, 3B].
 fn fillBandMasks(mask: []f32, key0: []f32, index: []i32, n: usize, window: u32) void {
     const b: usize = window;
+    std.debug.assert(b > 0);
     const nb = (n + b - 1) / b;
     const span = 3 * b;
     @memset(key0, 0);

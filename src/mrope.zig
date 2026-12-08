@@ -109,7 +109,8 @@ fn pushSplat(a: std.mem.Allocator, row: *std.ArrayList(i32), value: i32, n: usiz
 /// Append `reps` copies of the run `base + 0 .. base + len` to `row`.
 fn pushRunRepeated(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, len: usize, reps: usize) !void {
     if (len == 0 or reps == 0) return;
-    try row.ensureUnusedCapacity(a, len * reps);
+    const total = std.math.mul(usize, len, reps) catch return error.OutOfMemory;
+    try row.ensureUnusedCapacity(a, total);
     const dst = row.unusedCapacitySlice();
     const bv: @Vector(LANES, i32) = @splat(base);
     var r: usize = 0;
@@ -122,7 +123,7 @@ fn pushRunRepeated(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, le
         }
         while (i < len) : (i += 1) dst[at + i] = base + @as(i32, @intCast(i));
     }
-    row.items.len += len * reps;
+    row.items.len += total;
 }
 
 /// Faithful single-sequence, full-attention-mask port of `get_rope_index` for
@@ -228,10 +229,7 @@ pub fn getRopeIndex(
                 try pushSplat(allocator, &rows[1], base + @as(i32, @intCast(hi)), llm_w);
             }
         }
-        var hi: usize = 0;
-        while (hi < llm_h) : (hi += 1) {
-            try pushRunRepeated(allocator, &rows[2], base, llm_w, llm_t);
-        }
+        try pushRunRepeated(allocator, &rows[2], base, llm_w, llm_t * llm_h);
         const span = @max(@max(llm_t, llm_h), llm_w);
         const img_max = base + @as(i32, @intCast(span)) - 1;
         if (img_max > last_max) last_max = img_max;
@@ -954,17 +952,20 @@ test "mrope get_rope_index vector rows match the scalar fill over edge grids" {
             var ri = try getRopeIndex(a, tokens, &images, &.{}, IMG, VID, VS, 2);
             defer ri.deinit();
 
-            // Hand-rolled scalar fill of the same segments.
+            // Hand-rolled scalar fill of the same segments. The leading run
+            // carries the vision_start token too (it sits before the first pad),
+            // and the trailing token lands at base + span.
             var want: [3]std.ArrayList(i32) = .{ .empty, .empty, .empty };
             defer for (&want) |*r| r.deinit(a);
             const llm_t: usize = grid[0];
             const llm_h: usize = grid[1] / 2;
             const llm_w: usize = grid[2] / 2;
+            const lead_len = text_len + 1; // text + vision_start
             const st_idx: i32 = 0;
-            try scalarPushRun(a, &want[0], st_idx, text_len);
-            try scalarPushRun(a, &want[1], st_idx, text_len);
-            try scalarPushRun(a, &want[2], st_idx, text_len);
-            const base: i32 = @as(i32, @intCast(text_len)) + st_idx;
+            try scalarPushRun(a, &want[0], st_idx, lead_len);
+            try scalarPushRun(a, &want[1], st_idx, lead_len);
+            try scalarPushRun(a, &want[2], st_idx, lead_len);
+            const base: i32 = @as(i32, @intCast(lead_len)) + st_idx;
             var ti: usize = 0;
             while (ti < llm_t) : (ti += 1) {
                 var hi: usize = 0;
@@ -977,6 +978,9 @@ test "mrope get_rope_index vector rows match the scalar fill over edge grids" {
                     }
                 }
             }
+            const span = @max(@max(llm_t, llm_h), llm_w);
+            const trail_idx = base + @as(i32, @intCast(span));
+            inline for (0..3) |axis| try scalarPushRun(a, &want[axis], trail_idx, 1);
             inline for (0..3) |axis| try std.testing.expectEqualSlices(i32, want[axis].items, ri.pos[axis]);
         }
     }

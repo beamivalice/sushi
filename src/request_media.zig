@@ -960,25 +960,19 @@ const MediaPlacement = struct {
 /// How many image / video placeholders the rendered prompt holds: one pad
 /// token per block, which `placeMedia` expands.
 fn countMediaPlaceholders(ids: []const u32, config: *const model_mod.ModelConfig) struct { images: usize, videos: usize } {
-    const V = @Vector(media_lanes, u32);
-    const Vu = @Vector(media_lanes, u32);
-    const img: V = @splat(config.image_token_id);
-    const vid: V = @splat(config.video_token_id);
     const count_img = config.image_token_id > 0;
     const count_vid = config.video_token_id > 0;
+    if (!count_img and !count_vid) return .{ .images = 0, .videos = 0 };
+    const V = @Vector(media_lanes, u32);
+    const img: V = @splat(config.image_token_id);
+    const vid: V = @splat(config.video_token_id);
     var images: usize = 0;
     var videos: usize = 0;
     var i: usize = 0;
     while (i + media_lanes <= ids.len) : (i += media_lanes) {
         const v: V = ids[i..][0..media_lanes].*;
-        if (count_img) {
-            const m: Vu = @intFromBool(v == img);
-            images += @reduce(.Add, m);
-        }
-        if (count_vid) {
-            const m: Vu = @intFromBool(v == vid);
-            videos += @reduce(.Add, m);
-        }
+        if (count_img) images += @popCount(@as(u16, @bitCast(v == img)));
+        if (count_vid) videos += @popCount(@as(u16, @bitCast(v == vid)));
     }
     while (i < ids.len) : (i += 1) {
         if (count_img and ids[i] == config.image_token_id) images += 1;
@@ -1116,16 +1110,12 @@ fn placeMedia(
         var hit: usize = ids.len;
         while (i + media_lanes <= ids.len) : (i += media_lanes) {
             const v: V = ids[i..][0..media_lanes].*;
-            var m: @Vector(media_lanes, bool) = @splat(false);
-            if (has_img) m = m | (v == img);
-            if (has_vid) m = m | (v == vid);
-            if (@reduce(.Or, m)) {
-                inline for (0..media_lanes) |lane| {
-                    if (m[lane]) {
-                        hit = i + lane;
-                        break;
-                    }
-                }
+            var m: @Vector(media_lanes, u1) = @splat(0);
+            if (has_img) m |= @bitCast(v == img);
+            if (has_vid) m |= @bitCast(v == vid);
+            const mb: @Vector(media_lanes, bool) = @bitCast(m);
+            if (@reduce(.Or, mb)) {
+                hit = i + (std.simd.firstTrue(mb) orelse 0);
                 break;
             }
         }
@@ -4477,6 +4467,28 @@ test "countMediaPlaceholders counts nothing for a tower that names no placeholde
     try std.testing.expectEqual(@as(usize, 0), got.videos);
 }
 
+test "countMediaPlaceholders counts a shared image/video id on both axes and every lane" {
+    const a = std.testing.allocator;
+    // A tower that names one id for both modalities (shared placeholder): each
+    // match counts once on each axis, so a full 16-lane block of matches is 16/16.
+    var config = model_mod.ModelConfig{};
+    config.image_token_id = 9;
+    config.video_token_id = 9;
+    const ids = try a.alloc(u32, 32);
+    defer a.free(ids);
+    @memset(ids, 9);
+    const got = countMediaPlaceholders(ids, &config);
+    try std.testing.expectEqual(@as(usize, 32), got.images);
+    try std.testing.expectEqual(@as(usize, 32), got.videos);
+
+    // One full block of matches plus a scalar tail of non-matches.
+    @memset(ids, 1);
+    @memset(ids[0..16], 9);
+    const one_block = countMediaPlaceholders(ids, &config);
+    try std.testing.expectEqual(@as(usize, 16), one_block.images);
+    try std.testing.expectEqual(@as(usize, 16), one_block.videos);
+}
+
 test "placeMedia copies placeholder-free runs in bulk and expands each placeholder" {
     var config = model_mod.ModelConfig{};
     config.qwen_vision = true;
@@ -4510,21 +4522,39 @@ test "placeMedia keeps a placeholder on the last id and back-to-back placeholder
     config.qv_merge = 2;
     config.image_token_id = 9;
     config.video_token_id = 8;
+    // 4x4 merges to 2x2 = 4 rows; 2x2 merges to 1x1 = 1 row. The row count is
+    // the tower's, not a constant, so read it from `arch_media.imageRows`.
     const images = [_]chat_mod.ImageData{ testGridImage(4, 4, "a"), testGridImage(2, 2, "b") };
-    // A placeholder at the very end, and two adjacent ones with no text between.
+    // A placeholder at the very end, two adjacent ones with no text between, and
+    // runs long enough to reach the 16-lane scan (at most one placeholder per
+    // image in `images`).
     const cases = [_][]const u32{
         &.{ 1, 2, 9 },
         &.{ 9, 9 },
         &.{ 9 },
         &.{ 1, 9, 9, 2 },
+        // 16 ids: the scan consumes exactly one full lane, placeholder at lane 0.
+        &.{ 9, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7 },
+        // 17 ids: one full lane then a scalar tail, placeholder in the tail.
+        &.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 9 },
+        // 32 ids: two full lanes, placeholder on the last lane.
+        &.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 9 },
     };
     for (cases) |ids| {
         var placed = try placeMedia(std.testing.allocator, ids, &config, &images, &.{}, &.{}, null);
         defer placed.deinit(std.testing.allocator);
         var want = std.ArrayList(u32).empty;
         defer want.deinit(std.testing.allocator);
+        var img_idx: usize = 0;
         for (ids) |t| {
-            if (t == 9) try want.appendNTimes(std.testing.allocator, t, 4) else try want.append(std.testing.allocator, t);
+            if (t == config.image_token_id) {
+                const im = images[img_idx];
+                img_idx += 1;
+                const rows = arch_media.imageRows(&config, config.qv_merge, im.grid_h, im.grid_w);
+                try want.appendNTimes(std.testing.allocator, t, rows);
+            } else {
+                try want.append(std.testing.allocator, t);
+            }
         }
         try std.testing.expectEqualSlices(u32, want.items, placed.ids);
     }
