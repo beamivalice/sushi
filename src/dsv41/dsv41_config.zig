@@ -593,6 +593,12 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
 }
 
+/// DeepSeek-V4.1 recommended nucleus truncation (`top_p = 0.95`) when a checkpoint ships no `generation_config.json`.
+/// Fills truncation only (never temperature), and only when null so explicit config/CLI/request overrides always win.
+pub fn samplingDefaults(config: anytype) void {
+    if (config.gen_top_p == null) config.gen_top_p = 0.95;
+}
+
 /// `text` is `text_config` (or the root of a flat config), `root` the file's top level.
 pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     var c: Config = .{};
@@ -1205,4 +1211,24 @@ test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp
     const bad_r1 = try std.mem.replaceOwned(u8, testing.allocator, r1_owner, "\"index_head_dim\": 128", "\"index_head_dim\": 48");
     defer testing.allocator.free(bad_r1);
     try testing.expectError(error.UnsupportedDsv41Config, parseText(bad_r1));
+}
+
+test "dsv41 config: samplingDefaults fills null gen_top_p to 0.95 and preserves explicit values" {
+    const MockConfig = struct {
+        gen_temperature: ?f32 = null,
+        gen_top_p: ?f32 = null,
+        gen_top_k: ?u32 = null,
+    };
+
+    var defaults: MockConfig = .{};
+    samplingDefaults(&defaults);
+    try testing.expectEqual(@as(?f32, 0.95), defaults.gen_top_p);
+    try testing.expectEqual(@as(?u32, null), defaults.gen_top_k);
+    try testing.expectEqual(@as(?f32, null), defaults.gen_temperature);
+
+    var explicit: MockConfig = .{ .gen_temperature = 0.7, .gen_top_p = 0.85, .gen_top_k = 40 };
+    samplingDefaults(&explicit);
+    try testing.expectEqual(@as(?f32, 0.85), explicit.gen_top_p);
+    try testing.expectEqual(@as(?u32, 40), explicit.gen_top_k);
+    try testing.expectEqual(@as(?f32, 0.7), explicit.gen_temperature);
 }
