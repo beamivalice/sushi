@@ -18,6 +18,7 @@ const qwen4_common = @import("qwen4_common.zig");
 const model_mod = @import("../model.zig");
 const trunk_mod = @import("../trunk.zig");
 const status_mod = @import("../status.zig");
+const plan_api = @import("../tensor/plan/plan_api.zig");
 
 const MASK64: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const SPLITMIX_GAMMA: u64 = 0x9E3779B97F4A7C15;
@@ -558,14 +559,26 @@ pub const NgramTable = struct {
 
     /// Which arm a wide gather takes, and the residency it was decided on (null when not sampled).
     /// A table the warm has read is trusted only while the OS still holds its pages.
+    /// Dry-run plan recording skips `mincore` residency probes completely.
     fn wideArm(self: *const NgramTable, row_ids: []const i64, kv_len: u64, oversized: bool) WideArm {
+        if (plan_api.session.mode == .dry) {
+            return .{ .wanted = false, .resident = null, .prefer_pool = oversized or self.prefer_pool };
+        }
         const mode = plePrefillPrefetchMode();
         const min_kv = plePrefillPrefetchMinKv();
         const done = !oversized and self.warmDone();
         const sampled = done and mode == .kv_gated and kv_len < min_kv;
         const resident: f32 = if (sampled) self.residentFraction(row_ids) else 0;
+        const prev_arm: u8 = if (self.pool) |p| p.last_wide_arm.load(.monotonic) else 0;
+        const wanted = if (sampled)
+            poolPreferredWithHysteresis(oversized or self.prefer_pool, done, resident, prev_arm)
+        else
+            plePrefillPrefetchWanted(mode, kv_len, min_kv, oversized or self.prefer_pool, done, resident);
+        if (self.pool) |p| {
+            p.last_wide_arm.store(if (wanted) 2 else 1, .monotonic);
+        }
         return .{
-            .wanted = plePrefillPrefetchWanted(mode, kv_len, min_kv, oversized or self.prefer_pool, done, resident),
+            .wanted = wanted,
             .resident = if (sampled) resident else null,
             .prefer_pool = oversized or self.prefer_pool,
         };
@@ -803,6 +816,7 @@ pub const NgramTable = struct {
     /// True when a narrow decode/verify gather (`<= MAX_ROWS`) can read directly from the resident
     /// mmap without waking `PrefetchPool` or issuing `pread` syscalls.
     fn narrowResidentDirect(self: *const NgramTable, row_ids: []const i64, kv_len: u64, oversized: bool) bool {
+        if (plan_api.session.mode == .dry) return true;
         if (oversized or !self.warmDone()) return false;
         if (plePrefillPrefetchMode() == .on) return false;
         if (kv_len >= plePrefillPrefetchMinKv()) return false;
@@ -900,6 +914,10 @@ pub const NgramTable = struct {
     pub fn gatherQuantToBf16Checked(self: *const NgramTable, row_ids: []const i64, out: []u16, kv_len: u64) !void {
         std.debug.assert(self.bf16 == null and self.bits < 16);
         std.debug.assert(out.len >= row_ids.len * self.dim);
+        if (plan_api.session.mode == .dry) {
+            @memset(out[0 .. row_ids.len * self.dim], 0);
+            return;
+        }
         const need: usize = self.rowBytes();
         const wide = row_ids.len > PrefetchPool.MAX_ROWS;
         const oversized = self.usesDirectUncachedIo();
@@ -929,6 +947,11 @@ pub const NgramTable = struct {
     /// `[ids.len / n_heads][n_heads * dim]` row-major. `kv_len` is the context position;
     /// pooled and mapped reads produce identical bytes.
     pub fn gatherChecked(self: *const NgramTable, row_ids: []const i64, out: []f32, kv_len: u64) !void {
+        if (plan_api.session.mode == .dry) {
+            const dim: usize = if (self.bf16) |*store| store.dim else self.dim;
+            @memset(out[0 .. row_ids.len * dim], 0);
+            return;
+        }
         if (self.bf16) |*store| {
             const need: usize = @as(usize, store.dim) * 2;
             if (self.pool) |pool| {
@@ -985,6 +1008,10 @@ pub const NgramTable = struct {
     pub fn gatherBf16Checked(self: *const NgramTable, allocator: std.mem.Allocator, row_ids: []const i64, out: []u16, kv_len: u64) !void {
         std.debug.assert(self.bits == 16);
         std.debug.assert(out.len >= row_ids.len * self.dim);
+        if (plan_api.session.mode == .dry) {
+            @memset(out[0 .. row_ids.len * self.dim], 0);
+            return;
+        }
         const need = self.rowBytes();
         if (self.bf16) |*store| {
             if (self.pool) |pool| {
@@ -1184,6 +1211,8 @@ const PrefetchPool = struct {
     failed: std.atomic.Value(u32) = .init(0),
     /// Fan-out rounds issued; the engagement counter the prefill test reads.
     runs: std.atomic.Value(u64) = .init(0),
+    /// Last wide gather arm for hysteresis (`0` unset, `1` serial, `2` pooled).
+    last_wide_arm: std.atomic.Value(u8) = .init(0),
 
     fn create() !*PrefetchPool {
         const a = std.heap.page_allocator;
@@ -1443,8 +1472,8 @@ const PrefetchPool = struct {
     }
 };
 
-/// Engagement lines: each arm once at warmup width, and at prefill width once per CHANGE of arm,
-/// since the sampled residency can move the arm mid-life.
+/// Engagement lines: suppressed during plan recording (`plan_api.recording()`), and in live serving
+/// logged at most once per `(arm, bucket)` so partial residency swings do not spam every chunk.
 /// Narrowest gather that is a genuine prefill chunk rather than a warmup forward.
 pub const PREFILL_SAY_MIN_ROWS: usize = 1024;
 
@@ -1456,12 +1485,13 @@ pub var ple_prefill_arm_said: [2][2]std.atomic.Value(bool) =
 pub var ple_prefill_last_arm = std.atomic.Value(u8).init(0);
 
 fn notePrefillGatherArm(pooled: bool, rows: usize, batch_rows: usize, why: []const u8, resident: ?f32) void {
+    if (plan_api.recording()) return;
     const arm: usize = if (pooled) 1 else 0;
     const bucket: usize = if (rows >= PREFILL_SAY_MIN_ROWS) 1 else 0;
     if (bucket == 1) {
-        if (ple_prefill_last_arm.swap(@intCast(arm + 1), .monotonic) == arm + 1) return;
-        ple_prefill_arm_said[arm][1].store(true, .monotonic);
-    } else if (ple_prefill_arm_said[arm][0].swap(true, .monotonic)) return;
+        _ = ple_prefill_last_arm.swap(@intCast(arm + 1), .monotonic);
+    }
+    if (ple_prefill_arm_said[arm][bucket].swap(true, .monotonic)) return;
     const width: []const u8 = if (bucket == 1) "prefill width" else "warmup width";
     var sbuf: [48]u8 = undefined;
     const seen: []const u8 = if (resident) |r| std.fmt.bufPrint(&sbuf, ", sampled residency {d:.1}%", .{r * 100}) catch "" else "";
@@ -1524,6 +1554,9 @@ pub fn plePrefillPrefetchArm(serial_ns: u64, pool_ns: u64) bool {
 /// Fraction of sampled table pages the OS must still hold for the serial walk to beat the pool: every miss
 /// is a serial SSD fault, so the walk loses to the pool well before the table is half evicted.
 pub const RESIDENT_MIN: f32 = 0.99;
+/// Lower residency band to leave SERIAL for POOLED once already walking serially, dampening 1–4% sampling
+/// jitter near `RESIDENT_MIN` so live prefill chunks do not bounce POOLED <-> SERIAL on every chunk.
+pub const RESIDENT_HYSTERESIS_LOW: f32 = 0.95;
 pub const RESIDENT_SAMPLE_ROWS: usize = 256;
 
 /// The calibration reads the table before the warm, so a pool it chose on a cold table stops paying once the warm
@@ -1531,6 +1564,18 @@ pub const RESIDENT_SAMPLE_ROWS: usize = 256;
 pub fn poolPreferred(prefer_pool: bool, warm_done: bool, resident_fraction: f32) bool {
     if (!warm_done) return prefer_pool;
     return resident_fraction < RESIDENT_MIN;
+}
+
+/// Hysteresis-guarded version of `poolPreferred` used on live wide gathers:
+/// `prev_arm == 1` (currently SERIAL) stays SERIAL until residency drops below `RESIDENT_HYSTERESIS_LOW`;
+/// `prev_arm == 2` (currently POOLED) stays POOLED until residency reaches `RESIDENT_MIN`.
+pub fn poolPreferredWithHysteresis(prefer_pool: bool, warm_done: bool, resident_fraction: f32, prev_arm: u8) bool {
+    if (!warm_done) return prefer_pool;
+    return switch (prev_arm) {
+        1 => resident_fraction < RESIDENT_HYSTERESIS_LOW,
+        2 => resident_fraction < RESIDENT_MIN,
+        else => resident_fraction < RESIDENT_MIN,
+    };
 }
 
 /// The kv gate still forces the pool past the threshold, whatever the measurement said.
@@ -3729,4 +3774,96 @@ test "qwen4 ngram decodeBf16Row matches scalar bf16ToF32 bit-for-bit across leng
         const expected_bits: u32 = @bitCast(bf16ToF32(specials[j % specials.len]));
         try testing.expectEqual(expected_bits, @as(u32, @bitCast(special_out[j])));
     }
+}
+
+test "ngram dry-run recording skips mincore/pool/logs, hysteresis dampens residency jitter, and live gather keeps pooled/serial parity" {
+    // 1. Hysteresis band [0.95, 0.99) dampens jitter while preserving initial decision and eviction recovery.
+    try testing.expect(!poolPreferredWithHysteresis(true, true, 0.99, 0));
+    try testing.expect(poolPreferredWithHysteresis(true, true, 0.98, 0));
+    // Once SERIAL (1), 0.95..0.989 stays SERIAL; real eviction (<0.95) switches to POOLED.
+    try testing.expect(!poolPreferredWithHysteresis(true, true, 0.98, 1));
+    try testing.expect(!poolPreferredWithHysteresis(true, true, 0.95, 1));
+    try testing.expect(poolPreferredWithHysteresis(true, true, 0.94, 1));
+    // Once POOLED (2), stays POOLED until >= 0.99.
+    try testing.expect(poolPreferredWithHysteresis(true, true, 0.98, 2));
+    try testing.expect(!poolPreferredWithHysteresis(true, true, 0.99, 2));
+    // Before warm finishes, follows prefer_pool regardless of prev_arm.
+    try testing.expect(poolPreferredWithHysteresis(true, false, 1.0, 1));
+    try testing.expect(!poolPreferredWithHysteresis(false, false, 0.0, 2));
+
+    // 2. Dry-run recording skips mincore (`wideArm.resident == null`), skips PrefetchPool, suppresses
+    //    `notePrefillGatherArm`, and live pooled vs serial gathers remain bit-identical.
+    const buf = try ResidencyImage.build();
+    defer testing.allocator.free(buf);
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try td.dir.realPath(io, &pbuf);
+    var full: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&full, "{s}/ngram_table.bin", .{pbuf[0..root_len]}, 0);
+    try td.dir.writeFile(io, .{ .sub_path = "ngram_table.bin", .data = buf });
+
+    warm_override = false;
+    defer warm_override = null;
+    ple_prefill_min_kv_override = 65_536;
+    defer ple_prefill_min_kv_override = null;
+    const saved_pf = ple_prefill_prefetch_override;
+    defer ple_prefill_prefetch_override = saved_pf;
+    const saved_mode = plan_api.session.mode;
+    defer plan_api.session.mode = saved_mode;
+
+    var t = try NgramTable.open(path);
+    defer t.close();
+    const pool = t.pool orelse return error.SkipZigTest;
+    t.warm_bytes.store(t.map.len, .release);
+
+    const ids = try testing.allocator.alloc(i64, ResidencyImage.ROWS);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*r, i| r.* = @intCast((i *% 1237) % ResidencyImage.ROWS);
+    const out_f32_a = try testing.allocator.alloc(f32, ids.len * t.dim);
+    defer testing.allocator.free(out_f32_a);
+    const out_f32_b = try testing.allocator.alloc(f32, ids.len * t.dim);
+    defer testing.allocator.free(out_f32_b);
+    const out_bf16_a = try testing.allocator.alloc(u16, ids.len * t.dim);
+    defer testing.allocator.free(out_bf16_a);
+    const out_bf16_b = try testing.allocator.alloc(u16, ids.len * t.dim);
+    defer testing.allocator.free(out_bf16_b);
+
+    ple_prefill_last_arm.store(0, .monotonic);
+    ple_prefill_arm_said[0][0].store(false, .monotonic);
+    ple_prefill_arm_said[0][1].store(false, .monotonic);
+    ple_prefill_arm_said[1][0].store(false, .monotonic);
+    ple_prefill_arm_said[1][1].store(false, .monotonic);
+
+    // During `.dry` recording: no mincore sampling, no pool runs, no arm announcements, zeroed output.
+    plan_api.session.mode = .dry;
+    @memset(out_f32_a, 1.0);
+    @memset(out_bf16_a, 0x3F80);
+    const dry_runs_before = pool.runs.load(.monotonic);
+    try testing.expectEqual(@as(?f32, null), t.wideArm(ids, 8192, false).resident);
+    try t.gatherChecked(ids, out_f32_a, 131_072);
+    try t.gatherQuantToBf16Checked(ids, out_bf16_a, 131_072);
+    try testing.expectEqual(dry_runs_before, pool.runs.load(.monotonic));
+    try testing.expectEqual(@as(u8, 0), ple_prefill_last_arm.load(.monotonic));
+    try testing.expect(!ple_prefill_arm_said[0][1].load(.monotonic));
+    try testing.expect(!ple_prefill_arm_said[1][1].load(.monotonic));
+    try testing.expectEqual(@as(f32, 0.0), out_f32_a[0]);
+    try testing.expectEqual(@as(u16, 0), out_bf16_a[0]);
+
+    // During live execution (`.off`): pooled and serial paths produce bit-identical f32 & bf16 outputs.
+    plan_api.session.mode = .off;
+    ple_prefill_prefetch_override = false;
+    try t.gatherChecked(ids, out_f32_a, 8192);
+    try t.gatherQuantToBf16Checked(ids, out_bf16_a, 8192);
+    try testing.expect(ple_prefill_arm_said[0][1].load(.monotonic));
+
+    ple_prefill_prefetch_override = true;
+    const live_runs_before = pool.runs.load(.monotonic);
+    try t.gatherChecked(ids, out_f32_b, 8192);
+    try t.gatherQuantToBf16Checked(ids, out_bf16_b, 8192);
+    try testing.expect(pool.runs.load(.monotonic) > live_runs_before);
+    try testing.expect(ple_prefill_arm_said[1][1].load(.monotonic));
+    try testing.expectEqualSlices(f32, out_f32_a, out_f32_b);
+    try testing.expectEqualSlices(u16, out_bf16_a, out_bf16_b);
 }
