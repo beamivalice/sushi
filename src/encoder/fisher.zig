@@ -12,6 +12,9 @@ const source = @import("source.zig");
 /// The share of the mean Fisher added to every channel, so a channel the calibration never moved keeps a scale.
 pub const damp: f64 = 0.01;
 
+const lanes = 8;
+const Lanes = @Vector(lanes, f64);
+
 pub const Error = error{ FisherFileMissing, FisherFileInvalid, FisherShapeMismatch } || std.mem.Allocator.Error;
 
 pub const LayerFisher = struct {
@@ -104,7 +107,22 @@ pub fn scales(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) v
     for (f) |v| f_sum += v;
     const f_floor = damp * f_sum / @as(f64, @floatFromInt(out));
     var log_sum: f64 = 0;
-    for (0..out) |j| {
+    var j: usize = 0;
+    while (j + lanes <= out) : (j += lanes) {
+        var acc: Lanes = @splat(0);
+        for (0..in) |i| {
+            const x: Lanes = @floatCast(@as(@Vector(lanes, f32), w[i * out + j ..][0..lanes].*));
+            acc += x * x;
+        }
+        const n: Lanes = @splat(@as(f64, @floatFromInt(in)));
+        const c = @max(acc / n, @as(Lanes, @splat(1e-30)));
+        inline for (0..lanes) |lane| {
+            const v = if (f_sum > 0) std.math.pow(f64, c[lane], 0.25) * std.math.pow(f64, @as(f64, f[j + lane]) + f_floor, -0.25) else @sqrt(c[lane]);
+            t[j + lane] = @floatCast(v);
+            log_sum += @log(v);
+        }
+    }
+    while (j < out) : (j += 1) {
         var c: f64 = 0;
         for (0..in) |i| {
             const v: f64 = w[i * out + j];
@@ -159,4 +177,85 @@ test "fisher: a layer's file that is not there is missing, and one that is not a
     try t.expectError(error.FisherFileMissing, loadLayer(t.allocator, io, dir, 3, 2, 4, 4));
     try work.dir.writeFile(io, .{ .sub_path = "fisher-03.npz", .data = "not a zip" });
     try t.expectError(error.FisherFileInvalid, loadLayer(t.allocator, io, dir, 3, 2, 4, 4));
+}
+
+test "fisher: the eight-lane scale accumulation equals the per-column loop bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(91);
+    const r = prng.random();
+    const cases = [_][2]usize{
+        .{ 0, 0 },     .{ 1, 1 },     .{ 2, 3 },     .{ 3, 7 },     .{ 7, 8 },     .{ 8, 15 },
+        .{ 15, 16 },   .{ 16, 17 },   .{ 17, 31 },   .{ 31, 32 },   .{ 32, 33 },   .{ 33, 63 },
+        .{ 63, 64 },   .{ 64, 127 },  .{ 127, 128 }, .{ 128, 129 }, .{ 129, 255 }, .{ 256, 384 },
+        .{ 512, 512 }, .{ 2304, 5120 },
+    };
+    for (cases) |c| {
+        const in = c[0];
+        const out = c[1];
+        const w = try t.allocator.alloc(f32, in * out);
+        defer t.allocator.free(w);
+        const f = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(f);
+        const want = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(got);
+        for (w) |*v| v.* = r.floatNorm(f32);
+        for (f) |*v| v.* = @abs(r.floatNorm(f32));
+        scalesScalar(w, in, out, f, want);
+        scales(w, in, out, f, got);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "fisher: the eight-lane scales keep an all-zero Fisher and adversarial weights" {
+    const t = std.testing;
+    const cases = [_][2]usize{ .{ 4, 3 }, .{ 17, 31 }, .{ 33, 64 }, .{ 64, 129 } };
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (cases) |c| {
+        const in = c[0];
+        const out = c[1];
+        const w = try t.allocator.alloc(f32, in * out);
+        defer t.allocator.free(w);
+        const f = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(f);
+        const want = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, out);
+        defer t.allocator.free(got);
+        for (w, 0..) |*v, i| v.* = specials[i % specials.len];
+        @memset(f, 0);
+        scalesScalar(w, in, out, f, want);
+        scales(w, in, out, f, got);
+        for (want, got) |x, y| {
+            if (std.math.isNan(x) and std.math.isNan(y)) continue;
+            try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+        }
+    }
+}
+
+/// The per-column scalar form `scales` replaced, kept here as the reference.
+fn scalesScalar(w: []const f32, in: usize, out: usize, f: []const f32, t: []f32) void {
+    var f_sum: f64 = 0;
+    for (f) |v| f_sum += v;
+    const f_floor = damp * f_sum / @as(f64, @floatFromInt(out));
+    var log_sum: f64 = 0;
+    for (0..out) |j| {
+        var c: f64 = 0;
+        for (0..in) |i| {
+            const v: f64 = w[i * out + j];
+            c += v * v;
+        }
+        c = @max(c / @as(f64, @floatFromInt(in)), 1e-30);
+        const v = if (f_sum > 0) std.math.pow(f64, c, 0.25) * std.math.pow(f64, @as(f64, f[j]) + f_floor, -0.25) else @sqrt(c);
+        t[j] = @floatCast(v);
+        log_sum += @log(v);
+    }
+    const g = @exp(log_sum / @as(f64, @floatFromInt(out)));
+    for (t) |*v| v.* = @floatCast(@as(f64, v.*) / g);
 }

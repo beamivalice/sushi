@@ -533,6 +533,22 @@ pub fn hadamard128(values: *[HAD_DIM]f32) void {
     values.* = tmp;
 }
 
+pub const had_lanes8 = 8;
+pub const HadVec8 = @Vector(had_lanes8, f32);
+
+/// `hadamard128` down eight adjacent columns of a strided run: `v[r]` holds row `r` of the eight columns, so the
+/// gathers and scatters become contiguous 32-byte accesses. Each output keeps `hadamard128`'s k order and its
+/// separate multiply-then-add rounding, so the result is bit-identical.
+pub fn hadamard128Cols8(v: *[HAD_DIM]HadVec8) void {
+    var tmp: [HAD_DIM]HadVec8 = undefined;
+    for (0..HAD_DIM) |r| {
+        var acc: HadVec8 = @splat(0);
+        for (0..HAD_DIM) |k| acc += @as(HadVec8, @splat(had_signed[r][k])) * v[k];
+        tmp[r] = acc;
+    }
+    v.* = tmp;
+}
+
 /// `hadamard128` down every column of the HAD_DIM rows of `w` from `row0` ([rows, cols] row-major), 16 columns at a
 /// time; `tmp` holds HAD_DIM * cols.
 fn hadamardColumns(w: []f32, row0: usize, cols: usize, tmp: []f32) void {
@@ -1309,5 +1325,80 @@ test "exl3 maxAbsWeight and int8WeightScale bound every active codebook and rate
             try t.expect(mx * inv_f16 < 127.5);
             try t.expectApproxEqAbs(@as(f32, 1.0), inv_f16 * sc.sw_f32, 1e-6);
         }
+    }
+}
+
+test "exl3 the eight-lane column Hadamard equals hadamard128 bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(111);
+    const r = prng.random();
+    const cases = [_]usize{ 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129, 255, 256 };
+    for (cases) |out| {
+        const want = try t.allocator.alloc(f32, HAD_DIM * out);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, HAD_DIM * out);
+        defer t.allocator.free(got);
+        for (want) |*v| v.* = r.floatNorm(f32);
+        @memcpy(got, want);
+        var col: [HAD_DIM]f32 = undefined;
+        var j: usize = 0;
+        while (j < out) : (j += 1) {
+            for (&col, 0..) |*v, i| v.* = want[i * out + j];
+            hadamard128(&col);
+            for (col, 0..) |v, i| want[i * out + j] = v;
+        }
+        j = 0;
+        while (j + had_lanes8 <= out) : (j += had_lanes8) {
+            var cols8: [HAD_DIM]HadVec8 = undefined;
+            for (0..HAD_DIM) |i| cols8[i] = got[i * out + j ..][0..had_lanes8].*;
+            hadamard128Cols8(&cols8);
+            for (0..HAD_DIM) |i| got[i * out + j ..][0..had_lanes8].* = cols8[i];
+        }
+        while (j < out) : (j += 1) {
+            for (&col, 0..) |*v, i| v.* = got[i * out + j];
+            hadamard128(&col);
+            for (col, 0..) |v, i| got[i * out + j] = v;
+        }
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "exl3 the eight-lane column Hadamard keeps NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const out = 33;
+    const want = try t.allocator.alloc(f32, HAD_DIM * out);
+    defer t.allocator.free(want);
+    const got = try t.allocator.alloc(f32, HAD_DIM * out);
+    defer t.allocator.free(got);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (want, 0..) |*v, i| v.* = specials[i % specials.len];
+    @memcpy(got, want);
+    var col: [HAD_DIM]f32 = undefined;
+    var j: usize = 0;
+    while (j < out) : (j += 1) {
+        for (&col, 0..) |*v, i| v.* = want[i * out + j];
+        hadamard128(&col);
+        for (col, 0..) |v, i| want[i * out + j] = v;
+    }
+    j = 0;
+    while (j + had_lanes8 <= out) : (j += had_lanes8) {
+        var cols8: [HAD_DIM]HadVec8 = undefined;
+        for (0..HAD_DIM) |i| cols8[i] = got[i * out + j ..][0..had_lanes8].*;
+        hadamard128Cols8(&cols8);
+        for (0..HAD_DIM) |i| got[i * out + j ..][0..had_lanes8].* = cols8[i];
+    }
+    while (j < out) : (j += 1) {
+        for (&col, 0..) |*v, i| v.* = got[i * out + j];
+        hadamard128(&col);
+        for (col, 0..) |v, i| got[i * out + j] = v;
+    }
+    for (want, got) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
     }
 }

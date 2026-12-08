@@ -188,7 +188,30 @@ fn record(trunk: *Trunk, tensor: []const u8, file: []const u8) !void {
 
 pub fn bf16FromF32(v: f32) u16 {
     const bits: u32 = @bitCast(v);
-    return @truncate((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+    // Wrapping: a negative NaN with a low half >= 0x8000 (e.g. 0xFFFF_FFFF) carries past u32.
+    return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+}
+
+const Bf16Words = @Vector(8, u32);
+const Bf16Halves = @Vector(8, u16);
+const Bf16Shift = @Vector(8, u5);
+
+/// `bf16FromF32` over a whole slice, eight elements per vector: the identical integer expression on
+/// `@Vector(8, u32)` lanes and the same `@truncate`, so every input (NaN, Inf, subnormals, ties) narrows to
+/// the same bits.
+pub fn bf16FromF32Slice(src: []const f32, out: []u16) void {
+    std.debug.assert(out.len >= src.len);
+    const bias: Bf16Words = @splat(0x7fff);
+    const one: Bf16Words = @splat(1);
+    const shift: Bf16Shift = @splat(16);
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const bits: Bf16Words = @bitCast(src[i..][0..8].*);
+        const rounded = (bits +% bias +% ((bits >> shift) & one)) >> shift;
+        const narrow: Bf16Halves = @truncate(rounded);
+        out[i..][0..8].* = narrow;
+    }
+    while (i < src.len) : (i += 1) out[i] = bf16FromF32(src[i]);
 }
 
 /// The layer a served router name belongs to (`language_model.model.layers.L.mlp.gate.weight`).
@@ -1340,4 +1363,58 @@ test "pack: a shard write that fails removes its temp file" {
 
     try t.expectError(error.FileTooBig, b.flush(io, tmp.dir, "model.safetensors", &.{}));
     try t.expectError(error.FileNotFound, tmp.dir.access(io, ".model.safetensors.tmp", .{}));
+}
+
+test "pack: the eight-lane bf16 narrowing equals bf16FromF32 for every input" {
+    const t = std.testing;
+    const lens = [_]usize{
+        0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 4096,
+    };
+    var prng = std.Random.DefaultPrng.init(81);
+    const r = prng.random();
+    for (lens) |n| {
+        const src = try t.allocator.alloc(f32, n);
+        defer t.allocator.free(src);
+        const want = try t.allocator.alloc(u16, n);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(u16, n);
+        defer t.allocator.free(got);
+        for (src) |*v| v.* = r.floatNorm(f32);
+        for (src, 0..) |v, i| want[i] = bf16FromF32(v);
+        bf16FromF32Slice(src, got);
+        try t.expectEqualSlices(u16, want, got);
+    }
+}
+
+test "pack: the eight-lane bf16 narrowing keeps every NaN, Inf, subnormal and tie" {
+    const t = std.testing;
+    const specials = [_]u32{
+        0x0000_0000, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000,
+        0x0000_0001, 0x807F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x3F80_0000, 0xBF80_0000,
+        0x0080_0000, 0x8080_0000, 0x7FFF_FFFF, 0x3F80_8000, 0x3F80_7FFF,
+        0x7F7F_8000, 0x7F7F_FFFF, 0x0000_8000, 0x0000_7FFF, 0xFFFF_8000, 0xFFFF_FFFF,
+    };
+    const n = specials.len * 8;
+    const src = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(src);
+    const want = try t.allocator.alloc(u16, n);
+    defer t.allocator.free(want);
+    const got = try t.allocator.alloc(u16, n);
+    defer t.allocator.free(got);
+    for (0..n) |i| src[i] = @bitCast(specials[i % specials.len]);
+    for (src, 0..) |v, i| want[i] = bf16FromF32(v);
+    bf16FromF32Slice(src, got);
+    try t.expectEqualSlices(u16, want, got);
+
+    // Every tie: the low half exactly 0x8000 must round to the even neighbour.
+    const ties = try t.allocator.alloc(f32, 1 << 12);
+    defer t.allocator.free(ties);
+    const tie_want = try t.allocator.alloc(u16, ties.len);
+    defer t.allocator.free(tie_want);
+    const tie_got = try t.allocator.alloc(u16, ties.len);
+    defer t.allocator.free(tie_got);
+    for (ties, 0..) |*v, i| v.* = @bitCast(@as(u32, @intCast(i)) << 16 | 0x8000);
+    for (ties, 0..) |v, i| tie_want[i] = bf16FromF32(v);
+    bf16FromF32Slice(ties, tie_got);
+    try t.expectEqualSlices(u16, tie_want, tie_got);
 }

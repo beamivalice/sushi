@@ -36,6 +36,25 @@ const offline = @import("arch/offline.zig");
 
 pub const ENV_VAR = "SUSHI_IMATRIX_OUT";
 
+const decode_lanes = 8;
+const DecodeFloats = @Vector(decode_lanes, f32);
+
+/// Little-endian f32 blob decode: one 32-byte load and `@bitCast` to eight lanes, so the load combine is not
+/// blocked by a per-element `readInt`. On a little-endian host the bytes are identical for every u32.
+fn decodeF32Le(slice: []const u8, vals: []f32) void {
+    std.debug.assert(slice.len >= vals.len * 4);
+    if (comptime @import("builtin").cpu.arch.endian() != .little) {
+        for (vals, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
+        return;
+    }
+    var i: usize = 0;
+    while (i + decode_lanes <= vals.len) : (i += decode_lanes) {
+        const bytes: @Vector(decode_lanes * 4, u8) = slice[i * 4 ..][0 .. decode_lanes * 4].*;
+        vals[i..][0..decode_lanes].* = @as(DecodeFloats, @bitCast(bytes));
+    }
+    while (i < vals.len) : (i += 1) vals[i] = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
+}
+
 /// How the SOURCE checkpoint names a decoder layer and the layer's expert block. The converter looks the imatrix up
 /// by those names, never by the engine's internal module names, and they differ per checkpoint. An arch declares
 /// its own (`imatrix_naming` in its `kld` module).
@@ -592,7 +611,7 @@ pub const Collector = struct {
                 const vals = try self.allocator.alloc(f32, elems);
                 defer self.allocator.free(vals);
                 const slice = body[tm.lo..tm.hi];
-                for (vals, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
+                decodeF32Le(slice, vals);
                 entry[1].* = try mlx.newData(vals.ptr, tm.shape[0..tm.ndim], .float32);
             }
         }
@@ -981,4 +1000,55 @@ test "a collector armed only for rows has no file to flush" {
     defer _ = mlx.mlx_array_free(ia);
     try col.observeGateUp(0, xa, ia);
     try testing.expectEqual(@as(u64, 0), try col.flush());
+}
+
+test "imatrix: the eight-lane LE f32 decode equals readInt for every length" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(121);
+    const r = prng.random();
+    const lens = [_]usize{
+        0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 4096,
+    };
+    for (lens) |n| {
+        const slice = try t.allocator.alloc(u8, n * 4);
+        defer t.allocator.free(slice);
+        const want = try t.allocator.alloc(f32, n);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, n);
+        defer t.allocator.free(got);
+        for (slice) |*v| v.* = r.int(u8);
+        for (want, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
+        decodeF32Le(slice, got);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+        // An unaligned start: the 32-byte loads must not assume the slice is 4-byte aligned.
+        const off = try t.allocator.alloc(u8, n * 4 + 1);
+        defer t.allocator.free(off);
+        @memcpy(off[1..], slice);
+        @memset(got, 0);
+        decodeF32Le(off[1..], got);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "imatrix: the eight-lane LE f32 decode keeps NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const specials = [_]u32{
+        0x0000_0000, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0xFFC0_0000,
+        0x0000_0001, 0x807F_FFFF, 0x7F7F_FFFF, 0xFF7F_FFFF, 0x3F80_0000, 0xBF80_0000,
+        0x0080_0000, 0x8080_0000, 0x7FFF_FFFF, 0xFFFF_FFFF,
+    };
+    const n = specials.len * 8;
+    const slice = try t.allocator.alloc(u8, n * 4);
+    defer t.allocator.free(slice);
+    const want = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(want);
+    const got = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(got);
+    for (0..n) |i| std.mem.writeInt(u32, slice[i * 4 ..][0..4], specials[i % specials.len], .little);
+    for (want, 0..) |*v, i| v.* = @bitCast(std.mem.readInt(u32, slice[i * 4 ..][0..4], .little));
+    decodeF32Le(slice, got);
+    for (want, got) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
 }
