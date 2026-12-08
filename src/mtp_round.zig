@@ -163,12 +163,13 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
     };
 }
 
-/// May a lookup stand in for this request's next MTP chain? Not for a batched head or a
-/// planner-owned round, which builds every chain as a group.
+/// May a lookup stand in for this request's next solo MTP chain? Disabled when lookup is
+/// off, there is no MTP head, or the request is mid-batched-head build (grouped rounds run
+/// `mtpGroupLookupChain` directly in `mtp_tick.zig`). Returning to solo after planner
+/// ownership re-enables lookup cleanly.
 pub fn mtpLookupAllowed(self: *const Generator) bool {
     if (self.opts.lookup_disabled) return false;
-    if (self.mtp == null or self.mtp_batch_head) return false;
-    return !(group_planner.enabled() and self.mtp_planner_owned);
+    return self.mtp != null and !self.mtp_batch_head;
 }
 
 /// The width the lookup gate prices the MTP chain at: the one its rounds have been drafting,
@@ -218,17 +219,18 @@ pub fn mtpLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_look
     return self.ensureLookupIndex(allocator);
 }
 
-/// A chain of the context's continuation after `t1`, or null when the gate
-/// prefers the MTP head.
-pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !?MtpPreDraft {
-    if (!mtpLookupAllowed(self)) return null;
+fn mtpBuildLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32, group_max_width: ?u32) !?MtpPreDraft {
     const idx = try mtpLookupIndex(self, allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
-    const lookup_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.active);
-    const got = idx.match(t1, lookup_cap);
+    if (remaining == 0) return null;
+    const base_cap = depth_bounds.lookupCap(mtp_policy.mtpLookupDraftCap(&self.xfm.config), depth_bounds.active);
+    const lookup_cap = if (group_max_width) |w| @min(base_cap, w) else base_cap;
+    if (lookup_cap == 0) return null;
+    const got = idx.matchBest(t1, lookup_cap);
     const kv = self.mtpKvLen();
     const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
-    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema)));
+    const price_width = if (group_max_width != null) plan.m_lo else mtpLookupPriceWidth(plan, self.mtp_lookup.round_drafted_ema);
+    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup.ema, self.mtp_lookup.round_ema, self.mtp_lookup.streak, mtpLookupCostsFor(src, price_width));
     if (k == 0 or k < depth_bounds.floorFor(depth_bounds.active, lookup_cap)) return null;
     const Once = struct {
         var logged = false;
@@ -283,6 +285,21 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
         .m = k,
         .lookup = true,
     };
+}
+
+/// A chain of the context's continuation after `t1`, or null when the gate
+/// prefers the MTP head.
+pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !?MtpPreDraft {
+    if (!mtpLookupAllowed(self)) return null;
+    return mtpBuildLookupChain(self, allocator, plan, t1, null);
+}
+
+/// Grouped prompt-lookup copy-drafting for one slot inside `runBatchedMtpHeadTick`:
+/// fills up to `max_width` draft tokens directly from the committed prompt/output index
+/// at zero MTP head cost, or returns null so the slot rides the batched MTP head step.
+pub fn mtpGroupLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32, max_width: u32) !?MtpPreDraft {
+    if (self.opts.lookup_disabled or self.mtp == null or max_width == 0) return null;
+    return mtpBuildLookupChain(self, allocator, plan, t1, max_width);
 }
 
 /// Build draft steps [from..to) of `chain` — graph construction only, no
@@ -463,7 +480,7 @@ pub fn mtpChainDispatchBatched(chains: []const MtpPreDraft) !void {
     var any = false;
     for (chains) |chain| {
         const to = chain.n_drafted;
-        if (to == 0) continue;
+        if (chain.lookup or to == 0) continue;
         any = true;
         for (chain.draft_arrs[0..to]) |arr| _ = mlx.mlx_vector_array_append_value(ev, arr);
         if (chain.q_probs) |slots| {
@@ -481,7 +498,7 @@ pub fn mtpChainDispatchBatched(chains: []const MtpPreDraft) !void {
 pub fn mtpDraftActiveRows(chains: []const MtpPreDraft, step: u32, indices: []usize) usize {
     var n: usize = 0;
     for (chains, 0..) |chain, row| {
-        if (step >= chain.m) continue;
+        if (chain.lookup or step < chain.n_drafted or step >= chain.m) continue;
         indices[n] = row;
         n += 1;
     }
@@ -1563,9 +1580,13 @@ pub fn mtpGroupAccept(gens: []const *Generator, states: []const *MtpRoundState) 
         st.releasePreparedAccept();
     };
     for (gens[0..n], states[0..n]) |gen, st| {
-        for (st.chain.draft_arrs[0..st.chain.m]) |arr| _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
-        _ = mlx.mlx_vector_array_append_value(eval_vec, st.new_hidden);
-        _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_hidden_all);
+        if (st.plain_rider) {
+            if (gen.mtp != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.new_hidden);
+        } else {
+            for (st.chain.draft_arrs[0..st.chain.m]) |arr| _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
+            _ = mlx.mlx_vector_array_append_value(eval_vec, st.new_hidden);
+            _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_hidden_all);
+        }
         if (!sampler.isGreedyTemperature(gen.sampling.temperature)) continue;
         const glue_a = try arch_cooler.beginGlue(gen.xfm);
         errdefer glue_a.abort();
@@ -1619,6 +1640,17 @@ pub fn mtpGroupSampledAccept(
     var k: usize = 0;
     for (gens, states, 0..) |gen, st, i| {
         if (sampler.isGreedyTemperature(gen.sampling.temperature)) continue;
+        if (st.plain_rider) {
+            if (mtp_policy.mtpDrawsAtPositions(gen)) {
+                st.corr = try sampler.verifyDraws(st.verify_logits, 0, gen.sampling, s);
+            } else {
+                const drawn = try sampler.sampleTokenLazy(st.verify_logits, mtpSamplingDraw(gen, gen.sampling), s);
+                defer _ = mlx.mlx_array_free(drawn);
+                st.corr = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_astype(&st.corr, drawn, .int32, s));
+            }
+            continue;
+        }
         if (mtp_policy.mtpDrawsAtPositions(gen)) {
             st.corr = try sampler.verifyDraws(st.verify_logits, st.chain.m, gen.sampling, s);
             continue;
@@ -1684,6 +1716,138 @@ pub fn mtpGroupSampledAccept(
 /// then even a full accept takes the rollback arm (KV + SSM clamp to `1 + m`).
 pub fn mtpStopPrefix(drafts: []const u32, accepted: u32, eos: []const u32) spec_commit.StopPrefix {
     return spec_commit.stopPrefix(drafts, accepted, eos);
+}
+
+/// Builds a 1-token (`width = 0`) rider state so a plain slot shares the grouped verify
+/// trunk forward instead of paying a second full trunk forward pass.
+pub fn mtpPlainRiderInit(self: *Generator) !MtpRoundState {
+    const t1 = self.next_token_id;
+    const tok_i32: i32 = @intCast(t1);
+    const shape = [_]c_int{ 1, 1 };
+    const glue = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue.abort();
+    var verify_input = try mlx.newData(&tok_i32, &shape, .int32);
+    errdefer _ = mlx.mlx_array_free(verify_input);
+    try glue.keep(&verify_input);
+    try glue.end();
+    const zero_plan = MtpRoundPlan{ .m_lo = 0, .m_hi = 0, .tau_ln = 0 };
+    return .{
+        .chain = .{
+            .plan = zero_plan,
+            .off0 = 0,
+            .head_input_rows = 0,
+            .t1 = t1,
+            .t1_arr = .{ .ctx = null },
+            .drafts = &.{},
+            .draft_arrs = undefined,
+            .n_drafted = 0,
+            .conf_arrs = null,
+            .n_conf = 0,
+            .q_probs = null,
+            .n_qp = 0,
+            .h_chain = null,
+            .m = 0,
+        },
+        .tracing = false,
+        .ph = io_util.Stopwatch.init(self.timer.io),
+        .round_watch = io_util.Stopwatch.init(self.timer.io),
+        .kv_step_snap = self.ctx.cache.step,
+        .kv_snap = null,
+        .moe_seq_offset_snap = self.ctx.moe_seq_offset.*,
+        .verify_input = verify_input,
+        .verify_len = 1,
+        .plain_rider = true,
+    };
+}
+
+/// Finishes a width-0 plain rider that shared a grouped verify forward: samples its next token,
+/// refreshes `last_hidden` for MTP-capable slots without touching head cache/stash or MTP stats,
+/// frees transient SSM capture / rollback handles, and commits the 1 emitted token.
+pub fn mtpPlainRiderFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRoundState) !?DrafterStepResult {
+    var failed = false;
+    defer if (!failed) {
+        if (st.verify_rollback) |*saved| saved.deinit();
+        st.verify_rollback = null;
+        st.verify_ctx = null;
+    };
+    errdefer failed = true;
+    std.debug.assert(st.plain_rider);
+    defer if (self.ctx.ssm_entries) |entries| {
+        for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
+    };
+
+    const t1 = st.chain.t1;
+    const stochastic = !sampler.isGreedyTemperature(self.sampling.temperature);
+    const next_pending: u32 = blk: {
+        if (stochastic) {
+            if (st.corr.ctx != null) {
+                try mlx.check(mlx.mlx_array_eval(st.corr));
+                var v: i32 = 0;
+                try mlx.check(mlx.mlx_array_item_int32(&v, st.corr));
+                break :blk @intCast(v);
+            }
+            const lazy = try self.sampleLazy(st.verify_logits);
+            defer _ = mlx.mlx_array_free(lazy);
+            try mlx.check(mlx.mlx_array_eval(lazy));
+            var v: i32 = 0;
+            try mlx.check(mlx.mlx_array_item_int32(&v, lazy));
+            break :blk @intCast(v);
+        }
+        var verify_argmax = st.verify_argmax;
+        st.verify_argmax = .{};
+        defer verify_argmax.deinit();
+        if (!verify_argmax.present()) {
+            const glue_arg = try arch_cooler.beginGlue(self.xfm);
+            errdefer glue_arg.abort();
+            verify_argmax = try verifyArgmax(st.verify_logits, self.sampling.suppress_mask, self.xfm.s);
+            if (verify_argmax.present()) try glue_arg.keep(&verify_argmax.arr);
+            try glue_arg.end();
+        }
+        try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
+        const ids = try verify_argmax.ids(1);
+        break :blk @intCast(ids[0]);
+    };
+
+    if (st.verify_logits.ctx != null) {
+        _ = mlx.mlx_array_free(st.verify_logits);
+        st.verify_logits = .{ .ctx = null };
+    }
+    if (st.verify_hidden_all.ctx != null) {
+        _ = mlx.mlx_array_free(st.verify_hidden_all);
+        st.verify_hidden_all = .{ .ctx = null };
+    }
+    if (stochastic and mtp_policy.mtpDrawsAtPositions(self)) {
+        self.sampling.draw +%= 1;
+    }
+
+    const tokens = try allocator.alloc(u32, 1);
+    errdefer allocator.free(tokens);
+    tokens[0] = t1;
+    try self.generated_ids.append(allocator, t1);
+
+    if (self.mtp != null and st.new_hidden.ctx != null) {
+        if (self.has_last_hidden) _ = mlx.mlx_array_free(self.last_hidden);
+        self.last_hidden = st.new_hidden;
+        st.new_hidden = .{ .ctx = null };
+        self.has_last_hidden = true;
+        self.mtp_hidden_stale = false;
+    } else if (st.new_hidden.ctx != null) {
+        _ = mlx.mlx_array_free(st.new_hidden);
+        st.new_hidden = .{ .ctx = null };
+    }
+
+    if (group_planner.enabled() and self.mtp_planner_owned) {
+        self.mtp_planner_plain_ticks += 1;
+    }
+    self.next_token_id = next_pending;
+    self.advanceStep(1);
+    self.trunk_stands_at = self.ctx.moe_seq_offset.*;
+    self.thoughtPointTake();
+    st.retained = 1;
+    return DrafterStepResult{
+        .tokens = tokens,
+        .accepted_tokens = 0,
+    };
 }
 
 // Cap accepted drafts with capAcceptedForTokenBudget before committing.
@@ -2251,6 +2415,8 @@ pub const MtpRoundState = struct {
     verify_input: mlx.mlx_array,
     /// Positions the verify forward ran; `1 + m` solo, the group's widest row batched.
     verify_len: u32,
+    /// True when a width-0 plain slot rides the grouped verify forward (no MTP head or spec stats).
+    plain_rider: bool = false,
     /// `c_n`: the positions this row committed, stamped by the finish.
     retained: u32 = 0,
     verify_rollback: ?Trunk.VerifyRollback = null,
@@ -2572,6 +2738,10 @@ test "group acceptance: every row's verdict comes from its OWN am, at any accept
 
 test "batched MTP draft rows stop at their own depth" {
     var chains: [3]MtpPreDraft = undefined;
+    for (&chains) |*c| {
+        c.lookup = false;
+        c.n_drafted = 0;
+    }
     chains[0].m = 4;
     chains[1].m = 1;
     chains[2].m = 3;
@@ -2588,8 +2758,10 @@ test "batched MTP draft rows stop without touching inactive generators" {
     var gens: [2]Generator = undefined;
     var ptrs = [_]*Generator{ &gens[0], &gens[1] };
     var chains: [2]MtpPreDraft = undefined;
+    chains[0].lookup = false;
     chains[0].m = 4;
     chains[0].n_drafted = 4;
+    chains[1].lookup = false;
     chains[1].m = 1;
     chains[1].n_drafted = 1;
     try mtpChainBuildBatched(&ptrs, &chains, 4, 9);
@@ -2781,7 +2953,7 @@ test "cold grouped MTP head seeds the solo position and preserves valid origins"
     try testing.expectEqual(@as(c_int, 10), mtpBatchHeadPosition(1, 9));
 }
 
-test "mtpLookupAllowed: the qwen4 and MiMo heads, also at a pinned depth, never a batched head or a planner-owned round" {
+test "mtpLookupAllowed: allows solo qwen4 and MiMo heads even after planner ownership, skips active batched head or disabled lookup" {
     if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2") or !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
     const bounds_before = depth_bounds.active;
     const planner = group_planner.enabled_override;
@@ -2812,13 +2984,140 @@ test "mtpLookupAllowed: the qwen4 and MiMo heads, also at a pinned depth, never 
     try testing.expect(!mtpLookupAllowed(&g));
     g.mtp_batch_head = false;
 
+    // Returning to solo after planner ownership re-enables lookup cleanly.
     g.mtp_planner_owned = true;
-    try testing.expect(!mtpLookupAllowed(&g));
+    try testing.expect(mtpLookupAllowed(&g));
     group_planner.enabled_override = false;
     try testing.expect(mtpLookupAllowed(&g));
 
     g.opts.lookup_disabled = true;
     try testing.expect(!mtpLookupAllowed(&g));
+}
+
+test "mtpDraftActiveRows skips lookup chains and already-drafted steps while keeping MTP head chains active" {
+    const base_chain: MtpPreDraft = .{
+        .plan = .{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 },
+        .off0 = 0,
+        .t1 = 1,
+        .t1_arr = .{ .ctx = null },
+        .drafts = &.{},
+        .draft_arrs = undefined,
+        .n_drafted = 0,
+        .conf_arrs = null,
+        .n_conf = 0,
+        .q_probs = null,
+        .n_qp = 0,
+        .h_chain = null,
+        .m = 3,
+        .lookup = false,
+    };
+    var chains: [4]MtpPreDraft = @splat(base_chain);
+    // Row 0: lookup chain (5 drafts already filled); Row 1: MTP depth 3; Row 2: lookup (4 drafts); Row 3: MTP depth 2.
+    chains[0].lookup = true;
+    chains[0].m = 5;
+    chains[0].n_drafted = 5;
+    chains[2].lookup = true;
+    chains[2].m = 4;
+    chains[2].n_drafted = 4;
+    chains[3].m = 2;
+
+    var idx: [4]usize = undefined;
+    try testing.expectEqual(@as(usize, 2), mtpDraftActiveRows(&chains, 0, &idx));
+    try testing.expectEqualSlices(usize, &.{ 1, 3 }, idx[0..2]);
+    try testing.expectEqual(@as(usize, 2), mtpDraftActiveRows(&chains, 1, &idx));
+    try testing.expectEqualSlices(usize, &.{ 1, 3 }, idx[0..2]);
+    try testing.expectEqual(@as(usize, 1), mtpDraftActiveRows(&chains, 2, &idx));
+    try testing.expectEqualSlices(usize, &.{1}, idx[0..1]);
+    try testing.expectEqual(@as(usize, 0), mtpDraftActiveRows(&chains, 3, &idx));
+}
+
+test "mtpPlainRiderFinish commits one token, refreshes hidden without touching MTP stats, and releases handles cleanly" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "qwen4_exp" };
+    xfm.arch = @import("arch/registry.zig").ofModelType("qwen4_exp").?;
+    xfm.arch_state = .{};
+    xfm.s = cpu;
+    xfm.spec = .{};
+    xfm.cooler_budget = .{};
+
+    var kv: trunk.KVCache = undefined;
+    kv.step = 5;
+    var off: usize = 6;
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{
+        .cache = &kv,
+        .moe_seq_offset = &off,
+        .ssm_entries = null,
+        .vision_embeddings = null,
+        .capture_hidden = null,
+        .arch_ctx = .{},
+    };
+    gen.sampling = .{ .temperature = 0 };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.next_token_id = 42;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 32;
+    gen.eos_token_ids = &.{2};
+    gen.mtp = MtpHeadRef.of("qwen4", &xfm);
+    gen.mtp_hist_stash = null;
+    gen.mtp_attempted = 7;
+    gen.mtp_drafted_tokens = 21;
+    gen.mtp_accepted_tokens = 15;
+    gen.mtp_planner_owned = true;
+    gen.mtp_planner_plain_ticks = 3;
+    gen.mtp_planner_spec_rounds = 4;
+    gen.mtp_hidden_stale = true;
+    gen.has_last_hidden = false;
+    gen.last_hidden = .{ .ctx = null };
+    gen.thought_point = null;
+    gen.trunk_stands_at = 5;
+    gen.end_point_armed = false;
+    defer if (gen.has_last_hidden) {
+        _ = mlx.mlx_array_free(gen.last_hidden);
+    };
+
+    var st = try mtpPlainRiderInit(&gen);
+    defer st.deinit(testing.allocator);
+    try testing.expect(st.plain_rider);
+    try testing.expectEqual(@as(u32, 1), st.verify_len);
+    try testing.expectEqual(@as(u32, 0), st.chain.m);
+
+    // Logits [1, 1, 4] preferring token 3.
+    const logits_data = [_]f32{ 0.1, 0.2, 0.3, 9.5 };
+    const logits_shape = [_]c_int{ 1, 1, 4 };
+    st.verify_logits = mlx.mlx_array_new_data(&logits_data, &logits_shape, 3, .float32);
+    const hidden_data = [_]f32{ 1.0, 2.0 };
+    const hidden_shape = [_]c_int{ 1, 1, 2 };
+    st.new_hidden = mlx.mlx_array_new_data(&hidden_data, &hidden_shape, 3, .float32);
+    st.verify_hidden_all = mlx.mlx_array_new_data(&hidden_data, &hidden_shape, 3, .float32);
+
+    const res = (try mtpPlainRiderFinish(&gen, testing.allocator, &st)) orelse return error.TestUnexpectedNull;
+    defer testing.allocator.free(res.tokens);
+    try testing.expectEqualSlices(u32, &.{42}, res.tokens);
+    try testing.expectEqual(@as(u32, 0), res.accepted_tokens);
+    try testing.expectEqual(@as(u32, 3), gen.next_token_id);
+    try testing.expectEqual(@as(u32, 1), gen.completion_tokens);
+    try testing.expectEqual(@as(u32, 1), st.retained);
+    try testing.expect(gen.has_last_hidden);
+    try testing.expect(!gen.mtp_hidden_stale);
+    // Plain rider increments plain ticks only — MTP spec counters and stash are untouched.
+    try testing.expectEqual(@as(u32, 4), gen.mtp_planner_plain_ticks);
+    try testing.expectEqual(@as(u32, 4), gen.mtp_planner_spec_rounds);
+    try testing.expectEqual(@as(u64, 7), gen.mtp_attempted);
+    try testing.expectEqual(@as(u64, 21), gen.mtp_drafted_tokens);
+    try testing.expectEqual(@as(u64, 15), gen.mtp_accepted_tokens);
+    try testing.expect(gen.mtp_hist_stash == null);
 }
 
 test "mtpLookupCostsFor: a lookup is the MTP round at its draft count minus the head steps, until the lookup row is measured" {

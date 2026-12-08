@@ -116,7 +116,7 @@ pub fn choose(rows: []const Row, provider: anytype) Decision {
     const base_ms_per_tok = lower / @as(f32, @floatFromInt(rows.len));
     var max_cap: u8 = 0;
     for (rows) |row| max_cap = @max(max_cap, row.cap);
-    for ([_]u8{ 1, 2, 4, 8, 16 }) |width| {
+    for ([_]u8{ 1, 2, 3, 4, 6, 8, 16 }) |width| {
         var base: [MAX_ROWS]u8 = @splat(0);
         for (rows, 0..) |row, i| base[i] = @min(width, row.cap);
         consider(rows, provider, base[0..rows.len], base_ms_per_tok, &decision);
@@ -333,18 +333,42 @@ pub fn action(width: u8, hidden_stale: bool) Action {
     return if (width == 0) .plain else if (hidden_stale) .prime else .speculate;
 }
 
+/// Recorded probe count where stage-1 (width 2, anchoring depth-1/2 history and the grouped
+/// marginal row-cost slope) ends and stage-2 (wider depth 3..4 exploration) begins.
+pub const CALIBRATION_WIDE_START: u8 = MIN_SAMPLES;
 /// The probe count at which a row's calibration is over (`probeWidth`); a row whose probe a measured price refused
 /// is set to it.
-pub const CALIBRATION_DONE: u8 = 16;
+pub const CALIBRATION_DONE: u8 = 2 * MIN_SAMPLES;
 
 pub fn probeWidth(rounds: u8, remaining: u32, cap: u8) ?u8 {
-    if (remaining < 96 or rounds >= CALIBRATION_DONE) return null;
-    const width: u8 = if (rounds < 4) 1 else if (rounds < 12) 2 else 4;
-    return if (width <= cap) width else null;
+    if (remaining < 96 or rounds >= CALIBRATION_DONE or cap == 0) return null;
+    if (rounds < CALIBRATION_WIDE_START) return @min(@as(u8, 2), cap);
+    if (cap <= 2) return null;
+    return @min(@as(u8, 4), cap);
+}
+
+/// Narrow a latency-blocked calibration probe one step by reducing every row at the current
+/// maximum width by 1 (e.g. `{4,4,2,2} -> {3,3,2,2} -> {2,2,2,2} -> {1,1,1,1}`).
+/// Returns false once no narrower positive width exists (`max <= 1`).
+pub fn stepDownProbe(widths: []u8) bool {
+    var widest: u8 = 0;
+    for (widths) |w| widest = @max(widest, w);
+    if (widest <= 1) return false;
+    for (widths) |*w| {
+        if (w.* == widest) w.* -= 1;
+    }
+    return true;
 }
 
 pub fn shouldProbe(decision: Decision, rounds: u8) bool {
-    if (rounds < 12) return true;
+    if (rounds < CALIBRATION_WIDE_START) return true;
+    if (rounds < CALIBRATION_DONE) {
+        // Stage 2 (width 3..4): run when choose() is still plain or capped at <= 2 so
+        // high-acceptance rows can discover whether wider widths beat width 2.
+        for (decision.widths[0..decision.n]) |width| if (width > 2) return false;
+        return true;
+    }
+    // Past calibration: only plain decisions may trigger recovery probes.
     for (decision.widths[0..decision.n]) |width| if (width > 0) return false;
     return true;
 }
@@ -355,7 +379,7 @@ pub const Recovery = struct {
     burst: u8 = 0,
 
     pub fn width(self: Recovery, completed: u32, remaining: u32, cap: u8, probes: u8) ?u8 {
-        if (probes < 12 or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
+        if (probes < CALIBRATION_WIDE_START or remaining < 96 or cap == 0 or self.rounds >= 8) return null;
         if (self.burst == 0 and completed -| self.last_spec_tokens < 48) return null;
         return @min(2, cap);
     }
@@ -376,59 +400,75 @@ test "zero dispatches plain and stale hidden must prime before speculation" {
 }
 
 test "calibration is bounded and declines near the token budget" {
-    try testing.expectEqual(@as(?u8, 1), probeWidth(0, 300, 4));
-    try testing.expectEqual(@as(?u8, 1), probeWidth(3, 300, 4));
-    try testing.expectEqual(@as(?u8, 2), probeWidth(4, 300, 4));
-    try testing.expectEqual(@as(?u8, 2), probeWidth(11, 300, 4));
-    try testing.expectEqual(@as(?u8, 4), probeWidth(12, 300, 4));
-    try testing.expect(probeWidth(16, 300, 4) == null);
+    try testing.expectEqual(@as(?u8, 2), probeWidth(0, 300, 4));
+    try testing.expectEqual(@as(?u8, 2), probeWidth(CALIBRATION_WIDE_START - 1, 300, 4));
+    try testing.expectEqual(@as(?u8, 4), probeWidth(CALIBRATION_WIDE_START, 300, 4));
+    try testing.expectEqual(@as(?u8, 3), probeWidth(CALIBRATION_WIDE_START, 300, 3));
+    try testing.expectEqual(@as(?u8, 1), probeWidth(0, 300, 1));
+    try testing.expect(probeWidth(CALIBRATION_DONE, 300, 4) == null);
     try testing.expect(probeWidth(0, 95, 4) == null);
-    try testing.expect(probeWidth(4, 300, 1) == null);
-    try testing.expect(probeWidth(12, 300, 2) == null);
+    try testing.expect(probeWidth(CALIBRATION_WIDE_START, 300, 1) == null);
+    try testing.expect(probeWidth(CALIBRATION_WIDE_START, 300, 2) == null);
 }
 
-test "calibration reaches width two then stops before a losing wider probe" {
+test "stepDownProbe narrows the widest rows step by step until width one" {
+    var w = [_]u8{ 4, 4, 2, 2 };
+    try testing.expect(stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 3, 3, 2, 2 }, &w);
+    try testing.expect(stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 2, 2 }, &w);
+    try testing.expect(stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, &w);
+    try testing.expect(!stepDownProbe(&w));
+    try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 1 }, &w);
+}
+
+test "calibration probes width two then wider widths until choose climbs or calibration finishes" {
     var decision = Decision{ .n = 4 };
-    try testing.expect(shouldProbe(decision, 3));
+    try testing.expect(shouldProbe(decision, 0));
+    try testing.expect(shouldProbe(decision, CALIBRATION_WIDE_START - 1));
     decision.widths[0] = 2;
-    try testing.expect(shouldProbe(decision, 11));
-    try testing.expect(!shouldProbe(decision, 12));
+    try testing.expect(shouldProbe(decision, CALIBRATION_WIDE_START));
+    try testing.expect(!shouldProbe(decision, CALIBRATION_DONE));
+    decision.widths[0] = 3;
+    try testing.expect(!shouldProbe(decision, CALIBRATION_WIDE_START));
     decision.widths[0] = 0;
-    try testing.expect(shouldProbe(decision, 12));
+    try testing.expect(shouldProbe(decision, CALIBRATION_WIDE_START));
+    try testing.expect(shouldProbe(decision, CALIBRATION_DONE));
 }
 
 test "group recovery retries narrow depths after ordinary output and bounds its work" {
     var recovery: Recovery = .{};
     recovery.observe(30, false);
-    try testing.expect(recovery.width(77, 200, 4, 12) == null);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(78, 200, 4, 12));
+    try testing.expect(recovery.width(77, 200, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 2), recovery.width(78, 200, 4, CALIBRATION_WIDE_START));
     for (0..4) |round| {
         const completed: u32 = 78 + @as(u32, @intCast(round)) * 2;
-        try testing.expectEqual(@as(?u8, 2), recovery.width(completed, 200, 4, 12));
+        try testing.expectEqual(@as(?u8, 2), recovery.width(completed, 200, 4, CALIBRATION_WIDE_START));
         recovery.observe(completed + 2, true);
     }
-    try testing.expect(recovery.width(86, 200, 4, 12) == null);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(134, 160, 4, 12));
+    try testing.expect(recovery.width(86, 200, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 2), recovery.width(134, 160, 4, CALIBRATION_WIDE_START));
     for (0..4) |round| recovery.observe(136 + @as(u32, @intCast(round)) * 2, true);
-    try testing.expect(recovery.width(200, 100, 4, 12) == null);
+    try testing.expect(recovery.width(200, 100, 4, CALIBRATION_WIDE_START) == null);
 }
 
 test "group recovery respects calibration caps and remaining output" {
     const recovery: Recovery = .{};
-    try testing.expect(recovery.width(100, 200, 4, 11) == null);
-    try testing.expect(recovery.width(100, 95, 4, 12) == null);
-    try testing.expect(recovery.width(100, 200, 0, 12) == null);
-    try testing.expectEqual(@as(?u8, 1), recovery.width(100, 96, 1, 12));
-    try testing.expectEqual(@as(?u8, 2), recovery.width(100, 96, 2, 12));
+    try testing.expect(recovery.width(100, 200, 4, CALIBRATION_WIDE_START - 1) == null);
+    try testing.expect(recovery.width(100, 95, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expect(recovery.width(100, 200, 0, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 1), recovery.width(100, 96, 1, CALIBRATION_WIDE_START));
+    try testing.expectEqual(@as(?u8, 2), recovery.width(100, 96, 2, CALIBRATION_WIDE_START));
 }
 
 test "sustained speculation ends a recovery burst and restarts the idle requirement" {
     var recovery: Recovery = .{};
     recovery.observe(100, true);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(101, 200, 4, 12));
+    try testing.expectEqual(@as(?u8, 2), recovery.width(101, 200, 4, CALIBRATION_WIDE_START));
     recovery.observe(103, false);
-    try testing.expect(recovery.width(104, 200, 4, 12) == null);
-    try testing.expectEqual(@as(?u8, 2), recovery.width(151, 200, 4, 12));
+    try testing.expect(recovery.width(104, 200, 4, CALIBRATION_WIDE_START) == null);
+    try testing.expectEqual(@as(?u8, 2), recovery.width(151, 200, 4, CALIBRATION_WIDE_START));
     try testing.expectEqual(@as(u8, 1), recovery.rounds);
 }
 
