@@ -1,15 +1,23 @@
-//! Inkling-2 (`inkling2`) as the registry sees it: its one public face. The arch is registered so its config parses
-//! and its chat face serves, but its forward is not ported yet: `init` refuses a load with `error.Inkling2NotPorted`,
-//! and `forward`/`lmHeadForDraft` return the same error. The CPU oracle (`inkling2_ref_*.zig`) is the reference the
-//! GPU forward will be held to. See docs/inkling2-arch.md.
+//! Inkling-2 (`inkling2`) as the registry sees it: its one public face. The arch is registered, its config parses,
+//! its chat face serves, and its forward runs on the GPU ops of `inkling2_forward_ops.zig` over the real trunk
+//! (`inkling2_load.zig`) with the STQ experts of `inkling2_real.zig`. The decode state is MODULE-OWNED (one
+//! `GpuState` per model, `ownsModuleDecodeState`), so the load serves one request at a time. The CPU oracle
+//! (`inkling2_ref_*.zig`) is the reference the GPU forward is held to. See docs/inkling2-arch.md.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const mlx_ops = @import("../mlx_ops.zig");
 const trunk = @import("../trunk.zig");
 const admission = @import("../arch/admission.zig");
 const arch_config = @import("../arch/config.zig");
 const registry = @import("../arch/registry.zig");
+const model_weights = @import("../model_weights.zig");
 const config_file = @import("inkling2_config.zig");
+const inkling2_load = @import("inkling2_load.zig");
+const inkling2_real = @import("inkling2_real.zig");
+const forward_ops = @import("inkling2_forward_ops.zig");
+const ref_model = @import("inkling2_ref_model.zig");
 const Trunk = trunk.Trunk;
+const Ops = mlx_ops.Ops;
 
 pub const model_types = chat.model_types;
 pub const Config = @import("../model.zig").ModelConfig;
@@ -35,7 +43,60 @@ pub const drafter = struct { // slot:drafter
 pub const prefix = struct {}; // slot:prefix
 pub const bill = struct {}; // slot:bill
 pub const media = @import("inkling2_media.zig"); // slot:media
-pub const State = struct {};
+
+/// What `load.weights` keeps for `init`: the checkpoint directory and the STQ expert pack directory. The server
+/// hands `model_dir` only to the arch's own load; the pack comes from `SUSHI_INKLING2_PACK`.
+var saved_model_dir: ?[]const u8 = null;
+var saved_pack_dir: ?[]const u8 = null;
+
+pub const load = struct {
+    /// The generic loader would read the whole checkpoint; Inkling-2 loads its own way in `init` (trunk from
+    /// `model_dir`, experts from the pack), so this records the two directories and hands back empty weights.
+    pub fn weights(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        model_dir: []const u8,
+        config: *const Config,
+        load_vision: bool,
+    ) !?model_weights.Weights {
+        _ = .{ io, config, load_vision };
+        const pack = std.mem.span(std.c.getenv("SUSHI_INKLING2_PACK") orelse return error.Inkling2PackMissing);
+        saved_model_dir = try allocator.dupe(u8, model_dir);
+        saved_pack_dir = try allocator.dupe(u8, pack);
+        return model_weights.Weights.init(allocator);
+    }
+};
+
+pub const State = struct {
+    cfg: ?config_file.Config = null,
+    rcfg: ?ref_model.Config = null,
+    trunk: ?inkling2_load.TrunkArrays = null,
+    gw: ?forward_ops.GpuWeights = null,
+    experts: ?*inkling2_real.StqExperts = null,
+    gpu: ?forward_ops.GpuState = null,
+
+    /// The composed model, not the trunk's layers, runs every forward.
+    pub fn runsOwnModel(self: *const State) bool {
+        return self.gpu != null;
+    }
+
+    pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+        if (self.gpu) |*g| g.deinit(allocator);
+        self.gpu = null;
+        if (self.experts) |e| e.deinit();
+        self.experts = null;
+        if (self.gw) |gw| {
+            gw.deinit(allocator);
+            _ = mlx.mlx_array_free(gw.attn_queries);
+        }
+        self.gw = null;
+        if (self.trunk) |*t| t.deinit(allocator);
+        self.trunk = null;
+        if (self.rcfg) |rc| allocator.free(rc.local);
+        self.rcfg = null;
+        self.cfg = null;
+    }
+};
 
 pub const config_types = chat.config_types;
 pub const discovery_types = config_types;
@@ -47,7 +108,6 @@ pub const OwnConfig = config_file.Config;
 
 pub fn parseConfig(config: *Config, root: std.json.ObjectMap, cfg_obj: std.json.ObjectMap) !void {
     config.model_type = model_types[0];
-    config.unsupported_note = "[load] Inkling-2 is registered but its forward is not ported yet";
     config.inkling2 = try config_file.parse(cfg_obj, root);
 }
 
@@ -55,10 +115,22 @@ pub fn releaseOwn() !OwnConfig {
     return config_file.parseText(chat.fixtures.config);
 }
 
-/// The forward is not ported: nothing loads until it is.
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
-    _ = .{ io, allocator, config, weights, s };
-    return error.Inkling2NotPorted;
+    _ = .{ io, weights };
+    var shell = try Trunk.initHost(allocator, config, s);
+    errdefer shell.deinitTrunk();
+    const st = &shell.arch_state.inkling2;
+    errdefer st.deinit(allocator);
+    const dir = saved_model_dir orelse return error.Inkling2ModelDirMissing;
+    const pack = saved_pack_dir orelse return error.Inkling2PackMissing;
+    const cfg = config.inkling2 orelse return error.Inkling2ConfigMissing;
+    st.cfg = cfg;
+    st.trunk = try inkling2_load.loadTrunk(allocator, s, dir, &cfg, null);
+    st.rcfg = try inkling2_real.refConfig(cfg, allocator);
+    st.gw = try inkling2_real.gpuWeightsFromTrunk(allocator, &st.trunk.?, cfg);
+    st.experts = try inkling2_real.StqExperts.init(allocator, pack);
+    st.gpu = try forward_ops.GpuState.initState(allocator, st.rcfg.?);
+    return shell;
 }
 
 pub fn deinit(xfm: Model) void {
@@ -66,6 +138,9 @@ pub fn deinit(xfm: Model) void {
 }
 
 pub fn resetCache(xfm: Model) !void {
+    const st = &xfm.arch_state.inkling2;
+    if (st.gpu) |*g| g.deinit(xfm.allocator);
+    st.gpu = try forward_ops.GpuState.initState(xfm.allocator, st.rcfg orelse return error.Inkling2StateMissing);
     return xfm.resetTrunk();
 }
 
@@ -74,18 +149,38 @@ pub fn warmup(xfm: Model) !void {
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
-    _ = .{ xfm, ctx, ids };
-    return error.Inkling2NotPorted;
+    const st = &xfm.arch_state.inkling2;
+    const rcfg = st.rcfg orelse return error.Inkling2StateMissing;
+    const gw = st.gw orelse return error.Inkling2StateMissing;
+    const experts = st.experts orelse return error.Inkling2StateMissing;
+    if (st.gpu == null) return error.Inkling2StateMissing;
+    const shape = mlx.getShape(ids);
+    if (shape.len != 2 or shape[0] != 1) return error.InvalidShape;
+    const n: usize = @intCast(shape[1]);
+    // ids arrive as the `[1, T]` int32 array a forward takes; `step` reads host u32.
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_astype(&flat, ids, .uint32, xfm.s));
+    try mlx.check(mlx.mlx_array_eval(flat));
+    const host = (mlx.mlx_array_data_uint32(flat) orelse return error.InvalidShape)[0..n];
+    // One `Ops` per call; the `[1, T, V]` logits leave it as a shared handle of their own.
+    var o = Ops{ .s = xfm.s };
+    defer o.deinit();
+    const logits = try forward_ops.step(&o, xfm.allocator, rcfg, gw, &st.gpu.?, host, .{ .stq = experts });
+    const shp = mlx.getShape(logits);
+    const three = try o.reshape(logits, &.{ 1, shp[0], shp[1] });
+    ctx.cache.step += n;
+    return try Ops.share(three);
 }
 
 pub fn lmHeadForDraft(xfm: Model, x: mlx.mlx_array) !mlx.mlx_array {
     _ = .{ xfm, x };
-    return error.Inkling2NotPorted;
+    return error.DraftHeadUnsupported;
 }
 
 pub fn ownsModuleDecodeState(xfm: Model) bool {
     _ = xfm;
-    return false;
+    return true;
 }
 
 pub fn expertStream(config: *const Config) admission.ExpertStreamTraits {
@@ -104,8 +199,9 @@ test "the release config parses as inkling2 and the registry dispatches it to in
     try std.testing.expect(own.hidden_size > 0);
 }
 
-test "the unported forward refuses with its named error" {
+test "the forward without a load refuses with its named error" {
     var xfm: Trunk = undefined;
-    try std.testing.expectError(error.Inkling2NotPorted, forward(&xfm, undefined, undefined));
-    try std.testing.expectError(error.Inkling2NotPorted, lmHeadForDraft(&xfm, undefined));
+    xfm.arch_state = .{};
+    try std.testing.expectError(error.Inkling2StateMissing, forward(&xfm, undefined, undefined));
+    try std.testing.expectError(error.DraftHeadUnsupported, lmHeadForDraft(&xfm, undefined));
 }
