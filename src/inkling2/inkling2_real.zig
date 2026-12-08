@@ -9,6 +9,7 @@ const inkling2_load = @import("inkling2_load.zig");
 const inkling2_experts = @import("inkling2_experts.zig");
 const ref_model = @import("inkling2_ref_model.zig");
 const forward_ops = @import("inkling2_forward_ops.zig");
+const tokenizer = @import("../text/tokenizer.zig");
 const exl3 = @import("sushi_exl3");
 
 const Ops = mlx_ops.Ops;
@@ -188,6 +189,8 @@ const load_clock = @import("../load_clock.zig");
 
 const model_dir = "/Volumes/Modelos/Inkling-2-Small";
 const pack_dir = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos";
+const pack_dir_v2 = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
+const eos_token = "<|content_model_end_sampling|>";
 
 fn zpath(a: std.mem.Allocator, p: []const u8) ![:0]const u8 {
     return std.fmt.allocPrintSentinel(a, "{s}", .{p}, 0);
@@ -217,6 +220,101 @@ fn readWholeFile(p: []const u8, a: std.mem.Allocator) ![]u8 {
         try list.appendSlice(a, buf[0..@intCast(n)]);
     }
     return list.toOwnedSlice(a);
+}
+
+/// Greedy generate on the REAL Inkling-2-Small: tokenize `prompt` as raw text (no chat template),
+/// prefill a fresh `GpuState` with one `step`, then decode one token at a time taking the argmax
+/// of the last logits row, until `max_new` tokens or the EOS `<|content_model_end_sampling|>`.
+/// Returns only the newly generated text (caller frees). Times prefill and per token on stderr.
+pub fn generate(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    pack: []const u8,
+    prompt: []const u8,
+    max_new: u32,
+) ![]u8 {
+    const a = allocator;
+    const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{dir});
+    defer a.free(cfg_path);
+    const json = try readWholeFile(cfg_path, a);
+    defer a.free(json);
+    const cfg = try inkling2_config.parseSlice(a, json);
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tok = try tokenizer.loadTokenizer(io, a, dir);
+    defer tok.deinit();
+    const ids = try tok.encode(a, prompt);
+    defer a.free(ids);
+    if (ids.len == 0) return error.EmptyPrompt;
+    const eos = tok.specialTokenId(eos_token); // null -> solo el tope de `max_new` corta
+
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var trunk = try inkling2_load.loadTrunk(a, s, dir, &cfg, null);
+    defer trunk.deinit(a);
+    const rcfg = try refConfig(cfg, a);
+    defer a.free(rcfg.local);
+    const gw = try gpuWeightsFromTrunk(a, &trunk, cfg);
+    defer gw.deinit(a);
+    defer _ = mlx.mlx_array_free(gw.attn_queries);
+    var state = try forward_ops.GpuState.initState(a, rcfg);
+    defer state.deinit(a);
+    const experts = try StqExperts.init(a, pack);
+    defer experts.deinit();
+
+    var out_ids: std.ArrayList(u32) = .empty;
+    defer out_ids.deinit(a);
+    var last: u32 = 0;
+    var n: u32 = 0;
+    var decode_ns: u64 = 0;
+    while (n < max_new) : (n += 1) {
+        // `step` acumula un handle por llamada en su `Ops`: uno nuevo por paso, liberado tras el argmax.
+        var o = Ops{ .s = s };
+        defer o.deinit();
+        const chunk = if (n == 0) ids else out_ids.items[out_ids.items.len - 1 ..];
+        const t0 = load_clock.now();
+        const logits = try forward_ops.step(&o, a, rcfg, gw, &state, chunk, .{ .stq = experts });
+        try mlx.check(mlx.mlx_array_eval(logits));
+        const shape = mlx.getShape(logits);
+        const vocab: usize = @intCast(shape[1]);
+        const t_rows: usize = @intCast(shape[0]);
+        const data = (mlx.mlx_array_data_float32(logits) orelse return error.HostRead)[
+            (t_rows - 1) * vocab .. t_rows * vocab
+        ];
+        var best: usize = 0;
+        for (data, 0..) |v, i| {
+            if (v > data[best]) best = i;
+        }
+        last = @intCast(best);
+        const step_ns = load_clock.now() - t0;
+        const ms = step_ns / std.time.ns_per_ms;
+        if (n == 0) {
+            std.debug.print("inkling2 generate: prefill de {d} ids en {d} ms\n", .{ ids.len, ms });
+        } else {
+            std.debug.print("inkling2 generate: token {d} en {d} ms\n", .{ n, ms });
+            decode_ns += step_ns;
+        }
+        if (eos) |e| {
+            if (last == e) break;
+        }
+        try out_ids.append(a, last);
+    }
+    if (decode_ns > 0 and out_ids.items.len > 1) {
+        const tps: f64 = @as(f64, @floatFromInt(out_ids.items.len - 1)) /
+            (@as(f64, @floatFromInt(decode_ns)) / 1e9);
+        std.debug.print("inkling2 generate: {d} tokens/s (decode)\n", .{tps});
+    }
+    return tok.decode(a, out_ids.items);
+}
+
+/// ¿Están los 48 `layer-N.ok` del pack (marcadores de capas emparejadas gate/up)?
+fn packComplete(p: []const u8, layers: usize) bool {
+    for (0..layers) |l| {
+        const path = std.fmt.allocPrint(std.heap.page_allocator, "{s}/layer-{d}.ok", .{ p, l }) catch return false;
+        defer std.heap.page_allocator.free(path);
+        if (!dirExists(path)) return false;
+    }
+    return true;
 }
 
 // Prefill real del Inkling-2-Small (4 ids fijos, estado vacío) en la GPU con el MoE STQ: carga el
@@ -264,4 +362,42 @@ test "inkling2_real: prefill de 4 ids con expertos STQ" {
         }
     }
     std.debug.print("inkling2_real: prefill de {d} ids en {d} ms\n", .{ ids.len, ms });
+}
+
+// Generación greedy real: texto crudo, 8 tokens nuevos. Usa el pack v2 solo si tiene los
+// `layer-N.ok` de todas sus capas; si no, el pack viejo (gate/up mal emparejados: texto raro,
+// aceptable). Exige únicamente: no falla y genera >=1 token. Opt-in: `SUSHI_INKLING2_REAL=1`.
+test "inkling2_real: generacion greedy de 8 tokens" {
+    if (std.c.getenv("SUSHI_INKLING2_REAL") == null) return error.SkipZigTest;
+    if (!dirExists(model_dir)) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const a = std.testing.allocator;
+
+    // El pack v2 solo si están sus marcadores `layer-N.ok`.
+    var pack: []const u8 = pack_dir;
+    var pack_name: []const u8 = "expertos";
+    if (dirExists(pack_dir_v2)) {
+        const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{model_dir});
+        defer a.free(cfg_path);
+        const json = try readWholeFile(cfg_path, a);
+        defer a.free(json);
+        const cfg = try inkling2_config.parseSlice(a, json);
+        if (packComplete(pack_dir_v2, cfg.num_hidden_layers)) {
+            pack = pack_dir_v2;
+            pack_name = "expertos-v2";
+        }
+    }
+    if (!dirExists(pack)) return error.SkipZigTest;
+
+    const t0 = load_clock.now();
+    const text = try generate(a, model_dir, pack, "The capital of France is", 8);
+    defer a.free(text);
+    const ms = (load_clock.now() - t0) / std.time.ns_per_ms;
+    try std.testing.expect(text.len > 0);
+
+    std.debug.print(
+        \\inkling2_real: generado {d} ms total, pack={s}
+        \\inkling2_real: texto: {s}
+        \\
+    , .{ ms, pack_name, text });
 }
