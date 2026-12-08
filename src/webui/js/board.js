@@ -53,6 +53,7 @@
   let inspectorCollapsed = false;
   let forceEmptyOpen = false;
   let splitPct = SPLIT_DEFAULT_PCT;
+  let cancelSplitDrag = () => {};
 
   const panel = () => q("boardPanel");
   const isVisible = () => active && document.visibilityState === "visible";
@@ -66,7 +67,7 @@
   function loadSplitPct() {
     try {
       const raw = localStorage.getItem(SPLIT_STORAGE_KEY);
-      if (raw !== null && raw !== "") return clampSplitPct(raw);
+      if (raw !== null && raw.trim() !== "") return clampSplitPct(raw);
     } catch {}
     return SPLIT_DEFAULT_PCT;
   }
@@ -178,12 +179,15 @@
   function setOffline(isOff, detail, { title = "MCP message board is off", tone = "warn", statusLabel = "Offline" } = {}) {
     offline = isOff;
     if (isOff) {
+      cancelSplitDrag();
       stopWorkerPoll();
       stopLogPoll();
       setClearConfirmOpen(false);
     }
     const clearBtn = q("boardClear");
     if (clearBtn) clearBtn.disabled = isOff || clearing;
+    const splitBtn = q("boardSplitToggle");
+    if (splitBtn) splitBtn.disabled = isOff;
     const offCard = q("boardOffline");
     const content = q("boardContent");
     if (offCard) offCard.hidden = !isOff;
@@ -541,7 +545,11 @@
     if (typeof data.log_path === "string" && data.log_path.trim()) logWorker.logPath = data.log_path.trim();
 
     const titleNode = q("boardLogTitle");
-    if (titleNode) titleNode.textContent = `@${logWorker.name}`;
+    if (titleNode) {
+      const label = `@${logWorker.name}`;
+      titleNode.textContent = label;
+      titleNode.title = label;
+    }
 
     const stateNode = q("boardLogState");
     const stateDot = q("boardLogStateDot");
@@ -1603,36 +1611,64 @@
     const workspace = q("boardWorkspace");
     if (!resizer || !workspace) return;
     let dragging = false;
+    let activePointerId = null;
     const pctFromClientX = (clientX) => {
       const rect = workspace.getBoundingClientRect();
       if (rect.width <= 0) return splitPct;
       return ((clientX - rect.left) / rect.width) * 100;
     };
-    const finishDrag = () => {
+    const onWindowMove = (e) => {
+      if (!dragging) return;
+      if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      applySplitPct(pctFromClientX(e.clientX), { persist: false });
+    };
+    const onWindowUp = (e) => {
+      if (!dragging) return;
+      if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      finishDrag({ persist: true });
+    };
+    const onWindowBlur = () => finishDrag({ persist: false });
+    const finishDrag = ({ persist = true } = {}) => {
       if (!dragging) return;
       dragging = false;
+      const pid = activePointerId;
+      activePointerId = null;
+      window.removeEventListener("pointermove", onWindowMove);
+      window.removeEventListener("pointerup", onWindowUp);
+      window.removeEventListener("pointercancel", onWindowUp);
+      window.removeEventListener("blur", onWindowBlur);
+      if (pid !== null) {
+        try {
+          if (typeof resizer.hasPointerCapture === "function" && resizer.hasPointerCapture(pid)) {
+            resizer.releasePointerCapture(pid);
+          }
+        } catch {}
+      }
       resizer.classList.remove("dragging");
       document.body.classList.remove("board-resizing");
-      applySplitPct(splitPct, { persist: true });
+      if (persist) applySplitPct(splitPct, { persist: true });
     };
+    cancelSplitDrag = () => finishDrag({ persist: false });
     resizer.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || dragging) return;
       e.preventDefault();
       dragging = true;
+      activePointerId = e.pointerId ?? null;
       resizer.classList.add("dragging");
       document.body.classList.add("board-resizing");
-      try { resizer.setPointerCapture(e.pointerId); } catch {}
+      window.addEventListener("pointermove", onWindowMove);
+      window.addEventListener("pointerup", onWindowUp);
+      window.addEventListener("pointercancel", onWindowUp);
+      window.addEventListener("blur", onWindowBlur);
+      if (activePointerId !== null) {
+        try { resizer.setPointerCapture(activePointerId); } catch {}
+      }
       applySplitPct(pctFromClientX(e.clientX), { persist: false });
     });
-    resizer.addEventListener("pointermove", (e) => {
-      if (!dragging) return;
-      applySplitPct(pctFromClientX(e.clientX), { persist: false });
-    });
-    resizer.addEventListener("pointerup", finishDrag);
-    resizer.addEventListener("pointercancel", finishDrag);
-    resizer.addEventListener("lostpointercapture", finishDrag);
+    resizer.addEventListener("lostpointercapture", () => finishDrag({ persist: true }));
     resizer.addEventListener("dblclick", () => applySplitPct(SPLIT_DEFAULT_PCT, { persist: true }));
     resizer.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key === "ArrowLeft") {
         e.preventDefault();
         applySplitPct(splitPct - 2, { persist: true });
@@ -1676,9 +1712,15 @@
   document.addEventListener("visibilitychange", () => {
     if (!active) return;
     if (document.visibilityState === "visible") startLoop();
-    else stopPolling();
+    else {
+      cancelSplitDrag();
+      stopPolling();
+    }
   });
-  window.addEventListener("pagehide", () => stopPolling());
+  window.addEventListener("pagehide", () => {
+    cancelSplitDrag();
+    stopPolling();
+  });
 
   window.sushiBoard = {
     show(view) {
@@ -1689,6 +1731,7 @@
       if (on && document.visibilityState === "visible") {
         startLoop({ reset: headSeq === 0 });
       } else {
+        cancelSplitDrag();
         setClearConfirmOpen(false);
         stopPolling();
       }

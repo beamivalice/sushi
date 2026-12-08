@@ -1500,9 +1500,11 @@ async function main() {
       assert.ok(Math.abs(splitGeom.feedCompTop - splitGeom.sessCompTop) <= 2, 'left and right pinned composers align horizontally');
       assert.equal(splitGeom.scrollH, splitGeom.clientH, 'widescreen split fills viewport without outer panel double-scroll');
 
-      // Keyboard resizer adjusts split %, persists in localStorage, and double-click resets to 52%.
+      // Keyboard resizer adjusts split %, ignores modifier shortcuts, persists in localStorage, and double-click resets to 52%.
       const widthBeforeResize = splitGeom.feed.width;
       await wide.page.focus('#boardSplitResizer');
+      await wide.page.keyboard.press('Alt+ArrowLeft');
+      assert.equal(await wide.page.getAttribute('#boardSplitResizer', 'aria-valuenow'), '52', 'Alt+ArrowLeft is not swallowed by resizer');
       await wide.page.keyboard.press('ArrowRight');
       await wide.page.keyboard.press('ArrowRight');
       await wide.page.keyboard.press('ArrowRight');
@@ -1516,6 +1518,30 @@ async function main() {
       assert.equal(afterResize.now, '58', 'separator aria-valuenow updates');
       await wide.page.dblclick('#boardSplitResizer');
       assert.equal(await wide.page.evaluate(() => localStorage.getItem('sushi-board-split-pct')), '52', 'double-click resets split to default');
+
+      // Pointer drag moves split and always cleans up body.board-resizing (both real mouse drag and off-handle window release).
+      const rbox = await wide.page.locator('#boardSplitResizer').boundingBox();
+      await wide.page.mouse.move(rbox.x + rbox.width / 2, rbox.y + rbox.height / 2);
+      await wide.page.mouse.down();
+      assert.equal(await wide.page.evaluate(() => document.body.classList.contains('board-resizing')), true, 'pointerdown activates board-resizing');
+      await wide.page.mouse.move(rbox.x - 120, rbox.y + rbox.height / 2, { steps: 4 });
+      await wide.page.mouse.up();
+      const afterDrag = await wide.page.evaluate(() => ({
+        resizing: document.body.classList.contains('board-resizing'),
+        pct: Number(localStorage.getItem('sushi-board-split-pct')),
+      }));
+      assert.equal(afterDrag.resizing, false, 'pointerup clears body.board-resizing');
+      assert.ok(afterDrag.pct < 50 && afterDrag.pct >= 30, `pointer drag persisted narrowed split (${afterDrag.pct})`);
+
+      // Synthetic pointerdown + window pointerup (simulating failed setPointerCapture / off-handle release) also cleans up.
+      const stuckAfterSynthetic = await wide.page.evaluate(() => {
+        const res = document.getElementById('boardSplitResizer');
+        res.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 77, clientX: 700, bubbles: true }));
+        const during = document.body.classList.contains('board-resizing');
+        window.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 77, clientX: 700, bubbles: true }));
+        return { during, after: document.body.classList.contains('board-resizing') };
+      });
+      assert.deepEqual(stuckAfterSynthetic, { during: true, after: false }, 'window pointerup clears board-resizing even without capture');
 
       // Closing right pane smoothly lets Messages expand to full workspace width; Split toggle reopens it.
       await wide.page.click('#boardLogClose');
@@ -1532,8 +1558,106 @@ async function main() {
       await wide.page.click('#boardSplitToggle');
       await wide.page.waitForSelector('#boardLogDrawer:not([hidden])');
       assert.equal(await wide.page.textContent('#boardLogTitle'), '@alice', 'Split toggle reopens previously inspected worker');
+      assert.equal(await wide.page.getAttribute('#boardLogTitle', 'title'), '@alice', 'worker title exposes full name tooltip');
       assert.deepEqual(wide.errors, [], 'no uncaught errors in widescreen split flow');
       await wide.context.close();
+
+      // Corrupted/whitespace localStorage values fall back or clamp cleanly; long worker name truncates without overlapping actions.
+      const wsSeed = await open(browser, splitSrv, '/board', {
+        viewport: { width: 1100, height: 720 },
+        storage: { 'sushi-board-split-pct': '   ' },
+      });
+      await wsSeed.page.waitForSelector('#boardInspectorEmpty:not([hidden])');
+      assert.equal(await wsSeed.page.getAttribute('#boardSplitResizer', 'aria-valuenow'), '52', 'whitespace localStorage falls back to default 52');
+      await wsSeed.context.close();
+
+      const longSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            const workers = Array.from({ length: 12 }, (_, i) => ({
+              worker_id: `w${i + 1}`,
+              name: i === 0 ? 'opt-very-long-worker-name-sampling-logits' : `worker-fleet-node-${i + 1}`,
+              flavor: 'sushi',
+              state: 'running',
+              turns: 10 + i,
+              tool_calls: 20 + i,
+            }));
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ coordinator_online: true, workers }) });
+          }
+          if (url.pathname === '/api/board/workers/w1/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'opt-very-long-worker-name-sampling-logits',
+                state: 'running',
+                turns: 10,
+                tool_calls: 20,
+                head: 1,
+                counts: { lifecycle: 1, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
+                entries: [{ seq: 1, ts_ms: Date.now(), turn: 10, category: 'lifecycle', kind: 'turn_start', summary: 'turn 10 started' }],
+              }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const tight = await open(browser, longSrv, '/board', {
+        viewport: { width: 1100, height: 720 },
+        storage: { 'sushi-board-split-pct': '999' },
+      });
+      await tight.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      assert.equal(await tight.page.getAttribute('#boardSplitResizer', 'aria-valuenow'), '70', 'out-of-range localStorage clamps to 70');
+      await tight.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await tight.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await tight.page.click('#boardClear');
+      await tight.page.waitForSelector('#boardClearConfirm:not([hidden])');
+      const tightGeom = await tight.page.evaluate(() => {
+        const title = document.getElementById('boardLogTitle').getBoundingClientRect();
+        const actions = document.querySelector('#boardLogDrawer .board-log-actions').getBoundingClientRect();
+        const body = document.getElementById('boardSessionBody').getBoundingClientRect();
+        return { titleRight: title.right, actionsLeft: actions.left, bodyH: body.height };
+      });
+      assert.ok(tightGeom.titleRight <= tightGeom.actionsLeft + 1, `long title truncates without overlapping actions (${tightGeom.titleRight} <= ${tightGeom.actionsLeft})`);
+      assert.ok(tightGeom.bodyH >= 140, `viewport-locked session body stays >= 140px with 12 workers + confirm bar (got ${tightGeom.bodyH})`);
+      await tight.context.close();
+
+      // Short wide viewport (< 680px height): falls back out of viewport-lock while keeping composers aligned & session body >= 140px.
+      const shortWide = await open(browser, longSrv, '/board', { viewport: { width: 1280, height: 500 } });
+      await shortWide.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      await shortWide.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await shortWide.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      const shortGeom = await shortWide.page.evaluate(() => {
+        const feedCard = document.getElementById('boardFeedCard').getBoundingClientRect();
+        const feedComp = document.getElementById('boardComposer').getBoundingClientRect();
+        const sessComp = document.getElementById('boardSessionComposer').getBoundingClientRect();
+        const sessBody = document.getElementById('boardSessionBody').getBoundingClientRect();
+        return {
+          gapBelowFeedComp: Math.abs(feedCard.bottom - feedComp.bottom),
+          compDelta: Math.abs(feedComp.top - sessComp.top),
+          sessBodyH: sessBody.height,
+        };
+      });
+      assert.ok(shortGeom.gapBelowFeedComp <= 2, `short wide viewport pins Messages composer to card bottom (gap ${shortGeom.gapBelowFeedComp})`);
+      assert.ok(shortGeom.compDelta <= 2, `short wide viewport keeps composers aligned (delta ${shortGeom.compDelta})`);
+      assert.ok(shortGeom.sessBodyH >= 140, `short wide viewport keeps session body >= 140px (got ${shortGeom.sessBodyH})`);
+      await shortWide.context.close();
+
+      // Offline state disables #boardSplitToggle cleanly.
+      const offSrv = {
+        async handle(route) {
+          const p = new URL(route.request().url()).pathname;
+          if (p.startsWith('/api/board/')) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'off' }) });
+          return baseHandle(route);
+        },
+      };
+      const offBoard = await open(browser, offSrv, '/board', { viewport: { width: 1440, height: 900 } });
+      await offBoard.page.waitForSelector('#boardOffline:not([hidden])');
+      assert.equal(await offBoard.page.isDisabled('#boardSplitToggle'), true, 'offline board disables Split toggle');
+      await offBoard.context.close();
 
       // Narrow (< 1100px) fallback stacks vertically without resizer or empty inspector.
       const narrow = await open(browser, splitSrv, '/board', { viewport: { width: 900, height: 900 } });
