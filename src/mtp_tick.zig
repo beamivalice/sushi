@@ -18,7 +18,7 @@ const round_cost_mod = @import("round_cost.zig");
 const group_cost_mod = @import("mtp_group_cost.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const MAX_BATCH_GROUP = sched_policy.MAX_BATCH_GROUP;
-const batchedKvKeepCount = sched_policy.batchedKvKeepCount;
+const slot_admission = @import("slot_admission.zig");
 const sched = @import("arch/sched.zig");
 const slotMtpGroupable = sched.mtpGroupable;
 const Planner = @import("mtp_group_planner.zig");
@@ -92,6 +92,22 @@ fn plannerLineLevel(prime: bool, probe: bool, choice_changed: bool, moved: bool)
 
 fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
     return width > 0 and (pending or previous != width);
+}
+
+/// Whether two plain (`width == 0`) shapes share the same row count, KV format, max KV bucket,
+/// and per-row sampling-mode multiset (pooling across individual per-row KV buckets so a single
+/// worker advancing across buckets does not reset the plain baseline to `null`).
+fn plannerPlainInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) bool {
+    if (a.n != b.n or a.width() != 0 or b.width() != 0) return false;
+    if (shapeMaxPart(a, 24) != shapeMaxPart(b, 24)) return false;
+    var aa = a;
+    var bb = b;
+    const plain_mask = ~(@as(u64, 0xff) << 24);
+    for (aa.rows[0..aa.n], bb.rows[0..bb.n]) |*arow, *brow| {
+        arow.* &= plain_mask;
+        brow.* &= plain_mask;
+    }
+    return plannerInputSame(aa.canonical(), bb.canonical());
 }
 
 /// Whether the table's entry `b` is a recurring round of key `a`'s rows and widths, head histories aside.
@@ -179,12 +195,37 @@ const PlannerPrices = struct {
     fused_plain: bool = true,
 
     fn init(slots: []const *Slot) PlannerPrices {
-        var widths: [Planner.MAX_ROWS]u8 = @splat(0);
-        for (slots, 0..) |slot, i| widths[i] = @intFromBool(slot.legacy_gen.?.mtp != null and slot.legacy_gen.?.mtp_cache != null);
         const xfm = arch_handle.trunk(slots[0].model.handle.?);
+        var shape = group_cost_mod.GroupShape{ .n = @intCast(slots.len), .kv_format = cacheCostFormat(slots[0].cache.config) };
+        const head_fmt: ?u64 = if (arch_state.headCache(&xfm.arch_state)) |hc| cacheCostFormat(hc.config) else null;
+        for (slots, 0..) |slot, i| {
+            const gen = &slot.legacy_gen.?;
+            const kv: u8 = @intCast(xfm.spec.round_cost.bucketOf(@intCast(slot.moe_seq_offset)));
+            const head_ref = gen.mtp orelse if (slot.enable_mtp) slot.model.mtp else null;
+            if (head_ref) |head| {
+                // Always price speculative candidates under their attached speculative geometry
+                // (even if the head is currently detached or waiting to prime) so detached vs
+                // attached geometry cannot price the same candidate differently.
+                const head_kv: u8 = if (gen.mtp_cache) |mc|
+                    @intCast(xfm.spec.round_cost.bucketOf(@intCast(spec_types.mtpRoundOff0(gen.mtp_hist_stash, mc.step()))))
+                else
+                    kv;
+                const history: u8 = @intCast(@min(1 + if (gen.mtp_hist_stash) |stash| stash.n else @as(usize, 0), round_cost_mod.MAX_WIDTH + 2));
+                const mode = mtp_policy.plannerModeFor(
+                    head.canRerankDrafts(),
+                    mtp_policy.mtpDraftSampling(gen),
+                    mtp_policy.mtpDrawsAtPositions(gen),
+                    !sampler.isGreedyTemperature(gen.sampling.temperature),
+                );
+                if (head_fmt) |hf| shape.head_format = hf;
+                shape.rows[i] = group_cost_mod.GroupShape.row(1, 1, 1, kv, head_kv, history, mode);
+            } else {
+                shape.rows[i] = group_cost_mod.GroupShape.row(0, 0, 0, kv, 0, 0, group_cost_mod.GroupShape.samplingMode(false, false, false, !sampler.isGreedyTemperature(gen.sampling.temperature)));
+            }
+        }
         return .{
             .slots = slots,
-            .geometry = plannerShape(slots, widths[0..slots.len]),
+            .geometry = shape,
             .fused_plain = xfm.expert_stream == null,
         };
     }
@@ -210,30 +251,60 @@ const PlannerPrices = struct {
         if (slots.len == 0) return .{ .ms = 0, .samples = std.math.maxInt(u32) };
         const key = self.keyFor(slots, widths);
         const table = &arch_handle.trunk(slots[0].model.handle.?).spec.mtp_group_cost;
-        var selected: ?Planner.Price = null;
-        var score: f32 = 0;
-        var mean_upper: f32 = 0;
-        var mean_lower: f32 = std.math.inf(f32);
         const plain = key.width() == 0;
-        for (table.shapes) |entry| {
-            if (!need.takes(table, entry.cell) or !plannerInputSame(key, entry.shape)) continue;
-            const deviation = 2 * @sqrt(entry.variance);
-            const mean_deviation = 2 * @sqrt(entry.variance * entry.mean_weight_sq);
-            mean_upper = @max(mean_upper, entry.cell.ms + mean_deviation);
-            mean_lower = @min(mean_lower, entry.cell.ms - mean_deviation);
-            const value = if (plain) entry.cell.ms - deviation else entry.cell.ms + deviation;
-            if (selected == null or (if (plain) value < score else value > score)) {
-                score = value;
-                selected = .{ .ms = entry.cell.ms, .variance = entry.variance, .samples = if (need == .standing) entry.cell.fresh else entry.cell.n };
+        if (plain) {
+            var selected: ?Planner.Price = null;
+            var score: f32 = 0;
+            var mean_lower: f32 = std.math.inf(f32);
+            for (table.shapes) |entry| {
+                if (!need.takes(table, entry.cell) or !plannerInputSame(key, entry.shape)) continue;
+                const deviation = 2 * @sqrt(entry.variance);
+                const mean_deviation = 2 * @sqrt(entry.variance * entry.mean_weight_sq);
+                mean_lower = @min(mean_lower, entry.cell.ms - mean_deviation);
+                const value = entry.cell.ms - deviation;
+                if (selected == null or value < score) {
+                    score = value;
+                    selected = .{ .ms = entry.cell.ms, .variance = entry.variance, .samples = if (need == .standing) entry.cell.fresh else entry.cell.n };
+                }
             }
+            if (selected) |*value| {
+                value.mean_lower_ms = mean_lower;
+                return selected;
+            }
+            var pooled_n: u32 = 0;
+            var sum: f64 = 0;
+            var sum_sq: f64 = 0;
+            var mean_sum_sq: f64 = 0;
+            for (table.shapes) |entry| {
+                const count = if (need == .standing) entry.cell.fresh else entry.cell.n;
+                if (count == 0 or (need == .standing and table.shape_seq -% entry.cell.last_seen > group_cost_mod.RESEED_GAP)) continue;
+                if (!plannerPlainInputSame(key, entry.shape)) continue;
+                const n: f64 = @floatFromInt(count);
+                const mean: f64 = entry.cell.ms;
+                pooled_n +|= count;
+                sum += n * mean;
+                sum_sq += n * (@as(f64, entry.variance) + mean * mean);
+                mean_sum_sq += n * (@as(f64, entry.variance) * entry.mean_weight_sq + mean * mean);
+            }
+            const required: u32 = if (need == .any) 1 else Planner.MIN_SAMPLES;
+            if (pooled_n < required) return null;
+            const n: f64 = @floatFromInt(pooled_n);
+            const mean = sum / n;
+            const variance = @max(0, sum_sq / n - mean * mean);
+            const mean_variance = @max(0, mean_sum_sq / n - mean * mean);
+            return .{
+                .ms = @floatCast(mean),
+                .variance = @floatCast(variance),
+                .samples = pooled_n,
+                .mean_lower_ms = @floatCast(@max(@as(f64, 0), mean - 2 * @sqrt(mean_variance))),
+            };
         }
-        if (selected) |*value| {
-            if (!plain) value.mean_upper_ms = mean_upper;
-            if (plain) value.mean_lower_ms = mean_lower;
-            return selected;
-        }
-        if (plain) return null;
 
+        // Speculative shapes: always price from the recurring (`history >= 2`) cohort so cold
+        // post-detach/post-prime queries (`history == 1`) and warm recurring queries (`history >= 2`)
+        // yield the exact same price and cannot ping-pong between `{0,...}` and `action=prime`.
+        var first_recurring: ?group_cost_mod.GroupShape = null;
+        var multiple_inputs = false;
         var pooled_n: u32 = 0;
         var sum: f64 = 0;
         var sum_sq: f64 = 0;
@@ -243,6 +314,11 @@ const PlannerPrices = struct {
             const count = if (need == .standing) entry.cell.fresh else entry.cell.n;
             if (count == 0 or (need == .standing and table.shape_seq -% entry.cell.last_seen > group_cost_mod.RESEED_GAP)) continue;
             if (!plannerRecurringInputSame(key, entry.shape)) continue;
+            if (first_recurring) |first| {
+                if (!plannerInputSame(first, entry.shape)) multiple_inputs = true;
+            } else {
+                first_recurring = entry.shape;
+            }
             const n: f64 = @floatFromInt(count);
             const mean: f64 = entry.cell.ms;
             pooled_n +|= count;
@@ -251,6 +327,28 @@ const PlannerPrices = struct {
             // History-to-history differences remain uncertainty in a pooled prediction.
             mean_sum_sq += n * (@as(f64, entry.variance) * entry.mean_weight_sq + mean * mean);
         }
+        // When the recurring cohort has a single exact input key (possibly split across multiple
+        // attention/moe/head_calls arms), keep the conservative worst-case bound across those arms.
+        if (first_recurring) |single_key| if (!multiple_inputs) {
+            var selected: ?Planner.Price = null;
+            var score: f32 = 0;
+            var mean_upper: f32 = 0;
+            for (table.shapes) |entry| {
+                if (!need.takes(table, entry.cell) or !plannerInputSame(single_key, entry.shape)) continue;
+                const deviation = 2 * @sqrt(entry.variance);
+                const mean_deviation = 2 * @sqrt(entry.variance * entry.mean_weight_sq);
+                mean_upper = @max(mean_upper, entry.cell.ms + mean_deviation);
+                const value = entry.cell.ms + deviation;
+                if (selected == null or value > score) {
+                    score = value;
+                    selected = .{ .ms = entry.cell.ms, .variance = entry.variance, .samples = if (need == .standing) entry.cell.fresh else entry.cell.n };
+                }
+            }
+            if (selected) |*value| {
+                value.mean_upper_ms = mean_upper;
+                return selected;
+            }
+        };
         const required: u32 = if (need == .any) 1 else Planner.MIN_SAMPLES;
         if (pooled_n < required) return null;
         const n: f64 = @floatFromInt(pooled_n);
@@ -601,38 +699,64 @@ fn plannerRowFits(sch: *const Scheduler, slot: *Slot) bool {
     return why == .ok or (why == .spec_active and slotMtpGroupable(slot));
 }
 
-/// The rows a pad-waste cap keeps: those no longer than `longest`, the ties at it only while `room` lasts.
-const PadWasteKeep = struct {
-    longest: u32,
-    room: usize,
-
-    fn keeps(self: *PadWasteKeep, slot: *Slot) bool {
-        const len: u32 = @intCast(slot.moe_seq_offset);
-        if (len < self.longest) return true;
-        if (len > self.longest or self.room == 0) return false;
-        self.room -= 1;
-        return true;
-    }
+const PlannerRowSplit = struct {
+    kept: usize,
+    fitted: usize,
 };
 
-/// Moves the rows that ride the planner's tick to the front of `active` and returns how many: the rows that fit
-/// (`plannerRowFits`), and of those the ones whose contexts pad no more than the batched kernel's cap lets one verify
-/// waste (`batchedKvKeepCount`), the longest left to the regular path.
-fn plannerRows(sch: *const Scheduler, active: []*Slot) usize {
+/// Moves the rows that ride the planner's tick to the front of `active` and returns how many are kept
+/// (`kept`) alongside how many passed `plannerRowFits` (`fitted`): of the fitting rows, keeps those whose
+/// billed KV lengths pad no more than the batched kernel's cap lets one verify waste
+/// (`slot_admission.fillGroupPadWasteKvLens` + `sched_policy.groupKeepCount`), leaving the longest to the
+/// regular path.
+fn plannerRows(sch: *const Scheduler, active: []*Slot) PlannerRowSplit {
     const n = sched_policy.takeFront(*Slot, active, sch, plannerRowFits);
-    if (n < 2) return n;
+    if (n < 2 or n > Planner.MAX_ROWS) return .{ .kept = n, .fitted = n };
+    // Per-row attention reads each slot's own cache: nothing pads (matches decode_tick.zig).
+    if (!active[0].facts.pads_batch) return .{ .kept = n, .fitted = n };
+    var caches: [Planner.MAX_ROWS]*const trunk.KVCache = undefined;
     var lens: [Planner.MAX_ROWS]u32 = undefined;
-    if (n > lens.len) return n;
-    for (active[0..n], 0..) |slot, i| lens[i] = @intCast(slot.moe_seq_offset);
-    std.sort.insertion(u32, lens[0..n], {}, std.sort.asc(u32));
-    const keep = batchedKvKeepCount(lens[0..n]);
-    if (keep == n) return n;
-    if (keep == 0) return 0;
-    var cap: PadWasteKeep = .{ .longest = lens[keep - 1], .room = keep };
-    for (lens[0..keep]) |len| {
-        if (len < cap.longest) cap.room -= 1;
+    for (active[0..n], 0..) |slot, i| caches[i] = &slot.cache;
+    slot_admission.fillGroupPadWasteKvLens(caches[0..n], active[0].model.config, 1, lens[0..n]);
+    const ctx_max = slot_admission.groupCtxMax(caches[0..n]);
+    var sorted_lens: [Planner.MAX_ROWS]u32 = undefined;
+    @memcpy(sorted_lens[0..n], lens[0..n]);
+    std.sort.insertion(u32, sorted_lens[0..n], {}, std.sort.asc(u32));
+    const keep = sched_policy.groupKeepCount(sorted_lens[0..n], ctx_max);
+    if (keep == n or keep == 0) return .{ .kept = keep, .fitted = n };
+    sched_policy.sortByKeyStable(*Slot, active[0..n], lens[0..n]);
+    return .{ .kept = keep, .fitted = n };
+}
+
+/// Records `decode_serial.pad_waste` for slots ejected from `plannerRows` that will decode serially
+/// in the regular path without reaching `decode_tick`'s own `padWasteKeepCount` (avoiding double-counting).
+fn notePlannerPadWaste(sch: *Scheduler, ejected: []*Slot, remaining: []*Slot) void {
+    if (ejected.len == 0) return;
+    if (remaining.len == 1) {
+        slot_admission.noteSerial(sch, ejected[0], .pad_waste);
+        return;
     }
-    return sched_policy.takeFront(*Slot, active[0..n], &cap, PadWasteKeep.keeps);
+    var rem_spec: usize = 0;
+    var rem_plain: usize = 0;
+    for (remaining) |s| {
+        const why = sch.batchVerdict(s);
+        if (why == .spec_active) {
+            rem_spec += 1;
+        } else if (why == .ok) {
+            rem_plain += 1;
+        }
+    }
+    const crowd_thr = mtpCrowdThresholdFor(remaining[0]);
+    const crowded_spec = rem_spec >= crowd_thr and !anyPenalised(remaining);
+    const total_batchable = rem_plain + if (crowded_spec) rem_spec else 0;
+    for (ejected) |s| {
+        const why = sch.batchVerdict(s);
+        if (why == .spec_active) {
+            if (!crowded_spec) slot_admission.noteSerial(sch, s, .pad_waste);
+        } else if (why == .ok) {
+            if (total_batchable < 2) slot_admission.noteSerial(sch, s, .pad_waste);
+        }
+    }
 }
 
 /// The planner's tick for the rows of `active`, all of one model, that can ride it, which it moves to the front of
@@ -641,13 +765,16 @@ fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!usize {
     if (!Planner.enabled() or active.len == 0) return 0;
     const xfm = arch_handle.trunk(active[0].model.handle orelse return 0);
     if (!arch_state.rowVerify(&xfm.arch_state) or arch_state.headCache(&xfm.arch_state) == null) return 0;
-    const n = plannerRows(sch, active);
+    const split = plannerRows(sch, active);
+    const n = split.kept;
     if (n == 0 or n > Planner.MAX_ROWS) return 0;
     if (n == 1) {
         const gen = &active[0].legacy_gen.?;
         if (!gen.mtp_planner_owned) return 0;
     }
-    return if (try plannerTickRows(sch, active[0..n])) n else 0;
+    if (!try plannerTickRows(sch, active[0..n])) return 0;
+    if (n < split.fitted) notePlannerPadWaste(sch, active[n..split.fitted], active[n..]);
+    return n;
 }
 
 /// The planner's tick for each model's run of `active`, in the batched path's model order: a model's rows group
@@ -679,7 +806,20 @@ const TickPlan = struct {
 };
 
 fn planTickDecision(prices: *PlannerPrices, active: []*Slot, rows: []const Planner.Row) TickPlan {
-    var plan: TickPlan = .{ .decision = Planner.choose(rows, prices) };
+    var incumbent_buf: [Planner.MAX_ROWS]u8 = undefined;
+    var has_incumbent = true;
+    var any_positive = false;
+    for (active, rows, 0..) |slot, row, i| {
+        const w = if (slot.decodingPhase()) |d| d.planner_last_width else 255;
+        if (w > row.cap or w > Planner.MAX_DEPTH) {
+            has_incumbent = false;
+            break;
+        }
+        incumbent_buf[i] = w;
+        if (w > 0) any_positive = true;
+    }
+    const incumbent: ?[]const u8 = if (has_incumbent and any_positive) incumbent_buf[0..active.len] else null;
+    var plan: TickPlan = .{ .decision = Planner.chooseWithIncumbent(rows, prices, incumbent) };
     var probe_rounds: u8 = std.math.maxInt(u8);
     for (active, rows) |slot, row| if (row.cap > 0) {
         probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
@@ -2273,4 +2413,262 @@ test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and
         gen.opts.lookup_disabled = true;
         try testing.expectEqual(@as(u32, 0), groupLookupDraftMax(&xfm, &gen, 2, 4, 0, 20));
     }
+}
+
+test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_PAD_WASTE on dense attention" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    const model_mod = @import("model.zig");
+    const metrics_mod = @import("metrics.zig");
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    var metrics = metrics_mod.Metrics.init();
+    sch.metrics = &metrics;
+
+    // 1. Mixed-length Qwen4 QSA slots (16k, 36k, 59k, 85k): billed at 2052 each -> keep == 4 even with pads_batch=true.
+    var q4_cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .full_attention_interval = 4,
+        .indexer_budget = 2048,
+        .indexer_compress_ratio = 4,
+    };
+    var xfm: Trunk = undefined;
+    xfm.config = q4_cfg;
+    xfm.arch_state = .{};
+    xfm.moe_layers = &.{};
+    xfm.expert_stream = null;
+    var q4_model: LoadedModel = undefined;
+    q4_model.id = "qwen4-test";
+    q4_model.config = &q4_cfg;
+    q4_model.handle = arch_handle.fixtureHandle(&xfm);
+    q4_model.mtp = null;
+
+    var q4_slots: [4]Slot = undefined;
+    var q4_ptrs: [4]*Slot = undefined;
+    var built_q4: usize = 0;
+    defer for (q4_slots[0..built_q4]) |*s| s.cache.deinit();
+    const q4_lens = [_]usize{ 16_000, 36_000, 59_000, 85_000 };
+    var base_gen: Generator = undefined;
+    base_gen.sampling = .{};
+    base_gen.mtp = null;
+    base_gen.mtp_cache = null;
+    base_gen.drafter_on = false;
+    base_gen.dflash = null;
+    base_gen.spec_disabled_runtime = false;
+    base_gen.spec_disable_reason = .none;
+    base_gen.think_closed_by_loop = false;
+    for (&q4_slots, q4_lens, 0..) |*slot, len, i| {
+        slot.* = Slot.initForTest(testing.io, testing.allocator, &q4_model);
+        slot.cache = try trunk.KVCache.init(testing.allocator, 8);
+        built_q4 += 1;
+        slot.cache.entries[3].initialized = true;
+        slot.cache.entries[3].offset = len;
+        slot.moe_seq_offset = len;
+        slot.facts.pads_batch = true;
+        slot.facts.long_ctx = true;
+        slot.allow_batch_mtp = true;
+        slot.sampling = .{};
+        slot.bindCtxForTest();
+        slot.legacy_gen = base_gen;
+        slot.legacy_gen.?.ctx = slot.ctx;
+        q4_ptrs[i] = slot;
+    }
+    const q4_split = plannerRows(&sch, &q4_ptrs);
+    try testing.expectEqual(@as(usize, 4), q4_split.fitted);
+    try testing.expectEqual(@as(usize, 4), q4_split.kept);
+
+    // 2. Dense-attention model (pads_batch=true, no QSA sparse cap): genuinely imbalanced {16k, 36k, 38k, 59k}
+    //    splits to 3, and {17k, 42k, 60k, 85k} splits to 2 with longest slots placed past `kept`.
+    var dense_cfg = model_mod.ModelConfig{
+        .model_type = "qwen4_exp",
+        .full_attention_interval = 4,
+        .indexer_budget = 0,
+        .indexer_compress_ratio = 0,
+    };
+    var dense_xfm: Trunk = undefined;
+    dense_xfm.config = dense_cfg;
+    dense_xfm.arch_state = .{};
+    dense_xfm.moe_layers = &.{};
+    dense_xfm.expert_stream = null;
+    var dense_model: LoadedModel = undefined;
+    dense_model.id = "dense-test";
+    dense_model.config = &dense_cfg;
+    dense_model.handle = arch_handle.fixtureHandle(&dense_xfm);
+    dense_model.mtp = null;
+
+    var dense_slots: [4]Slot = undefined;
+    var dense_ptrs: [4]*Slot = undefined;
+    var built_dense: usize = 0;
+    defer for (dense_slots[0..built_dense]) |*s| s.cache.deinit();
+    for (&dense_slots, [_]usize{ 59_000, 16_000, 38_000, 36_000 }, 0..) |*slot, len, i| {
+        slot.* = Slot.initForTest(testing.io, testing.allocator, &dense_model);
+        slot.cache = try trunk.KVCache.init(testing.allocator, 8);
+        built_dense += 1;
+        slot.cache.entries[3].initialized = true;
+        slot.cache.entries[3].offset = len;
+        slot.moe_seq_offset = len;
+        slot.facts.pads_batch = true;
+        slot.facts.long_ctx = true;
+        slot.allow_batch_mtp = true;
+        slot.sampling = .{};
+        slot.bindCtxForTest();
+        slot.legacy_gen = base_gen;
+        slot.legacy_gen.?.ctx = slot.ctx;
+        dense_ptrs[i] = slot;
+    }
+    const dense_split = plannerRows(&sch, &dense_ptrs);
+    try testing.expectEqual(@as(usize, 4), dense_split.fitted);
+    try testing.expectEqual(@as(usize, 3), dense_split.kept);
+    try testing.expectEqual(@as(usize, 59_000), dense_ptrs[3].cache.entries[3].offset);
+
+    // Ejecting 1 slot to solo decode records `decode_serial.pad_waste` once.
+    notePlannerPadWaste(&sch, dense_ptrs[3..4], dense_ptrs[3..4]);
+    try testing.expectEqual(@as(u64, 1), metrics.decode_serial_total[@backingInt(sched_policy.BatchVerdict.pad_waste)].load());
+
+    // {17k, 42k, 60k, 85k} splits to kept=2; when 2 plain slots remain, `notePlannerPadWaste` defers to
+    // decode_tick's own pad-waste gate so it does not double-count.
+    for (&dense_slots, [_]usize{ 85_000, 17_000, 60_000, 42_000 }, 0..) |*slot, len, i| {
+        slot.cache.entries[3].offset = len;
+        slot.moe_seq_offset = len;
+        dense_ptrs[i] = slot;
+    }
+    const dense_split2 = plannerRows(&sch, &dense_ptrs);
+    try testing.expectEqual(@as(usize, 2), dense_split2.kept);
+    try testing.expectEqual(@as(usize, 60_000), dense_ptrs[2].cache.entries[3].offset);
+    try testing.expectEqual(@as(usize, 85_000), dense_ptrs[3].cache.entries[3].offset);
+    notePlannerPadWaste(&sch, dense_ptrs[2..4], dense_ptrs[2..4]);
+    try testing.expectEqual(@as(u64, 1), metrics.decode_serial_total[@backingInt(sched_policy.BatchVerdict.pad_waste)].load());
+}
+
+test "plain lookup pools across per-row KV buckets sharing max(kv_bucket) without cold resets" {
+    var r: ProbeRows = .{};
+    r.init();
+    const active = r.slots[0..4];
+    const table = &r.xfm.spec.mtp_group_cost;
+
+    // Measure plain baseline at buckets {4, 5, 5, 6} (max = 6).
+    var geom_a = group_cost_mod.GroupShape{ .n = 4, .kv_format = 8, .head_format = 8 };
+    geom_a.rows[0] = group_cost_mod.GroupShape.row(1, 1, 1, 4, 4, 2, 1);
+    geom_a.rows[1] = group_cost_mod.GroupShape.row(1, 1, 1, 5, 5, 2, 1);
+    geom_a.rows[2] = group_cost_mod.GroupShape.row(1, 1, 1, 5, 5, 2, 1);
+    geom_a.rows[3] = group_cost_mod.GroupShape.row(1, 1, 1, 6, 6, 2, 1);
+    var prices_a = PlannerPrices{ .slots = active, .geometry = geom_a };
+    for (0..3) |_| _ = table.observeShape(prices_a.keyFor(active, &.{ 0, 0, 0, 0 }), 48, &.{ 1, 1, 1, 1 }, .round);
+
+    // Worker 0 advances from bucket 4 -> 5 ({5, 5, 5, 6}, still max = 6): plain lookup must pool, never return null.
+    var geom_b = geom_a;
+    geom_b.rows[0] = group_cost_mod.GroupShape.row(1, 1, 1, 5, 5, 2, 1);
+    var prices_b = PlannerPrices{ .slots = active, .geometry = geom_b };
+    const pooled_plain = prices_b.price(&.{ 0, 0, 0, 0 }) orelse return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 48), pooled_plain.ms, 0.01);
+    try testing.expectEqual(@as(u32, 3), pooled_plain.samples);
+    try testing.expect(pooled_plain.mean_lower_ms != null and pooled_plain.mean_lower_ms.? > 0);
+
+    // Different max(kv_bucket) (max = 7) must still miss so longer contexts are never underpriced.
+    var geom_c = geom_b;
+    geom_c.rows[3] = group_cost_mod.GroupShape.row(1, 1, 1, 7, 7, 2, 1);
+    var prices_c = PlannerPrices{ .slots = active, .geometry = geom_c };
+    try testing.expect(prices_c.price(&.{ 0, 0, 0, 0 }) == null);
+
+    // Different sampling mode (stochastic vs greedy) must still miss.
+    var geom_d = geom_b;
+    geom_d.rows[0] = group_cost_mod.GroupShape.row(1, 1, 1, 5, 5, 2, 9);
+    var prices_d = PlannerPrices{ .slots = active, .geometry = geom_d };
+    try testing.expect(prices_d.price(&.{ 0, 0, 0, 0 }) == null);
+}
+
+test "detached-to-prime-to-attached transitions price identically and cannot ping-pong between plain and prime" {
+    var r: ProbeRows = .{};
+    r.init();
+    const active = r.slots[0..3];
+    const table = &r.xfm.spec.mtp_group_cost;
+
+    var hist_plain: Planner.History = .{};
+    var hist_good: Planner.History = .{};
+    for (0..20) |_| hist_good.observe(2, 2);
+    const rows = [_]Planner.Row{
+        .{ .history = &hist_plain, .cap = 0, .latency_ms = 250 },
+        .{ .history = &hist_good, .cap = 2, .latency_ms = 250 },
+        .{ .history = &hist_good, .cap = 2, .latency_ms = 250 },
+    };
+    for (active) |slot| slot.legacy_gen.?.mtp_planner_probes = Planner.CALIBRATION_DONE;
+
+    // Populate plain {0,0,0} at 41.7 ms (71.9 tok/s), plus two recurring histories for {0,2,2}:
+    // history=2 (20 samples @ 64 ms) and history=3 (3 noisy samples @ 88 ms, which alone loses to plain).
+    var p_h2 = r.prices(3, 2);
+    var p_h3 = r.prices(3, 3);
+    var p_cold = r.prices(3, 1); // after mtpDetachHead / prime
+    for (0..3) |_| _ = table.observeShape(p_h2.keyFor(active, &.{ 0, 0, 0 }), 41.7, &.{ 1, 1, 1 }, .round);
+    for (0..20) |_| _ = table.observeShape(p_h2.keyFor(active, &.{ 0, 2, 2 }), 64.0, &.{ 1, 3, 3 }, .round);
+    for (0..3) |_| _ = table.observeShape(p_h3.keyFor(active, &.{ 0, 2, 2 }), 88.0, &.{ 1, 3, 3 }, .round);
+
+    // Cold (post-detach/prime), warm history=2, and warm history=3 must all read the exact same pooled price.
+    const price_cold = p_cold.price(&.{ 0, 2, 2 }) orelse return error.TestUnexpectedResult;
+    const price_h2 = p_h2.price(&.{ 0, 2, 2 }) orelse return error.TestUnexpectedResult;
+    const price_h3 = p_h3.price(&.{ 0, 2, 2 }) orelse return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(price_cold.ms, price_h2.ms, 1e-4);
+    try testing.expectApproxEqAbs(price_cold.ms, price_h3.ms, 1e-4);
+    try testing.expectApproxEqAbs(price_cold.mean_upper_ms.?, price_h3.mean_upper_ms.?, 1e-4);
+
+    // Simulate detached -> prime -> speculative round (history=3) transition:
+    // decision MUST stay {0,2,2} across all three states without ping-ponging back to {0,0,0}.
+    const d_cold = planTickDecision(&p_cold, active, &rows);
+    try testing.expectEqualSlices(u8, &.{ 0, 2, 2 }, d_cold.decision.widths[0..3]);
+    for (active, d_cold.decision.widths[0..3]) |slot, w| slot.ensureDecoding().planner_last_width = w;
+    const d_h3 = planTickDecision(&p_h3, active, &rows);
+    try testing.expectEqualSlices(u8, &.{ 0, 2, 2 }, d_h3.decision.widths[0..3]);
+    const d_h2 = planTickDecision(&p_h2, active, &rows);
+    try testing.expectEqualSlices(u8, &.{ 0, 2, 2 }, d_h2.decision.widths[0..3]);
+
+    // PlannerPrices.init on a detached slot (gen.mtp == null, slot.model.mtp != null) must match attached geometry.
+    if (comptime @import("arch/drafter.zig").Drafter.has("qwen4")) {
+        r.xfm.config = .{ .model_type = "qwen4_exp" };
+        r.model.mtp = MtpHeadRef.of("qwen4", &r.xfm);
+        for (active) |slot| {
+            slot.enable_mtp = true;
+            slot.moe_seq_offset = 4096;
+            slot.legacy_gen.?.xfm = &r.xfm;
+            slot.legacy_gen.?.sampling = .{ .temperature = 0 };
+            slot.legacy_gen.?.mtp_hist_stash = null;
+            slot.legacy_gen.?.mtp_cache = null;
+            slot.legacy_gen.?.mtp = MtpHeadRef.of("qwen4", &r.xfm);
+        }
+        const attached = PlannerPrices.init(active);
+        active[1].legacy_gen.?.mtp = null;
+        const detached = PlannerPrices.init(active);
+        try testing.expectEqual(attached.keyFor(active, &.{ 0, 2, 2 }), detached.keyFor(active, &.{ 0, 2, 2 }));
+    }
+}
+
+test "planTickDecision uses planner_last_width for switching hysteresis to suppress noisy width flips" {
+    var r: ProbeRows = .{};
+    r.init();
+    const active = r.slots[0..2];
+    const table = &r.xfm.spec.mtp_group_cost;
+    var prices = r.prices(2, 2);
+
+    var hist: Planner.History = .{};
+    for (0..100) |_| hist.observe(2, 2);
+    const rows: [2]Planner.Row = @splat(.{ .history = &hist, .cap = 2, .latency_ms = 250 });
+    for (active) |slot| {
+        slot.legacy_gen.?.mtp_planner_probes = Planner.CALIBRATION_DONE;
+        slot.ensureDecoding().planner_last_width = 1;
+    }
+
+    // Plain = 20 ms (100 tok/s); {1,1} = 30 ms (~132.3 tok/s); {1,2} = 36.7 ms (~135.0 tok/s, +2% < 4% hysteresis).
+    for (0..3) |_| {
+        _ = table.observeShape(prices.keyFor(active, &.{ 0, 0 }), 20.0, &.{ 1, 1 }, .round);
+        _ = table.observeShape(prices.keyFor(active, &.{ 1, 1 }), 30.0, &.{ 2, 2 }, .round);
+        _ = table.observeShape(prices.keyFor(active, &.{ 1, 2 }), 36.7, &.{ 2, 3 }, .round);
+    }
+    const held = planTickDecision(&prices, active, &rows);
+    try testing.expectEqualSlices(u8, &.{ 1, 1 }, held.decision.widths[0..2]);
+
+    // When {2,2} clearly beats {1,1} (> 4%), planTickDecision switches cleanly.
+    table.* = .{};
+    for (0..3) |_| {
+        _ = table.observeShape(prices.keyFor(active, &.{ 0, 0 }), 20.0, &.{ 1, 1 }, .round);
+        _ = table.observeShape(prices.keyFor(active, &.{ 1, 1 }), 30.0, &.{ 2, 2 }, .round);
+        _ = table.observeShape(prices.keyFor(active, &.{ 2, 2 }), 40.0, &.{ 3, 3 }, .round);
+    }
+    const switched = planTickDecision(&prices, active, &rows);
+    try testing.expectEqualSlices(u8, &.{ 2, 2 }, switched.decision.widths[0..2]);
 }
