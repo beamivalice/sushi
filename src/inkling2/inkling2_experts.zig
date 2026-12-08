@@ -86,6 +86,84 @@ pub fn loadLayerExperts(gpa: std.mem.Allocator, s: mlx.mlx_stream, pack_dir: []c
     return owned_weights.raggedOwned(s, &.{bank}, .pair_major, null);
 }
 
+/// Como `loadLayerExperts` pero lee SOLO las filas de los expertos pedidos (eje 0 de cada uno de los
+/// 9 tensores) con `pread` por experto. El `Ragged` devuelto tiene `experts.len` expertos, en el
+/// orden dado. `experts` debe ser único; el llamador lo garantiza.
+pub fn loadLayerExpertsSubset(
+    gpa: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    pack_dir: []const u8,
+    layer: u32,
+    experts: []const u32,
+) !exl3.Ragged {
+    if (experts.len == 0) return error.Inkling2ExpertMissing;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const path_z = try std.fmt.allocPrintSentinel(aa, "{s}/layer-{d}.experts.stq.safetensors", .{ pack_dir, layer }, 0);
+    const fd = std.c.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FileNotFound;
+    defer _ = std.c.close(fd);
+    const hdr = try safetensors.readHeaderFd(aa, fd);
+    try checkMeta(&hdr, "codebook", "pair1", error.Inkling2ExpertCodebook);
+    try checkMeta(&hdr, "window", "16", error.Inkling2ExpertWindow);
+    try checkMeta(&hdr, "k", "2", error.Inkling2ExpertRate);
+    try checkMeta(&hdr, "tile_order", "pair_major", error.Inkling2ExpertTileOrder);
+
+    const Gather = struct {
+        fd: std.c.fd_t,
+        base: u64,
+        stride: u64,
+        list: []const u32,
+        fn fill(ctx: @This(), dst: []u8) anyerror!void {
+            for (ctx.list, 0..) |e, i| {
+                const n: usize = @intCast(ctx.stride);
+                const row = dst[i * n ..][0..n];
+                const src = ctx.base + @as(u64, e) * ctx.stride;
+                var done: usize = 0;
+                while (done < n) {
+                    const off: std.c.off_t = @intCast(src + done);
+                    const r = std.c.pread(ctx.fd, row[done..].ptr, n - done, off);
+                    if (r <= 0) return error.SafetensorsCorrupt;
+                    done += @intCast(r);
+                }
+            }
+        }
+    };
+    var loaded: [9]Arr = @splat(.{});
+    defer for (loaded) |a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a);
+    };
+    for ([_][]const u8{ "gate", "up", "down" }, 0..) |proj, pi| {
+        for ([_][]const u8{ "trellis_pm", "suh", "svh" }, 0..) |leaf, li| {
+            const name = try std.fmt.allocPrint(aa, "model.llm.layers.{d}.mlp.experts.{s}_proj.weight.{s}", .{ layer, proj, leaf });
+            const entry = hdr.find(name) orelse {
+                log.err("inkling2_experts: missing tensor '{s}'\n", .{name});
+                return error.Inkling2ExpertMissing;
+            };
+            const n_all: usize = @intCast(entry.shape[0]);
+            if (n_all == 0) return error.Inkling2ExpertMissing;
+            const stride = entry.nbytes / n_all;
+            const S = c_int;
+            const nshape = try aa.alloc(S, entry.shape.len);
+            @memcpy(nshape, entry.shape);
+            nshape[0] = @intCast(@as(usize, experts.len));
+            loaded[pi * 3 + li] = try safetensors.makeArrayFilled(gpa, entry.dtype, nshape, stride * experts.len, s, Gather{
+                .fd = fd,
+                .base = hdr.data_start + entry.offset,
+                .stride = stride,
+                .list = experts,
+            }, Gather.fill);
+        }
+    }
+    const bank: exl3.Bank = .{
+        .gate = .{ .trellis = loaded[0], .suh = loaded[1], .svh = loaded[2] },
+        .up = .{ .trellis = loaded[3], .suh = loaded[4], .svh = loaded[5] },
+        .down = .{ .trellis = loaded[6], .suh = loaded[7], .svh = loaded[8] },
+    };
+    return owned_weights.raggedOwned(s, &.{bank}, .pair_major, null);
+}
+
 /// Runs Inkling-2's softcapped SwiGLU MoE (`gate_cap = 4`, `up_cap = 25`) over `x` `[T, hidden]`, returning `[T, hidden]` FP32.
 pub fn routed(s: mlx.mlx_stream, rb: *const exl3.Ragged, x: Arr, picks: Arr, weights: Arr) !Arr {
     var o: Ops = .{ .s = s };
@@ -394,6 +472,117 @@ test "inkling2_experts: layer 0 decode (T=2) vs host truth" {
 
 test "inkling2_experts: layer 0 prefill (T=40) vs host truth" {
     try runPackParity(40, 0.05, "prefill");
+}
+
+/// El pack de referencia para los tests de subconjunto: el v2 (filas interleaved) si existe su
+/// `layer-0`, si no el viejo.
+fn packDirHasLayer0(comptime dir: []const u8) bool {
+    var buf: [512:0]u8 = undefined;
+    const p = dir ++ "/layer-0.experts.stq.safetensors";
+    if (p.len >= buf.len) return false;
+    @memcpy(buf[0..p.len], p);
+    buf[p.len] = 0;
+    return std.c.access(&buf, std.c.F_OK) == 0;
+}
+
+fn subsetPackDir() ?[]const u8 {
+    if (packDirHasLayer0(fixed_pack_dir)) return fixed_pack_dir;
+    if (packDirHasLayer0(test_pack_dir)) return test_pack_dir;
+    return null;
+}
+
+/// `routed` con el subconjunto (picks remapeados a índices locales) == `routed` con la capa entera
+/// (mismos picks): son los mismos bytes, la diferencia máxima debe ser < 1e-5.
+fn runSubsetParity(rows: usize, label: []const u8) !void {
+    const dir = subsetPackDir() orelse return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var rb = try loadLayerExperts(gpa, s, dir, 0);
+    defer rb.deinit();
+    for (rb.storage()) |a| try mlx.check(mlx.mlx_array_eval(a));
+
+    const hf: usize = @intCast(rb.hidden);
+    const topk: usize = 8;
+    var prng = std.Random.DefaultPrng.init(0xa11ce + rows);
+    const rng = prng.random();
+
+    const xf = try gpa.alloc(f32, rows * hf);
+    defer gpa.free(xf);
+    for (xf) |*v| v.* = rng.floatNorm(f32);
+
+    const picks = try gpa.alloc(u32, rows * topk);
+    defer gpa.free(picks);
+    const weights = try gpa.alloc(f32, rows * topk);
+    defer gpa.free(weights);
+    for (0..rows) |r| {
+        var sum: f32 = 0;
+        for (0..topk) |j| {
+            var e = rng.uintLessThan(u32, rb.experts);
+            while (std.mem.indexOfScalar(u32, picks[r * topk ..][0..j], e) != null) {
+                e = (e + 1) % rb.experts;
+            }
+            picks[r * topk + j] = e;
+            const w = 0.05 + rng.float(f32);
+            weights[r * topk + j] = w;
+            sum += w;
+        }
+        for (weights[r * topk ..][0..topk]) |*w| w.* /= sum;
+    }
+
+    // Expertos únicos en orden de primera aparición (el mismo orden que `moeStq`).
+    const local = try gpa.alloc(u32, rb.experts);
+    defer gpa.free(local);
+    @memset(local, std.math.maxInt(u32));
+    const uniq = try gpa.alloc(u32, @min(picks.len, rb.experts));
+    defer gpa.free(uniq);
+    var n_uniq: usize = 0;
+    for (picks) |p| {
+        if (local[p] == std.math.maxInt(u32)) {
+            local[p] = @intCast(n_uniq);
+            uniq[n_uniq] = p;
+            n_uniq += 1;
+        }
+    }
+    const picks_loc = try gpa.alloc(u32, picks.len);
+    defer gpa.free(picks_loc);
+    for (picks, picks_loc) |p, *dst| dst.* = local[p];
+
+    var sub = try loadLayerExpertsSubset(gpa, s, dir, 0, uniq[0..n_uniq]);
+    defer sub.deinit();
+    try std.testing.expectEqual(n_uniq, sub.experts);
+    for (sub.storage()) |a| try mlx.check(mlx.mlx_array_eval(a));
+
+    const x_arr = mlx.mlx_array_new_data(xf.ptr, &.{ @intCast(rows), @intCast(hf) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(x_arr);
+    const p_arr = mlx.mlx_array_new_data(picks.ptr, &.{ @intCast(rows), @intCast(topk) }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(p_arr);
+    const pl_arr = mlx.mlx_array_new_data(picks_loc.ptr, &.{ @intCast(rows), @intCast(topk) }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(pl_arr);
+    const w_arr = mlx.mlx_array_new_data(weights.ptr, &.{ @intCast(rows), @intCast(topk) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_arr);
+
+    const y_full = try routed(s, &rb, x_arr, p_arr, w_arr);
+    defer _ = mlx.mlx_array_free(y_full);
+    try mlx.check(mlx.mlx_array_eval(y_full));
+    const y_sub = try routed(s, &sub, x_arr, pl_arr, w_arr);
+    defer _ = mlx.mlx_array_free(y_sub);
+    try mlx.check(mlx.mlx_array_eval(y_sub));
+
+    const full = (mlx.mlx_array_data_float32(y_full) orelse return error.Unreadable)[0 .. rows * hf];
+    const subd = (mlx.mlx_array_data_float32(y_sub) orelse return error.Unreadable)[0 .. rows * hf];
+    var max_diff: f32 = 0;
+    for (full, subd) |f, d| max_diff = @max(max_diff, @abs(f - d));
+    if (max_diff >= 1e-5) std.debug.print("inkling2_experts subset {s} (T={d}): max_diff={d:.9}\n", .{ label, rows, max_diff });
+    try std.testing.expect(max_diff < 1e-5);
+}
+
+test "inkling2_experts: layer 0 subset (T=2) == full layer" {
+    try runSubsetParity(2, "decode");
+}
+
+test "inkling2_experts: layer 0 subset (T=40) == full layer" {
+    try runSubsetParity(40, "prefill");
 }
 
 fn decodeWeightPairMajor(

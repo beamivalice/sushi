@@ -279,16 +279,40 @@ fn moeDense(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr) !Arr {
     return outer.own(try Ops.share(out));
 }
 
-/// The STQ MoE: `prim.route` sobre el gate de la capa y `inkling2_experts.routed` con sus picks y
-/// pesos; el pack de la capa lo sirve `StqExperts` (una capa en RAM cada vez).
+/// The STQ MoE: `prim.route` sobre el gate de la capa, los expertos únicos de la capa en el host,
+/// `StqExperts.subset` (solo esas filas del pack), picks remapeados a índices locales 0..n-1 y
+/// `inkling2_experts.routed` con el `Ragged` del subconjunto.
 fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *const real.StqExperts) !Arr {
     var scratch = Ops{ .s = outer.s };
     defer scratch.deinit();
     const o = &scratch;
-    const rb = try experts.ragged(outer.s, l);
     const k = ci(cfg.top_k);
     const r = try prim.route(o, x, try need(gw.gate_w[l]), try need(gw.gate_bias[l]), k, cfg.route_scale);
-    const out = try inkling2_experts.routed(outer.s, rb, x, r.picks, r.weights);
+    try mlx.check(mlx.mlx_array_eval(r.picks));
+    const t: usize = @intCast(mlx.getShape(r.picks)[0]);
+    const picks = (mlx.mlx_array_data_uint32(r.picks) orelse return error.HostRead)[0 .. t * @as(usize, @intCast(k))];
+    const n_e: usize = cfg.experts;
+    const pa = std.heap.page_allocator;
+    const local = try pa.alloc(u32, n_e);
+    defer pa.free(local);
+    @memset(local, std.math.maxInt(u32));
+    const uniq = try pa.alloc(u32, @min(picks.len, n_e));
+    defer pa.free(uniq);
+    var n_uniq: usize = 0;
+    for (picks) |p| {
+        if (p >= n_e) return error.ShapeMismatch;
+        if (local[p] == std.math.maxInt(u32)) {
+            local[p] = @intCast(n_uniq);
+            uniq[n_uniq] = p;
+            n_uniq += 1;
+        }
+    }
+    const rb = try experts.subset(outer.s, l, uniq[0..n_uniq]);
+    const picks_loc = try pa.alloc(u32, picks.len);
+    defer pa.free(picks_loc);
+    for (picks, picks_loc) |p, *dst| dst.* = local[p];
+    const p_arr = try o.own(mlx.mlx_array_new_data(picks_loc.ptr, &.{ @intCast(t), k }, 2, .uint32));
+    const out = try inkling2_experts.routed(outer.s, rb, x, p_arr, r.weights);
     // El grafo lazy retiene los bancos de la capa hasta evaluarse; evaluar aquí libera el pack de
     // la capa anterior cuando `StqExperts` lo suelta (si no, los 137 GB quedan residentes).
     try mlx.check(mlx.mlx_array_eval(out));

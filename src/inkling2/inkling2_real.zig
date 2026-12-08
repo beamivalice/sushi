@@ -26,17 +26,24 @@ pub const StqExperts = struct {
     pub const Box = struct {
         cur: ?exl3.Ragged = null,
         cur_layer: u32 = std.math.maxInt(u32),
+        /// Los expertos del subconjunto en cache (orden del `Ragged` actual), o `null` si `cur` es la
+        /// capa entera.
+        cur_experts: ?[]const u32 = null,
     };
 
     pub fn init(gpa: std.mem.Allocator, pack: []const u8) !*StqExperts {
         const self = try gpa.create(StqExperts);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .pack_dir = pack, .box = try gpa.create(Box) };
+        const box = try gpa.create(Box);
+        errdefer gpa.destroy(box);
+        box.* = .{};
+        self.* = .{ .gpa = gpa, .pack_dir = pack, .box = box };
         return self;
     }
 
     pub fn deinit(self: *StqExperts) void {
         if (self.box.cur) |*rb| rb.deinit();
+        if (self.box.cur_experts) |e| self.gpa.free(e);
         self.gpa.destroy(self.box);
         self.gpa.destroy(self);
     }
@@ -47,9 +54,34 @@ pub const StqExperts = struct {
         const ul: u32 = @intCast(l);
         if (self.box.cur_layer == ul) return &self.box.cur.?;
         if (self.box.cur) |*rb| rb.deinit();
+        if (self.box.cur_experts) |e| self.gpa.free(e);
+        self.box.cur_experts = null;
         const rb = try inkling2_experts.loadLayerExperts(self.gpa, s, self.pack_dir, ul);
         self.box.cur = rb;
         self.box.cur_layer = ul;
+        return &self.box.cur.?;
+    }
+
+    /// El subconjunto de la capa `l` con solo los expertos pedidos (únicos), en ese orden: solo se
+    /// cargan sus filas del pack. Si ya está en cache (misma capa y misma lista) no vuelve a leer.
+    /// El `Ragged` devuelto pertenece al `StqExperts`.
+    pub fn subset(self: *const StqExperts, s: mlx.mlx_stream, l: usize, experts: []const u32) !*const exl3.Ragged {
+        const ul: u32 = @intCast(l);
+        if (self.box.cur_layer == ul) {
+            if (self.box.cur_experts) |cur| {
+                if (std.mem.eql(u32, cur, experts)) return &self.box.cur.?;
+            }
+        }
+        if (self.box.cur) |*rb| rb.deinit();
+        self.box.cur = null;
+        const copy = try self.gpa.dupe(u32, experts);
+        errdefer self.gpa.free(copy);
+        const rb = try inkling2_experts.loadLayerExpertsSubset(self.gpa, s, self.pack_dir, ul, copy);
+        // Solo al terminar se descarta el estado anterior: si la carga falla, `box` queda como estaba.
+        if (self.box.cur_experts) |old| self.gpa.free(old);
+        self.box.cur = rb;
+        self.box.cur_layer = ul;
+        self.box.cur_experts = copy;
         return &self.box.cur.?;
     }
 };
