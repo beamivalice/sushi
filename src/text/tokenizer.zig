@@ -870,17 +870,41 @@ pub const Tokenizer = struct {
         for (scratch.words.items) |word| {
             scratch.unicode_str.clearRetainingCapacity();
             try scratch.unicode_str.ensureTotalCapacity(allocator, word.len * 2);
-            const dst = scratch.unicode_str.allocatedSlice();
-            var out_len: usize = 0;
-            for (word) |byte| {
-                const entry = byte_to_utf8[byte];
-                dst[out_len..][0..2].* = entry.buf;
-                out_len += entry.len;
-            }
+            const out_len = expandByteLevelWord(scratch.unicode_str.allocatedSlice(), word);
             scratch.unicode_str.items.len = out_len;
 
             try self.bpeMergeInto(allocator, scratch, scratch.unicode_str.items, all_ids);
         }
+    }
+
+    /// Writes the GPT-2 byte-level expansion of `word` into `dst` (which must hold `word.len * 2`
+    /// bytes: every entry of `byte_to_utf8` is 1 or 2 bytes) and returns the bytes written.
+    fn expandByteLevelWord(dst: []u8, word: []const u8) usize {
+        var out_len: usize = 0;
+        var wi: usize = 0;
+        // A 16-byte block of printable ASCII (0x21..0x7E) is its own UTF-8 encoding, so it is
+        // copied whole; only a block holding a byte outside that range takes the LUT path.
+        while (wi + 16 <= word.len) {
+            const v: Vec16 = word[wi..][0..16].*;
+            if (isPrintableBlock(v)) {
+                dst[out_len..][0..16].* = word[wi..][0..16].*;
+                out_len += 16;
+                wi += 16;
+                continue;
+            }
+            const block_end = wi + 16;
+            while (wi < block_end) : (wi += 1) {
+                const entry = byte_to_utf8[word[wi]];
+                dst[out_len..][0..2].* = entry.buf;
+                out_len += entry.len;
+            }
+        }
+        while (wi < word.len) : (wi += 1) {
+            const entry = byte_to_utf8[word[wi]];
+            dst[out_len..][0..2].* = entry.buf;
+            out_len += entry.len;
+        }
+        return out_len;
     }
 
     /// Whether `id` is an added token: one the encoder writes only for its own text, never inside a text segment.
@@ -913,6 +937,15 @@ pub const Tokenizer = struct {
         const token = self.id_to_token.get(id) orelse return;
         var i: usize = 0;
         while (i < token.len) {
+            // A 16-byte block of printable ASCII is its own reverse-map decode: one append.
+            if (i + 16 <= token.len) {
+                const v: Vec16 = token[i..][0..16].*;
+                if (isPrintableBlock(v)) {
+                    try out.appendSlice(allocator, token[i..][0..16]);
+                    i += 16;
+                    continue;
+                }
+            }
             const cp_len = std.unicode.utf8ByteSequenceLength(token[i]) catch 1;
             const end = @min(i + cp_len, token.len);
             const cp = utf8_seq.decode(token[i..end]) orelse {
@@ -1073,6 +1106,15 @@ pub const Tokenizer = struct {
 
         var i: usize = 0;
         while (i < token_str.items.len) {
+            // A 16-byte block of printable ASCII is its own reverse-map decode: one append.
+            if (i + 16 <= token_str.items.len) {
+                const v: Vec16 = token_str.items[i..][0..16].*;
+                if (isPrintableBlock(v)) {
+                    try output.appendSlice(allocator, token_str.items[i..][0..16]);
+                    i += 16;
+                    continue;
+                }
+            }
             const cp_len = std.unicode.utf8ByteSequenceLength(token_str.items[i]) catch 1;
             const end = @min(i + cp_len, token_str.items.len);
             const cp = utf8_seq.decode(token_str.items[i..end]) orelse {
@@ -1310,18 +1352,15 @@ fn gpt2PreTokenizeRules(allocator: std.mem.Allocator, text: []const u8, digit_gr
         }
 
         // ── Pattern 3: `\p{N}` or `\p{N}{1,3}` — up to digit_group digits ──
-        if (decodeCodepoint(text, i)) |cp_info| {
-            if (ruleNumber(cp_info.cp, rules)) {
-                i += cp_info.len;
-                var taken: u8 = 1;
-                while (taken < digit_group) : (taken += 1) {
-                    const next = decodeCodepoint(text, i) orelse break;
-                    if (!ruleNumber(next.cp, rules)) break;
-                    i += next.len;
-                }
-                try words.append(allocator, text[start..i]);
-                continue;
+        if (numAt(text, i, rules)) {
+            i += cpLenAt(text, i);
+            var taken: u8 = 1;
+            while (taken < digit_group) : (taken += 1) {
+                if (i >= text.len or !numAt(text, i, rules)) break;
+                i += cpLenAt(text, i);
             }
+            try words.append(allocator, text[start..i]);
+            continue;
         }
 
         // ── Pattern 4: ` ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*` ──
@@ -1350,15 +1389,10 @@ fn gpt2PreTokenizeRules(allocator: std.mem.Allocator, text: []const u8, digit_gr
         }
 
         // ── Pattern 7: `\s+` — fallback whitespace ──
-        if (decodeCodepoint(text, i)) |first| {
-            if (ruleWhitespace(first.cp, rules)) {
-                while (decodeCodepoint(text, i)) |c| {
-                    if (!ruleWhitespace(c.cp, rules)) break;
-                    i += c.len;
-                }
-                try words.append(allocator, text[start..i]);
-                continue;
-            }
+        if (wsAt(text, i, rules)) {
+            i = wsRunEnd(text, i, rules);
+            try words.append(allocator, text[start..i]);
+            continue;
         }
 
         // Fallback: single byte (unreachable in well-formed UTF-8 input).
@@ -1371,37 +1405,18 @@ fn gpt2PreTokenizeRules(allocator: std.mem.Allocator, text: []const u8, digit_gr
 /// match, or null if no letters at the right place.
 fn matchOptionalNonLnnAndLetters(text: []const u8, start: usize, rules: WordRules) ?usize {
     if (start >= text.len) return null;
-    const cp_start = decodeCodepoint(text, start) orelse return null;
+    const b0 = text[start];
 
-    // Try with the optional non-LNN char consumed.
-    if (!ruleLetter(cp_start.cp, rules) and !ruleNumber(cp_start.cp, rules) and
-        cp_start.cp != '\r' and cp_start.cp != '\n')
-    {
-        const after_opt = start + cp_start.len;
-        if (after_opt < text.len) {
-            const next_cp = decodeCodepoint(text, after_opt);
-            if (next_cp != null and ruleWord(next_cp.?.cp, rules)) {
-                var i: usize = after_opt + next_cp.?.len;
-                while (i < text.len) {
-                    const c = decodeCodepoint(text, i) orelse break;
-                    if (!ruleWord(c.cp, rules)) break;
-                    i += c.len;
-                }
-                return i;
-            }
+    // Try with the optional non-LNN char consumed: it must be neither letter nor digit nor CR/LF.
+    if (!letterAt(text, start, rules) and !numAt(text, start, rules) and b0 != '\r' and b0 != '\n') {
+        const after_opt = start + cpLenAt(text, start);
+        if (after_opt < text.len and wordAt(text, after_opt, rules)) {
+            return wordRunEnd(text, after_opt + cpLenAt(text, after_opt), rules);
         }
     }
 
     // Try with 0-length optional: text[start] must itself be a letter/mark.
-    if (ruleWord(cp_start.cp, rules)) {
-        var i: usize = start + cp_start.len;
-        while (i < text.len) {
-            const c = decodeCodepoint(text, i) orelse break;
-            if (!ruleWord(c.cp, rules)) break;
-            i += c.len;
-        }
-        return i;
-    }
+    if (wordAt(text, start, rules)) return wordRunEnd(text, start + cpLenAt(text, start), rules);
 
     return null;
 }
@@ -1416,17 +1431,10 @@ fn matchOptionalSpaceAndPunct(text: []const u8, start: usize, rules: WordRules) 
     if (text[start] == ' ') p_start = start + 1;
 
     if (p_start >= text.len) return null;
-    const first_cp = decodeCodepoint(text, p_start) orelse return null;
     // Must be NOT whitespace, NOT letter, NOT mark, NOT digit.
-    if (ruleWhitespace(first_cp.cp, rules) or ruleLetter(first_cp.cp, rules) or
-        ruleMarkInWord(first_cp.cp, rules) or ruleNumber(first_cp.cp, rules)) return null;
+    if (wsAt(text, p_start, rules) or wordAt(text, p_start, rules) or numAt(text, p_start, rules)) return null;
 
-    var i: usize = p_start + first_cp.len;
-    while (i < text.len) {
-        const c = decodeCodepoint(text, i) orelse break;
-        if (ruleWhitespace(c.cp, rules) or ruleLetter(c.cp, rules) or ruleMarkInWord(c.cp, rules) or ruleNumber(c.cp, rules)) break;
-        i += c.len;
-    }
+    var i: usize = punctRunEnd(text, p_start + cpLenAt(text, p_start), rules);
     // Optional trailing \r\n.
     while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
     return i;
@@ -1515,6 +1523,157 @@ fn isDigit(cp: u21) bool {
 
 fn isWhitespace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0B or c == 0x0C;
+}
+
+const Vec16 = @Vector(16, u8);
+/// A 16-lane comparison result as a bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
+/// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
+const Mask16 = u16;
+
+inline fn maskOf(v: @Vector(16, bool)) Mask16 {
+    return @bitCast(v);
+}
+
+/// Printable ASCII, 0x21..0x7E: the one range `byte_to_unicode` maps to itself, so a 16-byte
+/// block of it is its own UTF-8 encoding and its own reverse-map decode.
+inline fn printableMask(v: Vec16) Mask16 {
+    return maskOf((v >= @as(Vec16, @splat('!'))) & (v <= @as(Vec16, @splat('~'))));
+}
+
+inline fn isPrintableBlock(v: Vec16) bool {
+    return printableMask(v) == 0xFFFF;
+}
+
+/// ASCII byte classes for the three predicates the pre-tokenizer asks per byte. For every
+/// `cp < 0x80` all three rule sets agree: `ruleWord` is `a-z`/`A-Z`, `ruleWhitespace` is
+/// `{09,0A,0B,0C,0D,20}` and `ruleNumber` is `0-9` (the test below proves it exhaustively),
+/// so a block of 16 ASCII bytes is classified with vector compares alone.
+const AsciiClass = packed struct(u8) {
+    word: bool = false,
+    ws: bool = false,
+    num: bool = false,
+    _pad: u5 = 0,
+};
+
+const ascii_class: [128]AsciiClass = blk: {
+    @setEvalBranchQuota(20000);
+    var t: [128]AsciiClass = @splat(.{});
+    for (0..128) |b| t[b] = .{
+        .word = (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z'),
+        .ws = b == ' ' or b == '\t' or b == '\n' or b == '\r' or b == 0x0B or b == 0x0C,
+        .num = b >= '0' and b <= '9',
+    };
+    break :blk t;
+};
+
+inline fn wordAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].word;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleWord(c.cp, rules);
+}
+
+inline fn wsAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].ws;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleWhitespace(c.cp, rules);
+}
+
+inline fn numAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].num;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleNumber(c.cp, rules);
+}
+
+/// `ruleLetter` only (a mark is not a letter), which is what pattern 2's optional char excludes.
+inline fn letterAt(text: []const u8, pos: usize, rules: WordRules) bool {
+    const b = text[pos];
+    if (b < 0x80) return ascii_class[b].word;
+    const c = decodeCodepoint(text, pos) orelse return false;
+    return ruleLetter(c.cp, rules);
+}
+
+/// Length of the codepoint at `pos`, without decoding when it is ASCII.
+inline fn cpLenAt(text: []const u8, pos: usize) usize {
+    const b = text[pos];
+    if (b < 0x80) return 1;
+    return (decodeCodepoint(text, pos) orelse CpInfo{ .cp = b, .len = 1 }).len;
+}
+
+/// ASCII letters (`ruleWord` for `cp < 0x80`) as a mask.
+inline fn asciiAlphaMask(v: Vec16) Mask16 {
+    const lower = maskOf((v >= @as(Vec16, @splat('a'))) & (v <= @as(Vec16, @splat('z'))));
+    const upper = maskOf((v >= @as(Vec16, @splat('A'))) & (v <= @as(Vec16, @splat('Z'))));
+    return lower | upper;
+}
+
+/// ASCII whitespace (`ruleWhitespace` for `cp < 0x80`) as a mask.
+inline fn asciiWsMask(v: Vec16) Mask16 {
+    const sp = maskOf(v == @as(Vec16, @splat(' ')));
+    const tab = maskOf(v == @as(Vec16, @splat('\t')));
+    const nl = maskOf(v == @as(Vec16, @splat('\n')));
+    const cr = maskOf(v == @as(Vec16, @splat('\r')));
+    const vt = maskOf(v == @as(Vec16, @splat(0x0B)));
+    const ff = maskOf(v == @as(Vec16, @splat(0x0C)));
+    return sp | tab | nl | cr | vt | ff;
+}
+
+/// End of the `ruleWord` run starting at `start`. A 16-byte all-ASCII, all-letter block is a
+/// whole run; the block that ends it is resolved with one `@ctz`.
+fn wordRunEnd(text: []const u8, start: usize, rules: WordRules) usize {
+    var i = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const alpha = asciiAlphaMask(v);
+        if (alpha == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        return i + @ctz(~alpha);
+    }
+    while (i < text.len and wordAt(text, i, rules)) i += cpLenAt(text, i);
+    return i;
+}
+
+/// End of the `!ws && !word && !num` run starting at `start` (pattern 4's punct body).
+fn punctRunEnd(text: []const u8, start: usize, rules: WordRules) usize {
+    var i = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const digit = maskOf((v >= @as(Vec16, @splat('0'))) & (v <= @as(Vec16, @splat('9'))));
+        const punct = ~(asciiWsMask(v) | digit | asciiAlphaMask(v));
+        if (punct == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        return i + @ctz(~punct);
+    }
+    while (i < text.len) {
+        if (wsAt(text, i, rules) or wordAt(text, i, rules) or numAt(text, i, rules)) break;
+        i += cpLenAt(text, i);
+    }
+    return i;
+}
+
+/// End of the `ruleWhitespace` run starting at `start` (pattern 7's fallback).
+fn wsRunEnd(text: []const u8, start: usize, rules: WordRules) usize {
+    var i = start;
+    while (i + 16 <= text.len) {
+        const v: Vec16 = text[i..][0..16].*;
+        if (maskOf(v >= @as(Vec16, @splat(0x80))) != 0) break;
+        const ws = asciiWsMask(v);
+        if (ws == 0xFFFF) {
+            i += 16;
+            continue;
+        }
+        return i + @ctz(~ws);
+    }
+    while (i < text.len and wsAt(text, i, rules)) i += cpLenAt(text, i);
+    return i;
 }
 
 /// Build the GPT-2 bytes_to_unicode mapping (256 entries).
@@ -2653,10 +2812,10 @@ fn matchRuleNewline(text: []const u8, start: usize, rules: WordRules) ?usize {
     if (rules == .legacy) return matchWhitespaceWithNewline(text, start);
     var i = start;
     var last_newline: ?usize = null;
-    while (decodeCodepoint(text, i)) |c| {
-        if (!ruleWhitespace(c.cp, rules)) break;
-        i += c.len;
-        if (c.cp == '\r' or c.cp == '\n') last_newline = i;
+    while (i < text.len and wsAt(text, i, rules)) {
+        const b = text[i];
+        i += cpLenAt(text, i);
+        if (b == '\r' or b == '\n') last_newline = i;
     }
     return last_newline;
 }
@@ -2664,10 +2823,9 @@ fn matchRuleTrailingWhitespace(text: []const u8, start: usize, rules: WordRules)
     if (rules == .legacy) return matchTrailingWhitespace(text, start);
     var i = start;
     var previous = start;
-    while (decodeCodepoint(text, i)) |c| {
-        if (!ruleWhitespace(c.cp, rules)) break;
+    while (i < text.len and wsAt(text, i, rules)) {
         previous = i;
-        i += c.len;
+        i += cpLenAt(text, i);
     }
     if (i == start) return null;
     if (i == text.len) return i;
@@ -3906,5 +4064,352 @@ test "encodeByteLevel scratch reuse: bit-exact parity and dramatically lower all
         const ids = try unk_tok.bpeMerge(a, "a\xc3\xa9");
         defer a.free(ids);
         try testing.expectEqualSlices(u32, &[_]u32{ 1, 201, 202 }, ids);
+    }
+}
+
+test "gpt2PreTokenizeRules: vector ASCII runs match the scalar reference across edge lengths and adversarial input" {
+    const a = testing.allocator;
+    const Scalar = struct {
+        fn scalarMatchOptionalNonLnnAndLetters(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (start >= text.len) return null;
+            const cp_start = decodeCodepoint(text, start) orelse return null;
+            if (!ruleLetter(cp_start.cp, rules) and !ruleNumber(cp_start.cp, rules) and
+                cp_start.cp != '\r' and cp_start.cp != '\n')
+            {
+                const after_opt = start + cp_start.len;
+                if (after_opt < text.len) {
+                    const next_cp = decodeCodepoint(text, after_opt);
+                    if (next_cp != null and ruleWord(next_cp.?.cp, rules)) {
+                        var i: usize = after_opt + next_cp.?.len;
+                        while (i < text.len) {
+                            const c = decodeCodepoint(text, i) orelse break;
+                            if (!ruleWord(c.cp, rules)) break;
+                            i += c.len;
+                        }
+                        return i;
+                    }
+                }
+            }
+            if (ruleWord(cp_start.cp, rules)) {
+                var i: usize = start + cp_start.len;
+                while (i < text.len) {
+                    const c = decodeCodepoint(text, i) orelse break;
+                    if (!ruleWord(c.cp, rules)) break;
+                    i += c.len;
+                }
+                return i;
+            }
+            return null;
+        }
+
+        fn scalarMatchOptionalSpaceAndPunct(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (start >= text.len) return null;
+            var p_start: usize = start;
+            if (text[start] == ' ') p_start = start + 1;
+            if (p_start >= text.len) return null;
+            const first_cp = decodeCodepoint(text, p_start) orelse return null;
+            if (ruleWhitespace(first_cp.cp, rules) or ruleLetter(first_cp.cp, rules) or
+                ruleMarkInWord(first_cp.cp, rules) or ruleNumber(first_cp.cp, rules)) return null;
+            var i: usize = p_start + first_cp.len;
+            while (i < text.len) {
+                const c = decodeCodepoint(text, i) orelse break;
+                if (ruleWhitespace(c.cp, rules) or ruleLetter(c.cp, rules) or ruleMarkInWord(c.cp, rules) or ruleNumber(c.cp, rules)) break;
+                i += c.len;
+            }
+            while (i < text.len and (text[i] == '\r' or text[i] == '\n')) i += 1;
+            return i;
+        }
+
+        fn scalarMatchRuleNewline(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (rules == .legacy) return matchWhitespaceWithNewline(text, start);
+            var i = start;
+            var last_newline: ?usize = null;
+            while (decodeCodepoint(text, i)) |c| {
+                if (!ruleWhitespace(c.cp, rules)) break;
+                i += c.len;
+                if (c.cp == '\r' or c.cp == '\n') last_newline = i;
+            }
+            return last_newline;
+        }
+
+        fn scalarMatchRuleTrailingWhitespace(text: []const u8, start: usize, rules: WordRules) ?usize {
+            if (rules == .legacy) return matchTrailingWhitespace(text, start);
+            var i = start;
+            var previous = start;
+            while (decodeCodepoint(text, i)) |c| {
+                if (!ruleWhitespace(c.cp, rules)) break;
+                previous = i;
+                i += c.len;
+            }
+            if (i == start) return null;
+            if (i == text.len) return i;
+            return if (previous > start) previous else null;
+        }
+
+        fn preTokenize(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, rules: WordRules, words: *std.ArrayList([]const u8)) !void {
+            var i: usize = 0;
+            while (i < text.len) {
+                const start = i;
+                if (text[i] == '\'' and i + 1 < text.len) {
+                    const next = std.ascii.toLower(text[i + 1]);
+                    if (next == 's' or next == 't' or next == 'm' or next == 'd') {
+                        i += 2;
+                        try words.append(allocator, text[start..i]);
+                        continue;
+                    }
+                    if (i + 2 < text.len) {
+                        const next2 = std.ascii.toLower(text[i + 2]);
+                        if ((next == 'r' and next2 == 'e') or (next == 'v' and next2 == 'e') or (next == 'l' and next2 == 'l')) {
+                            i += 3;
+                            try words.append(allocator, text[start..i]);
+                            continue;
+                        }
+                    }
+                }
+                if (scalarMatchOptionalNonLnnAndLetters(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (decodeCodepoint(text, i)) |cp_info| {
+                    if (ruleNumber(cp_info.cp, rules)) {
+                        i += cp_info.len;
+                        var taken: u8 = 1;
+                        while (taken < digit_group) : (taken += 1) {
+                            const next = decodeCodepoint(text, i) orelse break;
+                            if (!ruleNumber(next.cp, rules)) break;
+                            i += next.len;
+                        }
+                        try words.append(allocator, text[start..i]);
+                        continue;
+                    }
+                }
+                if (scalarMatchOptionalSpaceAndPunct(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (scalarMatchRuleNewline(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (scalarMatchRuleTrailingWhitespace(text, i, rules)) |new_i| {
+                    i = new_i;
+                    try words.append(allocator, text[start..i]);
+                    continue;
+                }
+                if (decodeCodepoint(text, i)) |first| {
+                    if (ruleWhitespace(first.cp, rules)) {
+                        while (decodeCodepoint(text, i)) |c| {
+                            if (!ruleWhitespace(c.cp, rules)) break;
+                            i += c.len;
+                        }
+                        try words.append(allocator, text[start..i]);
+                        continue;
+                    }
+                }
+                i += 1;
+                try words.append(allocator, text[start..i]);
+            }
+        }
+    };
+
+    // 0. The ASCII class table is the exact answer for every ASCII byte, in all three rule sets.
+    for (0..128) |b| {
+        const cp: u21 = @intCast(b);
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
+            try testing.expectEqual(ruleWord(cp, rules), ascii_class[b].word);
+            try testing.expectEqual(ruleWhitespace(cp, rules), ascii_class[b].ws);
+            try testing.expectEqual(ruleNumber(cp, rules), ascii_class[b].num);
+        }
+    }
+
+    const check = struct {
+        fn run(allocator: std.mem.Allocator, text: []const u8, digit_group: u8, rules: WordRules) !void {
+            var want: std.ArrayList([]const u8) = .empty;
+            defer want.deinit(allocator);
+            var got: std.ArrayList([]const u8) = .empty;
+            defer got.deinit(allocator);
+            try Scalar.preTokenize(allocator, text, digit_group, rules, &want);
+            try gpt2PreTokenizeRules(allocator, text, digit_group, rules, &got);
+            try testing.expectEqual(want.items.len, got.items.len);
+            for (want.items, got.items) |x, y| try testing.expectEqualSlices(u8, x, y);
+        }
+    }.run;
+
+    // 1. Every 1- and 2-byte input, in every rule set.
+    var pair: [2]u8 = undefined;
+    for (0..256) |b0| {
+        pair[0] = @intCast(b0);
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
+            try check(a, pair[0..1], 1, rules);
+            try check(a, pair[0..1], 3, rules);
+        }
+        // The 2-byte sweep runs the richest rule set only: it is the one that can disagree.
+        for (0..256) |b1| {
+            pair[1] = @intCast(b1);
+            try check(a, pair[0..2], 3, .letters_marks);
+        }
+    }
+
+    // 2. Random text over an alphabet that mixes ASCII classes with multi-byte UTF-8, at every edge length.
+    var prng = std.Random.DefaultPrng.init(0x7E57_0001);
+    const rnd = prng.random();
+    const alphabet = "abcXYZ019 \t\n\r.,;:!?'\"-_/\\<>{}[]()|@#$%^&*+=~`" ++
+        "\xc3\xa9\xce\xb1\xd0\xb0\xe4\xb8\xad\xe3\x81\x82\xea\xb0\x80\xcc\x80\xe0\xa4\x95\xd8\xa7\xf0\x9f\x98\x80";
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129, 255, 256, 257 }) |n| {
+        for (0..16) |_| {
+            const text = try a.alloc(u8, n);
+            defer a.free(text);
+            for (text) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| {
+                for ([_]u8{ 1, 3 }) |dg| try check(a, text, dg, rules);
+            }
+        }
+    }
+
+    // 3. Adversarial: long single-class runs straddling every 16-byte boundary, and a run that
+    //    ends exactly on a boundary followed by a non-ASCII byte.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128, 129 }) |n| {
+        const text = try a.alloc(u8, n);
+        defer a.free(text);
+        for ([_]u8{ 'a', 'Z', '!', ' ', '\n', '0' }) |fill| {
+            @memset(text, fill);
+            for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+        }
+        @memset(text, 'a');
+        text[n - 1] = 0xC3;
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+        @memset(text, '!');
+        text[n - 1] = 0xE4;
+        for ([_]WordRules{ .legacy, .letters, .letters_marks }) |rules| try check(a, text, 3, rules);
+    }
+}
+
+test "Tokenizer.expandByteLevelWord: printable-ASCII block copy matches the per-byte expansion" {
+    const a = testing.allocator;
+    const expand = struct {
+        fn ref(allocator: std.mem.Allocator, table: *const [256]u21, word: []const u8) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(allocator);
+            for (word) |byte| {
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(table[byte], &buf) catch 1;
+                try out.appendSlice(allocator, buf[0..n]);
+            }
+            return out.toOwnedSlice(allocator);
+        }
+    }.ref;
+
+    const table = buildBytesToUnicode();
+    const check = struct {
+        fn run(allocator: std.mem.Allocator, word: []const u8) !void {
+            const want = try expand(allocator, &table, word);
+            defer allocator.free(want);
+            const dst = try allocator.alloc(u8, word.len * 2);
+            defer allocator.free(dst);
+            const n = Tokenizer.expandByteLevelWord(dst, word);
+            try testing.expectEqual(want.len, n);
+            try testing.expectEqualSlices(u8, want, dst[0..n]);
+        }
+    }.run;
+
+    // Every byte value at every edge length, so each 16-byte block is exercised in every lane.
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        const word = try a.alloc(u8, n);
+        defer a.free(word);
+        for (0..n) |k| word[k] = @intCast((k * 37 + n) % 256);
+        try check(a, word);
+    }
+
+    // Printable ASCII runs straddling 16-byte boundaries, and a block that ends exactly on one
+    // followed by a byte outside the identity range.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49 }) |n| {
+        const word = try a.alloc(u8, n);
+        defer a.free(word);
+        @memset(word, 'q');
+        try check(a, word);
+        for ([_]u8{ '!', '~', 0x20, 0x7f, 0x80, 0xff, 0x00 }) |tail| {
+            @memset(word, 'q');
+            word[n - 1] = tail;
+            try check(a, word);
+        }
+    }
+}
+
+test "Tokenizer.decode/decodeAppend: printable-ASCII block copy matches the per-codepoint reverse map" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{});
+    defer deinitTestTokenizer(&tok);
+
+    const ref = struct {
+        fn append(allocator: std.mem.Allocator, t: *const Tokenizer, token: []const u8, out: *std.ArrayList(u8)) !void {
+            var i: usize = 0;
+            while (i < token.len) {
+                const cp_len = std.unicode.utf8ByteSequenceLength(token[i]) catch 1;
+                const end = @min(i + cp_len, token.len);
+                const cp = utf8_seq.decode(token[i..end]) orelse {
+                    try out.append(allocator, token[i]);
+                    i += 1;
+                    continue;
+                };
+                if (t.unicode_to_byte.get(cp)) |byte| {
+                    try out.append(allocator, byte);
+                } else {
+                    try out.appendSlice(allocator, token[i..end]);
+                }
+                i = end;
+            }
+        }
+    };
+
+    // The byte tokenizer's id_to_token holds exactly the reverse-map input for every byte.
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        const ids = try a.alloc(u32, n);
+        defer a.free(ids);
+        for (0..n) |k| ids[k] = @intCast((k * 53 + n) % 256);
+
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(a);
+        for (ids) |id| try ref.append(a, &tok, tok.id_to_token.get(id).?, &want);
+
+        const got = try tok.decode(a, ids);
+        defer a.free(got);
+        try testing.expectEqualSlices(u8, want.items, got);
+
+        var got_append: std.ArrayList(u8) = .empty;
+        defer got_append.deinit(a);
+        for (ids) |id| try tok.decodeAppend(a, id, &got_append);
+        try testing.expectEqualSlices(u8, want.items, got_append.items);
+    }
+
+    // A token whose text is a >= 16-byte printable-ASCII run takes the vector path: register one
+    // per edge length (ids past the 256 byte ids) and decode it alone and in a stream.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 127, 128, 129 }) |n| {
+        const text = try arena_state.allocator().alloc(u8, n);
+        @memset(text, 'q');
+        const id: u32 = @intCast(256 + n);
+        try tok.id_to_token.put(id, text);
+
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(a);
+        try ref.append(a, &tok, text, &want);
+
+        const got = try tok.decode(a, &.{id});
+        defer a.free(got);
+        try testing.expectEqualSlices(u8, want.items, got);
+
+        var got_append: std.ArrayList(u8) = .empty;
+        defer got_append.deinit(a);
+        try tok.decodeAppend(a, id, &got_append);
+        try testing.expectEqualSlices(u8, want.items, got_append.items);
+
+        // The same long token between two short ones: the vector path must not swallow a neighbour.
+        const got_stream = try tok.decode(a, &.{ 'a', id, 'b' });
+        defer a.free(got_stream);
+        try testing.expectEqualSlices(u8, "aqqb", got_stream);
     }
 }
