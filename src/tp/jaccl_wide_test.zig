@@ -1336,7 +1336,7 @@ pub fn runWideAdversarialEdgeCases() !void {
         try t.expect(unaligned_over + 2 * READY_BYTES < jaccl.TB5_MAX_POSTED_RECV_BYTES);
         try t.expect(std.mem.alignForward(usize, unaligned_over, 64) + 2 * READY_BYTES >= jaccl.TB5_MAX_POSTED_RECV_BYTES);
 
-        for ([_]usize{ unaligned_over, std.math.maxInt(usize) }) |bad_chunk| {
+        for ([_]usize{ 0, unaligned_over, std.math.maxInt(usize) }) |bad_chunk| {
             try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllReduceDirectWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, bad_chunk, 1, null));
             try t.expectError(error.JacclRecvTooLarge, jaccl.wideSumScatterWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, 4, bad_chunk, 1, &staging, null));
             try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllSumMeshWith(.u32, h0, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, bad_chunk, 1, &staging, null));
@@ -1345,12 +1345,6 @@ pub fn runWideAdversarialEdgeCases() !void {
             const lens = [_]usize{ 8, 8 };
             try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherVarWith(h0, std.mem.sliceAsBytes(&src)[0..8], std.mem.sliceAsBytes(&dst)[0..16], &offs, &lens, bad_chunk, 1, null));
         }
-
-        // chunk_bytes == 0 must return error.JacclRecvTooLarge instead of dividing by zero.
-        try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherWith(h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 16, 16, 0, 1, null));
-        const offs = [_]usize{ 0, 8 };
-        const lens = [_]usize{ 8, 8 };
-        try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherVarWith(h0, std.mem.sliceAsBytes(&src)[0..8], std.mem.sliceAsBytes(&dst)[0..16], &offs, &lens, 0, 1, null));
     }
 
     // 3. In-place aliasing in WidePool.parallelCopy (both inline and multi-threaded) and wideAllGatherVarWith.

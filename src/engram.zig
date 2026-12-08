@@ -121,8 +121,12 @@ const Shard = struct {
             .use_cache => return,
             .prepare => {
                 // A peer missed, or a read-ahead hit was evicted. Agree on preparation errors before any payload.
-                if (self.stripe == null) late = Stripe.init(table, gpa, self.ids, ex, null) catch null;
-                _ = try ex.vote(gpa, if (self.stripe != null or late != null) .cold else .failed);
+                if (self.stripe == null) {
+                    late = Stripe.init(table, gpa, self.ids, ex, null) catch |err| {
+                        return ex.abortVote(gpa, err);
+                    };
+                }
+                _ = try ex.vote(gpa, .cold);
             },
             .send => {},
         }
@@ -3937,48 +3941,62 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
     }
 
+    const NthFailAlloc = struct {
+        parent: std.mem.Allocator,
+        fail_at: usize,
+        seen: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.seen;
+            self.seen += 1;
+            if (idx == self.fail_at) return null;
+            return self.parent.rawAlloc(len, alignment, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.parent.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
     // 2. OOM inside Shard.exchange (`allocRaw`) must preserve error.OutOfMemory after voting .failed.
     {
         var mock: VoteMock = .{};
         const ex: ShardExchange = .{ .rank = 0, .size = 2, .ctx = &mock, .all_gather = VoteMock.gather };
         const shard = try Shard.init(&table, testing.allocator, seed_ids[0..2], ex, .{});
         defer shard.deinit(testing.allocator);
-        // fail_index = 0 fails `allocRaw`'s `w` allocation; `vote` uses a different mock? Wait: `vote` uses the same `gpa`,
-        // so pass a mock that returns a static-freeable slice or fail only the 1st allocation (allocRaw) and allow the 2nd (vote)!
-        const FirstFailAlloc = struct {
-            parent: std.mem.Allocator,
-            failed_once: bool = false,
-            fn allocator(self: *@This()) std.mem.Allocator {
-                return .{
-                    .ptr = self,
-                    .vtable = &.{
-                        .alloc = allocFn,
-                        .resize = std.mem.Allocator.noResize,
-                        .remap = std.mem.Allocator.noRemap,
-                        .free = freeFn,
-                    },
-                };
-            }
-            fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                if (!self.failed_once) {
-                    self.failed_once = true;
-                    return null;
-                }
-                return self.parent.rawAlloc(len, alignment, ret_addr);
-            }
-            fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-                const self: *@This() = @ptrCast(@alignCast(ctx));
-                self.parent.rawFree(memory, alignment, ret_addr);
-            }
-        };
-        var ffa: FirstFailAlloc = .{ .parent = testing.allocator };
+        // Fail only the 1st allocation (`allocRaw`'s `w` buffer) so the subsequent `.failed` vote can run.
+        var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 0 };
         try testing.expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
         try testing.expectEqual(@as(usize, 1), mock.votes_seen);
         try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
     }
 
-    // 3. A transport failure during the `.failed` vote still propagates (e.g. error.TpLost).
+    // 3. OOM inside Shard.fill's `.prepare` fallback (`Stripe.init`) must preserve error.OutOfMemory after voting .failed.
+    {
+        var mock: VoteMock = .{};
+        const ex: ShardExchange = .{ .rank = 0, .size = 2, .ctx = &mock, .all_gather = VoteMock.gather };
+        const shard = try Shard.init(&table, testing.allocator, seed_ids[0..2], ex, .{});
+        defer shard.deinit(testing.allocator);
+        try testing.expect(shard.stripe == null);
+        // Allocs: 0=raw.w, 1=raw.s, 2=first vote buffer, 3=Stripe.init order buffer (fail here), 4=abortVote buffer.
+        var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 3 };
+        try testing.expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
+        try testing.expectEqual(@as(usize, 2), mock.votes_seen);
+        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+    }
+
+    // 4. A transport failure during the `.failed` vote still propagates (e.g. error.TpLost).
     {
         var mock: VoteMock = .{ .inject_err = error.TpLost };
         const ex: ShardExchange = .{ .rank = 0, .size = 2, .ctx = &mock, .all_gather = VoteMock.gather };
