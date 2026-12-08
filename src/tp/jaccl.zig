@@ -149,13 +149,27 @@ pub fn reduceAddSlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u8
             const s: [*]const f32 = @ptrCast(@alignCast(src_bytes.ptr));
             const d: [*]f32 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = src_bytes.len / 4;
-            for (0..n) |i| d[i] += s[i];
+            const Vec8 = @Vector(8, f32);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const dv = @as(*align(1) const Vec8, @ptrCast(d + i)).*;
+                const sv = @as(*align(1) const Vec8, @ptrCast(s + i)).*;
+                @as(*align(1) Vec8, @ptrCast(d + i)).* = dv + sv;
+            }
+            while (i < n) : (i += 1) d[i] += s[i];
         },
         .u32 => {
             const s: [*]const u32 = @ptrCast(@alignCast(src_bytes.ptr));
             const d: [*]u32 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = src_bytes.len / 4;
-            for (0..n) |i| d[i] +%= s[i];
+            const Vec8 = @Vector(8, u32);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const dv = @as(*align(1) const Vec8, @ptrCast(d + i)).*;
+                const sv = @as(*align(1) const Vec8, @ptrCast(s + i)).*;
+                @as(*align(1) Vec8, @ptrCast(d + i)).* = dv +% sv;
+            }
+            while (i < n) : (i += 1) d[i] +%= s[i];
         },
         .bf16 => {
             const s: [*]const u16 = @ptrCast(@alignCast(src_bytes.ptr));
@@ -166,10 +180,26 @@ pub fn reduceAddSlice(comptime dt: DType, src_bytes: []const u8, dst_bytes: []u8
             const s: [*]const f16 = @ptrCast(@alignCast(src_bytes.ptr));
             const d: [*]f16 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = src_bytes.len / 2;
-            for (0..n) |i| d[i] = @floatCast(@as(f32, d[i]) + @as(f32, s[i]));
+            const V8h = @Vector(8, f16);
+            const V8f = @Vector(8, f32);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const dv: V8f = @floatCast(@as(*align(1) const V8h, @ptrCast(d + i)).*);
+                const sv: V8f = @floatCast(@as(*align(1) const V8h, @ptrCast(s + i)).*);
+                @as(*align(1) V8h, @ptrCast(d + i)).* = @floatCast(dv + sv);
+            }
+            while (i < n) : (i += 1) d[i] = @floatCast(@as(f32, d[i]) + @as(f32, s[i]));
         },
         .u8 => {
-            for (src_bytes, dst_bytes[0..src_bytes.len]) |s, *d| d.* +%= s;
+            const n = src_bytes.len;
+            const Vec16 = @Vector(16, u8);
+            var i: usize = 0;
+            while (i + 16 <= n) : (i += 16) {
+                const dv = @as(*align(1) const Vec16, @ptrCast(dst_bytes.ptr + i)).*;
+                const sv = @as(*align(1) const Vec16, @ptrCast(src_bytes.ptr + i)).*;
+                @as(*align(1) Vec16, @ptrCast(dst_bytes.ptr + i)).* = dv +% sv;
+            }
+            while (i < n) : (i += 1) dst_bytes[i] +%= src_bytes[i];
         },
     }
 }
@@ -183,12 +213,12 @@ pub fn reduceAddTwoSlice(comptime dt: DType, a_bytes: []const u8, b_bytes: []con
             const b: [*]const f32 = @ptrCast(@alignCast(b_bytes.ptr));
             const d: [*]f32 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = a_bytes.len / 4;
-            const Vec4 = @Vector(4, f32);
+            const Vec8 = @Vector(8, f32);
             var i: usize = 0;
-            while (i + 4 <= n) : (i += 4) {
-                const av = @as(*align(1) const Vec4, @ptrCast(a + i)).*;
-                const bv = @as(*align(1) const Vec4, @ptrCast(b + i)).*;
-                @as(*align(1) Vec4, @ptrCast(d + i)).* = av + bv;
+            while (i + 8 <= n) : (i += 8) {
+                const av = @as(*align(1) const Vec8, @ptrCast(a + i)).*;
+                const bv = @as(*align(1) const Vec8, @ptrCast(b + i)).*;
+                @as(*align(1) Vec8, @ptrCast(d + i)).* = av + bv;
             }
             while (i < n) : (i += 1) d[i] = a[i] + b[i];
         },
@@ -197,7 +227,14 @@ pub fn reduceAddTwoSlice(comptime dt: DType, a_bytes: []const u8, b_bytes: []con
             const b: [*]const u32 = @ptrCast(@alignCast(b_bytes.ptr));
             const d: [*]u32 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = a_bytes.len / 4;
-            for (0..n) |i| d[i] = a[i] +% b[i];
+            const Vec8 = @Vector(8, u32);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const av = @as(*align(1) const Vec8, @ptrCast(a + i)).*;
+                const bv = @as(*align(1) const Vec8, @ptrCast(b + i)).*;
+                @as(*align(1) Vec8, @ptrCast(d + i)).* = av +% bv;
+            }
+            while (i < n) : (i += 1) d[i] = a[i] +% b[i];
         },
         .bf16 => {
             const a: [*]const u16 = @ptrCast(@alignCast(a_bytes.ptr));
@@ -210,10 +247,26 @@ pub fn reduceAddTwoSlice(comptime dt: DType, a_bytes: []const u8, b_bytes: []con
             const b: [*]const f16 = @ptrCast(@alignCast(b_bytes.ptr));
             const d: [*]f16 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = a_bytes.len / 2;
-            for (0..n) |i| d[i] = @floatCast(@as(f32, a[i]) + @as(f32, b[i]));
+            const V8h = @Vector(8, f16);
+            const V8f = @Vector(8, f32);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const av: V8f = @floatCast(@as(*align(1) const V8h, @ptrCast(a + i)).*);
+                const bv: V8f = @floatCast(@as(*align(1) const V8h, @ptrCast(b + i)).*);
+                @as(*align(1) V8h, @ptrCast(d + i)).* = @floatCast(av + bv);
+            }
+            while (i < n) : (i += 1) d[i] = @floatCast(@as(f32, a[i]) + @as(f32, b[i]));
         },
         .u8 => {
-            for (a_bytes, b_bytes[0..a_bytes.len], dst_bytes[0..a_bytes.len]) |a, b, *d| d.* = a +% b;
+            const n = a_bytes.len;
+            const Vec16 = @Vector(16, u8);
+            var i: usize = 0;
+            while (i + 16 <= n) : (i += 16) {
+                const av = @as(*align(1) const Vec16, @ptrCast(a_bytes.ptr + i)).*;
+                const bv = @as(*align(1) const Vec16, @ptrCast(b_bytes.ptr + i)).*;
+                @as(*align(1) Vec16, @ptrCast(dst_bytes.ptr + i)).* = av +% bv;
+            }
+            while (i < n) : (i += 1) dst_bytes[i] = a_bytes[i] +% b_bytes[i];
         },
     }
 }
@@ -239,14 +292,14 @@ pub fn reduceSum4Slice(comptime dt: DType, p0: []const u8, p1: []const u8, p2: [
             const d0: [*]const f32 = @ptrCast(@alignCast(p3.ptr));
             const out: [*]f32 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = p0.len / 4;
-            const Vec4 = @Vector(4, f32);
+            const Vec8 = @Vector(8, f32);
             var i: usize = 0;
-            while (i + 4 <= n) : (i += 4) {
-                const av = @as(*align(1) const Vec4, @ptrCast(a + i)).*;
-                const bv = @as(*align(1) const Vec4, @ptrCast(b + i)).*;
-                const cv = @as(*align(1) const Vec4, @ptrCast(c0 + i)).*;
-                const dv = @as(*align(1) const Vec4, @ptrCast(d0 + i)).*;
-                @as(*align(1) Vec4, @ptrCast(out + i)).* = ((av + bv) + cv) + dv;
+            while (i + 8 <= n) : (i += 8) {
+                const av = @as(*align(1) const Vec8, @ptrCast(a + i)).*;
+                const bv = @as(*align(1) const Vec8, @ptrCast(b + i)).*;
+                const cv = @as(*align(1) const Vec8, @ptrCast(c0 + i)).*;
+                const dv = @as(*align(1) const Vec8, @ptrCast(d0 + i)).*;
+                @as(*align(1) Vec8, @ptrCast(out + i)).* = ((av + bv) + cv) + dv;
             }
             while (i < n) : (i += 1) {
                 out[i] = ((a[i] + b[i]) + c0[i]) + d0[i];
@@ -259,7 +312,16 @@ pub fn reduceSum4Slice(comptime dt: DType, p0: []const u8, p1: []const u8, p2: [
             const d0: [*]const u32 = @ptrCast(@alignCast(p3.ptr));
             const out: [*]u32 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = p0.len / 4;
-            for (0..n) |i| out[i] = ((a[i] +% b[i]) +% c0[i]) +% d0[i];
+            const Vec8 = @Vector(8, u32);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const av = @as(*align(1) const Vec8, @ptrCast(a + i)).*;
+                const bv = @as(*align(1) const Vec8, @ptrCast(b + i)).*;
+                const cv = @as(*align(1) const Vec8, @ptrCast(c0 + i)).*;
+                const dv = @as(*align(1) const Vec8, @ptrCast(d0 + i)).*;
+                @as(*align(1) Vec8, @ptrCast(out + i)).* = ((av +% bv) +% cv) +% dv;
+            }
+            while (i < n) : (i += 1) out[i] = ((a[i] +% b[i]) +% c0[i]) +% d0[i];
         },
         .f16 => {
             const a: [*]const f16 = @ptrCast(@alignCast(p0.ptr));
@@ -268,15 +330,38 @@ pub fn reduceSum4Slice(comptime dt: DType, p0: []const u8, p1: []const u8, p2: [
             const d0: [*]const f16 = @ptrCast(@alignCast(p3.ptr));
             const out: [*]f16 = @ptrCast(@alignCast(dst_bytes.ptr));
             const n = p0.len / 2;
-            for (0..n) |i| {
+            const V8h = @Vector(8, f16);
+            const V8f = @Vector(8, f32);
+            var i: usize = 0;
+            while (i + 8 <= n) : (i += 8) {
+                const ah = @as(*align(1) const V8h, @ptrCast(a + i)).*;
+                const bh = @as(*align(1) const V8h, @ptrCast(b + i)).*;
+                const ch = @as(*align(1) const V8h, @ptrCast(c0 + i)).*;
+                const dh = @as(*align(1) const V8h, @ptrCast(d0 + i)).*;
+                const ab: V8h = @floatCast(@as(V8f, @floatCast(ah)) + @as(V8f, @floatCast(bh)));
+                const abc: V8h = @floatCast(@as(V8f, @floatCast(ab)) + @as(V8f, @floatCast(ch)));
+                const res: V8h = @floatCast(@as(V8f, @floatCast(abc)) + @as(V8f, @floatCast(dh)));
+                @as(*align(1) V8h, @ptrCast(out + i)).* = res;
+            }
+            while (i < n) : (i += 1) {
                 const ab: f16 = @floatCast(@as(f32, a[i]) + @as(f32, b[i]));
                 const abc: f16 = @floatCast(@as(f32, ab) + @as(f32, c0[i]));
                 out[i] = @floatCast(@as(f32, abc) + @as(f32, d0[i]));
             }
         },
         .u8 => {
-            for (p0, p1[0..p0.len], p2[0..p0.len], p3[0..p0.len], dst_bytes[0..p0.len]) |a, b, c0, d0, *o| {
-                o.* = ((a +% b) +% c0) +% d0;
+            const n = p0.len;
+            const Vec16 = @Vector(16, u8);
+            var i: usize = 0;
+            while (i + 16 <= n) : (i += 16) {
+                const av = @as(*align(1) const Vec16, @ptrCast(p0.ptr + i)).*;
+                const bv = @as(*align(1) const Vec16, @ptrCast(p1.ptr + i)).*;
+                const cv = @as(*align(1) const Vec16, @ptrCast(p2.ptr + i)).*;
+                const dv = @as(*align(1) const Vec16, @ptrCast(p3.ptr + i)).*;
+                @as(*align(1) Vec16, @ptrCast(dst_bytes.ptr + i)).* = ((av +% bv) +% cv) +% dv;
+            }
+            while (i < n) : (i += 1) {
+                dst_bytes[i] = ((p0[i] +% p1[i]) +% p2[i]) +% p3[i];
             }
         },
     }
@@ -6537,4 +6622,414 @@ test "jaccl: wide buffer sizing, lazy init OOM rollback, and MR teardown leave z
 
 test "jaccl: wide adversarial TB5 wire alignment, zero-chunk, and in-place aliasing" {
     try @import("jaccl_wide_test.zig").runWideAdversarialEdgeCases();
+}
+
+test "jaccl: vectorized f16, f32, u32, and u8 reductions are bit-exact across sizes, edge values, and exact aliasing" {
+    const t = std.testing;
+    const counts = [_]usize{ 0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 131 };
+    const max_n: usize = 131;
+
+    const Ref = struct {
+        fn addF16(a: f16, b: f16) f16 {
+            return @floatCast(@as(f32, a) + @as(f32, b));
+        }
+
+        fn sum4F16(a: f16, b: f16, c0: f16, d0: f16) f16 {
+            const ab = addF16(a, b);
+            const abc = addF16(ab, c0);
+            return addF16(abc, d0);
+        }
+
+        fn f16FromBits(bits: u16) f16 {
+            return @bitCast(bits);
+        }
+
+        fn f32FromBits(bits: u32) f32 {
+            return @bitCast(bits);
+        }
+    };
+
+    // 1. .f16: signed zero, subnormals, halfway ties, overflow to +-Inf, qNaN/sNaN, and rank-ordered intermediate rounding.
+    {
+        const edge_f16 = [_]u16{
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x0001, // min positive subnormal
+            0x03ff, // max positive subnormal
+            0x8001, // min negative subnormal
+            0x83ff, // max negative subnormal
+            0x3c00, // 1.0 (even LSB)
+            0x3c01, // 1.0 + ulp (odd LSB)
+            0x1400, // 2^-11 (half-ulp at 1.0)
+            0xbc00, // -1.0
+            0x7bff, // max finite f16 (65504.0)
+            0xfbff, // min finite f16 (-65504.0)
+            0x5640, // 100.0
+            0x6800, // 2048.0 (ulp = 2.0)
+            0x3800, // 0.5
+            0x7c00, // +Inf
+            0xfc00, // -Inf
+            0x7e01, // +qNaN
+            0xfe05, // -qNaN
+            0x7c01, // +sNaN
+            0xfc01, // -sNaN
+        };
+        // Off-by-1 base buffer exercises element-aligned (2-byte, non-16-byte) vector loads/stores.
+        var p0_buf: [max_n + 2]f16 = undefined;
+        var p1_buf: [max_n + 2]f16 = undefined;
+        var p2_buf: [max_n + 2]f16 = undefined;
+        var p3_buf: [max_n + 2]f16 = undefined;
+        var dst_buf: [max_n + 2]f16 = undefined;
+        var ref_buf: [max_n + 2]f16 = undefined;
+
+        for (counts) |n| {
+            for ([_]usize{ 0, 1 }) |off| {
+                const p0 = p0_buf[off .. off + n];
+                const p1 = p1_buf[off .. off + n];
+                const p2 = p2_buf[off .. off + n];
+                const p3 = p3_buf[off .. off + n];
+                const dst = dst_buf[off .. off + n];
+                const ref = ref_buf[off .. off + n];
+
+                for (0..n) |i| {
+                    p0[i] = Ref.f16FromBits(edge_f16[(i * 3 + 0) % edge_f16.len]);
+                    p1[i] = Ref.f16FromBits(edge_f16[(i * 5 + 7) % edge_f16.len]);
+                    p2[i] = Ref.f16FromBits(edge_f16[(i * 7 + 11) % edge_f16.len]);
+                    p3[i] = Ref.f16FromBits(edge_f16[(i * 11 + 13) % edge_f16.len]);
+                }
+
+                // reduceAddSlice: disjoint + exact alias (dst == src)
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = Ref.addF16(p0[i], p1[i]);
+                reduceAddSlice(.f16, std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = Ref.addF16(p0[i], p0[i]);
+                reduceAddSlice(.f16, std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                // reduceAddTwoSlice: disjoint + dst == a + dst == b
+                for (0..n) |i| ref[i] = Ref.addF16(p0[i], p1[i]);
+                reduceAddTwoSlice(.f16, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p0);
+                reduceAddTwoSlice(.f16, std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p1);
+                reduceAddTwoSlice(.f16, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                // reduceSum4Slice: disjoint + dst == p0, p1, p2, p3
+                for (0..n) |i| ref[i] = Ref.sum4F16(p0[i], p1[i], p2[i], p3[i]);
+                reduceSum4Slice(.f16, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(p2), std.mem.sliceAsBytes(p3), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                for (0..4) |alias_idx| {
+                    const src_alias = switch (alias_idx) {
+                        0 => p0,
+                        1 => p1,
+                        2 => p2,
+                        else => p3,
+                    };
+                    @memcpy(dst, src_alias);
+                    reduceSum4Slice(
+                        .f16,
+                        std.mem.sliceAsBytes(if (alias_idx == 0) dst else p0),
+                        std.mem.sliceAsBytes(if (alias_idx == 1) dst else p1),
+                        std.mem.sliceAsBytes(if (alias_idx == 2) dst else p2),
+                        std.mem.sliceAsBytes(if (alias_idx == 3) dst else p3),
+                        std.mem.sliceAsBytes(dst),
+                    );
+                    try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+                }
+            }
+        }
+
+        // Explicit intermediate f16 rounding & overflow parity on reduceSum4Slice (vector lanes 0..7 AND scalar tail 8..10):
+        // Case A: 2048.0 + 0.5 + 0.5 + 0.5 -> sequential f16 stays 2048.0, whereas single-step f32 yields 2050.0.
+        // Case B: 65504.0 + 100.0 + (-65504.0) + 0.0 -> sequential f16 overflows to +Inf, whereas single-step f32 yields 100.0.
+        var r0: [11]f16 = undefined;
+        var r1: [11]f16 = undefined;
+        var r2: [11]f16 = undefined;
+        var r3: [11]f16 = undefined;
+        var out_r: [11]f16 = undefined;
+        for (0..11) |i| {
+            if (i % 2 == 0) {
+                r0[i] = 2048.0;
+                r1[i] = 0.5;
+                r2[i] = 0.5;
+                r3[i] = 0.5;
+            } else {
+                r0[i] = 65504.0;
+                r1[i] = 100.0;
+                r2[i] = -65504.0;
+                r3[i] = 0.0;
+            }
+        }
+        reduceSum4Slice(.f16, std.mem.sliceAsBytes(&r0), std.mem.sliceAsBytes(&r1), std.mem.sliceAsBytes(&r2), std.mem.sliceAsBytes(&r3), std.mem.sliceAsBytes(&out_r));
+        for (0..11) |i| {
+            const want_bits: u16 = if (i % 2 == 0) @bitCast(@as(f16, 2048.0)) else 0x7c00;
+            try t.expectEqual(want_bits, @as(u16, @bitCast(out_r[i])));
+        }
+    }
+
+    // 2. .f32: signed zero, subnormals, overflow to +-Inf, qNaN/sNaN, and rank-order associativity.
+    {
+        const edge_f32 = [_]u32{
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // min positive subnormal
+            0x007f_ffff, // max positive subnormal
+            0x8000_0001, // min negative subnormal
+            0x3f80_0000, // 1.0
+            0xbf80_0000, // -1.0
+            0x4b80_0000, // 16777216.0 (2^24, ulp = 2.0)
+            0x7f7f_ffff, // max finite f32
+            0xff7f_ffff, // min finite f32
+            0x7f80_0000, // +Inf
+            0xff80_0000, // -Inf
+            0x7fc0_0001, // +qNaN
+            0xffc0_0005, // -qNaN
+            0x7f80_0001, // +sNaN
+            0xff80_0001, // -sNaN
+        };
+        var p0_buf: [max_n + 2]f32 = undefined;
+        var p1_buf: [max_n + 2]f32 = undefined;
+        var p2_buf: [max_n + 2]f32 = undefined;
+        var p3_buf: [max_n + 2]f32 = undefined;
+        var dst_buf: [max_n + 2]f32 = undefined;
+        var ref_buf: [max_n + 2]f32 = undefined;
+
+        for (counts) |n| {
+            for ([_]usize{ 0, 1 }) |off| {
+                const p0 = p0_buf[off .. off + n];
+                const p1 = p1_buf[off .. off + n];
+                const p2 = p2_buf[off .. off + n];
+                const p3 = p3_buf[off .. off + n];
+                const dst = dst_buf[off .. off + n];
+                const ref = ref_buf[off .. off + n];
+
+                for (0..n) |i| {
+                    p0[i] = Ref.f32FromBits(edge_f32[(i * 3 + 0) % edge_f32.len]);
+                    p1[i] = Ref.f32FromBits(edge_f32[(i * 5 + 3) % edge_f32.len]);
+                    p2[i] = Ref.f32FromBits(edge_f32[(i * 7 + 5) % edge_f32.len]);
+                    p3[i] = Ref.f32FromBits(edge_f32[(i * 11 + 9) % edge_f32.len]);
+                }
+
+                // reduceAddSlice: disjoint + exact alias
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = p0[i] + p1[i];
+                reduceAddSlice(.f32, std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = p0[i] + p0[i];
+                reduceAddSlice(.f32, std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                // reduceAddTwoSlice: disjoint + dst == a + dst == b
+                for (0..n) |i| ref[i] = p0[i] + p1[i];
+                reduceAddTwoSlice(.f32, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p0);
+                reduceAddTwoSlice(.f32, std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p1);
+                reduceAddTwoSlice(.f32, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                // reduceSum4Slice: disjoint + dst == p0, p1, p2, p3
+                for (0..n) |i| ref[i] = ((p0[i] + p1[i]) + p2[i]) + p3[i];
+                reduceSum4Slice(.f32, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(p2), std.mem.sliceAsBytes(p3), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                for (0..4) |alias_idx| {
+                    const src_alias = switch (alias_idx) {
+                        0 => p0,
+                        1 => p1,
+                        2 => p2,
+                        else => p3,
+                    };
+                    @memcpy(dst, src_alias);
+                    reduceSum4Slice(
+                        .f32,
+                        std.mem.sliceAsBytes(if (alias_idx == 0) dst else p0),
+                        std.mem.sliceAsBytes(if (alias_idx == 1) dst else p1),
+                        std.mem.sliceAsBytes(if (alias_idx == 2) dst else p2),
+                        std.mem.sliceAsBytes(if (alias_idx == 3) dst else p3),
+                        std.mem.sliceAsBytes(dst),
+                    );
+                    try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+                }
+            }
+        }
+
+        // Verify left-to-right rank-ordered associativity: (((2^24 + 1) + 1) + 1) == 2^24 (not 2^24 + 2).
+        var r0: [11]f32 = @splat(16_777_216.0);
+        var r1: [11]f32 = @splat(1.0);
+        var r2: [11]f32 = @splat(1.0);
+        var r3: [11]f32 = @splat(1.0);
+        var out_r: [11]f32 = undefined;
+        reduceSum4Slice(.f32, std.mem.sliceAsBytes(&r0), std.mem.sliceAsBytes(&r1), std.mem.sliceAsBytes(&r2), std.mem.sliceAsBytes(&r3), std.mem.sliceAsBytes(&out_r));
+        for (out_r) |v| try t.expectEqual(@as(u32, @bitCast(@as(f32, 16_777_216.0))), @as(u32, @bitCast(v)));
+    }
+
+    // 3. .u32: wrapping overflow across sizes, alignments, and exact aliasing.
+    {
+        const edge_u32 = [_]u32{
+            0, 1, 7, 0x7fff_ffff, 0x8000_0000, 0xdead_beef, 0xffff_fffe, 0xffff_ffff,
+        };
+        var p0_buf: [max_n + 2]u32 = undefined;
+        var p1_buf: [max_n + 2]u32 = undefined;
+        var p2_buf: [max_n + 2]u32 = undefined;
+        var p3_buf: [max_n + 2]u32 = undefined;
+        var dst_buf: [max_n + 2]u32 = undefined;
+        var ref_buf: [max_n + 2]u32 = undefined;
+
+        for (counts) |n| {
+            for ([_]usize{ 0, 1 }) |off| {
+                const p0 = p0_buf[off .. off + n];
+                const p1 = p1_buf[off .. off + n];
+                const p2 = p2_buf[off .. off + n];
+                const p3 = p3_buf[off .. off + n];
+                const dst = dst_buf[off .. off + n];
+                const ref = ref_buf[off .. off + n];
+
+                for (0..n) |i| {
+                    p0[i] = edge_u32[(i * 3 + 0) % edge_u32.len] +% @as(u32, @intCast(i));
+                    p1[i] = edge_u32[(i * 5 + 1) % edge_u32.len] +% @as(u32, @intCast(i * 17));
+                    p2[i] = edge_u32[(i * 7 + 2) % edge_u32.len] +% @as(u32, @intCast(i * 31));
+                    p3[i] = edge_u32[(i * 11 + 3) % edge_u32.len] +% @as(u32, @intCast(i * 61));
+                }
+
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = p0[i] +% p1[i];
+                reduceAddSlice(.u32, std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = p0[i] +% p0[i];
+                reduceAddSlice(.u32, std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                for (0..n) |i| ref[i] = p0[i] +% p1[i];
+                reduceAddTwoSlice(.u32, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p0);
+                reduceAddTwoSlice(.u32, std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                @memcpy(dst, p1);
+                reduceAddTwoSlice(.u32, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(dst), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                for (0..n) |i| ref[i] = ((p0[i] +% p1[i]) +% p2[i]) +% p3[i];
+                reduceSum4Slice(.u32, std.mem.sliceAsBytes(p0), std.mem.sliceAsBytes(p1), std.mem.sliceAsBytes(p2), std.mem.sliceAsBytes(p3), std.mem.sliceAsBytes(dst));
+                try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+
+                for (0..4) |alias_idx| {
+                    const src_alias = switch (alias_idx) {
+                        0 => p0,
+                        1 => p1,
+                        2 => p2,
+                        else => p3,
+                    };
+                    @memcpy(dst, src_alias);
+                    reduceSum4Slice(
+                        .u32,
+                        std.mem.sliceAsBytes(if (alias_idx == 0) dst else p0),
+                        std.mem.sliceAsBytes(if (alias_idx == 1) dst else p1),
+                        std.mem.sliceAsBytes(if (alias_idx == 2) dst else p2),
+                        std.mem.sliceAsBytes(if (alias_idx == 3) dst else p3),
+                        std.mem.sliceAsBytes(dst),
+                    );
+                    try t.expect(std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dst)));
+                }
+            }
+        }
+    }
+
+    // 4. .u8: wrapping overflow across sizes, odd byte offsets, trailing canary, and exact aliasing.
+    {
+        const edge_u8 = [_]u8{ 0, 1, 63, 127, 128, 200, 254, 255 };
+        var p0_buf: [max_n + 3]u8 = undefined;
+        var p1_buf: [max_n + 3]u8 = undefined;
+        var p2_buf: [max_n + 3]u8 = undefined;
+        var p3_buf: [max_n + 3]u8 = undefined;
+        var dst_buf: [max_n + 3]u8 = undefined;
+        var ref_buf: [max_n + 3]u8 = undefined;
+
+        for (counts) |n| {
+            for ([_]usize{ 0, 1 }) |off| {
+                const p0 = p0_buf[off .. off + n];
+                const p1 = p1_buf[off .. off + n];
+                const p2 = p2_buf[off .. off + n];
+                const p3 = p3_buf[off .. off + n];
+                const dst = dst_buf[off .. off + n];
+                const ref = ref_buf[off .. off + n];
+                dst_buf[off + n] = 0x5a; // trailing canary must remain untouched
+
+                for (0..n) |i| {
+                    p0[i] = edge_u8[(i * 3 + 0) % edge_u8.len] +% @as(u8, @truncate(i));
+                    p1[i] = edge_u8[(i * 5 + 1) % edge_u8.len] +% @as(u8, @truncate(i * 7));
+                    p2[i] = edge_u8[(i * 7 + 2) % edge_u8.len] +% @as(u8, @truncate(i * 13));
+                    p3[i] = edge_u8[(i * 11 + 3) % edge_u8.len] +% @as(u8, @truncate(i * 29));
+                }
+
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = p0[i] +% p1[i];
+                reduceAddSlice(.u8, p1, dst_buf[off .. off + n + 1]);
+                try t.expect(std.mem.eql(u8, ref, dst));
+                try t.expectEqual(@as(u8, 0x5a), dst_buf[off + n]);
+
+                @memcpy(dst, p0);
+                for (0..n) |i| ref[i] = p0[i] +% p0[i];
+                reduceAddSlice(.u8, dst, dst);
+                try t.expect(std.mem.eql(u8, ref, dst));
+
+                for (0..n) |i| ref[i] = p0[i] +% p1[i];
+                reduceAddTwoSlice(.u8, p0, p1, dst_buf[off .. off + n + 1]);
+                try t.expect(std.mem.eql(u8, ref, dst));
+                try t.expectEqual(@as(u8, 0x5a), dst_buf[off + n]);
+
+                @memcpy(dst, p0);
+                reduceAddTwoSlice(.u8, dst, p1, dst);
+                try t.expect(std.mem.eql(u8, ref, dst));
+
+                @memcpy(dst, p1);
+                reduceAddTwoSlice(.u8, p0, dst, dst);
+                try t.expect(std.mem.eql(u8, ref, dst));
+
+                for (0..n) |i| ref[i] = ((p0[i] +% p1[i]) +% p2[i]) +% p3[i];
+                reduceSum4Slice(.u8, p0, p1, p2, p3, dst_buf[off .. off + n + 1]);
+                try t.expect(std.mem.eql(u8, ref, dst));
+                try t.expectEqual(@as(u8, 0x5a), dst_buf[off + n]);
+
+                for (0..4) |alias_idx| {
+                    const src_alias = switch (alias_idx) {
+                        0 => p0,
+                        1 => p1,
+                        2 => p2,
+                        else => p3,
+                    };
+                    @memcpy(dst, src_alias);
+                    reduceSum4Slice(
+                        .u8,
+                        if (alias_idx == 0) dst else p0,
+                        if (alias_idx == 1) dst else p1,
+                        if (alias_idx == 2) dst else p2,
+                        if (alias_idx == 3) dst else p3,
+                        dst,
+                    );
+                    try t.expect(std.mem.eql(u8, ref, dst));
+                }
+            }
+        }
+    }
 }
