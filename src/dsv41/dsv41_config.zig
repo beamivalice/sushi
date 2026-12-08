@@ -218,6 +218,19 @@ pub const Config = struct {
         return split;
     }
 
+    /// Pure parser for `SUSHI_DSV41_CED_CP_STRIDE`: returns 0 when CED is inactive or the env explicitly sets `0`
+    /// (deferring to the base stride), a positive parsed stride when provided, else `default_ced_cp_stride`.
+    pub fn cedCheckpointStrideWith(self: *const Config, env_raw: ?[]const u8) usize {
+        if (self.cedSplit() == null) return 0;
+        if (env_raw) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.fmt.parseInt(usize, trimmed, 10)) |v| return v else |_| {}
+            }
+        }
+        return default_ced_cp_stride;
+    }
+
     pub fn qkvOutRows(self: *const Config) u32 {
         return self.heads * self.head_dim;
     }
@@ -430,17 +443,9 @@ pub const default_chunk: u32 = 2048;
 /// `wideState` (skipping layers 20..39) while keeping prompt-end checkpointing untouched.
 pub const default_ced_cp_stride: usize = 32768;
 
-/// Pure parser for `SUSHI_DSV41_CED_CP_STRIDE`: returns 0 when CED is inactive or the env explicitly sets `0`
-/// (deferring to the base stride), a positive parsed stride when provided, else `default_ced_cp_stride`.
+/// Pure parser for `SUSHI_DSV41_CED_CP_STRIDE`: delegates to `Config.cedCheckpointStrideWith`.
 pub fn cedCheckpointStrideWith(c: *const Config, env_raw: ?[]const u8) usize {
-    if (c.cedSplit() == null) return 0;
-    if (env_raw) |raw| {
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-        if (trimmed.len > 0) {
-            if (std.fmt.parseInt(usize, trimmed, 10)) |v| return v else |_| {}
-        }
-    }
-    return default_ced_cp_stride;
+    return c.cedCheckpointStrideWith(env_raw);
 }
 
 /// Interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills, configurable via

@@ -1108,7 +1108,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
         if (sh.loop_window > 0 and sh.loop_window <= c.window) break :blk none;
         const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse break :blk none);
         const pk = comp_ref.pack orelse break :blk none;
-        if (comp_ref.dtype != .bfloat16) break :blk none;
+        if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) break :blk none;
         const nc_total = (p0 + L) / ly.ratio;
         const nc_cap = dim(comp_ref.buf.array, 0);
         if (nc_total == 0 or nc_total > nc_cap or nc_total > kernels.hoistFp4MaxNc() or L * c.index_topk < 4 * nc_total) break :blk none;

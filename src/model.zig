@@ -1191,7 +1191,7 @@ pub const ModelConfig = struct {
     }
 
     /// Test-only override for TP collective-shaping env vars hashed by `tpConfigDigest`.
-    pub var tp_digest_env_for_test: ?struct { mb: ?[]const u8 = null, sp: ?[]const u8 = null, prof: ?[]const u8 = null } = null;
+    pub var tp_digest_env_for_test: ?struct { mb: ?[]const u8 = null, sp: ?[]const u8 = null, prof: ?[]const u8 = null, ced: ?[]const u8 = null } = null;
 
     /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
     /// in the TP startup handshake so mismatched checkpoints or flags fail loudly at connect time.
@@ -1223,6 +1223,7 @@ pub const ModelConfig = struct {
                 const ov = if (comptime @import("builtin").is_test) tp_digest_env_for_test else null;
                 const mb_raw = if (ov) |o| o.mb else if (std.c.getenv("SUSHI_DSV41_TP_MICROBATCH")) |p| std.mem.sliceTo(p, 0) else null;
                 const sp_raw = if (ov) |o| o.sp else if (std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER")) |p| std.mem.sliceTo(p, 0) else null;
+                const ced_raw = if (ov) |o| o.ced else if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
                 const prof_on: u64 = if (ov) |o| blk: {
                     const raw = o.prof orelse break :blk 0;
                     break :blk @intFromBool(raw.len > 0 and raw[0] != '0');
@@ -1241,6 +1242,7 @@ pub const ModelConfig = struct {
                     if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true")) break :blk 1;
                     break :blk 0;
                 } else 2;
+                const ced_stride: u64 = d.cedCheckpointStrideWith(ced_raw);
                 const df = [_]u64{
                     d.layers,
                     d.dim,
@@ -1257,6 +1259,7 @@ pub const ModelConfig = struct {
                     mb_on,
                     sp_mode,
                     prof_on,
+                    ced_stride,
                 };
                 for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
             }

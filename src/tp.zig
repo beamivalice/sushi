@@ -1518,6 +1518,32 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         const h0_res = rpc.Handshake.init(0, 2, d_res);
         const h1_ledger = rpc.Handshake.init(1, 2, d_ledger);
         try t.expectError(error.SushiTpConfigMismatch, h0_res.verifyCluster(&(h0_res.encode() ++ h1_ledger.encode())));
+        // Asymmetric SUSHI_DSV41_CED_CP_STRIDE on a CED-enabled config skips decoder layers on
+        // different interior chunks per rank and must fail cluster handshake.
+        var ced_cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 4, .hidden_size = 5120 };
+        var d_ced: @import("arch/config.zig").OwnConfig("dsv41") = .{
+            .layers = 4,
+            .window = 16,
+            .kv_sources = @as(u64, 1) << 2,
+            .index_sources = @as(u64, 1) << 2,
+        };
+        d_ced.ratios[2] = 1;
+        d_ced.ratios[3] = 1;
+        ced_cfg.dsv41 = d_ced;
+        model_mod.ModelConfig.tp_digest_env_for_test = .{};
+        const d_ced_default = ced_cfg.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "32768" };
+        try t.expectEqualSlices(u8, &d_ced_default, &ced_cfg.tpConfigDigest());
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "0" };
+        const d_ced_zero = ced_cfg.tpConfigDigest();
+        model_mod.ModelConfig.tp_digest_env_for_test = .{ .ced = "8192" };
+        const d_ced_8k = ced_cfg.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_ced_default, &d_ced_zero));
+        try t.expect(!std.mem.eql(u8, &d_ced_default, &d_ced_8k));
+        try t.expect(!std.mem.eql(u8, &d_ced_zero, &d_ced_8k));
+        const h0_ced = rpc.Handshake.init(0, 2, d_ced_default);
+        const h1_ced = rpc.Handshake.init(1, 2, d_ced_8k);
+        try t.expectError(error.SushiTpConfigMismatch, h0_ced.verifyCluster(&(h0_ced.encode() ++ h1_ced.encode())));
     }
 }
 

@@ -2190,6 +2190,17 @@ test "dsv41 microbatch: tpMicrobatchEnabledWith and microbatchSplit alignment" {
     try t.expectEqual(@as(?usize, 1280), dsv41_model.microbatchSplit(&m, 3000, dsv41_weights.SPAN, 20));
     try t.expectEqual(@as(?usize, null), dsv41_model.microbatchSplit(&m, 8192, dsv41_weights.SPAN, 19));
 
+    // Non-power-of-2 TP shard sizes also align `half` so sharded Engram/indexer splits stay exact.
+    {
+        const prev_sim = dsv41_model.tp_sp_sim_for_test;
+        defer dsv41_model.tp_sp_sim_for_test = prev_sim;
+        dsv41_model.tp_sp_sim_for_test = 3;
+        const h3 = dsv41_model.microbatchSplit(&m, 2064, dsv41_weights.SPAN, 20) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 0), h3 % 3);
+        try t.expectEqual(@as(usize, 0), h3 % 16);
+        try t.expectEqual(@as(usize, 0), (2064 - h3) % 3);
+    }
+
     // Off-ledger backend (`static_ledger == null`, e.g. --ds41-mlx-engine): even when both ranks
     // start with equal resident plans, one rank may borrow a decoder layer (`all_resident = false`)
     // under local headroom pressure while its peer stays resident (`all_resident = true`).

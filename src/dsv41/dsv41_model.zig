@@ -3188,6 +3188,8 @@ pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize)
         const r = m.ratio(li);
         if (r > 1) align_step = lcmUsize(align_step, r);
     }
+    if (engramShard()) |sp| align_step = lcmUsize(align_step, sp.size);
+    if (spIndexRows()) |sp| align_step = lcmUsize(align_step, sp.size);
     const span_step = if (span > 0) lcmUsize(align_step, span) else align_step;
     const step = if (L >= 2 * span_step) span_step else align_step;
     const half = ((L / 2) / step) * step;
@@ -3195,10 +3197,14 @@ pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize)
     return half;
 }
 
+fn microEligible(p: *const Pass) bool {
+    return projection.spans.len == 0 and p.img.ctx == null and p.st.verify == null and p.unresolved == null and p.pend_ex == null;
+}
+
 /// Returns the aligned microbatch split point `half` if `p` can execute layers `0..end_layer` with
 /// 2-microbatch GPU||RDMA overlap, else null.
 pub fn canRunEncoderMicrobatch(m: *const Model, p: *const Pass, end_layer: usize) ?usize {
-    if (projection.spans.len != 0 or p.img.ctx != null or p.st.verify != null or p.unresolved != null or p.pend_ex != null) return null;
+    if (!microEligible(p)) return null;
     return microbatchSplit(m, p.ids.len, p.span, end_layer);
 }
 
@@ -3279,8 +3285,7 @@ fn engramLocalSlices(m: *const Model, p: *const Pass, L: usize, span: usize, out
     const sp = engramShard() orelse return null;
     if (sp.sim) return null;
     const ctx = m.moeCtx();
-    const micro_ok = projection.spans.len == 0 and p.img.ctx == null and p.st.verify == null and p.unresolved == null and p.pend_ex == null;
-    const half = if (micro_ok) (if (m.ced_split) |split| microbatchSplit(m, L, span, split) else null) else null;
+    const half = if (microEligible(p)) (if (m.ced_split) |split| microbatchSplit(m, L, span, split) else null) else null;
     const parts: [2][2]usize = if (half) |h| .{ .{ 0, h }, .{ h, L } } else .{ .{ 0, L }, .{ L, L } };
     var n: usize = 0;
     for (parts) |part| {
@@ -3588,16 +3593,13 @@ pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) 
         pend_a = try microFfn(m, &mb_a, li, &fa, active, mctx);
         pend_b = try microFfn(m, &mb_b, li, &fb, active, mctx);
 
-        if (!defer_expand) try landPend(m, &mb_a, &pend_a, active);
-
-        // On lazy MLX or sync-layers diagnostics, materialize per layer so the lazy graph stays bounded.
-        if (!on_engine or m.sync_layers) {
+        // On lazy MLX or sync-layers diagnostics, materialize both microbatches per layer so the lazy graph stays bounded.
+        if (!defer_expand) {
             try landPend(m, &mb_a, &pend_a, active);
-            if (m.sync_layers) try landPend(m, &mb_b, &pend_b, active);
+            try landPend(m, &mb_b, &pend_b, active);
             var ev: std.ArrayList(A) = .empty;
             defer ev.deinit(gpa);
-            try ev.appendSlice(gpa, &.{ mb_a.x, mb_a.cpre });
-            if (m.sync_layers) try ev.appendSlice(gpa, &.{ mb_b.x, mb_b.cpre });
+            try ev.appendSlice(gpa, &.{ mb_a.x, mb_a.cpre, mb_b.x, mb_b.cpre });
             if (dspark_slot) |t| try ev.append(gpa, p.targets[t]);
             try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
             try evalAll(ev.items);

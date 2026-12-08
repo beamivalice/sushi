@@ -1254,7 +1254,7 @@ fn dequantCompFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
     const d = findIntTarg(targs, "D") orelse return false;
     const g = findIntTarg(targs, "G") orelse return false;
     const mode = findIntTarg(targs, "MODE") orelse return false;
-    return (d == 256 or d == 512) and g >= 8 and @rem(g, 8) == 0 and @rem(d, g) == 0 and (mode == 1 or mode == 2);
+    return (d == 256 or d == 512) and (g == 8 or g == 16 or (g >= 32 and @rem(g, 32) == 0)) and @rem(d, g) == 0 and (mode == 1 or mode == 2);
 }
 
 fn attnDecNaxFcFilter(targs: []const custom.RuntimeTarg) bool {

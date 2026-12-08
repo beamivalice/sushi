@@ -3344,10 +3344,16 @@ pub fn attnFused(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize,
     return attnFusedLaunch(sc, def, sink, q, keys, &.{comp}, wp, window, K, if (K > 0) dim(comp_rows, 0) else 0, picks, scale, out_dt, &.{}, epi);
 }
 
+/// Whether `dsv41_dequant_comp_fp4`'s 32-channel sweep supports `(d, group)` (`G` in `{8, 16}` or a multiple of `32`).
+pub fn dequantCompFp4GroupFits(d: usize, group: usize) bool {
+    return d > 0 and d % 32 == 0 and (group == 8 or group == 16 or (group >= 32 and group % 32 == 0)) and d % group == 0;
+}
+
 /// Unpacks a packed FP4 compressed KV table (`codes [nc, d/2]`, `scales [nc, d/group]`) into a BF16/F16 table
 /// `[nc, d]` in one coalesced sweep, bit-exact with `dsv41_attn_nax_fp4_kt32`'s inline decode.
 pub fn dequantCompFp4(sc: *Scope, codes: A, scales: A, d: usize, group: usize, mode: qat_mod.Qat, dt: mlx.mlx_dtype) !A {
     const nc = dim(codes, 0);
+    if (nc == 0 or dim(codes, 1) * 2 != d or !dequantCompFp4GroupFits(d, group)) return error.TensorShape;
     const total = nc * (d / 32);
     var comp_bf: [1]A = undefined;
     try launch(sc, &dequant_comp_fp4_def, &.{ codes, scales }, &.{.{ .shape = &.{ ci(nc), ci(d) }, .dt = dt }}, .{ total, 1, 1 }, .{ @min(total, 256), 1, 1 }, &.{
@@ -3373,7 +3379,7 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const picks = try sc.astype(topk, .int32);
     // When prefill queries reuse the compressed KV cache >= 4x (`L > 16` excludes decode), unpack `codes`/`scales`
     // ONCE in a coalesced sweep and run the fast BF16 KT=32 NAX kernel — bit-exact with `dsv41_attn_nax_fp4_kt32`.
-    if (nax and attnQtileOn() and dt == .bfloat16 and attnNaxFits(H, d) and L > 16 and K > 0 and nc > 0 and nc <= hoistFp4MaxNc() and L * K >= 4 * nc) {
+    if (nax and attnQtileOn() and dt == .bfloat16 and attnNaxFits(H, d) and dequantCompFp4GroupFits(d, group) and L > 16 and K > 0 and nc > 0 and nc <= hoistFp4MaxNc() and L * K >= 4 * nc) {
         const comp_bf = try dequantCompFp4(sc, codes, scales, d, group, mode, dt);
         return attnFusedLaunch(sc, &attn_nax_kt32_def, sink, q, keys, &.{comp_bf}, wp, window, K, nc, picks, scale, out_dt, &.{}, epi);
     }
@@ -6475,28 +6481,38 @@ pub fn hcPreNaxReady(expand: bool, iters: usize) bool {
     );
 }
 
-/// Fused wide NAX `hcMix + hcCollapse + rmsSplit` (no expand, `ex == null`).
-pub fn hcPreNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
-    const L = dim(x, 0);
-    const D = dim(x, 2);
-    const steps = dim(hw.fn_w, 1) / 16;
+fn hcFnSplit(sc: *Scope, fn_w: A) !A {
+    const steps = dim(fn_w, 1) / 16;
     var fns: [1]A = undefined;
-    try launch(sc, &hc_fn_split_def, &.{hw.fn_w}, &.{
+    try launch(sc, &hc_fn_split_def, &.{fn_w}, &.{
         .{ .shape = &.{ ci(steps), 1024 }, .dt = .float16 },
     }, .{ 32, ((steps + 3) / 4) * 4, 1 }, .{ 32, 4, 1 }, &.{}, &.{}, &fns);
-    var mco: [3]A = undefined;
-    try launch(sc, &hc_mix_collapse_nax_def, &.{ x, fns[0], hw.scale, hw.base, eps, cpre }, &.{
-        .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
-        .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
-        .{ .shape = &.{ci(L)}, .dt = .float32 },
-    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
+    return fns[0];
+}
+
+fn hcRmsSplit(sc: *Scope, mix: A, col: A, rss: A, norm_w: A, eps: A, L: usize, D: usize, iters: usize) ![4]A {
     var rso: [4]A = undefined;
-    try launch(sc, &hc_rms_split_def, &.{ mco[0], mco[1], mco[2], norm_w, eps }, &.{
+    try launch(sc, &hc_rms_split_def, &.{ mix, col, rss, norm_w, eps }, &.{
         .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, 4 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
     }, .{ 128, L, 1 }, .{ 128, 1, 1 }, &.{.{ .name = "ITERS", .v = ci(iters) }}, &.{}, &rso);
+    return rso;
+}
+
+/// Fused wide NAX `hcMix + hcCollapse + rmsSplit` (no expand, `ex == null`).
+pub fn hcPreNax(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, iters: usize, eps: A) !HcPreWideOut {
+    const L = dim(x, 0);
+    const D = dim(x, 2);
+    const fns = try hcFnSplit(sc, hw.fn_w);
+    var mco: [3]A = undefined;
+    try launch(sc, &hc_mix_collapse_nax_def, &.{ x, fns, hw.scale, hw.base, eps, cpre }, &.{
+        .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
+        .{ .shape = &.{ci(L)}, .dt = .float32 },
+    }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
+    const rso = try hcRmsSplit(sc, mco[0], mco[1], mco[2], norm_w, eps, L, D, iters);
     return .{ .h = rso[3], .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] }, .x1 = x };
 }
 
@@ -6505,25 +6521,15 @@ pub fn hcPreExNax(sc: *Scope, x: A, y_in: A, spost: A, scomb: A, cpre: A, norm_w
     const L = dim(x, 0);
     const D = dim(x, 2);
     const y = if (mlx.mlx_array_dtype(y_in) == .bfloat16) y_in else try sc.astype(y_in, .bfloat16);
-    const steps = dim(hw.fn_w, 1) / 16;
-    var fns: [1]A = undefined;
-    try launch(sc, &hc_fn_split_def, &.{hw.fn_w}, &.{
-        .{ .shape = &.{ ci(steps), 1024 }, .dt = .float16 },
-    }, .{ 32, ((steps + 3) / 4) * 4, 1 }, .{ 32, 4, 1 }, &.{}, &.{}, &fns);
+    const fns = try hcFnSplit(sc, hw.fn_w);
     var mco: [4]A = undefined;
-    try launch(sc, &hc_expand_mix_collapse_nax_def, &.{ x, y, spost, scomb, fns[0], hw.scale, hw.base, eps, cpre }, &.{
+    try launch(sc, &hc_expand_mix_collapse_nax_def, &.{ x, y, spost, scomb, fns, hw.scale, hw.base, eps, cpre }, &.{
         .{ .shape = &.{ ci(L), 24 }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
         .{ .shape = &.{ci(L)}, .dt = .float32 },
         .{ .shape = &.{ ci(L), 4, ci(D) }, .dt = .bfloat16 },
     }, .{ ((L + 15) / 16) * 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &mco);
-    var rso: [4]A = undefined;
-    try launch(sc, &hc_rms_split_def, &.{ mco[0], mco[1], mco[2], norm_w, eps }, &.{
-        .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
-        .{ .shape = &.{ ci(L), 4 }, .dt = .float32 },
-        .{ .shape = &.{ ci(L), 4, 4 }, .dt = .float32 },
-        .{ .shape = &.{ ci(L), ci(D) }, .dt = .bfloat16 },
-    }, .{ 128, L, 1 }, .{ 128, 1, 1 }, &.{.{ .name = "ITERS", .v = ci(iters) }}, &.{}, &rso);
+    const rso = try hcRmsSplit(sc, mco[0], mco[1], mco[2], norm_w, eps, L, D, iters);
     return .{ .h = rso[3], .x1 = mco[3], .sp = .{ .pre = rso[0], .post = rso[1], .comb = rso[2] } };
 }
 

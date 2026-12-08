@@ -3888,6 +3888,14 @@ test "dsv41 hoistFp4MaxNc: default cap and test override" {
     try testing.expectEqual(@as(usize, 0), kernels.hoistFp4MaxNc());
     kernels.hoist_fp4_max_nc_override = 131072;
     try testing.expectEqual(@as(usize, 131072), kernels.hoistFp4MaxNc());
+    try testing.expect(kernels.dequantCompFp4GroupFits(512, 8));
+    try testing.expect(kernels.dequantCompFp4GroupFits(512, 16));
+    try testing.expect(kernels.dequantCompFp4GroupFits(512, 32));
+    try testing.expect(kernels.dequantCompFp4GroupFits(512, 64));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(384, 24));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(384, 48));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(512, 4));
+    try testing.expect(!kernels.dequantCompFp4GroupFits(48, 16));
 }
 
 test "dsv41 indexNax wide & gather: matches indexScoresPackedNax/GatherNax scores and top-k picks across edge shapes" {
@@ -4263,9 +4271,9 @@ test "dsv41 glue fusion: hcPreNax, hcPreExNax, kvRow fast, ropeTail v4, compress
         try expectLe("hcPreNax post", maxRelDiff(try hostOf(&sc, pre_got.sp.post), try hostOf(&sc, n_ref.sp.post)), 1e-5);
         try expectLe("hcPreNax comb", maxRelDiff(try hostOf(&sc, pre_got.sp.comb), try hostOf(&sc, n_ref.sp.comb)), 1e-5);
 
-        // hcPreExNax
+        // hcPreExNax (compare against exact-FP32 hcExpandFusedDef so the test passes under both TF32=0 and default TF32=1)
         const ex_got = try kernels.hcPreExNax(&sc, x, y, spost, scomb, cpre, norm_w, hw, 20, eps);
-        const x1_ref = try w_mod.hcExpandOps(&sc, x, y, spost, scomb);
+        const x1_ref = try hcExpandFusedDef(&sc, x, y, spost, scomb, true);
         const z_ex_ref = try kernels.hcMix(&sc, x1_ref, hw, eps);
         const n_ex_ref = try kernels.hcNorm(&sc, z_ex_ref, x1_ref, cpre, norm_w, 20, eps);
         try expectLe("hcPreExNax x1", maxRelDiff(try hostOf(&sc, ex_got.x1), try hostOf(&sc, x1_ref)), 1e-5);
