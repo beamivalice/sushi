@@ -78,9 +78,19 @@ pub fn resolvedWideThreads() usize {
     return std.math.clamp(cpus / 4, 4, WidePool.MAX_WORKERS);
 }
 
+/// Returns the 64-byte-aligned wire length for `chunk_bytes` if non-zero and strictly below
+/// macOS TB5's 4 MiB posted-recv limit (including two 64-byte ready-credit receives); else null.
+fn wideChunkWireCap(chunk_bytes: usize) ?usize {
+    if (chunk_bytes == 0 or chunk_bytes > TB5_MAX_POSTED_RECV_BYTES) return null;
+    const wire = std.mem.alignForward(usize, chunk_bytes, 64);
+    if (wire + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return null;
+    return wire;
+}
+
 /// Safe sliding-window depth for `chunk_bytes` that stays strictly below macOS TB5's 4 MiB posted-recv limit.
 pub fn widePipelineDepth(chunk_bytes: usize) usize {
-    if (chunk_bytes <= WIDE_MAX_CHUNK_BYTES and chunk_bytes * WIDE_PIPELINE + 2 * Connection.ready_bytes < TB5_MAX_POSTED_RECV_BYTES) {
+    const wire = wideChunkWireCap(chunk_bytes) orelse return 1;
+    if (chunk_bytes <= WIDE_MAX_CHUNK_BYTES and wire * WIDE_PIPELINE + 2 * Connection.ready_bytes < TB5_MAX_POSTED_RECV_BYTES) {
         return WIDE_PIPELINE;
     }
     return 1;
@@ -402,7 +412,7 @@ pub const WidePool = struct {
     }
 
     pub fn parallelCopy(self: ?*WidePool, dst: []u8, src: []const u8) void {
-        if (src.len == 0) return;
+        if (src.len == 0 or dst.ptr == src.ptr) return;
         std.debug.assert(dst.len >= src.len);
         const Ctx = struct {
             dst: [*]u8,
@@ -2063,9 +2073,10 @@ pub fn wideAllReduceDirectWith(
 ) !void {
     if (count == 0) return;
     const elem_b = dt.elemBytes();
+    if (chunk_bytes_in == 0) return error.JacclRecvTooLarge;
     const chunk_elems = @max(@as(usize, 1), chunk_bytes_in / elem_b);
     const chunk_bytes = chunk_elems * elem_b;
-    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    if (wideChunkWireCap(chunk_bytes) == null) return error.JacclRecvTooLarge;
     const total_bytes = count * elem_b;
     const total_chunks = (count + chunk_elems - 1) / chunk_elems;
     const size = host.peers.len;
@@ -2236,9 +2247,10 @@ pub fn wideSumScatterWith(
 ) !void {
     if (shard_elems == 0) return;
     const elem_b = dt.elemBytes();
+    if (chunk_bytes_in == 0) return error.JacclRecvTooLarge;
     const chunk_elems = @max(@as(usize, 1), chunk_bytes_in / elem_b);
     const chunk_bytes = chunk_elems * elem_b;
-    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    if (wideChunkWireCap(chunk_bytes) == null) return error.JacclRecvTooLarge;
     const total_bytes = shard_elems * elem_b;
     const total_chunks = (shard_elems + chunk_elems - 1) / chunk_elems;
     const size = host.peers.len;
@@ -2426,9 +2438,10 @@ pub fn wideAllSumMeshWith(
 ) !void {
     if (shard_elems == 0) return;
     const elem_b = dt.elemBytes();
+    if (chunk_bytes_in == 0) return error.JacclRecvTooLarge;
     const chunk_elems = @max(@as(usize, 1), chunk_bytes_in / elem_b);
     const chunk_bytes = chunk_elems * elem_b;
-    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    if (wideChunkWireCap(chunk_bytes) == null) return error.JacclRecvTooLarge;
     const total_bytes = shard_elems * elem_b;
     const total_chunks = (shard_elems + chunk_elems - 1) / chunk_elems;
     const size = sc_host.peers.len;
@@ -2621,7 +2634,7 @@ pub fn wideAllGatherWith(
     pool: ?*WidePool,
 ) !void {
     if (n_bytes == 0) return;
-    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    if (wideChunkWireCap(chunk_bytes) == null) return error.JacclRecvTooLarge;
     const our_data = out_ptr + host.rank * stride;
     if (in_ptr != our_data) {
         WidePool.parallelCopy(pool, our_data[0..n_bytes], in_ptr[0..n_bytes]);
@@ -2771,9 +2784,16 @@ pub fn wideAllGatherVarWith(
 ) !void {
     const size = host.peers.len;
     std.debug.assert(offsets.len == size and lens.len == size and local.len == lens[host.rank]);
-    if (local.len > 0) {
+    if (local.len > 0 and local.ptr != out_data.ptr + offsets[host.rank]) {
         WidePool.parallelCopy(pool, out_data[offsets[host.rank]..][0..local.len], local);
     }
+
+    var any_bytes = local.len > 0;
+    for (0..size) |p| {
+        if (p != host.rank and lens[p] > 0) any_bytes = true;
+    }
+    if (!any_bytes) return;
+    if (wideChunkWireCap(chunk_bytes) == null) return error.JacclRecvTooLarge;
 
     const tx_chunks: usize = if (local.len == 0) 0 else (local.len + chunk_bytes - 1) / chunk_bytes;
     var rx_chunks: [MAX_PEERS]usize = @splat(0);
@@ -2786,7 +2806,6 @@ pub fn wideAllGatherVarWith(
         max_rounds = @max(max_rounds, rounds[p]);
     }
     if (max_rounds == 0) return;
-    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
 
     const active_depth: usize = @min(@max(depth_in, 1), @min(widePipelineDepth(chunk_bytes), max_rounds));
     var send_inflight: [WIDE_PIPELINE]usize = @splat(0);
@@ -4295,7 +4314,7 @@ pub const RingGroup = struct {
 
     pub fn allGatherVar(self: *RingGroup, local: []const u8, out_data: []u8, offsets: []const usize, lens: []const usize) !void {
         std.debug.assert(offsets.len == self.size and lens.len == self.size and local.len == lens[self.rank]);
-        if (local.len > 0) @memcpy(out_data[offsets[self.rank]..][0..local.len], local);
+        if (local.len > 0 and local.ptr != out_data.ptr + offsets[self.rank]) @memcpy(out_data[offsets[self.rank]..][0..local.len], local);
         var send_rank: usize = self.rank;
         var recv_rank: usize = (self.rank + self.size - 1) % self.size;
         const step_bytes = MAX_BUFFER_SIZE;
@@ -6514,4 +6533,8 @@ test "jaccl: wide allGatherVar transfers asymmetric 0-byte and multi-MB ranks wi
 
 test "jaccl: wide buffer sizing, lazy init OOM rollback, and MR teardown leave zero leaks or release failures" {
     try @import("jaccl_wide_test.zig").runWideTeardownAndSizingInvariants();
+}
+
+test "jaccl: wide adversarial TB5 wire alignment, zero-chunk, and in-place aliasing" {
+    try @import("jaccl_wide_test.zig").runWideAdversarialEdgeCases();
 }

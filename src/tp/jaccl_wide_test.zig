@@ -1300,3 +1300,135 @@ pub fn runWideTeardownAndSizingInvariants() !void {
         }
     }
 }
+
+pub fn runWideAdversarialEdgeCases() !void {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // 1. widePipelineDepth must account for 64-byte wire alignment and zero chunk_bytes so
+    //    depth * alignForward(chunk_bytes, 64) + 2 * READY_BYTES stays strictly below 4 MiB.
+    try t.expectEqual(@as(usize, 1), jaccl.widePipelineDepth(0));
+    const unaligned_half = (jaccl.TB5_MAX_POSTED_RECV_BYTES - 2 * READY_BYTES) / 2 - 8;
+    try t.expect(unaligned_half * 2 + 2 * READY_BYTES < jaccl.TB5_MAX_POSTED_RECV_BYTES);
+    try t.expect(std.mem.alignForward(usize, unaligned_half, 64) * 2 + 2 * READY_BYTES >= jaccl.TB5_MAX_POSTED_RECV_BYTES);
+    try t.expectEqual(@as(usize, 1), jaccl.widePipelineDepth(unaligned_half));
+
+    // 2. All wide collectives reject unaligned chunk_bytes whose 64B-aligned wire length hits >= 4 MiB,
+    //    maxInt(usize) without overflow, and chunk_bytes == 0 without division by zero.
+    {
+        var mesh = try SimMesh.init(a, 2, 64);
+        defer mesh.deinit();
+        var peers0: [2]WidePeer = undefined;
+        peers0[1] = mesh.endpoints[0 * 2 + 1].asWidePeer();
+        var ctx0: SimMesh.RankHostCtx = .{ .mesh = &mesh, .rank = 0, .scatter = false };
+        const h0: WideHost = .{
+            .ctx = @ptrCast(&ctx0),
+            .rank = 0,
+            .peers = &peers0,
+            .send_buf_fn = SimMesh.RankHostCtx.sendBuf,
+            .post_send_peer_fn = SimMesh.RankHostCtx.postSendPeer,
+        };
+
+        var src: [16]u32 = @splat(1);
+        var dst: [16]u32 = @splat(0);
+        var staging: [64]u8 = @splat(0);
+        const unaligned_over = jaccl.TB5_MAX_POSTED_RECV_BYTES - 2 * READY_BYTES - 16;
+        try t.expect(unaligned_over + 2 * READY_BYTES < jaccl.TB5_MAX_POSTED_RECV_BYTES);
+        try t.expect(std.mem.alignForward(usize, unaligned_over, 64) + 2 * READY_BYTES >= jaccl.TB5_MAX_POSTED_RECV_BYTES);
+
+        for ([_]usize{ 0, unaligned_over, std.math.maxInt(usize) }) |bad_chunk| {
+            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllReduceDirectWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, src.len, bad_chunk, 1, null));
+            try t.expectError(error.JacclRecvTooLarge, jaccl.wideSumScatterWith(.u32, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, 4, bad_chunk, 1, &staging, null));
+            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllSumMeshWith(.u32, h0, h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 4, bad_chunk, 1, &staging, null));
+            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherWith(h0, std.mem.sliceAsBytes(&src).ptr, std.mem.sliceAsBytes(&dst).ptr, 16, 16, bad_chunk, 1, null));
+            const offs = [_]usize{ 0, 8 };
+            const lens = [_]usize{ 8, 8 };
+            try t.expectError(error.JacclRecvTooLarge, jaccl.wideAllGatherVarWith(h0, std.mem.sliceAsBytes(&src)[0..8], std.mem.sliceAsBytes(&dst)[0..16], &offs, &lens, bad_chunk, 1, null));
+        }
+    }
+
+    // 3. In-place aliasing in WidePool.parallelCopy (both inline and multi-threaded) and wideAllGatherVarWith.
+    {
+        const pool = try WidePool.create(a, 4);
+        defer pool.destroy(a);
+        const big = try a.alloc(u8, jaccl.WIDE_POOL_MIN_BYTES + 123);
+        defer a.free(big);
+        for (big, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+        WidePool.parallelCopy(null, big[0..64], big[0..64]);
+        WidePool.parallelCopy(pool, big, big);
+        for (big, 0..) |b, i| try t.expectEqual(@as(u8, @truncate(i *% 37 +% 11)), b);
+
+        // Rapid back-to-back dispatches + odd SIMD tail bytes + zero/tiny counts.
+        const small_a = try a.alloc(u16, 17);
+        defer a.free(small_a);
+        const small_b = try a.alloc(u16, 17);
+        defer a.free(small_b);
+        const small_out = try a.alloc(u16, 17);
+        defer a.free(small_out);
+        for (0..17) |i| {
+            small_a[i] = jaccl.f32ToBf16(@floatFromInt(i + 1));
+            small_b[i] = jaccl.f32ToBf16(@floatFromInt(2 * i + 3));
+        }
+        WidePool.parallelReduceAdd2(pool, .bf16, &.{}, &.{}, &.{});
+        WidePool.parallelReduceAdd2(pool, .bf16, std.mem.sliceAsBytes(small_a), std.mem.sliceAsBytes(small_b), std.mem.sliceAsBytes(small_out));
+        for (0..17) |i| {
+            const want = jaccl.f32ToBf16(jaccl.bf16ToF32(small_a[i]) + jaccl.bf16ToF32(small_b[i]));
+            try t.expectEqual(want, small_out[i]);
+        }
+
+        // In-place wideAllGatherVarWith: each rank's `local` aliases its own slice of `out_data`.
+        const chunk_b: usize = 128;
+        var mesh = try SimMesh.init(a, 2, chunk_b);
+        defer mesh.deinit();
+        const lens = [_]usize{ 195, 73 };
+        const offs = [_]usize{ 0, 195 };
+        const total = lens[0] + lens[1];
+        const out0 = try a.alloc(u8, total);
+        defer a.free(out0);
+        const out1 = try a.alloc(u8, total);
+        defer a.free(out1);
+        @memset(out0, 0);
+        @memset(out1, 0);
+        for (0..lens[0]) |i| out0[offs[0] + i] = @truncate(0xA0 +% i);
+        for (0..lens[1]) |i| out1[offs[1] + i] = @truncate(0x30 +% i);
+
+        const Runner = struct {
+            mesh: *SimMesh,
+            rank: usize,
+            out: []u8,
+            offs: []const usize,
+            lens: []const usize,
+            chunk_b: usize,
+            err: ?anyerror = null,
+            fn run(self: *@This()) void {
+                var peers: [2]WidePeer = undefined;
+                for (0..2) |p| if (p != self.rank) {
+                    peers[p] = self.mesh.endpoints[self.rank * 2 + p].asWidePeer();
+                };
+                var hctx: SimMesh.RankHostCtx = .{ .mesh = self.mesh, .rank = self.rank, .scatter = false };
+                const host: WideHost = .{
+                    .ctx = @ptrCast(&hctx),
+                    .rank = self.rank,
+                    .peers = &peers,
+                    .send_buf_fn = SimMesh.RankHostCtx.sendBuf,
+                    .post_send_peer_fn = SimMesh.RankHostCtx.postSendPeer,
+                };
+                const local = self.out[self.offs[self.rank]..][0..self.lens[self.rank]];
+                jaccl.wideAllGatherVarWith(host, local, self.out, self.offs, self.lens, self.chunk_b, 2, null) catch |e| {
+                    self.err = e;
+                };
+            }
+        };
+        var r0: Runner = .{ .mesh = &mesh, .rank = 0, .out = out0, .offs = &offs, .lens = &lens, .chunk_b = chunk_b };
+        var r1: Runner = .{ .mesh = &mesh, .rank = 1, .out = out1, .offs = &offs, .lens = &lens, .chunk_b = chunk_b };
+        const t1 = try std.Thread.spawn(.{}, Runner.run, .{&r1});
+        r0.run();
+        t1.join();
+        if (r0.err) |e| return e;
+        if (r1.err) |e| return e;
+        try mesh.assertRestingInvariants();
+        try t.expectEqualSlices(u8, out0, out1);
+        for (0..lens[0]) |i| try t.expectEqual(@as(u8, @truncate(0xA0 +% i)), out0[offs[0] + i]);
+        for (0..lens[1]) |i| try t.expectEqual(@as(u8, @truncate(0x30 +% i)), out0[offs[1] + i]);
+    }
+}

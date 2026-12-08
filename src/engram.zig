@@ -46,6 +46,13 @@ pub const ShardExchange = struct {
         }
         return if (warm) .use_cache else if (prepared) .send else .prepare;
     }
+
+    /// Broadcasts `.failed` so peers abort cleanly without hanging, preserving `err` unless the
+    /// vote itself failed with a non-vote transport error (e.g. `error.TpLost`).
+    fn abortVote(self: ShardExchange, gpa: std.mem.Allocator, err: anyerror) anyerror {
+        _ = self.vote(gpa, .failed) catch |vote_err| if (vote_err != error.EngramRead) return vote_err;
+        return err;
+    }
 };
 
 pub fn tpShardExchange() ?ShardExchange {
@@ -95,8 +102,7 @@ const Shard = struct {
 
     fn exchange(self: Shard, table: *const Table, gpa: std.mem.Allocator, ex: ShardExchange) !Table.Raw {
         const raw = table.allocRaw(gpa, self.ids.len) catch |err| {
-            _ = try ex.vote(gpa, .failed);
-            return err;
+            return ex.abortVote(gpa, err);
         };
         errdefer raw.deinit(gpa);
         try self.fill(table, gpa, ex, raw);
@@ -115,8 +121,12 @@ const Shard = struct {
             .use_cache => return,
             .prepare => {
                 // A peer missed, or a read-ahead hit was evicted. Agree on preparation errors before any payload.
-                if (self.stripe == null) late = Stripe.init(table, gpa, self.ids, ex, null) catch null;
-                _ = try ex.vote(gpa, if (self.stripe != null or late != null) .cold else .failed);
+                if (self.stripe == null) {
+                    late = Stripe.init(table, gpa, self.ids, ex, null) catch |err| {
+                        return ex.abortVote(gpa, err);
+                    };
+                }
+                _ = try ex.vote(gpa, .cold);
             },
             .send => {},
         }
@@ -783,8 +793,7 @@ pub const Table = struct {
         try ex.validate();
         if (ex.size == 1) return self.read(gpa, ids);
         const shard = Shard.init(self, gpa, ids, ex, .{}) catch |err| {
-            _ = try ex.vote(gpa, .failed);
-            return err;
+            return ex.abortVote(gpa, err);
         };
         defer shard.deinit(gpa);
         return shard.exchange(self, gpa, ex);
@@ -1694,7 +1703,7 @@ pub const Prefetch = struct {
 
     fn takeForExchange(self: *Prefetch, at: usize, layer: usize, k: usize, ex: ShardExchange) !Result {
         return self.takeLocal(at, layer, k) catch |err| {
-            if (ex.size > 1) _ = try ex.vote(self.gpa, .failed);
+            if (ex.size > 1) return ex.abortVote(self.gpa, err);
             return err;
         };
     }
@@ -3886,4 +3895,115 @@ test "engram: PoolCore.runTasks(caller_participates=false) finishes unclaimed pa
     var ctx: StopCtx = .{ .core = core };
     try testing.expect(core.runTasks(&ctx, StopCtx.run, null, parts, false, null));
     for (&ctx.counts) |*c| try testing.expectEqual(@as(u32, 1), c.load(.acquire));
+}
+
+test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory across failed vote" {
+    const VoteMock = struct {
+        votes_seen: usize = 0,
+        last_vote: u8 = 0,
+        inject_err: ?anyerror = null,
+
+        fn gather(ctx: ?*anyopaque, gpa: std.mem.Allocator, local: []const u8, _: usize, offsets: *[8]usize, lens: *[8]usize) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.votes_seen += 1;
+            self.last_vote = if (local.len > 0) local[0] else 0;
+            if (self.inject_err) |e| return e;
+            const out = try gpa.alloc(u8, 2);
+            out[0] = local[0];
+            out[1] = @backingInt(ShardExchange.Status.cold);
+            offsets[0] = 0;
+            offsets[1] = 1;
+            lens[0] = 1;
+            lens[1] = 1;
+            return out;
+        }
+    };
+
+    var cache = try RowCache.init(testing.allocator, 16, 64, 2);
+    defer cache.deinit();
+    const seed_ids = [_]u32{ 0, 1, 2, 3 };
+    const seed_pos = [_]u32{ 0, 1, 2, 3 };
+    var seed_w: [4 * 64]u8 = @splat(0x33);
+    var seed_s: [4 * 2]u8 = @splat(0x7f);
+    cache.insert(&seed_ids, &seed_pos, &seed_w, &seed_s);
+    const table: Table = .{ .fd = -1, .rows = 4, .head_dim = 64, .w_off = 0, .s_off = 0, .w_row = 64, .sdim = 2, .cache = &cache };
+
+    // 1. Abandoned/timed-out prefetch must surface error.EngramReadTimeout (not EngramRead) after voting .failed.
+    {
+        var mock: VoteMock = .{};
+        const ex: ShardExchange = .{ .rank = 0, .size = 2, .ctx = &mock, .all_gather = VoteMock.gather };
+        const pf = try Prefetch.startSharded(null, testing.allocator, &.{&table}, &.{.{ .at = 0, .len = 2, .ids = seed_ids[0..2] }}, 1, 2, ex);
+        defer pf.finish();
+        defer pf.abandoned.store(false, .release);
+        pf.abandoned.store(true, .release);
+        try testing.expectError(error.EngramReadTimeout, pf.exchangeSharded(0, 0, 0));
+        try testing.expectEqual(@as(usize, 1), mock.votes_seen);
+        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+    }
+
+    const NthFailAlloc = struct {
+        parent: std.mem.Allocator,
+        fail_at: usize,
+        seen: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = std.mem.Allocator.noResize,
+                    .remap = std.mem.Allocator.noRemap,
+                    .free = freeFn,
+                },
+            };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.seen;
+            self.seen += 1;
+            if (idx == self.fail_at) return null;
+            return self.parent.rawAlloc(len, alignment, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.parent.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    // 2. OOM inside Shard.exchange (`allocRaw`) must preserve error.OutOfMemory after voting .failed.
+    {
+        var mock: VoteMock = .{};
+        const ex: ShardExchange = .{ .rank = 0, .size = 2, .ctx = &mock, .all_gather = VoteMock.gather };
+        const shard = try Shard.init(&table, testing.allocator, seed_ids[0..2], ex, .{});
+        defer shard.deinit(testing.allocator);
+        // Fail only the 1st allocation (`allocRaw`'s `w` buffer) so the subsequent `.failed` vote can run.
+        var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 0 };
+        try testing.expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
+        try testing.expectEqual(@as(usize, 1), mock.votes_seen);
+        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+    }
+
+    // 3. OOM inside Shard.fill's `.prepare` fallback (`Stripe.init`) must preserve error.OutOfMemory after voting .failed.
+    {
+        var mock: VoteMock = .{};
+        const ex: ShardExchange = .{ .rank = 0, .size = 2, .ctx = &mock, .all_gather = VoteMock.gather };
+        const shard = try Shard.init(&table, testing.allocator, seed_ids[0..2], ex, .{});
+        defer shard.deinit(testing.allocator);
+        try testing.expect(shard.stripe == null);
+        // Allocs: 0=raw.w, 1=raw.s, 2=first vote buffer, 3=Stripe.init order buffer (fail here), 4=abortVote buffer.
+        var ffa: NthFailAlloc = .{ .parent = testing.allocator, .fail_at = 3 };
+        try testing.expectError(error.OutOfMemory, shard.exchange(&table, ffa.allocator(), ex));
+        try testing.expectEqual(@as(usize, 2), mock.votes_seen);
+        try testing.expectEqual(@backingInt(ShardExchange.Status.failed), mock.last_vote);
+    }
+
+    // 4. A transport failure during the `.failed` vote still propagates (e.g. error.TpLost).
+    {
+        var mock: VoteMock = .{ .inject_err = error.TpLost };
+        const ex: ShardExchange = .{ .rank = 0, .size = 2, .ctx = &mock, .all_gather = VoteMock.gather };
+        const pf = try Prefetch.startSharded(null, testing.allocator, &.{&table}, &.{.{ .at = 0, .len = 2, .ids = seed_ids[0..2] }}, 1, 2, ex);
+        defer pf.finish();
+        defer pf.abandoned.store(false, .release);
+        pf.abandoned.store(true, .release);
+        try testing.expectError(error.TpLost, pf.exchangeSharded(0, 0, 0));
+    }
 }
