@@ -379,15 +379,18 @@ pub fn firstMediaPlaceholder(
     // prompt can contain one; a boundary exists only where media rows do.
     if (!has_media) return null;
     const V = @Vector(8, u32);
+    const B = @Vector(8, u1);
     const img: V = @splat(image_token_id);
     const vid: V = @splat(video_token_id);
-    const zero: V = @splat(0);
+    const img_on: B = @splat(@intFromBool(image_token_id > 0));
+    const vid_on: B = @splat(@intFromBool(video_token_id > 0));
     var i: usize = 0;
     while (i + 8 <= tokens.len) : (i += 8) {
         const v: V = tokens[i..][0..8].*;
-        const hit = ((img > zero) & (v == img)) | ((vid > zero) & (v == vid));
-        const bits: u8 = @bitCast(hit);
-        if (bits != 0) return i + @ctz(bits);
+        const is_img: B = @bitCast(v == img);
+        const is_vid: B = @bitCast(v == vid);
+        const hit: @Vector(8, bool) = @bitCast((img_on & is_img) | (vid_on & is_vid));
+        if (std.simd.firstTrue(hit)) |lane| return i + lane;
     }
     while (i < tokens.len) : (i += 1) {
         const token = tokens[i];

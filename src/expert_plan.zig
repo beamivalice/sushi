@@ -473,6 +473,7 @@ pub fn pickInertLine(resident: bool, tolerance: f32) ?[]const u8 {
 /// exactly as the scalar's `logit > best_logit` does.
 fn pickCandidateVec(row_logits: []const f32, taken: []const bool, cached: []const bool, loading: []const bool, missed: usize, floor_gap: f32) ?usize {
     const V = @Vector(8, f32);
+    const B = @Vector(8, u1);
     const base: V = @splat(row_logits[missed]);
     const gap: V = @splat(floor_gap);
     const neg_inf: V = @splat(-std.math.inf(f32));
@@ -482,20 +483,21 @@ fn pickCandidateVec(row_logits: []const f32, taken: []const bool, cached: []cons
     while (candidate + 8 <= row_logits.len) : (candidate += 8) {
         const logit: V = row_logits[candidate..][0..8].*;
         // Ineligible lanes become -inf, so they can never win `@reduce(.Max)`.
-        const tk: @Vector(8, bool) = taken[candidate..][0..8].*;
-        const cd: @Vector(8, bool) = cached[candidate..][0..8].*;
-        const ld: @Vector(8, bool) = loading[candidate..][0..8].*;
-        const eligible = @select(bool, tk, @as(@Vector(8, bool), @splat(false)), cd | ld);
+        const tk: B = @bitCast(@as(@Vector(8, bool), taken[candidate..][0..8].*));
+        const cd: B = @bitCast(@as(@Vector(8, bool), cached[candidate..][0..8].*));
+        const ld: B = @bitCast(@as(@Vector(8, bool), loading[candidate..][0..8].*));
+        const eligible = (~tk) & (cd | ld);
         // The same subtraction and rounding as the scalar's `logit - missed >= floor_gap`.
-        const pass = (logit - base) >= gap;
+        const pass: B = @bitCast((logit - base) >= gap);
         // NaN never wins the scalar's `logit > best_logit`, so drop it too.
-        const finite = logit == logit;
-        const masked = @select(f32, eligible & pass & finite, logit, neg_inf);
+        const finite: B = @bitCast(logit == logit);
+        const mask: @Vector(8, bool) = @bitCast(eligible & pass & finite);
+        const masked = @select(f32, mask, logit, neg_inf);
         const top: f32 = @reduce(.Max, masked);
         if (top > best_logit) {
             // The lowest lane equal to the block max: the scalar's first-index-wins rule.
-            const hit = masked == @as(V, @splat(top));
-            best = candidate + @ctz(@as(u8, @bitCast(hit)));
+            const hit: @Vector(8, bool) = masked == @as(V, @splat(top));
+            best = candidate + std.simd.firstTrue(hit).?;
             best_logit = top;
         }
     }

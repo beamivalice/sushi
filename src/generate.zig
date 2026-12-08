@@ -3196,13 +3196,16 @@ pub fn computeTokenLogprob(
 /// `@max` is order-independent and f32->f64 is exact, so the result equals the scalar `v > max` scan.
 fn rowMaxFinite(row: []const f32) f64 {
     const F = @Vector(8, f32);
+    const B = @Vector(8, u1);
+    const inf: F = @splat(std.math.inf(f32));
     var acc: F = @splat(-std.math.inf(f32));
     var i: usize = 0;
     while (i + 8 <= row.len) : (i += 8) {
         const v: F = row[i..][0..8].*;
-        // NaN -> false, so a NaN lane leaves the accumulator alone; ±inf is dropped by the abs test.
-        const take = (v > acc) & (v == v) & (@abs(v) != @as(F, @splat(std.math.inf(f32))));
-        acc = @select(f32, take, v, acc);
+        // `v > acc` is already false for a NaN lane; the abs test drops ±inf.
+        const gt: B = @bitCast(v > acc);
+        const finite: B = @bitCast(@abs(v) != inf);
+        acc = @select(f32, @as(@Vector(8, bool), @bitCast(gt & finite)), v, acc);
     }
     var m: f32 = -std.math.inf(f32);
     inline for (0..8) |l| m = @max(m, acc[l]);
@@ -3301,12 +3304,15 @@ pub fn computeTokenLogprobFromSlice(
     // Scan phase: a block whose every lane is below the heap root skips the k-way sift entirely.
     // `v >= root` in f32 is exact — the root value came from an f32.
     const F = @Vector(8, f32);
+    const B = @Vector(8, u1);
     while (idx + 8 <= valid_vocab) : (idx += 8) {
         const thr: f32 = @floatCast(heap[0].val);
         const v: F = raw_logits[idx..][0..8].*;
         // A NaN lane scores -inf, which still beats an all -inf root on id: keep it then.
-        const keep_nan: @Vector(8, bool) = @splat(thr == -std.math.inf(f32));
-        const hit = (v >= @as(F, @splat(thr))) | ((v != v) & keep_nan);
+        const ge: B = @bitCast(v >= @as(F, @splat(thr)));
+        const nan: B = @bitCast(v != v);
+        const keep_nan: B = @splat(@intFromBool(thr == -std.math.inf(f32)));
+        const hit: @Vector(8, bool) = @bitCast(ge | (nan & keep_nan));
         if (!@reduce(.Or, hit)) continue;
         inline for (0..8) |l| {
             if (hit[l]) offerTopK(raw_logits, idx + l, k, heap);

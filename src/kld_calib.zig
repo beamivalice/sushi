@@ -107,7 +107,6 @@ pub fn sumsPath(a: std.mem.Allocator, dir: []const u8, layer: ?usize, windows: u
     return std.fmt.allocPrint(a, "{s}/trunk-head.{d:0>6}{s}", .{ dir, windows, suffix });
 }
 
-/// Adds the previous file's sums into the job's, writes the new file whole and renames it into place.
 /// Add a little-endian f32 blob into `data`, 8 lanes at a time. The same f32 add per element in the
 /// same order, so the sum is bit-exact with the scalar `readInt` loop.
 fn addLeF32(data: []f32, raw: []const u8) void {
@@ -126,6 +125,7 @@ fn addLeF32(data: []f32, raw: []const u8) void {
     }
 }
 
+/// Adds the previous file's sums into the job's, writes the new file whole and renames it into place.
 pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     if (job.from > 0) {
@@ -142,7 +142,8 @@ pub fn foldJob(a: std.mem.Allocator, dir: []const u8, job: Job) !void {
         for (job.entries) |*e| {
             const span = try tensorSpan(parsed.value, e.name, body.len);
             if (span[1] - span[0] != e.data.len * 4) return error.CalibSumsCorrupt;
-            addLeF32(e.data, body[span[0]..][0 .. e.data.len * 4]);            var key_buf: [160]u8 = undefined;
+            addLeF32(e.data, body[span[0]..][0 .. e.data.len * 4]);
+            var key_buf: [160]u8 = undefined;
             const rows = try tensorSpan(parsed.value, try std.fmt.bufPrint(&key_buf, "{s}.rows", .{e.name}), body.len);
             if (rows[1] - rows[0] != 8) return error.CalibSumsCorrupt;
             e.rows += std.mem.readInt(u64, body[rows[0]..][0..8], .little);

@@ -795,7 +795,6 @@ const KeyHistogram = struct {
 
     keys: [slots]u64 = @splat(0),
     counts: [slots]u32 = @splat(0),
-    used: usize = 0,
     overflow: bool = false,
 
     inline fn home(key: u64) usize {
@@ -811,7 +810,6 @@ const KeyHistogram = struct {
             if (self.counts[slot] == 0) {
                 self.keys[slot] = key;
                 self.counts[slot] = 1;
-                self.used += 1;
                 return;
             }
             if (self.keys[slot] == key) {
@@ -1427,17 +1425,17 @@ test "lruIndexExcluding: histogram scan matches the rescan over edge lengths and
             for (entries, 0..) |*e, i| {
                 e.* = switch (shape) {
                     // one key: plain LRU
-                    0 => .{ .cache_key = 0, .last_used = i },
+                    0 => .{ .cache_key = 0, .last_used = i, .id = i + 1 },
                     // every key distinct: every count is 0 or 1
-                    1 => .{ .cache_key = i, .last_used = i },
+                    1 => .{ .cache_key = i, .last_used = i, .id = i + 1 },
                     // two keys, all ties on last_used
-                    2 => .{ .cache_key = i % 2, .last_used = 0 },
+                    2 => .{ .cache_key = i % 2, .last_used = 0, .id = i + 1 },
                     // descending last_used with a third of the entries checked out
-                    3 => .{ .checkout = if (i % 3 == 0) @as(u8, 1) else null, .cache_key = i % 3, .last_used = n - i },
-                    // random keys and times
-                    4 => .{ .checkout = if (rnd.boolean()) @as(u8, 1) else null, .cache_key = rnd.uintLessThan(u64, 4), .last_used = rnd.uintLessThan(u64, 4) },
+                    3 => .{ .checkout = if (i % 3 == 0) @as(u8, 1) else null, .cache_key = i % 3, .last_used = n - i, .id = i + 1 },
+                    // random keys and times, a non-zero id on every entry
+                    4 => .{ .checkout = if (rnd.boolean()) @as(u8, 1) else null, .cache_key = rnd.uintLessThan(u64, 4), .last_used = rnd.uintLessThan(u64, 4), .id = i + 1 },
                     // more distinct keys than the histogram has slots
-                    else => .{ .cache_key = rnd.int(u64), .last_used = rnd.int(u64) },
+                    else => .{ .cache_key = rnd.int(u64), .last_used = rnd.int(u64), .id = i + 1 },
                 };
             }
             for ([_]?u64{ null, 0, 1, 2, 3 }) |protect| {
@@ -1448,10 +1446,11 @@ test "lruIndexExcluding: histogram scan matches the rescan over edge lengths and
                     );
                 }
             }
+            // Every entry carries a non-zero id, so `protect_ids` really filters.
             for ([_]usize{ 0, 1, 4, 16 }) |plen| {
                 const pids = try a.alloc(u64, plen);
                 defer a.free(pids);
-                for (pids, 0..) |*v, i| v.* = i;
+                for (pids, 0..) |*v, i| v.* = i * 3 + 1;
                 for ([_]?u64{ null, 0, 1 }) |incoming| {
                     try t.expectEqual(
                         lruIndexExcludingIdsRescan(Stub, entries, pids, incoming),

@@ -33,9 +33,10 @@ pub const RowScan = struct {
 pub fn rowScan(row: []const f32) RowScan {
     const F = @Vector(8, f32);
     const I = @Vector(8, u32);
+    const B = @Vector(8, u1);
     const inf: F = @splat(std.math.inf(f32));
-    var bad: F = @splat(0);
-    var nz: F = @splat(0);
+    var bad: B = @splat(0);
+    var nz: B = @splat(0);
     // Seeded from `row[0]` exactly as the scalar is, so a NaN head keeps index 0.
     var best_v: F = @splat(if (row.len > 0) row[0] else -std.math.inf(f32));
     var best_i: I = @splat(0);
@@ -44,19 +45,18 @@ pub fn rowScan(row: []const f32) RowScan {
     while (i + 8 <= row.len) : (i += 8) {
         const v: F = row[i..][0..8].*;
         // NaN != v, so a NaN lane is caught here too.
-        bad = @select(f32, (v != v) | (@abs(v) == inf), @as(F, @splat(1)), bad);
-        nz = @select(f32, v != @as(F, @splat(0)), @as(F, @splat(1)), nz);
+        const nan: B = @bitCast(v != v);
+        const infinite: B = @bitCast(@abs(v) == inf);
+        const zero: B = @bitCast(v != @as(F, @splat(0)));
+        bad |= nan | infinite;
+        nz |= zero;
         const gt = v > best_v;
         best_i = @select(u32, gt, lane_base, best_i);
         best_v = @select(f32, gt, v, best_v);
         lane_base += @splat(@as(u32, 8));
     }
-    var any_bad = false;
-    var any_nz = false;
-    inline for (0..8) |l| {
-        any_bad = any_bad or bad[l] != 0;
-        any_nz = any_nz or nz[l] != 0;
-    }
+    var any_bad = @reduce(.Or, bad) != 0;
+    var any_nz = @reduce(.Or, nz) != 0;
     var out: u32 = best_i[0];
     var out_v: f32 = best_v[0];
     inline for (1..8) |l| {
@@ -76,10 +76,9 @@ pub fn rowScan(row: []const f32) RowScan {
             out = @intCast(i);
         }
     }
-    // The scalar returns early on the first non-finite lane, so the other two fields are only
-    // defined for a finite row (the caller errors out otherwise).
-    if (any_bad) return .{ .finite = false, .nonzero = false, .chosen = 0 };
-    return .{ .finite = true, .nonzero = any_nz, .chosen = out };
+    // `chosen` is the scalar `greedy`'s answer for EVERY row, non-finite included: the callers
+    // check `finite` first and error out, but `greedy` itself is still asked about such rows.
+    return .{ .finite = !any_bad, .nonzero = any_nz, .chosen = out };
 }
 
 pub fn shaHex(bytes: []const u8) [64]u8 {
@@ -191,12 +190,13 @@ fn greedyScalar(row: []const f32) u32 {
 
 /// The three-pass scalar scan `rowScan` fuses.
 fn rowScanScalar(row: []const f32) RowScan {
+    var finite = true;
     var nonzero = false;
     for (row) |v| {
-        if (!std.math.isFinite(v)) return .{ .finite = false, .nonzero = false, .chosen = 0 };
+        if (!std.math.isFinite(v)) finite = false;
         nonzero = nonzero or v != 0;
     }
-    return .{ .finite = true, .nonzero = nonzero, .chosen = greedyScalar(row) };
+    return .{ .finite = finite, .nonzero = nonzero, .chosen = greedyScalar(row) };
 }
 
 test "rowScan: the fused 8-lane pass matches the three scalar passes over edge lengths and adversarial rows" {
@@ -233,4 +233,18 @@ test "rowScan: the fused 8-lane pass matches the three scalar passes over edge l
     try t.expectEqual(@as(u32, 0), greedy(&nan_head));
     try t.expect(!rowScan(&nan_head).finite);
     try t.expectEqual(@as(u32, 0), greedy(&[_]f32{}));
+    // A non-finite lane AFTER the head: `chosen` is still the scalar greedy answer, never 0.
+    const nan_tail = [_]f32{ 1.0, 5.0, std.math.nan(f32) };
+    try t.expectEqual(@as(u32, 1), greedy(&nan_tail));
+    try t.expectEqual(@as(u32, 1), rowScan(&nan_tail).chosen);
+    try t.expect(!rowScan(&nan_tail).finite);
+    const neg_inf_tail = [_]f32{ 1.0, 5.0, -std.math.inf(f32) };
+    try t.expectEqual(@as(u32, 1), greedy(&neg_inf_tail));
+    try t.expect(!rowScan(&neg_inf_tail).finite);
+    // A non-finite lane inside a full 8-lane block, past the head.
+    const nan_block = [_]f32{ 1.0, 5.0, 2.0, 3.0, std.math.inf(f32), 4.0, 0.5, -1.0 };
+    try t.expectEqual(@as(u32, 1), greedy(&nan_block));
+    try t.expectEqual(@as(u32, 1), rowScan(&nan_block).chosen);
+    try t.expect(!rowScan(&nan_block).finite);
+    try t.expect(rowScan(&nan_block).nonzero);
 }

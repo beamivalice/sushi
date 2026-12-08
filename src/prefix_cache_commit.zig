@@ -461,7 +461,7 @@ fn keptFromTimes(comptime E: type, entries: []const E, session_floor: u32) u64 {
         var i: usize = 0;
         while (i + 8 <= entries.len) : (i += 8) {
             const v: @Vector(8, u64) = .{
-                entries[i].last_used,     entries[i + 1].last_used,
+                entries[i + 0].last_used, entries[i + 1].last_used,
                 entries[i + 2].last_used, entries[i + 3].last_used,
                 entries[i + 4].last_used, entries[i + 5].last_used,
                 entries[i + 6].last_used, entries[i + 7].last_used,
@@ -503,20 +503,20 @@ fn oldestIdleIndexInAny(comptime E: type, entries: []const E, keep_from: u64, du
     while (i + 8 <= entries.len) : (i += 8) {
         var used: @Vector(8, u64) = undefined;
         inline for (0..8) |k| {
-            const e = entries[i + k];
+            const e = &entries[i + k];
             const eligible = e.last_used < keep_from and e.vision_key == 0 and
                 e.checkout == null and (!durable_only or e.spill_durable);
             used[k] = if (eligible) e.last_used else std.math.maxInt(u64);
         }
         const block_min: u64 = @reduce(.Min, used);
         if (block_min < best_used) {
-            const hit = used == @as(@Vector(8, u64), @splat(block_min));
+            const hit: @Vector(8, bool) = used == @as(@Vector(8, u64), @splat(block_min));
             best_used = block_min;
-            best = i + @ctz(@as(u8, @bitCast(hit)));
+            best = i + std.simd.firstTrue(hit).?;
         }
     }
     while (i < entries.len) : (i += 1) {
-        const e = entries[i];
+        const e = &entries[i];
         if (e.last_used >= keep_from) continue;
         if (e.vision_key != 0) continue;
         if (e.checkout != null) continue;
