@@ -3,6 +3,7 @@
 
 /// The test files the MLX root `src/tests.zig` runs for this arch.
 pub const tests = .{
+    @import("qwen4_store.zig"),
     @import("qwen4_store_test.zig"),
     @import("qwen_vision.zig"),
     @import("qwen4_gdn.zig"),

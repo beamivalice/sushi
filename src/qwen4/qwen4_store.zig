@@ -417,7 +417,10 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
             break;
         }
     }
-    if (!needs_work) return;
+    if (!needs_work) {
+        bindLoopExtraRows(ml, es, cs, ce, cache);
+        return;
+    }
     const owned = if (mlx.engine.isStream(xfm.s)) mlx.engine.widePhase() else null;
     defer if (owned) |w| w.end();
     var first_qsa: ?usize = null;
@@ -430,8 +433,26 @@ pub fn ensureLoopExtra(xfm: *Trunk, cache: *KVCache, entries: ?[]SSMCacheEntry) 
         _ = try qwen4_qsa_state.ensureLoopLayerExtra(&es[li], xfm.allocator, extra_passes, kv_opt);
         try qwen4_qsa_state.unpackPendingLoopExtra(&es[li], xfm.s);
     }
+    bindLoopExtraRows(ml, es, cs, ce, cache);
     if (first_qsa) |fq| {
         try qwen4_qsa_state.linkLoopRollbackPeers(es, xfm.allocator, fq, cs, ce);
+    }
+}
+
+/// Propagates `cache`'s bound row horizon (`reserve_tokens`, `end_tokens`) onto each core full-attention
+/// layer's extra-pass KV cache and QSA history entries when running without recorded plans (e.g. `kld`).
+fn bindLoopExtraRows(ml: anytype, es: []SSMCacheEntry, cs: usize, ce: usize, cache: *const KVCache) void {
+    if (cache.end_tokens == 0) return;
+    const hold: trunk_mod.Hold = .{ .reserve = cache.reserve_tokens, .end = cache.end_tokens };
+    for (cs..ce) |li| {
+        if (ml[li].attn != .full) continue;
+        if (qwen4_qsa_state.loopExtraOf(&es[li])) |le| {
+            if (le.extra_kv) |*ekv| {
+                ekv.reserve_tokens = @max(ekv.reserve_tokens, cache.reserve_tokens);
+                ekv.bound(@max(ekv.end_tokens, cache.end_tokens));
+            }
+            qwen4_qsa_state.reserveQsaHistory(le.extra_ssm, hold);
+        }
     }
 }
 
@@ -497,5 +518,49 @@ pub fn reserveMtpLive(xfm: *Trunk, live: *qwen4_common.Qwen4MtpLive, reach: usiz
             try ensureQsaLayerFixed(live.entry, 1, idx_hd, idx_nh, qsa_ratio, live.cache.end_tokens, cfg, true, xfm.s);
         },
         .linear => {},
+    }
+}
+
+test "qwen4_store: bindLoopExtraRows propagates cache horizon onto extra-pass KV and QSA entries" {
+    const t = @import("std").testing;
+    const MockAttn = enum { linear, full };
+    const MockLayer = struct { attn: MockAttn };
+    const ml = [_]MockLayer{ .{ .attn = .linear }, .{ .attn = .full } };
+
+    var es = [_]SSMCacheEntry{
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false },
+        .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false },
+    };
+    defer for (&es) |*e| qwen4_qsa_state.ssmFreeQsaState(e);
+
+    const le = try qwen4_qsa_state.ensureLoopLayerExtra(&es[1], t.allocator, 2, trunk_mod.KVQuantConfig.dense);
+    try t.expect(qwen4_qsa_state.qsaHold(&le.extra_ssm[0]) == null);
+    try t.expect(qwen4_qsa_state.qsaHold(&le.extra_ssm[1]) == null);
+    try t.expectEqual(@as(usize, 0), le.extra_kv.?.end_tokens);
+
+    var cache = try KVCache.initWithConfig(t.allocator, 2, trunk_mod.KVQuantConfig.dense);
+    defer cache.deinit();
+    cache.reserve_tokens = 256;
+    cache.bound(384);
+
+    bindLoopExtraRows(&ml, &es, 0, 2, &cache);
+    try t.expectEqual(@as(usize, 256), le.extra_kv.?.reserve_tokens);
+    try t.expectEqual(@as(usize, 384), le.extra_kv.?.end_tokens);
+    for (le.extra_ssm) |*xe| {
+        const h = qwen4_qsa_state.qsaHold(xe) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 256), h.reserve);
+        try t.expectEqual(@as(usize, 384), h.end);
+    }
+
+    // Horizon growth updates extra-pass KV and QSA holds in place.
+    cache.reserve_tokens = 512;
+    cache.bound(640);
+    bindLoopExtraRows(&ml, &es, 0, 2, &cache);
+    try t.expectEqual(@as(usize, 512), le.extra_kv.?.reserve_tokens);
+    try t.expectEqual(@as(usize, 640), le.extra_kv.?.end_tokens);
+    for (le.extra_ssm) |*xe| {
+        const h = qwen4_qsa_state.qsaHold(xe) orelse return error.TestUnexpectedResult;
+        try t.expectEqual(@as(usize, 512), h.reserve);
+        try t.expectEqual(@as(usize, 640), h.end);
     }
 }
