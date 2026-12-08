@@ -31,6 +31,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.TeacherMustBeLossless => "a teacher capture is lossless: drop --expert-pick-tolerance, --expert-cache-bias and --drop-expert",
         error.LayerMajorFlagWithoutLayerMajor => "--batch-windows, --imatrix-windows and --pause-file need --layer-major",
         error.LayerMajorNeedsNativeGlmTeacher => "--layer-major needs the native GLM BF16 teacher as --model",
+        error.BadLoopValue => "a --loop, --no-loop, --loop-depth, --loopcd-omega, --loopcd-ref or --loop-exit-cos flag has a value it cannot take (see --help)",
         error.BaselineUnreadable => "no baseline.json there: pass the folder `sushi kld capture` wrote",
         error.BadBaselineJson => "baseline.json is not a teacher fixture",
         error.PromptSourceUnreadable => "cannot read the prompt source",
