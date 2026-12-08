@@ -106,6 +106,17 @@ test "dsv41 flags: loop flags are accepted on deepseek_v41, invalid combinations
     const drm_ctrl_line = dsv41_flags.loopBootLine(&ds, .{ .loop = .{ .enabled = true } }, mt_drm, &line_buf).?;
     try std.testing.expectEqualStrings("[dsv41] loop: layers 24..35 run 1 pass(es) (3 trained, LoRA rounding trainer, delta_rms_match, control export)", drm_ctrl_line);
 
+    // Bare --loop defaults to depth=3, cd_omega=0.15, cd_ref=.prev on DeepSeek-V4.1.
+    try std.testing.expectEqual(@as(u32, 3), flags.defaultLoopDepth(&ds));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), flags.defaultLoopCdOmega(&ds), 1e-6);
+    const bare_spec: dsv41_loop.LoopSpec = .{ .enabled = true };
+    try std.testing.expectEqual(@as(u32, 3), mt.effectiveDepth(bare_spec));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.15), mt.effectiveCdOmega(bare_spec, 3), 1e-6);
+    try std.testing.expectEqual(@as(f32, 0.0), mt.effectiveCdOmega(bare_spec, 1));
+    try std.testing.expectEqual(dsv41_loop.CdRef.prev, mt.effectiveCdRef(bare_spec));
+    try std.testing.expectEqual(@as(f32, 0.0), mt.effectiveCdOmega(.{ .enabled = true, .cd_omega = 0, .cd_omega_given = true }, 3));
+    try std.testing.expectEqual(dsv41_loop.CdRef.first, mt.effectiveCdRef(.{ .enabled = true, .cd_ref = .first, .cd_ref_given = true }));
+
     // Non-DeepSeek models emit zero `[dsv41] loop:` lines; non-loop arches also refuse every --loop* flag by name.
     for ([_][]const u8{ "qwen4_exp", "hy_v4_flash", "step5_vl", "glm5_next", "mimo_v2" }) |other| {
         if (registry.ofModelType(other) == null) continue;

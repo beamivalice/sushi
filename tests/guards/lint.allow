@@ -43,7 +43,7 @@ array-unowned-across-try src/exl3_ubench/ubench.zig:runLaunchTable a bench setup
 caught-error-unsettled src/scheduler/model_lifecycle.zig:ensureLoadedOnce a host parse of the model's files on the requesting connection thread, which must never take the inference thread's latch
 caught-error-unsettled src/scheduler/decode_tick.zig:runSingleTick the reasoning protocol's own errors, raised by host code; the checkErrorDecode right after reads the tick's latch
 caught-error-unsettled src/scheduler/decode_tick.zig:runBatchedDecodeTickInner a host append after the group's forward: a latch pending then is the group's, which runBatchedDecodeTick's checkErrorDecode reads for every row
-promise-active src/kld.zig:runCompare a report of the memory a KLD run measured, no promise
+promise-active src/kld.zig:runCompareSummary a report of the memory a KLD run measured, no promise
 promise-active src/server.zig:sampleGauges the metrics gauges report the allocators' counters, no promise
 promise-active src/prefill_job.zig:prefillMem the prefill-trace log line reports the counters, no promise
 promise-active src/models_api.zig:handleProps /props reports the active bytes as MLX and the engine count them, no promise

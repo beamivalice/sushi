@@ -17,6 +17,8 @@ const log = @import("../log.zig");
 pub const supports_loop = true;
 /// DeepSeek-V4.1 supports token-level adaptive early exit (`--loop-exit-cos` / `loop_exit_cos`).
 pub const supports_loop_exit = true;
+pub const default_loop_depth: u32 = dsv41_loop.default_depth;
+pub const default_loop_cd_omega: f32 = dsv41_loop.default_cd_omega;
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --kv-quant", .text =
@@ -100,7 +102,7 @@ pub const serve = struct {
 pub fn loopBootLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse, meta_opt: ?dsv41_loop.Meta, buf: []u8) ?[]const u8 {
     if (config.dsv41 == null or !use.loop.isRequested()) return null;
     const mt = meta_opt orelse return null;
-    const eff_depth = use.loop.effectiveDepth(mt.passes, mt.control);
+    const eff_depth = mt.effectiveDepth(use.loop);
     return std.fmt.bufPrint(
         buf,
         "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s}{s})",
@@ -133,7 +135,7 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     const dir = dir_opt orelse return;
     defer gpa.free(dir);
     const mt = dsv41_loop.readMetaFromDir(gpa, io, dir) catch return;
-    const eff_depth: u32 = @intCast(config.loop.spec.effectiveDepth(mt.passes, mt.control));
+    const eff_depth: u32 = mt.effectiveDepth(config.loop.spec);
     const planned = eff_depth >= 2 or mt.control;
     const extra_layers: u32 = @intCast(dsv41_loop.extraLayers(mt, eff_depth));
     var folded_rate_n: u32 = 0;
@@ -175,6 +177,8 @@ pub fn probeLoop(io: std.Io, config: *model.ModelConfig, model_dir: []const u8, 
     config.loop.folded_dspark_has_extras = folded_dspark_has_extras;
     config.loop.folded_dspark_block_size = folded_dspark_block_size;
     config.loop.delta_rms_match = mt.delta_rms_match;
+    config.loop.cd_omega = mt.effectiveCdOmega(config.loop.spec, eff_depth);
+    config.loop.cd_ref = mt.effectiveCdRef(config.loop.spec);
     if (config.dsv41) |*c| c.setLoopStats(extra_layers, resident);
 }
 

@@ -83,6 +83,20 @@ pub fn afterLoad(xfm: *trunk.Trunk, config: model.ModelConfig, kv: trunk.KVQuant
     }
 }
 
+/// Reconfigures an already-loaded model's loop depth, LoopCD-Hidden weight/reference, and early-exit threshold
+/// in place between arms of a zero-reload `sushi kld --loop-sweep` run. Resets KV/recurrent caches first.
+pub fn setLoopArm(allocator: std.mem.Allocator, xfm: *trunk.Trunk, config: *model.ModelConfig, arm: @import("../loop_spec.zig").SweepArm) !void {
+    switch (registry.handleOf(xfm)) {
+        inline else => |m, t| {
+            if (comptime hasOp(t, "setLoopArm")) {
+                try registry.Mod(t).kld.setLoopArm(allocator, m, config, arm);
+                return;
+            }
+        },
+    }
+    return error.LoopSweepUnsupported;
+}
+
 pub fn capturePrompt(
     allocator: std.mem.Allocator,
     l: *kld.Loaded,
