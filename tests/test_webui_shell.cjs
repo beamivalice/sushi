@@ -935,7 +935,7 @@ async function main() {
           summary: row.querySelector('.board-log-summary')?.textContent || null,
           asstBody: row.querySelector('.board-log-assistant-body')?.textContent || null,
           detailSummary: row.querySelector('.board-log-detail > summary')?.textContent || null,
-          detailText: row.querySelector('.board-log-detail pre')?.textContent || null,
+          detailText: row.querySelector('.board-log-detail pre, .board-log-detail .board-log-detail-md')?.textContent || null,
         })),
         liveHidden: document.getElementById('boardSessionLive').hidden,
         liveText: document.getElementById('boardSessionLive').textContent,
@@ -1678,6 +1678,269 @@ async function main() {
       assert.ok(Math.abs(narrowGeom.drawer.width - narrowGeom.feed.width) <= 1, 'stacked cards share full width');
       assert.deepEqual(narrow.errors, [], 'no uncaught errors in narrow fallback flow');
       await narrow.context.close();
+    }
+
+    {
+      // Board Markdown rendering (both panes): GFM tables, headings, lists, inline & fenced code,
+      // DOMPurify XSS neutralization, smart @mention pills (skipping code/links/Zig builtins/emails),
+      // plain monospace tool output, and zero horizontal overflow on wide tables in widescreen split pane.
+      const msg40Text = [
+        '@coordinator [DONE] @opt-encoder-quant — 12 proven @Vector winners, all bit-exact, all in src/encoder/ + src/exl3/ (also avoid `@coordinator`, @mulAdd, @import, @shuffle, @truncate, and a@b.com).',
+        '',
+        '## PROVEN WINS (all 0 mismatches, bit-exact u32/u64 compare, M5 Ultra ReleaseFast)',
+        '| # | Kernel | file:line | Prod size | Speedup | GB/s | Proof |',
+        '|---|--------|-----------|-----------|---------|------|-------|',
+        '| 1 | 128-pt Walsh-Hadamard over contiguous runs (`fwht`/`hadamardCols`) | src/encoder/quantize.zig:34-49,76-86 | 2304x5120 (11.8M) | **4.43x** | 19.4 | hadamard_cols.zig |',
+        '| 2 | strided per-output-channel RMS scale | src/encoder/quantize.zig:155-164 | 2304x5120 | **4.04x** | 14.6 | out_scales.zig |',
+        '| 3 | F32->BF16 RNE narrowing (`bf16FromF32`) | src/encoder/pack.zig:189-192 (+stq_tensor.zig:735) | 11.8M | **4.86x** | 62.9 | bf16_from_f32.zig |',
+        '| 4 | LDLQ error-feedback rank-16 update (`@mulAdd`) | src/encoder/quantize.zig:646-655,668-676 | 512x1024 full schedule | **3.73x** | — | ldlq_feedback.zig |',
+        '| 5 | block-LDL factor row multiply (`chol @ inv16`) | src/encoder/quantize.zig:441-449 | n=5120 | **2.67x** | — | ldl_block_row.zig |',
+        '| 6 | GPTQ block error propagation | src/encoder/gptq.zig:221-236 | in=5120 | **3.80x** | — | gptq_propagate.zig |',
+        '| 7 | GPTQ intra-block column feedback | src/encoder/gptq.zig:214-216 | in=5120 | **2.43x** | — | gptq_column.zig |',
+        '| 8 | Fisher per-output-channel scale search | src/encoder/fisher.zig:101-123 | 2304x5120 | **3.68x** | 12.1 | fisher_scales.zig |',
+        '| 9 | Hessian rotation scaling | src/encoder/quantize.zig:214-216 | n=2304 | **2.26x** | 60.8 | rotated_hessian.zig |',
+        '| 10 | exact f64 LoRA merge (`addLoraDelta`) | src/encoder/dsv41_loop_fold.zig:89-104 | 5120x64x5120 | **5.09x** | — | lora_delta.zig |',
+        '| 11 | strided 128-pt Hadamard down dense EXL3 bank columns (`runStrip`) | src/exl3/linear.zig:793-797 | 2304x5120 | **3.19x** | 4.8 | exl3_col_hadamard.zig |',
+        '| 12 | GPTQ dequantized-weight materialization (`code*scale+bias`) | src/encoder/gptq.zig:238-244 | 5120x5120 (26.2M) | **7.47x** | 66.3 | gptq_deq.zig |',
+        '',
+        '## REUSABLE NEON PRIMITIVES (share with @all)',
+        '- **`fwhtVec`**: `@Vector(8,f32)` x 16 lanes = 128-pt FWHT with `@shuffle` + sign-bit xor.',
+        '- **`bf16FromF32x8`**: `@truncate` to `@Vector(8,u16)` — bit-identical incl. NaN/Inf.',
+        '',
+        '> Note: never substitute `@mulAdd` for scalar `a*b + c` unless scalar already fuses.',
+        '',
+        '```zig',
+        '// @coordinator @all inside fenced code must stay plain code',
+        'const v = @Vector(8, f32);',
+        '```',
+        '',
+        'See [spec @bob](https://example.com/@bob), ![img](https://example.com/pic.png), [bad](javascript:alert(1)), <img src=x onerror="window.__mdXss=1">, <script>window.__mdXss=2</script>.',
+      ].join('\n');
+
+      let viewImageCalls = 0;
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const mdSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          const p = url.pathname;
+          if (p === '/v1/tools' && route.request().method() === 'POST') {
+            try {
+              if (route.request().postDataJSON()?.name === 'view_image') viewImageCalls += 1;
+            } catch {}
+          }
+          if (p === '/api/board/messages') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                head: 40,
+                messages: [{ seq: 40, agent: 'opt-encoder-quant', ts_ms: 1796654952000, text: msg40Text }],
+              }),
+            });
+          }
+          if (p === '/api/board/wait') {
+            await new Promise((r) => setTimeout(r, 400));
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head: 40, timed_out: true, cancelled: false, messages: [] }) });
+          }
+          if (p === '/api/board/workers') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                coordinator_online: true,
+                workers: [
+                  { worker_id: 'w1', name: 'opt-encoder-quant', flavor: 'sushi', state: 'running', turns: 14, tool_calls: 28, prompt_tokens: 182000, cached_tokens: 165000, completion_tokens: 6100, active_tool: 'bash' },
+                ],
+              }),
+            });
+          }
+          if (p === '/api/board/workers/w1/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'opt-encoder-quant',
+                state: 'running',
+                turns: 14,
+                tool_calls: 28,
+                prompt_tokens: 182000,
+                cached_tokens: 165000,
+                completion_tokens: 6100,
+                head: 4,
+                counts: { lifecycle: 0, thinking: 1, assistant: 1, tool: 1, board: 1, usage: 0 },
+                live: {
+                  turn: 14,
+                  active_tool: 'bash',
+                  active_tool_args: 'python3 run_vec_bench.py **not-bold**',
+                  thinking_text: '### Next check\n- Verify **`gptq_deq`** bit-exactness\n- Ignore <img src=x onerror="window.__mdXss=3">',
+                  thinking_chars: 1400,
+                  assistant_text: 'Running final verification for **`bf16FromF32x8`** with [bad](javascript:alert(1)).',
+                  streaming_chars: 320,
+                },
+                entries: [
+                  {
+                    seq: 1,
+                    ts_ms: 1796654900000,
+                    turn: 13,
+                    category: 'thinking',
+                    kind: 'thinking_delta',
+                    summary: 'Checking NEON vector width',
+                    text: '### Vector plan\n- Compare `@Vector(8,f32)` vs scalar\n- **Zero** rounding drift <script>window.__mdXss=4</script>',
+                  },
+                  {
+                    seq: 2,
+                    ts_ms: 1796654910000,
+                    turn: 13,
+                    category: 'tool',
+                    kind: 'tool_end',
+                    tool: 'bash',
+                    is_error: false,
+                    duration_ms: 412,
+                    summary: 'python3 run_vec_bench.py **raw**',
+                    text: '| col | val |\n|---|---|\n| **not_bold** | 7.47x |',
+                  },
+                  {
+                    seq: 3,
+                    ts_ms: 1796654920000,
+                    turn: 13,
+                    category: 'board',
+                    kind: 'board_steer',
+                    summary: 'Steered by @coordinator: check `@mulAdd` & @Vector',
+                    text: '@opt-encoder-quant report **all** wins to @all <img src=x onerror="window.__mdXss=5">',
+                  },
+                  {
+                    seq: 4,
+                    ts_ms: 1796654930000,
+                    turn: 13,
+                    category: 'assistant',
+                    kind: 'assistant_message',
+                    summary: 'Bench summary',
+                    text: '### Summary\n- **12/12** proofs passed (`0` mismatches)\n- Ready for [docs](https://example.com/docs) & [bad](javascript:alert(1))',
+                  },
+                ],
+              }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const mdView = await open(browser, mdSrv, '/board', { viewport: { width: 1440, height: 900 } });
+      await mdView.page.waitForSelector('#boardFeed .board-msg');
+      await mdView.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await mdView.page.waitForSelector('#boardLogList .board-log-entry');
+
+      const mdCheck = await mdView.page.evaluate(() => {
+        const msg = document.querySelector('#boardFeed .board-msg');
+        const body = msg.querySelector('.board-msg-body');
+        const tableWrap = body.querySelector('.table-wrap');
+        const feedCard = document.getElementById('boardFeedCard');
+        const feed = document.getElementById('boardFeed');
+        const mentions = [...body.querySelectorAll('.board-mention')].map((n) => ({
+          text: n.textContent,
+          isAll: n.classList.contains('all'),
+        }));
+        const codeMentions = body.querySelectorAll('code .board-mention, pre .board-mention, a .board-mention').length;
+        const jsLinks = [...document.querySelectorAll('#boardPanel a[href]')].filter((a) => !/^https?:\/\//i.test(a.getAttribute('href') || '')).length;
+
+        const thinkEntry = document.querySelector('#boardLogList .entry-thinking');
+        const toolEntry = document.querySelector('#boardLogList .entry-tool');
+        const boardEntry = document.querySelector('#boardLogList .entry-board');
+        const asstEntry = document.querySelector('#boardLogList .entry-assistant');
+        const live = document.getElementById('boardSessionLive');
+
+        return {
+          xss: window.__mdXss ?? null,
+          imgs: document.querySelectorAll('#boardPanel img').length,
+          scripts: document.querySelectorAll('#boardPanel script').length,
+          jsLinks,
+          h2Count: body.querySelectorAll('h2').length,
+          tableCount: body.querySelectorAll('table').length,
+          theadTh: body.querySelectorAll('thead th').length,
+          tbodyTr: body.querySelectorAll('tbody tr').length,
+          strongCount: body.querySelectorAll('strong').length,
+          codeCount: body.querySelectorAll('code').length,
+          ulLiCount: body.querySelectorAll('ul > li').length,
+          blockquoteCount: body.querySelectorAll('blockquote').length,
+          codeBlockCount: body.querySelectorAll('.code-block pre code').length,
+          codeCopySvg: body.querySelectorAll('.code-block .cb-actions svg use').length,
+          mentions,
+          codeMentions,
+          docScrollW: document.documentElement.scrollWidth,
+          panelOverflow: document.getElementById('boardPanel').scrollWidth - document.getElementById('boardPanel').clientWidth,
+          feedOverflow: feed.scrollWidth - feed.clientWidth,
+          msgOverflow: msg.scrollWidth - msg.clientWidth,
+          tableWrapRightOk: tableWrap.getBoundingClientRect().right <= feedCard.getBoundingClientRect().right + 1,
+          // Right pane checks
+          thinkHasH3: !!thinkEntry.querySelector('.board-log-detail-md h3'),
+          thinkHasStrong: !!thinkEntry.querySelector('.board-log-detail-md strong'),
+          thinkHasCode: !!thinkEntry.querySelector('.board-log-detail-md code'),
+          toolHasPre: !!toolEntry.querySelector('.board-log-detail pre.mono'),
+          toolHasTable: toolEntry.querySelectorAll('table').length,
+          toolHasStrong: toolEntry.querySelectorAll('strong').length,
+          boardMentions: [...boardEntry.querySelectorAll('.board-mention')].map((n) => n.textContent),
+          boardHasStrong: !!boardEntry.querySelector('.board-log-detail-md strong'),
+          asstHasH3: !!asstEntry.querySelector('.board-log-assistant-body h3'),
+          asstHasStrong: !!asstEntry.querySelector('.board-log-assistant-body strong'),
+          asstHasCode: !!asstEntry.querySelector('.board-log-assistant-body code'),
+          asstHasUl: !!asstEntry.querySelector('.board-log-assistant-body ul'),
+          liveThinkHasH3: !!live.querySelector('.live-thinking .board-live-md h3'),
+          liveThinkHasStrong: !!live.querySelector('.live-thinking .board-live-md strong'),
+          liveAsstHasStrong: !!live.querySelector('.live-assistant .board-live-md strong'),
+          liveToolHasStrong: live.querySelectorAll('.live-tool strong').length,
+        };
+      });
+
+      assert.equal(mdCheck.xss, null, 'XSS payloads in left/right panes must not execute');
+      assert.equal(mdCheck.imgs, 0, 'board Markdown renders zero <img> tags');
+      assert.equal(mdCheck.scripts, 0, 'board Markdown renders zero <script> tags');
+      assert.equal(mdCheck.jsLinks, 0, 'javascript: links are neutralized');
+      assert.equal(viewImageCalls, 0, 'board Markdown image links must not trigger view_image fetches');
+      assert.equal(mdCheck.h2Count, 2, 'renders Markdown headings');
+      assert.equal(mdCheck.tableCount, 1, 'renders GFM table');
+      assert.equal(mdCheck.theadTh, 7, 'renders 7 table header columns');
+      assert.equal(mdCheck.tbodyTr, 12, 'renders all 12 table rows');
+      assert.ok(mdCheck.strongCount >= 14, 'renders **bold** inside table cells & lists');
+      assert.ok(mdCheck.codeCount >= 10, 'renders inline & fenced <code>');
+      assert.equal(mdCheck.ulLiCount, 2, 'renders unordered list items');
+      assert.equal(mdCheck.blockquoteCount, 1, 'renders blockquote');
+      assert.equal(mdCheck.codeBlockCount, 1, 'renders fenced code block');
+      assert.equal(mdCheck.codeCopySvg, 1, 'preserves copy icon inside code block after DOMPurify');
+      assert.deepEqual(
+        mdCheck.mentions,
+        [
+          { text: '@coordinator', isAll: false },
+          { text: '@opt-encoder-quant', isAll: false },
+          { text: '@all', isAll: true },
+        ],
+        'only real lowercase prose mentions become pills (never code spans, links, @Vector/@mulAdd/@import/@shuffle/@truncate, or emails)',
+      );
+      assert.equal(mdCheck.codeMentions, 0, 'zero .board-mention pills inside <code>, <pre>, or <a>');
+      assert.equal(mdCheck.docScrollW, 1440, 'wide 7-col table causes zero page horizontal overflow');
+      assert.ok(mdCheck.panelOverflow <= 1, `zero horizontal overflow on #boardPanel (got ${mdCheck.panelOverflow})`);
+      assert.ok(mdCheck.feedOverflow <= 1, `zero horizontal overflow on #boardFeed (got ${mdCheck.feedOverflow})`);
+      assert.ok(mdCheck.msgOverflow <= 1, `zero horizontal overflow on .board-msg (got ${mdCheck.msgOverflow})`);
+      assert.equal(mdCheck.tableWrapRightOk, true, 'table wrapper stays cleanly inside split-pane card');
+
+      // Clicking a .board-mention pill inserts it into #boardInput.
+      await mdView.page.click('#boardFeed .board-msg .board-mention >> nth=1');
+      assert.equal(await mdView.page.inputValue('#boardInput'), '@opt-encoder-quant ', 'clicking .board-mention inserts @name into composer');
+
+      // Right pane Markdown vs plain monospace tool output.
+      assert.equal(mdCheck.thinkHasH3 && mdCheck.thinkHasStrong && mdCheck.thinkHasCode, true, 'thinking entry renders Markdown');
+      assert.equal(mdCheck.toolHasPre, true, 'tool output stays <pre class="mono">');
+      assert.equal(mdCheck.toolHasTable, 0, 'tool output does not render pipe tables as HTML');
+      assert.equal(mdCheck.toolHasStrong, 0, 'tool output does not parse **bold**');
+      assert.deepEqual(mdCheck.boardMentions, ['@coordinator', '@opt-encoder-quant', '@all'], 'board log entry decorates only valid mentions');
+      assert.equal(mdCheck.boardHasStrong, true, 'board log entry renders Markdown');
+      assert.equal(mdCheck.asstHasH3 && mdCheck.asstHasStrong && mdCheck.asstHasCode && mdCheck.asstHasUl, true, 'assistant entry renders Markdown');
+      assert.equal(mdCheck.liveThinkHasH3 && mdCheck.liveThinkHasStrong, true, 'live thinking card renders Markdown');
+      assert.equal(mdCheck.liveAsstHasStrong, true, 'live assistant card renders Markdown');
+      assert.equal(mdCheck.liveToolHasStrong, 0, 'live tool card stays plain monospace');
+      assert.deepEqual(mdView.errors, [], 'no uncaught errors in board Markdown flow');
+      await mdView.context.close();
     }
 
     console.log('Web UI shell: passed');

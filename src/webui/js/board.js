@@ -23,6 +23,28 @@
     { id: "lifecycle", label: "Lifecycle" },
   ];
   const VALID_LOG_CATEGORIES = new Set(["thinking", "tool", "board", "assistant", "usage", "lifecycle"]);
+  const MENTION_SKIP_TAGS = new Set(["CODE", "PRE", "A", "BUTTON", "SVG", "SCRIPT", "STYLE", "TEXTAREA", "INPUT"]);
+  // All-lowercase Zig builtins & common CSS/doc @-tokens so un-backticked prose never gets false mention pills
+  // (camelCase/PascalCase builtins like @Vector/@mulAdd/@floatFromInt are already excluded by lowercase-only matching).
+  const NON_MENTION_BUILTINS = new Set([
+    "abs", "as", "breakpoint", "call", "ceil", "clz", "cos", "ctz", "exp", "export", "extern",
+    "fabs", "fence", "field", "floor", "fma", "import", "log", "max", "memcpy", "memset", "min",
+    "mod", "panic", "prefetch", "reduce", "rem", "round", "select", "shuffle", "sin", "splat",
+    "sqrt", "src", "tan", "trap", "trunc", "truncate",
+    "media", "keyframes", "supports", "layer", "charset", "property", "scope",
+    "deprecated", "override", "param", "return", "throws",
+  ]);
+  const BOARD_PURIFY_CFG = {
+    IN_PLACE: true,
+    USE_PROFILES: { html: true, svg: true },
+    FORBID_TAGS: [
+      "script", "style", "iframe", "object", "embed", "form", "img",
+      "foreignObject", "animate", "animateMotion", "animateTransform", "set",
+    ],
+    ALLOW_DATA_ATTR: false,
+    ADD_ATTR: ["target"],
+  };
+  const knownBoardAgents = new Set(["all", "coordinator", "user"]);
 
   let active = false;
   let headSeq = 0;
@@ -234,32 +256,102 @@
     input.setSelectionRange(caret, caret);
   }
 
-  // XSS-safe plain-text renderer with highlighted `@mention` badges matching backend boundary rules.
-  function renderMessageText(container, text) {
-    const s = String(text ?? "");
-    const re = /@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g;
-    let last = 0;
-    let m;
-    while ((m = re.exec(s)) !== null) {
-      const at = m.index;
-      const end = at + m[0].length;
-      const prevOk = at === 0 || !/[A-Za-z0-9_.]/.test(s[at - 1]);
-      const nextOk = end >= s.length || !/[A-Za-z0-9_(-]/.test(s[end]);
-      if (!prevOk || !nextOk) continue;
-      if (at > last) container.appendChild(document.createTextNode(s.slice(last, at)));
-      const pill = el("span", "board-mention" + (m[1].toLowerCase() === "all" ? " all" : ""), m[0]);
-      container.appendChild(pill);
-      last = end;
+  function isMentionName(name) {
+    if (!name || !/[a-z]/.test(name)) return false;
+    if (NON_MENTION_BUILTINS.has(name) && !knownBoardAgents.has(name)) return false;
+    return true;
+  }
+
+  function makeMentionPill(name) {
+    const pill = el("span", "board-mention" + (name === "all" ? " all" : ""), "@" + name);
+    pill.setAttribute("role", "button");
+    pill.tabIndex = 0;
+    pill.title = "Insert @" + name + " into composer";
+    pill.addEventListener("click", () => insertMention(name));
+    pill.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        insertMention(name);
+      }
+    });
+    return pill;
+  }
+
+  function collectMentionTextNodes(node, out) {
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        if (child.nodeValue && child.nodeValue.includes("@")) out.push(child);
+      } else if (child.nodeType === Node.ELEMENT_NODE) {
+        if (MENTION_SKIP_TAGS.has(child.tagName) || child.classList?.contains("board-mention")) continue;
+        collectMentionTextNodes(child, out);
+      }
     }
-    if (last < s.length) container.appendChild(document.createTextNode(s.slice(last)));
+  }
+
+  // Decorate lowercase `@name` roster mentions strictly outside `<code>`, `<pre>`, and `<a>`.
+  function decorateMentions(root) {
+    const textNodes = [];
+    collectMentionTextNodes(root, textNodes);
+    const re = /@([a-z0-9][a-z0-9_-]{0,31})/g;
+    for (const textNode of textNodes) {
+      const s = textNode.nodeValue || "";
+      re.lastIndex = 0;
+      let last = 0;
+      let frag = null;
+      let m;
+      while ((m = re.exec(s)) !== null) {
+        const at = m.index;
+        const end = at + m[0].length;
+        const name = m[1];
+        const prevOk = at === 0 || !/[A-Za-z0-9_.+\-/]/.test(s[at - 1]);
+        const nextOk = end >= s.length || (!/[A-Za-z0-9_(-]/.test(s[end]) && !(s[end] === "." && /[A-Za-z0-9_]/.test(s[end + 1] || "")));
+        if (!prevOk || !nextOk || !isMentionName(name)) continue;
+        if (!frag) frag = document.createDocumentFragment();
+        if (at > last) frag.appendChild(document.createTextNode(s.slice(last, at)));
+        frag.appendChild(makeMentionPill(name));
+        last = end;
+      }
+      if (frag) {
+        if (last < s.length) frag.appendChild(document.createTextNode(s.slice(last)));
+        textNode.parentNode?.replaceChild(frag, textNode);
+      }
+    }
+  }
+
+  // Render Markdown via Sushi's DOM-node renderer, defense-in-depth sanitize via DOMPurify, then decorate @mentions.
+  function renderBoardMarkdown(container, text, { mentions = false } = {}) {
+    const s = String(text ?? "");
+    const tmp = document.createElement("div");
+    if (typeof renderMarkdown === "function") {
+      tmp.appendChild(renderMarkdown(s, { allowImages: false }));
+      if (window.DOMPurify?.isSupported) {
+        DOMPurify.sanitize(tmp, BOARD_PURIFY_CFG);
+      }
+      // Restore trusted local SVG sprite icon on code-block copy buttons (DOMPurify strips <use> by design).
+      for (const btn of tmp.querySelectorAll('.code-block .cb-actions button[aria-label="Copy code"]')) {
+        if (!btn.querySelector("use")) btn.replaceChildren(icon("copy", 13));
+      }
+      for (const a of tmp.querySelectorAll("a[href]")) {
+        if (!/^https?:\/\//i.test(a.getAttribute("href") || "")) a.removeAttribute("href");
+        else {
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+        }
+      }
+    } else {
+      tmp.appendChild(document.createTextNode(s));
+    }
+    if (mentions) decorateMentions(tmp);
+    container.replaceChildren(...tmp.childNodes);
   }
 
   function buildMessageRow(msg) {
     const row = el("article", "board-msg");
     row.dataset.seq = String(msg.seq);
+    const agentLower = String(msg.agent || "").toLowerCase();
+    if (agentLower) knownBoardAgents.add(agentLower);
     if (!coordMentioned) {
-      const agent = String(msg.agent || "").toLowerCase();
-      if (agent === "coordinator" || /(^|[^A-Za-z0-9_.])@coordinator(?![A-Za-z0-9_(-])/i.test(String(msg.text || ""))) coordMentioned = true;
+      if (agentLower === "coordinator" || /(^|[^A-Za-z0-9_.])@coordinator(?![A-Za-z0-9_(-])/i.test(String(msg.text || ""))) coordMentioned = true;
     }
 
     const meta = el("div", "board-msg-meta");
@@ -278,8 +370,8 @@
     }
     meta.appendChild(ts);
 
-    const body = el("div", "board-msg-body");
-    renderMessageText(body, msg.text);
+    const body = el("div", "board-msg-body board-md");
+    renderBoardMarkdown(body, msg.text, { mentions: true });
 
     row.appendChild(meta);
     row.appendChild(body);
@@ -413,6 +505,7 @@
     for (const w of list) {
       const state = String(w.state || "unknown");
       const name = String(w.name || w.worker_id || "worker");
+      knownBoardAgents.add(name.toLowerCase());
       const wid = String(w.worker_id || name);
       const crashed = state === "exited" && typeof w.exit_code === "number" && w.exit_code !== 0;
       const exitDetail = crashed
@@ -705,7 +798,9 @@
         const lenLabel = formatChars(thoughtBody.length) || String(thoughtBody.length);
         const details = el("details", "board-log-detail");
         details.appendChild(el("summary", "", `Thought · ${lenLabel} ch`));
-        details.appendChild(el("pre", "mono", thoughtBody));
+        const body = el("div", "board-log-detail-md board-md");
+        renderBoardMarkdown(body, thoughtBody, { mentions: false });
+        details.appendChild(body);
         row.appendChild(details);
       }
       return row;
@@ -713,7 +808,29 @@
 
     if (safeCat === "assistant") {
       const msgBody = fullText || summaryText;
-      if (msgBody) row.appendChild(el("div", "board-log-assistant-body", msgBody));
+      if (msgBody) {
+        const body = el("div", "board-log-assistant-body board-md");
+        renderBoardMarkdown(body, msgBody, { mentions: false });
+        row.appendChild(body);
+      }
+      return row;
+    }
+
+    if (safeCat === "board") {
+      const lead = summaryText || fullText;
+      if (lead) {
+        const sum = el("div", "board-log-summary board-md");
+        renderBoardMarkdown(sum, lead, { mentions: true });
+        row.appendChild(sum);
+      }
+      if (summaryText && fullText && fullText !== summaryText) {
+        const details = el("details", "board-log-detail");
+        details.appendChild(el("summary", "", "Details"));
+        const body = el("div", "board-log-detail-md board-md");
+        renderBoardMarkdown(body, fullText, { mentions: true });
+        details.appendChild(body);
+        row.appendChild(details);
+      }
       return row;
     }
 
@@ -770,19 +887,19 @@
       toolCard.remove();
     }
 
-    // 2. Live thinking stream card (preserve <pre> scroll position when user scrolls up)
+    // 2. Live thinking stream card (preserve scroll position when user scrolls up)
     let thinkCard = container.querySelector(".live-thinking");
     if (thinkingText) {
-      let pre = thinkCard?.querySelector(".board-live-pre");
-      const wasNearBottom = !pre || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+      let body = thinkCard?.querySelector(".board-live-md");
+      const wasNearBottom = !body || body.scrollHeight - body.scrollTop - body.clientHeight < 48;
       if (!thinkCard) {
         thinkCard = el("div", "board-live-card live-thinking");
         const head = el("div", "board-live-head");
         head.appendChild(el("span", "board-live-pulse"));
         head.appendChild(el("span", "board-live-label"));
-        pre = el("pre", "board-live-pre mono");
+        body = el("div", "board-live-md board-md");
         thinkCard.appendChild(head);
-        thinkCard.appendChild(pre);
+        thinkCard.appendChild(body);
         const existingAsst = container.querySelector(".live-assistant");
         if (existingAsst) container.insertBefore(thinkCard, existingAsst);
         else container.appendChild(thinkCard);
@@ -795,27 +912,28 @@
         const turnTag = obj.turn !== undefined && obj.turn !== null && obj.turn !== "" ? ` · t${obj.turn}` : "";
         label.textContent = `Thinking… (${tFmt} ch${turnTag})`;
       }
-      if (pre) {
-        pre.textContent = thinkingText;
-        if (wasNearBottom) pre.scrollTop = pre.scrollHeight;
+      if (body && body._rawText !== thinkingText) {
+        body._rawText = thinkingText;
+        renderBoardMarkdown(body, thinkingText, { mentions: false });
+        if (wasNearBottom) body.scrollTop = body.scrollHeight;
       }
     } else if (thinkCard) {
       thinkCard.remove();
     }
 
-    // 3. Live assistant stream card (preserve <pre> scroll position when user scrolls up)
+    // 3. Live assistant stream card (preserve scroll position when user scrolls up)
     let asstCard = container.querySelector(".live-assistant");
     if (assistantText) {
-      let pre = asstCard?.querySelector(".board-live-pre");
-      const wasNearBottom = !pre || pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+      let body = asstCard?.querySelector(".board-live-md");
+      const wasNearBottom = !body || body.scrollHeight - body.scrollTop - body.clientHeight < 48;
       if (!asstCard) {
         asstCard = el("div", "board-live-card live-assistant");
         const head = el("div", "board-live-head");
         head.appendChild(el("span", "board-live-pulse"));
         head.appendChild(el("span", "board-live-label"));
-        pre = el("pre", "board-live-pre");
+        body = el("div", "board-live-md board-md");
         asstCard.appendChild(head);
-        asstCard.appendChild(pre);
+        asstCard.appendChild(body);
         container.appendChild(asstCard);
       }
       const sChars = Number(obj.streaming_chars);
@@ -823,9 +941,10 @@
       const sFmt = formatChars(sCount) || String(sCount);
       const label = asstCard.querySelector(".board-live-label");
       if (label) label.textContent = `Streaming… (${sFmt} ch)`;
-      if (pre) {
-        pre.textContent = assistantText;
-        if (wasNearBottom) pre.scrollTop = pre.scrollHeight;
+      if (body && body._rawText !== assistantText) {
+        body._rawText = assistantText;
+        renderBoardMarkdown(body, assistantText, { mentions: false });
+        if (wasNearBottom) body.scrollTop = body.scrollHeight;
       }
     } else if (asstCard) {
       asstCard.remove();
