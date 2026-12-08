@@ -46,6 +46,7 @@ test {
     _ = @import("expert_plan.zig");
     _ = @import("expert_stream/cache.zig");
     _ = @import("expert_stream/metrics.zig");
+    _ = @import("engram_store.zig");
     _ = @import("pipeline_manifest.zig");
     _ = @import("expert_usage.zig");
     _ = @import("mtp_acceptance.zig");
