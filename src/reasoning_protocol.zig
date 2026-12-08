@@ -1,6 +1,6 @@
 //! Bounded reasoning-protocol recognition for JSON-constrained generation.
 //! Choice masks admit either an opener or JSON; header masks admit structural
-//! channel transitions; reasoning is free except for tokens crossing into JSON.
+//! transitions; reasoning is free except for tokens crossing into JSON.
 //! Every payload suffix is validated before sampling. Generation publishes the
 //! authoritative payload boundary for the shared streaming/batch Delivery router.
 //! Tokenizer indexes and recovery encodings are immutable model-owned data.
@@ -9,7 +9,7 @@ const std = @import("std");
 const json_grammar = @import("text/json_grammar.zig");
 const token_mask = @import("text/token_mask.zig");
 
-/// Bound for a delimiter or a complete assistant channel header.
+/// Bound for a delimiter or a complete assistant header.
 pub const MAX_MARKER_BYTES = 128;
 /// Canonical token encoding of the longest delimiter.
 pub const MAX_FORCED_TOKENS = MAX_MARKER_BYTES;
@@ -67,15 +67,7 @@ fn isJsonWhitespaceRun(bytes: []const u8) bool {
     return true;
 }
 
-pub const Kind = enum {
-    /// The delimited reasoning block Qwen/GLM/DeepSeek/MiMo share: an
-    /// opening tag and a closing tag spelling the same base (see
-    /// `think_tags.BARE_THINK_OPENER` / `BARE_THINK_CLOSER`).
-    bare_think,
-    gemma,
-};
-
-pub const BARE_THINK_OPENER = "<think>";
+pub const BARE_THINK_OPENER = " thinking";
 pub const BARE_THINK_CLOSER = "</think>";
 
 pub const Header = struct {
@@ -92,11 +84,9 @@ pub const Protocol = struct {
     header_len: u8 = 0,
     specials: [16]Special = undefined,
     special_len: u8 = 0,
-    direct_json: bool = false,
     initial_phase: ?Phase = null,
     initial_cursor: u8 = 0,
     initial_candidates: u32 = 0,
-    kind: Kind,
     /// Special-token id whose text equals the opener, when the tokenizer has
     /// one. Special tokens keep their identity: `TokenBytes.bytes` is null
     /// for them by design, so they never ride the ordinary-byte candidates.
@@ -130,7 +120,7 @@ pub const Protocol = struct {
     closer_span_candidates: []const u32 = &.{},
 
     pub fn jsonOnly() Protocol {
-        var p = Protocol{ .kind = .bare_think, .initial_phase = .json_body };
+        var p = Protocol{ .initial_phase = .json_body };
         _ = p.setCloser(BARE_THINK_CLOSER);
         return p;
     }
@@ -178,21 +168,7 @@ pub const Protocol = struct {
         self.initial_phase = .header;
         self.initial_cursor = if (state.phase == .header) state.header_cursor else 0;
         self.initial_candidates = 1;
-        self.direct_json = false;
         return true;
-    }
-
-    pub fn configureChannels(self: *Protocol) void {
-        switch (self.kind) {
-            .bare_think => return,
-            .gemma => {
-                _ = self.setCloser("<channel|>");
-                self.direct_json = true;
-                self.addHeader("<|channel>thought\n", .reasoning);
-                self.addHeader("<|channel>thought", .reasoning);
-                self.addHeader("<|channel>\n", .json_body);
-            },
-        }
     }
 
     fn addHeader(self: *Protocol, text: []const u8, target: Phase) void {
@@ -212,34 +188,6 @@ pub const Protocol = struct {
             .header_candidates = self.initial_candidates,
         };
         return if (self.openerText() == null) State.initPromptOpened() else State.initChoice();
-    }
-
-    /// Find the longest header prefix at the rendered prompt tail. Prompt
-    /// decisions are request-local, while rule/tokenizer data is immutable.
-    pub fn startFromPrompt(self: *Protocol, tail: []const u8) bool {
-        var longest: usize = 0;
-        var candidates: u32 = 0;
-        var completed: ?Phase = null;
-        for (self.headers[0..self.header_len], 0..) |rule, i| {
-            var k: usize = 1;
-            while (k <= rule.text.len) : (k += 1) {
-                if (!std.mem.endsWith(u8, tail, rule.text[0..k])) continue;
-                if (k > longest) {
-                    longest = k;
-                    candidates = 0;
-                    completed = null;
-                }
-                if (k == longest) {
-                    candidates |= @as(u32, 1) << @intCast(i);
-                    if (k == rule.text.len) completed = rule.target;
-                }
-            }
-        }
-        if (longest == 0 and !self.direct_json) return false;
-        self.initial_phase = completed orelse .header;
-        self.initial_cursor = if (completed != null) 0 else @intCast(longest);
-        self.initial_candidates = if (longest == 0) self.allHeaders() else candidates;
-        return true;
     }
 
     pub fn tokenText(self: *const Protocol, id: u32, ordinary: ?[]const u8) ?[]const u8 {
@@ -632,11 +580,6 @@ fn observeHeader(p: *const Protocol, state: *State, bytes: []const u8) ?[]const 
             }
         }
         if (matches == 0) {
-            if (state.header_cursor == 0 and p.direct_json) {
-                if (isJsonWhitespaceRun(bytes[offset..][0..1])) continue;
-                state.phase = .json_body;
-                return bytes[offset..];
-            }
             state.invalid = true;
             return null;
         }
@@ -693,10 +636,7 @@ fn allowHeaderToken(p: *const Protocol, state: *const State, grammar: *json_gram
 
 pub fn applyHeaderMask(p: *const Protocol, state: *const State, grammar: *json_grammar.Grammar, tb: *const token_mask.TokenBytes, mask: []bool) !u32 {
     var allowed: u32 = 0;
-    if (p.direct_json and state.header_cursor == 0) {
-        const base = try token_mask.buildMask(grammar, tb, mask);
-        allowed = base.allowed;
-    } else @memset(mask, false);
+    @memset(mask, false);
     for (p.headers[0..p.header_len], 0..) |rule, i| {
         if (state.header_candidates & (@as(u32, 1) << @intCast(i)) == 0) continue;
         for (rule.candidates) |id| {
@@ -914,7 +854,7 @@ const Vocab = struct {
 };
 
 fn makeProtocol(opener: ?[]const u8, closer: []const u8, candidates: []const u32) Protocol {
-    var proto = Protocol{ .kind = .bare_think, .closer_atomic = 3, .opener_candidates = candidates };
+    var proto = Protocol{ .closer_atomic = 3, .opener_candidates = candidates };
     if (opener) |o| std.testing.expect(proto.setOpener(o)) catch unreachable;
     std.testing.expect(proto.setCloser(closer)) catch unreachable;
     return proto;
@@ -1551,283 +1491,12 @@ test "constrained split clips a stop before payload and preserves unrelated tags
     try testing.expectEqualStrings("", partial.content.items);
 }
 
-test "channel formats require their final header before JSON" {
-    const cases = .{
-        .{ Kind.gemma, "<|turn>model\n<|channel>thought\n", "work<channel|><|channel>\n{}" },
-    };
-    inline for (cases) |case| {
-        var p = Protocol{ .kind = case[0] };
-        p.configureChannels();
-        try testing.expect(p.startFromPrompt(case[1]));
-        var state = p.startState();
-        try testing.expectEqual(Phase.reasoning, state.phase);
-        for (case[2], 0..) |_, i| {
-            const bytes = case[2][i..][0..1];
-            const suffix = observeProtocolToken(&p, &state, std.math.maxInt(u32), bytes);
-            try testing.expect(!state.invalid);
-            if (suffix) |json| {
-                // Header completion may return an empty payload at its end.
-                try testing.expect(json.len == 0 or json[0] == '{' or json[0] == '}');
-            }
-            if (i < case[2].len - 3) try testing.expect(state.phase != .json_body);
-        }
-        try testing.expectEqual(Phase.json_body, state.phase);
-    }
-}
-
-fn indexTestProtocol(a: std.mem.Allocator, p: *Protocol, tb: *const token_mask.TokenBytes) !void {
-    var closers: std.ArrayList(u32) = .empty;
-    for (tb.bytes, 0..) |maybe, id| {
-        const bytes = maybe orelse continue;
-        if (std.mem.indexOf(u8, bytes, p.closerText()) != null) try closers.append(a, @intCast(id));
-    }
-    p.closer_span_candidates = try closers.toOwnedSlice(a);
-    for (p.headers[0..p.header_len]) |*rule| {
-        var candidates: std.ArrayList(u32) = .empty;
-        for (tb.bytes, 0..) |maybe, id| {
-            if (maybe) |bytes| {
-                if (openerCandidateBytesMatch(rule.text, bytes)) try candidates.append(a, @intCast(id));
-            }
-        }
-        rule.candidates = try candidates.toOwnedSlice(a);
-    }
-}
-
-fn expectRoutedAtEverySplit(kind: Kind, prompt: []const u8, text: []const u8, expected_reasoning: []const u8, expected_json: []const u8) !void {
-    for (1..text.len) |split| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var p = Protocol{ .kind = kind };
-        p.configureChannels();
-        try testing.expect(p.startFromPrompt(prompt));
-        var token_arena = std.heap.ArenaAllocator.init(testing.allocator);
-        const words = try token_arena.allocator().alloc(?[]const u8, 2);
-        words[0] = text[0..split];
-        words[1] = text[split..];
-        var tb = try token_mask.TokenBytes.init(token_arena, words, null);
-        defer tb.deinit();
-        try indexTestProtocol(a, &p, &tb);
-        var schema = try parseSchema(testing.allocator, "{\"type\":\"object\",\"properties\":{\"note\":{\"type\":\"string\"}}}");
-        defer schema.deinit();
-        var grammar = try json_grammar.Grammar.init(testing.allocator, &schema);
-        defer grammar.deinit();
-        var state = p.startState();
-        var delivery = Delivery.init(&p);
-        defer delivery.deinit(testing.allocator);
-        var reasoning: std.ArrayList(u8) = .empty;
-        var content: std.ArrayList(u8) = .empty;
-        var span: ?ConstraintSpan = null;
-        for (words, 0..) |word, i| {
-            var mask: [2]bool = undefined;
-            switch (state.phase) {
-                .header => {
-                    _ = try applyHeaderMask(&p, &state, &grammar, &tb, &mask);
-                    if (!mask[i]) std.debug.print("header mask: kind={s} split={d} token={d} cursor={d} text={s}\n", .{ @tagName(kind), split, i, state.header_cursor, word.? });
-                    try testing.expect(mask[i]);
-                },
-                .reasoning => {
-                    const n = try applyReasoningMask(&p, &state, &grammar, &tb, &mask);
-                    try testing.expect(n == 0 or mask[i]);
-                },
-                .json_body => {
-                    _ = try token_mask.buildMask(&grammar, &tb, &mask);
-                    try testing.expect(mask[i]);
-                },
-                .choice => unreachable,
-            }
-            const before = state.phase;
-            const payload = observeProtocolToken(&p, &state, @intCast(i), word);
-            try testing.expect(!state.invalid);
-            if (payload) |bytes| {
-                if (before != .json_body) span = .{ .token_index = @intCast(i), .byte_offset = @intCast(word.?.len - bytes.len) };
-                for (bytes) |b| try testing.expect(try grammar.acceptByte(b));
-            }
-            delivery.noteToken(word.?.len, span);
-            try delivery.feed(testing.allocator, word.?);
-            try reasoning.appendSlice(a, delivery.reasoning.items);
-            try content.appendSlice(a, delivery.content.items);
-        }
-        delivery.clearOutput();
-        try delivery.finish(testing.allocator);
-        try reasoning.appendSlice(a, delivery.reasoning.items);
-        try testing.expectEqualStrings(expected_reasoning, reasoning.items);
-        try testing.expectEqualStrings(expected_json, content.items);
-        // The same router must reconstruct the same channels in one batch.
-        var batch = Delivery.init(&p);
-        defer batch.deinit(testing.allocator);
-        batch.payload_byte = delivery.payload_byte;
-        try batch.feed(testing.allocator, text);
-        try batch.finish(testing.allocator);
-        try testing.expectEqualStrings(expected_reasoning, batch.reasoning.items);
-        try testing.expectEqualStrings(expected_json, batch.content.items);
-    }
-}
-
-test "channel routing and masks agree at every token split, including repeated reasoning" {
-    const json = "{\"note\":\"<think> and <|channel|> are data\"}";
-    try expectRoutedAtEverySplit(.gemma, "<|turn>model\n", "<|channel>thought\nfirst<channel|><|channel>thought\nsecond<channel|><|channel>\n" ++ json, "first\nsecond", json);
-}
-
-test "channel formats allow direct answers through their content headers" {
-    try expectRoutedAtEverySplit(.gemma, "<|turn>model\n", "<|channel>\n{}", "", "{}");
-}
-
-fn asciiRecovery(a: std.mem.Allocator, text: []const u8) !struct { table: []SuffixRun, tokens: []u32 } {
-    const table = try a.alloc(SuffixRun, text.len);
-    var tokens: std.ArrayList(u32) = .empty;
-    for (0..text.len) |k| {
-        table[k] = .{ .offset = @intCast(tokens.items.len), .len = @intCast(text.len - k) };
-        for (text[k..]) |b| try tokens.append(a, b);
-    }
-    return .{ .table = table, .tokens = try tokens.toOwnedSlice(a) };
-}
-
-test "every channel header prefix recovers to JSON without duplicating partial headers" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    for ([_]Kind{.gemma}) |kind| {
-        var p = Protocol{ .kind = kind };
-        p.configureChannels();
-        const close = try asciiRecovery(a, p.closerText());
-        p.closer_suffix = close.table;
-        p.closer_suffix_buf = close.tokens;
-        try testing.expect(p.setForced(close.tokens[0..p.closer_len]));
-        for (p.headers[0..p.header_len]) |*rule| {
-            const data = try asciiRecovery(a, rule.text);
-            rule.suffix = data.table;
-            rule.tokens = data.tokens;
-        }
-        for (p.headers[0..p.header_len]) |rule| {
-            for (0..rule.text.len) |k| {
-                var state = State{ .phase = .header, .header_candidates = p.allHeaders() };
-                _ = observeProtocolToken(&p, &state, std.math.maxInt(u32), rule.text[0..k]);
-                try testing.expect(!state.invalid);
-                var plan: [MAX_TRANSITION_TOKENS]u32 = undefined;
-                const count = p.planRecovery(&state, &plan) orelse return error.RecoveryRefused;
-                for (plan[0..count]) |id| {
-                    const bytes = [_]u8{@intCast(id)};
-                    _ = observeProtocolToken(&p, &state, id, &bytes);
-                    try testing.expect(!state.invalid);
-                }
-                try testing.expectEqual(Phase.json_body, state.phase);
-            }
-        }
-        for (0..p.closer_len) |k| {
-            var state = State.initPromptOpened();
-            _ = observeProtocolToken(&p, &state, std.math.maxInt(u32), p.closerText()[0..k]);
-            var plan: [MAX_TRANSITION_TOKENS]u32 = undefined;
-            const count = p.planRecovery(&state, &plan) orelse return error.RecoveryRefused;
-            for (plan[0..count]) |id| {
-                _ = observeProtocolToken(&p, &state, id, &.{@intCast(id)});
-                try testing.expect(!state.invalid);
-            }
-            try testing.expectEqual(Phase.json_body, state.phase);
-        }
-    }
-}
-
-test "thinking off constrains final headers even after a prompt committed analysis" {
-    for ([_]Kind{.gemma}) |kind| {
-        var p = Protocol{ .kind = kind };
-        p.configureChannels();
-        const reasoning_header = p.headers[0].text;
-        for (0..reasoning_header.len + 1) |k| {
-            var configured = p;
-            if (k == 0) {
-                configured.initial_phase = .header;
-                configured.initial_candidates = configured.allHeaders();
-            } else try testing.expect(configured.startFromPrompt(reasoning_header[0..k]));
-            var buffer: [MAX_MARKER_BYTES]u8 = undefined;
-            try testing.expect(configured.finalOnly(&buffer));
-            var state = configured.startState();
-            if (state.phase == .json_body) continue;
-            var final: ?Header = null;
-            for (configured.headers[0..configured.header_len], 0..) |rule, i| {
-                if (state.header_candidates & (@as(u32, 1) << @intCast(i)) != 0) {
-                    try testing.expectEqual(Phase.json_body, rule.target);
-                    final = rule;
-                }
-            }
-            const rule = final orelse return error.NoFinalHeader;
-            _ = observeProtocolToken(&configured, &state, std.math.maxInt(u32), rule.text[state.header_cursor..]);
-            try testing.expectEqual(Phase.json_body, state.phase);
-            try testing.expect(!state.invalid);
-        }
-    }
-}
-
-test "special-token channel headers preserve identity and never become JSON input" {
-    var p = Protocol{ .kind = .gemma };
-    p.configureChannels();
-    try testing.expect(p.startFromPrompt("<|turn>model\n<|channel>thought\n"));
-    const specials = [_]Special{
-        .{ .id = 0, .text = "<|channel>" },
-        .{ .id = 1, .text = "<channel|>" },
-    };
-    @memcpy(p.specials[0..specials.len], &specials);
-    p.special_len = specials.len;
-    p.closer_atomic = 1;
-    var state = p.startState();
-    try testing.expectEqual(Phase.reasoning, state.phase);
-    _ = observeProtocolToken(&p, &state, 100, "reason");
-    _ = observeProtocolToken(&p, &state, 1, null);
-    try testing.expectEqual(Phase.header, state.phase);
-    _ = observeProtocolToken(&p, &state, 0, null);
-    try testing.expectEqualStrings("", observeProtocolToken(&p, &state, 100, "\n").?);
-    try testing.expectEqual(Phase.json_body, state.phase);
-    try testing.expect(!state.invalid);
-}
-
-test "channel masks reject malformed transitions and invalid crossing payloads" {
-    inline for (.{Kind.gemma}) |kind| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var p = Protocol{ .kind = kind };
-        p.configureChannels();
-        const final = for (p.headers[0..p.header_len]) |rule| {
-            if (rule.target == .json_body) break rule.text;
-        } else unreachable;
-        const good = try std.fmt.allocPrint(a, "{s}{s}{{}}", .{ p.closerText(), final });
-        const bad = try std.fmt.allocPrint(a, "{s}{s}garbage", .{ p.closerText(), final });
-        const malformed = try std.fmt.allocPrint(a, "{s}<invalid-header>{{}}", .{p.closerText()});
-        var ta = std.heap.ArenaAllocator.init(testing.allocator);
-        const words = try ta.allocator().alloc(?[]const u8, 4);
-        @memcpy(words, &[_]?[]const u8{ good, bad, malformed, "ordinary reasoning" });
-        var tb = try token_mask.TokenBytes.init(ta, words, null);
-        defer tb.deinit();
-        try indexTestProtocol(a, &p, &tb);
-        var schema = try parseSchema(testing.allocator, "{\"type\":\"object\"}");
-        defer schema.deinit();
-        var grammar = try json_grammar.Grammar.init(testing.allocator, &schema);
-        defer grammar.deinit();
-        var state = State.initPromptOpened();
-        var mask: [4]bool = undefined;
-        try testing.expectEqual(@as(u32, 2), try applyReasoningMask(&p, &state, &grammar, &tb, &mask));
-        try testing.expectEqualSlices(bool, &.{ true, false, false, true }, &mask);
-        try testing.expectEqual(Phase.reasoning, state.phase);
-        // Candidate validation must not mutate the JSON grammar.
-        try testing.expect(try grammar.acceptByte('{'));
-        try testing.expect(try grammar.acceptByte('}'));
-        try testing.expect(grammar.isComplete());
-    }
-}
-
-test "Gemma prompt can end immediately after the thought channel name" {
-    var p = Protocol{ .kind = .gemma };
-    p.configureChannels();
-    try testing.expect(p.startFromPrompt("<|turn>model\n<|channel>thought"));
-    try testing.expectEqual(Phase.reasoning, p.startState().phase);
-}
-
-test "Rule 2 (M-53): Delivery holds trailing spaces/newlines across token splits, multi-thought channels, and truncation" {
+test "Rule 2 (M-53): Delivery holds trailing spaces/newlines across token splits and truncation" {
     const a = testing.allocator;
 
     // 1. Bare `<think>` with trailing spaces/newlines before `</think>`: every chunk size matches batch trim.
     {
-        var p = Protocol{ .kind = .bare_think };
+        var p = Protocol{};
         try testing.expect(p.setCloser(BARE_THINK_CLOSER));
         const text = " \nstep 1\nstep 2 \n \n</think>\n{\"ok\":true}";
         const payload_byte = std.mem.indexOf(u8, text, "</think>").? + "</think>".len;
@@ -1866,29 +1535,10 @@ test "Rule 2 (M-53): Delivery holds trailing spaces/newlines across token splits
         }
     }
 
-    // 2. Multi-thought Gemma channels with trailing whitespace in each block and an empty trailing thought.
-    {
-        const json = "{\"note\":\"ok\"}";
-        try expectRoutedAtEverySplit(
-            .gemma,
-            "<|turn>model\n",
-            "<|channel>thought\nfirst \n<channel|><|channel>thought\nsecond \n <channel|><|channel>\n" ++ json,
-            "first \n\nsecond",
-            json,
-        );
-        try expectRoutedAtEverySplit(
-            .gemma,
-            "<|turn>model\n",
-            "<|channel>thought\nfirst \n<channel|><|channel>thought\n \n<channel|><|channel>\n" ++ json,
-            "first",
-            json,
-        );
-    }
-
-    // 3. Truncated generation (`max_tokens`, no payload byte / no close tag): trailing whitespace discarded on finish(),
+    // 2. Truncated generation (`max_tokens`, no payload byte / no close tag): trailing whitespace discarded on finish(),
     //    while whitespace before a partial closer is flushed with the partial closer identically to batch trim.
     {
-        var p = Protocol{ .kind = .bare_think };
+        var p = Protocol{};
         try testing.expect(p.setCloser(BARE_THINK_CLOSER));
 
         const trunc_ws = " \nstep 1 \n  ";

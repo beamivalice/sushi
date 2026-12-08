@@ -49,7 +49,6 @@ const jsonNestingExceeds = chat.jsonNestingExceeds;
 const templateConsumesEffort = chat.templateConsumesEffort;
 const templateSupportsThinking = chat.templateSupportsThinking;
 const templateThinkOpener = chat.templateThinkOpener;
-const templateUsesChannels = chat.templateUsesChannels;
 const roleRefusal = chat.roleRefusal;
 const taskRefusal = chat.taskRefusal;
 
@@ -2185,9 +2184,8 @@ test "chat: what the server asks of each served template is what searching its t
             const special = row.array.items[0].string;
             try testing.expectEqual(has(text, special), f.emits(special));
         };
-        try testing.expectEqual(has(text, "<|channel>"), asks.channels(f));
         try testing.expectEqualStrings(if (has(text, "<think")) "<think>" else "(none)", asks.thinkOpener(f) orelse "(none)");
-        try testing.expectEqual(has(text, "enable_thinking") or has(text, "<think>") or has(text, "thought") or has(text, "<|channel>"), asks.reasoning(f));
+        try testing.expectEqual(has(text, "enable_thinking") or has(text, "<think>") or has(text, "thought"), asks.reasoning(f));
     }
 }
 
@@ -2436,27 +2434,25 @@ test "reasoning is advertised only when the template reads enable_thinking or pr
     }
 }
 
-test "the think opener and the channel protocol come from what the template prints, never from a comment or a comparison" {
+test "the think opener comes from what the template prints, never from a comment or a comparison" {
     const a = testing.allocator;
-    const cases = [_]struct { tpl: []const u8, opener: ?[]const u8, channels: bool }{
-        .{ .tpl = "{{ '<think>' }} <think>", .opener = "<think>", .channels = false },
-        .{ .tpl = "{{ '<think:opensource>' }}", .opener = null, .channels = false },
-        .{ .tpl = "<think> <think:opensource>", .opener = null, .channels = false },
-        .{ .tpl = "<think:{{ suffix }}>", .opener = null, .channels = false },
-        .{ .tpl = "assistant", .opener = null, .channels = false },
-        .{ .tpl = "{{ '<think' ~ '>' }}", .opener = null, .channels = false },
-        .{ .tpl = "{{ '<|channel>' }}thought", .opener = null, .channels = true },
-        .{ .tpl = "{# <think:opensource> <|channel> #}<think>", .opener = "<think>", .channels = false },
-        .{ .tpl = "{% if c == '<think:x>' or c is sameas '<|channel>' %}{% endif %}<think>", .opener = "<think>", .channels = false },
+    const cases = [_]struct { tpl: []const u8, opener: ?[]const u8 }{
+        .{ .tpl = "{{ '<think>' }} <think>", .opener = "<think>" },
+        .{ .tpl = "{{ '<think:opensource>' }}", .opener = null },
+        .{ .tpl = "<think> <think:opensource>", .opener = null },
+        .{ .tpl = "<think:{{ suffix }}>", .opener = null },
+        .{ .tpl = "assistant", .opener = null },
+        .{ .tpl = "{{ '<think' ~ '>' }}", .opener = null },
+        .{ .tpl = "{# <think:opensource> <|channel> #}<think>", .opener = "<think>" },
+        .{ .tpl = "{% if c == '<think:x>' or c is sameas '<|channel>' %}{% endif %}<think>", .opener = "<think>" },
         // A method's argument counts as printed (Facts errs toward output), so this second spelling makes two.
-        .{ .tpl = "{% if c.startswith('<think:x>') %}{% endif %}<think>", .opener = null, .channels = false },
+        .{ .tpl = "{% if c.startswith('<think:x>') %}{% endif %}<think>", .opener = null },
     };
     for (cases) |c| {
         var cc = ChatConfig{ .chat_template = c.tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
         try cc.compile();
         defer cc.dropCompiled();
         if (c.opener) |want| try testing.expectEqualStrings(want, templateThinkOpener(&cc) orelse "(none)") else try testing.expect(templateThinkOpener(&cc) == null);
-        try testing.expectEqual(c.channels, templateUsesChannels(&cc));
     }
 }
 

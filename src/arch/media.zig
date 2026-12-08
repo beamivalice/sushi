@@ -1,6 +1,6 @@
 //! Media of the loaded arch: its vision tower, its image processor and the prompt rows an image or a video holds.
 //! A config reaches the arch whose `media.claims` holds, a processor mode the arch that declares it; a config no
-//! enabled arch claims has no tower, no M-RoPE and the fixed-square processor.
+//! enabled arch claims has no tower, no M-RoPE and no image processor.
 //!
 //! An arch's `media` declares `mode`, `claims`, `preproc`, `Tower` with `initTower`, `scratchBytes`, `resize` and
 //! `normalizeChw` (patch-grid towers) or `planImage` and `decodeImage` (an arch that decodes on its own). It may add
@@ -257,8 +257,8 @@ pub fn mropePositions(
     }
 }
 
-/// What a processor makes of a `src_w` x `src_h` image: the size it resizes to and its patch grid. Null for the
-/// fixed-square processor and for a size no plan exists for.
+/// What a processor makes of a `src_w` x `src_h` image: the size it resizes to and its patch grid. Null when no
+/// enabled arch declares the mode and for a size no plan exists for.
 pub fn planImage(vp: chat.VisionPreproc, src_w: u32, src_h: u32) ?ImagePlan {
     const tag = ofMode(vp.mode) orelse return null;
     switch (tag) {
@@ -360,9 +360,9 @@ fn claimCount(config: *const model.ModelConfig) usize {
     return n;
 }
 
-test "a config no arch claims has no tower, no scratch and the fixed-square processor" {
+test "a config no arch claims has no tower, no scratch and no image processor" {
     const config = model.ModelConfig{};
-    try std.testing.expectEqual(Mode.gemma, preproc(&config).mode);
+    try std.testing.expectEqual(Mode.none, preproc(&config).mode);
     try std.testing.expectEqual(@as(u64, 0), scratchBytes(&config, 1000));
     try std.testing.expectEqual(@as(usize, 9), imageRows(&config, 2, 6, 6));
     try std.testing.expectEqual(@as(?ImagePlan, null), planImage(.{}, 100, 100));

@@ -5,9 +5,9 @@ const chat_mod = @import("chat.zig");
 const model_mod = @import("model.zig");
 
 pub const vision_modes = [_]chat_mod.VisionPreproc{
-    .{ .mode = arch_media.modeNamed("qwen") orelse .gemma, .patch = 16, .tps = 2, .merge = 2, .min_pixels = 65536, .max_pixels = 1048576 },
-    .{ .mode = arch_media.modeNamed("mimo") orelse .gemma, .patch = 16, .tps = 2, .merge = 2, .min_pixels = 8192, .max_pixels = 8388608 },
-    .{ .mode = arch_media.modeNamed("glm5") orelse .gemma, .patch = 14, .tps = 2, .merge = 2, .min_tokens = 16, .max_tokens = 8000 },
+    .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .tps = 2, .merge = 2, .min_pixels = 65536, .max_pixels = 1048576 },
+    .{ .mode = arch_media.modeNamed("mimo") orelse .none, .patch = 16, .tps = 2, .merge = 2, .min_pixels = 8192, .max_pixels = 8388608 },
+    .{ .mode = arch_media.modeNamed("glm5") orelse .none, .patch = 14, .tps = 2, .merge = 2, .min_tokens = 16, .max_tokens = 8000 },
 };
 
 /// Hand-flagged tower configs (Flash-Next, MiMo, GLM); a row is null when its arch is not in the build.
@@ -25,4 +25,4 @@ pub fn towerConfigs() [3]?model_mod.ModelConfig {
 }
 
 /// The processor the wire-shape parses read images with.
-pub const wire_vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .gemma, .patch = 16, .tps = 2, .merge = 2 };
+pub const wire_vp: chat_mod.VisionPreproc = .{ .mode = arch_media.modeNamed("qwen") orelse .none, .patch = 16, .tps = 2, .merge = 2 };
