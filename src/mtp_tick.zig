@@ -728,33 +728,48 @@ fn plannerRows(sch: *const Scheduler, active: []*Slot) PlannerRowSplit {
     return .{ .kept = keep, .fitted = n };
 }
 
+/// The `batchVerdict` `slot` will see in `decode_tick.zig` after `runPlannerTicks` returns
+/// (`decode_tick` sets `planner_force_plain = true` on every remaining `mtp_planner_owned` slot).
+fn effectivePostPlannerVerdict(sch: *const Scheduler, slot: *Slot) sched_policy.BatchVerdict {
+    const owns = if (slot.legacy_gen) |*gen| gen.mtp_planner_owned else false;
+    if (!owns) return sch.batchVerdict(slot);
+    const prev_phase = slot.exec_phase;
+    slot.setPlannerForcePlain(true);
+    defer slot.exec_phase = prev_phase;
+    return sch.batchVerdict(slot);
+}
+
 /// Records `decode_serial.pad_waste` for slots ejected from `plannerRows` that will decode serially
 /// in the regular path without reaching `decode_tick`'s own `padWasteKeepCount` (avoiding double-counting).
 fn notePlannerPadWaste(sch: *Scheduler, ejected: []*Slot, remaining: []*Slot) void {
     if (ejected.len == 0) return;
     if (remaining.len == 1) {
-        slot_admission.noteSerial(sch, ejected[0], .pad_waste);
+        if (!(sch.force_batched and effectivePostPlannerVerdict(sch, ejected[0]) == .ok)) {
+            slot_admission.noteSerial(sch, ejected[0], .pad_waste);
+        }
         return;
     }
-    var rem_spec: usize = 0;
+    var rem_mtp: usize = 0;
     var rem_plain: usize = 0;
+    var rem_mtp_penalised = false;
     for (remaining) |s| {
-        const why = sch.batchVerdict(s);
-        if (why == .spec_active) {
-            rem_spec += 1;
+        const why = effectivePostPlannerVerdict(sch, s);
+        if (why == .spec_active and slotMtpGroupable(s)) {
+            rem_mtp += 1;
+            if (sampler.penaltyActive(s.sampling)) rem_mtp_penalised = true;
         } else if (why == .ok) {
             rem_plain += 1;
         }
     }
     const crowd_thr = mtpCrowdThresholdFor(remaining[0]);
-    const crowded_spec = rem_spec >= crowd_thr and !anyPenalised(remaining);
-    const total_batchable = rem_plain + if (crowded_spec) rem_spec else 0;
+    const crowded_spec = sched_policy.crowdFits(rem_mtp, crowd_thr, rem_plain) and !rem_mtp_penalised;
+    const total_batchable = rem_plain + if (crowded_spec) rem_mtp else 0;
     for (ejected) |s| {
-        const why = sch.batchVerdict(s);
-        if (why == .spec_active) {
+        const why = effectivePostPlannerVerdict(sch, s);
+        if (why == .spec_active and slotMtpGroupable(s)) {
             if (!crowded_spec) slot_admission.noteSerial(sch, s, .pad_waste);
         } else if (why == .ok) {
-            if (total_batchable < 2) slot_admission.noteSerial(sch, s, .pad_waste);
+            if (total_batchable < 2 and !sch.force_batched) slot_admission.noteSerial(sch, s, .pad_waste);
         }
     }
 }
@@ -805,13 +820,29 @@ const TickPlan = struct {
     recovering: bool = false,
 };
 
+/// Order-independent non-zero signature of a planner group's slot membership and size, used to
+/// invalidate `planner_last_width` as an incumbent whenever row count or membership changes.
+fn plannerGroupSig(active: []const *Slot) u64 {
+    var sig: u64 = @as(u64, active.len) *% 0x9e3779b97f4a7c15;
+    for (active) |slot| {
+        const key = [2]u64{ @intFromPtr(slot), slot.request_id };
+        sig ^= std.hash.Wyhash.hash(0, std.mem.asBytes(&key));
+    }
+    return if (sig == 0) 1 else sig;
+}
+
 fn planTickDecision(prices: *PlannerPrices, active: []*Slot, rows: []const Planner.Row) TickPlan {
+    const group_sig = plannerGroupSig(active);
     var incumbent_buf: [Planner.MAX_ROWS]u8 = undefined;
     var has_incumbent = true;
     var any_positive = false;
     for (active, rows, 0..) |slot, row, i| {
-        const w = if (slot.decodingPhase()) |d| d.planner_last_width else 255;
-        if (w > row.cap or w > Planner.MAX_DEPTH) {
+        const dec = slot.decodingPhase() orelse {
+            has_incumbent = false;
+            break;
+        };
+        const w = dec.planner_last_width;
+        if (dec.planner_last_group_sig != group_sig or w > row.cap or w > Planner.MAX_DEPTH) {
             has_incumbent = false;
             break;
         }
@@ -874,6 +905,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
             if (row.cap > 0) gen.mtp_planner_owned = true;
             const dec = slot.ensureDecoding();
             dec.planner_plain_transition = true;
+            dec.planner_last_group_sig = 0;
             dec.mtp_plain_tick = row.cap > 0;
         }
         log.info("[mtp-planner] rows={d} action=drain\n", .{active.len});
@@ -892,6 +924,9 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     if (count != active.len) {
         if (count > 0) {
+            for (live[0..count]) |slot| {
+                if (slot.exec_phase == .decoding) slot.exec_phase.decoding.planner_last_group_sig = 0;
+            }
             if (sch.in_hosted_tick)
                 try scheduler_mod.runHostedSideTick(sch, live[0..count], scheduler_mod.slotOnEngine(live[0]))
             else
@@ -926,6 +961,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     const zn = execution.plain_n;
     var changed = false;
     var choice_changed = false;
+    const group_sig = plannerGroupSig(active);
     for (active, decision.widths[0..active.len]) |slot, width| {
         const dec = slot.ensureDecoding();
         const row_changed = dec.planner_last_width != width;
@@ -933,6 +969,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         choice_changed = choice_changed or dec.planner_logged_width != width;
         dec.planner_price_transition = plannerPriceTransition(dec.planner_last_width, width, dec.planner_price_transition);
         dec.planner_last_width = width;
+        dec.planner_last_group_sig = if (probe) 0 else group_sig;
     }
     for (execution.plain[0..zn], 0..) |row, i| {
         const slot = active[row];
@@ -2455,6 +2492,12 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
     base_gen.spec_disabled_runtime = false;
     base_gen.spec_disable_reason = .none;
     base_gen.think_closed_by_loop = false;
+    base_gen.mtp_planner_owned = false;
+    base_gen.mtp_adaptive = .{};
+    base_gen.mtp_head_released = false;
+    base_gen.has_last_hidden = false;
+    base_gen.mtp_serial_left = 0;
+    base_gen.mtp_serial_exit = .none;
     for (&q4_slots, q4_lens, 0..) |*slot, len, i| {
         slot.* = Slot.initForTest(testing.io, testing.allocator, &q4_model);
         slot.cache = try trunk.KVCache.init(testing.allocator, 8);
@@ -2536,6 +2579,29 @@ test "plannerRows keeps mixed-length Qwen4 QSA slots together and enforces MAX_P
     try testing.expectEqual(@as(usize, 85_000), dense_ptrs[3].cache.entries[3].offset);
     notePlannerPadWaste(&sch, dense_ptrs[2..4], dense_ptrs[2..4]);
     try testing.expectEqual(@as(u64, 1), metrics.decode_serial_total[@backingInt(sched_policy.BatchVerdict.pad_waste)].load());
+
+    // When 2 ejected slots are `mtp_planner_owned` MTP slots, `decode_tick` forces them plain into
+    // `batchable_buf` (where they batch or hit `padWasteKeepCount`), so `notePlannerPadWaste` must
+    // defer to `decode_tick` instead of false-counting or double-counting `decode_serial.pad_waste`.
+    var dummy_ssm: [1]trunk.SSMCacheEntry = undefined;
+    for (dense_ptrs[2..4]) |slot| {
+        slot.enable_mtp = true;
+        slot.legacy_gen.?.mtp = MtpHeadRef.of("qwen4", &dense_xfm);
+        slot.legacy_gen.?.mtp_cache = MtpHeadRef.Cache.of("qwen4", undefined);
+        slot.legacy_gen.?.has_last_hidden = true;
+        slot.legacy_gen.?.ctx.ssm_entries = &dummy_ssm;
+        slot.legacy_gen.?.mtp_planner_owned = true;
+    }
+    try testing.expect(slotMtpGroupable(dense_ptrs[2]));
+    try testing.expectEqual(sched_policy.BatchVerdict.spec_active, sch.batchVerdict(dense_ptrs[2]));
+    notePlannerPadWaste(&sch, dense_ptrs[2..4], dense_ptrs[2..4]);
+    try testing.expectEqual(@as(u64, 1), metrics.decode_serial_total[@backingInt(sched_policy.BatchVerdict.pad_waste)].load());
+
+    // Without `mtp_planner_owned`, 2 ejected MTP slots (< crowd_thr=3) run solo in `runMtpGroups`,
+    // so `notePlannerPadWaste` records `decode_serial.pad_waste` once per slot.
+    for (dense_ptrs[2..4]) |slot| slot.legacy_gen.?.mtp_planner_owned = false;
+    notePlannerPadWaste(&sch, dense_ptrs[2..4], dense_ptrs[2..4]);
+    try testing.expectEqual(@as(u64, 3), metrics.decode_serial_total[@backingInt(sched_policy.BatchVerdict.pad_waste)].load());
 }
 
 test "plain lookup pools across per-row KV buckets sharing max(kv_bucket) without cold resets" {
@@ -2612,7 +2678,12 @@ test "detached-to-prime-to-attached transitions price identically and cannot pin
     // decision MUST stay {0,2,2} across all three states without ping-ponging back to {0,0,0}.
     const d_cold = planTickDecision(&p_cold, active, &rows);
     try testing.expectEqualSlices(u8, &.{ 0, 2, 2 }, d_cold.decision.widths[0..3]);
-    for (active, d_cold.decision.widths[0..3]) |slot, w| slot.ensureDecoding().planner_last_width = w;
+    const sig = plannerGroupSig(active);
+    for (active, d_cold.decision.widths[0..3]) |slot, w| {
+        const dec = slot.ensureDecoding();
+        dec.planner_last_width = w;
+        dec.planner_last_group_sig = sig;
+    }
     const d_h3 = planTickDecision(&p_h3, active, &rows);
     try testing.expectEqualSlices(u8, &.{ 0, 2, 2 }, d_h3.decision.widths[0..3]);
     const d_h2 = planTickDecision(&p_h2, active, &rows);
@@ -2648,9 +2719,12 @@ test "planTickDecision uses planner_last_width for switching hysteresis to suppr
     var hist: Planner.History = .{};
     for (0..100) |_| hist.observe(2, 2);
     const rows: [2]Planner.Row = @splat(.{ .history = &hist, .cap = 2, .latency_ms = 250 });
+    const sig = plannerGroupSig(active);
     for (active) |slot| {
         slot.legacy_gen.?.mtp_planner_probes = Planner.CALIBRATION_DONE;
-        slot.ensureDecoding().planner_last_width = 1;
+        const dec = slot.ensureDecoding();
+        dec.planner_last_width = 1;
+        dec.planner_last_group_sig = sig;
     }
 
     // Plain = 20 ms (100 tok/s); {1,1} = 30 ms (~132.3 tok/s); {1,2} = 36.7 ms (~135.0 tok/s, +2% < 4% hysteresis).
@@ -2662,7 +2736,20 @@ test "planTickDecision uses planner_last_width for switching hysteresis to suppr
     const held = planTickDecision(&prices, active, &rows);
     try testing.expectEqualSlices(u8, &.{ 1, 1 }, held.decision.widths[0..2]);
 
-    // When {2,2} clearly beats {1,1} (> 4%), planTickDecision switches cleanly.
+    // Reordering the same group keeps the exact same signature and still holds {1,1}.
+    var swapped = [_]*Slot{ active[1], active[0] };
+    try testing.expectEqual(sig, plannerGroupSig(&swapped));
+    const held_swapped = planTickDecision(&prices, &swapped, &rows);
+    try testing.expectEqualSlices(u8, &.{ 1, 1 }, held_swapped.decision.widths[0..2]);
+
+    // Stale `planner_last_width` from a different group size/membership (e.g. c=3 -> c=2) must NOT hold {1,1}.
+    const stale_sig = plannerGroupSig(r.slots[0..3]);
+    for (active) |slot| slot.ensureDecoding().planner_last_group_sig = stale_sig;
+    const fresh_after_membership_change = planTickDecision(&prices, active, &rows);
+    try testing.expectEqualSlices(u8, &.{ 1, 2 }, fresh_after_membership_change.decision.widths[0..2]);
+
+    // Restore current group signature and verify a > 4% challenger ({2,2}) switches cleanly.
+    for (active) |slot| slot.ensureDecoding().planner_last_group_sig = sig;
     table.* = .{};
     for (0..3) |_| {
         _ = table.observeShape(prices.keyFor(active, &.{ 0, 0 }), 20.0, &.{ 1, 1 }, .round);

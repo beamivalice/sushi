@@ -156,9 +156,12 @@ pub fn DecodeTickFor(comptime Deps: type) type {
                 };
                 active = all[Deps.runPlannerTicks(sch, all)..];
                 // A slot the planner owns and did not take decodes plain this tick, not in a round of its own.
-                for (active) |slot| if (slot.legacy_gen) |*gen| {
-                    if (gen.mtp_planner_owned) slot.setPlannerForcePlain(true);
-                };
+                for (active) |slot| {
+                    if (slot.exec_phase == .decoding) slot.exec_phase.decoding.planner_last_group_sig = 0;
+                    if (slot.legacy_gen) |*gen| {
+                        if (gen.mtp_planner_owned) slot.setPlannerForcePlain(true);
+                    }
+                }
                 if (active.len == 0) return;
             }
             defer if (Planner.enabled()) for (active) |slot| {
