@@ -588,8 +588,8 @@ pub fn buildSystemPrompt(
     if (allow.board_post) {
         try out.appendSlice(
             allocator,
-            "Stay focused: pursue one concrete lead until it is fixed or confirmed, and post findings on the board promptly —\n" ++
-                "avoid long (20+ minute) rabbit holes; escalate to @coordinator instead of digging alone.\n",
+            "Stay focused: pursue one concrete lead at a time, move to edits/answers early instead of long solo reading loops,\n" ++
+                "and post concrete progress on the board promptly — avoid 20+ minute rabbit holes; escalate blockers to @coordinator.\n",
         );
     }
     try out.appendSlice(allocator, "Available tools:\n");
@@ -601,11 +601,11 @@ pub fn buildSystemPrompt(
     if (allow.board_post or allow.board_read) {
         try out.appendSlice(
             allocator,
-            "Team coordination:\n" ++
-                "- Share concrete leads, verified contracts, or cross-cutting risks early via `board_post` so peers do not duplicate work.\n" ++
-                "- Ask `@coordinator` via `board_post` when you need a centralized orchestrator decision or action (sequencing, conflicts, peer notification).\n" ++
-                "- When notified of unread peer messages (`[board] N unread...`), call `board_read` if relevant to your task.\n" ++
-                "- Ask targeted `@peer` questions on shared seams; use `board_post` with `notify: false` for final summaries citing peers so you do not re-wake finished peers.\n",
+            "Team coordination (peer-first):\n" ++
+                "- Call `board_read` at startup and post a crisp 1-line plan/claim within your first 3-5 turns so peers see your scope and interfaces.\n" ++
+                "- Coordinate peer-to-peer directly: whenever your work touches a shared struct, API schema, or cross-module seam, `@mention` the owning `@peer` via `board_post` early to align contracts — do not wait for `@coordinator` to relay.\n" ++
+                "- When notified of unread board traffic (`[board] N unread...`), call `board_read` on your next turn and answer any `@peer` question touching your area.\n" ++
+                "- Share verified leads or cross-cutting risks as soon as you find them, escalate sequencing/conflict decisions to `@coordinator`, and set `notify: false` on final summaries that cite peers so you do not re-wake finished peers.\n",
         );
     }
 
