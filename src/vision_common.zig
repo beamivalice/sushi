@@ -525,6 +525,95 @@ pub fn imageTokenCount(resized: Resized, patch: u32, merge: u32) u32 {
     return (gh / merge) * (gw / merge);
 }
 
+inline fn copyPatchRowFixed(comptime P: comptime_int, dst: *[P]f32, src: *const [P]f32) void {
+    if (P == 14) {
+        // Two overlapping 8-float NEON vector loads/stores (56 bytes, zero memcpy call overhead).
+        const V8 = @Vector(8, f32);
+        const lo: V8 = src[0..8].*;
+        const hi: V8 = src[6..14].*;
+        dst[0..8].* = lo;
+        dst[6..14].* = hi;
+    } else if (P == 16) {
+        const V8 = @Vector(8, f32);
+        const lo: V8 = src[0..8].*;
+        const hi: V8 = src[8..16].*;
+        dst[0..8].* = lo;
+        dst[8..16].* = hi;
+    } else if (P == 4) {
+        const V4 = @Vector(4, f32);
+        const v: V4 = src[0..4].*;
+        dst[0..4].* = v;
+    } else {
+        dst.* = src.*;
+    }
+}
+
+fn buildPixelValuesVideoImpl(
+    comptime fixed_patch: ?comptime_int,
+    out: []f32,
+    frames: []const []const f32,
+    C: u32,
+    rh: u32,
+    rw: u32,
+    runtime_patch: u32,
+    merge: u32,
+) void {
+    const patch: u32 = fixed_patch orelse runtime_patch;
+    const tps: u32 = @intCast(frames.len);
+    const gh = rh / patch;
+    const gw = rw / patch;
+    const mh = gh / merge;
+    const mw = gw / merge;
+    const patch_usize: usize = patch;
+    const feat: usize = @as(usize, C) * tps * patch_usize * patch_usize;
+    std.debug.assert(out.len == @as(usize, gh) * gw * feat);
+
+    const plane: usize = @as(usize, rh) * rw;
+    const rw_usize: usize = rw;
+    var token: usize = 0;
+    var bh: u32 = 0;
+    while (bh < mh) : (bh += 1) {
+        var bw: u32 = 0;
+        while (bw < mw) : (bw += 1) {
+            var ir: u32 = 0;
+            while (ir < merge) : (ir += 1) {
+                var ic: u32 = 0;
+                while (ic < merge) : (ic += 1) {
+                    const row = bh * merge + ir;
+                    const col = bw * merge + ic;
+                    const base = token * feat;
+                    const y0_off: usize = @as(usize, row) * patch_usize * rw_usize + @as(usize, col) * patch_usize;
+                    var f: usize = 0;
+                    var c: u32 = 0;
+                    while (c < C) : (c += 1) {
+                        const c_off = @as(usize, c) * plane + y0_off;
+                        var tt: u32 = 0;
+                        while (tt < tps) : (tt += 1) {
+                            const frame = frames[tt];
+                            var src_off = c_off;
+                            if (fixed_patch) |P| {
+                                inline for (0..P) |_| {
+                                    copyPatchRowFixed(P, out[base + f ..][0..P], frame[src_off..][0..P]);
+                                    f += P;
+                                    src_off += rw_usize;
+                                }
+                            } else {
+                                var py: u32 = 0;
+                                while (py < patch) : (py += 1) {
+                                    @memcpy(out[base + f ..][0..patch_usize], frame[src_off..][0..patch_usize]);
+                                    f += patch_usize;
+                                    src_off += rw_usize;
+                                }
+                            }
+                        }
+                    }
+                    token += 1;
+                }
+            }
+        }
+    }
+}
+
 /// Build one temporal-patch group's `pixel_values` [N, C*tps*ps*ps] from `tps`
 /// REAL consecutive decoded frames, in merge-block token order with feature
 /// layout [C, tps, py, px] — the exact ordering of mlx-vlm's `_process_one`
@@ -540,49 +629,11 @@ pub fn buildPixelValuesVideo(
     patch: u32,
     merge: u32,
 ) void {
-    const tps: u32 = @intCast(frames.len);
-    const gh = rh / patch;
-    const gw = rw / patch;
-    const mh = gh / merge;
-    const mw = gw / merge;
-    const feat = C * tps * patch * patch;
-    std.debug.assert(out.len == @as(usize, gh) * gw * feat);
-
-    const plane: usize = @as(usize, rh) * rw;
-    var token: usize = 0;
-    var bh: u32 = 0;
-    while (bh < mh) : (bh += 1) {
-        var bw: u32 = 0;
-        while (bw < mw) : (bw += 1) {
-            var ir: u32 = 0;
-            while (ir < merge) : (ir += 1) {
-                var ic: u32 = 0;
-                while (ic < merge) : (ic += 1) {
-                    const row = bh * merge + ir;
-                    const col = bw * merge + ic;
-                    const base = token * feat;
-                    var f: usize = 0;
-                    var c: u32 = 0;
-                    while (c < C) : (c += 1) {
-                        var tt: u32 = 0;
-                        while (tt < tps) : (tt += 1) {
-                            const frame = frames[tt];
-                            var py: u32 = 0;
-                            while (py < patch) : (py += 1) {
-                                const y = row * patch + py;
-                                var px: u32 = 0;
-                                while (px < patch) : (px += 1) {
-                                    const x = col * patch + px;
-                                    out[base + f] = frame[@as(usize, c) * plane + @as(usize, y) * rw + x];
-                                    f += 1;
-                                }
-                            }
-                        }
-                    }
-                    token += 1;
-                }
-            }
-        }
+    switch (patch) {
+        4 => buildPixelValuesVideoImpl(4, out, frames, C, rh, rw, 4, merge),
+        14 => buildPixelValuesVideoImpl(14, out, frames, C, rh, rw, 14, merge),
+        16 => buildPixelValuesVideoImpl(16, out, frames, C, rh, rw, 16, merge),
+        else => buildPixelValuesVideoImpl(null, out, frames, C, rh, rw, patch, merge),
     }
 }
 
@@ -974,6 +1025,137 @@ test "qwen buildPixelValuesVideo reads REAL per-frame data, not one frame duplic
         11, 1011, // token3 row1col1
     };
     try std.testing.expectEqualSlices(f32, &expect, pv);
+}
+
+fn scalarBuildPixelValuesVideoReference(
+    out: []f32,
+    frames: []const []const f32,
+    C: u32,
+    rh: u32,
+    rw: u32,
+    patch: u32,
+    merge: u32,
+) void {
+    const tps: u32 = @intCast(frames.len);
+    const gh = rh / patch;
+    const gw = rw / patch;
+    const mh = gh / merge;
+    const mw = gw / merge;
+    const feat: usize = @as(usize, C) * tps * patch * patch;
+    const plane: usize = @as(usize, rh) * rw;
+    var token: usize = 0;
+    var bh: u32 = 0;
+    while (bh < mh) : (bh += 1) {
+        var bw: u32 = 0;
+        while (bw < mw) : (bw += 1) {
+            var ir: u32 = 0;
+            while (ir < merge) : (ir += 1) {
+                var ic: u32 = 0;
+                while (ic < merge) : (ic += 1) {
+                    const row = bh * merge + ir;
+                    const col = bw * merge + ic;
+                    const base = token * feat;
+                    var f: usize = 0;
+                    var c: u32 = 0;
+                    while (c < C) : (c += 1) {
+                        var tt: u32 = 0;
+                        while (tt < tps) : (tt += 1) {
+                            const frame = frames[tt];
+                            var py: u32 = 0;
+                            while (py < patch) : (py += 1) {
+                                const y = row * patch + py;
+                                var px: u32 = 0;
+                                while (px < patch) : (px += 1) {
+                                    const x = col * patch + px;
+                                    out[base + f] = frame[@as(usize, c) * plane + @as(usize, y) * rw + x];
+                                    f += 1;
+                                }
+                            }
+                        }
+                    }
+                    token += 1;
+                }
+            }
+        }
+    }
+}
+
+test "buildPixelValues and buildPixelValuesVideo bit-exact parity across patch, tps, merge, and non-square grids" {
+    const a = std.testing.allocator;
+    const Case = struct { C: u32, mh: u32, mw: u32, patch: u32, tps: u32, merge: u32 };
+    const cases = [_]Case{
+        .{ .C = 3, .mh = 2, .mw = 3, .patch = 1, .tps = 1, .merge = 1 },
+        .{ .C = 3, .mh = 3, .mw = 2, .patch = 1, .tps = 2, .merge = 2 },
+        .{ .C = 3, .mh = 2, .mw = 5, .patch = 4, .tps = 2, .merge = 2 },
+        .{ .C = 1, .mh = 3, .mw = 4, .patch = 4, .tps = 4, .merge = 1 },
+        .{ .C = 3, .mh = 2, .mw = 3, .patch = 7, .tps = 2, .merge = 2 },
+        .{ .C = 3, .mh = 2, .mw = 3, .patch = 14, .tps = 1, .merge = 1 },
+        .{ .C = 3, .mh = 3, .mw = 2, .patch = 14, .tps = 2, .merge = 2 },
+        .{ .C = 3, .mh = 2, .mw = 4, .patch = 14, .tps = 4, .merge = 2 },
+        .{ .C = 3, .mh = 2, .mw = 3, .patch = 16, .tps = 1, .merge = 2 },
+        .{ .C = 3, .mh = 3, .mw = 2, .patch = 16, .tps = 2, .merge = 2 },
+        .{ .C = 3, .mh = 1, .mw = 3, .patch = 16, .tps = 4, .merge = 1 },
+    };
+
+    const edge_bits = [_]u32{
+        0x0000_0000, // +0.0
+        0x8000_0000, // -0.0
+        0x7F80_0000, // +inf
+        0xFF80_0000, // -inf
+        0x7FC0_1234, // qNaN with payload
+        0x0000_0001, // min subnormal
+        0xBF80_0000, // -1.0
+        0x3F80_0000, // +1.0
+    };
+
+    for (cases) |tc| {
+        const rh = tc.mh * tc.merge * tc.patch;
+        const rw = tc.mw * tc.merge * tc.patch;
+        const frame_len: usize = @as(usize, tc.C) * rh * rw;
+        const out_len: usize = @as(usize, tc.C) * tc.tps * rh * rw;
+
+        var frame_bufs: [4][]f32 = undefined;
+        var frame_slices: [4][]const f32 = undefined;
+        for (0..tc.tps) |tt| {
+            frame_bufs[tt] = try a.alloc(f32, frame_len);
+            frame_slices[tt] = frame_bufs[tt];
+            for (frame_bufs[tt], 0..) |*dst, idx| {
+                const bits: u32 = if (idx < edge_bits.len)
+                    edge_bits[(idx + tt) % edge_bits.len]
+                else
+                    @as(u32, @truncate(idx *% 2654435761 +% tt *% 40503));
+                dst.* = @bitCast(bits);
+            }
+        }
+        defer for (0..tc.tps) |tt| a.free(frame_bufs[tt]);
+
+        const want = try a.alloc(f32, out_len);
+        defer a.free(want);
+        const got = try a.alloc(f32, out_len);
+        defer a.free(got);
+
+        // Video (distinct per-frame data).
+        scalarBuildPixelValuesVideoReference(want, frame_slices[0..tc.tps], tc.C, rh, rw, tc.patch, tc.merge);
+        @memset(got, 0);
+        buildPixelValuesVideo(got, frame_slices[0..tc.tps], tc.C, rh, rw, tc.patch, tc.merge);
+        try std.testing.expect(std.mem.eql(
+            u32,
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)),
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)),
+        ));
+
+        // Still image (frame 0 duplicated tps times).
+        var reps: [4][]const f32 = undefined;
+        for (0..tc.tps) |tt| reps[tt] = frame_slices[0];
+        scalarBuildPixelValuesVideoReference(want, reps[0..tc.tps], tc.C, rh, rw, tc.patch, tc.merge);
+        @memset(got, 0);
+        buildPixelValues(got, frame_slices[0], tc.C, rh, rw, tc.patch, tc.tps, tc.merge);
+        try std.testing.expect(std.mem.eql(
+            u32,
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)),
+            std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)),
+        ));
+    }
 }
 
 test "qwen image token count" {
