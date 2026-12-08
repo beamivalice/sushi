@@ -11,10 +11,19 @@ const mlx_ops = @import("../mlx_ops.zig");
 const ref_model = @import("inkling2_ref_model.zig");
 const ref_attn = @import("inkling2_ref_attn.zig");
 const prim = @import("inkling2_ops.zig");
+const inkling2_experts = @import("inkling2_experts.zig");
+const real = @import("inkling2_real.zig");
 
 const Ops = mlx_ops.Ops;
 const Arr = mlx.mlx_array;
 const Config = ref_model.Config;
+
+/// Cómo combina el MoE de cada capa: `dense` (todos los expertos en cada fila, el actual) o `stq`
+/// (los expertos STQ de `inkling2_experts.routed` con los picks/pesos de `prim.route`).
+pub const Moe = union(enum) {
+    dense,
+    stq: *const real.StqExperts,
+};
 
 /// `ref_model.Weights` on the GPU, each with its documented shape. Per-layer lists keep their index; `null` where
 /// the oracle leaves the slice empty (a global layer's `attn_norm`, a local layer's `k_sconv_proj`, ...).
@@ -270,6 +279,22 @@ fn moeDense(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr) !Arr {
     return outer.own(try Ops.share(out));
 }
 
+/// The STQ MoE: `prim.route` sobre el gate de la capa y `inkling2_experts.routed` con sus picks y
+/// pesos; el pack de la capa lo sirve `StqExperts` (una capa en RAM cada vez).
+fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *const real.StqExperts) !Arr {
+    var scratch = Ops{ .s = outer.s };
+    defer scratch.deinit();
+    const o = &scratch;
+    const rb = try experts.ragged(outer.s, l);
+    const k = ci(cfg.top_k);
+    const r = try prim.route(o, x, try need(gw.gate_w[l]), try need(gw.gate_bias[l]), k, cfg.route_scale);
+    const out = try inkling2_experts.routed(outer.s, rb, x, r.picks, r.weights);
+    // El grafo lazy retiene los bancos de la capa hasta evaluarse; evaluar aquí libera el pack de
+    // la capa anterior cuando `StqExperts` lo suelta (si no, los 137 GB quedan residentes).
+    try mlx.check(mlx.mlx_array_eval(out));
+    return outer.own(out);
+}
+
 fn attnLayer(cfg: Config, l: usize) ref_attn.Layer {
     const is_local = cfg.local[l];
     return .{
@@ -305,7 +330,7 @@ fn logitHead(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights,
 /// cola guardada como `prev` y guardan la nueva, y `attention` ve las k/v de TODA la historia.
 /// Devuelve logits `[T, vocab]` (pertenecen a `o`) y deja `state` listo para el siguiente trozo;
 /// si falla a mitad, `state` puede quedar parcialmente actualizado: no reutilizar.
-pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, state: *GpuState, ids: []const u32) !Arr {
+pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, state: *GpuState, ids: []const u32, moe: Moe) !Arr {
     var so = Ops{ .s = o.s };
     defer so.deinit();
     const T = ci(ids.len);
@@ -410,7 +435,11 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
         if (boundary) try srcs.append(allocator, attention);
         const mlp_raw = try prim.depthAttend(&lo, srcs.items, if (boundary) null else attention, try row(&lo, gw.mlp_queries, l, H), cfg.normalize_values);
         const mlp_in = try lo.rms(mlp_raw, try need(gw.mlp_norm[l]), eps);
-        const mco = try prim.shortConv(&lo, try moeDense(&lo, cfg, gw, l, mlp_in), try need(gw.mlp_sconv[l]), state.mlp_state[l]);
+        const mlp_out_moe = switch (moe) {
+            .dense => try moeDense(&lo, cfg, gw, l, mlp_in),
+            .stq => |ex| try moeStq(&lo, cfg, gw, l, mlp_in, ex),
+        };
+        const mco = try prim.shortConv(&lo, mlp_out_moe, try need(gw.mlp_sconv[l]), state.mlp_state[l]);
         try putState(&state.mlp_state[l], mco.tail);
         const mlp_out = mco.out;
 
@@ -437,10 +466,10 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
 
 /// `ref_model.forward` on the GPU: logits `[T, vocab]` f32 (the softcap applied, ids `>= unpadded_vocab` at -inf),
 /// positions `0..T-1`, no cache. One path: `GpuState.initState` + a single `step`, like the oracle.
-pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, ids: []const u32) !Arr {
+pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, ids: []const u32, moe: Moe) !Arr {
     var state = try GpuState.initState(allocator, cfg);
     defer state.deinit(allocator);
-    return step(o, allocator, cfg, gw, &state, ids);
+    return step(o, allocator, cfg, gw, &state, ids, moe);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -465,7 +494,7 @@ fn checkAgainstOracle(ids: []const u32) !void {
     defer o.deinit();
     const gw = try upload(&o, a, cfg, w);
     defer gw.deinit(a);
-    const logits = try forward(&o, a, cfg, gw, ids);
+    const logits = try forward(&o, a, cfg, gw, ids, .dense);
     try mlx.check(mlx.mlx_array_eval(logits));
     const got = (mlx.mlx_array_data_float32(logits) orelse return error.HostRead)[0..want.len];
 
@@ -517,7 +546,7 @@ fn checkDecodeAgainstOracle(ids: []const u32, chunks: []const usize) !void {
     var off: usize = 0;
     for (chunks) |c| {
         const chunk = ids[off..][0..c];
-        const logits = try step(&o, a, cfg, gw, &state, chunk);
+        const logits = try step(&o, a, cfg, gw, &state, chunk, .dense);
         try mlx.check(mlx.mlx_array_eval(logits));
         const got = (mlx.mlx_array_data_float32(logits) orelse return error.HostRead)[0 .. c * cfg.vocab];
         var max_err: f32 = 0;

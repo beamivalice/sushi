@@ -821,7 +821,7 @@ const test_domains = [_]TestDomain{
         .scoped_arch = "inkling2",
         .folders = &.{"inkling2"},
         .compile_gib = 4,
-        .run_gib = 12,
+        .run_gib = 20,
         .weight = 1,
     },
     .{

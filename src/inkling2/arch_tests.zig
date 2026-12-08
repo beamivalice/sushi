@@ -8,6 +8,7 @@ pub const tests = .{
     @import("inkling2_ops.zig"),
     @import("inkling2_load.zig"),
     @import("inkling2_experts.zig"),
+    @import("inkling2_real.zig"),
 };
 
 /// The MLX-free test files the host tier runs for this arch.
