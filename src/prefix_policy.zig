@@ -1731,6 +1731,63 @@ pub fn shouldSpillDirtyOnEvict(
     return lazy_active and disk_dirty and !checked_out and tokens_len >= min_persist_tokens;
 }
 
+/// Whether an SSD-first RAM entry at `last_used` is eligible for idle SSD spill and eviction
+/// outside the active `session_floor` (`keep_from` = `last_used` of the `session_floor`-th newest
+/// entry). Entries at or above `keep_from` belong to active concurrent sessions kept resident in
+/// RAM and must not be eagerly re-spilled on unrelated turns.
+pub fn idleSpillEligible(last_used: u64, keep_from: u64, checked_out: bool, vision_key: u64) bool {
+    return last_used < keep_from and !checked_out and vision_key == 0;
+}
+
+/// Tracks parent SSD entries (other than the committing entry) that hold an off-grid restore point
+/// strictly below the commit's `top` extended by the committing tokens. Any higher non-extended held
+/// point on that same parent entry is a superseded reply tip from a forked turn (e.g. stripped
+/// thinking or regenerate) and can be pruned unwritten instead of flushing to SSD.
+pub const ForkedHeldParents = struct {
+    pub const Entry = struct { id: u64, min_ext_pos: u32 };
+
+    buf: [16]Entry = undefined,
+    len: usize = 0,
+
+    pub fn record(self: *ForkedHeldParents, parent_id: u64, ext_pos: u32) void {
+        for (self.buf[0..self.len]) |*e| {
+            if (e.id == parent_id) {
+                e.min_ext_pos = @min(e.min_ext_pos, ext_pos);
+                return;
+            }
+        }
+        if (self.len < self.buf.len) {
+            self.buf[self.len] = .{ .id = parent_id, .min_ext_pos = ext_pos };
+            self.len += 1;
+        }
+    }
+
+    pub fn isSupersededTip(self: *const ForkedHeldParents, entry_id: u64, pos: u32) bool {
+        for (self.buf[0..self.len]) |e| {
+            if (e.id == entry_id and pos > e.min_ext_pos) return true;
+        }
+        return false;
+    }
+};
+
+/// Whether `commit_tokens` genuinely diverged from `entry_tokens` before held point `pos` (given
+/// media-sharing cap `share`), as opposed to being a shorter non-diverged prefix of `entry_tokens`.
+pub fn heldTipDiverged(entry_tokens: []const u32, commit_tokens: []const u32, pos: u32, share: u32) bool {
+    const common_limit = @min(@min(@as(usize, pos), entry_tokens.len), commit_tokens.len);
+    if (common_limit > share) return true;
+    if (!std.mem.eql(u32, entry_tokens[0..common_limit], commit_tokens[0..common_limit])) return true;
+    if (commit_tokens.len >= pos and pos > share) return true;
+    return false;
+}
+
+/// Whether a RAM entry's checkpoint at `pos` should be retained when keeping the newest `newest`
+/// live checkpoints plus any live checkpoint past `text_len`. `live_after` is the number of live
+/// checkpoints strictly after this index in the ascending list.
+pub fn keepNewestCheckpointEntry(released: bool, pos: usize, text_len: usize, live_after: usize, newest: usize) bool {
+    if (released) return false;
+    return live_after < newest or pos > text_len;
+}
+
 /// Collects indices of non-checked-out entries with `disk_dirty == true` into `out` sorted in ascending
 /// `last_used` order (oldest first, MRU last), so flushing them to SSD preserves RAM LRU order and keeps
 /// the newest conversations safest under a tight SSD byte cap.
@@ -2244,4 +2301,65 @@ test "respellMatchSegmented & respelledWithSpans: text-only, #640 pre-image cap,
             try t.expectEqual(spans10[j].start + 1, scratch.bestStarts(10)[j]);
         }
     }
+}
+
+test "prefix policy: idleSpillEligible protects session_floor entries and skips checkouts/vision" {
+    const t = std.testing;
+    // Active session_floor entries (`last_used >= keep_from`) are never eligible for idle spill.
+    try t.expect(!idleSpillEligible(100, 97, false, 0));
+    try t.expect(!idleSpillEligible(97, 97, false, 0));
+    // Older entries outside session_floor are eligible unless checked out or vision-keyed.
+    try t.expect(idleSpillEligible(96, 97, false, 0));
+    try t.expect(!idleSpillEligible(96, 97, true, 0));
+    try t.expect(!idleSpillEligible(96, 97, false, 0xCAFE));
+}
+
+test "prefix policy: ForkedHeldParents prunes only higher tips on a forked parent, never unrelated conversations" {
+    const t = std.testing;
+    var parents: ForkedHeldParents = .{};
+    parents.record(10, 970);
+    parents.record(10, 800); // min_ext_pos lowers to 800
+    // Diverged reply tip on parent 10 past its extended prompt-end is superseded.
+    try t.expect(parents.isSupersededTip(10, 1300));
+    try t.expect(parents.isSupersededTip(10, 970));
+    // Points at or below min_ext_pos are not tips.
+    try t.expect(!parents.isSupersededTip(10, 800));
+    try t.expect(!parents.isSupersededTip(10, 512));
+    // Unrelated conversation 20 is never treated as a superseded tip.
+    try t.expect(!parents.isSupersededTip(20, 1300));
+}
+
+test "prefix policy: heldTipDiverged distinguishes true forks from shorter non-diverged prefixes" {
+    const t = std.testing;
+    const unbounded = std.math.maxInt(u32);
+    const parent = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    // Shorter non-diverged prefix (len 6 < pos 8): NOT diverged, must preserve tip at 8.
+    try t.expect(!heldTipDiverged(&parent, parent[0..6], 8, unbounded));
+    // Non-diverged full continuation (len 8 >= pos 8): NOT diverged.
+    try t.expect(!heldTipDiverged(&parent, &parent, 8, unbounded));
+    // Diverged longer fork (diverges at index 4): diverged.
+    const fork_long = [_]u32{ 1, 2, 3, 4, 99, 100, 101, 102, 103 };
+    try t.expect(heldTipDiverged(&parent, &fork_long, 8, unbounded));
+    // Diverged shorter fork (e.g. stripped long thinking block, len 6 < pos 8, diverges at index 4): diverged.
+    const fork_short = [_]u32{ 1, 2, 3, 4, 99, 100 };
+    try t.expect(heldTipDiverged(&parent, &fork_short, 8, unbounded));
+    // Media divergence at share=5 when commit reaches past 5: diverged.
+    try t.expect(heldTipDiverged(&parent, parent[0..6], 8, 5));
+    // Non-diverged text-only prefix stopping at or before media share=5: NOT diverged.
+    try t.expect(!heldTipDiverged(&parent, parent[0..5], 8, 5));
+}
+
+test "prefix policy: keepNewestCheckpointEntry drops released placeholders and keeps newest live checkpoints" {
+    const t = std.testing;
+    const text_len: usize = 2000;
+    // Ascending list: [live@256, live@512, live@1024, released@1500] with newest=2.
+    // Live entries after each index: 256 -> 2, 512 -> 1, 1024 -> 0, released@1500 -> 0.
+    try t.expect(!keepNewestCheckpointEntry(false, 256, text_len, 2, 2));
+    try t.expect(keepNewestCheckpointEntry(false, 512, text_len, 1, 2));
+    try t.expect(keepNewestCheckpointEntry(false, 1024, text_len, 0, 2));
+    try t.expect(!keepNewestCheckpointEntry(true, 1500, text_len, 0, 2));
+    // Post-text_len live media checkpoint stays even when older live entries follow.
+    try t.expect(keepNewestCheckpointEntry(false, 2500, text_len, 3, 2));
+    // Released checkpoint past text_len is still dropped.
+    try t.expect(!keepNewestCheckpointEntry(true, 2500, text_len, 0, 2));
 }

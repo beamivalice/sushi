@@ -147,6 +147,15 @@ pub fn resolvedPrefixCacheMemFor(config: *const model_mod.ModelConfig) u64 {
     return ask.bytes;
 }
 
+/// Resolved idle RAM allowance (`HotPrefixCache.ssd_idle_mem`) for a static-ledger load: under
+/// SSD-first, the requested `--prefix-cache-mem` stands as the idle allowance handed to
+/// `spillIdleEntries` and the startup `Allocating` line; off SSD-first (disk off/declined or a
+/// RAM-first arch) it is 0.
+pub fn staticLedgerSsdIdleMem(config: *const model_mod.ModelConfig, requested: u64) u64 {
+    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), ramTierOn(config) or requested > 0)) return 0;
+    return requested;
+}
+
 /// The most one held restore point's file takes on a load whose tier holds its points off the grid in RAM: the
 /// recurrent state of every linear layer, the n-gram layer's convolution window, the newest point's QSA leftover,
 /// each layer's token history (`l{d}.ple`, nine u32) and the file's headers.
@@ -1985,4 +1994,52 @@ test "R5B-06: memoryContextForMargined satisfies safeAutoContext(memoryContextFo
             try testing.expect(safeAutoContext(raw - 1) < target);
         }
     }
+}
+
+test "bills policy: staticLedgerSsdIdleMem honors requested RAM under SSD-first and zeroes when disk is off or RAM-first" {
+    try test_note.needArchs(&.{"qwen4"});
+    const saved_over = prefix_cache_mod.ssd_first_override;
+    defer prefix_cache_mod.ssd_first_override = saved_over;
+    prefix_cache_mod.ssd_first_override = true;
+
+    const ask: u64 = 4 * 1024 * 1024 * 1024;
+    const disk_on: DiskAsk = .{ .mode = .cap, .bytes = 20 * 1024 * 1024 * 1024, .source = .flag };
+    const disk_off: DiskAsk = .{ .mode = .off, .bytes = 0, .source = .flag };
+    const ram_on: RamAsk = .{ .enabled = true, .bytes = ask, .source = .flag };
+    const ram_off: RamAsk = .{ .enabled = false, .bytes = 0, .source = .default };
+
+    // SSD-first capable arch (qwen4_exp) with disk on + RAM on -> idle allowance equals requested.
+    var qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp" };
+    qwen.prefix_cache.stamped = true;
+    qwen.prefix_cache.plan = .{ .disk = disk_on, .ram = ram_on };
+    qwen.prefix_cache.setDiskAsk(disk_on);
+    try testing.expectEqual(ask, staticLedgerSsdIdleMem(&qwen, ask));
+
+    // Disk declined -> 0 until re-armed.
+    qwen.prefix_cache.setDiskDeclined(true);
+    try testing.expectEqual(@as(u64, 0), staticLedgerSsdIdleMem(&qwen, ask));
+    qwen.prefix_cache.setDiskDeclined(false);
+    try testing.expectEqual(ask, staticLedgerSsdIdleMem(&qwen, ask));
+
+    // Disk explicitly off -> 0.
+    qwen.prefix_cache.plan.disk = disk_off;
+    qwen.prefix_cache.setDiskAsk(disk_off);
+    try testing.expectEqual(@as(u64, 0), staticLedgerSsdIdleMem(&qwen, ask));
+
+    // RAM explicitly off (SSD-only, requested == 0) -> 0.
+    qwen.prefix_cache.plan = .{ .disk = disk_on, .ram = ram_off };
+    qwen.prefix_cache.setDiskAsk(disk_on);
+    try testing.expectEqual(@as(u64, 0), staticLedgerSsdIdleMem(&qwen, 0));
+
+    // Non-SSD-first arch (RAM-first) with disk on + RAM on -> 0.
+    var dense = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
+    dense.prefix_cache.stamped = true;
+    dense.prefix_cache.plan = .{ .disk = disk_on, .ram = ram_on };
+    dense.prefix_cache.setDiskAsk(disk_on);
+    try testing.expectEqual(@as(u64, 0), staticLedgerSsdIdleMem(&dense, ask));
+
+    // Global SSD-first kill switch off -> 0 even on qwen4_exp.
+    prefix_cache_mod.ssd_first_override = false;
+    qwen.prefix_cache.plan = .{ .disk = disk_on, .ram = ram_on };
+    try testing.expectEqual(@as(u64, 0), staticLedgerSsdIdleMem(&qwen, ask));
 }

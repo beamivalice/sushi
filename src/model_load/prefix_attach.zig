@@ -932,3 +932,61 @@ test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arm
     hc.flushDirtyEntries(cpu, "shutdown");
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
 }
+
+test "attachPrefixCache: static-ledger SSD-first load preserves requested ssd_idle_mem and re-arms cleanly" {
+    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+    const saved_over = prefix_cache_mod.ssd_first_override;
+    const saved_disk_flag = server_state.prefix_cache_disk_flag;
+    const saved_srv_disk = server_state.serverDiskCacheGb();
+    defer {
+        prefix_cache_mod.ssd_first_override = saved_over;
+        server_state.prefix_cache_disk_flag = saved_disk_flag;
+        server_state.setServerDiskCacheGb(saved_srv_disk);
+    }
+    prefix_cache_mod.ssd_first_override = true;
+    server_state.prefix_cache_disk_flag = null;
+    server_state.setServerDiskCacheGb(null);
+
+    const LedgerResolver = struct {
+        fn resolve(cfg: *ModelConfig, asked: u64, _: BudgetRevise, ssd_idle_out: *u64) u64 {
+            ssd_idle_out.* = bills_policy.staticLedgerSsdIdleMem(cfg, asked);
+            cfg.prefix_cache.setResolvedRamBytes(asked);
+            return asked;
+        }
+    };
+
+    const ask: u64 = 4 << 30;
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    var l: @import("../ledger.zig").Ledger = .{};
+    f.config.static_ledger = &l;
+    defer f.config.static_ledger = null;
+    f.config.model_type = "qwen4_exp";
+    f.config.max_concurrent = 4;
+
+    // 1. Disk initially declined: ssd_idle_mem is 0 while disk is off.
+    f.config.prefix_cache.plan = .{
+        .disk = .{ .mode = .auto, .bytes = 20 << 30, .source = .default },
+        .ram = .{ .enabled = true, .bytes = ask, .source = .flag },
+    };
+    f.config.prefix_cache.stamped = true;
+    var s = AttachFixture.settings();
+    s.mem_resolver = LedgerResolver.resolve;
+    s.disk_resolver = RoomProbe.refuse;
+    s.ssm_checkpoint_stride = 256;
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, .load);
+    try testing.expect(f.config.prefix_cache.diskDeclined());
+    try testing.expectEqual(@as(u64, 0), f.entry.prefix_cache.?.ssd_idle_mem);
+    try testing.expectEqual(@as(u32, 4), f.entry.prefix_cache.?.session_floor);
+
+    // 2. Re-arm attaches the SSD tier: ssd_idle_mem resolves to requested (4 GiB), not 0.
+    RoomProbe.free = disk_placement.DISK_FREE_RESERVE + (8 << 30);
+    s.disk_resolver = null;
+    s.space_probe = RoomProbe.probe;
+    try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+    try testing.expect(!f.config.prefix_cache.diskDeclined());
+    try testing.expect(f.entry.prefix_cache.?.ssd_first);
+    try testing.expectEqual(ask, f.entry.prefix_cache.?.ssd_idle_mem);
+    try testing.expectEqual(ask, f.entry.prefix_cache.?.max_kv_bytes);
+}

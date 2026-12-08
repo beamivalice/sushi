@@ -1252,6 +1252,25 @@ pub fn heldMatchForEntries(
     return .none;
 }
 
+/// True when committing `(id, tokens, has_tools, config, media)` genuinely diverged from `h`'s
+/// entry before `h.pos`, rather than being a shorter non-diverged prefix of `h`'s entry.
+pub fn heldDivergedFromEntries(
+    entries: []const IndexEntry,
+    h: HeldPoint,
+    id: u64,
+    tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+) bool {
+    if (h.id == id) return false;
+    const e = for (entries) |*e| {
+        if (e.id == h.id) break e;
+    } else return false;
+    if (e.has_tools != has_tools or !std.meta.eql(e.quant, config)) return false;
+    return prefix_policy.heldTipDiverged(e.tokens, tokens, h.pos, commitShares(e, media));
+}
+
 /// Entry `id`'s tokens extend held point `h`'s entry through `h.pos` (or `h` is `id`'s own).
 pub fn heldExtendedByEntries(entries: []const IndexEntry, h: HeldPoint, id: u64, tokens: []const u32) bool {
     if (h.id == id) return true;
@@ -2771,10 +2790,14 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
         ) void {
             if (self.held.items.len == 0) return;
             var spare: ?usize = null;
+            var forked_parents: prefix_policy.ForkedHeldParents = .{};
             for (self.held.items, 0..) |h, j| {
-                if (index.restoringPos(self, h.id) == h.pos) continue;
-                if (h.pos < top and heldMatchFor(self, h, id, tokens, has_tools, config, media) == .extended) {
-                    if (spare == null or h.pos > self.held.items[spare.?].pos or (h.pos == self.held.items[spare.?].pos and h.id == id)) spare = j;
+                const match = heldMatchFor(self, h, id, tokens, has_tools, config, media);
+                if (h.pos < top and match == .extended) {
+                    if (index.restoringPos(self, h.id) != h.pos) {
+                        if (spare == null or h.pos > self.held.items[spare.?].pos or (h.pos == self.held.items[spare.?].pos and h.id == id)) spare = j;
+                    }
+                    if (h.id != id) forked_parents.record(h.id, h.pos);
                 }
             }
             const spare_key: ?struct { id: u64, pos: u32 } = if (spare) |j| .{ .id = self.held.items[j].id, .pos = self.held.items[j].pos } else null;
@@ -2795,7 +2818,9 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     i += 1;
                     continue;
                 };
-                if (h.pos < top and match == .extended) {
+                const superseded_fork_tip = match == .none and forked_parents.isSupersededTip(h.id, h.pos) and
+                    heldDivergedFor(self, h, id, tokens, has_tools, config, media);
+                if ((h.pos < top and match == .extended) or superseded_fork_tip) {
                     if (h.id == id) {
                         for (pairs.items, 0..) |pr, j| if (pr.pos == h.pos) {
                             _ = pairs.orderedRemove(j);
@@ -2923,6 +2948,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
 
         pub fn heldMatchFor(self: *const DiskTier, h: HeldPoint, id: u64, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) HeldMatch {
             return heldMatchForEntries(self.entries.items, h, id, tokens, has_tools, config, media);
+        }
+
+        pub fn heldDivergedFor(self: *const DiskTier, h: HeldPoint, id: u64, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) bool {
+            return heldDivergedFromEntries(self.entries.items, h, id, tokens, has_tools, config, media);
         }
 
         pub fn heldExtendedBy(self: *const DiskTier, h: HeldPoint, id: u64, tokens: []const u32) bool {

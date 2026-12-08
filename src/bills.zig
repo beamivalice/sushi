@@ -313,6 +313,7 @@ pub fn prefixCacheMemForLoad(config: *model_mod.ModelConfig, requested: u64, rev
     // A load on the ledger: what its RAM tier keeps is what the model parks on the ledger's lines, which admission
     // releases before a request that does not fit beside it (`static_bill.admit`); the ask stands as given.
     if (config.static_ledger != null) {
+        idle_out.* = bills_policy.staticLedgerSsdIdleMem(config, requested);
         config.prefix_cache.setResolvedRamBytes(requested);
         return requested;
     }
