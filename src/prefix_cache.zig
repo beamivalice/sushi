@@ -759,3 +759,198 @@ test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {
     try testing.expect(HotPrefixCache.shouldUse(&cfg, true));
 }
 
+test "HotPrefixCache: spillIdleEntries skips active session_floor entries and spills only past the floor" {
+    const io = std.testing.io;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var tokens: [5][600]u32 = undefined;
+    for (&tokens, 0..) |*row, k| for (row, 0..) |*t, i| {
+        t.* = @intCast(i + 17 + k * 50_000);
+    };
+
+    var cache = try trunk_mod.KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try testFillCache(&cache, cpu, 1, 600);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &buf);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 0);
+    hc.arrays_on = cpu;
+    hc.ssd_first = true;
+    hc.session_floor = 4;
+    hc.ssd_idle_mem = 0;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, buf[0..root_len], "fp-floor-nospill", 0, 128);
+    defer hc.deinit();
+    hc.disk.?.arrays_on = cpu;
+    hc.disk.?.ssd_first = true;
+
+    // Four active concurrent sessions inside session_floor = 4, unflushed: spillIdleEntries must
+    // NOT eagerly persist any of them to SSD.
+    for (tokens[0..4]) |*row| {
+        _ = try prefix_cache_helpers_test.commitUnflushed(&hc, &cache, row);
+    }
+    try testing.expectEqual(@as(usize, 4), hc.entryCount());
+    hc.spillIdleEntries(cpu);
+    try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
+    try testing.expectEqual(@as(usize, 4), hc.entryCount());
+
+    // A 5th session pushes tokens[0] outside session_floor: ONLY tokens[0] is spilled & evicted
+    // (when ssd_idle_mem == 0), while the 4 active sessions stay in RAM untouched on disk.
+    _ = try prefix_cache_helpers_test.commitUnflushed(&hc, &cache, &tokens[4]);
+    try testing.expectEqual(@as(usize, 5), hc.entryCount());
+    hc.spillIdleEntries(cpu);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(@as(usize, 4), hc.entryCount());
+    for (hc.entries.items) |*e| try testing.expect(!std.mem.eql(u32, &tokens[0], e.tokens));
+}
+
+test "HotPrefixCache: DiskTier prunes superseded diverged reply-tip held points on forked turns without touching siblings" {
+    const io = std.testing.io;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var cache = try trunk_mod.KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try testFillCache(&cache, cpu, 2, 1000);
+
+    // Worker A turn 1: shared prompt [0..600) + thinking/reply [600..720).
+    // Worker A turn 2 (stripped thinking): matches [0..600), diverges at 600, extends to 950.
+    var tok_a1: [720]u32 = undefined;
+    for (&tok_a1, 0..) |*t, i| t.* = @intCast(10_000 + i);
+    var tok_a2: [950]u32 = undefined;
+    @memcpy(tok_a2[0..600], tok_a1[0..600]);
+    for (tok_a2[600..], 0..) |*t, i| t.* = @intCast(20_000 + i);
+    // Worker B (unrelated conversation).
+    var tok_b1: [720]u32 = undefined;
+    for (&tok_b1, 0..) |*t, i| t.* = @intCast(50_000 + i);
+
+    var srcs: [6][3]trunk_mod.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| {
+        const f: f64 = @floatFromInt(i + 1);
+        sr.* = pcBuildHybrid(cpu, 10.0 * f, 20.0 * f);
+    }
+    defer for (&srcs) |*sr| pcFreeHybrid(sr);
+
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, base, "fp-fork-held-prune", 0, 128);
+    defer tier.deinit();
+    tier.arrays_on = cpu;
+    tier.ssd_first = true;
+    tier.hold_stride = 256;
+    tier.enableBackgroundWriter();
+    tier.armTestSpace(1 << 40, 2 << 40);
+    tier.held_cap_for_test = 1 << 30;
+
+    // Commit Worker A turn 1 with off-grid prompt_end (570) and decode_end (720).
+    var cps_a1 = [_]trunk_mod.SSMCheckpoint{
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 570, cpu),
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 720, cpu),
+    };
+    defer for (&cps_a1) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, tok_a1.len, cache.config, &tok_a1, false, &cps_a1, cpu);
+    const id_a1 = tier.last_store_id.?;
+    tier.drainWriter();
+    const one = tier.held.items[0].bytes.len;
+    // Cap at 4 points (2 per worker for 2 workers) + 1 point slack: exact c=2 budget.
+    tier.held_cap_for_test = 4 * one;
+    tier.held_slack = one;
+
+    // Commit Worker B turn 1 with off-grid prompt_end (580) and decode_end (710).
+    var cps_b1 = [_]trunk_mod.SSMCheckpoint{
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[2], 580, cpu),
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[3], 710, cpu),
+    };
+    defer for (&cps_b1) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, tok_b1.len, cache.config, &tok_b1, false, &cps_b1, cpu);
+    const id_b1 = tier.last_store_id.?;
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 4), tier.held.items.len);
+    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+
+    // Commit Worker A turn 2 (forked at 600, off-grid prompt_end 820 & decode_end 950):
+    // A1's diverged decode_end (720) and superseded prompt_end (570) must both be pruned unwritten,
+    // leaving 4 held points (B1's 2 + A2's 2) and ZERO bytes flushed to SSD!
+    var cps_a2 = [_]trunk_mod.SSMCheckpoint{
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[4], 820, cpu),
+        try trunk_mod.captureSsmCheckpoint(testing.allocator, &srcs[5], 950, cpu),
+    };
+    defer for (&cps_a2) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, tok_a2.len, cache.config, &tok_a2, false, &cps_a2, cpu);
+    const id_a2 = tier.last_store_id.?;
+    tier.drainWriter();
+
+    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+    try testing.expectEqual(@as(usize, 4), tier.held.items.len);
+    try testing.expect(tier.heldIndex(id_a1, 720) == null);
+    try testing.expect(!tier.holdsPoint(id_a1, 720));
+    try testing.expect(tier.heldIndex(id_a2, 820) != null);
+    try testing.expect(tier.heldIndex(id_a2, 950) != null);
+    // Unrelated Worker B's held points remain completely intact.
+    try testing.expect(tier.heldIndex(id_b1, 580) != null);
+    try testing.expect(tier.heldIndex(id_b1, 710) != null);
+}
+
+test "HotPrefixCache: insert path enforces ssm_checkpoint_max and keepNewestCheckpoints skips released placeholders" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(300 + i);
+
+    var src = pcBuildHybrid(cpu, 7.0, 11.0);
+    defer pcFreeHybrid(&src);
+
+    // 1. Fresh insert without a donor must still honor ssm_checkpoint_max.
+    {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        hc.arrays_on = cpu;
+        hc.ssm_checkpoint_max = 2;
+        defer hc.deinit();
+
+        var cache = try trunk_mod.KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        try testFillCache(&cache, cpu, 3, 600);
+
+        const cps = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 5);
+        for (cps, 0..) |*cp, i| {
+            cp.* = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100 + i * 100, cpu);
+        }
+        _ = try hc.commitWithSsm(&cache, &tokens, false, cps, null, null);
+        const kept = hc.entries.items[0].ssm_checkpoints.?;
+        try testing.expectEqual(@as(usize, 2), kept.len);
+        try testing.expectEqual(@as(usize, 100), kept[0].pos);
+        try testing.expectEqual(@as(usize, 500), kept[1].pos);
+        var sum: u64 = 0;
+        for (kept) |*cp| sum += trunk_mod.ssmCheckpointBytes(cp);
+        try testing.expectEqual(sum, hc.entries.items[0].ssm_bytes);
+    }
+
+    // 2. keepNewestCheckpoints drops released placeholders and retains CHECKPOINT_HOT_KEPT live checkpoints.
+    {
+        var list: ?[]trunk_mod.SSMCheckpoint = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 4);
+        list.?[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 100, cpu);
+        list.?[1] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 200, cpu);
+        list.?[2] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 300, cpu);
+        list.?[3] = .{ .pos = 400, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
+        list.?[3].release();
+        var cap: usize = 0;
+        defer if (list) |l| {
+            for (l) |*cp| cp.deinit(testing.allocator);
+            testing.allocator.free(l);
+        };
+        prefix_cache_commit.keepNewestCheckpointsCapAlloc(testing.allocator, &list, &cap, 600);
+        const kept = list.?;
+        try testing.expectEqual(@as(usize, CHECKPOINT_HOT_KEPT), kept.len);
+        try testing.expectEqual(@as(usize, 200), kept[0].pos);
+        try testing.expectEqual(@as(usize, 300), kept[1].pos);
+    }
+}
+

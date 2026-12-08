@@ -799,6 +799,19 @@ pub fn mergeCheckpointListsCapAlloc(
         merged.deinit(allocator);
         return null;
     }
+    thinCheckpointList(allocator, &merged, ssm_checkpoint_max, cp_thin, arrays_on);
+    const owned = try merged.toOwnedSlice(allocator);
+    keepOnlyLatestQsaHistory(owned);
+    return takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, owned, 0);
+}
+
+fn thinCheckpointList(
+    allocator: std.mem.Allocator,
+    merged: *std.ArrayList(SSMCheckpoint),
+    ssm_checkpoint_max: u32,
+    cp_thin: trunk_mod.ThinPolicy,
+    arrays_on: ?mlx.mlx_stream,
+) void {
     while (ssm_checkpoint_max > 0 and merged.items.len > ssm_checkpoint_max) {
         // Protect a sole QSA-bank carrier from interior thinning; if it must be dropped, slice its bank below.
         var bank_idx: ?usize = null;
@@ -819,20 +832,88 @@ pub fn mergeCheckpointListsCapAlloc(
         var dropped = merged.orderedRemove(drop);
         dropped.deinit(allocator);
     }
-    const owned = try merged.toOwnedSlice(allocator);
-    keepOnlyLatestQsaHistory(owned);
-    return takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, owned, 0);
 }
 
-/// Frees all but the newest `CHECKPOINT_HOT_KEPT` of an ascending checkpoint list.
+/// Enforces `ssm_checkpoint_max`, strips released placeholders, and collapses QSA history to one
+/// carrier on an owned ascending checkpoint list (used on paths that do not run a two-list merge).
+pub fn boundCheckpointListCapAlloc(
+    allocator: std.mem.Allocator,
+    ssm_checkpoint_max: u32,
+    cp_thin: trunk_mod.ThinPolicy,
+    arrays_on: ?mlx.mlx_stream,
+    qsa_history_required: bool,
+    list: *?[]SSMCheckpoint,
+    cap: *usize,
+) void {
+    const cps = list.* orelse return;
+    var has_released = false;
+    for (cps) |*cp| {
+        if (cp.isReleased()) {
+            has_released = true;
+            break;
+        }
+    }
+    if (!has_released and (ssm_checkpoint_max == 0 or cps.len <= ssm_checkpoint_max)) {
+        keepOnlyLatestQsaHistory(cps);
+        if (takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, cps, cap.*)) |kept| {
+            list.* = kept;
+        } else {
+            list.* = null;
+            cap.* = 0;
+        }
+        return;
+    }
+    var live = std.ArrayList(SSMCheckpoint).empty;
+    live.ensureTotalCapacity(allocator, cps.len) catch {
+        keepOnlyLatestQsaHistory(cps);
+        return;
+    };
+    for (cps) |*cp| {
+        if (cp.isReleased()) {
+            cp.deinit(allocator);
+        } else {
+            live.appendAssumeCapacity(cp.*);
+        }
+    }
+    const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
+    if (full.len > 0) allocator.free(full);
+    cap.* = 0;
+    if (live.items.len == 0) {
+        live.deinit(allocator);
+        list.* = null;
+        return;
+    }
+    thinCheckpointList(allocator, &live, ssm_checkpoint_max, cp_thin, arrays_on);
+    const owned = live.toOwnedSlice(allocator) catch {
+        for (live.items) |*cp| cp.deinit(allocator);
+        live.deinit(allocator);
+        list.* = null;
+        return;
+    };
+    keepOnlyLatestQsaHistory(owned);
+    list.* = takeCpsIfQsaBankCapAlloc(allocator, qsa_history_required, owned, 0);
+}
+
+/// Frees all but the newest `CHECKPOINT_HOT_KEPT` live checkpoints (plus any live post-`text_len`
+/// media checkpoints) of an ascending checkpoint list, stripping released placeholders and keeping
+/// only the latest QSA history carrier.
 pub fn keepNewestCheckpointsCapAlloc(allocator: std.mem.Allocator, list: *?[]SSMCheckpoint, cap: *usize, text_len: usize) void {
     const cps = list.* orelse return;
     const newest: usize = CHECKPOINT_HOT_KEPT;
+    var live_total: usize = 0;
+    for (cps) |*cp| live_total += @intFromBool(!cp.isReleased());
+    var live_seen: usize = 0;
     var n_keep: usize = 0;
-    for (cps, 0..) |*cp, i| {
-        if (cps.len - i <= newest or cp.pos > text_len) n_keep += 1;
+    for (cps) |*cp| {
+        const released = cp.isReleased();
+        const live_after: usize = if (released) 0 else live_total - live_seen - 1;
+        if (!released) live_seen += 1;
+        if (prefix_policy.keepNewestCheckpointEntry(released, cp.pos, text_len, live_after, newest)) n_keep += 1;
     }
-    if (n_keep == cps.len) return;
+    if (n_keep == cps.len) {
+        keepOnlyLatestQsaHistory(cps);
+        return;
+    }
     if (n_keep == 0) {
         for (cps) |*cp| cp.deinit(allocator);
         const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
@@ -842,9 +923,13 @@ pub fn keepNewestCheckpointsCapAlloc(allocator: std.mem.Allocator, list: *?[]SSM
         return;
     }
     const kept = allocator.alloc(SSMCheckpoint, n_keep) catch return;
+    live_seen = 0;
     var at: usize = 0;
-    for (cps, 0..) |*cp, i| {
-        if (cps.len - i <= newest or cp.pos > text_len) {
+    for (cps) |*cp| {
+        const released = cp.isReleased();
+        const live_after: usize = if (released) 0 else live_total - live_seen - 1;
+        if (!released) live_seen += 1;
+        if (prefix_policy.keepNewestCheckpointEntry(released, cp.pos, text_len, live_after, newest)) {
             kept[at] = cp.*;
             at += 1;
         } else {
@@ -853,6 +938,7 @@ pub fn keepNewestCheckpointsCapAlloc(allocator: std.mem.Allocator, list: *?[]SSM
     }
     const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
     if (full.len > 0) allocator.free(full);
+    keepOnlyLatestQsaHistory(kept);
     list.* = kept;
     cap.* = 0;
 }
@@ -1593,6 +1679,18 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const donor_cps = self.entries.items[donor.idx].ssm_checkpoints.?;
                 const prompt_cap = @min(if (prompt_len == 0) eff_tokens.len else prompt_len, eff_tokens.len);
                 const inherit_limit = @min(donor.shared, prompt_cap);
+                // When the SSD record already captured donor checkpoints (`hot_keeps_newest`) and this turn's own
+                // live checkpoints strictly above `inherit_limit` already fill `CHECKPOINT_HOT_KEPT`, any inherited
+                // donor checkpoint would be immediately discarded by `keepNewestCheckpoints` below — skip the GPU slice.
+                if (hot_keeps_newest and eff_media_start == null) {
+                    if (eff_cps) |own| {
+                        var above: usize = 0;
+                        for (own) |*cp| {
+                            if (!cp.isReleased() and cp.pos > inherit_limit) above += 1;
+                        }
+                        if (above >= CHECKPOINT_HOT_KEPT) break :inherit;
+                    }
+                }
                 const cloned = (cloneCheckpointsWithBank(self.allocator, donor_cps, inherit_limit, budget, types.arraysStream(self.arrays_on)) catch |err| {
                     log.warn("  [hot-cache] checkpoint inheritance failed: {s}\n", .{@errorName(err)});
                     break :inherit;
@@ -1725,7 +1823,11 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const ring_bytes = ringCpsBytes(e.ring_cps);
                 self.current_kv_bytes -|= e.kv_bytes;
 
-                if (hot_keeps_newest) keepNewestCheckpointsCap(self, &merged_cps, &merged_cps_cap, record_text);
+                if (hot_keeps_newest) {
+                    keepNewestCheckpointsCap(self, &merged_cps, &merged_cps_cap, record_text);
+                } else {
+                    boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &merged_cps, &merged_cps_cap);
+                }
                 var merged_ssm_bytes: u64 = 0;
                 if (merged_cps) |cps| {
                     for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
@@ -1790,11 +1892,16 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
 
             if (hot_keeps_newest) {
                 keepNewestCheckpoints(self, &eff_cps, record_text);
+            } else if (eff_cps != null) {
+                var eff_cap: usize = 0;
+                boundCheckpointListCapAlloc(self.allocator, self.ssm_checkpoint_max, self.cp_thin, self.arrays_on, self.qsa_history_required, &eff_cps, &eff_cap);
+            }
+            {
                 var kept_bytes: u64 = 0;
                 if (eff_cps) |cps| for (cps) |*cp| {
                     kept_bytes += ssmCheckpointBytes(cp);
                 };
-                new_bytes -|= new_ssm_bytes -| kept_bytes;
+                new_bytes = (new_bytes -| new_ssm_bytes) + kept_bytes;
                 new_ssm_bytes = kept_bytes;
             }
             const ssd_already_covers = if (restored) |r| eff_tokens.len <= r.rows else false;
@@ -1959,11 +2066,9 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
             const s = self.arrays_on orelse caller_stream;
             if (!self.ssd_first) return;
-            if (self.entries.items.len <= 1) return;
+            if (self.entries.items.len <= @max(self.session_floor, 1)) return;
             const d = if (self.disk) |*dd| dd else return;
 
-            var newest_used: u64 = 0;
-            for (self.entries.items) |*e| newest_used = @max(newest_used, e.last_used);
             const keep_from = keptFrom(self);
 
             _ = d.harvestWriteFailures();
@@ -1972,10 +2077,8 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             var idle_bytes: u64 = 0;
             for (self.entries.items) |*e| {
                 e.spill_durable = false;
-                if (e.last_used == newest_used) continue;
-                if (e.checkout != null) continue;
-                if (e.vision_key != 0) continue;
-                if (e.last_used < keep_from) idle_bytes +|= e.kv_bytes;
+                if (!prefix_policy.idleSpillEligible(e.last_used, keep_from, e.checkout != null, e.vision_key)) continue;
+                idle_bytes +|= e.kv_bytes;
                 if (spillOneIdleEntry(d, e, errs_before, s)) spilled += 1;
             }
 

@@ -2771,10 +2771,14 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
         ) void {
             if (self.held.items.len == 0) return;
             var spare: ?usize = null;
+            var forked_parents: prefix_policy.ForkedHeldParents = .{};
             for (self.held.items, 0..) |h, j| {
-                if (index.restoringPos(self, h.id) == h.pos) continue;
-                if (h.pos < top and heldMatchFor(self, h, id, tokens, has_tools, config, media) == .extended) {
-                    if (spare == null or h.pos > self.held.items[spare.?].pos or (h.pos == self.held.items[spare.?].pos and h.id == id)) spare = j;
+                const match = heldMatchFor(self, h, id, tokens, has_tools, config, media);
+                if (h.pos < top and match == .extended) {
+                    if (index.restoringPos(self, h.id) != h.pos) {
+                        if (spare == null or h.pos > self.held.items[spare.?].pos or (h.pos == self.held.items[spare.?].pos and h.id == id)) spare = j;
+                    }
+                    if (h.id != id) forked_parents.record(h.id, h.pos);
                 }
             }
             const spare_key: ?struct { id: u64, pos: u32 } = if (spare) |j| .{ .id = self.held.items[j].id, .pos = self.held.items[j].pos } else null;
@@ -2795,7 +2799,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     i += 1;
                     continue;
                 };
-                if (h.pos < top and match == .extended) {
+                const superseded_fork_tip = match == .none and forked_parents.isSupersededTip(h.id, h.pos);
+                if ((h.pos < top and match == .extended) or superseded_fork_tip) {
                     if (h.id == id) {
                         for (pairs.items, 0..) |pr, j| if (pr.pos == h.pos) {
                             _ = pairs.orderedRemove(j);
