@@ -658,6 +658,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         pub fn declineIncoming(self: *HotPrefixCache, incoming: *Entry, cap: []const u8) bool {
             if (entryNeedsLazySpill(self.lazyDiskPersist(), incoming)) {
                 if (self.disk) |*d| {
+                    if (self.qsa_history_required) d.qsa_history_required = true;
                     d.last_store_id = null;
                     if (persistEntryToDisk(d, incoming, types.arraysStream(self.arrays_on), true) == .persisted) {
                         self.lazy_eviction_spills += 1;
@@ -833,6 +834,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // `truncateCheckpointsCap` mutate/free `e.ssm_checkpoints` (preventing UAF & checkpoint loss).
             if (entryNeedsLazySpill(self.lazyDiskPersist(), e)) {
                 if (self.disk) |*d| {
+                    if (self.qsa_history_required) d.qsa_history_required = true;
                     switch (persistEntryToDisk(d, e, stream, true)) {
                         .persisted => {
                             e.disk_dirty = false;
@@ -1009,6 +1011,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             self.current_kv_bytes -|= evicted.kv_bytes;
             if (spill and entryNeedsLazySpill(self.lazyDiskPersist(), &evicted)) {
                 if (self.disk) |*d| {
+                    if (self.qsa_history_required) d.qsa_history_required = true;
                     if (persistEntryToDisk(d, &evicted, types.arraysStream(self.arrays_on), true) == .persisted) {
                         self.lazy_eviction_spills += 1;
                         log.info("  [hot-cache] lazy-spilled evicted entry to SSD ({s}; key={x}; {d} tokens)\n", .{ reason, key, tokens_len });
@@ -1101,6 +1104,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 var evicted = self.deferred_evicts.orderedRemove(0);
                 if (entryNeedsLazySpill(self.lazyDiskPersist(), &evicted)) {
                     if (self.disk) |*d| {
+                        if (self.qsa_history_required) d.qsa_history_required = true;
                         if (persistEntryToDisk(d, &evicted, s, true) == .persisted) {
                             self.lazy_eviction_spills += 1;
                             log.info("  [hot-cache] lazy-spilled evicted entry to SSD (max_kv_tokens; key={x}; {d} tokens)\n", .{ evicted.cache_key, evicted.tokens.len });

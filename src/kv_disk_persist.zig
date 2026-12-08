@@ -219,11 +219,24 @@ pub fn rowBytes(a: mlx.mlx_array) u64 {
     return nbytesOf(a) / @as(u64, @intCast(sh[2]));
 }
 
+/// Structural mirror of `qwen4_qsa_state.snapshotHasLoopExtraKv` for top-level `checkpointFileBytes`
+/// (which sits outside `Ops` so this Rank-4 leaf never imports `arch/prefix.zig`).
+fn isLoopExtraQsaPointLayer(l: *const trunk.SSMCacheEntrySnapshot) bool {
+    return !l.initialized and l.qsa_rows > 0 and l.conv_state.ctx != null and l.ssm_state.ctx != null;
+}
+
 pub fn checkpointFileBytes(cp: *const trunk.SSMCheckpoint) u64 {
     var n: u64 = FILE_OVERHEAD_BYTES + cp.released_bytes;
-    for (cp.layers) |*l| for ([_]mlx.mlx_array{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled }) |a| {
-        if (a.ctx != null) n += nbytesOf(a) + TENSOR_OVERHEAD_BYTES;
-    };
+    for (cp.layers) |*l| {
+        const skip_loop_xkv = isLoopExtraQsaPointLayer(l) and !disk_placement.test_ssm_write_qsa_aux;
+        if (!skip_loop_xkv) {
+            if (l.conv_state.ctx != null) n += nbytesOf(l.conv_state) + TENSOR_OVERHEAD_BYTES;
+            if (l.ssm_state.ctx != null) n += nbytesOf(l.ssm_state) + TENSOR_OVERHEAD_BYTES;
+        }
+        for ([_]mlx.mlx_array{ l.aux_state, l.qsa_pooled }) |a| {
+            if (a.ctx != null) n += nbytesOf(a) + TENSOR_OVERHEAD_BYTES;
+        }
+    }
     return n;
 }
 
@@ -1488,6 +1501,7 @@ fn validateHooks(comptime DiskTier: type, comptime prefix_arch: type) void {
         "entries",
         "total_bytes",
         "last_store_id",
+        "qsa_history_required",
         "fs",
     };
     inline for (required_fields) |field| {
@@ -1497,8 +1511,10 @@ fn validateHooks(comptime DiskTier: type, comptime prefix_arch: type) void {
     }
     if (!@hasDecl(prefix_arch, "aux")) @compileError("kv_disk_persist.Ops: prefix_arch missing required decl 'aux'");
     if (!@hasDecl(prefix_arch, "disk")) @compileError("kv_disk_persist.Ops: prefix_arch missing required decl 'disk'");
-    if (!@hasDecl(prefix_arch.aux, "snapshotHasQsaHistory")) {
-        @compileError("kv_disk_persist.Ops: prefix_arch.aux missing required decl 'snapshotHasQsaHistory'");
+    inline for (.{ "snapshotHasQsaHistory", "snapshotHasLoopExtraKv", "checkpointHasQsaPooled", "checkpointListHasQsaPooled" }) |hook| {
+        if (!@hasDecl(prefix_arch.aux, hook)) {
+            @compileError("kv_disk_persist.Ops: prefix_arch.aux missing required decl '" ++ hook ++ "'");
+        }
     }
     inline for (.{ "linkInheritedQsa", "persistQsaHistory", "newestQsaCheckpoint", "qsaHistoryRowsOf" }) |hook| {
         if (!@hasDecl(prefix_arch.disk, hook)) {
@@ -1772,11 +1788,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             const spec_bytes = specFileBytes(dflash_snap) + specFileBytes(mtp_snap);
             self.ssm_budget = pointBudget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes);
 
-            var target = selectStoreTarget(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
+            var target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
             if (target.superseded) return .persisted;
             if (self.ssd_first and index.refreshDiskBudgetIfDue(self)) {
                 self.ssm_budget = pointBudget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes);
-                target = selectStoreTarget(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
+                target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
                 if (target.superseded) return .persisted;
             }
             const fit = budgetTarget(self, kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes) orelse {
@@ -1785,8 +1801,10 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             };
             var filtered_cps: FilteredCps = .{ .slice = ssm_checkpoints };
             defer filtered_cps.deinit(self.allocator);
+            var qsa_pooled_stripped = false;
             if (fit < kv_target) {
                 log.info("  [disk-cache] {d}-token record over the {d:.1} MB budget: persisting {d} tokens\n", .{ kv_target, mib(self.max_bytes), fit });
+                const had_qsa_pooled = if (ssm_checkpoints) |orig| prefix_arch.aux.checkpointListHasQsaPooled(orig) else false;
                 kv_target = fit;
                 tokens = all_tokens[0..fit];
                 const cut_media = prefix_policy.truncatedMediaKey(p.media_chain, media.key, if (media.start) |ms| @as(usize, ms) else null, fit);
@@ -1794,19 +1812,21 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 dflash_snap = null;
                 mtp_snap = null;
                 filtered_cps = try filterCpsUpTo(self.allocator, ssm_checkpoints, kv_target);
+                qsa_pooled_stripped = had_qsa_pooled and (filtered_cps.slice == null or !prefix_arch.aux.checkpointListHasQsaPooled(filtered_cps.slice.?));
                 ssm_checkpoints = filtered_cps.slice;
                 if (ringed) {
                     const srcs = try ringSources(self, kv_entries, kv_target, ring.?);
                     self.allocator.free(ring_srcs);
                     ring_srcs = srcs;
                 }
-                target = selectStoreTarget(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
+                const target_qsa_cps = if (qsa_pooled_stripped) null else ssm_checkpoints;
+                target = selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, target_qsa_cps, dflash_snap, mtp_snap, ring_srcs);
                 if (target.superseded) return .persisted;
             }
             const extend_idx = target.extend_idx;
             const ssm_only_idx = target.ssm_only_idx;
             if (self.store_declined) return .skipped;
-            if (ssm_only_idx) |i| return appendSsmOnly(self, i, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs, s);
+            if (ssm_only_idx) |i| return appendSsmOnlyImpl(self, i, ssm_checkpoints, qsa_pooled_stripped, dflash_snap, mtp_snap, ring_srcs, s);
 
             const sw = io_util.Stopwatch.init(self.io);
 
@@ -1845,6 +1865,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 }
             };
             var inherited_qsa = if (extend_idx) |i| self.entries.items[i].inherited_qsa else false;
+            var inherited_qsa_has_pooled = if (extend_idx) |i| self.entries.items[i].qsa_has_pooled else false;
             var qsa_own: []const SideSeg = if (extend_idx) |i| self.entries.items[i].qsa_segs else &.{};
             var qsa_own_inherited: u32 = if (extend_idx) |i| self.entries.items[i].qsa_segs_inherited else 0;
             var inherited_qsa_rows: u32 = if (extend_idx) |i| self.entries.items[i].qsa_history_rows else 0;
@@ -1861,6 +1882,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                     inherited_qsa = true;
                     inherited_qsa_rows = self.entries.items[d.idx].qsa_history_rows;
                     inherited_qsa_bytes = self.entries.items[d.idx].qsa_history_bytes;
+                    inherited_qsa_has_pooled = self.entries.items[d.idx].qsa_has_pooled;
                     qsa_own = self.entries.items[d.idx].qsa_segs;
                     qsa_own_inherited = @intCast(qsa_own.len);
                 }
@@ -1926,16 +1948,8 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 chunk_complete and mod.specWorkPending(&self.entries.items[i], dflash_snap, mtp_snap)
             else
                 false;
-            const qsa_work_pending: bool = blk: {
-                const cps = ssm_checkpoints orelse break :blk false;
-                const src = prefix_arch.disk.newestQsaCheckpoint(cps) orelse break :blk false;
-                const rows: u32 = @intCast(prefix_arch.disk.qsaHistoryRowsOf(src));
-                if (rows == 0) break :blk false;
-                const clamped = @min(inherited_qsa_rows, prefix_rows);
-                if (!inherited_qsa and inherited_qsa_bytes > 0 and rows <= clamped) break :blk false;
-                if (inherited_qsa and rows <= clamped) break :blk false;
-                break :blk true;
-            };
+            const qsa_cps = if (qsa_pooled_stripped) null else ssm_checkpoints;
+            const qsa_work_pending = qsaWorkPendingFor(self, qsa_cps, inherited_qsa, inherited_qsa_rows, inherited_qsa_bytes, inherited_qsa_has_pooled, prefix_rows, false);
             if (kv_len <= old_kv and tokens.len <= old_tokens_len and !spec_work_pending and !qsa_work_pending and std.mem.eql(u32, ssm_res.positions, old_ssm_pos) and mod.ringsEqual(rings, old_rings)) {
                 dropNewlyHeld(self, id, pre_held.items);
                 chunk_sizes.deinit(self.allocator);
@@ -1953,7 +1967,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .donor_id = if (side_donor) |d| d.id else null,
                 .donor = if (side_donor) |d| self.entries.items[d.idx].qsa_segs else &.{},
             };
-            const qsa_res = try prefix_arch.disk.persistQsaHistory(self, dir_rel, ssm_checkpoints, inherited_qsa, inherited_qsa_rows, inherited_qsa_bytes, prefix_rows, s, qsa_prev);
+            const qsa_res = try prefix_arch.disk.persistQsaHistory(self, dir_rel, qsa_cps, inherited_qsa, inherited_qsa_rows, inherited_qsa_bytes, inherited_qsa_has_pooled, prefix_rows, s, qsa_prev);
             errdefer self.allocator.free(qsa_res.segs);
             written_bytes += qsa_res.written;
             const complete = chunk_complete and ssm_res.complete;
@@ -2033,6 +2047,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 .qsa_history_bytes = if (qsa_res.inherited) inherited_qsa_bytes else qsa_res.bytes,
                 .qsa_history_rows = qsa_res.rows,
                 .inherited_qsa = qsa_res.inherited,
+                .qsa_has_pooled = qsa_res.has_pooled,
                 .qsa_segs = qsa_res.segs,
                 .qsa_segs_inherited = qsa_res.segs_inherited,
                 .rings = rings,
@@ -2114,6 +2129,19 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             ring_srcs: []const mod.RingSource,
             s: mlx.mlx_stream,
         ) !PersistOutcome {
+            return appendSsmOnlyImpl(self, idx, ssm_checkpoints, false, dflash_snap, mtp_snap, ring_srcs, s);
+        }
+
+        fn appendSsmOnlyImpl(
+            self: *DiskTier,
+            idx: usize,
+            ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
+            qsa_pooled_stripped: bool,
+            dflash_snap: ?SpecCommit,
+            mtp_snap: ?SpecCommit,
+            ring_srcs: []const mod.RingSource,
+            s: mlx.mlx_stream,
+        ) !PersistOutcome {
             const dir_rel = try std.fmt.allocPrint(self.allocator, "{s}/e{d}", .{ self.root, self.entries.items[idx].id });
             defer self.allocator.free(dir_rel);
             const live = &self.entries.items[idx];
@@ -2123,9 +2151,11 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             defer self.allocator.free(old_ssm_pos);
             const old_ssm_bytes = try self.allocator.dupe(u64, live.ssm_bytes);
             defer self.allocator.free(old_ssm_bytes);
+            const had_qsa_pooled = qsa_pooled_stripped or (if (ssm_checkpoints) |orig| prefix_arch.aux.checkpointListHasQsaPooled(orig) else false);
             const filtered_cps = try filterCpsUpTo(self.allocator, ssm_checkpoints, e.kv_len);
             defer filtered_cps.deinit(self.allocator);
             const cps_clamped = filtered_cps.slice;
+            const qsa_cps = if (had_qsa_pooled and (cps_clamped == null or !prefix_arch.aux.checkpointListHasQsaPooled(cps_clamped.?))) null else cps_clamped;
             var written_bytes: u64 = 0;
             const media: CommitMedia = .{ .key = e.vision_key, .start = e.media_start };
             var pre_held = std.ArrayList(u32).empty;
@@ -2139,7 +2169,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             errdefer ssm_res.deinit(self.allocator);
             const rings = try persistRings(self, e.id, dir_rel, e.quant, e.rings, ring_srcs, &written_bytes, s);
             errdefer self.allocator.free(rings);
-            const qsa_res = try prefix_arch.disk.persistQsaHistory(self, dir_rel, cps_clamped, e.inherited_qsa, e.qsa_history_rows, e.qsa_history_bytes, e.kv_len, s, .{ .id = e.id, .own = e.qsa_segs, .own_inherited = e.qsa_segs_inherited });
+            const qsa_res = try prefix_arch.disk.persistQsaHistory(self, dir_rel, qsa_cps, e.inherited_qsa, e.qsa_history_rows, e.qsa_history_bytes, e.qsa_has_pooled, e.kv_len, s, .{ .id = e.id, .own = e.qsa_segs, .own_inherited = e.qsa_segs_inherited });
             errdefer self.allocator.free(qsa_res.segs);
             e.qsa_segs = qsa_res.segs;
             e.qsa_segs_inherited = qsa_res.segs_inherited;
@@ -2172,10 +2202,12 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             if (qsa_res.inherited) {
                 e.inherited_qsa = true;
                 e.qsa_history_rows = qsa_res.rows;
+                e.qsa_has_pooled = qsa_res.has_pooled;
             } else if (qsa_res.bytes > 0) {
                 e.qsa_history_bytes = qsa_res.bytes;
                 e.qsa_history_rows = qsa_res.rows;
                 e.inherited_qsa = false;
+                e.qsa_has_pooled = qsa_res.has_pooled;
             }
             const live_now = &self.entries.items[idx];
             const delta: i64 = @as(i64, @intCast(nonChunkBytes(e))) - @as(i64, @intCast(nonChunkBytes(live_now)));
@@ -2353,6 +2385,22 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             mtp_snap: ?SpecCommit,
             ring_srcs: []const mod.RingSource,
         ) StoreTarget {
+            return selectStoreTargetWithQsa(self, tokens, kv_target, has_tools, config, media, ssm_checkpoints, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
+        }
+
+        fn selectStoreTargetWithQsa(
+            self: *DiskTier,
+            tokens: []const u32,
+            kv_target: u32,
+            has_tools: bool,
+            config: kv_quant.KVQuantConfig,
+            media: CommitMedia,
+            ssm_checkpoints: ?[]const trunk.SSMCheckpoint,
+            qsa_cps: ?[]const trunk.SSMCheckpoint,
+            dflash_snap: ?SpecCommit,
+            mtp_snap: ?SpecCommit,
+            ring_srcs: []const mod.RingSource,
+        ) StoreTarget {
             var t: StoreTarget = .{};
             for (self.entries.items, 0..) |*e, i| {
                 if (e.poisoned) continue;
@@ -2364,6 +2412,7 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                         if (e.kv_len >= kv_target) {
                             if (shares < tokens.len) continue;
                             if (!ssmWorkPending(self, e, ssm_checkpoints, kv_target) and
+                                !qsaWorkPending(self, e, qsa_cps) and
                                 !mod.specWorkPending(e, dflash_snap, mtp_snap) and
                                 !ringWorkPending(self, e, ring_srcs))
                             {
@@ -2381,6 +2430,42 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
                 }
             }
             return t;
+        }
+
+        fn qsaWorkPendingFor(
+            self: *const DiskTier,
+            qsa_cps: ?[]const trunk.SSMCheckpoint,
+            inherited: bool,
+            inherited_rows: u32,
+            held_bytes: u64,
+            held_has_pooled: bool,
+            prefix_rows: u32,
+            cap_to_prefix: bool,
+        ) bool {
+            const cps = qsa_cps orelse return false;
+            const src = prefix_arch.disk.newestQsaCheckpoint(cps) orelse return false;
+            const src_has_pooled = prefix_arch.aux.checkpointHasQsaPooled(src);
+            if (!src_has_pooled and (self.qsa_history_required or held_has_pooled)) return false;
+            const raw_rows: u32 = @intCast(prefix_arch.disk.qsaHistoryRowsOf(src));
+            const rows: u32 = if (cap_to_prefix) @min(raw_rows, prefix_rows) else raw_rows;
+            if (rows == 0) return false;
+            const clamped = @min(inherited_rows, prefix_rows);
+            const can_keep_held = !src_has_pooled or held_has_pooled;
+            if (can_keep_held and !inherited and held_bytes > 0 and rows <= clamped) return false;
+            if (can_keep_held and inherited and rows <= clamped) return false;
+            return true;
+        }
+
+        fn qsaWorkPending(self: *const DiskTier, e: *const IndexEntry, qsa_cps: ?[]const trunk.SSMCheckpoint) bool {
+            const cps = qsa_cps orelse return false;
+            if (cps.len == 0) return false;
+            const had_pooled = prefix_arch.aux.checkpointListHasQsaPooled(cps);
+            var clamped_end: usize = cps.len;
+            while (clamped_end > 0 and cps[clamped_end - 1].pos > e.kv_len) : (clamped_end -= 1) {}
+            const clamped_cps = cps[0..clamped_end];
+            if (clamped_cps.len == 0) return false;
+            if (had_pooled and !prefix_arch.aux.checkpointListHasQsaPooled(clamped_cps)) return false;
+            return qsaWorkPendingFor(self, clamped_cps, e.inherited_qsa, e.qsa_history_rows, e.qsa_history_bytes, e.qsa_has_pooled, e.kv_len, true);
         }
 
         pub fn ssmWorkPending(self: *DiskTier, e: *const IndexEntry, cps_opt: ?[]const trunk.SSMCheckpoint, kv_limit: u32) bool {
@@ -2539,16 +2624,18 @@ pub fn Ops(comptime DiskTier: type, comptime prefix_arch: type, comptime chunkSh
             }
             for (cp.layers, 0..) |l, li| {
                 const qsa_hist = prefix_arch.aux.snapshotHasQsaHistory(&l);
+                const skip_loop_xkv_layer = prefix_arch.aux.snapshotHasLoopExtraKv(&l) and !disk_placement.test_ssm_write_qsa_aux;
                 const names = .{ "conv", "ssm", "aux", "pooled" };
                 const arrs = .{ l.conv_state, l.ssm_state, l.aux_state, l.qsa_pooled };
                 inline for (names, arrs) |name, arr| {
                     const skip_qsa = qsa_hist and !disk_placement.test_ssm_write_qsa_aux and (comptime std.mem.eql(u8, name, "pooled"));
+                    const skip_loop_xkv = skip_loop_xkv_layer and (comptime std.mem.eql(u8, name, "conv") or std.mem.eql(u8, name, "ssm"));
                     const grows = mod.growable(divs, span, li, arr);
                     const cut = grown_k > 0 and grows;
                     const from: usize = if (cut) @as(usize, grown_k) * span / divs[li] else 0;
                     const total_rows: usize = if (cut) @intCast(mlx.getShape(arr)[0]) else 0;
                     if (cut and from > total_rows) return error.DiskCacheCorruptSsm;
-                    if (arr.ctx != null and !skip_qsa and !(cut and from == total_rows)) {
+                    if (arr.ctx != null and !skip_qsa and !skip_loop_xkv and !(cut and from == total_rows)) {
                         const key = try std.fmt.allocPrint(self.allocator, "l{d}." ++ name, .{li});
                         errdefer self.allocator.free(key);
                         var owned = mlx.mlx_array_new();

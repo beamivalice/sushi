@@ -61,6 +61,7 @@ pub const aux = struct {
     pub const growQsaHistoryAhead = qsa_state.growQsaHistoryAhead;
     pub const sliceQsaHistoryOntoCheckpoint = qsa_state.sliceQsaHistoryOntoCheckpoint;
     pub const snapshotHasQsaHistory = qsa_state.snapshotHasQsaHistory;
+    pub const snapshotHasLoopExtraKv = qsa_state.snapshotHasLoopExtraKv;
 };
 
 /// The in-checkpoint MTP head's snapshot (KV and QSA aux together) adopted into the model's own head. Null leaves
@@ -148,6 +149,8 @@ pub fn layoutKey(allocator: std.mem.Allocator, tag: []const u8, pick_tolerance: 
     try key.appendSlice(allocator, tag);
     if (pick_tolerance > 0) try key.print(allocator, "-pick{x:0>8}", .{@as(u32, @bitCast(pick_tolerance))});
     if (cache_bias > 0) try key.print(allocator, "-cbias{x:0>8}", .{@as(u32, @bitCast(cache_bias))});
-    if (loop_key) |lk| try key.print(allocator, "-loop-t{d}-{x:0>16}", .{ lk.depth, lk.digest });
+    // v2 isolates segmented extra-pass QSA K/V in `qsa.safetensors` + stripped `s<pos>` points
+    // from pre-PR-657 caches whose `qsa.safetensors` lacked `.xk`/`.xv` tensors.
+    if (loop_key) |lk| try key.print(allocator, "-loop-v2-t{d}-{x:0>16}", .{ lk.depth, lk.digest });
     return try key.toOwnedSlice(allocator);
 }

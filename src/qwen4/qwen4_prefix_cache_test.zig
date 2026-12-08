@@ -2281,3 +2281,11 @@ test "Cooler writeThroughHybrid avoids full pooled copy and trims pool across wr
     try pcArrEqual(s, live[0].qsa_pooled, dst_ssm[0].qsa_pooled);
     try pcArrEqual(s, live[2].qsa_pooled, dst_ssm[2].qsa_pooled);
 }
+
+test "qwen4_prefix.layoutKey isolates loop v2 namespace from pre-PR-657 caches while keeping stock T=1 null" {
+    const qwen4_prefix = @import("qwen4_prefix.zig");
+    try testing.expect((try qwen4_prefix.layoutKey(testing.allocator, "qwen4", 0, 0, null)) == null);
+    const k = (try qwen4_prefix.layoutKey(testing.allocator, "qwen4", 0, 0, .{ .depth = 2, .digest = 0x1234abcd })) orelse return error.TestUnexpectedResult;
+    defer testing.allocator.free(k);
+    try testing.expectEqualStrings("qwen4-loop-v2-t2-000000001234abcd", k);
+}
