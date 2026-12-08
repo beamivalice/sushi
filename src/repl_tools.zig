@@ -317,6 +317,24 @@ const named_entities = [_]struct { []const u8, []const u8 }{
 
 const Entity = struct { bytes: [4]u8, len: u3, consumed: usize };
 
+/// A 16-lane comparison result as a bitmask: lane `k` is bit `k`. Zig 0.17 has no bitwise
+/// operators on `@Vector(16, bool)`, so every mask is folded into a `u16` first.
+inline fn maskOf(v: @Vector(16, bool)) u16 {
+    return @bitCast(v);
+}
+
+/// ASCII whitespace as `std.ascii.isWhitespace` sees it: 0x09..0x0D is one contiguous range, plus 0x20.
+inline fn wsMask(v: Vec16) u16 {
+    const ctl = maskOf(v >= @as(Vec16, @splat(0x09))) & maskOf(v <= @as(Vec16, @splat(0x0D)));
+    return ctl | maskOf(v == @as(Vec16, @splat(' ')));
+}
+
+/// A byte the `TextSink.text` walk appends as itself: not '&' and, outside `pre`, not whitespace.
+inline fn ordinaryByte(b: u8, pre: bool) bool {
+    if (b == '&') return false;
+    return pre or !std.ascii.isWhitespace(b);
+}
+
 /// Decodes the entity at `s[0] == '&'`; null leaves the `&` literal. A
 /// non-breaking space decodes to a plain space so it collapses like one.
 fn decodeEntity(s: []const u8) ?Entity {
@@ -395,6 +413,31 @@ const TextSink = struct {
     fn text(t: *TextSink, s: []const u8, pre: bool) !void {
         var i: usize = 0;
         while (i < s.len and !t.full) {
+            // ── the ordinary run at `i`: neither '&' nor (outside `pre`) ASCII whitespace ──
+            var end = i;
+            while (end + 16 <= s.len) {
+                const v: Vec16 = s[end..][0..16].*;
+                const bits = if (pre) maskOf(v != @as(Vec16, @splat('&'))) else ~(wsMask(v) | maskOf(v == @as(Vec16, @splat('&'))));
+                if (bits == 0xFFFF) {
+                    end += 16;
+                    continue;
+                }
+                end += @ctz(~bits);
+                break;
+            }
+            while (end < s.len and ordinaryByte(s[end], pre)) end += 1;
+            if (end > i) {
+                // Inline `raw` for the whole run. The scalar walk appends one byte per `raw` call and
+                // stops as soon as the buffer passes `max`, so the run is capped at the byte that
+                // crosses it (and at one byte when `flush` has already crossed it).
+                try t.flush();
+                const take = @min(end - i, @max((t.max +| 1) -| t.out.items.len, 1));
+                try t.out.appendSlice(t.allocator, s[i..][0..take]);
+                if (t.out.items.len > t.max) t.full = true;
+                i += take;
+                continue;
+            }
+
             var ent: Entity = .{ .bytes = .{ s[i], 0, 0, 0 }, .len = 1, .consumed = 1 };
             if (s[i] == '&') ent = decodeEntity(s[i..]) orelse ent;
             i += ent.consumed;
@@ -938,14 +981,47 @@ fn boolArg(args: std.json.Value, key: []const u8) bool {
     return v == .bool and v.bool;
 }
 
+const Vec16 = @Vector(16, u8);
+
 /// Filters bytes bound for the user's terminal: text, `\n`, `\t` and valid UTF-8 pass; other control bytes, DEL, C1
 /// and whole ESC sequences are dropped. The state spans calls, so an ESC split across stream deltas is still caught.
 pub const TermFilter = struct {
     state: enum { text, esc, csi, string } = .text,
 
+    /// Bytes the `.text` state passes through as themselves: 0x20..0x7E (not 0x7F), plus `\n` and `\t`.
+    inline fn passMask(v: Vec16) u16 {
+        const printable = maskOf(v >= @as(Vec16, @splat(0x20))) & maskOf(v <= @as(Vec16, @splat(0x7E)));
+        return printable | maskOf(v == @as(Vec16, @splat('\n'))) | maskOf(v == @as(Vec16, @splat('\t')));
+    }
+
     pub fn write(f: *TermFilter, w: *std.Io.Writer, bytes: []const u8) !void {
         var i: usize = 0;
         while (i < bytes.len) {
+            // ── the pass-through run at `i` (only in `.text`) ──
+            if (f.state == .text) {
+                var end = i;
+                while (end + 16 <= bytes.len) {
+                    const v: Vec16 = bytes[end..][0..16].*;
+                    const m = passMask(v);
+                    if (m == 0xFFFF) {
+                        end += 16;
+                        continue;
+                    }
+                    end += @ctz(~m);
+                    break;
+                }
+                while (end < bytes.len) : (end += 1) {
+                    const b = bytes[end];
+                    if (b == 0x1b or b >= 0x80) break;
+                    if (!((b >= 0x20 and b != 0x7f) or b == '\n' or b == '\t')) break;
+                }
+                if (end > i) {
+                    try w.writeAll(bytes[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
+
             const b = bytes[i];
             switch (f.state) {
                 .text => {
@@ -2898,4 +2974,235 @@ test "utf8Floor, search_files, and read_file keep UTF-8 truncation aligned to co
     defer r_out.deinit(a);
     try std.testing.expect(std.unicode.utf8ValidateSlice(r_out.text));
     try std.testing.expect(std.mem.indexOf(u8, r_out.text, "[truncated: showing the first 262143 bytes of 262146]") != null);
+}
+
+test "repl tools: TermFilter.write 16-byte pass-through run matches the per-byte state machine" {
+    const allocator = testing.allocator;
+    const Scalar = struct {
+        const Filter = struct {
+            state: enum { text, esc, csi, string } = .text,
+
+            fn write(f: *Filter, w: *std.Io.Writer, bytes: []const u8) !void {
+                var i: usize = 0;
+                while (i < bytes.len) {
+                    const b = bytes[i];
+                    switch (f.state) {
+                        .text => {
+                            if (b == 0x1b) {
+                                f.state = .esc;
+                                i += 1;
+                            } else if (b < 0x80) {
+                                if ((b >= 0x20 and b != 0x7f) or b == '\n' or b == '\t') try w.writeByte(b);
+                                i += 1;
+                            } else {
+                                const n = std.unicode.utf8ByteSequenceLength(b) catch {
+                                    i += 1;
+                                    continue;
+                                };
+                                if (i + n > bytes.len or !std.unicode.utf8ValidateSlice(bytes[i..][0..n])) {
+                                    i += 1;
+                                    continue;
+                                }
+                                if (b != 0xC2 or bytes[i + 1] >= 0xA0) try w.writeAll(bytes[i..][0..n]);
+                                i += n;
+                            }
+                        },
+                        .esc => {
+                            if (b >= 0x20 and b <= 0x2f) {
+                                i += 1;
+                            } else if (b >= 0x30 and b <= 0x7e) {
+                                f.state = if (b == '[') .csi else if (std.mem.indexOfScalar(u8, "]PX^_", b) != null) .string else .text;
+                                i += 1;
+                            } else f.state = .text;
+                        },
+                        .csi => switch (b) {
+                            0x20...0x3f => i += 1,
+                            0x40...0x7e => {
+                                f.state = .text;
+                                i += 1;
+                            },
+                            else => f.state = .text,
+                        },
+                        .string => switch (b) {
+                            0x07 => {
+                                f.state = .text;
+                                i += 1;
+                            },
+                            0x1b => {
+                                f.state = .esc;
+                                i += 1;
+                            },
+                            '\n' => f.state = .text,
+                            else => i += 1,
+                        },
+                    }
+                }
+            }
+        };
+
+        fn run(a: std.mem.Allocator, chunks: []const []const u8) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            errdefer out.deinit();
+            var f: Filter = .{};
+            for (chunks) |c| try f.write(&out.writer, c);
+            return out.toOwnedSlice();
+        }
+    };
+
+    const check = struct {
+        fn run(a: std.mem.Allocator, chunks: []const []const u8) !void {
+            const want = try Scalar.run(a, chunks);
+            defer a.free(want);
+            const got = try filterChunks(a, chunks);
+            defer a.free(got);
+            try testing.expectEqualSlices(u8, want, got);
+        }
+    }.run;
+
+    // 1. Every single byte, and every byte after an ESC (each state's entry byte).
+    for (0..256) |b| {
+        const one = [_]u8{@intCast(b)};
+        try check(allocator, &.{one[0..]});
+        const esc_then = [_]u8{ 0x1b, @intCast(b) };
+        try check(allocator, &.{esc_then[0..]});
+        const csi_then = [_]u8{ 0x1b, '[', @intCast(b) };
+        try check(allocator, &.{csi_then[0..]});
+        const str_then = [_]u8{ 0x1b, ']', @intCast(b) };
+        try check(allocator, &.{str_then[0..]});
+    }
+
+    // 2. Random text over printable bytes, controls, ESC and multi-byte UTF-8, at every edge length.
+    var prng = std.Random.DefaultPrng.init(0x7E_57_0002);
+    const rnd = prng.random();
+    const alphabet = "abcXYZ019 \t\n\r\x1b[];0123456789mK\x07\x00\x7f\xc3\xa9\xc2\x9b\xe6\x97\xa5\xf0\x9f\x98\x80\xff";
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        for (0..16) |_| {
+            const text = try allocator.alloc(u8, n);
+            defer allocator.free(text);
+            for (text) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            try check(allocator, &.{text});
+            // The same bytes split into two chunks: the state must span the call.
+            const mid = n / 2;
+            try check(allocator, &.{ text[0..mid], text[mid..] });
+        }
+    }
+
+    // 3. Adversarial: long printable runs straddling every 16-byte boundary, and a run that ends
+    //    exactly on a boundary followed by ESC, DEL and a non-ASCII byte.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49 }) |n| {
+        const text = try allocator.alloc(u8, n);
+        defer allocator.free(text);
+        @memset(text, 'q');
+        try check(allocator, &.{text});
+        for ([_]u8{ 0x1b, 0x7f, 0x00, 0xc3, '\n', '\t' }) |tail| {
+            @memset(text, 'q');
+            text[n - 1] = tail;
+            try check(allocator, &.{text});
+        }
+    }
+}
+
+test "repl tools: TextSink.text 16-byte ordinary run matches the per-byte walk" {
+    const allocator = testing.allocator;
+    const Scalar = struct {
+        const Sink = struct {
+            allocator: std.mem.Allocator,
+            out: std.ArrayList(u8) = .empty,
+            pending_space: bool = false,
+            pending_breaks: u2 = 0,
+            max: usize,
+            full: bool = false,
+
+            fn flush(t: *Sink) !void {
+                if (t.out.items.len > 0) {
+                    if (t.pending_breaks > 0) {
+                        while (t.out.items.len > 0 and t.out.items[t.out.items.len - 1] == ' ') t.out.items.len -= 1;
+                        try t.out.appendNTimes(t.allocator, '\n', t.pending_breaks);
+                    } else if (t.pending_space) {
+                        const last = t.out.items[t.out.items.len - 1];
+                        if (last != ' ' and last != '\n') try t.out.append(t.allocator, ' ');
+                    }
+                }
+                t.pending_breaks = 0;
+                t.pending_space = false;
+            }
+
+            fn raw(t: *Sink, s: []const u8) !void {
+                if (t.full) return;
+                try t.flush();
+                try t.out.appendSlice(t.allocator, s);
+                if (t.out.items.len > t.max) t.full = true;
+            }
+
+            fn text(t: *Sink, s: []const u8, pre: bool) !void {
+                var i: usize = 0;
+                while (i < s.len and !t.full) {
+                    var ent: Entity = .{ .bytes = .{ s[i], 0, 0, 0 }, .len = 1, .consumed = 1 };
+                    if (s[i] == '&') ent = decodeEntity(s[i..]) orelse ent;
+                    i += ent.consumed;
+                    const piece = ent.bytes[0..ent.len];
+                    if (!pre and piece.len == 1 and std.ascii.isWhitespace(piece[0])) {
+                        if (t.pending_breaks == 0) t.pending_space = true;
+                        continue;
+                    }
+                    try t.raw(piece);
+                }
+            }
+        };
+
+        fn run(a: std.mem.Allocator, s: []const u8, pre: bool, max: usize) ![]u8 {
+            var t: Sink = .{ .allocator = a, .max = max };
+            defer t.out.deinit(a);
+            try t.text(s, pre);
+            return a.dupe(u8, t.out.items);
+        }
+    };
+
+    const check = struct {
+        fn run(a: std.mem.Allocator, s: []const u8, pre: bool, max: usize) !void {
+            const want = try Scalar.run(a, s, pre, max);
+            defer a.free(want);
+            var t: TextSink = .{ .allocator = a, .max = max };
+            defer t.out.deinit(a);
+            try t.text(s, pre);
+            try testing.expectEqualSlices(u8, want, t.out.items);
+        }
+    }.run;
+
+    // 1. Every single byte, with and without `pre`, and with a truncating `max`.
+    for (0..256) |b| {
+        const one = [_]u8{@intCast(b)};
+        for ([_]bool{ false, true }) |pre| {
+            for ([_]usize{ 0, 1, 2, 100 }) |max| try check(allocator, one[0..], pre, max);
+        }
+    }
+
+    // 2. Random text over ordinary bytes, whitespace, entities and multi-byte UTF-8, at every edge length.
+    var prng = std.Random.DefaultPrng.init(0x7E_57_0003);
+    const rnd = prng.random();
+    const alphabet = "abcXYZ019 \t\n\r&;ampnbsp#x41ltgt\xc3\xa9\xe6\x97\xa5\xf0\x9f\x98\x80";
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129 }) |n| {
+        for (0..16) |_| {
+            const text = try allocator.alloc(u8, n);
+            defer allocator.free(text);
+            for (text) |*c| c.* = alphabet[rnd.uintLessThan(usize, alphabet.len)];
+            for ([_]bool{ false, true }) |pre| {
+                for ([_]usize{ 0, 1, 5, 16, 17, 1000 }) |max| try check(allocator, text, pre, max);
+            }
+        }
+    }
+
+    // 3. Adversarial: long ordinary runs straddling every 16-byte boundary, and a run that ends
+    //    exactly on a boundary followed by '&', a space and a newline.
+    for ([_]usize{ 15, 16, 17, 31, 32, 33, 47, 48, 49 }) |n| {
+        const text = try allocator.alloc(u8, n);
+        defer allocator.free(text);
+        @memset(text, 'q');
+        for ([_]bool{ false, true }) |pre| for ([_]usize{ 0, 1, 16, 17, 1000 }) |max| try check(allocator, text, pre, max);
+        for ([_]u8{ '&', ' ', '\n', '\t' }) |tail| {
+            @memset(text, 'q');
+            text[n - 1] = tail;
+            for ([_]bool{ false, true }) |pre| for ([_]usize{ 0, 1, 16, 17, 1000 }) |max| try check(allocator, text, pre, max);
+        }
+    }
 }
