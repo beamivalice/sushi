@@ -187,6 +187,55 @@ pub fn gpuWeightsFromTrunk(allocator: std.mem.Allocator, t: *const inkling2_load
 
 const load_clock = @import("../load_clock.zig");
 
+/// Fases cronometradas del decode cuando `SUSHI_INKLING2_PROFILE=1`: solo medir, no optimizar. Cada
+/// frontera evalua su array (sincroniza la GPU) antes del reloj; lo que ninguna fase cobró va al
+/// índice `resto`. Se acumula solo en pasos de decode (`ids.len == 1`).
+pub const Profile = struct {
+    pub const resto: usize = 7;
+    on: bool = false,
+    active: bool = false,
+    start: u64 = 0,
+    last: u64 = 0,
+    ns: [8]u64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+    steps: u64 = 0,
+    total_ns: u64 = 0,
+
+    pub fn arm(self: *Profile) void {
+        self.active = true;
+        self.start = load_clock.now();
+        self.last = self.start;
+        self.steps += 1;
+    }
+
+    /// Cierra la fase `p`: evalua `arr` si se le pasó (frontera de GPU) y acumula desde la última.
+    pub fn lap(self: *Profile, p: usize, arr: ?Arr) !void {
+        if (!self.on or !self.active) return;
+        if (arr) |a| try mlx.check(mlx.mlx_array_eval(a));
+        const t = load_clock.now();
+        self.ns[p] += t - self.last;
+        self.last = t;
+    }
+
+    /// Cierra el tramo transcurrido sin abrir fase: va directo a `resto` (lo que ninguna fase cobró).
+    pub fn gap(self: *Profile) void {
+        if (!self.on or !self.active) return;
+        const t = load_clock.now();
+        self.ns[resto] += t - self.last;
+        self.last = t;
+    }
+
+    /// Lo que ninguna fase cobró del paso (desde la última frontera hasta después del argmax).
+    pub fn finish(self: *Profile) void {
+        if (!self.on or !self.active) return;
+        const t = load_clock.now();
+        self.ns[resto] += t - self.last;
+        self.total_ns += t - self.start;
+        self.active = false;
+    }
+};
+
+pub var profile: Profile = .{};
+
 const model_dir = "/Volumes/Modelos/Inkling-2-Small";
 const pack_dir = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos";
 const pack_dir_v2 = "/Volumes/Modelos/Inkling-2-Small-Sushi-STQ-2.0bpw-expertos-v2";
@@ -234,6 +283,7 @@ pub fn generate(
     max_new: u32,
 ) ![]u8 {
     const a = allocator;
+    profile = .{ .on = std.c.getenv("SUSHI_INKLING2_PROFILE") != null };
     const cfg_path = try std.fmt.allocPrint(a, "{s}/config.json", .{dir});
     defer a.free(cfg_path);
     const json = try readWholeFile(cfg_path, a);
@@ -294,6 +344,7 @@ pub fn generate(
             std.debug.print("inkling2 generate: token {d} en {d} ms\n", .{ n, ms });
             decode_ns += step_ns;
         }
+        profile.finish();
         if (eos) |e| {
             if (last == e) break;
         }
@@ -303,6 +354,29 @@ pub fn generate(
         const tps: f64 = @as(f64, @floatFromInt(out_ids.items.len - 1)) /
             (@as(f64, @floatFromInt(decode_ns)) / 1e9);
         std.debug.print("inkling2 generate: {d} tokens/s (decode)\n", .{tps});
+    }
+    if (profile.on and profile.steps > 0) {
+        const names = [_][]const u8{
+            "1 depth attention + normas",
+            "2 proyeccion kvqr + convs",
+            "3 atencion",
+            "4 route + picks + host",
+            "5 Ragged subconjunto (pread+GPU)",
+            "6 routed (kernels STQ)",
+            "7 salida (output query/lm_head/softcap)",
+            "8 resto (wo+convs+mlp depthAttn+argmax)",
+        };
+        var sum: u64 = 0;
+        for (profile.ns) |v| sum += v;
+        std.debug.print("inkling2 perfil: decode de {d} tokens\n", .{profile.steps});
+        for (names, 0..) |name, p| {
+            const ns = profile.ns[p];
+            const per = @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(profile.steps));
+            const pct = if (sum != 0) 100.0 * @as(f64, @floatFromInt(ns)) / @as(f64, @floatFromInt(sum)) else 0.0;
+            std.debug.print("  {s:<42} {d:8.3} ms/token {d:5.1}%\n", .{ name, per / 1e6, pct });
+        }
+        const tot = @as(f64, @floatFromInt(profile.total_ns)) / @as(f64, @floatFromInt(profile.steps));
+        std.debug.print("  {s:<42} {d:8.3} ms/token\n", .{ "total", tot / 1e6 });
     }
     return tok.decode(a, out_ids.items);
 }
