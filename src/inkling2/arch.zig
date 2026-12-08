@@ -186,6 +186,7 @@ pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_
     var o = Ops{ .s = xfm.s };
     defer o.deinit();
     const logits = try forward_ops.step(&o, xfm.allocator, rcfg, gw, &st.gpu.?, host, .{ .stq = experts });
+    defer _ = mlx.mlx_array_free(logits);
     const shp = mlx.getShape(logits);
     const three = try o.reshape(logits, &.{ 1, shp[0], shp[1] });
     ctx.cache.step += n;

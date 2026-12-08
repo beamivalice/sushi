@@ -318,12 +318,13 @@ pub fn generate(
     var n: u32 = 0;
     var decode_ns: u64 = 0;
     while (n < max_new) : (n += 1) {
-        // `step` acumula un handle por llamada en su `Ops`: uno nuevo por paso, liberado tras el argmax.
+        // `step` devuelve los logits como handle propio del llamador: se liberan tras el argmax.
         var o = Ops{ .s = s };
         defer o.deinit();
         const chunk = if (n == 0) ids else out_ids.items[out_ids.items.len - 1 ..];
         const t0 = load_clock.now();
         const logits = try forward_ops.step(&o, a, rcfg, gw, &state, chunk, .{ .stq = experts });
+        defer _ = mlx.mlx_array_free(logits);
         try mlx.check(mlx.mlx_array_eval(logits));
         const shape = mlx.getShape(logits);
         const vocab: usize = @intCast(shape[1]);
@@ -423,6 +424,7 @@ test "inkling2_real: prefill de 4 ids con expertos STQ" {
     const ids = [_]u32{ 1, 1576, 3743, 2645 };
     const t0 = load_clock.now();
     const logits = try forward_ops.forward(&o, a, rcfg, gw, &ids, .{ .stq = experts });
+    defer _ = mlx.mlx_array_free(logits);
     try mlx.check(mlx.mlx_array_eval(logits));
     const ms = (load_clock.now() - t0) / std.time.ns_per_ms;
 
