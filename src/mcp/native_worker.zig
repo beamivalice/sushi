@@ -85,20 +85,23 @@ pub fn detectThinkingLoop(tail: []const u8) ?usize {
 }
 
 /// Detects an incrementing-counter enumeration loop (`m=856, m=857, m=858, ...`) in the thinking tail:
-/// `THINKING_LOOP_REPEATS` consecutive `m=<int>` tokens whose values increase by exactly 1.
+/// `THINKING_LOOP_REPEATS` consecutive standalone `m=<int>` tokens whose values increase by exactly 1.
 pub fn detectCountingLoop(tail: []const u8) bool {
     var vals: [THINKING_LOOP_REPEATS]u64 = @splat(0);
     var n: usize = 0;
     var pos: usize = tail.len;
     while (pos > 0 and n < vals.len) {
         const idx = std.mem.lastIndexOf(u8, tail[0..pos], "m=") orelse break;
-        const digits_start = idx + "m=".len;
-        var end = digits_start;
-        while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
-        if (end > digits_start) {
-            const parsed = std.fmt.parseInt(u64, tail[digits_start..end], 10) catch break;
-            vals[n] = parsed;
-            n += 1;
+        const boundary_ok = (idx == 0) or (!std.ascii.isAlphanumeric(tail[idx - 1]) and tail[idx - 1] != '_');
+        if (boundary_ok) {
+            const digits_start = idx + "m=".len;
+            var end = digits_start;
+            while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
+            if (end > digits_start) {
+                const parsed = std.fmt.parseInt(u64, tail[digits_start..end], 10) catch break;
+                vals[n] = parsed;
+                n += 1;
+            }
         }
         pos = idx;
     }
@@ -254,10 +257,6 @@ pub const Telemetry = struct {
     completion_tokens: u64 = 0,
     cached_tokens: u64 = 0,
     last_event_ms: i64 = 0,
-    /// Mirror of `NativeWorker.steer_queue.len` / `follow_up_queue.len`, refreshed by
-    /// `pruneStaleBoardMailboxLocked` (status JSON reads the queues directly under `mailbox_mu`).
-    queued_steers: usize = 0,
-    queued_follow_ups: usize = 0,
     active_tool: ?[]u8 = null,
     active_tool_args: ?[]u8 = null,
     last_error: ?[]u8 = null,
@@ -1162,20 +1161,27 @@ fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std
     };
     if (as_file) |f| {
         defer f.close(io);
-        var rbuf: [8192]u8 = undefined;
-        var fr = f.reader(io, &rbuf);
-        const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch |err| switch (err) {
-            error.StreamTooLong => null,
-            else => return .{
-                .output = try std.fmt.allocPrint(allocator, "error: cannot read {s}: {s}", .{ path, @errorName(err) }),
-                .is_error = true,
-            },
-        };
-        if (data) |bytes| {
-            defer allocator.free(bytes);
-            if (!grepLooksBinary(bytes)) {
+        if (grepExtMatches(extension, real)) {
+            var rbuf: [8192]u8 = undefined;
+            var fr = f.reader(io, &rbuf);
+            const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch |err| switch (err) {
+                error.StreamTooLong => {
+                    out.deinit(allocator);
+                    const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
+                    return .{
+                        .output = try std.fmt.allocPrint(allocator, "skipped {s}: file exceeds {d} byte grep limit", .{ shown_path, GREP_MAX_FILE_BYTES }),
+                        .is_error = false,
+                    };
+                },
+                else => return .{
+                    .output = try std.fmt.allocPrint(allocator, "error: cannot read {s}: {s}", .{ path, @errorName(err) }),
+                    .is_error = true,
+                },
+            };
+            defer allocator.free(data);
+            if (!grepLooksBinary(data)) {
                 const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
-                truncated = try grepScanBytes(allocator, &out, shown_path, bytes, pattern, case_insensitive, max_matches, &matches);
+                truncated = try grepScanBytes(allocator, &out, shown_path, data, pattern, case_insensitive, max_matches, &matches);
             }
         }
     } else {
@@ -1188,13 +1194,24 @@ fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std
         defer dir.close(io);
 
         var walker = try dir.walkSelectively(allocator);
-        defer walker.deinit();
-        walk: while (walker.next(io) catch null) |entry| {
+        defer {
+            while (walker.stack.items.len > 1) walker.leave(io);
+            walker.deinit();
+        }
+        walk: while (true) {
+            const entry_opt = walker.next(io) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue :walk,
+            };
+            const entry = entry_opt orelse break :walk;
             switch (entry.kind) {
                 .directory => {
                     if (grepSkipDir(entry.basename) or repl_tools.isSecretName(entry.basename)) continue;
                     if (entry.depth() >= GREP_MAX_DEPTH) continue;
-                    walker.enter(io, entry) catch {};
+                    walker.enter(io, entry) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => {},
+                    };
                     continue;
                 },
                 .file => {},
@@ -2226,7 +2243,7 @@ pub const NativeWorker = struct {
 
     /// Prunes mailbox items whose board `seq` the worker has already read (either from an older
     /// `board_clear_gen` or `board_clear_gen == last_board_clear_gen` with `board_seq <= last_seen_board_seq`),
-    /// freeing their owned text and updating telemetry counters under `mailbox_mu` -> `tel.mu` lock order.
+    /// freeing their owned text. Caller must hold `mailbox_mu`.
     /// Direct user commands (`board_seq == null`) and post-clear items from newer generations are NEVER pruned.
     /// Returns the number of pruned items.
     fn pruneStaleBoardMailboxLocked(self: *NativeWorker) usize {
@@ -2264,12 +2281,6 @@ pub const NativeWorker = struct {
             i += 1;
         }
 
-        if (pruned > 0) {
-            self.tel.mu.lockUncancelable(self.io);
-            self.tel.queued_steers = self.steer_queue.items.len;
-            self.tel.queued_follow_ups = self.follow_up_queue.items.len;
-            self.tel.mu.unlock(self.io);
-        }
         return pruned;
     }
 
@@ -3125,16 +3136,18 @@ pub const NativeWorker = struct {
                     if (err == error.Cancelled) {
                         if (self.isTerminating()) break :outer;
                         if (acc.watchdog_tripped and !self.isAbortedOrTerminating()) {
-                            // Runaway-thinking watchdog tripped: log telemetry, then inject a one-shot
-                            // recovery prompt so the worker self-recovers without losing context.
-                            self.noteWatchdogTrip(turn_no, acc.watchdog_reason, thinking_len);
                             self.turn_cancel.reset(self.io);
-                            // Re-check abort in case an external abort raced with `turn_cancel.reset`.
+                            // Re-check terminate/abort in case an external signal raced with `turn_cancel.reset`.
+                            if (self.isTerminating()) break :outer;
                             if (self.isAbortedOrTerminating()) {
                                 self.settleAborted();
                                 break;
                             }
-                            if (watchdog_recoveries < MAX_WATCHDOG_RECOVERIES) {
+                            const will_recover = watchdog_recoveries < MAX_WATCHDOG_RECOVERIES;
+                            // Runaway-thinking watchdog tripped: log telemetry, then inject a one-shot
+                            // recovery prompt (or settle cleanly if recovery budget is exhausted).
+                            self.noteWatchdogTrip(turn_no, acc.watchdog_reason, thinking_len, will_recover);
+                            if (will_recover) {
                                 watchdog_recoveries += 1;
                                 const rec = a.dupe(u8, WATCHDOG_RECOVERY_MSG) catch |dupe_err| {
                                     self.settleError("failed to allocate watchdog recovery prompt", dupe_err);
@@ -3408,7 +3421,10 @@ pub const NativeWorker = struct {
                             break :burst;
                         }
                         _ = self.pruneStaleBoardMailboxLocked();
-                        if (self.steer_queue.items.len == 0) {
+                        // If we are already on the final extended turn (`burst_turns >= max_turns + STEER_TURN_EXTENSION`),
+                        // leave pending steers queued so the outer loop runs a fresh burst on them instead of
+                        // consuming & marking them delivered right before `burst:` exits to `max_turns_reached`.
+                        if (self.steer_queue.items.len == 0 or burst_turns >= extendTurnBudget(turn_budget, self.max_turns)) {
                             self.mailbox_mu.unlock(self.io);
                             break;
                         }
@@ -3467,13 +3483,20 @@ pub const NativeWorker = struct {
                 // `follow_up` cannot re-wake the worker after it posts `[DONE]`.
                 _ = self.pruneStaleBoardMailboxLocked();
                 if (self.steer_queue.items.len > 0) {
-                    const sm = self.steer_queue.orderedRemove(0);
+                    const next_budget = extendTurnBudget(turn_budget, self.max_turns);
+                    if (burst_turns < next_budget) {
+                        const sm = self.steer_queue.orderedRemove(0);
+                        self.mailbox_mu.unlock(self.io);
+                        if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
+                        history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
+                        // A steer extends the budget by a small bounded amount instead of resetting it,
+                        // so routine board steers can never loop a worker past `max_turns` indefinitely.
+                        turn_budget = next_budget;
+                        continue;
+                    }
+                    // Already on the final extended turn: leave the steer queued so `max_turns_reached`
+                    // sees `has_queued == true` and the outer loop runs a fresh burst on it.
                     self.mailbox_mu.unlock(self.io);
-                    if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
-                    history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
-                    // A steer extends the budget by a small bounded amount instead of resetting it,
-                    // so routine board steers can never loop a worker past `max_turns` indefinitely.
-                    turn_budget = extendTurnBudget(turn_budget, self.max_turns);
                     continue;
                 }
                 if (self.follow_up_queue.items.len > 0) {
@@ -3557,7 +3580,7 @@ pub const NativeWorker = struct {
     }
 
     /// Records watchdog telemetry (log entry + recent event) for a tripped thinking watchdog.
-    fn noteWatchdogTrip(self: *NativeWorker, turn_no: u64, reason: []const u8, thinking_len: usize) void {
+    fn noteWatchdogTrip(self: *NativeWorker, turn_no: u64, reason: []const u8, thinking_len: usize, will_recover: bool) void {
         const a = self.allocator;
         const sum = std.fmt.allocPrint(a, "thinking watchdog tripped ({s}, {d} thinking chars)", .{ reason, thinking_len }) catch null;
         defer if (sum) |s| a.free(s);
@@ -3567,6 +3590,7 @@ pub const NativeWorker = struct {
             .kind = "watchdog",
             .summary = sum orelse "thinking watchdog tripped",
         });
+        if (!will_recover) return;
         self.tel.mu.lockUncancelable(self.io);
         self.tel.thinking_chars = 0;
         self.tel.clearLiveThinkingLocked();
@@ -3587,6 +3611,9 @@ pub const NativeWorker = struct {
         self.tel.clearLiveThinkingLocked();
         self.tel.setActiveToolLocked(null);
         self.tel.stream_text_buf.clearRetainingCapacity();
+        if (self.tel.latest_assistant_text.items.len == 0) {
+            Telemetry.appendBounded(self.allocator, &self.tel.latest_assistant_text, "[stopped: thinking watchdog tripped repeatedly]", MAX_ASSISTANT_TEXT_BYTES);
+        }
         self.tel.pushEventLocked("{\"type\":\"thinking_watchdog\",\"action\":\"settled\"}");
         if (!has_queued) self.tel.state = .idle;
         self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
@@ -3748,6 +3775,11 @@ test "mcp_native_worker: max_turns default 96, nudge math, thinking-loop watchdo
         // Normal prose with a couple of counters must NOT trip.
         try std.testing.expect(!detectCountingLoop("checked m=12 and m=13 then moved on"));
         try std.testing.expect(!detectCountingLoop(""));
+        // Identifiers ending in `m=` (`item=`, `num=`, `param=`, `_m=`) must NOT false-positive.
+        try std.testing.expect(!detectCountingLoop("item=1, item=2, item=3, item=4, item=5, item=6, item=7"));
+        try std.testing.expect(!detectCountingLoop("num=1, num=2, num=3, num=4, num=5, num=6, num=7"));
+        try std.testing.expect(!detectCountingLoop("param=1, param=2, param=3, param=4, param=5, param=6, param=7"));
+        try std.testing.expect(!detectCountingLoop("_m=1, _m=2, _m=3, _m=4, _m=5, _m=6, _m=7"));
     }
 
     // 6. Normal prose never trips the repetition detector.
@@ -5300,7 +5332,6 @@ test "mcp_native_worker: stale board follow-ups are pruned once read, newer kept
     defer a.free(read_res.output);
     try std.testing.expectEqual(@as(u64, 1), nw.last_seen_board_seq);
     try std.testing.expectEqual(@as(usize, 0), nw.queuedFollowUps());
-    try std.testing.expectEqual(@as(usize, 0), tel.queued_follow_ups);
 
     // (b) Newer board follow_up (#2, unread) IS preserved.
     var p2 = try board.post("bob", "@alice fresh ping");
@@ -5347,7 +5378,6 @@ test "mcp_native_worker: stale board follow-ups are pruned once read, newer kept
     try std.testing.expectEqual(@as(usize, 1), nw.queuedSteers());
     try std.testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
     try std.testing.expectEqual(@as(usize, 0), nw.queuedSteers());
-    try std.testing.expectEqual(@as(usize, 0), tel.queued_steers);
 }
 
 test "mcp_native_worker: grep allowlist parsing, literal/case-insensitive/extension search, confinement, and truncation" {
@@ -5576,5 +5606,62 @@ test "mcp_native_worker: grep allowlist parsing, literal/case-insensitive/extens
         defer a.free(res.output);
         const first_nl = std.mem.indexOfScalar(u8, res.output, '\n').?;
         try std.testing.expect(first_nl <= GREP_MAX_LINE_BYTES + 32);
+    }
+
+    // 13. Single-file `extension` filter is respected, and >1 MiB single files report an explicit skip message.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"path\":\"src/main.zig\",\"extension\":\".txt\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "no matches for") != null);
+    }
+    {
+        const huge = try a.alloc(u8, GREP_MAX_FILE_BYTES + 16);
+        defer a.free(huge);
+        @memset(huge, 'a');
+        @memcpy(huge[0..6], "needle");
+        const huge_path = try std.fs.path.join(a, &.{ root_real, "huge.txt" });
+        defer a.free(huge_path);
+        try mcp_http.writeFileAtomic(a, io, huge_path, huge);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"path\":\"huge.txt\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "skipped huge.txt: file exceeds") != null);
+    }
+
+    // 14. Regression test (P1): repeated truncated nested `execGrep` calls must NEVER leak subdir FDs.
+    {
+        try tmp.dir.createDirPath(io, "nest/d1/d2/d3/d4");
+        const deep_hit = try std.fs.path.join(a, &.{ root_real, "nest", "d1", "d2", "d3", "d4", "hit.txt" });
+        defer a.free(deep_hit);
+        try mcp_http.writeFileAtomic(a, io, deep_hit, "deep_needle_1\ndeep_needle_2\n");
+
+        var probe_before: [2]posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&probe_before));
+        const fd_before = probe_before[0];
+        _ = std.c.close(probe_before[0]);
+        _ = std.c.close(probe_before[1]);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"deep_needle\",\"path\":\"nest\",\"max_matches\":1}", .{});
+        defer parsed.deinit();
+        for (0..320) |_| {
+            const res = try execGrep(a, io, root_real, parsed.value.object);
+            defer a.free(res.output);
+            try std.testing.expect(!res.is_error);
+            try std.testing.expect(std.mem.indexOf(u8, res.output, "(truncated)") != null);
+        }
+
+        var probe_after: [2]posix.fd_t = undefined;
+        try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&probe_after));
+        const fd_after = probe_after[0];
+        _ = std.c.close(probe_after[0]);
+        _ = std.c.close(probe_after[1]);
+        // Without `while (walker.stack.items.len > 1) walker.leave(io)`, 320 * 4 = 1280 FDs leak here.
+        try std.testing.expect(fd_after <= fd_before + 4);
     }
 }

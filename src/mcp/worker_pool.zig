@@ -1431,7 +1431,13 @@ test "worker_pool: auto delivery steers running workers without duplicates and s
     nw.last_seen_board_seq = 5;
     try testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
     try testing.expectEqual(@as(usize, 0), nw.queuedSteers());
-    try testing.expectEqual(@as(usize, 0), nw.tel.queued_steers);
+    {
+        const st = try pool.status("alpha", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqual(@as(i64, 0), p.value.object.get("queued_steers").?.integer);
+    }
 
     // A newer board follow_up (#6 > last_seen_board_seq) IS preserved.
     const fu6 = pool.deliverBoardNotificationWithMode("coordinator", 6, 0, "BOARD_PING", &.{"alpha"}, false, .follow_up);
@@ -1447,7 +1453,13 @@ test "worker_pool: auto delivery steers running workers without duplicates and s
     nw.last_seen_board_seq = 6;
     try testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
     try testing.expectEqual(@as(usize, 1), nw.queuedFollowUps());
-    try testing.expectEqual(@as(usize, 1), nw.tel.queued_follow_ups);
+    {
+        const st = try pool.status("alpha", 0, 10, null);
+        defer a.free(st);
+        var p = try std.json.parseFromSlice(std.json.Value, a, st, .{});
+        defer p.deinit();
+        try testing.expectEqual(@as(i64, 1), p.value.object.get("queued_follow_ups").?.integer);
+    }
 
     // `.none` never delivers anything.
     const none_res = pool.deliverBoardNotificationWithMode("coordinator", 7, 0, "BOARD_PING", &.{"alpha"}, false, .none);
