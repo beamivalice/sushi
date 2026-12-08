@@ -84,11 +84,11 @@ for case in SAMPLE TOOLS THINKING; do
 done
 
 echo ""
-echo "--- 2: an unknown model name counts with the default model ---"
+echo "--- 2: explicit 'sushi' default alias counts with the default model ---"
 DEFAULT_ID=$(json_get "$(curl -s "$BASE/v1/models")" "d['data'][0]['id']")
 by_default=$(json_get "$(count_tokens "$(with_fields "$SAMPLE" "{\"model\": \"$DEFAULT_ID\"}")")" "d['input_tokens']")
-by_unknown=$(json_get "$(count_tokens "$(with_fields "$SAMPLE" '{"model": "gpt-4"}')")" "d['input_tokens']")
-assert_eq "gpt-4 counts as $DEFAULT_ID" "$by_default" "$by_unknown"
+by_alias=$(json_get "$(count_tokens "$(with_fields "$SAMPLE" '{"model": "sushi"}')")" "d['input_tokens']")
+assert_eq "sushi counts as $DEFAULT_ID" "$by_default" "$by_alias"
 
 echo ""
 echo "--- 3: refusals take Anthropic's error shape ---"
@@ -100,6 +100,7 @@ status_and_type() {
 assert_eq "invalid JSON" "400 error:invalid_request_error" "$(status_and_type '{not json')"
 assert_eq "missing messages" "400 error:invalid_request_error" "$(status_and_type '{"model":"sushi"}')"
 assert_eq "non-array messages" "400 error:invalid_request_error" "$(status_and_type '{"messages":"hi"}')"
+assert_eq "unknown model id" "404 error:not_found_error" "$(status_and_type '{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}')"
 assert_eq "unregistered model path" "404 error:not_found_error" "$(status_and_type '{"model":"/no/such/pack","messages":[{"role":"user","content":"hi"}]}')"
 
 echo ""

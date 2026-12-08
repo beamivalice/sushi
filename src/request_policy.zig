@@ -146,7 +146,7 @@ pub fn filledMaxTokensWith(launch_default: u32, model_default: u32) u32 {
 /// What an omitted `max_tokens` gets when neither the operator nor the model names a budget.
 pub const ENGINE_DEFAULT_MAX_TOKENS: u32 = 32768;
 
-/// The `model` an answer echoes when the request names none: the id it is served under.
+/// The `model` id reported in responses and `X-Sushi-Model`: always the id the pack is served under.
 pub fn servedModelId(lm: *const LoadedModel, config: *const model_mod.ModelConfig) []const u8 {
     return if (lm.id.len > 0) lm.id else config.model_type;
 }

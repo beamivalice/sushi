@@ -59,7 +59,7 @@ run_arm() {
     return 1
   fi
   local payload rc=0
-  payload="$(printf '{"model":"m","messages":[{"role":"user","content":%s}],"max_tokens":%d,"temperature":0}' \
+  payload="$(printf '{"model":"sushi","messages":[{"role":"user","content":%s}],"max_tokens":%d,"temperature":0}' \
     "$(printf '%s' "$PROMPT" | python3 -c 'import json,sys;print(json.dumps(sys.stdin.read()))')" "$MAXTOK")"
   curl -sf "http://127.0.0.1:$PORT/v1/chat/completions" \
     -H 'content-type: application/json' \

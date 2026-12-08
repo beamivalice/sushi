@@ -555,7 +555,7 @@ fn parseResponsesRequest(
     if (!try resolveResponsesReasoning(allocator, stream, lm, req, &effort_snap, out)) return false;
     if (!try resolveResponsesTools(allocator, stream, lm, root, &effort_snap, out)) return false;
 
-    out.model_name = req.text("model") orelse request_policy.servedModelId(lm, config);
+    out.model_name = request_policy.servedModelId(lm, config);
     out.cache_key = request_parse.requestCacheKey(root);
     out.kv_quant_override = request_parse.parseKvQuantOverride(root);
     out.spec_flags = request_ingress.resolveSpecFlags(config, lm, req.flag("enable_drafter"), req.flag("enable_mtp"), req.flag("enable_batch_mtp"));
@@ -1105,6 +1105,9 @@ fn handleResponsesInner(
     var cfg: ResponsesRequest = .{};
     defer cfg.deinit(allocator);
     if (!try parseResponsesRequest(allocator, stream, lm, req, input_val, turn, &cfg)) return;
+    const prev_served_model = stream.served_model;
+    stream.served_model = cfg.model_name;
+    defer stream.served_model = prev_served_model;
 
     var prompt: ResponsesPrompt = .{};
     defer prompt.deinit(allocator);

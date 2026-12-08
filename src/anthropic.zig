@@ -445,7 +445,10 @@ pub fn handleAnthropicMessages(
     try req.stops(allocator, &stop_sequences);
 
     const is_stream = req.flag("stream") orelse false;
-    const model_name_raw = req.text("model") orelse request_policy.servedModelId(lm, config);
+    const model_name_raw = request_policy.servedModelId(lm, config);
+    const prev_served_model = stream.served_model;
+    stream.served_model = model_name_raw;
+    defer stream.served_model = prev_served_model;
     const model_name = try json_text.innerAlloc(allocator, model_name_raw);
     defer allocator.free(model_name);
 
@@ -782,6 +785,9 @@ pub fn handleAnthropicCountTokens(allocator: std.mem.Allocator, stream: *Conn, b
     defer prompt.deinit();
     defer request_policy.clearEffortNotice(stream);
     const req = (try request_ingress.checkFields(.messages, allocator, stream, parsed.object, "/v1/messages/count_tokens", true)) orelse return;
+    const prev_served_model = stream.served_model;
+    stream.served_model = if (lm.config) |c| request_policy.servedModelId(lm, c) else if (lm.id.len > 0) lm.id else null;
+    defer stream.served_model = prev_served_model;
     if (!try renderAnthropicPrompt(allocator, stream, lm, req, parsed.object, .count_tokens, &prompt)) return;
 
     var input_tokens = prompt.rendered.ids.len;

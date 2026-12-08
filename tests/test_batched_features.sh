@@ -17,7 +17,7 @@ sushi_require batching
 BASE="$SUSHI_URL"
 WORK=$(mktemp -d)
 # warm the load so the group forms on the first tick of the burst
-curl -s -m 300 "$BASE/v1/chat/completions" -d '{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":3}' >/dev/null
+curl -s -m 300 "$BASE/v1/chat/completions" -d '{"model":"sushi","messages":[{"role":"user","content":"hi"}],"max_tokens":3}' >/dev/null
 
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  PASS $1"; }
@@ -37,13 +37,13 @@ case "$SUSHI_ARCH" in
 esac
 
 echo "=== burst: six contracts in one group ==="
-post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$N Save a note with tag $CODE and text 'batched'. Use the save_note tool now.\"}],\"tools\":$TOOLS,\"stream\":true,\"max_tokens\":200,\"temperature\":0}" > "$WORK/tools.sse" & P1=$!
-post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$N Describe an owl.\"}],\"response_format\":$SCHEMA,\"max_tokens\":80,\"temperature\":0}" > "$WORK/schema.json" & P2=$!
-post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$N What is 12*12? Answer briefly.\"}],\"enable_thinking\":true,\"stream\":true,\"max_tokens\":400,\"temperature\":0}" > "$WORK/think.sse" & P3=$!
-post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$LONG\"}],\"presence_penalty\":0.5,$LP_THINK,\"max_tokens\":$LP_MAX,\"temperature\":0}" > "$WORK/penalty.json" & P4=$!
-post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$N Count from one to twenty in words, comma separated.\"}],\"stop\":[\"seven\"],\"stream\":true,\"max_tokens\":200,\"temperature\":0}" > "$WORK/stop.sse" & P5=$!
-post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$LONG\"}],\"max_tokens\":5,\"temperature\":0.7}" > "$WORK/cap5.json" & P6=$!
-post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$LONG\"}],\"max_tokens\":300,\"temperature\":0}" > "$WORK/cap300.json" & P7=$!
+post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$N Save a note with tag $CODE and text 'batched'. Use the save_note tool now.\"}],\"tools\":$TOOLS,\"stream\":true,\"max_tokens\":200,\"temperature\":0}" > "$WORK/tools.sse" & P1=$!
+post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$N Describe an owl.\"}],\"response_format\":$SCHEMA,\"max_tokens\":80,\"temperature\":0}" > "$WORK/schema.json" & P2=$!
+post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$N What is 12*12? Answer briefly.\"}],\"enable_thinking\":true,\"stream\":true,\"max_tokens\":400,\"temperature\":0}" > "$WORK/think.sse" & P3=$!
+post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$LONG\"}],\"presence_penalty\":0.5,$LP_THINK,\"max_tokens\":$LP_MAX,\"temperature\":0}" > "$WORK/penalty.json" & P4=$!
+post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$N Count from one to twenty in words, comma separated.\"}],\"stop\":[\"seven\"],\"stream\":true,\"max_tokens\":200,\"temperature\":0}" > "$WORK/stop.sse" & P5=$!
+post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$LONG\"}],\"max_tokens\":5,\"temperature\":0.7}" > "$WORK/cap5.json" & P6=$!
+post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$LONG\"}],\"max_tokens\":300,\"temperature\":0}" > "$WORK/cap300.json" & P7=$!
 wait $P1 $P2 $P3 $P4 $P5 $P6 $P7
 
 # engagement: the group really formed

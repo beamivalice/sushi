@@ -40,7 +40,7 @@ arm() {
 import json, sys, urllib.request, uuid
 port, rep, label = sys.argv[1], sys.argv[2], sys.argv[3]
 body = json.dumps({
-  "model": "m",
+  "model": "sushi",
   "messages": [{"role": "user", "content": "nonce-%s-%s. %s\nSummarise in one word." % (uuid.uuid4(), rep, """$PROMPT_BODY""")}],
   "max_tokens": 4, "temperature": 0,
 }).encode()

@@ -39,7 +39,7 @@ trap 'rm -f "$OUT"' EXIT
 
 echo "[budget-stream] === $SUSHI_ARCH ==="
 curl -sN -m 300 "$BASE/v1/chat/completions" -H 'content-type: application/json' -d "{
-  \"model\":\"x\",
+  \"model\":\"sushi\",
   \"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE What is the weather in Paris? Think about which unit to use first.\"}],
   \"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Get weather\",
     \"parameters\":{\"type\":\"object\",\"properties\":{\"location\":{\"type\":\"string\"},\"unit\":{\"type\":\"string\"}},\"required\":[\"location\"]}}}],
@@ -97,7 +97,7 @@ check "the turn ends with an answer or tool call, not length (got '$FIN')" "$([ 
 
 # Non-stream: same bound, whole body.
 curl -s -m 300 "$BASE/v1/chat/completions" -H 'content-type: application/json' -d "{
-  \"model\":\"x\",
+  \"model\":\"sushi\",
   \"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Explain in two sentences why the sky is blue. Think it through carefully first.\"}],
   \"max_tokens\":600, \"temperature\":0, \"enable_thinking\":true,
   \"reasoning_budget_tokens\":$BUDGET}" > "$OUT"
@@ -114,7 +114,7 @@ check "non-stream: reasoning inside the budget plus the forced close" "$([ "$NS_
 
 # /v1/responses: the same budget, enforced the same way (it used to be parsed and dropped).
 curl -s -m 300 "$BASE/v1/responses" -H 'content-type: application/json' -d "{
-  \"model\":\"x\", \"input\":\"$SUSHI_NONCE Explain in two sentences why the sky is blue. Think it through carefully first.\",
+  \"model\":\"sushi\", \"input\":\"$SUSHI_NONCE Explain in two sentences why the sky is blue. Think it through carefully first.\",
   \"max_output_tokens\":600, \"temperature\":0, \"reasoning\":{\"effort\":\"xhigh\"},
   \"reasoning_budget_tokens\":$BUDGET}" > "$OUT"
 eval "$(python3 - "$OUT" <<'PY'
@@ -133,7 +133,7 @@ check "responses: message text present, status completed (got '$RS_STATUS')" "$(
 check "responses: reasoning inside the budget plus the forced close" "$([ "$RS_RCHARS" -le $(((BUDGET + 40) * 8)) ] && echo 1 || echo 0)"
 
 curl -sN -m 300 "$BASE/v1/responses" -H 'content-type: application/json' -d "{
-  \"model\":\"x\", \"input\":\"$SUSHI_NONCE Explain in two sentences why the sky is blue. Think it through carefully first.\",
+  \"model\":\"sushi\", \"input\":\"$SUSHI_NONCE Explain in two sentences why the sky is blue. Think it through carefully first.\",
   \"max_output_tokens\":600, \"temperature\":0, \"stream\":true, \"reasoning\":{\"effort\":\"xhigh\"},
   \"reasoning_budget_tokens\":$BUDGET}" > "$OUT"
 eval "$(python3 - "$OUT" <<'PY'

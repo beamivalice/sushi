@@ -61,7 +61,7 @@ boot() { # label -> the cache root of the label is a directory of the small volu
     BASE="$SUSHI_URL"
 }
 ask() { # prompt text -> cached_tokens
-    jq -n --arg p "$1" '{model:"x",temperature:0,max_tokens:8,messages:[{role:"user",content:$p}]}' |
+    jq -n --arg p "$1" '{model:"sushi",temperature:0,max_tokens:8,messages:[{role:"user",content:$p}]}' |
         curl -s -X POST "$BASE/v1/chat/completions" -H 'Content-Type: application/json' -d @- |
         jq -r '.usage.prompt_tokens_details.cached_tokens // 0'
 }

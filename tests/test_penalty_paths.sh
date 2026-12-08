@@ -22,7 +22,7 @@ trap 'rm -f "$LOG"' EXIT
 
 ENGAGE_PRE=$(sushi_log_since | grep -c "\[spec-stats\] mode=mtp")
 curl -s --max-time 600 -o /dev/null -H 'Content-Type: application/json' "$SUSHI_URL/v1/chat/completions" \
-    -d '{"model":"default","temperature":0,"max_tokens":160,"enable_thinking":false,"presence_penalty":2.0,"messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Count from 1 to 40 separated by commas, then write the word apple ten times."}]}'
+    -d '{"model":"sushi","temperature":0,"max_tokens":160,"enable_thinking":false,"presence_penalty":2.0,"messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Count from 1 to 40 separated by commas, then write the word apple ten times."}]}'
 sleep 1
 sushi_log_since > "$LOG"
 if [ "$(grep -c "\[spec-stats\] mode=mtp" "$LOG")" -le "$ENGAGE_PRE" ]; then
@@ -39,7 +39,7 @@ python3 - "$SUSHI_URL" "$SUSHI_NONCE" <<'PY'
 import json, sys, threading, urllib.request
 
 url, nonce = sys.argv[1], sys.argv[2]
-BASE = {"model": "default", "temperature": 0, "max_tokens": 160, "enable_thinking": False,
+BASE = {"model": "sushi", "temperature": 0, "max_tokens": 160, "enable_thinking": False,
         "messages": [{"role": "user", "content": nonce + " Count from 1 to 40 separated by commas, then write the word apple ten times."}]}
 OTHER = dict(BASE, max_tokens=200, messages=[{"role": "user", "content": nonce + " Explain in a paragraph why the sky is blue."}])
 SCHEMA = {"type": "json_schema", "json_schema": {"name": "fruits", "schema": {

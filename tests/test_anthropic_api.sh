@@ -407,17 +407,31 @@ OUTPUT_TOKENS=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sy
 assert_gt "stop_sequences: produces some output" "$OUTPUT_TOKENS" 0
 echo ""
 
-# ── Test 13: Model name echoed back ──
-echo "--- Test 13: Model name echoed back ---"
-RESULT=$(curl -sf "$BASE/v1/messages" \
+# ── Test 13: Served model reported in body + X-Sushi-Model, unknown model 404s ──
+echo "--- Test 13: Served model reported + unknown model 404 ---"
+SERVED_ID=$(curl -sf "$BASE/v1/models" | python3 -c "import sys,json; print(json.load(sys.stdin)['data'][0]['id'])" 2>/dev/null)
+HDR_TMP=$(mktemp)
+BODY_TMP=$(mktemp)
+curl -sf -D "$HDR_TMP" -o "$BODY_TMP" "$BASE/v1/messages" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "sushi",
+    "max_tokens": 16,
+    "messages": [{"role": "user", "content": "'"$N"' hi"}]
+  }'
+MODEL=$(python3 -c "import sys,json; print(json.load(open('$BODY_TMP'))['model'])" 2>/dev/null)
+X_MODEL=$(grep -i '^X-Sushi-Model:' "$HDR_TMP" | sed 's/^[^:]*: *//' | tr -d '\r')
+rm -f "$HDR_TMP" "$BODY_TMP"
+assert_eq "served model id reported for default alias" "$SERVED_ID" "$MODEL"
+assert_eq "X-Sushi-Model header matches served model id" "$SERVED_ID" "$X_MODEL"
+UNKNOWN_STATUS=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/messages" \
   -H "Content-Type: application/json" \
   -d '{
     "model": "claude-opus-4-6",
     "max_tokens": 16,
     "messages": [{"role": "user", "content": "'"$N"' hi"}]
   }')
-MODEL=$(echo "$RESULT" | python3 -c "import sys,json; print(json.load(sys.stdin)['model'])" 2>/dev/null)
-assert_eq "model name echoed back" "claude-opus-4-6" "$MODEL"
+assert_eq "unknown model id rejected with 404" "404" "$UNKNOWN_STATUS"
 echo ""
 
 # ── Test 14: Streaming event order ──

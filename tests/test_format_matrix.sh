@@ -261,7 +261,7 @@ WRITE_PATH="json.loads(r['calls'][0]['args']).get('path')=='report_v2.html'"
 echo -e "${YELLOW}=== [${SUSHI_ARCH:-?}] format matrix ===${NC}"
 
 # ── 1. Thinking OFF baseline ──
-R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$PROMPT],\"max_tokens\":200,\"temperature\":0,\"enable_thinking\":false}")
+R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$PROMPT],\"max_tokens\":200,\"temperature\":0,\"enable_thinking\":false}")
 if [ -n "$NO_THINK_OFF_EFFORTS" ]; then
     chk "1. thinking-off: refused with a 400 naming the efforts $SUSHI_ARCH serves" "r['http']==400 and '$NO_THINK_OFF_EFFORTS' in r.get('error','')"
 else
@@ -272,13 +272,13 @@ fi
 if [ "$THINKS" = 1 ]; then
     # ── 2. Thinking ON, truncated (pins bug 1 at HTTP level) ──
     # A short thinker can close the thought inside the cap; only a cut thought must leave content empty.
-    R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$PROMPT],\"max_tokens\":120,\"temperature\":0,$THINK}")
+    R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$PROMPT],\"max_tokens\":120,\"temperature\":0,$THINK}")
     chk "2. truncated thinking: content empty when the cap cut the thought" "r['finish']!='length' or not r['content']"
     chk "2. truncated thinking: reasoning_content non-empty" "r['reasoning']"
     chk "2. truncated thinking: usage reasoning_tokens > 0" "r['usage'].get('completion_tokens_details',{}).get('reasoning_tokens',0)>0"
 
     # ── 3. Thinking ON, full round ──
-    R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$PROMPT],\"max_tokens\":3000,\"temperature\":0,$THINK}")
+    R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$PROMPT],\"max_tokens\":3000,\"temperature\":0,$THINK}")
     chk "3. full round: answer (391) in content" "'391' in r['content'] or r['finish']=='length'"
     chk_clean "3. full round: no control-tag leak in content" content
     chk "3. full round: reasoning separated (more than 50 chars)" "len(r['reasoning'])>50"
@@ -289,7 +289,7 @@ fi
 #      CONTENT deltas (pins the answer-misfiled-as-reasoning stream bug) ──
 T4=""
 [ "$THINKS" = 1 ] && T4=",$THINK"
-BODY4="{\"model\":\"x\",\"messages\":[$PROMPT],\"max_tokens\":3000,\"temperature\":0,\"tools\":[$BASH_TOOL]$T4"
+BODY4="{\"model\":\"sushi\",\"messages\":[$PROMPT],\"max_tokens\":3000,\"temperature\":0,\"tools\":[$BASH_TOOL]$T4"
 R=$(ask chat 1 "$BODY4,\"stream_options\":{\"include_usage\":true}}")
 # A model may close its thought empty: the stream then carries no reasoning, and the non-stream turn has none either.
 R=$(python3 -I -c 'import json, sys
@@ -301,19 +301,19 @@ chk_clean "4. stream+tools: no control-tag leak" content
 [ "$THINKS" != 1 ] || chk "4. stream+tools: reasoning still separated" "r['reasoning'] or not r['plain_reasoning']"
 
 # ── 5. Tool-call fidelity, non-stream (pins the brace-swallow bug live) ──
-R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$WRITE_PROMPT],\"max_tokens\":2000,\"temperature\":0,\"reasoning_effort\":\"low\",\"tools\":[$WRITE_TOOL]}")
+R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$WRITE_PROMPT],\"max_tokens\":2000,\"temperature\":0,\"reasoning_effort\":\"low\",\"tools\":[$WRITE_TOOL]}")
 chk "5. non-stream tool call: name == write" "$WRITE_NAME"
 chk "5. non-stream tool call: args are valid JSON" "$WRITE_NAME and $WRITE_JSON"
 chk "5. non-stream tool call: path byte-exact report_v2.html" "$WRITE_NAME and $WRITE_PATH"
 
 # ── 6. Tool-call fidelity, stream (accumulated delta.tool_calls) ──
-R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$WRITE_PROMPT],\"max_tokens\":2000,\"temperature\":0,\"reasoning_effort\":\"low\",\"tools\":[$WRITE_TOOL]}")
+R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$WRITE_PROMPT],\"max_tokens\":2000,\"temperature\":0,\"reasoning_effort\":\"low\",\"tools\":[$WRITE_TOOL]}")
 chk "6. stream tool call: name == write" "$WRITE_NAME"
 chk "6. stream tool call: args are valid JSON" "$WRITE_NAME and $WRITE_JSON"
 chk "6. stream tool call: path byte-exact report_v2.html" "$WRITE_NAME and $WRITE_PATH"
 
 # ── 7. Omitted max_tokens must not truncate at the old 256 default ──
-R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$(user 'List the numbers from 1 to 200, one per line. No other text.')],\"temperature\":0,\"reasoning_effort\":\"low\"}")
+R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$(user 'List the numbers from 1 to 200, one per line. No other text.')],\"temperature\":0,\"reasoning_effort\":\"low\"}")
 FINISH=$(jget "$R" "r['finish']")
 CTOK=$(jget "$R" "r['usage'].get('completion_tokens',0)")
 check "7. omitted max_tokens: finish_reason != length (got $FINISH @ $CTOK tok)" "$([ "$FINISH" != "length" ] && echo 1 || echo 0)"
@@ -324,24 +324,24 @@ check "7. omitted max_tokens: completion_tokens != 256" "$([ "${CTOK:-0}" != "25
 #      and no text delta may carry a raw control tag.
 A8=""
 [ "$THINKS" = 1 ] && A8=',"thinking":{"type":"enabled","budget_tokens":2000}'
-R=$(ask messages 1 "{\"model\":\"x\",\"max_tokens\":4000,\"temperature\":0,\"tools\":[$ANTH_WRITE_TOOL],\"messages\":[$WRITE_PROMPT]$A8}")
+R=$(ask messages 1 "{\"model\":\"sushi\",\"max_tokens\":4000,\"temperature\":0,\"tools\":[$ANTH_WRITE_TOOL],\"messages\":[$WRITE_PROMPT]$A8}")
 chk "8. /v1/messages stream: tool_use block name == write" "$WRITE_NAME"
 chk "8. /v1/messages stream: args valid + path byte-exact" "$WRITE_NAME and $WRITE_JSON and $WRITE_PATH"
 chk_clean "8. /v1/messages stream: no control-tag leak in deltas" text
 
 if [ "$THINKS" = 1 ]; then
     # ── 9. /v1/messages: truncated thinking lands in the thinking block ──
-    R=$(ask messages 0 "{\"model\":\"x\",\"max_tokens\":120,\"temperature\":0,\"messages\":[$PROMPT],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4000}}")
+    R=$(ask messages 0 "{\"model\":\"sushi\",\"max_tokens\":120,\"temperature\":0,\"messages\":[$PROMPT],\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":4000}}")
     chk "9. /v1/messages: truncated thinking not in the text block" "r['finish']!='max_tokens' or $NO_REASONING_IN_TEXT(r['thinking'], r['text'])"
     chk "9. /v1/messages: thinking block non-empty" "r['thinking']"
 
     # ── 10. /v1/responses: truncated thinking is no message text, and usage reports the reasoning ──
-    R=$(ask responses 0 "{\"model\":\"x\",\"input\":\"$SUSHI_NONCE What is 17*23? Be brief.\",\"max_output_tokens\":120,\"temperature\":0,\"reasoning\":{\"effort\":\"low\"}}")
+    R=$(ask responses 0 "{\"model\":\"sushi\",\"input\":\"$SUSHI_NONCE What is 17*23? Be brief.\",\"max_output_tokens\":120,\"temperature\":0,\"reasoning\":{\"effort\":\"low\"}}")
     chk "10. /v1/responses: truncated thinking not in message text" "r['finish']!='incomplete' or $NO_REASONING_IN_TEXT(r['reasoning'], r['text'])"
     chk "10. /v1/responses: usage reasoning_tokens > 0 exactly when the output holds a reasoning item" "(r['usage'].get('output_tokens_details',{}).get('reasoning_tokens',0)>0)==r['reasoned']"
 
     # ── 11. Stream + thinking, truncated: deltas split, nothing in content ──
-    R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$PROMPT],\"max_tokens\":120,\"temperature\":0,$THINK}")
+    R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$PROMPT],\"max_tokens\":120,\"temperature\":0,$THINK}")
     chk "11. stream truncated thinking: reasoning deltas arrive" "r['reasoning']"
     chk "11. stream truncated thinking: no content deltas when the cap cut the thought" "r['finish']!='length' or not r['content']"
 fi
@@ -349,7 +349,7 @@ fi
 if [ "$THINKS" = 1 ]; then
     # ── 12. Stream + thinking, no tools: a turn is EITHER a streamed think block OR a direct answer as content,
     #      never the whole answer filed as reasoning with empty content ──
-    R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$(user 'What is 17 * 23? Just the number after thinking.')],\"max_tokens\":1500,\"temperature\":0,$THINK}")
+    R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$(user 'What is 17 * 23? Just the number after thinking.')],\"max_tokens\":1500,\"temperature\":0,$THINK}")
     if [ "$(jget "$R" "1 if r['reasoning'] else 0")" = 1 ]; then
         chk "12. stream thinking: reasoning_content populated (>50)" "len(r['reasoning'])>50"
         chk "12. stream thinking: reasoning arrives in more than one chunk (live streaming)" "r['reasoning_chunks']>1"
@@ -361,14 +361,14 @@ if [ "$THINKS" = 1 ]; then
     chk_clean "12. stream thinking: no leaked tags in content" content
 
     # ── 13. Stream + thinking + tools ──
-    R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$(user 'What time is it? Use the shell tool.')],\"max_tokens\":2000,\"temperature\":0,\"tools\":[$SHELL_TOOL],$THINK}")
+    R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$(user 'What time is it? Use the shell tool.')],\"max_tokens\":2000,\"temperature\":0,\"tools\":[$SHELL_TOOL],$THINK}")
     chk "13. stream thinking+tools: at least one tool_call (or the thought was cut)" "r['calls'] or (r['finish']=='length' and r['reasoning'])"
     chk_clean "13. stream thinking+tools: no tag or tool-call leak in content" content
     chk "13. stream thinking+tools: no tag leak in reasoning" "not any(t in r['reasoning'] for t in ('<think','</think'))"
 
     # ── 14. Tool round-trip with thinking (turn 2 after the tool result): the turn is well-formed and not empty ──
     RT_TAIL='{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"shell","arguments":"{\"command\":\"date\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"Fri Apr 17 08:15:00 PDT 2026"}'
-    RT_BODY="\"model\":\"x\",\"messages\":[$(user 'What time is it? Use the shell tool.'),$RT_TAIL],\"max_tokens\":2000,\"temperature\":0,\"tools\":[$SHELL_TOOL],$THINK"
+    RT_BODY="\"model\":\"sushi\",\"messages\":[$(user 'What time is it? Use the shell tool.'),$RT_TAIL],\"max_tokens\":2000,\"temperature\":0,\"tools\":[$SHELL_TOOL],$THINK"
     R=$(ask chat 0 "{$RT_BODY}")
     chk "14. round-trip non-stream: content populated (>5), a further call, or a cut thought" "len(r['content'])>5 or r['calls'] or (r['finish']=='length' and r['reasoning'])"
     R=$(ask chat 1 "{$RT_BODY}")
@@ -383,39 +383,39 @@ CMD_PROMPT=$(user 'Run the command: echo hello')
 if [ -n "$NO_THINK_OFF_EFFORTS" ]; then
     echo -e "  ${YELLOW}SKIP${NC} 15. no-thinking permutations: $SUSHI_ARCH has no thinking-off mode"
 else
-    R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$(user 'What is 2+2? Answer in one word.')],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
+    R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$(user 'What is 2+2? Answer in one word.')],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
     chk "15. no thinking, no tools, non-stream: content, no reasoning_content" "r['content'] and not r['reasoning']"
     # Whether the model calls the tool is its choice: a call is well formed, an answer is text with a fitting finish.
     SHELL_CALL_OR_TEXT="(r['finish']=='tool_calls' and r['calls'][0]['name']=='shell' and isinstance(json.loads(r['calls'][0]['args']),dict) and isinstance(json.loads(r['calls'][0]['args']).get('command'),str)) if r['calls'] else (r['finish'] in ('stop','length') and r['content'].strip()!='')"
-    R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
+    R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
     chk "15. no thinking, tools, non-stream: a well-formed shell call (finish tool_calls) or a text answer (finish stop|length), no reasoning_content" "not r['reasoning'] and ($SHELL_CALL_OR_TEXT)"
     chk_clean "15. no thinking, tools, non-stream: no tag or tool-call leak in content" content
-    R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$(user 'What is 2+2? One word.')],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
+    R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$(user 'What is 2+2? One word.')],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
     chk "15. no thinking, no tools, stream: content deltas, no reasoning deltas, [DONE]" "r['content_chunks']>0 and r['reasoning_chunks']==0 and r['done']"
-    R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
+    R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":300,\"temperature\":0,\"enable_thinking\":false}")
     chk "15. no thinking, tools, stream: a well-formed shell call (finish tool_calls) or content deltas (finish stop|length), no reasoning deltas" "r['reasoning_chunks']==0 and ($SHELL_CALL_OR_TEXT)"
     chk_clean "15. no thinking, tools, stream: no tag leak in content" content
 fi
 
 if [ "$THINKS" = 1 ]; then
     # ── 16. The thinking half. What a model does with its thought is its choice: the split holds either way ──
-    R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":2000,\"temperature\":0,$THINK}")
+    R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[$CMD_PROMPT],\"tools\":[$SHELL_TOOL],\"max_tokens\":2000,\"temperature\":0,$THINK}")
     chk "16. thinking, tools, non-stream: a call (or the thought was cut)" "r['calls'] or (r['finish']=='length' and r['reasoning'])"
     chk "16. thinking, tools, non-stream: with no thought, nothing leaked to content" "r['reasoning'] or not r['content']"
     chk_clean "16. thinking, tools, non-stream: no tag leak in content" content
 
-    R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$(user 'What is 15 times 17? Think step by step then use shell to verify with: echo $((15*17))')],\"tools\":[$SHELL_TOOL],\"max_tokens\":2000,\"temperature\":0,$THINK}")
+    R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$(user 'What is 15 times 17? Think step by step then use shell to verify with: echo $((15*17))')],\"tools\":[$SHELL_TOOL],\"max_tokens\":2000,\"temperature\":0,$THINK}")
     chk "16. thinking, tools, stream: reasoning deltas, or the call survived" "r['reasoning'] or r['calls']"
     chk "16. thinking, tools, stream: a call, an answer, or a thought the cap cut (reasoning kept)" "r['calls'] or r['content'] or (r['finish']=='length' and r['reasoning'])"
     chk_clean "16. thinking, tools, stream: no tag leak in content" content
     chk "16. thinking, tools, stream: no raw think tag in reasoning" "not any(t in r['reasoning'] for t in ('<think','</think'))"
 
-    R=$(ask chat 1 "{\"model\":\"x\",\"messages\":[$(user 'Say hello in French. Do not use any tools.')],\"tools\":[$SHELL_TOOL],\"max_tokens\":2000,\"temperature\":0,$THINK}")
+    R=$(ask chat 1 "{\"model\":\"sushi\",\"messages\":[$(user 'Say hello in French. Do not use any tools.')],\"tools\":[$SHELL_TOOL],\"max_tokens\":2000,\"temperature\":0,$THINK}")
     chk "16. thinking, tools declared, stream: the stream carries data" "r['content'] or r['reasoning'] or r['calls']"
     chk_clean "16. thinking, tools declared, stream: no tag leak in content" content
 
     # ── 17. The same request streamed and not splits the SAME at temperature 0, byte for byte ──
-    SPLIT_BODY="\"model\":\"x\",\"messages\":[$(user 'What is 15 times 17?')],\"max_tokens\":3000,\"temperature\":0,$THINK"
+    SPLIT_BODY="\"model\":\"sushi\",\"messages\":[$(user 'What is 15 times 17?')],\"max_tokens\":3000,\"temperature\":0,$THINK"
     R=$(ask chat 0 "{$SPLIT_BODY}")
     NS=$(jget "$R" "json.dumps([r['reasoning'].strip(), r['content'].strip()])")
     R=$(ask chat 1 "{$SPLIT_BODY}")
@@ -432,7 +432,7 @@ NOTHINK='"enable_thinking":false'
 TOOLS3='[{"type":"function","function":{"name":"shell","description":"Run a shell command","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},{"type":"function","function":{"name":"webSearch","description":"Search the web with DuckDuckGo","parameters":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}}},{"type":"function","function":{"name":"writeFile","description":"Write a small file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]'
 
 tool_parse() { # tool_parse <desc> <system prompt> <user prompt>
-    R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[{\"role\":\"system\",\"content\":\"$2\"},$(user "$3")],\"tools\":$TOOLS3,\"max_tokens\":2000,\"temperature\":0,$NOTHINK}")
+    R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[{\"role\":\"system\",\"content\":\"$2\"},$(user "$3")],\"tools\":$TOOLS3,\"max_tokens\":2000,\"temperature\":0,$NOTHINK}")
     chk "18. $1: no tool-call XML in content" "not any(t in r['content'] for t in ('<tool_call','</tool_call>','</tool_request>'))"
     chk "18. $1: a well-formed call (declared name, JSON-object args, finish tool_calls) or a non-empty answer" "(r['finish']=='tool_calls' and r['calls'][0]['name'] in ('shell','webSearch','writeFile') and isinstance(json.loads(r['calls'][0]['args']),dict)) if r['calls'] else (r['content'].strip() or (r['finish']=='length' and r['reasoning']))"
 }
@@ -446,7 +446,7 @@ tool_parse "writeFile prompt" "Use the writeFile tool to create files." "Create 
 #      the tool is its choice: a turn with no call reports a SKIP note instead of failing. ──
 SYS_A='You MUST call the writeFile tool. Do not respond with text. Call writeFile with path=\"test.js\" and content that is a simple Express server with one GET route that returns JSON {\"status\":\"ok\"}.'
 WF_TOOL='{"type":"function","function":{"name":"writeFile","description":"Write a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}'
-R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[{\"role\":\"system\",\"content\":\"$SYS_A\"},$(user 'Create a test.js file with an Express server')],\"tools\":[$WF_TOOL],\"max_tokens\":3000,\"temperature\":0,$NOTHINK}")
+R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[{\"role\":\"system\",\"content\":\"$SYS_A\"},$(user 'Create a test.js file with an Express server')],\"tools\":[$WF_TOOL],\"max_tokens\":3000,\"temperature\":0,$NOTHINK}")
 if [ "$(jget "$R" "1 if r['calls'] else 0")" = 1 ]; then
     chk "19. writeFile code: path and multi-line content with nested braces survive in the args" "json.loads(r['calls'][0]['args']).get('path') and len(json.loads(r['calls'][0]['args']).get('content',''))>=20 and '{' in json.loads(r['calls'][0]['args'])['content']"
 else
@@ -455,7 +455,7 @@ fi
 
 RF_TOOL='{"type":"function","function":{"name":"readFile","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}'
 RF_TAIL='{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"readFile","arguments":"{\"path\": \"server.js\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"1| const express = require(\u0027express\u0027);\n2| const app = express();\n3| const cruises = [\n4|   { id: 1, title: \"Med Dream\", price: 999 },\n5|   { id: 2, title: \"Caribbean\", price: 799 },\n6| ];\n7| app.get(\"/api/cruises\", (req, res) => res.json(cruises));\n8| app.listen(3456);"}'
-R=$(ask chat 0 "{\"model\":\"x\",\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful. Be brief.\"},$(user 'Read the server.js file'),$RF_TAIL],\"tools\":[$RF_TOOL],\"max_tokens\":2000,\"temperature\":0,$NOTHINK}")
+R=$(ask chat 0 "{\"model\":\"sushi\",\"messages\":[{\"role\":\"system\",\"content\":\"You are helpful. Be brief.\"},$(user 'Read the server.js file'),$RF_TAIL],\"tools\":[$RF_TOOL],\"max_tokens\":2000,\"temperature\":0,$NOTHINK}")
 chk "19. tool result of multi-line code: the round trip is well-formed (finish, no markup in content, JSON args)" "r['http']==200 and r['finish'] in ('stop','length','tool_calls') and not any(t in r['content'] for t in ('<tool_call','<|tool_call','<tool_response','<|tool_response','</think')) and all(isinstance(json.loads(c['args']),dict) for c in r['calls'])"
 
 # ── 20. /v1/messages stream with thinking + tools, Claude Code's shape (it always sends tools). The block
@@ -465,7 +465,7 @@ chk "19. tool result of multi-line code: the round trip is well-formed (finish, 
 CC_TOOLS='[{"name":"get_weather","description":"Get current weather for a city","input_schema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}]'
 CC_THINK='"thinking":{"type":"enabled","budget_tokens":8000}'
 if [ "$THINKS" = 1 ]; then
-    BODY20="{\"model\":\"m\",\"max_tokens\":4000,\"temperature\":0,$CC_THINK,\"tools\":$CC_TOOLS,\"messages\":[$(user 'What is 17+25? Answer with just the number. Do not use any tools.')]}"
+    BODY20="{\"model\":\"sushi\",\"max_tokens\":4000,\"temperature\":0,$CC_THINK,\"tools\":$CC_TOOLS,\"messages\":[$(user 'What is 17+25? Answer with just the number. Do not use any tools.')]}"
     R=$(ask messages 1 "$BODY20")
     # A model may close its thought empty: the stream then has no thinking block, and the non-stream turn has no thought either.
     R=$(python3 -I -c 'import json, sys
@@ -476,7 +476,7 @@ print(json.dumps(s))' "$R" "$(ask messages 0 "$BODY20")")
     chk "20. thinking+tools stream, plain answer: thinking arrives as thinking block(s)" "r['n_thinking']>=1 or not r['plain_thinking']"
     chk "20. thinking+tools stream, plain answer: the visible answer arrives as text block(s)" "r['n_text']>=1 or r['finish']=='max_tokens'"
 
-    R=$(ask messages 1 "{\"model\":\"m\",\"max_tokens\":4000,\"temperature\":0,$CC_THINK,\"tools\":$CC_TOOLS,\"messages\":[$(user 'What is the weather in Paris right now? Use the get_weather tool.')]}")
+    R=$(ask messages 1 "{\"model\":\"sushi\",\"max_tokens\":4000,\"temperature\":0,$CC_THINK,\"tools\":$CC_TOOLS,\"messages\":[$(user 'What is the weather in Paris right now? Use the get_weather tool.')]}")
     chk "20. thinking+tools stream, tool-call turn: protocol-valid block lifecycle, no think-tag leak" "r['err'] is None"
     chk "20. thinking+tools stream, tool-call turn: tool_use block emitted" "r['n_tool']>=1 or r['finish']=='max_tokens'"
     chk "20. thinking+tools stream, tool-call turn: stop_reason is tool_use" "r['finish']=='tool_use' or r['finish']=='max_tokens'"
@@ -486,7 +486,7 @@ fi
 # Archs with no thinking-off mode expect the 400. Elsewhere a run that wrote no thought after text is
 # reported, not failed.
 READ_TOOLS='[{"name":"Read","description":"Read a file","input_schema":{"type":"object","properties":{"file_path":{"type":"string"}},"required":["file_path"]}}]'
-R=$(ask messages 1 "{\"model\":\"m\",\"max_tokens\":400,\"temperature\":0,\"thinking\":{\"type\":\"disabled\"},\"tools\":$READ_TOOLS,\"messages\":[$(user 'Reply with the word Done, then a new line containing exactly <think>plan</think> and then a new line with the answer to 2+2. Do not use tools.')]}")
+R=$(ask messages 1 "{\"model\":\"sushi\",\"max_tokens\":400,\"temperature\":0,\"thinking\":{\"type\":\"disabled\"},\"tools\":$READ_TOOLS,\"messages\":[$(user 'Reply with the word Done, then a new line containing exactly <think>plan</think> and then a new line with the answer to 2+2. Do not use tools.')]}")
 if [ -n "$NO_THINK_OFF_EFFORTS" ]; then
     chk "20. thought after visible text, thinking disabled: refused with a 400 naming the efforts $SUSHI_ARCH serves" "r['http']==400 and '$NO_THINK_OFF_EFFORTS' in r.get('error','')"
 else
@@ -497,7 +497,7 @@ fi
 if [ "$THINKS" = 1 ]; then
     # A thought that quotes its own tags in code spans stays one thought: inside a code span a tag is text, so
     # the thought ends only at the real close and no thought opens after the answer's text.
-    R=$(ask messages 1 "{\"model\":\"m\",\"max_tokens\":4000,\"temperature\":0,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2000},\"tools\":$CC_TOOLS,\"messages\":[$(user 'A parser reads Qwen output where reasoning sits between <think> and </think>. For the raw string `<think>plan A</think>Done`, what are the reasoning and the content? Reason it through, quoting the exact tags as you go. In your final answer never write the tags, call them OPEN and CLOSE. Do not use tools.')]}")
+    R=$(ask messages 1 "{\"model\":\"sushi\",\"max_tokens\":4000,\"temperature\":0,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":2000},\"tools\":$CC_TOOLS,\"messages\":[$(user 'A parser reads Qwen output where reasoning sits between <think> and </think>. For the raw string `<think>plan A</think>Done`, what are the reasoning and the content? Reason it through, quoting the exact tags as you go. In your final answer never write the tags, call them OPEN and CLOSE. Do not use tools.')]}")
     chk "20. thought quoting its own tags: protocol-valid block lifecycle" "r['err'] is None"
     chk "20. thought quoting its own tags: one thought, never reopened after text" "r['n_thinking']==1 and r['thought_after_text']==0"
 fi
@@ -508,7 +508,7 @@ ANSWER_TOOL='{"type":"function","function":{"name":"answer","description":"Retur
 usage_case() { # usage_case <name> <0|1 stream> [extra request fields, each with a leading comma]
     local so=""
     [ "$2" = 1 ] && so=',"stream_options":{"include_usage":true}'
-    R=$(ask chat "$2" "{\"model\":\"x\",\"messages\":[$(user 'Calculate 123 * 456. Return the integer result.')],\"reasoning_effort\":\"xhigh\",\"temperature\":0,\"max_tokens\":256$so${3:-}}")
+    R=$(ask chat "$2" "{\"model\":\"sushi\",\"messages\":[$(user 'Calculate 123 * 456. Return the integer result.')],\"reasoning_effort\":\"xhigh\",\"temperature\":0,\"max_tokens\":256$so${3:-}}")
     local expected billed tol=0
     # Billing tokenizes the server's reasoning text; the client retokenizes the joined deltas. The deferred JSON
     # grammar path can differ by one boundary token (billed 123, delivered 122 on qwen4_exp).

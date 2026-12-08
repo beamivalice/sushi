@@ -308,6 +308,8 @@ pub const Conn = struct {
     /// `<requested> -> <granted>` when the window cut this request's `max_tokens`; empty otherwise.
     max_tokens_cut: [40]u8 = undefined,
     max_tokens_cut_len: u8 = 0,
+    /// Served model id for this request (`X-Sushi-Model`), borrowed for the request lifetime.
+    served_model: ?[]const u8 = null,
 
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
@@ -336,6 +338,7 @@ pub const Conn = struct {
         c.effort_notice = null;
         c.effort_notice_json = null;
         c.max_tokens_cut_len = 0;
+        c.served_model = null;
         c.heartbeat = .{ .last_write_ms = nowMsMonotonic(io) };
     }
 
@@ -638,14 +641,14 @@ pub fn closeEmbeddedListener(io: std.Io, listener: *std.Io.net.Server, client: ?
     if (client) |thread| thread.join();
 }
 
-fn effortNoticeHeaderSafe(notice: []const u8) bool {
-    for (notice) |c| if (c < 0x20 or c == 0x7f) return false;
+fn headerValueSafe(value: []const u8) bool {
+    for (value) |c| if (c < 0x20 or c == 0x7f) return false;
     return true;
 }
 
 pub fn writeEffortNoticeHeader(stream: *Conn) !void {
     const notice = stream.effort_notice orelse return;
-    if (!effortNoticeHeaderSafe(notice)) return;
+    if (!headerValueSafe(notice)) return;
     try stream.writeAllNoFlush("X-Sushi-Effort-Notice: ");
     try stream.writeAllNoFlush(notice);
     try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Effort-Notice\r\n");
@@ -656,6 +659,17 @@ pub fn writeMaxTokensCutHeader(stream: *Conn) !void {
     try stream.writeAllNoFlush("X-Sushi-Max-Tokens-Cut: ");
     try stream.writeAllNoFlush(stream.max_tokens_cut[0..stream.max_tokens_cut_len]);
     try stream.writeAllNoFlush("\r\nAccess-Control-Expose-Headers: X-Sushi-Max-Tokens-Cut\r\n");
+}
+
+pub fn writeServedModelHeader(stream: *Conn) !void {
+    const model_id = stream.served_model orelse return;
+    if (model_id.len == 0 or !headerValueSafe(model_id)) return;
+    try stream.writeAllNoFlush("X-Sushi-Model: ");
+    try stream.writeAllNoFlush(model_id);
+    try stream.writeAllNoFlush("\r\n");
+    if (!stream.cors_restricted) {
+        try stream.writeAllNoFlush("Access-Control-Expose-Headers: X-Sushi-Model\r\n");
+    }
 }
 
 const CORS_WILDCARD_HEADERS = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: " ++ http.CORS_ALLOW_METHODS ++ "\r\nAccess-Control-Allow-Headers: " ++ http.CORS_ALLOW_HEADERS ++ "\r\n";
@@ -741,10 +755,13 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
         cors,
     }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
-    if (status.len > 0 and status[0] == '2') if (stream.ablation_selected) |sel| {
-        var buf: [160]u8 = undefined;
-        try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
-    };
+    if (status.len > 0 and status[0] == '2') {
+        if (stream.ablation_selected) |sel| {
+            var buf: [160]u8 = undefined;
+            try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
+        }
+        try writeServedModelHeader(stream);
+    }
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAllNoFlush("\r\n");
@@ -852,27 +869,28 @@ pub fn readAllFromPair(fd: std.posix.fd_t, buf: []u8) []u8 {
     return buf[0..got];
 }
 
-const ModelRoute = union(enum) { entry: []const u8, default, not_found };
+const ModelRoute = union(enum) { entry: []const u8, default, not_found_id, not_found_path };
 
-/// Where a request's `model` routes. An unknown NAME is the default, so SDK
-/// names like "gpt-4" keep working; a path (`/…`, `~/…`, never `org/repo`)
-/// names its own entry or nothing, since another model answering it would
-/// pass for the pack the client asked for.
+/// Where a request's `model` routes. Empty or `"sushi"` selects the default model;
+/// an exact registry id selects that entry; a path (`/…`, `~/…`, never `org/repo`)
+/// names its own entry (`peekByPath`) or `.not_found_path`; any other non-matching
+/// name returns `.not_found_id` (404 `model_not_found`) so an unknown or mis-spelled
+/// model id is never silently substituted with the default pack.
 pub fn routeRequestModel(registry: *ModelRegistry, id: []const u8, home: ?[]const u8) ModelRoute {
     if (id.len == 0 or std.mem.eql(u8, id, "sushi")) return .default;
     if (registry.peek(id)) |e| return .{ .entry = e.id };
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = if (std.mem.startsWith(u8, id, "~/"))
-        std.fmt.bufPrint(&buf, "{s}{s}", .{ std.mem.trimEnd(u8, home orelse return .not_found, "/"), id[1..] }) catch return .not_found
+        std.fmt.bufPrint(&buf, "{s}{s}", .{ std.mem.trimEnd(u8, home orelse return .not_found_path, "/"), id[1..] }) catch return .not_found_path
     else if (std.mem.startsWith(u8, id, "/"))
         id
     else
-        return .default;
-    const e = registry.peekByPath(path) orelse return .not_found;
+        return .not_found_id;
+    const e = registry.peekByPath(path) orelse return .not_found_path;
     return .{ .entry = e.id };
 }
 
-test "routeRequestModel: a path names its own entry, an unknown name the default" {
+test "routeRequestModel: exact id or registered path routes to entry, unknown names 404" {
     const t = std.testing;
     const reg = try ModelRegistry.init(t.allocator, t.io, null, 4, 0, null);
     defer reg.deinit();
@@ -889,16 +907,18 @@ test "routeRequestModel: a path names its own entry, an unknown name the default
     try t.expectEqualDeep(ModelRoute{ .entry = "org/good" }, routeRequestModel(reg, "/m/org/good/", home));
     try t.expectEqualDeep(ModelRoute{ .entry = "Pack" }, routeRequestModel(reg, "/x/y/Pack", home));
     // A folder no entry is at names none, whatever its name: another model answering would pass for it.
-    try t.expectEqualDeep(ModelRoute.not_found, routeRequestModel(reg, "/elsewhere/Pack", home));
+    try t.expectEqualDeep(ModelRoute.not_found_path, routeRequestModel(reg, "/elsewhere/Pack", home));
     try t.expectEqualDeep(ModelRoute{ .entry = "home-pack" }, routeRequestModel(reg, "~/.sushi/models/home-pack", home));
 
-    try t.expectEqualDeep(ModelRoute.not_found, routeRequestModel(reg, "/m/org/missing", home));
-    try t.expectEqualDeep(ModelRoute.not_found, routeRequestModel(reg, "~/.sushi/models/missing", home));
-    try t.expectEqualDeep(ModelRoute.not_found, routeRequestModel(reg, "~/.sushi/models/home-pack", null));
-    try t.expectEqualDeep(ModelRoute.not_found, routeRequestModel(reg, "/", home));
+    try t.expectEqualDeep(ModelRoute.not_found_path, routeRequestModel(reg, "/m/org/missing", home));
+    try t.expectEqualDeep(ModelRoute.not_found_path, routeRequestModel(reg, "~/.sushi/models/missing", home));
+    try t.expectEqualDeep(ModelRoute.not_found_path, routeRequestModel(reg, "~/.sushi/models/home-pack", null));
+    try t.expectEqualDeep(ModelRoute.not_found_path, routeRequestModel(reg, "/", home));
 
-    try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "gpt-4", home));
-    try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "org/unknown", home));
+    // Unknown plain or HF-style org/repo ids are rejected strictly rather than silently routed to default.
+    try t.expectEqualDeep(ModelRoute.not_found_id, routeRequestModel(reg, "gpt-4", home));
+    try t.expectEqualDeep(ModelRoute.not_found_id, routeRequestModel(reg, "org/unknown", home));
+    try t.expectEqualDeep(ModelRoute.not_found_id, routeRequestModel(reg, "beamster/Pack", home));
     try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "sushi", home));
     try t.expectEqualDeep(ModelRoute.default, routeRequestModel(reg, "", home));
 }
@@ -1407,6 +1427,7 @@ pub fn sendSseHeaders(stream: *Conn, kind: []const u8, allow_headers: []const u8
         var buf: [160]u8 = undefined;
         try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
     }
+    try writeServedModelHeader(stream);
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
@@ -1433,6 +1454,7 @@ pub fn sendChunkedJsonHeaders(stream: *Conn, kind: []const u8, allow_headers: []
         var buf: [160]u8 = undefined;
         try stream.writeAllNoFlush(ablation_mod.headerLine(&buf, sel));
     }
+    try writeServedModelHeader(stream);
     try writeEffortNoticeHeader(stream);
     try writeMaxTokensCutHeader(stream);
     try stream.writeAll("\r\n");
@@ -2082,6 +2104,92 @@ test "effort notice rides the response header and does not replace the answer" {
     try std.testing.expect(std.mem.indexOf(u8, raw, "Access-Control-Expose-Headers: X-Sushi-Effort-Notice\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"content\":\"page summary\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"effort_notice\":\"" ++ notice ++ "\"") != null);
+}
+
+test "served model rides X-Sushi-Model on 2xx JSON/SSE/chunked responses and rejects unsafe header bytes" {
+    // 1. 200 JSON response carries X-Sushi-Model + CORS expose header.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.served_model = "Qwen4-35B-A3B-Sushi-STQ-4bpw";
+        try sendResponseFramed(&conn, "200 OK", "application/json", "{\"ok\":true}");
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: Qwen4-35B-A3B-Sushi-STQ-4bpw\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "Access-Control-Expose-Headers: X-Sushi-Model\r\n") != null);
+    }
+    // 2. SSE headers carry X-Sushi-Model.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.served_model = "DeepSeek-V4.1-Flash";
+        try sendSseHeaders(&conn, "chat", http.CORS_ALLOW_HEADERS);
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: DeepSeek-V4.1-Flash\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "Access-Control-Expose-Headers: X-Sushi-Model\r\n") != null);
+    }
+    // 3. Chunked JSON headers carry X-Sushi-Model.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.served_model = "Qwen4-35B";
+        try sendChunkedJsonHeaders(&conn, "gemini", http.CORS_ALLOW_HEADERS);
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: Qwen4-35B\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "Access-Control-Expose-Headers: X-Sushi-Model\r\n") != null);
+    }
+    // 4. Non-2xx status and control characters never emit X-Sushi-Model.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.served_model = "Qwen4-35B";
+        try sendResponseFramed(&conn, "400 Bad Request", "application/json", "{\"error\":true}");
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model:") == null);
+    }
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.served_model = "bad\r\nInjected: yes";
+        try sendResponseFramed(&conn, "200 OK", "application/json", "{\"ok\":true}");
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "Injected:") == null);
+    }
+    // 5. cors_restricted emits X-Sushi-Model without Access-Control-Expose-Headers.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.cors_restricted = true;
+        conn.served_model = "Qwen4-35B";
+        try sendResponseFramed(&conn, "200 OK", "application/json", "{\"ok\":true}");
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: Qwen4-35B\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "Access-Control-Expose-Headers:") == null);
+    }
 }
 
 pub fn rawResponseFor(conn: *Conn, peer: std.posix.fd_t, buf: []u8) ![]u8 {

@@ -23,9 +23,9 @@ for _ in range(3):
     with urllib.request.urlopen(base + "/props", timeout=5) as r:
         props = json.load(r)
     assert props["settings"]["prefix_cache"]["mem_bytes"] == 0, props
-    response = post("/v1/completions", {"model": "default", "prompt": nonce + " Hello", "max_tokens": 2})
+    response = post("/v1/completions", {"model": "sushi", "prompt": nonce + " Hello", "max_tokens": 2})
     assert response.get("choices"), response
-    chat = post("/v1/chat/completions", {"model": "default", "temperature": 0, "max_tokens": 1,
+    chat = post("/v1/chat/completions", {"model": "sushi", "temperature": 0, "max_tokens": 1,
                                          "messages": [{"role": "user", "content": nonce + " Name a colour."}]})
     cached = chat["usage"]["prompt_tokens_details"]["cached_tokens"]
     assert cached == 0, chat["usage"]
