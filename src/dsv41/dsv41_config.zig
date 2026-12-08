@@ -469,6 +469,9 @@ pub const cap_fixed_bytes: u64 = forward_held_bytes + bills_policy.BILL_MARGIN_B
 const score_copies: u64 = 3;
 /// Rows of a wide chunk one attention span takes: a span's scores and gathered rows are freed before the next.
 pub const attn_span: u64 = 256;
+/// Maximum compressed-KV row count hoisted into one coalesced `dequantCompFp4` BF16 table per layer (`131072` rows =
+/// 128 MiB at D=512).
+pub const default_hoist_fp4_max_nc: u64 = 131072;
 /// Layers a prefill pass keeps in flight (`Model.pipe_depth`): their output streams stay in use until it waits on them.
 pub const prefill_pipe_depth: usize = 2;
 /// Peak bytes a prefill forward row on MLX's stream holds per hidden channel: measured on the 5120-wide release as 2.3

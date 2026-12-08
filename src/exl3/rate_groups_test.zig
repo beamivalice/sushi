@@ -4860,3 +4860,83 @@ test "exl3 rate groups: INT8 routed prefill's vectorized prep/mid and BN=64 GEMM
         try int8PrefillArmsCase(s, &f, &slice, null, xb);
     }
 }
+
+test "exl3 rate groups: prefill fast path parity across odd topk, odd rows, sentinels, multi-plane early, and resident inter_lo with poison" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    const prev_poison = mlx.engine.poison.byte;
+    defer {
+        mlx.engine.poison.byte = prev_poison;
+        mlx.engine.enabled = prev_eng;
+        side_cache.dropAll(1);
+        kernels.setDecodeParams(.mul1);
+        kernels.int8_moe_force = null;
+        kernels.prefill_fast_override = null;
+        rg.int8_bn64_force = null;
+    }
+    mlx.engine.enabled = true;
+    mlx.engine.poison.byte = 0xFF;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    kernels.setDecodeParams(dec);
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 } };
+    const experts = [_]u32{ 6, 6 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Test odd TOPK (3, 5) and boundary rows (31 < 32 slow arm, 32, 33, 35 fast arm) with sentinel slots & single-plane vs multi-plane (`early != null`).
+    for ([_]usize{ 3, 5 }) |topk| {
+        var f = try sharedLayer(alloc, s, 256, 256, &rates, &experts, topk, 0xc300 + topk);
+        defer f.deinit();
+        var tm = try rg.tileMajorCopy(s, &f.rb);
+        defer tm.deinit();
+        var se = try sharedOf(&f);
+        defer freeBank(&se.bank);
+
+        for ([_]usize{ 31, 32, 33, 35 }) |rows| {
+            // Craft slots with sentinel picks (12 >= nexp) and zero-weight picks!
+            const n = rows * topk;
+            const sl = try alloc.alloc(u32, n);
+            for (0..rows) |r| {
+                for (0..topk) |k| {
+                    sl[r * topk + k] = if ((r + k) % 7 == 0) 12 else @intCast((r * 3 + k * 5) % 12);
+                }
+            }
+            try f.redraw(alloc, rows, 400, sl, 0xc400 + rows + topk);
+            const xb = try mixedMagnitudeRows(s, alloc, rows, 256, 0xc500 + rows);
+
+            for ([_]bool{ false, true }) |i8_moe| {
+                kernels.int8_moe_force = i8_moe;
+                kernels.prefill_fast_override = false;
+                const ref = (try rg.moePrefillSharedFusedEarlyTo(s, xb, &tm, f.slots, f.scores, @intCast(topk), 7, se, null, .bfloat16)).?;
+                defer _ = mlx.mlx_array_free(ref);
+                try mlx.check(mlx.mlx_array_eval(ref));
+
+                // Single-plane fast path (`early == null`)
+                kernels.prefill_fast_override = true;
+                const got_single = (try rg.moePrefillSharedFusedEarlyTo(s, xb, &tm, f.slots, f.scores, @intCast(topk), 7, se, null, .bfloat16)).?;
+                defer _ = mlx.mlx_array_free(got_single);
+                try mlx.check(mlx.mlx_array_eval(got_single));
+
+                // Multi-plane fast path (`early != null`, forces `gemmPlanes` to keep separate planes while still running fast prep/mid/reduce!)
+                var early: rg.EarlyPlanes = .{};
+                defer early.deinit();
+                const got_multi = (try rg.moePrefillSharedFusedEarlyTo(s, xb, &tm, f.slots, f.scores, @intCast(topk), 7, se, &early, .bfloat16)).?;
+                defer _ = mlx.mlx_array_free(got_multi);
+                try mlx.check(mlx.mlx_array_eval(got_multi));
+
+                const nel = rows * 256;
+                const ref_u16 = (mlx.mlx_array_data_uint16(ref) orelse return error.Unreadable)[0..nel];
+                const s_u16 = (mlx.mlx_array_data_uint16(got_single) orelse return error.Unreadable)[0..nel];
+                const m_u16 = (mlx.mlx_array_data_uint16(got_multi) orelse return error.Unreadable)[0..nel];
+                try t.expectEqualSlices(u16, ref_u16, s_u16);
+                try t.expectEqualSlices(u16, ref_u16, m_u16);
+            }
+        }
+    }
+}

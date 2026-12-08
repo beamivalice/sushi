@@ -2533,4 +2533,69 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         defer sp4_got.deinit(gpa);
         try expectSame(sp4_ref, sp4_got, mode.tol);
     }
+
+    // Exercise Cooler engine (`on_engine = true`, `defer_expand = true`, cross-layer `microAttnWithPend`) with poison,
+    // odd/unaligned `L - half` (`L = 50`, `L = 65` where `half = 32` and `L - half = 18 / 33`!), and fault-injection unwinds.
+    {
+        const was_eng = mlx.engine.enabled;
+        const was_poison = mlx.engine.poison.byte;
+        mlx.engine.enabled = true;
+        mlx.engine.poison.byte = 0xFF;
+        defer {
+            mlx.engine.poison.byte = was_poison;
+            @import("../test_support.zig").restoreEngine(was_eng);
+        }
+        const es = mlx.engine.stream();
+        const host = mlx.engine.enter(es);
+        defer host.end();
+
+        var weights = try Fill.buildWeights(gpa, &cfg);
+        defer weights.deinit();
+        const m = try dsv41_model.init(gpa, cfg, &weights, "", es, .{ .act = .bfloat16, .qat = false, .experts = true, .dspark = false, .on_engine = true });
+        defer m.deinit();
+        m.sync_layers = false; // enables `defer_expand = true` -> `microAttnWithPend`
+
+        // Odd/unaligned L - half: L1=50 (half=16? no, half=16 fails <=16, wait: L1=50 with min_rows=50 -> step=16, half=16 fails! L1=66 -> half=32, L-half=34; L2=65 -> half=32, L-half=33!)
+        var ids_odd1: [66]u32 = undefined;
+        for (&ids_odd1, 0..) |*v, i| v.* = @intCast((i * 7 + 1) % cfg.vocab);
+        var ids_odd2: [65]u32 = undefined;
+        for (&ids_odd2, 0..) |*v, i| v.* = @intCast((i * 11 + 3) % cfg.vocab);
+        try t.expectEqual(@as(?usize, 32), blk: {
+            dsv41_model.force_tp_microbatch_for_test = true;
+            dsv41_model.tp_microbatch_min_rows_for_test = 48;
+            dsv41_model.tp_sp_sim_for_test = null;
+            break :blk dsv41_model.microbatchSplit(m, ids_odd2.len, 16, 2);
+        });
+
+        const ref_eng = try runTwoChunks(m, gpa, &ids_odd1, &ids_odd2, .{ .mb = false, .span = 16 });
+        defer ref_eng.deinit(gpa);
+        const got_eng = try runTwoChunks(m, gpa, &ids_odd1, &ids_odd2, .{ .mb = true, .span = 16 });
+        defer got_eng.deinit(gpa);
+        try expectSame(ref_eng, got_eng, 5e-3);
+
+        // Fault injection mid-encoder during `runEncoderMicrobatch` with `defer_expand = true` (unwinding live pend_a/pend_b/fa/fb).
+        dsv41_model.force_tp_microbatch_for_test = true;
+        dsv41_model.tp_microbatch_min_rows_for_test = 48;
+        dsv41_model.tp_sp_sim_for_test = null;
+        var faults_hit: usize = 0;
+        for ([_]u64{ 1, 5, 15, 30, 60, 100, 150 }) |k| {
+            dsv41_model.resetState(m);
+            const live_before = mlx.engine.stats().pool_asked;
+            mlx.fault.arm(k);
+            const res = dsv41_forward.extendState(m, &ids_odd1, 16, null, &.{});
+            const fired = mlx.fault.didFire();
+            mlx.fault.disarm();
+            var ebuf: [256]u8 = undefined;
+            _ = mlx.takeError(&ebuf);
+            if (res) |_| {
+                try t.expect(!fired);
+            } else |_| {
+                try t.expect(fired);
+                faults_hit += 1;
+            }
+            dsv41_model.resetState(m);
+            try t.expectEqual(live_before, mlx.engine.stats().pool_asked);
+        }
+        try t.expect(faults_hit > 0);
+    }
 }

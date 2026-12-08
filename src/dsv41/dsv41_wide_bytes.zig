@@ -389,7 +389,33 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
         out.bytes += @max(oa_bytes + wo_a_scratch, oa_bytes + mid_bytes + wo_b_out + wo_b_scratch);
     }
     const last_heads = if (grouped) 0 else pool_class.poolBytes(@intCast((L - last) * H * hd * act));
-    return @max(@max(wq_a_peak, wq_b_peak), t.bytes + heads.bytes + @max(span, last_heads + out.bytes));
+    // Fused NAX attention hoists FP4 compressed KV dequant (`dequantCompFp4`) whenever `L * K >= 4 * nc` and
+    // `nc <= default_hoist_fp4_max_nc` (in `hoist_sc`, released before `attnOut`), and `fullSpanHeads` joins
+    // multi-span picks into `[L, K]` i32 alongside `hoisted_comp`.
+    const hoist_bytes: u64, const full_span_bytes: u64 = blk: {
+        const r: u64 = c.ratios[li];
+        if (!fusedHeads(c) or r == 0) break :blk .{ 0, 0 };
+        const nc = (p0 + L) / r;
+        const K_max = @min(@as(u64, c.index_topk), nc);
+        const hb: u64 = if (L > 16 and K_max > 0 and nc > 0 and nc <= cfg_mod.default_hoist_fp4_max_nc and L * K_max >= 4 * nc)
+            pool_class.poolBytes(@intCast(nc * hd * act))
+        else
+            0;
+        var fs: Tally = .{};
+        if (n_spans > 1 and K_max > 0) {
+            const lo = if (p0 >= c.window - 1) p0 - (c.window - 1) else 0;
+            const wk = p0 + L - lo;
+            if (lo < p0) {
+                fs.t(1, (p0 - lo) * hd * act);
+                fs.t(1, (p0 - lo) * i32b);
+                fs.t(1, wk * hd * act);
+            }
+            fs.t(1, L * K_max * i32b);
+        }
+        break :blk .{ hb, fs.bytes };
+    };
+    const span_peak = hoist_bytes + @max(span, full_span_bytes);
+    return @max(@max(wq_a_peak, wq_b_peak), t.bytes + heads.bytes + @max(span_peak, last_heads + out.bytes));
 }
 
 /// Peak transient bytes inside `exl3.linear.run` / `linearGroupedRows` for one STQ projection:
@@ -998,4 +1024,35 @@ test "dsv41 wide bytes bills decodedTrunkWeight when a trunk projection is not 1
         sushi_exl3.kernels.int8_prefill_force = false;
         try std.testing.expectEqual(sharedOpsPeak(&unaligned_s, L, 0, st.bytes), want);
     }
+}
+
+test "dsv41 wide bytes covers hoisted FP4 dequantCompFp4 (128 MiB) and full-span joined picks at long context" {
+    const std = @import("std");
+    const c = try cfg_mod.releaseStqForTest();
+    // Find a ratio=2 encoder layer with fusedHeads active (e.g. layer 2 on release config: index_topk=512).
+    var r2_layer: ?usize = null;
+    for (0..c.layers) |li| {
+        if (c.ratios[li] == 2) {
+            r2_layer = li;
+            break;
+        }
+    }
+    const li = r2_layer orelse return error.SkipZigTest;
+    try std.testing.expect(fusedHeads(&c));
+
+    // At L=1024, seq=262144 (p0=261120), ratio=2: nc=131072 <= default_hoist_fp4_max_nc and
+    // L * K = 1024 * 512 = 524288 == 4 * nc -> dequantCompFp4 allocates [131072, 512] bf16 = 128 MiB
+    // live alongside q + heads + fullSpanHeads joined picks ([1024, 512] i32 = 2 MiB)!
+    const L: u64 = 1024;
+    const seq: u64 = 262144;
+    const p0: u64 = seq - L;
+    const nc: u64 = seq / c.ratios[li];
+    const hoist_bytes = pool_class.poolBytes(@intCast(nc * c.head_dim * act));
+    const joined_bytes = pool_class.poolBytes(@intCast(L * c.index_topk * i32b));
+    const q_bytes = pool_class.poolBytes(@intCast(L * c.heads * c.head_dim * act));
+    const attn_peak = attention(&c, li, L, p0);
+    // Compare against a context just past `default_hoist_fp4_max_nc` (inline FP4 decode, no 128 MiB table):
+    const attn_inline = attention(&c, li, L, seq + 2 - L);
+    try std.testing.expect(attn_peak >= 2 * q_bytes + hoist_bytes + joined_bytes);
+    try std.testing.expect(attn_peak > attn_inline);
 }

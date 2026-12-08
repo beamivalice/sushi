@@ -2998,7 +2998,7 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
 
     // 2. dsv41_dense_f32x: RPS=1 (N <= 64, incl. odd N=33) and RPS=4 (odd N=65) on engine + MLX, plus K % 4 != 0 rejection.
     {
-        for ([_]bool{ false, true }) |on_engine| {
+        for ([_]bool{ true, false }) |on_engine| {
             const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
             const host = if (on_engine) mlx.engine.enter(s) else null;
             defer if (host) |h| h.end();
@@ -3020,7 +3020,7 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
 
     // 3. hcExpandFused: non-multiple-of-4 D=66 fallback + L=1 D=64 (constant post on MLX stream) + engine stream.
     {
-        for ([_]bool{ false, true }) |on_engine| {
+        for ([_]bool{ true, false }) |on_engine| {
             const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
             const host = if (on_engine) mlx.engine.enter(s) else null;
             defer if (host) |h| h.end();
@@ -4281,5 +4281,418 @@ test "dsv41 glue fusion: hcPreNax, hcPreExNax, kvRow fast, ropeTail v4, compress
         try expectLe("hcPreExNax pre", maxRelDiff(try hostOf(&sc, ex_got.sp.pre), try hostOf(&sc, n_ex_ref.sp.pre)), 1e-5);
         try expectLe("hcPreExNax post", maxRelDiff(try hostOf(&sc, ex_got.sp.post), try hostOf(&sc, n_ex_ref.sp.post)), 1e-5);
         try expectLe("hcPreExNax comb", maxRelDiff(try hostOf(&sc, ex_got.sp.comb), try hostOf(&sc, n_ex_ref.sp.comb)), 1e-5);
+    }
+}
+
+test "dsv41 engram: fused engramGate and engramGateAbl match op-chain on non-4-aligned D with poison" {
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    const was_poison = mlx.engine.poison.byte;
+    defer {
+        mlx.engine.poison.byte = was_poison;
+        @import("../test_support.zig").restoreEngine(was_eng);
+    }
+    const hc: usize = 4;
+    const L: usize = 4;
+    const eps: f32 = 1e-6;
+    const strength: f32 = 0.75;
+
+    for ([_]bool{ true, false }) |on_engine| {
+        mlx.engine.enabled = on_engine;
+        mlx.engine.poison.byte = if (on_engine) 0xFF else null;
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const host = if (on_engine) mlx.engine.enter(s) else null;
+        defer if (host) |h| h.end();
+
+        for ([_]usize{ 6, 10, 66, 130 }) |D| {
+            var sc = Scope.plain(testing.allocator, s);
+            defer sc.deinit();
+            const cfg: Config = .{ .dim = @intCast(D), .hc_mult = hc, .eps = eps };
+            const x = try trialValues(&sc, &.{ ci(L), hc, ci(D) }, .bfloat16, 0x9e01 + D, 1.5);
+            const kv = try trialValues(&sc, &.{ ci(L), ci((hc + 1) * D) }, .bfloat16, 0x9e02 + D, 1.2);
+            const qk = try trialValues(&sc, &.{ hc, ci(D) }, .float32, 0x9e03 + D, 0.8);
+
+            const dir_buf = try testing.allocator.alloc(f32, D);
+            defer testing.allocator.free(dir_buf);
+            var nsq: f32 = 0;
+            for (dir_buf, 0..) |*v, i| {
+                const f: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 11)) - 5)) * 0.25;
+                v.* = f;
+                nsq += f * f;
+            }
+            const inv_n = 1.0 / @sqrt(nsq);
+            for (dir_buf) |*v| v.* *= inv_n;
+            const dir = try sc.floats(dir_buf, &.{ci(D)});
+            const active: @import("../ablation.zig").Active = .{ .direction = dir_buf, .strength = strength, .profile_idx = 0, .hash = 0 };
+
+            const got_plain = try hostOf(&sc, try kernels.engramGate(&sc, x, kv, qk, eps));
+            const ref_plain = try hostOf(&sc, try moe_mod.engramGateOps(&sc, &cfg, qk, x, kv));
+            try expectLe("engramGate non-4-aligned D", maxRelDiff(got_plain, ref_plain), 2e-2);
+
+            const got_abl = hostOf(&sc, try kernels.engramGateAbl(&sc, x, kv, qk, eps, dir, strength)) catch |err| {
+                var ebuf: [512]u8 = undefined;
+                std.debug.print("\n[engramGateAbl FAIL] on_engine={} D={d} err={t} mlx_err={s}\n", .{ on_engine, D, err, mlx.takeError(&ebuf) orelse "(none)" });
+                return err;
+            };
+            const ref_abl = try hostOf(&sc, try moe_mod.engramGateAblOps(&sc, &cfg, qk, x, kv, active));
+            try expectLe("engramGateAbl non-4-aligned D", maxRelDiff(got_abl, ref_abl), 2e-2);
+        }
+    }
+}
+
+test "dsv41 deephunt: KT=32 inline vs hoisted FP4 edge shapes, gateLogitsNax, hcPreNax d_steps<8, and wide NAX indexer with poison" {
+    try mlx.requireGpu();
+    if (!mlx.engine.matrixUnits() or !nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was_eng = mlx.engine.enabled;
+    const was_poison = mlx.engine.poison.byte;
+    const was_hoist = kernels.hoist_fp4_max_nc_override;
+    mlx.engine.enabled = true;
+    mlx.engine.poison.byte = 0xFF;
+    defer {
+        kernels.hoist_fp4_max_nc_override = was_hoist;
+        mlx.engine.poison.byte = was_poison;
+        @import("../test_support.zig").restoreEngine(was_eng);
+    }
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    // 1. KT=32 inline vs hoisted FP4 across odd L/nc/K/wp, K > nc, modes, groups, D=256/512, EPI/QAT
+    const freqs = try ropeFreqs(&sc);
+    for ([_]usize{ 256, 512 }) |D| {
+        const H: usize = 16;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+        for ([_]struct { L: usize, nc: usize, K: usize, wp: usize, win: usize, group: usize, mode: qat_mod.Qat, epi: bool, qat: bool }{
+            .{ .L = 17, .nc = 19, .K = 33, .wp = 0, .win = 8, .group = 32, .mode = .fp4_ue8m0, .epi = false, .qat = false },
+            .{ .L = 33, .nc = 17, .K = 37, .wp = 31, .win = 32, .group = 16, .mode = .fp4_e4m3, .epi = true, .qat = true },
+            .{ .L = 31, .nc = 33, .K = 1, .wp = 33, .win = 17, .group = 8, .mode = .fp4_ue8m0, .epi = true, .qat = false },
+        }) |cs| {
+            var tsc = sc.child();
+            defer tsc.deinit();
+            const q = try trialValues(&tsc, &.{ ci(cs.L), ci(H), ci(D) }, .bfloat16, 0xa101 + cs.L + D, 0.8);
+            const keys_w = try trialValues(&tsc, &.{ ci(cs.wp + cs.L), ci(D) }, .bfloat16, 0xa102 + cs.nc, 0.8);
+            const sink = try trialValues(&tsc, &.{ ci(H), 1 }, .bfloat16, 0xa103, 0.4);
+            const comp_raw = try trialValues(&tsc, &.{ ci(cs.nc), ci(D) }, .bfloat16, 0xa104 + cs.K, 0.8);
+            const pk = try qat_mod.packFp4(&tsc, comp_raw, cs.mode, cs.group);
+            const ids = try testing.allocator.alloc(i32, cs.L * cs.K);
+            defer testing.allocator.free(ids);
+            for (ids, 0..) |*v, i| v.* = if (i % 7 == 0) -1 else if (i % 11 == 0) @intCast(cs.nc + 5) else @intCast((i * 5 + 3) % cs.nc);
+            const topk = try tsc.ints(ids, &.{ ci(cs.L), ci(cs.K) });
+            const epi: ?kernels.Epilogue = if (cs.epi) .{ .freqs = freqs, .rd = 64, .pos0 = cs.wp, .qat = cs.qat, .og = 2 } else null;
+            const out_dt: mlx.mlx_dtype = if (cs.epi) .bfloat16 else .float32;
+
+            kernels.hoist_fp4_max_nc_override = 0; // force inline FP4 KT=32
+            const inline_out = try hostOf(&tsc, try kernels.attnFusedPacked(&tsc, sink, q, keys_w, cs.wp, cs.win, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, true));
+            kernels.hoist_fp4_max_nc_override = kernels.default_hoist_fp4_max_nc; // hoisted FP4 -> KT=32
+            const hoisted_out = try hostOf(&tsc, try kernels.attnFusedPacked(&tsc, sink, q, keys_w, cs.wp, cs.win, pk.codes, pk.scales, cs.mode, cs.group, topk, scale, out_dt, epi, true));
+            try expectBitEqual("KT=32 inline vs hoisted FP4", inline_out, hoisted_out);
+        }
+    }
+    kernels.hoist_fp4_max_nc_override = was_hoist;
+
+    // 2. gateLogitsNax edge dims (boundary + full tiles, D % 64 != 0)
+    for ([_]struct { L: usize, E: usize, D: usize }{
+        .{ .L = 1, .E = 1, .D = 8 },
+        .{ .L = 17, .E = 63, .D = 56 },
+        .{ .L = 65, .E = 65, .D = 72 },
+        .{ .L = 64, .E = 128, .D = 128 },
+    }) |cs| {
+        var tsc = sc.child();
+        defer tsc.deinit();
+        const x = try trialValues(&tsc, &.{ ci(cs.L), ci(cs.D) }, .bfloat16, 0xa201 + cs.D, 1.0);
+        const w = try trialValues(&tsc, &.{ ci(cs.E), ci(cs.D) }, .bfloat16, 0xa202 + cs.E, 0.2);
+        try testing.expect(kernels.gateLogitsNaxFits(x, w));
+        const got = try hostOf(&tsc, try kernels.gateLogitsNax(&tsc, x, w));
+        const ref = try hostOf(&tsc, try tsc.matmul(try tsc.astype(x, .float32), try tsc.t2(try tsc.astype(w, .float32))));
+        try expectLe("gateLogitsNax edge dims", maxRelDiff(got, ref), 1e-4);
+    }
+
+    // 3. hcPreNax / hcPreExNax with d_steps < 8 (D=16, 32, 64) and odd L=1, 15, 17
+    for ([_]usize{ 16, 32, 64 }) |D| {
+        for ([_]usize{ 1, 15, 17 }) |L| {
+            var tsc = sc.child();
+            defer tsc.deinit();
+            const x = try trialValues(&tsc, &.{ ci(L), 4, ci(D) }, .bfloat16, 0xa301 + D + L, 1.0);
+            const y = try trialValues(&tsc, &.{ ci(L), ci(D) }, .bfloat16, 0xa302 + D, 0.8);
+            const cpre = try trialValues(&tsc, &.{ ci(L), 4 }, .float32, 0xa303, 0.5);
+            const spost = try trialValues(&tsc, &.{ ci(L), 4 }, .float32, 0xa304, 0.5);
+            const scomb = try trialValues(&tsc, &.{ ci(L), 4, 4 }, .float32, 0xa305, 0.3);
+            const norm_w = try trialValues(&tsc, &.{ci(D)}, .bfloat16, 0xa306, 1.0);
+            const hw: kernels.HcWeights = .{
+                .fn_w = try trialValues(&tsc, &.{ 24, ci(4 * D) }, .float32, 0xa307, 0.05),
+                .scale = try tsc.floats(&.{ 0.3, 0.5, 0.7 }, &.{3}),
+                .base = try trialValues(&tsc, &.{24}, .float32, 0xa308, 0.4),
+            };
+            const eps = try kernels.hcEps(&tsc, 1e-6, 1e-6);
+            try testing.expect(kernels.hcPreNaxFits(x, norm_w, hw));
+            const pre_got = try kernels.hcPreNax(&tsc, x, cpre, norm_w, hw, 4, eps);
+            const z_ref = try kernels.hcMix(&tsc, x, hw, eps);
+            const n_ref = try kernels.hcNorm(&tsc, z_ref, x, cpre, norm_w, 4, eps);
+            try expectLe("hcPreNax small D", maxRelDiff(try hostOf(&tsc, pre_got.h), try hostOf(&tsc, n_ref.h)), 1e-4);
+
+            const ex_got = try kernels.hcPreExNax(&tsc, x, y, spost, scomb, cpre, norm_w, hw, 4, eps);
+            const x1_ref = try hcExpandFusedDef(&tsc, x, y, spost, scomb, true);
+            const z_ex = try kernels.hcMix(&tsc, x1_ref, hw, eps);
+            const n_ex = try kernels.hcNorm(&tsc, z_ex, x1_ref, cpre, norm_w, 4, eps);
+            try expectLe("hcPreExNax small D x1", maxRelDiff(try hostOf(&tsc, ex_got.x1), try hostOf(&tsc, x1_ref)), 1e-5);
+            try expectLe("hcPreExNax small D h", maxRelDiff(try hostOf(&tsc, ex_got.h), try hostOf(&tsc, n_ex.h)), 5e-4);
+        }
+    }
+
+    // 4. indexScoresWideNax & indexScoresWideGatherNax edge shapes (L=1, 23, 25; nb=1, 31, 33; key0>0; all-masked gather)
+    for ([_]struct { L: usize, nb: usize, p0: usize, key0: usize }{
+        .{ .L = 1, .nb = 1, .p0 = 0, .key0 = 0 },
+        .{ .L = 23, .nb = 31, .p0 = 70, .key0 = 64 },
+        .{ .L = 25, .nb = 65, .p0 = 32, .key0 = 0 },
+    }) |cs| {
+        var tsc = sc.child();
+        defer tsc.deinit();
+        const keys_h = try fp4GridRows(testing.allocator, 0xa401 + cs.nb, cs.nb, -2, 6, 7);
+        defer testing.allocator.free(keys_h);
+        const pk = try qat_mod.packFp4(&tsc, try tsc.floats(keys_h, &.{ ci(cs.nb), 128 }), .fp4_ue8m0, 32);
+        const q_h = try fp4GridRows(testing.allocator, 0xa402 + cs.L, cs.L * 32, -1, 4, 3);
+        defer testing.allocator.free(q_h);
+        const q = try tsc.floats(q_h, &.{ ci(cs.L), 32, 128 });
+        const w = try tsc.astype(try trialValues(&tsc, &.{ ci(cs.L), 32 }, .float32, 0xa403, 1.0), .bfloat16);
+        const wscale: f32 = 1.0 / @sqrt(128.0) / @sqrt(32.0);
+        const keys_bf = try qat_mod.unpackFp4(&tsc, pk, .fp4_ue8m0, 32, .bfloat16);
+        const want = try sc_mod.hostF32(try kernels.indexScoresTile(&tsc, try tsc.astype(q, .bfloat16), keys_bf, w, wscale, cs.p0, 1, cs.key0));
+        const got = try sc_mod.hostF32(try kernels.indexScoresWideNax(&tsc, q, pk.codes, pk.scales, w, wscale, cs.p0, 1, cs.key0));
+        try testing.expectEqual(want.len, got.len);
+        var peak: f64 = 1e-30;
+        var worst: f64 = 0;
+        for (got, want) |g, ww| {
+            if (std.math.isNegativeInf(ww)) {
+                try testing.expect(std.math.isNegativeInf(g));
+            } else {
+                try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+                worst = @max(worst, @abs(@as(f64, g) - @as(f64, ww)));
+                peak = @max(peak, @abs(@as(f64, ww)));
+            }
+        }
+        try expectLe("indexScoresWideNax edge", worst / peak, 1e-3);
+
+        if (cs.key0 == 0 and cs.nb >= 16) {
+            const bs: usize = 8;
+            const kb: usize = 4;
+            const b_ids = try testing.allocator.alloc(i32, cs.L * kb);
+            defer testing.allocator.free(b_ids);
+            for (0..cs.L) |l| {
+                // Row 0 all -1 to test vis_mask == 0 path; other rows mix valid, tail, and -1 blocks
+                if (l == 0) {
+                    @memset(b_ids[0..kb], -1);
+                } else {
+                    b_ids[l * kb + 0] = 0;
+                    b_ids[l * kb + 1] = -1;
+                    b_ids[l * kb + 2] = @intCast((cs.nb - 1) / bs);
+                    b_ids[l * kb + 3] = 1;
+                }
+            }
+            const blocks = try tsc.ints(b_ids, &.{ ci(cs.L), ci(kb) });
+            const want_g = try sc_mod.hostF32(try kernels.indexScoresGather(&tsc, q, pk.codes, pk.scales, w, wscale, cs.p0, 1, .fp4_ue8m0, 32, blocks, bs));
+            const got_g = try sc_mod.hostF32(try kernels.indexScoresWideGatherNax(&tsc, q, pk.codes, pk.scales, w, wscale, cs.p0, 1, blocks, bs));
+            try testing.expectEqual(want_g.len, got_g.len);
+            var gpeak: f64 = 1e-30;
+            var gworst: f64 = 0;
+            for (got_g, want_g) |g, ww| {
+                if (std.math.isNegativeInf(ww)) {
+                    try testing.expect(std.math.isNegativeInf(g));
+                } else {
+                    try testing.expect(!std.math.isNan(g) and !std.math.isInf(g));
+                    gworst = @max(gworst, @abs(@as(f64, g) - @as(f64, ww)));
+                    gpeak = @max(gpeak, @abs(@as(f64, ww)));
+                }
+            }
+            try expectLe("indexScoresWideGatherNax edge", gworst / gpeak, 1e-3);
+        }
+    }
+}
+
+test "dsv41 mlx-jit: compressPoolRms, hcPreNax, hcPreExNax, ropeTail v4, engramGateAbl on mlx.gpuStream()" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    // 1. compressPoolRms on MLX GPU stream (1D `w` [512] bf16 may bind as `constant`!)
+    {
+        const G: usize = 4;
+        const D: usize = 512;
+        const R: usize = 2;
+        const w = try trialValues(&sc, &.{ci(D)}, .bfloat16, 0x8d01, 1.0);
+        const kv = try trialValues(&sc, &.{ ci(G * R), ci(D) }, .float32, 0x8d02, 1.5);
+        const gate = try trialValues(&sc, &.{ ci(G * R), ci(D) }, .float32, 0x8d03, 1.0);
+        const got = hostOf(&sc, try kernels.compressPoolRms(&sc, kv, gate, w, G, R, 1e-6, .bfloat16)) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[compressPoolRms MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+        const kg = try sc.reshape(kv, &.{ ci(G), ci(R), ci(D) });
+        const gg = try sc.reshape(gate, &.{ ci(G), ci(R), ci(D) });
+        const pooled = try sc.sum(try sc.mul(kg, try sc.softmax(gg, 1)), 1, false);
+        const want = try hostOf(&sc, try sc.rms(try sc.astype(pooled, .bfloat16), w, 1e-6));
+        try expectLe("compressPoolRms mlx-jit", maxRelDiff(got, want), 1e-5);
+    }
+
+    // 2. hcPreNax & hcPreExNax on MLX GPU stream (1D `norm_w` [D] bf16, small `cpre`/`spost`/`scomb`)
+    if (mlx.engine.matrixUnits() and nax_gate.verifyQmmNaxAvailable()) {
+        const L: usize = 19;
+        const D: usize = 256;
+        const x = try trialValues(&sc, &.{ ci(L), 4, ci(D) }, .bfloat16, 0x8d10, 1.5);
+        const y = try trialValues(&sc, &.{ ci(L), ci(D) }, .bfloat16, 0x8d11, 1.0);
+        const cpre = try trialValues(&sc, &.{ ci(L), 4 }, .float32, 0x8d12, 0.5);
+        const spost = try trialValues(&sc, &.{ ci(L), 4 }, .float32, 0x8d13, 0.5);
+        const scomb = try trialValues(&sc, &.{ ci(L), 4, 4 }, .float32, 0x8d14, 0.3);
+        const norm_w = try trialValues(&sc, &.{ci(D)}, .bfloat16, 0x8d15, 1.0);
+        const hw: kernels.HcWeights = .{
+            .fn_w = try trialValues(&sc, &.{ 24, 4 * D }, .float32, 0x8d16, 0.02),
+            .scale = try sc.floats(&.{ 0.3, 0.5, 0.7 }, &.{3}),
+            .base = try trialValues(&sc, &.{24}, .float32, 0x8d17, 0.5),
+        };
+        const eps = try kernels.hcEps(&sc, 1e-6, 1e-6);
+        const pre = try kernels.hcPreNax(&sc, x, cpre, norm_w, hw, 4, eps);
+        _ = hostOf(&sc, pre.h) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[hcPreNax MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+        const ex = try kernels.hcPreExNax(&sc, x, y, spost, scomb, cpre, norm_w, hw, 4, eps);
+        _ = hostOf(&sc, ex.h) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[hcPreExNax MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+    }
+
+    // 3. ropeTail v4 on MLX GPU stream at small L=1 (x [1, 512] bf16 = 1 KB)
+    {
+        const freqs = try ropeFreqs(&sc);
+        const pos = try sc.ints(&.{7}, &.{1});
+        const x = try trialValues(&sc, &.{ 1, 512 }, .bfloat16, 0x8d20, 1.5);
+        _ = hostOf(&sc, try kernels.ropeTail(&sc, x, freqs, pos, 64, false, .fp4_ue8m0, null)) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[ropeTailV4 MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+    }
+
+    // 4. engramGateAbl on MLX GPU stream at release-like D=5120 (dir [5120] f32 = 20 KB, 1D!)
+    {
+        const D: usize = 5120;
+        const hc: usize = 4;
+        const L: usize = 2;
+        const x = try trialValues(&sc, &.{ ci(L), hc, ci(D) }, .bfloat16, 0x8d30, 1.0);
+        const kv = try trialValues(&sc, &.{ ci(L), ci((hc + 1) * D) }, .bfloat16, 0x8d31, 1.0);
+        const qk = try trialValues(&sc, &.{ hc, ci(D) }, .float32, 0x8d32, 0.8);
+        const dir = try trialValues(&sc, &.{ci(D)}, .float32, 0x8d33, 0.01);
+        _ = hostOf(&sc, try kernels.engramGateAbl(&sc, x, kv, qk, 1e-6, dir, 0.5)) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[engramGateAbl D=5120 MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+    }
+
+    // 5. Small-buffer MLX-JIT `const constant` address-space tests:
+    //    - gateLogitsNax at L=1, E=1, D=8 (16-byte x and w)
+    //    - hcPreNax & hcPreExNax at L=1, D=16 (16-byte cpre/spost, 64-byte scomb)
+    //    - engramPackLocal + engramApplyPacked (ablated) at D=16 (64-byte dir)
+    if (mlx.engine.matrixUnits() and nax_gate.verifyQmmNaxAvailable()) {
+        // gateLogitsNax L=1, E=1, D=8
+        const gx = try trialValues(&sc, &.{ 1, 8 }, .bfloat16, 0x8d40, 1.0);
+        const gw = try trialValues(&sc, &.{ 1, 8 }, .bfloat16, 0x8d41, 0.2);
+        _ = hostOf(&sc, try kernels.gateLogitsNax(&sc, gx, gw)) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[gateLogitsNax L=1 MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+
+        // hcPreNax & hcPreExNax L=1, D=16
+        const hx = try trialValues(&sc, &.{ 1, 4, 16 }, .bfloat16, 0x8d42, 1.0);
+        const hy = try trialValues(&sc, &.{ 1, 16 }, .bfloat16, 0x8d43, 0.8);
+        const hcpre = try trialValues(&sc, &.{ 1, 4 }, .float32, 0x8d44, 0.5);
+        const hspost = try trialValues(&sc, &.{ 1, 4 }, .float32, 0x8d45, 0.5);
+        const hscomb = try trialValues(&sc, &.{ 1, 4, 4 }, .float32, 0x8d46, 0.3);
+        const hnw = try trialValues(&sc, &.{16}, .bfloat16, 0x8d47, 1.0);
+        const hhw: kernels.HcWeights = .{
+            .fn_w = try trialValues(&sc, &.{ 24, 64 }, .float32, 0x8d48, 0.05),
+            .scale = try sc.floats(&.{ 0.3, 0.5, 0.7 }, &.{3}),
+            .base = try trialValues(&sc, &.{24}, .float32, 0x8d49, 0.4),
+        };
+        const heps = try kernels.hcEps(&sc, 1e-6, 1e-6);
+        const hpre = try kernels.hcPreNax(&sc, hx, hcpre, hnw, hhw, 4, heps);
+        _ = hostOf(&sc, hpre.h) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[hcPreNax L=1,D=16 MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+        const hex = try kernels.hcPreExNax(&sc, hx, hy, hspost, hscomb, hcpre, hnw, hhw, 4, heps);
+        _ = hostOf(&sc, hex.h) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[hcPreExNax L=1,D=16 MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+    }
+
+    // engramPackLocal + engramApplyPacked (ablated) at D=16 on MLX-JIT
+    {
+        const L: usize = 32;
+        const D: usize = 16;
+        const hc: usize = 4;
+        var cfg: Config = .{ .dim = D, .hc_mult = hc, .eps = 1e-6, .experts = 1, .top_k = 1, .moe_inter = 16 };
+        const experts: w_mod.Experts = .{ .resident = &.{} };
+        const ex = try trialValues(&sc, &.{ ci(L), hc, ci(D) }, .bfloat16, 0x8d50, 0.5);
+        const erows = try trialValues(&sc, &.{ ci(L * 3), 8 }, .bfloat16, 0x8d51, 0.5);
+        const ewkv = try trialValues(&sc, &.{ ci((hc + 1) * D), 24 }, .bfloat16, 0x8d52, 0.2);
+        const eqk = try trialValues(&sc, &.{ hc, ci(D) }, .float32, 0x8d53, 0.8);
+        var dir_h: [D]f32 = @splat(0.25);
+        const active: @import("../ablation.zig").Active = .{ .direction = &dir_h, .strength = 0.5, .profile_idx = 0, .hash = 0 };
+        const eng: w_mod.EngramLayer = .{ .layer = 1, .wkv = .{ .w = ewkv }, .qk = eqk, .table = .{ .fd = -1, .rows = 0, .head_dim = 0, .w_off = 0, .s_off = 0, .sdim = 0, .w_row = 0 } };
+        const ctx: moe_mod.MoeCtx = .{
+            .ablation = active,
+            .gpa = testing.allocator,
+            .s = s,
+            .cfg = &cfg,
+            .layers = &.{},
+            .experts = &experts,
+            .dspark = null,
+            .act = .bfloat16,
+            .fused = true,
+            .shared_fold = false,
+            .sync_layers = false,
+            .route_spec = false,
+            .route_spec_rebuilds = 0,
+            .prefetch_lead_rows = 0,
+            .prefetch_n = 0,
+            .prefetch_m = 0,
+            .pipe_depth = 0,
+            .rows = .{},
+            .prefill_int8 = false,
+            .trace = null,
+            .tap = null,
+            .profile = null,
+            .engram_shard = .{ .rank = 0, .size = 2, .sim = true },
+        };
+        _ = hostOf(&sc, try moe_mod.engramApply(&sc, ctx, &eng, ex, erows)) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[engramPackAbl D=16 MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+    }
+
+    // 6. dequantCompFp4 at small nc=1 (cscales [1, 16..64] u8 -> constant on MLX-JIT!)
+    for ([_]usize{ 8, 16, 32 }) |grp| {
+        const d: usize = 512;
+        const rows = try trialValues(&sc, &.{ 1, ci(d) }, .bfloat16, 0x8d60 + grp, 1.0);
+        const pk = try qat_mod.packFp4(&sc, rows, .fp4_ue8m0, grp);
+        const got = hostOf(&sc, try kernels.dequantCompFp4(&sc, pk.codes, pk.scales, d, grp, .fp4_ue8m0, .bfloat16)) catch |err| {
+            var ebuf: [512]u8 = undefined;
+            std.debug.print("\n[dequantCompFp4 nc=1 G={d} MLX-JIT FAIL] err={t} mlx_err={s}\n", .{ grp, err, mlx.takeError(&ebuf) orelse "(none)" });
+            return err;
+        };
+        const want = try hostOf(&sc, try qat_mod.unpackFp4(&sc, pk, .fp4_ue8m0, grp, .bfloat16));
+        try testing.expectEqualSlices(f32, want, got);
     }
 }

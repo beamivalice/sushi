@@ -944,12 +944,23 @@ fn spIndexSpans(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0
         const a = si * span;
         const b = a + span;
         var cands: [max_sp_shards]A = @splat(none);
+        errdefer for (&cands) |*x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x.*);
+            x.* = none;
+        };
         for (0..sp.count()) |j| {
             const r0 = a + (sp.first() + j) * n;
             const held = sh.cand[si];
             var cand = if (is_source or held.ctx == null) none else if (sp.count() == 1) held else try ssc.slice(held, 0, j * n, (j + 1) * n);
+            errdefer if (is_source and cand.ctx != null) {
+                _ = mlx.mlx_array_free(cand);
+                cand = none;
+            };
             const pick = try indexer(&ssc, ctx, st, li, try ssc.slice(h, 0, r0, r0 + n), try ssc.slice(qr, 0, r0, r0 + n), p0 + r0, p0 + b, &cand, sh, null);
-            if (is_source) cands[j] = cand;
+            if (is_source) {
+                cands[j] = cand;
+                cand = none;
+            }
             const kk = dim(pick, 1);
             parts[j * n_spans + si] = if (kk == k) pick else try ssc.concat(&.{ pick, try ssc.broadcast(try ssc.i(-1), &.{ ci(n), ci(k - kk) }) }, 1);
         }
@@ -1101,70 +1112,74 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     const write_grouped = fold and n_spans > 1 and !full_span and mlx.engine.isStream(sc.s);
     const heads = try sc.a.alloc(A, if (write_grouped or full_span) 1 else n_spans);
     defer sc.a.free(heads);
-    // Hoist FP4 compressed KV dequant once per layer across all spans so `dsv41_dequant_comp_fp4` unpacks only the
-    // live `(p0 + L) / ratio` rows once instead of repeating across all `n_spans` spans.
-    const hoisted_comp: A = blk: {
-        if (!one_pass or !ctx.attn_nax or !kernels.attnQtileOn() or ly.ratio == 0 or !kernels.attnNaxFits(H, hd) or n_spans <= 1) break :blk none;
-        if (sh.loop_window > 0 and sh.loop_window <= c.window) break :blk none;
-        const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse break :blk none);
-        const pk = comp_ref.pack orelse break :blk none;
-        if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) break :blk none;
-        const nc_total = (p0 + L) / ly.ratio;
-        const nc_cap = dim(comp_ref.buf.array, 0);
-        if (nc_total == 0 or nc_total > nc_cap or nc_total > kernels.hoistFp4MaxNc() or L * c.index_topk < 4 * nc_total) break :blk none;
-        const codes_live = try sc.slice(comp_ref.buf.array, 0, 0, nc_total);
-        const scales_live = try sc.slice(comp_ref.sbuf.array, 0, 0, nc_total);
-        break :blk try kernels.dequantCompFp4(sc, codes_live, scales_live, hd, pk.group, pk.mode, .bfloat16);
-    };
-    if (full_span) {
-        const epilogue: ?kernels.Epilogue = if (fold) .{ .freqs = rope, .rd = rd, .pos0 = p0, .qat = ctx.qat_on, .og = c.o_groups } else null;
-        heads[0] = try fullSpanHeads(sc, ctx, st, li, h, qr, q, kv, p0, span, sh, sp_picked, hoisted_comp, scale, epilogue);
-    } else for (0..n_spans) |si| {
-        // A span's intermediates (the gathered rows above all) are released once its heads are made, not held
-        // to the layer's end.
-        var ssc = sc.child();
-        defer ssc.deinit();
-        const a = si * span;
-        const b = @min(L, a + span);
-        const Ls = b - a;
-        const lo = windowLo(p0 + a, window, sh.floor);
-        const wk = p0 + b - lo;
-        const keys_w = try windowKeys(&ssc, ls, kv, lo, p0, b);
-        const raw_wide = one_pass and (if (ly.ratio > 0) st.layers[c.latest(li, Config.isKvSource)].comp.?.dtype == .bfloat16 else false);
-        var picks = try compressedPicks(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, raw_wide, null, sp_picked);
-        if (hoisted_comp.ctx != null and picks.store != null) {
-            picks.comp_rows = hoisted_comp;
-            picks.store = null;
+    // Hoist FP4 compressed KV dequant once per layer across all spans in its own child scope so `dsv41_dequant_comp_fp4`
+    // unpacks only the live `(p0 + L) / ratio` rows once and releases the table before `attnOut` runs.
+    {
+        var hoist_sc = sc.child();
+        defer hoist_sc.deinit();
+        const hoisted_comp: A = blk: {
+            if (!one_pass or !ctx.attn_nax or !kernels.attnQtileOn() or ly.ratio == 0 or !kernels.attnNaxFits(H, hd) or n_spans <= 1) break :blk none;
+            if (sh.loop_window > 0 and sh.loop_window <= c.window) break :blk none;
+            const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse break :blk none);
+            const pk = comp_ref.pack orelse break :blk none;
+            if (comp_ref.dtype != .bfloat16 or !kernels.dequantCompFp4GroupFits(hd, pk.group)) break :blk none;
+            const nc_total = (p0 + L) / ly.ratio;
+            const nc_cap = dim(comp_ref.buf.array, 0);
+            if (nc_total == 0 or nc_total > nc_cap or nc_total > kernels.hoistFp4MaxNc() or L * c.index_topk < 4 * nc_total) break :blk none;
+            const codes_live = try hoist_sc.slice(comp_ref.buf.array, 0, 0, nc_total);
+            const scales_live = try hoist_sc.slice(comp_ref.sbuf.array, 0, 0, nc_total);
+            break :blk try kernels.dequantCompFp4(&hoist_sc, codes_live, scales_live, hd, pk.group, pk.mode, .bfloat16);
+        };
+        if (full_span) {
+            const epilogue: ?kernels.Epilogue = if (fold) .{ .freqs = rope, .rd = rd, .pos0 = p0, .qat = ctx.qat_on, .og = c.o_groups } else null;
+            heads[0] = try fullSpanHeads(sc, ctx, st, li, h, qr, q, kv, p0, span, sh, sp_picked, hoisted_comp, scale, epilogue);
+        } else for (0..n_spans) |si| {
+            // A span's intermediates (the gathered rows above all) are released once its heads are made, not held
+            // to the layer's end.
+            var ssc = sc.child();
+            defer ssc.deinit();
+            const a = si * span;
+            const b = @min(L, a + span);
+            const Ls = b - a;
+            const lo = windowLo(p0 + a, window, sh.floor);
+            const wk = p0 + b - lo;
+            const keys_w = try windowKeys(&ssc, ls, kv, lo, p0, b);
+            const raw_wide = one_pass and (if (ly.ratio > 0) st.layers[c.latest(li, Config.isKvSource)].comp.?.dtype == .bfloat16 else false);
+            var picks = try compressedPicks(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, raw_wide, null, sp_picked);
+            if (hoisted_comp.ctx != null and picks.store != null) {
+                picks.comp_rows = hoisted_comp;
+                picks.store = null;
+            }
+            if (pf) |p| try p.mark(.indexer, &.{ keys_w, picks.comp_rows, picks.topk });
+            const K = if (picks.any()) dim(picks.topk, 1) else 0;
+            const epilogue: ?kernels.Epilogue = if (fold) .{
+                .freqs = rope,
+                .rd = rd,
+                .pos0 = p0 + a,
+                .qat = ctx.qat_on,
+                .og = c.o_groups,
+                .span = if (write_grouped) .{ .into = if (si == 0) none else heads[0], .first = a, .rows = L } else null,
+            } else null;
+            const head = if (one_pass)
+                try fusedHeads(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks, scale, ctx.act, epilogue, ctx.attn_nax and kernels.attnNaxFits(H, hd))
+            else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + K <= kernels.attn_softmax_max_cols)
+                try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act)
+            else blk: {
+                // Only this fallback reads the band: the fused and wide arms build it in the kernel.
+                const kpos = try ssc.add(try ssc.reshape(try ssc.arange(0, wk), &.{ 1, ci(wk) }), try ssc.i(ci(lo)));
+                const qpos = try ssc.add(try ssc.reshape(try ssc.arange(0, Ls), &.{ ci(Ls), 1 }), try ssc.i(ci(p0 + a)));
+                const band = try ssc.op2(mlx.mlx_logical_and, try ssc.op2(mlx.mlx_less_equal, kpos, qpos), try ssc.op2(mlx.mlx_greater, kpos, try ssc.sub(qpos, try ssc.i(ci(window)))));
+                break :blk try attnCore(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, picks.comp_rows, picks.topk, scale, ctx.act);
+            };
+            if (!write_grouped or si == 0) heads[si] = try sc.share(head);
+            if (L > NARROW_ROWS) try w_mod.submit(head);
+            if (pf) |p| try p.mark(.core, &.{head});
+            if (ctx.trace) |t| if (si == 0) {
+                try t.put("sa_q_{d}", .{li}, try ssc.slice(q, 0, a, b));
+                try t.put("sa_kv_{d}", .{li}, keys_w);
+                try t.put("sa_o_{d}", .{li}, head);
+            };
         }
-        if (pf) |p| try p.mark(.indexer, &.{ keys_w, picks.comp_rows, picks.topk });
-        const K = if (picks.any()) dim(picks.topk, 1) else 0;
-        const epilogue: ?kernels.Epilogue = if (fold) .{
-            .freqs = rope,
-            .rd = rd,
-            .pos0 = p0 + a,
-            .qat = ctx.qat_on,
-            .og = c.o_groups,
-            .span = if (write_grouped) .{ .into = if (si == 0) none else heads[0], .first = a, .rows = L } else null,
-        } else null;
-        const head = if (one_pass)
-            try fusedHeads(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks, scale, ctx.act, epilogue, ctx.attn_nax and kernels.attnNaxFits(H, hd))
-        else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + K <= kernels.attn_softmax_max_cols)
-            try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act)
-        else blk: {
-            // Only this fallback reads the band: the fused and wide arms build it in the kernel.
-            const kpos = try ssc.add(try ssc.reshape(try ssc.arange(0, wk), &.{ 1, ci(wk) }), try ssc.i(ci(lo)));
-            const qpos = try ssc.add(try ssc.reshape(try ssc.arange(0, Ls), &.{ ci(Ls), 1 }), try ssc.i(ci(p0 + a)));
-            const band = try ssc.op2(mlx.mlx_logical_and, try ssc.op2(mlx.mlx_less_equal, kpos, qpos), try ssc.op2(mlx.mlx_greater, kpos, try ssc.sub(qpos, try ssc.i(ci(window)))));
-            break :blk try attnCore(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, picks.comp_rows, picks.topk, scale, ctx.act);
-        };
-        if (!write_grouped or si == 0) heads[si] = try sc.share(head);
-        if (L > NARROW_ROWS) try w_mod.submit(head);
-        if (pf) |p| try p.mark(.core, &.{head});
-        if (ctx.trace) |t| if (si == 0) {
-            try t.put("sa_q_{d}", .{li}, try ssc.slice(q, 0, a, b));
-            try t.put("sa_kv_{d}", .{li}, keys_w);
-            try t.put("sa_o_{d}", .{li}, head);
-        };
     }
     try ls.win.write(kv, p0, sc.s);
 
@@ -1790,12 +1805,14 @@ fn attnInWideShared(sc: *Scope, ly: *const Layer, h: A) !?[2]A {
     const rows: usize = @intCast(hsh[0]);
     const in_dim = hsh[1];
     if (rows <= @as(usize, @intCast(exl3.project_rows.rowsMax(sc.rows))) or @rem(in_dim, 128) != 0) return null;
-    if (!exl3.kernels.denseI8FastServes(sc.s)) return null;
+    if (mlx.mlx_array_dtype(sh.p.trellis) != .uint16 or mlx.mlx_array_dtype(sh.p.suh) != .float16 or mlx.mlx_array_dtype(sh.p.svh) != .float16) return null;
     const tsh = mlx.getShape(sh.p.trellis);
     if (tsh.len != 4 or tsh[0] != 1 or tsh[1] * 16 != in_dim) return null;
     const q_out = sh.cols[1];
     const total_out = sh.cols[2];
     if (q_out <= 0 or total_out <= q_out or @rem(total_out, 128) != 0) return null;
+    if (if (sh.count > 2) tsh[2] * 16 < total_out else tsh[2] * 16 != total_out) return null;
+    if (!exl3.kernels.denseI8FastServesDims(sc.s, rows, in_dim, total_out, 1, exl3.kernels.DENSE_I8_FAST_MIN_ROWS, 2 * (1 << 26))) return null;
     const rate = exl3.kernels.packedRate(tsh[3]) catch return null;
     if (!exl3.kernels.int8NaxServes(qa.dec, rate, total_out)) return null;
     if (!(try suhFirstTwoRowsEqual(sc.s, sh.p.suh, in_dim))) return null;
@@ -2492,4 +2509,300 @@ test "dsv41 attnIn: stacked STQ in_shared matches unsharded bit-exact for shared
         try testing.expectEqualSlices(f32, ref_q, try sc_mod.hostF32(try sc.astype(wide[0], .float32)));
         try testing.expectEqualSlices(f32, ref_kv, try sc_mod.hostF32(try sc.astype(wide[1], .float32)));
     }
+}
+
+test "dsv41 attnInWideShared: respects DENSE_I8_FAST_MIN_ROWS (rows=24)" {
+    const testing = std.testing;
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn() or !exl3.kernels.int8PrefillActive()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const gpa = testing.allocator;
+    const dec = exl3.format.Decode.tabled(.spec1, .w15);
+    const rope_plain: Rope = .{ .freqs = none };
+    const rope_yarn: Rope = .{ .freqs = none };
+
+    // Case 1: rows = 24 (16 < 24 < DENSE_I8_FAST_MIN_ROWS=32) MUST NOT invoke decodeDenseI8 (unbilled scratch).
+    {
+        var sc = Scope{ .a = gpa, .s = s, .rows = .{} };
+        defer sc.deinit();
+        const L: usize = 24;
+        const d: usize = 128;
+        const q_lora: usize = 128;
+        const head_dim: usize = 128;
+        var rnd = std.Random.DefaultPrng.init(0x57a9_0042);
+        var q_bank = try exl3.synth.makeBank(rnd.random(), d, q_lora, .{ 80, 80, 80 }, 1, 0.02, 1);
+        defer exl3.synth.freeBank(&q_bank);
+        var kv_bank = try exl3.synth.makeBank(rnd.random(), d, head_dim, .{ 80, 80, 80 }, 1, 0.02, 1);
+        defer exl3.synth.freeBank(&kv_bank);
+        const h = try sc.astype(try kernels.randn(&sc, &.{ ci(L), ci(d) }, .float32, 9201, 0.25), .bfloat16);
+        const q_norm = try sc.astype(try kernels.randn(&sc, &.{ci(q_lora)}, .float32, 9202, 0.1), .bfloat16);
+        var cfg: Config = .{ .dim = d, .q_lora = q_lora, .head_dim = head_dim, .eps = 1e-6 };
+        var ly: Layer = undefined;
+        ly.lora = null;
+        ly.wq_a = .{ .w = none, .stq = .{ .p = q_bank.gate, .dec = dec } };
+        ly.wkv = .{ .w = none, .stq = .{ .p = .{ .trellis = kv_bank.gate.trellis, .suh = q_bank.gate.suh, .svh = kv_bank.gate.svh }, .dec = dec } };
+        ly.q_norm = q_norm;
+        ly.in_shared = .{
+            .count = 2,
+            .cols = .{ 0, ci(q_lora), ci(q_lora + head_dim), ci(q_lora + head_dim), ci(q_lora + head_dim) },
+            .p = .{
+                .trellis = try sc.contiguous(try sc.concat(&.{ q_bank.gate.trellis, kv_bank.gate.trellis }, 2)),
+                .suh = try sc.contiguous(try sc.concat(&.{ q_bank.gate.suh, q_bank.gate.suh }, 0)),
+                .svh = try sc.contiguous(try sc.concat(&.{ q_bank.gate.svh, kv_bank.gate.svh }, 1)),
+            },
+        };
+        const ctx: AttnCtx = .{
+            .gpa = gpa,
+            .s = s,
+            .cfg = &cfg,
+            .layers = (&ly)[0..1],
+            .rope_plain = &rope_plain,
+            .rope_yarn = &rope_yarn,
+            .act = .bfloat16,
+            .qat_on = false,
+            .fused = true,
+            .on_engine = false,
+            .attn_f16 = false,
+            .attn_nax = false,
+            .index_nax = false,
+            .index_nax_keys = 0,
+            .index_stream_tile = 0,
+            .attn_epilogue = false,
+            .attn_apart = false,
+            .rows = .{},
+            .prefill_int8 = false,
+            .max_joined_rows = 16,
+            .pass_fixed = null,
+            .trace = null,
+            .tap = null,
+            .profile = null,
+        };
+        const c0 = exl3.kernels.dense_i8_decode_calls;
+        _ = try attnQuery(&sc, ctx, &ly, h, NARROW_ROWS);
+        try testing.expectEqual(c0, exl3.kernels.dense_i8_decode_calls);
+    }
+}
+
+test "dsv41 attnInWideShared: supports 3-proj in_shared (sh.count == 3)" {
+    const testing = std.testing;
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn() or !exl3.kernels.int8PrefillActive()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const gpa = testing.allocator;
+    const dec = exl3.format.Decode.tabled(.spec1, .w15);
+    const rope_plain: Rope = .{ .freqs = none };
+    const rope_yarn: Rope = .{ .freqs = none };
+
+    // Case 2: 3-projection stacked `in_shared` (wq_a || wkv || comp.wkv) with sh.count == 3.
+    {
+        var sc = Scope{ .a = gpa, .s = s, .rows = .{} };
+        defer sc.deinit();
+        const L: usize = 64;
+        const d: usize = 128;
+        const q_lora: usize = 128;
+        const head_dim: usize = 128;
+        var rnd = std.Random.DefaultPrng.init(0x57a9_0044);
+        var q_bank = try exl3.synth.makeBank(rnd.random(), d, q_lora, .{ 80, 80, 80 }, 1, 0.02, 1);
+        defer exl3.synth.freeBank(&q_bank);
+        var kv_bank = try exl3.synth.makeBank(rnd.random(), d, head_dim, .{ 80, 80, 80 }, 1, 0.02, 1);
+        defer exl3.synth.freeBank(&kv_bank);
+        var c_bank = try exl3.synth.makeBank(rnd.random(), d, head_dim, .{ 80, 80, 80 }, 1, 0.02, 1);
+        defer exl3.synth.freeBank(&c_bank);
+        const h = try sc.astype(try kernels.randn(&sc, &.{ ci(L), ci(d) }, .float32, 9205, 0.25), .bfloat16);
+        const q_norm = try sc.astype(try kernels.randn(&sc, &.{ci(q_lora)}, .float32, 9206, 0.1), .bfloat16);
+        var cfg: Config = .{ .dim = d, .q_lora = q_lora, .head_dim = head_dim, .eps = 1e-6 };
+        var ly: Layer = undefined;
+        ly.lora = null;
+        ly.wq_a = .{ .w = none, .stq = .{ .p = q_bank.gate, .dec = dec } };
+        ly.wkv = .{ .w = none, .stq = .{ .p = .{ .trellis = kv_bank.gate.trellis, .suh = q_bank.gate.suh, .svh = kv_bank.gate.svh }, .dec = dec } };
+        ly.q_norm = q_norm;
+        ly.in_shared = null;
+        const ctx: AttnCtx = .{
+            .gpa = gpa,
+            .s = s,
+            .cfg = &cfg,
+            .layers = (&ly)[0..1],
+            .rope_plain = &rope_plain,
+            .rope_yarn = &rope_yarn,
+            .act = .bfloat16,
+            .qat_on = false,
+            .fused = true,
+            .on_engine = false,
+            .attn_f16 = false,
+            .attn_nax = false,
+            .index_nax = false,
+            .index_nax_keys = 0,
+            .index_stream_tile = 0,
+            .attn_epilogue = false,
+            .attn_apart = false,
+            .rows = .{},
+            .prefill_int8 = false,
+            .max_joined_rows = 16,
+            .pass_fixed = null,
+            .trace = null,
+            .tap = null,
+            .profile = null,
+        };
+        const ref = try attnQuery(&sc, ctx, &ly, h, NARROW_ROWS);
+        const ref_q = try gpa.dupe(f32, try sc_mod.hostF32(try sc.astype(ref[0], .float32)));
+        defer gpa.free(ref_q);
+        const ref_kv = try gpa.dupe(f32, try sc_mod.hostF32(try sc.astype(ref[1], .float32)));
+        defer gpa.free(ref_kv);
+
+        ly.in_shared = .{
+            .count = 3,
+            .cols = .{ 0, ci(q_lora), ci(q_lora + head_dim), ci(q_lora + 2 * head_dim), ci(q_lora + 2 * head_dim) },
+            .p = .{
+                .trellis = try sc.contiguous(try sc.concat(&.{ q_bank.gate.trellis, kv_bank.gate.trellis, c_bank.gate.trellis }, 2)),
+                .suh = try sc.contiguous(try sc.concat(&.{ q_bank.gate.suh, q_bank.gate.suh, c_bank.gate.suh }, 0)),
+                .svh = try sc.contiguous(try sc.concat(&.{ q_bank.gate.svh, kv_bank.gate.svh, c_bank.gate.svh }, 1)),
+            },
+        };
+        const wide = try attnQuery(&sc, ctx, &ly, h, NARROW_ROWS);
+        try testing.expectEqualSlices(f32, ref_q, try sc_mod.hostF32(try sc.astype(wide[0], .float32)));
+        try testing.expectEqualSlices(f32, ref_kv, try sc_mod.hostF32(try sc.astype(wide[1], .float32)));
+    }
+}
+
+test "dsv41 spIndexSpans: fault during shard j>0 does not leak cands[0] owned handle" {
+    const testing = std.testing;
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const gpa = testing.allocator;
+
+    const D: usize = 32;
+    const q_lora: usize = 32;
+    const ih: usize = 4;
+    const ihd: usize = 16;
+    const span: usize = 64;
+    const L: usize = span;
+    const nb: usize = 64; // > cand_blocks * bs (2 * 8 = 16) so candidateBlocks returns non-null owned cand
+    var cfg: Config = .{
+        .layers = 1,
+        .dim = D,
+        .q_lora = q_lora,
+        .head_dim = 32,
+        .heads = 4,
+        .rope_dim = 4,
+        .index_heads = ih,
+        .index_head_dim = ihd,
+        .index_topk = 8,
+        .cand_source = 0,
+        .cand_blocks = 2,
+        .cand_block_size = 8,
+        .eps = 1e-6,
+    };
+    cfg.ratios[0] = 1;
+    cfg.kv_sources = 1;
+    cfg.index_sources = 1;
+
+    var setup = Scope.plain(gpa, s);
+    defer setup.deinit();
+    var prng = std.Random.DefaultPrng.init(0x51a0);
+    const rand = prng.random();
+    const mkBf16 = struct {
+        fn run(tsc: *Scope, r: std.Random, shape: []const c_int, scale: f32) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const vals = try tsc.a.alloc(f32, n);
+            defer tsc.a.free(vals);
+            for (vals) |*v| v.* = r.floatNorm(f32) * scale;
+            return tsc.astype(try tsc.floats(vals, shape), .bfloat16);
+        }
+    }.run;
+    const h = try mkBf16(&setup, rand, &.{ ci(L), ci(D) }, 0.5);
+    const qr = try mkBf16(&setup, rand, &.{ ci(L), ci(q_lora) }, 0.5);
+    const wq_b = try mkBf16(&setup, rand, &.{ ci(ih * ihd), ci(q_lora) }, 0.1);
+    const w_proj = try mkBf16(&setup, rand, &.{ ci(ih), ci(D) }, 0.1);
+    var ly: Layer = std.mem.zeroes(Layer);
+    ly.ratio = 1;
+    ly.idx = .{
+        .wq_b = .{ .w = wq_b },
+        .weights_proj = .{ .w = w_proj },
+        .wk = null,
+        .k_norm = none,
+    };
+    var ls = [_]store_mod.LState{.{
+        .win = .{ .buf = .{ .array = none }, .cap = 0, .width = 0, .dt = .bfloat16 },
+        .idx_k = Rows{ .width = ihd, .dtype = .bfloat16 },
+    }};
+    defer ls[0].idx_k.?.deinit();
+    var st: State = .{ .gpa = gpa, .layers = &ls };
+    const krows = try mkBf16(&setup, rand, &.{ ci(nb), ci(ihd) }, 0.5);
+    try st.layers[0].idx_k.?.append(&setup, krows);
+    try mlx.check(mlx.mlx_array_eval(h));
+    try mlx.check(mlx.mlx_array_eval(qr));
+    try mlx.check(mlx.mlx_array_eval(wq_b));
+    try mlx.check(mlx.mlx_array_eval(w_proj));
+    const freqs = try setup.floats(&.{ 1.0, 0.5 }, &.{2});
+    try mlx.check(mlx.mlx_array_eval(freqs));
+    const rope_plain: Rope = .{ .freqs = freqs };
+    const rope_yarn: Rope = .{ .freqs = freqs };
+    const ctx: AttnCtx = .{
+        .gpa = gpa,
+        .s = s,
+        .cfg = &cfg,
+        .layers = (&ly)[0..1],
+        .rope_plain = &rope_plain,
+        .rope_yarn = &rope_yarn,
+        .act = .bfloat16,
+        .qat_on = false,
+        .fused = false,
+        .on_engine = true,
+        .attn_f16 = false,
+        .attn_nax = false,
+        .index_nax = false,
+        .index_nax_keys = 0,
+        .index_stream_tile = 4096,
+        .attn_epilogue = false,
+        .attn_apart = false,
+        .rows = .{},
+        .prefill_int8 = false,
+        .max_joined_rows = 16,
+        .pass_fixed = null,
+        .trace = null,
+        .tap = null,
+        .profile = null,
+    };
+    const sp: SpRows = .{ .rank = 0, .size = 2, .sim = true };
+
+    // Warm once so any one-time caches settle before measuring leaks.
+    {
+        var sh = try Shared.init(gpa, 1);
+        defer sh.deinit(gpa);
+        var sc = Scope.plain(gpa, s);
+        defer sc.deinit();
+        try spIndexSpans(&sc, ctx, &st, 0, h, qr, 0, span, &sh, sp);
+        try testing.expect(sh.cand[0].ctx != null);
+    }
+    mlx.engine.close();
+    const base_used = mlx.engine.stats().pool_bytes - mlx.engine.stats().pool_free;
+
+    // Arm MLX fault injection across every allocation step: after failure, `pool_bytes - pool_free` MUST return to `base_used`.
+    var saw_err: usize = 0;
+    for (1..120) |step| {
+        var sh = try Shared.init(gpa, 1);
+        defer sh.deinit(gpa);
+        var sc = Scope.plain(gpa, s);
+        mlx.fault.arm(step);
+        const res = spIndexSpans(&sc, ctx, &st, 0, h, qr, 0, span, &sh, sp);
+        mlx.fault.disarm();
+        sc.deinit();
+        sh.deinit(gpa);
+        sh = try Shared.init(gpa, 0);
+        if (res) |_| {
+            break;
+        } else |_| {
+            saw_err += 1;
+            mlx.engine.close();
+            const now_used = mlx.engine.stats().pool_bytes - mlx.engine.stats().pool_free;
+            try testing.expectEqual(base_used, now_used);
+        }
+    }
+    try testing.expect(saw_err > 10);
 }
