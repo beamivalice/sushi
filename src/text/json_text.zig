@@ -40,6 +40,7 @@ inline fn emitAsciiEscape(w: *std.Io.Writer, c: u8) std.Io.Writer.Error!void {
         // results) must be \u-escaped: a strict JSON parser rejects raw
         // control bytes.
         0...8, 0x0B, 0x0C, 0x0E...0x1F => {
+            @branchHint(.unlikely);
             const hex = "0123456789abcdef";
             const esc6 = [6]u8{ '\\', 'u', '0', '0', hex[c >> 4], hex[c & 0x0F] };
             return w.writeAll(&esc6);
@@ -88,6 +89,7 @@ fn writeInner(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
                 // A strict JSON parser rejects ill-formed UTF-8 like a raw control byte.
                 const seq = utf8_seq.utf8Next(s, pos);
                 if (!seq.valid) {
+                    @branchHint(.unlikely);
                     try flushRun(w, s[run_start..pos]);
                     try w.writeAll("\u{FFFD}");
                     run_start = seq.end;
@@ -114,12 +116,14 @@ fn writeInner(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
         if (c >= 0x80) {
             const seq = utf8_seq.utf8Next(s, i);
             if (!seq.valid) {
+                @branchHint(.unlikely);
                 try flushRun(w, s[run_start..i]);
                 try w.writeAll("\u{FFFD}");
                 run_start = seq.end;
             }
             i = seq.end;
         } else if (c < 0x20 or c == '"' or c == '\\') {
+            @branchHint(.unlikely);
             try flushRun(w, s[run_start..i]);
             try emitAsciiEscape(w, c);
             i += 1;
