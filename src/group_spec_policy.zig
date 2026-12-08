@@ -491,6 +491,13 @@ pub const CostPriors = struct {
     /// When `> 0`, `GroupCost` isolates `total_rows > cliff_rows` step latency into `cliff_ms` + `wide_row_ms`
     /// so crossing the cliff never spikes narrow `row_ms` or triggers a `plain_gain` death spiral.
     cliff_rows: usize = 0,
+    /// Optional load-class override for `CostPolicy.plain_row_drift` (`null` inherits `CostPolicy.plain_row_drift`).
+    plain_row_drift: ?f64 = null,
+    /// Optional upward outlier winsorization multiplier for streamed loads (`0` disables rolling median,
+    /// winsorization, and excess SSD fill stripping). When `> 0`, `GroupCost.observeVerifyWithFill` rejects
+    /// transient 1-2 round SSD cold-miss spikes via a 5-sample rolling median and caps single-round upward
+    /// slope updates at `max(current_slope, prior_row_ms) * outlier_cap_mult`.
+    outlier_cap_mult: f64 = 0.0,
 };
 
 /// Step-size schedule for online `GroupCost.row_ms` adaptation.
@@ -523,14 +530,17 @@ pub const CostPolicy = struct {
     pub const default: CostPolicy = .{
         // Streamed starts at `row_ms = 5.0` (matching partial-resident streaming ~3-5 ms/row) so cold-start
         // partial-resident loads do not hit `q_min > 1.0` `plain_gain` lockout; slower SSD-bound loads
-        // converge upward on dense verify rounds.
+        // converge upward on dense verify rounds while outlier protection blocks transient SSD spike lockouts.
         .resident = .{ .base_ms = 12.5, .row_ms = 3.8, .draft_ms = 4.0 },
-        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0 },
+        .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .plain_row_drift = 0.08, .outlier_cap_mult = 2.0 },
     };
 };
 
 /// Online linear (or optional piecewise-cliff) batch row-cost model for grouped speculative verify width allocation.
 pub const GroupCost = struct {
+    /// Rolling window size for streamed outlier-resistant median filtering (rejects up to 2/5 spike rounds).
+    pub const outlier_window: usize = 5;
+
     policy: CostPolicy = CostPolicy.default,
     base_ms: f64 = CostPolicy.default.resident.base_ms,
     row_ms: f64 = CostPolicy.default.resident.row_ms,
@@ -538,6 +548,10 @@ pub const GroupCost = struct {
     draft_ms: f64 = CostPolicy.default.resident.draft_ms,
     /// Active row-count kernel cliff threshold resolved from the selected load class (`0` disables piecewise modeling).
     cliff_rows: usize = CostPolicy.default.resident.cliff_rows,
+    /// Effective per-plain-tick downward drift resolved from the active load class.
+    plain_row_drift: f64 = CostPolicy.default.plain_row_drift,
+    /// Active upward outlier winsorization multiplier (`0` disables median + winsorization + excess-fill stripping).
+    outlier_cap_mult: f64 = CostPolicy.default.resident.outlier_cap_mult,
     finish_ms: f64 = 0,
     row_samples: u32 = 0,
     plain_ms: [max_rows + 1]f64 = @splat(0),
@@ -551,6 +565,14 @@ pub const GroupCost = struct {
     last_wide_n: usize = 0,
     last_wide_extra: usize = 0,
     last_wide_excess: f64 = 0,
+    recent_rows: [outlier_window]f64 = @splat(0),
+    recent_len: u8 = 0,
+    recent_idx: u8 = 0,
+    wide_recent: [outlier_window]f64 = @splat(0),
+    wide_recent_len: u8 = 0,
+    wide_recent_idx: u8 = 0,
+    fill_row_ms: f64 = 0,
+    fill_samples: u32 = 0,
 
     pub fn forLoad(policy: CostPolicy, resident: bool) GroupCost {
         const p = if (resident) policy.resident else policy.streamed;
@@ -561,8 +583,67 @@ pub const GroupCost = struct {
             .prior_row_ms = p.row_ms,
             .draft_ms = p.draft_ms,
             .cliff_rows = p.cliff_rows,
+            .plain_row_drift = p.plain_row_drift orelse policy.plain_row_drift,
+            .outlier_cap_mult = p.outlier_cap_mult,
             .wide_row_ms = p.row_ms,
         };
+    }
+
+    fn pushWindowMedian(buf: *[outlier_window]f64, len: *u8, idx: *u8, sample: f64) f64 {
+        buf[idx.*] = sample;
+        idx.* = @intCast((@as(usize, idx.*) + 1) % outlier_window);
+        if (len.* < outlier_window) len.* += 1;
+        var sorted: [outlier_window]f64 = undefined;
+        const n: usize = len.*;
+        @memcpy(sorted[0..n], buf[0..n]);
+        var i: usize = 1;
+        while (i < n) : (i += 1) {
+            const key = sorted[i];
+            var j = i;
+            while (j > 0 and sorted[j - 1] > key) : (j -= 1) {
+                sorted[j] = sorted[j - 1];
+            }
+            sorted[j] = key;
+        }
+        // Lower-middle index `(n - 1) / 2` rejects positive right-tail SSD spike outliers for n = 2, 4
+        // and equals the exact median for n = 1, 3, 5.
+        return sorted[(n - 1) / 2];
+    }
+
+    fn robustOutlierOn(self: *const GroupCost) bool {
+        return std.math.isFinite(self.outlier_cap_mult) and self.outlier_cap_mult > 0.0;
+    }
+
+    fn winsorizeUp(self: *const GroupCost, sample: f64, ref_slope: f64) f64 {
+        if (!self.robustOutlierOn()) return sample;
+        const anchor = @max(@max(ref_slope, self.prior_row_ms), 0.5);
+        return @min(sample, anchor * @max(self.outlier_cap_mult, 1.0));
+    }
+
+    /// Strips transient SSD cold-miss `fill_ms` spikes above `1.5x` the learned steady-state per-row fill rate
+    /// (preserving 100% of sustained SSD fill latency on genuinely SSD-bound loads). No-op when `outlier_cap_mult <= 0`
+    /// or `fill_ms == null`.
+    fn stripExcessFill(self: *GroupCost, verify_only_ms: f64, total_rows: usize, fill_ms: ?f64) f64 {
+        if (!self.robustOutlierOn()) return verify_only_ms;
+        const f_ms = fill_ms orelse return verify_only_ms;
+        if (!std.math.isFinite(f_ms) or f_ms < 0.0 or total_rows == 0) return verify_only_ms;
+        const rows_f: f64 = @floatFromInt(total_rows);
+        const f_per_row = f_ms / rows_f;
+        const excess_fill: f64 = if (self.fill_samples >= 2) blk: {
+            const expected_fill = self.fill_row_ms * rows_f;
+            const allowance = @max(expected_fill * 1.5, 2.0);
+            break :blk @max(0.0, f_ms - allowance);
+        } else 0.0;
+        self.fill_samples +|= 1;
+        if (self.fill_samples == 1) {
+            self.fill_row_ms = @min(f_per_row, 20.0);
+        } else {
+            const f_cap = @max(self.fill_row_ms, 1.0) * @max(self.outlier_cap_mult, 2.0);
+            const f_eff = @min(f_per_row, f_cap);
+            const f_alpha = self.stepAlpha(self.fill_samples);
+            self.fill_row_ms = (1.0 - f_alpha) * self.fill_row_ms + f_alpha * f_eff;
+        }
+        return @max(1e-3, verify_only_ms - @min(excess_fill, f_ms));
     }
 
     fn stepAlpha(self: *const GroupCost, samples: u32) f64 {
@@ -581,11 +662,19 @@ pub const GroupCost = struct {
     pub fn observePlain(self: *GroupCost, n: usize, ms: f64) void {
         if (!std.math.isFinite(ms) or ms <= 0 or n == 0 or n > max_rows) return;
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
-        if (self.policy.plain_row_drift > 0) {
+        if (self.robustOutlierOn()) {
+            // Clear stale pre-plain verify windows so the first verify probe after a plain stretch
+            // immediately reflects live post-warmup latency (still protected upward by winsorization).
+            self.recent_len = 0;
+            self.recent_idx = 0;
+            self.wide_recent_len = 0;
+            self.wide_recent_idx = 0;
+        }
+        if (self.plain_row_drift > 0) {
             // Gently decay inflated `row_ms` / `wide_row_ms` downward toward the load prior during plain
             // stretches so outlier verify batches never lock out future speculative rounds indefinitely,
             // without ever inflating a fast measured slope back up toward a pessimistic prior.
-            const drift = @min(self.policy.plain_row_drift, 1.0);
+            const drift = @min(self.plain_row_drift, 1.0);
             if (self.row_ms > self.prior_row_ms) {
                 self.row_ms += drift * (self.prior_row_ms - self.row_ms);
             }
@@ -606,6 +695,18 @@ pub const GroupCost = struct {
         finish_overhead_ms: f64,
         draft_ms: f64,
     ) void {
+        self.observeVerifyWithFill(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, null);
+    }
+
+    pub fn observeVerifyWithFill(
+        self: *GroupCost,
+        n: usize,
+        total_rows: usize,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        draft_ms: f64,
+        fill_ms: ?f64,
+    ) void {
         if (n == 0 or n > max_rows) return;
         if (std.math.isFinite(draft_ms) and draft_ms > 0) self.draft_ms = 0.8 * self.draft_ms + 0.2 * draft_ms;
         if (std.math.isFinite(finish_overhead_ms) and finish_overhead_ms >= 0) {
@@ -617,21 +718,37 @@ pub const GroupCost = struct {
         if (self.policy.guard_sparse_verify and extra_rows < minDenseExtraRows(n)) return;
         const base_n = self.plainAt(n);
         const extra: f64 = @floatFromInt(extra_rows);
+        const adj_verify_ms = self.stripExcessFill(verify_only_ms, total_rows, fill_ms);
 
         if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
-            const excess = verify_only_ms - base_n;
-            const avg_slope = std.math.clamp(excess / extra, 0.05, 80.0);
+            const raw_excess = adj_verify_ms - base_n;
+            const raw_avg_slope = std.math.clamp(raw_excess / extra, 0.05, 80.0);
+            var excess = raw_excess;
+            var avg_slope = raw_avg_slope;
+            if (self.robustOutlierOn()) {
+                // Track cliff-adjusted marginal slope so varying wide batch widths (`extra`) on a real
+                // hardware kernel cliff do not get falsely clipped as outliers or truncate `cliff_ms`.
+                const raw_net_slope = std.math.clamp((raw_excess - self.cliff_ms) / extra, 0.05, 80.0);
+                const med_slope = pushWindowMedian(&self.wide_recent, &self.wide_recent_len, &self.wide_recent_idx, raw_net_slope);
+                const max_slope = self.winsorizeUp(med_slope, self.wide_row_ms);
+                const max_excess = self.cliff_ms + max_slope * extra;
+                if (raw_excess > max_excess) {
+                    excess = max_excess;
+                    avg_slope = std.math.clamp(excess / extra, 0.05, 80.0);
+                }
+            }
             self.wide_samples +|= 1;
             const alpha = self.stepAlpha(self.wide_samples);
             var cliff_slope = self.wide_row_ms;
             if (self.last_wide_n == n and self.last_wide_extra > 0) {
                 const diff_extra: isize = @as(isize, @intCast(extra_rows)) - @as(isize, @intCast(self.last_wide_extra));
                 if (@abs(diff_extra) >= 4) {
-                    const pair_slope = std.math.clamp(
+                    const raw_pair_slope = std.math.clamp(
                         (excess - self.last_wide_excess) / @as(f64, @floatFromInt(diff_extra)),
                         0.05,
                         80.0,
                     );
+                    const pair_slope = self.winsorizeUp(raw_pair_slope, self.wide_row_ms);
                     self.wide_pair_samples +|= 1;
                     self.wide_slope_samples +|= 1;
                     const slope_alpha = self.stepAlpha(self.wide_slope_samples);
@@ -712,7 +829,11 @@ pub const GroupCost = struct {
             return;
         }
 
-        const sample = std.math.clamp((verify_only_ms - base_n) / extra, 0.05, 80.0);
+        const raw_sample = std.math.clamp((adj_verify_ms - base_n) / extra, 0.05, 80.0);
+        const sample = if (self.robustOutlierOn()) blk: {
+            const med = pushWindowMedian(&self.recent_rows, &self.recent_len, &self.recent_idx, raw_sample);
+            break :blk self.winsorizeUp(med, self.row_ms);
+        } else raw_sample;
         self.row_samples +|= 1;
         const alpha = self.stepAlpha(self.row_samples);
         self.row_ms = (1.0 - alpha) * self.row_ms + alpha * sample;
@@ -803,6 +924,7 @@ pub const PendingTickObs = union(enum) {
         draft_ms: f64,
         verify_only_ms: f64,
         finish_overhead_ms: f64,
+        fill_ms: ?f64 = null,
         pre_ns: u64,
         total_tokens: u32,
         any_forced: bool,
@@ -1139,12 +1261,31 @@ pub const GroupSchedState = struct {
         lookup_only: bool,
         epoch_moved: bool,
     ) void {
+        self.observeVerifyWithLookupFill(n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, null, total_tokens, any_forced, lookup_only, epoch_moved);
+    }
+
+    /// Like `observeVerifyWithLookup`, also forwarding optional streamed SSD `fill_ms` telemetry to
+    /// `GroupCost.observeVerifyWithFill` so transient cold-miss fill bursts do not inflate `cost.row_ms`,
+    /// while `EpisodeGate` continues to observe full end-to-end wall latency.
+    pub fn observeVerifyWithLookupFill(
+        self: *GroupSchedState,
+        n: usize,
+        total_rows: usize,
+        draft_ms: f64,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        fill_ms: ?f64,
+        total_tokens: u32,
+        any_forced: bool,
+        lookup_only: bool,
+        epoch_moved: bool,
+    ) void {
         const was_probe = self.plain_gain_probed;
         self.plain_gain_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
         const prev_row_ms = self.cost.row_ms;
         const plain_ready = !self.cost.policy.require_measured_plain or self.cost.plain_ms[n] > 0;
-        self.cost.observeVerify(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms);
+        self.cost.observeVerifyWithFill(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms);
         if (!was_probe) {
             self.plain_gain_streak = 0;
             self.plain_gain_probe_lost = false;
@@ -1245,7 +1386,7 @@ pub const GroupSchedState = struct {
             },
             .verify => |v| {
                 const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
-                self.observeVerifyWithLookup(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
+                self.observeVerifyWithLookupFill(v.n, v.total_rows, v.draft_ms, v.verify_only_ms, v.finish_overhead_ms + post_ms, v.fill_ms, v.total_tokens, v.any_forced, v.lookup_only, v.epoch_moved);
             },
         }
     }
@@ -3024,4 +3165,230 @@ test "group spec policy: pruned all-copy ticks preserve plain_gain_streak throug
     try t.expect(gs.cost.row_ms < 12.5); // real 4.0 ms/row probe pulled row_ms downward from 15.0 -> ~12.15 on sample 1
     try t.expect(gs.gates[4].since_probe >= 4 * (GroupSchedState.plain_gain_probe_interval - 1));
     try t.expectEqual(@as(u32, 0), gs.gates[4].window);
+}
+
+test "group spec policy: streamed outlier resistance prevents fwd=2112 plain_gain death spiral while preserving genuine slowdowns and bit-exact resident parity" {
+    const t = std.testing;
+    const streamed_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{
+            .base_ms = 35.0,
+            .row_ms = 5.0,
+            .draft_ms = 5.0,
+            .cliff_rows = 16,
+            .plain_row_drift = 0.08,
+            .outlier_cap_mult = 2.0,
+        },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    // 1. Live failure mode: n=3, plain_ms[3]=60ms, steady 5 ms/row at 86.3% acceptance, hit by
+    //    back-to-back 59.3 ms/row SSD cold-miss spikes (fwd=2112: rows=6, wall=238ms, fill=46.8ms)
+    //    AND by a round-1 cold-start spike before steady-state fills the 5-sample window.
+    {
+        const mins3: [3]usize = @splat(1);
+        const maxs3: [3]usize = @splat(4);
+        const p86 = [_]f32{ 0.863, 0.863, 0.863 };
+        const probs3: [3][]const f32 = @splat(&p86);
+
+        // 1a. Steady 5 ms/row hit by 2 consecutive 59.3 ms/row spikes (with and without fill_ms):
+        //     5-sample median rejects both spikes completely with zero plain_gain collapse.
+        for ([_]bool{ false, true }) |with_fill| {
+            var gs: GroupSchedState = .{};
+            gs.ensure(streamed_policy, false);
+            gs.cost.observePlain(3, 60.0);
+            gs.gates[3].serial_ms = 20.0;
+
+            for (0..4) |_| {
+                const f: ?f64 = if (with_fill) 6.0 else null;
+                gs.observeVerifyWithLookupFill(3, 6, 5.0, 60.0 + 3.0 * 5.0, 1.0, f, 5, false, false, false);
+            }
+            const before_spikes = gs.cost.row_ms;
+            try t.expectApproxEqAbs(@as(f64, 5.0), before_spikes, 0.05);
+
+            // Inject two back-to-back fwd=2112 spikes (rows=6, wall=238ms -> 59.33 ms/row raw, fill=46.8ms).
+            const spike_fill: ?f64 = if (with_fill) 46.8 else null;
+            gs.observeVerifyWithLookupFill(3, 6, 5.0, 238.0, 1.0, spike_fill, 5, false, false, false);
+            gs.observeVerifyWithLookupFill(3, 6, 5.0, 230.0, 1.0, spike_fill, 5, false, false, false);
+            try t.expectApproxEqAbs(before_spikes, gs.cost.row_ms, 0.05);
+
+            var out3: [3]usize = undefined;
+            allocateGroupWidthsPiecewise(&gs.cost, 3, 16, &mins3, &maxs3, &probs3, &out3);
+            for (out3) |w| try t.expect(w >= 2);
+        }
+
+        // 1b. Cold-start spike on the VERY FIRST verify round (recent_len == 1, alpha == 0.25):
+        //     raw EMA would jump 5.0 -> 18.58 ms/row (q_min=0.93 > 0.863 lockout!);
+        //     winsorization caps the single-round jump to 6.25 ms/row -> zero lockout.
+        var cold = GroupCost.forLoad(streamed_policy, false);
+        cold.observePlain(3, 60.0);
+        cold.observeVerify(3, 6, 238.0, 1.0, 5.0);
+        try t.expectApproxEqAbs(@as(f64, 6.25), cold.row_ms, 1e-9);
+        var out3: [3]usize = undefined;
+        allocateGroupWidthsPiecewise(&cold, 3, 16, &mins3, &maxs3, &probs3, &out3);
+        for (out3) |w| try t.expect(w >= 2);
+        // Immediate clean round restores the window cleanly.
+        cold.observeVerify(3, 6, 75.0, 1.0, 5.0);
+        try t.expect(cold.row_ms < 6.1);
+
+        // 1c. Excess fill_ms stripping: once steady fill (6ms on 6 rows = 1ms/row) is learned,
+        //     a 3-round burst of moderate 36ms SSD fill spikes (wall=105ms) is stripped cleanly
+        //     before median/EMA so row_ms stays near steady compute cost.
+        var fill_cost = GroupCost.forLoad(streamed_policy, false);
+        fill_cost.observePlain(3, 60.0);
+        for (0..5) |_| fill_cost.observeVerifyWithFill(3, 6, 78.0, 1.0, 5.0, 6.0);
+        for (0..3) |_| fill_cost.observeVerifyWithFill(3, 6, 108.0, 1.0, 5.0, 36.0);
+        try t.expect(fill_cost.row_ms < 7.5);
+    }
+
+    // 2. Wide-regime (total_rows > cliff_rows) transient SSD spikes do not poison wide_row_ms,
+    //    cliff_ms, or last_wide_excess.
+    {
+        var wide = GroupCost.forLoad(streamed_policy, false);
+        wide.observePlain(8, 110.0);
+        for (0..6) |_| wide.observeVerifyWithFill(8, 32, 110.0 + 24.0 * 7.5, 1.0, 5.0, 12.0);
+        const wide_before = wide.wide_row_ms;
+        const cliff_before = wide.cliff_ms;
+        // Inject 2 massive wide SSD spikes (600ms -> 20.4 ms/row, fill=120ms).
+        wide.observeVerifyWithFill(8, 32, 600.0, 1.0, 5.0, 120.0);
+        wide.observeVerifyWithFill(8, 32, 580.0, 1.0, 5.0, 115.0);
+        try t.expect(wide.wide_row_ms <= wide_before + 0.5);
+        try t.expect(wide.cliff_ms <= cliff_before + 2.0);
+    }
+
+    // 2b. Wide-regime real hardware kernel cliff (`cliff = 60ms`, `wide_row_ms = 3.0`): varying wide batch
+    //     widths (`M=32` and `M=20`) preserve exact `wide_row_ms` and `cliff_ms` without false outlier clipping,
+    //     while SSD spikes on top of the cliff are still rejected.
+    {
+        var cliff_wide = GroupCost.forLoad(streamed_policy, false);
+        cliff_wide.observePlain(8, 60.0);
+        cliff_wide.cliff_ms = 60.0;
+        cliff_wide.wide_row_ms = 3.0;
+        cliff_wide.wide_samples = 6;
+        cliff_wide.wide_slope_samples = 4;
+        cliff_wide.wide_pair_samples = 2;
+        for (0..4) |_| cliff_wide.observeVerifyWithFill(8, 32, 60.0 + 60.0 + 24.0 * 3.0, 1.0, 5.0, 12.0);
+        // Switch to narrower wide batch M=20 (extra=12): raw_avg_slope=8.0 > 5.5, but net slope is 3.0.
+        cliff_wide.observeVerifyWithFill(8, 20, 60.0 + 60.0 + 12.0 * 3.0, 1.0, 5.0, 6.0);
+        try t.expectApproxEqAbs(@as(f64, 3.0), cliff_wide.wide_row_ms, 0.15);
+        try t.expectApproxEqAbs(@as(f64, 60.0), cliff_wide.cliff_ms, 2.0);
+        // Inject a massive SSD spike on M=20: rejected without poisoning wide_row_ms or cliff_ms.
+        cliff_wide.observeVerifyWithFill(8, 20, 480.0, 1.0, 5.0, 120.0);
+        try t.expect(cliff_wide.wide_row_ms <= 3.3);
+        try t.expect(cliff_wide.cliff_ms <= 63.0);
+    }
+
+    // 3. Fast recovery via streamed plain_row_drift (0.08) + stale window reset on observePlain:
+    //    even if a prolonged burst pushed row_ms to 18.0 with stale 18.0 samples in the window,
+    //    plain_row_drift drops below the 86.3% cutoff (17.26) in 1-2 ticks and a clean verify
+    //    sample pulls row_ms down immediately without being blocked by stale window entries.
+    {
+        var rec = GroupCost.forLoad(streamed_policy, false);
+        rec.observePlain(3, 60.0);
+        for (0..5) |_| _ = GroupCost.pushWindowMedian(&rec.recent_rows, &rec.recent_len, &rec.recent_idx, 18.0);
+        rec.row_ms = 18.0;
+        rec.row_samples = 4;
+
+        rec.observePlain(3, 60.0);
+        try t.expectEqual(@as(u8, 0), rec.recent_len);
+        try t.expectApproxEqAbs(@as(f64, 18.0 + 0.08 * (5.0 - 18.0)), rec.row_ms, 1e-9);
+        const after_plain = rec.row_ms; // 16.96 < 17.26 -> already exits plain_gain!
+        try t.expect(after_plain < 17.26);
+        rec.observeVerify(3, 6, 60.0 + 3.0 * 5.0, 1.0, 5.0);
+        try t.expect(rec.row_ms < after_plain - 1.0);
+    }
+
+    // 4. Sustained genuine slowdown (every round truly 20 ms/row, including genuine steady fill_ms):
+    //    converges row_ms upward cleanly and triggers plain_gain at 86% acceptance (no blind disable!).
+    {
+        const mins3: [3]usize = @splat(1);
+        const maxs3: [3]usize = @splat(4);
+        const p86 = [_]f32{ 0.86, 0.86, 0.86 };
+        const probs3: [3][]const f32 = @splat(&p86);
+
+        var slow = GroupCost.forLoad(streamed_policy, false);
+        slow.observePlain(3, 60.0);
+        for (0..30) |_| {
+            // Every round genuinely takes 60 + 3*20 = 120ms with genuine 36ms steady SSD fill.
+            slow.observeVerifyWithFill(3, 6, 120.0, 1.0, 5.0, 36.0);
+        }
+        try t.expect(slow.row_ms > 17.5);
+        var out3: [3]usize = undefined;
+        allocateGroupWidthsPiecewise(&slow, 3, 16, &mins3, &maxs3, &probs3, &out3);
+        try t.expectEqual([3]usize{ 1, 1, 1 }, out3);
+    }
+
+    // 5. Full-resident policy behavior is 100% bit-identical to a baseline policy with default fields,
+    //    even if observeVerifyWithFill is called with non-null fill_ms.
+    {
+        const baseline_policy: CostPolicy = .{
+            .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+            .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = 16 },
+            .plain_row_drift = 0.02,
+            .require_measured_plain = true,
+            .guard_sparse_verify = true,
+            .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+        };
+        var res_new = GroupCost.forLoad(streamed_policy, true);
+        var res_old = GroupCost.forLoad(baseline_policy, true);
+        try t.expectEqual(@as(f64, 0.0), res_new.outlier_cap_mult);
+        try t.expectEqual(res_old.plain_row_drift, res_new.plain_row_drift);
+
+        res_new.observePlain(4, 38.0);
+        res_old.observePlain(4, 38.0);
+        const seq = [_]struct { rows: usize, ms: f64, fill: ?f64 }{
+            .{ .rows = 12, .ms = 62.0, .fill = 5.0 },
+            .{ .rows = 16, .ms = 180.0, .fill = 45.0 },
+            .{ .rows = 12, .ms = 60.0, .fill = 0.0 },
+        };
+        for (seq) |s| {
+            res_new.observeVerifyWithFill(4, s.rows, s.ms, 1.0, 4.5, s.fill);
+            res_old.observeVerify(4, s.rows, s.ms, 1.0, 4.5);
+            try t.expectEqual(res_old.row_ms, res_new.row_ms);
+            try t.expectEqual(res_old.wide_row_ms, res_new.wide_row_ms);
+            try t.expectEqual(res_old.cliff_ms, res_new.cliff_ms);
+        }
+        res_new.observePlain(4, 39.0);
+        res_old.observePlain(4, 39.0);
+        try t.expectEqual(res_old.row_ms, res_new.row_ms);
+        try t.expectEqual(res_old.plain_ms[4], res_new.plain_ms[4]);
+        try t.expectEqual(@as(u8, 0), res_new.recent_len);
+        try t.expectEqual(@as(u32, 0), res_new.fill_samples);
+    }
+
+    // 6. PendingTickObs.verify preserves fill_ms through completePendingTick.
+    {
+        var gs: GroupSchedState = .{};
+        gs.ensure(streamed_policy, false);
+        gs.cost.observePlain(3, 60.0);
+        gs.gates[3].serial_ms = 20.0;
+        for (0..3) |_| {
+            gs.pending_tick_obs = .{ .verify = .{
+                .n = 3,
+                .total_rows = 6,
+                .draft_ms = 5.0,
+                .verify_only_ms = 78.0,
+                .finish_overhead_ms = 1.0,
+                .fill_ms = 6.0,
+                .pre_ns = 84_000_000,
+                .total_tokens = 5,
+                .any_forced = false,
+                .epoch_moved = false,
+            } };
+            gs.completePendingTick(85_000_000);
+        }
+        try t.expectEqual(@as(u32, 3), gs.cost.fill_samples);
+        try t.expectApproxEqAbs(@as(f64, 1.0), gs.cost.fill_row_ms, 0.05);
+
+        // Non-finite or negative fill_ms is ignored safely without corrupting fill_row_ms or row_ms.
+        for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -5.0 }) |bad_fill| {
+            gs.cost.observeVerifyWithFill(3, 6, 78.0, 1.0, 5.0, bad_fill);
+        }
+        try t.expectEqual(@as(u32, 3), gs.cost.fill_samples);
+        try t.expect(std.math.isFinite(gs.cost.fill_row_ms));
+        try t.expect(std.math.isFinite(gs.cost.row_ms));
+    }
 }

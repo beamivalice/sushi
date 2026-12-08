@@ -146,7 +146,14 @@ const cost_policy: group_policy.CostPolicy = .{
     // `require_measured_plain` does not lock out high-hit streamed loads at `q_min > 0.93`; slower SSD-bound
     // loads converge upward within 2 dense verify rounds.
     .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
-    .streamed = .{ .base_ms = 35.0, .row_ms = 5.0, .draft_ms = 5.0, .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX },
+    .streamed = .{
+        .base_ms = 35.0,
+        .row_ms = 5.0,
+        .draft_ms = 5.0,
+        .cliff_rows = @import("sushi_exl3").kernels.DECODE_ROWS_MAX,
+        .plain_row_drift = 0.08,
+        .outlier_cap_mult = 2.0,
+    },
     .plain_row_drift = 0.02,
     .require_measured_plain = true,
     .guard_sparse_verify = true,
@@ -1837,6 +1844,14 @@ test "dsv41 State.group_sched isolates per-model gates/cost, pins cost_policy pr
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.row_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 5.0), st_streamed.group_sched.cost.draft_ms, 1e-9);
     try std.testing.expectApproxEqAbs(@as(f64, 0.02), cost_policy.plain_row_drift, 1e-9);
+    try std.testing.expectEqual(@as(?f64, null), cost_policy.resident.plain_row_drift);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), cost_policy.resident.outlier_cap_mult, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.08), cost_policy.streamed.plain_row_drift.?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), cost_policy.streamed.outlier_cap_mult, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.02), st_resident.group_sched.cost.plain_row_drift, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), st_resident.group_sched.cost.outlier_cap_mult, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.08), st_streamed.group_sched.cost.plain_row_drift, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), st_streamed.group_sched.cost.outlier_cap_mult, 1e-9);
     try std.testing.expect(cost_policy.require_measured_plain);
     try std.testing.expect(cost_policy.guard_sparse_verify);
     try std.testing.expectEqual(@as(usize, 0), cost_policy.resident.cliff_rows);
@@ -2793,4 +2808,85 @@ test "dsv41 grouped copy: slotCopyEligible, slotCopyVerifyMax, DraftScope, calib
     try testing.expectEqual(prior_before, gen.drafter_policy.group_accept_prior);
     try testing.expectEqual(calib_before, gs.calib.seen);
     try testing.expect(gs.copy_accept.probability(false) > copy_p_before);
+}
+
+test "dsv41 streamed c=3 Loop-3 resists fwd=2112 SSD cold-miss spikes without plain_gain lockout while sustained 20ms/row still prunes" {
+    const testing = std.testing;
+    const mins3: [3]usize = @splat(1);
+    const maxs3: [3]usize = @splat(4);
+    const p86 = [_]f32{ 0.863, 0.863, 0.863 };
+    const probs3: [3][]const f32 = @splat(&p86);
+
+    // 1. Live M5 Max Loop-3 c=3 trace: plain_ms[3]=60ms, steady ~8ms/row at 86.3% acceptance,
+    //    hit by periodic fwd=2112 cold-miss spikes (wall=238ms, fill=46.8ms -> 59.3 ms/row raw)
+    //    and a back-to-back 2-round burst: must sustain speculation with zero plain_gain lockout.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        var spec_rounds: usize = 0;
+        var plain_gain: usize = 0;
+        for (0..80) |tick| {
+            if (gs.gates[3].next() == .plain) {
+                gs.observePlain(3, 60.0, null, false);
+                continue;
+            }
+            var out3: [3]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 3, 16, &mins3, &maxs3, &probs3, &out3);
+            var any_v = false;
+            for (out3) |w| if (w >= 2) {
+                any_v = true;
+                break;
+            };
+            if (!any_v) {
+                if (!gs.maybeProbePlainGain(3, 16, &maxs3, &probs3, &out3)) {
+                    plain_gain += 1;
+                    gs.observePlain(3, 60.0, 5.0, false);
+                    continue;
+                }
+            }
+            gs.resetPlainGain();
+            spec_rounds += 1;
+            var total_rows: usize = 0;
+            for (out3) |w| total_rows += w;
+            const extra: f64 = @floatFromInt(total_rows - 3);
+            const is_spike = tick == 5 or tick == 20 or tick == 21 or tick == 45 or tick == 65;
+            const fill_ms: f64 = if (is_spike) 46.8 else 7.0;
+            const verify_ms: f64 = if (is_spike) 60.0 + extra * 59.3 else 60.0 + extra * 8.0;
+            const emitted: u32 = @intCast(3 + (total_rows - 3) * 86 / 100);
+            gs.observeVerifyWithLookupFill(3, total_rows, 5.0, verify_ms, 1.5, fill_ms, emitted, false, false, false);
+        }
+        try testing.expectEqual(@as(usize, 0), plain_gain);
+        try testing.expect(spec_rounds >= 75);
+        try testing.expect(gs.cost.row_ms < 10.5);
+        try testing.expect(gs.gates[3].mode != .plain);
+    }
+
+    // 2. Sustained genuine 20 ms/row slowdown on c=3 (every round truly 20 ms/row) still converges
+    //    upward and triggers plain_gain cleanly at 86.3% acceptance.
+    {
+        var gs: group_policy.GroupSchedState = .{};
+        gs.ensure(cost_policy, false);
+        gs.cost.observePlain(3, 60.0);
+        gs.gates[3].serial_ms = 20.0;
+        var saw_plain_gain = false;
+        for (0..40) |_| {
+            var out3: [3]usize = @splat(1);
+            group_policy.allocateGroupWidthsPiecewise(&gs.cost, 3, 16, &mins3, &maxs3, &probs3, &out3);
+            var any_v = false;
+            for (out3) |w| if (w >= 2) {
+                any_v = true;
+                break;
+            };
+            if (!any_v) {
+                saw_plain_gain = true;
+                break;
+            }
+            var total_rows: usize = 0;
+            for (out3) |w| total_rows += w;
+            const extra: f64 = @floatFromInt(total_rows - 3);
+            gs.observeVerifyWithLookupFill(3, total_rows, 5.0, 60.0 + extra * 20.0, 1.5, 36.0, 5, false, false, false);
+        }
+        try testing.expect(saw_plain_gain);
+        try testing.expect(gs.cost.row_ms > 17.2);
+    }
 }
