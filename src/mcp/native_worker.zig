@@ -1,4 +1,4 @@
-//! Built-in minimal 5-tool native coding agent loop (`flavor = .sushi`, Pure Zig, MLX-free).
+//! Built-in minimal 6-tool native coding agent loop (`flavor = .sushi`, Pure Zig, MLX-free).
 //!
 //! Runs a single dedicated worker thread per active worker talking directly to Sushi's
 //! OpenAI-compatible `/v1/chat/completions` (`"stream": true`, `"stream_options": {"include_usage": true}`,
@@ -9,6 +9,7 @@
 //! - `edit_file`: atomic workspace-confined file creation & unique/replace-all string edits (blocks symlinks & secrets).
 //! - `bash`: `/bin/sh -c` in dedicated process group (`pgid = 0`), deadlock-free `poll()` stdout+stderr capture
 //!   with 24 KiB head+tail UTF-8-safe bounding, and full process-group kill on timeout/abort/terminate.
+//! - `grep`: confined read-only literal substring search (pure `std.Io.Dir` walk, zero subprocesses).
 //! - `board_post` / `board_read`: direct in-process `BoardHooks` calls (zero HTTP hops, zero shell quoting bugs).
 const std = @import("std");
 const builtin = @import("builtin");
@@ -556,6 +557,7 @@ pub const ToolAllowlist = struct {
     read_file: bool = true,
     edit_file: bool = true,
     bash: bool = true,
+    grep: bool = true,
     board_post: bool = true,
     board_read: bool = true,
 
@@ -566,6 +568,7 @@ pub const ToolAllowlist = struct {
                 .read_file = true,
                 .edit_file = true,
                 .bash = true,
+                .grep = true,
                 .board_post = has_board,
                 .board_read = has_board,
             };
@@ -574,6 +577,7 @@ pub const ToolAllowlist = struct {
             .read_file = false,
             .edit_file = false,
             .bash = false,
+            .grep = false,
             .board_post = false,
             .board_read = false,
         };
@@ -586,6 +590,8 @@ pub const ToolAllowlist = struct {
                 out.edit_file = true;
             } else if (std.mem.eql(u8, name, "bash")) {
                 out.bash = true;
+            } else if (std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "search")) {
+                out.grep = true;
             } else if (std.mem.eql(u8, name, "board_post")) {
                 out.board_post = has_board;
             } else if (std.mem.eql(u8, name, "board_read")) {
@@ -599,13 +605,14 @@ pub const ToolAllowlist = struct {
         if (std.mem.eql(u8, name, "read_file")) return self.read_file;
         if (std.mem.eql(u8, name, "edit_file")) return self.edit_file;
         if (std.mem.eql(u8, name, "bash")) return self.bash;
+        if (std.mem.eql(u8, name, "grep")) return self.grep;
         if (std.mem.eql(u8, name, "board_post")) return self.board_post;
         if (std.mem.eql(u8, name, "board_read")) return self.board_read;
         return false;
     }
 
     pub fn anyEnabled(self: ToolAllowlist) bool {
-        return self.read_file or self.edit_file or self.bash or self.board_post or self.board_read;
+        return self.read_file or self.edit_file or self.bash or self.grep or self.board_post or self.board_read;
     }
 };
 
@@ -617,6 +624,9 @@ const schema_edit_file =
 ;
 const schema_bash =
     \\{"type":"function","function":{"name":"bash","description":"Run a shell command via /bin/sh -c in cwd and return exit code and bounded output.","parameters":{"type":"object","required":["command"],"properties":{"command":{"type":"string","description":"Shell command to execute."},"timeout_ms":{"type":"integer","minimum":1000,"maximum":300000,"description":"Timeout in ms (default 60000)."}}}}}
+;
+const schema_grep =
+    \\{"type":"function","function":{"name":"grep","description":"Read-only literal substring search confined to the workspace (no subprocess, no bash). Returns `<rel_path>:<line_no>: <trimmed_line>` for each match.","parameters":{"type":"object","required":["pattern"],"properties":{"pattern":{"type":"string","description":"Literal substring to search for (non-empty, <= 256 bytes)."},"path":{"type":"string","description":"Workspace-relative file or directory to search (default '.')."},"case_insensitive":{"type":"boolean","description":"Case-insensitive match (default false)."},"extension":{"type":"string","description":"Only search files with this extension, e.g. '.zig' or 'zig'."},"max_matches":{"type":"integer","minimum":1,"maximum":200,"description":"Maximum matches to return (default 50)."}}}}}
 ;
 const schema_board_post =
     \\{"type":"function","function":{"name":"board_post","description":"Post a message to the shared swarm board (use @name or @all to notify peers; set notify=false for silent summaries).","parameters":{"type":"object","required":["text"],"properties":{"text":{"type":"string","description":"Message text."},"delivery":{"type":"string","enum":["auto","steer","follow_up","none"],"description":"Notification mode for @mentions."},"notify":{"type":"boolean","description":"Set false to post silently without waking/steering peers."}}}}}
@@ -633,6 +643,7 @@ fn appendToolsJson(allocator: std.mem.Allocator, out: *std.ArrayList(u8), allow:
         .{ .enabled = allow.read_file, .schema = schema_read_file },
         .{ .enabled = allow.edit_file, .schema = schema_edit_file },
         .{ .enabled = allow.bash, .schema = schema_bash },
+        .{ .enabled = allow.grep, .schema = schema_grep },
         .{ .enabled = allow.board_post, .schema = schema_board_post },
         .{ .enabled = allow.board_read, .schema = schema_board_read },
     };
@@ -678,6 +689,12 @@ pub fn buildSystemPrompt(
                 "it returns line-numbered, size-bounded output that will not truncate in the stream.\n",
         );
     }
+    if (allow.grep) {
+        try out.appendSlice(
+            allocator,
+            "Searching code: prefer the `grep` tool over bash `grep`/`rg` — it is read-only, workspace-confined, and spawns no subprocess.\n",
+        );
+    }
     if (allow.bash) {
         try out.print(
             allocator,
@@ -696,6 +713,7 @@ pub fn buildSystemPrompt(
     if (allow.read_file) try out.appendSlice(allocator, "- `read_file`: read workspace files with line numbers <=300 lines, <=24 KiB; pass a path relative to cwd.\n");
     if (allow.edit_file) try out.appendSlice(allocator, "- `edit_file`: exact string replacement in existing files, or create new files with empty old_string.\n");
     if (allow.bash) try out.appendSlice(allocator, "- `bash`: run shell commands in cwd (searches, git, tests, builds).\n");
+    if (allow.grep) try out.appendSlice(allocator, "- `grep`: read-only literal substring search over workspace files (`pattern` required; optional `path`, `case_insensitive`, `extension`, `max_matches`).\n");
     if (allow.board_post) try out.appendSlice(allocator, "- `board_post`: post updates to the shared board (`delivery`: auto/steer/follow_up/none; `notify: false` records silently).\n");
     if (allow.board_read) try out.appendSlice(allocator, "- `board_read`: read messages from the shared board since a sequence number.\n");
     if (allow.board_post or allow.board_read) {
@@ -999,6 +1017,240 @@ fn execReadFile(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args:
             "[showing lines {d}-{d} of {d}; pass start_line/end_line for more]",
             .{ start_line, shown_end, total_lines },
         );
+    }
+    return .{ .output = try out.toOwnedSlice(allocator), .is_error = false };
+}
+
+// ── Confined Read-Only `grep` ───────────────────────────────────────────
+
+pub const GREP_MAX_PATTERN_BYTES: usize = 256;
+pub const GREP_DEFAULT_MATCHES: usize = 50;
+pub const GREP_MAX_MATCHES: usize = 200;
+pub const GREP_MAX_FILE_BYTES: usize = 1024 * 1024;
+pub const GREP_MAX_FILES: usize = 4000;
+pub const GREP_MAX_DEPTH: usize = 16;
+pub const GREP_MAX_OUTPUT_BYTES: usize = 24 * 1024;
+pub const GREP_MAX_LINE_BYTES: usize = 240;
+
+/// Directories never descended into by `grep` (build caches, VCS, vendored trees).
+fn grepSkipDir(name: []const u8) bool {
+    for ([_][]const u8{ ".git", ".zig-cache", "zig-out", "node_modules", ".mlx-build" }) |d| {
+        if (std.mem.eql(u8, name, d)) return true;
+    }
+    return false;
+}
+
+/// Binary sniff: a NUL byte in the first 1024 bytes.
+fn grepLooksBinary(data: []const u8) bool {
+    return std.mem.indexOfScalar(u8, data[0..@min(data.len, 1024)], 0) != null;
+}
+
+/// `extension` filter: accepts `".zig"` or `"zig"`; empty means no filter.
+fn grepExtMatches(ext: []const u8, path: []const u8) bool {
+    const want = if (ext.len > 0 and ext[0] == '.') ext[1..] else ext;
+    if (want.len == 0) return true;
+    const have = std.fs.path.extension(path);
+    const have_bare = if (have.len > 0 and have[0] == '.') have[1..] else have;
+    return std.ascii.eqlIgnoreCase(have_bare, want);
+}
+
+fn grepLineMatches(line: []const u8, pattern: []const u8, case_insensitive: bool) bool {
+    if (case_insensitive) return std.ascii.findIgnoreCase(line, pattern) != null;
+    return std.mem.indexOf(u8, line, pattern) != null;
+}
+
+/// Scans `data` for `pattern`, appending `<rel_path>:<line_no>: <trimmed_line>` lines to `out`.
+/// Returns true when the caller must stop (match cap or output cap reached).
+fn grepScanBytes(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    rel_path: []const u8,
+    data: []const u8,
+    pattern: []const u8,
+    case_insensitive: bool,
+    max_matches: usize,
+    matches: *usize,
+) !bool {
+    var pos: usize = 0;
+    var line_no: usize = 0;
+    while (pos < data.len) {
+        const nl = std.mem.indexOfScalarPos(u8, data, pos, '\n');
+        const end = nl orelse data.len;
+        const raw = data[pos..end];
+        const line = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+        line_no += 1;
+        pos = if (nl) |n| n + 1 else data.len;
+        if (!grepLineMatches(line, pattern, case_insensitive)) continue;
+
+        const trimmed = std.mem.trim(u8, line, " \t");
+        const shown = truncateUtf8(trimmed, GREP_MAX_LINE_BYTES);
+        // `<rel_path>:<line_no>: <shown>\n`
+        const needed = rel_path.len + 24 + shown.len + 1;
+        if (out.items.len + needed > GREP_MAX_OUTPUT_BYTES) return true;
+        try out.print(allocator, "{s}:{d}: {s}\n", .{ rel_path, line_no, shown });
+        matches.* += 1;
+        if (matches.* >= max_matches) return true;
+    }
+    return false;
+}
+
+fn execGrep(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, args: std.json.ObjectMap) !ToolExecResult {
+    const pattern = getOptString(args, "pattern") orelse {
+        return .{ .output = try allocator.dupe(u8, "error: 'pattern' must be a string"), .is_error = true };
+    };
+    if (pattern.len == 0) {
+        return .{ .output = try allocator.dupe(u8, "error: 'pattern' must be non-empty"), .is_error = true };
+    }
+    if (pattern.len > GREP_MAX_PATTERN_BYTES) {
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "error: 'pattern' must be <= {d} bytes", .{GREP_MAX_PATTERN_BYTES}),
+            .is_error = true,
+        };
+    }
+
+    const path = if (args.get("path")) |pv| switch (pv) {
+        .null => ".",
+        .string => |s| s,
+        else => return .{ .output = try allocator.dupe(u8, "error: 'path' must be a string"), .is_error = true },
+    } else ".";
+    var case_insensitive = false;
+    if (args.get("case_insensitive")) |cv| {
+        switch (cv) {
+            .null => {},
+            .bool => |b| case_insensitive = b,
+            else => return .{ .output = try allocator.dupe(u8, "error: 'case_insensitive' must be a boolean"), .is_error = true },
+        }
+    }
+    const extension = if (args.get("extension")) |ev| switch (ev) {
+        .null => "",
+        .string => |s| s,
+        else => return .{ .output = try allocator.dupe(u8, "error: 'extension' must be a string"), .is_error = true },
+    } else "";
+    var max_matches: usize = GREP_DEFAULT_MATCHES;
+    if (args.get("max_matches")) |mv| {
+        switch (mv) {
+            .null => {},
+            .integer => |iv| {
+                const clamped = std.math.clamp(iv, 1, @as(i64, GREP_MAX_MATCHES));
+                max_matches = std.math.cast(usize, clamped) orelse GREP_DEFAULT_MATCHES;
+            },
+            else => return .{ .output = try allocator.dupe(u8, "error: 'max_matches' must be an integer"), .is_error = true },
+        }
+    }
+
+    const real = switch (try confineCodingPath(allocator, io, cwd, path)) {
+        .ok => |p| p,
+        .refused => |msg| return .{ .output = try std.fmt.allocPrint(allocator, "error: {s}", .{msg}), .is_error = true },
+    };
+    defer allocator.free(real);
+
+    const rel_prefix = withinRoot(cwd, real) orelse "";
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var matches: usize = 0;
+    var truncated = false;
+    var files_scanned: usize = 0;
+
+    // Single-file search: `path` names a regular file.
+    const as_file: ?std.Io.File = std.Io.Dir.openFileAbsolute(io, real, .{ .allow_directory = false }) catch |err| switch (err) {
+        error.IsDir => null,
+        else => return .{
+            .output = try std.fmt.allocPrint(allocator, "error: cannot open {s}: {s}", .{ path, @errorName(err) }),
+            .is_error = true,
+        },
+    };
+    if (as_file) |f| {
+        defer f.close(io);
+        var rbuf: [8192]u8 = undefined;
+        var fr = f.reader(io, &rbuf);
+        const data = fr.interface.allocRemaining(allocator, .limited(GREP_MAX_FILE_BYTES)) catch |err| switch (err) {
+            error.StreamTooLong => null,
+            else => return .{
+                .output = try std.fmt.allocPrint(allocator, "error: cannot read {s}: {s}", .{ path, @errorName(err) }),
+                .is_error = true,
+            },
+        };
+        if (data) |bytes| {
+            defer allocator.free(bytes);
+            if (!grepLooksBinary(bytes)) {
+                const shown_path = if (rel_prefix.len > 0) rel_prefix else path;
+                truncated = try grepScanBytes(allocator, &out, shown_path, bytes, pattern, case_insensitive, max_matches, &matches);
+            }
+        }
+    } else {
+        var dir = std.Io.Dir.openDirAbsolute(io, real, .{ .iterate = true }) catch |err| {
+            return .{
+                .output = try std.fmt.allocPrint(allocator, "error: cannot open folder {s}: {s}", .{ path, @errorName(err) }),
+                .is_error = true,
+            };
+        };
+        defer dir.close(io);
+
+        var walker = try dir.walkSelectively(allocator);
+        defer walker.deinit();
+        walk: while (walker.next(io) catch null) |entry| {
+            switch (entry.kind) {
+                .directory => {
+                    if (grepSkipDir(entry.basename) or repl_tools.isSecretName(entry.basename)) continue;
+                    if (entry.depth() >= GREP_MAX_DEPTH) continue;
+                    walker.enter(io, entry) catch {};
+                    continue;
+                },
+                .file => {},
+                // Symlinks (and anything exotic) are skipped outright: no escape, no loop.
+                else => continue,
+            }
+            if (repl_tools.isSecretName(entry.basename)) continue;
+            if (!grepExtMatches(extension, entry.basename)) continue;
+            files_scanned += 1;
+            if (files_scanned > GREP_MAX_FILES) {
+                truncated = true;
+                break :walk;
+            }
+            const data = entry.dir.readFileAlloc(io, entry.basename, allocator, .limited(GREP_MAX_FILE_BYTES)) catch continue;
+            if (grepLooksBinary(data)) {
+                allocator.free(data);
+                continue;
+            }
+
+            var rel_buf: std.ArrayList(u8) = .empty;
+            if (rel_prefix.len > 0) {
+                rel_buf.print(allocator, "{s}/{s}", .{ rel_prefix, entry.path }) catch {
+                    rel_buf.deinit(allocator);
+                    allocator.free(data);
+                    continue;
+                };
+            } else {
+                rel_buf.appendSlice(allocator, entry.path) catch {
+                    rel_buf.deinit(allocator);
+                    allocator.free(data);
+                    continue;
+                };
+            }
+            const stop = grepScanBytes(allocator, &out, rel_buf.items, data, pattern, case_insensitive, max_matches, &matches) catch |err| {
+                rel_buf.deinit(allocator);
+                allocator.free(data);
+                return err;
+            };
+            rel_buf.deinit(allocator);
+            allocator.free(data);
+            if (stop) {
+                truncated = true;
+                break :walk;
+            }
+        }
+    }
+
+    if (matches == 0) {
+        out.deinit(allocator);
+        return .{
+            .output = try std.fmt.allocPrint(allocator, "no matches for \"{s}\" in {s}", .{ pattern, path }),
+            .is_error = false,
+        };
+    }
+    if (truncated) {
+        try out.appendSlice(allocator, "(truncated)\n");
     }
     return .{ .output = try out.toOwnedSlice(allocator), .is_error = false };
 }
@@ -2655,6 +2907,7 @@ pub const NativeWorker = struct {
         if (std.mem.eql(u8, name, "read_file")) return execReadFile(a, self.io, self.cwd, args);
         if (std.mem.eql(u8, name, "edit_file")) return execEditFile(a, self.io, self.cwd, args);
         if (std.mem.eql(u8, name, "bash")) return self.execBash(args);
+        if (std.mem.eql(u8, name, "grep")) return execGrep(a, self.io, self.cwd, args);
         if (std.mem.eql(u8, name, "board_post")) return self.execBoardPost(args);
         if (std.mem.eql(u8, name, "board_read")) return self.execBoardRead(args);
         return .{
@@ -5095,4 +5348,233 @@ test "mcp_native_worker: stale board follow-ups are pruned once read, newer kept
     try std.testing.expectEqual(@as(usize, 1), nw.pruneStaleBoardMailbox());
     try std.testing.expectEqual(@as(usize, 0), nw.queuedSteers());
     try std.testing.expectEqual(@as(usize, 0), tel.queued_steers);
+}
+
+test "mcp_native_worker: grep allowlist parsing, literal/case-insensitive/extension search, confinement, and truncation" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Allowlist: default (empty tools) enables grep; explicit list selects it; `search` is an alias.
+    try std.testing.expect(ToolAllowlist.parse(null, false).grep);
+    try std.testing.expect(ToolAllowlist.parse("   ", false).grep);
+    {
+        const allow = ToolAllowlist.parse("read_file,grep,board_post", true);
+        try std.testing.expect(allow.read_file);
+        try std.testing.expect(allow.grep);
+        try std.testing.expect(allow.board_post);
+        try std.testing.expect(!allow.bash);
+        try std.testing.expect(!allow.edit_file);
+        try std.testing.expect(!allow.board_read);
+        try std.testing.expect(allow.isAllowed("grep"));
+        try std.testing.expect(!allow.isAllowed("bash"));
+        try std.testing.expect(allow.anyEnabled());
+    }
+    {
+        const alias = ToolAllowlist.parse("search", false);
+        try std.testing.expect(alias.grep);
+        try std.testing.expect(!alias.read_file);
+        try std.testing.expect(!alias.bash);
+    }
+    {
+        const none = ToolAllowlist.parse("read_file", false);
+        try std.testing.expect(!none.grep);
+    }
+    // grep schema is emitted only when enabled.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        try appendToolsJson(a, &buf, ToolAllowlist.parse("grep", false));
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, "\"name\":\"grep\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, "\"name\":\"bash\"") == null);
+        var buf2: std.ArrayList(u8) = .empty;
+        defer buf2.deinit(a);
+        try appendToolsJson(a, &buf2, ToolAllowlist.parse("read_file", false));
+        try std.testing.expect(std.mem.indexOf(u8, buf2.items, "\"name\":\"grep\"") == null);
+    }
+    // System prompt advertises grep only when enabled.
+    {
+        const with_grep = try buildSystemPrompt(a, "w", "/ws", ToolAllowlist.parse("grep", false), null, null);
+        defer a.free(with_grep);
+        try std.testing.expect(std.mem.indexOf(u8, with_grep, "`grep`") != null);
+        const without = try buildSystemPrompt(a, "w", "/ws", ToolAllowlist.parse("read_file", false), null, null);
+        defer a.free(without);
+        try std.testing.expect(std.mem.indexOf(u8, without, "`grep`") == null);
+    }
+
+    // 2. Workspace fixture.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.createDirPath(io, ".ssh");
+    try tmp.dir.createDirPath(io, "node_modules/pkg");
+    const fixtures = [_]struct { parts: []const []const u8, body: []const u8 }{
+        .{ .parts = &.{ root_real, "src", "main.zig" }, .body = "const std = @import(\"std\");\nconst needle = 1;\n" },
+        .{ .parts = &.{ root_real, "src", "notes.txt" }, .body = "NEEDLE upper\nneedle lower\n" },
+        .{ .parts = &.{ root_real, ".git", "config" }, .body = "needle in git\n" },
+        .{ .parts = &.{ root_real, ".ssh", "config" }, .body = "needle in ssh\n" },
+        .{ .parts = &.{ root_real, "node_modules", "pkg", "index.js" }, .body = "needle in modules\n" },
+        .{ .parts = &.{ root_real, "blob.bin" }, .body = "needle\x00binary\n" },
+        .{ .parts = &.{ root_real, "many.txt" }, .body = "needle 1\nneedle 2\nneedle 3\nneedle 4\nneedle 5\n" },
+    };
+    for (fixtures) |fx| {
+        const p = try std.fs.path.join(a, fx.parts);
+        defer a.free(p);
+        try mcp_http.writeFileAtomic(a, io, p, fx.body);
+    }
+
+    // 3. Literal directory search: hits real sources, skips `.git`, `.ssh`, `node_modules`, and binary files.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "src/main.zig:2: const needle = 1;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "src/notes.txt:2: needle lower") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, ".git/config") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, ".ssh/config") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "node_modules") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "blob.bin") == null);
+    }
+
+    // 4. Case-insensitive search finds the upper-case line too.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"case_insensitive\":true,\"path\":\"src/notes.txt\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "src/notes.txt:1: NEEDLE upper") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "src/notes.txt:2: needle lower") != null);
+    }
+
+    // 5. Case-sensitive search on the same file only finds the lower-case line.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"path\":\"src/notes.txt\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "NEEDLE upper") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "src/notes.txt:2: needle lower") != null);
+    }
+
+    // 6. Extension filter (both `.zig` and bare `zig` forms).
+    for ([_][]const u8{ ".zig", "zig" }) |ext| {
+        const args_json = try std.fmt.allocPrint(a, "{{\"pattern\":\"needle\",\"extension\":\"{s}\"}}", .{ext});
+        defer a.free(args_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "src/main.zig:2:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "notes.txt") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "many.txt") == null);
+    }
+
+    // 7. Single-file `path` searches only that file.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"path\":\"src/main.zig\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "src/main.zig:2: const needle = 1;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "notes.txt") == null);
+    }
+
+    // 8. Path traversal and outside-absolute paths are refused.
+    for ([_][]const u8{ "../", "../etc", "/etc/passwd", "src/../../etc" }) |bad| {
+        const args_json = try std.fmt.allocPrint(a, "{{\"pattern\":\"needle\",\"path\":\"{s}\"}}", .{bad});
+        defer a.free(args_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "error: refused") != null);
+    }
+
+    // 9. `max_matches` truncation with the `(truncated)` footer.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"path\":\"many.txt\",\"max_matches\":2}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "many.txt:1: needle 1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "many.txt:2: needle 2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "many.txt:3:") == null);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "(truncated)") != null);
+    }
+
+    // 10. Argument validation: missing/empty/oversized pattern and bad types.
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "'pattern' must be a string") != null);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "must be non-empty") != null);
+    }
+    {
+        const long = try a.alloc(u8, GREP_MAX_PATTERN_BYTES + 1);
+        defer a.free(long);
+        @memset(long, 'x');
+        const args_json = try std.fmt.allocPrint(a, "{{\"pattern\":\"{s}\"}}", .{long});
+        defer a.free(args_json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, args_json, .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "<= 256 bytes") != null);
+    }
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"case_insensitive\":\"yes\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "'case_insensitive' must be a boolean") != null);
+    }
+
+    // 11. No matches reports cleanly (not an error).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"zzz_absent_zzz\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        try std.testing.expect(!res.is_error);
+        try std.testing.expect(std.mem.indexOf(u8, res.output, "no matches for") != null);
+    }
+
+    // 12. Long lines are truncated to GREP_MAX_LINE_BYTES.
+    {
+        const long_line = try a.alloc(u8, 600);
+        defer a.free(long_line);
+        @memset(long_line, 'a');
+        @memcpy(long_line[0..6], "needle");
+        const body = try std.fmt.allocPrint(a, "{s}\n", .{long_line});
+        defer a.free(body);
+        const wide_path = try std.fs.path.join(a, &.{ root_real, "wide.txt" });
+        defer a.free(wide_path);
+        try mcp_http.writeFileAtomic(a, io, wide_path, body);
+
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"pattern\":\"needle\",\"path\":\"wide.txt\"}", .{});
+        defer parsed.deinit();
+        const res = try execGrep(a, io, root_real, parsed.value.object);
+        defer a.free(res.output);
+        const first_nl = std.mem.indexOfScalar(u8, res.output, '\n').?;
+        try std.testing.expect(first_nl <= GREP_MAX_LINE_BYTES + 32);
+    }
 }
