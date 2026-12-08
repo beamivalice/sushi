@@ -1175,6 +1175,7 @@ pub fn forwardRowAxisVerify(
             _ = mlx.mlx_array_free(out_last[i]);
             _ = mlx.mlx_array_free(out_all[i]);
         }
+        self.releaseJoinedVerifyLogits();
         for (0..touched) |i| {
             arch_state_mod.discardDeferred(self, ctxs[i]);
             if (ctxs[i].ssm_entries) |entries| for (entries) |*e| ssmFreeSpecCapture(e);

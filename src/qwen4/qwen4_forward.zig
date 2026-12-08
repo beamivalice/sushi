@@ -587,13 +587,14 @@ pub fn forwardQwen4VerifyRows(
             } else try verifyLmHeadProjection(self.s, joined, self.head.w, self.head.s, self.head.b, lmhead_widths[0..initialized]);
             if (joined_logits_opt) |logits_raw| {
                 var logits = logits_raw;
+                // Release any prior joined verify handle BEFORE picking a sole `verify_joined_fixed` slot.
+                self.releaseJoinedVerifyLogits();
                 if (ex.plans) |p| {
                     errdefer _ = mlx.mlx_array_free(logits);
                     try qwen4_plan.keepInFixed(&p.verify_joined_fixed, &p.verify_joined_turn, &logits, 1, self.s);
                 }
                 // The block stays published for the accept side; `out_logits`
                 // are views of it either way.
-                self.releaseJoinedVerifyLogits();
                 self.spec.verify_joined_logits = logits;
                 var offset: c_int = 0;
                 for (rows[0..initialized], 0..) |row, i| {

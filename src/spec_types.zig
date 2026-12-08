@@ -402,9 +402,10 @@ pub const MtpPreDraft = struct {
     lookup: bool = false,
 
     /// Frees all GPU array handles held by this draft chain (idempotent), leaving host slices and
-    /// metadata intact for post-round stats and `deinit`. Called before cross-round pre-drafting so
-    /// dead round tensors (`q_probs`, `draft_arrs`, `conf_arrs`, `t1_arr`, `h_chain`) do not pin
-    /// fixed-ring slots while the next round's chain is built.
+    /// metadata (`n_drafted`, `n_conf`, `n_qp`, `plan`, `m`, `lookup`) intact for post-round stats,
+    /// `observeGroupRound`, and `deinit`. Called before cross-round pre-drafting so dead round
+    /// tensors (`q_probs`, `draft_arrs`, `conf_arrs`, `t1_arr`, `h_chain`) do not pin fixed-ring
+    /// slots while the next round's chain is built.
     pub fn releaseArrays(self: *MtpPreDraft) void {
         if (self.t1_arr.ctx != null) {
             _ = mlx.mlx_array_free(self.t1_arr);
@@ -414,20 +415,17 @@ pub const MtpPreDraft = struct {
             if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
             arr.* = .{ .ctx = null };
         }
-        self.n_drafted = 0;
         if (self.conf_arrs) |slots| {
             for (slots[0..self.n_conf]) |*arr| {
                 if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
                 arr.* = .{ .ctx = null };
             }
-            self.n_conf = 0;
         }
         if (self.q_probs) |slots| {
             for (slots[0..self.n_qp]) |*arr| {
                 if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
                 arr.* = .{ .ctx = null };
             }
-            self.n_qp = 0;
         }
         if (self.h_chain) |h| {
             _ = mlx.mlx_array_free(h);
@@ -437,13 +435,16 @@ pub const MtpPreDraft = struct {
 
     pub fn deinit(self: *MtpPreDraft, allocator: std.mem.Allocator) void {
         self.releaseArrays();
+        self.n_drafted = 0;
         if (self.conf_arrs) |slots| {
             allocator.free(slots);
             self.conf_arrs = null;
+            self.n_conf = 0;
         }
         if (self.q_probs) |slots| {
             allocator.free(slots);
             self.q_probs = null;
+            self.n_qp = 0;
         }
         if (self.drafts.len != 0) {
             allocator.free(self.drafts);

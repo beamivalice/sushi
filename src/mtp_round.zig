@@ -3166,9 +3166,14 @@ test "MtpRoundState.releaseFinishedArrays frees all GPU handles idempotently bef
 
     st.releaseFinishedArrays();
     try testing.expect(st.chain.t1_arr.ctx == null);
-    try testing.expectEqual(@as(u32, 0), st.chain.n_drafted);
-    try testing.expectEqual(@as(u32, 0), st.chain.n_conf);
-    try testing.expectEqual(@as(u32, 0), st.chain.n_qp);
+    try testing.expectEqual(@as(u32, 2), st.chain.n_drafted);
+    try testing.expect(st.chain.draft_arrs[0].ctx == null);
+    try testing.expect(st.chain.draft_arrs[1].ctx == null);
+    try testing.expectEqual(@as(u32, 1), st.chain.n_conf);
+    try testing.expect(st.chain.conf_arrs.?[0].ctx == null);
+    try testing.expectEqual(@as(u32, 2), st.chain.n_qp);
+    try testing.expect(st.chain.q_probs.?[0].ctx == null);
+    try testing.expect(st.chain.q_probs.?[1].ctx == null);
     try testing.expect(st.chain.h_chain == null);
     try testing.expect(st.verify_input.ctx == null);
     try testing.expect(!st.verify_argmax.present());

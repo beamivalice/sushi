@@ -1103,6 +1103,32 @@ test "qwen4 plan_exec (issue #661): concurrent solo MTP rows spill across all pr
             batch_h[ri] = cur;
         }
     }
+    // Also verify `keepMtpMixed` (>4 slots) and `keepMtpLogits` (>2 slots) spill across rows on a sealed pool.
+    {
+        var held_mixed: [6]mlx.mlx_array = @splat(.{});
+        defer for (&held_mixed) |*a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = .{};
+        };
+        var held_logits: [6]mlx.mlx_array = @splat(.{});
+        defer for (&held_logits) |*a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = .{};
+        };
+        for (0..6) |i| {
+            var m = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&m, mixed_src));
+            errdefer _ = mlx.mlx_array_free(m);
+            try qwen4_plan.keepMtpMixed(p, 0, &m, s);
+            held_mixed[i] = m;
+
+            var l = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&l, logits_src));
+            errdefer _ = mlx.mlx_array_free(l);
+            try qwen4_plan.keepMtpLogits(p, 0, &l, s);
+            held_logits[i] = l;
+        }
+    }
     for (&h_chains) |*a| {
         _ = mlx.mlx_array_free(a.*);
         a.* = .{};

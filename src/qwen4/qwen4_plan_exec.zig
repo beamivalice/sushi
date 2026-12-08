@@ -591,6 +591,8 @@ fn keepInFixedMatrix(
     if (arr.ctx == null) return;
     if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
     const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
+    const dt = mlx.mlx_array_dtype(arr.*);
+    const sealed = core.poolGate() != .open;
     const start_row = preferred_row % MAX_BATCH_ROWS;
 
     // Pass 1: reuse any sole pre-allocated slot across all rows (starting at `preferred_row` so
@@ -602,6 +604,10 @@ fn keepInFixedMatrix(
         for (0..cols) |col_off| {
             const ci = (first + col_off) % cols;
             const b = rows[ri][ci] orelse continue;
+            if (sealed) {
+                const bsh = mlx.getShape(b);
+                if (mlx.mlx_array_dtype(b) != dt or bsh.len != 2 or bsh[1] != 1 or bsh[0] < n) continue;
+            }
             if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
                 turns[ri] = @intCast((ci + 1) % cols);
                 const cur_cap = @max(mlx.getShape(b)[0], @max(@as(c_int, 1), n));
