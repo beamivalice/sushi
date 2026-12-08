@@ -299,6 +299,8 @@ async function main() {
         await page.waitForSelector('#boardOffline:not([hidden])');
         assert.equal(await page.textContent('#boardOfflineTitle'), expectedTitle);
         assert.equal(await page.isHidden('#boardContent'), true);
+        assert.equal(await page.isDisabled('#boardDelivery'), true, `Board ${status} disables #boardDelivery`);
+        assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false', `Board ${status} keeps delivery menu closed`);
         const beforeWait = calls.length;
         await page.waitForTimeout(350);
         assert.equal(calls.length, beforeWait, `Board ${status} stops polling instead of retrying`);
@@ -458,34 +460,102 @@ async function main() {
 
       await page.click('#navBoard');
       await page.waitForSelector('#boardDelivery');
+      assert.equal(await page.evaluate(() => document.getElementById('boardDelivery').tagName), 'BUTTON', '#boardDelivery is a custom menu button, not a native select');
+      assert.equal(await page.getAttribute('#boardDelivery', 'aria-haspopup'), 'listbox');
+      assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'delivery menu starts closed');
       assert.deepEqual(
-        await page.$$eval('#boardDelivery option', (opts) => opts.map((o) => [o.value, o.textContent])),
+        await page.$$eval('#boardDeliveryMenu [role="option"]', (opts) => opts.map((o) => [o.dataset.value, o.querySelector('.board-delivery-opt-name')?.textContent])),
         [['auto', 'Auto'], ['steer', 'Steer'], ['follow_up', 'Follow-up'], ['none', 'Silent (no wake)']],
-        'delivery selector exposes auto, steer, follow_up, and none',
+        'delivery menu exposes auto, steer, follow_up, and none',
       );
-      await page.selectOption('#boardDelivery', 'none');
+      const triggerMetrics = await page.evaluate(() => {
+        const trigger = document.getElementById('boardDelivery');
+        const send = document.getElementById('boardSend');
+        const tr = trigger.getBoundingClientRect();
+        const sr = send.getBoundingClientRect();
+        const cs = getComputedStyle(trigger);
+        return {
+          heightDiff: Math.abs(tr.height - sr.height),
+          bottomDiff: Math.abs(tr.bottom - sr.bottom),
+          bgImage: cs.backgroundImage,
+          svgCount: trigger.querySelectorAll('svg').length,
+        };
+      });
+      assert.ok(triggerMetrics.heightDiff <= 1, `delivery trigger height matches Post button (diff=${triggerMetrics.heightDiff})`);
+      assert.ok(triggerMetrics.bottomDiff <= 1, `delivery trigger aligns with Post button (diff=${triggerMetrics.bottomDiff})`);
+      assert.equal(triggerMetrics.bgImage, 'none', 'delivery trigger has no CSS linear-gradient arrow (zero double arrows)');
+      assert.equal(triggerMetrics.svgCount, 1, 'delivery trigger renders exactly one SVG chevron');
+
+      const pickDelivery = async (val) => {
+        await page.click('#boardDelivery');
+        await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+        assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'true');
+        const geom = await page.evaluate(() => {
+          const t = document.getElementById('boardDelivery').getBoundingClientRect();
+          const m = document.getElementById('boardDeliveryMenu').getBoundingClientRect();
+          return { menuBottom: m.bottom, triggerTop: t.top, menuRight: m.right, triggerRight: t.right };
+        });
+        assert.ok(geom.menuBottom <= geom.triggerTop, `delivery menu opens upward above trigger (${geom.menuBottom} <= ${geom.triggerTop})`);
+        assert.ok(Math.abs(geom.menuRight - geom.triggerRight) <= 2, `delivery menu right-aligns to trigger (${geom.menuRight} vs ${geom.triggerRight})`);
+        await page.click(`#boardDeliveryMenu [role="option"][data-value="${val}"]`);
+        assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'selecting an option closes delivery menu');
+        assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false');
+      };
+
+      await pickDelivery('none');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Silent', 'none mode shows compact Silent label on trigger');
+      assert.equal(await page.getAttribute('#boardDeliveryMenu [data-value="none"]', 'aria-selected'), 'true');
       await page.fill('#boardInput', 'silent hello');
       await page.click('#boardSend');
       await page.waitForTimeout(300);
       assert.deepEqual(postBody, { agent: 'user', text: 'silent hello', notify: false }, 'none delivery sends notify: false');
 
-      await page.selectOption('#boardDelivery', 'follow_up');
+      await pickDelivery('follow_up');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Follow-up');
       await page.fill('#boardInput', 'follow up hello');
       await page.click('#boardSend');
       await page.waitForTimeout(300);
       assert.deepEqual(postBody, { agent: 'user', text: 'follow up hello', delivery: 'follow_up' }, 'follow_up delivery sends delivery: follow_up');
 
-      await page.selectOption('#boardDelivery', 'steer');
+      await pickDelivery('steer');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Steer');
       await page.fill('#boardInput', 'steer hello');
       await page.click('#boardSend');
       await page.waitForTimeout(300);
       assert.deepEqual(postBody, { agent: 'user', text: 'steer hello', delivery: 'steer' }, 'steer delivery sends delivery: steer');
 
-      await page.selectOption('#boardDelivery', 'auto');
+      // Keyboard navigation: ArrowUp/ArrowDown + Enter selects Auto, Escape & outside click close cleanly.
+      await page.focus('#boardDelivery');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'Escape closes delivery menu');
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'boardDelivery', 'Escape returns focus to trigger');
+
+      await page.click('#boardDelivery');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.click('#boardInput');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'clicking outside closes delivery menu');
+
+      await page.focus('#boardDelivery');
+      await page.keyboard.press('ArrowDown');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.keyboard.press('ArrowUp');
+      await page.keyboard.press('Enter');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'Enter selects focused option and closes menu');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Auto', 'ArrowUp from Steer selected Auto');
       await page.fill('#boardInput', 'loud hello');
       await page.click('#boardSend');
       await page.waitForTimeout(300);
       assert.deepEqual(postBody, { agent: 'user', text: 'loud hello' }, 'auto delivery omits delivery and notify');
+
+      // Tab switch closes an open delivery menu.
+      await page.click('#boardDelivery');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.click('#navDashboard');
+      await page.waitForTimeout(100);
+      assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false', 'switching tabs closes delivery menu');
       await context.close();
     }
 

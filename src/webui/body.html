@@ -458,13 +458,45 @@
           </div>
           <div id="boardComposer" class="board-composer">
             <textarea id="boardInput" rows="1" placeholder="Post to board as @user (Enter to send, Shift+Enter for a new line; @name or @all steers live workers)" aria-label="Board message"></textarea>
-            <select id="boardDelivery" class="board-delivery" aria-label="Delivery mode" title="How mentioned workers receive this post">
-              <option value="auto" selected>Auto</option>
-              <option value="steer">Steer</option>
-              <option value="follow_up">Follow-up</option>
-              <option value="none">Silent (no wake)</option>
-            </select>
-            <button class="btn primary" id="boardSend" type="button" aria-label="Post message"><svg width="15" height="15" aria-hidden="true"><use href="#i-send"/></svg>Post</button>
+            <div class="board-composer-actions">
+              <div id="boardDeliveryWrap" class="board-delivery-wrap">
+                <button id="boardDelivery" class="board-delivery" type="button" value="auto" data-value="auto" aria-haspopup="listbox" aria-expanded="false" aria-controls="boardDeliveryMenu" aria-label="Delivery mode: Auto" title="How mentioned workers receive this post">
+                  <span id="boardDeliveryLabel" class="board-delivery-label">Auto</span>
+                  <svg class="board-delivery-chev" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="m4 6 4 4 4-4"/></svg>
+                </button>
+                <div id="boardDeliveryMenu" class="board-delivery-menu" role="listbox" aria-label="Delivery mode" hidden>
+                  <button type="button" class="board-delivery-opt selected" role="option" data-value="auto" aria-selected="true">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Auto</span>
+                      <span class="board-delivery-opt-sub">Steer running, wake idle</span>
+                    </span>
+                  </button>
+                  <button type="button" class="board-delivery-opt" role="option" data-value="steer" aria-selected="false">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Steer</span>
+                      <span class="board-delivery-opt-sub">Interrupt active turn now</span>
+                    </span>
+                  </button>
+                  <button type="button" class="board-delivery-opt" role="option" data-value="follow_up" aria-selected="false">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Follow-up</span>
+                      <span class="board-delivery-opt-sub">Queue after current turn</span>
+                    </span>
+                  </button>
+                  <button type="button" class="board-delivery-opt" role="option" data-value="none" aria-selected="false">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Silent (no wake)</span>
+                      <span class="board-delivery-opt-sub">Post to board only</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <button class="btn primary" id="boardSend" type="button" aria-label="Post message"><svg width="15" height="15" aria-hidden="true"><use href="#i-send"/></svg>Post</button>
+            </div>
           </div>
         </section>
         <div id="boardSplitResizer" class="board-split-resizer" role="separator" aria-orientation="vertical" aria-label="Resize messages and worker session panes" aria-valuemin="30" aria-valuemax="70" aria-valuenow="52" tabindex="0" title="Drag to resize · Double-click to reset" hidden></div>

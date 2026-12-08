@@ -23,6 +23,13 @@
     { id: "lifecycle", label: "Lifecycle" },
   ];
   const VALID_LOG_CATEGORIES = new Set(["thinking", "tool", "board", "assistant", "usage", "lifecycle"]);
+  const DELIVERY_MODES = [
+    { value: "auto", label: "Auto", menuLabel: "Auto" },
+    { value: "steer", label: "Steer", menuLabel: "Steer" },
+    { value: "follow_up", label: "Follow-up", menuLabel: "Follow-up" },
+    { value: "none", label: "Silent", menuLabel: "Silent (no wake)" },
+  ];
+  const DELIVERY_MODE_MAP = new Map(DELIVERY_MODES.map((m) => [m.value, m]));
   const MENTION_SKIP_TAGS = new Set(["CODE", "PRE", "A", "BUTTON", "SVG", "SCRIPT", "STYLE", "TEXTAREA", "INPUT"]);
   // All-lowercase Zig builtins & common CSS/doc @-tokens so un-backticked prose never gets false mention pills
   // (camelCase/PascalCase builtins like @Vector/@mulAdd/@floatFromInt are already excluded by lowercase-only matching).
@@ -76,6 +83,8 @@
   let forceEmptyOpen = false;
   let splitPct = SPLIT_DEFAULT_PCT;
   let cancelSplitDrag = () => {};
+  let deliveryMode = "auto";
+  let deliveryMenuOpen = false;
 
   const panel = () => q("boardPanel");
   const isVisible = () => active && document.visibilityState === "visible";
@@ -198,6 +207,59 @@
     if (btn) btn.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
+  function getDeliveryMode() {
+    const trigger = q("boardDelivery");
+    const raw = trigger?.dataset?.value || trigger?.value || deliveryMode;
+    return DELIVERY_MODE_MAP.has(raw) ? raw : "auto";
+  }
+
+  function setDeliveryMenuOpen(open, { focusTrigger = false, focusIndex = null } = {}) {
+    const trigger = q("boardDelivery");
+    const menu = q("boardDeliveryMenu");
+    const wrap = q("boardDeliveryWrap");
+    const next = !!open && !offline && !(trigger && trigger.disabled);
+    const wasOpen = deliveryMenuOpen;
+    deliveryMenuOpen = next;
+    if (menu) menu.hidden = !next;
+    if (trigger) trigger.setAttribute("aria-expanded", next ? "true" : "false");
+    if (wrap) wrap.classList.toggle("open", next);
+    if (next && menu) {
+      const opts = [...menu.querySelectorAll('.board-delivery-opt[role="option"]')];
+      if (opts.length) {
+        let idx = focusIndex;
+        if (idx === null || idx < 0 || idx >= opts.length) {
+          idx = opts.findIndex((o) => o.dataset.value === deliveryMode);
+          if (idx < 0) idx = 0;
+        }
+        opts[idx]?.focus({ preventScroll: true });
+      }
+    } else if (!next && wasOpen && focusTrigger && trigger && !trigger.disabled) {
+      trigger.focus({ preventScroll: true });
+    }
+  }
+
+  function setDeliveryMode(value, { close = true, focusTrigger = false } = {}) {
+    const mode = DELIVERY_MODE_MAP.get(value) || DELIVERY_MODES[0];
+    deliveryMode = mode.value;
+    const trigger = q("boardDelivery");
+    const label = q("boardDeliveryLabel");
+    const menu = q("boardDeliveryMenu");
+    if (trigger) {
+      trigger.value = mode.value;
+      trigger.dataset.value = mode.value;
+      trigger.setAttribute("aria-label", `Delivery mode: ${mode.menuLabel}`);
+    }
+    if (label) label.textContent = mode.label;
+    if (menu) {
+      for (const opt of menu.querySelectorAll('.board-delivery-opt[role="option"]')) {
+        const selected = opt.dataset.value === mode.value;
+        opt.setAttribute("aria-selected", selected ? "true" : "false");
+        opt.classList.toggle("selected", selected);
+      }
+    }
+    if (close) setDeliveryMenuOpen(false, { focusTrigger });
+  }
+
   function setOffline(isOff, detail, { title = "MCP message board is off", tone = "warn", statusLabel = "Offline" } = {}) {
     offline = isOff;
     if (isOff) {
@@ -205,11 +267,14 @@
       stopWorkerPoll();
       stopLogPoll();
       setClearConfirmOpen(false);
+      setDeliveryMenuOpen(false);
     }
     const clearBtn = q("boardClear");
     if (clearBtn) clearBtn.disabled = isOff || clearing;
     const splitBtn = q("boardSplitToggle");
     if (splitBtn) splitBtn.disabled = isOff;
+    const deliveryBtn = q("boardDelivery");
+    if (deliveryBtn) deliveryBtn.disabled = isOff;
     const offCard = q("boardOffline");
     const content = q("boardContent");
     if (offCard) offCard.hidden = !isOff;
@@ -1546,12 +1611,13 @@
     const text = input.value.trim();
     if (!text) return;
 
+    setDeliveryMenuOpen(false);
     sending = true;
     if (btn) btn.disabled = true;
     setFeedback("Sending…");
     try {
       const body = { agent: "user", text };
-      const delivery = q("boardDelivery")?.value || "auto";
+      const delivery = getDeliveryMode();
       if (delivery === "none") body.notify = false;
       else if (delivery === "steer" || delivery === "follow_up") body.delivery = delivery;
       const resp = await api("/api/board/post", {
@@ -1656,6 +1722,75 @@
   }
 
   q("boardSend")?.addEventListener("click", () => sendPost());
+  q("boardDelivery")?.addEventListener("click", () => {
+    if (offline) return;
+    setDeliveryMenuOpen(!deliveryMenuOpen);
+  });
+  q("boardDelivery")?.addEventListener("keydown", (e) => {
+    if (offline) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      setDeliveryMenuOpen(!deliveryMenuOpen);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setDeliveryMenuOpen(true);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const opts = q("boardDeliveryMenu")?.querySelectorAll('.board-delivery-opt[role="option"]');
+      setDeliveryMenuOpen(true, { focusIndex: opts ? opts.length - 1 : 0 });
+    } else if (e.key === "Escape" && deliveryMenuOpen) {
+      e.preventDefault();
+      setDeliveryMenuOpen(false);
+    }
+  });
+  q("boardDeliveryMenu")?.addEventListener("click", (e) => {
+    const opt = e.target.closest('.board-delivery-opt[role="option"]');
+    if (!opt?.dataset?.value) return;
+    setDeliveryMode(opt.dataset.value, { close: true, focusTrigger: true });
+  });
+  q("boardDeliveryMenu")?.addEventListener("keydown", (e) => {
+    const menu = q("boardDeliveryMenu");
+    if (!menu) return;
+    const opts = [...menu.querySelectorAll('.board-delivery-opt[role="option"]')];
+    if (!opts.length) return;
+    const idx = opts.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      opts[(idx + 1 + opts.length) % opts.length]?.focus();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      opts[(idx - 1 + opts.length) % opts.length]?.focus();
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      opts[0]?.focus();
+    } else if (e.key === "End") {
+      e.preventDefault();
+      opts[opts.length - 1]?.focus();
+    } else if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      const activeOpt = opts[idx >= 0 ? idx : 0];
+      if (activeOpt?.dataset?.value) {
+        setDeliveryMode(activeOpt.dataset.value, { close: true, focusTrigger: true });
+      }
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setDeliveryMenuOpen(false, { focusTrigger: true });
+    } else if (e.key === "Tab") {
+      setDeliveryMenuOpen(false);
+    }
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (!deliveryMenuOpen) return;
+    const wrap = q("boardDeliveryWrap");
+    if (wrap && !wrap.contains(e.target)) setDeliveryMenuOpen(false);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && deliveryMenuOpen) {
+      e.preventDefault();
+      setDeliveryMenuOpen(false, { focusTrigger: true });
+    }
+  });
+  setDeliveryMode("auto", { close: true });
   q("boardInput")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
@@ -1833,11 +1968,13 @@
     if (document.visibilityState === "visible") startLoop();
     else {
       cancelSplitDrag();
+      setDeliveryMenuOpen(false);
       stopPolling();
     }
   });
   window.addEventListener("pagehide", () => {
     cancelSplitDrag();
+    setDeliveryMenuOpen(false);
     stopPolling();
   });
 
@@ -1852,6 +1989,7 @@
       } else {
         cancelSplitDrag();
         setClearConfirmOpen(false);
+        setDeliveryMenuOpen(false);
         stopPolling();
       }
     },
