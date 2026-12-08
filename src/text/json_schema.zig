@@ -459,7 +459,7 @@ fn parseSingleType(ctx: *Ctx, obj: std.json.ObjectMap, t: []const u8, depth: usi
                 else => ctx.refuse(error.InvalidPattern, "string 'pattern' {s} does not compile or exceeds state budget", .{pv.string[0..@min(pv.string.len, 48)]}),
             };
             ctx.pattern_count += 1;
-            ctx.regex_states_used += pattern_nfa.?.states.len;
+            ctx.regex_states_used += pattern_nfa.?.stateCount();
         }
         const min = try readCount(ctx, obj, "minLength");
         const max = try readCount(ctx, obj, "maxLength");
