@@ -3286,6 +3286,13 @@ pub fn keepOnlyLatestQsaHistory(cps: []SSMCheckpoint) void {
         }
         dropQsaHistory(&cps[i]);
     }
+    // The packed loop extra-pass QSA K/V is duplicated on every checkpoint too, but only the newest
+    // one needs it: `applyQsaHistoryAt` slices it back to any older restore point. Thin the older
+    // ones — but only when the newest really carries it, so a bank-less tail never strands the list.
+    // A no-op for a non-loop model, where `snapshotHasLoopExtraKv` is never true.
+    if (cps.len > 1 and checkpointHasLoopExtraKv(&cps[cps.len - 1])) {
+        for (cps[0 .. cps.len - 1]) |*cp| dropLoopExtraKv(cp);
+    }
 }
 
 /// Free the pooled QSA banks `cp` carries (preserving loop extra-pass GDN states stored on GDN layers).
@@ -3294,6 +3301,25 @@ pub fn dropQsaHistory(cp: *SSMCheckpoint) void {
         if (!snapshotHasQsaHistory(l)) continue;
         if (l.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(l.qsa_pooled);
         l.qsa_pooled = .{ .ctx = null };
+    }
+}
+
+/// Free the packed loop extra-pass QSA K/V (`conv_state`/`ssm_state` of a `!initialized` layer with
+/// `qsa_rows > 0`) while leaving the fixed extra-pass GDN state (`initialized` layers) untouched.
+///
+/// `attachLoopExtraToCheckpoint` packs the full `[0..cp.pos)` loop extra-pass QSA K/V onto EVERY
+/// checkpoint, so a RAM cache holding N loop checkpoints duplicates that KV N times (735 MB of a
+/// 2,174 MB 79.2k entry). Only the newest checkpoint keeps it: `applyQsaHistoryAt` slices the latest
+/// one back to any older restore point, and `sliceQsaHistoryOntoCheckpoint` re-slices it onto the
+/// last kept checkpoint when the newest one is trimmed.
+pub fn dropLoopExtraKv(cp: *SSMCheckpoint) void {
+    for (cp.layers) |*l| {
+        if (!snapshotHasLoopExtraKv(l)) continue;
+        if (l.conv_state.ctx != null) _ = mlx.mlx_array_free(l.conv_state);
+        l.conv_state = .{ .ctx = null };
+        if (l.ssm_state.ctx != null) _ = mlx.mlx_array_free(l.ssm_state);
+        l.ssm_state = .{ .ctx = null };
+        // `qsa_rows` stays: a layer may also carry a QSA bank whose rows it records.
     }
 }
 
@@ -3563,16 +3589,51 @@ pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpo
         d.qsa_rows = keep;
         populated = i + 1;
     }
+    // Loop extra-pass QSA KV lives in `conv_state`/`ssm_state` on layers that carry NO aux/pooled
+    // history, so it is sliced in its own pass: a bit-exact prefix copy of the source's packed
+    // `[0..src.pos)` blob down to `[0..pos)`. Without it a trimmed newest checkpoint strands the
+    // last kept one with no extra-pass KV and every later restore is a silent miss.
+    for (dst.layers, src.layers) |*d, s_l| {
+        if (!snapshotHasLoopExtraKv(&s_l)) continue;
+        // Never clobber a fixed GDN state: `dst` may carry one at this layer.
+        if (d.initialized) continue;
+        if (pos == 0) {
+            // `sliceExtraKvToPos` refuses an empty prefix: a trimmed-to-nothing snap holds no loop KV.
+            if (d.conv_state.ctx != null) _ = mlx.mlx_array_free(d.conv_state);
+            d.conv_state = .{ .ctx = null };
+            if (d.ssm_state.ctx != null) _ = mlx.mlx_array_free(d.ssm_state);
+            d.ssm_state = .{ .ctx = null };
+            d.qsa_rows = 0;
+            continue;
+        }
+        if (s_l.qsa_rows < keep) return error.QsaHistoryGap;
+        const sl = try sliceExtraKvToPos(std.heap.c_allocator, s_l.conv_state, s_l.ssm_state, pos, s);
+        if (d.conv_state.ctx != null) _ = mlx.mlx_array_free(d.conv_state);
+        if (d.ssm_state.ctx != null) _ = mlx.mlx_array_free(d.ssm_state);
+        d.conv_state = sl.k;
+        d.ssm_state = sl.v;
+        d.qsa_rows = keep;
+    }
     // Materialize now: an unevaluated copy node keeps `src`'s buffer alive.
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     var n: usize = 0;
     for (dst.layers) |*d| {
-        if (!snapshotHasQsaHistory(d)) continue;
-        inline for (.{ d.aux_state, d.qsa_pooled }) |arr| {
-            if (arr.ctx != null) {
-                _ = mlx.mlx_vector_array_append_value(vec, arr);
-                n += 1;
+        if (snapshotHasQsaHistory(d)) {
+            inline for (.{ d.aux_state, d.qsa_pooled }) |arr| {
+                if (arr.ctx != null) {
+                    _ = mlx.mlx_vector_array_append_value(vec, arr);
+                    n += 1;
+                }
+            }
+        }
+        // Loop extra-pass QSA K/V copies are view-of-`src` nodes too (slice on a GPU stream).
+        if (snapshotHasLoopExtraKv(d)) {
+            inline for (.{ d.conv_state, d.ssm_state }) |arr| {
+                if (arr.ctx != null) {
+                    _ = mlx.mlx_vector_array_append_value(vec, arr);
+                    n += 1;
+                }
             }
         }
     }
@@ -6175,4 +6236,158 @@ test "deephunt: unpackPendingLoopExtra rejects loop pass-count mismatch and asym
         le.pending_is_qsa = true;
         try testing.expectError(error.MlxError, unpackPendingLoopExtra(&entry, s));
     }
+}
+
+/// Builds a packed loop extra-pass QSA K/V blob (`LOOP_QKV_MAGIC` header + `e_cnt` passes of
+/// `[q | scales | biases]`) whose payload bytes are `seed + index`, so a slice can be compared byte-for-byte.
+fn qsaLoopKvBlobForTest(a: std.mem.Allocator, e_cnt: usize, kv_h: usize, pos: usize, hd_q: usize, ng: usize, seed: u8) !mlx.mlx_array {
+    const q_bytes = kv_h * pos * hd_q * 4;
+    const sb_bytes = kv_h * pos * ng * 2;
+    const per_pass = q_bytes + 2 * sb_bytes;
+    const total = LOOP_QKV_HDR_BYTES + e_cnt * per_pass;
+    const buf = try a.alloc(u8, total);
+    defer a.free(buf);
+    @memset(buf, 0);
+    const hdr = [_]u32{ LOOP_QKV_MAGIC, @intCast(e_cnt), @intCast(kv_h), @intCast(pos), @intCast(hd_q), @intCast(ng) };
+    for (hdr, 0..) |hv, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], hv, .little);
+    for (buf[LOOP_QKV_HDR_BYTES..], 0..) |*b, i| b.* = seed +% @as(u8, @intCast(i & 0xFF));
+    const total_ci: c_int = @intCast(total);
+    return mlx.newData(buf.ptr, &.{total_ci}, .uint8);
+}
+
+test "keepOnlyLatestQsaHistory frees loop extra-pass QSA KV on older checkpoints and keeps GDN state" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+    const e_cnt: usize = 1;
+    const kv_h: usize = 2;
+    const pos: usize = 32;
+    const hd_q: usize = 8;
+    const ng: usize = 1;
+    const payload = kv_h * pos * hd_q * 4 + 2 * kv_h * pos * ng * 2;
+    const blob_bytes: u64 = @intCast(LOOP_QKV_HDR_BYTES + e_cnt * payload);
+
+    // Newest checkpoint: the one that carries the pooled bank, so it is the one kept.
+    var cps = [_]SSMCheckpoint{
+        .{ .pos = pos, .layers = try a.alloc(SSMCacheEntrySnapshot, 2) },
+        try qsaCoverTestCp(0, 2, pos, 4, 8, s),
+    };
+    defer {
+        cps[0].deinit(a);
+        cps[1].deinit(a);
+    }
+    cps[1].layers[0].qsa_pooled = try qsaLoopKvBlobForTest(a, e_cnt, kv_h, pos, hd_q, ng, 9);
+    // Older: fixed extra-pass GDN state on layer 0 and the packed loop extra-pass QSA K/V on layer 1.
+    cps[0].layers[0] = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true, .qsa_ratio = 4 };
+    cps[0].layers[1] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_rows = @intCast(pos) };
+    try mlx.check(mlx.mlx_ones(&cps[0].layers[0].conv_state, &[_]c_int{ 1, 3, 8 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[0].layers[0].ssm_state, &[_]c_int{ 1, 2, 4, 4 }, 4, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&cps[0].layers[0].aux_state, &[_]c_int{ 1, 3, 8 }, 3, .bfloat16, s));
+    cps[0].layers[0].qsa_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&cps[0].layers[0].qsa_pooled, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+    cps[0].layers[1].conv_state = try qsaLoopKvBlobForTest(a, e_cnt, kv_h, pos, hd_q, ng, 7);
+    cps[0].layers[1].ssm_state = try qsaLoopKvBlobForTest(a, e_cnt, kv_h, pos, hd_q, ng, 7);
+    try t.expect(snapshotHasLoopExtraKv(&cps[0].layers[1]));
+    try t.expect(cps[1].layers[0].conv_state.ctx != null or cps[1].layers[0].ssm_state.ctx != null);
+
+    const before = ssmCheckpointBytes(&cps[0]);
+    keepOnlyLatestQsaHistory(&cps);
+    // Exactly the packed loop extra-pass QSA KV went away, nothing else.
+    try t.expectEqual(before - 2 * blob_bytes, ssmCheckpointBytes(&cps[0]));
+    try t.expect(cps[0].layers[1].conv_state.ctx == null);
+    try t.expect(cps[0].layers[1].ssm_state.ctx == null);
+    try t.expect(!snapshotHasLoopExtraKv(&cps[0].layers[1]));
+    // The fixed GDN state of layer 0 survives untouched.
+    try t.expect(cps[0].layers[0].conv_state.ctx != null);
+    try t.expect(cps[0].layers[0].ssm_state.ctx != null);
+    try t.expect(cps[0].layers[0].aux_state.ctx != null);
+    try t.expect(cps[0].layers[0].qsa_pooled.ctx != null);
+}
+
+test "dropQsaHistory leaves non-loop checkpoints 100% untouched" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+    const layers = try a.alloc(SSMCacheEntrySnapshot, 2);
+    layers[0] = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true, .qsa_ratio = 4 };
+    layers[1] = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true, .qsa_ratio = 4 };
+    var cp: SSMCheckpoint = .{ .pos = 16, .layers = layers };
+    defer cp.deinit(a);
+    try mlx.check(mlx.mlx_ones(&layers[0].conv_state, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+    try mlx.check(mlx.mlx_ones(&layers[1].conv_state, &[_]c_int{ 1, 2, 8 }, 3, .bfloat16, s));
+    layers[0].aux_state = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&layers[0].aux_state, &[_]c_int{ 1, 4, 8 }, 3, .bfloat16, s));
+    const c0 = cp.layers[0].conv_state.ctx;
+    const c1 = cp.layers[1].conv_state.ctx;
+    const a0 = cp.layers[0].aux_state.ctx;
+    const before = ssmCheckpointBytes(&cp);
+    dropQsaHistory(&cp);
+    try t.expectEqual(before, ssmCheckpointBytes(&cp));
+    try t.expectEqual(c0, cp.layers[0].conv_state.ctx);
+    try t.expectEqual(c1, cp.layers[1].conv_state.ctx);
+    try t.expectEqual(a0, cp.layers[0].aux_state.ctx);
+}
+
+test "sliceQsaHistoryOntoCheckpoint slices loop extra-pass QSA KV onto the older checkpoint" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+    const kv_h: usize = 1;
+    const src_pos: usize = 32;
+    const dst_pos: usize = 16;
+    const hd_q: usize = 8;
+    const ng: usize = 1;
+
+    var src_layers = try a.alloc(SSMCacheEntrySnapshot, 1);
+    src_layers[0] = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false, .qsa_ratio = 4, .qsa_rows = @intCast(src_pos) };
+    src_layers[0].conv_state = try qsaLoopKvBlobForTest(a, 1, kv_h, src_pos, hd_q, ng, 11);
+    src_layers[0].ssm_state = try qsaLoopKvBlobForTest(a, 1, kv_h, src_pos, hd_q, ng, 11);
+    var src: SSMCheckpoint = .{ .pos = src_pos, .layers = src_layers };
+    defer src.deinit(a);
+
+    var dst_layers = try a.alloc(SSMCacheEntrySnapshot, 1);
+    dst_layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_rows = 0 };
+    var dst: SSMCheckpoint = .{ .pos = dst_pos, .layers = dst_layers };
+    defer dst.deinit(a);
+
+    try sliceQsaHistoryOntoCheckpoint(&dst, &src, dst_pos, s);
+
+    try t.expect(snapshotHasLoopExtraKv(&dst.layers[0]));
+    try t.expectEqual(@as(c_int, @intCast(dst_pos)), dst.layers[0].qsa_rows);
+    // Byte-for-byte the prefix: header re-stamped to `dst_pos`, payload unchanged (0 ULP).
+    try mlx.check(mlx.mlx_array_eval(dst.layers[0].conv_state));
+    try mlx.check(mlx.mlx_array_eval(src.layers[0].conv_state));
+    try mlx.check(mlx.mlx_array_eval(dst.layers[0].ssm_state));
+    const want = try qsaLoopKvBlobForTest(a, 1, kv_h, dst_pos, hd_q, ng, 11);
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_array_eval(want));
+    const got = mlx.mlx_array_data_uint8(dst.layers[0].conv_state).?;
+    const exp = mlx.mlx_array_data_uint8(want).?;
+    try t.expectEqual(mlx.mlx_array_size(want), mlx.mlx_array_size(dst.layers[0].conv_state));
+    try t.expectEqualSlices(u8, exp[0..mlx.mlx_array_size(want)], got[0..mlx.mlx_array_size(want)]);
+    // `v` is its own packed blob and slices identically.
+    const got_v = mlx.mlx_array_data_uint8(dst.layers[0].ssm_state).?;
+    try t.expectEqualSlices(u8, exp[0..mlx.mlx_array_size(want)], got_v[0..mlx.mlx_array_size(want)]);
+}
+
+test "sliceQsaHistoryOntoCheckpoint refuses a loop slice past the source's rows" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const a = t.allocator;
+    const s = mlx.gpuStream();
+    var src_layers = try a.alloc(SSMCacheEntrySnapshot, 1);
+    src_layers[0] = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false, .qsa_ratio = 4, .qsa_rows = 16 };
+    src_layers[0].conv_state = try qsaLoopKvBlobForTest(a, 1, 1, 16, 8, 1, 3);
+    src_layers[0].ssm_state = try qsaLoopKvBlobForTest(a, 1, 1, 16, 8, 1, 3);
+    var src: SSMCheckpoint = .{ .pos = 16, .layers = src_layers };
+    defer src.deinit(a);
+    var dst_layers = try a.alloc(SSMCacheEntrySnapshot, 1);
+    dst_layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false, .qsa_ratio = 4, .qsa_rows = 0 };
+    var dst: SSMCheckpoint = .{ .pos = 32, .layers = dst_layers };
+    defer dst.deinit(a);
+    try t.expectError(error.QsaHistoryGap, sliceQsaHistoryOntoCheckpoint(&dst, &src, 32, s));
+    try t.expect(dst.layers[0].conv_state.ctx == null);
 }
