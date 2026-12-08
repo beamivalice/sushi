@@ -27,7 +27,7 @@ function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null 
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
   async function handle(route) {
     const request = route.request(), url = new URL(request.url()), p = url.pathname;
-    if (/^\/(chat|dashboard|models|settings|downloads)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
+    if (/^\/(chat|dashboard|models|settings|downloads|board)?$/.test(p)) return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html });
     calls.push({ path: p, method: request.method() });
     if (apiKey && request.headers().authorization !== `Bearer ${apiKey}`) return route.fulfill(json({ error: { message: 'bad key' } }, 401));
     if (down) return route.abort();
@@ -41,6 +41,11 @@ function makeServer({ metrics = 200, loaded = true, down = false, apiKey = null 
       case '/v1/downloads': return route.fulfill(json({ ram_bytes: 64 * 2 ** 30, ram_gb: 64, dest: { path: '/m', source: 'default', locked: false, volume: 'Disk', free_bytes: 2 ** 40, total_bytes: 2 ** 41 }, catalog: 'ready', refreshing: false, packs: [{ repo: 'beamster/A-Sushi-2bpw', name: 'a', tag: '2bpw', size_bytes: 2 ** 34, tier_gb: 48, fits: true, recommended: true, installed: false, path: null, partial_bytes: null, update: null, launch: null }], jobs: [] }));
       case '/metrics.json': return metrics === 200 ? route.fulfill(json({ counters: {}, gauges: {}, histograms: {}, sessions: [] })) : route.fulfill(json({ error: { message: 'off' } }, metrics));
       case '/metrics/enable': return route.fulfill(json({ metrics: true }));
+      case '/api/board/messages': return route.fulfill(json({ head: 1, messages: [{ seq: 1, agent: 'alice', ts_ms: Date.now(), text: 'hello @user' }] }));
+      case '/api/board/wait': await new Promise((r) => setTimeout(r, 400)); return route.fulfill(json({ head: 1, timed_out: true, cancelled: false, messages: [] }));
+      case '/api/board/workers': return route.fulfill(json({ workers: [{ worker_id: 'w1', name: 'alice', flavor: 'omp', pid: 123, state: 'idle', turns: 1, tool_calls: 2 }] }));
+      case '/api/board/post': return route.fulfill(json({ seq: 2, head: 2, ts_ms: Date.now(), steered: 0, woken: 1, failed: 0 }));
+      case '/api/board/clear': return route.fulfill(json({ cleared: true, head: 0, dropped: 1 }));
       default: return route.fulfill(json({}, 404));
     }
   }
@@ -76,7 +81,7 @@ async function main() {
     {
       // The phone: nothing scrolls sideways on any tab, and the More menu holds the view and theme switches.
       const server = makeServer();
-      for (const view of ['/chat', '/dashboard', '/models', '/settings', '/downloads']) {
+      for (const view of ['/chat', '/dashboard', '/models', '/settings', '/downloads', '/board']) {
         const { page, context } = await open(browser, server, view, { viewport: PHONE, mode: 'advanced' });
         await page.waitForTimeout(500);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390, `${view} fits 390 px`);
@@ -114,9 +119,9 @@ async function main() {
     for (const viewport of [{ width: 1440, height: 900 }, { width: 2000, height: 1050 }]) {
       // Heading and content share one left edge on the tabs that use the page frame.
       const server = makeServer();
-      for (const view of ['/dashboard', '/models', '/settings', '/downloads']) {
+      for (const view of ['/dashboard', '/models', '/settings', '/downloads', '/board']) {
         const { page, context } = await open(browser, server, view, { viewport });
-        await page.waitForSelector(`#${{ '/dashboard': 'dashPanel', '/models': 'modelsPanel', '/settings': 'settingsPanel', '/downloads': 'modelsPanel' }[view]} .page-head h1`);
+        await page.waitForSelector(`#${{ '/dashboard': 'dashPanel', '/models': 'modelsPanel', '/settings': 'settingsPanel', '/downloads': 'modelsPanel', '/board': 'boardPanel' }[view]} .page-head h1`);
         await page.waitForTimeout(400);
         const edges = await page.evaluate(() => {
           const panel = [...document.querySelectorAll('.panel')].find((p) => !p.hidden);
@@ -133,7 +138,7 @@ async function main() {
       // The type scale: the sizes on screen are the seven of the design system (plus chat markdown headings).
       const allowed = new Set([11, 12, 13, 15, 17, 22, 28]);
       const server = makeServer();
-      for (const [view, mode] of [['/chat', 'advanced'], ['/dashboard', 'advanced'], ['/dashboard', 'compact'], ['/models', 'advanced'], ['/settings', 'advanced'], ['/downloads', 'advanced']]) {
+      for (const [view, mode] of [['/chat', 'advanced'], ['/dashboard', 'advanced'], ['/dashboard', 'compact'], ['/models', 'advanced'], ['/settings', 'advanced'], ['/downloads', 'advanced'], ['/board', 'advanced']]) {
         const { page, context } = await open(browser, server, view, { mode });
         await page.waitForTimeout(700);
         const sizes = await page.evaluate(() => {
@@ -226,21 +231,21 @@ async function main() {
       await page.waitForSelector('#dashPanel:not([hidden])');
       assert.equal(await page.getAttribute('#navDashboard', 'aria-current'), 'page', 'the root shows the Dashboard');
       assert.equal(await page.evaluate(() => document.getElementById('chatPanel').inert), true);
-      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.textContent)), ['Dashboard', 'Chat', 'Models', 'Settings']);
+      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.textContent)), ['Dashboard', 'Chat', 'Models', 'Settings', 'Board']);
       const shown = (p) => p.$$eval('#viewNav a', (links) => links.map((a) => [a.getAttribute('aria-label'), !!a.querySelector('.nav-i')?.getBoundingClientRect().width, !!a.querySelector('.nav-l')?.getBoundingClientRect().width]));
-      assert.deepEqual(await shown(page), [['Dashboard', true, true], ['Chat', true, true], ['Models', true, true], ['Settings', true, true]], 'icon and label on a wide screen');
+      assert.deepEqual(await shown(page), [['Dashboard', true, true], ['Chat', true, true], ['Models', true, true], ['Settings', true, true], ['Board', true, true]], 'icon and label on a wide screen');
       await page.click('#navChat');
       assert.equal(new URL(page.url()).pathname, '/chat');
       await page.goBack();
       assert.equal(await page.getAttribute('#navDashboard', 'aria-current'), 'page', 'Back from the chat returns to the Dashboard');
       await context.close();
       const phone = await open(browser, makeServer(), '/', { viewport: PHONE });
-      assert.deepEqual(await shown(phone.page), [['Dashboard', true, false], ['Chat', true, false], ['Models', true, false], ['Settings', true, false]], 'same order on a phone, as icons named by their labels');
+      assert.deepEqual(await shown(phone.page), [['Dashboard', true, false], ['Chat', true, false], ['Models', true, false], ['Settings', true, false], ['Board', true, false]], 'same order on a phone, as icons named by their labels');
       await phone.context.close();
     }
 
     {
-      // Cmd+1..4 (Ctrl+1..4 off a Mac) switch Dashboard, Chat, Models, Settings, even from the chat prompt, and each link names its key.
+      // Cmd+1..5 (Ctrl+1..5 off a Mac) switch Dashboard, Chat, Models, Settings, Board, even from the chat prompt, and each link names its key.
       const { page, context } = await open(browser, makeServer(), '/');
       await page.waitForSelector('#dashPanel:not([hidden])');
       const at = () => new URL(page.url()).pathname;
@@ -253,23 +258,949 @@ async function main() {
       await page.keyboard.press('Control+4');
       assert.equal(at(), '/settings', 'Ctrl+4 works too');
       await page.keyboard.press('Meta+5');
-      assert.equal(at(), '/settings', 'Cmd+5 is no tab');
+      assert.equal(at(), '/board', 'Cmd+5 opens the Board');
+      await page.keyboard.press('Meta+6');
+      assert.equal(at(), '/board', 'Cmd+6 is no tab');
       await page.keyboard.press('Meta+1');
       assert.equal(at(), '/dashboard', 'Cmd+1 returns to the Dashboard');
       await page.keyboard.press('Meta+Shift+2');
       assert.equal(at(), '/dashboard', 'a shifted digit is not a tab switch');
-      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Meta+1', 'Meta+2', 'Meta+3', 'Meta+4']);
+      assert.deepEqual(await page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Meta+1', 'Meta+2', 'Meta+3', 'Meta+4', 'Meta+5']);
       await page.keyboard.press('Meta+2');
       assert.equal(await page.inputValue('#promptInput'), 'half a thought', 'the prompt survives the tab round trip');
       await context.close();
       const pc = await open(browser, makeServer(), '/', { platform: 'Win32' });
-      assert.deepEqual(await pc.page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Control+1', 'Control+2', 'Control+3', 'Control+4'], 'off a Mac the links name the key that works');
+      assert.deepEqual(await pc.page.$$eval('#viewNav a', (links) => links.map((a) => a.getAttribute('aria-keyshortcuts'))), ['Control+1', 'Control+2', 'Control+3', 'Control+4', 'Control+5'], 'off a Mac the links name the key that works');
       await pc.context.close();
       const keyed = await open(browser, makeServer({ apiKey: 'sekret' }), '/chat');
       await keyed.page.waitForSelector('#keyOverlay:not([hidden])');
       await keyed.page.keyboard.press('Meta+1');
       assert.equal(new URL(keyed.page.url()).pathname, '/chat', 'the key overlay keeps the shortcuts from switching the page behind it');
       await keyed.context.close();
+    }
+
+    {
+      // Board tab: 503 offline & 403 forbidden cards stop polling; XSS-safe @mention rendering; multi-page catch-up & restart reset; tab-switch aborts long-poll.
+      for (const [status, expectedTitle] of [[503, 'MCP message board is off'], [403, 'Board access restricted']]) {
+        const calls = [];
+        const srv = makeServer();
+        const baseHandle = srv.handle;
+        const customSrv = {
+          async handle(route) {
+            const p = new URL(route.request().url()).pathname;
+            if (p.startsWith('/api/board/')) {
+              calls.push(p);
+              return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify({ error: { message: `board ${status}` } }) });
+            }
+            return baseHandle(route);
+          },
+        };
+        const { page, context } = await open(browser, customSrv, '/board');
+        await page.waitForSelector('#boardOffline:not([hidden])');
+        assert.equal(await page.textContent('#boardOfflineTitle'), expectedTitle);
+        assert.equal(await page.isHidden('#boardContent'), true);
+        assert.equal(await page.isDisabled('#boardDelivery'), true, `Board ${status} disables #boardDelivery`);
+        assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false', `Board ${status} keeps delivery menu closed`);
+        const beforeWait = calls.length;
+        await page.waitForTimeout(350);
+        assert.equal(calls.length, beforeWait, `Board ${status} stops polling instead of retrying`);
+        await context.close();
+      }
+
+      // Multi-page >100 catch-up, XSS-safe @mention pills, server restart cursor reset, and tab-switch AbortController stop.
+      const boardCalls = [];
+      let allMsgs = Array.from({ length: 120 }, (_, i) => ({
+        seq: i + 1,
+        agent: 'alice',
+        ts_ms: 1700000000000 + i * 1000,
+        text: i === 119 ? '<img src=x onerror="window.__boardXss=1"> ping @bob and @all' : `msg #${i + 1}`,
+      }));
+      let restarted = false;
+      const srv2 = makeServer();
+      const baseHandle2 = srv2.handle;
+      const liveSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          const p = url.pathname;
+          if (p === '/api/board/messages' || p === '/api/board/wait') {
+            boardCalls.push(p + url.search);
+            const since = Number(url.searchParams.get('since') || '0');
+            const limit = Number(url.searchParams.get('limit') || '20');
+            const head = allMsgs.length ? allMsgs[allMsgs.length - 1].seq : 0;
+            const slice = allMsgs.filter((m) => m.seq > since).slice(0, limit);
+            if (p === '/api/board/wait' && slice.length === 0 && head >= since) {
+              await new Promise((r) => setTimeout(r, 400));
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: true, cancelled: false, messages: [] }) });
+            }
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: false, cancelled: false, messages: slice }) });
+          }
+          if (p === '/api/board/workers') {
+            boardCalls.push(p);
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [{ worker_id: 'w1', name: 'bob', flavor: 'omp', pid: 42, state: 'idle', turns: 1, tool_calls: 0 }] }) });
+          }
+          return baseHandle2(route);
+        },
+      };
+      const { page, context } = await open(browser, liveSrv, '/board');
+      // Wait for all 120 messages to drain across 2 pages (100 + 20) without skipping #101..#120!
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 120, null, { timeout: 5000 });
+      const xssCheck = await page.evaluate(() => ({
+        xss: window.__boardXss ?? null,
+        imgs: document.querySelectorAll('#boardFeed img').length,
+        mentions: [...document.querySelectorAll('#boardFeed .board-msg:last-child .board-mention')].map((n) => n.textContent),
+        lastText: document.querySelector('#boardFeed .board-msg:last-child .board-msg-body').textContent,
+      }));
+      assert.equal(xssCheck.xss, null, 'XSS payload must not execute');
+      assert.equal(xssCheck.imgs, 0, 'HTML tags must render as plain text');
+      assert.deepEqual(xssCheck.mentions, ['@bob', '@all']);
+      assert.ok(xssCheck.lastText.includes('<img src=x'));
+
+      // Simulate server restart (head drops from 120 -> 2): next wait detects head < headSeq and resets cleanly!
+      if (!restarted) {
+        restarted = true;
+        allMsgs = [
+          { seq: 1, agent: 'bob', ts_ms: 1700000500000, text: 'after restart 1' },
+          { seq: 2, agent: 'bob', ts_ms: 1700000501000, text: 'after restart 2' },
+        ];
+      }
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 2, null, { timeout: 5000 });
+      assert.ok((await page.textContent('#boardFeed')).includes('after restart 2'));
+
+      // Switching away from /board aborts the active long-poll and sends zero further /api/board/* requests.
+      await page.click('#navDashboard');
+      await page.waitForSelector('#dashPanel:not([hidden])');
+      await page.waitForTimeout(100);
+      const afterLeave = boardCalls.length;
+      await page.waitForTimeout(600);
+      assert.equal(boardCalls.length, afterLeave, 'leaving /board stops all /api/board/* polling');
+      await context.close();
+    }
+
+    {
+      // Worker pills: thinking/streaming progress, a crash's exit code and stderr, and the silent post switch.
+      const workerCalls = [];
+      let postBody = null;
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const request = route.request();
+          const p = new URL(request.url()).pathname;
+          if (p === '/api/board/workers') {
+            workerCalls.push(p);
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [
+              { worker_id: 'w1', name: 'thinker', flavor: 'omp', pid: 1, state: 'running', turns: 3, tool_calls: 1, thinking_chars: 1200, streaming_chars: 420 },
+              { worker_id: 'w2', name: 'streamer', flavor: 'omp', pid: 2, state: 'running', turns: 0, tool_calls: 0, streaming_chars: 420 },
+              { worker_id: 'w3', name: 'crasher', flavor: 'omp', pid: 3, state: 'exited', turns: 1, tool_calls: 0, exit_code: 137, stderr_preview: 'killed by SIGKILL' },
+              { worker_id: 'w4', name: 'signaled', flavor: 'omp', pid: 4, state: 'exited', turns: 2, tool_calls: 1, exit_code: -9, stderr_preview: 'terminated by SIGKILL' },
+            ] }) });
+          }
+          if (p === '/api/board/workers/w2/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w2',
+                name: 'old-worker',
+                state: 'exited',
+                turns: 4,
+                tool_calls: 5,
+                log_path: '/Users/dev/.sushi/logs/workers/old-worker-w2.jsonl',
+                head: 0,
+                counts: { lifecycle: 0, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
+                entries: [],
+              }),
+            });
+          }
+          if (p === '/api/board/workers/abort') {
+            const body = request.postDataJSON();
+            abortRequests.push(body);
+            workerState = body.terminate ? 'exited' : 'idle';
+            if (body.terminate) livePayload = null;
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ ok: true, worker_id: body.worker_id, terminate: !!body.terminate }),
+            });
+          }
+          if (p === '/api/board/post') {
+            postBody = request.postDataJSON();
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ seq: 9, head: 9, ts_ms: Date.now(), steered: 0, woken: 1, failed: 0 }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context } = await open(browser, customSrv, '/board', { clock: true });
+      await page.waitForSelector('#boardWorkers .board-worker');
+      const pills = await page.evaluate(() => [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => ({ text: b.textContent, title: b.title })));
+      assert.ok(pills[0].text.includes('420 ch'), `an answer streaming after thinking shows the stream count (${pills[0].text})`);
+      assert.ok(!pills[0].text.includes('1.2k think'), `streaming takes precedence while thinking_chars stays set (${pills[0].text})`);
+      assert.ok(pills[1].text.includes('420 ch'), `streaming progress shows compactly (${pills[1].text})`);
+      assert.ok(pills[2].text.includes('exit 137'), `the crash exit code shows in the state label (${pills[2].text})`);
+      assert.match(pills[2].title, /exit 137/);
+      assert.match(pills[2].title, /killed by SIGKILL/, `stderr preview is in the tooltip (${pills[2].title})`);
+      assert.ok(pills[3].text.includes('exited · signal 9'), `signal death renders signal N in state label (${pills[3].text})`);
+      assert.ok(!pills[3].text.includes('exit -9'), `signal death must not render exit -9 in state label (${pills[3].text})`);
+      assert.match(pills[3].title, /signal 9/);
+      assert.doesNotMatch(pills[3].title, /exit -9/);
+      assert.match(pills[3].title, /terminated by SIGKILL/);
+      assert.equal(await page.locator('#boardWorkers .board-worker-abort').count(), 2, 'only live workers offer abort');
+
+      const before = workerCalls.length;
+      await page.clock.runFor(4500);
+      await page.waitForTimeout(300);
+      assert.ok(workerCalls.length > before, `the worker strip polls on its own timer (${before} -> ${workerCalls.length})`);
+
+      await page.click('#navDashboard');
+      await page.waitForTimeout(150);
+      const afterLeave = workerCalls.length;
+      await page.clock.runFor(5000);
+      await page.waitForTimeout(300);
+      assert.equal(workerCalls.length, afterLeave, 'the worker timer is cleared when the board tab is left');
+
+      await page.click('#navBoard');
+      await page.waitForSelector('#boardDelivery');
+      assert.equal(await page.evaluate(() => document.getElementById('boardDelivery').tagName), 'BUTTON', '#boardDelivery is a custom menu button, not a native select');
+      assert.equal(await page.getAttribute('#boardDelivery', 'aria-haspopup'), 'listbox');
+      assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'delivery menu starts closed');
+      assert.deepEqual(
+        await page.$$eval('#boardDeliveryMenu [role="option"]', (opts) => opts.map((o) => [o.dataset.value, o.querySelector('.board-delivery-opt-name')?.textContent])),
+        [['auto', 'Auto'], ['steer', 'Steer'], ['follow_up', 'Follow-up'], ['none', 'Silent (no wake)']],
+        'delivery menu exposes auto, steer, follow_up, and none',
+      );
+      const triggerMetrics = await page.evaluate(() => {
+        const trigger = document.getElementById('boardDelivery');
+        const send = document.getElementById('boardSend');
+        const tr = trigger.getBoundingClientRect();
+        const sr = send.getBoundingClientRect();
+        const cs = getComputedStyle(trigger);
+        return {
+          heightDiff: Math.abs(tr.height - sr.height),
+          bottomDiff: Math.abs(tr.bottom - sr.bottom),
+          bgImage: cs.backgroundImage,
+          svgCount: trigger.querySelectorAll('svg').length,
+        };
+      });
+      assert.ok(triggerMetrics.heightDiff <= 1, `delivery trigger height matches Post button (diff=${triggerMetrics.heightDiff})`);
+      assert.ok(triggerMetrics.bottomDiff <= 1, `delivery trigger aligns with Post button (diff=${triggerMetrics.bottomDiff})`);
+      assert.equal(triggerMetrics.bgImage, 'none', 'delivery trigger has no CSS linear-gradient arrow (zero double arrows)');
+      assert.equal(triggerMetrics.svgCount, 1, 'delivery trigger renders exactly one SVG chevron');
+
+      const pickDelivery = async (val) => {
+        await page.click('#boardDelivery');
+        await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+        assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'true');
+        const geom = await page.evaluate(() => {
+          const t = document.getElementById('boardDelivery').getBoundingClientRect();
+          const m = document.getElementById('boardDeliveryMenu').getBoundingClientRect();
+          return { menuBottom: m.bottom, triggerTop: t.top, menuRight: m.right, triggerRight: t.right };
+        });
+        assert.ok(geom.menuBottom <= geom.triggerTop, `delivery menu opens upward above trigger (${geom.menuBottom} <= ${geom.triggerTop})`);
+        assert.ok(Math.abs(geom.menuRight - geom.triggerRight) <= 2, `delivery menu right-aligns to trigger (${geom.menuRight} vs ${geom.triggerRight})`);
+        await page.click(`#boardDeliveryMenu [role="option"][data-value="${val}"]`);
+        assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'selecting an option closes delivery menu');
+        assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false');
+      };
+
+      await pickDelivery('none');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Silent', 'none mode shows compact Silent label on trigger');
+      assert.equal(await page.getAttribute('#boardDeliveryMenu [data-value="none"]', 'aria-selected'), 'true');
+      await page.fill('#boardInput', 'silent hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'silent hello', notify: false }, 'none delivery sends notify: false');
+
+      await pickDelivery('follow_up');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Follow-up');
+      await page.fill('#boardInput', 'follow up hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'follow up hello', delivery: 'follow_up' }, 'follow_up delivery sends delivery: follow_up');
+
+      await pickDelivery('steer');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Steer');
+      await page.fill('#boardInput', 'steer hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'steer hello', delivery: 'steer' }, 'steer delivery sends delivery: steer');
+
+      // Keyboard navigation: ArrowUp/ArrowDown + Enter selects Auto, Escape & outside click close cleanly.
+      await page.focus('#boardDelivery');
+      await page.keyboard.press('Enter');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.keyboard.press('Escape');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'Escape closes delivery menu');
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'boardDelivery', 'Escape returns focus to trigger');
+
+      await page.click('#boardDelivery');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.click('#boardInput');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'clicking outside closes delivery menu');
+
+      await page.focus('#boardDelivery');
+      await page.keyboard.press('ArrowDown');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.keyboard.press('ArrowUp');
+      await page.keyboard.press('Enter');
+      assert.equal(await page.isVisible('#boardDeliveryMenu'), false, 'Enter selects focused option and closes menu');
+      assert.equal(await page.textContent('#boardDeliveryLabel'), 'Auto', 'ArrowUp from Steer selected Auto');
+      await page.fill('#boardInput', 'loud hello');
+      await page.click('#boardSend');
+      await page.waitForTimeout(300);
+      assert.deepEqual(postBody, { agent: 'user', text: 'loud hello' }, 'auto delivery omits delivery and notify');
+
+      // Tab switch closes an open delivery menu.
+      await page.click('#boardDelivery');
+      await page.waitForSelector('#boardDeliveryMenu:not([hidden])');
+      await page.click('#navDashboard');
+      await page.waitForTimeout(100);
+      assert.equal(await page.getAttribute('#boardDelivery', 'aria-expanded'), 'false', 'switching tabs closes delivery menu');
+      await context.close();
+    }
+
+    {
+      // A mid-session 401 on the long poll hands the page back to the key overlay, stops the worker timer,
+      // and aborts any in-flight /api/board/workers fetch without stale re-render.
+      const workerCalls = [];
+      let locked = false;
+      let waitRelease = null;
+      let workerInFlightResolve = null;
+      const workerInFlight = new Promise((r) => { workerInFlightResolve = r; });
+      let staleWorkerRelease = null;
+      const staleWorkerGate = new Promise((r) => { staleWorkerRelease = r; });
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const p = new URL(route.request().url()).pathname;
+          if (p === '/api/board/workers') {
+            workerCalls.push(p);
+            if (workerCalls.length === 1) {
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [
+                { worker_id: 'w1', name: 'alice', flavor: 'omp', pid: 123, state: 'idle', turns: 1, tool_calls: 2 },
+              ] }) });
+            }
+            workerInFlightResolve();
+            await staleWorkerGate;
+            try {
+              await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [
+                { worker_id: 'w99', name: 'stale-ghost', flavor: 'omp', pid: 999, state: 'running', turns: 9, tool_calls: 9 },
+              ] }) });
+            } catch {}
+            return;
+          }
+          if (p === '/api/board/wait') {
+            await new Promise((r) => { waitRelease = r; });
+            return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'locked' } }) });
+          }
+          if (locked && !/^\/(chat|dashboard|models|settings|downloads|board)?$/.test(p)) {
+            return route.fulfill({ status: 401, contentType: 'application/json', body: JSON.stringify({ error: { message: 'locked' } }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context, errors } = await open(browser, customSrv, '/board', { clock: true });
+      const abortedWorkerUrls = [];
+      page.on('requestfailed', (req) => {
+        if (new URL(req.url()).pathname === '/api/board/workers') abortedWorkerUrls.push(req.url());
+      });
+      await page.waitForSelector('#boardWorkers .board-worker');
+      // Advance clock so the 4s worker poll fires while /api/board/wait is still pending.
+      await page.clock.runFor(4100);
+      await workerInFlight;
+      assert.equal(workerCalls.length, 2, 'the 4s worker poll is in flight');
+      // Now lock the server and resolve /api/board/wait with 401 while the worker fetch is in flight.
+      locked = true;
+      waitRelease();
+      await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Locked', null, { timeout: 5000 });
+      await page.waitForSelector('#keyOverlay:not([hidden])');
+      // Release the stale worker response and confirm the in-flight request was aborted and never re-rendered.
+      staleWorkerRelease();
+      await page.clock.runFor(4500);
+      assert.ok(abortedWorkerUrls.length >= 1, 'mid-session 401 aborts the in-flight /api/board/workers fetch');
+      assert.equal(workerCalls.length, 2, 'a 401 on /api/board/wait stops the worker timer');
+      const workersText = await page.textContent('#boardWorkers');
+      assert.ok(workersText.includes('@alice'), `initial worker remains visible (${workersText})`);
+      assert.ok(!workersText.includes('stale-ghost'), `aborted worker fetch must not re-render stale workers (${workersText})`);
+      assert.equal(await page.isVisible('#keyOverlay'), true, 'key overlay remains visible after 401');
+      assert.deepEqual(errors, [], 'no uncaught errors from aborting in-flight worker fetch');
+      await context.close();
+    }
+
+    {
+      // Board Clear button: inline Yes / Cancel confirmation bar (Cancel does nothing; Yes posts /api/board/clear,
+      // aborts any in-flight pre-clear /api/board/wait, clears feed, and restarts loop so post-clear #1 renders).
+      let clearCalls = 0;
+      let capturePreClearWait = false;
+      let preClearWaitInFlightResolve = null;
+      const preClearWaitInFlight = new Promise((r) => { preClearWaitInFlightResolve = r; });
+      let releasePreClearWait = null;
+      const preClearWaitGate = new Promise((r) => { releasePreClearWait = r; });
+      let boardMsgs = [
+        { seq: 1, agent: 'alice', ts_ms: Date.now(), text: 'first message' },
+        { seq: 2, agent: 'bob', ts_ms: Date.now(), text: 'second message' },
+      ];
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const request = route.request();
+          const url = new URL(request.url());
+          const p = url.pathname;
+          if (p === '/api/board/messages') {
+            const since = Number(url.searchParams.get('since') || '0');
+            const head = boardMsgs.length ? boardMsgs[boardMsgs.length - 1].seq : 0;
+            const slice = boardMsgs.filter((m) => m.seq > since);
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, messages: slice }) });
+          }
+          if (p === '/api/board/wait') {
+            const since = Number(url.searchParams.get('since') || '0');
+            if (capturePreClearWait && since === 2 && clearCalls === 0) {
+              capturePreClearWait = false;
+              preClearWaitInFlightResolve();
+              await preClearWaitGate;
+              try {
+                await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head: 1, timed_out: true, cancelled: false, messages: [] }) });
+              } catch {}
+              return;
+            }
+            const sliceNow = boardMsgs.filter((m) => m.seq > since);
+            if (sliceNow.length > 0) {
+              const head = boardMsgs[boardMsgs.length - 1].seq;
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: false, cancelled: false, messages: sliceNow }) });
+            }
+            await new Promise((r) => setTimeout(r, 150));
+            const sliceAfter = boardMsgs.filter((m) => m.seq > since);
+            const head = boardMsgs.length ? boardMsgs[boardMsgs.length - 1].seq : 0;
+            try {
+              await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head, timed_out: sliceAfter.length === 0, cancelled: false, messages: sliceAfter }) });
+            } catch {}
+            return;
+          }
+          if (p === '/api/board/clear') {
+            assert.equal(request.method(), 'POST', '/api/board/clear must use POST');
+            clearCalls += 1;
+            const dropped = boardMsgs.length;
+            boardMsgs = [];
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ cleared: true, head: 0, dropped }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context, errors } = await open(browser, customSrv, '/board');
+      const abortedPreClearWaits = [];
+      page.on('requestfailed', (req) => {
+        const u = new URL(req.url());
+        if (u.pathname === '/api/board/wait' && u.searchParams.get('since') === '2') {
+          abortedPreClearWaits.push(req.url());
+        }
+      });
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 2, null, { timeout: 5000 });
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'confirmation bar starts hidden');
+
+      // 1. Clicking #boardClear reveals #boardClearConfirm with Yes and Cancel.
+      await page.click('#boardClear');
+      await page.waitForSelector('#boardClearConfirm:not([hidden])');
+      assert.equal(await page.getAttribute('#boardClear', 'aria-expanded'), 'true');
+      assert.equal(await page.textContent('#boardClearYes'), 'Yes');
+      assert.equal(await page.textContent('#boardClearCancel'), 'Cancel');
+
+      // 2. Clicking #boardClearCancel hides confirmation and sends 0 POST /api/board/clear requests (messages remain).
+      await page.click('#boardClearCancel');
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'Cancel hides confirmation bar');
+      assert.equal(await page.getAttribute('#boardClear', 'aria-expanded'), 'false');
+      assert.equal(clearCalls, 0, 'Cancel sends 0 /api/board/clear requests');
+      assert.equal(await page.locator('#boardFeed .board-msg').count(), 2, 'messages remain after Cancel');
+
+      // Switching tabs hides confirmation bar cleanly.
+      await page.click('#boardClear');
+      await page.waitForSelector('#boardClearConfirm:not([hidden])');
+      await page.click('#navDashboard');
+      capturePreClearWait = true;
+      await page.click('#navBoard');
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'switching tabs hides confirmation bar');
+      await preClearWaitInFlight;
+      const abortedBeforeClear = abortedPreClearWaits.length;
+
+      // 3. Clicking #boardClear then #boardClearYes sends POST /api/board/clear, aborts the in-flight pre-clear wait,
+      //    clears DOM messages, and restarts the loop so post-clear message #1 renders cleanly.
+      await page.click('#boardClear');
+      await page.waitForSelector('#boardClearConfirm:not([hidden])');
+      await page.click('#boardClearYes');
+      await page.waitForFunction(() => document.querySelectorAll('#boardFeed .board-msg').length === 0, null, { timeout: 5000 });
+      releasePreClearWait();
+      assert.equal(clearCalls, 1, 'Yes sends POST /api/board/clear once');
+      assert.ok(abortedPreClearWaits.length > abortedBeforeClear, 'clearBoard aborts the in-flight pre-clear /api/board/wait');
+      assert.equal(await page.isHidden('#boardClearConfirm'), true, 'confirmation bar hides after clear');
+      assert.equal(await page.isVisible('#boardEmpty'), true, 'empty state shows after clear');
+      assert.equal(await page.textContent('#boardFeedback'), 'Board cleared');
+
+      // Post-clear message #1 arrives on the restarted loop (since=0) and renders without being skipped.
+      boardMsgs = [{ seq: 1, agent: 'carol', ts_ms: Date.now(), text: 'post-clear #1' }];
+      await page.waitForFunction(
+        () => document.querySelectorAll('#boardFeed .board-msg').length === 1
+          && document.getElementById('boardFeed').textContent.includes('post-clear #1'),
+        null,
+        { timeout: 5000 },
+      );
+      assert.equal(await page.isHidden('#boardEmpty'), true, 'empty state hides once post-clear #1 renders');
+      assert.deepEqual(errors, [], 'no uncaught errors during board clear and restart');
+      await context.close();
+    }
+
+    {
+      // Live interactive Worker Session (#boardLogDrawer): clicking @name opens live session,
+      // @ button inserts mention into #boardInput, thinking_preview tooltip, active_tool + KV% + last_error badges,
+      // no "pid 0" noise, harness-style history cards, live thinking/assistant/active_tool streaming in #boardSessionLive,
+      // 750ms fast polling while running, category filtering (?category=thinking&since=0), direct session composer
+      // (#boardSessionInput), session Stop (terminate: false) vs Terminate (terminate: true), XSS safety,
+      // and clean teardown on #boardLogClose & tab switch.
+      const logRequests = [];
+      const postedMessages = [];
+      const abortRequests = [];
+      const logPath1 = '/Users/dev/.sushi/logs/workers/rev-sushi-641-w1-1796654000000.jsonl';
+      let extraEntries = [];
+      let livePayload = {
+        turn: 21,
+        thinking_text: 'Inspecting lock order <img src=x onerror="window.__liveXss=1"> in queue.zig...',
+        thinking_chars: 19118,
+        assistant_text: 'Checking the mutex acquisition sequence now.',
+        streaming_chars: 420,
+        active_tool: 'bash',
+        active_tool_args: 'gh pr diff 641',
+      };
+      let workerState = 'running';
+      const baseEntries = [
+        {
+          seq: 1,
+          ts_ms: 1796654000123,
+          turn: 1,
+          category: 'tool',
+          kind: 'tool_end',
+          tool: 'bash',
+          is_error: false,
+          duration_ms: 142,
+          summary: 'gh pr diff 641',
+          text: 'exit_code: 0\ndiff --git a/src/a.zig b/src/a.zig',
+        },
+        {
+          seq: 2,
+          ts_ms: 1796654001456,
+          turn: 1,
+          category: 'thinking',
+          kind: 'thinking_delta',
+          summary: 'Analyzing diff <img src=x onerror="window.__logXss=1">',
+          text: 'Analyzing diff <img src=x onerror="window.__logXss=1">\nFull chain of thought across 3 files.',
+        },
+        {
+          seq: 3,
+          ts_ms: 1796654002100,
+          turn: 1,
+          category: 'assistant',
+          kind: 'assistant_message',
+          summary: 'Found a race in queue.zig',
+          text: 'Found a race in queue.zig when draining waiters.',
+        },
+        {
+          seq: 4,
+          ts_ms: 1796654002789,
+          turn: 2,
+          category: 'tool',
+          kind: 'tool_end',
+          tool: 'read_file',
+          is_error: true,
+          duration_ms: 19,
+          summary: 'ENOENT: missing.zig',
+          text: 'ENOENT: missing.zig',
+        },
+        {
+          seq: 5,
+          ts_ms: 1796654003100,
+          turn: 2,
+          category: 'board',
+          kind: 'board_steer',
+          summary: 'Steered by @user',
+          text: '@rev-sushi-641 focus on queue.zig',
+        },
+        {
+          seq: 6,
+          ts_ms: 1796654003400,
+          turn: 2,
+          category: 'lifecycle',
+          kind: 'turn_start',
+          summary: 'Turn 2 started',
+        },
+      ];
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const customSrv = {
+        async handle(route) {
+          const request = route.request();
+          const url = new URL(request.url());
+          const p = url.pathname;
+          if (p === '/api/board/workers') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                workers: [
+                  {
+                    worker_id: 'w1',
+                    name: 'rev-sushi-641',
+                    flavor: 'sushi',
+                    pid: 0,
+                    state: workerState,
+                    turns: 21,
+                    tool_calls: 20,
+                    thinking_chars: 19118,
+                    thinking_preview: 'checking lock order in queue.zig',
+                    active_tool: workerState === 'running' ? 'bash' : null,
+                    prompt_tokens: 337975,
+                    completion_tokens: 4529,
+                    cached_tokens: 309355,
+                    last_error: 'SSE read timeout',
+                    log_path: logPath1,
+                  },
+                  {
+                    worker_id: 'w2',
+                    name: 'old-worker',
+                    flavor: 'sushi',
+                    state: 'exited',
+                    turns: 4,
+                    tool_calls: 5,
+                    exit_code: 0,
+                    log_path: '/Users/dev/.sushi/logs/workers/old-worker-w2.jsonl',
+                  },
+                ],
+              }),
+            });
+          }
+          if (p === '/api/board/workers/w1/log') {
+            const category = url.searchParams.get('category') || 'all';
+            const since = Number(url.searchParams.get('since') || '0');
+            const limit = Number(url.searchParams.get('limit') || '200');
+            logRequests.push({ category, since, limit, search: url.search });
+            const all = [...baseEntries, ...extraEntries];
+            const counts = { lifecycle: 0, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 };
+            for (const e of all) {
+              if (Object.prototype.hasOwnProperty.call(counts, e.category)) counts[e.category] += 1;
+            }
+            const filtered = all
+              .filter((e) => (category === 'all' || e.category === category) && e.seq > since)
+              .slice(0, limit);
+            const head = all.length ? all[all.length - 1].seq : 0;
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'rev-sushi-641',
+                state: workerState,
+                turns: 21,
+                tool_calls: 20,
+                prompt_tokens: 337975,
+                completion_tokens: 4529,
+                cached_tokens: 309355,
+                log_path: logPath1,
+                head,
+                counts,
+                live: livePayload,
+                entries: filtered,
+              }),
+            });
+          }
+          if (p === '/api/board/workers/w2/log') {
+            logRequests.push({ wid: 'w2', search: url.search });
+            return route.fulfill({
+              status: 404,
+              contentType: 'application/json',
+              body: JSON.stringify({ error: { message: 'worker not found' } }),
+            });
+          }
+          if (p === '/api/board/workers/abort') {
+            const body = request.postDataJSON();
+            abortRequests.push(body);
+            workerState = body.terminate ? 'exited' : 'idle';
+            if (body.terminate) livePayload = null;
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ ok: true, worker_id: body.worker_id, terminate: !!body.terminate }),
+            });
+          }
+          if (p === '/api/board/post') {
+            postedMessages.push(request.postDataJSON());
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ seq: 55, head: 55, ts_ms: Date.now(), steered: 1, woken: 0, failed: 0 }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const { page, context, errors } = await open(browser, customSrv, '/board', { clock: true });
+      await page.waitForSelector('#boardWorkers .board-worker');
+
+      // 1. Running worker pill shows active_tool, KV%, last_error, thinking_preview tooltip, and zero "pid 0" noise;
+      //    both live & exited workers offer quick @ mention buttons.
+      const pillInfo = await page.evaluate(() => ({
+        pickTexts: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.textContent),
+        pickTitles: [...document.querySelectorAll('#boardWorkers .board-worker-pick')].map((b) => b.title),
+        mentionTitles: [...document.querySelectorAll('#boardWorkers .board-worker-mention')].map((b) => b.title),
+        hasErrClass: document.querySelector('#boardWorkers .board-worker:first-child').classList.contains('has-error'),
+        errBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-err')?.textContent || null,
+        toolBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-tool')?.textContent || null,
+        kvBadge: document.querySelector('#boardWorkers .board-worker:first-child .board-worker-kv')?.textContent || null,
+      }));
+      assert.doesNotMatch(pillInfo.pickTitles[0], /pid 0|pid \?/, `native worker tooltip omits pid 0 (${pillInfo.pickTitles[0]})`);
+      assert.doesNotMatch(pillInfo.pickTitles[1], /pid 0|pid \?/, `exited native worker tooltip omits pid ? (${pillInfo.pickTitles[1]})`);
+      assert.match(pillInfo.pickTitles[0], /Thinking: …checking lock order in queue\.zig/, `thinking_preview in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.match(pillInfo.pickTitles[0], /Error: SSE read timeout/, `last_error in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.match(pillInfo.pickTitles[0], /Tokens: 338k ptok \(92% cached\) · 4\.5k ctok/, `token telemetry in tooltip (${pillInfo.pickTitles[0]})`);
+      assert.equal(pillInfo.hasErrClass, true, 'last_error marks worker card with .has-error');
+      assert.equal(pillInfo.errBadge, 'err', 'last_error renders compact err badge');
+      assert.equal(pillInfo.toolBadge, ' · bash', 'running worker shows active_tool badge');
+      assert.equal(pillInfo.kvBadge, ' · 92% kv', 'worker with prompt_tokens shows KV cache-hit % badge');
+      assert.deepEqual(
+        pillInfo.mentionTitles,
+        ['Insert @rev-sushi-641 into board composer', 'Insert @old-worker into board composer'],
+        'both live and exited workers offer quick @ mention buttons',
+      );
+      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'session drawer starts hidden');
+
+      // Clicking @ button inserts @mention into #boardInput without opening the session drawer.
+      await page.click('#boardWorkers .board-worker:first-child .board-worker-mention');
+      assert.equal(await page.inputValue('#boardInput'), '@rev-sushi-641 ', '@ button inserts mention into board composer');
+      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'clicking @ does not open session drawer');
+      await page.fill('#boardInput', '');
+
+      // 2. Clicking the worker's @name pill (.board-worker-pick) opens its live Session panel (#boardLogDrawer),
+      //    marks .log-active, renders header counters + log_path, history cards, and live stream (zero XSS).
+      await page.click('#boardWorkers .board-worker:first-child .board-worker-pick');
+      await page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 6, null, { timeout: 5000 });
+
+      assert.equal(await page.inputValue('#boardInput'), '', 'clicking @name opens session without inserting into #boardInput');
+      assert.equal(await page.evaluate(() => document.querySelector('#boardWorkers .board-worker:first-child').classList.contains('log-active')), true);
+      assert.equal(await page.textContent('#boardLogTitle'), '@rev-sushi-641');
+      assert.equal(await page.textContent('#boardLogStateLabel'), 'running');
+      assert.match(await page.textContent('#boardLogStats'), /21t · 20c · 338k ptok \(92% cached\) · 4\.5k ctok/);
+      assert.equal(await page.textContent('#boardLogPath'), logPath1);
+
+      const initialState = await page.evaluate(() => ({
+        xss: window.__logXss ?? window.__liveXss ?? null,
+        imgs: document.querySelectorAll('#boardLogDrawer img').length,
+        filterTexts: [...document.querySelectorAll('#boardLogFilters .board-log-filter')].map((b) => b.textContent),
+        entries: [...document.querySelectorAll('#boardLogList .board-log-entry')].map((row) => ({
+          cls: row.className,
+          turn: row.querySelector('.board-log-turn')?.textContent || null,
+          cat: row.querySelector('.board-log-cat')?.textContent || null,
+          tool: row.querySelector('.board-log-tool')?.textContent || null,
+          dur: row.querySelector('.board-log-dur')?.textContent || null,
+          ok: row.querySelector('.board-log-ok')?.textContent || null,
+          err: row.querySelector('.board-log-err')?.textContent || null,
+          summary: row.querySelector('.board-log-summary')?.textContent || null,
+          asstBody: row.querySelector('.board-log-assistant-body')?.textContent || null,
+          detailSummary: row.querySelector('.board-log-detail > summary')?.textContent || null,
+          detailText: row.querySelector('.board-log-detail pre, .board-log-detail .board-log-detail-md')?.textContent || null,
+        })),
+        liveHidden: document.getElementById('boardSessionLive').hidden,
+        liveText: document.getElementById('boardSessionLive').textContent,
+      }));
+      assert.equal(initialState.xss, null, 'XSS payload in log/live stream must not execute');
+      assert.equal(initialState.imgs, 0, 'HTML tags in log/live stream must render as plain text');
+      assert.deepEqual(initialState.filterTexts, ['All (6)', 'Thinking (1)', 'Tool (2)', 'Board (1)', 'Assistant (1)', 'Usage', 'Lifecycle (1)']);
+      assert.equal(initialState.entries[0].turn, 't1');
+      assert.equal(initialState.entries[0].tool, 'bash');
+      assert.equal(initialState.entries[0].dur, '142ms');
+      assert.equal(initialState.entries[0].ok, 'ok');
+      assert.ok(initialState.entries[0].detailText.includes('diff --git'), 'tool output with distinct text renders expandable <details>');
+      assert.match(initialState.entries[1].detailSummary, /^Thought · /, 'thinking entry renders collapsible Thought details block');
+      assert.ok(initialState.entries[1].detailText.includes('Full chain of thought across 3 files.'));
+      assert.equal(initialState.entries[2].asstBody, 'Found a race in queue.zig when draining waiters.');
+      assert.equal(initialState.entries[3].err, 'error', 'is_error === true shows error badge');
+      assert.equal(initialState.entries[3].detailText, null, 'tool entry where text === summary omits redundant <details>');
+      assert.equal(initialState.liveHidden, false, '#boardSessionLive renders when live stream is active');
+      assert.ok(initialState.liveText.includes('Running') && initialState.liveText.includes('bash') && initialState.liveText.includes('gh pr diff 641'));
+      assert.ok(initialState.liveText.includes('Thinking… (19k ch · t21)') && initialState.liveText.includes('Inspecting lock order'));
+      assert.ok(initialState.liveText.includes('Streaming… (420 ch)') && initialState.liveText.includes('Checking the mutex acquisition sequence now.'));
+
+      // 3. Fast 750ms live polling while running updates #boardSessionLive and appends new history entries incrementally.
+      livePayload = {
+        ...livePayload,
+        thinking_text: 'Updated live reasoning chunk #2',
+        thinking_chars: 20500,
+      };
+      extraEntries = [
+        {
+          seq: 7,
+          ts_ms: 1796654005000,
+          turn: 21,
+          category: 'thinking',
+          kind: 'thinking_delta',
+          summary: 'Follow-up thought',
+          text: 'Follow-up thought\nExpanded reasoning body.',
+        },
+      ];
+      await page.clock.runFor(850);
+      await page.waitForFunction(
+        () => document.querySelectorAll('#boardLogList .board-log-entry').length === 7
+          && document.getElementById('boardSessionLive').textContent.includes('Updated live reasoning chunk #2'),
+        null,
+        { timeout: 5000 },
+      );
+      assert.equal(logRequests[logRequests.length - 1].since, 6, 'fast 750ms poll advances since cursor to previous head');
+      assert.equal(await page.textContent('#boardLogFilters .board-log-filter[data-category="thinking"]'), 'Thinking (2)');
+
+      // 4. Clicking the Thinking filter chip requests ?category=thinking&since=0 and renders only thinking entries with <details>.
+      const reqCountBeforeFilter = logRequests.length;
+      await page.click('#boardLogFilters .board-log-filter[data-category="thinking"]');
+      await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 2, null, { timeout: 5000 });
+      const filterReq = logRequests[reqCountBeforeFilter];
+      assert.equal(filterReq.category, 'thinking', 'Thinking chip requests category=thinking');
+      assert.equal(filterReq.since, 0, 'Thinking chip resets since=0');
+      assert.equal(await page.evaluate(() => document.querySelector('#boardLogFilters .board-log-filter[data-category="thinking"]').classList.contains('active')), true);
+      assert.equal(await page.locator('#boardLogList details.board-log-detail').count(), 2);
+
+      // Empty category renders empty state cleanly.
+      await page.click('#boardLogFilters .board-log-filter[data-category="usage"]');
+      await page.waitForSelector('#boardLogList .board-log-empty');
+      assert.match(await page.textContent('#boardLogList .board-log-empty'), /No usage events/);
+
+      // 5. Direct Session composer (#boardSessionInput + #boardSessionSend) posts "@<name> <text>" to POST /api/board/post.
+      await page.fill('#boardSessionInput', 'please check lock order');
+      await page.click('#boardSessionSend');
+      await page.waitForFunction(() => document.getElementById('boardSessionInput').value === '', null, { timeout: 5000 });
+      assert.deepEqual(
+        postedMessages[postedMessages.length - 1],
+        { agent: 'user', text: '@rev-sushi-641 please check lock order' },
+        'direct session composer prefixes message with @<name>',
+      );
+
+      // 6. Session header Stop (terminate: false) and Terminate (terminate: true) buttons.
+      assert.equal(await page.isVisible('#boardSessionStop'), true, 'Stop button visible while worker is running');
+      assert.equal(await page.isVisible('#boardSessionTerminate'), true, 'Terminate button visible while worker is not exited');
+      await page.click('#boardSessionStop');
+      await page.waitForFunction(() => document.getElementById('boardLogStateLabel').textContent === 'idle', null, { timeout: 5000 });
+      assert.deepEqual(abortRequests[0], { worker_id: 'w1', terminate: false }, 'Stop sends terminate: false');
+      assert.equal(await page.isHidden('#boardSessionStop'), true, 'Stop hides once worker is idle');
+      assert.equal(await page.isVisible('#boardSessionTerminate'), true, 'Terminate stays visible while idle');
+
+      await page.click('#boardSessionTerminate');
+      await page.waitForSelector('#confirmDialog[open]');
+      await page.click('#cdOk');
+      await page.waitForFunction(() => document.getElementById('boardLogStateLabel').textContent === 'exited', null, { timeout: 5000 });
+      assert.deepEqual(abortRequests[1], { worker_id: 'w1', terminate: true }, 'Terminate sends terminate: true');
+      assert.equal(await page.isHidden('#boardSessionStop'), true, 'Stop hidden when exited');
+      assert.equal(await page.isHidden('#boardSessionTerminate'), true, 'Terminate hidden when exited');
+
+      // 7. Clicking #boardLogClose hides #boardLogDrawer, clears .log-active, and stops log timer polling.
+      await page.click('#boardLogClose');
+      assert.equal(await page.isHidden('#boardLogDrawer'), true, 'Close button hides #boardLogDrawer');
+      assert.equal(await page.evaluate(() => document.querySelectorAll('#boardWorkers .board-worker.log-active').length), 0, 'Close clears .log-active');
+      const reqsAfterClose = logRequests.length;
+      await page.clock.runFor(4000);
+      assert.equal(logRequests.length, reqsAfterClose, 'closing #boardLogDrawer stops log timer polling');
+
+      // 8. Re-opening and leaving the Board tab also stops log timer polling.
+      await page.click('#boardWorkers .board-worker:first-child .board-worker-pick');
+      await page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await page.waitForFunction(() => document.querySelectorAll('#boardLogList .board-log-entry').length === 7, null, { timeout: 5000 });
+      await page.click('#navDashboard');
+      await page.waitForSelector('#dashPanel:not([hidden])');
+      const reqsAfterTabLeave = logRequests.length;
+      await page.clock.runFor(4000);
+      assert.equal(logRequests.length, reqsAfterTabLeave, 'switching away from Board tab stops log timer polling');
+
+      // 9. Opening a pruned worker whose /log endpoint returns 404 shows a clear notice and stops polling.
+      await page.click('#navBoard');
+      await page.waitForSelector('#boardPanel:not([hidden])');
+      await page.click('#boardWorkers .board-worker:nth-child(2) .board-worker-pick');
+      await page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await page.waitForFunction(
+        () => /no longer available/i.test(document.querySelector('#boardLogList .board-log-empty')?.textContent || ''),
+        null,
+        { timeout: 5000 }
+      );
+      const reqsAfter404 = logRequests.length;
+      await page.clock.runFor(5000);
+      assert.equal(logRequests.length, reqsAfter404, '404 on worker log stops further log timer polling');
+
+      assert.deepEqual(errors, [], 'no uncaught errors in live worker session flows');
+      await context.close();
+    }
+
+    {
+      // Board clear_gen bump: even when serverHead === headSeq after clear + repost, clear_gen mismatch
+      // triggers startLoop({ reset: true }) and renders the post-clear messages cleanly.
+      let clearGen = 0;
+      let msgs = [
+        { seq: 1, agent: 'alice', ts_ms: 1700000001000, text: 'pre-clear one' },
+        { seq: 2, agent: 'bob', ts_ms: 1700000002000, text: 'pre-clear two' },
+      ];
+      let bumped = false;
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const clearGenSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          const p = url.pathname;
+          if (p === '/api/board/messages') {
+            const since = Number(url.searchParams.get('since') || '0');
+            const head = msgs.length ? msgs[msgs.length - 1].seq : 0;
+            const slice = msgs.filter((m) => m.seq > since);
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({ head, clear_gen: clearGen, messages: slice }),
+            });
+          }
+          if (p === '/api/board/wait') {
+            const since = Number(url.searchParams.get('since') || '0');
+            if (!bumped && since === 2) {
+              // Simulate clear + 2 immediate reposts: head stays 2 (=== headSeq!), only clear_gen bumps 0 -> 1.
+              bumped = true;
+              clearGen = 1;
+              msgs = [
+                { seq: 1, agent: 'carol', ts_ms: 1700000011000, text: 'post-clear-gen one' },
+                { seq: 2, agent: 'dave', ts_ms: 1700000012000, text: 'post-clear-gen two' },
+              ];
+              return route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({ head: 2, clear_gen: clearGen, timed_out: false, cancelled: false, messages: [] }),
+              });
+            }
+            await new Promise((r) => setTimeout(r, 250));
+            const head = msgs.length ? msgs[msgs.length - 1].seq : 0;
+            const slice = msgs.filter((m) => m.seq > since);
+            try {
+              await route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({ head, clear_gen: clearGen, timed_out: slice.length === 0, cancelled: false, messages: slice }),
+              });
+            } catch {}
+            return;
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context, errors } = await open(browser, clearGenSrv, '/board');
+      await page.waitForFunction(
+        () => document.getElementById('boardFeed').textContent.includes('post-clear-gen two'),
+        null,
+        { timeout: 5000 },
+      );
+      const feedText = await page.textContent('#boardFeed');
+      assert.ok(feedText.includes('post-clear-gen one') && feedText.includes('post-clear-gen two'), 'post-clear messages rendered after clear_gen reset');
+      assert.ok(!feedText.includes('pre-clear one'), 'pre-clear messages were replaced on clear_gen reset');
+      assert.equal(await page.locator('#boardFeed .board-msg').count(), 2);
+      assert.deepEqual(errors, [], 'no uncaught errors on clear_gen reset');
+      await context.close();
     }
 
     {
@@ -447,6 +1378,641 @@ async function main() {
       assert.deepEqual(errors, []);
       await context.close();
     }
+
+    {
+      // The @coordinator pill: a distinct pill leading #boardWorkers. Online shows a green dot and "online",
+      // standby a muted dot and "standby"; either way a true boolean or a @coordinator mention keeps it present.
+      // Clicking the pill or its @ button mentions the composer; it is external, so no abort and no worker count.
+      for (const online of [true, false]) {
+        const srv = makeServer();
+        const baseHandle = srv.handle;
+        const coordSrv = {
+          async handle(route) {
+            if (new URL(route.request().url()).pathname === '/api/board/workers') {
+              return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+                coordinator_online: online,
+                workers: [{ worker_id: 'w1', name: 'alice', flavor: 'omp', pid: 42, state: 'idle', turns: 1, tool_calls: 0 }],
+              }) });
+            }
+            return baseHandle(route);
+          },
+        };
+        const { page, context } = await open(browser, coordSrv, '/board');
+        await page.waitForSelector('#boardWorkers .board-coordinator');
+        const info = await page.evaluate(() => {
+          const coord = document.querySelector('#boardWorkers .board-coordinator');
+          const workers = [...document.querySelectorAll('#boardWorkers .board-worker')];
+          return {
+            firstChild: document.getElementById('boardWorkers').firstElementChild === coord,
+            allCoord: workers.filter((c) => c.classList.contains('board-coordinator')).length,
+            name: coord.querySelector('.board-worker-name').textContent,
+            state: coord.querySelector('.board-worker-state').textContent,
+            dot: coord.querySelector('.dot').className,
+            aborts: coord.querySelectorAll('.board-worker-abort').length,
+            terminates: coord.querySelectorAll('button[title="Terminate"], [aria-label*="erminate"], .danger').length,
+            count: document.getElementById('boardWorkerCount').textContent,
+          };
+        });
+        assert.equal(info.firstChild, true, 'the coordinator pill leads the workers strip');
+        assert.deepEqual(info.allCoord, 1, 'the coordinator is rendered once');
+        assert.equal(info.name, '@coordinator', 'the coordinator pill names the coordinator');
+        assert.equal(info.state, online ? 'online' : 'standby', `a coordinator_online=${online} pill says ${online ? 'online' : 'standby'} (${info.state})`);
+        assert.ok(info.dot.includes(online ? 'ok' : 'off'), `the online dot is green, the standby dot muted (${info.dot})`);
+        assert.equal(info.aborts, 0, 'the coordinator pill never offers abort');
+        assert.equal(info.terminates, 0, 'the coordinator pill offers no terminate/stop button');
+        assert.equal(info.count, '1 active · 1 total', 'the coordinator is not counted as a worker');
+
+        await page.click('#boardWorkers .board-coordinator .board-worker-pick');
+        assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator pill mentions it in the composer');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'boardInput', 'and focuses the composer');
+        await page.fill('#boardInput', '');
+        await page.click('#boardWorkers .board-coordinator .board-worker-mention');
+        assert.equal(await page.inputValue('#boardInput'), '@coordinator ', 'the coordinator @ button mentions it too');
+        assert.equal(await page.evaluate(() => document.activeElement.id), 'boardInput', 'and focuses the composer');
+
+        // Keyboard focus on a regular native worker pill survives a worker-strip re-render
+        // (dispatching click without stealing focus simulates the periodic 4s worker poll).
+        await page.focus('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+        const refreshDone = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/board/workers');
+        await page.evaluate(() => document.getElementById('boardRefresh').dispatchEvent(new MouseEvent('click', { bubbles: true })));
+        await refreshDone;
+        await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
+        const keptFocus = await page.evaluate(() => {
+          const ae = document.activeElement;
+          const card = ae && ae.closest('.board-worker');
+          return !!(card && card.dataset.workerId === 'w1' && ae.classList.contains('board-worker-pick'));
+        });
+        assert.equal(keptFocus, true, 'keyboard focus stays on the regular worker pill across refresh');
+        await context.close();
+      }
+
+      // No boolean on the wire and no mention means no pill at all; a @coordinator post brings it back as standby.
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const sparseSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [] }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const { page, context } = await open(browser, sparseSrv, '/board');
+      await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
+      const sparseResp = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/board/workers');
+      await page.click('#boardRefresh');
+      await sparseResp;
+      await page.waitForFunction(() => document.getElementById('boardStatusLabel').textContent === 'Live');
+      assert.equal(await page.locator('#boardWorkers .board-coordinator').count(), 0, 'no coordinator_online and no mention leaves no coordinator pill');
+      await context.close();
+
+      const feedSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workers: [] }) });
+          }
+          if (url.pathname === '/api/board/messages') {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head: 1, messages: [{ seq: 1, agent: 'alice', ts_ms: Date.now(), text: 'morning @coordinator can you check the queue?' }] }) });
+          }
+          return baseHandle(route);
+        },
+      };
+      const posted = await open(browser, feedSrv, '/board');
+      await posted.page.waitForSelector('#boardWorkers .board-coordinator');
+      assert.equal(await posted.page.textContent('#boardWorkers .board-coordinator .board-worker-state'), 'standby', 'a mention-only coordinator reads standby until it replies');
+      assert.ok((await posted.page.textContent('#boardWorkers')).includes('No active native workers'), 'the empty worker list still explains itself beside the coordinator');
+      await posted.context.close();
+    }
+
+    {
+      // Widescreen (>= 1100px) Left/Right split-pane layout: empty inspector quick-pick, side-by-side panes with
+      // aligned composers and zero page double-scroll, draggable/keyboard resizer persisted in localStorage,
+      // collapse to full width, Split toggle reopen, and narrow (< 1100px) vertical stacked fallback.
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const splitSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                coordinator_online: true,
+                workers: [
+                  { worker_id: 'w1', name: 'alice', flavor: 'sushi', state: 'running', turns: 4, tool_calls: 6, prompt_tokens: 40000, cached_tokens: 36000 },
+                  { worker_id: 'w2', name: 'bob', flavor: 'sushi', state: 'idle', turns: 2, tool_calls: 1 },
+                ],
+              }),
+            });
+          }
+          if (url.pathname === '/api/board/workers/w1/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'alice',
+                state: 'running',
+                turns: 4,
+                tool_calls: 6,
+                head: 1,
+                counts: { lifecycle: 1, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
+                entries: [{ seq: 1, ts_ms: Date.now(), turn: 4, category: 'lifecycle', kind: 'turn_start', summary: 'turn 4 started' }],
+              }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const wide = await open(browser, splitSrv, '/board', { viewport: { width: 1600, height: 960 } });
+      await wide.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      await wide.page.waitForSelector('#boardInspectorEmpty:not([hidden])');
+      assert.equal(await wide.page.getAttribute('#boardSplitToggle', 'aria-pressed'), 'true', 'split toggle reflects open right pane');
+      assert.equal(await wide.page.isVisible('#boardSplitResizer'), true, 'resizer handle visible in widescreen split');
+      assert.equal(await wide.page.textContent('#boardInspectorQuickPick'), 'Inspect @alice', 'quick-pick targets first running worker');
+
+      const emptyGeom = await wide.page.evaluate(() => {
+        const feed = document.getElementById('boardFeedCard').getBoundingClientRect();
+        const empty = document.getElementById('boardInspectorEmpty').getBoundingClientRect();
+        return { feed, empty };
+      });
+      assert.ok(emptyGeom.feed.right < emptyGeom.empty.left, 'empty inspector sits to the right of Messages on widescreen');
+      assert.ok(Math.abs(emptyGeom.feed.top - emptyGeom.empty.top) <= 1, 'Messages and empty inspector align at top');
+
+      // Quick-pick opens worker live stream side-by-side right next to Messages.
+      await wide.page.click('#boardInspectorQuickPick');
+      await wide.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await wide.page.waitForSelector('#boardLogList .board-log-entry');
+      assert.equal(await wide.page.isHidden('#boardInspectorEmpty'), true, 'empty inspector hides once worker stream opens');
+
+      const splitGeom = await wide.page.evaluate(() => {
+        const panel = document.getElementById('boardPanel');
+        const feed = document.getElementById('boardFeedCard').getBoundingClientRect();
+        const drawer = document.getElementById('boardLogDrawer').getBoundingClientRect();
+        const feedComp = document.getElementById('boardComposer').getBoundingClientRect();
+        const sessComp = document.getElementById('boardSessionComposer').getBoundingClientRect();
+        return {
+          scrollH: panel.scrollHeight,
+          clientH: panel.clientHeight,
+          feed,
+          drawer,
+          feedCompTop: feedComp.top,
+          sessCompTop: sessComp.top,
+        };
+      });
+      assert.ok(splitGeom.feed.right < splitGeom.drawer.left, 'worker stream sits to the right of Messages on widescreen');
+      assert.ok(Math.abs(splitGeom.feed.top - splitGeom.drawer.top) <= 1, 'Messages and worker stream share top edge');
+      assert.ok(Math.abs(splitGeom.feed.height - splitGeom.drawer.height) <= 1, 'Messages and worker stream share full workspace height');
+      assert.ok(Math.abs(splitGeom.feedCompTop - splitGeom.sessCompTop) <= 2, 'left and right pinned composers align horizontally');
+      assert.equal(splitGeom.scrollH, splitGeom.clientH, 'widescreen split fills viewport without outer panel double-scroll');
+
+      // Keyboard resizer adjusts split %, ignores modifier shortcuts, persists in localStorage, and double-click resets to 52%.
+      const widthBeforeResize = splitGeom.feed.width;
+      await wide.page.focus('#boardSplitResizer');
+      await wide.page.keyboard.press('Alt+ArrowLeft');
+      assert.equal(await wide.page.getAttribute('#boardSplitResizer', 'aria-valuenow'), '52', 'Alt+ArrowLeft is not swallowed by resizer');
+      await wide.page.keyboard.press('ArrowRight');
+      await wide.page.keyboard.press('ArrowRight');
+      await wide.page.keyboard.press('ArrowRight');
+      const afterResize = await wide.page.evaluate(() => ({
+        width: document.getElementById('boardFeedCard').getBoundingClientRect().width,
+        stored: localStorage.getItem('sushi-board-split-pct'),
+        now: document.getElementById('boardSplitResizer').getAttribute('aria-valuenow'),
+      }));
+      assert.ok(afterResize.width > widthBeforeResize + 20, 'ArrowRight widens Messages pane');
+      assert.equal(afterResize.stored, '58', 'split ratio persists in localStorage');
+      assert.equal(afterResize.now, '58', 'separator aria-valuenow updates');
+      await wide.page.dblclick('#boardSplitResizer');
+      assert.equal(await wide.page.evaluate(() => localStorage.getItem('sushi-board-split-pct')), '52', 'double-click resets split to default');
+
+      // Pointer drag moves split and always cleans up body.board-resizing (both real mouse drag and off-handle window release).
+      const rbox = await wide.page.locator('#boardSplitResizer').boundingBox();
+      await wide.page.mouse.move(rbox.x + rbox.width / 2, rbox.y + rbox.height / 2);
+      await wide.page.mouse.down();
+      assert.equal(await wide.page.evaluate(() => document.body.classList.contains('board-resizing')), true, 'pointerdown activates board-resizing');
+      await wide.page.mouse.move(rbox.x - 120, rbox.y + rbox.height / 2, { steps: 4 });
+      await wide.page.mouse.up();
+      const afterDrag = await wide.page.evaluate(() => ({
+        resizing: document.body.classList.contains('board-resizing'),
+        pct: Number(localStorage.getItem('sushi-board-split-pct')),
+      }));
+      assert.equal(afterDrag.resizing, false, 'pointerup clears body.board-resizing');
+      assert.ok(afterDrag.pct < 50 && afterDrag.pct >= 30, `pointer drag persisted narrowed split (${afterDrag.pct})`);
+
+      // Synthetic pointerdown + window pointerup (simulating failed setPointerCapture / off-handle release) also cleans up.
+      const stuckAfterSynthetic = await wide.page.evaluate(() => {
+        const res = document.getElementById('boardSplitResizer');
+        res.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 77, clientX: 700, bubbles: true }));
+        const during = document.body.classList.contains('board-resizing');
+        window.dispatchEvent(new PointerEvent('pointerup', { button: 0, pointerId: 77, clientX: 700, bubbles: true }));
+        return { during, after: document.body.classList.contains('board-resizing') };
+      });
+      assert.deepEqual(stuckAfterSynthetic, { during: true, after: false }, 'window pointerup clears board-resizing even without capture');
+
+      // Closing right pane smoothly lets Messages expand to full workspace width; Split toggle reopens it.
+      await wide.page.click('#boardLogClose');
+      assert.equal(await wide.page.isHidden('#boardLogDrawer'), true, 'Close hides worker stream');
+      assert.equal(await wide.page.isHidden('#boardInspectorEmpty'), true, 'Close keeps empty inspector collapsed');
+      assert.equal(await wide.page.isHidden('#boardSplitResizer'), true, 'Close hides resizer');
+      assert.equal(await wide.page.getAttribute('#boardSplitToggle', 'aria-pressed'), 'false', 'Split toggle reflects collapsed state');
+      const fullWidth = await wide.page.evaluate(() => ({
+        feedW: document.getElementById('boardFeedCard').getBoundingClientRect().width,
+        wsW: document.getElementById('boardWorkspace').getBoundingClientRect().width,
+      }));
+      assert.ok(Math.abs(fullWidth.feedW - fullWidth.wsW) <= 1, 'collapsed split lets Messages use 100% workspace width');
+
+      await wide.page.click('#boardSplitToggle');
+      await wide.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      assert.equal(await wide.page.textContent('#boardLogTitle'), '@alice', 'Split toggle reopens previously inspected worker');
+      assert.equal(await wide.page.getAttribute('#boardLogTitle', 'title'), '@alice', 'worker title exposes full name tooltip');
+      assert.deepEqual(wide.errors, [], 'no uncaught errors in widescreen split flow');
+      await wide.context.close();
+
+      // Corrupted/whitespace localStorage values fall back or clamp cleanly; long worker name truncates without overlapping actions.
+      const wsSeed = await open(browser, splitSrv, '/board', {
+        viewport: { width: 1100, height: 720 },
+        storage: { 'sushi-board-split-pct': '   ' },
+      });
+      await wsSeed.page.waitForSelector('#boardInspectorEmpty:not([hidden])');
+      assert.equal(await wsSeed.page.getAttribute('#boardSplitResizer', 'aria-valuenow'), '52', 'whitespace localStorage falls back to default 52');
+      await wsSeed.context.close();
+
+      const longSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            const workers = Array.from({ length: 12 }, (_, i) => ({
+              worker_id: `w${i + 1}`,
+              name: i === 0 ? 'opt-very-long-worker-name-sampling-logits' : `worker-fleet-node-${i + 1}`,
+              flavor: 'sushi',
+              state: 'running',
+              turns: 10 + i,
+              tool_calls: 20 + i,
+            }));
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ coordinator_online: true, workers }) });
+          }
+          if (url.pathname === '/api/board/workers/w1/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'opt-very-long-worker-name-sampling-logits',
+                state: 'running',
+                turns: 10,
+                tool_calls: 20,
+                head: 1,
+                counts: { lifecycle: 1, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
+                entries: [{ seq: 1, ts_ms: Date.now(), turn: 10, category: 'lifecycle', kind: 'turn_start', summary: 'turn 10 started' }],
+              }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const tight = await open(browser, longSrv, '/board', {
+        viewport: { width: 1100, height: 720 },
+        storage: { 'sushi-board-split-pct': '999' },
+      });
+      await tight.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      assert.equal(await tight.page.getAttribute('#boardSplitResizer', 'aria-valuenow'), '70', 'out-of-range localStorage clamps to 70');
+      await tight.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await tight.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await tight.page.click('#boardClear');
+      await tight.page.waitForSelector('#boardClearConfirm:not([hidden])');
+      const tightGeom = await tight.page.evaluate(() => {
+        const title = document.getElementById('boardLogTitle').getBoundingClientRect();
+        const actions = document.querySelector('#boardLogDrawer .board-log-actions').getBoundingClientRect();
+        const body = document.getElementById('boardSessionBody').getBoundingClientRect();
+        return { titleRight: title.right, actionsLeft: actions.left, bodyH: body.height };
+      });
+      assert.ok(tightGeom.titleRight <= tightGeom.actionsLeft + 1, `long title truncates without overlapping actions (${tightGeom.titleRight} <= ${tightGeom.actionsLeft})`);
+      assert.ok(tightGeom.bodyH >= 140, `viewport-locked session body stays >= 140px with 12 workers + confirm bar (got ${tightGeom.bodyH})`);
+      await tight.context.close();
+
+      // Short wide viewport (< 680px height): falls back out of viewport-lock while keeping composers aligned & session body >= 140px.
+      const shortWide = await open(browser, longSrv, '/board', { viewport: { width: 1280, height: 500 } });
+      await shortWide.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      await shortWide.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await shortWide.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      const shortGeom = await shortWide.page.evaluate(() => {
+        const feedCard = document.getElementById('boardFeedCard').getBoundingClientRect();
+        const feedComp = document.getElementById('boardComposer').getBoundingClientRect();
+        const sessComp = document.getElementById('boardSessionComposer').getBoundingClientRect();
+        const sessBody = document.getElementById('boardSessionBody').getBoundingClientRect();
+        return {
+          gapBelowFeedComp: Math.abs(feedCard.bottom - feedComp.bottom),
+          compDelta: Math.abs(feedComp.top - sessComp.top),
+          sessBodyH: sessBody.height,
+        };
+      });
+      assert.ok(shortGeom.gapBelowFeedComp <= 2, `short wide viewport pins Messages composer to card bottom (gap ${shortGeom.gapBelowFeedComp})`);
+      assert.ok(shortGeom.compDelta <= 2, `short wide viewport keeps composers aligned (delta ${shortGeom.compDelta})`);
+      assert.ok(shortGeom.sessBodyH >= 140, `short wide viewport keeps session body >= 140px (got ${shortGeom.sessBodyH})`);
+      await shortWide.context.close();
+
+      // Offline state disables #boardSplitToggle cleanly.
+      const offSrv = {
+        async handle(route) {
+          const p = new URL(route.request().url()).pathname;
+          if (p.startsWith('/api/board/')) return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'off' }) });
+          return baseHandle(route);
+        },
+      };
+      const offBoard = await open(browser, offSrv, '/board', { viewport: { width: 1440, height: 900 } });
+      await offBoard.page.waitForSelector('#boardOffline:not([hidden])');
+      assert.equal(await offBoard.page.isDisabled('#boardSplitToggle'), true, 'offline board disables Split toggle');
+      await offBoard.context.close();
+
+      // Narrow (< 1100px) fallback stacks vertically without resizer or empty inspector.
+      const narrow = await open(browser, splitSrv, '/board', { viewport: { width: 900, height: 900 } });
+      await narrow.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      assert.equal(await narrow.page.isVisible('#boardInspectorEmpty'), false, 'empty inspector stays hidden on narrow viewports');
+      assert.equal(await narrow.page.isVisible('#boardSplitToggle'), false, 'Split toggle hides on narrow viewports');
+      await narrow.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await narrow.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      const narrowGeom = await narrow.page.evaluate(() => ({
+        scrollW: document.documentElement.scrollWidth,
+        resizerVis: getComputedStyle(document.getElementById('boardSplitResizer')).display !== 'none',
+        feed: document.getElementById('boardFeedCard').getBoundingClientRect(),
+        drawer: document.getElementById('boardLogDrawer').getBoundingClientRect(),
+      }));
+      assert.equal(narrowGeom.scrollW, 900, 'narrow board has zero horizontal overflow');
+      assert.equal(narrowGeom.resizerVis, false, 'resizer hidden on narrow stacked layout');
+      assert.ok(narrowGeom.drawer.bottom <= narrowGeom.feed.top + 1, 'narrow fallback stacks worker stream above Messages');
+      assert.ok(Math.abs(narrowGeom.drawer.width - narrowGeom.feed.width) <= 1, 'stacked cards share full width');
+      assert.deepEqual(narrow.errors, [], 'no uncaught errors in narrow fallback flow');
+      await narrow.context.close();
+    }
+
+    {
+      // Board Markdown rendering (both panes): GFM tables, headings, lists, inline & fenced code,
+      // DOMPurify XSS neutralization, smart @mention pills (skipping code/links/Zig builtins/emails),
+      // plain monospace tool output, and zero horizontal overflow on wide tables in widescreen split pane.
+      const msg40Text = [
+        '@coordinator [DONE] @opt-encoder-quant — 12 proven @Vector winners, all bit-exact, all in src/encoder/ + src/exl3/ (also avoid `@coordinator`, @mulAdd, @import, @shuffle, @truncate, and a@b.com).',
+        '',
+        '## PROVEN WINS (all 0 mismatches, bit-exact u32/u64 compare, M5 Ultra ReleaseFast)',
+        '| # | Kernel | file:line | Prod size | Speedup | GB/s | Proof |',
+        '|---|--------|-----------|-----------|---------|------|-------|',
+        '| 1 | 128-pt Walsh-Hadamard over contiguous runs (`fwht`/`hadamardCols`) | src/encoder/quantize.zig:34-49,76-86 | 2304x5120 (11.8M) | **4.43x** | 19.4 | hadamard_cols.zig |',
+        '| 2 | strided per-output-channel RMS scale | src/encoder/quantize.zig:155-164 | 2304x5120 | **4.04x** | 14.6 | out_scales.zig |',
+        '| 3 | F32->BF16 RNE narrowing (`bf16FromF32`) | src/encoder/pack.zig:189-192 (+stq_tensor.zig:735) | 11.8M | **4.86x** | 62.9 | bf16_from_f32.zig |',
+        '| 4 | LDLQ error-feedback rank-16 update (`@mulAdd`) | src/encoder/quantize.zig:646-655,668-676 | 512x1024 full schedule | **3.73x** | — | ldlq_feedback.zig |',
+        '| 5 | block-LDL factor row multiply (`chol @ inv16`) | src/encoder/quantize.zig:441-449 | n=5120 | **2.67x** | — | ldl_block_row.zig |',
+        '| 6 | GPTQ block error propagation | src/encoder/gptq.zig:221-236 | in=5120 | **3.80x** | — | gptq_propagate.zig |',
+        '| 7 | GPTQ intra-block column feedback | src/encoder/gptq.zig:214-216 | in=5120 | **2.43x** | — | gptq_column.zig |',
+        '| 8 | Fisher per-output-channel scale search | src/encoder/fisher.zig:101-123 | 2304x5120 | **3.68x** | 12.1 | fisher_scales.zig |',
+        '| 9 | Hessian rotation scaling | src/encoder/quantize.zig:214-216 | n=2304 | **2.26x** | 60.8 | rotated_hessian.zig |',
+        '| 10 | exact f64 LoRA merge (`addLoraDelta`) | src/encoder/dsv41_loop_fold.zig:89-104 | 5120x64x5120 | **5.09x** | — | lora_delta.zig |',
+        '| 11 | strided 128-pt Hadamard down dense EXL3 bank columns (`runStrip`) | src/exl3/linear.zig:793-797 | 2304x5120 | **3.19x** | 4.8 | exl3_col_hadamard.zig |',
+        '| 12 | GPTQ dequantized-weight materialization (`code*scale+bias`) | src/encoder/gptq.zig:238-244 | 5120x5120 (26.2M) | **7.47x** | 66.3 | gptq_deq.zig |',
+        '',
+        '## REUSABLE NEON PRIMITIVES (share with @all)',
+        '- **`fwhtVec`**: `@Vector(8,f32)` x 16 lanes = 128-pt FWHT with `@shuffle` + sign-bit xor.',
+        '- **`bf16FromF32x8`**: `@truncate` to `@Vector(8,u16)` — bit-identical incl. NaN/Inf.',
+        '',
+        '> Note: never substitute `@mulAdd` for scalar `a*b + c` unless scalar already fuses.',
+        '',
+        '```zig',
+        '// @coordinator @all inside fenced code must stay plain code',
+        'const v = @Vector(8, f32);',
+        '```',
+        '',
+        'See [spec @bob](https://example.com/@bob), ![img](https://example.com/pic.png), [bad](javascript:alert(1)), <img src=x onerror="window.__mdXss=1">, <script>window.__mdXss=2</script>.',
+      ].join('\n');
+
+      let viewImageCalls = 0;
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const mdSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          const p = url.pathname;
+          if (p === '/v1/tools' && route.request().method() === 'POST') {
+            try {
+              if (route.request().postDataJSON()?.name === 'view_image') viewImageCalls += 1;
+            } catch {}
+          }
+          if (p === '/api/board/messages') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                head: 40,
+                messages: [{ seq: 40, agent: 'opt-encoder-quant', ts_ms: 1796654952000, text: msg40Text }],
+              }),
+            });
+          }
+          if (p === '/api/board/wait') {
+            await new Promise((r) => setTimeout(r, 400));
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ head: 40, timed_out: true, cancelled: false, messages: [] }) });
+          }
+          if (p === '/api/board/workers') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                coordinator_online: true,
+                workers: [
+                  { worker_id: 'w1', name: 'opt-encoder-quant', flavor: 'sushi', state: 'running', turns: 14, tool_calls: 28, prompt_tokens: 182000, cached_tokens: 165000, completion_tokens: 6100, active_tool: 'bash' },
+                ],
+              }),
+            });
+          }
+          if (p === '/api/board/workers/w1/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'opt-encoder-quant',
+                state: 'running',
+                turns: 14,
+                tool_calls: 28,
+                prompt_tokens: 182000,
+                cached_tokens: 165000,
+                completion_tokens: 6100,
+                head: 4,
+                counts: { lifecycle: 0, thinking: 1, assistant: 1, tool: 1, board: 1, usage: 0 },
+                live: {
+                  turn: 14,
+                  active_tool: 'bash',
+                  active_tool_args: 'python3 run_vec_bench.py **not-bold**',
+                  thinking_text: '### Next check\n- Verify **`gptq_deq`** bit-exactness\n- Ignore <img src=x onerror="window.__mdXss=3">',
+                  thinking_chars: 1400,
+                  assistant_text: 'Running final verification for **`bf16FromF32x8`** with [bad](javascript:alert(1)).',
+                  streaming_chars: 320,
+                },
+                entries: [
+                  {
+                    seq: 1,
+                    ts_ms: 1796654900000,
+                    turn: 13,
+                    category: 'thinking',
+                    kind: 'thinking_delta',
+                    summary: 'Checking NEON vector width',
+                    text: '### Vector plan\n- Compare `@Vector(8,f32)` vs scalar\n- **Zero** rounding drift <script>window.__mdXss=4</script>',
+                  },
+                  {
+                    seq: 2,
+                    ts_ms: 1796654910000,
+                    turn: 13,
+                    category: 'tool',
+                    kind: 'tool_end',
+                    tool: 'bash',
+                    is_error: false,
+                    duration_ms: 412,
+                    summary: 'python3 run_vec_bench.py **raw**',
+                    text: '| col | val |\n|---|---|\n| **not_bold** | 7.47x |',
+                  },
+                  {
+                    seq: 3,
+                    ts_ms: 1796654920000,
+                    turn: 13,
+                    category: 'board',
+                    kind: 'board_steer',
+                    summary: 'Steered by @coordinator: check `@mulAdd` & @Vector',
+                    text: '@opt-encoder-quant report **all** wins to @all <img src=x onerror="window.__mdXss=5">',
+                  },
+                  {
+                    seq: 4,
+                    ts_ms: 1796654930000,
+                    turn: 13,
+                    category: 'assistant',
+                    kind: 'assistant_message',
+                    summary: 'Bench summary',
+                    text: '### Summary\n- **12/12** proofs passed (`0` mismatches)\n- Ready for [docs](https://example.com/docs) & [bad](javascript:alert(1))',
+                  },
+                ],
+              }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const mdView = await open(browser, mdSrv, '/board', { viewport: { width: 1440, height: 900 } });
+      await mdView.page.waitForSelector('#boardFeed .board-msg');
+      await mdView.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await mdView.page.waitForSelector('#boardLogList .board-log-entry');
+
+      const mdCheck = await mdView.page.evaluate(() => {
+        const msg = document.querySelector('#boardFeed .board-msg');
+        const body = msg.querySelector('.board-msg-body');
+        const tableWrap = body.querySelector('.table-wrap');
+        const feedCard = document.getElementById('boardFeedCard');
+        const feed = document.getElementById('boardFeed');
+        const mentions = [...body.querySelectorAll('.board-mention')].map((n) => ({
+          text: n.textContent,
+          isAll: n.classList.contains('all'),
+        }));
+        const codeMentions = body.querySelectorAll('code .board-mention, pre .board-mention, a .board-mention').length;
+        const jsLinks = [...document.querySelectorAll('#boardPanel a[href]')].filter((a) => !/^https?:\/\//i.test(a.getAttribute('href') || '')).length;
+
+        const thinkEntry = document.querySelector('#boardLogList .entry-thinking');
+        const toolEntry = document.querySelector('#boardLogList .entry-tool');
+        const boardEntry = document.querySelector('#boardLogList .entry-board');
+        const asstEntry = document.querySelector('#boardLogList .entry-assistant');
+        const live = document.getElementById('boardSessionLive');
+
+        return {
+          xss: window.__mdXss ?? null,
+          imgs: document.querySelectorAll('#boardPanel img').length,
+          scripts: document.querySelectorAll('#boardPanel script').length,
+          jsLinks,
+          h2Count: body.querySelectorAll('h2').length,
+          tableCount: body.querySelectorAll('table').length,
+          theadTh: body.querySelectorAll('thead th').length,
+          tbodyTr: body.querySelectorAll('tbody tr').length,
+          strongCount: body.querySelectorAll('strong').length,
+          codeCount: body.querySelectorAll('code').length,
+          ulLiCount: body.querySelectorAll('ul > li').length,
+          blockquoteCount: body.querySelectorAll('blockquote').length,
+          codeBlockCount: body.querySelectorAll('.code-block pre code').length,
+          codeCopySvg: body.querySelectorAll('.code-block .cb-actions svg use').length,
+          mentions,
+          codeMentions,
+          docScrollW: document.documentElement.scrollWidth,
+          panelOverflow: document.getElementById('boardPanel').scrollWidth - document.getElementById('boardPanel').clientWidth,
+          feedOverflow: feed.scrollWidth - feed.clientWidth,
+          msgOverflow: msg.scrollWidth - msg.clientWidth,
+          tableWrapRightOk: tableWrap.getBoundingClientRect().right <= feedCard.getBoundingClientRect().right + 1,
+          // Right pane checks
+          thinkHasH3: !!thinkEntry.querySelector('.board-log-detail-md h3'),
+          thinkHasStrong: !!thinkEntry.querySelector('.board-log-detail-md strong'),
+          thinkHasCode: !!thinkEntry.querySelector('.board-log-detail-md code'),
+          toolHasPre: !!toolEntry.querySelector('.board-log-detail pre.mono'),
+          toolHasTable: toolEntry.querySelectorAll('table').length,
+          toolHasStrong: toolEntry.querySelectorAll('strong').length,
+          boardMentions: [...boardEntry.querySelectorAll('.board-mention')].map((n) => n.textContent),
+          boardHasStrong: !!boardEntry.querySelector('.board-log-detail-md strong'),
+          asstHasH3: !!asstEntry.querySelector('.board-log-assistant-body h3'),
+          asstHasStrong: !!asstEntry.querySelector('.board-log-assistant-body strong'),
+          asstHasCode: !!asstEntry.querySelector('.board-log-assistant-body code'),
+          asstHasUl: !!asstEntry.querySelector('.board-log-assistant-body ul'),
+          liveThinkHasH3: !!live.querySelector('.live-thinking .board-live-md h3'),
+          liveThinkHasStrong: !!live.querySelector('.live-thinking .board-live-md strong'),
+          liveAsstHasStrong: !!live.querySelector('.live-assistant .board-live-md strong'),
+          liveToolHasStrong: live.querySelectorAll('.live-tool strong').length,
+        };
+      });
+
+      assert.equal(mdCheck.xss, null, 'XSS payloads in left/right panes must not execute');
+      assert.equal(mdCheck.imgs, 0, 'board Markdown renders zero <img> tags');
+      assert.equal(mdCheck.scripts, 0, 'board Markdown renders zero <script> tags');
+      assert.equal(mdCheck.jsLinks, 0, 'javascript: links are neutralized');
+      assert.equal(viewImageCalls, 0, 'board Markdown image links must not trigger view_image fetches');
+      assert.equal(mdCheck.h2Count, 2, 'renders Markdown headings');
+      assert.equal(mdCheck.tableCount, 1, 'renders GFM table');
+      assert.equal(mdCheck.theadTh, 7, 'renders 7 table header columns');
+      assert.equal(mdCheck.tbodyTr, 12, 'renders all 12 table rows');
+      assert.ok(mdCheck.strongCount >= 14, 'renders **bold** inside table cells & lists');
+      assert.ok(mdCheck.codeCount >= 10, 'renders inline & fenced <code>');
+      assert.equal(mdCheck.ulLiCount, 2, 'renders unordered list items');
+      assert.equal(mdCheck.blockquoteCount, 1, 'renders blockquote');
+      assert.equal(mdCheck.codeBlockCount, 1, 'renders fenced code block');
+      assert.equal(mdCheck.codeCopySvg, 1, 'preserves copy icon inside code block after DOMPurify');
+      assert.deepEqual(
+        mdCheck.mentions,
+        [
+          { text: '@coordinator', isAll: false },
+          { text: '@opt-encoder-quant', isAll: false },
+          { text: '@all', isAll: true },
+        ],
+        'only real lowercase prose mentions become pills (never code spans, links, @Vector/@mulAdd/@import/@shuffle/@truncate, or emails)',
+      );
+      assert.equal(mdCheck.codeMentions, 0, 'zero .board-mention pills inside <code>, <pre>, or <a>');
+      assert.equal(mdCheck.docScrollW, 1440, 'wide 7-col table causes zero page horizontal overflow');
+      assert.ok(mdCheck.panelOverflow <= 1, `zero horizontal overflow on #boardPanel (got ${mdCheck.panelOverflow})`);
+      assert.ok(mdCheck.feedOverflow <= 1, `zero horizontal overflow on #boardFeed (got ${mdCheck.feedOverflow})`);
+      assert.ok(mdCheck.msgOverflow <= 1, `zero horizontal overflow on .board-msg (got ${mdCheck.msgOverflow})`);
+      assert.equal(mdCheck.tableWrapRightOk, true, 'table wrapper stays cleanly inside split-pane card');
+
+      // Clicking a .board-mention pill inserts it into #boardInput.
+      await mdView.page.click('#boardFeed .board-msg .board-mention >> nth=1');
+      assert.equal(await mdView.page.inputValue('#boardInput'), '@opt-encoder-quant ', 'clicking .board-mention inserts @name into composer');
+
+      // Right pane Markdown vs plain monospace tool output.
+      assert.equal(mdCheck.thinkHasH3 && mdCheck.thinkHasStrong && mdCheck.thinkHasCode, true, 'thinking entry renders Markdown');
+      assert.equal(mdCheck.toolHasPre, true, 'tool output stays <pre class="mono">');
+      assert.equal(mdCheck.toolHasTable, 0, 'tool output does not render pipe tables as HTML');
+      assert.equal(mdCheck.toolHasStrong, 0, 'tool output does not parse **bold**');
+      assert.deepEqual(mdCheck.boardMentions, ['@coordinator', '@opt-encoder-quant', '@all'], 'board log entry decorates only valid mentions');
+      assert.equal(mdCheck.boardHasStrong, true, 'board log entry renders Markdown');
+      assert.equal(mdCheck.asstHasH3 && mdCheck.asstHasStrong && mdCheck.asstHasCode && mdCheck.asstHasUl, true, 'assistant entry renders Markdown');
+      assert.equal(mdCheck.liveThinkHasH3 && mdCheck.liveThinkHasStrong, true, 'live thinking card renders Markdown');
+      assert.equal(mdCheck.liveAsstHasStrong, true, 'live assistant card renders Markdown');
+      assert.equal(mdCheck.liveToolHasStrong, 0, 'live tool card stays plain monospace');
+      assert.deepEqual(mdView.errors, [], 'no uncaught errors in board Markdown flow');
+      await mdView.context.close();
+    }
+
     console.log('Web UI shell: passed');
   } finally {
     await browser.close();

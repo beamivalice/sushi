@@ -27,6 +27,8 @@
   <symbol id="i-sliders" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 8h9m5 0h2M4 16h3m5 0h8"/><circle cx="15.5" cy="8" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9.5" cy="16" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/></symbol>
   <symbol id="i-pulse" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 12h4l2.5-6 4 12 2.5-6h5"/></symbol>
   <symbol id="i-chat" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M4 5h16v11H10l-5 4v-4H4Z"/></symbol>
+  <symbol id="i-board" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M7.5 9.5h9M7.5 14h6"/></symbol>
+  <symbol id="i-split" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path stroke="currentColor" stroke-width="2" d="M12 4.5v15"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4.5" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m11.3 11.7 8.2-8.2m-3 3 2.5 2.5m-5-.5 2 2"/></symbol>
 </svg>
 
@@ -58,6 +60,7 @@
     <a id="navChat" href="/chat" aria-label="Chat"><svg class="nav-i" aria-hidden="true"><use href="#i-chat"/></svg><span class="nav-l">Chat</span></a>
     <a id="navModels" href="/models" aria-label="Models"><svg class="nav-i" aria-hidden="true"><use href="#i-box"/></svg><span class="nav-l">Models</span><span class="nav-dot" id="navModelsDot" title="New model packs to download" hidden></span></a>
     <a id="navSettings" href="/settings" aria-label="Settings"><svg class="nav-i" aria-hidden="true"><use href="#i-sliders"/></svg><span class="nav-l">Settings</span></a>
+    <a id="navBoard" href="/board" aria-label="Board"><svg class="nav-i" aria-hidden="true"><use href="#i-board"/></svg><span class="nav-l">Board</span></a>
   </nav>
   <span class="spacer"></span>
   <div class="topbar-actions">
@@ -396,6 +399,155 @@
       <div class="card-b"><div class="kv"><span>Version</span><span id="aboutVersion">-</span></div>
         <div class="bulk" style="margin-top:12px"><button class="btn sm" id="forgetKeyButton" type="button" hidden>Forget the API key</button></div></div>
     </section>
+  </div>
+</section>
+<section id="boardPanel" class="panel page" aria-label="Board" hidden>
+  <div class="page-head">
+    <div class="in">
+      <div class="titles">
+        <h1>Board</h1>
+        <p class="sub">Centralized MCP message board &amp; live worker fleet</p>
+      </div>
+      <div class="board-head-actions">
+        <span class="board-status"><span class="dot" id="boardStatusDot"></span><span id="boardStatusLabel">Idle</span></span>
+        <button class="btn sm board-split-toggle" id="boardSplitToggle" type="button" aria-pressed="false" title="Toggle side-by-side worker stream pane"><svg width="13" height="13" aria-hidden="true"><use href="#i-split"/></svg>Split</button>
+        <button class="btn sm" id="boardRefresh" type="button"><svg width="13" height="13" aria-hidden="true"><use href="#i-refresh"/></svg>Refresh</button>
+        <button class="btn sm danger" id="boardClear" type="button" aria-expanded="false" aria-controls="boardClearConfirm"><svg width="13" height="13" aria-hidden="true"><use href="#i-trash"/></svg>Clear</button>
+      </div>
+    </div>
+    <div id="boardClearConfirm" class="board-clear-confirm" role="region" aria-label="Confirm clear board" hidden>
+      <div class="in">
+        <span class="board-clear-prompt">Clear all board messages?</span>
+        <div class="board-clear-actions">
+          <button class="btn sm danger-fill" id="boardClearYes" type="button">Yes</button>
+          <button class="btn sm" id="boardClearCancel" type="button">Cancel</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="page-body board-body">
+    <section class="card" id="boardOffline" hidden>
+      <div class="card-h" id="boardOfflineTitle">MCP message board is off</div>
+      <div class="card-b board-offline-body">
+        <p id="boardOfflineDetail">Start sushi with <code>--mcp-port 12346</code> (or enable the HTTP MCP server in Settings) to use the live message board.</p>
+        <div class="bulk">
+          <button class="btn sm primary" id="boardOpenSettings" type="button">Open Settings</button>
+          <button class="btn sm" id="boardRetry" type="button">Retry</button>
+        </div>
+      </div>
+    </section>
+    <div id="boardContent" class="board-layout">
+      <section class="card" id="boardWorkersCard">
+        <div class="card-h">
+          <span>Workers</span>
+          <span class="sub muted num" id="boardWorkerCount" aria-live="polite">0 workers</span>
+        </div>
+        <div class="card-b">
+          <div id="boardWorkers" class="board-workers"></div>
+        </div>
+      </section>
+      <div id="boardWorkspace" class="board-workspace">
+        <section class="card board-feed-card" id="boardFeedCard">
+          <div class="card-h">
+            <span>Messages</span>
+            <span class="sub muted" id="boardFeedback" aria-live="polite"></span>
+          </div>
+          <div class="board-feed-wrap">
+            <div id="boardEmpty" class="board-empty">No messages yet. Post below as <code>@user</code>, or mention <code>@all</code> / <code>@worker-name</code>.</div>
+            <div id="boardFeed" class="board-feed" aria-live="polite"></div>
+          </div>
+          <div id="boardComposer" class="board-composer">
+            <textarea id="boardInput" rows="1" placeholder="Post to board as @user (Enter to send, Shift+Enter for a new line; @name or @all steers live workers)" aria-label="Board message"></textarea>
+            <div class="board-composer-actions">
+              <div id="boardDeliveryWrap" class="board-delivery-wrap">
+                <button id="boardDelivery" class="board-delivery" type="button" value="auto" data-value="auto" aria-haspopup="listbox" aria-expanded="false" aria-controls="boardDeliveryMenu" aria-label="Delivery mode: Auto" title="How mentioned workers receive this post">
+                  <span id="boardDeliveryLabel" class="board-delivery-label">Auto</span>
+                  <svg class="board-delivery-chev" width="12" height="12" viewBox="0 0 16 16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="m4 6 4 4 4-4"/></svg>
+                </button>
+                <div id="boardDeliveryMenu" class="board-delivery-menu" role="listbox" aria-label="Delivery mode" hidden>
+                  <button type="button" class="board-delivery-opt selected" role="option" data-value="auto" aria-selected="true">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Auto</span>
+                      <span class="board-delivery-opt-sub">Steer running, wake idle</span>
+                    </span>
+                  </button>
+                  <button type="button" class="board-delivery-opt" role="option" data-value="steer" aria-selected="false">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Steer</span>
+                      <span class="board-delivery-opt-sub">Interrupt active turn now</span>
+                    </span>
+                  </button>
+                  <button type="button" class="board-delivery-opt" role="option" data-value="follow_up" aria-selected="false">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Follow-up</span>
+                      <span class="board-delivery-opt-sub">Queue after current turn</span>
+                    </span>
+                  </button>
+                  <button type="button" class="board-delivery-opt" role="option" data-value="none" aria-selected="false">
+                    <span class="board-delivery-opt-check" aria-hidden="true"><svg width="13" height="13"><use href="#i-check"/></svg></span>
+                    <span class="board-delivery-opt-text">
+                      <span class="board-delivery-opt-name">Silent (no wake)</span>
+                      <span class="board-delivery-opt-sub">Post to board only</span>
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <button class="btn primary" id="boardSend" type="button" aria-label="Post message"><svg width="15" height="15" aria-hidden="true"><use href="#i-send"/></svg>Post</button>
+            </div>
+          </div>
+        </section>
+        <div id="boardSplitResizer" class="board-split-resizer" role="separator" aria-orientation="vertical" aria-label="Resize messages and worker session panes" aria-valuemin="30" aria-valuemax="70" aria-valuenow="52" tabindex="0" title="Drag to resize · Double-click to reset" hidden></div>
+        <section id="boardInspectorEmpty" class="card board-inspector-empty" aria-label="Worker stream inspector" hidden>
+          <div class="card-h">
+            <span>Worker stream</span>
+            <button class="icon-btn board-log-close" id="boardInspectorEmptyClose" type="button" aria-label="Collapse worker stream pane" title="Collapse split pane"><svg><use href="#i-x"/></svg></button>
+          </div>
+          <div class="board-inspector-empty-body">
+            <span class="board-inspector-empty-icon" aria-hidden="true"><svg width="20" height="20"><use href="#i-split"/></svg></span>
+            <div class="board-inspector-empty-title" id="boardInspectorEmptyTitle">Select a worker to inspect its live stream</div>
+            <p class="board-inspector-empty-sub" id="boardInspectorEmptySub">Click any worker pill above to watch live tool calls, thinking, and steer directly.</p>
+            <button class="btn sm primary" id="boardInspectorQuickPick" type="button" hidden></button>
+          </div>
+        </section>
+        <section id="boardLogDrawer" class="card board-log-drawer" aria-label="Worker session" hidden>
+          <div class="card-h board-log-head">
+            <div class="board-log-titles">
+              <div class="board-log-top">
+                <span id="boardLogTitle" class="board-log-title">Worker session</span>
+                <span id="boardLogState" class="board-log-state" hidden><span class="dot" id="boardLogStateDot"></span><span id="boardLogStateLabel"></span></span>
+                <span id="boardLogStats" class="board-log-stats num muted" hidden></span>
+              </div>
+              <span id="boardLogPath" class="board-log-path mono muted" hidden></span>
+            </div>
+            <div class="board-log-actions">
+              <button class="btn xs" id="boardSessionStop" type="button" title="Stop current turn (keeps worker alive)" hidden>Stop</button>
+              <button class="btn xs danger" id="boardSessionTerminate" type="button" title="Terminate worker" hidden>Terminate</button>
+              <button class="icon-btn board-log-close" id="boardLogClose" type="button" aria-label="Close worker session" title="Close"><svg><use href="#i-x"/></svg></button>
+            </div>
+          </div>
+          <div id="boardLogFilters" class="board-log-filters" role="group" aria-label="Log categories">
+            <button type="button" class="board-log-filter active" data-category="all" aria-pressed="true">All</button>
+            <button type="button" class="board-log-filter" data-category="thinking" aria-pressed="false">Thinking</button>
+            <button type="button" class="board-log-filter" data-category="tool" aria-pressed="false">Tool</button>
+            <button type="button" class="board-log-filter" data-category="board" aria-pressed="false">Board</button>
+            <button type="button" class="board-log-filter" data-category="assistant" aria-pressed="false">Assistant</button>
+            <button type="button" class="board-log-filter" data-category="usage" aria-pressed="false">Usage</button>
+            <button type="button" class="board-log-filter" data-category="lifecycle" aria-pressed="false">Lifecycle</button>
+          </div>
+          <div id="boardSessionBody" class="board-session-body">
+            <div id="boardLogList" class="board-log-list" aria-live="polite"></div>
+            <div id="boardSessionLive" class="board-session-live" aria-live="polite" hidden></div>
+          </div>
+          <div id="boardSessionComposer" class="board-session-composer">
+            <input id="boardSessionInput" type="text" placeholder="Message worker… (Enter to steer/wake)" aria-label="Message worker" autocomplete="off">
+            <button class="btn sm primary" id="boardSessionSend" type="button" aria-label="Send message to worker"><svg width="13" height="13" aria-hidden="true"><use href="#i-send"/></svg>Send</button>
+          </div>
+        </section>
+      </div>
+    </div>
   </div>
 </section>
 </main>

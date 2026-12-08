@@ -1,7 +1,7 @@
 /* ------------------------------------------------------------
    Markdown rendering (safe: built from DOM nodes, no innerHTML)
    ------------------------------------------------------------ */
-function inlineNodes(text) {
+function inlineNodes(text, opts = null) {
   const fragment = document.createDocumentFragment();
   // Strip private-use sentinel codepoints before code-span masking so literal U+E000/U+E001 in transcripts
   // can never collide with placeholders or index past `codes`.
@@ -12,7 +12,7 @@ function inlineNodes(text) {
   // TeX is shown as written: its backslashes and stars are not markdown.
   const masked = maskTex(codeMasked, codes)
     .replace(/\\([\\*_#+\-.!|>~])/g, (_, mark) => `\uE000${codes.push({ literal: mark }) - 1}\uE001`);
-  inlineStyled(masked, fragment, codes);
+  inlineStyled(masked, fragment, codes, opts);
   return fragment;
 }
 function maskTex(text, codes) {
@@ -106,7 +106,7 @@ function inlineText(text, host, codes, linkify = true) {
     else if (part) linkify ? linkedText(part, host) : host.appendChild(document.createTextNode(part));
   });
 }
-function inlineStyled(text, host, codes) {
+function inlineStyled(text, host, codes, opts = null) {
   const len = text.length;
   let cursor = 0;
   let scan = 0;
@@ -155,10 +155,11 @@ function inlineStyled(text, host, codes) {
     const matchStart = isImage ? open - 1 : open;
     const label = text.slice(open + 1, close);
     if (matchStart > cursor) inlineStrike(text.slice(cursor, matchStart), host, codes);
-    if (isImage) host.appendChild(remoteImageNode(url, unmaskLiteral(label, codes)));
+    if (isImage && opts?.allowImages !== false) host.appendChild(remoteImageNode(url, unmaskLiteral(label, codes)));
     else {
       const anchor = el("a");
-      inlineText(label, anchor, codes, false);
+      if (label) inlineText(label, anchor, codes, false);
+      else anchor.textContent = url;
       anchor.href = url;
       anchor.target = "_blank";
       anchor.rel = "noopener noreferrer";
@@ -370,7 +371,7 @@ function tableCells(line) {
 const tableAlign = (cell) => (cell.startsWith(":") ? (cell.endsWith(":") ? "center" : "left") : cell.endsWith(":") ? "right" : "");
 function isTableSeparator(line) {
   const cells = tableCells(line);
-  return Boolean(cells && cells.every((cell) => /^:?-{3,}:?$/.test(cell)));
+  return Boolean(cells && cells.every((cell) => /^:?-+:?$/.test(cell)));
 }
 function codeBlockNode(lang, code) {
   const block = el("div", "code-block");
@@ -430,7 +431,7 @@ const LIST_ITEM = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const indentOf = (line) => line.match(/^[ \t]*/)[0].replace(/\t/g, "    ").length;
 const MAX_LIST_DEPTH = 32;
 // A list's items sit at the indent of its first; a deeper item opens a list inside the item above it, up to MAX_LIST_DEPTH.
-function readList(lines, start, parentIndent, depth = 0) {
+function readList(lines, start, parentIndent, depth = 0, opts = null) {
   const first = lines[start].match(LIST_ITEM);
   const base = indentOf(lines[start]);
   const ordered = /\d/.test(first[2]);
@@ -452,7 +453,7 @@ function readList(lines, start, parentIndent, depth = 0) {
       item.className = "task";
       item.appendChild(box);
     }
-    item.appendChild(inlineNodes(task ? task[2] : itemMatch[3]));
+    item.appendChild(inlineNodes(task ? task[2] : itemMatch[3], opts));
     index += 1;
     while (index < lines.length && indentOf(lines[index]) >= base + 2) {
       const next = lines[index];
@@ -462,12 +463,12 @@ function readList(lines, start, parentIndent, depth = 0) {
         item.appendChild(block.node);
         index = block.next;
       } else if (LIST_ITEM.test(next) && depth < MAX_LIST_DEPTH) {
-        const block = readList(lines, index, base, depth + 1);
+        const block = readList(lines, index, base, depth + 1, opts);
         item.appendChild(block.node);
         index = block.next;
       } else {
         item.appendChild(document.createTextNode(" "));
-        item.appendChild(inlineNodes(next.trim()));
+        item.appendChild(inlineNodes(next.trim(), opts));
         index += 1;
       }
     }
@@ -476,7 +477,7 @@ function readList(lines, start, parentIndent, depth = 0) {
   return { node: list, next: index };
 }
 const MAX_QUOTE_DEPTH = 16;
-function renderMarkdown(text) {
+function renderMarkdown(text, opts = null) {
   const root = document.createDocumentFragment();
   const stack = [{ host: root, lines: String(text ?? "").split("\n"), index: 0, quoteDepth: 0 }];
   while (stack.length) {
@@ -495,7 +496,7 @@ function renderMarkdown(text) {
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       const node = el(`h${Math.min(4, heading[1].length)}`);
-      node.appendChild(inlineNodes(heading[2]));
+      node.appendChild(inlineNodes(heading[2], opts));
       host.appendChild(node);
       frame.index = index + 1;
       continue;
@@ -503,7 +504,7 @@ function renderMarkdown(text) {
     const underline = lines[index + 1]?.match(/^ {0,3}(=+|-+)\s*$/);
     if (underline && line.trim() && !LIST_ITEM.test(line) && !/^>/.test(line) && !tableCells(line)) {
       const node = el(underline[1][0] === "=" ? "h1" : "h2");
-      node.appendChild(inlineNodes(line.trim()));
+      node.appendChild(inlineNodes(line.trim(), opts));
       host.appendChild(node);
       frame.index = index + 2;
       continue;
@@ -545,7 +546,7 @@ function renderMarkdown(text) {
       for (const cell of headerCells) {
         const th = el("th");
         th.style.textAlign = aligns[headRow.children.length];
-        th.appendChild(inlineNodes(cell));
+        th.appendChild(inlineNodes(cell, opts));
         headRow.appendChild(th);
       }
       thead.appendChild(headRow);
@@ -555,7 +556,7 @@ function renderMarkdown(text) {
         for (let cellIndex = 0; cellIndex < headerCells.length; cellIndex += 1) {
           const td = el("td");
           td.style.textAlign = aligns[cellIndex];
-          td.appendChild(inlineNodes(cells[cellIndex] ?? ""));
+          td.appendChild(inlineNodes(cells[cellIndex] ?? "", opts));
           tr.appendChild(td);
         }
         tbody.appendChild(tr);
@@ -567,7 +568,7 @@ function renderMarkdown(text) {
       continue;
     }
     if (LIST_ITEM.test(line)) {
-      const block = readList(lines, index, -1);
+      const block = readList(lines, index, -1, 0, opts);
       host.appendChild(block.node);
       frame.index = block.next;
       continue;
@@ -591,7 +592,7 @@ function renderMarkdown(text) {
     }
     if (paragraph.length > 0) {
       const node = el("p");
-      node.appendChild(inlineNodes(paragraph.join("\n")));
+      node.appendChild(inlineNodes(paragraph.join("\n"), opts));
       host.appendChild(node);
     } else {
       index += 1;

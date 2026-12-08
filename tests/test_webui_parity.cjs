@@ -92,6 +92,7 @@ for (const marker of [
   '<script id="dompurify">\n',
   '</script>\n<script>\n',
   '<script id="adminScript">\n',
+  '<script id="boardScript">\n',
   '<script id="dashboardScript">\n',
 ]) {
   assert.ok(html.includes(marker), `assembled HTML missing expected marker: ${JSON.stringify(marker)}`);

@@ -11,6 +11,7 @@ const vision_queue = @import("vision_queue.zig");
 const kv_disk_writer = @import("kv_disk_writer.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const loop_spec = @import("loop_spec.zig");
+const mcp_http_server = @import("mcp/http_server.zig");
 
 const ModelRegistry = model_registry_mod.ModelRegistry;
 
@@ -203,6 +204,11 @@ pub var configured_kv_quant: ?trunk.KVQuantConfig = null;
 /// `serve()`); handleConnection resolves `model` body fields against this
 /// per request via `ensureLoaded`/`release`.
 pub var global_registry: ?*ModelRegistry = null;
+
+/// Optional loopback HTTP MCP server + centralized message board (`--mcp-port`).
+/// Published by `cli_serve.prepareServeEnv` before `serve()` starts accepting connections,
+/// and cleared by `ServeEnv.deinit` after `serve()` has drained all connection threads.
+pub var global_mcp_server: ?*mcp_http_server.HttpMcpServer = null;
 
 /// `--edit on|off`: whether a new chat on the page starts with its write tools on. Each chat's
 /// Edit chip then switches them for itself.

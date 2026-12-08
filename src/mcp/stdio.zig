@@ -8,16 +8,18 @@
 //!   plug into both stdio and HTTP transports with zero duplication.
 //! - Direct Sushi server tools (`list_models`, `server_status`, `chat` with stateful `session_id`
 //!   transcripts for prefix-cache reuse & workspace-confined `files` reads via `repl_tools.confinePath`).
-//! - Shared `omp`/`pi` RPC worker bridge tools (`agent_spawn`, `agent_steer`, `agent_follow_up`,
-//!   `agent_status`, `agent_abort`), with automatic subprocess termination & reaping on shutdown.
+//! - Built-in Sushi coding-agent worker pool tools (`agent_spawn`, `agent_steer`, `agent_follow_up`,
+//!   `agent_status`, `agent_log`, `agent_abort`), with automatic worker shutdown on EOF/exit.
 const std = @import("std");
 const builtin = @import("builtin");
 const posix = std.posix;
 const http = @import("../http.zig");
 const repl_tools = @import("../repl_tools.zig");
 const json_text = @import("../text/json_text.zig");
+const mcp_board = @import("board.zig");
 const mcp_http = @import("http_client.zig");
-const pi_bridge = @import("pi_bridge.zig");
+const native_worker = @import("native_worker.zig");
+const worker_pool = @import("worker_pool.zig");
 
 pub const MAX_REQUEST_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ACTIVE_WORKERS: usize = 64;
@@ -31,7 +33,6 @@ pub const McpOptions = struct {
     url: []const u8 = "http://127.0.0.1:12345",
     root: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
-    agent: []const u8 = "omp",
 };
 
 pub const Responder = struct {
@@ -119,7 +120,8 @@ pub const ServerCtx = struct {
     tools_list_json: []u8,
     /// When false (e.g. HTTP MCP without `--mcp-root`), `chat.files` is disabled to keep the server filesystem-blind.
     allow_files: bool = true,
-    bridge: pi_bridge.Bridge,
+    board: mcp_board.Board,
+    pool: worker_pool.WorkerPool,
 
     stdout_mu: std.Io.Mutex = .init,
     calls_mu: std.Io.Mutex = .init,
@@ -137,7 +139,6 @@ pub const ServerCtx = struct {
         url: []const u8,
         root: []const u8,
         api_key: ?[]const u8,
-        default_agent: []const u8,
         tools: []const ToolDef,
         allow_files: bool,
         stdout_file: ?std.Io.File,
@@ -154,15 +155,18 @@ pub const ServerCtx = struct {
             .tools = tools,
             .tools_list_json = tools_json,
             .allow_files = allow_files,
-            .bridge = pi_bridge.Bridge.init(allocator, io, url, root, api_key, default_agent),
+            .board = mcp_board.Board.init(allocator, io),
+            .pool = worker_pool.WorkerPool.init(allocator, io, url, root, api_key),
         };
     }
 
     pub fn deinit(self: *ServerCtx) void {
         self.cancelAll();
-        self.bridge.shutdownAll();
+        self.board.shutdown();
+        self.pool.shutdownAll();
         self.waitAllWorkers();
-        self.bridge.deinit();
+        self.board.deinit();
+        self.pool.deinit();
 
         for (self.active_calls.items) |c| self.allocator.free(c.id_key);
         self.active_calls.deinit(self.allocator);
@@ -249,6 +253,74 @@ pub const ServerCtx = struct {
         defer self.calls_mu.unlock(self.io);
         self.shutting_down.store(true, .release);
         for (self.active_calls.items) |c| c.slot.cancel(self.io);
+    }
+
+    /// Attaches in-process board hooks to `self.pool` once `self` is pinned at its final address.
+    pub fn attachBoardHooks(self: *ServerCtx) void {
+        self.pool.setBoardHooks(.{
+            .ctx = self,
+            .postFn = serverCtxBoardPostHook,
+            .readFn = serverCtxBoardReadHook,
+            .unreadInfoFn = serverCtxBoardUnreadHook,
+        });
+    }
+
+    fn serverCtxBoardPostHook(
+        raw_ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        agent: []const u8,
+        text: []const u8,
+        mode: worker_pool.DeliveryMode,
+    ) anyerror![]u8 {
+        const self: *ServerCtx = @ptrCast(@alignCast(raw_ctx));
+        return self.postToBoardWithMode(allocator, agent, text, mode);
+    }
+
+    fn serverCtxBoardReadHook(
+        raw_ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        since: u64,
+        limit: usize,
+    ) anyerror![]u8 {
+        const self: *ServerCtx = @ptrCast(@alignCast(raw_ctx));
+        return self.board.readJson(allocator, since, limit);
+    }
+
+    fn serverCtxBoardUnreadHook(
+        raw_ctx: *anyopaque,
+        since_seq: u64,
+        self_agent: []const u8,
+    ) native_worker.UnreadInfo {
+        const self: *ServerCtx = @ptrCast(@alignCast(raw_ctx));
+        const info = self.board.unreadInfo(since_seq, self_agent);
+        return .{ .head = info.head, .unread_from_others = info.unread_from_others, .clear_gen = info.clear_gen };
+    }
+
+    /// Posts a message to the centralized board using `.auto` delivery mode (back-compat wrapper).
+    pub fn postToBoard(self: *ServerCtx, allocator: std.mem.Allocator, agent: []const u8, text: []const u8) ![]u8 {
+        return self.postToBoardWithMode(allocator, agent, text, .auto);
+    }
+
+    /// Posts a message to the centralized board and triggers mention delivery according to `mode`
+    /// (`.auto`/`.steer`, `.follow_up`, or `.none`).
+    ///
+    /// Lock hierarchy: `board.post()` releases `board.mu` BEFORE returning, so `board.mu` and
+    /// `pool.mu` are NEVER held simultaneously.
+    pub fn postToBoardWithMode(
+        self: *ServerCtx,
+        allocator: std.mem.Allocator,
+        agent: []const u8,
+        text: []const u8,
+        mode: worker_pool.DeliveryMode,
+    ) ![]u8 {
+        var res = try self.board.post(agent, text);
+        defer res.deinit(self.allocator);
+        const delivery = self.pool.deliverBoardNotificationWithMode(agent, res.seq, res.clear_gen, text, res.targets, res.mention_all, mode);
+        return std.fmt.allocPrint(
+            allocator,
+            "{{\"seq\":{d},\"head\":{d},\"ts_ms\":{d},\"steered\":{d},\"woken\":{d},\"queued\":{d},\"failed\":{d}}}",
+            .{ res.seq, res.head, res.ts_ms, delivery.steered, delivery.woken, delivery.queued, delivery.failed },
+        );
     }
 
     pub fn findTool(self: *const ServerCtx, name: []const u8) ?ToolDef {
@@ -347,39 +419,69 @@ pub const builtin_tools = [_]ToolDef{
         .handler = handleChat,
     },
     .{
+        .name = "board_post",
+        .description = "Post a message to the centralized Sushi message board and optionally notify mentioned live agent workers (@name or @all) via auto/steer, follow_up, or none.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"agent\",\"text\"],\"properties\":{\"agent\":{\"type\":\"string\",\"description\":\"Sender agent identifier ([a-z0-9][a-z0-9_-]{0,31}, not 'all').\"},\"text\":{\"type\":\"string\",\"description\":\"Message body (up to 32 KiB; include @name or @all to notify other agents).\"},\"delivery\":{\"type\":\"string\",\"enum\":[\"auto\",\"steer\",\"follow_up\",\"none\"],\"default\":\"auto\",\"description\":\"Notification mode for mentioned workers: 'auto'/'steer' steers running and wakes idle, 'follow_up' queues without interrupting running and wakes idle, 'none' records silently without waking workers.\"},\"notify\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Set false as shorthand for delivery='none' (record on board without steering or waking workers).\"}}}",
+        .handler = handleBoardPost,
+    },
+    .{
+        .name = "board_read",
+        .description = "Read messages from the centralized Sushi message board with sequence number > since (oldest first).",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Return messages with seq > since.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20,\"description\":\"Maximum messages to return (1..100).\"}}}",
+        .handler = handleBoardRead,
+    },
+    .{
+        .name = "board_wait",
+        .description = "Long-poll the centralized Sushi message board at 0% CPU until a message after since arrives (optionally mentioning a target agent or @all), timeout expires, or the call is cancelled.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Wait for messages with seq > since.\"},\"mention\":{\"type\":\"string\",\"description\":\"Optional target agent name (wakes on @<mention> or @all; omit to wake on any message).\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":20,\"description\":\"Maximum messages to return (1..100).\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"default\":30000,\"description\":\"Maximum wait duration in milliseconds (0..30000).\"}}}",
+        .handler = handleBoardWait,
+    },
+    .{
+        .name = "board_clear",
+        .description = "Clear all messages from the centralized Sushi message board, reset sequence numbers to 0, and wake blocked board_wait listeners.",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{}}",
+        .handler = handleBoardClear,
+    },
+    .{
         .name = "agent_spawn",
-        .description = "Spawn an omp or pi coding-agent worker in --mode rpc pointed at the connected Sushi server, confined to a workspace cwd, and send its initial prompt.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the agent worker.\"},\"agent\":{\"type\":\"string\",\"enum\":[\"omp\",\"pi\"],\"description\":\"Agent harness override: 'omp' or 'pi'.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist passed to --tools.\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking level passed to --thinking.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override (--system-prompt).\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt (--append-system-prompt).\"}}}",
+        .description = "Spawn a built-in Sushi 6-tool native coding worker (read_file, edit_file, bash, grep, board_post, board_read in-process) pointed at the connected Sushi server.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,grep,board_post,board_read'; 'grep' may also be named 'search').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"default\":96,\"description\":\"Optional per-burst turn budget (1..256, default 96). A soft wrap-up nudge fires at ~80% of the budget.\"}}}",
         .handler = handleAgentSpawn,
     },
     .{
         .name = "agent_steer",
-        .description = "Send a live mid-turn steering message ({\"type\":\"steer\"}) to a running omp/pi RPC worker.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\",\"message\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
+        .description = "Send a live mid-turn steering message to a Sushi worker (optionally interrupting the active SSE stream or tool immediately when interrupt=true).",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\",\"message\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"interrupt\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true and the worker is running, soft-abort its active turn/tool immediately before injecting the steer message.\"}}}",
         .handler = handleAgentSteer,
     },
     .{
         .name = "agent_follow_up",
-        .description = "Send a follow-up prompt (starts immediately when idle or queues when streaming) to an omp/pi RPC worker.",
+        .description = "Send a follow-up prompt (starts immediately when idle or queues when busy) to a Sushi worker.",
         .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\",\"message\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}}}",
         .handler = handleAgentFollowUp,
     },
     .{
         .name = "agent_status",
-        .description = "Inspect an omp/pi RPC worker's state (running/idle/exited/error), turn & tool counters, recent events tail, and latest assistant text (or list all workers if worker_id is omitted).",
-        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\",\"description\":\"Worker id from agent_spawn (omit to list all workers).\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"description\":\"Optional wait up to 30000 ms for a running worker to finish its turn.\"},\"max_events\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64,\"default\":20,\"description\":\"Maximum recent events to include.\"}}}",
+        .description = "Inspect a Sushi worker's state (running/idle/exited/error), turn & tool counters, live streaming_text, recent events tail, and latest assistant text (or list all workers if worker_id is omitted).",
+        .input_schema_json = "{\"type\":\"object\",\"properties\":{\"worker_id\":{\"type\":\"string\",\"description\":\"Worker id or name from agent_spawn (omit to list all workers).\"},\"wait_ms\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":30000,\"description\":\"Optional wait up to 30000 ms for a running worker to finish its turn.\"},\"max_events\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64,\"default\":20,\"description\":\"Maximum recent events to include.\"}}}",
         .handler = handleAgentStatus,
     },
     .{
+        .name = "agent_log",
+        .description = "Inspect a worker's categorized action and thinking log (lifecycle, thinking, assistant, tool, board, usage) plus live in-progress streaming state, looked up by worker_id or name.",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\",\"description\":\"Worker id or name from agent_spawn.\"},\"category\":{\"type\":\"string\",\"enum\":[\"all\",\"lifecycle\",\"thinking\",\"assistant\",\"tool\",\"board\",\"usage\"],\"default\":\"all\",\"description\":\"Optional category filter.\"},\"since\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Return log entries with seq > since.\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":512,\"default\":200,\"description\":\"Maximum entries to return (1..512).\"}}}",
+        .handler = handleAgentLog,
+    },
+    .{
         .name = "agent_abort",
-        .description = "Send {\"type\":\"abort\"} to an omp/pi RPC worker, and optionally terminate & reap the subprocess (terminate: true).",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"terminate\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true, shut down and reap the worker subprocess and clean up its temp config dir.\"}}}",
+        .description = "Soft-abort a running Sushi worker's active turn, or permanently terminate and join the worker (terminate: true).",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"worker_id\"],\"properties\":{\"worker_id\":{\"type\":\"string\"},\"terminate\":{\"type\":\"boolean\",\"default\":false,\"description\":\"If true, permanently stop and join the worker thread.\"}}}",
         .handler = handleAgentAbort,
     },
 };
 
 /// Direct server-only subset (no filesystem/agent tools) used by HTTP MCP when `--mcp-root` is not set.
-pub const direct_only_tools: []const ToolDef = builtin_tools[0..3];
+pub const direct_only_tools: []const ToolDef = builtin_tools[0..7];
 
 pub fn formatToolsListJson(allocator: std.mem.Allocator, tools: []const ToolDef) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1011,10 +1113,264 @@ fn handleChat(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMa
     resp_out.sendToolText(out.items, false);
 }
 
-// ── Shared `omp` / `pi` RPC Worker Bridge Tools ─────────────────────────
+// ── Centralized Message Board Tools ─────────────────────────────────────
+
+pub fn parseDeliveryOptions(obj: std.json.ObjectMap) error{ InvalidDeliveryMode, InvalidNotifyFlag }!worker_pool.DeliveryMode {
+    var mode: worker_pool.DeliveryMode = .auto;
+    if (obj.get("delivery")) |dv| {
+        switch (dv) {
+            .null => {},
+            .string => |s| {
+                mode = worker_pool.DeliveryMode.parse(s) orelse return error.InvalidDeliveryMode;
+            },
+            else => return error.InvalidDeliveryMode,
+        }
+    }
+    if (obj.get("notify")) |nv| {
+        switch (nv) {
+            .null => {},
+            .bool => |b| {
+                if (!b) mode = .none;
+            },
+            else => return error.InvalidNotifyFlag,
+        }
+    }
+    return mode;
+}
+
+fn handleBoardPost(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('agent' and 'text' are required)", true);
+        return;
+    };
+    const agent = getOptString(args, "agent") orelse {
+        resp_out.sendToolText("'agent' must be a string", true);
+        return;
+    };
+    const text = getOptString(args, "text") orelse {
+        resp_out.sendToolText("'text' must be a string", true);
+        return;
+    };
+    const mode = parseDeliveryOptions(args) catch |err| {
+        const msg = switch (err) {
+            error.InvalidDeliveryMode => "'delivery' must be one of: auto, steer, follow_up, none",
+            error.InvalidNotifyFlag => "'notify' must be a boolean",
+        };
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    const res_json = ctx.postToBoardWithMode(a, agent, text, mode) catch |err| {
+        const msg = std.fmt.allocPrint(a, "board_post failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleBoardRead(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    var since: u64 = 0;
+    var limit: usize = mcp_board.DEFAULT_READ_LIMIT;
+    if (args_opt) |args| {
+        if (args.get("since")) |sv| {
+            if (sv != .integer) {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            }
+            since = std.math.cast(u64, sv.integer) orelse {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            };
+        }
+        if (args.get("limit")) |lv| {
+            if (lv != .integer or lv.integer <= 0) {
+                resp_out.sendToolText("'limit' must be a positive integer", true);
+                return;
+            }
+            limit = std.math.cast(usize, lv.integer) orelse mcp_board.MAX_READ_LIMIT;
+        }
+    }
+    const res_json = ctx.board.readJson(a, since, limit) catch |err| {
+        const msg = std.fmt.allocPrint(a, "board_read failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleBoardWait(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    var since: u64 = 0;
+    var mention: ?[]const u8 = null;
+    var limit: usize = mcp_board.DEFAULT_READ_LIMIT;
+    var timeout_ms: u64 = mcp_board.DEFAULT_WAIT_MS;
+    if (args_opt) |args| {
+        if (args.get("since")) |sv| {
+            if (sv != .integer) {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            }
+            since = std.math.cast(u64, sv.integer) orelse {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            };
+        }
+        if (args.get("mention")) |mv| {
+            switch (mv) {
+                .string => |s| mention = s,
+                .null => mention = null,
+                else => {
+                    resp_out.sendToolText("'mention' must be a string", true);
+                    return;
+                },
+            }
+        }
+        if (args.get("limit")) |lv| {
+            if (lv != .integer or lv.integer <= 0) {
+                resp_out.sendToolText("'limit' must be a positive integer", true);
+                return;
+            }
+            limit = std.math.cast(usize, lv.integer) orelse mcp_board.MAX_READ_LIMIT;
+        }
+        if (args.get("timeout_ms")) |tv| {
+            if (tv != .integer) {
+                resp_out.sendToolText("'timeout_ms' must be a non-negative integer", true);
+                return;
+            }
+            const parsed = std.math.cast(u64, tv.integer) orelse {
+                resp_out.sendToolText("'timeout_ms' must be a non-negative integer", true);
+                return;
+            };
+            // MCP tool calls cap long-poll waits at 30s (HTTP `/board/wait` supports up to 300s).
+            timeout_ms = @min(parsed, mcp_board.DEFAULT_WAIT_MS);
+        }
+    }
+    const res_json = ctx.board.waitJson(a, since, mention, limit, timeout_ms, cancel_slot) catch |err| {
+        const msg = std.fmt.allocPrint(a, "board_wait failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleBoardClear(ctx: *ServerCtx, resp_out: Responder, _: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const dropped = ctx.board.clear();
+    const res_json = std.fmt.allocPrint(a, "{{\"cleared\":true,\"head\":0,\"dropped\":{d}}}", .{dropped}) catch return;
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+// ── Built-in Sushi Coding Worker Pool Tools ─────────────────────────────
+
+/// Parses one optional bounded float sampling field. `null` JSON values mean "unset".
+fn parseSamplingFloat(
+    allocator: std.mem.Allocator,
+    err_buf: *std.ArrayList(u8),
+    key: []const u8,
+    v: std.json.Value,
+    min: f32,
+    max: f32,
+    exclusive_min: bool,
+) error{InvalidSampling}!?f32 {
+    const raw: f64 = switch (v) {
+        .null => return null,
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        else => {
+            err_buf.print(allocator, "'{s}' must be a number", .{key}) catch {};
+            return error.InvalidSampling;
+        },
+    };
+    if (!std.math.isFinite(raw)) {
+        err_buf.print(allocator, "'{s}' must be a finite number", .{key}) catch {};
+        return error.InvalidSampling;
+    }
+    const in_range = if (exclusive_min) (raw > min and raw <= max) else (raw >= min and raw <= max);
+    const val: f32 = if (in_range) @floatCast(raw) else 0;
+    const f32_ok = in_range and std.math.isFinite(val) and (!exclusive_min or val > min);
+    if (!f32_ok) {
+        if (exclusive_min) {
+            err_buf.print(allocator, "'{s}' must be greater than {d} and at most {d}", .{ key, min, max }) catch {};
+        } else {
+            err_buf.print(allocator, "'{s}' must be a number between {d} and {d}", .{ key, min, max }) catch {};
+        }
+        return error.InvalidSampling;
+    }
+    return val;
+}
+
+/// Parses one optional bounded integer sampling field. `null` JSON values mean "unset".
+fn parseSamplingU32(
+    allocator: std.mem.Allocator,
+    err_buf: *std.ArrayList(u8),
+    key: []const u8,
+    v: std.json.Value,
+    min: u32,
+    max: u32,
+) error{InvalidSampling}!?u32 {
+    const raw: i64 = switch (v) {
+        .null => return null,
+        .integer => |i| i,
+        else => {
+            err_buf.print(allocator, "'{s}' must be an integer", .{key}) catch {};
+            return error.InvalidSampling;
+        },
+    };
+    if (raw < @as(i64, min) or raw > @as(i64, max)) {
+        err_buf.print(allocator, "'{s}' must be an integer between {d} and {d}", .{ key, min, max }) catch {};
+        return error.InvalidSampling;
+    }
+    return @intCast(raw);
+}
+
+/// Parses the optional `agent_spawn` sampling overrides, rejecting NaN/Inf, wrong types,
+/// and out-of-range values with a precise message in `err_buf`.
+fn parseSamplingParams(
+    allocator: std.mem.Allocator,
+    args: std.json.ObjectMap,
+    err_buf: *std.ArrayList(u8),
+) error{InvalidSampling}!native_worker.SamplingParams {
+    var sp: native_worker.SamplingParams = .{};
+    if (args.get("temperature")) |v| sp.temperature = try parseSamplingFloat(allocator, err_buf, "temperature", v, 0.0, 2.0, false);
+    if (args.get("top_p")) |v| sp.top_p = try parseSamplingFloat(allocator, err_buf, "top_p", v, 0.0, 1.0, true);
+    if (args.get("top_k")) |v| sp.top_k = try parseSamplingU32(allocator, err_buf, "top_k", v, 0, 10_000);
+    if (args.get("min_p")) |v| sp.min_p = try parseSamplingFloat(allocator, err_buf, "min_p", v, 0.0, 1.0, false);
+    if (args.get("max_tokens")) |v| sp.max_tokens = try parseSamplingU32(allocator, err_buf, "max_tokens", v, 1, 1_000_000);
+    return sp;
+}
+
+const MaxTurnsParse = union(enum) {
+    ok: ?u64,
+    err: []const u8,
+};
+
+/// Parses the optional `agent_spawn` `max_turns` argument (`integer`, `1..256`, default `96`).
+fn parseMaxTurnsArg(args: std.json.ObjectMap) MaxTurnsParse {
+    const v = args.get("max_turns") orelse return .{ .ok = null };
+    switch (v) {
+        .null => return .{ .ok = null },
+        .integer => |n| {
+            const mt = std.math.cast(u64, n) orelse return .{ .err = "'max_turns' must be an integer in 1..256" };
+            if (mt < native_worker.MIN_TURNS_PER_BURST or mt > native_worker.MAX_TURNS_LIMIT) {
+                return .{ .err = "'max_turns' must be an integer in 1..256" };
+            }
+            return .{ .ok = mt };
+        },
+        else => return .{ .err = "'max_turns' must be an integer in 1..256" },
+    }
+}
 
 fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
     const a = ctx.allocator;
+    ctx.attachBoardHooks();
     const args = args_opt orelse {
         resp_out.sendToolText("Missing arguments object ('prompt' is required)", true);
         return;
@@ -1028,15 +1384,32 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         return;
     }
 
-    const res_json = ctx.bridge.spawn(.{
+    var serr: std.ArrayList(u8) = .empty;
+    defer serr.deinit(a);
+    const sampling = parseSamplingParams(a, args, &serr) catch {
+        resp_out.sendToolText(if (serr.items.len > 0) serr.items else "Invalid sampling parameters", true);
+        return;
+    };
+
+    var max_turns: ?u64 = null;
+    switch (parseMaxTurnsArg(args)) {
+        .ok => |mt| max_turns = mt,
+        .err => |msg| {
+            resp_out.sendToolText(msg, true);
+            return;
+        },
+    }
+    const res_json = ctx.pool.spawn(.{
         .prompt = prompt,
-        .agent = getOptString(args, "agent"),
+        .name = getOptString(args, "name"),
         .cwd = getOptString(args, "cwd"),
         .model = getOptString(args, "model"),
         .tools = getOptString(args, "tools"),
         .thinking = getOptString(args, "thinking"),
         .system_prompt = getOptString(args, "system_prompt"),
         .append_system_prompt = getOptString(args, "append_system_prompt"),
+        .sampling = sampling,
+        .max_turns = max_turns,
     }, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_spawn failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
@@ -1061,7 +1434,18 @@ fn handleAgentSteer(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         resp_out.sendToolText("'message' must be a string", true);
         return;
     };
-    const res_json = ctx.bridge.steer(wid, message) catch |err| {
+    var interrupt = false;
+    if (args.get("interrupt")) |iv| {
+        switch (iv) {
+            .null => {},
+            .bool => |b| interrupt = b,
+            else => {
+                resp_out.sendToolText("'interrupt' must be a boolean", true);
+                return;
+            },
+        }
+    }
+    const res_json = ctx.pool.steer(wid, message, interrupt) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_steer failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
         resp_out.sendToolText(msg, true);
@@ -1085,7 +1469,7 @@ fn handleAgentFollowUp(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json
         resp_out.sendToolText("'message' must be a string", true);
         return;
     };
-    const res_json = ctx.bridge.followUp(wid, message) catch |err| {
+    const res_json = ctx.pool.followUp(wid, message) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_follow_up failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
         resp_out.sendToolText(msg, true);
@@ -1097,24 +1481,138 @@ fn handleAgentFollowUp(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json
 
 fn handleAgentStatus(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
     const a = ctx.allocator;
-    const wid: ?[]const u8 = if (args_opt) |args| getOptString(args, "worker_id") else null;
+    var wid: ?[]const u8 = null;
     var wait_ms: u64 = 0;
     var max_events: usize = 20;
     if (args_opt) |args| {
+        if (args.get("worker_id")) |wv| {
+            switch (wv) {
+                .null => {},
+                .string => |s| wid = s,
+                else => {
+                    resp_out.sendToolText("'worker_id' must be a string", true);
+                    return;
+                },
+            }
+        }
         if (args.get("wait_ms")) |wv| {
-            if (wv == .integer) {
-                if (std.math.cast(u64, wv.integer)) |u| wait_ms = u;
+            switch (wv) {
+                .null => {},
+                .integer => |iv| {
+                    const u = std.math.cast(u64, iv) orelse {
+                        resp_out.sendToolText("'wait_ms' must be an integer between 0 and 30000", true);
+                        return;
+                    };
+                    if (u > worker_pool.MAX_WAIT_MS) {
+                        resp_out.sendToolText("'wait_ms' must be an integer between 0 and 30000", true);
+                        return;
+                    }
+                    wait_ms = u;
+                },
+                else => {
+                    resp_out.sendToolText("'wait_ms' must be an integer between 0 and 30000", true);
+                    return;
+                },
             }
         }
         if (args.get("max_events")) |mv| {
-            if (mv == .integer) {
-                if (std.math.cast(usize, mv.integer)) |u| max_events = u;
+            switch (mv) {
+                .null => {},
+                .integer => |iv| {
+                    if (iv < 1) {
+                        resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                        return;
+                    }
+                    const u = std.math.cast(usize, iv) orelse {
+                        resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                        return;
+                    };
+                    if (u > worker_pool.MAX_RECENT_EVENTS) {
+                        resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                        return;
+                    }
+                    max_events = u;
+                },
+                else => {
+                    resp_out.sendToolText("'max_events' must be an integer between 1 and 64", true);
+                    return;
+                },
             }
         }
     }
 
-    const res_json = ctx.bridge.status(wid, wait_ms, max_events, cancel_slot) catch |err| {
+    const res_json = ctx.pool.status(wid, wait_ms, max_events, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_status failed: {s}", .{@errorName(err)}) catch return;
+        defer a.free(msg);
+        resp_out.sendToolText(msg, true);
+        return;
+    };
+    defer a.free(res_json);
+    resp_out.sendToolText(res_json, false);
+}
+
+fn handleAgentLog(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, _: *mcp_http.CancelSlot) void {
+    const a = ctx.allocator;
+    const args = args_opt orelse {
+        resp_out.sendToolText("Missing arguments object ('worker_id' is required)", true);
+        return;
+    };
+    const wid = getOptString(args, "worker_id") orelse {
+        resp_out.sendToolText("'worker_id' must be a non-empty string", true);
+        return;
+    };
+    if (wid.len == 0) {
+        resp_out.sendToolText("'worker_id' must be a non-empty string", true);
+        return;
+    }
+
+    var category_opt: ?[]const u8 = null;
+    if (args.get("category")) |cv| {
+        switch (cv) {
+            .null => {},
+            .string => |s| category_opt = s,
+            else => {
+                resp_out.sendToolText("'category' must be a string", true);
+                return;
+            },
+        }
+    }
+    var since: u64 = 0;
+    if (args.get("since")) |sv| {
+        switch (sv) {
+            .null => {},
+            .integer => |iv| {
+                since = std.math.cast(u64, iv) orelse {
+                    resp_out.sendToolText("'since' must be a non-negative integer", true);
+                    return;
+                };
+            },
+            else => {
+                resp_out.sendToolText("'since' must be a non-negative integer", true);
+                return;
+            },
+        }
+    }
+    var limit_opt: ?usize = null;
+    if (args.get("limit")) |lv| {
+        switch (lv) {
+            .null => {},
+            .integer => |iv| {
+                if (iv <= 0) {
+                    resp_out.sendToolText("'limit' must be a positive integer", true);
+                    return;
+                }
+                limit_opt = std.math.cast(usize, iv) orelse @import("worker_log.zig").MAX_LOG_ENTRIES;
+            },
+            else => {
+                resp_out.sendToolText("'limit' must be a positive integer", true);
+                return;
+            },
+        }
+    }
+
+    const res_json = ctx.pool.workerLog(a, wid, category_opt, since, limit_opt) catch |err| {
+        const msg = std.fmt.allocPrint(a, "agent_log failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
         resp_out.sendToolText(msg, true);
         return;
@@ -1134,7 +1632,7 @@ fn handleAgentAbort(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         return;
     };
     const terminate = if (args.get("terminate")) |tv| (tv == .bool and tv.bool) else false;
-    const res_json = ctx.bridge.abort(wid, terminate) catch |err| {
+    const res_json = ctx.pool.abort(wid, terminate) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_abort failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
         resp_out.sendToolText(msg, true);
@@ -1217,18 +1715,22 @@ pub fn dispatchJsonRpcLineSync(
         return try out_buf.toOwnedSlice(a);
     }
     const root = parsed.value.object;
+    const id_val = root.get("id");
     const method_val = root.get("method") orelse {
-        const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
+        const err_id = try formatJsonRpcId(a, id_val);
+        defer a.free(err_id);
+        const resp: Responder = .{ .ctx = ctx, .id_json = err_id, .out_buf = &out_buf };
         resp.sendError(-32600, "Invalid Request");
         return try out_buf.toOwnedSlice(a);
     };
     if (method_val != .string) {
-        const resp: Responder = .{ .ctx = ctx, .id_json = "null", .out_buf = &out_buf };
+        const err_id = try formatJsonRpcId(a, id_val);
+        defer a.free(err_id);
+        const resp: Responder = .{ .ctx = ctx, .id_json = err_id, .out_buf = &out_buf };
         resp.sendError(-32600, "Invalid Request");
         return try out_buf.toOwnedSlice(a);
     }
     const method = method_val.string;
-    const id_val = root.get("id");
 
     if (std.mem.eql(u8, method, "notifications/initialized")) {
         out_buf.deinit(a);
@@ -1342,11 +1844,6 @@ pub fn parseOptions(args: []const []const u8) !McpOptions {
             opts.api_key = args[i];
         } else if (splitFlagEq(a, "--api-key")) |v| {
             opts.api_key = v;
-        } else if (std.mem.eql(u8, a, "--agent") and i + 1 < args.len) {
-            i += 1;
-            opts.agent = args[i];
-        } else if (splitFlagEq(a, "--agent")) |v| {
-            opts.agent = v;
         } else if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
             return error.HelpRequested;
         } else {
@@ -1357,7 +1854,7 @@ pub fn parseOptions(args: []const []const u8) !McpOptions {
 }
 
 pub const usage_text =
-    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>] [--agent omp|pi|<path>]
+    \\Usage: sushi mcp [--url http://127.0.0.1:12345] [--root <dir>] [--api-key <key>]
     \\
     \\Runs a workspace-confined stdio JSON-RPC 2.0 MCP server backed by a running `sushi serve`
     \\instance (zero GPU wake).
@@ -1366,11 +1863,16 @@ pub const usage_text =
     \\  list_models       Query /v1/models (and /props) on --url
     \\  server_status     Query /props and /metrics.json on --url
     \\  chat              Run /v1/chat/completions with optional session_id & confined files
-    \\  agent_spawn       Spawn an omp/pi --mode rpc worker pointed at --url
-    \\  agent_steer       Send mid-turn steering to a running worker
+    \\  board_post        Post a message to the centralized board (auto-steers/wakes @mentions)
+    \\  board_read        Read messages after a sequence number from the centralized board
+    \\  board_wait        Zero-CPU long-poll for new board messages (optional @mention filter)
+    \\  board_clear       Clear all board messages, reset head to 0, and wake board_wait listeners
+    \\  agent_spawn       Spawn a built-in Sushi 6-tool native coding worker pointed at --url
+    \\  agent_steer       Send mid-turn steering (with optional interrupt: true) to a worker
     \\  agent_follow_up   Send a follow-up prompt (immediate when idle, queued when busy)
-    \\  agent_status      Poll worker state, counters, events, and latest assistant text
-    \\  agent_abort       Abort a worker turn (or terminate & reap with terminate: true)
+    \\  agent_status      Poll worker state, counters, streaming_text, events, and latest assistant text
+    \\  agent_log         Inspect categorized worker logs and live in-progress streaming state
+    \\  agent_abort       Abort a worker turn (or permanently terminate with terminate: true)
     \\
 ;
 
@@ -1409,8 +1911,9 @@ pub fn runWithFiles(
     const root_real = try std.Io.Dir.realPathFileAlloc(std.Io.Dir.cwd(), io, root_raw, allocator);
     defer allocator.free(root_real);
 
-    var ctx = try ServerCtx.init(allocator, io, opts.url, root_real, api_key, opts.agent, tools, true, stdout_file);
+    var ctx = try ServerCtx.init(allocator, io, opts.url, root_real, api_key, tools, true, stdout_file);
     defer ctx.deinit();
+    ctx.attachBoardHooks();
 
     var rbuf: [65536]u8 = undefined;
     var stdin_r = stdin_file.readerStreaming(io, &rbuf);
@@ -1461,10 +1964,22 @@ pub fn runWithFiles(
             continue;
         }
         const root = parsed.value.object;
-        const method_val = root.get("method") orelse continue;
-        if (method_val != .string) continue;
-        const method = method_val.string;
         const id_val = root.get("id");
+        const method_val = root.get("method") orelse {
+            const err_id = formatJsonRpcId(allocator, id_val) catch continue;
+            defer allocator.free(err_id);
+            const resp: Responder = .{ .ctx = &ctx, .id_json = err_id };
+            resp.sendError(-32600, "Invalid Request");
+            continue;
+        };
+        if (method_val != .string) {
+            const err_id = formatJsonRpcId(allocator, id_val) catch continue;
+            defer allocator.free(err_id);
+            const resp: Responder = .{ .ctx = &ctx, .id_json = err_id };
+            resp.sendError(-32600, "Invalid Request");
+            continue;
+        }
+        const method = method_val.string;
 
         if (std.mem.eql(u8, method, "notifications/initialized")) continue;
         if (std.mem.eql(u8, method, "notifications/cancelled")) {
@@ -1554,24 +2069,79 @@ pub fn runWithFiles(
 
 // ── Host Unit Tests ─────────────────────────────────────────────────────
 
-test "mcp_stdio: parseOptions supports space and equals flags including --agent" {
-    const argv1 = [_][]const u8{ "--url", "http://127.0.0.1:9090", "--root", "/tmp", "--api-key", "secret", "--agent", "pi" };
+test "mcp_stdio: agent_spawn max_turns argument validation (0 and 257 rejected, 1..256 accepted)" {
+    const a = std.testing.allocator;
+
+    // Default: argument omitted -> `null` (worker falls back to 96).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(MaxTurnsParse.ok, std.meta.activeTag(res));
+        try std.testing.expectEqual(@as(?u64, null), res.ok);
+    }
+
+    // Explicit `null` also means "use the default".
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"max_turns\":null}", .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(@as(?u64, null), res.ok);
+    }
+
+    // Valid bounds are accepted.
+    for ([_][]const u8{ "{\"max_turns\":1}", "{\"max_turns\":96}", "{\"max_turns\":256}" }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(MaxTurnsParse.ok, std.meta.activeTag(res));
+        try std.testing.expect(res.ok.? >= 1 and res.ok.? <= 256);
+    }
+
+    // 0 and 257 (and wrong types) are rejected.
+    for ([_][]const u8{
+        "{\"max_turns\":0}",
+        "{\"max_turns\":257}",
+        "{\"max_turns\":-1}",
+        "{\"max_turns\":\"96\"}",
+        "{\"max_turns\":true}",
+    }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(MaxTurnsParse.err, std.meta.activeTag(res));
+        try std.testing.expectEqualStrings("'max_turns' must be an integer in 1..256", res.err);
+    }
+
+    // The advertised `agent_spawn` schema exposes the `max_turns` knob.
+    for (&builtin_tools) |td| {
+        if (!std.mem.eql(u8, td.name, "agent_spawn")) continue;
+        try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"max_turns\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"maximum\":256") != null);
+        try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"default\":96") != null);
+    }
+}
+
+test "mcp_stdio: parseOptions supports space and equals flags and rejects removed --agent" {
+    const argv1 = [_][]const u8{ "--url", "http://127.0.0.1:9090", "--root", "/tmp", "--api-key", "secret" };
     const opts1 = try parseOptions(&argv1);
     try std.testing.expectEqualStrings("http://127.0.0.1:9090", opts1.url);
     try std.testing.expectEqualStrings("/tmp", opts1.root.?);
     try std.testing.expectEqualStrings("secret", opts1.api_key.?);
-    try std.testing.expectEqualStrings("pi", opts1.agent);
 
-    const argv2 = [_][]const u8{ "--url=http://127.0.0.1:7777", "--agent=/usr/local/bin/omp" };
+    const argv2 = [_][]const u8{ "--url=http://127.0.0.1:7777", "--root=/var/tmp" };
     const opts2 = try parseOptions(&argv2);
     try std.testing.expectEqualStrings("http://127.0.0.1:7777", opts2.url);
-    try std.testing.expectEqualStrings("/usr/local/bin/omp", opts2.agent);
+    try std.testing.expectEqualStrings("/var/tmp", opts2.root.?);
+
+    const argv_removed = [_][]const u8{ "--agent", "omp" };
+    try std.testing.expectError(error.InvalidArgument, parseOptions(&argv_removed));
 }
 
 test "mcp_stdio: unregisterCall by pointer isolates duplicate request ids and cancelCall cancels all matches" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, "omp", &builtin_tools, false, null);
+    var ctx = try ServerCtx.init(a, io, "http://127.0.0.1:1", "/tmp", null, &builtin_tools, false, null);
     defer ctx.deinit();
 
     var s1: mcp_http.CancelSlot = .{};
@@ -1651,44 +2221,8 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
         try w.interface.flush();
     }
 
-    // Create a mock RPC agent script to verify `agent_spawn` + EOF cleanup through MCP stdio.
-    const script_path = try std.fs.path.join(a, &.{ root_real, "fake_agent.py" });
-    defer a.free(script_path);
-    {
-        var f = try std.Io.Dir.createFileAbsolute(io, script_path, .{ .truncate = true });
-        defer f.close(io);
-        var wbuf: [1024]u8 = undefined;
-        var w = f.writer(io, &wbuf);
-        try w.interface.writeAll(
-            \\#!/usr/bin/env python3
-            \\import json, sys
-            \\def emit(o):
-            \\    sys.stdout.write(json.dumps(o) + "\n")
-            \\    sys.stdout.flush()
-            \\for raw in sys.stdin:
-            \\    raw = raw.strip()
-            \\    if not raw: continue
-            \\    c = json.loads(raw)
-            \\    t = c.get("type")
-            \\    if t == "prompt":
-            \\        emit({"id": c.get("id"), "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
-            \\        emit({"type": "agent_start"})
-            \\        emit({"type": "turn_start"})
-            \\        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "agent-ok:" + c["message"]}]}})
-            \\        emit({"type": "turn_end"})
-            \\        emit({"type": "agent_end", "willRetry": False})
-            \\    elif t == "abort":
-            \\        emit({"id": c.get("id"), "type": "response", "command": "abort", "success": True})
-            \\
-        );
-        try w.interface.flush();
-    }
-    const script_z = try a.dupeSentinel(u8, script_path, 0);
-    defer a.free(script_z);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(script_z.ptr, 0o700));
-
     // Start a loopback mock Sushi HTTP server handling `/v1/models`, `/props`, `/metrics.json` (404),
-    // and `/v1/chat/completions` (including a slow request when prompt contains "SLOW_CANCEL").
+    // and `/v1/chat/completions` (both non-streaming `chat` and streaming native workers).
     const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
     try std.testing.expect(listen_raw >= 0);
     const listen_fd: posix.socket_t = @intCast(listen_raw);
@@ -1770,6 +2304,20 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
                     };
                     defer parsed_b.deinit();
                     const msgs = parsed_b.value.object.get("messages").?.array.items;
+                    const is_stream = if (parsed_b.value.object.get("stream")) |sv| (sv == .bool and sv.bool) else false;
+                    if (is_stream) {
+                        const last_txt = if (msgs.len > 0 and msgs[msgs.len - 1] == .object)
+                            (if (msgs[msgs.len - 1].object.get("content")) |cv| (if (cv == .string) cv.string else "") else "")
+                        else
+                            "";
+                        const sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                        _ = std.c.write(cfd, sse_hdr.ptr, sse_hdr.len);
+                        var ev_buf: [512]u8 = undefined;
+                        const ev = std.fmt.bufPrint(&ev_buf, "data: {{\"choices\":[{{\"delta\":{{\"content\":\"agent-ok:{s}\"}}}}]}}\n\ndata: [DONE]\n\n", .{last_txt}) catch "";
+                        _ = std.c.write(cfd, ev.ptr, ev.len);
+                        _ = std.c.close(cfd);
+                        continue;
+                    }
                     const has_file = std.mem.indexOf(u8, body, "hello-from-workspace-file") != null;
                     var reply_buf: [512]u8 = undefined;
                     const reply = std.fmt.bufPrint(
@@ -1838,7 +2386,7 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     const srv_thread = try std.Thread.spawn(.{}, ServerRunner.run, .{ServerRunner{
         .alloc = a,
         .io = io,
-        .opts = .{ .url = url, .root = root_real, .agent = script_path },
+        .opts = .{ .url = url, .root = root_real },
         .in_fd = in_fds[0],
         .out_fd = out_fds[1],
     }});
@@ -1861,7 +2409,7 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
     const r2 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r2);
-    for ([_][]const u8{ "list_models", "server_status", "chat", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
+    for ([_][]const u8{ "list_models", "server_status", "chat", "board_post", "board_read", "board_wait", "agent_spawn", "agent_steer", "agent_follow_up", "agent_status", "agent_abort" }) |tn| {
         try expectContains(r2, tn, "tools/list");
     }
 
@@ -1870,6 +2418,29 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     const r21 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r21);
     try expectContains(r21, "-32602", "non_object_arguments");
+
+    // Missing `method` on a JSON-RPC request with `id` MUST return -32600 (Invalid Request), never silently drop!
+    try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":210}");
+    const r210 = (try readLineFromFd(a, out_fds[0])).?;
+    defer a.free(r210);
+    try expectContains(r210, "-32600", "missing_method_code");
+    try expectContains(r210, "\"id\":210", "missing_method_id");
+
+    // Strict `agent_status` argument validation rejects non-integer / out-of-range `wait_ms` & `max_events`.
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":211,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"wait_ms\":\"bad\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":212,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"wait_ms\":-1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":213,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"wait_ms\":99999}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":214,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"max_events\":\"bad\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":215,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"max_events\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":216,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"max_events\":65}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":217,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":123}}}",
+    }) |req_bad| {
+        try writeLineToFd(in_fds[1], req_bad);
+        const r_bad = (try readLineFromFd(a, out_fds[0])).?;
+        defer a.free(r_bad);
+        try expectContains(r_bad, "\"isError\":true", "agent_status_strict_arg");
+    }
 
     // Empty `messages: []` without `prompt` returns clean tool error.
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"chat\",\"arguments\":{\"messages\":[]}}}");
@@ -1925,20 +2496,14 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     try expectContains(r8, "Cancelled", "chat:cancelled");
     mock_http.release_slow.store(true, .release);
 
-    // 6. Spawn a mock RPC worker via MCP, poll `agent_status(wait_ms=3000)`, then leave it running
-    //    and close stdin EOF to verify clean shutdown kills & reaps all workers with zero orphans!
+    // 6. Spawn a native Sushi worker via MCP, poll `agent_status(wait_ms=3000)`, then close stdin EOF
+    //    to verify clean shutdown stops all workers with zero leaks!
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"hello-mcp\"}}}");
     const r9 = (try readLineFromFd(a, out_fds[0])).?;
     defer a.free(r9);
     try expectContains(r9, "\"isError\":false", "agent_spawn:ok");
     try expectContains(r9, "w1", "agent_spawn:w1");
-
-    var r9_p = try std.json.parseFromSlice(std.json.Value, a, r9, .{});
-    defer r9_p.deinit();
-    const spawn_text = r9_p.value.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
-    var spawn_inner = try std.json.parseFromSlice(std.json.Value, a, spawn_text, .{});
-    defer spawn_inner.deinit();
-    const agent_pid: posix.pid_t = @intCast(spawn_inner.value.object.get("pid").?.integer);
+    try std.testing.expect(std.mem.indexOf(u8, r9, "\\\"pid\\\"") == null);
 
     try writeLineToFd(in_fds[1], "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"w1\",\"wait_ms\":3000}}}");
     const r10 = (try readLineFromFd(a, out_fds[0])).?;
@@ -1952,9 +2517,890 @@ test "mcp_stdio: end-to-end loopback HTTP tools, stateful session_id, confined f
     while (try readLineFromFd(a, out_fds[0])) |extra| a.free(extra);
     srv_thread.join();
     srv_joined = true;
+}
 
-    // Assert spawned agent process was cleanly terminated & reaped (ESRCH).
-    const probe = std.c.kill(agent_pid, @fromBackingInt(@intCast(0)));
-    try std.testing.expect(probe != 0);
-    try std.testing.expectEqual(posix.E.SRCH, posix.errno(probe));
+test "mcp_stdio: board_post, board_read, board_wait, cancel, agent_spawn(name) wake, and agent_steer(interrupt)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Loopback mock Sushi SSE server echoing last user message (and pausing when prompt contains "STALL_FOR_STEER").
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const BoardMockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        paused: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) bool {
+            var hbuf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hbuf, "{x}\r\n", .{data.len}) catch return false;
+            if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return false;
+            if (data.len > 0 and std.c.write(cfd, data.ptr, data.len) <= 0) return false;
+            return std.c.write(cfd, "\r\n", 2) > 0;
+        }
+
+        fn handle(self: *@This(), cfd: posix.socket_t) void {
+            defer _ = std.c.close(cfd);
+            const one_v: c_int = 1;
+            _ = std.c.setsockopt(cfd, posix.SOL.SOCKET, posix.SO.NOSIGPIPE, @ptrCast(&one_v), @sizeOf(c_int));
+            var req_buf: [65536]u8 = undefined;
+            var total: usize = 0;
+            while (total < req_buf.len) {
+                const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                    var cl: usize = 0;
+                    if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                        const rest = req_buf[ci + "content-length:".len .. sep];
+                        const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                        cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                    }
+                    if (total >= sep + 4 + cl) break;
+                }
+            }
+            const req = req_buf[0..total];
+            const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return;
+            const body = req[sep + 4 ..];
+            const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return;
+
+            var parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{}) catch return;
+            defer parsed.deinit();
+            const msgs = parsed.value.object.get("messages").?.array.items;
+            const last_txt = if (msgs.len > 0 and msgs[msgs.len - 1] == .object)
+                (if (msgs[msgs.len - 1].object.get("content")) |cv| (if (cv == .string) cv.string else "") else "")
+            else
+                "";
+
+            if (std.mem.indexOf(u8, last_txt, "STALL_FOR_STEER") != null) {
+                _ = sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"stalling\"}}]}\n\n");
+                self.paused.store(true, .release);
+                while (!self.release.load(.acquire) and !self.stop.load(.acquire)) {
+                    var pfd = [_]posix.pollfd{.{ .fd = cfd, .events = posix.POLL.IN, .revents = 0 }};
+                    if (std.c.poll(&pfd, 1, 10) > 0 and (pfd[0].revents & (posix.POLL.HUP | posix.POLL.ERR | posix.POLL.IN)) != 0) {
+                        var peek: [1]u8 = undefined;
+                        if (std.c.recv(cfd, &peek, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT) == 0) return;
+                    }
+                }
+                _ = sendChunk(cfd, "data: [DONE]\n\n");
+                _ = sendChunk(cfd, "");
+                return;
+            }
+
+            const reply = std.fmt.allocPrint(std.testing.allocator, "got:{s}", .{last_txt}) catch return;
+            defer std.testing.allocator.free(reply);
+            const ev = std.fmt.allocPrint(std.testing.allocator, "data: {{\"choices\":[{{\"delta\":{{\"content\":{f}}}}}]}}\n\n", .{json_text.Str{ .s = reply }}) catch return;
+            defer std.testing.allocator.free(ev);
+            _ = sendChunk(cfd, ev);
+            _ = sendChunk(cfd, "data: [DONE]\n\n");
+            _ = sendChunk(cfd, "");
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                if (self.stop.load(.acquire)) {
+                    _ = std.c.close(cfd);
+                    break;
+                }
+                const t = std.Thread.spawn(.{}, handle, .{ self, @as(posix.socket_t, @intCast(cfd)) }) catch {
+                    _ = std.c.close(cfd);
+                    continue;
+                };
+                t.detach();
+            }
+        }
+    };
+
+    var mock = BoardMockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, BoardMockSrv.run, .{&mock});
+    defer {
+        mock.release.store(true, .release);
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, &builtin_tools, true, null);
+    defer ctx.deinit();
+
+    // 1. Spawn a named worker `alice` via MCP `agent_spawn` and wait for initial turn to settle idle.
+    var cs: mcp_http.CancelSlot = .{};
+    const spawn_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"alice\",\"prompt\":\"boot\",\"model\":\"mock\"}}}",
+        &cs,
+    )).?;
+    defer a.free(spawn_resp);
+    try expectContains(spawn_resp, "\\\"name\\\":\\\"alice\\\"", "spawn:name");
+
+    const st0 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st0);
+    try expectContains(st0, "got:boot", "status:boot");
+
+    // 2. Post `@alice` via MCP `board_post` -> wakes idle `alice` (`woken: 1`) and stores seq 1.
+    const post_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@alice please verify\"}}}",
+        &cs,
+    )).?;
+    defer a.free(post_resp);
+    try expectContains(post_resp, "\\\"seq\\\":1", "board_post:seq");
+    try expectContains(post_resp, "\\\"woken\\\":1", "board_post:woken");
+
+    const st1 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st1);
+    try expectContains(st1, "got:[Board #1 from @coordinator]", "status:woken_by_board_hdr");
+    try expectContains(st1, "@alice please verify", "status:woken_by_board_body");
+
+    // 3. `board_read` returns seq 1.
+    const read_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"board_read\",\"arguments\":{\"since\":0,\"limit\":10}}}",
+        &cs,
+    )).?;
+    defer a.free(read_resp);
+    try expectContains(read_resp, "\\\"head\\\":1", "board_read:head");
+    try expectContains(read_resp, "@alice please verify", "board_read:text");
+
+    // 4. `board_wait` wakes immediately on a concurrent post mentioning `coordinator`.
+    const Poster = struct {
+        ctx: *ServerCtx,
+        fn run(self: @This()) void {
+            std.Io.sleep(self.ctx.io, .fromMilliseconds(25), .awake) catch {};
+            if (self.ctx.postToBoard(self.ctx.allocator, "alice", "@coordinator verified!")) |j| {
+                self.ctx.allocator.free(j);
+            } else |_| {}
+        }
+    };
+    const pt = try std.Thread.spawn(.{}, Poster.run, .{Poster{ .ctx = &ctx }});
+    defer pt.join();
+
+    const wait_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"board_wait\",\"arguments\":{\"since\":1,\"mention\":\"coordinator\",\"timeout_ms\":5000}}}",
+        &cs,
+    )).?;
+    defer a.free(wait_resp);
+    try expectContains(wait_resp, "\\\"timed_out\\\":false", "board_wait:no_timeout");
+    try expectContains(wait_resp, "@coordinator verified!", "board_wait:text");
+
+    // 5. Validation errors return clean MCP tool errors (`isError: true`).
+    const bad_agent = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"all\",\"text\":\"nope\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_agent);
+    try expectContains(bad_agent, "\"isError\":true", "board_post:bad_agent");
+
+    // 6. Silent delivery (`notify: false` and `delivery: "none"`) records on board without waking idle `alice`,
+    //    and invalid `delivery`/`notify` returns clean MCP tool errors.
+    const silent_notify = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@alice final summary\",\"notify\":false}}}",
+        &cs,
+    )).?;
+    defer a.free(silent_notify);
+    try expectContains(silent_notify, "\"isError\":false", "board_post:notify_false_ok");
+    try expectContains(silent_notify, "\\\"woken\\\":0", "board_post:notify_false_no_wake");
+    try expectContains(silent_notify, "\\\"steered\\\":0", "board_post:notify_false_no_steer");
+
+    const silent_delivery = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"@alice archive\",\"delivery\":\"none\"}}}",
+        &cs,
+    )).?;
+    defer a.free(silent_delivery);
+    try expectContains(silent_delivery, "\"isError\":false", "board_post:delivery_none_ok");
+    try expectContains(silent_delivery, "\\\"woken\\\":0", "board_post:delivery_none_no_wake");
+
+    const bad_delivery = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"hi\",\"delivery\":\"bogus\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_delivery);
+    try expectContains(bad_delivery, "\"isError\":true", "board_post:bad_delivery");
+
+    const bad_notify = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"board_post\",\"arguments\":{\"agent\":\"coordinator\",\"text\":\"hi\",\"notify\":\"false\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_notify);
+    try expectContains(bad_notify, "\"isError\":true", "board_post:bad_notify");
+
+    // Confirm `tools/list` advertises `delivery`/`notify` on `board_post`, `board_clear`,
+    // `interrupt` on `agent_steer`, and omits removed `omp`/`pi` agent enum.
+    const list_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\"}",
+        &cs,
+    )).?;
+    defer a.free(list_resp);
+    try expectContains(list_resp, "\"delivery\"", "tools/list:board_post_delivery");
+    try expectContains(list_resp, "\"notify\"", "tools/list:board_post_notify");
+    try expectContains(list_resp, "\"board_clear\"", "tools/list:board_clear");
+    try expectContains(list_resp, "\"interrupt\"", "tools/list:agent_steer_interrupt");
+    try std.testing.expect(std.mem.indexOf(u8, list_resp, "\"omp\"") == null);
+
+    // 7. `agent_steer` with `interrupt: true` aborts a stalled turn immediately and runs the steer;
+    //    invalid `interrupt` type returns clean tool error.
+    const bad_int = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":120,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_steer\",\"arguments\":{\"worker_id\":\"alice\",\"message\":\"hi\",\"interrupt\":\"yes\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_int);
+    try expectContains(bad_int, "\"isError\":true", "agent_steer:bad_interrupt");
+
+    const stall_fu = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":121,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_follow_up\",\"arguments\":{\"worker_id\":\"alice\",\"message\":\"STALL_FOR_STEER\"}}}",
+        &cs,
+    )).?;
+    defer a.free(stall_fu);
+    for (0..200) |_| {
+        if (mock.paused.load(.acquire)) break;
+        std.Io.sleep(io, .fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(mock.paused.load(.acquire));
+
+    const int_steer = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":122,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_steer\",\"arguments\":{\"worker_id\":\"alice\",\"message\":\"urgent-pivot\",\"interrupt\":true}}}",
+        &cs,
+    )).?;
+    defer a.free(int_steer);
+    try expectContains(int_steer, "\\\"interrupted\\\":true", "agent_steer:interrupted");
+
+    const st_piv = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":123,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"alice\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st_piv);
+    try expectContains(st_piv, "got:urgent-pivot", "agent_steer:pivot_result");
+
+    // 8. Missing `method` on `dispatchJsonRpcLineSync` preserves `id` with JSON-RPC -32600.
+    const no_meth = (try dispatchJsonRpcLineSync(&ctx, "{\"jsonrpc\":\"2.0\",\"id\":124}", &cs)).?;
+    defer a.free(no_meth);
+    try expectContains(no_meth, "-32600", "sync:missing_method_code");
+    try expectContains(no_meth, "\"id\":124", "sync:missing_method_id");
+
+    // 9. `board_clear` drops all messages and resets head to 0.
+    const clear_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"board_clear\",\"arguments\":{}}}",
+        &cs,
+    )).?;
+    defer a.free(clear_resp);
+    try expectContains(clear_resp, "\\\"cleared\\\":true", "board_clear:cleared");
+    try expectContains(clear_resp, "\\\"head\\\":0", "board_clear:head");
+    try expectContains(clear_resp, "\\\"dropped\\\":4", "board_clear:dropped");
+}
+
+test "mcp_stdio: agent_spawn calls board_post in-process to wake a peer worker" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const PeerMockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        caller_turn: std.atomic.Value(u32) = .init(0),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) void {
+            var buf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+            _ = std.c.write(cfd, "\r\n", 2);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+
+                var req_buf: [65536]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const req = req_buf[0..total];
+                if (std.mem.startsWith(u8, req, "GET /v1/models ")) {
+                    const body = "{\"data\":[{\"id\":\"mock-sushi\",\"loaded\":true}]}";
+                    var hbuf: [256]u8 = undefined;
+                    const h = std.fmt.bufPrint(&hbuf, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+                    _ = std.c.write(cfd, h.ptr, h.len);
+                    _ = std.c.write(cfd, body.ptr, body.len);
+                    continue;
+                }
+                const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse continue;
+                const body = req[sep + 4 ..];
+                const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(cfd, hdr.ptr, hdr.len);
+
+                if (std.mem.indexOf(u8, body, "You are @peer") != null) {
+                    if (std.mem.indexOf(u8, body, "PING_FROM_CALLER") != null) {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"peer-woken-ok\"}}]}\n\n");
+                    } else {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"peer-boot-ok\"}}]}\n\n");
+                    }
+                } else {
+                    const ct = self.caller_turn.fetchAdd(1, .acq_rel);
+                    if (ct == 0) {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"bp1\",\"function\":{\"name\":\"board_post\",\"arguments\":\"{\\\"text\\\":\\\"@peer PING_FROM_CALLER\\\"}\"}}]}}]}\n\n");
+                    } else {
+                        sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"caller-posted-ok\"}}]}\n\n");
+                    }
+                }
+                sendChunk(cfd, "data: [DONE]\n\n");
+                sendChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock = PeerMockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, PeerMockSrv.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, &builtin_tools, true, null);
+    defer ctx.deinit();
+    var cs: mcp_http.CancelSlot = .{};
+
+    // 1. Spawn idle `@peer` native sushi worker and wait for it to finish boot.
+    const sp_peer = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"peer\",\"prompt\":\"boot\"}}}",
+        &cs,
+    )).?;
+    defer a.free(sp_peer);
+    try expectContains(sp_peer, "\\\"flavor\\\":\\\"sushi\\\"", "spawn_peer:flavor");
+
+    const st_peer0 = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"peer\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st_peer0);
+    try expectContains(st_peer0, "peer-boot-ok", "peer:boot");
+
+    // 2. Spawn `@caller` native sushi worker which invokes `board_post` in-process mentioning `@peer`!
+    const sp_caller = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"caller\",\"prompt\":\"ping peer\"}}}",
+        &cs,
+    )).?;
+    defer a.free(sp_caller);
+
+    const st_caller = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"caller\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st_caller);
+    try expectContains(st_caller, "caller-posted-ok", "caller:done");
+
+    // 3. `@peer` was woken automatically by `@caller`'s in-process `board_post` and processed the mention!
+    var peer_woken = false;
+    for (0..40) |_| {
+        const st_peer1 = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"peer\",\"wait_ms\":200}}}",
+            &cs,
+        )).?;
+        defer a.free(st_peer1);
+        if (std.mem.indexOf(u8, st_peer1, "peer-woken-ok") != null) {
+            peer_woken = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(25), .awake) catch {};
+    }
+    try std.testing.expect(peer_woken);
+}
+
+test "mcp_stdio: agent_log inspects worker logs by id/name, filters categories, and exposes live stream snapshot" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Confirm `agent_log` is registered in `builtin_tools` and NOT in `direct_only_tools`.
+    {
+        const full_list = try formatToolsListJson(a, &builtin_tools);
+        defer a.free(full_list);
+        try expectContains(full_list, "\"agent_log\"", "builtin_tools:agent_log");
+
+        const direct_list = try formatToolsListJson(a, direct_only_tools);
+        defer a.free(direct_list);
+        try std.testing.expect(std.mem.indexOf(u8, direct_list, "\"agent_log\"") == null);
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Loopback mock Sushi SSE server that pauses mid-thinking, then streams assistant text + tool call, then completes!
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 8));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const LogMockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        release_think: std.atomic.Value(bool) = .init(false),
+        release_asst: std.atomic.Value(bool) = .init(false),
+        turn: std.atomic.Value(u32) = .init(0),
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) void {
+            var buf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&buf, "{x}\r\n", .{data.len}) catch return;
+            _ = std.c.write(cfd, hdr.ptr, hdr.len);
+            if (data.len > 0) _ = std.c.write(cfd, data.ptr, data.len);
+            _ = std.c.write(cfd, "\r\n", 2);
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                defer _ = std.c.close(cfd);
+                var req_buf: [32768]u8 = undefined;
+                var total: usize = 0;
+                while (total < req_buf.len) {
+                    const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                    if (n <= 0) break;
+                    total += @intCast(n);
+                    if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                        var cl: usize = 0;
+                        if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                            const rest = req_buf[ci + "content-length:".len .. sep];
+                            const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                            cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                        }
+                        if (total >= sep + 4 + cl) break;
+                    }
+                }
+                const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                _ = std.c.write(cfd, hdr.ptr, hdr.len);
+                const t = self.turn.fetchAdd(1, .acq_rel);
+                if (t == 0) {
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Deep live thought\"}}]}\n\n");
+                    while (!self.release_think.load(.acquire) and !self.stop.load(.acquire)) {
+                        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+                    }
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"Partial stream\"}}]}\n\n");
+                    while (!self.release_asst.load(.acquire) and !self.stop.load(.acquire)) {
+                        std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake) catch {};
+                    }
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo diff-ok\\\"}\"}}]}}]}\n\n");
+                } else {
+                    sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"Finished review\"}}]}\n\n");
+                }
+                sendChunk(cfd, "data: [DONE]\n\n");
+                sendChunk(cfd, "");
+            }
+        }
+    };
+
+    var mock = LogMockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, LogMockSrv.run, .{&mock});
+    defer {
+        mock.release_think.store(true, .release);
+        mock.release_asst.store(true, .release);
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, &builtin_tools, true, null);
+    defer ctx.deinit();
+    var cs: mcp_http.CancelSlot = .{};
+
+    const sp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"rev\",\"prompt\":\"review pr\",\"model\":\"mock\"}}}",
+        &cs,
+    )).?;
+    defer a.free(sp);
+
+    // Stage 0: Poll `agent_log` until `live.thinking_text` appears, and confirm `agent_status` exposes `thinking_preview`!
+    var saw_live_thinking = false;
+    for (0..100) |_| {
+        const lg0 = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"rev\"}}}",
+            &cs,
+        )).?;
+        defer a.free(lg0);
+        if (std.mem.indexOf(u8, lg0, "\\\"thinking_text\\\":\\\"Deep live thought\\\"") != null) {
+            saw_live_thinking = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+    }
+    try std.testing.expect(saw_live_thinking);
+
+    const st_mid = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"rev\",\"wait_ms\":0}}}",
+        &cs,
+    )).?;
+    defer a.free(st_mid);
+    try expectContains(st_mid, "\\\"thinking_preview\\\":\\\"Deep live thought\\\"", "agent_status:thinking_preview");
+
+    // Stage 1: Release thinking gate so live assistant text streams, then verify `live.assistant_text` & `streaming_text`!
+    mock.release_think.store(true, .release);
+    var saw_live_asst = false;
+    for (0..100) |_| {
+        const lg = (try dispatchJsonRpcLineSync(
+            &ctx,
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"rev\"}}}",
+            &cs,
+        )).?;
+        defer a.free(lg);
+        if (std.mem.indexOf(u8, lg, "\\\"assistant_text\\\":\\\"Partial stream\\\"") != null) {
+            saw_live_asst = true;
+            break;
+        }
+        std.Io.sleep(io, .fromMilliseconds(15), .awake) catch {};
+    }
+    try std.testing.expect(saw_live_asst);
+
+    // Stage 2: Release assistant gate -> executes bash tool + finishes turn 2.
+    mock.release_asst.store(true, .release);
+
+    const wait_idle = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"rev\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(wait_idle);
+    try expectContains(wait_idle, "Finished review", "agent_status:finished");
+
+    // Category filter (`thinking` and `tool`) + lookup by id `w1` + error handling.
+    const think_log = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"w1\",\"category\":\"thinking\"}}}",
+        &cs,
+    )).?;
+    defer a.free(think_log);
+    try expectContains(think_log, "\"isError\":false", "agent_log:thinking_ok");
+    try expectContains(think_log, "Deep live thought", "agent_log:thinking_text");
+
+    const tool_log = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":51,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"w1\",\"category\":\"tool\"}}}",
+        &cs,
+    )).?;
+    defer a.free(tool_log);
+    try expectContains(tool_log, "echo diff-ok", "agent_log:tool_args");
+
+    const bad_cat = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"rev\",\"category\":\"nope\"}}}",
+        &cs,
+    )).?;
+    defer a.free(bad_cat);
+    try expectContains(bad_cat, "\"isError\":true", "agent_log:bad_category");
+
+    const unknown_w = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_log\",\"arguments\":{\"worker_id\":\"ghost\"}}}",
+        &cs,
+    )).?;
+    defer a.free(unknown_w);
+    try expectContains(unknown_w, "\"isError\":true", "agent_log:unknown_worker");
+}
+
+test "mcp_stdio: agent_spawn sampling params (valid accepted, invalid bounds rejected, fields reach the request body)" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_real = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_real);
+
+    // Minimal loopback mock Sushi SSE server: replies "ok" and records the last request body.
+    const listen_raw = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+    try std.testing.expect(listen_raw >= 0);
+    const listen_fd: posix.socket_t = @intCast(listen_raw);
+    defer _ = std.c.close(listen_fd);
+    _ = std.c.fcntl(listen_fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+    const one: c_int = 1;
+    _ = std.c.setsockopt(listen_fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, @ptrCast(&one), @sizeOf(c_int));
+    var bind_addr: posix.sockaddr.in = .{
+        .family = posix.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+    };
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(listen_fd, @ptrCast(&bind_addr), @sizeOf(posix.sockaddr.in)));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(listen_fd, 16));
+    var bound_addr: posix.sockaddr.in = undefined;
+    var addr_len: posix.socklen_t = @sizeOf(posix.sockaddr.in);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(listen_fd, @ptrCast(&bound_addr), &addr_len));
+    const port = std.mem.bigToNative(u16, bound_addr.port);
+
+    const SamplingMockSrv = struct {
+        lfd: posix.socket_t,
+        stop: std.atomic.Value(bool) = .init(false),
+        last_body: [32768]u8 = undefined,
+        last_body_len: usize = 0,
+        mu: std.Io.Mutex = .init,
+
+        fn sendChunk(cfd: posix.socket_t, data: []const u8) bool {
+            var hbuf: [64]u8 = undefined;
+            const hdr = std.fmt.bufPrint(&hbuf, "{x}\r\n", .{data.len}) catch return false;
+            if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return false;
+            if (data.len > 0 and std.c.write(cfd, data.ptr, data.len) <= 0) return false;
+            return std.c.write(cfd, "\r\n", 2) > 0;
+        }
+
+        fn handle(self: *@This(), cfd: posix.socket_t) void {
+            defer _ = std.c.close(cfd);
+            var req_buf: [65536]u8 = undefined;
+            var total: usize = 0;
+            while (total < req_buf.len) {
+                const n = std.c.read(cfd, req_buf[total..].ptr, req_buf.len - total);
+                if (n <= 0) break;
+                total += @intCast(n);
+                if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n")) |sep| {
+                    var cl: usize = 0;
+                    if (std.ascii.findIgnoreCase(req_buf[0..sep], "content-length:")) |ci| {
+                        const rest = req_buf[ci + "content-length:".len .. sep];
+                        const eol = std.mem.indexOf(u8, rest, "\r\n") orelse rest.len;
+                        cl = std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..eol], " \t"), 10) catch 0;
+                    }
+                    if (total >= sep + 4 + cl) break;
+                }
+            }
+            const req = req_buf[0..total];
+            const sep = std.mem.indexOf(u8, req, "\r\n\r\n") orelse return;
+            const body = req[sep + 4 ..];
+            self.mu.lockUncancelable(std.testing.io);
+            self.last_body_len = @min(body.len, self.last_body.len);
+            @memcpy(self.last_body[0..self.last_body_len], body[0..self.last_body_len]);
+            self.mu.unlock(std.testing.io);
+
+            const hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            if (std.c.write(cfd, hdr.ptr, hdr.len) <= 0) return;
+            _ = sendChunk(cfd, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n");
+            _ = sendChunk(cfd, "data: [DONE]\n\n");
+            _ = sendChunk(cfd, "");
+        }
+
+        fn run(self: *@This()) void {
+            while (!self.stop.load(.acquire)) {
+                const cfd = std.c.accept(self.lfd, null, null);
+                if (cfd < 0) break;
+                if (self.stop.load(.acquire)) {
+                    _ = std.c.close(cfd);
+                    break;
+                }
+                self.handle(@intCast(cfd));
+            }
+        }
+    };
+
+    var mock = SamplingMockSrv{ .lfd = listen_fd };
+    const srv_t = try std.Thread.spawn(.{}, SamplingMockSrv.run, .{&mock});
+    defer {
+        mock.stop.store(true, .release);
+        _ = std.c.shutdown(listen_fd, std.c.SHUT.RDWR);
+        // Wake the blocked `accept` with a throwaway connection so the mock thread can exit.
+        const wake = std.c.socket(posix.AF.INET, posix.SOCK.STREAM, 0);
+        if (wake >= 0) {
+            var wa: posix.sockaddr.in = .{
+                .family = posix.AF.INET,
+                .port = bound_addr.port,
+                .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+            };
+            _ = std.c.connect(wake, @ptrCast(&wa), @sizeOf(posix.sockaddr.in));
+            _ = std.c.close(wake);
+        }
+        srv_t.join();
+    }
+
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{port});
+    defer a.free(url);
+
+    var ctx = try ServerCtx.init(a, io, url, root_real, null, &builtin_tools, true, null);
+    defer ctx.deinit();
+    var cs: mcp_http.CancelSlot = .{};
+
+    // 1. Invalid bounds / wrong types are rejected BEFORE any spawn (clean tool errors).
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"temperature\":-0.1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"temperature\":2.1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_p\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_p\":1.5}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_k\":-1}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_k\":10001}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"min_p\":1.5}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"max_tokens\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"max_tokens\":1000001}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"temperature\":\"hot\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"prompt\":\"p\",\"top_k\":1.5}}}",
+    }) |bad_req| {
+        const resp = (try dispatchJsonRpcLineSync(&ctx, bad_req, &cs)).?;
+        defer a.free(resp);
+        try expectContains(resp, "\"isError\":true", "agent_spawn:sampling_rejected");
+        try expectContains(resp, "must be", "agent_spawn:sampling_message");
+    }
+
+    // 2. Valid sampling args are accepted and reach the outgoing chat request body.
+    const ok_resp = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_spawn\",\"arguments\":{\"name\":\"sampler\",\"prompt\":\"hi\",\"model\":\"mock\",\"temperature\":0.6,\"top_p\":0.95,\"top_k\":32,\"min_p\":0.02,\"max_tokens\":512}}}",
+        &cs,
+    )).?;
+    defer a.free(ok_resp);
+    try expectContains(ok_resp, "\"isError\":false", "agent_spawn:sampling_ok");
+
+    const st = (try dispatchJsonRpcLineSync(
+        &ctx,
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"agent_status\",\"arguments\":{\"worker_id\":\"sampler\",\"wait_ms\":3000}}}",
+        &cs,
+    )).?;
+    defer a.free(st);
+    try expectContains(st, "ok", "agent_status:sampling_turn");
+
+    mock.mu.lockUncancelable(io);
+    defer mock.mu.unlock(io);
+    const body = mock.last_body[0..mock.last_body_len];
+    try expectContains(body, "\"temperature\":0.6", "body:temperature");
+    try expectContains(body, "\"top_p\":0.95", "body:top_p");
+    try expectContains(body, "\"top_k\":32", "body:top_k");
+    try expectContains(body, "\"min_p\":0.02", "body:min_p");
+    try expectContains(body, "\"max_tokens\":512", "body:max_tokens");
 }

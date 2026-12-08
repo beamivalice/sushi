@@ -197,6 +197,7 @@ $("keyForm").addEventListener("submit", async (event) => {
   hideKeyOverlay();
   renderForgetKey();
   window.sushiAdmin?.refresh();
+  window.sushiBoard?.refresh();
   await refreshModels();
   loadVersion();
   if (location.pathname === "/chat" || location.pathname === "/") $("promptInput").focus();

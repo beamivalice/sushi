@@ -725,7 +725,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   window.addEventListener("beforeunload", (e) => { if ([...A.per.keys()].some(isDirty)) e.preventDefault(); });
   // Leaving the Models tab by the top bar, or for its Available list, asks first when the open model has unsaved edits.
   document.addEventListener("click", async (e) => {
-    const link = e.target.closest?.("#navChat, #navDashboard, #navSettings, #modelsTabAvailable, #serverDot");
+    const link = e.target.closest?.("#navChat, #navDashboard, #navSettings, #navBoard, #modelsTabAvailable, #serverDot");
     if (!link || A.passNav || A.view !== "models" || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || !isDirty(A.sel)) return;
     e.preventDefault();
     e.stopImmediatePropagation();
