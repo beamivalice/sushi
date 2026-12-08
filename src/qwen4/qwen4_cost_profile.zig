@@ -10,6 +10,7 @@ const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
 const model_parse = @import("../model_parse.zig");
 const model_weights = @import("../model_weights.zig");
+const qwen4_loop = @import("qwen4_loop.zig");
 const qwen4_state = @import("qwen4_state.zig");
 const std = @import("std");
 const testing = std.testing;
@@ -260,6 +261,38 @@ fn qwen4MixedModelPacksMatch(target: *const Trunk) bool {
     return true;
 }
 
+/// Effective trunk layer-visit multiplier (`loop_visits / base_layers`) when Qwen4 looping is active,
+/// or `1.0` when unlooped.
+pub fn qwen4LoopVisitScale(base_layers: u32, loop_visits: u32) f32 {
+    if (base_layers == 0 or loop_visits <= base_layers) return 1.0;
+    return @as(f32, @floatFromInt(loop_visits)) / @as(f32, @floatFromInt(base_layers));
+}
+
+/// Scales fixed non-looped per-round terms (`draft` and `sync`) by `1 / loop_scale` so the normalized
+/// EV prior matches looped trunk step time (`loop_visits / base_layers` — e.g. `80 / 48` on L3) instead
+/// of inflating the 1-layer MTP head cost relative to a multi-pass trunk.
+pub fn scaleSurfaceForLoop(surface: MtpCostSurface, base_layers: u32, loop_visits: u32) MtpCostSurface {
+    const scale = qwen4LoopVisitScale(base_layers, loop_visits);
+    if (scale <= 1.0) return surface;
+    var out = surface;
+    out.ev_costs.draft /= scale;
+    out.ev_costs.sync /= scale;
+    return out;
+}
+
+fn activeLoopVisits(target: *const Trunk) u32 {
+    const base = target.config.num_hidden_layers;
+    if (base == 0) return 0;
+    if (target.arch_state.qwen4.loop) |lp| {
+        return if (lp.isActive()) @intCast(qwen4_loop.visits(lp.meta, base, lp.depth)) else base;
+    }
+    const lc = target.config.loop;
+    if (lc.active and lc.depth > 1 and lc.core_end > lc.core_start and lc.core_end <= base) {
+        return base +| (lc.depth - 1) *| (lc.core_end - lc.core_start);
+    }
+    return base;
+}
+
 /// Live resolver for the qwen4_exp head: validates the runtime fingerprint
 /// the G17 surface was measured on — uniform affine-4/gs-64 config and both
 /// head fc packs at that width (K derived from the scales, so no input-dim
@@ -276,26 +309,33 @@ pub fn qwen4G17CostSurface(target: *const Trunk) MtpCostSurface {
 pub fn qwen4G17CostSurfaceForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfig) MtpCostSurface {
     const head = qwen4_state.mtpOfConst(target) orelse return .generic;
     const cfg = &target.config;
+    const loop_visits = activeLoopVisits(target);
     if (cfg.expert_layout == .exl3_k4) {
         const is_moe = cfg.num_experts > 0 and cfg.num_experts_per_tok > 0;
         const nax_live = trunk_mod.verifyQmmNaxAvailable();
         const stq_rerank = head.rerank != null;
-        const surface = qwen4StqCostSurfaceForFingerprint(
-            cfg.expert_layout,
-            true,
-            is_moe,
-            mlx.streamIsGpu(target.s),
-            nax_live,
-            stq_rerank,
+        const surface = scaleSurfaceForLoop(
+            qwen4StqCostSurfaceForFingerprint(
+                cfg.expert_layout,
+                true,
+                is_moe,
+                mlx.streamIsGpu(target.s),
+                nax_live,
+                stq_rerank,
+            ),
+            cfg.num_hidden_layers,
+            loop_visits,
         );
         if (is_moe and mlx.streamIsGpu(target.s) and !qwen4_stq_profile_logged) {
             qwen4_stq_profile_logged = true;
             log.info(
-                "[mtp] cost profile {s} engaged ({s}, rerank={s})\n",
+                "[mtp] cost profile {s} engaged ({s}, rerank={s}, visits={d}/{d})\n",
                 .{
                     if (nax_live) "qwen4-stq-nax" else "qwen4-stq-simd",
                     cfg.model_type,
                     if (stq_rerank) "on" else "off",
+                    loop_visits,
+                    cfg.num_hidden_layers,
                 },
             );
         }
@@ -316,7 +356,11 @@ pub fn qwen4G17CostSurfaceForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfi
         .head_kv_group = head.cache.config.group_size,
     };
     const rerank_ready = if (head.rerank) |r| r.bits == 3 and r.group_size == 64 and r.rows == 248320 else false;
-    const mixed = qwen4MixedCostSurfaceForFingerprint(geometry, std.meta.eql(geometry, Qwen4MixedGeometry{}) and qwen4MixedModelPacksMatch(target), rerank_ready, mlx.streamIsGpu(target.s) and trunk_mod.verifyQmmNaxAvailable());
+    const mixed = scaleSurfaceForLoop(
+        qwen4MixedCostSurfaceForFingerprint(geometry, std.meta.eql(geometry, Qwen4MixedGeometry{}) and qwen4MixedModelPacksMatch(target), rerank_ready, mlx.streamIsGpu(target.s) and trunk_mod.verifyQmmNaxAvailable()),
+        cfg.num_hidden_layers,
+        loop_visits,
+    );
     if (mixed.calibrated) {
         if (!qwen4_mixed_profile_logged) {
             qwen4_mixed_profile_logged = true;
@@ -328,13 +372,17 @@ pub fn qwen4G17CostSurfaceForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfi
     const hidden: c_int = @intCast(cfg.hidden_size);
     const packs = qwen4PackTripleMatches(head.fc_emb.weight(), head.fc_emb.scales(), head.fc_emb.biases(), hidden) and
         qwen4PackTripleMatches(head.fc_hid.weight(), head.fc_hid.scales(), head.fc_hid.biases(), hidden);
-    const surface = qwen4G17CostSurfaceForFingerprint(
-        cfg.quant_mode == .affine,
-        cfg.quant_bits,
-        cfg.quant_group_size,
-        packs,
-        trunk_mod.verifyQmmNaxAvailable(),
-        cfg.expert_layout,
+    const surface = scaleSurfaceForLoop(
+        qwen4G17CostSurfaceForFingerprint(
+            cfg.quant_mode == .affine,
+            cfg.quant_bits,
+            cfg.quant_group_size,
+            packs,
+            trunk_mod.verifyQmmNaxAvailable(),
+            cfg.expert_layout,
+        ),
+        cfg.num_hidden_layers,
+        loop_visits,
     );
     if (surface.calibrated and !qwen4_g17_profile_logged) {
         qwen4_g17_profile_logged = true;
@@ -590,5 +638,67 @@ test "qwen4 STQ MTP cost surface covers NAX and non-NAX, reranked and unreranked
             defer no_nax.end();
             try testing.expectEqual(QWEN4_STQ_SIMD_SURFACE, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
         }
+    }
+}
+
+test "qwen4 loop-aware cost prior scales draft and sync by base_layers / loop_visits without changing unlooped surfaces" {
+    try testing.expectApproxEqAbs(@as(f32, 1.0), qwen4LoopVisitScale(48, 48), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1.0), qwen4LoopVisitScale(0, 80), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 80.0 / 48.0), qwen4LoopVisitScale(48, 80), 1e-6);
+
+    try testing.expectEqual(QWEN4_STQ_NAX_SURFACE, scaleSurfaceForLoop(QWEN4_STQ_NAX_SURFACE, 48, 48));
+    const l3_nax = scaleSurfaceForLoop(QWEN4_STQ_NAX_SURFACE, 48, 80);
+    const ratio: f32 = 80.0 / 48.0;
+    try testing.expect(l3_nax.calibrated);
+    try testing.expectApproxEqAbs(QWEN4_STQ_NAX_SURFACE.ev_costs.draft / ratio, l3_nax.ev_costs.draft, 1e-6);
+    try testing.expectApproxEqAbs(QWEN4_STQ_NAX_SURFACE.ev_costs.sync / ratio, l3_nax.ev_costs.sync, 1e-6);
+    try testing.expectEqual(QWEN4_STQ_NAX_SURFACE.ev_costs.per_pos_lo, l3_nax.ev_costs.per_pos_lo);
+    try testing.expectEqual(QWEN4_STQ_NAX_SURFACE.ev_costs.per_pos_hi, l3_nax.ev_costs.per_pos_hi);
+    try testing.expectEqual(QWEN4_STQ_NAX_SURFACE.ev_costs.per_pos_nax, l3_nax.ev_costs.per_pos_nax);
+
+    if (!mlx.noGpuBackend()) {
+        const s = mlx.gpuStream();
+        var mtp_stub: @import("qwen4_mtp.zig").Qwen4Mtp = undefined;
+        mtp_stub.rerank = .{
+            .q = .{ .w = .{}, .s = .{}, .b = .{} },
+            .bits = 2,
+            .group_size = 64,
+            .rows = 248320,
+        };
+        var xfm: Trunk = undefined;
+        xfm.arch_state = .{};
+        xfm.arch_state.qwen4.mtp = mtp_stub;
+        xfm.s = s;
+        xfm.config = .{
+            .model_type = "qwen4_exp",
+            .expert_layout = .exl3_k4,
+            .num_hidden_layers = 48,
+            .num_experts = 512,
+            .num_experts_per_tok = 10,
+            .hidden_size = 2560,
+        };
+        xfm.config.loop.active = true;
+        xfm.config.loop.depth = 3;
+        xfm.config.loop.core_start = 16;
+        xfm.config.loop.core_end = 32;
+        const base = if (trunk_mod.verifyQmmNaxAvailable()) QWEN4_STQ_NAX_SURFACE else QWEN4_STQ_SIMD_SURFACE;
+        const got = qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8));
+        try testing.expectApproxEqAbs(base.ev_costs.draft / ratio, got.ev_costs.draft, 1e-6);
+        try testing.expectApproxEqAbs(base.ev_costs.sync / ratio, got.ev_costs.sync, 1e-6);
+
+        // Runtime loop disabled (`depth = 1`) must override `config.loop` and remain a 100% no-op.
+        var inactive_lp: @import("qwen4_loop_rt.zig").LoopRuntime = undefined;
+        inactive_lp.depth = 1;
+        xfm.arch_state.qwen4.loop = &inactive_lp;
+        try testing.expectEqual(@as(u32, 48), activeLoopVisits(&xfm));
+        try testing.expectEqual(base, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
+        xfm.arch_state.qwen4.loop = null;
+
+        // `base_layers == 0` / `loop == null` + `config.loop.active == false` are 100% no-op.
+        xfm.config.loop.active = false;
+        try testing.expectEqual(@as(u32, 48), activeLoopVisits(&xfm));
+        try testing.expectEqual(base, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
+        xfm.config.num_hidden_layers = 0;
+        try testing.expectEqual(@as(u32, 0), activeLoopVisits(&xfm));
     }
 }
