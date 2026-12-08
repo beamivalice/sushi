@@ -886,3 +886,381 @@ test "expert cache: invalidateUnready, reset, and tick wraparound preserve LRU i
     for (cache.ready) |f| try t.expect(!f);
     for (cache.swap_starved) |s| try t.expectEqual(@as(u8, 0), s);
 }
+
+/// Counts how many times each physical layer appears in `visit_layers` (defaulting to 1 when `visit_layers == null` or
+/// a layer is absent). Returns `true` iff at least one layer is visited more often than another (e.g. `--loop` depth >= 2).
+pub fn visitWeightsFromSchedule(out: []u32, visit_layers: ?[]const u16) bool {
+    if (out.len == 0) return false;
+    const vl = visit_layers orelse {
+        @memset(out, 1);
+        return false;
+    };
+    @memset(out, 0);
+    for (vl) |li| {
+        if (li < out.len) out[li] +|= 1;
+    }
+    var min_v: u32 = std.math.maxInt(u32);
+    var max_v: u32 = 0;
+    for (out) |*v| {
+        if (v.* == 0) v.* = 1;
+        min_v = @min(min_v, v.*);
+        max_v = @max(max_v, v.*);
+    }
+    return max_v > min_v;
+}
+
+/// Splits `total` cache bytes across routed layers using per-layer visit weights (`visits[i]` = times layer `i` runs
+/// per forward; e.g. `depth` for `--loop` core layers, `1` for prelude/coda).
+///
+/// - When all `visits` are equal (`depth <= 1`): matches `expert_plan.profileAllot` when `counts != null`,
+///   or returns `false` (uniform split) when `counts == null`.
+/// - When `visits` differ (`depth >= 2`):
+///   1. Weights marginal hits/byte by `visits[i]` when `counts != null`, or water-fills proportionally to `visits[i]`
+///      when no profile exists (`counts == null`), keeping every layer in `[min(floor[i], full[i]), full[i]]` and
+///      total bytes `<= total`.
+///   2. Atomically promotes hot loop layers (`visits[i] > min_v`) to `full[i]` (unlocking per-layer GPU resident
+///      dispatch with zero CPU `idswait` syncs) whenever slack plus cooler-layer bytes above a safe reserve
+///      (`max(floor[j], uniform / 2)`) covers the remaining gap.
+pub fn visitWeightedAllot(
+    out: []u64,
+    counts: ?[]const []const u64,
+    visits: []const u32,
+    mean: []const u64,
+    full: []const u64,
+    floor: []const u64,
+    uniform: u64,
+    total: u64,
+) bool {
+    const n = out.len;
+    if (n == 0 or visits.len != n or mean.len != n or full.len != n or floor.len != n) return false;
+    if (counts) |c| if (c.len != n) return false;
+
+    var min_v: u32 = std.math.maxInt(u32);
+    var max_v: u32 = 0;
+    for (visits) |v| {
+        const w = @max(v, 1);
+        min_v = @min(min_v, w);
+        max_v = @max(max_v, w);
+    }
+    if (max_v <= min_v) {
+        const rows = counts orelse return false;
+        var spent_u: u64 = 0;
+        for (out, floor, full) |*o, f, cap| {
+            o.* = @min(f, cap);
+            spent_u = std.math.add(u64, spent_u, o.*) catch return false;
+        }
+        if (spent_u > total) return false;
+        while (true) {
+            var best: ?usize = null;
+            var best_gain: f64 = -1;
+            for (out, rows, mean, full, 0..) |o, row, m, cap, i| {
+                if (o >= cap or m == 0 or row.len < 2) continue;
+                const step = @min(m, cap - o);
+                if (spent_u +| step > total or step > total - spent_u) continue;
+                const slot: usize = @intCast(o / m);
+                const hits = row[@min(slot, row.len - 2)];
+                const gain = @as(f64, @floatFromInt(hits)) / @as(f64, @floatFromInt(step));
+                if (gain > best_gain) {
+                    best = i;
+                    best_gain = gain;
+                }
+            }
+            const i = best orelse return true;
+            const step = @min(mean[i], full[i] - out[i]);
+            out[i] += step;
+            spent_u +|= step;
+        }
+    }
+
+    var spent: u64 = 0;
+    for (out, floor, full) |*o, f, cap| {
+        o.* = @min(f, cap);
+        spent = std.math.add(u64, spent, o.*) catch return false;
+    }
+    if (spent > total) return false;
+
+    // 1. Visit-weighted greedy allocation (profiled hits/byte * visits, or proportional water-fill when unprofiled).
+    if (counts) |rows| {
+        while (true) {
+            var best: ?usize = null;
+            var best_gain: f64 = -1;
+            for (out, rows, visits, mean, full, 0..) |o, row, v, m, cap, i| {
+                if (o >= cap or m == 0 or row.len < 2) continue;
+                const step = @min(m, cap - o);
+                if (step > total - spent) continue;
+                const slot: usize = @intCast(o / m);
+                const hits = row[@min(slot, row.len - 2)];
+                const gain = (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(@max(v, 1)))) / @as(f64, @floatFromInt(step));
+                if (gain > best_gain) {
+                    best = i;
+                    best_gain = gain;
+                }
+            }
+            const i = best orelse break;
+            const step = @min(mean[i], full[i] - out[i]);
+            out[i] += step;
+            spent += step;
+        }
+    } else {
+        while (true) {
+            var best: ?usize = null;
+            var best_gain: f64 = -1;
+            var best_v: u32 = 0;
+            for (out, visits, mean, full, 0..) |o, v, m, cap, i| {
+                if (o >= cap or m == 0) continue;
+                const step = @min(m, cap - o);
+                if (step > total - spent) continue;
+                const w = @max(v, 1);
+                const gain = (@as(f64, @floatFromInt(w)) * @as(f64, @floatFromInt(m))) / @as(f64, @floatFromInt(o +| step));
+                if (best == null or gain > best_gain or (gain == best_gain and w > best_v)) {
+                    best = i;
+                    best_gain = gain;
+                    best_v = w;
+                }
+            }
+            const i = best orelse break;
+            const step = @min(mean[i], full[i] - out[i]);
+            out[i] += step;
+            spent += step;
+        }
+    }
+
+    // 2. Atomic resident promotion: top off hot loop layers (`visits[i] > min_v`) to exact `full[i]` when
+    //    unspent slack + cooler layers' bytes above a safe reserve (`max(floor[j], uniform / 2)`) cover the gap.
+    while (true) {
+        var cand: ?usize = null;
+        var cand_gap: u64 = std.math.maxInt(u64);
+        var cand_v: u32 = 0;
+        for (out, visits, full, 0..) |o, v, cap, i| {
+            const w = @max(v, 1);
+            if (w <= min_v or o >= cap) continue;
+            const gap = cap - o;
+            if (cand == null or gap < cand_gap or (gap == cand_gap and w > cand_v)) {
+                cand = i;
+                cand_gap = gap;
+                cand_v = w;
+            }
+        }
+        const ci = cand orelse break;
+        const target_v = @max(visits[ci], 1);
+        var need = full[ci] - out[ci];
+        const slack = total - spent;
+        var avail: u64 = 0;
+        for (out, visits, floor, full) |o, v, f, cap| {
+            if (@max(v, 1) >= target_v) continue;
+            const reserve = @min(@max(f, uniform / 2), cap);
+            avail +|= o -| reserve;
+        }
+        if (slack +| avail < need) break;
+
+        const from_slack = @min(need, slack);
+        spent += from_slack;
+        need -= from_slack;
+
+        while (need > 0) {
+            var donor: ?usize = null;
+            var donor_metric: f64 = 0;
+            var donor_spare: u64 = 0;
+            for (out, visits, mean, floor, full, 0..) |o, v, m, f, cap, j| {
+                const w = @max(v, 1);
+                if (w >= target_v) continue;
+                const reserve = @min(@max(f, uniform / 2), cap);
+                if (o <= reserve) continue;
+                const spare = o - reserve;
+                if (counts) |rows| {
+                    const row = rows[j];
+                    const loss: f64 = if (row.len >= 2 and m > 0) blk: {
+                        const top_slot: usize = @intCast((o -| 1) / m);
+                        const hits = row[@min(top_slot, row.len - 2)];
+                        break :blk (@as(f64, @floatFromInt(hits)) * @as(f64, @floatFromInt(w))) / @as(f64, @floatFromInt(m));
+                    } else 0;
+                    if (donor == null or loss < donor_metric or (loss == donor_metric and spare > donor_spare)) {
+                        donor = j;
+                        donor_metric = loss;
+                        donor_spare = spare;
+                    }
+                } else {
+                    const denom = @as(f64, @floatFromInt(w)) * @as(f64, @floatFromInt(@max(m, 1)));
+                    const fill = @as(f64, @floatFromInt(o)) / denom;
+                    if (donor == null or fill > donor_metric or (fill == donor_metric and spare > donor_spare)) {
+                        donor = j;
+                        donor_metric = fill;
+                        donor_spare = spare;
+                    }
+                }
+            }
+            const dj = donor orelse break;
+            const reserve = @min(@max(floor[dj], uniform / 2), full[dj]);
+            const take = @min(need, @min(@max(mean[dj], 1), out[dj] - reserve));
+            out[dj] -= take;
+            need -= take;
+        }
+        if (need != 0) break;
+        out[ci] = full[ci];
+    }
+
+    return true;
+}
+
+test "expert_stream profile visitWeightedAllot: depth <= 1 preserves exact non-loop behavior" {
+    const t = std.testing;
+    var w: [4]u32 = undefined;
+    try t.expect(!visitWeightsFromSchedule(&w, null));
+    try t.expectEqualSlices(u32, &.{ 1, 1, 1, 1 }, &w);
+    try t.expect(!visitWeightsFromSchedule(&w, &.{ 0, 1, 2, 3 }));
+    try t.expectEqualSlices(u32, &.{ 1, 1, 1, 1 }, &w);
+
+    const mean = [_]u64{ 10, 10, 10 };
+    const full = [_]u64{ 80, 80, 80 };
+    const floor = [_]u64{ 10, 10, 10 };
+    const visits = [_]u32{ 1, 1, 1 };
+    var out: [3]u64 = undefined;
+
+    // Unprofiled depth <= 1 returns false (falls back to uniform).
+    try t.expect(!visitWeightedAllot(&out, null, &visits, &mean, &full, &floor, 40, 120));
+
+    // Profiled depth <= 1 matches standard profileAllot identically:
+    // floor = {10,10,10} starts every layer at slot 1 (10/10), so r1's next slot has hits=1 while r0 takes slots 1..4
+    // (40,30,20,10) and r2 takes slots 1..7 (25 each) -> {50, 10, 80}.
+    const r0 = [_]u64{ 50, 40, 30, 20, 10, 5, 1, 1, 0 };
+    const r1 = [_]u64{ 100, 1, 1, 1, 1, 1, 1, 1, 0 };
+    const r2 = [_]u64{ 25, 25, 25, 25, 25, 25, 25, 25, 0 };
+    const counts = [_][]const u64{ &r0, &r1, &r2 };
+    try t.expect(visitWeightedAllot(&out, &counts, &visits, &mean, &full, &floor, 46, 140));
+    try t.expectEqualSlices(u64, &.{ 50, 10, 80 }, &out);
+}
+
+test "expert_stream profile visitWeightedAllot: DSv4.1 Loop-3 [24..36) promotes core to full 384/384 within budget and floor" {
+    const t = std.testing;
+    const layers = 40;
+    const experts = 384;
+    const expert_bytes: u64 = 1000;
+    const pad_bytes: u64 = 64;
+    const core_start = 24;
+    const core_end = 36;
+    const depth = 3;
+
+    // Build exact Loop-3 visit schedule (64 visits: prelude 24 + 3*12 core + coda 4).
+    var sched: [layers + (depth - 1) * (core_end - core_start)]u16 = undefined;
+    var vi: usize = 0;
+    for (0..core_start) |li| {
+        sched[vi] = @intCast(li);
+        vi += 1;
+    }
+    for (0..depth) |_| {
+        for (core_start..core_end) |li| {
+            sched[vi] = @intCast(li);
+            vi += 1;
+        }
+    }
+    for (core_end..layers) |li| {
+        sched[vi] = @intCast(li);
+        vi += 1;
+    }
+    try t.expectEqual(@as(usize, 64), vi);
+
+    var visits: [layers]u32 = undefined;
+    try t.expect(visitWeightsFromSchedule(&visits, &sched));
+    for (0..layers) |li| {
+        const want: u32 = if (li >= core_start and li < core_end) depth else 1;
+        try t.expectEqual(want, visits[li]);
+    }
+
+    var mean: [layers]u64 = @splat(expert_bytes);
+    var full: [layers]u64 = @splat(experts * expert_bytes + pad_bytes);
+    const uniform_250: u64 = 250 * expert_bytes;
+    const budget_250: u64 = uniform_250 * layers;
+    var floor_250: [layers]u64 = @splat(@max(expert_bytes + pad_bytes, uniform_250 / 4));
+
+    // 1. Unprofiled Loop-3 at 250/384: all 12 core layers hit exact full (384/384 + pad), non-core >= floor, total <= budget.
+    var out_unprof: [layers]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out_unprof, null, &visits, &mean, &full, &floor_250, uniform_250, budget_250));
+    var sum_unprof: u64 = 0;
+    for (0..layers) |li| {
+        try t.expect(out_unprof[li] >= floor_250[li]);
+        try t.expect(out_unprof[li] <= full[li]);
+        sum_unprof += out_unprof[li];
+        if (li >= core_start and li < core_end) {
+            try t.expectEqual(full[li], out_unprof[li]);
+        } else {
+            try t.expect(out_unprof[li] >= uniform_250 / 2);
+        }
+    }
+    try t.expect(sum_unprof <= budget_250);
+
+    // 2. Profiled Loop-3 at 250/384 with steep Zipf tail (0 hits on last 30 experts): atomic promotion still pins all 12 core layers at full!
+    var prof_rows: [layers][experts + 1]u64 = undefined;
+    var prof_slices: [layers][]const u64 = undefined;
+    for (0..layers) |li| {
+        for (0..experts) |s| {
+            prof_rows[li][s] = if (s >= experts - 30) 0 else @as(u64, 10000) / @as(u64, @intCast(s + 1));
+        }
+        prof_rows[li][experts] = 0;
+        prof_slices[li] = &prof_rows[li];
+    }
+    var out_prof: [layers]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out_prof, &prof_slices, &visits, &mean, &full, &floor_250, uniform_250, budget_250));
+    var sum_prof: u64 = 0;
+    for (0..layers) |li| {
+        try t.expect(out_prof[li] >= floor_250[li]);
+        try t.expect(out_prof[li] <= full[li]);
+        sum_prof += out_prof[li];
+        if (li >= core_start and li < core_end) {
+            try t.expectEqual(full[li], out_prof[li]);
+        } else {
+            try t.expect(out_prof[li] >= uniform_250 / 2);
+        }
+    }
+    try t.expect(sum_prof <= budget_250);
+
+    // 3. Tight budget (100/384): core layers still get boosted above non-core without starving non-core below reserve/floor.
+    const uniform_100: u64 = 100 * expert_bytes;
+    const budget_100: u64 = uniform_100 * layers;
+    var floor_100: [layers]u64 = @splat(@max(expert_bytes + pad_bytes, uniform_100 / 4));
+    var out_tight: [layers]u64 = undefined;
+    try t.expect(visitWeightedAllot(&out_tight, null, &visits, &mean, &full, &floor_100, uniform_100, budget_100));
+    var sum_tight: u64 = 0;
+    for (0..layers) |li| {
+        try t.expect(out_tight[li] >= floor_100[li]);
+        try t.expect(out_tight[li] <= full[li]);
+        sum_tight += out_tight[li];
+        if (li >= core_start and li < core_end) {
+            try t.expect(out_tight[li] > uniform_100);
+        } else {
+            try t.expect(out_tight[li] >= uniform_100 / 2);
+        }
+    }
+    try t.expect(sum_tight <= budget_100);
+}
+
+test "expert_stream: full-capacity GroupCache verifies non-identity slot mapping with zero evictions" {
+    const t = std.testing;
+    // Simulate a layer whose pool holds all 6 experts, pre-populated out of order (partial hits then remaining experts).
+    var cache = try GroupCache.init(t.allocator, 6, 6);
+    defer cache.deinit();
+
+    var r1 = try cache.resolve(t.allocator, &.{ 4, 1 });
+    defer r1.deinit(t.allocator);
+    try t.expect(!r1.workspace);
+    markResolvedReady(&cache, &r1);
+
+    // Full warm loads all experts 0..5 without evicting 4 or 1; slots are NOT identity (expert 4 is in slot 0, expert 1 in slot 1).
+    var r2 = try cache.resolve(t.allocator, &.{ 0, 1, 2, 3, 4, 5 });
+    defer r2.deinit(t.allocator);
+    try t.expect(!r2.workspace);
+    try t.expectEqual(@as(usize, 2), r2.hits);
+    try t.expectEqual(@as(usize, 4), r2.misses);
+    markResolvedReady(&cache, &r2);
+
+    try t.expectEqual(@as(i32, 0), cache.expert_to_slot[4]);
+    try t.expectEqual(@as(i32, 1), cache.expert_to_slot[1]);
+    var seen_slots: [6]bool = @splat(false);
+    for (0..6) |e| {
+        const slot = cache.expert_to_slot[e];
+        try t.expect(slot >= 0 and slot < 6);
+        try t.expect(cache.ready[@intCast(slot)]);
+        try t.expectEqual(@as(u16, @intCast(e)), cache.slot_to_expert[@intCast(slot)]);
+        try t.expect(!seen_slots[@intCast(slot)]);
+        seen_slots[@intCast(slot)] = true;
+    }
+}

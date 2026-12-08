@@ -40,6 +40,87 @@ const Trunk = trunk_mod.Trunk;
 /// Layers ahead of a layer whose picks its router input predicts.
 const prefetch_lead_rows: u8 = 3;
 
+/// Builds the `--loop` visit-to-physical-layer schedule ahead of expert engine initialization so streamed loads can
+/// weight per-layer expert cache allotment by visit count (`depth >= 2` promotes core layers toward 100% residency).
+/// Returns `null` when `--loop` is inactive or `effectiveDepth <= 1`.
+fn initLoopVisitSchedule(allocator: std.mem.Allocator, config: *const ModelConfig) !?[]u16 {
+    if (!config.loop.spec.isRequested()) return null;
+    const layers = config.dsv41.?.layers;
+    var core_start: usize = config.loop.core_start;
+    var core_end: usize = config.loop.core_end;
+    var eff_depth: usize = config.loop.depth;
+    if (!config.loop.probed) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const model_dir = config.expert_source_dir orelse return null;
+        const loop_dir = (dsv41_loop.resolveDir(allocator, io, model_dir, config.loop.spec.dir) catch return null) orelse return null;
+        defer allocator.free(loop_dir);
+        const mt = dsv41_loop.readMetaFromDir(allocator, io, loop_dir) catch return null;
+        eff_depth = config.loop.spec.effectiveDepth(mt.passes, mt.control);
+        core_start = mt.core_start;
+        core_end = mt.core_end;
+    }
+    if (eff_depth <= 1 or core_end <= core_start or core_end > layers) return null;
+    const core_len = core_end - core_start;
+    const n_visits = layers + (eff_depth - 1) * core_len;
+    const sched = try allocator.alloc(u16, n_visits);
+    var v: usize = 0;
+    for (0..core_start) |li| {
+        sched[v] = @intCast(li);
+        v += 1;
+    }
+    for (0..eff_depth) |_| {
+        for (core_start..core_end) |li| {
+            sched[v] = @intCast(li);
+            v += 1;
+        }
+    }
+    for (core_end..layers) |li| {
+        sched[v] = @intCast(li);
+        v += 1;
+    }
+    return sched;
+}
+
+fn newDsv41ExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig, s: mlx.mlx_stream, visit_layers: ?[]const u16) !*expert_stream_mod.Engine {
+    if (visit_layers == null) {
+        return Trunk.newExpertEngineWithOptions(allocator, config, s, .{ .defer_resident_load = true });
+    }
+    const engine = try allocator.create(expert_stream_mod.Engine);
+    errdefer allocator.destroy(engine);
+    const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
+    const catalog_mod = @import("../checkpoint_catalog.zig");
+    const cat = catalog_mod.CheckpointCatalog.currentFor(dir);
+    const traits = @import("../arch/admission.zig").expertStream(config);
+    const expert_usage = @import("../expert_usage.zig");
+    const drop: ?*expert_usage.Drop = if (config.drop_expert == 0) null else blk: {
+        if (!traits.drop_expert) return error.LaunchFlagUnsupported;
+        const d = try allocator.create(expert_usage.Drop);
+        errdefer allocator.destroy(d);
+        d.* = if (cat) |c|
+            try @import("../expert_store.zig").loadDropFromCatalog(allocator, c, config.expertGeometry(), config.expert_layout, config.expertDropRequest())
+        else
+            try expert_stream_mod.quant.loadDrop(allocator, dir, config.expertGeometry(), config.expert_layout, config.expertDropRequest());
+        break :blk d;
+    };
+    errdefer if (drop) |d| {
+        d.deinit();
+        allocator.destroy(d);
+    };
+    var geometry = config.expertGeometry();
+    geometry.drop = drop;
+    engine.* = try expert_stream_mod.Engine.initWithOptions(allocator, dir, geometry, config.expert_cache_bytes, s, .{
+        .layout = config.expert_layout,
+        .drop_owned = drop,
+        .tile_major = traits.tile_major,
+        .cache_bias = config.effectiveExpertCacheBias(),
+        .cache_bias_label = if (traits.cache_bias) config.expertCacheBiasSetting().presetName() else null,
+        .defer_resident_load = true,
+        .catalog = cat,
+        .visit_layers = visit_layers,
+    });
+    return engine;
+}
+
 pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
     const stq = config.dsv41.?.expert_dec != null;
     if (!config.expert_streaming or config.expert_layout != (if (stq) expert_quant_mod.Layout.exl3_k4 else .mxfp4_w123)) return error.ExpertStreamingRequired;
@@ -90,7 +171,9 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         allocator.destroy(eng);
         shell.expert_stream = null;
     };
-    const engine = try Trunk.newExpertEngineWithOptions(allocator, &config, model_stream, .{ .defer_resident_load = true });
+    const init_visits = try initLoopVisitSchedule(allocator, &config);
+    defer if (init_visits) |vs| allocator.free(vs);
+    const engine = try newDsv41ExpertEngine(allocator, &config, model_stream, init_visits);
     shell.expert_stream = engine;
     if (dsv41_borrow.keepsScales(&config) and !engine.plan.resident) try engine.keepScales();
     // Overlap bulk expert SSD reads with `prepareGemmNax` and `dsv41_model.init()` (neither reads routed expert slabs).

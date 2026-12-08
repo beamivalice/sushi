@@ -463,7 +463,7 @@ pub const StqStream = struct {
             .can = canQueue,
             .queue = queueOpaque,
             .settle = settleOpaque,
-        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident };
+        }, .penalty = penaltyOpaque, .penalty_host = penaltyHostOpaque, .has_penalty = hasPenaltyOpaque, .prefetch_penalty = prefetchPenaltyOpaque, .fix_spec = fixSpecOpaque, .all_resident = allResident, .layer_resident = layerResident };
     }
 
     fn warmBanks(ctx: *anyopaque, model_ctx: *const anyopaque) anyerror!void {
@@ -519,6 +519,11 @@ pub const StqStream = struct {
     fn allResident(ctx: *anyopaque) bool {
         const self: *StqStream = @ptrCast(@alignCast(ctx));
         return self.engine.allResident();
+    }
+
+    fn layerResident(ctx: *anyopaque, layer: usize) bool {
+        const self: *StqStream = @ptrCast(@alignCast(ctx));
+        return self.engine.layerResident(@intCast(layer));
     }
 
     fn penaltyOpaque(ctx: *anyopaque, layer: usize) anyerror!?A {
@@ -4024,4 +4029,85 @@ test "dsv41 stream: drySplitOverflow matches live prepareSplit pool-for-pool on 
         for (c.slots, got) |s, ov| total += s + ov;
         try testing.expect(total <= max_e);
     }
+}
+
+test "dsv41 moe.residentLayer respects per-layer layer_resident hook and defaults cleanly to all_resident" {
+    const Mock = struct {
+        all: bool = false,
+        per_layer: [4]bool = .{ false, false, true, true },
+        fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+        fn allRes(ctx: *anyopaque) bool {
+            return @as(*const @This(), @ptrCast(@alignCast(ctx))).all;
+        }
+        fn layerRes(ctx: *anyopaque, li: usize) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            return li < self.per_layer.len and self.per_layer[li];
+        }
+    };
+
+    var mock: Mock = .{};
+    var cfg = std.mem.zeroes(Config);
+    cfg.layers = 4;
+
+    // 1. Per-layer `layer_resident` distinguishes resident core layers (2..3) from streamed layers (0..1)
+    //    even while `all_resident` is false (`streamsExperts == true`).
+    var experts_per: w_mod.Experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = Mock.apply,
+        .lease = Mock.lease,
+        .release = Mock.release,
+        .all_resident = Mock.allRes,
+        .layer_resident = Mock.layerRes,
+    } };
+    const ctx_per: moe_mod.MoeCtx = .{
+        .gpa = testing.allocator,
+        .cfg = &cfg,
+        .layers = &.{},
+        .experts = &experts_per,
+        .dspark = null,
+        .s = mlx.gpuStream(),
+        .act = .bfloat16,
+        .fused = true,
+        .shared_fold = true,
+        .sync_layers = false,
+        .route_spec = true,
+        .route_spec_rebuilds = 4,
+        .pipe_depth = 0,
+        .rows = .{},
+        .prefill_int8 = false,
+        .prefetch_n = 0,
+        .prefetch_m = 0,
+        .prefetch_lead_rows = 0,
+        .profile = null,
+        .trace = null,
+        .tap = null,
+    };
+    try testing.expect(moe_mod.streamsExperts(&experts_per));
+    try testing.expect(!moe_mod.residentLayer(ctx_per, 0));
+    try testing.expect(!moe_mod.residentLayer(ctx_per, 1));
+    try testing.expect(moe_mod.residentLayer(ctx_per, 2));
+    try testing.expect(moe_mod.residentLayer(ctx_per, 3));
+    try testing.expect(!moe_mod.residentLayer(ctx_per, 4));
+
+    // 2. When `layer_resident` and `slot_map` are unset, `residentLayer` defaults cleanly to `all_resident`.
+    var experts_fallback: w_mod.Experts = .{ .hook = .{
+        .ctx = &mock,
+        .apply = Mock.apply,
+        .lease = Mock.lease,
+        .release = Mock.release,
+        .all_resident = Mock.allRes,
+    } };
+    var ctx_fb = ctx_per;
+    ctx_fb.experts = &experts_fallback;
+    mock.all = false;
+    try testing.expect(!moe_mod.residentLayer(ctx_fb, 2));
+    mock.all = true;
+    try testing.expect(moe_mod.residentLayer(ctx_fb, 0));
+    try testing.expect(moe_mod.residentLayer(ctx_fb, 2));
 }
