@@ -69,14 +69,14 @@ words = ["alpha","bridge","cobalt","delta","ember","fjord","glacier","harbor",
          "isotope","jasper","kelvin","lumen","meridian","nectar","onyx","prism"]
 text = " ".join(random.choice(words) + str(i % 97) for i in range(12000))
 print(json.dumps({
-    "model": "m", "max_tokens": 40, "stream": True,
+    "model": "sushi", "max_tokens": 40, "stream": True,
     "messages": [{"role": "user", "content": os.environ["SUSHI_NONCE"] + " Summarize this in one word: " + text}],
 }))
 EOF
 }
 big_body 7 > "$WORK/big.json"
 big_body 1234 > "$WORK/big2.json"
-OK_BODY='{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Say OK."}]}'
+OK_BODY='{"model":"sushi","max_tokens":8,"messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Say OK."}]}'
 
 echo "1. keepalive pings flow during a long prefill (/v1/messages stream)"
 curl -sN -m 600 "$BASE/v1/messages" -H 'Content-Type: application/json' \
@@ -104,7 +104,7 @@ check "server logged the disconnect-cancel" "$([ "$(count_log "client disconnect
 echo "3. disconnect mid-decode cancels a non-stream ghost (/v1/messages stream=false)"
 # A non-stream request never idles once tokens flow, so an idle-only peer probe misses a client that left mid-decode.
 curl -s -m 5 "$BASE/v1/messages" -H 'Content-Type: application/json' \
-    -d '{"model":"m","max_tokens":6000,"stream":false,"messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Count from 1 to 3000, one number per line."}]}' > /dev/null 2>&1
+    -d '{"model":"sushi","max_tokens":6000,"stream":false,"messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Count from 1 to 3000, one number per line."}]}' > /dev/null 2>&1
 # A batching server serves a follow-up beside a ghost, so timing cannot tell; the live session list can.
 sleep 8
 LIVE=$(live_sessions)

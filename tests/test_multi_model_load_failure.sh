@@ -16,11 +16,9 @@
 #     skips incomplete media packs). It must be absent from /v1/models.
 #
 # The second case used to be this script's only case, asserting a 500 for it.
-# It cannot produce one: an id the registry does not hold falls back to the
-# default model, deliberately — Claude Code launches with
-# ANTHROPIC_DEFAULT_*_MODEL=sushi, and clients hardcode ids like gpt-4o.
-# Asserting 500 there would break that fallback, so the assertion is now that
-# it is skipped, which is the real behaviour and was previously unpinned.
+# Because discovery skips folders without safetensors before they ever enter
+# the registry, the assertion is now that it is skipped (absent from /v1/models),
+# which is the real behaviour and was previously unpinned.
 #
 # A valid sibling model keeps working throughout (isolation).
 #

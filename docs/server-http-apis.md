@@ -178,9 +178,13 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-tool-calling](serv
 - `GET /v1/models/load-preview` (and `GET /v1/models/load-preview?model=<id>`) is a read-only dry run of `residency_policy.planLoad` / `ModelRegistry.previewLoadLocked` that predicts, without mutating registry or ledger state, whether loading a model fits alongside current residents (`fits`), whether it is already resident (`already_loaded`), which resident ledgers would cede spare headroom (`cede`: `id`, `bytes`, `idle_bytes`, `parked_bytes`, `flushes_parked`, `budget_before`, `budget_after`, `floor_bytes`), which idle resident models would be unloaded (`unload`: `id`, `bytes_resident`, `is_ledger`), and if refused, why (`reason`: `count_cap` or `memory_cap`, plus `pinned` active-request blockers, `bounds`, and `caps`). Omitting `model` returns a batch `{"object":"list","caps":{...},"data":[...]}` across all registered entries; an unknown `model` id returns 404 `model_not_found`.
 - Endpoint EXISTENCE never depends on model state and the 404 is answered BEFORE the model resolves (`ROUTE_PATHS`);
   a status route never reaches `ensureLoaded` (`handlePropsNoModel`). Removed upstream routes answer named 404s.
-- **Only an unknown NAME falls back to the default model** (SDK names like `gpt-4`); a PATH (`/…`, `~/…`, never
-  `org/repo`) names its own entry as `/v1/load-model` resolves it (`routeRequestModel` → `registry.peekByPath`), and an
-  unregistered path is a 404 `model_not_found` (Anthropic `not_found_error`), never another model's answer.
+- **Strict model routing & honest served-model reporting:** Only an omitted `model` (`""`) or the literal `"sushi"`
+  selects the default model; an exact registered `/v1/models` id routes to that entry; a PATH (`/…`, `~/…`, never
+  `org/repo`) resolves by folder identity (`routeRequestModel` → `registry.peekByPath`); any other unknown or
+  non-matching `model` name is rejected with `404` `model_not_found` (`"Unknown model id"`, shaped as Anthropic
+  `not_found_error` / Gemini `NOT_FOUND` on their routes), consistent with `/v1/load-model` — never silently served by
+  the default pack. Every model-backed `2xx` response reports the actual served pack id (`request_policy.servedModelId`)
+  in both the response `model` field and the `X-Sushi-Model` header (with `Access-Control-Expose-Headers: X-Sushi-Model`).
 - **A request routes by its top-level `model` key only** (`request_model.extractTopLevelModel` / `request_model.parseBodyObject` via `std.json.Scanner`): decodes JSON-escaped keys (e.g. `"\u006dodel"`) and escaped values (e.g. Swift's `\/`, `\u002f`, surrogate pairs), skips every nested value so a `metadata`, tool schema, `input`, or message that spells `"model"` never picks a model, and rejects duplicate top-level `"model"` keys with 400 (`request_model.duplicate_model_message`) in the route's own error envelope before any model load.
 - **One conversation renders one prompt on every surface** (the `one conversation renders the same prompt` test in
   `anthropic.zig`): text parts, Anthropic text and thinking blocks and Responses reasoning parts join by one rule

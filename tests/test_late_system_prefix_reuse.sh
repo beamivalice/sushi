@@ -52,13 +52,13 @@ def long_system(topic):
 instructions = long_system("responses")
 turn1 = [{"role": "developer", "content": "Environment: repository at /repo."},
          {"role": "user", "content": f"{NONCE} Reply with the single word: ready."}]
-r1 = post("/v1/responses", dict({"model": "x", "instructions": instructions, "input": turn1, "temperature": 0,
+r1 = post("/v1/responses", dict({"model": "sushi", "instructions": instructions, "input": turn1, "temperature": 0,
                                  "max_output_tokens": TOKENS}, **R_THINK))
 reply = "".join(p.get("text", "") for it in r1.get("output", []) if it.get("type") == "message" for p in it.get("content") or []) or "ready"
 turn2 = turn1 + [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": reply}]},
                  {"role": "developer", "content": "Approval mode: never ask."},
                  {"role": "user", "content": f"{NONCE} Reply with the single word: done."}]
-r2 = post("/v1/responses", dict({"model": "x", "instructions": instructions, "input": turn2, "temperature": 0,
+r2 = post("/v1/responses", dict({"model": "sushi", "instructions": instructions, "input": turn2, "temperature": 0,
                                  "max_output_tokens": TOKENS}, **R_THINK))
 p1, c2 = r1["usage"]["input_tokens"], r2["usage"]["input_tokens_details"]["cached_tokens"]
 print(f"    responses: turn 1 prompt {p1}, turn 2 prompt {r2['usage']['input_tokens']} cached {c2}")
@@ -69,12 +69,12 @@ if places_late_system:
 # /v1/messages, Claude Code-style: hook output arrives as a system message between turns.
 system = long_system("messages")
 m_turn1 = [{"role": "user", "content": f"{NONCE} Reply with the single word: ready."}]
-m1 = post("/v1/messages", dict({"model": "x", "system": system, "messages": m_turn1, "max_tokens": TOKENS, "temperature": 0}, **M_THINK))
+m1 = post("/v1/messages", dict({"model": "sushi", "system": system, "messages": m_turn1, "max_tokens": TOKENS, "temperature": 0}, **M_THINK))
 m_reply = "".join(b.get("text", "") for b in m1.get("content", []) if b.get("type") == "text") or "ready"
 m_turn2 = m_turn1 + [{"role": "assistant", "content": m_reply},
                      {"role": "system", "content": "Hook: session started."},
                      {"role": "user", "content": f"{NONCE} Reply with the single word: done."}]
-m2 = post("/v1/messages", dict({"model": "x", "system": system, "messages": m_turn2, "max_tokens": TOKENS, "temperature": 0}, **M_THINK))
+m2 = post("/v1/messages", dict({"model": "sushi", "system": system, "messages": m_turn2, "max_tokens": TOKENS, "temperature": 0}, **M_THINK))
 mp1, mc2 = m1["usage"]["input_tokens"], m2["usage"]["cache_read_input_tokens"]
 print(f"    messages: turn 1 prompt {mp1}, turn 2 prompt {m2['usage']['input_tokens']} cached {mc2}")
 check("messages: both turns answer", m1.get("type") == "message" and m2.get("type") == "message")

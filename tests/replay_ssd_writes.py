@@ -232,7 +232,7 @@ class Boot:
         return seg
 
     def ask(self, msgs, tag, later=False, max_tokens=160, tools=None, settle=True):
-        body = {"model": "x", "messages": msgs, "max_tokens": max_tokens, "temperature": 0, "seed": 7, "stream": False,
+        body = {"model": "sushi", "messages": msgs, "max_tokens": max_tokens, "temperature": 0, "seed": 7, "stream": False,
                 **self.run.cfg["body"]}
         if tools:
             body["tools"] = tools

@@ -164,8 +164,11 @@ pub fn handleChatCompletions(
     defer stop_sequences.deinit(allocator);
     try req.stops(allocator, &stop_sequences);
 
-    // Parse model name from request (use for response, fallback to config)
-    const model_name_raw = req.text("model") orelse request_policy.servedModelId(lm, config);
+    // Always report the pack that actually serves this request (never echo an alias or raw path).
+    const model_name_raw = request_policy.servedModelId(lm, config);
+    const prev_served_model = stream.served_model;
+    stream.served_model = model_name_raw;
+    defer stream.served_model = prev_served_model;
     const model_name = try json_text.innerAlloc(allocator, model_name_raw);
     defer allocator.free(model_name);
 
@@ -1912,5 +1915,97 @@ test "M-56: handleChatCompletions returns 400 when tool_choice forces a tool wit
         const raw = try readPairToEnd(a, sv[1]);
         defer a.free(raw);
         try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
+    }
+}
+
+test "issue #659: handleChatCompletions reports servedModelId in body and X-Sushi-Model header for stream and non-stream" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    const reg = try model_registry_mod.ModelRegistry.init(a, std.testing.io, null, 4, 0, null);
+    defer reg.deinit();
+    const lm = try reg.registerStub("Qwen4-35B-A3B-Sushi-STQ-4bpw", "", 1);
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    defer {
+        lm.config = null;
+        lm.tokenizer = null;
+        lm.chat_config = null;
+    }
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.orderedRemove(0);
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 4;
+            slot.cached_tokens = 0;
+            slot.completion_tokens = 2;
+            slot.pushToken('O');
+            slot.pushToken('K');
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    for ([_]struct { stream: bool, body: []const u8 }{
+        .{ .stream = false, .body = "{\"model\":\"sushi\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+        .{ .stream = true, .body = "{\"model\":\"sushi\",\"stream\":true,\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+    }) |c| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        var driver = Driver{ .sch = &sch };
+        const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        handleChatCompletions(a, &conn, c.body, lm) catch |err| {
+            driver.shutdown();
+            _ = std.c.close(sv[0]);
+            th.join();
+            return err;
+        };
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        th.join();
+
+        const raw = try readPairToEnd(a, sv[1]);
+        defer a.free(raw);
+        try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: Qwen4-35B-A3B-Sushi-STQ-4bpw\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "Access-Control-Expose-Headers: X-Sushi-Model\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"model\":\"Qwen4-35B-A3B-Sushi-STQ-4bpw\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"model\":\"sushi\"") == null);
     }
 }

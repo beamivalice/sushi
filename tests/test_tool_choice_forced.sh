@@ -74,7 +74,7 @@ def sse(raw):
 # ── per-surface request builders and reply readers: reply = (calls[(name, args_obj)], content, reasoning)
 
 def chat_body(choice, thinking, stream):
-    b = {"model": "x", "messages": [{"role": "user", "content": QUESTION}], "temperature": 0, "max_tokens": 2048,
+    b = {"model": "sushi", "messages": [{"role": "user", "content": QUESTION}], "temperature": 0, "max_tokens": 2048,
          "tools": [{"type": "function", "function": {"name": n, "description": d, "parameters": {"type": "object", "properties": p}}} for n, d, p in TOOLS],
          "tool_choice": choice, "enable_thinking": thinking, "stream": stream}
     if thinking: b["reasoning_budget_tokens"] = BUDGET
@@ -103,7 +103,7 @@ def chat_choice(kind):
         kind, {"type": "function", "function": {"name": kind}})
 
 def msgs_body(choice, thinking, stream):
-    b = {"model": "x", "max_tokens": 2048, "temperature": 0, "stream": stream,
+    b = {"model": "sushi", "max_tokens": 2048, "temperature": 0, "stream": stream,
          "messages": [{"role": "user", "content": QUESTION}],
          "tools": [{"name": n, "description": d, "input_schema": {"type": "object", "properties": p}} for n, d, p in TOOLS],
          "tool_choice": choice,
@@ -137,7 +137,7 @@ def msgs_choice(kind):
         kind, {"type": "tool", "name": kind})
 
 def resp_body(choice, thinking, stream):
-    b = {"model": "x", "input": QUESTION, "temperature": 0, "max_output_tokens": 2048, "stream": stream,
+    b = {"model": "sushi", "input": QUESTION, "temperature": 0, "max_output_tokens": 2048, "stream": stream,
          "tools": [{"type": "function", "name": n, "description": d, "parameters": {"type": "object", "properties": p}} for n, d, p in TOOLS],
          "tool_choice": choice, "reasoning": {"effort": "low" if thinking else "none"}}
     if thinking: b["reasoning_budget_tokens"] = BUDGET

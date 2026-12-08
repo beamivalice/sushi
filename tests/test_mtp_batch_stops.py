@@ -43,7 +43,7 @@ def request(prompt, limit=160, barrier=None, cancel_after=None, grouped=False):
     if barrier is not None:
         barrier.wait()
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=120)
-    body = dict(model='default', messages=[dict(role='user', content=f'{nonce} {prompt}')], temperature=0,
+    body = dict(model='sushi', messages=[dict(role='user', content=f'{nonce} {prompt}')], temperature=0,
                 max_tokens=limit, enable_mtp=True, enable_batch_mtp=grouped, enable_thinking=False, stream=True,
                 stream_options=dict(include_usage=True))
     conn.request('POST', '/v1/chat/completions', json.dumps(body), {'Content-Type': 'application/json'})

@@ -63,7 +63,7 @@ done
 warmup_model() {
     curl -sf --max-time 600 -X POST "$BASE/v1/chat/completions" \
         -H 'Content-Type: application/json' \
-        -d "{\"model\":\"x\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE hi\"}],\"max_tokens\":1,\"temperature\":0.0}" \
+        -d "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE hi\"}],\"max_tokens\":1,\"temperature\":0.0}" \
         >/dev/null 2>&1
 }
 
@@ -73,7 +73,7 @@ log_after() { sushi_log_since | tail -c +"$(($1 + 1))"; }
 body_chat() {
     local sys="$1" stream="$2" maxtok="$3"
     jq -nc --arg s "$sys" \
-        '{model:"x",messages:[{role:"system",content:$s},{role:"user",content:"Tell me about cache invalidation."}],max_tokens:$mt,temperature:0.0,stream:$st,kv_quant:$kvq} + $think' \
+        '{model:"sushi",messages:[{role:"system",content:$s},{role:"user",content:"Tell me about cache invalidation."}],max_tokens:$mt,temperature:0.0,stream:$st,kv_quant:$kvq} + $think' \
         --argjson think "$THINK" --argjson mt "$maxtok" --argjson st "$stream" --argjson kvq "$KVQ"
 }
 

@@ -14,7 +14,7 @@ KEEP=
 trap 'kill $KEEP 2>/dev/null' EXIT
 
 # reasoning_effort arms the decode-time think bound.
-body() { printf '{"model":"x","stream":true,"enable_mtp":true,"temperature":0.7,"reasoning_effort":"low","max_tokens":1500,"messages":[{"role":"user","content":"%s %s"}]}' "$SUSHI_NONCE" "$1"; }
+body() { printf '{"model":"sushi","stream":true,"enable_mtp":true,"temperature":0.7,"reasoning_effort":"low","max_tokens":1500,"messages":[{"role":"user","content":"%s %s"}]}' "$SUSHI_NONCE" "$1"; }
 curl -sN -m 900 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
     -d "$(body 'Write a very long detailed essay about the history of bridges.')" >/dev/null &
 KEEP=$!

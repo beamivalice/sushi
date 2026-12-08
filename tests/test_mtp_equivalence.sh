@@ -144,7 +144,7 @@ stop_server() { sushi_stop 0; }
 
 chat_nonstream() {
     curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-        $OPTIN\"model\":\"default\",\"stream\":false,\"temperature\":0,\"max_tokens\":$MAX_TOKENS,
+        $OPTIN\"model\":\"sushi\",\"stream\":false,\"temperature\":0,\"max_tokens\":$MAX_TOKENS,
         \"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}]}" |
         python3 -c "
 import json, os, sys
@@ -157,7 +157,7 @@ else:
 
 chat_stream() {
     curl -sN "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-        $OPTIN\"model\":\"default\",\"stream\":true,\"temperature\":0,\"max_tokens\":$MAX_TOKENS,
+        $OPTIN\"model\":\"sushi\",\"stream\":true,\"temperature\":0,\"max_tokens\":$MAX_TOKENS,
         \"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}]}" |
         python3 -c "
 import json, sys
@@ -179,7 +179,7 @@ print(''.join(out), end='')"
 
 messages_nonstream() {
     curl -s "http://127.0.0.1:$PORT/v1/messages" -H 'Content-Type: application/json' -d "{
-        $OPTIN\"model\":\"default\",\"stream\":false,\"max_tokens\":$MAX_TOKENS,\"temperature\":0,
+        $OPTIN\"model\":\"sushi\",\"stream\":false,\"max_tokens\":$MAX_TOKENS,\"temperature\":0,
         \"messages\":[{\"role\":\"user\",\"content\":\"$PROMPT\"}]}" |
         python3 -c "
 import json, os, sys
@@ -243,7 +243,7 @@ copy_request() { # $1 stream true|false, $2 sampling JSON fields (empty = greedy
     python3 - "$PORT" "$1" "$COPY_MAX_TOKENS" "$COPY_PROMPT_FILE" "${2:-}" <<'PYCOPY'
 import json, sys, urllib.request
 port, stream, max_tokens, prompt_file, sampling = sys.argv[1], sys.argv[2] == "true", int(sys.argv[3]), sys.argv[4], sys.argv[5]
-body = {"model": "default", "stream": stream, "max_tokens": max_tokens, "enable_thinking": False,
+body = {"model": "sushi", "stream": stream, "max_tokens": max_tokens, "enable_thinking": False,
         "messages": [{"role": "user", "content": open(prompt_file).read()}]}
 body.update(json.loads(sampling) if sampling else {"temperature": 0})
 req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
@@ -382,7 +382,7 @@ done
 # Per-request opt-out must fall back to regular decode.
 ENGAGE_PRE=$(grep -c "\[spec-stats\] mode=mtp" "$LOG")
 curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-    \"model\":\"default\",\"stream\":false,\"temperature\":0,\"max_tokens\":24,\"enable_mtp\":false,
+    \"model\":\"sushi\",\"stream\":false,\"temperature\":0,\"max_tokens\":24,\"enable_mtp\":false,
     \"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" >/dev/null
 ENGAGE_POST=$(grep -c "\[spec-stats\] mode=mtp" "$LOG")
 if [ "$ENGAGE_PRE" -eq "$ENGAGE_POST" ]; then
@@ -405,7 +405,7 @@ ENGAGE_BASE=0
 # must fire (ext_rounds > 0 in [spec-stats]) under the adaptive default.
 ECHO_PROMPT="Repeat the following code block back EXACTLY as written, no commentary: def gcd(a, b):\\n    while b:\\n        a, b = b, a % b\\n    return a\\n\\ndef fib(n, memo={}):\\n    if n in memo: return memo[n]\\n    if n < 2: return n\\n    memo[n] = fib(n-1, memo) + fib(n-2, memo)\\n    return memo[n]\\n\\ndef reverse_string(s):\\n    out = ''\\n    for ch in s:\\n        out = ch + out\\n    return out"
 curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-    $OPTIN\"model\":\"default\",\"stream\":false,\"temperature\":0,\"max_tokens\":160,
+    $OPTIN\"model\":\"sushi\",\"stream\":false,\"temperature\":0,\"max_tokens\":160,
     \"messages\":[{\"role\":\"user\",\"content\":\"$ECHO_PROMPT\"}]}" >/dev/null
 EXT=$(grep -o 'ext_rounds=[0-9]*' "$LOG" | tail -1 | cut -d= -f2)
 if [ "$ARCH" = mimo_v2 ]; then
@@ -450,7 +450,7 @@ echo "── fixed-depth server (SUSHI_MTP_ADAPTIVE=0) ──"
 # times, so a seeded sampled request takes the same rounds streamed or not.
 SUSHI_MTP_ADAPTIVE=0 SUSHI_MTP_COST_TABLE=0 start_server fixed
 curl -s "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' -d "{
-    $OPTIN\"model\":\"default\",\"stream\":false,\"temperature\":0,\"max_tokens\":160,
+    $OPTIN\"model\":\"sushi\",\"stream\":false,\"temperature\":0,\"max_tokens\":160,
     \"messages\":[{\"role\":\"user\",\"content\":\"$ECHO_PROMPT\"}]}" >/dev/null
 FIXED_STATS=$(grep -o '\[spec-stats\] mode=mtp.*' "$LOG" | tail -1)
 FIXED_EXT=$(echo "$FIXED_STATS" | grep -o 'ext_rounds=[0-9]*' | cut -d= -f2)

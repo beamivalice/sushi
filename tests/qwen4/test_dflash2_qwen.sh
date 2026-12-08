@@ -76,7 +76,7 @@ bank = [
 ]
 rows = []
 for name, prompt, think, max_tokens in bank:
-    body = {"model": "default", "stream": False, "temperature": 0, "max_tokens": max_tokens,
+    body = {"model": "sushi", "stream": False, "temperature": 0, "max_tokens": max_tokens,
             "enable_thinking": think, "messages": [{"role": "user", "content": prompt}]}
     body.update(extra)
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=json.dumps(body).encode(),
@@ -92,7 +92,7 @@ stream_matches() { # whole-answer equality of one streamed and one non-stream re
     python3 - "$PORT" <<'PYSTREAM'
 import json, sys, urllib.request
 port = sys.argv[1]
-body = {"model": "default", "temperature": 0, "max_tokens": 120, "enable_thinking": False,
+body = {"model": "sushi", "temperature": 0, "max_tokens": 120, "enable_thinking": False,
         "messages": [{"role": "user", "content": "List the numbers from 1 to 20, one per line."}]}
 def call(stream):
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",

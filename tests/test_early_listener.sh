@@ -174,7 +174,7 @@ if ! wait_listening; then
 else
     check "GET / answers while the failing model loads" "$(yes_if '[ "$(code_of "$BASE/")" = 200 ]')"
     gen=$(curl -s -m 120 "$BASE/v1/completions" -H 'Content-Type: application/json' \
-        -d '{"model":"tiny","prompt":"abc","max_tokens":4}' -w '\n%{http_code}')
+        -d '{"model":"broken","prompt":"abc","max_tokens":4}' -w '\n%{http_code}')
     gen_code=$(echo "$gen" | tail -1)
     check "a request sent during the load gets the load's error by name ($gen_code)" \
         "$(yes_if "[ '$gen_code' -ge 500 ] && echo '$gen' | head -1 | grep -q MissingWeight")"

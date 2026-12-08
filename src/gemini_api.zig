@@ -296,6 +296,10 @@ pub fn handleGemini(
 
     if (!try prepareGeminiPrompt(allocator, stream, lm, parsed.object, action, &prompt)) return;
 
+    const prev_served_model = stream.served_model;
+    stream.served_model = if (lm.config) |c| request_policy.servedModelId(lm, c) else if (lm.id.len > 0) lm.id else null;
+    defer stream.served_model = prev_served_model;
+
     if (action == .count_tokens) {
         try handleGeminiCountTokens(allocator, stream, lm, &prompt);
         return;

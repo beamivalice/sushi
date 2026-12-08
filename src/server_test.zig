@@ -5125,6 +5125,48 @@ test "top-level model routing: rejects duplicate keys with 400 and decodes escap
         try t.expect(std.mem.startsWith(u8, response, c.status));
         try t.expect(std.mem.indexOf(u8, responseBody(response), c.needle) != null);
     }
+
+    // Strict 404 for unknown non-path model names across every model-backed surface (even when
+    // multiple packs are registered and a default is set): never silently falls back to default.
+    const reg = try @import("model_registry.zig").ModelRegistry.init(t.allocator, t.io, null, 4, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStub("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", "/m/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", 1);
+    _ = try reg.registerStub("Qwen4-35B-A3B-Sushi-STQ-4bpw", "/m/Qwen4-35B-A3B-Sushi-STQ-4bpw", 1);
+    try reg.setDefault("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw");
+    const prev_reg = server_state.global_registry;
+    defer server_state.global_registry = prev_reg;
+    server_state.global_registry = reg;
+
+    const UnknownCase = struct { method: []const u8, path: []const u8, body: []const u8, shape: enum { openai, anthropic, gemini } };
+    for ([_]UnknownCase{
+        .{ .method = "POST", .path = "/v1/chat/completions", .body = "{\"model\":\"beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/chat/completions", .body = "{\"model\":\"totally-bogus-id\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/chat/completions", .body = "{\"\\u006dodel\":\"beamster\\/Qwen4-35B-A3B-Sushi-STQ-4bpw\",\"messages\":[]}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/completions", .body = "{\"model\":\"gpt-4\",\"prompt\":\"hi\"}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/messages", .body = "{\"model\":\"claude-opus-4-6\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .anthropic },
+        .{ .method = "POST", .path = "/v1/messages/count_tokens", .body = "{\"model\":\"gpt-4\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .anthropic },
+        .{ .method = "POST", .path = "/v1/responses", .body = "{\"model\":\"beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw\",\"input\":\"hi\"}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1beta/models/totally-bogus-id:generateContent", .body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", .shape = .gemini },
+        .{ .method = "POST", .path = "/tokenize", .body = "{\"model\":\"totally-bogus-id\",\"content\":\"hi\"}", .shape = .openai },
+        .{ .method = "GET", .path = "/props?model=totally-bogus-id", .body = "", .shape = .openai },
+    }) |c| {
+        const req = try std.fmt.allocPrint(t.allocator, "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.method, c.path, c.body.len, c.body });
+        defer t.allocator.free(req);
+        const response = try serveOneForTest(req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 404 Not Found\r\n"));
+        try t.expect(std.mem.indexOf(u8, response, "X-Sushi-Model:") == null);
+        const body = responseBody(response);
+        try t.expect(std.mem.indexOf(u8, body, "Unknown model id") != null);
+        switch (c.shape) {
+            .openai => try t.expect(std.mem.indexOf(u8, body, "\"type\":\"model_not_found\"") != null),
+            .anthropic => {
+                try t.expect(std.mem.indexOf(u8, body, "\"type\":\"error\"") != null);
+                try t.expect(std.mem.indexOf(u8, body, "\"type\":\"not_found_error\"") != null);
+            },
+            .gemini => try t.expect(std.mem.indexOf(u8, body, "\"status\":\"NOT_FOUND\"") != null),
+        }
+    }
 }
 
 fn handleResponsesTurnless(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {
@@ -5864,13 +5906,22 @@ test "gemini_api: server route dispatch returns Gemini error envelopes for 401, 
         try t.expect(std.mem.indexOf(u8, dbody, "\"code\":401") != null);
         try t.expect(std.mem.indexOf(u8, dbody, "\"status\":\"UNAUTHENTICATED\"") != null);
 
-        const authed = try serveOneForTest(
+        const authed_default = try serveOneForTest(
+            "POST /v1beta/models/sushi:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: localhost\r\nx-goog-api-key: s3cret\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        defer t.allocator.free(authed_default);
+        // Passes auth and reaches default model resolution (503 no default model loaded in empty test registry).
+        try t.expect(std.mem.startsWith(u8, authed_default, "HTTP/1.1 503 Service Unavailable\r\n"));
+        try t.expect(std.mem.indexOf(u8, responseBody(authed_default), "\"status\":\"UNAVAILABLE\"") != null);
+
+        const authed_unknown = try serveOneForTest(
             "POST /v1beta/models/org/local-model:streamGenerateContent?alt=sse HTTP/1.1\r\nHost: localhost\r\nx-goog-api-key: s3cret\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
         );
-        defer t.allocator.free(authed);
-        // Passes auth and reaches model routing (503 no default model loaded in empty test registry).
-        try t.expect(std.mem.startsWith(u8, authed, "HTTP/1.1 503 Service Unavailable\r\n"));
-        try t.expect(std.mem.indexOf(u8, responseBody(authed), "\"status\":\"UNAVAILABLE\"") != null);
+        defer t.allocator.free(authed_unknown);
+        // Passes auth and rejects unregistered model name with Gemini-shaped 404.
+        try t.expect(std.mem.startsWith(u8, authed_unknown, "HTTP/1.1 404 Not Found\r\n"));
+        try t.expect(std.mem.indexOf(u8, responseBody(authed_unknown), "\"status\":\"NOT_FOUND\"") != null);
+        try t.expect(std.mem.indexOf(u8, responseBody(authed_unknown), "Unknown model id") != null);
     }
 }
 

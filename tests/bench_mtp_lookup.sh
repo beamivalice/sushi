@@ -234,14 +234,14 @@ def spec_stats(since):
     get = lambda k: (re.search(rf" {k}=([0-9./]+)", l) or [None, None])[1]
     return {"attempts": get("attempts"), "accepts": get("accepts"), "lookup": get("lookup") or "0/0/0", "avg_per_round": get("avg_per_round")}
 
-post({"model": "default", "max_tokens": 16, "temperature": 0, "enable_thinking": False,
+post({"model": "sushi", "max_tokens": 16, "temperature": 0, "enable_thinking": False,
       "messages": [{"role": "user", "content": "Say hi."}]})
 
 with open(f"{out}/results.jsonl", "w") as res:
     for rep in range(reps):
         for name, prompt, tools in tasks:
             for mode, sampling in modes:
-                body = {"model": "default", "stream": False, "max_tokens": max_tokens, "enable_thinking": think,
+                body = {"model": "sushi", "stream": False, "max_tokens": max_tokens, "enable_thinking": think,
                         "messages": [{"role": "user", "content": prompt}], **sampling}
                 if tools:
                     body["tools"] = tools

@@ -140,7 +140,7 @@ case "$WORDS" in BAD*|"") OK=0 ;; esac
 for w in $WORDS; do
     [ "$OK" = 1 ] || break
     CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/chat/completions" -H 'Content-Type: application/json' \
-        -d "{\"model\":\"x\",\"max_tokens\":1,\"reasoning_effort\":\"$w\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE hi\"}]}")
+        -d "{\"model\":\"sushi\",\"max_tokens\":1,\"reasoning_effort\":\"$w\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE hi\"}]}")
     [ "$CODE" = 200 ] || { OK=0; WORDS="$WORDS ($w -> $CODE)"; }
 done
 if [ "$OK" = 1 ]; then

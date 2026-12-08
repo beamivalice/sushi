@@ -117,7 +117,7 @@ case "$SUSHI_ARCH" in glm5_next) THINK='{"reasoning_effort":"low"}' ;; *) THINK=
 # $1 = user1, $2 = assistant1 (empty = single turn), $3 = user2; prints the usage object.
 hot_turn() {
     jq -nc --arg s "$SYS6" --arg u1 "$1" --arg a1 "$2" --arg u2 "$3" \
-        '{model:"x",messages:([{role:"system",content:$s},{role:"user",content:$u1}] + (if $a1 == "" then [] else [{role:"assistant",content:$a1},{role:"user",content:$u2}] end)),max_tokens:1,temperature:0.0,stream:false} + $think' --argjson think "$THINK" \
+        '{model:"sushi",messages:([{role:"system",content:$s},{role:"user",content:$u1}] + (if $a1 == "" then [] else [{role:"assistant",content:$a1},{role:"user",content:$u2}] end)),max_tokens:1,temperature:0.0,stream:false} + $think' --argjson think "$THINK" \
         | curl -sf -m 600 -X POST "$BASE/v1/chat/completions" -H 'Content-Type: application/json' -d @- | jq -c '.usage'
 }
 A1="What is the difference between a mutex and a semaphore?"

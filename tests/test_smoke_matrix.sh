@@ -79,14 +79,14 @@ run_checks() { # $1 thinking yes/no
     local r c rc fr
 
     # 1. chat non-stream, thinking default
-    r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0}")
+    r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0}")
     c=$(echo "$r" | J 'd["choices"][0]["message"]["content"] or ""')
     check "chat non-stream: content" "$([[ -n "$c" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"
     check "chat non-stream: no tag leak" "$(echo "$c" | grep -Eq "$TAGS" && echo 1 || echo 0)" "$c"
     check "chat non-stream: usage.cached_tokens present" "$(echo "$r" | grep -q '"cached_tokens"' && echo 0 || echo 1)"
 
     # 2. chat stream
-    r=$(spost /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0,\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
+    r=$(spost /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0,\"stream\":true,\"stream_options\":{\"include_usage\":true}}")
     c=$(echo "$r" | python3 -c '
 import sys,json
 c="";fr="";usage=0;done=0
@@ -106,7 +106,7 @@ print(json.dumps({"c":c,"fr":fr,"usage":usage,"done":done}))' 2>/dev/null)
 
     # 3. thinking on/off (where the family thinks)
     if [[ "$think" == yes ]]; then
-        r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE What is 12*13? Answer with the number.\"}],\"max_tokens\":1200,\"temperature\":0,\"enable_thinking\":true}")
+        r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE What is 12*13? Answer with the number.\"}],\"max_tokens\":1200,\"temperature\":0,\"enable_thinking\":true}")
         c=$(echo "$r" | J 'd["choices"][0]["message"]["content"] or ""')
         local rsn; rsn=$(echo "$r" | J 'd["choices"][0]["message"].get("reasoning_content") or ""')
         fr=$(echo "$r" | J '(d["choices"][0].get("finish_details") or {}).get("type") or d["choices"][0]["finish_reason"]')
@@ -114,7 +114,7 @@ print(json.dumps({"c":c,"fr":fr,"usage":usage,"done":done}))' 2>/dev/null)
         if [[ ( "$fr" == "length" || "$fr" == "repetition_loop" ) && -z "$c" ]]; then skip "thinking on non-stream: content" "ended inside the thought ($fr)"; else
         check "thinking on non-stream: content" "$([[ -n "$c" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"; fi
         check "thinking on non-stream: no tag leak" "$(printf '%s%s' "$c" "$rsn" | grep -Eq '<think>|<\|channel>' && echo 1 || echo 0)"
-        r=$(spost /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE What is 12*13? Answer with the number.\"}],\"max_tokens\":1200,\"temperature\":0,\"enable_thinking\":true,\"stream\":true}")
+        r=$(spost /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE What is 12*13? Answer with the number.\"}],\"max_tokens\":1200,\"temperature\":0,\"enable_thinking\":true,\"stream\":true}")
         c=$(echo "$r" | python3 -c '
 import sys,json
 c="";rc=""
@@ -129,13 +129,13 @@ print(json.dumps({"c":c,"rc":rc}))' 2>/dev/null)
         check "thinking on stream: reasoning split agrees with non-stream" "$([[ ( -n "$rsn" && -n "$srsn" ) || ( -z "$rsn" && -z "$srsn" ) ]] && echo 0 || echo 1)" "ns_rsn=${#rsn}B st_rsn=${#srsn}B st_content='${sc:0:80}'"
         check "thinking on stream: content not the thought" "$(printf '%s' "$sc" | grep -Eq '<think>|<\|channel>|^thought' && echo 1 || echo 0)" "${sc:0:80}"
         if [[ "$NO_THINK_OFF" == 1 ]]; then skip "thinking off: content" "$SUSHI_ARCH's template has no thinking-off mode"; else
-        r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0,\"enable_thinking\":false}")
+        r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":600,\"temperature\":0,\"enable_thinking\":false}")
         c=$(echo "$r" | J 'd["choices"][0]["message"]["content"] or ""')
         check "thinking off: content" "$([[ -n "$c" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"; fi
     fi
 
     # 4. tools: 200 + valid args when the model calls
-    r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Use the tool to get the weather in Paris.\"}],\"tools\":$TOOLS,\"max_tokens\":300,\"temperature\":0}")
+    r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Use the tool to get the weather in Paris.\"}],\"tools\":$TOOLS,\"max_tokens\":300,\"temperature\":0}")
     local tcn; tcn=$(echo "$r" | J 'len(d["choices"][0]["message"].get("tool_calls") or [])')
     if [[ "${tcn:-0}" -gt 0 ]]; then
         local nm args; nm=$(echo "$r" | J 'd["choices"][0]["message"]["tool_calls"][0]["function"]["name"]')
@@ -148,18 +148,18 @@ print(json.dumps({"c":c,"rc":rc}))' 2>/dev/null)
     fi
 
     # 5. json_schema
-    r=$(post /v1/chat/completions '{"model":"m","messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Give me a person named Ada aged 36 as JSON."}],"max_tokens":600,"temperature":0,"response_format":{"type":"json_schema","json_schema":{"name":"person","strict":true,"schema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}}}}')
+    r=$(post /v1/chat/completions '{"model":"sushi","messages":[{"role":"user","content":"'"$SUSHI_NONCE"' Give me a person named Ada aged 36 as JSON."}],"max_tokens":600,"temperature":0,"response_format":{"type":"json_schema","json_schema":{"name":"person","strict":true,"schema":{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}},"required":["name","age"],"additionalProperties":false}}}}')
     c=$(echo "$r" | J 'd["choices"][0]["message"]["content"]')
     check "json_schema: content parses with both keys" "$(echo "$c" | py 'import sys,json;d=json.load(sys.stdin);assert "name" in d and "age" in d' && echo 0 || echo 1)" "${c:0:120}"
 
     # 6. max_tokens cap, then logprobs refused
-    r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":5,\"temperature\":0}")
+    r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":5,\"temperature\":0}")
     # A model that finishes under the cap (Spark: "Blue") reports stop; the invariant is the cap.
     fr=$(echo "$r" | J 'd["choices"][0]["finish_reason"]')
     check "max_tokens 5: <=5 tokens, finish_reason length|stop" "$([[ ( "$fr" == length || "$fr" == stop ) && "$(echo "$r" | J 'd["usage"]["completion_tokens"]')" -le 5 ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
     # ignore_eos: a completion that would stop early runs on to max_tokens, and the stream carries the same bytes;
     # chat refuses the field by name.
-    local ie="{\"model\":\"m\",\"prompt\":\"$SUSHI_NONCE Q: What colour is the sky on a clear day? A:\",\"max_tokens\":48,\"temperature\":0,\"ignore_eos\":true"
+    local ie="{\"model\":\"sushi\",\"prompt\":\"$SUSHI_NONCE Q: What colour is the sky on a clear day? A:\",\"max_tokens\":48,\"temperature\":0,\"ignore_eos\":true"
     r=$(post /v1/completions "$ie}")
     check "ignore_eos: completion runs 48 tokens, finish_reason length" "$([[ "$(echo "$r" | J 'd["choices"][0]["finish_reason"]')" == length && "$(echo "$r" | J 'd["usage"]["completion_tokens"]')" == 48 ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"
     c=$(echo "$r" | J 'repr(d["choices"][0]["text"])')
@@ -173,39 +173,39 @@ for l in sys.stdin:
         t+=ch.get("text") or ""
 print(repr(t))' 2>/dev/null)
     check "ignore_eos: completion stream == non-stream bytes" "$([[ -n "$c" && "$c" == "$rc" ]] && echo 0 || echo 1)" "ns=${c:0:120} st=${rc:0:120}"
-    r=$(status /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"ignore_eos\":true}")
+    r=$(status /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"ignore_eos\":true}")
     check "ignore_eos: chat refuses it with a 400" "$([[ "$r" == 400 ]] && echo 0 || echo 1)" "status=$r"
     # logprobs are not served: a request that asks is a 400 naming the field.
-    r=$(post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"logprobs\":true,\"top_logprobs\":2}")
+    r=$(post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8,\"logprobs\":true,\"top_logprobs\":2}")
     check "logprobs: refused with a 400 naming the field" "$([[ "$(echo "$r" | J 'd["error"]["message"]')" == *"'logprobs'"* ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
 
     # 7. concurrency: two at once
-    post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Count from one to twenty in words.\"}],\"max_tokens\":600,\"temperature\":0}" > "$WORK/c1.json" &
+    post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Count from one to twenty in words.\"}],\"max_tokens\":600,\"temperature\":0}" > "$WORK/c1.json" &
     local p1=$!
-    post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Name five fruits, comma separated.\"}],\"max_tokens\":600,\"temperature\":0}" > "$WORK/c2.json" &
+    post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Name five fruits, comma separated.\"}],\"max_tokens\":600,\"temperature\":0}" > "$WORK/c2.json" &
     local p2=$!
     wait "$p1" "$p2"
     check "concurrency 2: both answered" "$([[ -n "$(J 'd["choices"][0]["message"]["content"]' < "$WORK/c1.json")" && -n "$(J 'd["choices"][0]["message"]["content"]' < "$WORK/c2.json")" ]] && echo 0 || echo 1)"
 
     # 8. /v1/completions
-    r=$(post /v1/completions '{"model":"m","prompt":"'"$SUSHI_NONCE"' The capital of France is","max_tokens":8,"temperature":0}')
+    r=$(post /v1/completions '{"model":"sushi","prompt":"'"$SUSHI_NONCE"' The capital of France is","max_tokens":8,"temperature":0}')
     check "completions: text" "$([[ -n "$(echo "$r" | J 'd["choices"][0]["text"]')" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
     # An empty prompt tokenizes to nothing: a named 400 in both modes, and the server lives on (check 13).
     for st in false true; do
-        r=$(status_body /v1/completions "{\"model\":\"m\",\"prompt\":\"\",\"max_tokens\":4,\"stream\":$st}")
+        r=$(status_body /v1/completions "{\"model\":\"sushi\",\"prompt\":\"\",\"max_tokens\":4,\"stream\":$st}")
         check "completions: empty prompt (stream=$st) is a 400 invalid_request_error" "$([[ "${r##*$'\n'}" == 400 && "$r" == *invalid_request_error* ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
     done
 
     # 9. /v1/messages
-    r=$(post /v1/messages "{\"model\":\"m\",\"max_tokens\":600,\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}]}")
+    r=$(post /v1/messages "{\"model\":\"sushi\",\"max_tokens\":600,\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}]}")
     check "messages non-stream: text block + stop_reason" "$([[ -n "$(echo "$r" | J '[b for b in d["content"] if b["type"]=="text"][0]["text"]')" && -n "$(echo "$r" | J 'd["stop_reason"]')" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
-    r=$(spost /v1/messages "{\"model\":\"m\",\"max_tokens\":600,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}]}")
+    r=$(spost /v1/messages "{\"model\":\"sushi\",\"max_tokens\":600,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}]}")
     check "messages stream: text_delta + message_stop" "$(echo "$r" | grep -q '"text_delta"' && echo "$r" | grep -q 'event: message_stop' && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
 
     # 10. /v1/responses
-    r=$(post /v1/responses "{\"model\":\"m\",\"input\":\"$Q\",\"max_output_tokens\":600}")
+    r=$(post /v1/responses "{\"model\":\"sushi\",\"input\":\"$Q\",\"max_output_tokens\":600}")
     check "responses non-stream: output_text" "$([[ -n "$(echo "$r" | J '[c["text"] for o in d["output"] if o["type"]=="message" for c in o["content"] if c["type"]=="output_text"][0]')" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
-    r=$(spost /v1/responses "{\"model\":\"m\",\"input\":\"$Q\",\"max_output_tokens\":600,\"stream\":true}")
+    r=$(spost /v1/responses "{\"model\":\"sushi\",\"input\":\"$Q\",\"max_output_tokens\":600,\"stream\":true}")
     check "responses stream: sequence_number + completed" "$(echo "$r" | grep -q '"sequence_number"' && echo "$r" | grep -q 'response.completed' && echo 0 || echo 1)" "$(echo "$r" | head -c 200)"
 
     # 12. discovery + metrics
@@ -227,17 +227,17 @@ alive_checks() {
 # serves, and the load goes on serving it.
 refusal_cell() { # $1 cfg
     local surface path body r msg
-    for surface in "chat|/v1/chat/completions|{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8}" \
-        "completions|/v1/completions|{\"model\":\"m\",\"prompt\":\"$Q\",\"max_tokens\":8}" \
-        "messages|/v1/messages|{\"model\":\"m\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}]}" \
-        "responses|/v1/responses|{\"model\":\"m\",\"input\":\"$Q\",\"max_output_tokens\":8}"; do
+    for surface in "chat|/v1/chat/completions|{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":8}" \
+        "completions|/v1/completions|{\"model\":\"sushi\",\"prompt\":\"$Q\",\"max_tokens\":8}" \
+        "messages|/v1/messages|{\"model\":\"sushi\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}]}" \
+        "responses|/v1/responses|{\"model\":\"sushi\",\"input\":\"$Q\",\"max_output_tokens\":8}"; do
         path=${surface#*|}; body=${path#*|}; path=${path%%|*}
         r=$(status_body "$path" "$body")
         msg=$(echo "${r%$'\n'*}" | J 'd["error"]["message"]')
         check "${surface%%|*}: $1 is a 400 naming the width the load serves ($LEDGER_KV)" "$([[ "${r##*$'\n'}" == 400 && "$msg" == *"serves only kv_quant $LEDGER_WIRE,"* ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"
     done
     check "the load still serves $LEDGER_KV" "$([[ "$(sushi_kv_scheme)" == "$LEDGER_KV" ]] && echo 0 || echo 1)"
-    r=$(CELL_FIELDS='{}' post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":16,\"temperature\":0}")
+    r=$(CELL_FIELDS='{}' post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$Q\"}],\"max_tokens\":16,\"temperature\":0}")
     check "a request naming no width still answers after the refusals" "$([[ -n "$(echo "$r" | J 'd["choices"][0]["message"]["content"] or d["choices"][0]["message"].get("reasoning_content") or ""')" ]] && echo 0 || echo 1)" "$(echo "$r" | head -c 300)"
     alive_checks
 }
@@ -303,7 +303,7 @@ for cfg in "${WANT_CFG[@]}"; do
     esac
     if [[ "$cfg" == default && "$SUSHI_ARCH" == deepseek_v41 ]]; then
         before=$(log_count 'spec-stats\] mode=dspark')
-        post /v1/chat/completions "{\"model\":\"m\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Write two sentences about the sea.\"}],\"max_tokens\":120,\"temperature\":1,\"top_p\":0.95,\"enable_thinking\":false}" > /dev/null
+        post /v1/chat/completions "{\"model\":\"sushi\",\"messages\":[{\"role\":\"user\",\"content\":\"$SUSHI_NONCE Write two sentences about the sea.\"}],\"max_tokens\":120,\"temperature\":1,\"top_p\":0.95,\"enable_thinking\":false}" > /dev/null
         check "dspark: a sampled request drafts" "$([[ "$(log_count 'spec-stats\] mode=dspark')" -gt "$before" ]] && echo 0 || echo 1)"
     fi
 done

@@ -76,7 +76,7 @@ while sum(len(p) for p in out) < chars:
 long_text = "".join(out)[:chars]
 
 def body(content, mtp):
-    return {"model": "default", "stream": False, "temperature": 0, "top_p": 1.0,
+    return {"model": "sushi", "stream": False, "temperature": 0, "top_p": 1.0,
             "max_tokens": max_tokens, "enable_thinking": False,
             "enable_pld": False, "enable_drafter": False,
             "enable_mtp": mtp,

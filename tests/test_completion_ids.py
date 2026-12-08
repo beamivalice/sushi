@@ -67,7 +67,7 @@ def request(base, endpoint, body, output, barrier):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--url")
-    parser.add_argument("--model", default="default")
+    parser.add_argument("--model", default="sushi")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     nonce = sushi_test.attach()
