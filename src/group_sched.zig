@@ -1516,6 +1516,7 @@ pub fn Runtime(comptime Traits: type) type {
                 return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, true, null, epoch_moved, .gate);
             }
 
+            gs.predraft_probed = false;
             gs.tick_all_copy = false;
             gs.tick_predraft_skip = false;
             var draft_scope: Traits.DraftScope = .{};
@@ -2052,6 +2053,7 @@ pub fn Runtime(comptime Traits: type) type {
             gs.ensure(Traits.cost_policy, xfm.config.expert_resident);
             gs.pending_tick_obs = null;
             gs.plain_gain_probed = false;
+            gs.predraft_probed = false;
             gs.tick_all_copy = false;
             gs.tick_predraft_skip = false;
             const n = ctxs.len;

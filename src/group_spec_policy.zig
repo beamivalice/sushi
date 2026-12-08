@@ -425,7 +425,7 @@ pub fn expectedAllocationRateWithDraft(
     probs: []const []const f32,
     draft_ms: f64,
 ) f64 {
-    if (n == 0 or n > max_rows) return 0.0;
+    if (n == 0 or n > max_rows or rows.len < n or probs.len < n) return 0.0;
     var total_rows: usize = 0;
     var exp_tok: f64 = 0.0;
     for (0..n) |i| {
@@ -454,7 +454,7 @@ pub fn allocationBeatsPlainWithDraft(
     probs: []const []const f32,
     draft_ms: f64,
 ) bool {
-    if (n == 0 or n > max_rows) return false;
+    if (n == 0 or n > max_rows or rows.len < n or probs.len < n) return false;
     var total_rows: usize = 0;
     for (rows[0..n]) |w| total_rows += w;
     if (total_rows <= n) return false;
@@ -758,7 +758,10 @@ pub const GroupCost = struct {
         const med_f = pushWindowOrderStat(&self.fill_recent, &self.fill_recent_len, &self.fill_recent_idx, f_per_row, true);
         self.fill_samples +|= 1;
         if (self.fill_samples == 1) {
-            self.fill_row_ms = med_f;
+            self.fill_row_ms = if (n > 0 and n <= max_rows and self.plain_fill_ms[n] > 0.0)
+                @min(med_f, @max(self.plain_fill_ms[n] / @as(f64, @floatFromInt(n)), 0.25))
+            else
+                med_f;
         } else {
             const f_cap = @max(self.fill_row_ms, 0.25) * @max(self.outlier_cap_mult, 2.0);
             const f_eff = @min(med_f, f_cap);
@@ -1339,6 +1342,13 @@ pub const GroupSchedState = struct {
             self.predraft_probed = false;
             return false;
         }
+        // When `EpisodeGate` just exited `.plain` cooldown into a fresh retrial (`trial and window == 0`),
+        // slot priors are stale from before cooldown: probe immediately on tick 1 instead of double-locking out.
+        if (self.gates[n].trial and self.gates[n].window == 0) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = true;
+            return false;
+        }
         self.predraft_skip_streak +|= 1;
         if (self.predraft_skip_streak >= predraft_probe_interval) {
             self.predraft_skip_streak = 0;
@@ -1535,6 +1545,7 @@ pub const GroupSchedState = struct {
                 gate.observeRound(round_ms, total_tokens);
                 if (gate.mode == .plain) {
                     self.resetPlainGain();
+                    self.resetPredraftGate();
                 } else if (was_probe) {
                     if (lost and plain_ready and self.cost.row_ms >= prev_row_ms - 1e-6) {
                         self.plain_gain_probe_lost = true;
@@ -1554,6 +1565,7 @@ pub const GroupSchedState = struct {
     }
 
     pub fn observePlainLookupWithFill(self: *GroupSchedState, n: usize, ms: f64, fill_ms: ?f64, epoch_moved: bool) void {
+        self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
         if (!std.math.isFinite(ms) or ms <= 0) return;
         self.cost.observePlainWithFill(n, ms, fill_ms);
@@ -1571,6 +1583,7 @@ pub const GroupSchedState = struct {
         const allow_drift = self.cost.minRowAcceptProb(n) > 0.85;
         self.cost.observePlainWithFillOptDrift(n, ms, fill_ms, allow_drift);
         self.gates[n].reprice_first = 0;
+        self.gates[n].since_probe +|= @intCast(n);
     }
 
     /// Feeds one plain joined tick into `cost` and `gates[n]`: counts `n` emitted tokens via `observePlainBatch`
@@ -1631,7 +1644,11 @@ pub const GroupSchedState = struct {
         self.pending_tick_obs = null;
         switch (obs) {
             .plain => |p| {
-                if (tick_ns == 0) return;
+                if (tick_ns == 0) {
+                    self.plain_gain_probed = false;
+                    self.predraft_probed = false;
+                    return;
+                }
                 const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
                 if (p.lookup_plain) {
                     self.observePlainLookupWithFill(p.n, ms_total, p.fill_ms, p.epoch_moved);
@@ -1642,7 +1659,11 @@ pub const GroupSchedState = struct {
                     return;
                 }
                 if (p.round_draft_ms) |d| {
-                    if (!std.math.isFinite(d) or d < 0) return;
+                    if (!std.math.isFinite(d) or d < 0) {
+                        self.plain_gain_probed = false;
+                        self.predraft_probed = false;
+                        return;
+                    }
                 }
                 const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
                 self.observePlainWithFill(p.n, plain_only_ms, p.fill_ms, p.round_draft_ms, p.epoch_moved);
@@ -3850,4 +3871,66 @@ test "group spec policy: Wave-4B streamed pre-draft batch/slot gating, draft_ms 
         }
     }
     try t.expectEqual(@as(usize, 1), slot_zero_probes);
+
+    // 2f. Anti-double-lockout on EpisodeGate `.plain` -> `trial` exit: tick 1 (`trial and window == 0`) probes
+    //     immediately instead of skipping 9 more ticks on stale pre-cooldown priors, then resumes skipping at window >= 1.
+    gs.gates[3].mode = .plain;
+    gs.gates[3].plain_tokens = gs.gates[3].retrial;
+    gs.resetPredraftGate();
+    try t.expectEqual(spec_cost_gate.Action.round, gs.gates[3].next());
+    try t.expect(gs.gates[3].trial and gs.gates[3].window == 0);
+    try t.expect(!gs.shouldSkipPredraftBatch(3, 16, &low_priors, &max5, false));
+    try t.expect(gs.predraft_probed);
+    try t.expectEqual(@as(f64, 0.0), gs.predraftSlotMinPrior(3, false));
+    // Once tick 1 completes and advances `window` to 1, subsequent low-prior ticks skip normally.
+    gs.observePlainWithFill(3, 63.1, 3.4, 5.4, false);
+    try t.expectEqual(@as(u32, 1), gs.gates[3].window);
+    try t.expect(!gs.predraft_probed);
+    try t.expect(gs.shouldSkipPredraftBatch(3, 16, &low_priors, &max5, false));
+
+    // 2g. `observePlainPredraft` advances `since_probe` (preventing stale `serial_ms` over long stretches),
+    //     preserves `row_ms` when `q_min <= 0.85`, decays `row_ms` when `q_min > 0.85`, and `completePendingTick(0)`
+    //     clears stale probe flags.
+    const sp_before = gs.gates[3].since_probe;
+    gs.observePlainPredraft(3, 63.1, 3.4, false);
+    try t.expectEqual(sp_before + 3, gs.gates[3].since_probe);
+    gs.cost.row_ms = 20.0; // q_min = 3/63.1 * 20.0 = 0.95 > 0.85 lockout territory
+    gs.observePlainPredraft(3, 63.1, 3.4, false);
+    try t.expect(gs.cost.row_ms < 20.0);
+
+    gs.predraft_probed = true;
+    gs.plain_gain_probed = true;
+    gs.pending_tick_obs = .{ .plain = .{ .n = 3, .round_draft_ms = 5.4, .epoch_moved = false } };
+    gs.completePendingTick(0);
+    try t.expect(!gs.predraft_probed);
+    try t.expect(!gs.plain_gain_probed);
+
+    // 2h. Cold-start round-1 massive SSD fill spike does NOT poison `fill_row_ms` for round 2 when `plain_fill_ms[n]` is known,
+    //     while a genuinely sustained SSD-bound load still converges upward.
+    {
+        var cold = GroupCost.forLoad(wave3_policy, false);
+        cold.observePlainWithFill(3, 63.1, 3.4); // 1.133 ms/row baseline
+        cold.observeVerifyWithFill(3, 6, 63.1 + 3.0 * 11.8 + 120.0, 1.0, 5.4, 120.0);
+        try t.expect(cold.fill_row_ms <= 1.2);
+        // Second consecutive cold-miss spike is still stripped instead of escaping via poisoned `fill_row_ms = 20.0`.
+        cold.observeVerifyWithFill(3, 6, 63.1 + 3.0 * 11.8 + 120.0, 1.0, 5.4, 120.0);
+        try t.expect(cold.row_ms < 14.0);
+
+        // Genuine SSD-bound load (`plain_fill_ms[3] = 18.0` -> 6.0 ms/row) initializes at 6.0 immediately,
+        // and a 5.3x regime shift from `plain_fill_ms[3] = 3.4` to sustained `fill_ms = 36.0` still converges upward.
+        var ssd_steady = GroupCost.forLoad(wave3_policy, false);
+        ssd_steady.observePlainWithFill(3, 80.0, 18.0);
+        ssd_steady.observeVerifyWithFill(3, 6, 80.0 + 3.0 * 12.0 + 18.0, 1.0, 5.4, 36.0);
+        try t.expectApproxEqAbs(@as(f64, 6.0), ssd_steady.fill_row_ms, 1e-6);
+
+        var ssd_shift = GroupCost.forLoad(wave3_policy, false);
+        ssd_shift.observePlainWithFill(3, 63.1, 3.4);
+        for (0..45) |_| ssd_shift.observeVerifyWithFill(3, 6, 63.1 + 3.0 * 12.0 + 36.0, 1.0, 5.4, 36.0);
+        try t.expect(ssd_shift.fill_row_ms > 5.2);
+    }
+
+    // 2i. Slice-bounds and non-finite guards on `expectedAllocationRateWithDraft` / `allocationBeatsPlainWithDraft`.
+    try t.expectEqual(@as(f64, 0.0), expectedAllocationRateWithDraft(&gs.cost, 3, &.{ 2, 2 }, &.{ &p65, &p65, &p65 }, 5.4));
+    try t.expect(!allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2 }, &.{ &p65, &p65, &p65 }, 5.4));
+    try t.expect(!allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2, 2 }, &.{ &p65, &p65 }, std.math.nan(f64)));
 }
