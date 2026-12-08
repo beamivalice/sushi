@@ -259,18 +259,8 @@ function selectedModel() {
 const refreshModels = () => modelStore.refresh();
 modelStore.subscribe(() => {
   modelCatalog = modelStore.list.filter(isChatModel);
-  noteLoaded(modelCatalog);
   renderModelOptions();
 });
-const LAST_LOADED_KEY = "sushi-last-loaded";
-let seenReady = null;
-// The model the server last reported loaded, remembered by this browser; the picker's fallback when nothing is loaded.
-function noteLoaded(list) {
-  const ready = list.filter((m) => m.state === "ready" || m.state === "loading").map((m) => m.id);
-  const fresh = seenReady ? ready.filter((id) => !seenReady.includes(id)) : ready.includes(readStore(LAST_LOADED_KEY)) ? [] : ready.slice(0, 1);
-  seenReady = ready;
-  if (fresh.length) writeStore(LAST_LOADED_KEY, fresh.at(-1));
-}
 function noChatModel() {
   if (modelCatalog.length) {
     if (isMobileViewport()) setChatAside("right", true);
@@ -296,7 +286,7 @@ function renderModelOptions() {
   const isLoaded = (id) => { const m = modelCatalog.find((x) => x.id === id); return Boolean(m && (m.state ? m.state === "ready" || m.state === "loading" : m.loaded)); };
   // A send to a model that is not loaded cold-loads it and evicts the loaded one, so the loaded model wins unless this session picked another.
   const wanted = [shown].filter((id) => id && ids.includes(id));
-  const last = readStore(LAST_LOADED_KEY);
+  const last = modelStore.lastLoaded();
   select.value = ids.includes(pickedModel) ? pickedModel : wanted.find(isLoaded) ?? ids.find(isLoaded) ?? (ids.includes(last) ? last : "");
   select.querySelector('option[value=""]')?.remove();
   if (!select.value) {

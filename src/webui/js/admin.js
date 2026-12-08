@@ -655,7 +655,11 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const filter = q("modelsFilter").value.trim().toLowerCase();
     q("modelsFilter").placeholder = `Filter ${rows.length} models`;
     const shown = rows.filter((m) => !filter || m.id.toLowerCase().includes(filter)).sort((a, b) => a.id.localeCompare(b.id));
-    const live = shown.filter(isLoaded), both = live.length && live.length < shown.length;
+    const live = shown.filter(isLoaded);
+    const recent = !rows.some(isLoaded) ? shown.find((m) => m.id === modelStore.lastLoaded()) ?? null : null;
+    const top = live.length ? live : recent ? [recent] : [];
+    const topLabel = live.length ? "Loaded" : "Last loaded";
+    const both = top.length > 0 && top.length < shown.length;
     const state = (m) => [m.id, dotOf(m), metaOf(m), m.id === A.sel, isDirty(m.id), m.state, modelStore.pending.has(m.id), evictNote(m)];
     const roots = rootsInUse(A.settings?.server.models_dir ?? { boot_roots: [] }).join(", ") || "the models folder";
     const item = (m) => {
@@ -668,8 +672,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     };
     const group = (t) => h("div", { class: "group-l", text: t });
     const at = document.activeElement, held = list.contains(at) ? { id: at.closest(".row")?.dataset.id, button: at.tagName === "BUTTON" } : null;
-    fill(list, JSON.stringify([shown.map(state), both, rows.length, roots]), () => shown.length
-      ? [...(both ? [group("Loaded")] : []), ...live.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !live.includes(m)).map(item)]
+    fill(list, JSON.stringify([shown.map(state), top.map((m) => m.id), topLabel, both, rows.length, roots]), () => shown.length
+      ? [...(both ? [group(topLabel)] : []), ...top.map(item), ...(both ? [group("On disk")] : []), ...shown.filter((m) => !top.includes(m)).map(item)]
       : [h("div", { class: "empty" }, h("span", { text: rows.length ? "No model matches the filter." : `No models in ${roots}. Download a pack, or put a pack folder there.` }),
         ...(rows.length ? [] : [" ", h("button", { class: "btn sm primary", type: "button", text: "See available packs", onclick: () => q("modelsTabAvailable").click() }), " ", ...(A.settings?.server.models_dir.locked ? [] : [h("button", { class: "btn sm", type: "button", text: "Choose folder…", onclick: pickModelsDir })])]))]);
     if (held?.id && !list.contains(document.activeElement)) {
@@ -708,7 +712,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const want = hashId();
     if (want) return rows.some((m) => m.id === want) ? want : null;
     if (!wide() || !rows.length) return null;
-    if (!rows.some((m) => m.id === A.auto)) A.auto = (rows.find((m) => m.state === "ready") ?? rows.slice().sort((a, b) => a.id.localeCompare(b.id))[0]).id;
+    if (!rows.some((m) => m.id === A.auto)) {
+      const last = modelStore.lastLoaded();
+      A.auto = (rows.find((m) => m.state === "ready") ?? rows.find((m) => m.id === last) ?? rows.slice().sort((a, b) => a.id.localeCompare(b.id))[0]).id;
+    }
     return A.auto;
   }
   // Back, Forward and a typed hash. Until the leave prompt is answered the old model stays on screen.
