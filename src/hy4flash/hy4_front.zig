@@ -10,6 +10,15 @@ const kcfg = @import("hy4_kcfg.zig");
 // No contract pragma: the norm and the rotations are written as `hy4_norm` and `hy4_rope` write them, under the same
 // default.
 pub const source: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4F_IN(idx) sushi_fc_ld(ckv, (size_t)gid * (size_t)CKW + (idx), T_DT)
+    \\#define HY4F_W(idx) sushi_fc_ld(w, (idx), TW_DT)
+    \\#define HY4F_OUT(idx, val) sushi_fc_st(c_out, (size_t)gid * (size_t)LAT + (idx), (val), OT_DT)
+    \\#else
+    \\#define HY4F_IN(idx) float(ckv[(size_t)gid * (size_t)CKW + (idx)])
+    \\#define HY4F_W(idx) float(w[(idx)])
+    \\#define HY4F_OUT(idx, val) c_out[(size_t)gid * (size_t)LAT + (idx)] = static_cast<OT>(val)
+    \\#endif
     \\constexpr int N_READS = 4;
     \\constexpr int SIMD_SIZE = 32;
     \\uint gid = threadgroup_position_in_grid.x;
@@ -22,12 +31,11 @@ pub const source: [:0]const u8 =
     \\  const uint axis_size = uint(LAT);
     \\  float acc = 0;
     \\  float thread_x[N_READS];
-    \\  const device T* xr = ckv + (size_t)gid * (size_t)CKW;
     \\  for (int i = 0; i < N_READS; i++) {
     \\    uint c = lid * N_READS + i;
     \\    float v = 0;
     \\    if (c < axis_size) {
-    \\      v = static_cast<float>(xr[c]);
+    \\      v = HY4F_IN(c);
     \\    }
     \\    thread_x[i] = v;
     \\    acc += thread_x[i] * thread_x[i];
@@ -48,18 +56,16 @@ pub const source: [:0]const u8 =
     \\    }
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  device OT* o = c_out + (size_t)gid * (size_t)LAT;
     \\  for (int i = 0; i < N_READS; i++) {
     \\    uint c = lid * N_READS + i;
     \\    if (c < axis_size) {
-    \\      float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
-    \\      o[c] = static_cast<OT>(v);
+    \\      float v = HY4F_W(c) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
+    \\      HY4F_OUT(c, v);
     \\    }
     \\  }
     \\  if (lid < uint(HALF)) {
     \\    uint i = lid;
     \\    uint t = gid;
-    \\    const device T* row = xr + LAT;
     \\    device bfloat16_t* dst = k_out + (size_t)t * (size_t)(2 * HALF);
     \\    float d = static_cast<float>(i) / static_cast<float>(HALF);
     \\    float inv_freq = metal::exp2(-d * as_type<float>(BASE));
@@ -67,14 +73,17 @@ pub const source: [:0]const u8 =
     \\    float theta = L * inv_freq;
     \\    float costheta = metal::fast::cos(theta);
     \\    float sintheta = metal::fast::sin(theta);
-    \\    float x1 = static_cast<float>(row[2 * i]);
-    \\    float x2 = static_cast<float>(row[2 * i + 1]);
+    \\    float x1 = HY4F_IN(LAT + 2 * i);
+    \\    float x2 = HY4F_IN(LAT + 2 * i + 1);
     \\    float rx1 = x1 * costheta - x2 * sintheta;
     \\    float rx2 = x1 * sintheta + x2 * costheta;
     \\    dst[2 * i] = static_cast<bfloat16_t>(rx1);
     \\    dst[2 * i + 1] = static_cast<bfloat16_t>(rx2);
     \\  }
     \\}
+    \\#undef HY4F_IN
+    \\#undef HY4F_W
+    \\#undef HY4F_OUT
 ;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -166,6 +175,13 @@ fn runWith(s: mlx.mlx_stream, ckv: Arr, w: Arr, latent: c_int, rope: c_int, thet
 /// Direct in-place variant of `source`: writes BF16 `c` and rotated BF16 `k_pe` directly into the ring (`ring_len > 0`)
 /// or linear store (`ring_len == 0`) starting at `start_row`, eliminating the separate `copy_into_bf16` dispatches.
 pub const into_source: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4I_IN(idx) sushi_fc_ld(ckv, (size_t)gid * (size_t)CKW + (idx), T_DT)
+    \\#define HY4I_W(idx) sushi_fc_ld(w, (idx), TW_DT)
+    \\#else
+    \\#define HY4I_IN(idx) float(ckv[(size_t)gid * (size_t)CKW + (idx)])
+    \\#define HY4I_W(idx) float(w[(idx)])
+    \\#endif
     \\constexpr int N_READS = 4;
     \\constexpr int SIMD_SIZE = 32;
     \\uint gid = threadgroup_position_in_grid.x;
@@ -178,12 +194,11 @@ pub const into_source: [:0]const u8 =
     \\  const uint axis_size = uint(LAT);
     \\  float acc = 0;
     \\  float thread_x[N_READS];
-    \\  const device T* xr = ckv + (size_t)gid * (size_t)CKW;
     \\  for (int i = 0; i < N_READS; i++) {
     \\    uint c = lid * N_READS + i;
     \\    float v = 0;
     \\    if (c < axis_size) {
-    \\      v = static_cast<float>(xr[c]);
+    \\      v = HY4I_IN(c);
     \\    }
     \\    thread_x[i] = v;
     \\    acc += thread_x[i] * thread_x[i];
@@ -211,13 +226,12 @@ pub const into_source: [:0]const u8 =
     \\  for (int i = 0; i < N_READS; i++) {
     \\    uint c = lid * N_READS + i;
     \\    if (c < axis_size) {
-    \\      float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
+    \\      float v = HY4I_W(c) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
     \\      o[c] = static_cast<bfloat16_t>(v);
     \\    }
     \\  }
     \\  if (lid < uint(HALF)) {
     \\    uint i = lid;
-    \\    const device T* row = xr + LAT;
     \\    device bfloat16_t* dst = k_dst + (size_t)dst_row * (size_t)(2 * HALF);
     \\    float d = static_cast<float>(i) / static_cast<float>(HALF);
     \\    float inv_freq = metal::exp2(-d * as_type<float>(BASE));
@@ -225,14 +239,16 @@ pub const into_source: [:0]const u8 =
     \\    float theta = L * inv_freq;
     \\    float costheta = metal::fast::cos(theta);
     \\    float sintheta = metal::fast::sin(theta);
-    \\    float x1 = static_cast<float>(row[2 * i]);
-    \\    float x2 = static_cast<float>(row[2 * i + 1]);
+    \\    float x1 = HY4I_IN(LAT + 2 * i);
+    \\    float x2 = HY4I_IN(LAT + 2 * i + 1);
     \\    float rx1 = x1 * costheta - x2 * sintheta;
     \\    float rx2 = x1 * sintheta + x2 * costheta;
     \\    dst[2 * i] = static_cast<bfloat16_t>(rx1);
     \\    dst[2 * i + 1] = static_cast<bfloat16_t>(rx2);
     \\  }
     \\}
+    \\#undef HY4I_IN
+    \\#undef HY4I_W
 ;
 
 /// Direct in-place KV8 (affine 8-bit, group 64) variant of `into_source`: fuses RMSNorm, affine-8 group-64
@@ -241,6 +257,13 @@ pub const into_source: [:0]const u8 =
 /// 64-element quant group (4 consecutive columns per thread = one packed `uint32_t` word), matching `hy4_front` +
 /// `hy4_latent.append` byte for byte with zero extra barriers.
 pub const into_kv8_source: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4I_IN(idx) sushi_fc_ld(ckv, (size_t)gid * (size_t)CKW + (idx), T_DT)
+    \\#define HY4I_W(idx) sushi_fc_ld(w, (idx), TW_DT)
+    \\#else
+    \\#define HY4I_IN(idx) float(ckv[(size_t)gid * (size_t)CKW + (idx)])
+    \\#define HY4I_W(idx) float(w[(idx)])
+    \\#endif
     \\constexpr int N_READS = 4;
     \\constexpr int SIMD_SIZE = 32;
     \\uint gid = threadgroup_position_in_grid.x;
@@ -253,12 +276,11 @@ pub const into_kv8_source: [:0]const u8 =
     \\  const uint axis_size = uint(LAT);
     \\  float acc = 0;
     \\  float thread_x[N_READS];
-    \\  const device T* xr = ckv + (size_t)gid * (size_t)CKW;
     \\  for (int i = 0; i < N_READS; i++) {
     \\    uint c = lid * N_READS + i;
     \\    float v = 0;
     \\    if (c < axis_size) {
-    \\      v = static_cast<float>(xr[c]);
+    \\      v = HY4I_IN(c);
     \\    }
     \\    thread_x[i] = v;
     \\    acc += thread_x[i] * thread_x[i];
@@ -288,7 +310,7 @@ pub const into_kv8_source: [:0]const u8 =
     \\    const float inv_m = local_inv_mean[0];
     \\    for (int i = 0; i < 4; i++) {
     \\      uint c = lid * 4 + i;
-    \\      float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * inv_m);
+    \\      float v = HY4I_W(c) * static_cast<float>(thread_x[i] * inv_m);
     \\      qv[i] = static_cast<float>(static_cast<bfloat16_t>(v));
     \\    }
     \\    float w_min = min(min(metal::numeric_limits<float>::infinity(), min(qv[0], qv[1])), min(qv[2], qv[3]));
@@ -327,7 +349,6 @@ pub const into_kv8_source: [:0]const u8 =
     \\  }
     \\  if (lid < uint(HALF)) {
     \\    uint i = lid;
-    \\    const device T* row = xr + LAT;
     \\    device bfloat16_t* dst = k_dst + (size_t)dst_row * (size_t)(2 * HALF);
     \\    float d = static_cast<float>(i) / static_cast<float>(HALF);
     \\    float inv_freq = metal::exp2(-d * as_type<float>(BASE));
@@ -335,14 +356,16 @@ pub const into_kv8_source: [:0]const u8 =
     \\    float theta = L * inv_freq;
     \\    float costheta = metal::fast::cos(theta);
     \\    float sintheta = metal::fast::sin(theta);
-    \\    float x1 = static_cast<float>(row[2 * i]);
-    \\    float x2 = static_cast<float>(row[2 * i + 1]);
+    \\    float x1 = HY4I_IN(LAT + 2 * i);
+    \\    float x2 = HY4I_IN(LAT + 2 * i + 1);
     \\    float rx1 = x1 * costheta - x2 * sintheta;
     \\    float rx2 = x1 * sintheta + x2 * costheta;
     \\    dst[2 * i] = static_cast<bfloat16_t>(rx1);
     \\    dst[2 * i + 1] = static_cast<bfloat16_t>(rx2);
     \\  }
     \\}
+    \\#undef HY4I_IN
+    \\#undef HY4I_W
 ;
 
 var into_kernel: ?mlx.mlx_fast_metal_kernel = null;

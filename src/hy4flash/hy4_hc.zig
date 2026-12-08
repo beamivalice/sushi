@@ -25,7 +25,7 @@ const head =
     \\threadgroup float t_d[MIXN][TG / 32], t_s[TG / 32], t_pre[HC], t_s2[TG / 32];
     \\#endif
     \\const float e0 = eps[0], e1 = eps[1], e2 = eps[2];
-    \\const float zs = tid < uint(MIXN) ? scale[tid / uint(HC)] : 0.0f, zb = tid < uint(MIXN) ? float(base[tid]) : 0.0f;
+    \\const float zs = tid < uint(MIXN) ? scale[tid / uint(HC)] : 0.0f, zb = tid < uint(MIXN) ? HY4HC_RD(base, tid, TBASE_DT) : 0.0f;
     \\
 ;
 
@@ -151,7 +151,7 @@ const mix_tail =
     \\    const int d = int(tid) + i * TG;
     \\    if (d < D) {
     \\      const size_t o = size_t(l) * D + d;
-    \\      h_out[o] = float(w[d]) * float(h_out[o] * inv);
+    \\      h_out[o] = HY4HC_RD(w, d, TW_DT) * float(h_out[o] * inv);
     \\    }
     \\  }
     \\}
@@ -179,7 +179,7 @@ const wide_sums =
     \\    if (i >= DT) break;
     \\    const int d = int(tid) + i * TG;
     \\    if (d < D) {
-    \\      wv[i] = float(w[d]);
+    \\      wv[i] = HY4HC_RD(w, d, TW_DT);
     \\      #pragma clang loop unroll(full)
     \\      for (int j = 0; j < HC; ++j) sv[j][i] = STREAM((size_t(l) * HC + j) * D + d, j * D + d);
     \\    }
@@ -261,10 +261,10 @@ fn backNorm(comptime add: bool) []const u8 {
         \\          uint c = vt * 4 + i;
         \\          float v = 0;
         \\          if (c < axis_size) {
-        \\            v = static_cast<float>(a[size_t(l) * D + c]);
+        \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
         \\
     ++ (if (add)
-        \\            v = v + static_cast<float>(b[size_t(l) * D + c]);
+        \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
         \\
     else "") ++
         \\          }
@@ -287,7 +287,7 @@ fn backNorm(comptime add: bool) []const u8 {
         \\      const uint vt = tid + uint(r * TG);
         \\      for (int i = 0; i < 4; i++) {
         \\        uint c = vt * 4 + i;
-        \\        if (vt < uint(RG) && c < axis_size) t_y[c] = static_cast<float>(wn[c]) * static_cast<float>(thread_x[r][i] * t_inv[0]);
+        \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * t_inv[0]);
         \\      }
         \\    }
         \\  } else {
@@ -299,10 +299,10 @@ fn backNorm(comptime add: bool) []const u8 {
         \\          uint c = vt * 4 + i;
         \\          float v = 0;
         \\          if (c < axis_size) {
-        \\            v = static_cast<float>(a[size_t(l) * D + c]);
+        \\            v = HY4HC_RD(a, size_t(l) * D + c, TA_DT);
         \\
     ++ (if (add)
-        \\            v = v + static_cast<float>(b[size_t(l) * D + c]);
+        \\            v = v + HY4HC_RD(b, size_t(l) * D + c, TB_DT);
         \\
     else "") ++
         \\            t_y[c] = v;
@@ -323,7 +323,7 @@ fn backNorm(comptime add: bool) []const u8 {
         \\      const uint vt = tid + uint(r * TG);
         \\      for (int i = 0; i < 4; i++) {
         \\        uint c = vt * 4 + i;
-        \\        if (vt < uint(RG) && c < axis_size) t_y[c] = static_cast<float>(wn[c]) * static_cast<float>(t_y[c] * t_inv[0]);
+        \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * t_inv[0]);
         \\      }
         \\    }
         \\  }
@@ -391,7 +391,7 @@ const back_inner_norm =
     \\      const uint vt = tid + uint(r * TG);
     \\      for (int i = 0; i < 4; i++) {
     \\        uint c = vt * 4 + i;
-    \\        if (vt < uint(RG) && c < axis_size) t_y[c] = static_cast<float>(wn[c]) * static_cast<float>(thread_x[r][i] * t_inv[0]);
+    \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(thread_x[r][i] * t_inv[0]);
     \\      }
     \\    }
     \\  } else {
@@ -418,7 +418,7 @@ const back_inner_norm =
     \\      const uint vt = tid + uint(r * TG);
     \\      for (int i = 0; i < 4; i++) {
     \\        uint c = vt * 4 + i;
-    \\        if (vt < uint(RG) && c < axis_size) t_y[c] = static_cast<float>(wn[c]) * static_cast<float>(t_y[c] * t_inv[0]);
+    \\        if (vt < uint(RG) && c < axis_size) t_y[c] = HY4HC_RD(wn, c, TW_DT) * static_cast<float>(t_y[c] * t_inv[0]);
     \\      }
     \\    }
     \\  }
@@ -478,7 +478,7 @@ const o_norm =
     \\  for (uint blk = sg; blk < NB; blk += uint(TG) / 32u) {
     \\    for (int i = 0; i < 4; i++) {
     \\      const uint c = blk * 128u + lane * 4u + uint(i);
-    \\      t_y[c] = float(ow[c]) * (t_y[c] * t_inv[0]);
+    \\      t_y[c] = HY4HC_RD(ow, c, TW_DT) * (t_y[c] * t_inv[0]);
     \\    }
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -527,7 +527,7 @@ const o_rows_norm =
     \\      const uint blk = sg + i * SGN;
     \\      if (blk < NB) for (int q = 0; q < 4; q++) {
     \\        const uint c = blk * 128u + lane * 4u + uint(q);
-    \\        t_y[c] = float(ow[c]) * (tx[i][q] * t_inv[0]);
+    \\        t_y[c] = HY4HC_RD(ow, c, TW_DT) * (tx[i][q] * t_inv[0]);
     \\      }
     \\    }
     \\  } else {
@@ -555,7 +555,7 @@ const o_rows_norm =
     \\      const uint blk = sg + i * SGN;
     \\      if (blk < NB) for (int q = 0; q < 4; q++) {
     \\        const uint c = blk * 128u + lane * 4u + uint(q);
-    \\        t_y[c] = float(ow[c]) * (t_y[c] * t_inv[0]);
+    \\        t_y[c] = HY4HC_RD(ow, c, TW_DT) * (t_y[c] * t_inv[0]);
     \\      }
     \\    }
     \\  }
@@ -575,7 +575,7 @@ var kernels: [2][7]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
 pub fn kernelSource(comptime f: Form, comptime w: bool) [:0]const u8 {
     const stream = switch (f) {
         .plain => "#define STREAM(o, k) float(x[o])\n#define STORE_M (void)0\n",
-        .expand => "#define STREAM(o, k) (pin[l * HC + (k) / D] * float(y[size_t(l) * D + (k) % D]) + float(x[o]))\n#define STORE_M m[o] = v\n",
+        .expand => "#define STREAM(o, k) (pin[l * HC + (k) / D] * HY4HC_RD(y, size_t(l) * D + (k) % D, TY_DT) + float(x[o]))\n#define STORE_M m[o] = v\n",
         .back, .back_inner, .expand_norm, .expand_parts, .expand_rows => "#define STREAM(o, k) (pin[l * HC + (k) / D] * t_y[(k) % D] + float(x[o]))\n#define STORE_M m[o] = v\n",
     };
     const first = switch (f) {
@@ -587,10 +587,17 @@ pub fn kernelSource(comptime f: Form, comptime w: bool) [:0]const u8 {
         .expand_rows => o_rows_norm,
     };
     // Where the collapse reads its stream values and norm weight: the wide launch's prefetch, else the inputs.
-    const sums = if (w) "#define SV(j, i, d) sv[(j)][(i)]\n#define WV(i, d) wv[i]\n" ++ wide_sums else "#define SV(j, i, d) (cache_sv ? sv[(j)][(i)] : STREAM((size_t(l) * HC + (j)) * D + (d), (j) * D + (d)))\n#define WV(i, d) float(w[d])\n" ++ mix_sums;
+    const sums = if (w) "#define SV(j, i, d) sv[(j)][(i)]\n#define WV(i, d) wv[i]\n" ++ wide_sums else "#define SV(j, i, d) (cache_sv ? sv[(j)][(i)] : STREAM((size_t(l) * HC + (j)) * D + (d), (j) * D + (d)))\n#define WV(i, d) HY4HC_RD(w, d, TW_DT)\n" ++ mix_sums;
     // A wide grid's padding row (`build`) returns before it reads.
     const gate = if (w) "if (l >= x_shape[0]) return;\n" else "";
-    return stream ++ head ++ gate ++ first ++ "{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
+    return
+        \\#ifdef SUSHI_METALLIB
+        \\#define HY4HC_RD(p, i, dt) sushi_fc_ld((p), (i), (dt))
+        \\#else
+        \\#define HY4HC_RD(p, i, dt) float((p)[(i)])
+        \\#endif
+        \\
+    ++ stream ++ head ++ gate ++ first ++ "{\n#pragma clang fp contract(off)\n" ++ sums ++ mix_tail ++ "}\n";
 }
 
 /// The form's kernel: one threadgroup a row, or `wide`, `2·HC` threadgroups a row that count into the counter page.

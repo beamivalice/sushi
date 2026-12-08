@@ -125,9 +125,17 @@ pub const idx_norm_rope_source: [:0]const u8 =
     \\const float wb = as_type<float>(W_BIAS);
     \\for (uint c = tid; c < uint(D); c += TG) {
     \\  const float v = static_cast<float>(src[c]);
+    \\#ifdef SUSHI_METALLIB
+    \\  const float wc = sushi_fc_round(sushi_fc_ld(w, size_t(c), TW_DT), SUSHI_DT_BF16);
+    \\#else
     \\  const float wc = static_cast<float>(static_cast<bfloat16_t>(w[c]));
+    \\#endif
     \\  float y = (v - mean) * rstd * (wc + wb);
+    \\#ifdef SUSHI_METALLIB
+    \\  if (HAS_BIAS) y += sushi_fc_round(sushi_fc_ld(b, size_t(c), TB_DT), SUSHI_DT_BF16);
+    \\#else
     \\  if (HAS_BIAS) y += static_cast<float>(static_cast<bfloat16_t>(b[c]));
+    \\#endif
     \\  norm_buf[c] = static_cast<bfloat16_t>(y);
     \\}
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);

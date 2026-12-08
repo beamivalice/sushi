@@ -204,7 +204,10 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             entry.disk_stats.publish(.{ .budget = d.max_bytes, .namespace = disk_placement.namespaceOfRoot(d.root, d.private_root) });
         }
         entry.prefix_cache.?.arrays_on = prefix_arch.arraysOn(config);
-        if (entry.prefix_cache.?.disk) |*d| d.arrays_on = entry.prefix_cache.?.arrays_on;
+        if (entry.prefix_cache.?.disk) |*d| {
+            d.arrays_on = entry.prefix_cache.?.arrays_on;
+            d.qsa_history_required = entry.prefix_cache.?.qsa_history_required;
+        }
         // SSD-first: arch + env switch + a live disk tier (attached above); without one qwen4_exp takes the RAM arm.
         entry.prefix_cache.?.ssd_first = prefix_cache_mod.ssdFirstActive(
             config,

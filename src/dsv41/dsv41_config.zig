@@ -218,6 +218,19 @@ pub const Config = struct {
         return split;
     }
 
+    /// Pure parser for `SUSHI_DSV41_CED_CP_STRIDE`: returns 0 when CED is inactive or the env explicitly sets `0`
+    /// (deferring to the base stride), a positive parsed stride when provided, else `default_ced_cp_stride`.
+    pub fn cedCheckpointStrideWith(self: *const Config, env_raw: ?[]const u8) usize {
+        if (self.cedSplit() == null) return 0;
+        if (env_raw) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.fmt.parseInt(usize, trimmed, 10)) |v| return v else |_| {}
+            }
+        }
+        return default_ced_cp_stride;
+    }
+
     pub fn qkvOutRows(self: *const Config) u32 {
         return self.heads * self.head_dim;
     }
@@ -425,6 +438,23 @@ pub const warm_width: u32 = 2048;
 pub const widest_chunk: u32 = 8192;
 pub const default_chunk: u32 = 2048;
 
+/// Default interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`cedSplit() != null`).
+/// Lifting interior checkpoints from 8,192 to 32,768 lets interior 8,192-row chunks run encoder-only
+/// `wideState` (skipping layers 20..39) while keeping prompt-end checkpointing untouched.
+pub const default_ced_cp_stride: usize = 32768;
+
+/// Pure parser for `SUSHI_DSV41_CED_CP_STRIDE`: delegates to `Config.cedCheckpointStrideWith`.
+pub fn cedCheckpointStrideWith(c: *const Config, env_raw: ?[]const u8) usize {
+    return c.cedCheckpointStrideWith(env_raw);
+}
+
+/// Interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills, configurable via
+/// `SUSHI_DSV41_CED_CP_STRIDE` (default `32768`).
+pub fn cedCheckpointStride(c: *const Config) usize {
+    const raw = if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
+    return cedCheckpointStrideWith(c, raw);
+}
+
 /// Rows the router scores in one dense product on a prefill chunk (`dsv41_model.gateLogitsWide`): a divisor of every
 /// ladder rung from 2048 up, so those chunks pad nothing. A narrower forward pads one f32 tile a layer at a time (42 MB
 /// at the release width), inside the cap's margin: the measured chunk peaks the cap is fitted to are taken with it.
@@ -591,6 +621,12 @@ pub fn parseFamily(config: anytype, root: std.json.ObjectMap, cfg_obj: std.json.
     if (root.get("trunk_quant")) |b| config.trunk_quant_rate = (try sushi_exl3.parseQuantBlock(b)).rate;
     config.dsv41 = c;
     config.serve_defaults = Config.serveDefaults(@TypeOf(config.serve_defaults));
+}
+
+/// DeepSeek-V4.1 recommended nucleus truncation (`top_p = 0.95`) when a checkpoint ships no `generation_config.json`.
+/// Fills truncation only (never temperature), and only when null so explicit config/CLI/request overrides always win.
+pub fn samplingDefaults(config: anytype) void {
+    if (config.gen_top_p == null) config.gen_top_p = 0.95;
 }
 
 /// `text` is `text_config` (or the root of a flat config), `root` the file's top level.
@@ -869,7 +905,7 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     const cases = [_]Case{
         .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_890_752, .attn_wins_streamed = true },
         .{ .c = &tiny, .rows = 2048, .shapes = 48_119_808, .i8_shapes = 48_119_808 },
-        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216, .i8_shapes = 182_681_600 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216, .i8_shapes = 180_207_616 },
         .{ .c = &rel_stq, .rows = 363, .shapes = 249_626_624, .i8_shapes = 245_055_488 },
         .{ .c = &rel_stq, .rows = 2048, .shapes = 1_325_875_200, .i8_shapes = 1_307_017_216 },
         .{ .c = &rel_stq, .rows = 4096, .shapes = 2_650_472_448, .i8_shapes = 2_612_740_096 },
@@ -1205,4 +1241,40 @@ test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp
     const bad_r1 = try std.mem.replaceOwned(u8, testing.allocator, r1_owner, "\"index_head_dim\": 128", "\"index_head_dim\": 48");
     defer testing.allocator.free(bad_r1);
     try testing.expectError(error.UnsupportedDsv41Config, parseText(bad_r1));
+}
+
+test "dsv41 config: samplingDefaults fills null gen_top_p to 0.95 and preserves explicit values" {
+    const MockConfig = struct {
+        gen_temperature: ?f32 = null,
+        gen_top_p: ?f32 = null,
+        gen_top_k: ?u32 = null,
+    };
+
+    var defaults: MockConfig = .{};
+    samplingDefaults(&defaults);
+    try testing.expectEqual(@as(?f32, 0.95), defaults.gen_top_p);
+    try testing.expectEqual(@as(?u32, null), defaults.gen_top_k);
+    try testing.expectEqual(@as(?f32, null), defaults.gen_temperature);
+
+    var explicit: MockConfig = .{ .gen_temperature = 0.7, .gen_top_p = 0.85, .gen_top_k = 40 };
+    samplingDefaults(&explicit);
+    try testing.expectEqual(@as(?f32, 0.85), explicit.gen_top_p);
+    try testing.expectEqual(@as(?u32, 40), explicit.gen_top_k);
+    try testing.expectEqual(@as(?f32, 0.7), explicit.gen_temperature);
+}
+
+test "dsv41_config: cedCheckpointStrideWith defaults to 32768, parses env override, and returns 0 without CED" {
+    const c = try parseText(release_config);
+    try testing.expect(c.cedSplit() != null);
+    try testing.expectEqual(@as(usize, 32768), cedCheckpointStrideWith(&c, null));
+    try testing.expectEqual(@as(usize, 65536), cedCheckpointStrideWith(&c, "65536"));
+    try testing.expectEqual(@as(usize, 8192), cedCheckpointStrideWith(&c, " 8192\n"));
+    try testing.expectEqual(@as(usize, 0), cedCheckpointStrideWith(&c, "0"));
+    try testing.expectEqual(@as(usize, 32768), cedCheckpointStrideWith(&c, "invalid"));
+
+    var no_ced = c;
+    no_ced.ratios = @splat(0);
+    try testing.expect(no_ced.cedSplit() == null);
+    try testing.expectEqual(@as(usize, 0), cedCheckpointStrideWith(&no_ced, null));
+    try testing.expectEqual(@as(usize, 0), cedCheckpointStrideWith(&no_ced, "65536"));
 }

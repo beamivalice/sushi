@@ -38,7 +38,7 @@ const DiskArm = types.DiskArm;
 const DflashSnap = types.DflashSnap;
 const DflashTarget = types.DflashTarget;
 const specAdoptPlan = types.specAdoptPlan;
-const crossKeyBoundary = types.crossKeyBoundary;
+const mediaShareLimit = types.mediaShareLimit;
 const missKind = types.missKind;
 const MIN_CANCELLED_COMMIT_TOKENS = types.MIN_CANCELLED_COMMIT_TOKENS;
 const RING_RESTORE_MIN_TOKENS = types.RING_RESTORE_MIN_TOKENS;
@@ -178,11 +178,8 @@ pub fn servedSpan(e: *const Entry, key: RestoreKey, prompt_len: usize) ?usize {
     if (e.checkout != null) return null;
     if (e.has_tools != key.has_tools) return null;
     if (!std.meta.eql(e.quant_config, key.quant_config)) return null;
-    var span = @min(e.tokens.len, prompt_len);
-    if (e.vision_key != key.vision_key) {
-        span = @min(span, crossKeyBoundary(e.vision_key, e.media_start, key.media_start, key.media_chain) orelse return null);
-    }
-    return span;
+    const limit = mediaShareLimit(e.vision_key, e.media_start, key.vision_key, key.media_start, key.media_chain) orelse return null;
+    return @min(@min(e.tokens.len, prompt_len), limit);
 }
 
 pub const RingRestore = struct { len: usize, cp: ?*const KVCacheSnapshot };
@@ -230,11 +227,55 @@ pub fn poisonUnreadable(d: *kv_disk_cache.DiskTier, idx: usize, err: anyerror, r
 /// or cut short earns no credit: its tokens stay in the pool's count.
 pub const RestoreMatch = struct { id: u64 = 0, tokens: u64 = 0 };
 
-/// Tokens of a stored record a text-only prompt may follow: a record with media shares only the text before its
-/// first media placeholder (`media_start`); one with no recorded start shares nothing.
-fn textOnlyRecordTokens(tokens: []const u32, vision_key: u64, media_start: ?usize) []const u32 {
-    if (vision_key == 0) return tokens;
-    return tokens[0..@min(media_start orelse 0, tokens.len)];
+/// Output of `HotPrefixCache.respelledPromptWithMedia`: the spliced prompt token sequence along with
+/// relocated media coordinates (`media_chain` is non-null iff the input `media.chain.len > 0`).
+/// Caller owns `tokens` and `media_chain` (when non-null).
+pub const RespelledPrompt = struct {
+    tokens: []u32,
+    media_chain: ?[]prefix_policy.MediaSpan = null,
+    media_start: ?usize = null,
+
+    pub fn deinit(self: RespelledPrompt, a: std.mem.Allocator) void {
+        a.free(self.tokens);
+        if (self.media_chain) |c| a.free(c);
+    }
+};
+
+const RespellCaps = struct { p_cap: usize, r_cap: usize };
+
+fn firstMediaBoundary(rule: MediaRule) usize {
+    if (rule.media_start) |ms| {
+        return if (rule.chain.len > 0) @min(ms, rule.chain[0].start) else ms;
+    }
+    return if (rule.chain.len > 0) rule.chain[0].start else 0;
+}
+
+fn respellCaps(prompt_len: usize, rule: MediaRule, r_len: usize, r_vkey: u64, r_ms: ?usize) RespellCaps {
+    const req_has_media = rule.vision_key != 0 or rule.media_start != null or rule.chain.len > 0;
+    if (!req_has_media) {
+        if (r_vkey == 0) return .{ .p_cap = prompt_len, .r_cap = r_len };
+        return .{ .p_cap = prompt_len, .r_cap = @min(r_ms orelse 0, r_len) };
+    }
+    const first_boundary = @min(firstMediaBoundary(rule), prompt_len);
+    // Empty chain (or synthetic media_start preceding chain[0].start): never cross unspanned media.
+    if (rule.chain.len == 0 or (rule.media_start != null and rule.media_start.? < rule.chain[0].start)) {
+        const r_cap = if (r_vkey == 0) r_len else @min(r_ms orelse 0, r_len);
+        return .{ .p_cap = first_boundary, .r_cap = r_cap };
+    }
+    if (r_vkey == 0) {
+        return .{ .p_cap = first_boundary, .r_cap = r_len };
+    }
+    if (rule.vision_key != 0 and r_vkey == rule.vision_key and r_ms != null) {
+        return .{ .p_cap = prompt_len, .r_cap = r_len };
+    }
+    if (rule.chain.len > 1 and r_ms != null) {
+        for (rule.chain[0 .. rule.chain.len - 1], rule.chain[1..]) |span, next| {
+            if (span.key == r_vkey) {
+                return .{ .p_cap = @min(next.start, prompt_len), .r_cap = r_len };
+            }
+        }
+    }
+    return .{ .p_cap = first_boundary, .r_cap = @min(r_ms orelse 0, r_len) };
 }
 
 pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () bool) type {
@@ -906,14 +947,17 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             return self.current_kv_bytes -| checked_out -| pinned;
         }
 
-        /// A stamp of the token records `respelledPrompt` reads: it moves when one is added, extended, replaced, rewritten
-        /// in place, dropped, or flips eligibility (`checkout`, `poisoned`, `ready`, `has_tools`, `quant`, media boundary).
+        /// A stamp of the token records `respelledPromptWithMedia` reads: it moves when one is added, extended
+        /// (including post-media tails), replaced, rewritten in place, dropped, or flips eligibility (`checkout`,
+        /// `poisoned`, `ready`, `has_tools`, `quant`, media boundary). Disk entries use their cached `tokensHash()`
+        /// to avoid scanning SSD token arrays under `queue_mu`.
         pub fn recordsStamp(self: *const HotPrefixCache) u64 {
             var h = std.hash.Wyhash.init(0);
             const add = struct {
                 fn run(
                     w: *std.hash.Wyhash,
                     tokens: []const u32,
+                    tokens_hash: ?u64,
                     eligible: bool,
                     has_tools: bool,
                     quant: kv_quant.KVQuantConfig,
@@ -935,62 +979,125 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                     w.update(std.mem.asBytes(&ms));
                     w.update(std.mem.asBytes(&id));
                     w.update(std.mem.asBytes(&gen));
-                    const usable = textOnlyRecordTokens(tokens, vision_key, media_start);
-                    w.update(std.mem.asBytes(&usable.len));
-                    w.update(std.mem.sliceAsBytes(usable));
+                    w.update(std.mem.asBytes(&tokens.len));
+                    if (tokens_hash) |th| {
+                        w.update(std.mem.asBytes(&th));
+                    } else {
+                        w.update(std.mem.sliceAsBytes(tokens));
+                    }
                 }
             }.run;
-            for (self.entries.items) |*e| add(&h, e.tokens, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start, e.id, e.snapshot_gen);
-            if (self.pending_disk) |*p| add(&h, p.tokens, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
-            if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, e.id, 0);
+            for (self.entries.items) |*e| add(&h, e.tokens, null, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start, e.id, e.snapshot_gen);
+            if (self.pending_disk) |*p| add(&h, p.tokens, null, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
+            if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, e.tokensHash(), !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, e.id, 0);
             var i: usize = 0;
-            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
+            while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, null, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
             return h.final();
         }
 
-        /// `prompt` as the record it follows furthest spells it (`prefix_policy.respellMatch`), over every token record the
-        /// cache keeps that a text-only request under `has_tools` and `quant` can restore from: its non-checked-out RAM entries,
-        /// a commit waiting for the SSD tier, the tier's entries and the arch's ready live records. Null where no record reaches
-        /// further by its bytes than one does token for token: the prompt is then already the spelling every match site
-        /// (admission, the RAM index, the SSD tier, the live states, the commit) should read. Caller owns the result.
-        pub fn respelledPrompt(self: *const HotPrefixCache, a: std.mem.Allocator, prompt: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, sp: prefix_policy.Speller) !?[]u32 {
-            const Best = struct { m: prefix_policy.Respelled = .{}, record: []const u32 = &.{} };
+        /// Media-chain-aware prompt respelling (`prefix_policy.respellMatchSegmented`) over every token record
+        /// the cache keeps under `has_tools` and `quant`: non-checked-out RAM entries, pending SSD commit, SSD
+        /// entries, and ready arch live records. Returns null when no record reaches further by bytes than one
+        /// does token-for-token. Caller owns `tokens` and `media_chain` (when non-null).
+        pub fn respelledPromptWithMedia(
+            self: *const HotPrefixCache,
+            a: std.mem.Allocator,
+            prompt: []const u32,
+            has_tools: bool,
+            quant: kv_quant.KVQuantConfig,
+            media: MediaRule,
+            sp: prefix_policy.Speller,
+        ) !?RespelledPrompt {
+            if (prompt.len == 0) return null;
+            const Best = struct {
+                m: prefix_policy.RespelledSegmented = .{},
+                record: []const u32 = &.{},
+            };
             var best: Best = .{};
+            var scratch: prefix_policy.RespellScratch = .{};
+            defer scratch.deinit(a);
+
             const consider = struct {
-                fn run(b: *Best, al: std.mem.Allocator, p: []const u32, record: []const u32, s: prefix_policy.Speller) !void {
-                    if (record.len == 0) return;
+                fn run(
+                    b: *Best,
+                    sc: *prefix_policy.RespellScratch,
+                    al: std.mem.Allocator,
+                    p: []const u32,
+                    rule: MediaRule,
+                    record: []const u32,
+                    r_vkey: u64,
+                    r_ms: ?usize,
+                    s: prefix_policy.Speller,
+                ) !bool {
+                    const caps = respellCaps(p.len, rule, record.len, r_vkey, r_ms);
+                    if (caps.p_cap == 0 or caps.r_cap == 0) return false;
+                    // Prune only on `p_cap`: never skip on `r_cap < b.m.prompt` because a shorter record in
+                    // tokens can match more prompt tokens under BPE splits.
+                    if (caps.p_cap < b.m.prompt or (caps.p_cap == b.m.prompt and !b.m.changed)) return false;
+
                     // A record the speller cannot read (an id with no text) is no record to follow; the others still are.
-                    const m = prefix_policy.respellMatch(al, p, record, s) catch |e| switch (e) {
+                    const m = prefix_policy.respellMatchSegmented(al, p, caps.p_cap, record, caps.r_cap, rule.chain, s, sc) catch |e| switch (e) {
                         error.OutOfMemory => return error.OutOfMemory,
-                        else => return,
+                        else => return false,
                     };
                     // The furthest reach wins; of two that reach as far, the one that needs no respelling.
-                    if (m.prompt > b.m.prompt or (m.prompt == b.m.prompt and b.m.changed and !m.changed)) b.* = .{ .m = m, .record = record };
+                    if (m.prompt > b.m.prompt or (m.prompt == b.m.prompt and b.m.changed and !m.changed)) {
+                        try sc.commitBest(al, m.matched_spans);
+                        b.* = .{ .m = m, .record = record };
+                        if (m.prompt == p.len and !m.changed) return true;
+                    }
+                    return false;
                 }
             }.run;
+
             for (self.entries.items) |*e| {
                 if (e.checkout == null and e.has_tools == has_tools and std.meta.eql(e.quant_config, quant)) {
-                    try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, e.media_start), sp);
+                    if (try consider(&best, &scratch, a, prompt, media, e.tokens, e.vision_key, e.media_start, sp)) return null;
                 }
             }
             if (self.pending_disk) |*p| {
                 if (p.has_tools == has_tools and std.meta.eql(p.snapshot.config, quant)) {
-                    try consider(&best, a, prompt, textOnlyRecordTokens(p.tokens, p.media.key, if (p.media.start) |m| @as(usize, m) else null), sp);
+                    if (try consider(&best, &scratch, a, prompt, media, p.tokens, p.media.key, if (p.media.start) |m| @as(usize, m) else null, sp)) return null;
                 }
             }
             if (self.disk) |*d| for (d.entries.items) |*e| {
                 if (!e.poisoned and e.has_tools == has_tools and std.meta.eql(e.quant, quant)) {
-                    try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, if (e.media_start) |m| @as(usize, m) else null), sp);
+                    if (try consider(&best, &scratch, a, prompt, media, e.tokens, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, sp)) return null;
                 }
             };
             var i: usize = 0;
             while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
                 if (r.ready and r.has_tools == has_tools and std.meta.eql(r.quant, quant)) {
-                    try consider(&best, a, prompt, textOnlyRecordTokens(r.tokens, r.vision_key, r.media_start), sp);
+                    if (try consider(&best, &scratch, a, prompt, media, r.tokens, r.vision_key, r.media_start, sp)) return null;
                 }
             }
             if (!best.m.changed) return null;
-            return try prefix_policy.respelled(a, prompt, best.record, best.m);
+            const spliced = try prefix_policy.respelledWithSpans(
+                a,
+                prompt,
+                best.record,
+                best.m,
+                media.chain,
+                scratch.bestStarts(best.m.matched_spans),
+            );
+            const next_media_start: ?usize = if (media.media_start) |old_ms| blk: {
+                if (spliced.spans.len > 0 and old_ms >= media.chain[0].start) {
+                    break :blk spliced.spans[0].start + (old_ms - media.chain[0].start);
+                }
+                break :blk old_ms - best.m.prompt + best.m.record;
+            } else null;
+            return .{
+                .tokens = spliced.tokens,
+                .media_chain = if (spliced.spans.len > 0) spliced.spans else null,
+                .media_start = next_media_start,
+            };
+        }
+
+        /// Text-only wrapper over `respelledPromptWithMedia`. Caller owns the returned slice.
+        pub fn respelledPrompt(self: *const HotPrefixCache, a: std.mem.Allocator, prompt: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, sp: prefix_policy.Speller) !?[]u32 {
+            const res = (try respelledPromptWithMedia(self, a, prompt, has_tools, quant, .{}, sp)) orelse return null;
+            std.debug.assert(res.media_chain == null);
+            return res.tokens;
         }
     };
 }

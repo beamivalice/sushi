@@ -265,9 +265,15 @@ fn vqmmNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
     return gs > 0 and vqmmBitsOk(bits) and kconst > 0 and @rem(kconst, gs) == 0;
 }
 
-fn routerGateFilter(vals: []const CtVal) bool {
-    // vals: [TX, TOUT, LT]
-    return vals[0].dtype == vals[1].dtype;
+fn routerGateFcFilter(targs: []const custom.RuntimeTarg) bool {
+    var tx: ?Dtype = null;
+    var tout: ?Dtype = null;
+    for (targs) |t| {
+        if (t.value != .dtype) continue;
+        if (std.mem.eql(u8, t.name, "TX")) tx = t.value.dtype;
+        if (std.mem.eql(u8, t.name, "TOUT")) tout = t.value.dtype;
+    }
+    return tx != null and tout != null and tx.? == tout.?;
 }
 
 fn fp8GemvFcFilter(targs: []const custom.RuntimeTarg) bool {
@@ -858,7 +864,7 @@ const static_specs = [_]KernelSpec{
         .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }},
     },
 
-    // ── src/moe_router.zig (4 kernels) ──
+    // ── src/moe_router.zig (4 fc_dtype kernels; collapsed from 75 typed variants) ──
     .{
         .name = "sushi_moe_router_softmax",
         .source = router.ROUTER_SOURCES[0],
@@ -868,12 +874,12 @@ const static_specs = [_]KernelSpec{
             .{ .name = "scores", .ty = par("TOUT") },
         },
         .params = &.{
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
     },
     .{
@@ -889,13 +895,13 @@ const static_specs = [_]KernelSpec{
             .{ .name = "scores", .ty = par("TOUT") },
         },
         .params = &.{
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
-            .{ .name = "BT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
+            .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
     },
     .{
@@ -911,7 +917,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "scores", .ty = par("TOUT") },
         },
         .params = &.{
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &floats },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &floats },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
@@ -919,8 +925,8 @@ const static_specs = [_]KernelSpec{
             .{ .name = "NG", .kind = .fc_int },
             .{ .name = "GSZ", .kind = .fc_int },
             .{ .name = "TOPKG", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
-            .{ .name = "BT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
+            .{ .name = "BT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
     },
     .{
@@ -938,15 +944,15 @@ const static_specs = [_]KernelSpec{
         },
         .params = &.{
             .{ .name = "GK", .kind = .fc_int },
-            .{ .name = "TX", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "TOUT", .kind = .ct_dtype, .dtypes = &f16s },
+            .{ .name = "TX", .kind = .fc_dtype, .dtypes = &f16s },
+            .{ .name = "TOUT", .kind = .fc_dtype, .dtypes = &f16s },
             .{ .name = "NE", .kind = .fc_int },
             .{ .name = "NK", .kind = .fc_int },
             .{ .name = "TG", .kind = .fc_int },
             .{ .name = "NORM", .kind = .fc_int },
-            .{ .name = "LT", .kind = .io_dtype, .dtypes = &floats },
+            .{ .name = "LT", .kind = .fc_io_dtype, .dtypes = &floats },
         },
-        .filter = routerGateFilter,
+        .fc_filter = routerGateFcFilter,
     },
 
     // ── src/moe_stream_compute.zig (1 kernel) ──
@@ -1691,7 +1697,7 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 4, 5, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },
@@ -1714,7 +1720,7 @@ const static_specs = [_]KernelSpec{
         .outputs = &.{.{ .name = "y", .ty = par("T") }},
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
-            .{ .name = "BITS", .kind = .ct_int, .ints = &.{ 4, 5, 6, 8 } },
+            .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 4, 5, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int, .ints = &.{ 64, 128 } },
             .{ .name = "ALIGNED_N", .kind = .fc_bool },
         },
@@ -1984,82 +1990,6 @@ const static_specs = [_]KernelSpec{
         .fc_filter = dflashGateUpActFcFilter,
     },
 
-    // ── Engine / Metal / Route contract self-test kernels (6 tiny contract-specific self-tests; all
-    //    general test call sites reuse shipping ops_all / shared_simd kernels) ──
-    .{
-        .name = "sushi_test_add",
-        .disambig = "k",
-        .source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);",
-        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-        .params = &.{.{ .name = "K", .kind = .fc_int }},
-    },
-    .{
-        .name = "sushi_test_add",
-        .disambig = "kl",
-        .source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K) + float(L) * 0.0f;",
-        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-        .params = &.{
-            .{ .name = "K", .kind = .fc_int },
-            .{ .name = "L", .kind = .fc_int },
-        },
-    },
-    .{
-        .name = "sushi_test_wide_targs",
-        .source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(A0 + A1 + A2 + A3 + A4 + A5 + A6 + A7 + A8 + A9 + A10 + A11 + A12 + A13 + A14 + A15 + A16);",
-        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-        .params = &.{
-            .{ .name = "A0", .kind = .fc_int },  .{ .name = "A1", .kind = .fc_int },
-            .{ .name = "A2", .kind = .fc_int },  .{ .name = "A3", .kind = .fc_int },
-            .{ .name = "A4", .kind = .fc_int },  .{ .name = "A5", .kind = .fc_int },
-            .{ .name = "A6", .kind = .fc_int },  .{ .name = "A7", .kind = .fc_int },
-            .{ .name = "A8", .kind = .fc_int },  .{ .name = "A9", .kind = .fc_int },
-            .{ .name = "A10", .kind = .fc_int }, .{ .name = "A11", .kind = .fc_int },
-            .{ .name = "A12", .kind = .fc_int }, .{ .name = "A13", .kind = .fc_int },
-            .{ .name = "A14", .kind = .fc_int }, .{ .name = "A15", .kind = .fc_int },
-            .{ .name = "A16", .kind = .fc_int },
-        },
-    },
-    .{
-        .name = "sushi_test_range_copy",
-        .source = "uint i = thread_position_in_grid.x; if (i >= uint(r[0]) && i < uint(r[1])) out[i] = x[i];",
-        .inputs = &.{
-            .{ .name = "x", .ty = fix(.float32) },
-            .{ .name = "r", .ty = fix(.int32) },
-        },
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-    },
-    .{
-        .name = "sushi_test_counted_sum",
-        .source =
-        \\const uint g = threadgroup_position_in_grid.x;
-        \\device atomic_uint *c = (device atomic_uint *)ctr;
-        \\threadgroup bool last[1];
-        \\if (thread_index_in_threadgroup == 0) {
-        \\  atomic_store_explicit(c + CTR + g, x[g], memory_order_relaxed);
-        \\  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-        \\  last[0] = atomic_fetch_add_explicit(c, 1u, memory_order_relaxed) == uint(G - 1);
-        \\  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
-        \\}
-        \\threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\if (!last[0] || thread_index_in_threadgroup != 0) return;
-        \\uint sum = 0;
-        \\for (uint i = 0; i < uint(G); i++) sum += atomic_load_explicit(c + CTR + i, memory_order_relaxed);
-        \\out[0] = sum;
-        \\atomic_store_explicit(c, 0u, memory_order_relaxed);
-        ,
-        .inputs = &.{.{ .name = "x", .ty = fix(.uint32) }},
-        .outputs = &.{
-            .{ .name = "out", .ty = fix(.uint32) },
-            .{ .name = "ctr", .ty = fix(.uint32) },
-        },
-        .params = &.{
-            .{ .name = "G", .kind = .fc_int },
-            .{ .name = "CTR", .kind = .fc_int },
-        },
-    },
     // ── src/tensor/loop_ops.zig (10 fc_dtype fused decode+prefill recurrent-depth loop kernels) ──
     .{
         .name = "sushi_loop_proj",
@@ -2297,7 +2227,88 @@ const static_specs = [_]KernelSpec{
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
         },
     },
+};
 
+const all_specs = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs;
+pub const specs: []const KernelSpec = &all_specs;
+
+/// Engine / Metal / Route contract self-test kernels (6 tiny contract-specific self-tests; excluded from
+/// shipping `sushi.metallib` and stitched only into test/ubench metallibs when `include_test_kernels = true`).
+pub const test_specs: []const KernelSpec = &.{
+    .{
+        .name = "sushi_test_add",
+        .disambig = "k",
+        .source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);",
+        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
+        .params = &.{.{ .name = "K", .kind = .fc_int }},
+    },
+    .{
+        .name = "sushi_test_add",
+        .disambig = "kl",
+        .source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K) + float(L) * 0.0f;",
+        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "K", .kind = .fc_int },
+            .{ .name = "L", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_test_wide_targs",
+        .source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(A0 + A1 + A2 + A3 + A4 + A5 + A6 + A7 + A8 + A9 + A10 + A11 + A12 + A13 + A14 + A15 + A16);",
+        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
+        .params = &.{
+            .{ .name = "A0", .kind = .fc_int },  .{ .name = "A1", .kind = .fc_int },
+            .{ .name = "A2", .kind = .fc_int },  .{ .name = "A3", .kind = .fc_int },
+            .{ .name = "A4", .kind = .fc_int },  .{ .name = "A5", .kind = .fc_int },
+            .{ .name = "A6", .kind = .fc_int },  .{ .name = "A7", .kind = .fc_int },
+            .{ .name = "A8", .kind = .fc_int },  .{ .name = "A9", .kind = .fc_int },
+            .{ .name = "A10", .kind = .fc_int }, .{ .name = "A11", .kind = .fc_int },
+            .{ .name = "A12", .kind = .fc_int }, .{ .name = "A13", .kind = .fc_int },
+            .{ .name = "A14", .kind = .fc_int }, .{ .name = "A15", .kind = .fc_int },
+            .{ .name = "A16", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_test_range_copy",
+        .source = "uint i = thread_position_in_grid.x; if (i >= uint(r[0]) && i < uint(r[1])) out[i] = x[i];",
+        .inputs = &.{
+            .{ .name = "x", .ty = fix(.float32) },
+            .{ .name = "r", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
+    },
+    .{
+        .name = "sushi_test_counted_sum",
+        .source =
+        \\const uint g = threadgroup_position_in_grid.x;
+        \\device atomic_uint *c = (device atomic_uint *)ctr;
+        \\threadgroup bool last[1];
+        \\if (thread_index_in_threadgroup == 0) {
+        \\  atomic_store_explicit(c + CTR + g, x[g], memory_order_relaxed);
+        \\  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        \\  last[0] = atomic_fetch_add_explicit(c, 1u, memory_order_relaxed) == uint(G - 1);
+        \\  atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if (!last[0] || thread_index_in_threadgroup != 0) return;
+        \\uint sum = 0;
+        \\for (uint i = 0; i < uint(G); i++) sum += atomic_load_explicit(c + CTR + i, memory_order_relaxed);
+        \\out[0] = sum;
+        \\atomic_store_explicit(c, 0u, memory_order_relaxed);
+        ,
+        .inputs = &.{.{ .name = "x", .ty = fix(.uint32) }},
+        .outputs = &.{
+            .{ .name = "out", .ty = fix(.uint32) },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "CTR", .kind = .fc_int },
+        },
+    },
     .{
         .name = "sushi_test_engine_probe",
         .source =
@@ -2320,6 +2331,3 @@ const static_specs = [_]KernelSpec{
         },
     },
 };
-
-const all_specs = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs;
-pub const specs: []const KernelSpec = &all_specs;

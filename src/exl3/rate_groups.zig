@@ -24,6 +24,7 @@ const shared_trellis = @import("shared_trellis.zig");
 const project_rows = @import("project_rows.zig");
 const linear = @import("linear.zig");
 const trunk_gemm = @import("trunk_gemm.zig");
+const moe_i8_bn64 = @import("moe_i8_bn64.zig");
 
 comptime {
     std.debug.assert(group_layout.max_groups == rg_kernels.max_groups);
@@ -1489,7 +1490,7 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     // `Kept` + `moeDecodeClampedSharedRedo` do not preserve down-LoRA state.
     if (valid_lora != null and opts.keep != null) return null;
     if (dp.routed_nax_prefill and valid_lora == null and opts.keep == null and opts.expand == null and limit >= 0 and nslots == rows * topk and mlx.mlx_array_dtype(slots) == .uint32 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
-        if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, true)) |y| {
+        if (try moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = null } }, slots, scores, topk, limit, se, true, .float32)) |y| {
             routed_nax_calls += 1;
             if (out_dtype == .float32) return y;
             defer _ = mlx.mlx_array_free(y);
@@ -2478,6 +2479,9 @@ const PrepAct = union(enum) {
     }
 };
 
+/// Test seam: force the BN=64 routed INT8 GEMM on or off (`null` = enabled when `moe_i8_bn64.serves` holds).
+pub var int8_bn64_force: ?bool = null;
+
 pub fn rateGroupsInt8Serves(rb: *const Ragged, dec: exl3.Decode) bool {
     if (!kernels.int8MoeActive()) return false;
     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0) return false;
@@ -2507,6 +2511,17 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     const trellis = projOf(rb.views[g], pi).trellis;
     const tab: kernels.WindowTable = .{ .starts = starts, .nlives = nlives, .nwin = len };
     const order: kernels.TileOrder = if (rb.tile_major) .tile_major else .pack;
+    if (x == .i8 and (int8_bn64_force orelse true)) {
+        const ts = mlx.getShape(trellis);
+        const tiles: kernels.TileView = if (rb.inter_lo) |inter_lo|
+            (if (pi == 2)
+                .{ .it_lo = @divExact(inter_lo, 16), .it = @divExact(rb.inter, 16), .ot = @divExact(rb.hidden, 16) }
+            else
+                .{ .ot_lo = @divExact(inter_lo, 16), .it = @divExact(rb.hidden, 16), .ot = @divExact(rb.inter, 16) })
+        else
+            .{ .it = ts[1], .ot = ts[2] };
+        if (moe_i8_bn64.serves(tiles, order)) return moe_i8_bn64.gemmSorted(s, x.i8.q, x.i8.scales, trellis, w.local, win, tab, tiles, into);
+    }
     if (rb.inter_lo) |inter_lo| {
         const tiles: kernels.TileView = if (pi == 2)
             .{ .it_lo = @divExact(inter_lo, 16), .it = @divExact(rb.inter, 16), .ot = @divExact(rb.hidden, 16) }
@@ -2530,9 +2545,24 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
 }
 
 /// One projection's GEMM, once per group. `keep` takes a handle to each group's plane.
+/// When `keep == null`, `kernels.prefillFastOn()`, `rb.count > 1`, and `x` lives on the engine,
+/// all groups write their disjoint rows into a single plane via `gemmPlaneOn` (saving `rb.count - 1`
+/// full planes and letting downstream `mid`/`reduce` read one contiguous plane).
 fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
     var planes: GroupPlanes = .{};
     errdefer planes.deinit();
+    if (keep == null and kernels.prefillFastOn() and rb.count > 1 and x.isOurs()) {
+        var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
+        errdefer _ = mlx.mlx_array_free(plane);
+        for (1..rb.count) |g| {
+            const next = try gemmPlaneOn(s, x, rb, pi, g, w, win, plane);
+            _ = mlx.mlx_array_free(plane);
+            plane = next;
+        }
+        planes.arr[0] = plane;
+        planes.made = 1;
+        return planes;
+    }
     for (0..rb.count) |g| {
         planes.arr[g] = try gemmPlaneOf(s, x, rb, pi, g, w, win);
         planes.made += 1;
@@ -2736,7 +2766,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
 const PrefillStage = enum { prep, mid, prep_i8, mid_i8, prep_shared_i8, mid_shared_i8 };
 
 /// What shapes a prefill stage's launch: `n` routed slots (`rows * topk`) beside the shared expert's `rows`.
-const PrefillGeo = struct { inter_stride: c_int = 0, inter_lo: c_int = 0, hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int };
+const PrefillGeo = struct { inter_stride: c_int = 0, inter_lo: c_int = 0, hidden: c_int, inter: c_int, n: c_int, rows: c_int, topk: c_int, limit: c_int, tok_prep: bool = false };
 
 const PrefillFused = struct { kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config, grid: [7]u32 };
 
@@ -2752,9 +2782,11 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
     switch (stage) {
         .prep => {
             const tgs = @divExact(g.hidden, 128);
+            const a_tgs: [3]c_int = if (g.tok_prep) .{ @divFloor(g.rows + 3, 4), tgs, 1 } else .{ tgs, @divFloor(g.n + 31, 32), 1 };
+            const a_topk: c_int = if (g.tok_prep) g.topk + 65536 else g.topk;
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", g.topk } }), .outs = try outs2(alloc, try halfOut(alloc, g.n, g.hidden), try halfOut(alloc, g.n, g.hidden)) },
+                    .launch = .{ .tgs = a_tgs, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", a_topk } }), .outs = try outs2(alloc, try halfOut(alloc, g.n, g.hidden), try halfOut(alloc, g.n, g.hidden)) },
                     .body = rg_kernels.PREFILL_PAIR_PREP_SOURCE,
                     .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
                     .outs = &.{ "yg", "yu" },
@@ -2770,9 +2802,10 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         .mid => {
             const tgs = @divExact(g.inter, 128);
             const enc = kernels.encodeClampLimit(g.limit);
+            const a_enc: c_int = if (g.tok_prep) enc + 65536 else enc;
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", a_enc } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
                     .body = rg_kernels.MID_PLANES_MULTI_SOURCE,
                     .ins = &rg_kernels.MID_PLANES_INS,
                     .outs = &.{"yd"},
@@ -2787,9 +2820,11 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         },
         .prep_i8 => {
             const tgs = @divExact(g.hidden, 128);
+            const a_tgs: [3]c_int = if (g.tok_prep) .{ @divFloor(g.rows + 3, 4), tgs, 1 } else .{ tgs, @divFloor(g.n + 31, 32), 1 };
+            const a_topk: c_int = if (g.tok_prep) g.topk + 65536 else g.topk;
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", g.topk } }), .outs = try i8PairOuts(alloc, g.n, g.hidden) },
+                    .launch = .{ .tgs = a_tgs, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", a_topk } }), .outs = try i8PairOuts(alloc, g.n, g.hidden) },
                     .body = rg_kernels.PREFILL_PAIR_PREP_I8_SOURCE,
                     .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
                     .outs = &.{ "yg", "yg_s", "yu", "yu_s" },
@@ -2805,9 +2840,10 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         .mid_i8 => {
             const tgs = @divExact(g.inter, 128);
             const enc = kernels.encodeClampLimit(g.limit);
+            const a_enc: c_int = if (g.tok_prep) enc + 65536 else enc;
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try i8MidOuts(alloc, g.n, g.inter) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", a_enc } }), .outs = try i8MidOuts(alloc, g.n, g.inter) },
                     .body = rg_kernels.MID_PLANES_MULTI_I8_SOURCE,
                     .ins = &rg_kernels.MID_PLANES_INS,
                     .outs = &.{ "yd", "yd_s" },
@@ -2822,9 +2858,11 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         },
         .prep_shared_i8 => {
             const tgs = @divExact(g.hidden, 128);
+            const a_tgs: [3]c_int = if (g.tok_prep) .{ @divFloor(g.rows + 3, 4), tgs, 1 } else .{ tgs, @divFloor(g.n + 31, 32), 1 };
+            const a_topk: c_int = if (g.tok_prep) g.topk + 65536 else g.topk;
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", g.topk } }), .outs = try outs2(alloc, try halfOut(alloc, g.n, g.hidden), try halfOut(alloc, g.n, g.hidden)) },
+                    .launch = .{ .tgs = a_tgs, .threads = 128, .ints = try intArgs(alloc, .{ .{ "IDIM", g.hidden }, .{ "TOPK", a_topk } }), .outs = try outs2(alloc, try halfOut(alloc, g.n, g.hidden), try halfOut(alloc, g.n, g.hidden)) },
                     .body = rg_kernels.PREFILL_PAIR_PREP_SOURCE,
                     .ins = &.{ "x", "suhg", "suhu", "slots", "order" },
                     .outs = &.{ "yg", "yu" },
@@ -2840,9 +2878,10 @@ fn prefillParts(alloc: std.mem.Allocator, stage: PrefillStage, g: PrefillGeo) !s
         .mid_shared_i8 => {
             const tgs = @divExact(g.inter, 128);
             const enc = kernels.encodeClampLimit(g.limit);
+            const a_enc: c_int = if (g.tok_prep) enc + 65536 else enc;
             return .{
                 .a = .{
-                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", enc } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
+                    .launch = .{ .tgs = .{ tgs, @divFloor(g.n + 31, 32), 1 }, .threads = 128, .ints = try intArgs(alloc, .{ .{ "ODIM", g.inter }, .{ "CLAMP_LIMIT", a_enc } }), .outs = try outs1(alloc, try halfOut(alloc, g.n, g.inter)) },
                     .body = rg_kernels.MID_PLANES_MULTI_SOURCE,
                     .ins = &rg_kernels.MID_PLANES_INS,
                     .outs = &.{"yd"},
@@ -2973,20 +3012,29 @@ pub fn moePrefillClampedSharedFused(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *co
 /// `moePrefillClampedSharedFused`, keeping each pool's gate and up planes in `early` (null where the layer does not
 /// apply, with `early` untouched).
 pub fn moePrefillSharedFusedEarly(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, early: ?*EarlyPlanes) !?mlx.mlx_array {
-    return moePrefillSharedFusedFrom(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, se);
+    return moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, se, false, .float32);
+}
+
+/// `moePrefillSharedFusedEarly` storing the final routed+shared sum directly as `out_dtype` (`.float32` or `.bfloat16`),
+/// bit-exact with emitting `.float32` and casting to `out_dtype`.
+pub fn moePrefillSharedFusedEarlyTo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, early: ?*EarlyPlanes, out_dtype: mlx.mlx_dtype) !?mlx.mlx_array {
+    const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
+    return moePrefillSharedFusedFromWith(s, x, .{ .filled = .{ .rb = rb, .early = early } }, slots, scores, topk, limit, se, false, dt);
 }
 
 /// `moePrefillSharedFusedEarly` with the fill read group by group (`FillStages`) and each group's gate and up GEMMs
 /// handed over as it lands. The same kernels and the same bytes; null where the layer does not apply, with only the scales read.
 pub fn moePrefillSharedFusedStaged(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, stages: FillStages) !?mlx.mlx_array {
-    return moePrefillSharedFusedFrom(s, x, .{ .staged = stages }, slots, scores, topk, limit, se);
+    return moePrefillSharedFusedFromWith(s, x, .{ .staged = stages }, slots, scores, topk, limit, se, false, .float32);
 }
 
-fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert) !?mlx.mlx_array {
-    return moePrefillSharedFusedFromWith(s, x, src, slots, scores, topk, limit, se, false);
+/// `moePrefillSharedFusedStaged` storing the final routed+shared sum directly as `out_dtype` (`.float32` or `.bfloat16`).
+pub fn moePrefillSharedFusedStagedTo(s: mlx.mlx_stream, x: mlx.mlx_array, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, stages: FillStages, out_dtype: mlx.mlx_dtype) !?mlx.mlx_array {
+    const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
+    return moePrefillSharedFusedFromWith(s, x, .{ .staged = stages }, slots, scores, topk, limit, se, false, dt);
 }
 
-fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, force_bf16: bool) !?mlx.mlx_array {
+fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, limit: c_int, se: SharedExpert, force_bf16: bool, out_dtype: mlx.mlx_dtype) !?mlx.mlx_array {
     if (mlx.mlx_array_dtype(x) != .bfloat16 or topk + 1 > kernels.REDUCE_MAX_TOPK or limit < -128 or limit > 128) return null;
     const rb = try src.bank();
     if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0 or !sharedServed(se, rb) or rb.count > DIRECT_PLANES) return null;
@@ -3002,11 +3050,24 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);
-    const geo: PrefillGeo = .{ .inter_stride = rb.inter_stride, .inter_lo = rb.inter_lo orelse 0, .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
+    const tok_prep = kernels.prefillFastOn() and rows >= 32 and mlx.mlx_array_dtype(slots) == .uint32;
+    const geo: PrefillGeo = .{ .inter_stride = rb.inter_stride, .inter_lo = rb.inter_lo orelse 0, .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit, .tok_prep = tok_prep };
 
     const prep_stage: PrefillStage = if (routed_i8) .prep_i8 else if (shared_i8) .prep_shared_i8 else .prep;
     const prep_outs: usize = if (routed_i8) 8 else if (shared_i8) 6 else 4;
-    var prep_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(prep_stage, geo), &.{ x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, prep_outs);
+    var inv_i32: ?mlx.mlx_array = null;
+    defer if (inv_i32) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    if (tok_prep) {
+        var v = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(v);
+        try mlx.check(mlx.mlx_view(&v, sw.w.inverse, .int32, s));
+        inv_i32 = v;
+    }
+    const prep_slots = if (tok_prep) slots else sw.sorted;
+    const prep_order = if (tok_prep) inv_i32.? else sw.order_i;
+    var prep_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(prep_stage, geo), &.{ x, rb.suh[0], rb.suh[1], prep_slots, prep_order }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, prep_outs);
     defer if (prep_ov) |v| {
         _ = mlx.mlx_vector_array_free(v);
     };
@@ -3086,7 +3147,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     mid.?.deinit();
     mid = null;
     defer dp.deinit();
-    const out = try prefillReduce(s, dp.bound(), sw.w.inverse, rb, slots, scores, sd, se, rows, topk);
+    const out = try prefillReduceTo(s, dp.bound(), sw.w.inverse, rb, slots, scores, sd, se, rows, topk, out_dtype);
     prefill_folded += 1;
     return out;
 }
@@ -3099,16 +3160,29 @@ pub fn prefillFoldedCount() usize {
 }
 
 pub fn prefillReduce(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, se: SharedExpert, rows: c_int, topk: c_int) !mlx.mlx_array {
-    const key: ReduceKey = .{ .hidden = rb.hidden, .rows = rows, .topk = topk };
+    return prefillReduceTo(s, down, inverse, rb, slots, scores, sdown, se, rows, topk, .float32);
+}
+
+pub fn prefillReduceTo(s: mlx.mlx_stream, down: [DIRECT_PLANES]mlx.mlx_array, inverse: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, sdown: mlx.mlx_array, se: SharedExpert, rows: c_int, topk: c_int, out_dtype: mlx.mlx_dtype) !mlx.mlx_array {
+    const dt: mlx.mlx_dtype = if (out_dtype == .bfloat16) .bfloat16 else .float32;
+    const fast = kernels.prefillFastOn() and rows >= 32;
+    const eff_hidden: c_int = if (fast) rb.hidden + 65536 else rb.hidden;
+    const key: ReduceKey = .{ .hidden = eff_hidden, .rows = rows, .topk = topk, .out_dtype = dt };
     const cfg = prefill_reduce_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rows, rb.hidden }, 2, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * (topk + 1), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rows, rb.hidden }, 2, dt));
+        if (fast) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * @divFloor(rows + 3, 4), @divExact(rb.hidden, 128), 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * (topk + 1) * @divExact(rb.hidden, 128), rows, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32 * (topk + 1), 1, 1));
+        }
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", .bfloat16));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ST", .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", rb.hidden));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", eff_hidden));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
         prefill_reduce_cfgs.put(key, c);
         break :blk c;

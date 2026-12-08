@@ -18,6 +18,7 @@ const registry = mlx.engine.pipeline_registry;
 const recipe_env = [_][*:0]const u8{
     "SUSHI_EXL3_GEMM_WIN",
     "SUSHI_EXL3_WIN_ALIGN",
+    "SUSHI_EXL3_MOE_SHAPE_GRID",
     "SUSHI_EXL3_SWIGLU_MAXABS",
     "SUSHI_FORCE_GPU_FAMILY_FALLBACK",
     "MLX_METAL_GPU_ARCH",

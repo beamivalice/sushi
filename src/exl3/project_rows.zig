@@ -3251,6 +3251,14 @@ fn projectRowsI8PreparedView(
     return rowsFinish(s, res.arr, svh, res.launch, nsplit, @splat(out_dim), null);
 }
 
+/// Frees every array handle in `outs` and clears each slot to `.{}` so an outer `defer` free is safe.
+pub fn freeZeroedArrays(outs: []mlx.mlx_array) void {
+    for (outs) |*o| {
+        _ = mlx.mlx_array_free(o.*);
+        o.* = .{};
+    }
+}
+
 /// Projects `x` `[rows, in_dim]` (`17..32` rows) through a stacked segmented bank in a single read of each
 /// weight column (`sushi_exl3_dense_row32_i8[_columns]`), pairing `prepareIndexedI8` across adjacent segments
 /// via `sushi_exl3_token_pair_unsorted_i8` and optionally fusing `norm_opt` (`q_norm`) into segment 0's finish.
@@ -3339,9 +3347,7 @@ pub fn projectRowsSegmentedI8Outs(
     }
 
     var made: usize = 0;
-    errdefer for (outs[0..made]) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
+    errdefer freeZeroedArrays(outs[0..made]);
     for (0..plan.count) |si| {
         const lo = plan.starts[si];
         const hi = plan.ends[si];
@@ -6499,4 +6505,33 @@ test "exl3 project_rows: row-32 segmented dispatch selection and epilogue routin
     try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 0, .it = 320, .ot = 4 }, 320, 112));
     try t.expect(!tileViewFitsRow32(.{ .it_lo = 8, .ot_lo = 0, .it = 312, .ot = 80 }, 320, 112));
     try t.expect(!tileViewFitsRow32(.{ .it_lo = 0, .ot_lo = 0, .it = 160, .ot = 80 }, 320, 112));
+}
+
+test "exl3 project_rows: freeZeroedArrays clears freed slots so caller defer free is idempotent" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const Partial = struct {
+        fn run(outs: []mlx.mlx_array) !void {
+            var made: usize = 0;
+            errdefer freeZeroedArrays(outs[0..made]);
+            var a0 = [_]f32{ 1.0, 2.0 };
+            outs[0] = try host_side.made(mlx.mlx_array_new_data(&a0, &.{2}, 1, .float32));
+            made = 1;
+            var a1 = [_]f32{ 3.0, 4.0 };
+            outs[1] = try host_side.made(mlx.mlx_array_new_data(&a1, &.{2}, 1, .float32));
+            made = 2;
+            return error.MlxError;
+        }
+    };
+
+    var outs: [3]mlx.mlx_array = @splat(.{});
+    defer for (outs) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try t.expectError(error.MlxError, Partial.run(&outs));
+    try t.expect(outs[0].ctx == null);
+    try t.expect(outs[1].ctx == null);
+    try t.expect(outs[2].ctx == null);
 }

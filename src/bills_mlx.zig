@@ -176,12 +176,27 @@ fn trunkInt8ServesConfig(config: *const model_mod.ModelConfig) bool {
     return true;
 }
 
-/// The f16 weight a trellis trunk linear decodes into when a forward is wide enough for MLX's GEMM
-/// (`trunk_gemm.decodedServes`).
+/// The decoded weight scratch a trellis trunk linear allocates when a forward is wide enough:
+/// - When dense INT8 decode-once (`decodeDenseI8`) is active, 1-byte `int8` banks up to `2 * DECODED_MAX_WEIGHTS`
+///   run from `fwd >= DENSE_I8_FAST_MIN_ROWS` (32), matching the same `DECODED_SCRATCH_BYTES` (128 MiB) pair envelope;
+///   when `denseI8FastEnabled() == false` and all projections ride INT8, on-the-fly INT8 allocates zero scratch.
+/// - Otherwise (non-NAX, INT8 disabled, or non-128-aligned FP16 projections), FP16 `trunk_gemm.decodeDense` runs
+///   from `fwd >= DECODED_MIN_ROWS` (1024).
 pub fn trunkDecodeScratchBytes(config: *const model_mod.ModelConfig, fwd: u64) u64 {
-    if (config.trunk_quant == null or fwd < @as(u64, @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS))) return 0;
+    if (config.trunk_quant == null) return 0;
+    if (trunkInt8ServesConfig(config)) {
+        if (!sushi_exl3.kernels.denseI8FastEnabled()) return 0;
+        if (fwd < @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS))) return 0;
+        return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+    }
+    if (sushi_exl3.kernels.int8PrefillActive() and sushi_exl3.kernels.denseI8FastEnabled() and
+        fwd >= @as(u64, @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS)) and
+        config.hidden_size != 0 and @rem(config.hidden_size, 128) == 0)
+    {
+        return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
+    }
+    if (fwd < @as(u64, @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS))) return 0;
     if (!sushi_exl3.trunk_gemm.decodedCanServe()) return 0;
-    if (trunkInt8ServesConfig(config)) return 0;
     return sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES;
 }
 

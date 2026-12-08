@@ -822,6 +822,7 @@ fn trimOrInvalidateQsaOnCutAt(
             e.qsa_history_bytes = 0;
             e.qsa_history_rows = 0;
             e.inherited_qsa = false;
+            e.qsa_has_pooled = false;
             break :trim_blk;
         };
         for (keep_segs..e.qsa_segs.len) |j| {
@@ -854,6 +855,7 @@ fn trimOrInvalidateQsaOnCutAt(
     e.qsa_history_bytes = 0;
     e.qsa_history_rows = 0;
     e.inherited_qsa = false;
+    e.qsa_has_pooled = false;
 }
 
 fn billSharedPath(fs: *const kv_disk_fs.Fs, path_res: error{NameTooLong}![]const u8, missing: u64, seen: *std.AutoHashMap(u64, void)) u64 {
@@ -1131,6 +1133,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
     var qsa_history_bytes: u64 = 0;
     var qsa_history_rows: u32 = 0;
     var inherited_qsa = false;
+    var qsa_has_pooled = false;
     var qsa_segs: []SideSeg = &.{};
     var qsa_segs_inherited: u32 = 0;
     if (man.qsa_history) |qh| qh_blk: {
@@ -1152,6 +1155,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             total += got.own_bytes;
         }
         inherited_qsa = qh.inherited;
+        qsa_has_pooled = qh.pooled;
         qsa_history_bytes = rec_bytes;
         qsa_history_rows = @min(rec_rows, @as(u32, @intCast(kv_len)));
         if (!inherited_qsa) total += rec_bytes;
@@ -1227,6 +1231,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
         .e = .{
             .id = id,
             .tokens = tokens,
+            .tokens_hash = disk_format.hashTokens(tokens),
             .grown = grown,
             .grown_span = grown_span,
             .inherited_grown = @min(grown_inherited, @as(u32, @intCast(grown_valid))),
@@ -1248,6 +1253,7 @@ pub fn loadEntryAt(allocator: std.mem.Allocator, fs: *const kv_disk_fs.Fs, root:
             .qsa_history_bytes = qsa_history_bytes,
             .qsa_history_rows = qsa_history_rows,
             .inherited_qsa = inherited_qsa,
+            .qsa_has_pooled = qsa_has_pooled,
             .qsa_segs = qsa_segs,
             .qsa_segs_inherited = qsa_segs_inherited,
             .rings = rings,
@@ -1848,6 +1854,7 @@ pub fn Ops(comptime DiskTier: type) type {
             const tail: u64 = @as(u64, e.tokens.len - p) * 4;
             self.allocator.free(e.tokens);
             e.tokens = tokens;
+            e.tokens_hash = disk_format.hashTokens(tokens);
             e.bytes -|= tail;
             e.kv_len = @min(e.kv_len, p);
             // Cutting below the first media row leaves a pure-text prefix; keeping the pixel key would bar text prompts.

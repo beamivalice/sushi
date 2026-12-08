@@ -201,6 +201,72 @@ assert.deepEqual(
   'historyRates handles omitted gen/pre indices cleanly',
 );
 
+// Live prefill speed: chunked inflight_prefill_tokens jumps (e.g. 2048 tokens every ~5.5 s)
+// must not spike to 2048/2s = 1024 tok/s on 2s sample boundaries or drop to 0 between chunks.
+{
+  const sessionRate = page.liveSessionPrefillRate([
+    { phase: 'decode', prefill: { total: 1000, cache: 0, processed: 1000, time_ms: 1000 } },
+    { phase: 'prefill', prefill: { total: 51619, cache: 0, processed: 26624, time_ms: 71500 } },
+  ]);
+  assert.ok(Math.abs(sessionRate - 26624 / 71.5) < 1e-6, `expected ~372.36 tok/s from s.prefill, got ${sessionRate}`);
+  assert.equal(page.liveSessionPrefillRate([{ phase: 'prefill', prefill: { total: 5000, cache: 4096, processed: 4096, time_ms: 50 } }]), 0);
+  assert.equal(page.liveSessionPrefillRate([]), 0);
+
+  // History fallback when s.prefill is absent: integrate across the active prefill run, not one 2s step.
+  let run = null;
+  let prev = null;
+  const idx = { t: 0, gen: 1, pre: 2, pref: 3 };
+  const samples = [
+    [0, 0, 0, 1],
+    [2000, 0, 0, 1],
+    [4000, 0, 0, 1],
+    [6000, 0, 2048, 1],  // chunk 1 finished at ~5.5s: 2048 / 6.0s = 341.3, NOT 2048 / 2.0s = 1024
+    [8000, 0, 2048, 1],  // between chunks: holds steady instead of dropping to 0
+    [12000, 0, 4096, 1], // chunk 2 finished: 4096 / 12.0s = 341.3
+  ];
+  const outRates = [];
+  for (const row of samples) {
+    const step = page.historyRates(prev, row, 7000, idx);
+    const tracked = page.nextPrefillRun(run, prev, row, step.pre, 7000, idx);
+    run = tracked.run;
+    outRates.push(tracked.rate);
+    prev = row;
+  }
+  assert.ok(Math.abs(outRates[3] - 2048 / 6) < 1e-6, `chunk boundary must not spike to 1024; got ${outRates[3]}`);
+  assert.ok(Math.abs(outRates[4] - 2048 / 6) < 1e-6, `between chunks must hold rate; got ${outRates[4]}`);
+  assert.ok(Math.abs(outRates[5] - 4096 / 12) < 1e-6, `subsequent chunk averages whole prefill run; got ${outRates[5]}`);
+  const ended = page.nextPrefillRun(run, prev, [14000, 10, 0, 0], 0, 7000, idx);
+  assert.equal(ended.run, null);
+  assert.equal(ended.rate, 0);
+
+  // Decreasing summed gauge (concurrent prefill finishes/cancels while another continues, curPre > 0):
+  // must re-anchor without dividing surviving curPre by one sample tick or biasing subsequent deltas.
+  let cRun = null;
+  let cPrev = null;
+  const cSamples = [
+    [0, 0, 20480, 1],
+    [6000, 0, 22528, 2],
+    [12000, 0, 24576, 2],
+    [14000, 0, 20480, 1], // concurrent request finishes: gauge drops 24576 -> 20480, 0 new tokens
+    [16000, 0, 20480, 1], // between chunks of surviving request
+    [20000, 0, 22528, 1], // surviving request completes +2048 tokens across [14000..20000] = 6s
+  ];
+  const cRates = [];
+  for (const row of cSamples) {
+    const step = page.historyRates(cPrev, row, 7000, idx);
+    const tracked = page.nextPrefillRun(cRun, cPrev, row, step.pre, 7000, idx);
+    cRun = tracked.run;
+    cRates.push(tracked.rate);
+    cPrev = row;
+  }
+  const want = 2048 / 6;
+  assert.ok(Math.abs(cRates[1] - want) < 1e-6, `expected ${want}, got ${cRates[1]}`);
+  assert.ok(Math.abs(cRates[2] - want) < 1e-6, `expected ${want}, got ${cRates[2]}`);
+  assert.ok(Math.abs(cRates[3] - want) < 1e-6, `decreasing gauge must not spike; got ${cRates[3]}`);
+  assert.ok(Math.abs(cRates[4] - want) < 1e-6, `between chunks must preserve rate; got ${cRates[4]}`);
+  assert.ok(Math.abs(cRates[5] - want) < 1e-6, `subsequent chunk must not be biased; got ${cRates[5]}`);
+}
+
 // R3W-02 & R3W-08a: SSE EOF flush and empty folderSentence guard.
 vm.runInContext(main.slice(main.indexOf('function readSsePayloads('), main.indexOf('function prefixCacheMeter(')), page);
 vm.runInContext(main.slice(main.indexOf('const folderSentence ='), main.indexOf('function folderError(')) + '\nthis.folderSentence = folderSentence;', page);

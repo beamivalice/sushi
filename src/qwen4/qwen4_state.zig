@@ -388,23 +388,24 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     {
         errdefer allocator.destroy(st);
         if (config.ple_layer_idx >= 0) {
+            const cache_ram_bytes = qwen4_mod.ngramCacheRamBytes(&config);
             st.* = .{
                 .hash = try qwen4_mod.NgramHash.init(config.vocab_size, config.ngram_size, config.heads_per_ngram, config.ngram_vocab_base, config.ngram_vocab_divisor, config.ngram_seed, 0, eos),
                 .table = switch (config.ngramTableSource()) {
                     .bf16_override => blk: {
                         const dir = config.ngram_bf16_dir.?;
                         log.info("[qwen4] ngram table from the bf16 shards in {s} (SUSHI_NGRAM_BF16_DIR)\n", .{dir});
-                        break :blk try qwen4_mod.NgramTable.openBf16(allocator, dir);
+                        break :blk try qwen4_mod.NgramTable.openBf16WithRamBytes(allocator, dir, cache_ram_bytes);
                     },
-                    .bf16_streamed => try qwen4_mod.NgramTable.openBf16(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir),
+                    .bf16_streamed => try qwen4_mod.NgramTable.openBf16WithRamBytes(allocator, config.expert_source_dir orelse return error.MissingExpertSourceDir, cache_ram_bytes),
                     .quantized => blk: {
                         const model_dir = config.expert_source_dir orelse if (config.ngram_table_path) |p| std.fs.path.dirname(p) else null;
                         if (model_dir) |dir| {
                             if (@import("../ngram_store.zig").hasShardsInDir(allocator, dir)) {
-                                break :blk try qwen4_mod.NgramTable.openBf16(allocator, dir);
+                                break :blk try qwen4_mod.NgramTable.openBf16WithRamBytes(allocator, dir, cache_ram_bytes);
                             }
                         }
-                        break :blk try qwen4_mod.NgramTable.open(config.ngram_table_path orelse return error.MissingNgramTable);
+                        break :blk try qwen4_mod.NgramTable.openWithRamBytes(config.ngram_table_path orelse return error.MissingNgramTable, cache_ram_bytes);
                     },
                 },
             };

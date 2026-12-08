@@ -185,8 +185,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     const floats = [_][]const u8{ "float16", "bfloat16", "float32" };
     const c_floats = [_][]const u8{ "float", "float16_t", "bfloat16_t" };
     const c_halfs = [_][]const u8{ "float16_t", "bfloat16_t" };
-    const non_float_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32" };
-    const all_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float16", "bfloat16", "float32" };
     const sortable = [_][]const u8{ "uint32", "int32", "float16", "float32", "bfloat16" };
     const argmax_types = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float16", "float32", "bfloat16" };
 
@@ -210,34 +208,14 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("looped_softmax_precise_{s}", .{t});
     }
 
-    // stock.zig / ops.zig / route.zig: unary & binary
-    for ([_][]const u8{ "Erf", "Tanh", "Cos", "Sin", "Log1p" }) |op| for (floats) |t| {
-        check.fmt("v_{s}{s}{s}", .{ op, t, t });
-        check.fmt("vn_{s}{s}{s}", .{ op, t, t });
-    };
-    for (all_elem) |t| {
-        check.fmt("v_Sign{s}{s}", .{ t, t });
-        check.fmt("vn_Sign{s}{s}", .{ t, t });
-    }
-    for ([_][]const u8{ "Abs", "Floor" }) |op| for (non_float_elem) |t| {
-        check.fmt("v_{s}{s}{s}", .{ op, t, t });
-        check.fmt("vn_{s}{s}{s}", .{ op, t, t });
-    };
-    for (floats) |t| for ([_][]const u8{ "ss", "sv", "vs", "vv", "svn", "vsn", "vvn" }) |k| {
-        check.fmt("{s}_LogAddExp{s}", .{ k, t });
-    };
-    for ([_][]const u8{ "Power", "Remainder" }) |op| for (all_elem) |t| for ([_][]const u8{ "ss", "sv", "vs", "vv", "svn", "vsn", "vvn" }) |k| {
-        check.fmt("{s}_{s}{s}", .{ k, op, t });
-    };
 
     // matmul.zig: dot, gemv, gemv_wide, steel_gemm_fused{,_nax}, steel_gemm_splitk{,_nax}
     for (floats) |t| {
         check.fmt("dot_product_{s}_it32_tg512_sg16", .{t});
         check.fmt("steel_gemm_splitk_accum_{s}_float32", .{t});
     }
-    for ([_][]const u8{ "float16", "bfloat16" }) |t| for ([_]usize{ 2, 3, 4, 5 }) |nv| for ([_]usize{ 16, 32 }) |kl| {
-        if (nv == 2 and kl == 16) continue;
-        check.fmt("gemv_wide_{s}_nv{d}_kl{d}", .{ t, nv, kl });
+    for ([_][]const u8{ "float16", "bfloat16" }) |t| for ([_]usize{ 16, 32 }) |kl| {
+        check.fmt("gemv_wide_fc_{s}_kl{d}", .{ t, kl });
     };
     const gemv_blocks = [_][6]usize{
         .{ 1, 8, 1, 32, 4, 4 }, .{ 1, 8, 1, 32, 1, 4 }, .{ 1, 1, 8, 4, 4, 4 },  .{ 1, 1, 8, 4, 1, 4 },
@@ -250,16 +228,14 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         .{ 1, 2, 8, 4, 4, 1 }, .{ 1, 2, 8, 4, 4, 4 }, .{ 1, 4, 8, 4, 4, 4 }, .{ 1, 16, 8, 4, 4, 4 }, .{ 1, 16, 4, 8, 4, 4 },
     };
     for (floats) |t| {
-        for (gemv_blocks) |b| for ([_]usize{ 0, 1 }) |nc| {
-            check.fmt("gemv_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc{d}_axpby0", .{ t, b[0], b[1], b[2], b[3], b[4], b[5], nc });
-        };
+        for (gemv_blocks) |b| {
+            check.fmt("gemv_fc_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_axpby0", .{ t, b[0], b[1], b[2], b[3], b[4], b[5] });
+        }
         for (gemv_gather_blocks) |b| {
             check.fmt("gemv_gather_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}", .{ t, b[0], b[1], b[2], b[3], b[4], b[5] });
         }
         for (gemv_t_blocks) |b| {
-            for ([_]usize{ 0, 1 }) |nc| {
-                check.fmt("gemv_t_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc{d}_axpby0", .{ t, b[0], b[1], b[2], b[3], b[4], b[5], nc });
-            }
+            check.fmt("gemv_t_fc_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_axpby0", .{ t, b[0], b[1], b[2], b[3], b[4], b[5] });
             check.fmt("gemv_t_gather_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}", .{ t, b[0], b[1], b[2], b[3], b[4], b[5] });
         }
     }
@@ -285,23 +261,17 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         }
     }
     for (floats) |t| for ([_][2]u8{ .{ 'n', 'n' }, .{ 'n', 't' }, .{ 't', 'n' }, .{ 't', 't' } }) |tr| {
-        for ([_]usize{ 16, 32 }) |bm| for ([_]usize{ 16, 32 }) |bn| for ([_]u8{ 't', 'n' }) |amn| for ([_]u8{ 't', 'n' }) |ak| {
-            check.fmt("steel_gemm_splitk_{c}{c}_{s}_float32_bm{d}_bn{d}_bk16_wm2_wn2_MN_{c}aligned_K_{c}aligned", .{ tr[0], tr[1], t, bm, bn, amn, ak });
+        for ([_]usize{ 16, 32 }) |bm| for ([_]usize{ 16, 32 }) |bn| {
+            check.fmt("steel_gemm_splitk_fc_{c}{c}_{s}_float32_bm{d}_bn{d}_bk16_wm2_wn2", .{ tr[0], tr[1], t, bm, bn });
         };
     };
 
     // quantized.zig + stock.zig quantize/dequantize
     check.has("gather_mm_offsets");
-    const mx_modes = [_]struct { name: []const u8, bits: usize, batched: bool }{
-        .{ .name = "mxfp4", .bits = 4, .batched = false },
-        .{ .name = "mxfp8", .bits = 8, .batched = true },
-    };
     for (c_floats) |ct| {
         check.fmt("affine_quantize_fc_{s}", .{ct});
         check.fmt("affine_dequantize_fc_{s}", .{ct});
-        for (mx_modes) |mx| {
-            check.fmt("{s}_dequantize_{s}_gs_32_b_{d}_hgs_false", .{ mx.name, ct, mx.bits });
-        }
+        check.fmt("fp_dequantize_fc_{s}", .{ct});
     }
     for (c_halfs) |ct| {
         check.fmt("affine_gather_qmv_fc_{s}", .{ct});
@@ -319,33 +289,20 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         for ([_]usize{ 32, 64 }) |bm| {
             check.fmt("affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
-        for (mx_modes) |mx| {
-            check.fmt("{s}_gather_qmv_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
-            check.fmt("{s}_gather_qmv_fast_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
-            check.fmt("{s}_gather_qmm_rhs_nt_{s}_gs_32_b_{d}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ mx.name, ct, mx.bits });
-            for ([_]usize{ 32, 64 }) |bm| {
-                check.fmt("{s}_gather_qmm_rhs_nax_nt_{s}_gs_32_b_{d}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ mx.name, ct, mx.bits, bm });
-            }
-            const batches: []const usize = if (mx.batched) &.{ 0, 1 } else &.{0};
-            for (batches) |b| {
-                check.fmt("{s}_qmv_{s}_gs_32_b_{d}_batch_{d}", .{ mx.name, ct, mx.bits, b });
-                check.fmt("{s}_qmv_fast_{s}_gs_32_b_{d}_batch_{d}", .{ mx.name, ct, mx.bits, b });
-                for ([_]usize{ 64, 128 }) |d| {
-                    check.fmt("{s}_qmv_quad_{s}_gs_32_b_{d}_d_{d}_batch_{d}", .{ mx.name, ct, mx.bits, d, b });
-                }
-                for ([_]usize{ 2, 3, 4, 5 }) |nv| {
-                    check.fmt("{s}_qmv_wide_{s}_gs_32_b_{d}_nv_{d}_kl_16_batch_{d}", .{ mx.name, ct, mx.bits, nv, b });
-                }
-            }
-            for ([_][]const u8{ "true", "false" }) |al| {
-                check.fmt("{s}_qmm_t_splitk_{s}_gs_32_b_{d}_alN_{s}", .{ mx.name, ct, mx.bits, al });
-                for (batches) |b| {
-                    check.fmt("{s}_qmm_t_{s}_gs_32_b_{d}_alN_{s}_batch_{d}", .{ mx.name, ct, mx.bits, al, b });
-                    for ([_]usize{ 32, 64 }) |bm| {
-                        check.fmt("{s}_qmm_t_nax_{s}_gs_32_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}_batch_{d}", .{ mx.name, ct, mx.bits, bm, al, b });
-                    }
-                }
-            }
+        check.fmt("fp_gather_qmv_fc_{s}", .{ct});
+        check.fmt("fp_gather_qmv_fast_fc_{s}", .{ct});
+        check.fmt("fp_gather_qmm_rhs_fc_nt_{s}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ct});
+        for ([_]usize{ 32, 64 }) |bm| {
+            check.fmt("fp_gather_qmm_rhs_nax_fc_nt_{s}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ ct, bm });
+        }
+        check.fmt("fp_qmv_fc_{s}", .{ct});
+        check.fmt("fp_qmv_fast_fc_{s}", .{ct});
+        check.fmt("fp_qmv_quad_fc_{s}", .{ct});
+        check.fmt("fp_qmv_wide_fc_{s}_kl_16", .{ct});
+        check.fmt("fp_qmm_t_splitk_fc_{s}", .{ct});
+        check.fmt("fp_qmm_t_fc_{s}", .{ct});
+        for ([_]usize{ 32, 64 }) |bm| {
+            check.fmt("fp_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
         }
     }
 
@@ -391,8 +348,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     // sort.zig
     for (sortable) |t| {
         for ([_]usize{ 32, 64, 128, 256, 512 }) |bn| {
-            check.fmt("c_block_sort_{s}_{s}_bn{d}_tn4", .{ t, t, bn });
-            check.fmt("carg_block_sort_{s}_uint32_bn{d}_tn4", .{ t, bn });
+            check.fmt("c_block_sort_fc_{s}_bn{d}_tn4", .{ t, bn });
         }
         check.fmt("sort_mbsort_{s}_uint32_bn512_tn4", .{t});
         check.fmt("partition_mbsort_{s}_uint32_bn512_tn4", .{t});

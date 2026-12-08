@@ -2,8 +2,12 @@
 //! Mirrors MLX JACCL MeshGroup, RingGroup, TcpSideChannel, and ibverbs UC transport
 //! with native subnet-bound TCP coordinator, EINTR/deadline handling, and JACCL_ORDERED_RS=1.
 const std = @import("std");
+const builtin = @import("builtin");
 const log = @import("../log.zig");
 const rpc = @import("rpc.zig");
+
+const qos_user_interactive: c_uint = 0x21;
+extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
 
 pub const c = @import("ibv_shim");
 
@@ -15,6 +19,21 @@ pub const NUM_BUFFERS: usize = 2;
 pub const BUFFER_SIZES: usize = 8;
 pub const FRAME_SIZE: usize = 4096;
 pub const MAX_BUFFER_SIZE: usize = FRAME_SIZE << (BUFFER_SIZES - 1); // 524288
+/// Threshold above which MeshGroup switches to the wide sliding-window + multi-threaded reduction path.
+pub const WIDE_MIN_BYTES: usize = 1024 * 1024;
+pub const WIDE_PIPELINE: usize = 2;
+/// Default wide chunk (1920 KiB): 2-deep sliding window keeps 3.75 MiB inflight (< 4 MiB macOS TB5 RX cap)
+/// while minimizing per-chunk handshakes and saturating 80 Gbps TB5 links.
+pub const WIDE_DEFAULT_CHUNK_BYTES: usize = 1920 * 1024;
+pub const WIDE_MAX_CHUNK_BYTES: usize = TB5_MAX_POSTED_RECV_BYTES - FRAME_SIZE;
+/// Minimum slice size to fan out across `WidePool` helper threads (smaller slices run inline).
+pub const WIDE_POOL_MIN_BYTES: usize = 256 * 1024;
+/// Apple macOS TB5 `librdma` per-QP posted-recv byte ceiling (`MSV_WINDOW` stays strictly below 4 MiB).
+pub const TB5_MAX_POSTED_RECV_BYTES: usize = 4 * 1024 * 1024;
+
+comptime {
+    std.debug.assert(WIDE_MAX_CHUNK_BYTES + 2 * Connection.ready_bytes < TB5_MAX_POSTED_RECV_BYTES);
+}
 pub const MAX_SEND_WR: u32 = 32;
 pub const MAX_RECV_WR: u32 = 32;
 pub const SEND_WR: u64 = 1;
@@ -52,6 +71,32 @@ pub fn resolvedCollectiveTimeoutNs() i64 {
         } else |_| {}
     }
     return DEFAULT_COLLECTIVE_TIMEOUT_NS;
+}
+
+pub fn resolvedWideThreads() usize {
+    const cpus = std.Thread.getCpuCount() catch 4;
+    return std.math.clamp(cpus / 4, 4, WidePool.MAX_WORKERS);
+}
+
+/// Safe sliding-window depth for `chunk_bytes` that stays strictly below macOS TB5's 4 MiB posted-recv limit.
+pub fn widePipelineDepth(chunk_bytes: usize) usize {
+    if (chunk_bytes <= WIDE_MAX_CHUNK_BYTES and chunk_bytes * WIDE_PIPELINE + 2 * Connection.ready_bytes < TB5_MAX_POSTED_RECV_BYTES) {
+        return WIDE_PIPELINE;
+    }
+    return 1;
+}
+
+fn validateWideArrived(arr: ArrivedRecv, expected_wire: usize) !u8 {
+    if (arr.slot >= WIDE_PIPELINE or arr.byte_len != expected_wire) return error.JacclWcError;
+    return arr.slot;
+}
+
+/// Exact 64-byte-aligned wire length for chunk `chunk_idx` of a `total_bytes` stream with `chunk_bytes` stride.
+pub fn wideChunkWireBytes(chunk_idx: usize, total_bytes: usize, chunk_bytes: usize) usize {
+    const off = chunk_idx * chunk_bytes;
+    if (off >= total_bytes) return 0;
+    const actual = @min(chunk_bytes, total_bytes - off);
+    return std.mem.alignForward(usize, actual, 64);
 }
 
 pub const DType = enum {
@@ -162,6 +207,335 @@ pub fn reduceAddTwoSlice(comptime dt: DType, a_bytes: []const u8, b_bytes: []con
         },
     }
 }
+
+/// Four-rank deterministic rank-ordered sum `(((p0 + p1) + p2) + p3)` in a single pass.
+/// Safe when `dst_bytes` aliases any of `p0..p3` (loads all 4 inputs per lane before storing).
+pub fn reduceSum4Slice(comptime dt: DType, p0: []const u8, p1: []const u8, p2: []const u8, p3: []const u8, dst_bytes: []u8) void {
+    if (p0.len < dt.elemBytes()) return;
+    std.debug.assert(p1.len >= p0.len and p2.len >= p0.len and p3.len >= p0.len and dst_bytes.len >= p0.len);
+    switch (dt) {
+        .bf16 => {
+            const a: [*]const u16 = @ptrCast(@alignCast(p0.ptr));
+            const b: [*]const u16 = @ptrCast(@alignCast(p1.ptr));
+            const c0: [*]const u16 = @ptrCast(@alignCast(p2.ptr));
+            const d0: [*]const u16 = @ptrCast(@alignCast(p3.ptr));
+            const out: [*]u16 = @ptrCast(@alignCast(dst_bytes.ptr));
+            c.ibv_shim_bf16_sum4(a, b, c0, d0, out, p0.len / 2);
+        },
+        .f32 => {
+            const a: [*]const f32 = @ptrCast(@alignCast(p0.ptr));
+            const b: [*]const f32 = @ptrCast(@alignCast(p1.ptr));
+            const c0: [*]const f32 = @ptrCast(@alignCast(p2.ptr));
+            const d0: [*]const f32 = @ptrCast(@alignCast(p3.ptr));
+            const out: [*]f32 = @ptrCast(@alignCast(dst_bytes.ptr));
+            const n = p0.len / 4;
+            const Vec4 = @Vector(4, f32);
+            var i: usize = 0;
+            while (i + 4 <= n) : (i += 4) {
+                const av = @as(*align(1) const Vec4, @ptrCast(a + i)).*;
+                const bv = @as(*align(1) const Vec4, @ptrCast(b + i)).*;
+                const cv = @as(*align(1) const Vec4, @ptrCast(c0 + i)).*;
+                const dv = @as(*align(1) const Vec4, @ptrCast(d0 + i)).*;
+                @as(*align(1) Vec4, @ptrCast(out + i)).* = ((av + bv) + cv) + dv;
+            }
+            while (i < n) : (i += 1) {
+                out[i] = ((a[i] + b[i]) + c0[i]) + d0[i];
+            }
+        },
+        .u32 => {
+            const a: [*]const u32 = @ptrCast(@alignCast(p0.ptr));
+            const b: [*]const u32 = @ptrCast(@alignCast(p1.ptr));
+            const c0: [*]const u32 = @ptrCast(@alignCast(p2.ptr));
+            const d0: [*]const u32 = @ptrCast(@alignCast(p3.ptr));
+            const out: [*]u32 = @ptrCast(@alignCast(dst_bytes.ptr));
+            const n = p0.len / 4;
+            for (0..n) |i| out[i] = ((a[i] +% b[i]) +% c0[i]) +% d0[i];
+        },
+        .f16 => {
+            const a: [*]const f16 = @ptrCast(@alignCast(p0.ptr));
+            const b: [*]const f16 = @ptrCast(@alignCast(p1.ptr));
+            const c0: [*]const f16 = @ptrCast(@alignCast(p2.ptr));
+            const d0: [*]const f16 = @ptrCast(@alignCast(p3.ptr));
+            const out: [*]f16 = @ptrCast(@alignCast(dst_bytes.ptr));
+            const n = p0.len / 2;
+            for (0..n) |i| {
+                const ab: f16 = @floatCast(@as(f32, a[i]) + @as(f32, b[i]));
+                const abc: f16 = @floatCast(@as(f32, ab) + @as(f32, c0[i]));
+                out[i] = @floatCast(@as(f32, abc) + @as(f32, d0[i]));
+            }
+        },
+        .u8 => {
+            for (p0, p1[0..p0.len], p2[0..p0.len], p3[0..p0.len], dst_bytes[0..p0.len]) |a, b, c0, d0, *o| {
+                o.* = ((a +% b) +% c0) +% d0;
+            }
+        },
+    }
+}
+
+/// Persistent lazily-started worker pool for wide host memcpy and NEON reductions (>= `WIDE_POOL_MIN_BYTES`).
+/// Caller participates as worker 0; `max_threads - 1` helper threads are spawned on first parallel dispatch,
+/// pinned to `QOS_CLASS_USER_INTERACTIVE` on macOS, sleep on `cv_work` between dispatches, and join cleanly on `destroy`.
+pub const WidePool = struct {
+    pub const MAX_WORKERS: usize = 12;
+    const TaskFn = *const fn (ctx: *const anyopaque, worker_id: usize, num_workers: usize) void;
+
+    max_threads: usize,
+    threads: [MAX_WORKERS]std.Thread = undefined,
+    num_helpers: usize = 0,
+    started: bool = false,
+    mu: std.Io.Mutex = .init,
+    cv_work: std.Io.Condition = .init,
+    gen: std.atomic.Value(u64) = .init(0),
+    done_count: std.atomic.Value(usize) = .init(0),
+    stop: std.atomic.Value(bool) = .init(false),
+    task_fn: ?TaskFn = null,
+    task_ctx: *const anyopaque = undefined,
+    active_workers: usize = 1,
+
+    pub fn create(allocator: std.mem.Allocator, max_threads: usize) !*WidePool {
+        const p = try allocator.create(WidePool);
+        p.* = .{
+            .max_threads = std.math.clamp(max_threads, 1, MAX_WORKERS),
+        };
+        return p;
+    }
+
+    pub fn destroy(self: *WidePool, allocator: std.mem.Allocator) void {
+        if (self.num_helpers > 0) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            self.stop.store(true, .seq_cst);
+            self.cv_work.broadcast(io);
+            self.mu.unlock(io);
+            for (self.threads[0..self.num_helpers]) |thr| thr.join();
+            self.num_helpers = 0;
+        }
+        allocator.destroy(self);
+    }
+
+    fn ensureStarted(self: *WidePool) void {
+        if (self.started) return;
+        self.started = true;
+        if (self.max_threads <= 1) return;
+        const want = self.max_threads - 1;
+        var spawned: usize = 0;
+        while (spawned < want) : (spawned += 1) {
+            self.threads[spawned] = std.Thread.spawn(.{}, helperMain, .{ self, spawned + 1 }) catch break;
+        }
+        self.num_helpers = spawned;
+    }
+
+    fn helperMain(self: *WidePool, worker_id: usize) void {
+        if (builtin.os.tag == .macos) _ = pthread_set_qos_class_self_np(qos_user_interactive, 0);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var seen_gen: u64 = 0;
+        while (true) {
+            self.mu.lockUncancelable(io);
+            while (self.gen.load(.acquire) == seen_gen and !self.stop.load(.acquire)) {
+                self.cv_work.waitUncancelable(io, &self.mu);
+            }
+            const stop_now = self.stop.load(.acquire);
+            const cur_gen = self.gen.load(.acquire);
+            self.mu.unlock(io);
+            if (stop_now) return;
+            seen_gen = cur_gen;
+            const func = self.task_fn.?;
+            const ctx = self.task_ctx;
+            const nw = self.active_workers;
+            if (worker_id < nw) func(ctx, worker_id, nw);
+            _ = self.done_count.fetchAdd(1, .release);
+        }
+    }
+
+    fn dispatch(self: ?*WidePool, total_bytes: usize, func: TaskFn, ctx: *const anyopaque) void {
+        const pool = self orelse {
+            func(ctx, 0, 1);
+            return;
+        };
+        if (pool.max_threads <= 1 or total_bytes < WIDE_POOL_MIN_BYTES) {
+            func(ctx, 0, 1);
+            return;
+        }
+        pool.ensureStarted();
+        const avail = 1 + pool.num_helpers;
+        if (avail <= 1) {
+            func(ctx, 0, 1);
+            return;
+        }
+        const chunks_fit = @max(@as(usize, 1), total_bytes / (64 * 1024));
+        const nw = @min(avail, chunks_fit);
+        if (nw <= 1) {
+            func(ctx, 0, 1);
+            return;
+        }
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pool.mu.lockUncancelable(io);
+        pool.task_fn = func;
+        pool.task_ctx = ctx;
+        pool.active_workers = nw;
+        pool.done_count.store(0, .monotonic);
+        pool.gen.store(pool.gen.load(.monotonic) + 1, .release);
+        pool.cv_work.broadcast(io);
+        pool.mu.unlock(io);
+
+        func(ctx, 0, nw);
+
+        const need = pool.num_helpers;
+        var spins: usize = 0;
+        while (pool.done_count.load(.acquire) < need) : (spins += 1) {
+            if (spins < 100_000) {
+                std.atomic.spinLoopHint();
+            } else {
+                _ = std.c.sched_yield();
+            }
+        }
+    }
+
+    fn workerRange(total_elems: usize, gran: usize, wid: usize, nw: usize) struct { start: usize, end: usize } {
+        const groups = (total_elems + gran - 1) / gran;
+        const g0 = (groups * wid) / nw;
+        const g1 = (groups * (wid + 1)) / nw;
+        const start = @min(g0 * gran, total_elems);
+        const end = if (wid + 1 == nw) total_elems else @min(g1 * gran, total_elems);
+        return .{ .start = start, .end = end };
+    }
+
+    pub fn parallelCopy(self: ?*WidePool, dst: []u8, src: []const u8) void {
+        if (src.len == 0) return;
+        std.debug.assert(dst.len >= src.len);
+        const Ctx = struct {
+            dst: [*]u8,
+            src: [*]const u8,
+            len: usize,
+            fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                const c0: *const @This() = @ptrCast(@alignCast(raw));
+                const r = workerRange(c0.len, 64, wid, nw);
+                if (r.start < r.end) {
+                    @memcpy(c0.dst[r.start..r.end], c0.src[r.start..r.end]);
+                }
+            }
+        };
+        const ctx: Ctx = .{ .dst = dst.ptr, .src = src.ptr, .len = src.len };
+        dispatch(self, src.len, Ctx.run, @ptrCast(&ctx));
+    }
+
+    /// Copies `count` equal-length slices `srcs[0..count]` -> `dsts[0..count]` in one pool barrier.
+    pub fn parallelCopyMulti(self: ?*WidePool, dsts: []const [*]u8, srcs: []const [*]const u8, slice_len: usize) void {
+        if (slice_len == 0 or dsts.len == 0) return;
+        std.debug.assert(dsts.len == srcs.len);
+        const Ctx = struct {
+            dsts: []const [*]u8,
+            srcs: []const [*]const u8,
+            slice_len: usize,
+            fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                const c0: *const @This() = @ptrCast(@alignCast(raw));
+                const r = workerRange(c0.slice_len, 64, wid, nw);
+                if (r.start < r.end) {
+                    for (c0.dsts, c0.srcs) |d, s| {
+                        @memcpy(d[r.start..r.end], s[r.start..r.end]);
+                    }
+                }
+            }
+        };
+        const ctx: Ctx = .{ .dsts = dsts, .srcs = srcs, .slice_len = slice_len };
+        dispatch(self, slice_len * dsts.len, Ctx.run, @ptrCast(&ctx));
+    }
+
+    pub fn parallelReduceAdd2(self: ?*WidePool, comptime dt: DType, a: []const u8, b: []const u8, dst: []u8) void {
+        const elem_b = comptime dt.elemBytes();
+        const total_elems = a.len / elem_b;
+        if (total_elems == 0) return;
+        const Ctx = struct {
+            a: [*]const u8,
+            b: [*]const u8,
+            dst: [*]u8,
+            total_elems: usize,
+            fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                const c0: *const @This() = @ptrCast(@alignCast(raw));
+                const r = workerRange(c0.total_elems, 32, wid, nw);
+                if (r.start < r.end) {
+                    const s_off = r.start * elem_b;
+                    const len_b = (r.end - r.start) * elem_b;
+                    reduceAddTwoSlice(dt, c0.a[s_off..][0..len_b], c0.b[s_off..][0..len_b], c0.dst[s_off..][0..len_b]);
+                }
+            }
+        };
+        const ctx: Ctx = .{ .a = a.ptr, .b = b.ptr, .dst = dst.ptr, .total_elems = total_elems };
+        dispatch(self, total_elems * elem_b, Ctx.run, @ptrCast(&ctx));
+    }
+
+    pub fn parallelReduceAddInplace(self: ?*WidePool, comptime dt: DType, src: []const u8, dst: []u8) void {
+        const elem_b = comptime dt.elemBytes();
+        const total_elems = src.len / elem_b;
+        if (total_elems == 0) return;
+        const Ctx = struct {
+            src: [*]const u8,
+            dst: [*]u8,
+            total_elems: usize,
+            fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                const c0: *const @This() = @ptrCast(@alignCast(raw));
+                const r = workerRange(c0.total_elems, 32, wid, nw);
+                if (r.start < r.end) {
+                    const s_off = r.start * elem_b;
+                    const len_b = (r.end - r.start) * elem_b;
+                    reduceAddSlice(dt, c0.src[s_off..][0..len_b], c0.dst[s_off..][0..len_b]);
+                }
+            }
+        };
+        const ctx: Ctx = .{ .src = src.ptr, .dst = dst.ptr, .total_elems = total_elems };
+        dispatch(self, total_elems * elem_b, Ctx.run, @ptrCast(&ctx));
+    }
+
+    pub fn parallelReduceSum4(self: ?*WidePool, comptime dt: DType, p0: []const u8, p1: []const u8, p2: []const u8, p3: []const u8, dst: []u8) void {
+        const elem_b = comptime dt.elemBytes();
+        const total_elems = p0.len / elem_b;
+        if (total_elems == 0) return;
+        const Ctx = struct {
+            p0: [*]const u8,
+            p1: [*]const u8,
+            p2: [*]const u8,
+            p3: [*]const u8,
+            dst: [*]u8,
+            total_elems: usize,
+            fn run(raw: *const anyopaque, wid: usize, nw: usize) void {
+                const c0: *const @This() = @ptrCast(@alignCast(raw));
+                const r = workerRange(c0.total_elems, 32, wid, nw);
+                if (r.start < r.end) {
+                    const s_off = r.start * elem_b;
+                    const len_b = (r.end - r.start) * elem_b;
+                    reduceSum4Slice(
+                        dt,
+                        c0.p0[s_off..][0..len_b],
+                        c0.p1[s_off..][0..len_b],
+                        c0.p2[s_off..][0..len_b],
+                        c0.p3[s_off..][0..len_b],
+                        c0.dst[s_off..][0..len_b],
+                    );
+                }
+            }
+        };
+        const ctx: Ctx = .{ .p0 = p0.ptr, .p1 = p1.ptr, .p2 = p2.ptr, .p3 = p3.ptr, .dst = dst.ptr, .total_elems = total_elems };
+        dispatch(self, total_elems * elem_b, Ctx.run, @ptrCast(&ctx));
+    }
+};
+
+/// Result of variable-length byte `allGatherBytes`: concatenated payload buffer + per-rank offsets/lengths.
+pub const GatheredBytes = struct {
+    data: []u8,
+    offsets: [MAX_PEERS]usize = @splat(0),
+    lens: [MAX_PEERS]usize = @splat(0),
+    size: u32 = 1,
+
+    pub fn slice(self: *const GatheredBytes, r: usize) []const u8 {
+        return self.data[self.offsets[r]..][0..self.lens[r]];
+    }
+
+    pub fn deinit(self: *GatheredBytes, gpa: std.mem.Allocator) void {
+        if (self.data.len > 0) gpa.free(self.data);
+        self.* = .{ .data = &.{} };
+    }
+};
 
 pub fn bufferSizeFromMessage(msg_bytes: usize) struct { sz: usize, bytes: usize } {
     var k: usize = BUFFER_SIZES - 1;
@@ -963,6 +1337,9 @@ pub const Connection = struct {
     idle_sleep_ns: u32 = 0,
     recv_pool: [RECV_POOL]SharedBuffer = undefined,
     recv_pool_len: usize = 0,
+    wide_recv_pool: [WIDE_PIPELINE]SharedBuffer = undefined,
+    wide_recv_pool_len: usize = 0,
+    wide_recv_buf_bytes: usize = 0,
     arrived: [RECV_POOL]ArrivedRecv = undefined,
     arrived_head: usize = 0,
     arrived_len: usize = 0,
@@ -989,8 +1366,17 @@ pub const Connection = struct {
     }
 
     fn releaseQueue(self: *Connection) void {
-        if (self.qp) |qp| noteRelease(c.ibv_shim_destroy_qp(qp));
-        if (self.cq) |cq| noteRelease(c.ibv_shim_destroy_cq(cq));
+        if (self.qp) |qp| {
+            noteRelease(c.ibv_shim_destroy_qp(qp));
+            self.qp = null;
+        }
+        if (self.cq) |cq| {
+            noteRelease(c.ibv_shim_destroy_cq(cq));
+            self.cq = null;
+        }
+        for (self.wide_recv_pool[0..self.wide_recv_pool_len]) |*b| b.deinit();
+        self.wide_recv_pool_len = 0;
+        self.wide_recv_buf_bytes = 0;
         for (self.recv_pool[0..self.recv_pool_len]) |*b| b.deinit();
         self.recv_pool_len = 0;
     }
@@ -1025,6 +1411,32 @@ pub const Connection = struct {
         }
     }
 
+    pub fn ensureWideRecvPool(self: *Connection, buf_bytes: usize) !void {
+        const pd = self.pd orelse return;
+        if (self.wide_recv_pool_len == WIDE_PIPELINE and self.wide_recv_buf_bytes >= buf_bytes) return;
+        for (self.wide_recv_pool[0..self.wide_recv_pool_len]) |*b| b.deinit();
+        self.wide_recv_pool_len = 0;
+        self.wide_recv_buf_bytes = 0;
+        errdefer {
+            for (self.wide_recv_pool[0..self.wide_recv_pool_len]) |*b| b.deinit();
+            self.wide_recv_pool_len = 0;
+            self.wide_recv_buf_bytes = 0;
+        }
+        for (0..WIDE_PIPELINE) |i| {
+            self.wide_recv_pool[i] = try SharedBuffer.init(buf_bytes);
+            errdefer self.wide_recv_pool[i].deinit();
+            try self.wide_recv_pool[i].registerPd(pd);
+            self.wide_recv_pool_len += 1;
+        }
+        self.wide_recv_buf_bytes = buf_bytes;
+    }
+
+    pub fn releaseWideRecvPool(self: *Connection) void {
+        for (self.wide_recv_pool[0..self.wide_recv_pool_len]) |*b| b.deinit();
+        self.wide_recv_pool_len = 0;
+        self.wide_recv_buf_bytes = 0;
+    }
+
     pub fn qpInit(self: *Connection) !void {
         const qp = self.qp orelse return;
         if (c.ibv_shim_qp_init(qp, 1) != 0) return error.JacclQpInitFailed;
@@ -1047,6 +1459,19 @@ pub const Connection = struct {
         try self.checkFailureState();
         self.resetStall();
         const buf = &self.recv_pool[slot];
+        if (byte_len > buf.num_bytes) return error.JacclRecvTooLarge;
+        const lkey = buf.lkeyFor(self.pd.?);
+        if (c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey) != 0) {
+            if (self.failure) |f| f.markFailed();
+            return error.JacclPostRecvFailed;
+        }
+    }
+
+    pub fn postWideRecvBytes(self: *Connection, slot: usize, byte_len: usize) !void {
+        try self.checkFailureState();
+        self.resetStall();
+        if (slot >= self.wide_recv_pool_len) return error.JacclRecvTooLarge;
+        const buf = &self.wide_recv_pool[slot];
         if (byte_len > buf.num_bytes) return error.JacclRecvTooLarge;
         const lkey = buf.lkeyFor(self.pd.?);
         if (c.ibv_shim_post_recv(self.qp.?, (RECV_WR << 16) | slot, @intFromPtr(buf.data), @intCast(byte_len), lkey) != 0) {
@@ -1477,6 +1902,1035 @@ const FixedPeer = struct {
     }
 };
 
+/// Peer vtable for the sliding-window wide RDMA engine (used over `Connection` in production
+/// and over a strict TB5-invariant loopback simulator in unit tests).
+pub const WidePeer = struct {
+    ctx: *anyopaque,
+    recv_data_fn: *const fn (*anyopaque, u8) [*]const u8,
+    ready_received_fn: *const fn (*anyopaque) usize,
+    consume_ready_fn: *const fn (*anyopaque) void,
+    arrived_len_fn: *const fn (*anyopaque) usize,
+    pending_sends_fn: *const fn (*anyopaque) usize,
+    post_recv_bytes_fn: *const fn (*anyopaque, usize, usize) anyerror!void,
+    announce_ready_fn: *const fn (*anyopaque) anyerror!void,
+    await_ready_fn: *const fn (*anyopaque, ?*[PIPELINE]usize) anyerror!void,
+    poll_events_fn: *const fn (*anyopaque, ?*[PIPELINE]usize) anyerror!usize,
+    pop_arrived_fn: *const fn (*anyopaque) ?ArrivedRecv,
+    reset_stall_fn: *const fn (*anyopaque) void,
+
+    pub fn from(comptime T: type, ptr: *T, comptime use_wide_recv: bool) WidePeer {
+        const Adapter = struct {
+            fn recvData(ctx: *anyopaque, slot: u8) [*]const u8 {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return if (use_wide_recv) self.wide_recv_pool[slot].data else self.recv_pool[slot].data;
+            }
+            fn readyReceived(ctx: *anyopaque) usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.ready_received;
+            }
+            fn consumeReady(ctx: *anyopaque) void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                self.ready_received -= 1;
+            }
+            fn arrivedLen(ctx: *anyopaque) usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.arrived_len;
+            }
+            fn pendingSends(ctx: *anyopaque) usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.pending_sends;
+            }
+            fn postRecvBytes(ctx: *anyopaque, slot: usize, bytes: usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return if (use_wide_recv) self.postWideRecvBytes(slot, bytes) else self.postRecvBytes(slot, bytes);
+            }
+            fn announceReady(ctx: *anyopaque) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.announceReady();
+            }
+            fn awaitReady(ctx: *anyopaque, done: ?*[PIPELINE]usize) anyerror!void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.awaitReady(done);
+            }
+            fn pollEvents(ctx: *anyopaque, done: ?*[PIPELINE]usize) anyerror!usize {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.pollEvents(done);
+            }
+            fn popArrived(ctx: *anyopaque) ?ArrivedRecv {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                return self.popArrived();
+            }
+            fn resetStall(ctx: *anyopaque) void {
+                const self: *T = @ptrCast(@alignCast(ctx));
+                self.resetStall();
+            }
+        };
+        return .{
+            .ctx = @ptrCast(ptr),
+            .recv_data_fn = Adapter.recvData,
+            .ready_received_fn = Adapter.readyReceived,
+            .consume_ready_fn = Adapter.consumeReady,
+            .arrived_len_fn = Adapter.arrivedLen,
+            .pending_sends_fn = Adapter.pendingSends,
+            .post_recv_bytes_fn = Adapter.postRecvBytes,
+            .announce_ready_fn = Adapter.announceReady,
+            .await_ready_fn = Adapter.awaitReady,
+            .poll_events_fn = Adapter.pollEvents,
+            .pop_arrived_fn = Adapter.popArrived,
+            .reset_stall_fn = Adapter.resetStall,
+        };
+    }
+
+    pub fn recvData(self: WidePeer, slot: u8) [*]const u8 {
+        return self.recv_data_fn(self.ctx, slot);
+    }
+    pub fn readyReceived(self: WidePeer) usize {
+        return self.ready_received_fn(self.ctx);
+    }
+    pub fn consumeReady(self: WidePeer) void {
+        self.consume_ready_fn(self.ctx);
+    }
+    pub fn pendingSends(self: WidePeer) usize {
+        return self.pending_sends_fn(self.ctx);
+    }
+    pub fn postRecvBytes(self: WidePeer, slot: usize, bytes: usize) !void {
+        return self.post_recv_bytes_fn(self.ctx, slot, bytes);
+    }
+    pub fn announceReady(self: WidePeer) !void {
+        return self.announce_ready_fn(self.ctx);
+    }
+    pub fn awaitReady(self: WidePeer, done: ?*[PIPELINE]usize) !void {
+        return self.await_ready_fn(self.ctx, done);
+    }
+    pub fn pollEvents(self: WidePeer, done: ?*[PIPELINE]usize) !usize {
+        return self.poll_events_fn(self.ctx, done);
+    }
+    pub fn popArrived(self: WidePeer) ?ArrivedRecv {
+        return self.pop_arrived_fn(self.ctx);
+    }
+    pub fn resetStall(self: WidePeer) void {
+        self.reset_stall_fn(self.ctx);
+    }
+};
+
+pub const WideHost = struct {
+    ctx: *anyopaque,
+    rank: usize,
+    peers: []const WidePeer,
+    send_buf_fn: *const fn (*anyopaque, usize, usize) [*]u8,
+    post_send_peer_fn: *const fn (*anyopaque, usize, usize, usize) anyerror!void,
+
+    pub fn sendBuf(self: WideHost, slot: usize, peer: usize) [*]u8 {
+        return self.send_buf_fn(self.ctx, slot, peer);
+    }
+    pub fn postSendToPeer(self: WideHost, peer: usize, slot: usize, byte_len: usize) !void {
+        return self.post_send_peer_fn(self.ctx, peer, slot, byte_len);
+    }
+};
+
+fn drainWideSends(host: WideHost, send_inflight: *[WIDE_PIPELINE]usize) !void {
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank) continue;
+        peer.resetStall();
+    }
+    while (true) {
+        var any = false;
+        for (host.peers, 0..) |peer, p| {
+            if (p == host.rank) continue;
+            if (peer.pendingSends() > 0) {
+                any = true;
+                var done: [PIPELINE]usize = @splat(0);
+                _ = try peer.pollEvents(&done);
+                for (0..WIDE_PIPELINE) |s| send_inflight[s] -|= done[s];
+            }
+        }
+        if (!any) break;
+    }
+}
+
+/// Sliding-window wide direct allReduce (used for TP2 >= 1 MiB, and valid for any mesh size 2..8).
+/// Overlaps chunk `r + 1` wire transmission with multi-threaded NEON reduction of chunk `r`.
+/// Safe for in-place (`in_ptr == out_ptr`): own rank reads from `sendBuf(r % WIDE_PIPELINE)`.
+pub fn wideAllReduceDirectWith(
+    comptime dt: DType,
+    host: WideHost,
+    in_ptr: [*]const u8,
+    out_ptr: [*]u8,
+    count: usize,
+    chunk_bytes_in: usize,
+    depth_in: usize,
+    pool: ?*WidePool,
+) !void {
+    if (count == 0) return;
+    const elem_b = dt.elemBytes();
+    const chunk_elems = @max(@as(usize, 1), chunk_bytes_in / elem_b);
+    const chunk_bytes = chunk_elems * elem_b;
+    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    const total_bytes = count * elem_b;
+    const total_chunks = (count + chunk_elems - 1) / chunk_elems;
+    const size = host.peers.len;
+    const active_depth: usize = @min(@max(depth_in, 1), @min(widePipelineDepth(chunk_bytes), total_chunks));
+
+    var send_inflight: [WIDE_PIPELINE]usize = @splat(0);
+
+    // Prime chunk 0 recv + credit before waiting for any peer.
+    const wire0 = wideChunkWireBytes(0, total_bytes, chunk_bytes);
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank) continue;
+        try peer.postRecvBytes(0, wire0);
+        try peer.announceReady();
+    }
+    const len0 = @min(chunk_bytes, total_bytes);
+    const sbuf0 = host.sendBuf(0, 0);
+    WidePool.parallelCopy(pool, sbuf0[0..len0], in_ptr[0..len0]);
+    if (wire0 > len0) @memset(sbuf0[len0..wire0], 0);
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank) continue;
+        try peer.awaitReady(null);
+    }
+    for (host.peers, 0..) |_, p| {
+        if (p == host.rank) continue;
+        try host.postSendToPeer(p, 0, wire0);
+        send_inflight[0] += 1;
+    }
+
+    // Pipeline chunk 1 recv + credit while chunk 0 flies on the wire.
+    if (active_depth == 2) {
+        const wire1 = wideChunkWireBytes(1, total_bytes, chunk_bytes);
+        for (host.peers, 0..) |peer, p| {
+            if (p == host.rank) continue;
+            try peer.postRecvBytes(1, wire1);
+            try peer.announceReady();
+        }
+    }
+
+    for (0..total_chunks) |r| {
+        const r_slot = r % active_depth;
+        const next_c = r + 1;
+        const has_next = next_c < total_chunks;
+        const pipeline_next = (active_depth == 2) and has_next;
+        const next_slot = next_c % active_depth;
+        const next_off = next_c * chunk_bytes;
+        const next_len = if (has_next) @min(chunk_bytes, total_bytes - next_off) else 0;
+        const next_wire = if (has_next) wideChunkWireBytes(next_c, total_bytes, chunk_bytes) else 0;
+
+        var got_data: [MAX_PEERS]bool = @splat(false);
+        var recv_slots: [MAX_PEERS]u8 = @splat(0);
+        var sent_next: [MAX_PEERS]bool = @splat(!pipeline_next);
+        var next_buf_prepared = !pipeline_next;
+        got_data[host.rank] = true;
+        sent_next[host.rank] = true;
+
+        for (host.peers, 0..) |peer, p| {
+            if (p != host.rank) peer.resetStall();
+        }
+
+        while (true) {
+            if (!next_buf_prepared and send_inflight[next_slot] == 0) {
+                const sbuf = host.sendBuf(next_slot, 0);
+                WidePool.parallelCopy(pool, sbuf[0..next_len], in_ptr[next_off..][0..next_len]);
+                if (next_wire > next_len) @memset(sbuf[next_len..next_wire], 0);
+                next_buf_prepared = true;
+            }
+            var all_done = true;
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                if (!got_data[p] or !sent_next[p] or (!next_buf_prepared and peer.pendingSends() > 0)) {
+                    var done: [PIPELINE]usize = @splat(0);
+                    _ = try peer.pollEvents(&done);
+                    for (0..WIDE_PIPELINE) |s| send_inflight[s] -|= done[s];
+                }
+                if (!got_data[p]) {
+                    if (peer.popArrived()) |arr| {
+                        recv_slots[p] = try validateWideArrived(arr, wideChunkWireBytes(r, total_bytes, chunk_bytes));
+                        got_data[p] = true;
+                    }
+                }
+                if (!sent_next[p] and next_buf_prepared and peer.readyReceived() > 0) {
+                    peer.consumeReady();
+                    try host.postSendToPeer(p, next_slot, next_wire);
+                    send_inflight[next_slot] += 1;
+                    sent_next[p] = true;
+                }
+                if (!got_data[p] or !sent_next[p]) all_done = false;
+            }
+            if (all_done) break;
+        }
+
+        // Chunk `r + 1` (if `pipeline_next`) is now in flight on the wire while we reduce chunk `r`.
+        const r_off = r * chunk_bytes;
+        const r_len = @min(chunk_bytes, total_bytes - r_off);
+        const dst_slice = out_ptr[r_off..][0..r_len];
+        const own_slice = host.sendBuf(r_slot, 0)[0..r_len];
+        if (size == 2) {
+            const peer_rank: usize = 1 - host.rank;
+            const peer_slice = host.peers[peer_rank].recvData(recv_slots[peer_rank])[0..r_len];
+            if (host.rank == 0) {
+                WidePool.parallelReduceAdd2(pool, dt, own_slice, peer_slice, dst_slice);
+            } else {
+                WidePool.parallelReduceAdd2(pool, dt, peer_slice, own_slice, dst_slice);
+            }
+        } else if (size == 4) {
+            var slices: [4][]const u8 = undefined;
+            for (0..4) |p| {
+                slices[p] = if (p == host.rank) own_slice else host.peers[p].recvData(recv_slots[p])[0..r_len];
+            }
+            WidePool.parallelReduceSum4(pool, dt, slices[0], slices[1], slices[2], slices[3], dst_slice);
+        } else {
+            for (0..size) |p| {
+                const s = if (p == host.rank) own_slice else host.peers[p].recvData(recv_slots[p])[0..r_len];
+                if (p == 0) {
+                    WidePool.parallelCopy(pool, dst_slice, s);
+                } else {
+                    WidePool.parallelReduceAddInplace(pool, dt, s, dst_slice);
+                }
+            }
+        }
+
+        // Slot `r_slot` is consumed; re-post recv + credit for `r + 2` (or run chunk `r + 1` when depth == 1).
+        if (active_depth == 2 and r + 2 < total_chunks) {
+            const wire_fut = wideChunkWireBytes(r + 2, total_bytes, chunk_bytes);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.postRecvBytes(r_slot, wire_fut);
+                try peer.announceReady();
+            }
+        } else if (active_depth == 1 and has_next) {
+            try drainWideSends(host, &send_inflight);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.postRecvBytes(0, next_wire);
+                try peer.announceReady();
+            }
+            const sbuf = host.sendBuf(0, 0);
+            WidePool.parallelCopy(pool, sbuf[0..next_len], in_ptr[next_off..][0..next_len]);
+            if (next_wire > next_len) @memset(sbuf[next_len..next_wire], 0);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.awaitReady(null);
+            }
+            for (host.peers, 0..) |_, p| {
+                if (p == host.rank) continue;
+                try host.postSendToPeer(p, 0, next_wire);
+                send_inflight[0] += 1;
+            }
+        }
+    }
+
+    try drainWideSends(host, &send_inflight);
+}
+
+/// Sliding-window wide sumScatter for TP4 / size > 2: drives all `size - 1` peer TB5 links in parallel,
+/// overlapping chunk `r + 1` transfers with multi-threaded 4-way rank-ordered NEON reduction of chunk `r`.
+pub fn wideSumScatterWith(
+    comptime dt: DType,
+    host: WideHost,
+    in_ptr: [*]const u8,
+    out_ptr: [*]u8,
+    shard_elems: usize,
+    stride_elems: usize,
+    chunk_bytes_in: usize,
+    depth_in: usize,
+    staging: []u8,
+    pool: ?*WidePool,
+) !void {
+    if (shard_elems == 0) return;
+    const elem_b = dt.elemBytes();
+    const chunk_elems = @max(@as(usize, 1), chunk_bytes_in / elem_b);
+    const chunk_bytes = chunk_elems * elem_b;
+    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    const total_bytes = shard_elems * elem_b;
+    const total_chunks = (shard_elems + chunk_elems - 1) / chunk_elems;
+    const size = host.peers.len;
+    const active_depth: usize = @min(@max(depth_in, 1), @min(widePipelineDepth(chunk_bytes), total_chunks));
+    const our_in = in_ptr + host.rank * stride_elems * elem_b;
+
+    var send_inflight: [WIDE_PIPELINE]usize = @splat(0);
+
+    const stagePeerChunks = struct {
+        fn copy(
+            h: WideHost,
+            slot: usize,
+            in_base: [*]const u8,
+            stride_b: usize,
+            off_b: usize,
+            actual_b: usize,
+            wire_b: usize,
+            wp: ?*WidePool,
+        ) void {
+            var dsts: [MAX_PEERS][*]u8 = undefined;
+            var srcs: [MAX_PEERS][*]const u8 = undefined;
+            var n: usize = 0;
+            for (0..h.peers.len) |p| {
+                if (p == h.rank) continue;
+                dsts[n] = h.sendBuf(slot, p);
+                srcs[n] = in_base + p * stride_b + off_b;
+                n += 1;
+            }
+            WidePool.parallelCopyMulti(wp, dsts[0..n], srcs[0..n], actual_b);
+            if (wire_b > actual_b) {
+                for (dsts[0..n]) |d| @memset(d[actual_b..wire_b], 0);
+            }
+        }
+    }.copy;
+
+    const stride_bytes = stride_elems * elem_b;
+
+    const wire0 = wideChunkWireBytes(0, total_bytes, chunk_bytes);
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank) continue;
+        try peer.postRecvBytes(0, wire0);
+        try peer.announceReady();
+    }
+    const len0 = @min(chunk_bytes, total_bytes);
+    stagePeerChunks(host, 0, in_ptr, stride_bytes, 0, len0, wire0, pool);
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank) continue;
+        try peer.awaitReady(null);
+    }
+    for (host.peers, 0..) |_, p| {
+        if (p == host.rank) continue;
+        try host.postSendToPeer(p, 0, wire0);
+        send_inflight[0] += 1;
+    }
+
+    if (active_depth == 2) {
+        const wire1 = wideChunkWireBytes(1, total_bytes, chunk_bytes);
+        for (host.peers, 0..) |peer, p| {
+            if (p == host.rank) continue;
+            try peer.postRecvBytes(1, wire1);
+            try peer.announceReady();
+        }
+    }
+
+    for (0..total_chunks) |r| {
+        const r_slot = r % active_depth;
+        const next_c = r + 1;
+        const has_next = next_c < total_chunks;
+        const pipeline_next = (active_depth == 2) and has_next;
+        const next_slot = next_c % active_depth;
+        const next_off = next_c * chunk_bytes;
+        const next_len = if (has_next) @min(chunk_bytes, total_bytes - next_off) else 0;
+        const next_wire = if (has_next) wideChunkWireBytes(next_c, total_bytes, chunk_bytes) else 0;
+
+        var got_data: [MAX_PEERS]bool = @splat(false);
+        var recv_slots: [MAX_PEERS]u8 = @splat(0);
+        var sent_next: [MAX_PEERS]bool = @splat(!pipeline_next);
+        var next_buf_prepared = !pipeline_next;
+        got_data[host.rank] = true;
+        sent_next[host.rank] = true;
+
+        for (host.peers, 0..) |peer, p| {
+            if (p != host.rank) peer.resetStall();
+        }
+
+        while (true) {
+            if (!next_buf_prepared and send_inflight[next_slot] == 0) {
+                stagePeerChunks(host, next_slot, in_ptr, stride_bytes, next_off, next_len, next_wire, pool);
+                next_buf_prepared = true;
+            }
+            var all_done = true;
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                if (!got_data[p] or !sent_next[p] or (!next_buf_prepared and peer.pendingSends() > 0)) {
+                    var done: [PIPELINE]usize = @splat(0);
+                    _ = try peer.pollEvents(&done);
+                    for (0..WIDE_PIPELINE) |s| send_inflight[s] -|= done[s];
+                }
+                if (!got_data[p]) {
+                    if (peer.popArrived()) |arr| {
+                        recv_slots[p] = try validateWideArrived(arr, wideChunkWireBytes(r, total_bytes, chunk_bytes));
+                        got_data[p] = true;
+                    }
+                }
+                if (!sent_next[p] and next_buf_prepared and peer.readyReceived() > 0) {
+                    peer.consumeReady();
+                    try host.postSendToPeer(p, next_slot, next_wire);
+                    send_inflight[next_slot] += 1;
+                    sent_next[p] = true;
+                }
+                if (!got_data[p] or !sent_next[p]) all_done = false;
+            }
+            if (all_done) break;
+        }
+
+        const r_off = r * chunk_bytes;
+        const r_len = @min(chunk_bytes, total_bytes - r_off);
+        const dst_slice = out_ptr[r_off..][0..r_len];
+        const own_slice = our_in[r_off..][0..r_len];
+        if (size == 4) {
+            var slices: [4][]const u8 = undefined;
+            for (0..4) |p| {
+                slices[p] = if (p == host.rank) own_slice else host.peers[p].recvData(recv_slots[p])[0..r_len];
+            }
+            WidePool.parallelReduceSum4(pool, dt, slices[0], slices[1], slices[2], slices[3], dst_slice);
+        } else {
+            const need_stage = (our_in == out_ptr) and (host.rank > 0);
+            const own_src: []const u8 = if (need_stage) blk: {
+                WidePool.parallelCopy(pool, staging[0..r_len], own_slice);
+                break :blk staging[0..r_len];
+            } else own_slice;
+            for (0..size) |p| {
+                const s = if (p == host.rank) own_src else host.peers[p].recvData(recv_slots[p])[0..r_len];
+                if (p == 0) {
+                    if (s.ptr != dst_slice.ptr) WidePool.parallelCopy(pool, dst_slice, s);
+                } else {
+                    WidePool.parallelReduceAddInplace(pool, dt, s, dst_slice);
+                }
+            }
+        }
+
+        if (active_depth == 2 and r + 2 < total_chunks) {
+            const wire_fut = wideChunkWireBytes(r + 2, total_bytes, chunk_bytes);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.postRecvBytes(r_slot, wire_fut);
+                try peer.announceReady();
+            }
+        } else if (active_depth == 1 and has_next) {
+            try drainWideSends(host, &send_inflight);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.postRecvBytes(0, next_wire);
+                try peer.announceReady();
+            }
+            stagePeerChunks(host, 0, in_ptr, stride_bytes, next_off, next_len, next_wire, pool);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.awaitReady(null);
+            }
+            for (host.peers, 0..) |_, p| {
+                if (p == host.rank) continue;
+                try host.postSendToPeer(p, 0, next_wire);
+                send_inflight[0] += 1;
+            }
+        }
+    }
+
+    try drainWideSends(host, &send_inflight);
+}
+
+/// Fused continuous 2-deep sliding-window reduce-scatter + all-gather for TP4 / `size > 2` (`total_chunks >= 2`).
+/// Eliminates the inter-phase wire drain and cold allGather handshake while keeping exact rank-ordered parity.
+pub fn wideAllSumMeshWith(
+    comptime dt: DType,
+    sc_host: WideHost,
+    ag_host: WideHost,
+    in_ptr: [*]const u8,
+    out_ptr: [*]u8,
+    shard_elems: usize,
+    chunk_bytes_in: usize,
+    depth_in: usize,
+    staging: []u8,
+    pool: ?*WidePool,
+) !void {
+    if (shard_elems == 0) return;
+    const elem_b = dt.elemBytes();
+    const chunk_elems = @max(@as(usize, 1), chunk_bytes_in / elem_b);
+    const chunk_bytes = chunk_elems * elem_b;
+    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    const total_bytes = shard_elems * elem_b;
+    const total_chunks = (shard_elems + chunk_elems - 1) / chunk_elems;
+    const size = sc_host.peers.len;
+    const shard_out = out_ptr + sc_host.rank * total_bytes;
+    if (total_chunks < 2 or depth_in < 2 or widePipelineDepth(chunk_bytes) < 2) {
+        try wideSumScatterWith(dt, sc_host, in_ptr, shard_out, shard_elems, shard_elems, chunk_bytes_in, depth_in, staging, pool);
+        return wideAllGatherWith(ag_host, shard_out, out_ptr, total_bytes, total_bytes, chunk_bytes, depth_in, pool);
+    }
+
+    const total_rounds = 2 * total_chunks;
+    const our_in = in_ptr + sc_host.rank * total_bytes;
+    var send_inflight: [WIDE_PIPELINE]usize = @splat(0);
+
+    const stageRs = struct {
+        fn copy(h: WideHost, slot: usize, in_base: [*]const u8, stride_b: usize, off_b: usize, actual_b: usize, wire_b: usize, wp: ?*WidePool) void {
+            var dsts: [MAX_PEERS][*]u8 = undefined;
+            var srcs: [MAX_PEERS][*]const u8 = undefined;
+            var n: usize = 0;
+            for (0..h.peers.len) |p| {
+                if (p == h.rank) continue;
+                dsts[n] = h.sendBuf(slot, p);
+                srcs[n] = in_base + p * stride_b + off_b;
+                n += 1;
+            }
+            WidePool.parallelCopyMulti(wp, dsts[0..n], srcs[0..n], actual_b);
+            if (wire_b > actual_b) {
+                for (dsts[0..n]) |d| @memset(d[actual_b..wire_b], 0);
+            }
+        }
+    }.copy;
+
+    const roundWire = struct {
+        fn get(k: usize, n_chunks: usize, total_b: usize, chunk_b: usize) usize {
+            const ci = if (k < n_chunks) k else k - n_chunks;
+            return wideChunkWireBytes(ci, total_b, chunk_b);
+        }
+    }.get;
+
+    const wire0 = roundWire(0, total_chunks, total_bytes, chunk_bytes);
+    for (sc_host.peers, 0..) |peer, p| {
+        if (p == sc_host.rank) continue;
+        try peer.postRecvBytes(0, wire0);
+        try peer.announceReady();
+    }
+    const len0 = @min(chunk_bytes, total_bytes);
+    stageRs(sc_host, 0, in_ptr, total_bytes, 0, len0, wire0, pool);
+    for (sc_host.peers, 0..) |peer, p| {
+        if (p == sc_host.rank) continue;
+        try peer.awaitReady(null);
+    }
+    for (sc_host.peers, 0..) |_, p| {
+        if (p == sc_host.rank) continue;
+        try sc_host.postSendToPeer(p, 0, wire0);
+        send_inflight[0] += 1;
+    }
+
+    const wire1 = roundWire(1, total_chunks, total_bytes, chunk_bytes);
+    for (sc_host.peers, 0..) |peer, p| {
+        if (p == sc_host.rank) continue;
+        try peer.postRecvBytes(1, wire1);
+        try peer.announceReady();
+    }
+
+    for (0..total_rounds) |r| {
+        const r_slot = r % WIDE_PIPELINE;
+        const next_c = r + 1;
+        const has_next = next_c < total_rounds;
+        const next_slot = next_c % WIDE_PIPELINE;
+        const next_is_ag = next_c >= total_chunks;
+        const next_ci = if (next_is_ag) next_c - total_chunks else next_c;
+        const next_off = next_ci * chunk_bytes;
+        const next_len = if (has_next) @min(chunk_bytes, total_bytes - next_off) else 0;
+        const next_wire = if (has_next) wideChunkWireBytes(next_ci, total_bytes, chunk_bytes) else 0;
+
+        var got_data: [MAX_PEERS]bool = @splat(false);
+        var recv_slots: [MAX_PEERS]u8 = @splat(0);
+        var sent_next: [MAX_PEERS]bool = @splat(!has_next);
+        var next_buf_prepared = !has_next;
+        got_data[sc_host.rank] = true;
+        sent_next[sc_host.rank] = true;
+
+        for (sc_host.peers, 0..) |peer, p| {
+            if (p != sc_host.rank) peer.resetStall();
+        }
+
+        while (true) {
+            if (!next_buf_prepared and send_inflight[next_slot] == 0) {
+                if (next_is_ag) {
+                    const sbuf = ag_host.sendBuf(next_slot, 0);
+                    WidePool.parallelCopy(pool, sbuf[0..next_len], shard_out[next_off..][0..next_len]);
+                    if (next_wire > next_len) @memset(sbuf[next_len..next_wire], 0);
+                } else {
+                    stageRs(sc_host, next_slot, in_ptr, total_bytes, next_off, next_len, next_wire, pool);
+                }
+                next_buf_prepared = true;
+            }
+            var all_done = true;
+            for (sc_host.peers, 0..) |peer, p| {
+                if (p == sc_host.rank) continue;
+                if (!got_data[p] or !sent_next[p] or (!next_buf_prepared and peer.pendingSends() > 0)) {
+                    var done: [PIPELINE]usize = @splat(0);
+                    _ = try peer.pollEvents(&done);
+                    for (0..WIDE_PIPELINE) |s| send_inflight[s] -|= done[s];
+                }
+                if (!got_data[p]) {
+                    if (peer.popArrived()) |arr| {
+                        recv_slots[p] = try validateWideArrived(arr, roundWire(r, total_chunks, total_bytes, chunk_bytes));
+                        got_data[p] = true;
+                    }
+                }
+                if (!sent_next[p] and next_buf_prepared and peer.readyReceived() > 0) {
+                    peer.consumeReady();
+                    if (next_is_ag) {
+                        try ag_host.postSendToPeer(p, next_slot, next_wire);
+                    } else {
+                        try sc_host.postSendToPeer(p, next_slot, next_wire);
+                    }
+                    send_inflight[next_slot] += 1;
+                    sent_next[p] = true;
+                }
+                if (!got_data[p] or !sent_next[p]) all_done = false;
+            }
+            if (all_done) break;
+        }
+
+        if (r < total_chunks) {
+            const r_off = r * chunk_bytes;
+            const r_len = @min(chunk_bytes, total_bytes - r_off);
+            const dst_slice = shard_out[r_off..][0..r_len];
+            const own_slice = our_in[r_off..][0..r_len];
+            if (size == 4) {
+                var slices: [4][]const u8 = undefined;
+                for (0..4) |p| {
+                    slices[p] = if (p == sc_host.rank) own_slice else sc_host.peers[p].recvData(recv_slots[p])[0..r_len];
+                }
+                WidePool.parallelReduceSum4(pool, dt, slices[0], slices[1], slices[2], slices[3], dst_slice);
+            } else {
+                const need_stage = (our_in == shard_out) and (sc_host.rank > 0);
+                const own_src: []const u8 = if (need_stage) blk: {
+                    WidePool.parallelCopy(pool, staging[0..r_len], own_slice);
+                    break :blk staging[0..r_len];
+                } else own_slice;
+                for (0..size) |p| {
+                    const s = if (p == sc_host.rank) own_src else sc_host.peers[p].recvData(recv_slots[p])[0..r_len];
+                    if (p == 0) {
+                        if (s.ptr != dst_slice.ptr) WidePool.parallelCopy(pool, dst_slice, s);
+                    } else {
+                        WidePool.parallelReduceAddInplace(pool, dt, s, dst_slice);
+                    }
+                }
+            }
+        } else {
+            const ar = r - total_chunks;
+            const r_off = ar * chunk_bytes;
+            const r_len = @min(chunk_bytes, total_bytes - r_off);
+            var dsts: [MAX_PEERS][*]u8 = undefined;
+            var srcs: [MAX_PEERS][*]const u8 = undefined;
+            var n_cp: usize = 0;
+            for (sc_host.peers, 0..) |peer, p| {
+                if (p == sc_host.rank) continue;
+                dsts[n_cp] = out_ptr + p * total_bytes + r_off;
+                srcs[n_cp] = peer.recvData(recv_slots[p]);
+                n_cp += 1;
+            }
+            WidePool.parallelCopyMulti(pool, dsts[0..n_cp], srcs[0..n_cp], r_len);
+        }
+
+        if (r + 2 < total_rounds) {
+            const wire_fut = roundWire(r + 2, total_chunks, total_bytes, chunk_bytes);
+            for (sc_host.peers, 0..) |peer, p| {
+                if (p == sc_host.rank) continue;
+                try peer.postRecvBytes(r_slot, wire_fut);
+                try peer.announceReady();
+            }
+        }
+    }
+
+    try drainWideSends(sc_host, &send_inflight);
+}
+
+/// Sliding-window wide allGather (fixed equal length `n_bytes` per rank, placed at `out_ptr + p * stride`).
+pub fn wideAllGatherWith(
+    host: WideHost,
+    in_ptr: [*]const u8,
+    out_ptr: [*]u8,
+    n_bytes: usize,
+    stride: usize,
+    chunk_bytes: usize,
+    depth_in: usize,
+    pool: ?*WidePool,
+) !void {
+    if (n_bytes == 0) return;
+    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+    const our_data = out_ptr + host.rank * stride;
+    if (in_ptr != our_data) {
+        WidePool.parallelCopy(pool, our_data[0..n_bytes], in_ptr[0..n_bytes]);
+    }
+    const total_chunks = (n_bytes + chunk_bytes - 1) / chunk_bytes;
+    const active_depth: usize = @min(@max(depth_in, 1), @min(widePipelineDepth(chunk_bytes), total_chunks));
+    var send_inflight: [WIDE_PIPELINE]usize = @splat(0);
+
+    const wire0 = wideChunkWireBytes(0, n_bytes, chunk_bytes);
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank) continue;
+        try peer.postRecvBytes(0, wire0);
+        try peer.announceReady();
+    }
+    const len0 = @min(chunk_bytes, n_bytes);
+    const sbuf0 = host.sendBuf(0, 0);
+    WidePool.parallelCopy(pool, sbuf0[0..len0], our_data[0..len0]);
+    if (wire0 > len0) @memset(sbuf0[len0..wire0], 0);
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank) continue;
+        try peer.awaitReady(null);
+    }
+    for (host.peers, 0..) |_, p| {
+        if (p == host.rank) continue;
+        try host.postSendToPeer(p, 0, wire0);
+        send_inflight[0] += 1;
+    }
+
+    if (active_depth == 2) {
+        const wire1 = wideChunkWireBytes(1, n_bytes, chunk_bytes);
+        for (host.peers, 0..) |peer, p| {
+            if (p == host.rank) continue;
+            try peer.postRecvBytes(1, wire1);
+            try peer.announceReady();
+        }
+    }
+
+    for (0..total_chunks) |r| {
+        const r_slot = r % active_depth;
+        const next_c = r + 1;
+        const has_next = next_c < total_chunks;
+        const pipeline_next = (active_depth == 2) and has_next;
+        const next_slot = next_c % active_depth;
+        const next_off = next_c * chunk_bytes;
+        const next_len = if (has_next) @min(chunk_bytes, n_bytes - next_off) else 0;
+        const next_wire = if (has_next) wideChunkWireBytes(next_c, n_bytes, chunk_bytes) else 0;
+
+        var got_data: [MAX_PEERS]bool = @splat(false);
+        var recv_slots: [MAX_PEERS]u8 = @splat(0);
+        var sent_next: [MAX_PEERS]bool = @splat(!pipeline_next);
+        var next_buf_prepared = !pipeline_next;
+        got_data[host.rank] = true;
+        sent_next[host.rank] = true;
+
+        for (host.peers, 0..) |peer, p| {
+            if (p != host.rank) peer.resetStall();
+        }
+
+        while (true) {
+            if (!next_buf_prepared and send_inflight[next_slot] == 0) {
+                const sbuf = host.sendBuf(next_slot, 0);
+                WidePool.parallelCopy(pool, sbuf[0..next_len], our_data[next_off..][0..next_len]);
+                if (next_wire > next_len) @memset(sbuf[next_len..next_wire], 0);
+                next_buf_prepared = true;
+            }
+            var all_done = true;
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                if (!got_data[p] or !sent_next[p] or (!next_buf_prepared and peer.pendingSends() > 0)) {
+                    var done: [PIPELINE]usize = @splat(0);
+                    _ = try peer.pollEvents(&done);
+                    for (0..WIDE_PIPELINE) |s| send_inflight[s] -|= done[s];
+                }
+                if (!got_data[p]) {
+                    if (peer.popArrived()) |arr| {
+                        recv_slots[p] = try validateWideArrived(arr, wideChunkWireBytes(r, n_bytes, chunk_bytes));
+                        got_data[p] = true;
+                    }
+                }
+                if (!sent_next[p] and next_buf_prepared and peer.readyReceived() > 0) {
+                    peer.consumeReady();
+                    try host.postSendToPeer(p, next_slot, next_wire);
+                    send_inflight[next_slot] += 1;
+                    sent_next[p] = true;
+                }
+                if (!got_data[p] or !sent_next[p]) all_done = false;
+            }
+            if (all_done) break;
+        }
+
+        const r_off = r * chunk_bytes;
+        const r_len = @min(chunk_bytes, n_bytes - r_off);
+        var dsts: [MAX_PEERS][*]u8 = undefined;
+        var srcs: [MAX_PEERS][*]const u8 = undefined;
+        var n_cp: usize = 0;
+        for (host.peers, 0..) |peer, p| {
+            if (p == host.rank) continue;
+            dsts[n_cp] = out_ptr + p * stride + r_off;
+            srcs[n_cp] = peer.recvData(recv_slots[p]);
+            n_cp += 1;
+        }
+        WidePool.parallelCopyMulti(pool, dsts[0..n_cp], srcs[0..n_cp], r_len);
+
+        if (active_depth == 2 and r + 2 < total_chunks) {
+            const wire_fut = wideChunkWireBytes(r + 2, n_bytes, chunk_bytes);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.postRecvBytes(r_slot, wire_fut);
+                try peer.announceReady();
+            }
+        } else if (active_depth == 1 and has_next) {
+            try drainWideSends(host, &send_inflight);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.postRecvBytes(0, next_wire);
+                try peer.announceReady();
+            }
+            const sbuf = host.sendBuf(0, 0);
+            WidePool.parallelCopy(pool, sbuf[0..next_len], our_data[next_off..][0..next_len]);
+            if (next_wire > next_len) @memset(sbuf[next_len..next_wire], 0);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                try peer.awaitReady(null);
+            }
+            for (host.peers, 0..) |_, p| {
+                if (p == host.rank) continue;
+                try host.postSendToPeer(p, 0, next_wire);
+                send_inflight[0] += 1;
+            }
+        }
+    }
+
+    try drainWideSends(host, &send_inflight);
+}
+
+/// Sliding-window variable-length byte `allGather` across a full mesh (supports 0-byte ranks and multi-MB ranks
+/// with zero wasted zero-padding on asymmetric transfers).
+pub fn wideAllGatherVarWith(
+    host: WideHost,
+    local: []const u8,
+    out_data: []u8,
+    offsets: []const usize,
+    lens: []const usize,
+    chunk_bytes: usize,
+    depth_in: usize,
+    pool: ?*WidePool,
+) !void {
+    const size = host.peers.len;
+    std.debug.assert(offsets.len == size and lens.len == size and local.len == lens[host.rank]);
+    if (local.len > 0) {
+        WidePool.parallelCopy(pool, out_data[offsets[host.rank]..][0..local.len], local);
+    }
+
+    const tx_chunks: usize = if (local.len == 0) 0 else (local.len + chunk_bytes - 1) / chunk_bytes;
+    var rx_chunks: [MAX_PEERS]usize = @splat(0);
+    var rounds: [MAX_PEERS]usize = @splat(0);
+    var max_rounds: usize = 0;
+    for (0..size) |p| {
+        if (p == host.rank) continue;
+        rx_chunks[p] = if (lens[p] == 0) 0 else (lens[p] + chunk_bytes - 1) / chunk_bytes;
+        rounds[p] = @max(tx_chunks, rx_chunks[p]);
+        max_rounds = @max(max_rounds, rounds[p]);
+    }
+    if (max_rounds == 0) return;
+    if (chunk_bytes + 2 * Connection.ready_bytes >= TB5_MAX_POSTED_RECV_BYTES) return error.JacclRecvTooLarge;
+
+    const active_depth: usize = @min(@max(depth_in, 1), @min(widePipelineDepth(chunk_bytes), max_rounds));
+    var send_inflight: [WIDE_PIPELINE]usize = @splat(0);
+
+    // Round 0 prime on every peer with rounds[p] > 0.
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank or rounds[p] == 0) continue;
+        if (0 < rx_chunks[p]) {
+            try peer.postRecvBytes(0, wideChunkWireBytes(0, lens[p], chunk_bytes));
+        }
+        try peer.announceReady();
+    }
+    const wire0_tx = if (0 < tx_chunks) wideChunkWireBytes(0, local.len, chunk_bytes) else 0;
+    if (0 < tx_chunks) {
+        const len0 = @min(chunk_bytes, local.len);
+        const sbuf0 = host.sendBuf(0, 0);
+        WidePool.parallelCopy(pool, sbuf0[0..len0], local[0..len0]);
+        if (wire0_tx > len0) @memset(sbuf0[len0..wire0_tx], 0);
+    }
+    for (host.peers, 0..) |peer, p| {
+        if (p == host.rank or rounds[p] == 0) continue;
+        try peer.awaitReady(null);
+    }
+    if (0 < tx_chunks) {
+        for (host.peers, 0..) |_, p| {
+            if (p == host.rank or rounds[p] == 0) continue;
+            try host.postSendToPeer(p, 0, wire0_tx);
+            send_inflight[0] += 1;
+        }
+    }
+
+    // Pipeline round 1 recv + credit on every peer with rounds[p] >= 2.
+    if (active_depth == 2) {
+        for (host.peers, 0..) |peer, p| {
+            if (p == host.rank or rounds[p] < 2) continue;
+            if (1 < rx_chunks[p]) {
+                try peer.postRecvBytes(1, wideChunkWireBytes(1, lens[p], chunk_bytes));
+            }
+            try peer.announceReady();
+        }
+    }
+
+    for (0..max_rounds) |r| {
+        const r_slot = r % active_depth;
+        const next_c = r + 1;
+        const next_slot = next_c % active_depth;
+        const has_next_tx = next_c < tx_chunks;
+        const pipeline_any_next = (active_depth == 2) and (next_c < max_rounds);
+        const need_tx_buf = pipeline_any_next and has_next_tx;
+        const next_off = next_c * chunk_bytes;
+        const next_len = if (has_next_tx) @min(chunk_bytes, local.len - next_off) else 0;
+        const next_wire_tx = if (has_next_tx) wideChunkWireBytes(next_c, local.len, chunk_bytes) else 0;
+
+        var got_data: [MAX_PEERS]bool = @splat(true);
+        var recv_slots: [MAX_PEERS]u8 = @splat(0);
+        var sent_next: [MAX_PEERS]bool = @splat(true);
+        var next_buf_prepared = !need_tx_buf;
+        for (0..size) |p| {
+            if (p == host.rank) continue;
+            if (r < rx_chunks[p]) got_data[p] = false;
+            if (active_depth == 2 and next_c < rounds[p]) sent_next[p] = false;
+            if (r < rounds[p]) host.peers[p].resetStall();
+        }
+
+        while (true) {
+            if (!next_buf_prepared and send_inflight[next_slot] == 0) {
+                const sbuf = host.sendBuf(next_slot, 0);
+                WidePool.parallelCopy(pool, sbuf[0..next_len], local[next_off..][0..next_len]);
+                if (next_wire_tx > next_len) @memset(sbuf[next_len..next_wire_tx], 0);
+                next_buf_prepared = true;
+            }
+            var all_done = true;
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank) continue;
+                if (!got_data[p] or !sent_next[p] or (!next_buf_prepared and peer.pendingSends() > 0)) {
+                    var done: [PIPELINE]usize = @splat(0);
+                    _ = try peer.pollEvents(&done);
+                    for (0..WIDE_PIPELINE) |s| send_inflight[s] -|= done[s];
+                }
+                if (!got_data[p]) {
+                    if (peer.popArrived()) |arr| {
+                        recv_slots[p] = try validateWideArrived(arr, wideChunkWireBytes(r, lens[p], chunk_bytes));
+                        got_data[p] = true;
+                    }
+                }
+                if (!sent_next[p] and next_buf_prepared and peer.readyReceived() > 0) {
+                    peer.consumeReady();
+                    if (has_next_tx) {
+                        try host.postSendToPeer(p, next_slot, next_wire_tx);
+                        send_inflight[next_slot] += 1;
+                    }
+                    sent_next[p] = true;
+                }
+                if (!got_data[p] or !sent_next[p]) all_done = false;
+            }
+            if (all_done) break;
+        }
+
+        const r_off = r * chunk_bytes;
+        for (host.peers, 0..) |peer, p| {
+            if (p == host.rank or r >= rx_chunks[p]) continue;
+            const r_len = @min(chunk_bytes, lens[p] - r_off);
+            WidePool.parallelCopy(pool, out_data[offsets[p] + r_off ..][0..r_len], peer.recvData(recv_slots[p])[0..r_len]);
+        }
+
+        if (active_depth == 2) {
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank or r + 2 >= rounds[p]) continue;
+                if (r + 2 < rx_chunks[p]) {
+                    try peer.postRecvBytes(r_slot, wideChunkWireBytes(r + 2, lens[p], chunk_bytes));
+                }
+                try peer.announceReady();
+            }
+        } else if (next_c < max_rounds) {
+            try drainWideSends(host, &send_inflight);
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank or next_c >= rounds[p]) continue;
+                if (next_c < rx_chunks[p]) {
+                    try peer.postRecvBytes(0, wideChunkWireBytes(next_c, lens[p], chunk_bytes));
+                }
+                try peer.announceReady();
+            }
+            if (has_next_tx) {
+                const sbuf = host.sendBuf(0, 0);
+                WidePool.parallelCopy(pool, sbuf[0..next_len], local[next_off..][0..next_len]);
+                if (next_wire_tx > next_len) @memset(sbuf[next_len..next_wire_tx], 0);
+            }
+            for (host.peers, 0..) |peer, p| {
+                if (p == host.rank or next_c >= rounds[p]) continue;
+                try peer.awaitReady(null);
+            }
+            if (has_next_tx) {
+                for (host.peers, 0..) |_, p| {
+                    if (p == host.rank or next_c >= rounds[p]) continue;
+                    try host.postSendToPeer(p, 0, next_wire_tx);
+                    send_inflight[0] += 1;
+                }
+            }
+        }
+    }
+
+    try drainWideSends(host, &send_inflight);
+}
+
 /// Every peer posts its receives and announces them before any rank waits for readiness or sends.
 fn prepareMeshReceives(peers: []const MeshPeer, rank: usize, chunks: usize, bytes: usize) !void {
     std.debug.assert(chunks <= PIPELINE);
@@ -1605,6 +3059,16 @@ pub const MeshGroup = struct {
     /// Per-wire 2-slot send rotation for `allReduceTwoRankSingleChunk` so local SEND completion overlaps with next op.
     two_rank_send_slot: [RING_MAX_CONNS]usize = @splat(0),
     two_rank_slot_busy: [RING_MAX_CONNS][PIPELINE]bool = @splat(@splat(false)),
+    /// Wide RDMA path (`>= WIDE_MIN_BYTES`): lazily initialized on first wide collective so decode-only
+    /// groups pay 0 bytes and 0 extra threads.
+    wide_rdma_enabled: bool = true,
+    wide_chunk_bytes: usize = WIDE_DEFAULT_CHUNK_BYTES,
+    wide_depth: usize = WIDE_PIPELINE,
+    wide_ready: bool = false,
+    wide_send_buffers: ?[][]SharedBuffer = null,
+    wide_scatter_send_buffers: ?[][]SharedBuffer = null,
+    wide_staging: ?[][]u8 = null,
+    wide_pool: ?*WidePool = null,
 
     pub fn init(allocator: std.mem.Allocator, rank: usize, matrix: *const DeviceMatrix, coord_addr: []const u8, ordered_rs: bool, opts: FormOptions) !MeshGroup {
         if (!matrix.isValidMesh()) return error.JacclInvalidMesh;
@@ -1733,6 +3197,8 @@ pub const MeshGroup = struct {
         try sc.barrier();
 
         const timeout_ns = resolvedCollectiveTimeoutNs();
+        const wide_chunk = WIDE_DEFAULT_CHUNK_BYTES;
+        const wide_depth = widePipelineDepth(wide_chunk);
 
         var self = MeshGroup{
             .allocator = allocator,
@@ -1747,6 +3213,9 @@ pub const MeshGroup = struct {
             .send_buffers = send_buffers,
             .scatter_send_buffers = scatter_send_buffers,
             .staging_mem = staging_mem,
+            .wide_rdma_enabled = true,
+            .wide_chunk_bytes = wide_chunk,
+            .wide_depth = wide_depth,
         };
         for (self.conns) |wire| {
             for (wire) |*cn| {
@@ -1826,6 +3295,140 @@ pub const MeshGroup = struct {
         log.warn("[jaccl] rank {d}: TP4 fixed BF16 sum unavailable, using mesh readiness credits\n", .{self.rank});
     }
 
+    pub fn releaseWideBuffers(self: *MeshGroup) void {
+        if (self.wide_pool) |p| {
+            p.destroy(self.allocator);
+            self.wide_pool = null;
+        }
+        if (self.wide_staging) |ws| {
+            for (ws) |sm| self.allocator.free(sm);
+            self.allocator.free(ws);
+            self.wide_staging = null;
+        }
+        if (self.wide_scatter_send_buffers) |wsb| {
+            for (wsb) |wire| {
+                for (wire) |*b| b.deinit();
+                self.allocator.free(wire);
+            }
+            self.allocator.free(wsb);
+            self.wide_scatter_send_buffers = null;
+        }
+        if (self.wide_send_buffers) |wb| {
+            for (wb) |wire| {
+                for (wire) |*b| b.deinit();
+                self.allocator.free(wire);
+            }
+            self.allocator.free(wb);
+            self.wide_send_buffers = null;
+        }
+        for (self.conns) |wire| {
+            for (wire) |*cn| cn.releaseWideRecvPool();
+        }
+        self.wide_ready = false;
+    }
+
+    pub fn ensureWideBuffers(self: *MeshGroup) !void {
+        if (self.wide_ready) return;
+        const buf_bytes = self.wide_chunk_bytes;
+        errdefer self.releaseWideBuffers();
+
+        for (self.conns) |wire| {
+            for (wire, 0..) |*cn, p| {
+                if (p == self.rank) continue;
+                try cn.ensureWideRecvPool(buf_bytes);
+            }
+        }
+
+        self.wide_send_buffers = blk: {
+            const w_send = try self.allocator.alloc([]SharedBuffer, self.n_wires);
+            var ws_made: usize = 0;
+            errdefer {
+                for (w_send[0..ws_made]) |wire| {
+                    for (wire) |*b| b.deinit();
+                    self.allocator.free(wire);
+                }
+                self.allocator.free(w_send);
+            }
+            for (0..self.n_wires) |w| {
+                const mbufs = try self.allocator.alloc(SharedBuffer, WIDE_PIPELINE);
+                var mb_made: usize = 0;
+                errdefer {
+                    for (mbufs[0..mb_made]) |*b| b.deinit();
+                    self.allocator.free(mbufs);
+                }
+                for (mbufs) |*buf| {
+                    buf.* = try SharedBuffer.init(buf_bytes);
+                    mb_made += 1;
+                    for (self.conns[w]) |*cn| if (cn.pd) |pd| try buf.registerPd(pd);
+                }
+                w_send[w] = mbufs;
+                ws_made += 1;
+            }
+            break :blk w_send;
+        };
+
+        self.wide_scatter_send_buffers = blk: {
+            const w_scatter = try self.allocator.alloc([]SharedBuffer, self.n_wires);
+            var wsc_made: usize = 0;
+            errdefer {
+                for (w_scatter[0..wsc_made]) |wire| {
+                    for (wire) |*b| b.deinit();
+                    self.allocator.free(wire);
+                }
+                self.allocator.free(w_scatter);
+            }
+            for (0..self.n_wires) |w| {
+                if (self.size > 2) {
+                    const n_sc = WIDE_PIPELINE * self.size;
+                    const sbufs = try self.allocator.alloc(SharedBuffer, n_sc);
+                    var sb_made: usize = 0;
+                    errdefer {
+                        for (sbufs[0..sb_made]) |*b| b.deinit();
+                        self.allocator.free(sbufs);
+                    }
+                    for (0..WIDE_PIPELINE) |b| {
+                        for (0..self.size) |p| {
+                            const idx = b * self.size + p;
+                            if (p == self.rank) {
+                                sbufs[idx] = try SharedBuffer.init(64);
+                                sb_made += 1;
+                            } else {
+                                sbufs[idx] = try SharedBuffer.init(buf_bytes);
+                                sb_made += 1;
+                                if (self.conns[w][p].pd) |pd| try sbufs[idx].registerPd(pd);
+                            }
+                        }
+                    }
+                    w_scatter[w] = sbufs;
+                } else {
+                    w_scatter[w] = try self.allocator.alloc(SharedBuffer, 0);
+                }
+                wsc_made += 1;
+            }
+            break :blk w_scatter;
+        };
+
+        self.wide_staging = blk: {
+            const w_stage = try self.allocator.alloc([]u8, self.n_wires);
+            var st_made: usize = 0;
+            errdefer {
+                for (w_stage[0..st_made]) |sm| self.allocator.free(sm);
+                self.allocator.free(w_stage);
+            }
+            for (0..self.n_wires) |w| {
+                w_stage[w] = if (self.size > 2 and self.size != 4)
+                    try self.allocator.alloc(u8, buf_bytes)
+                else
+                    try self.allocator.alloc(u8, 0);
+                st_made += 1;
+            }
+            break :blk w_stage;
+        };
+
+        self.wide_pool = try WidePool.create(self.allocator, resolvedWideThreads());
+        self.wide_ready = true;
+    }
+
     pub fn deinit(self: *MeshGroup) void {
         const skip_drain = self.failure.isFailed() or self.failure.isCancelled();
         if (self.fixed_sum_peers) |peers| {
@@ -1839,6 +3442,12 @@ pub const MeshGroup = struct {
         if (!skip_drain) {
             for (0..self.n_wires) |w| self.drainWireSends(w) catch {};
         }
+        // Destroy QPs and CQs before deregistering send/scatter/wide MRs so cancelling mid-collective never
+        // leaves active WRs referencing those MRs (which makes `ibv_dereg_mr` fail and leaks pinned pages).
+        for (self.conns) |wire| {
+            for (wire) |*cn| cn.releaseQueue();
+        }
+        self.releaseWideBuffers();
         for (self.staging_mem) |sm| self.allocator.free(sm);
         self.allocator.free(self.staging_mem);
         for (self.scatter_send_buffers) |wire| {
@@ -1931,6 +3540,9 @@ pub const MeshGroup = struct {
                 return sumFourFixed(&fixed_peers, self.rank, self.sendBuf(0, 0), in_ptr[0..total_bytes], out_ptr);
             }
         }
+        if (self.wide_rdma_enabled and total_bytes >= WIDE_MIN_BYTES) {
+            try self.ensureWideBuffers();
+        }
         if (self.n_wires > 1 and total_bytes >= MESH_MULTI_WIRE_MIN_BYTES) {
             try self.allSumMultiWire(dt, in_ptr, out_ptr, count);
             return;
@@ -1996,6 +3608,9 @@ pub const MeshGroup = struct {
             var mesh_peers: [4]MeshPeer = undefined;
             for (self.conns[w], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
             return exchangeFour(.bf16_sum, FourExchangeHost.from(MeshGroup, self, &mesh_peers), w, in_ptr[0..n_bytes], out_ptr);
+        }
+        if (self.wide_rdma_enabled and self.wide_ready and n_bytes >= WIDE_MIN_BYTES) {
+            return self.allSumWireWide(dt, w, in_ptr, out_ptr, count);
         }
         const scatter = self.size > 2 and n_bytes > MESH_RS_MIN_BYTES;
         const window = PIPELINE * MAX_BUFFER_SIZE / elem_b;
@@ -2262,6 +3877,83 @@ pub const MeshGroup = struct {
         }
     }
 
+    const MeshWideCtx = struct {
+        grp: *MeshGroup,
+        wire: usize,
+        use_wide: bool,
+        use_scatter: bool,
+
+        fn sendBuf(raw: *anyopaque, slot: usize, peer: usize) [*]u8 {
+            const c0: *MeshWideCtx = @ptrCast(@alignCast(raw));
+            if (c0.use_wide) {
+                if (c0.use_scatter) return c0.grp.wide_scatter_send_buffers.?[c0.wire][slot * c0.grp.size + peer].data;
+                return c0.grp.wide_send_buffers.?[c0.wire][slot].data;
+            }
+            if (c0.use_scatter) return c0.grp.scatterSendBuf(c0.wire, slot, peer).data;
+            return c0.grp.sendBuf(c0.wire, slot).data;
+        }
+
+        fn postSendPeer(raw: *anyopaque, peer: usize, slot: usize, byte_len: usize) !void {
+            const c0: *MeshWideCtx = @ptrCast(@alignCast(raw));
+            const buf: *const SharedBuffer = if (c0.use_wide)
+                (if (c0.use_scatter) &c0.grp.wide_scatter_send_buffers.?[c0.wire][slot * c0.grp.size + peer] else &c0.grp.wide_send_buffers.?[c0.wire][slot])
+            else
+                (if (c0.use_scatter) c0.grp.scatterSendBuf(c0.wire, slot, peer) else c0.grp.sendBuf(c0.wire, slot));
+            const wr_id = (SEND_WR << 16) | (@as(u64, slot) << 8) | peer;
+            try c0.grp.conns[c0.wire][peer].postSendBytes(buf, byte_len, wr_id);
+        }
+    };
+
+    fn allSumWireWide(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
+        try self.drainWireSends(w);
+        const elem_b = dt.elemBytes();
+        const pool: ?*WidePool = if (self.n_wires == 1) self.wide_pool else null;
+        var peers_buf: [MAX_PEERS]WidePeer = undefined;
+        for (self.conns[w], 0..) |*cn, i| peers_buf[i] = WidePeer.from(Connection, cn, true);
+        const peers = peers_buf[0..self.size];
+
+        if (self.size == 2) {
+            var wctx: MeshWideCtx = .{ .grp = self, .wire = w, .use_wide = true, .use_scatter = false };
+            const host: WideHost = .{
+                .ctx = @ptrCast(&wctx),
+                .rank = self.rank,
+                .peers = peers,
+                .send_buf_fn = MeshWideCtx.sendBuf,
+                .post_send_peer_fn = MeshWideCtx.postSendPeer,
+            };
+            return wideAllReduceDirectWith(dt, host, in_ptr, out_ptr, count, self.wide_chunk_bytes, self.wide_depth, pool);
+        }
+
+        // TP4 / size > 2: ONE outer reduce-scatter + ONE outer all-gather across the entire wide tensor,
+        // driving all `size - 1` TB5 links simultaneously with sliding-window pipelining.
+        const chunk = count / self.size;
+        const base = chunk * self.size;
+        if (chunk > 0) {
+            var sc_ctx: MeshWideCtx = .{ .grp = self, .wire = w, .use_wide = true, .use_scatter = true };
+            const sc_host: WideHost = .{
+                .ctx = @ptrCast(&sc_ctx),
+                .rank = self.rank,
+                .peers = peers,
+                .send_buf_fn = MeshWideCtx.sendBuf,
+                .post_send_peer_fn = MeshWideCtx.postSendPeer,
+            };
+            var ag_ctx: MeshWideCtx = .{ .grp = self, .wire = w, .use_wide = true, .use_scatter = false };
+            const ag_host: WideHost = .{
+                .ctx = @ptrCast(&ag_ctx),
+                .rank = self.rank,
+                .peers = peers,
+                .send_buf_fn = MeshWideCtx.sendBuf,
+                .post_send_peer_fn = MeshWideCtx.postSendPeer,
+            };
+            var empty_stg: [0]u8 = .{};
+            const stg: []u8 = if (self.wide_staging) |ws| ws[w] else &empty_stg;
+            try wideAllSumMeshWith(dt, sc_host, ag_host, in_ptr, out_ptr, chunk, self.wide_chunk_bytes, self.wide_depth, stg, pool);
+        }
+        if (base < count) {
+            try self.allReduceDirect(dt, w, in_ptr + base * elem_b, out_ptr + base * elem_b, count - base);
+        }
+    }
+
     pub fn allGather(self: *MeshGroup, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize) !void {
         if (n_bytes == 0) return;
         if (self.size == 4 and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) {
@@ -2269,11 +3961,51 @@ pub const MeshGroup = struct {
             for (self.conns[0], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
             return exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, &mesh_peers), 0, in_ptr[0..n_bytes], out_ptr);
         }
+        if (self.wide_rdma_enabled and n_bytes >= WIDE_MIN_BYTES) {
+            try self.ensureWideBuffers();
+            try self.drainWireSends(0);
+            var peers_buf: [MAX_PEERS]WidePeer = undefined;
+            for (self.conns[0], 0..) |*cn, i| peers_buf[i] = WidePeer.from(Connection, cn, true);
+            var ag_ctx: MeshWideCtx = .{ .grp = self, .wire = 0, .use_wide = true, .use_scatter = false };
+            const host: WideHost = .{
+                .ctx = @ptrCast(&ag_ctx),
+                .rank = self.rank,
+                .peers = peers_buf[0..self.size],
+                .send_buf_fn = MeshWideCtx.sendBuf,
+                .post_send_peer_fn = MeshWideCtx.postSendPeer,
+            };
+            return wideAllGatherWith(host, in_ptr, out_ptr, n_bytes, n_bytes, self.wide_chunk_bytes, self.wide_depth, self.wide_pool);
+        }
         const window = PIPELINE * MAX_BUFFER_SIZE;
         var off: usize = 0;
         while (off < n_bytes) : (off += window) {
             try self.allGatherWire(0, in_ptr + off, out_ptr + off, @min(window, n_bytes - off), n_bytes);
         }
+    }
+
+    pub fn allGatherVar(self: *MeshGroup, local: []const u8, out_data: []u8, offsets: []const usize, lens: []const usize) !void {
+        var max_len: usize = 0;
+        for (lens) |l| max_len = @max(max_len, l);
+        if (max_len == 0) return;
+        try self.drainWireSends(0);
+        const use_wide = self.wide_rdma_enabled and max_len >= WIDE_MIN_BYTES;
+        if (use_wide) try self.ensureWideBuffers();
+        var peers_buf: [MAX_PEERS]WidePeer = undefined;
+        for (self.conns[0], 0..) |*cn, i| {
+            peers_buf[i] = if (use_wide) WidePeer.from(Connection, cn, true) else WidePeer.from(Connection, cn, false);
+        }
+        var ag_ctx: MeshWideCtx = .{ .grp = self, .wire = 0, .use_wide = use_wide, .use_scatter = false };
+        const host: WideHost = .{
+            .ctx = @ptrCast(&ag_ctx),
+            .rank = self.rank,
+            .peers = peers_buf[0..self.size],
+            .send_buf_fn = MeshWideCtx.sendBuf,
+            .post_send_peer_fn = MeshWideCtx.postSendPeer,
+        };
+        const chunk_b = if (use_wide) self.wide_chunk_bytes else MAX_BUFFER_SIZE;
+        const depth = if (use_wide) self.wide_depth else PIPELINE;
+        const pool: ?*WidePool = if (use_wide) self.wide_pool else null;
+        try wideAllGatherVarWith(host, local, out_data, offsets, lens, chunk_b, depth, pool);
     }
 
     fn allGatherWire(self: *MeshGroup, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize, stride: usize) !void {
@@ -2561,6 +4293,57 @@ pub const RingGroup = struct {
         }
     }
 
+    pub fn allGatherVar(self: *RingGroup, local: []const u8, out_data: []u8, offsets: []const usize, lens: []const usize) !void {
+        std.debug.assert(offsets.len == self.size and lens.len == self.size and local.len == lens[self.rank]);
+        if (local.len > 0) @memcpy(out_data[offsets[self.rank]..][0..local.len], local);
+        var send_rank: usize = self.rank;
+        var recv_rank: usize = (self.rank + self.size - 1) % self.size;
+        const step_bytes = MAX_BUFFER_SIZE;
+        for (0..self.size - 1) |_| {
+            const s_total = lens[send_rank];
+            const r_total = lens[recv_rank];
+            const tx_chunks: usize = if (s_total == 0) 0 else (s_total + step_bytes - 1) / step_bytes;
+            const rx_chunks: usize = if (r_total == 0) 0 else (r_total + step_bytes - 1) / step_bytes;
+            const n_rounds = @max(tx_chunks, rx_chunks);
+            for (0..n_rounds) |c_idx| {
+                const off_b = c_idx * step_bytes;
+                const has_rx = c_idx < rx_chunks;
+                const has_tx = c_idx < tx_chunks;
+                const r_len = if (has_rx) @min(step_bytes, r_total - off_b) else 0;
+                const s_len = if (has_tx) @min(step_bytes, s_total - off_b) else 0;
+                const r_xfer = ringWireBytes(r_len);
+                const s_xfer = ringWireBytes(s_len);
+                if (has_rx) {
+                    try self.left[0].postRecvBytes(0, r_xfer);
+                    try self.left[0].announceReady();
+                }
+                if (has_tx) try self.right[0].announceReady();
+                if (has_rx) try self.left[0].awaitReady(null);
+                if (has_tx) try self.right[0].awaitReady(null);
+                if (has_tx) {
+                    @memcpy(self.sBuf(0, 0, 0).data[0..s_len], out_data[offsets[send_rank] + off_b ..][0..s_len]);
+                    if (s_xfer > s_len) @memset(self.sBuf(0, 0, 0).data[s_len..s_xfer], 0);
+                    try self.right[0].postSendBytes(self.sBuf(0, 0, 0), s_xfer, (SEND_WR << 16) | 2);
+                }
+                var recv_done = !has_rx;
+                while (!recv_done or self.right[0].pending_sends > 0) {
+                    if (!recv_done) {
+                        _ = try self.left[0].pollEvents(null);
+                        if (self.left[0].popArrived()) |arr| {
+                            @memcpy(out_data[offsets[recv_rank] + off_b ..][0..r_len], self.left[0].recv_pool[arr.slot].data[0..r_len]);
+                            recv_done = true;
+                        }
+                    }
+                    if (self.right[0].pending_sends > 0) {
+                        _ = try self.right[0].pollEvents(null);
+                    }
+                }
+            }
+            send_rank = recv_rank;
+            recv_rank = (recv_rank + self.size - 1) % self.size;
+        }
+    }
+
     pub fn sendBytes(self: *RingGroup, in_ptr: [*]const u8, n_bytes: usize, dst: usize) !void {
         _ = dst;
         try self.right[0].sendMessage(self.sBuf(0, 0, 0), in_ptr[0..n_bytes]);
@@ -2792,6 +4575,128 @@ pub const JacclGroup = struct {
             .mesh => |*m| try m.allGather(in_ptr, out_ptr, elem_bytes),
             .ring => |*r| try r.allGather(in_ptr, out_ptr, elem_bytes),
         }
+    }
+
+    /// Two-phase variable-length byte `allGather` with an allocation-free 1-byte readiness vote so a
+    /// 1-rank oversize rejection, output OOM, or lazy wide-buffer setup failure aborts every peer
+    /// cleanly with zero timeout while keeping the wire synchronized across all ranks.
+    pub fn allGatherBytesWith(
+        comptime Channel: type,
+        ch: *Channel,
+        world_size: u32,
+        gpa: std.mem.Allocator,
+        local: []const u8,
+        max_peer_bytes: usize,
+        voted_abort: ?*bool,
+    ) !GatheredBytes {
+        if (voted_abort) |va| va.* = false;
+        const n_ranks: usize = @intCast(world_size);
+        const local_oversize = local.len > max_peer_bytes;
+        const my_len: u64 = if (local_oversize) std.math.maxInt(u64) else @intCast(local.len);
+        var all_lens_u64: [MAX_PEERS]u64 = @splat(0);
+        try ch.allGatherFixed(std.mem.asBytes(&my_len).ptr, std.mem.sliceAsBytes(all_lens_u64[0..n_ranks]).ptr, @sizeOf(u64));
+
+        var offsets: [MAX_PEERS]usize = @splat(0);
+        var lens: [MAX_PEERS]usize = @splat(0);
+        var total: usize = 0;
+        var max_len: usize = 0;
+        var local_err: ?anyerror = if (local_oversize) error.JacclSendTooLarge else null;
+        for (0..n_ranks) |r| {
+            const raw_l = all_lens_u64[r];
+            if (raw_l == std.math.maxInt(u64)) {
+                if (local_err == null) local_err = error.JacclGatherAborted;
+                continue;
+            }
+            const l = std.math.cast(usize, raw_l) orelse {
+                if (local_err == null) local_err = error.JacclRecvTooLarge;
+                continue;
+            };
+            if (l > max_peer_bytes) {
+                if (local_err == null) local_err = error.JacclRecvTooLarge;
+                continue;
+            }
+            offsets[r] = total;
+            lens[r] = l;
+            max_len = @max(max_len, l);
+            total = std.math.add(usize, total, l) catch {
+                if (local_err == null) local_err = error.JacclRecvTooLarge;
+                continue;
+            };
+        }
+
+        const data: []u8 = if (local_err == null and total > 0)
+            gpa.alloc(u8, total) catch blk: {
+                local_err = error.OutOfMemory;
+                break :blk &.{};
+            }
+        else
+            &.{};
+        errdefer if (data.len > 0) gpa.free(data);
+
+        // Include lazy wide transport preparation before the readiness vote so a 1-rank buffer/MR
+        // allocation failure aborts every rank cleanly before entering `allGatherVar`.
+        if (local_err == null and max_len > 0) {
+            ch.prepareAllGatherVar(max_len) catch |e| {
+                local_err = e;
+            };
+        }
+
+        const my_ready = [1]u8{@intFromBool(local_err == null)};
+        var all_ready: [MAX_PEERS]u8 = @splat(0);
+        try ch.allGatherFixed(&my_ready, &all_ready, 1);
+        for (all_ready[0..n_ranks]) |ok| {
+            if (ok == 0) {
+                if (voted_abort) |va| va.* = true;
+                return local_err orelse error.JacclGatherAborted;
+            }
+        }
+
+        if (total > 0) {
+            try ch.allGatherVar(local, data, offsets[0..n_ranks], lens[0..n_ranks]);
+        }
+        return .{
+            .data = data,
+            .offsets = offsets,
+            .lens = lens,
+            .size = world_size,
+        };
+    }
+
+    fn allGatherFixed(self: *JacclGroup, in_ptr: [*]const u8, out_ptr: [*]u8, elem_bytes: usize) !void {
+        return self.allGather(in_ptr, out_ptr, elem_bytes);
+    }
+
+    fn prepareAllGatherVar(self: *JacclGroup, max_len: usize) !void {
+        switch (self.backend) {
+            .mesh => |*m| {
+                if (m.wide_rdma_enabled and max_len >= WIDE_MIN_BYTES) try m.ensureWideBuffers();
+            },
+            .ring => {},
+        }
+    }
+
+    fn allGatherVar(self: *JacclGroup, local: []const u8, data: []u8, offsets: []const usize, lens: []const usize) !void {
+        switch (self.backend) {
+            .mesh => |*m| try m.allGatherVar(local, data, offsets, lens),
+            .ring => |*r| try r.allGatherVar(local, data, offsets, lens),
+        }
+    }
+
+    /// Variable-length byte `allGather` across all ranks in the group, setting `voted_abort` when
+    /// every rank aborted cleanly during the pre-transfer readiness vote (leaving the wire intact).
+    pub fn allGatherBytesChecked(
+        self: *JacclGroup,
+        gpa: std.mem.Allocator,
+        local: []const u8,
+        max_peer_bytes: usize,
+        voted_abort: *bool,
+    ) !GatheredBytes {
+        return allGatherBytesWith(JacclGroup, self, self.world_size, gpa, local, max_peer_bytes, voted_abort);
+    }
+
+    /// Variable-length byte `allGather` across all ranks in the group.
+    pub fn allGatherBytes(self: *JacclGroup, gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize) !GatheredBytes {
+        return allGatherBytesWith(JacclGroup, self, self.world_size, gpa, local, max_peer_bytes, null);
     }
 
     /// Broadcasts `buf[0..bytes]` from `root` to every rank in place.
@@ -4589,4 +6494,24 @@ test "jaccl: a buffer whose region the device will not release keeps its memory"
     try t.expectEqual(pinned + 8192, pinned_bytes.load(.monotonic));
     try t.expectEqual(refused + 1, release_failures.load(.monotonic));
     std.c.free(pages);
+}
+
+test "jaccl: wide multi-threaded bf16 and f32 reductions match scalar reference across odd and 41MB sizes" {
+    try @import("jaccl_wide_test.zig").runWidePoolReductionParity();
+}
+
+test "jaccl: wide sliding-window TP2 and TP4 allSum enforce TB5 invariants and rank-ordered parity" {
+    try @import("jaccl_wide_test.zig").runWideSlidingWindowTp2AndTp4();
+}
+
+test "jaccl: wide sumScatter and allGather match allSum bit for bit on TP2 and TP4" {
+    try @import("jaccl_wide_test.zig").runWideSumScatterAllGatherParity();
+}
+
+test "jaccl: wide allGatherVar transfers asymmetric 0-byte and multi-MB ranks without padding waste" {
+    try @import("jaccl_wide_test.zig").runWideAllGatherVarAsymmetric();
+}
+
+test "jaccl: wide buffer sizing, lazy init OOM rollback, and MR teardown leave zero leaks or release failures" {
+    try @import("jaccl_wide_test.zig").runWideTeardownAndSizingInvariants();
 }

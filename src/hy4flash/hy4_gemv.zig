@@ -13,7 +13,9 @@ pub const max_rows: c_int = 16;
 pub const source: [:0]const u8 =
     \\using B4 = metal::vec<bfloat16_t, 4>;
     \\using F4 = metal::vec<float, 4>;
+    \\#ifndef SUSHI_METALLIB
     \\using X4 = metal::vec<decltype(x[0] + x[0]), 4>;
+    \\#endif
     \\constexpr int TM = 2;
     \\constexpr int NSG = 2;
     \\constexpr int TN = 4;
@@ -40,7 +42,12 @@ pub const source: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < MAX_R; ++r) {
     \\    if (r >= R) break;
-    \\    const X4 xv = *(const device X4*)(x + (size_t)r * (size_t)K + (size_t)bn);
+    \\#if defined(SUSHI_METALLIB)
+    \\    const float4 sv = sushi_fc_ld4(x, (size_t)r * (size_t)K + (size_t)bn, XT_DT);
+    \\#else
+    \\    const X4 sv = *(const device X4*)(x + (size_t)r * (size_t)K + (size_t)bn);
+    \\#endif
+    \\    const auto xv = sv;
     \\    cv[r] = F4(
     \\      static_cast<float>(static_cast<bfloat16_t>(xv[0])),
     \\      static_cast<float>(static_cast<bfloat16_t>(xv[1])),
@@ -88,8 +95,14 @@ pub const source: [:0]const u8 =
     \\  #pragma clang loop unroll(full)
     \\  for (int r = 0; r < MAX_R; ++r) {
     \\    if (r >= R) break;
-    \\    #pragma clang loop unroll(full)
-    \\    for (int tm = 0; tm < TM; ++tm) out[(size_t)r * (size_t)N + out_row + tm] = static_cast<OT>(static_cast<bfloat16_t>(result[r][tm]));
+    \\#pragma clang loop unroll(full)
+    \\    for (int tm = 0; tm < TM; ++tm) {
+    \\#ifdef SUSHI_METALLIB
+    \\      sushi_fc_st(out, (size_t)r * (size_t)N + out_row + tm, float(bfloat16_t(result[r][tm])), OT_DT);
+    \\#else
+    \\      out[(size_t)r * (size_t)N + out_row + tm] = static_cast<OT>(static_cast<bfloat16_t>(result[r][tm]));
+    \\#endif
+    \\    }
     \\  }
     \\}
 ;

@@ -158,14 +158,32 @@ pub const Range = struct {
     }
 };
 
+/// Optional initial cost priors for `Policy.initWithPriors` (e.g. resident loads with lower marginal row cost).
+pub const CostPriors = struct {
+    plain_ms: f32 = 28,
+    step_ms: f32 = Cost.prior_step,
+    draft_ms: f32 = 6,
+};
+
 pub const Policy = struct {
     pub const short_drafts: u32 = 2;
+    /// Adaptive solo draft-width ladder used when a model's block exceeds `default_block` (5),
+    /// starting at rung 1 (5 drafts) so prose/cold starts pay low draft latency and widening up
+    /// to full block only on high-acceptance streaks.
+    pub const draft_ladder = [_]u32{ 2, 5, 8, 12, 15 };
+    const ladder_up_thresh = [_]u32{ 2, 5, 7, 10, std.math.maxInt(u32) };
+    const ladder_down_thresh = [_]u32{ 0, 1, 4, 6, 9 };
+    const ladder_start_rung: u8 = 1;
+    const ladder_down_streak: u8 = 2;
+
     pub const gate_cfg: spec_cost_gate.EpisodeConfig = .{
         .episode_reprice = true,
         .fast_backoff = .{},
     };
 
     low_stages: u2 = 0,
+    draft_rung: u8 = ladder_start_rung,
+    rung_low_streak: u8 = 0,
     gate: spec_cost_gate.EpisodeGate = spec_cost_gate.EpisodeGate.init(gate_cfg),
     calib: dflash_policy.Calibration = identityCalibration(),
     cost: Cost = .{},
@@ -181,7 +199,45 @@ pub const Policy = struct {
     const group_prior_ema: f32 = 0.75;
 
     pub fn init(bounds: depth_bounds.Bounds, block_drafts: u32) Policy {
-        return .{ .range = Range.of(bounds, block_drafts) };
+        return initWithPriors(bounds, block_drafts, null);
+    }
+
+    pub fn initWithPriors(bounds: depth_bounds.Bounds, block_drafts: u32, priors: ?CostPriors) Policy {
+        var p: Policy = .{ .range = Range.of(bounds, block_drafts) };
+        if (priors) |pr| {
+            p.cost.plain_ms = pr.plain_ms;
+            p.cost.step_ms = pr.step_ms;
+            p.cost.prior = pr.step_ms;
+            p.cost.draft_ms = pr.draft_ms;
+        }
+        return p;
+    }
+
+    fn ladderTopRung(max_drafts_allowed: u32) u8 {
+        for (draft_ladder, 0..) |w, i| {
+            if (w >= max_drafts_allowed) return @intCast(i);
+        }
+        return @intCast(draft_ladder.len - 1);
+    }
+
+    fn updateDraftLadder(self: *Policy, accepted: u32) void {
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d <= default_block or self.range.min_rows != 1) return;
+        const top = ladderTopRung(max_d);
+        if (self.draft_rung > top) self.draft_rung = top;
+        const r = self.draft_rung;
+        if (r < top and accepted >= ladder_up_thresh[r]) {
+            self.draft_rung = r + 1;
+            self.rung_low_streak = 0;
+        } else if (r > 0 and accepted < ladder_down_thresh[r]) {
+            self.rung_low_streak +|= 1;
+            if (self.rung_low_streak >= ladder_down_streak) {
+                self.draft_rung = r - 1;
+                self.rung_low_streak = 0;
+            }
+        } else {
+            self.rung_low_streak = 0;
+        }
     }
 
     /// Whether this tick drafts a block or is a plain one-row step. A draft costs its forward whether or not any
@@ -194,7 +250,14 @@ pub const Policy = struct {
     }
 
     pub fn draftLimit(self: *const Policy) ?u32 {
-        return if (self.low_stages == 3 and self.range.min_rows == 1) short_drafts else null;
+        if (self.range.min_rows != 1) return null;
+        const max_d: u32 = self.range.max_rows -| 1;
+        if (max_d > default_block) {
+            const top = ladderTopRung(max_d);
+            const r = @min(self.draft_rung, top);
+            return if (r >= top) null else draft_ladder[r];
+        }
+        return if (self.low_stages == 3) short_drafts else null;
     }
 
     /// Pre-draft limit for a solo round: honors `draftLimit()` (when `forced == null`), clamps to
@@ -235,6 +298,8 @@ pub const Policy = struct {
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
         self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
+        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
+        self.updateDraftLadder(stage_accepted);
         self.calib.observeRound(p[0..n], verified - 1, accepted);
         self.cost.observeRound(verified, verify_ms, draft_ms);
         const round_ms: f32 = draft_ms + verify_ms;
@@ -248,6 +313,8 @@ pub const Policy = struct {
         const n = @min(conf.len, p.len);
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
         self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
+        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
+        self.updateDraftLadder(stage_accepted);
         if (verified > 1) self.calib.observeRound(p[0..n], verified - 1, accepted);
     }
 
@@ -495,7 +562,7 @@ const Logged = struct { u32, u32, f32, f32 };
 const fresh_prompt = [_]Logged{
     .{ 3, 1, 4.8, 33.6 }, .{ 2, 0, 4.7, 25.7 }, .{ 2, 0, 4.6, 25.9 }, .{ 3, 0, 4.6, 31.9 },
     .{ 3, 2, 4.6, 33.2 }, .{ 4, 0, 4.7, 39.9 }, .{ 3, 2, 4.6, 30.8 }, .{ 3, 2, 4.7, 32.5 },
-    .{ 1, 0, 0, 17.7 }, .{ 1, 0, 0, 18.8 }, .{ 1, 0, 0, 17.6 }, .{ 3, 2, 4.5, 31.4 },
+    .{ 1, 0, 0, 17.7 },   .{ 1, 0, 0, 18.8 },   .{ 1, 0, 0, 17.6 },   .{ 3, 2, 4.5, 31.4 },
     .{ 3, 1, 4.8, 32.3 }, .{ 3, 0, 4.8, 34.0 }, .{ 2, 0, 4.8, 23.1 }, .{ 3, 2, 5.0, 39.4 },
     .{ 4, 3, 4.7, 56.2 }, .{ 2, 0, 4.8, 25.0 }, .{ 2, 1, 4.8, 24.7 }, .{ 2, 1, 4.8, 26.7 },
     .{ 3, 2, 4.7, 37.7 }, .{ 3, 2, 4.8, 31.4 }, .{ 3, 1, 4.9, 32.4 }, .{ 2, 0, 4.7, 23.3 },
@@ -514,8 +581,9 @@ const fresh_prompt = [_]Logged{
     .{ 2, 1, 4.8, 24.9 }, .{ 2, 0, 5.0, 27.0 }, .{ 2, 0, 5.0, 30.6 }, .{ 2, 0, 4.8, 23.9 },
     .{ 3, 1, 5.2, 35.0 }, .{ 3, 0, 5.1, 32.2 }, .{ 3, 2, 5.0, 37.4 }, .{ 2, 1, 5.0, 26.3 },
     .{ 2, 0, 4.7, 30.1 }, .{ 3, 2, 5.0, 39.3 }, .{ 4, 0, 5.0, 75.0 }, .{ 1, 0, 0, 19.4 },
-    .{ 4, 3, 4.7, 48.6 }, .{ 4, 0, 4.8, 57.6 }, .{ 1, 0, 0, 23.4 }, .{ 2, 1, 4.6, 29.1 },
-    .{ 3, 2, 4.8, 45.4 }, .{ 3, 2, 4.8, 35.3 }, .{ 2, 1, 4.8, 31.1 }, .{ 2, 0, 4.9, 25.8 }, .{ 2, 0, 4.7, 25.7 },
+    .{ 4, 3, 4.7, 48.6 }, .{ 4, 0, 4.8, 57.6 }, .{ 1, 0, 0, 23.4 },   .{ 2, 1, 4.6, 29.1 },
+    .{ 3, 2, 4.8, 45.4 }, .{ 3, 2, 4.8, 35.3 }, .{ 2, 1, 4.8, 31.1 }, .{ 2, 0, 4.9, 25.8 },
+    .{ 2, 0, 4.7, 25.7 },
 };
 
 test "drafter rows: a stretch of plain steps ends after the three that price the step afresh when the tripping window pays against them" {
@@ -882,4 +950,95 @@ test "drafter rows: draftCap clamps solo drafting to --mtp-max-depth, remaining 
     try testing.expectEqual(@as(?u32, null), pinned.draftCap(.sweep, 6, 5, null));
     try testing.expectEqual(@as(?u32, null), tighter.draftCap(.{ .rows = 5 }, 5, 5, null));
     try testing.expectEqual(@as(?u32, null), tighter.draftCap(.sweep, 5, 5, null));
+}
+
+test "drafter rows: wide block (B=15) adaptive draftLimit ladder starts at 5, climbs on burst saturation, and steps down after 2 misses" {
+    var p = Policy.init(.{}, 15);
+    const conf = [_]f32{ 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0 };
+    // Starts at rung 1 (5 drafts) so prose & cold starts pay low draft cost.
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit());
+    try testing.expectEqual(@as(?u32, 5), p.draftCap(.off, null, 15, null));
+    try testing.expectEqual(@as(?u32, null), p.draftCap(.{ .rows = 16 }, 16, 15, null));
+    try testing.expectEqual(@as(?u32, null), p.draftCap(.sweep, 16, 15, null));
+
+    // Plateau at rung 5 (accepted = 1..4) holds at 5 and clears low streak; 2 consecutive 0-accept rounds drop to 2.
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit()); // 1 low round does not drop
+    p.observeRound(&conf, 6, 4, 2.1, 20);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit()); // 4/5 resets streak without widening past 5
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit());
+    p.observeRound(&conf, 6, 0, 2.1, 20);
+    try testing.expectEqual(@as(?u32, 2), p.draftLimit()); // 2 consecutive < 1 -> drops to 2
+
+    // Climb back up: 2 -> 5 -> 8 -> 12 -> null (full 15) on full 5/5 & burst saturation.
+    p.observeRound(&conf, 3, 1, 1.8, 18);
+    try testing.expectEqual(@as(?u32, 2), p.draftLimit()); // < 2 stays at 2
+    p.observeRound(&conf, 3, 2, 1.8, 18);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit());
+    p.observeRound(&conf, 6, 5, 2.2, 22);
+    try testing.expectEqual(@as(?u32, 8), p.draftLimit());
+    p.observeRound(&conf, 9, 7, 2.6, 26);
+    try testing.expectEqual(@as(?u32, 12), p.draftLimit());
+    p.observeRound(&conf, 13, 10, 3.1, 32);
+    try testing.expectEqual(@as(?u32, null), p.draftLimit()); // top rung = full 15
+
+    // Step down 1 rung per 2 consecutive rounds below down threshold: 15 -> 12 -> 8 -> 5.
+    p.observeRound(&conf, 16, 8, 3.5, 36);
+    try testing.expectEqual(@as(?u32, null), p.draftLimit());
+    p.observeRound(&conf, 16, 8, 3.5, 36);
+    try testing.expectEqual(@as(?u32, 12), p.draftLimit());
+
+    p.observeRound(&conf, 13, 5, 3.1, 32);
+    p.observeRound(&conf, 13, 5, 3.1, 32);
+    try testing.expectEqual(@as(?u32, 8), p.draftLimit());
+
+    p.observeRound(&conf, 9, 3, 2.6, 26);
+    p.observeRound(&conf, 9, 3, 2.6, 26);
+    try testing.expectEqual(@as(?u32, 5), p.draftLimit());
+
+    // Grouped rounds also advance and step down the adaptive ladder (never frozen at 5 in grouped mode).
+    var pg = Policy.init(.{}, 15);
+    try testing.expectEqual(@as(?u32, 5), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 6, 5);
+    try testing.expectEqual(@as(?u32, 8), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 9, 7);
+    try testing.expectEqual(@as(?u32, 12), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 13, 10);
+    try testing.expectEqual(@as(?u32, null), pg.draftLimit());
+    pg.observeGroupedRound(&conf, 16, 8);
+    pg.observeGroupedRound(&conf, 16, 8);
+    try testing.expectEqual(@as(?u32, 12), pg.draftLimit());
+
+    // Intermediate block (B=8): starts at 5, climbs to null (full 8) on accepted >= 5.
+    var p8 = Policy.init(.{}, 8);
+    try testing.expectEqual(@as(?u32, 5), p8.draftLimit());
+    p8.observeRound(&conf, 6, 5, 2.2, 22);
+    try testing.expectEqual(@as(?u32, null), p8.draftLimit());
+
+    // Floored min depth disables adaptive draftLimit shrinking.
+    const floored = Policy.init(.{ .min = 4 }, 15);
+    try testing.expectEqual(@as(?u32, null), floored.draftLimit());
+}
+
+test "drafter rows: initWithPriors keeps resident step_ms drift near resident prior instead of streamed 9 ms" {
+    var res = Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24, .step_ms = 2.5, .draft_ms = 3.0 });
+    var def = Policy.init(.{}, 15);
+    try testing.expectApproxEqAbs(@as(f32, 2.5), res.cost.step_ms, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 2.5), res.cost.prior, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 9.0), def.cost.prior, 1e-6);
+
+    // After many ticks without multi-row verify observations, resident step_ms stays at 2.5 ms while default stays at 9 ms.
+    for (0..100) |_| {
+        _ = res.next();
+        _ = def.next();
+    }
+    try testing.expectApproxEqAbs(@as(f32, 2.5), res.cost.step_ms, 1e-3);
+    try testing.expectApproxEqAbs(@as(f32, 9.0), def.cost.step_ms, 1e-3);
+
+    // On a high-confidence B=15 block (~88% per draft), resident priors select a wide verify (>= 8 rows).
+    const hi = logit(0.88);
+    const conf15: [15]f32 = @splat(hi);
+    try testing.expect(res.rows(&conf15) >= 8);
+    try testing.expect(res.rows(&conf15) > def.rows(&conf15));
 }

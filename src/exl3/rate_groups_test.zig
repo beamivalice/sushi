@@ -840,6 +840,9 @@ test "exl3 rate groups: post-SiLU clamped SwiGLU limit=7 distinguishes gate>7 fr
             try f.redraw(alloc, 32, 400, null, 0x51a + 32);
             const xb = try rg.cast(s, f.x, .bfloat16);
             defer _ = mlx.mlx_array_free(xb);
+            const prev_df = kernels.dense_i8_fast_force;
+            defer kernels.dense_i8_fast_force = prev_df;
+            kernels.dense_i8_fast_force = false;
             kernels.setDecodeParams(dec);
             const want_pf = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, f.slots, f.scores, f.topk(), -7, se);
             defer _ = mlx.mlx_array_free(want_pf);
@@ -1615,6 +1618,10 @@ fn sharedPrefillCase(s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert) 
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     const xb = try rg.cast(s, f.x, .bfloat16);
     defer _ = mlx.mlx_array_free(xb);
+    const prev_df = kernels.dense_i8_fast_force;
+    defer kernels.dense_i8_fast_force = prev_df;
+    // Verify bit-exact parity with dense_i8_fast disabled (on-the-fly INT8), then with the default decode-once path.
+    kernels.dense_i8_fast_force = false;
     kernels.setDecodeParams(dec);
     const want = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se);
     defer _ = mlx.mlx_array_free(want);
@@ -1638,6 +1645,19 @@ fn sharedPrefillCase(s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert) 
     }
     try std.testing.expect(live > pair[0].len / 8);
     try std.testing.expectEqualSlices(u8, pair[0], pair[1]);
+
+    kernels.dense_i8_fast_force = prev_df;
+    if (kernels.denseI8FastServes(s)) {
+        kernels.setDecodeParams(dec);
+        const got_fast = (try rg.moePrefillClampedSharedFused(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se)) orelse return error.TestUnexpectedResult;
+        defer _ = mlx.mlx_array_free(got_fast);
+        var cf = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(cf);
+        const fast_f = try toF32(s, got_fast, &cf);
+        const want_f = (mlx.mlx_array_data_float32(cw) orelse return error.Unreadable)[0..mlx.mlx_array_size(cw)];
+        for (fast_f) |v| try std.testing.expect(std.math.isFinite(v));
+        try std.testing.expect(relRms(fast_f, want_f) < 1e-3);
+    }
 }
 
 test "exl3 rate groups: the shared expert riding the prefill launches writes the forward's two-step sum, 17 to 600 rows" {
@@ -1793,6 +1813,9 @@ test "exl3 rate groups: prefill shared-fused reduce ignores sentinel slots witho
     // 2. Full moePrefillClampedSharedFused with sentinel slots matches moePrefillClampedSharedSeparate byte-for-byte.
     const xb = try rg.cast(s, f.x, .bfloat16);
     defer _ = mlx.mlx_array_free(xb);
+    const prev_df = kernels.dense_i8_fast_force;
+    defer kernels.dense_i8_fast_force = prev_df;
+    kernels.dense_i8_fast_force = false;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     kernels.setDecodeParams(dec);
     const want = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, slots_sent, scores, @intCast(topk), 10, se);
@@ -4718,5 +4741,122 @@ test "exl3 rate groups: 17..32 rows with shared and expand unlock sorted NAX (BF
                 try t.expect(relRms(try toF32(e, i8_sh, &ci_sh), try toF32(e, want_i8_sh, &cw_i8)) < 1e-5);
             }
         }
+    }
+}
+
+fn bf16Bits(v: f32) u16 {
+    return @truncate(@as(u32, @bitCast(v)) >> 16);
+}
+
+/// bf16 rows whose 128-blocks alternate between normal, pre-scaled (`max < 2^-99`), subnormal and all-zero.
+fn mixedMagnitudeRows(s: mlx.mlx_stream, alloc: std.mem.Allocator, rows: usize, hidden: usize, seed: u64) !mlx.mlx_array {
+    _ = s;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const bits = try alloc.alloc(u16, rows * hidden);
+    const scales = [_]f32{ 3.0, 400.0, 0x1.0p-104, 0x1.0p-125, 0.0, 0x1.0p-30 };
+    for (0..rows) |r| for (0..hidden / 128) |b| {
+        const scale = scales[(r * 7 + b * 3) % scales.len];
+        for (0..128) |i| bits[r * hidden + b * 128 + i] = bf16Bits((rnd.float(f32) * 2 - 1) * scale);
+    };
+    return host_side.made(mlx.mlx_array_new_data(bits.ptr, &[_]c_int{ @intCast(rows), @intCast(hidden) }, 2, .bfloat16));
+}
+
+fn int8PrefillChain(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragged, shared: ?rg.SharedExpert, xb: mlx.mlx_array) !mlx.mlx_array {
+    if (shared) |se| return (try rg.moePrefillClampedSharedFused(s, xb, rb, f.slots, f.scores, f.topk(), 10, se)) orelse error.TestUnexpectedResult;
+    return rg.moePrefillClamped(s, xb, rb, f.slots, f.scores, f.topk(), 10);
+}
+
+/// The INT8 prefill chain over `rb` three ways, which must agree to the byte: the strided prep/mid with the BN=32
+/// GEMM, the vectorized prep/mid with it, and the vectorized prep/mid with the BN=64 GEMM; the FP16 chain differs.
+fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragged, shared: ?rg.SharedExpert, xb: mlx.mlx_array) !void {
+    const t = std.testing;
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    // `xy`: the narrowing gate and up GEMMs run column tiles fastest, the threshold lowered to reach that arm here.
+    const Arm = struct { int8: bool, fast: bool, bn64: bool, xy: bool };
+    const arms = [_]Arm{
+        .{ .int8 = true, .fast = false, .bn64 = false, .xy = false },
+        .{ .int8 = true, .fast = true, .bn64 = false, .xy = false },
+        .{ .int8 = true, .fast = true, .bn64 = true, .xy = false },
+        .{ .int8 = true, .fast = true, .bn64 = true, .xy = true },
+        .{ .int8 = false, .fast = true, .bn64 = false, .xy = false },
+        .{ .int8 = false, .fast = true, .bn64 = false, .xy = true },
+    };
+    var outs: [arms.len]mlx.mlx_array = undefined;
+    var made: usize = 0;
+    defer for (outs[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const min_rows = kernels.gemm_xy_min_padded_rows;
+    defer {
+        kernels.gemm_xy_min_padded_rows = min_rows;
+        kernels.shape_grid_override = null;
+    }
+    for (arms) |arm| {
+        kernels.int8_moe_force = arm.int8;
+        kernels.prefill_fast_override = arm.fast;
+        rg.int8_bn64_force = arm.bn64;
+        kernels.shape_grid_override = arm.xy;
+        kernels.gemm_xy_min_padded_rows = if (arm.xy) 0 else min_rows;
+        kernels.setDecodeParams(dec);
+        outs[made] = try int8PrefillChain(s, f, rb, shared, xb);
+        made += 1;
+    }
+    kernels.prefill_fast_override = null;
+    var c: [arms.len]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (c) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const base = try bytesOf(s, outs[0], &c[0]);
+    for (1..4) |i| try t.expectEqualSlices(u8, base, try bytesOf(s, outs[i], &c[i]));
+    const f16_base = try bytesOf(s, outs[4], &c[4]);
+    try t.expectEqualSlices(u8, f16_base, try bytesOf(s, outs[5], &c[5]));
+    try t.expect(!std.mem.eql(u8, base, f16_base));
+}
+
+test "exl3 rate groups: INT8 routed prefill's vectorized prep/mid and BN=64 GEMM are byte-identical to the strided prep/mid and BN=32 GEMM, and f16 and INT8 gate/up GEMMs to themselves in either grid order, whole and as a tile slice, over normal, pre-scaled, subnormal and zero blocks" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    defer kernels.setDecodeParams(.mul1);
+    defer {
+        kernels.int8_moe_force = null;
+        kernels.prefill_fast_override = null;
+        rg.int8_bn64_force = null;
+    }
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 }, .{ 32, 26, 24 } };
+    const experts = [_]u32{ 20, 12, 16, 8 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var f = try sharedLayer(alloc, s, 512, 384, &rates, &experts, 6, 0xa8);
+    defer f.deinit();
+    var tm = try rg.tileMajorCopy(s, &f.rb);
+    defer tm.deinit();
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    var slice = tm;
+    slice.inter_stride = tm.inter;
+    slice.inter_lo = 128;
+    slice.inter = 256;
+    slice.meta = try tm.shardMeta(s, 128);
+    defer _ = mlx.mlx_array_free(slice.meta);
+    kernels.setDecodeParams(dec);
+    kernels.int8_moe_force = true;
+    try t.expect(rg.rateGroupsInt8Serves(&tm, dec));
+    try t.expect(rg.rateGroupsInt8Serves(&slice, dec));
+    for ([_]usize{ 33, 600 }) |rows| {
+        try f.redraw(alloc, rows, 400, null, 0xa8 + rows);
+        const xb = try mixedMagnitudeRows(s, alloc, rows, 512, 0xb8 + rows);
+        try int8PrefillArmsCase(s, &f, &tm, se, xb);
+        try int8PrefillArmsCase(s, &f, &slice, null, xb);
     }
 }

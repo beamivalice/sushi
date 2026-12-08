@@ -169,6 +169,10 @@ pub fn envOverrides() EnvOverrides {
     if (std.c.getenv("SUSHI_ENGRAM_NOCACHE")) |p| {
         out.nocache = parseEnvBool(std.mem.sliceTo(p, 0));
     }
+    if (comptime builtin.is_test) {
+        if (cache_rows_override) |v| out.cache_rows = v;
+        if (nocache_override) |v| out.nocache = v;
+    }
     return out;
 }
 
@@ -477,8 +481,27 @@ pub const RowCache = struct {
     pub fn hasAll(self: *RowCache, ids: []const u32) bool {
         self.lock();
         defer self.unlock();
-        for (ids) |id| if (self.find(id) == null) return false;
-        return true;
+        const parts = hostParts(ids.len);
+        if (parts <= 1) {
+            for (ids) |id| if (self.find(id) == null) return false;
+            return true;
+        }
+        const Probe = struct {
+            cache: *const RowCache,
+            ids: []const u32,
+            missed: std.atomic.Value(bool) = .init(false),
+            fn run(p: *@This(), part: usize, nparts: usize) void {
+                const lo = part * p.ids.len / nparts;
+                const hi = (part + 1) * p.ids.len / nparts;
+                for (p.ids[lo..hi]) |id| {
+                    if (p.missed.load(.monotonic)) return;
+                    if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
+                }
+            }
+        };
+        var probe: Probe = .{ .cache = self, .ids = ids };
+        fanOut(parts, &probe, Probe.run);
+        return !probe.missed.load(.monotonic);
     }
 
     /// Copies all rows of `ids` into `w` and `s` iff every id is resident in the cache; on any miss returns `false`
@@ -492,23 +515,85 @@ pub const RowCache = struct {
         if (sdim > 0 and self.sl == 0 and scales_ram == null) return false;
         self.lock();
         defer self.unlock();
-        for (ids) |id| {
-            if (self.find(id) == null) return false;
-            if (sdim > 0 and self.sl == 0) {
-                const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
-                if (need_end > scales_ram.?.len) return false;
+        const parts = hostParts(ids.len);
+        if (parts <= 1) {
+            for (ids) |id| {
+                if (self.find(id) == null) return false;
+                if (sdim > 0 and self.sl == 0) {
+                    const need_end = (@as(u64, id) + 1) * @as(u64, sdim);
+                    if (need_end > scales_ram.?.len) return false;
+                }
             }
-        }
-        for (ids, 0..) |id, i| {
-            const slot = self.find(id).?;
-            self.bump(slot);
-            if (self.wl > 0) @memcpy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
-            if (self.sl > 0) {
-                @memcpy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
-            } else if (sdim > 0) {
-                @memcpy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+            for (ids, 0..) |id, i| {
+                const slot = self.find(id).?;
+                self.bump(slot);
+                if (self.wl > 0) @memcpy(w[i * self.wl ..][0..self.wl], self.w[slot * self.wl ..][0..self.wl]);
+                if (self.sl > 0) {
+                    @memcpy(s[i * self.sl ..][0..self.sl], self.s[slot * self.sl ..][0..self.sl]);
+                } else if (sdim > 0) {
+                    @memcpy(s[i * sdim ..][0..sdim], scales_ram.?[@as(usize, id) * sdim ..][0..sdim]);
+                }
             }
+            self.hits += ids.len;
+            return true;
         }
+        const Probe = struct {
+            cache: *const RowCache,
+            ids: []const u32,
+            scales_ram: ?[]const u8,
+            sdim: u32,
+            missed: std.atomic.Value(bool) = .init(false),
+            fn run(p: *@This(), part: usize, nparts: usize) void {
+                const lo = part * p.ids.len / nparts;
+                const hi = (part + 1) * p.ids.len / nparts;
+                for (p.ids[lo..hi]) |id| {
+                    if (p.missed.load(.monotonic)) return;
+                    if (p.cache.find(id) == null) return p.missed.store(true, .monotonic);
+                    if (p.sdim > 0 and p.cache.sl == 0) {
+                        const need_end = (@as(u64, id) + 1) * @as(u64, p.sdim);
+                        if (need_end > p.scales_ram.?.len) return p.missed.store(true, .monotonic);
+                    }
+                }
+            }
+        };
+        var probe: Probe = .{ .cache = self, .ids = ids, .scales_ram = scales_ram, .sdim = sdim };
+        fanOut(parts, &probe, Probe.run);
+        if (probe.missed.load(.monotonic)) return false;
+
+        const base_tick = self.tick;
+        const Copy = struct {
+            cache: *RowCache,
+            ids: []const u32,
+            w: []u8,
+            s: []u8,
+            scales_ram: ?[]const u8,
+            sdim: u32,
+            base_tick: u32,
+            fn run(c: *const @This(), part: usize, nparts: usize) void {
+                const lo = part * c.ids.len / nparts;
+                const hi = (part + 1) * c.ids.len / nparts;
+                const wl = c.cache.wl;
+                const sl = c.cache.sl;
+                for (c.ids[lo..hi], lo..) |id, i| {
+                    const slot = c.cache.find(id).?;
+                    if (wl > 0) @memcpy(c.w[i * wl ..][0..wl], c.cache.w[slot * wl ..][0..wl]);
+                    if (sl > 0) {
+                        @memcpy(c.s[i * sl ..][0..sl], c.cache.s[slot * sl ..][0..sl]);
+                    } else if (c.sdim > 0) {
+                        @memcpy(c.s[i * c.sdim ..][0..c.sdim], c.scales_ram.?[@as(usize, id) * c.sdim ..][0..c.sdim]);
+                    }
+                }
+                const nsets = c.cache.keys.len / WAYS;
+                for (c.ids, 1..) |id, step| {
+                    const si = id % nsets;
+                    if (si % nparts != part) continue;
+                    if (c.cache.find(id)) |slot| c.cache.ages[slot] = c.base_tick +% @as(u32, @truncate(step));
+                }
+            }
+        };
+        const copy: Copy = .{ .cache = self, .ids = ids, .w = w, .s = s, .scales_ram = scales_ram, .sdim = sdim, .base_tick = base_tick };
+        fanOut(parts, &copy, Copy.run);
+        self.tick = base_tick +% @as(u32, @truncate(ids.len));
         self.hits += ids.len;
         return true;
     }
@@ -581,15 +666,75 @@ pub const RowCache = struct {
     }
 
     /// Keeps the rows just read (positions `missed` of `ids`), filling cold `EMPTY` slots immediately on 1st sighting
-    /// and gating evictions of full sets on the 2-hit doorkeeper.
+    /// and gating evictions of full sets on the 2-hit doorkeeper. Partitions `EMPTY`-slot inserts across `hostParts`
+    /// disjoint set stripes in parallel and finishes any full-set doorkeeper evictions serially under the lock.
     pub fn insert(self: *RowCache, ids: []const u32, missed: []const u32, w: []const u8, s: []const u8) void {
         self.lock();
         defer self.unlock();
-        for (missed) |i| {
-            const id = ids[i];
-            const w_slice = if (self.wl > 0) w[i * self.wl ..][0..self.wl] else &.{};
-            const s_slice = if (self.sl > 0) s[i * self.sl ..][0..self.sl] else &.{};
-            self.insertPairLocked(id, w_slice, s_slice);
+        const parts = hostParts(missed.len);
+        if (parts <= 1) {
+            for (missed) |i| {
+                const id = ids[i];
+                const w_slice = if (self.wl > 0) w[i * self.wl ..][0..self.wl] else &.{};
+                const s_slice = if (self.sl > 0) s[i * self.sl ..][0..self.sl] else &.{};
+                self.insertPairLocked(id, w_slice, s_slice);
+            }
+            return;
+        }
+        const nsets = self.keys.len / WAYS;
+        const base_tick = self.tick;
+        const Par = struct {
+            cache: *RowCache,
+            ids: []const u32,
+            missed: []const u32,
+            w: []const u8,
+            s: []const u8,
+            nsets: usize,
+            base_tick: u32,
+            any_full: std.atomic.Value(bool) = .init(false),
+            fn run(p: *@This(), part: usize, nparts: usize) void {
+                const wl = p.cache.wl;
+                const sl = p.cache.sl;
+                var local_full = false;
+                for (p.missed, 1..) |i, step| {
+                    const id = p.ids[i];
+                    if (id == EMPTY) continue;
+                    const si = id % p.nsets;
+                    if (si % nparts != part) continue;
+                    const base = si * WAYS;
+                    var empty_slot: ?usize = null;
+                    var exists = false;
+                    for (base..base + WAYS) |j| {
+                        const k = p.cache.keys[j];
+                        if (k == id) {
+                            exists = true;
+                            break;
+                        }
+                        if (k == EMPTY and empty_slot == null) empty_slot = j;
+                    }
+                    if (exists) continue;
+                    if (empty_slot) |slot| {
+                        p.cache.keys[slot] = id;
+                        p.cache.ages[slot] = p.base_tick +% @as(u32, @truncate(step));
+                        if (wl > 0) @memcpy(p.cache.w[slot * wl ..][0..wl], p.w[i * wl ..][0..wl]);
+                        if (sl > 0) @memcpy(p.cache.s[slot * sl ..][0..sl], p.s[i * sl ..][0..sl]);
+                    } else {
+                        local_full = true;
+                    }
+                }
+                if (local_full) p.any_full.store(true, .monotonic);
+            }
+        };
+        var par: Par = .{ .cache = self, .ids = ids, .missed = missed, .w = w, .s = s, .nsets = nsets, .base_tick = base_tick };
+        fanOut(parts, &par, Par.run);
+        self.tick = base_tick +% @as(u32, @truncate(missed.len));
+        if (par.any_full.load(.monotonic)) {
+            for (missed) |i| {
+                const id = ids[i];
+                const w_slice = if (self.wl > 0) w[i * self.wl ..][0..self.wl] else &.{};
+                const s_slice = if (self.sl > 0) s[i * self.sl ..][0..self.sl] else &.{};
+                self.insertPairLocked(id, w_slice, s_slice);
+            }
         }
     }
 
@@ -631,6 +776,19 @@ pub const RowCache = struct {
         self.lock();
         defer self.unlock();
         self.insertI64Locked(row, raw);
+    }
+
+    /// Acquires `mu` once and inserts `rows.len` packed raw-payload rows (`raw` laid out with stride `stride >= self.wl`).
+    /// Preserves exact 2-hit doorkeeper / 8-way LRU semantics while amortizing lock contention across concurrent workers.
+    pub fn insertBatchI64(self: *RowCache, rows: []const i64, raw: []const u8, stride: usize) void {
+        if (rows.len == 0 or self.sl != 0 or stride < self.wl) return;
+        self.lock();
+        defer self.unlock();
+        for (rows, 0..) |row, idx| {
+            const off = std.math.mul(usize, idx, stride) catch break;
+            if (self.wl > raw.len or off > raw.len - self.wl) break;
+            self.insertI64Locked(row, raw[off..][0..self.wl]);
+        }
     }
 };
 
@@ -1304,6 +1462,8 @@ var cached_nocache: std.atomic.Value(u8) = .init(0);
 pub var par_threads_override: ?usize = null;
 /// Tests only: override `noCacheEnabled()` without mutating process environment.
 pub var nocache_override: ?bool = null;
+/// Tests only: override `envOverrides().cache_rows` without mutating process environment.
+pub var cache_rows_override: ?u64 = null;
 /// Smart `F_RDADVISE` cutoffs:
 /// - Disk-backed scales (2 preads/row): fire async read-ahead whenever `n < 256` (no `parts` cap).
 /// - RAM-resident scales / BF16 (1 pread/row): fire only on narrow batches (`parts <= 4` and `n < 48`),
@@ -1319,6 +1479,23 @@ pub fn partBounds(start: usize, end: usize, k: usize, parts: usize) struct { lo:
     const lo = start + k * base + @min(k, rem);
     const hi = lo + base + @intFromBool(k < rem);
     return .{ .lo = lo, .hi = hi };
+}
+
+/// Most threads a host pass over one chunk's rows takes, and the rows that earn each one past the caller's.
+pub const HOST_PARTS_MAX = 8;
+pub const HOST_PART_ROWS = 16384;
+
+pub fn hostParts(rows: usize) usize {
+    return std.math.clamp(rows / HOST_PART_ROWS, 1, HOST_PARTS_MAX);
+}
+
+/// Runs `run(ctx, part, parts)` for every part: the caller takes part 0, a thread of its own each of the rest (or the
+/// caller, when one does not start). Returns once every part is done.
+pub fn fanOut(parts: usize, ctx: anytype, comptime run: fn (@TypeOf(ctx), usize, usize) void) void {
+    var threads: [HOST_PARTS_MAX]?std.Thread = @splat(null);
+    for (threads[1..parts], 1..) |*thread, part| thread.* = std.Thread.spawn(.{ .stack_size = 256 << 10 }, run, .{ ctx, part, parts }) catch null;
+    run(ctx, 0, parts);
+    for (threads[1..parts], 1..) |thread, part| if (thread) |t| t.join() else run(ctx, part, parts);
 }
 
 pub fn parseParThreads(raw: []const u8) ?usize {

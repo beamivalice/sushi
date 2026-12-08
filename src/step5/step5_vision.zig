@@ -52,8 +52,21 @@ pub const rope2d_source: [:0]const u8 =
     \\const uint D = uint(H) * uint(HD);
     \\const uint d0 = pair * 2u;
     \\const uint d1 = d0 + 1u;
-    \\const device T* row = qkv + (size_t)tok_g * (size_t)(3u * D);
+    \\const size_t row_off = (size_t)tok_g * (size_t)(3u * D);
     \\const size_t hd_off = (size_t)h * (size_t)HD;
+    \\#ifdef SUSHI_METALLIB
+    \\const float q0 = sushi_fc_ld(qkv, row_off + hd_off + d0, T_DT);
+    \\const float q1 = sushi_fc_ld(qkv, row_off + hd_off + d1, T_DT);
+    \\const float k0 = sushi_fc_ld(qkv, row_off + (size_t)D + hd_off + d0, T_DT);
+    \\const float k1 = sushi_fc_ld(qkv, row_off + (size_t)D + hd_off + d1, T_DT);
+    \\const float v0 = sushi_fc_ld(qkv, row_off + (size_t)(2u * D) + hd_off + d0, T_DT);
+    \\const float v1 = sushi_fc_ld(qkv, row_off + (size_t)(2u * D) + hd_off + d1, T_DT);
+    \\float oq0 = sushi_fc_round(q0, T_DT);
+    \\float oq1 = sushi_fc_round(q1, T_DT);
+    \\float ok0 = sushi_fc_round(k0, T_DT);
+    \\float ok1 = sushi_fc_round(k1, T_DT);
+    \\#else
+    \\const device T* row = qkv + row_off;
     \\const float q0 = static_cast<float>(row[hd_off + d0]);
     \\const float q1 = static_cast<float>(row[hd_off + d1]);
     \\const float k0 = static_cast<float>(row[(size_t)D + hd_off + d0]);
@@ -64,6 +77,7 @@ pub const rope2d_source: [:0]const u8 =
     \\T oq1 = static_cast<T>(q1);
     \\T ok0 = static_cast<T>(k0);
     \\T ok1 = static_cast<T>(k1);
+    \\#endif
     \\if (USE_ROPE && (!USE_CLS || tok > 0u)) {
     \\  const uint pos_idx = USE_CLS ? (tok - 1u) : tok;
     \\  const uint r = pos_idx / GRID_W + (USE_CLS ? 1u : 0u);
@@ -71,6 +85,15 @@ pub const rope2d_source: [:0]const u8 =
     \\  const uint quarter = half_hd >> 1;
     \\  const float coord = (pair < quarter) ? static_cast<float>(c) : static_cast<float>(r);
     \\  const uint fi = (pair < quarter) ? pair : (pair - quarter);
+    \\#ifdef SUSHI_METALLIB
+    \\  const float angle = sushi_fc_round(coord * inv_freq[fi], T_DT);
+    \\  const float cf = sushi_fc_round(metal::cos(angle), T_DT);
+    \\  const float sf = sushi_fc_round(metal::sin(angle), T_DT);
+    \\  oq0 = sushi_fc_round(sushi_fc_round(q0 * cf, T_DT) + sushi_fc_round(-q1 * sf, T_DT), T_DT);
+    \\  oq1 = sushi_fc_round(sushi_fc_round(q1 * cf, T_DT) + sushi_fc_round(q0 * sf, T_DT), T_DT);
+    \\  ok0 = sushi_fc_round(sushi_fc_round(k0 * cf, T_DT) + sushi_fc_round(-k1 * sf, T_DT), T_DT);
+    \\  ok1 = sushi_fc_round(sushi_fc_round(k1 * cf, T_DT) + sushi_fc_round(k0 * sf, T_DT), T_DT);
+    \\#else
     \\  const float angle = static_cast<float>(static_cast<T>(coord * inv_freq[fi]));
     \\  const float cf = static_cast<float>(static_cast<T>(metal::cos(angle)));
     \\  const float sf = static_cast<float>(static_cast<T>(metal::sin(angle)));
@@ -78,14 +101,24 @@ pub const rope2d_source: [:0]const u8 =
     \\  oq1 = static_cast<T>(static_cast<float>(static_cast<T>(q1 * cf)) + static_cast<float>(static_cast<T>(q0 * sf)));
     \\  ok0 = static_cast<T>(static_cast<float>(static_cast<T>(k0 * cf)) + static_cast<float>(static_cast<T>(-k1 * sf)));
     \\  ok1 = static_cast<T>(static_cast<float>(static_cast<T>(k1 * cf)) + static_cast<float>(static_cast<T>(k0 * sf)));
+    \\#endif
     \\}
     \\const size_t out_off = (((size_t)b * (size_t)H + (size_t)h) * (size_t)N + (size_t)tok) * (size_t)HD;
+    \\#ifdef SUSHI_METALLIB
+    \\sushi_fc_st(q_out, out_off + d0, oq0, T_DT);
+    \\sushi_fc_st(q_out, out_off + d1, oq1, T_DT);
+    \\sushi_fc_st(k_out, out_off + d0, ok0, T_DT);
+    \\sushi_fc_st(k_out, out_off + d1, ok1, T_DT);
+    \\sushi_fc_st(v_out, out_off + d0, v0, T_DT);
+    \\sushi_fc_st(v_out, out_off + d1, v1, T_DT);
+    \\#else
     \\q_out[out_off + d0] = oq0;
     \\q_out[out_off + d1] = oq1;
     \\k_out[out_off + d0] = ok0;
     \\k_out[out_off + d1] = ok1;
     \\v_out[out_off + d0] = v0;
     \\v_out[out_off + d1] = v1;
+    \\#endif
 ;
 
 var rope2d_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -108,10 +141,17 @@ fn getRope2dKernel() !mlx.mlx_fast_metal_kernel {
 pub const quick_gelu_source: [:0]const u8 =
     \\const uint idx = thread_position_in_grid.x;
     \\if (idx >= uint(meta[0])) return;
+    \\#ifdef SUSHI_METALLIB
+    \\const float xf = sushi_fc_ld(x, idx, T_DT);
+    \\const float sx = sushi_fc_round(1.702f * xf, T_DT);
+    \\const float sg = sushi_fc_round(1.0f / (1.0f + metal::precise::exp(-sx)), T_DT);
+    \\sushi_fc_st(out, idx, xf * sg, T_DT);
+    \\#else
     \\const float xf = static_cast<float>(x[idx]);
     \\const float sx = static_cast<float>(static_cast<T>(1.702f * xf));
     \\const float sg = static_cast<float>(static_cast<T>(1.0f / (1.0f + metal::precise::exp(-sx))));
     \\out[idx] = static_cast<T>(xf * sg);
+    \\#endif
 ;
 
 var quick_gelu_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -154,11 +194,19 @@ pub const im2col_source: [:0]const u8 =
     \\const int kw = int(k - uint(kh) * 3u);
     \\const int ih = int(oh) * 2 + kh - 1;
     \\const int iw = int(ow) * 2 + kw - 1;
+    \\#ifdef SUSHI_METALLIB
+    \\float val = 0.0f;
+    \\if (ih >= 0 && ih < H_IN && iw >= 0 && iw < W_IN) {
+    \\  val = sushi_fc_ld(x, (((size_t)b * (size_t)H_IN + (size_t)ih) * (size_t)W_IN + (size_t)iw) * (size_t)C + (size_t)c, T_DT);
+    \\}
+    \\sushi_fc_st(out, (size_t)row * (size_t)total_cols + (size_t)col, val, T_DT);
+    \\#else
     \\T val = static_cast<T>(0.0f);
     \\if (ih >= 0 && ih < H_IN && iw >= 0 && iw < W_IN) {
     \\  val = x[(((size_t)b * (size_t)H_IN + (size_t)ih) * (size_t)W_IN + (size_t)iw) * (size_t)C + (size_t)c];
     \\}
     \\out[(size_t)row * (size_t)total_cols + (size_t)col] = val;
+    \\#endif
 ;
 
 var im2col_kernel: ?mlx.mlx_fast_metal_kernel = null;

@@ -41,8 +41,6 @@ const server_state = @import("server_state.zig");
 const arch_packs = @import("arch/packs.zig");
 const request_arm = @import("request_arm.zig");
 const request_admission = @import("request_admission.zig");
-const request_media = @import("request_media.zig");
-const MropeData = request_media.MropeData;
 const StreamMode = request_admission.StreamMode;
 
 /// The message `error.GenerationOutOfMemory` sends on every surface and both paths.
@@ -683,7 +681,6 @@ pub fn nonStreamingViaScheduler(
     deferred_media: ?*vision_queue.DeferredMedia,
     media_chain: []const prefix_cache_mod.MediaSpan,
     cache_key: u64,
-    mrope: MropeData,
     /// Wave 1.A: per-request KV-quant override; null = inherit scheduler default.
     kv_quant_override: ?trunk.KVQuantConfig,
     /// When non-null, the peer socket is probed on idle wakeups during the
@@ -722,9 +719,6 @@ pub fn nonStreamingViaScheduler(
         .session_tag = if (conn) |c| c.session_tag else @splat(0),
         .ablation = if (conn) |c| c.ablation else null,
         .cache_key = cache_key,
-        .mrope_pos = mrope.pos,
-        .mrope_total = mrope.total,
-        .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
         .may_continue = thought != null and server_state.continueAfterThought(),
         .top_logprobs = stop.top_logprobs,
@@ -2318,7 +2312,6 @@ test "nonStreamingViaScheduler clears cached_tokens when cancelled mid-prefill b
             null,
             &.{},
             0,
-            .{},
             null,
             null,
             .{},
@@ -3116,7 +3109,6 @@ test "M-17: 33 simultaneous thought-ending requests at max_concurrent=1 never de
                 null,
                 &.{},
                 0,
-                .{},
                 null,
                 null,
                 .{},

@@ -95,7 +95,7 @@ pub const PrefillSlot = struct {
     return_progress: bool = false,
     mtp: ?arch_drafter.Drafter = null,
     spec_cfg: slot_mod.SpecConfig = .{},
-    mrope: slot_mod.MropeSpec = .{},
+    mrope: *slot_mod.MropeSpec,
     admission: *slot_mod.AdmissionHold,
     vision_embeddings: *?mlx.mlx_array,
     deferred_media: ?*anyopaque = null,
@@ -185,7 +185,7 @@ pub const PrefillHooks = struct {
     free_vision_array: *const fn (ve: mlx.mlx_array) void = noopFreeVision,
     begin_media_encode: *const fn (media_out: *anyopaque, sch: *anyopaque, model: *LoadedModel, deferred_media: *anyopaque, consumed: usize, cancel: *const std.atomic.Value(bool)) anyerror!void = noopBeginMedia,
     admit_static_ledger: *const fn (sch: *anyopaque, slot: *anyopaque) anyerror!void = noopAdmitLedger,
-    set_mrope: *const fn (ctx: *model_handle.ForwardCtx, pos: ?[]const i32, total: usize, delta: i32) void = noopSetMrope,
+    bind_mrope: *const fn (slot: *anyopaque) anyerror!void = noopBindMrope,
     release_group: *const fn (xfm: *Trunk, ctx: *model_handle.ForwardCtx) anyerror!void = noopReleaseGroup,
     native_dflash_armed: *const fn (slot: *anyopaque) bool = noopBoolSlot,
     add_live_shared: *const fn (allocator: std.mem.Allocator, sch: *anyopaque, model: usize, exclude_slot: *anyopaque, out: *std.ArrayList(u64)) anyerror!void = noopAddLiveShared,
@@ -212,7 +212,7 @@ pub const PrefillHooks = struct {
     fn noopFreeVision(_: mlx.mlx_array) void {}
     fn noopBeginMedia(_: *anyopaque, _: *anyopaque, _: *LoadedModel, _: *anyopaque, _: usize, _: *const std.atomic.Value(bool)) anyerror!void {}
     fn noopAdmitLedger(_: *anyopaque, _: *anyopaque) anyerror!void {}
-    fn noopSetMrope(_: *model_handle.ForwardCtx, _: ?[]const i32, _: usize, _: i32) void {}
+    fn noopBindMrope(_: *anyopaque) anyerror!void {}
     fn noopReleaseGroup(_: *Trunk, _: *model_handle.ForwardCtx) anyerror!void {}
     fn noopBoolSlot(_: *anyopaque) bool {
         return false;
@@ -837,6 +837,7 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
                 host.hooks.publish_live_kv_residency(host.raw);
             }
             try host.hooks.admit_static_ledger(host.raw, slot.raw);
+            try host.hooks.bind_mrope(slot.raw);
             const watch_prefill = slot.return_progress or observe;
             if (watch_prefill) {
                 slot.prefill_progress.total.store(slot.full_prompt.len, .release);
@@ -849,7 +850,6 @@ pub fn SlotPrefillFor(comptime MediaEncode: type) type {
             slot.ctx.moe_seq_offset = slot.moe_seq_offset;
             slot.ctx.ssm_entries = slot.ssm_entries;
             slot.ctx.vision_embeddings = slot.vision_embeddings.*;
-            host.hooks.set_mrope(slot.ctx, slot.mrope.pos, slot.mrope.total, slot.mrope.delta);
             slot.ctx.capture_hidden = null;
             slot.ctx.enable_thinking = slot.enable_thinking;
             if (slot.model.handle) |h| try host.hooks.release_group(arch_handle.trunk(h), slot.ctx);
@@ -1400,6 +1400,50 @@ test "prefill_driver: PrefillPriorityScan prioritizes prefix_done finishing slot
     try testing.expectEqual(@as(?usize, 5), scan_cancel.pick(false));
 }
 
+test "prefill_driver: a load without a hot cache forwards only the prompt's last token in its final span" {
+    var lm: LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "tail-test",
+        .path = "/tmp/tail-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+        .ssm_checkpoint_stride = 8192,
+    };
+    const prompt_len: usize = 37_000;
+    const arch_back: usize = 30;
+    // The chain `PrefillJob.init` reads: stride -> checkpointing -> backoff -> final span of `backoff + 1` tokens.
+    const off_stride = walkCheckpointStride(&lm);
+    try testing.expectEqual(@as(u32, 0), off_stride);
+    const off_cp = prefill_plan.shouldCheckpointSsmPrefill(off_stride, true, false);
+    try testing.expect(!off_cp);
+    try testing.expectEqual(@as(usize, 0), prefill_plan.snapshotBackoffOf(off_cp, prompt_len - 1, false, arch_back));
+
+    lm.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer {
+        lm.prefix_cache.?.deinit();
+        lm.prefix_cache = null;
+    }
+    const on_stride = walkCheckpointStride(&lm);
+    try testing.expectEqual(@as(u32, 8192), on_stride);
+    const on_cp = prefill_plan.shouldCheckpointSsmPrefill(on_stride, true, false);
+    try testing.expect(on_cp);
+    try testing.expectEqual(arch_back, prefill_plan.snapshotBackoffOf(on_cp, prompt_len - 1, false, arch_back));
+}
+
 test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsLeft" {
     const StubMedia = struct {
         steps: usize = 2,
@@ -1424,6 +1468,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
         ctx: model_handle.ForwardCtx = undefined,
         legacy_gen: ?Generator = null,
         full_prompt: []const u32 = &.{},
+        mrope: slot_mod.MropeSpec = .{},
         deferred_media: ?*u8 = null,
         admission: slot_mod.AdmissionHold = .{},
         vision_embeddings: ?mlx.mlx_array = null,
@@ -1489,6 +1534,7 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
                 .ctx = &self.ctx,
                 .legacy_gen = &self.legacy_gen,
                 .full_prompt = self.full_prompt,
+                .mrope = &self.mrope,
                 .admission = &self.admission,
                 .vision_embeddings = &self.vision_embeddings,
                 .deferred_media = self.deferred_media,
@@ -1571,6 +1617,60 @@ test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsL
     try testing.expect(slot.driver == null);
     try testing.expectEqual(@as(u64, 0), inflight_tokens.load(.monotonic));
     try testing.expectEqual(@as(u64, 0), inflight_expected.load(.monotonic));
+
+    // `admit` invokes `bind_mrope` only after `admit_static_ledger` succeeds, mutates `*slot.mrope`, and propagates OOM.
+    const AdmitState = struct {
+        var ledger_fail: bool = false;
+        var bind_oom: bool = false;
+        var bind_calls: usize = 0;
+        const pos = [_]i32{ 0, 1, 2 };
+
+        fn admitLedger(_: *anyopaque, _: *anyopaque) anyerror!void {
+            if (ledger_fail) return error.PrefillDoesNotFit;
+        }
+        fn bindMrope(raw: *anyopaque) anyerror!void {
+            bind_calls += 1;
+            if (bind_oom) return error.OutOfMemory;
+            const s: *StubSlot = @ptrCast(@alignCast(raw));
+            if (s.mrope.pos == null) s.mrope = .{ .pos = &pos, .total = 1, .delta = 7 };
+        }
+    };
+    const admit_hooks: PrefillHooks = .{
+        .prefix = &stub_prefix_hooks,
+        .admit_static_ledger = AdmitState.admitLedger,
+        .bind_mrope = AdmitState.bindMrope,
+    };
+    const admit_host: PrefillHost = .{
+        .raw = &dummy_sch,
+        .allocator = testing.allocator,
+        .io = testing.io,
+        .queue_mu = &queue_mu,
+        .inflight_tokens = &inflight_tokens,
+        .inflight_expected = &inflight_expected,
+        .hooks = &admit_hooks,
+    };
+    const sv2 = slot.view();
+    const sp2 = try TestPrefill.of(&admit_host, &sv2);
+    defer TestPrefill.close(&sv2, &admit_hooks);
+
+    AdmitState.ledger_fail = true;
+    AdmitState.bind_oom = false;
+    AdmitState.bind_calls = 0;
+    try testing.expectError(error.PrefillDoesNotFit, sp2.admit(&admit_host, &sv2));
+    try testing.expectEqual(@as(usize, 0), AdmitState.bind_calls);
+    try testing.expect(sv2.mrope.pos == null);
+
+    AdmitState.ledger_fail = false;
+    AdmitState.bind_oom = true;
+    try testing.expectError(error.OutOfMemory, sp2.admit(&admit_host, &sv2));
+    try testing.expectEqual(@as(usize, 1), AdmitState.bind_calls);
+
+    AdmitState.bind_oom = false;
+    try sp2.admit(&admit_host, &sv2);
+    try testing.expectEqual(@as(usize, 2), AdmitState.bind_calls);
+    try testing.expectEqual(@as(usize, 1), sv2.mrope.total);
+    try testing.expectEqual(@as(i32, 7), sv2.mrope.delta);
+    try testing.expectEqual(&AdmitState.pos, sv2.mrope.pos.?);
 }
 
 test "prefill_driver: early cancel aborts restore, encode, and plan but lets chunks salvage" {

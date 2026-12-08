@@ -241,6 +241,11 @@ fn launch(s: mlx.mlx_stream, x: Arr, y: ?Arr, z: ?Arr, w: Arr, eps: f32, out_dt:
 }
 
 pub const expand_inner_source: [:0]const u8 =
+    \\#ifdef SUSHI_METALLIB
+    \\#define HY4N_RD(p, i, dt) sushi_fc_ld((p), (i), (dt))
+    \\#else
+    \\#define HY4N_RD(p, i, dt) float((p)[(i)])
+    \\#endif
     \\constexpr int N_READS = 4;
     \\constexpr int SIMD_SIZE = 32;
     \\uint gid = threadgroup_position_in_grid.x;
@@ -307,7 +312,7 @@ pub const expand_inner_source: [:0]const u8 =
     \\for (int i = 0; i < N_READS; i++) {
     \\  uint c = lid * N_READS + i;
     \\  if (c < axis_size) {
-    \\    float v = static_cast<float>(w[c]) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
+    \\    float v = HY4N_RD(w, c, TW_DT) * static_cast<float>(thread_x[i] * local_inv_mean[0]);
     \\    for (int k = 0; k < HC; ++k) {
     \\      float py = static_cast<float>(post[(size_t)gid * HC + k]) * v;
     \\      size_t at = (size_t)k * (size_t)D + c;
@@ -315,6 +320,7 @@ pub const expand_inner_source: [:0]const u8 =
     \\    }
     \\  }
     \\}
+    \\#undef HY4N_RD
 ;
 
 var expand_inner_kernel: ?mlx.mlx_fast_metal_kernel = null;

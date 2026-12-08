@@ -115,11 +115,11 @@ pub fn Rounds(comptime A: type) type {
             var rows = self.drafter_copy_rows orelse @min(max_verify_rows, arm.exact_rows);
             if (suspendedNarrowCap(self.xfm)) |vmax| rows = @min(rows, vmax);
             const cap = @min(drafts.len, remaining -| 1, rows -| 1);
-            const block: usize = arm.block;
-            if (cap <= block) return 0;
+            const copy_floor: usize = @min(arm.block, drafter_rows.default_block);
+            if (cap <= copy_floor) return 0;
             const idx = try self.ensureLookupIndex(allocator);
             const match = idx.matchBest(t1, @intCast(cap)) orelse return 0;
-            const available = idx.copyAvailable(t1, match, block);
+            const available = idx.copyAvailable(t1, match, copy_floor);
             const width_cap = if (match.suffix >= mtp_lookup.STRONG_SUFFIX) cap else @min(cap, copy_narrow);
             const n = @min(available, self.drafter_copy_backoff.width(width_cap, copy_narrow));
             if (n == 0 or !self.drafter_copy_backoff.take()) return 0;
@@ -127,13 +127,13 @@ pub fn Rounds(comptime A: type) type {
             return n;
         }
 
-        /// A full stage block whose rows the context already holds whole is extended by the context's continuation, as
-        /// many rows again at most, inside the widest serial-exact verify. Adaptive stage rounds of an arch with copy
-        /// rounds only.
-        fn extendStage(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize) !usize {
+        /// A full stage block (or a wider block whose chosen `rows >= default_block + 1`) whose kept rows the context
+        /// already holds whole is extended by the context's continuation, as many rows again at most, inside the widest
+        /// serial-exact verify. Adaptive stage rounds of an arch with copy rounds only.
+        fn extendStage(self: *Generator, allocator: std.mem.Allocator, ids: []u32, rows: usize, block_len: usize) !usize {
             if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return rows;
             const arm = A.copyArm(self.xfm) orelse return rows;
-            if (rows != arm.block + 1 or rows <= mtp_lookup.NGRAM) return rows;
+            if ((rows != block_len and rows < drafter_rows.default_block + 1) or rows <= mtp_lookup.NGRAM) return rows;
             var cap = @min(ids.len, self.drafter_copy_rows orelse max_verify_rows, arm.exact_rows, self.max_tokens - self.completion_tokens);
             if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
             const extra = @min(cap -| rows, rows - 1);
@@ -358,7 +358,12 @@ pub fn Rounds(comptime A: type) type {
                 ids_buf[i] = ids_buf[block_len - 1];
             };
             // The budget pre-commit invariant: t1 and the kept drafts together fit the tokens still allowed.
-            const wanted = forced orelse try extendStage(self, allocator, &ids_buf, policy.rows(conf_buf[0 .. block_len - 1]));
+            const stage_rows: usize = if (forced) |f| f else policy.rows(conf_buf[0 .. block_len - 1]);
+            const wanted = if (forced) |f| f else try extendStage(self, allocator, &ids_buf, stage_rows, block_len);
+            const stage_conf_len: usize = if (forced == null and wanted > stage_rows)
+                @min(block_len - 1, stage_rows - 1)
+            else
+                block_len - 1;
             const turn = ids_buf[0..roundRows(self, &ids_buf, wanted)];
             var rows: usize = drafterRowsForRoom(mtp_plan.rowsThroughId(turn, self.drafter_round_ends_at), think_room);
             if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
@@ -439,14 +444,16 @@ pub fn Rounds(comptime A: type) type {
                     ms(verify_ns);
                 if (epoch_moved) {
                     if (copied == 0 and block != null) {
-                        policy.observeGroupedRound(conf_buf[0 .. block_len - 1], @intCast(rows), accepted);
+                        const stage_verified: usize = @min(rows - 1, stage_conf_len);
+                        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(stage_verified)));
+                        policy.observeGroupedRound(conf_buf[0..stage_verified], @intCast(1 + stage_verified), stage_accepted);
                     }
                 } else if (copied > 0) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
                     self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
                 } else {
                     self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
-                    if (block == null) policy.observePlain(verify_ms) else policy.observeRound(conf_buf[0 .. block_len - 1], @intCast(rows), accepted, draft_ms, verify_ms);
+                    if (block == null) policy.observePlain(verify_ms) else policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);
                 }
             }
             if (meter) |m| {
@@ -460,7 +467,7 @@ pub fn Rounds(comptime A: type) type {
                 @as(f64, @floatFromInt(draft_ns)) / 1e6,
                 @as(f64, @floatFromInt(verify_ns)) / 1e6,
                 @tagName(policy.gate.mode),
-                conf_buf[0 .. block_len - 1],
+                conf_buf[0..stage_conf_len],
             });
             if (self.completion_tokens >= self.max_tokens) {
                 self.done = true;
@@ -1028,7 +1035,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
     try testing.expect(copied_unsusp > 5);
     var stage_ids: [16]u32 = @splat(0);
     stage_ids[0..5].* = .{ 17, 18, 19, 20, 21 };
-    const ext_unsusp = try R.extendStage(&gen, testing.allocator, &stage_ids, 5);
+    const ext_unsusp = try R.extendStage(&gen, testing.allocator, &stage_ids, 5, 5);
     try testing.expect(ext_unsusp > 6);
 
     // Suspended: BOTH drafterCopyDrafts AND extendStage clamp to narrowVerifyMax!
@@ -1046,7 +1053,7 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
         const copied_susp5 = try R.drafterCopyDrafts(&gen, testing.allocator, 17, &drafts);
         try testing.expectEqual(@as(usize, 0), copied_susp5);
         stage_ids[0..5].* = .{ 17, 18, 19, 20, 21 };
-        const ext_susp5 = try R.extendStage(&gen, testing.allocator, &stage_ids, 5);
+        const ext_susp5 = try R.extendStage(&gen, testing.allocator, &stage_ids, 5, 5);
         try testing.expectEqual(@as(usize, 5), ext_susp5);
 
         // Case B: narrowVerifyMax == 6 -> copy capped to 5 drafts (1+5=6 rows), extendStage capped to 6 rows.
@@ -1054,11 +1061,248 @@ test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax
         const copied_susp6 = try R.drafterCopyDrafts(&gen, testing.allocator, 17, &drafts);
         try testing.expectEqual(@as(usize, 5), copied_susp6);
         stage_ids[0..5].* = .{ 17, 18, 19, 20, 21 };
-        const ext_susp6 = try R.extendStage(&gen, testing.allocator, &stage_ids, 5);
+        const ext_susp6 = try R.extendStage(&gen, testing.allocator, &stage_ids, 5, 5);
         try testing.expectEqual(@as(usize, 6), ext_susp6);
     }
     w_open = false;
     try core.endWide();
+}
+
+test "drafter_round: block=15 keeps prompt-copy drafts active above default_block floor and extends ladder-capped blocks" {
+    const StubAdapter = struct {
+        pub const Draft = struct {
+            ids: []u32,
+            conf: []f32,
+            pub fn deinit(_: *const @This()) void {}
+        };
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const max_verify_rows: u8 = 16;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_B15_COPY";
+        pub const copy_narrow: usize = 8;
+
+        pub fn draft(_: *Trunk, _: *Trunk.ForwardCtx, _: u32) !Draft {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn verify(_: *Trunk, _: *Trunk.ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *Trunk.ForwardCtx, _: usize) !void {}
+        pub fn verdictStream(_: *Trunk, s: mlx.mlx_stream) mlx.mlx_stream {
+            return s;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 32;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 15;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+    var xfm = @import("test_support.zig").testTrunk("");
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.tok = &empty_tok;
+    gen.drafter_copy = true;
+    gen.drafter_copy_rows = null;
+    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.spec_disabled_runtime = false;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    var prompt = [_]u32{
+        1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    };
+    gen.prompt_ids_owned = &prompt;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 });
+    gen.mtp_lookup = .{};
+    defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+
+    // Even with arm.block == 15 and exact_rows == 16 (cap == 15), copy_floor == 5 allows 6..15 copy drafts.
+    var drafts: [16]u32 = undefined;
+    const copied = try R.drafterCopyDrafts(&gen, testing.allocator, 17, &drafts);
+    try testing.expect(copied > drafter_rows.default_block);
+    try testing.expectEqual(@as(u32, 18), drafts[0]);
+
+    // A ladder-capped block (e.g. 5 drafts -> block_len == 6, or 8 drafts -> block_len == 9) extends from context.
+    var stage6: [16]u32 = @splat(0);
+    stage6[0..6].* = .{ 17, 18, 19, 20, 21, 22 };
+    const ext6 = try R.extendStage(&gen, testing.allocator, &stage6, 6, 6);
+    try testing.expect(ext6 > 6);
+    try testing.expectEqual(@as(u32, 23), stage6[6]);
+
+    // A pruned verify width below both block_len and default_block + 1 does not extend.
+    const no_ext = try R.extendStage(&gen, testing.allocator, &stage6, 5, 6);
+    try testing.expectEqual(@as(usize, 5), no_ext);
+
+    // A wider ladder block (block_len == 9) whose verify policy picked rows == 6 (>= default_block + 1)
+    // still extends from context past rows == 6 (unlocking rows == 11 on verbatim suffixes).
+    var stage9_pruned: [16]u32 = @splat(0);
+    stage9_pruned[0..9].* = .{ 17, 18, 19, 20, 21, 22, 99, 99, 99 };
+    const ext9_from6 = try R.extendStage(&gen, testing.allocator, &stage9_pruned, 6, 9);
+    try testing.expect(ext9_from6 > 6);
+    try testing.expectEqual(@as(u32, 23), stage9_pruned[6]);
+
+    var stage9: [16]u32 = @splat(0);
+    stage9[0..9].* = .{ 17, 18, 19, 20, 21, 22, 23, 24, 25 };
+    const ext9 = try R.extendStage(&gen, testing.allocator, &stage9, 9, 9);
+    try testing.expect(ext9 > 9);
+    try testing.expectEqual(@as(u32, 26), stage9[9]);
+}
+
+test "drafter_round: extendStage on pruned wide block isolates calib and clamps draft ladder" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const WidePrunedAdapter = struct {
+        pub const Draft = struct {
+            ids: []u32,
+            conf: []f32,
+            pub fn deinit(_: *const @This()) void {}
+        };
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub const max_verify_rows: u8 = 16;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_B15_EXT_ISOLATE";
+        pub const copy_narrow: usize = 10;
+
+        var ids_storage = [_]u32{ 17, 18, 19, 20, 21, 22, 2, 2, 2 };
+        var conf_storage = [_]f32{ 6.0, 6.0, 6.0, 6.0, 6.0, -6.0, -6.0, -6.0 };
+        var last_verify_rows: usize = 0;
+
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return .{ .ids = &ids_storage, .conf = &conf_storage };
+        }
+        pub fn draftMeasured(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32, _: ?u32, _: ?*RoundMeter) !Draft {
+            return .{ .ids = &ids_storage, .conf = &conf_storage };
+        }
+        pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            last_verify_rows = ids.len;
+            const V: usize = 32;
+            var logits_buf: [16 * V]f32 = @splat(-10.0);
+            for (0..ids.len) |r| {
+                const target: u32 = if (r + 1 < ids.len) ids[r + 1] else 28;
+                logits_buf[r * V + target] = 10.0;
+            }
+            const shape = [_]c_int{ 1, @intCast(ids.len), @intCast(V) };
+            const raw = mlx.mlx_array_new_data(&logits_buf, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, stream: mlx.mlx_stream) mlx.mlx_stream {
+            return stream;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 32;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 15;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return .{ .exact_rows = 16, .block = 15 };
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(WidePrunedAdapter);
+
+    var empty_tok = @import("text/tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+
+    var prompt = [_]u32{ 1, 2, 3, 4, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.tok = &empty_tok;
+    gen.sampling = .{ .temperature = 0.0 };
+    gen.opts = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.eos_token_ids = &.{};
+    gen.prompt_ids_owned = &prompt;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 29, 30, 31, 31 });
+    gen.step = 0;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 64;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.next_token_id = 17;
+    gen.pending = null;
+    gen.work_epoch = 1;
+    gen.drafter_on = true;
+    gen.drafter_pending = false;
+    gen.drafter_diag = .off;
+    gen.drafter_copy = true;
+    gen.drafter_copy_rows = null;
+    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.drafter_round_ends_at = null;
+    gen.drafter_masks = .empty;
+    defer gen.drafter_masks.deinit(testing.allocator);
+    gen.drafter_stats = .{};
+    gen.drafter_timing = .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 };
+    gen.drafter_policy = drafter_rows.Policy.initWithPriors(.{}, 15, .{ .plain_ms = 24.0, .step_ms = 2.5, .draft_ms = 3.0 });
+    gen.drafter_policy.draft_rung = 2; // rung 2 -> draftLimit() == 8 (block_len == 9)
+    gen.spec_disabled_runtime = false;
+    gen.spec_disable_reason = .none;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+    gen.mtp_lookup = .{};
+    defer if (gen.mtp_lookup.idx) |*idx| idx.deinit();
+
+    const seen0_before = gen.drafter_policy.calib.seen[0];
+    const hit0_before = gen.drafter_policy.calib.hit[0];
+    const hit_hi_before = gen.drafter_policy.calib.hit[10];
+
+    const res = (try R.measuredRound(&gen, testing.allocator, null)).?;
+    defer testing.allocator.free(res.tokens);
+
+    // DSpark drafted 9 rows (8 drafts), policy pruned to stage_rows=6 (conf[5..8] == -6.0),
+    // extendStage extended verbatim suffix to 11 rows, and verify accepted all 10 drafts.
+    try testing.expectEqual(@as(usize, 11), WidePrunedAdapter.last_verify_rows);
+    try testing.expectEqual(@as(usize, 10), res.accepted_tokens);
+    // Pruned low-confidence bin (bin 0 for sigmoid(-6.0)) must remain completely untouched,
+    // while the verified high-confidence DSpark drafts updated their bin.
+    try testing.expectEqual(seen0_before, gen.drafter_policy.calib.seen[0]);
+    try testing.expectEqual(hit0_before, gen.drafter_policy.calib.hit[0]);
+    try testing.expect(gen.drafter_policy.calib.hit[10] != hit_hi_before);
+    // Ladder must NOT advance 8 -> 12 from context-copied drafts (stage_accepted clamped to 5 < 7).
+    try testing.expectEqual(@as(u8, 2), gen.drafter_policy.draft_rung);
 }
 
 test "drafter_round: measuredRound clamps draftMeasured pre-draft to --mtp-max-depth while leaving .rows/.sweep unclamped" {

@@ -391,6 +391,26 @@ test "applyFamilySamplingDefaults never overrides explicit generation_config val
     try testing.expectEqual(@as(?f32, 0.8), partial.gen_top_p);
 }
 
+test "applyFamilySamplingDefaults: dsv41 gets top_p 0.95 when null and preserves explicit generation_config values" {
+    if (registry.ofModelType("deepseek_v41") == null) return error.SkipZigTest;
+    var dsv41 = ModelConfig{ .model_type = "deepseek_v41" };
+    dsv41.applyFamilySamplingDefaults();
+    try testing.expectEqual(@as(?f32, 0.95), dsv41.gen_top_p);
+    try testing.expectEqual(@as(?u32, null), dsv41.gen_top_k);
+    try testing.expectEqual(@as(?f32, null), dsv41.gen_temperature);
+
+    var explicit = ModelConfig{
+        .model_type = "deepseek_v41",
+        .gen_temperature = 0.6,
+        .gen_top_p = 0.8,
+        .gen_top_k = 40,
+    };
+    explicit.applyFamilySamplingDefaults();
+    try testing.expectEqual(@as(?f32, 0.8), explicit.gen_top_p);
+    try testing.expectEqual(@as(?u32, 40), explicit.gen_top_k);
+    try testing.expectEqual(@as(?f32, 0.6), explicit.gen_temperature);
+}
+
 test "defaultEnableThinking: opt-in per arch, and every existing arch stays off" {
     // No prior arch opts in — including the families whose templates merely
     // MENTION enable_thinking, which is not evidence of a thinking-on default.

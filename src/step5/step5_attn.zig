@@ -343,6 +343,15 @@ pub const nax_source: [:0]const u8 =
     \\  if (lh < HPG) {
     \\    const float inv = rl[lh];
     \\    const size_t head_off = ((size_t(sp_idx) * size_t(T) + size_t(l)) * size_t(H) + size_t(h0 + lh)) * size_t(D) + size_t(d0 + int(c0f));
+    \\#ifdef SUSHI_METALLIB
+    \\    #pragma clang loop unroll(full)
+    \\    for (int f = 0; f < 2; ++f) {
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 0), o[f * 8 + hs * 4 + 0] * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 1), o[f * 8 + hs * 4 + 1] * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 2), o[f * 8 + hs * 4 + 2] * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 3), o[f * 8 + hs * 4 + 3] * inv, OT_DT);
+    \\    }
+    \\#else
     \\    device OT* dst = out + head_off;
     \\    #pragma clang loop unroll(full)
     \\    for (int f = 0; f < 2; ++f) {
@@ -351,6 +360,7 @@ pub const nax_source: [:0]const u8 =
     \\      dst[f * 16 + 2] = static_cast<OT>(o[f * 8 + hs * 4 + 2] * inv);
     \\      dst[f * 16 + 3] = static_cast<OT>(o[f * 8 + hs * 4 + 3] * inv);
     \\    }
+    \\#endif
     \\  }
     \\}
 ;
@@ -565,6 +575,14 @@ pub const simd_source: [:0]const u8 =
     \\  if (lh < HPG) {
     \\    const float inv = rl[lh];
     \\    const size_t head_off = ((size_t(sp_idx) * size_t(T) + size_t(l)) * size_t(H) + size_t(h0 + lh)) * size_t(D) + size_t(d0);
+    \\#ifdef SUSHI_METALLIB
+    \\    #pragma clang loop unroll(full)
+    \\    for (int d = 0; d < DT; ++d) {
+    \\      const int ch = d * 8 + fn;
+    \\      sushi_fc_st(out, head_off + size_t(ch + 0), o[r][d].x * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(ch + 1), o[r][d].y * inv, OT_DT);
+    \\    }
+    \\#else
     \\    device OT* dst = out + head_off;
     \\    #pragma clang loop unroll(full)
     \\    for (int d = 0; d < DT; ++d) {
@@ -572,6 +590,7 @@ pub const simd_source: [:0]const u8 =
     \\      dst[ch + 0] = static_cast<OT>(o[r][d].x * inv);
     \\      dst[ch + 1] = static_cast<OT>(o[r][d].y * inv);
     \\    }
+    \\#endif
     \\  }
     \\}
 ;
@@ -780,6 +799,15 @@ pub const nax_quant_source: [:0]const u8 =
     \\  if (lh < HPG) {
     \\    const float inv = rl[lh];
     \\    const size_t head_off = ((size_t(sp_idx) * size_t(T) + size_t(l)) * size_t(H) + size_t(h0 + lh)) * size_t(D) + size_t(d0 + int(c0f));
+    \\#ifdef SUSHI_METALLIB
+    \\    #pragma clang loop unroll(full)
+    \\    for (int f = 0; f < 2; ++f) {
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 0), o[f * 8 + hs * 4 + 0] * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 1), o[f * 8 + hs * 4 + 1] * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 2), o[f * 8 + hs * 4 + 2] * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(f * 16 + 3), o[f * 8 + hs * 4 + 3] * inv, OT_DT);
+    \\    }
+    \\#else
     \\    device OT* dst = out + head_off;
     \\    #pragma clang loop unroll(full)
     \\    for (int f = 0; f < 2; ++f) {
@@ -788,6 +816,7 @@ pub const nax_quant_source: [:0]const u8 =
     \\      dst[f * 16 + 2] = static_cast<OT>(o[f * 8 + hs * 4 + 2] * inv);
     \\      dst[f * 16 + 3] = static_cast<OT>(o[f * 8 + hs * 4 + 3] * inv);
     \\    }
+    \\#endif
     \\  }
     \\}
 ;
@@ -1004,6 +1033,14 @@ pub const simd_quant_source: [:0]const u8 =
     \\  if (lh < HPG) {
     \\    const float inv = rl[lh];
     \\    const size_t head_off = ((size_t(sp_idx) * size_t(T) + size_t(l)) * size_t(H) + size_t(h0 + lh)) * size_t(D) + size_t(d0);
+    \\#ifdef SUSHI_METALLIB
+    \\    #pragma clang loop unroll(full)
+    \\    for (int d = 0; d < DT; ++d) {
+    \\      const int ch = d * 8 + fn;
+    \\      sushi_fc_st(out, head_off + size_t(ch + 0), o[r][d].x * inv, OT_DT);
+    \\      sushi_fc_st(out, head_off + size_t(ch + 1), o[r][d].y * inv, OT_DT);
+    \\    }
+    \\#else
     \\    device OT* dst = out + head_off;
     \\    #pragma clang loop unroll(full)
     \\    for (int d = 0; d < DT; ++d) {
@@ -1011,6 +1048,7 @@ pub const simd_quant_source: [:0]const u8 =
     \\      dst[ch + 0] = static_cast<OT>(o[r][d].x * inv);
     \\      dst[ch + 1] = static_cast<OT>(o[r][d].y * inv);
     \\    }
+    \\#endif
     \\  }
     \\}
 ;

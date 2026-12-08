@@ -163,6 +163,19 @@ pub fn linearPairCounted(s: mlx.mlx_stream, x: mlx.mlx_array, gate: root.Proj, u
     return project_rows.launchRowsPair(s, x, .{ gate.trellis, gate.suh, gate.svh }, .{ up.trellis, up.suh, up.svh }, k.l, k.g);
 }
 
+/// Whether decode-once dense INT8 NAX serves this linear call: caller must bill decoded scratch (`opts.decoded_billed`),
+/// `rows` must reach `DENSE_I8_FAST_MIN_ROWS` (and any explicit `opts.decoded_min_rows` override), and 1-byte `int8`
+/// weight scratch must fit inside FP16's `2 * opts.decoded_max_weights` byte envelope (excluding `lm_head`).
+fn denseI8FastServesOpts(s: mlx.mlx_stream, rows: usize, in_dim: c_int, out_dim: c_int, groups: usize, opts: Opts) bool {
+    if (!opts.decoded_billed) return false;
+    const min_rows: c_int = if (opts.decoded_min_rows == trunk_gemm.DECODED_MIN_ROWS)
+        kernels.DENSE_I8_FAST_MIN_ROWS
+    else
+        @max(kernels.DENSE_I8_FAST_MIN_ROWS, opts.decoded_min_rows);
+    const cap = std.math.mul(usize, 2, opts.decoded_max_weights) catch std.math.maxInt(usize);
+    return kernels.denseI8FastServesDims(s, rows, in_dim, out_dim, groups, min_rows, cap);
+}
+
 /// `linearGroupedWith` whose result leaves as `[rows, G * out]`, bank g's columns from `g * out`: what a transpose and
 /// a reshape of it give, without their copy, because the launch's finish writes the rows that way. Null, with nothing
 /// made, where no such finish serves: a row count past one multi-row launch, a launch that folds its finish, a forced arm.
@@ -175,7 +188,25 @@ pub fn linearGroupedRows(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec:
     const rows = xs[1];
     const out = ts[2] * 16;
     if (@rem(xs[2], 128) != 0 or @rem(out, 128) != 0) return null;
-    if (rows < 1 or rows > project_rows.rowsMax(opts.rows)) return null;
+    if (rows < 1) return null;
+    if (rows > project_rows.rowsMax(opts.rows)) {
+        if (p.columns != null or opts.rows.thru_bf16 or opts.rows.out_f32 or
+            mlx.mlx_array_dtype(p.trellis) != .uint16 or mlx.mlx_array_dtype(p.suh) != .float16 or mlx.mlx_array_dtype(p.svh) != .float16 or
+            !denseI8FastServesOpts(s, @intCast(rows), xs[2], out, @intCast(groups), opts)) return null;
+        try dec.requireTable();
+        const rate = try kernels.packedRate(ts[3]);
+        if (!kernels.int8NaxServes(dec, rate, out)) return null;
+        const scope = host_side.enter(s);
+        defer scope.end();
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, x, &[_]c_int{ groups * rows, xs[2] }, 2, s));
+        const inputs = try gemmInputs(@intCast(groups), @intCast(rows), kernels.gemmWindowRows());
+        kernels.setDecodeParams(dec);
+        var prepared = try kernels.prepareIndexedI8(s, flat, p.suh, inputs.slots);
+        defer prepared.deinit();
+        return try kernels.denseNaxI8FastFused(s, prepared, p.trellis, p.svh, null, mlx.mlx_array_dtype(x), true);
+    }
     if (rows > project_rows.ROWS_NAX_BF16_MAX) {
         if (p.columns != null or mlx.mlx_array_dtype(p.trellis) != .uint16) return null;
         const dt = mlx.mlx_array_dtype(x);
@@ -530,9 +561,7 @@ pub fn linearRope(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.D
 
 fn splitShared(s: mlx.mlx_stream, flat: mlx.mlx_array, rows: c_int, sh: Shared, outs: []mlx.mlx_array) !void {
     var made: usize = 0;
-    errdefer for (outs[0..made]) |o| {
-        _ = mlx.mlx_array_free(o);
-    };
+    errdefer project_rows.freeZeroedArrays(outs[0..made]);
     for (outs, 0..) |*o, i| {
         const c0 = sh.cols[i];
         const c1 = sh.cols[i + 1];
@@ -583,6 +612,12 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const out_dim: c_int = (if (p.columns) |tiles| tiles.ot else tsh[2]) * 16;
     const rate = try kernels.packedRate(tsh[3]);
     const use_i8 = (force_arm orelse .gemm) == .gemm and @rem(in_dim, 128) == 0 and kernels.int8NaxServes(dec, rate, out_dim);
+    const out_dt = if (opts.rows.out_f32) .float32 else mlx.mlx_array_dtype(x);
+    if (use_i8 and denseI8FastServesOpts(s, rows, in_dim, out_dim, groups, opts)) {
+        var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
+        defer prepared.deinit();
+        return kernels.denseNaxI8FastFused(s, prepared, p.trellis, p.svh, p.columns, out_dt, false);
+    }
     var prepared_f16: ?mlx.mlx_array = null;
     defer if (prepared_f16) |a| {
         _ = mlx.mlx_array_free(a);
@@ -590,7 +625,7 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
     const inner = if (use_i8) blk: {
         var prepared = try kernels.prepareIndexedI8(s, x, p.suh, slots);
         defer prepared.deinit();
-        break :blk try kernels.innerDenseNaxI8View(s, prepared, p.trellis, p.columns);
+        break :blk try kernels.innerDenseNaxI8OnTheFly(s, prepared, p.trellis, p.columns);
     } else blk: {
         const prepared = try kernels.prepareIndexed(s, x, p.suh, slots);
         prepared_f16 = prepared;
@@ -611,7 +646,6 @@ fn run(s: mlx.mlx_stream, x: mlx.mlx_array, p: root.Proj, dec: exl3.Decode, grou
         break :blk try kernels.indexedGemvCoopF16(s, prepared, p.trellis, slots);
     };
     defer _ = mlx.mlx_array_free(inner);
-    const out_dt = if (opts.rows.out_f32) .float32 else mlx.mlx_array_dtype(x);
     return kernels.finishIndexedAs(s, inner, p.svh, slots, out_dt);
 }
 
@@ -2791,5 +2825,190 @@ test "exl3 linear: row-32 INT8 segmented, q_norm, grouped rowMajor, hcExpand, ro
             try t.expect(max_abs > 1e-2);
             try t.expect(max_diff < 2e-2 * @max(@as(f32, 1.0), max_abs));
         }
+    }
+}
+
+test "exl3 linear: splitShared zeroes freed output handles on partial slice or reshape error" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    defer mlx.armLatchingFaultForTest(0);
+
+    var buf: [512]u16 = @splat(0x3f80);
+    const flat = try host_side.made(mlx.mlx_array_new_data(&buf, &.{512}, 1, .bfloat16));
+    defer _ = mlx.mlx_array_free(flat);
+    const sh: Shared = .{
+        .p = undefined,
+        .cols = .{ 0, 128, 256, 0, 0 },
+        .count = 2,
+    };
+
+    var faults: usize = 0;
+    var succeeded = false;
+    for (1..16) |k| {
+        var outs: [2]mlx.mlx_array = @splat(.{});
+        defer for (outs) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        const had = mlx.errorPending();
+        mlx.armLatchingFaultForTest(@intCast(k));
+        if (splitShared(s, flat, 2, sh, &outs)) |_| {
+            mlx.armLatchingFaultForTest(0);
+            try t.expect(outs[0].ctx != null);
+            try t.expect(outs[1].ctx != null);
+            succeeded = true;
+            break;
+        } else |err| {
+            mlx.armLatchingFaultForTest(0);
+            try t.expectEqual(error.MlxError, err);
+            mlx.dropLatchedErrorUnless(had);
+            try t.expect(outs[0].ctx == null);
+            try t.expect(outs[1].ctx == null);
+            faults += 1;
+        }
+    }
+    try t.expect(succeeded);
+    try t.expectEqual(@as(usize, 4), faults);
+}
+
+test "exl3 linear: decodeDenseI8 respects decoded_billed, weight cap, and row floor, falling back to zero-scratch on-the-fly INT8, and linearGroupedRows enters host_side on engine streams" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream()) or !kernels.int8PrefillActive()) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const es = mlx.engine.stream();
+    const prev_df = kernels.dense_i8_fast_force;
+    defer kernels.dense_i8_fast_force = prev_df;
+    kernels.dense_i8_fast_force = true;
+    const prev_arm = force_arm;
+    defer force_arm = prev_arm;
+    defer kernels.setDecodeParams(.mul1);
+    defer @import("side_cache.zig").dropAll(1);
+
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    const in_dim: usize = 512;
+    const out_dim: usize = 256;
+    const weights: usize = in_dim * out_dim;
+    const rows: usize = 40;
+    const groups: usize = 2;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x655f);
+    const rnd = prng.random();
+
+    // Build fixtures on the engine side, then exit the engine scope to also verify `linearGroupedRows` enters `host_side` itself.
+    var h1: Host = undefined;
+    var hg: Host = undefined;
+    var x: mlx.mlx_array = .{};
+    var xg: mlx.mlx_array = .{};
+    var x_small: mlx.mlx_array = .{};
+    {
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        h1 = try Host.init(alloc, rnd, 1, in_dim, out_dim, 64);
+        hg = try Host.init(alloc, rnd, groups, in_dim, out_dim, 64);
+        const xb = try alloc.alloc(u16, rows * in_dim);
+        for (xb) |*v| v.* = bf16Bits((rnd.float(f32) * 2 - 1) * 1.5);
+        x = try host_side.made(mlx.mlx_array_new_data(xb.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, .bfloat16));
+        const xgb = try alloc.alloc(u16, groups * rows * in_dim);
+        for (xgb) |*v| v.* = bf16Bits((rnd.float(f32) * 2 - 1) * 1.5);
+        xg = try host_side.made(mlx.mlx_array_new_data(xgb.ptr, &.{ @intCast(groups), @intCast(rows), @intCast(in_dim) }, 3, .bfloat16));
+        x_small = try host_side.made(mlx.mlx_array_new_data(xb.ptr, &.{ 16, @intCast(in_dim) }, 2, .bfloat16));
+    }
+    defer {
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+        _ = mlx.mlx_array_free(x);
+        _ = mlx.mlx_array_free(xg);
+        _ = mlx.mlx_array_free(x_small);
+        h1.deinit();
+        hg.deinit();
+    }
+
+    // 1. Billed in-cap wide call takes decodeDenseI8 (`dense_i8_decode_calls` increments by 1).
+    const c0 = kernels.dense_i8_decode_calls;
+    const y_fast = try linearWith(es, x, h1.p, dec, .{ .decoded_billed = true, .decoded_max_weights = weights });
+    defer {
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        _ = mlx.mlx_array_free(y_fast);
+    }
+    try t.expectEqual(c0 + 1, kernels.dense_i8_decode_calls);
+
+    // 2. Unbilled (`decoded_billed = false`) MUST bypass decodeDenseI8 and match on-the-fly INT8.
+    const c1 = kernels.dense_i8_decode_calls;
+    const y_unbilled = try linearWith(es, x, h1.p, dec, .{ .decoded_billed = false, .decoded_max_weights = weights });
+    defer {
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        _ = mlx.mlx_array_free(y_unbilled);
+    }
+    try t.expectEqual(c1, kernels.dense_i8_decode_calls);
+
+    // 3. Oversized / lm_head-like (`weights > 2 * opts.decoded_max_weights`) MUST bypass decodeDenseI8 even when billed.
+    const c2 = kernels.dense_i8_decode_calls;
+    const y_overcap = try linearWith(es, x, h1.p, dec, .{ .decoded_billed = true, .decoded_max_weights = (weights / 2) - 1 });
+    defer {
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        _ = mlx.mlx_array_free(y_overcap);
+    }
+    try t.expectEqual(c2, kernels.dense_i8_decode_calls);
+
+    // 4. Small rows (`< DENSE_I8_FAST_MIN_ROWS`) forced to GEMM MUST bypass decodeDenseI8 even when billed.
+    force_arm = .gemm;
+    const c3 = kernels.dense_i8_decode_calls;
+    const y_small = try linearWith(es, x_small, h1.p, dec, .{ .decoded_billed = true, .decoded_max_weights = weights });
+    defer {
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        _ = mlx.mlx_array_free(y_small);
+    }
+    try t.expectEqual(c3, kernels.dense_i8_decode_calls);
+    force_arm = null;
+
+    // 5. `linearGroupedRows` bypasses when unbilled or over-cap, and succeeds WITHOUT an outer `mlx.engine.enter(es)` when billed & in-cap.
+    try t.expect((try linearGroupedRows(es, xg, hg.p, dec, .{ .decoded_billed = false })) == null);
+    try t.expect((try linearGroupedRows(es, xg, hg.p, dec, .{ .decoded_billed = true, .decoded_max_weights = (groups * weights / 2) - 1 })) == null);
+    const c4 = kernels.dense_i8_decode_calls;
+    const rm_got = (try linearGroupedRows(es, xg, hg.p, dec, .{ .decoded_billed = true, .decoded_max_weights = groups * weights })).?;
+    defer {
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        _ = mlx.mlx_array_free(rm_got);
+    }
+    try t.expectEqual(c4 + 1, kernels.dense_i8_decode_calls);
+
+    // 6. Verify bit-identical outputs between decode-once fused and zero-scratch on-the-fly INT8, and grouped row-major parity.
+    {
+        const sc = mlx.engine.enter(es);
+        defer sc.end();
+        const g_ref = try linearGroupedWith(es, xg, hg.p, dec, .{ .decoded_billed = false });
+        defer _ = mlx.mlx_array_free(g_ref);
+        var g_tr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(g_tr);
+        try mlx.check(mlx.mlx_transpose_axes(&g_tr, g_ref, &.{ 1, 0, 2 }, 3, es));
+        var rm_ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rm_ref);
+        try mlx.check(mlx.mlx_reshape(&rm_ref, g_tr, &.{ @intCast(rows), @intCast(groups * out_dim) }, 2, es));
+
+        const ev = mlx.mlx_vector_array_new_data(&.{ y_fast, y_unbilled, y_overcap, y_small, rm_got, rm_ref }, 6);
+        defer _ = mlx.mlx_vector_array_free(ev);
+        try mlx.check(mlx.mlx_eval(ev));
+
+        const n1 = rows * out_dim;
+        const fast_b = (mlx.mlx_array_data_bfloat16(y_fast) orelse return error.Unreadable)[0..n1];
+        const unb_b = (mlx.mlx_array_data_bfloat16(y_unbilled) orelse return error.Unreadable)[0..n1];
+        const ovc_b = (mlx.mlx_array_data_bfloat16(y_overcap) orelse return error.Unreadable)[0..n1];
+        try t.expectEqualSlices(u16, unb_b, ovc_b);
+        try t.expectEqualSlices(u16, unb_b, fast_b);
+
+        const ng = groups * rows * out_dim;
+        const rm_g = (mlx.mlx_array_data_bfloat16(rm_got) orelse return error.Unreadable)[0..ng];
+        const rm_r = (mlx.mlx_array_data_bfloat16(rm_ref) orelse return error.Unreadable)[0..ng];
+        try t.expectEqualSlices(u16, rm_r, rm_g);
     }
 }

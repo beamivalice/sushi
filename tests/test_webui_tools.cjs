@@ -830,7 +830,64 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   assert.equal(ctx.chatHasFileContent(reloadedWithLocal), true, 'local view_image stays armed after reload');
   console.log('Web UI H4-01/H4-02 exfil gate chat-reset and remote view_image: passed');
 
-  // Forking a conversation carries over latest directory/edit settings and isolates history.
+  // Last request sidebar lists tools offered on the request (or "none").
+  const perfStart = script.indexOf('const perfMon = {');
+  const perfEnd = script.indexOf('function renderComposerAttachments(', perfStart);
+  const perfEls = {};
+  const perfEl = (id) => (perfEls[id] ??= { textContent: '', style: {}, appendChild() {} });
+  const perfCtx = vm.createContext({
+    $: perfEl,
+    el: (tag, cls, text) => ({ tag, cls, textContent: text ?? '' }),
+    fmtInt: (n) => String(n),
+    performance: { now: () => 1000 },
+    setInterval: () => 1,
+    clearInterval: () => {},
+  });
+  const perfMon = vm.runInContext(`${script.slice(perfStart, perfEnd)}\nperfMon;`, perfCtx);
+  perfMon.begin([{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'edit_file' } }]);
+  assert.equal(perfEl('perfTools').textContent, 'read_file, edit_file', 'Last request shows comma-separated tool names');
+  perfMon.begin(null);
+  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when no tools are sent');
+  perfMon.begin(undefined);
+  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when tools is undefined');
+  perfMon.begin([]);
+  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when tools is empty');
+
+  // streamReply passes reqBody.tools ?? null into perfMon.begin.
+  const reqBodyToolsSeen = [];
+  const streamPerfCtx = vm.createContext({
+    $: () => ({ value: '' }),
+    TextDecoder,
+    Uint8Array,
+    performance,
+    refreshPrefixCache: () => {},
+    perfMon: { begin(offered) { reqBodyToolsSeen.push(offered); }, finish() {}, delta() {} },
+    createStreamingView: () => ({ text: '', reasoning: '', schedule() {}, finalize() {} }),
+    replyMeta: () => null,
+    api: async () => ({
+      ok: true,
+      headers: new Headers(),
+      body: {
+        getReader: () => {
+          let sent = false;
+          return {
+            read: async () => (sent ? { done: true } : (sent = true, { done: false, value: Buffer.from('data: [DONE]\n\n') })),
+          };
+        },
+      },
+    }),
+  });
+  vm.runInContext(script.slice(start, end), streamPerfCtx);
+  vm.runInContext(script.slice(sseStart, script.indexOf('\n/*', sseStart)), streamPerfCtx);
+  vm.runInContext(script.slice(streamStart, script.indexOf('function setChatBusy(', streamStart)), streamPerfCtx);
+  await streamPerfCtx.streamReply('test', [], { aborted: false }, tools);
+  await streamPerfCtx.streamReply('test', [], { aborted: false }, null);
+  await streamPerfCtx.streamReply('test', [], { aborted: false }, []);
+  assert.deepEqual(reqBodyToolsSeen, [tools, null, null], 'streamReply forwards reqBody.tools or null to perfMon.begin');
+  console.log('Web UI perfMon perfTools: passed');
+
+  // Forking a conversation carries over latest directory/edit settings, isolates history,
+  // and cleanly clears an in-progress message edit without leaking composer text or images.
   const titleStart = script.indexOf('function chatTitle(');
   const titleEnd = script.indexOf('function renderConversationList(', titleStart);
   vm.runInContext(script.slice(titleStart, titleEnd), ctx);
@@ -883,42 +940,25 @@ vm.runInContext(script.slice(loopStart, script.indexOf('async function runTurn('
   const reforked = ctx.forkChatAt(3);
   assert.equal(reforked.title, 'Design doc (fork)', 're-forking does not stack (fork) suffix');
 
-  // Regression: forking while editing a user message clears editing and composer text/images.
+  // Regression: forking while editing a user message must let openChat clear editing and composer text/images.
   ctx.currentChat = origChat;
   nodes.promptInput.value = 'pre-edit draft';
   ctx.pendingImages = ['data:image/png;base64,DRAFT'];
   ctx.beginEdit(0);
   assert.ok(vm.runInContext('editing', ctx), 'beginEdit activates editing state');
+  assert.equal(nodes.editBanner.hidden, false, 'beginEdit shows edit banner');
   assert.equal(nodes.promptInput.value, 'Read file', 'beginEdit fills composer with edited text');
+  assert.deepEqual(Array.from(ctx.pendingImages), ['data:image/png;base64,AA'], 'beginEdit fills pendingImages');
   const attachBefore = composerAttachRenders;
   const autosizeBefore = autosizeCalls;
   const forkedWhileEditing = ctx.forkChatAt(3);
   assert.ok(forkedWhileEditing && ctx.currentChat.id === forkedWhileEditing.id, 'forkChatAt switches to forked chat while editing');
   assert.equal(vm.runInContext('editing', ctx), null, 'forking while editing clears editing state');
   assert.equal(nodes.editBanner.hidden, true, 'forking while editing hides edit banner');
+  assert.equal(nodes.editText.textContent, '', 'forking while editing clears edit banner text');
   assert.equal(nodes.promptInput.value, '', 'forking while editing clears edited composer input');
   assert.deepEqual(Array.from(ctx.pendingImages), [], 'forking while editing clears edited pendingImages');
   assert.ok(composerAttachRenders > attachBefore, 'forking while editing refreshes composer attachments');
   assert.ok(autosizeCalls > autosizeBefore, 'forking while editing resizes composer prompt');
   console.log('Web UI forkChatAt: passed');
-
-  // Last request sidebar lists tools offered on the request (or "none").
-  const perfStart = script.indexOf('const perfMon = {');
-  const perfEnd = script.indexOf('function renderComposerAttachments(', perfStart);
-  const perfEls = {};
-  const perfEl = (id) => (perfEls[id] ??= { textContent: '', style: {}, appendChild() {} });
-  const perfCtx = vm.createContext({
-    $: perfEl,
-    el: (tag, cls, text) => ({ tag, cls, textContent: text ?? '' }),
-    fmtInt: (n) => String(n),
-    performance: { now: () => 1000 },
-    setInterval: () => 1,
-    clearInterval: () => {},
-  });
-  const perfMon = vm.runInContext(`${script.slice(perfStart, perfEnd)}\nperfMon;`, perfCtx);
-  perfMon.begin([{ type: 'function', function: { name: 'read_file' } }, { type: 'function', function: { name: 'edit_file' } }]);
-  assert.equal(perfEl('perfTools').textContent, 'read_file, edit_file', 'Last request shows comma-separated tool names');
-  perfMon.begin(null);
-  assert.equal(perfEl('perfTools').textContent, 'none', 'Last request shows none when no tools are sent');
-  console.log('Web UI perfMon perfTools: passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

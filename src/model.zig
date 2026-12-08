@@ -1190,6 +1190,9 @@ pub const ModelConfig = struct {
         return try tp_slice.SlicePlan.initWithVocab(rs.rank, rs.size, d.o_groups, d.moe_inter, d.vocab);
     }
 
+    /// Test-only override for TP collective-shaping env vars hashed by `tpConfigDigest`.
+    pub var tp_digest_env_for_test: ?struct { mb: ?[]const u8 = null, sp: ?[]const u8 = null, prof: ?[]const u8 = null, ced: ?[]const u8 = null } = null;
+
     /// 128-bit digest of model architecture, quantization, and TP-relevant serving options exchanged
     /// in the TP startup handshake so mismatched checkpoints or flags fail loudly at connect time.
     pub fn tpConfigDigest(self: *const ModelConfig) [16]u8 {
@@ -1217,6 +1220,29 @@ pub const ModelConfig = struct {
         for (fields) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
         if (comptime @hasField(arch_config.Tag, "dsv41")) {
             if (self.dsv41) |d| {
+                const ov = if (comptime @import("builtin").is_test) tp_digest_env_for_test else null;
+                const mb_raw = if (ov) |o| o.mb else if (std.c.getenv("SUSHI_DSV41_TP_MICROBATCH")) |p| std.mem.sliceTo(p, 0) else null;
+                const sp_raw = if (ov) |o| o.sp else if (std.c.getenv("SUSHI_DSV41_TP_SP_INDEXER")) |p| std.mem.sliceTo(p, 0) else null;
+                const ced_raw = if (ov) |o| o.ced else if (std.c.getenv("SUSHI_DSV41_CED_CP_STRIDE")) |p| std.mem.sliceTo(p, 0) else null;
+                const prof_on: u64 = if (ov) |o| blk: {
+                    const raw = o.prof orelse break :blk 0;
+                    break :blk @intFromBool(raw.len > 0 and raw[0] != '0');
+                } else blk: {
+                    const p_on = if (std.c.getenv("SUSHI_DSV41_PREFILL_PROFILE")) |p| (p[0] != 0 and p[0] != '0') else false;
+                    const v_on = if (std.c.getenv("SUSHI_DSV41_VERIFY_PROFILE")) |p| (p[0] != 0 and p[0] != '0') else false;
+                    break :blk @intFromBool(p_on or v_on);
+                };
+                const mb_on: u64 = if (mb_raw) |raw| blk: {
+                    const s = std.mem.trim(u8, raw, " \t\r\n");
+                    break :blk @intFromBool(!(std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")));
+                } else 1;
+                const sp_mode: u64 = if (sp_raw) |raw| blk: {
+                    const s = std.mem.trim(u8, raw, " \t\r\n");
+                    if (s.len == 0) break :blk 2;
+                    if (std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true")) break :blk 1;
+                    break :blk 0;
+                } else 2;
+                const ced_stride: u64 = d.cedCheckpointStrideWith(ced_raw);
                 const df = [_]u64{
                     d.layers,
                     d.dim,
@@ -1228,6 +1254,12 @@ pub const ModelConfig = struct {
                     d.vocab,
                     d.dspark.block,
                     d.dspark.n_targets,
+                    @intFromBool(self.expert_resident),
+                    @intFromBool(self.static_ledger != null),
+                    mb_on,
+                    sp_mode,
+                    prof_on,
+                    ced_stride,
                 };
                 for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
             }

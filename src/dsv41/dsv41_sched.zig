@@ -631,7 +631,7 @@ const GroupTraits = struct {
                     const ext = group_policy.probeGroupCopyExtend(
                         idx,
                         scope.ids_buf[d][0 .. 1 + w],
-                        arm.block,
+                        @min(arm.block, drafter_rows.default_block),
                         ext_v_max,
                         gen.max_tokens -| gen.completion_tokens,
                         cap,

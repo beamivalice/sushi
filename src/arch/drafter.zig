@@ -414,6 +414,16 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
     };
 }
 
+/// Optional solo drafter cost priors for the loaded model, or null for `drafter_rows.Cost`'s defaults.
+pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
+    return switch (xfm.arch) {
+        inline else => |t| if (comptime @hasDecl(registry.Mod(t).drafter, "soloCostPriors"))
+            registry.Mod(t).drafter.soloCostPriors(xfm)
+        else
+            null,
+    };
+}
+
 /// Whether the loaded arch runs DFlash2 rounds on its own model for this request's sampling; false for an arch with none.
 pub fn nativeDflashEligible(xfm: *const Trunk, sampling: sampler.SamplingParams) bool {
     switch (xfm.arch) {

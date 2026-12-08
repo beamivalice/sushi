@@ -20,7 +20,7 @@ fn replace(comptime source: []const u8, comptime old: []const u8, comptime value
     const at = comptime std.mem.indexOf(u8, source, old).?;
     return source[0..at] ++ value ++ source[at + old.len ..] ++ "";
 }
-pub const SOURCE = replace(replace(src_f16.GEMM_NAX_SOURCE, "uint win = uint(threadgroup_position_in_grid.y);", "uint win = uint(threadgroup_position_in_grid.x);"), "uint(threadgroup_position_in_grid.x) * 128u + sg * 32u", "uint(threadgroup_position_in_grid.y) * 128u + sg * 32u");
+pub const SOURCE = replace(replace(src_f16.GEMM_NAX_SOURCE, "const bool grid_yx = (WIN >= 65536);", "const bool grid_yx = true;"), "const uint max_win = uint(WIN & 65535);", "const uint max_win = uint(WIN);");
 var kernels: [kernel_src.SLOT_ROWS][api.format.Window.count]?mlx.mlx_fast_metal_kernel = @splat(@splat(null));
 var failed: [kernel_src.SLOT_ROWS][api.format.Window.count]bool = @splat(@splat(false));
 var build_attempts: usize = 0;

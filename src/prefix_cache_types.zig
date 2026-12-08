@@ -204,6 +204,7 @@ pub const SlotRingCps = struct {
 pub const MediaSpan = prefix_policy.MediaSpan;
 pub const chainKey = prefix_policy.chainKey;
 pub const crossKeyBoundary = prefix_policy.crossKeyBoundary;
+pub const mediaShareLimit = prefix_policy.mediaShareLimit;
 pub const MediaStamp = prefix_policy.MediaStamp;
 pub const truncatedMediaKey = prefix_policy.truncatedMediaKey;
 pub const SpecAdopt = prefix_policy.SpecAdopt;
@@ -211,9 +212,9 @@ pub const specAdoptPlan = prefix_policy.specAdoptPlan;
 
 /// A request's media identity, as the rule the SSD tier applies to each stored record.
 pub const MediaRule = struct {
-    vision_key: u64,
-    media_start: ?usize,
-    chain: []const MediaSpan,
+    vision_key: u64 = 0,
+    media_start: ?usize = null,
+    chain: []const MediaSpan = &.{},
 
     pub fn limits(self: *const MediaRule) kv_disk_types.MediaLimits {
         return .{ .rule = .{ .ctx = self, .limitFor = limitFor } };
@@ -221,9 +222,8 @@ pub const MediaRule = struct {
 
     fn limitFor(ctx: *const anyopaque, entry_key: u64, entry_start: ?u32) ?u32 {
         const self: *const MediaRule = @ptrCast(@alignCast(ctx));
-        if (entry_key == self.vision_key) return kv_disk_types.MediaLimits.UNBOUNDED;
         const es: ?usize = if (entry_start) |v| @as(usize, v) else null;
-        const boundary = crossKeyBoundary(entry_key, es, self.media_start, self.chain) orelse return null;
+        const boundary = mediaShareLimit(entry_key, es, self.vision_key, self.media_start, self.chain) orelse return null;
         return std.math.cast(u32, boundary) orelse kv_disk_types.MediaLimits.UNBOUNDED;
     }
 };

@@ -77,7 +77,11 @@ const head =
     \\  const float x = logits[size_t(row) * size_t(E) + size_t(i)];
     \\  const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
     \\  const float s = (x < 0.0f) ? y : (1.0f - y);
+    \\#ifdef SUSHI_METALLIB
+    \\  const float b = sushi_fc_ld(bias, i, TB_DT);
+    \\#else
     \\  const float b = static_cast<float>(bias[i]);
+    \\#endif
     \\  const float biased = s + b;
     \\  // Match `model.py:2027`: `weights = top_scores - router_bias[expert_ids]`.
     \\  sc[i] = biased - b;

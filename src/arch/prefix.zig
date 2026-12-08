@@ -634,6 +634,9 @@ pub const aux = firstWith("aux") orelse struct {
     pub fn snapshotHasQsaHistory(_: *const ssm_cache.SSMCacheEntrySnapshot) bool {
         return false;
     }
+    pub fn snapshotHasLoopExtraKv(_: *const ssm_cache.SSMCacheEntrySnapshot) bool {
+        return false;
+    }
 };
 
 /// The QSA-history section of an SSD record: the same arch's, with the sidecar file it writes.
@@ -658,11 +661,12 @@ pub const disk = firstWith("disk") orelse struct {
         inherited: bool,
         inherited_rows: u32,
         held_bytes: u64,
+        held_has_pooled: bool,
         _: u32,
         _: mlx.mlx_stream,
         _: DiskTier.SegPrev,
     ) !DiskTier.QsaHistoryResult {
-        return .{ .inherited = inherited, .rows = inherited_rows, .bytes = if (inherited) 0 else held_bytes };
+        return .{ .inherited = inherited, .rows = inherited_rows, .bytes = if (inherited) 0 else held_bytes, .has_pooled = held_has_pooled };
     }
     pub fn linkInheritedQsa(_: *DiskTier, _: DiskTier.ChunkDonor, _: u64) bool {
         return false;

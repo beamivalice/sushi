@@ -314,6 +314,9 @@ pub const Model = struct {
     seat_clock: u64 = 0,
     /// The launch mode of the trellis linears of the pass in flight (`arm` sets it).
     rows: exl3.project_rows.Mode = .{},
+    /// Set on off-ledger forwards (`static_ledger == null`) where `dsv41_borrow.beforeForward` may
+    /// lend a decoder pool on one rank under local headroom pressure, so all ranks stay on whole chunks.
+    borrowable_pools: bool = false,
     /// Optional override for `rowsOf(.rows).lm_head_nax` (null = `!self.dspark_exact`).
     /// Callers may opt unseeded non-greedy joined ticks into `lm_head_nax = true` via `pushRowsLmHeadNax`
     /// without breaking seeded/greedy bit-identity.
@@ -574,6 +577,7 @@ pub const Model = struct {
             .trace = self.trace,
             .tap = self.tapSink(),
             .profile = self.profile,
+            .sp_index = spIndexRows(),
         };
     }
 
@@ -597,6 +601,7 @@ pub const Model = struct {
             .pipe_depth = self.pipe_depth,
             .rows = self.rows,
             .prefill_int8 = self.prefill_int8,
+            .engram_shard = engramShard(),
             .trace = self.trace,
             .tap = self.tapSink(),
             .profile = self.profile,
@@ -1689,7 +1694,7 @@ pub fn setAttnNax(m: *Model, bar: f64) !void {
         return;
     }
     m.attn_nax = try arm_trial.run(m.s, kernels.attnNaxTrial, .{ m.gpa, m.s, m.cfg.heads, m.cfg.head_dim, m.cfg.rope_dim, m.cfg.o_groups, bar });
-    if (m.attn_nax) log.info("[dsv41] attention kernel on the matrix units\n", .{}) else log.debug("[dsv41] attention kernel: the matrix-unit trial differs from the SIMD kernel, SIMD serves\n", .{});
+    if (m.attn_nax) log.info("[dsv41] attention kernel on the matrix units\n", .{}) else log.warn("[dsv41] attention kernel: the matrix-unit trial differs from the SIMD kernel (bar={e:.2}), SIMD serves\n", .{bar});
 }
 
 /// Keeps the matrix-unit hyper-connection mix only if its trial against the ALU kernel at this model's stream shape is
@@ -1740,6 +1745,9 @@ pub const Pass = struct {
     tail: ?usize = null,
     /// The chunk's Engram rows read on a thread while the layers before each Engram layer run.
     engram_pf: ?*engram.Prefetch = null,
+    engram_inputs: [cfg_mod.max_engram]?engram.Table.Input = @splat(null),
+    /// Tokens whose Engram rows this rank reads and applies (its shard of each microbatch); 0: the chunk's whole rows.
+    engram_local_tokens: usize = 0,
     /// The prompt tokens after this chunk, whose Engram rows are read while the chunk runs (`aheadEngram`).
     ahead: []const u32 = &.{},
     ahead_started: bool = false,
@@ -1765,6 +1773,7 @@ pub const Pass = struct {
         for (self.engram_rows) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
+        for (self.engram_inputs) |input| if (input) |rows| rows.deinit(gpa);
         if (self.engram_pf) |pf| pf.finish();
         if (self.img.ctx != null) _ = mlx.mlx_array_free(self.img);
         gpa.free(self.rows);
@@ -3113,11 +3122,531 @@ pub const Selection = struct {
     }
 };
 
+/// Minimum chunk row count for 2-microbatch TP GPU||RDMA encoder overlap.
+pub const tp_microbatch_min_rows: usize = 2048;
+
+/// Test seams for synthetic small-config GPU parity testing without real RDMA or L=2048.
+pub var force_tp_microbatch_for_test: bool = false;
+pub var tp_microbatch_min_rows_for_test: ?usize = null;
+/// Simulates row-sharded index picks and Engram across this many ranks in one process (`mla.SpRows.sim`).
+pub var tp_sp_sim_for_test: ?usize = null;
+
+/// Pure parser for `SUSHI_DSV41_TP_MICROBATCH` (default ON; `0`/`off`/`false` disables).
+pub fn tpMicrobatchEnabledWith(env_raw: ?[]const u8) bool {
+    const raw = env_raw orelse return true;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return true;
+    if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "off") or std.ascii.eqlIgnoreCase(s, "false")) return false;
+    return true;
+}
+
+/// `SUSHI_DSV41_TP_MICROBATCH` kill switch (default ON when `tp.on() and L >= 2048`).
+pub fn tpMicrobatchEnabled() bool {
+    return killSwitchOn("SUSHI_DSV41_TP_MICROBATCH");
+}
+
+/// `SUSHI_DSV41_TP_SP_INDEXER` opt-in switch for row-sharded index-source picks (default OFF; `1`/`on`/`true` enables).
+pub fn tpSpIndexerEnabled() bool {
+    return optInSwitchOn("SUSHI_DSV41_TP_SP_INDEXER");
+}
+
+fn killSwitchOn(comptime name: [:0]const u8) bool {
+    const raw = if (std.c.getenv(name)) |p| std.mem.sliceTo(p, 0) else null;
+    return tpMicrobatchEnabledWith(raw);
+}
+
+fn optInSwitchOn(comptime name: [:0]const u8) bool {
+    const raw = if (std.c.getenv(name)) |p| std.mem.sliceTo(p, 0) else return false;
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return false;
+    return std.mem.eql(u8, s, "1") or std.ascii.eqlIgnoreCase(s, "on") or std.ascii.eqlIgnoreCase(s, "true");
+}
+
+fn lcmUsize(a: usize, b: usize) usize {
+    if (a == 0 or b == 0) return @max(a, b);
+    return (a / std.math.gcd(a, b)) *| b;
+}
+
+/// Computes the microbatch split point `half` for 2-microbatch GPU||RDMA encoder prefill (`A = [0..half)`,
+/// `B = [half..L)`), or null when the pass is ineligible.
+/// Guarantees `half` is aligned to `16` and every encoder compression ratio (and to `span` when `L >= 2 * span`),
+/// and that both halves stay strictly above `NARROW_ROWS` (`16`).
+pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize) ?usize {
+    if (!tpMicrobatchEnabled()) return null;
+    const forced = if (comptime builtin.is_test) force_tp_microbatch_for_test else false;
+    if (!tp.on() and !forced) return null;
+    const min_rows: usize = if (comptime builtin.is_test) (tp_microbatch_min_rows_for_test orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
+    if (L < min_rows) return null;
+    if (m.loop != null or m.tap != null or m.trace != null or w_mod.width_probe != null or prof(m, L) != null) return null;
+    if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;
+    const split = m.ced_split orelse return null;
+    if (end_layer == 0 or end_layer != split or split > m.cfg.layers) return null;
+    if (split < m.cfg.layers and !m.isIndexSource(split)) return null;
+
+    var align_step: usize = 16;
+    for (0..end_layer) |li| {
+        const r = m.ratio(li);
+        if (r > 1) align_step = lcmUsize(align_step, r);
+    }
+    if (engramShard()) |sp| align_step = lcmUsize(align_step, sp.size);
+    if (spIndexRows()) |sp| align_step = lcmUsize(align_step, sp.size);
+    const span_step = if (span > 0) lcmUsize(align_step, span) else align_step;
+    const step = if (L >= 2 * span_step) span_step else align_step;
+    const half = ((L / 2) / step) * step;
+    if (half <= NARROW_ROWS or L - half <= NARROW_ROWS) return null;
+    return half;
+}
+
+fn microEligible(p: *const Pass) bool {
+    return projection.spans.len == 0 and p.img.ctx == null and p.st.verify == null and p.unresolved == null and p.pend_ex == null;
+}
+
+/// Returns the aligned microbatch split point `half` if `p` can execute layers `0..end_layer` with
+/// 2-microbatch GPU||RDMA overlap, else null.
+pub fn canRunEncoderMicrobatch(m: *const Model, p: *const Pass, end_layer: usize) ?usize {
+    if (!microEligible(p)) return null;
+    return microbatchSplit(m, p.ids.len, p.span, end_layer);
+}
+
+pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize) !A {
+    if (p.engram_inputs[ei]) |rows| {
+        p.engram_inputs[ei] = null;
+        defer rows.deinit(m.gpa);
+        return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
+    }
+    if (pf.shard_exchange != null) {
+        if (mlx.engine.isStream(m.s)) {
+            const rows = try pf.exchangeInput(p.p0, ei, 0);
+            defer rows.deinit(m.gpa);
+            return rows.dequant(&m.engrams[ei].table, n, m.act, m.s);
+        }
+        const raw = try pf.exchangeSharded(p.p0, ei, 0);
+        defer raw.deinit(m.gpa);
+        return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
+    }
+    const raw = try pf.take(p.p0, ei, 0);
+    defer raw.deinit(m.gpa);
+    return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
+}
+
+fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
+    const gpa = m.gpa;
+    const L = p.ids.len;
+    const hs = &m.hash.?;
+    const nc = hs.cols();
+    const e = &m.engrams[ei];
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Timestamp.now(io, .boot);
+    defer m.engram_wait_ns += @intCast(t0.untilNow(io, .boot).nanoseconds);
+    if (p.engram_rows[ei].ctx == null) {
+        const rt = w_mod.readStart();
+        defer w_mod.readDone(.engram, rt);
+        const raw_eng = if (plan_api.session.mode == .dry)
+            try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
+        else if (p.engram_pf) |pf|
+            try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
+        else blk: {
+            const mine = try gpa.alloc(u32, L * nc);
+            defer gpa.free(mine);
+            for (0..L) |t| @memcpy(mine[t * nc ..][0..nc], p.rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
+            if (try e.table.tryReadCached(gpa, mine)) |raw| {
+                defer raw.deinit(gpa);
+                break :blk try e.table.dequantAs(raw, mine.len, m.act, m.s);
+            }
+            break :blk try e.table.gatherAs(gpa, mine, m.act, m.s);
+        };
+        p.engram_rows[ei] = raw_eng;
+    }
+    if (ei + 1 == m.engrams.len and plan_api.session.mode != .dry) aheadEngram(m, p) catch {};
+    return p.engram_rows[ei];
+}
+
+/// The row shards for row-sharded index-source picks (`SUSHI_DSV41_TP_SP_INDEXER`).
+fn spIndexRows() ?mla.SpRows {
+    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (!tp.on() or !tpSpIndexerEnabled()) return null;
+    const size = tp.effSize();
+    return if (size > 1) .{ .rank = tp.rank, .size = size } else null;
+}
+
+fn engramShard() ?moe_mod.EngramShard {
+    if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+    if (!tp.on()) return null;
+    const size = tp.effSize();
+    return if (size > 1) .{ .rank = tp.rank, .size = size } else null;
+}
+
+/// The `[lo, hi)` token ranges of an `L`-row wide chunk whose Engram rows this rank needs: with `wkv` row-sharded, a rank
+/// applies only its own `L / size` rows of each microbatch (or of the whole chunk), so it reads only those and nothing
+/// is exchanged. Null when any apply of the chunk takes whole rows. It repeats the decisions of
+/// `canRunEncoderMicrobatch` and `moe_mod.engramShardFits`: one that differs makes the apply refuse the local rows.
+fn engramLocalSlices(m: *const Model, p: *const Pass, L: usize, span: usize, out: *[2][2]usize) ?[]const [2]usize {
+    if (m.tap != null or m.loop != null or L <= NARROW_ROWS) return null;
+    const sp = engramShard() orelse return null;
+    if (sp.sim) return null;
+    const ctx = m.moeCtx();
+    const half = if (microEligible(p)) (if (m.ced_split) |split| microbatchSplit(m, L, span, split) else null) else null;
+    const parts: [2][2]usize = if (half) |h| .{ .{ 0, h }, .{ h, L } } else .{ .{ 0, L }, .{ L, L } };
+    var n: usize = 0;
+    for (parts) |part| {
+        if (part[0] == part[1]) continue;
+        const shard = moe_mod.engramShardFits(ctx, part[1] - part[0]) orelse return null;
+        const rows = (part[1] - part[0]) / shard.size;
+        out[n] = .{ part[0] + shard.rank * rows, part[0] + (shard.rank + 1) * rows };
+        n += 1;
+    }
+    return out[0..n];
+}
+
+/// The rows `takeEngram` hands a pass: its local tokens' or the whole chunk's.
+fn engramRows(p: *const Pass, L: usize, nc: usize) usize {
+    return (if (p.engram_local_tokens != 0) p.engram_local_tokens else L) * nc;
+}
+
+fn sliceTokens(slices: []const [2]usize) usize {
+    var n: usize = 0;
+    for (slices) |sl| n += sl[1] - sl[0];
+    return n;
+}
+
+fn replaceHandle(dst: *A, v: A) void {
+    w_mod.freeHandle(dst);
+    dst.* = v;
+}
+
+/// An in-flight all-sum collective of a microbatch and the scope that holds its input until it lands.
+const Flight = struct {
+    sc: Scope,
+    h: tp.AsyncSum = .{},
+    live: bool = false,
+    open: bool = true,
+
+    /// Starts an async all-sum on `x`, taking ownership of handle `x`.
+    fn start(m: *const Model, x: A) !Flight {
+        var f: Flight = .{ .sc = m.scope() };
+        errdefer f.sc.deinit();
+        const held = try f.sc.keep(x);
+        f.h = try tp.sumBegin(&f.sc, held);
+        f.live = true;
+        return f;
+    }
+
+    /// The landed rows, moved into `dst`; the input's scope closes.
+    fn land(self: *Flight, dst: *Scope) !A {
+        const raw = try tp.sumAwait(&self.sc, &self.h);
+        self.live = false;
+        const kept = try dst.keep(self.sc.out(raw));
+        self.sc.deinit();
+        self.open = false;
+        return kept;
+    }
+
+    fn deinit(self: *Flight) void {
+        if (self.live) self.h.deinit();
+        self.live = false;
+        if (self.open) self.sc.deinit();
+        self.open = false;
+    }
+};
+
+/// One microbatch of an encoder pass, rows `[off, off + len)` of the chunk.
+const Micro = struct {
+    off: usize,
+    len: usize,
+    sh: Shared,
+    x: A = none,
+    cpre: A = none,
+    /// The stream and split mixes the stage in progress leaves the next one.
+    x1: A = none,
+    pre: A = none,
+    post: A = none,
+    comb: A = none,
+
+    fn init(m: *const Model, p: *const Pass, off: usize, len: usize) !Micro {
+        var mb: Micro = .{ .off = off, .len = len, .sh = try Shared.init(m.gpa, (len + p.span - 1) / p.span) };
+        errdefer mb.deinit(m.gpa);
+        mb.sh.floor = p.sh.floor;
+        var sc = m.scope();
+        defer sc.deinit();
+        mb.x = sc.out(try sc.contiguous(try sc.slice(p.x, 0, off, off + len)));
+        mb.cpre = sc.out(try sc.contiguous(try sc.slice(p.cpre, 0, off, off + len)));
+        return mb;
+    }
+
+    fn deinit(self: *Micro, gpa: std.mem.Allocator) void {
+        for ([_]*A{ &self.x, &self.cpre, &self.x1, &self.pre, &self.post, &self.comb }) |h| w_mod.freeHandle(h);
+        self.sh.deinit(gpa);
+    }
+
+    /// Lands the routed experts' collective and expands the stream with it; the FFN stage's pre becomes `cpre`.
+    fn expand(self: *Micro, m: *const Model, f: *Flight, active: ?@import("../ablation.zig").Active) !void {
+        var esc = m.scope();
+        defer esc.deinit();
+        const y_raw = try f.land(&esc);
+        const y = if (active) |act| try projection.project(&esc, y_raw, act) else y_raw;
+        replaceHandle(&self.x, esc.out(try w_mod.hcExpand(&esc, m.fused, self.x1, y, self.post, self.comb)));
+        replaceHandle(&self.cpre, self.pre);
+        self.pre = none;
+        for ([_]*A{ &self.x1, &self.post, &self.comb }) |h| w_mod.freeHandle(h);
+    }
+};
+
+const MicroEngram = struct { ei: usize, table: A, nc: usize };
+
+/// Layer `li`'s attention for `mb`, returning its in-flight all-sum collective.
+fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt: ?*A, actx: mla.AttnCtx, ectx: moe_mod.MoeCtx) !Flight {
+    const c = &m.cfg;
+    const ly = &m.layers[li];
+    var asc = m.scope();
+    defer asc.deinit();
+    var x = mb.x;
+    if (eng) |e| {
+        x = try moe_mod.engramWrite(&asc, ectx, &m.engrams[e.ei], x, try asc.slice(e.table, 0, mb.off * e.nc, (mb.off + mb.len) * e.nc), none);
+    }
+    if (tgt) |t| replaceHandle(t, asc.out(try asc.astype(try asc.mean(try asc.astype(x, .float32), 1, false), m.act)));
+    var pa = try w_mod.hcPre(&asc, c, m.fused, m.hc_mix_nax, x, null, mb.cpre, &ly.hc_attn, ly.attn_norm);
+    const sa = try pa.mix.splitOnce(&asc, c);
+    if (eng != null) replaceHandle(&mb.x, asc.out(x));
+    replaceHandle(&mb.x1, asc.out(pa.x1));
+    replaceHandle(&mb.pre, asc.out(sa.pre));
+    replaceHandle(&mb.post, asc.out(sa.post));
+    replaceHandle(&mb.comb, asc.out(sa.comb));
+    const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
+    return Flight.start(m, asc.out(o));
+}
+
+/// Lands the previous layer's deferred MoE collective `pend`, fuses `hcExpand + hcPre` for layer `li`'s attention
+/// in one `w_mod.hcPre` pass (zero intermediate `[L, 4, 5120]` DRAM round-trip), and runs attention, returning its
+/// in-flight collective. Only called on layers with no Engram and no DSpark target.
+fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight, active: ?@import("../ablation.zig").Active, actx: mla.AttnCtx) !Flight {
+    const c = &m.cfg;
+    const ly = &m.layers[li];
+    var asc = m.scope();
+    defer asc.deinit();
+    var f = pend.*.?;
+    pend.* = null;
+    defer f.deinit();
+    const y_raw = try f.land(&asc);
+    const y = if (active) |act| try projection.project(&asc, y_raw, act) else y_raw;
+    const prev: HcPrev = .{ .y = y, .prev = .{ .sp = .{ .pre = mb.pre, .post = mb.post, .comb = mb.comb } } };
+    var pa = try w_mod.hcPre(&asc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_attn, ly.attn_norm);
+    const sa = try pa.mix.splitOnce(&asc, c);
+    replaceHandle(&mb.x1, asc.out(pa.x1));
+    replaceHandle(&mb.pre, asc.out(sa.pre));
+    replaceHandle(&mb.post, asc.out(sa.post));
+    replaceHandle(&mb.comb, asc.out(sa.comb));
+    w_mod.freeHandle(&mb.x);
+    w_mod.freeHandle(&mb.cpre);
+    const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
+    return Flight.start(m, asc.out(o));
+}
+
+/// Lands `mb`'s attention collective, runs the FFN stage's hcPre, router, and routed experts, and starts the MoE collective.
+fn microFfn(m: *const Model, mb: *Micro, li: usize, f: *Flight, active: ?@import("../ablation.zig").Active, mctx: moe_mod.MoeCtx) !Flight {
+    const c = &m.cfg;
+    const ly = &m.layers[li];
+    var fsc = m.scope();
+    defer fsc.deinit();
+    const a_raw = try f.land(&fsc);
+    const a = if (active) |act| try projection.project(&fsc, a_raw, act) else a_raw;
+    const prev: HcPrev = .{ .y = a, .prev = .{ .sp = .{ .pre = mb.pre, .post = mb.post, .comb = mb.comb } } };
+    var pf = try w_mod.hcPre(&fsc, c, m.fused, m.hc_mix_nax, mb.x1, prev, none, &ly.hc_ffn, ly.ffn_norm);
+    const routes = try moe_mod.router(&fsc, mctx, li, pf.h, none, &pf.mix, false);
+    const sf = try pf.mix.splitOnce(&fsc, c);
+    replaceHandle(&mb.x1, fsc.out(pf.x1));
+    replaceHandle(&mb.pre, fsc.out(sf.pre));
+    replaceHandle(&mb.post, fsc.out(sf.post));
+    replaceHandle(&mb.comb, fsc.out(sf.comb));
+    const y = try moe_mod.moe(&fsc, mctx, li, pf.h, &mb.sh, routes, &.{ mb.pre, mb.post, mb.comb }, null);
+    return Flight.start(m, fsc.out(y));
+}
+
+const EngramFlight = struct {
+    sc: Scope,
+    h: tp.AsyncSum = .{},
+    live: bool = false,
+    open: bool = true,
+
+    fn start(m: *const Model, ectx: moe_mod.MoeCtx, e: *const w_mod.EngramLayer, x: A, rows: A, sp: moe_mod.EngramShard) !EngramFlight {
+        var f: EngramFlight = .{ .sc = m.scope() };
+        errdefer f.sc.deinit();
+        const packed_local = try moe_mod.engramPackLocal(&f.sc, ectx, e, x, rows, sp);
+        f.h = if (sp.sim)
+            .{ .result = packed_local, .active = true, .passthrough = true }
+        else
+            try tp.allGatherBegin(&f.sc, packed_local);
+        f.live = true;
+        return f;
+    }
+
+    fn land(self: *EngramFlight, ectx: moe_mod.MoeCtx, dst: *A) !void {
+        const packed_all = try tp.allGatherAwait(&self.sc, &self.h);
+        self.live = false;
+        const updated = try moe_mod.engramApplyPacked(&self.sc, ectx, dst.*, packed_all);
+        replaceHandle(dst, self.sc.out(updated));
+        self.sc.deinit();
+        self.open = false;
+    }
+
+    fn deinit(self: *EngramFlight) void {
+        if (self.live) self.h.deinit();
+        self.live = false;
+        if (self.open) self.sc.deinit();
+        self.open = false;
+    }
+};
+
+fn startMicroEngram(m: *const Model, mb: *const Micro, eng: MicroEngram, ectx: moe_mod.MoeCtx, sp: moe_mod.EngramShard) !EngramFlight {
+    var rsc = m.scope();
+    defer rsc.deinit();
+    const per = if (sp.rows_local) sp.size else 1;
+    const r0 = mb.off / per;
+    const rows = try rsc.slice(eng.table, 0, r0 * eng.nc, (r0 + mb.len / per) * eng.nc);
+    return EngramFlight.start(m, ectx, &m.engrams[eng.ei], mb.x, rows, sp);
+}
+
+/// 2-microbatch pipelined encoder prefill (`0..end_layer`): splits `L` rows into `A = [0..half)` and
+/// `B = [half..L)` so causal Attention(A) writes KV rows `p0..p0+half`, starts its collective, and immediately runs
+/// causal Attention(B) (reading A's committed KV rows) while A's crosses TB5 RDMA; likewise overlaps the
+/// Attention(B) / MoE(A) / MoE(B) collectives with the other microbatch's GPU work, carrying MoE(B)'s collective
+/// across the layer boundary into `li + 1`.
+pub fn runEncoderMicrobatch(m: *Model, p: *Pass, end_layer: usize, half: usize) !void {
+    const gpa = m.gpa;
+    const c = &m.cfg;
+    const L = p.ids.len;
+    const actx = m.attnCtx();
+    const mctx = m.moeCtx();
+    var ectx = mctx;
+    const active = p.st.ablation;
+    ectx.ablation = active;
+    if (p.engram_local_tokens != 0) {
+        if (ectx.engram_shard) |*sp| sp.rows_local = true else return error.TpLost;
+    }
+    const on_engine = mlx.engine.isStream(m.s);
+
+    var mb_a = try Micro.init(m, p, 0, half);
+    defer mb_a.deinit(gpa);
+    var mb_b = try Micro.init(m, p, half, L - half);
+    defer mb_b.deinit(gpa);
+
+    var pend_a: ?Flight = null;
+    defer if (pend_a) |*f| f.deinit();
+    var pend_b: ?Flight = null;
+    defer if (pend_b) |*f| f.deinit();
+    const defer_expand = on_engine and !m.sync_layers;
+
+    for (0..end_layer) |li| {
+        mb_a.sh.visit = li;
+        mb_b.sh.visit = li;
+        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(gpa, li);
+        const eng: ?MicroEngram = if (c.engram.layerAt(li)) |ei| .{ .ei = ei, .table = try loadMicrobatchEngram(m, p, ei), .nc = m.hash.?.cols() } else null;
+        const dspark_slot: ?usize = if (p.st.ds.len > 0) blk: {
+            for (c.dspark.targets[0..c.dspark.n_targets], 0..) |tl, t| if (tl == li) break :blk t;
+            break :blk null;
+        } else null;
+        var tgt_a = none;
+        defer w_mod.freeHandle(&tgt_a);
+        var tgt_b = none;
+        defer w_mod.freeHandle(&tgt_b);
+
+        const sp_eng_a = if (eng != null) moe_mod.engramShardFits(ectx, mb_a.len) else null;
+        const sp_eng_b = if (eng != null) moe_mod.engramShardFits(ectx, mb_b.len) else null;
+        const fuse_a = defer_expand and pend_a != null and eng == null and dspark_slot == null;
+        const fuse_b = defer_expand and pend_b != null and eng == null and dspark_slot == null;
+
+        // Materialize A before Engram or DSpark needs `mb_a.x`.
+        if (!fuse_a) try landPend(m, &mb_a, &pend_a, active);
+
+        // Overlap sharded Engram allGather(A) behind landPend(B) + B's e.wkv/pack, and allGather(B) behind A's attention.
+        var eng_a: ?EngramFlight = if (sp_eng_a) |sp| try startMicroEngram(m, &mb_a, eng.?, ectx, sp) else null;
+        defer if (eng_a) |*f| f.deinit();
+
+        if (eng_a != null) try landPend(m, &mb_b, &pend_b, active);
+        var eng_b: ?EngramFlight = if (sp_eng_b) |sp| try startMicroEngram(m, &mb_b, eng.?, ectx, sp) else null;
+        defer if (eng_b) |*f| f.deinit();
+        if (eng_a) |*f| try f.land(ectx, &mb_a.x);
+
+        var fa = if (fuse_a)
+            try microAttnWithPend(m, p, &mb_a, li, &pend_a, active, actx)
+        else
+            try microAttn(m, p, &mb_a, li, if (eng_a == null) eng else null, if (dspark_slot != null) &tgt_a else null, actx, ectx);
+        defer fa.deinit();
+
+        if (!fuse_b) {
+            if (eng_a == null) try landPend(m, &mb_b, &pend_b, active);
+            if (eng_b) |*f| try f.land(ectx, &mb_b.x);
+        }
+        var fb = if (fuse_b)
+            try microAttnWithPend(m, p, &mb_b, li, &pend_b, active, actx)
+        else
+            try microAttn(m, p, &mb_b, li, if (eng_b == null) eng else null, if (dspark_slot != null) &tgt_b else null, actx, ectx);
+        defer fb.deinit();
+
+        if (dspark_slot) |t| {
+            var jsc = m.scope();
+            defer jsc.deinit();
+            replaceHandle(&p.targets[t], jsc.out(try jsc.concat(&.{ tgt_a, tgt_b }, 0)));
+        }
+
+        // MoE(A) overlaps Attention(B)'s collective; MoE(B) overlaps MoE(A)'s.
+        // With `defer_expand`, both carry into `li + 1` so `microAttnWithPend` fuses `hcExpand + hcPre`.
+        pend_a = try microFfn(m, &mb_a, li, &fa, active, mctx);
+        pend_b = try microFfn(m, &mb_b, li, &fb, active, mctx);
+
+        // On lazy MLX or sync-layers diagnostics, materialize both microbatches per layer so the lazy graph stays bounded.
+        if (!defer_expand) {
+            try landPend(m, &mb_a, &pend_a, active);
+            try landPend(m, &mb_b, &pend_b, active);
+            var ev: std.ArrayList(A) = .empty;
+            defer ev.deinit(gpa);
+            try ev.appendSlice(gpa, &.{ mb_a.x, mb_a.cpre, mb_b.x, mb_b.cpre });
+            if (dspark_slot) |t| try ev.append(gpa, p.targets[t]);
+            try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
+            try evalAll(ev.items);
+        }
+    }
+
+    // Land the final layer's MoE collectives and rejoin A + B into `p.x` and `p.cpre`.
+    try landPend(m, &mb_a, &pend_a, active);
+    try landPend(m, &mb_b, &pend_b, active);
+    {
+        var join_sc = m.scope();
+        defer join_sc.deinit();
+        const x_j = try join_sc.concat(&.{ mb_a.x, mb_b.x }, 0);
+        const c_j = try join_sc.concat(&.{ mb_a.cpre, mb_b.cpre }, 0);
+        const nx = join_sc.out(x_j);
+        const npre = join_sc.out(c_j);
+        _ = mlx.mlx_array_free(p.x);
+        _ = mlx.mlx_array_free(p.cpre);
+        p.x = nx;
+        p.cpre = npre;
+    }
+    if (!on_engine or m.sync_layers) try evalAll(&.{ p.x, p.cpre });
+}
+
+fn landPend(m: *const Model, mb: *Micro, pend: *?Flight, active: ?@import("../ablation.zig").Active) !void {
+    const f = if (pend.*) |*f| f else return;
+    defer {
+        f.deinit();
+        pend.* = null;
+    }
+    try mb.expand(m, f, active);
+}
+
 /// Runs backbone layers `[from, to)` for single-request `p`, inserting the Cooler-native loop core
 /// (`entryApply`, `swapPassRings`, core/coda LoRAs, and `loopCdHidden`) when `m.loop != null`.
 pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     const lp = m.loop orelse {
-        for (from..to) |li| try passLayer(m, p, li);
+        var start = from;
+        if (from == 0) {
+            if (m.ced_split) |split| if (split <= to) {
+                if (canRunEncoderMicrobatch(m, p, split)) |half| {
+                    try runEncoderMicrobatch(m, p, split, half);
+                    start = split;
+                }
+            };
+        }
+        for (start..to) |li| try passLayer(m, p, li);
         return;
     };
     const cs: usize = lp.meta.core_start;
@@ -3324,12 +3853,10 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
             const rt = w_mod.readStart();
             defer w_mod.readDone(.engram, rt);
             const raw_eng = if (plan_api.session.mode == .dry)
-                try e.table.dequantDryAs(gpa, L * nc, m.act, m.s)
-            else if (p.engram_pf) |pf| blk: {
-                const raw = try pf.take(p.p0, ei, 0);
-                defer raw.deinit(gpa);
-                break :blk try e.table.dequantAs(raw, L * nc, m.act, m.s);
-            } else blk: {
+                try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
+            else if (p.engram_pf) |pf|
+                try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
+            else blk: {
                 const mine = try gpa.alloc(u32, L * nc);
                 defer gpa.free(mine);
                 for (0..L) |t| @memcpy(mine[t * nc ..][0..nc], p.rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
@@ -3351,6 +3878,9 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
         const table_rows = p.engram_rows[ei];
         var ectx = m.moeCtx();
         ectx.ablation = p.st.ablation;
+        if (p.engram_local_tokens != 0) {
+            if (ectx.engram_shard) |*sp| sp.rows_local = true else return error.TpLost;
+        }
         const nx = try moe_mod.engramWrite(sc, ectx, e, p.x, table_rows, p.img);
         if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS and p.targets_fixed) {
             const nxt = p.x_turn ^ 1;
@@ -3491,7 +4021,7 @@ fn preparePassHead(m: *Model, p: *Pass, want: Want) !A {
 pub fn advancePass(m: *Model, p: *Pass) !void {
     const c = &m.cfg;
     const L = p.ids.len;
-    reportEngramWait(m, L);
+    reportChunk(m, L);
     p.st.n = p.p0 + L;
     if (p.st.ds.len > 0) {
         var msc = m.scope();
@@ -3640,8 +4170,10 @@ pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision:
     return logits;
 }
 
-/// At debug level: the Engram wait of each wide chunk, and the mean of every 64 decode forwards.
-pub fn reportEngramWait(m: *Model, L: usize) void {
+/// A wide chunk's TP overlap line (`SUSHI_TP_OVERLAP_STATS`), and at debug level the Engram wait of each wide chunk
+/// and the mean of every 64 decode forwards.
+pub fn reportChunk(m: *Model, L: usize) void {
+    if (L > NARROW_ROWS) tp.logOverlapStats(L);
     if (m.engrams.len == 0 or !log.isDebug()) return;
     const wide = L > NARROW_ROWS;
     if (!wide) {
@@ -3657,6 +4189,9 @@ pub fn reportEngramWait(m: *Model, L: usize) void {
 /// A chunk's Engram rows start reading now, one grid of one span per table, so each table's reads hide behind the
 /// layers before it (a decode token's: layer 0 for layer 1, layers 0-13 for layer 14).
 pub fn prefetchEngram(m: *Model, p: *Pass) !void {
+    var slice_buf: [2][2]usize = undefined;
+    const slices = engramLocalSlices(m, p, p.ids.len, p.span, &slice_buf);
+    p.engram_local_tokens = if (slices) |sl| sliceTokens(sl) else 0;
     if (plan_api.session.mode == .dry) return;
     const carried = m.engram_ahead;
     m.engram_ahead = null;
@@ -3664,7 +4199,11 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
     defer if (carried) |pf| if (!adopted) pf.finish();
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or (!m.decode_engram_ahead and p.ids.len <= NARROW_ROWS)) return;
-    if (carried) |pf| if (pf.matches(p.p0, p.rows)) {
+    const sharded_ex = if (slices != null) null else engram.tpShardExchange(p.ids.len);
+    const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, p.rows, hs.n_layers * hs.cols(), sl) else p.rows;
+    defer if (slices != null) m.gpa.free(want_rows);
+    const read_tokens = if (slices != null) p.engram_local_tokens else p.ids.len;
+    if (carried) |pf| if (pf.matches(p.p0, want_rows) and ((pf.shard_exchange != null) == (sharded_ex != null))) {
         adopted = true;
         p.engram_pf = pf;
         m.engram_ahead_used += 1;
@@ -3694,9 +4233,19 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
         }
         var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
         for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
-        p.engram_pf = try engram.Prefetch.startWithPool(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = p.ids.len, .ids = p.rows }}, hs.cols(), p.ids.len);
+        p.engram_pf = if (sharded_ex) |ex|
+            try engram.Prefetch.startSharded(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = p.ids.len, .ids = p.rows }}, hs.cols(), p.ids.len, ex)
+        else
+            try engram.Prefetch.startWithPool(m.engram_pool, m.gpa, tables[0..m.engrams.len], &.{.{ .at = p.p0, .len = read_tokens, .ids = want_rows }}, hs.cols(), read_tokens);
     }
-    if (p.engram_pf.?.finished()) aheadEngram(m, p) catch {};
+    if (p.engram_pf) |pf| {
+        if (pf.shard_exchange != null) {
+            if (mlx.engine.isStream(m.s)) {
+                for (m.engrams, 0..) |_, ei| p.engram_inputs[ei] = try pf.exchangeInput(p.p0, ei, 0);
+            } else try pf.exchangeChunk(p.p0);
+        }
+        if (pf.finished()) aheadEngram(m, p) catch {};
+    }
 }
 
 /// Starts reading the rows of `p.ahead` (a chunk of the request after this one) once this pass's own are in RAM, so they
@@ -3718,7 +4267,18 @@ fn aheadEngram(m: *Model, p: *Pass) !void {
     var tables: [cfg_mod.max_engram]*const engram.Table = undefined;
     for (m.engrams, 0..) |*e, i| tables[i] = &e.table;
     m.dropAhead();
-    m.engram_ahead = try engram.Prefetch.startWithPool(m.engram_pool, gpa, tables[0..m.engrams.len], &.{.{ .at = p.st.hist.items.len, .len = comp.len, .ids = rows }}, hs.cols(), comp.len);
+    var slice_buf: [2][2]usize = undefined;
+    if (engramLocalSlices(m, p, comp.len, p.span, &slice_buf)) |sl| {
+        const mine = try engram.Prefetch.sliceIds(gpa, rows, hs.n_layers * hs.cols(), sl);
+        defer gpa.free(mine);
+        const tokens = sliceTokens(sl);
+        m.engram_ahead = try engram.Prefetch.startWithPool(m.engram_pool, gpa, tables[0..m.engrams.len], &.{.{ .at = p.st.hist.items.len, .len = tokens, .ids = mine }}, hs.cols(), tokens);
+        return;
+    }
+    m.engram_ahead = if (engram.tpShardExchange(comp.len)) |ex|
+        try engram.Prefetch.startSharded(m.engram_pool, gpa, tables[0..m.engrams.len], &.{.{ .at = p.st.hist.items.len, .len = comp.len, .ids = rows }}, hs.cols(), comp.len, ex)
+    else
+        try engram.Prefetch.startWithPool(m.engram_pool, gpa, tables[0..m.engrams.len], &.{.{ .at = p.st.hist.items.len, .len = comp.len, .ids = rows }}, hs.cols(), comp.len);
 }
 
 /// Whether the pass's chunk runs the CED decoder over its last rows only: it does when it is wider than the window and
