@@ -121,27 +121,27 @@ fi
 if [ -z "$QUANT_CHOICE" ]; then
     echo "=========================================="
     echo "请选择要启动的 Qwen4 / Qwen3.8-Flash-Next 版本:"
-    echo "  1) Qwen3.8 STQ-4bpw            (新版 4bpw，Cooler 原生支持，96GB+ 机器)"
-    echo "  2) Qwen3.8 STQ-4bpw-uncensored (新版 STQ-4bpw + 去除审查向量 china-v1)"
-    echo "  3) Qwen3.8 2.75bpw v2.0        (STQ，需要 Sushi 1.5.1 或更新版本)"
-    echo "  4) Qwen3.8 2.75bpw v2.0        (STQ + 去除审查向量 china-v1)"
-    echo "  5) Qwen4-35B-A3B STQ-4bpw      (35B MoE，Cooler 原生支持 + Looped-Qwen4-35B-A3B)"
+    echo "  1) Qwen4-35B-A3B STQ-4bpw      (35B MoE，Cooler 原生支持 + Looped-Qwen4-35B-A3B)"
+    echo "  2) Qwen3.8 STQ-4bpw            (新版 4bpw，Cooler 原生支持，96GB+ 机器)"
+    echo "  3) Qwen3.8 STQ-4bpw-uncensored (新版 STQ-4bpw + 去除审查向量 china-v1)"
+    echo "  4) Qwen3.8 2.75bpw v2.0        (STQ，需要 Sushi 1.5.1 或更新版本)"
+    echo "  5) Qwen3.8 2.75bpw v2.0        (STQ + 去除审查向量 china-v1)"
     echo "=========================================="
-    read -rp "输入选项 [1–5，默认 4]: " USER_INPUT
+    read -rp "输入选项 [1–5，默认 5]: " USER_INPUT
     case "$USER_INPUT" in
-        1|stq-4|stq-4bpw)
-            QUANT_CHOICE="stq-4"
-            ;;
-        2|stq-4-uncensored)
-            QUANT_CHOICE="stq-4-uncensored"
-            ;;
-        3|2.75|2.75bpw|2.75-v2|2.75bpw-v2)
-            QUANT_CHOICE="2.75-v2"
-            ;;
-        5|35b|35b-4|35b-4bpw|qwen4-35b|qwen4-35b-a3b)
+        1|35b|35b-4|35b-4bpw|qwen4-35b|qwen4-35b-a3b)
             QUANT_CHOICE="35b"
             ;;
-        4|2.75-v2-uncensored|"")
+        2|stq-4|stq-4bpw)
+            QUANT_CHOICE="stq-4"
+            ;;
+        3|stq-4-uncensored)
+            QUANT_CHOICE="stq-4-uncensored"
+            ;;
+        4|2.75|2.75bpw|2.75-v2|2.75bpw-v2)
+            QUANT_CHOICE="2.75-v2"
+            ;;
+        5|2.75-v2-uncensored|"")
             QUANT_CHOICE="2.75-v2-uncensored"
             ;;
         *)
@@ -259,27 +259,27 @@ STQ_V2=false
 IS_QWEN4_35B=false
 CVECTOR_FLAG=()
 case "$QUANT_CHOICE" in
-    5|35b|35b-4|35b-4bpw|qwen4-35b|qwen4-35b-a3b)
+    1|35b|35b-4|35b-4bpw|qwen4-35b|qwen4-35b-a3b)
         TARGET_LIMIT=88000
         MODEL_NAME="Qwen4-35B-A3B-Sushi-STQ-4bpw"
         IS_QWEN4_35B=true
         ;;
-    1|stq-4|stq-4bpw|4bpw)
+    2|stq-4|stq-4bpw|4bpw)
         TARGET_LIMIT=88000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-4bpw"
         ;;
-    2|stq-4-uncensored|4-uncensored|4bpw-uncensored)
+    3|stq-4-uncensored|4-uncensored|4bpw-uncensored)
         TARGET_LIMIT=88000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-4bpw"
         CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
         ;;
-    4|2.75-v2-uncensored)
+    5|2.75-v2-uncensored)
         TARGET_LIMIT=69000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"
         STQ_V2=true
         CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
         ;;
-    3|2.75|2.75bpw|2.75-v2|2.75bpw-v2|*)
+    4|2.75|2.75bpw|2.75-v2|2.75bpw-v2|*)
         TARGET_LIMIT=69000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"
         STQ_V2=true
