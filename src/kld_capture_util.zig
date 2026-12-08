@@ -241,10 +241,16 @@ test "rowScan: the fused 8-lane pass matches the three scalar passes over edge l
     const neg_inf_tail = [_]f32{ 1.0, 5.0, -std.math.inf(f32) };
     try t.expectEqual(@as(u32, 1), greedy(&neg_inf_tail));
     try t.expect(!rowScan(&neg_inf_tail).finite);
-    // A non-finite lane inside a full 8-lane block, past the head.
-    const nan_block = [_]f32{ 1.0, 5.0, 2.0, 3.0, std.math.inf(f32), 4.0, 0.5, -1.0 };
+    // A NaN lane inside a full 8-lane block, past the head: NaN never wins, so 5.0 at index 1 does.
+    const nan_block = [_]f32{ 1.0, 5.0, 2.0, 3.0, std.math.nan(f32), 4.0, 0.5, -1.0 };
     try t.expectEqual(@as(u32, 1), greedy(&nan_block));
     try t.expectEqual(@as(u32, 1), rowScan(&nan_block).chosen);
     try t.expect(!rowScan(&nan_block).finite);
     try t.expect(rowScan(&nan_block).nonzero);
+    // A +inf lane does win: it is the maximum, and it still reports the row non-finite.
+    const inf_block = [_]f32{ 1.0, 5.0, 2.0, 3.0, std.math.inf(f32), 4.0, 0.5, -1.0 };
+    try t.expectEqual(@as(u32, 4), greedy(&inf_block));
+    try t.expectEqual(@as(u32, 4), rowScan(&inf_block).chosen);
+    try t.expect(!rowScan(&inf_block).finite);
+    try t.expect(rowScan(&inf_block).nonzero);
 }
