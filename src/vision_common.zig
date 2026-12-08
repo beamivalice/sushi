@@ -255,6 +255,18 @@ fn clipFixedResample(value: i64) u8 {
     return @intCast(std.math.clamp(rounded, 0, 255));
 }
 
+/// Vectorized equivalent of `clipFixedResample`: arithmetic right shift by 22
+/// matches `@divFloor(acc, 1 << 22)` for all signed `i64` (including negative
+/// cubic/Lanczos overshoot), then narrows to `i32` for native NEON `smax`/`smin`
+/// clamping to `[0, 255]`.
+inline fn clipFixedResampleVec(comptime n: usize, acc: @Vector(n, i64)) @Vector(n, u8) {
+    const shift: @Vector(n, u6) = @splat(RESAMPLE_PRECISION_BITS);
+    const shifted: @Vector(n, i32) = @intCast(acc >> shift);
+    const zero: @Vector(n, i32) = @splat(0);
+    const max_val: @Vector(n, i32) = @splat(255);
+    return @intCast(@min(@max(shifted, zero), max_val));
+}
+
 fn normalizeQwenPixel(value: u8) f32 {
     return @as(f32, @floatFromInt(value)) / 127.5 - 1.0;
 }
@@ -321,18 +333,76 @@ pub fn resizeRgbU8(
 
         var coefficients = try buildResampleCoefficients(allocator, source_w, target_w, filter);
         defer coefficients.deinit(allocator);
+
+        const src_row_bytes = @as(usize, source_w) * 3;
+        const dst_row_bytes = @as(usize, target_w) * 3;
+        const V4i64 = @Vector(4, i64);
+        const V4i32 = @Vector(4, i32);
+        const V8i32 = @Vector(8, i32);
+        const V4u8 = @Vector(4, u8);
+        const V8u8 = @Vector(8, u8);
+
+        // `bounds[x].start + bounds[x].len` is monotonically non-decreasing in `x`.
+        // For every `x < safe_w`, `end < source_w` guarantees `3 * end + 2 <= src_row_bytes`,
+        // so both 2-tap 8-byte loads and 1-tap 4-byte loads stay strictly inside `src_row`.
+        var safe_w: usize = target_w;
+        while (safe_w > 0) {
+            const b = coefficients.bounds[safe_w - 1];
+            if (b.start + b.len < source_w) break;
+            safe_w -= 1;
+        }
+
         for (0..source_h) |y| {
-            for (0..target_w) |x| {
+            const src_row = rgb[y * src_row_bytes ..][0..src_row_bytes];
+            const dst_row = buffer[y * dst_row_bytes ..][0..dst_row_bytes];
+            for (0..safe_w) |x| {
                 const bound = coefficients.bounds[x];
                 const weights = coefficients.weights[x * coefficients.kernel_size ..][0..bound.len];
-                inline for (0..3) |channel| {
-                    var sum: i64 = RESAMPLE_ROUNDING_BIAS;
-                    for (weights, 0..) |weight, source_offset| {
-                        const source = (y * source_w + bound.start + source_offset) * 3 + channel;
-                        sum += @as(i64, rgb[source]) * @as(i64, weight);
-                    }
-                    buffer[(y * target_w + x) * 3 + channel] = clipFixedResample(sum);
+                var acc0: V4i64 = @splat(RESAMPLE_ROUNDING_BIAS);
+                var acc1: V4i64 = @splat(0);
+                var src_idx = bound.start * 3;
+                var i: usize = 0;
+                while (i + 2 <= weights.len) : (i += 2) {
+                    const chunk: V8u8 = src_row[src_idx..][0..8].*;
+                    const chunk32: V8i32 = chunk;
+                    const p0: V4i32 = @shuffle(i32, chunk32, undefined, [4]i32{ 0, 1, 2, 3 });
+                    const p1: V4i32 = @shuffle(i32, chunk32, undefined, [4]i32{ 3, 4, 5, 6 });
+                    const w0: V4i32 = @splat(weights[i]);
+                    const w1: V4i32 = @splat(weights[i + 1]);
+                    acc0 += @as(V4i64, p0) * @as(V4i64, w0);
+                    acc1 += @as(V4i64, p1) * @as(V4i64, w1);
+                    src_idx += 6;
                 }
+                var acc = acc0 + acc1;
+                while (i < weights.len) : (i += 1) {
+                    const px_u8: V4u8 = src_row[src_idx..][0..4].*;
+                    const px32: V4i32 = px_u8;
+                    const w32: V4i32 = @splat(weights[i]);
+                    acc += @as(V4i64, px32) * @as(V4i64, w32);
+                    src_idx += 3;
+                }
+                const clamped = clipFixedResampleVec(4, acc);
+                const dst_idx = x * 3;
+                dst_row[dst_idx] = clamped[0];
+                dst_row[dst_idx + 1] = clamped[1];
+                dst_row[dst_idx + 2] = clamped[2];
+            }
+            for (safe_w..target_w) |x| {
+                const bound = coefficients.bounds[x];
+                const weights = coefficients.weights[x * coefficients.kernel_size ..][0..bound.len];
+                var acc: V4i64 = @splat(RESAMPLE_ROUNDING_BIAS);
+                var src_idx = bound.start * 3;
+                for (weights) |weight| {
+                    const px32: V4i32 = .{ src_row[src_idx], src_row[src_idx + 1], src_row[src_idx + 2], 0 };
+                    const w32: V4i32 = @splat(weight);
+                    acc += @as(V4i64, px32) * @as(V4i64, w32);
+                    src_idx += 3;
+                }
+                const clamped = clipFixedResampleVec(4, acc);
+                const dst_idx = x * 3;
+                dst_row[dst_idx] = clamped[0];
+                dst_row[dst_idx + 1] = clamped[1];
+                dst_row[dst_idx + 2] = clamped[2];
             }
         }
         break :resize buffer;
@@ -343,18 +413,36 @@ pub fn resizeRgbU8(
     if (target_h != source_h) {
         var coefficients = try buildResampleCoefficients(allocator, source_h, target_h, filter);
         defer coefficients.deinit(allocator);
+
+        const row_bytes = @as(usize, target_w) * 3;
+        const V = 16;
+        const Vi64 = @Vector(V, i64);
+        const Vi32 = @Vector(V, i32);
+        const Vu8 = @Vector(V, u8);
+
         for (0..target_h) |y| {
             const bound = coefficients.bounds[y];
             const weights = coefficients.weights[y * coefficients.kernel_size ..][0..bound.len];
-            for (0..target_w) |x| {
-                inline for (0..3) |channel| {
-                    var sum: i64 = RESAMPLE_ROUNDING_BIAS;
-                    for (weights, 0..) |weight, source_offset| {
-                        const source = ((bound.start + source_offset) * target_w + x) * 3 + channel;
-                        sum += @as(i64, horizontal[source]) * @as(i64, weight);
-                    }
-                    out[(y * target_w + x) * 3 + channel] = clipFixedResample(sum);
+            const dst_row = out[y * row_bytes ..][0..row_bytes];
+            var c: usize = 0;
+            while (c + V <= row_bytes) : (c += V) {
+                var acc: Vi64 = @splat(RESAMPLE_ROUNDING_BIAS);
+                for (weights, 0..) |weight, source_offset| {
+                    const src_base = (bound.start + source_offset) * row_bytes + c;
+                    const px_u8: Vu8 = horizontal[src_base..][0..V].*;
+                    const px32: Vi32 = px_u8;
+                    const w32: Vi32 = @splat(weight);
+                    acc += @as(Vi64, px32) * @as(Vi64, w32);
                 }
+                dst_row[c..][0..V].* = clipFixedResampleVec(V, acc);
+            }
+            while (c < row_bytes) : (c += 1) {
+                var sum: i64 = RESAMPLE_ROUNDING_BIAS;
+                for (weights, 0..) |weight, source_offset| {
+                    const src_idx = (bound.start + source_offset) * row_bytes + c;
+                    sum += @as(i64, horizontal[src_idx]) * @as(i64, weight);
+                }
+                dst_row[c] = clipFixedResample(sum);
             }
         }
     } else @memcpy(out, horizontal);
@@ -586,6 +674,135 @@ test "qwen bicubic downscale matches Pillow anti-aliased RGB output" {
     };
     for (actual, expected_u8) |got, expected| {
         try std.testing.expectApproxEqAbs(normalizeQwenPixel(expected), got, 1e-6);
+    }
+}
+
+fn scalarResizeRgbU8Reference(
+    allocator: std.mem.Allocator,
+    rgb: []const u8,
+    source_h: u32,
+    source_w: u32,
+    target_h: u32,
+    target_w: u32,
+    filter: Filter,
+) ![]u8 {
+    var horizontal_owned: ?[]u8 = null;
+    defer if (horizontal_owned) |buffer| allocator.free(buffer);
+    const horizontal: []const u8 = if (target_w != source_w) resize: {
+        const buffer = try allocator.alloc(u8, @as(usize, source_h) * target_w * 3);
+        horizontal_owned = buffer;
+        var coefficients = try buildResampleCoefficients(allocator, source_w, target_w, filter);
+        defer coefficients.deinit(allocator);
+        for (0..source_h) |y| {
+            for (0..target_w) |x| {
+                const bound = coefficients.bounds[x];
+                const weights = coefficients.weights[x * coefficients.kernel_size ..][0..bound.len];
+                inline for (0..3) |channel| {
+                    var sum: i64 = RESAMPLE_ROUNDING_BIAS;
+                    for (weights, 0..) |weight, source_offset| {
+                        const source = (y * source_w + bound.start + source_offset) * 3 + channel;
+                        sum += @as(i64, rgb[source]) * @as(i64, weight);
+                    }
+                    buffer[(y * target_w + x) * 3 + channel] = clipFixedResample(sum);
+                }
+            }
+        }
+        break :resize buffer;
+    } else rgb;
+
+    const out = try allocator.alloc(u8, @as(usize, target_h) * target_w * 3);
+    errdefer allocator.free(out);
+    if (target_h != source_h) {
+        var coefficients = try buildResampleCoefficients(allocator, source_h, target_h, filter);
+        defer coefficients.deinit(allocator);
+        for (0..target_h) |y| {
+            const bound = coefficients.bounds[y];
+            const weights = coefficients.weights[y * coefficients.kernel_size ..][0..bound.len];
+            for (0..target_w) |x| {
+                inline for (0..3) |channel| {
+                    var sum: i64 = RESAMPLE_ROUNDING_BIAS;
+                    for (weights, 0..) |weight, source_offset| {
+                        const source = ((bound.start + source_offset) * target_w + x) * 3 + channel;
+                        sum += @as(i64, horizontal[source]) * @as(i64, weight);
+                    }
+                    out[(y * target_w + x) * 3 + channel] = clipFixedResample(sum);
+                }
+            }
+        }
+    } else @memcpy(out, horizontal);
+    return out;
+}
+
+test "resizeRgbU8 vectorized passes match scalar reference bit-for-bit across widths, filters, and overshoot" {
+    const a = std.testing.allocator;
+    const widths = [_]u32{ 1, 2, 3, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64 };
+    const filters = [_]Filter{ .bilinear, .bicubic, .lanczos };
+
+    // Test every width against upscale, downscale, horizontal-only, vertical-only, and identity shapes.
+    for (filters) |filter| {
+        for (widths, 0..) |sw, wi| {
+            const sh: u32 = if (wi % 2 == 0) 7 else 11;
+            const rgb = try a.alloc(u8, @as(usize, sh) * sw * 3);
+            defer a.free(rgb);
+            for (0..sh) |y| {
+                for (0..sw) |x| {
+                    const base = (y * sw + x) * 3;
+                    // Mix smooth gradients with hard 0/255 edges to exercise both rounding and overshoot clamping.
+                    rgb[base] = if ((x + y) % 2 == 0) 0 else 255;
+                    rgb[base + 1] = @truncate(x * 37 + y * 59 + 13);
+                    rgb[base + 2] = if (x % 3 == 0) 255 else if (y % 3 == 0) 0 else 128;
+                }
+            }
+
+            const targets = [_][2]u32{
+                .{ sh, sw }, // identity
+                .{ sh, widths[(wi + 5) % widths.len] }, // horizontal-only
+                .{ 13, sw }, // vertical-only upscale
+                .{ 4, sw }, // vertical-only downscale
+                .{ 15, widths[(wi + 3) % widths.len] }, // both axes
+                .{ 5, widths[(widths.len - 1) - wi] }, // opposite-end width pair
+            };
+            for (targets) |t| {
+                const want = try scalarResizeRgbU8Reference(a, rgb, sh, sw, t[0], t[1], filter);
+                defer a.free(want);
+                const got = try resizeRgbU8(a, rgb, sh, sw, t[0], t[1], filter);
+                defer a.free(got);
+                try std.testing.expectEqualSlices(u8, want, got);
+            }
+        }
+    }
+
+    // Dedicated extreme boundary & cubic/Lanczos ringing test: all-0, all-255, and high-contrast
+    // 0/255 checkerboards & stripes producing both negative (< 0) and > 255 fixed-point overshoot.
+    const sh: u32 = 17;
+    const sw: u32 = 19;
+    const patterns = [_]u8{ 0, 1, 2, 3 };
+    for (patterns) |pat| {
+        const rgb = try a.alloc(u8, @as(usize, sh) * sw * 3);
+        defer a.free(rgb);
+        for (0..sh) |y| {
+            for (0..sw) |x| {
+                const v: u8 = switch (pat) {
+                    0 => 0,
+                    1 => 255,
+                    2 => if ((x ^ y) & 1 == 0) 0 else 255,
+                    else => if (x < sw / 2) 0 else 255,
+                };
+                const base = (y * sw + x) * 3;
+                rgb[base] = v;
+                rgb[base + 1] = 255 - v;
+                rgb[base + 2] = if (y < sh / 2) v else 255 - v;
+            }
+        }
+        for (filters) |filter| {
+            for ([_][2]u32{ .{ 33, 37 }, .{ 9, 11 }, .{ 1, 1 }, .{ 17, 1 }, .{ 1, 19 } }) |t| {
+                const want = try scalarResizeRgbU8Reference(a, rgb, sh, sw, t[0], t[1], filter);
+                defer a.free(want);
+                const got = try resizeRgbU8(a, rgb, sh, sw, t[0], t[1], filter);
+                defer a.free(got);
+                try std.testing.expectEqualSlices(u8, want, got);
+            }
+        }
     }
 }
 
