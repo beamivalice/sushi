@@ -74,6 +74,58 @@ pub fn interleavedSelector(sel: []u8, mrope_section: [3]u32) void {
     }
 }
 
+/// Lanes per vector row write: 16 i32 ids per store.
+const LANES = 16;
+const lane_offsets: @Vector(LANES, i32) = std.simd.iota(i32, LANES);
+
+/// Append `n` ids `base + 0 .. base + n` to `row`: the whole run is reserved
+/// once, then written 16 lanes at a time.
+fn pushRun(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, n: usize) !void {
+    if (n == 0) return;
+    try row.ensureUnusedCapacity(a, n);
+    const dst = row.unusedCapacitySlice();
+    const bv: @Vector(LANES, i32) = @splat(base);
+    var i: usize = 0;
+    while (i + LANES <= n) : (i += LANES) {
+        const off: @Vector(LANES, i32) = @splat(@as(i32, @intCast(i)));
+        dst[i..][0..LANES].* = bv + off + lane_offsets;
+    }
+    while (i < n) : (i += 1) dst[i] = base + @as(i32, @intCast(i));
+    row.items.len += n;
+}
+
+/// Append `n` copies of `value` to `row`.
+fn pushSplat(a: std.mem.Allocator, row: *std.ArrayList(i32), value: i32, n: usize) !void {
+    if (n == 0) return;
+    try row.ensureUnusedCapacity(a, n);
+    const dst = row.unusedCapacitySlice();
+    const sv: @Vector(LANES, i32) = @splat(value);
+    var i: usize = 0;
+    while (i + LANES <= n) : (i += LANES) dst[i..][0..LANES].* = sv;
+    while (i < n) : (i += 1) dst[i] = value;
+    row.items.len += n;
+}
+
+/// Append `reps` copies of the run `base + 0 .. base + len` to `row`.
+fn pushRunRepeated(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, len: usize, reps: usize) !void {
+    if (len == 0 or reps == 0) return;
+    const total = std.math.mul(usize, len, reps) catch return error.OutOfMemory;
+    try row.ensureUnusedCapacity(a, total);
+    const dst = row.unusedCapacitySlice();
+    const bv: @Vector(LANES, i32) = @splat(base);
+    var r: usize = 0;
+    while (r < reps) : (r += 1) {
+        const at = r * len;
+        var i: usize = 0;
+        while (i + LANES <= len) : (i += LANES) {
+            const off: @Vector(LANES, i32) = @splat(@as(i32, @intCast(i)));
+            dst[at + i ..][0..LANES].* = bv + off + lane_offsets;
+        }
+        while (i < len) : (i += 1) dst[at + i] = base + @as(i32, @intCast(i));
+    }
+    row.items.len += total;
+}
+
 /// Faithful single-sequence, full-attention-mask port of `get_rope_index` for
 /// IMAGE and VIDEO inputs. `tokens` is the POST-EXPANSION id sequence (each
 /// image/video's pad run already expanded to its merged-grid token count).
@@ -120,16 +172,6 @@ pub fn getRopeIndex(
         }
     }
 
-    const appendText = struct {
-        fn f(rs: *[3]std.ArrayList(i32), a: std.mem.Allocator, st_idx: i32, text_len: usize) !void {
-            var k: usize = 0;
-            while (k < text_len) : (k += 1) {
-                const p = st_idx + @as(i32, @intCast(k));
-                inline for (0..3) |axis| try rs[axis].append(a, p);
-            }
-        }
-    }.f;
-
     var remain_images = image_nums;
     var remain_videos = video_nums;
     var blk: usize = 0;
@@ -173,23 +215,21 @@ pub fn getRopeIndex(
 
         const text_len = ed - st;
         const st_idx: i32 = last_max + 1;
-        try appendText(&rows, allocator, st_idx, text_len);
+        inline for (0..3) |axis| try pushRun(allocator, &rows[axis], st_idx, text_len);
         if (text_len > 0) last_max = st_idx + @as(i32, @intCast(text_len)) - 1;
 
         // Vision block: t = base+frame, h = base+row, w = base+col.
         const base: i32 = @as(i32, @intCast(text_len)) + st_idx;
+        const cells = llm_h * llm_w;
         var ti: usize = 0;
         while (ti < llm_t) : (ti += 1) {
+            try pushSplat(allocator, &rows[0], base + @as(i32, @intCast(ti)), cells);
             var hi: usize = 0;
             while (hi < llm_h) : (hi += 1) {
-                var wi: usize = 0;
-                while (wi < llm_w) : (wi += 1) {
-                    try rows[0].append(allocator, base + @as(i32, @intCast(ti)));
-                    try rows[1].append(allocator, base + @as(i32, @intCast(hi)));
-                    try rows[2].append(allocator, base + @as(i32, @intCast(wi)));
-                }
+                try pushSplat(allocator, &rows[1], base + @as(i32, @intCast(hi)), llm_w);
             }
         }
+        try pushRunRepeated(allocator, &rows[2], base, llm_w, llm_t * llm_h);
         const span = @max(@max(llm_t, llm_h), llm_w);
         const img_max = base + @as(i32, @intCast(span)) - 1;
         if (img_max > last_max) last_max = img_max;
@@ -201,7 +241,7 @@ pub fn getRopeIndex(
     if (st < seq) {
         const st_idx: i32 = last_max + 1;
         const text_len = seq - st;
-        try appendText(&rows, allocator, st_idx, text_len);
+        inline for (0..3) |axis| try pushRun(allocator, &rows[axis], st_idx, text_len);
         last_max = st_idx + @as(i32, @intCast(text_len)) - 1;
     }
 
@@ -805,4 +845,143 @@ test "qwen4 yarn parity vs HF and vLLM (QWEN4_YARN_FIXTURES)" {
         }
     }
     try std.testing.expect(rows_seen >= 12);
+}
+
+/// Scalar reference for `pushRun`: `n` ids `base + 0 .. base + n`.
+fn scalarPushRun(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, n: usize) !void {
+    var k: usize = 0;
+    while (k < n) : (k += 1) try row.append(a, base + @as(i32, @intCast(k)));
+}
+
+/// Scalar reference for `pushSplat`: `n` copies of `value`.
+fn scalarPushSplat(a: std.mem.Allocator, row: *std.ArrayList(i32), value: i32, n: usize) !void {
+    var k: usize = 0;
+    while (k < n) : (k += 1) try row.append(a, value);
+}
+
+/// Scalar reference for `pushRunRepeated`: `reps` copies of `base + 0 .. base + len`.
+fn scalarPushRunRepeated(a: std.mem.Allocator, row: *std.ArrayList(i32), base: i32, len: usize, reps: usize) !void {
+    var r: usize = 0;
+    while (r < reps) : (r += 1) {
+        var k: usize = 0;
+        while (k < len) : (k += 1) try row.append(a, base + @as(i32, @intCast(k)));
+    }
+}
+
+test "mrope row writers match the scalar append reference at every edge length" {
+    const a = std.testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    // A base that is negative, zero and positive: the vision block's `base` can
+    // be 0 for a prompt that opens on the image, and the run must still be exact.
+    for ([_]i32{ -7, 0, 5, 4096 }) |base| {
+        for (lens) |n| {
+            var want = std.ArrayList(i32).empty;
+            defer want.deinit(a);
+            var got = std.ArrayList(i32).empty;
+            defer got.deinit(a);
+            try scalarPushRun(a, &want, base, n);
+            try pushRun(a, &got, base, n);
+            try std.testing.expectEqualSlices(i32, want.items, got.items);
+            try std.testing.expectEqual(n, got.items.len);
+
+            var want_s = std.ArrayList(i32).empty;
+            defer want_s.deinit(a);
+            var got_s = std.ArrayList(i32).empty;
+            defer got_s.deinit(a);
+            try scalarPushSplat(a, &want_s, base, n);
+            try pushSplat(a, &got_s, base, n);
+            try std.testing.expectEqualSlices(i32, want_s.items, got_s.items);
+        }
+    }
+}
+
+test "mrope pushRunRepeated matches the scalar reference at every edge shape" {
+    const a = std.testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    for (lens) |len| {
+        for ([_]usize{ 0, 1, 2, 3, 7, 16, 17 }) |reps| {
+            var want = std.ArrayList(i32).empty;
+            defer want.deinit(a);
+            var got = std.ArrayList(i32).empty;
+            defer got.deinit(a);
+            try scalarPushRunRepeated(a, &want, 11, len, reps);
+            try pushRunRepeated(a, &got, 11, len, reps);
+            try std.testing.expectEqualSlices(i32, want.items, got.items);
+            try std.testing.expectEqual(len * reps, got.items.len);
+        }
+    }
+}
+
+test "mrope row writers append onto a row that already holds ids" {
+    const a = std.testing.allocator;
+    // The text run, the vision block and the trailing text share one row, so the
+    // writers must land at the current end, not at the buffer's start.
+    var want = std.ArrayList(i32).empty;
+    defer want.deinit(a);
+    var got = std.ArrayList(i32).empty;
+    defer got.deinit(a);
+    for ([_]usize{ 0, 1, 15, 16, 17, 33 }) |n| {
+        try scalarPushRun(a, &want, 3, n);
+        try pushRun(a, &got, 3, n);
+        try scalarPushSplat(a, &want, 9, n);
+        try pushSplat(a, &got, 9, n);
+        try scalarPushRunRepeated(a, &want, 4, n, 2);
+        try pushRunRepeated(a, &got, 4, n, 2);
+    }
+    try std.testing.expectEqualSlices(i32, want.items, got.items);
+}
+
+test "mrope get_rope_index vector rows match the scalar fill over edge grids" {
+    const a = std.testing.allocator;
+    const IMG = 248056;
+    const VID = 248057;
+    const VS = 248053;
+    // Text lengths around every lane boundary, plus grids whose merged sides are
+    // 1, 2 and 8 so the t/h/w runs are shorter, equal and longer than a lane.
+    for ([_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 }) |text_len| {
+        for ([_][3]u32{ .{ 1, 2, 2 }, .{ 1, 4, 4 }, .{ 2, 4, 4 }, .{ 1, 16, 16 }, .{ 3, 16, 32 } }) |grid| {
+            const cells: usize = @as(usize, grid[0]) * (grid[1] / 2) * (grid[2] / 2);
+            const tokens = try a.alloc(u32, text_len + 1 + cells + 1);
+            defer a.free(tokens);
+            for (tokens[0..text_len]) |*t| t.* = 7;
+            tokens[text_len] = VS;
+            for (tokens[text_len + 1 ..][0..cells]) |*t| t.* = IMG;
+            tokens[text_len + 1 + cells] = 9;
+            const images = [_]ImageGrid{.{ .t = grid[0], .h = grid[1], .w = grid[2] }};
+
+            var ri = try getRopeIndex(a, tokens, &images, &.{}, IMG, VID, VS, 2);
+            defer ri.deinit();
+
+            // Hand-rolled scalar fill of the same segments. The leading run
+            // carries the vision_start token too (it sits before the first pad),
+            // and the trailing token lands at base + span.
+            var want: [3]std.ArrayList(i32) = .{ .empty, .empty, .empty };
+            defer for (&want) |*r| r.deinit(a);
+            const llm_t: usize = grid[0];
+            const llm_h: usize = grid[1] / 2;
+            const llm_w: usize = grid[2] / 2;
+            const lead_len = text_len + 1; // text + vision_start
+            const st_idx: i32 = 0;
+            try scalarPushRun(a, &want[0], st_idx, lead_len);
+            try scalarPushRun(a, &want[1], st_idx, lead_len);
+            try scalarPushRun(a, &want[2], st_idx, lead_len);
+            const base: i32 = @as(i32, @intCast(lead_len)) + st_idx;
+            var ti: usize = 0;
+            while (ti < llm_t) : (ti += 1) {
+                var hi: usize = 0;
+                while (hi < llm_h) : (hi += 1) {
+                    var wi: usize = 0;
+                    while (wi < llm_w) : (wi += 1) {
+                        try want[0].append(a, base + @as(i32, @intCast(ti)));
+                        try want[1].append(a, base + @as(i32, @intCast(hi)));
+                        try want[2].append(a, base + @as(i32, @intCast(wi)));
+                    }
+                }
+            }
+            const span = @max(@max(llm_t, llm_h), llm_w);
+            const trail_idx = base + @as(i32, @intCast(span));
+            inline for (0..3) |axis| try scalarPushRun(a, &want[axis], trail_idx, 1);
+            inline for (0..3) |axis| try std.testing.expectEqualSlices(i32, want[axis].items, ri.pos[axis]);
+        }
+    }
 }
