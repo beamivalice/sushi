@@ -23,7 +23,103 @@ pub const MAX_EVENT_FIELD_BYTES: usize = 160;
 pub const MAX_ASSISTANT_TEXT_BYTES: usize = 128 * 1024;
 pub const MAX_STDERR_TAIL_BYTES: usize = 8 * 1024;
 
-pub const MAX_TURNS_PER_BURST: u64 = 64;
+/// Default per-burst turn budget (`agent_spawn` `max_turns` default).
+pub const MAX_TURNS_PER_BURST: u64 = 96;
+/// Hard upper bound accepted for `agent_spawn` `max_turns`.
+pub const MAX_TURNS_LIMIT: u64 = 256;
+/// Smallest accepted `max_turns` (a burst always gets at least one turn).
+pub const MIN_TURNS_PER_BURST: u64 = 1;
+/// Fraction of the burst budget after which a one-shot soft wrap-up nudge is injected.
+pub const TURNS_NUDGE_NUM: u64 = 4;
+pub const TURNS_NUDGE_DEN: u64 = 5;
+/// Extra turns granted to a steered worker (bounded, so steers cannot loop forever).
+pub const STEER_TURN_EXTENSION: u64 = 8;
+/// Runaway-thinking watchdog: single-turn thinking budget (chars).
+pub const MAX_THINKING_CHARS_PER_TURN: usize = 24 * 1024;
+/// Runaway-thinking watchdog: tail window (bytes) & consecutive repeat threshold.
+pub const THINKING_LOOP_MIN_WINDOW: usize = 24;
+pub const THINKING_LOOP_MAX_WINDOW: usize = 64;
+pub const THINKING_LOOP_REPEATS: usize = 6;
+/// Max automatic watchdog recoveries per burst before settling cleanly.
+pub const MAX_WATCHDOG_RECOVERIES: u8 = 2;
+/// One-shot recovery prompt injected after a thinking-loop cancellation.
+pub const WATCHDOG_RECOVERY_MSG: []const u8 = "[watchdog] Thinking loop/limit reached; stop enumerating and emit your concrete tool call or concise summary now.";
+
+/// Turn number (1-based, within the burst) at which the one-shot soft wrap-up nudge fires,
+/// or `null` when `max_turns` is too small to be useful (`< 5`).
+pub fn nudgeTurnFor(max_turns: u64) ?u64 {
+    if (max_turns < 5) return null;
+    const at = (max_turns * TURNS_NUDGE_NUM) / TURNS_NUDGE_DEN;
+    return @max(@as(u64, 1), @min(at, max_turns));
+}
+
+/// Bounded turn-budget extension granted to a steered worker: steers can never reset the
+/// burst budget, so a steered worker cannot loop past `max_turns + STEER_TURN_EXTENSION`.
+pub fn extendTurnBudget(budget: u64, max_turns: u64) u64 {
+    return @min(budget + STEER_TURN_EXTENSION, max_turns + STEER_TURN_EXTENSION);
+}
+
+/// Detects a repetitive tail loop in a rolling thinking buffer: a `THINKING_LOOP_MIN_WINDOW..THINKING_LOOP_MAX_WINDOW`
+/// byte window that repeats `THINKING_LOOP_REPEATS` times consecutively at the tail.
+/// Returns the window length that looped, or `null` for normal prose.
+pub fn detectThinkingLoop(tail: []const u8) ?usize {
+    var win: usize = THINKING_LOOP_MIN_WINDOW;
+    while (win <= THINKING_LOOP_MAX_WINDOW) : (win += 1) {
+        const need = win * THINKING_LOOP_REPEATS;
+        if (tail.len < need) break;
+        const start = tail.len - need;
+        const pat = tail[start .. start + win];
+        var all_same = true;
+        var i: usize = 1;
+        while (i < THINKING_LOOP_REPEATS) : (i += 1) {
+            const seg = tail[start + i * win .. start + (i + 1) * win];
+            if (!std.mem.eql(u8, seg, pat)) {
+                all_same = false;
+                break;
+            }
+        }
+        if (all_same) return win;
+    }
+    return null;
+}
+
+/// Detects an incrementing-counter enumeration loop (`m=856, m=857, m=858, ...`) in the thinking tail:
+/// `THINKING_LOOP_REPEATS` consecutive `m=<int>` tokens whose values increase by exactly 1.
+pub fn detectCountingLoop(tail: []const u8) bool {
+    var vals: [THINKING_LOOP_REPEATS]u64 = @splat(0);
+    var n: usize = 0;
+    var pos: usize = tail.len;
+    while (pos > 0 and n < vals.len) {
+        const idx = std.mem.lastIndexOf(u8, tail[0..pos], "m=") orelse break;
+        const digits_start = idx + "m=".len;
+        var end = digits_start;
+        while (end < tail.len and std.ascii.isDigit(tail[end])) : (end += 1) {}
+        if (end > digits_start) {
+            const parsed = std.fmt.parseInt(u64, tail[digits_start..end], 10) catch break;
+            vals[n] = parsed;
+            n += 1;
+        }
+        pos = idx;
+    }
+    if (n < THINKING_LOOP_REPEATS) return false;
+    // `vals` is newest-first: each newer value must be exactly one greater than the older one.
+    var i: usize = 0;
+    while (i + 1 < THINKING_LOOP_REPEATS) : (i += 1) {
+        if (vals[i + 1] == std.math.maxInt(u64) or vals[i] != vals[i + 1] + 1) return false;
+    }
+    return true;
+}
+
+/// Builds the one-shot soft wrap-up notice injected at `nudgeTurnFor(max_turns)`.
+pub fn buildWrapUpNudge(allocator: std.mem.Allocator, max_turns: u64, turns_left: u64) ![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "[wrap-up] You have used ~80% of this burst's turn budget ({d} of {d} turns; ~{d} left). " ++
+            "Stop exploring: finish verifying what you have, then post your findings/summary on the board " ++
+            "and emit your final answer.",
+        .{ max_turns -| turns_left, max_turns, turns_left },
+    );
+}
 pub const MAX_READ_LINES: usize = 300;
 pub const MAX_READ_OUTPUT_BYTES: usize = 24 * 1024;
 pub const MAX_FILE_LOAD_BYTES: usize = 16 * 1024 * 1024;
@@ -1174,6 +1270,11 @@ const SseTurnAcc = struct {
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
     cached_tokens: u64 = 0,
+    /// Set when the runaway-thinking watchdog tripped during this turn.
+    watchdog_tripped: bool = false,
+    watchdog_reason: []const u8 = "",
+    /// Cancels the in-flight SSE turn when the watchdog trips.
+    cancel_slot: ?*mcp_http.CancelSlot = null,
 
     fn deinit(self: *SseTurnAcc) void {
         self.thinking.deinit(self.allocator);
@@ -1199,6 +1300,25 @@ const SseTurnAcc = struct {
             .text = self.thinking.items,
         });
         self.thinking.clearRetainingCapacity();
+    }
+
+    /// Runaway-thinking watchdog: trips on an oversized single-turn thinking budget or a
+    /// repetitive tail loop, cancelling the stuck SSE turn so the worker loop can recover.
+    fn checkThinkingWatchdog(self: *SseTurnAcc) void {
+        if (self.watchdog_tripped) return;
+        const reason: ?[]const u8 = blk: {
+            if (self.thinking.items.len >= MAX_THINKING_CHARS_PER_TURN) break :blk "thinking_chars_limit";
+            const tail_len = @min(self.thinking.items.len, THINKING_LOOP_MAX_WINDOW * THINKING_LOOP_REPEATS);
+            if (tail_len == 0) break :blk null;
+            const tail = self.thinking.items[self.thinking.items.len - tail_len ..];
+            if (detectThinkingLoop(tail) != null) break :blk "thinking_tail_loop";
+            if (detectCountingLoop(tail)) break :blk "thinking_count_loop";
+            break :blk null;
+        };
+        const why = reason orelse return;
+        self.watchdog_tripped = true;
+        self.watchdog_reason = why;
+        if (self.cancel_slot) |cs| cs.cancel(self.io);
     }
 
     fn onLine(raw_ctx: *anyopaque, line: []const u8) anyerror!bool {
@@ -1258,6 +1378,8 @@ const SseTurnAcc = struct {
             self.tel.appendLiveThinkingLocked(rd);
             self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
             self.tel.mu.unlock(self.io);
+            self.checkThinkingWatchdog();
+            if (self.watchdog_tripped) return false;
         }
 
         if (delta.get("content")) |cv| if (cv == .string and cv.string.len > 0) {
@@ -1446,7 +1568,7 @@ pub const NativeWorker = struct {
             .allow = allow,
             .board_hooks = cfg.board_hooks,
             .sampling = cfg.sampling,
-            .max_turns = @max(@as(u64, 1), cfg.max_turns),
+            .max_turns = @min(@max(MIN_TURNS_PER_BURST, cfg.max_turns), MAX_TURNS_LIMIT),
             .abort_pipe = abort_pipe,
         };
         self.follow_up_queue.append(allocator, .{ .text = init_prompt }) catch |err| {
@@ -2647,7 +2769,12 @@ pub const NativeWorker = struct {
             self.tel.cv.broadcast(self.io);
 
             var burst_turns: u64 = 0;
-            burst: while (burst_turns < self.max_turns) {
+            // Steers may grant a small bounded extension, never an unbounded reset.
+            var turn_budget: u64 = self.max_turns;
+            var watchdog_recoveries: u8 = 0;
+            var nudged = false;
+            const nudge_at = nudgeTurnFor(self.max_turns);
+            burst: while (burst_turns < turn_budget) {
                 if (self.isTerminating()) break :outer;
                 if (self.isAbortedOrTerminating()) {
                     self.settleAborted();
@@ -2685,6 +2812,26 @@ pub const NativeWorker = struct {
 
                 self.maybeInjectUnreadBoardNotice(&history);
 
+                // One-shot soft wrap-up nudge at ~80% of the burst budget.
+                if (!nudged) if (nudge_at) |at| {
+                    if (burst_turns >= at) {
+                        nudged = true;
+                        const turns_left = self.max_turns -| burst_turns;
+                        if (buildWrapUpNudge(a, self.max_turns, turns_left)) |nudge_text| {
+                            history.append(a, .{ .user = nudge_text }) catch a.free(nudge_text);
+                        } else |_| {}
+                        self.tel.appendLog(.{
+                            .turn = turn_no,
+                            .category = .lifecycle,
+                            .kind = "wrap_up_nudge",
+                            .summary = "soft wrap-up nudge injected (80% of max_turns)",
+                        });
+                        self.tel.mu.lockUncancelable(self.io);
+                        self.tel.pushEventLocked("{\"type\":\"wrap_up_nudge\"}");
+                        self.tel.mu.unlock(self.io);
+                    }
+                };
+
                 const req_body = buildChatRequestJson(
                     a,
                     self.model,
@@ -2704,6 +2851,7 @@ pub const NativeWorker = struct {
                     .io = self.io,
                     .tel = self.tel,
                     .turn_no = turn_no,
+                    .cancel_slot = &self.turn_cancel,
                 };
                 defer acc.deinit();
 
@@ -2719,9 +2867,32 @@ pub const NativeWorker = struct {
                     SseTurnAcc.onLine,
                     .{},
                 ) catch |err| {
+                    const thinking_len = acc.thinking.items.len;
                     acc.flushThinking();
                     if (err == error.Cancelled) {
                         if (self.isTerminating()) break :outer;
+                        if (acc.watchdog_tripped and !self.isAbortedOrTerminating()) {
+                            // Runaway-thinking watchdog tripped: log telemetry, then inject a one-shot
+                            // recovery prompt so the worker self-recovers without losing context.
+                            self.noteWatchdogTrip(turn_no, acc.watchdog_reason, thinking_len);
+                            self.turn_cancel.reset(self.io);
+                            // Re-check abort in case an external abort raced with `turn_cancel.reset`.
+                            if (self.isAbortedOrTerminating()) {
+                                self.settleAborted();
+                                break;
+                            }
+                            if (watchdog_recoveries < MAX_WATCHDOG_RECOVERIES) {
+                                watchdog_recoveries += 1;
+                                const rec = a.dupe(u8, WATCHDOG_RECOVERY_MSG) catch |dupe_err| {
+                                    self.settleError("failed to allocate watchdog recovery prompt", dupe_err);
+                                    break;
+                                };
+                                history.append(a, .{ .user = rec }) catch a.free(rec);
+                                continue :burst;
+                            }
+                            self.settleWatchdogExhausted(turn_no);
+                            break;
+                        }
                         self.settleAborted();
                         break;
                     }
@@ -2994,7 +3165,7 @@ pub const NativeWorker = struct {
                         if (steer_item.board_seq) |bs| self.recordDeliveredBoardSeq(bs, steer_item.board_clear_gen);
                         history.append(a, .{ .user = steer_item.text }) catch a.free(steer_item.text);
                     }
-                    if (steered_any) burst_turns = 0;
+                    if (steered_any) turn_budget = extendTurnBudget(turn_budget, self.max_turns);
                     continue;
                 }
 
@@ -3047,7 +3218,9 @@ pub const NativeWorker = struct {
                     self.mailbox_mu.unlock(self.io);
                     if (sm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, sm.board_clear_gen);
                     history.append(a, .{ .user = sm.text }) catch a.free(sm.text);
-                    burst_turns = 0;
+                    // A steer extends the budget by a small bounded amount instead of resetting it,
+                    // so routine board steers can never loop a worker past `max_turns` indefinitely.
+                    turn_budget = extendTurnBudget(turn_budget, self.max_turns);
                     continue;
                 }
                 if (self.follow_up_queue.items.len > 0) {
@@ -3056,6 +3229,9 @@ pub const NativeWorker = struct {
                     if (fm.board_seq) |bs| self.recordDeliveredBoardSeq(bs, fm.board_clear_gen);
                     history.append(a, .{ .user = fm.text }) catch a.free(fm.text);
                     burst_turns = 0;
+                    turn_budget = self.max_turns;
+                    nudged = false;
+                    watchdog_recoveries = 0;
                     continue;
                 }
                 self.tel.mu.lockUncancelable(self.io);
@@ -3123,6 +3299,52 @@ pub const NativeWorker = struct {
             .category = .lifecycle,
             .kind = "exit",
             .summary = "exited (code=0)",
+        });
+        self.tel.cv.broadcast(self.io);
+    }
+
+    /// Records watchdog telemetry (log entry + recent event) for a tripped thinking watchdog.
+    fn noteWatchdogTrip(self: *NativeWorker, turn_no: u64, reason: []const u8, thinking_len: usize) void {
+        const a = self.allocator;
+        const sum = std.fmt.allocPrint(a, "thinking watchdog tripped ({s}, {d} thinking chars)", .{ reason, thinking_len }) catch null;
+        defer if (sum) |s| a.free(s);
+        self.tel.appendLog(.{
+            .turn = turn_no,
+            .category = .thinking,
+            .kind = "watchdog",
+            .summary = sum orelse "thinking watchdog tripped",
+        });
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.thinking_chars = 0;
+        self.tel.clearLiveThinkingLocked();
+        self.tel.stream_text_buf.clearRetainingCapacity();
+        self.tel.pushEventLocked("{\"type\":\"thinking_watchdog\",\"action\":\"recover\"}");
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.mu.unlock(self.io);
+        self.tel.cv.broadcast(self.io);
+    }
+
+    /// Settles cleanly after `MAX_WATCHDOG_RECOVERIES` watchdog trips in a single burst.
+    fn settleWatchdogExhausted(self: *NativeWorker, turn_no: u64) void {
+        self.mailbox_mu.lockUncancelable(self.io);
+        _ = self.pruneStaleBoardMailboxLocked();
+        const has_queued = self.steer_queue.items.len > 0 or self.follow_up_queue.items.len > 0;
+        self.tel.mu.lockUncancelable(self.io);
+        self.tel.thinking_chars = 0;
+        self.tel.clearLiveThinkingLocked();
+        self.tel.setActiveToolLocked(null);
+        self.tel.stream_text_buf.clearRetainingCapacity();
+        self.tel.pushEventLocked("{\"type\":\"thinking_watchdog\",\"action\":\"settled\"}");
+        if (!has_queued) self.tel.state = .idle;
+        self.tel.last_event_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        self.tel.pushEventLocked("{\"type\":\"agent_end\"}");
+        self.tel.mu.unlock(self.io);
+        self.mailbox_mu.unlock(self.io);
+        self.tel.appendLog(.{
+            .turn = turn_no,
+            .category = .lifecycle,
+            .kind = "watchdog_settled",
+            .summary = "worker settled after repeated thinking watchdog trips",
         });
         self.tel.cv.broadcast(self.io);
     }
@@ -3211,6 +3433,85 @@ fn waitTelNotRunning(tel: *Telemetry, io: std.Io, timeout_ms: u64) WorkerState {
         }) catch {};
     }
     return tel.state;
+}
+
+test "mcp_native_worker: max_turns default 96, nudge math, thinking-loop watchdog detectors" {
+    const a = std.testing.allocator;
+
+    // 1. Defaults & bounds.
+    try std.testing.expectEqual(@as(u64, 96), MAX_TURNS_PER_BURST);
+    try std.testing.expectEqual(@as(u64, 256), MAX_TURNS_LIMIT);
+    {
+        const cfg: SpawnConfig = .{
+            .worker_id = "w",
+            .worker_name = "n",
+            .cwd = ".",
+            .model = "m",
+            .sushi_url = "http://127.0.0.1:1",
+            .initial_prompt = "p",
+        };
+        try std.testing.expectEqual(@as(u64, 96), cfg.max_turns);
+    }
+
+    // 2. 80% soft wrap-up nudge math.
+    try std.testing.expectEqual(@as(?u64, null), nudgeTurnFor(4));
+    try std.testing.expectEqual(@as(?u64, 4), nudgeTurnFor(5));
+    try std.testing.expectEqual(@as(?u64, 76), nudgeTurnFor(96));
+    try std.testing.expectEqual(@as(?u64, 8), nudgeTurnFor(10));
+    try std.testing.expectEqual(@as(?u64, 204), nudgeTurnFor(256));
+
+    // 3. Wrap-up nudge text mentions the remaining budget & board summary.
+    {
+        const txt = try buildWrapUpNudge(a, 96, 20);
+        defer a.free(txt);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "76 of 96 turns") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "~20 left") != null);
+        try std.testing.expect(std.mem.indexOf(u8, txt, "board") != null);
+    }
+
+    // 4. Repetitive tail loop detector: a synthetic 24-byte window repeated 6 times trips it.
+    {
+        var buf: [THINKING_LOOP_MIN_WINDOW * THINKING_LOOP_REPEATS]u8 = undefined;
+        const win = "the same thought again!!"; // exactly 24 bytes
+        try std.testing.expectEqual(THINKING_LOOP_MIN_WINDOW, win.len);
+        var i: usize = 0;
+        while (i < THINKING_LOOP_REPEATS) : (i += 1) {
+            @memcpy(buf[i * win.len ..][0..win.len], win);
+        }
+        try std.testing.expectEqual(@as(?usize, 24), detectThinkingLoop(&buf));
+        // Five repeats are not enough.
+        try std.testing.expectEqual(@as(?usize, null), detectThinkingLoop(buf[0 .. win.len * 5]));
+    }
+
+    // 5. Counting loop detector on a synthetic `m=856, m=857, ...` tail.
+    {
+        var list: std.ArrayList(u8) = .empty;
+        defer list.deinit(a);
+        var n: u64 = 856;
+        while (n < 856 + THINKING_LOOP_REPEATS + 2) : (n += 1) {
+            try list.print(a, "m={d}, ", .{n});
+        }
+        try std.testing.expect(detectCountingLoop(list.items));
+        // Normal prose with a couple of counters must NOT trip.
+        try std.testing.expect(!detectCountingLoop("checked m=12 and m=13 then moved on"));
+        try std.testing.expect(!detectCountingLoop(""));
+    }
+
+    // 6. Normal prose never trips the repetition detector.
+    {
+        const prose = "I inspected the worker loop, then fixed the steer reset and added the nudge.";
+        try std.testing.expectEqual(@as(?usize, null), detectThinkingLoop(prose));
+        try std.testing.expect(!detectCountingLoop(prose));
+    }
+
+    // 7. Thinking length cap constant.
+    try std.testing.expectEqual(@as(usize, 24 * 1024), MAX_THINKING_CHARS_PER_TURN);
+    try std.testing.expectEqual(@as(u8, 2), MAX_WATCHDOG_RECOVERIES);
+
+    // 8. Steer grants only a bounded extension (never an unbounded reset).
+    try std.testing.expectEqual(@as(u64, 96 + STEER_TURN_EXTENSION), extendTurnBudget(96, 96));
+    try std.testing.expectEqual(@as(u64, 96 + STEER_TURN_EXTENSION), extendTurnBudget(96 + STEER_TURN_EXTENSION, 96));
+    try std.testing.expectEqual(@as(u64, 20), extendTurnBudget(12, 12));
 }
 
 test "mcp_native_worker: security confinement allows .github/ and blocks .., symlink escapes, secrets, and symlink writes" {

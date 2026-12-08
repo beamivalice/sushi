@@ -445,7 +445,7 @@ pub const builtin_tools = [_]ToolDef{
     .{
         .name = "agent_spawn",
         .description = "Spawn a built-in Sushi 5-tool native coding worker (read_file, edit_file, bash, board_post, board_read in-process) pointed at the connected Sushi server.",
-        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,board_post,board_read').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"}}}",
+        .input_schema_json = "{\"type\":\"object\",\"required\":[\"prompt\"],\"properties\":{\"prompt\":{\"type\":\"string\",\"description\":\"Initial task prompt to send to the worker.\"},\"name\":{\"type\":\"string\",\"description\":\"Optional human-friendly worker name ([a-z0-9][a-z0-9_-]{0,31}, not 'all') used for @mentions and SUSHI_AGENT_NAME.\"},\"cwd\":{\"type\":\"string\",\"description\":\"Working directory inside the workspace root (defaults to --root).\"},\"model\":{\"type\":\"string\",\"description\":\"Optional Sushi model id (auto-discovers loaded model if omitted).\"},\"tools\":{\"type\":\"string\",\"description\":\"Optional comma-separated tool allowlist (e.g. 'read_file,edit_file,bash,board_post,board_read').\"},\"thinking\":{\"type\":\"string\",\"description\":\"Optional thinking/reasoning effort level.\"},\"system_prompt\":{\"type\":\"string\",\"description\":\"Optional full system prompt override.\"},\"append_system_prompt\":{\"type\":\"string\",\"description\":\"Optional appended system prompt.\"},\"temperature\":{\"type\":\"number\",\"minimum\":0,\"maximum\":2,\"description\":\"Optional sampling temperature (0.0..2.0). Omitted = model default.\"},\"top_p\":{\"type\":\"number\",\"exclusiveMinimum\":0,\"maximum\":1,\"description\":\"Optional nucleus sampling probability (0.0 < top_p <= 1.0). Omitted = model default.\"},\"top_k\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000,\"description\":\"Optional top-k sampling cutoff (0..10000). Omitted = model default.\"},\"min_p\":{\"type\":\"number\",\"minimum\":0,\"maximum\":1,\"description\":\"Optional min-p sampling floor (0.0..1.0). Omitted = model default.\"},\"max_tokens\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000000,\"description\":\"Optional per-turn generation cap (1..1000000). Omitted = model default.\"},\"max_turns\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"default\":96,\"description\":\"Optional per-burst turn budget (1..256, default 96). A soft wrap-up nudge fires at ~80% of the budget.\"}}}",
         .handler = handleAgentSpawn,
     },
     .{
@@ -1347,6 +1347,27 @@ fn parseSamplingParams(
     return sp;
 }
 
+const MaxTurnsParse = union(enum) {
+    ok: ?u64,
+    err: []const u8,
+};
+
+/// Parses the optional `agent_spawn` `max_turns` argument (`integer`, `1..256`, default `96`).
+fn parseMaxTurnsArg(args: std.json.ObjectMap) MaxTurnsParse {
+    const v = args.get("max_turns") orelse return .{ .ok = null };
+    switch (v) {
+        .null => return .{ .ok = null },
+        .integer => |n| {
+            const mt = std.math.cast(u64, n) orelse return .{ .err = "'max_turns' must be an integer in 1..256" };
+            if (mt < native_worker.MIN_TURNS_PER_BURST or mt > native_worker.MAX_TURNS_LIMIT) {
+                return .{ .err = "'max_turns' must be an integer in 1..256" };
+            }
+            return .{ .ok = mt };
+        },
+        else => return .{ .err = "'max_turns' must be an integer in 1..256" },
+    }
+}
+
 fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.ObjectMap, cancel_slot: *mcp_http.CancelSlot) void {
     const a = ctx.allocator;
     ctx.attachBoardHooks();
@@ -1370,6 +1391,14 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         return;
     };
 
+    var max_turns: ?u64 = null;
+    switch (parseMaxTurnsArg(args)) {
+        .ok => |mt| max_turns = mt,
+        .err => |msg| {
+            resp_out.sendToolText(msg, true);
+            return;
+        },
+    }
     const res_json = ctx.pool.spawn(.{
         .prompt = prompt,
         .name = getOptString(args, "name"),
@@ -1380,6 +1409,7 @@ fn handleAgentSpawn(ctx: *ServerCtx, resp_out: Responder, args_opt: ?std.json.Ob
         .system_prompt = getOptString(args, "system_prompt"),
         .append_system_prompt = getOptString(args, "append_system_prompt"),
         .sampling = sampling,
+        .max_turns = max_turns,
     }, cancel_slot) catch |err| {
         const msg = std.fmt.allocPrint(a, "agent_spawn failed: {s}", .{@errorName(err)}) catch return;
         defer a.free(msg);
@@ -2038,6 +2068,59 @@ pub fn runWithFiles(
 }
 
 // ── Host Unit Tests ─────────────────────────────────────────────────────
+
+test "mcp_stdio: agent_spawn max_turns argument validation (0 and 257 rejected, 1..256 accepted)" {
+    const a = std.testing.allocator;
+
+    // Default: argument omitted -> `null` (worker falls back to 96).
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{}", .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(MaxTurnsParse.ok, std.meta.activeTag(res));
+        try std.testing.expectEqual(@as(?u64, null), res.ok);
+    }
+
+    // Explicit `null` also means "use the default".
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, "{\"max_turns\":null}", .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(@as(?u64, null), res.ok);
+    }
+
+    // Valid bounds are accepted.
+    for ([_][]const u8{ "{\"max_turns\":1}", "{\"max_turns\":96}", "{\"max_turns\":256}" }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(MaxTurnsParse.ok, std.meta.activeTag(res));
+        try std.testing.expect(res.ok.? >= 1 and res.ok.? <= 256);
+    }
+
+    // 0 and 257 (and wrong types) are rejected.
+    for ([_][]const u8{
+        "{\"max_turns\":0}",
+        "{\"max_turns\":257}",
+        "{\"max_turns\":-1}",
+        "{\"max_turns\":\"96\"}",
+        "{\"max_turns\":true}",
+    }) |body| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const res = parseMaxTurnsArg(parsed.value.object);
+        try std.testing.expectEqual(MaxTurnsParse.err, std.meta.activeTag(res));
+        try std.testing.expectEqualStrings("'max_turns' must be an integer in 1..256", res.err);
+    }
+
+    // The advertised `agent_spawn` schema exposes the `max_turns` knob.
+    for (&builtin_tools) |td| {
+        if (!std.mem.eql(u8, td.name, "agent_spawn")) continue;
+        try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"max_turns\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"maximum\":256") != null);
+        try std.testing.expect(std.mem.indexOf(u8, td.input_schema_json, "\"default\":96") != null);
+    }
+}
 
 test "mcp_stdio: parseOptions supports space and equals flags and rejects removed --agent" {
     const argv1 = [_][]const u8{ "--url", "http://127.0.0.1:9090", "--root", "/tmp", "--api-key", "secret" };

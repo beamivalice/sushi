@@ -45,6 +45,8 @@ pub const SpawnRequest = struct {
     name: ?[]const u8 = null,
     /// Optional per-worker sampling overrides (all-null = server/model defaults).
     sampling: SamplingParams = .{},
+    /// Optional per-burst turn budget (1..`native_worker.MAX_TURNS_LIMIT`); defaults to 96.
+    max_turns: ?u64 = null,
 };
 
 pub const DeliverySummary = struct {
@@ -249,6 +251,9 @@ pub const WorkerPool = struct {
     pub fn spawn(self: *WorkerPool, req: SpawnRequest, cancel_slot: ?*mcp_http.CancelSlot) ![]u8 {
         const a = self.allocator;
         if (req.prompt.len == 0) return error.EmptyPrompt;
+        if (req.max_turns) |mt| {
+            if (mt < native_worker.MIN_TURNS_PER_BURST or mt > native_worker.MAX_TURNS_LIMIT) return error.InvalidMaxTurns;
+        }
 
         const req_name: ?[]const u8 = if (req.name) |n| (if (n.len > 0) n else null) else null;
         if (req_name) |n| if (!isValidWorkerName(n)) return error.InvalidWorkerName;
@@ -355,6 +360,7 @@ pub const WorkerPool = struct {
             .initial_prompt = req.prompt,
             .board_hooks = board_hooks_snapshot,
             .sampling = req.sampling,
+            .max_turns = req.max_turns orelse native_worker.MAX_TURNS_PER_BURST,
         });
 
         // 5. Register atomically under `self.mu`, auto-pruning the oldest `.exited` worker if full.
