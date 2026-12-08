@@ -25,7 +25,7 @@ pub fn planReach(config: *const model_mod.ModelConfig) u32 {
     if (manual == 0) return ledgerWindow(config);
     if (manual >= cap) return cap;
     const chunk_cap: u64 = if (ledgerArch(config)) switch (settings_resolve.chunkBounds(config)) {
-        .bounds => |b| b.max,
+        .bounds => |b| effectiveLedgerChunkMax(config, b),
         .refused => arch_config.staticChunkMax(config),
     } else 0;
     const warm: u64 = bills_policy.warmReach(config, chunk_cap) +| @import("mtp_policy.zig").mtpVerifyDraftsMax(config) +| 1;
@@ -37,7 +37,7 @@ pub fn planReach(config: *const model_mod.ModelConfig) u32 {
 /// `planReach(config)`, the load's served warm (`warmLongestPrompt + WARM_REPLY_TOKENS`), and a
 /// two-chunk prefill (`2 * chunk_cap + 128`) even on small-context fixtures whose `max_pos` is smaller.
 pub fn recordReach(config: *const model_mod.ModelConfig) usize {
-    const chunk_cap: usize = @intCast(chunkBoundsOf(config).max);
+    const chunk_cap: usize = @intCast(effectiveLedgerChunkMax(config, chunkBoundsOf(config)));
     const warm_reach: usize = @intCast(bills_policy.warmLongestPrompt(config, chunk_cap) +| bills_policy.WARM_REPLY_TOKENS);
     return @max(@as(usize, planReach(config)), @max(warm_reach, 2 * chunk_cap + 128));
 }
@@ -76,11 +76,26 @@ pub const ChunkBoundsPick = union(enum) {
     refused: []const u8,
 };
 
+/// Effective upper chunk bound for a static-bill ledger load: preserves an explicit `--prefill-chunk-max` /
+/// `prefill_chunk_max`, and lets an arch hook widen the unpinned default up to `staticChunkMax` (never above
+/// 8,192) so high-memory hosts start at 8,192 while smaller hosts step down along the rung ladder.
+pub fn effectiveLedgerChunkMax(config: *const model_mod.ModelConfig, b: ChunkBounds) u32 {
+    if ((b.max_given and !b.raised_by_min) or !ledgerArch(config)) return b.max;
+    const arch_cap = arch_config.staticChunkMax(config);
+    if (arch_cap == 0) return b.max;
+    const wide = bills_policy.archHook("ledgerWideChunkMax", u32, config, .{}) orelse return b.max;
+    return @max(b.max, @min(wide, arch_cap));
+}
+
 /// The refusal line of `settings_resolve.chunkBounds`, the ONE decision: any value not on a rung, or a min above a GIVEN
 /// max, is refused by name. `buf` holds the line.
 pub fn prefillChunkBounds(buf: []u8, config: *const model_mod.ModelConfig) ChunkBoundsPick {
     return switch (settings_resolve.chunkBounds(config)) {
-        .bounds => |b| .{ .bounds = b },
+        .bounds => |b| blk: {
+            var out = b;
+            out.max = effectiveLedgerChunkMax(config, b);
+            break :blk .{ .bounds = out };
+        },
         .refused => |r| .{ .refused = switch (r) {
             .not_a_rung => |g| std.fmt.bufPrint(buf, "{s} {d} is not a prefill chunk this model runs: " ++ settings_resolve.static_chunk_rungs_text, .{ g.name, g.rows }) catch g.name,
             .min_above_given_max => |m| std.fmt.bufPrint(buf, "{s} {d} is above {s} {d}", .{ m.min_name, m.min, m.max_name, m.max }) catch m.min_name,
@@ -177,7 +192,11 @@ pub fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
     switch (settings_resolve.chunkBounds(config)) {
         .bounds => |b| {
             if (config.expert_resident and expertStreamingPinnedContext(config) == 0) return b.min;
-            if (b.max_given) return if (arch_max > 0) @min(b.max, arch_max) else 0;
+            if (b.max_given and !b.raised_by_min) return if (arch_max > 0) @min(b.max, arch_max) else 0;
+            if (b.raised_by_min) {
+                const eff_max = effectiveLedgerChunkMax(config, b);
+                return if (arch_max > 0) @min(eff_max, arch_max) else 0;
+            }
         },
         .refused => {},
     }
@@ -608,4 +627,26 @@ test "issue #469: expertStreamingPlannedSeq honors session-pinned context on str
     var off_ledger = model_mod.ModelConfig{ .model_type = "glm5_next", .max_position_embeddings = 65_536 };
     off_ledger.overrides.prefill_chunk_max = 2048;
     try testing.expectEqual(@as(u64, 0), chunkBeforeLoad(&off_ledger));
+
+    // Min-only setting (`--prefill-chunk-min 4096`) keeps pre-load width aligned with prefillChunkBounds
+    // (widening to 8192 on DeepSeek Cooler), while an explicit --prefill-chunk-max still pins it.
+    if (comptime @hasField(arch_config.Tag, "dsv41")) {
+        var ds_cfg = model_mod.ModelConfig{
+            .model_type = "deepseek_v41",
+            .max_position_embeddings = 1_000_000,
+            .expert_streaming = true,
+            .dsv41 = .{},
+        };
+        ds_cfg.overrides.prefill_chunk_min = 4096;
+        ds_cfg.overrides.prefill_chunk_max = null;
+        var bbuf: [128]u8 = undefined;
+        const pick = prefillChunkBounds(&bbuf, &ds_cfg);
+        try testing.expectEqual(@as(u32, 8192), pick.bounds.max);
+        try testing.expectEqual(@as(u64, pick.bounds.max), chunkBeforeLoad(&ds_cfg));
+
+        ds_cfg.overrides.prefill_chunk_max = 4096;
+        const pinned = prefillChunkBounds(&bbuf, &ds_cfg);
+        try testing.expectEqual(@as(u32, 4096), pinned.bounds.max);
+        try testing.expectEqual(@as(u64, 4096), chunkBeforeLoad(&ds_cfg));
+    }
 }

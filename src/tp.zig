@@ -127,6 +127,30 @@ const RdmaQueue = struct {
     }
 };
 
+/// `SUSHI_TP_OVERLAP_STATS=1`: the RDMA worker times each job's wait for its GPU signal and its wire time, and the
+/// encoder logs them per prefill chunk; read once when the group forms.
+var overlap_stats_on: bool = false;
+const OverlapStats = struct {
+    ops: std.atomic.Value(u64) = .init(0),
+    wait_gpu_ns: std.atomic.Value(u64) = .init(0),
+    exec_ns: std.atomic.Value(u64) = .init(0),
+    max_inflight: std.atomic.Value(u64) = .init(0),
+};
+var overlap: OverlapStats = .{};
+
+/// Logs and resets the worker's overlap counters since the last call (no-op unless `SUSHI_TP_OVERLAP_STATS=1`).
+pub fn logOverlapStats(rows: usize) void {
+    if (!overlap_stats_on) return;
+    const ops = overlap.ops.swap(0, .monotonic);
+    const wait_ns = overlap.wait_gpu_ns.swap(0, .monotonic);
+    const exec_ns = overlap.exec_ns.swap(0, .monotonic);
+    const inflight = overlap.max_inflight.swap(0, .monotonic);
+    const ms = 1e-6;
+    log.info("[tp-overlap] rows={d} n_ops={d} wait_gpu_ms={d:.2} rdma_exec_ms={d:.2} max_inflight={d}\n", .{
+        rows, ops, @as(f64, @floatFromInt(wait_ns)) * ms, @as(f64, @floatFromInt(exec_ns)) * ms, inflight,
+    });
+}
+
 var gpu_done_buf: ?metal.Buffer = null;
 var rdma_done_buf: ?metal.Buffer = null;
 var rdma_sync_installed: bool = false;
@@ -532,6 +556,8 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
     rdma_queue = .{
         .wait_timeout_ns = .init(@intCast(@max(jaccl.resolvedCollectiveTimeoutNs(), 1))),
     };
+    overlap_stats_on = @import("io_util.zig").diagEnvOn("SUSHI_TP_OVERLAP_STATS");
+    overlap = .{};
     worker_thread = try std.Thread.spawn(.{}, workerMain, .{});
     errdefer {
         stopWorker();
@@ -550,6 +576,7 @@ fn bringUp(allocator: std.mem.Allocator, end_ms: i64, listening: ?jaccl.Listenin
         .input_coherent = input_coherent_pipe,
         .fence_update = fence_update_pipe,
         .wait_fn = waitRdmaSeq,
+        .discard_fn = discardRdmaPass,
         .ctx = &rdma_queue,
     });
     rdma_sync_installed = true;
@@ -730,6 +757,7 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
         const job = q.ring[local_tail % queue_cap];
         const target: u32 = if (job.fence_val != 0) job.fence_val else @truncate(job.seq -| q.fence_epoch_base.load(.acquire));
         var gpu_ready = true;
+        const t_pick = if (overlap_stats_on) core.nowNs() else 0;
         if (job.wait_gpu) {
             const t0 = core.nowNs();
             var gspins: usize = 0;
@@ -754,6 +782,13 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
                 }
             }
         }
+        const t_gpu = if (overlap_stats_on) core.nowNs() else 0;
+        defer if (overlap_stats_on) {
+            const t_end = core.nowNs();
+            _ = overlap.ops.fetchAdd(1, .monotonic);
+            _ = overlap.wait_gpu_ns.fetchAdd(t_gpu -| t_pick, .monotonic);
+            _ = overlap.exec_ns.fetchAdd(t_end -| t_gpu, .monotonic);
+        };
         if (gpu_ready and q.err_seq.load(.acquire) == 0 and !q.stop.load(.acquire)) {
             const res = if (q.exec_fn) |efn|
                 efn(q.exec_ctx, job, &q.stop)
@@ -772,6 +807,13 @@ fn workerLoop(q: *RdmaQueue, gpu_ptr: *const std.atomic.Value(u32), rdma_ptr: *s
         local_tail += 1;
         q.tail.store(local_tail, .release);
     }
+}
+
+fn discardRdmaPass(ctx: *anyopaque, up_to_seq: u64) void {
+    const q: *RdmaQueue = @ptrCast(@alignCast(ctx));
+    recordQueueError(q, up_to_seq, error.MetalCommand);
+    cancelAndWakeQueue(q);
+    markLost();
 }
 
 fn waitRdmaSeq(ctx: *anyopaque, target_seq: u64) core.Error!void {
@@ -864,42 +906,183 @@ fn toJacclDtype(dt: mlx.mlx_dtype) !jaccl.DType {
         .float32 => .f32,
         .bfloat16 => .bf16,
         .float16 => .f16,
-        .uint32 => .u32,
-        .uint8 => .u8,
+        .uint32, .int32 => .u32,
+        .uint8, .bool_ => .u8,
         else => error.TpUnsupportedDtype,
     };
 }
 
-fn collective(comptime is_sum: bool, sc: anytype, x: mlx.mlx_array) !mlx.mlx_array {
+fn enqueueWorkerJob(
+    op: RdmaOp,
+    jd: jaccl.DType,
+    t_src: *const core.Tensor,
+    t_dst: *core.Tensor,
+    count: usize,
+    force_commit: bool,
+) !u64 {
+    const h = rdma_queue.head.load(.monotonic);
+    const t0 = core.nowNs();
+    const wait_ns = rdma_queue.wait_timeout_ns.load(.acquire);
+    var spins: usize = 0;
+    while (h - rdma_queue.tail.load(.acquire) >= queue_cap) {
+        if (isLost() or rdma_queue.stop.load(.acquire)) {
+            markLost();
+            return error.TpLost;
+        }
+        if (wait_ns > 0 and core.nowNs() -| t0 >= wait_ns) {
+            recordQueueError(&rdma_queue, rdma_seq + 1, error.JacclCollectiveTimeout);
+            cancelAndWakeQueue(&rdma_queue);
+            markLost();
+            return error.TpLost;
+        }
+        spins += 1;
+        if (spins < 10_000) {
+            std.atomic.spinLoopHint();
+        } else {
+            var req: std.c.timespec = .{ .sec = 0, .nsec = 10_000 };
+            _ = std.c.nanosleep(&req, null);
+        }
+    }
     if (isLost()) return error.TpLost;
-    if (!configured() and !(core.dryOn() and planned_size > 1)) return x;
-    if (is_sum and tp_sum_off and !core.dryOn()) return x;
+    const seq = rdma_seq + 1;
+    const gpu_ptr: ?*std.atomic.Value(u32) = if (gpu_done_buf) |gb| @ptrCast(@alignCast(gb.bytes().ptr)) else null;
+    const rdma_ptr: ?*std.atomic.Value(u32) = if (rdma_done_buf) |rb| @ptrCast(@alignCast(rb.bytes().ptr)) else null;
+    const fence_val = try maybeRolloverFenceEpoch(&rdma_queue, seq, gpu_ptr, rdma_ptr, true);
+    route.submitForRdma(t_src, t_dst, seq) catch |e| {
+        recordQueueError(&rdma_queue, seq, e);
+        cancelAndWakeQueue(&rdma_queue);
+        markLost();
+        return error.TpLost;
+    };
+    // Commit BEFORE publishing `head` so a failed forced submit never lets the worker send unwritten
+    // bytes, while recording the queue error + cancelling + latching TpLost retires `seq` immediately.
+    if (force_commit and core.rdma_cb_stride > 1) {
+        core.submit() catch |e| {
+            recordQueueError(&rdma_queue, seq, e);
+            cancelAndWakeQueue(&rdma_queue);
+            markLost();
+            return error.TpLost;
+        };
+    }
+    rdma_seq = seq;
+    rdma_queue.ring[h % queue_cap] = .{
+        .seq = seq,
+        .fence_val = fence_val,
+        .wait_gpu = true,
+        .op = op,
+        .dtype = jd,
+        .src_ptr = t_src.store.ptr + t_src.offset,
+        .dst_ptr = t_dst.store.ptr + t_dst.offset,
+        .count = count,
+    };
+    rdma_queue.head.store(h + 1, .seq_cst);
+    if (overlap_stats_on) _ = overlap.max_inflight.fetchMax(h + 1 -| rdma_queue.tail.load(.acquire), .monotonic);
+    if (rdma_queue.parked.load(.seq_cst) == 1) {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        rdma_queue.park_mu.lockUncancelable(io);
+        rdma_queue.parked.store(0, .release);
+        rdma_queue.park_cv.signal(io);
+        rdma_queue.park_mu.unlock(io);
+    }
+    return seq;
+}
+
+/// Non-blocking handle for an in-flight `sumBegin` -> `sumAwait` RDMA allSum (for 2-microbatch GPU || RDMA overlap).
+/// Always pair `sumBegin` with `errdefer h.deinit()` until `sumAwait` consumes it so an error in independent work
+/// between `sumBegin` and `sumAwait` drains the RDMA worker before freeing the destination array (skipping the drain
+/// when the link is already lost).
+pub const AsyncSum = struct {
+    result: mlx.mlx_array = .{},
+    seq: u64 = 0,
+    owns_result: bool = false,
+    active: bool = false,
+    passthrough: bool = false,
+
+    pub fn deinit(self: *AsyncSum) void {
+        if (!self.active) return;
+        self.active = false;
+        if (self.seq > 0 and worker_thread != null and !isLost()) {
+            core.submit() catch {};
+            waitRdmaSeq(&rdma_queue, self.seq) catch {};
+        }
+        if (self.owns_result) {
+            self.owns_result = false;
+            _ = mlx.mlx_array_free(self.result);
+            self.result = .{};
+        }
+    }
+};
+
+fn collective(comptime is_sum: bool, sc: anytype, x: mlx.mlx_array) !mlx.mlx_array {
+    var h = try execCollective(if (is_sum) .sum else .all_gather, sc, x, false, is_sum);
+    if (h.passthrough) {
+        h.active = false;
+        return h.result;
+    }
+    errdefer h.deinit();
+    // `sc.keep` takes unconditional ownership and frees `h.result` on OOM (matching `sumAwait`).
+    h.owns_result = false;
+    const kept = try sc.keep(h.result);
+    h.active = false;
+    return kept;
+}
+
+/// Begins an asynchronous Cooler RDMA `allSum`: commits `x`'s Metal writer pass and enqueues the
+/// collective onto `rdma_queue` without blocking the GPU stream from immediately encoding independent work.
+/// Pair with `errdefer h.deinit()` and consume via `sumAwait(sc, &h)`.
+pub fn sumBegin(sc: anytype, x: mlx.mlx_array) !AsyncSum {
+    return execCollective(.sum, sc, x, true, true);
+}
+
+/// Begins an asynchronous allGather along axis 0 (`[size * d0, ...]`, rank `r`'s rows at `r * d0`).
+pub fn allGatherBegin(sc: anytype, x: mlx.mlx_array) !AsyncSum {
+    return execCollective(.all_gather, sc, x, true, true);
+}
+
+pub fn allGatherAwait(sc: anytype, h: *AsyncSum) !mlx.mlx_array {
+    return sumAwait(sc, h);
+}
+
+/// `x` itself where no wire runs: a sum or a one-rank group passes it through, and `SUSHI_TP_SUM=off` keeps an
+/// allGather's shape (`size` copies) with placeholder values.
+fn passCollective(comptime op: RdmaOp, sc: anytype, x: mlx.mlx_array, esz: u32) !AsyncSum {
+    if (op == .sum or esz <= 1) return .{ .result = x, .active = true, .passthrough = true };
+    var parts: [jaccl.MAX_PEERS]mlx.mlx_array = undefined;
+    for (parts[0..esz]) |*p| p.* = x;
+    return .{ .result = try sc.concat(parts[0..esz], 0), .active = true, .passthrough = true };
+}
+
+fn execCollective(
+    comptime op: RdmaOp,
+    sc: anytype,
+    x: mlx.mlx_array,
+    comptime force_commit: bool,
+    comptime sum_off_passthrough: bool,
+) !AsyncSum {
+    if (isLost()) return error.TpLost;
+    if (!configured() and !(core.dryOn() and planned_size > 1)) return passCollective(op, sc, x, 1);
     const esz = effSize();
-    if (esz <= 1) return x;
+    if (sum_off_passthrough and tp_sum_off and !core.dryOn()) return passCollective(op, sc, x, esz);
+    if (esz <= 1) return passCollective(op, sc, x, 1);
 
     const xc = try sc.contiguous(x);
     const dt = mlx.mlx_array_dtype(xc);
     const jd = try toJacclDtype(dt);
+    if (op == .sum and dt == .bool_) return error.TpUnsupportedDtype;
     const ndim = mlx.mlx_array_ndim(xc);
-    if (!is_sum and ndim == 0) return error.TpShape;
+    if (op != .sum and ndim == 0) return error.TpShape;
     if (ndim > 16) return error.TpShape;
     const sh = mlx.mlx_array_shape(xc);
     var out_dims: [16]c_int = undefined;
     for (0..ndim) |i| out_dims[i] = sh[i];
-    if (!is_sum) out_dims[0] = sh[0] * @as(c_int, @intCast(esz));
+    if (op == .all_gather) out_dims[0] = sh[0] * @as(c_int, @intCast(esz));
 
     if (core.dryOn()) {
         try route.submit();
         var dst_bytes: []u8 = undefined;
         const y = route.hostFilled(dt, out_dims[0..ndim], &dst_bytes) orelse return error.OutOfMemory;
-        var y_owned = true;
-        errdefer if (y_owned) {
-            _ = mlx.mlx_array_free(y);
-        };
         @memset(dst_bytes, 0);
-        const kept = try sc.keep(y);
-        y_owned = false;
-        return kept;
+        return .{ .result = y, .owns_result = true, .active = true };
     }
 
     var dst_bytes: []u8 = undefined;
@@ -909,68 +1092,23 @@ fn collective(comptime is_sum: bool, sc: anytype, x: mlx.mlx_array) !mlx.mlx_arr
         _ = mlx.mlx_array_free(y);
     };
 
+    var seq: u64 = 0;
     if (dst_bytes.len > 0) {
         const t_src = try core.ready(xc);
         const t_dst = core.of(y);
         if (!t_src.rowContiguous()) return error.NotRowContiguous;
+        const count = if (op == .all_gather) t_src.nbytes() else mlx.mlx_array_size(xc);
         if (worker_thread == null) {
             try route.submit();
             const src_bytes = try core.hostRead(t_src);
             const g = &(grp orelse return error.TpNotInitialized);
-            const res = if (is_sum)
-                g.allSum(jd, src_bytes.ptr, dst_bytes.ptr, mlx.mlx_array_size(xc))
-            else
-                g.allGather(src_bytes.ptr, dst_bytes.ptr, src_bytes.len);
+            const res = switch (op) {
+                .sum => g.allSum(jd, src_bytes.ptr, dst_bytes.ptr, count),
+                .all_gather => g.allGather(src_bytes.ptr, dst_bytes.ptr, count),
+            };
             res catch |e| return failTransport(e);
         } else {
-            const h = rdma_queue.head.load(.monotonic);
-            const t0 = core.nowNs();
-            const wait_ns = rdma_queue.wait_timeout_ns.load(.acquire);
-            var spins: usize = 0;
-            while (h - rdma_queue.tail.load(.acquire) >= queue_cap) {
-                if (isLost() or rdma_queue.stop.load(.acquire)) {
-                    markLost();
-                    return error.TpLost;
-                }
-                if (wait_ns > 0 and core.nowNs() -| t0 >= wait_ns) {
-                    recordQueueError(&rdma_queue, rdma_seq + 1, error.JacclCollectiveTimeout);
-                    cancelAndWakeQueue(&rdma_queue);
-                    markLost();
-                    return error.TpLost;
-                }
-                spins += 1;
-                if (spins < 10_000) {
-                    std.atomic.spinLoopHint();
-                } else {
-                    var req: std.c.timespec = .{ .sec = 0, .nsec = 10_000 };
-                    _ = std.c.nanosleep(&req, null);
-                }
-            }
-            if (isLost()) return error.TpLost;
-            const seq = rdma_seq + 1;
-            const gpu_ptr: ?*std.atomic.Value(u32) = if (gpu_done_buf) |gb| @ptrCast(@alignCast(gb.bytes().ptr)) else null;
-            const rdma_ptr: ?*std.atomic.Value(u32) = if (rdma_done_buf) |rb| @ptrCast(@alignCast(rb.bytes().ptr)) else null;
-            const fence_val = try maybeRolloverFenceEpoch(&rdma_queue, seq, gpu_ptr, rdma_ptr, true);
-            try route.submitForRdma(t_src, t_dst, seq);
-            rdma_seq = seq;
-            rdma_queue.ring[h % queue_cap] = .{
-                .seq = seq,
-                .fence_val = fence_val,
-                .wait_gpu = true,
-                .op = if (is_sum) .sum else .all_gather,
-                .dtype = jd,
-                .src_ptr = t_src.store.ptr + t_src.offset,
-                .dst_ptr = dst_bytes.ptr,
-                .count = if (is_sum) mlx.mlx_array_size(xc) else t_src.nbytes(),
-            };
-            rdma_queue.head.store(h + 1, .seq_cst);
-            if (rdma_queue.parked.load(.seq_cst) == 1) {
-                const io = std.Io.Threaded.global_single_threaded.io();
-                rdma_queue.park_mu.lockUncancelable(io);
-                rdma_queue.parked.store(0, .release);
-                rdma_queue.park_cv.signal(io);
-                rdma_queue.park_mu.unlock(io);
-            }
+            seq = try enqueueWorkerJob(op, jd, t_src, t_dst, count, force_commit);
         }
     } else {
         try route.submit();
@@ -978,8 +1116,39 @@ fn collective(comptime is_sum: bool, sc: anytype, x: mlx.mlx_array) !mlx.mlx_arr
 
     _ = sums.fetchAdd(1, .monotonic);
     _ = sum_bytes.fetchAdd(dst_bytes.len, .monotonic);
-    const kept = try sc.keep(y);
     y_owned = false;
+    return .{ .result = y, .seq = seq, .owns_result = true, .active = true };
+}
+
+/// Completes an `AsyncSum` begun by `sumBegin`: verifies link health (and waits on `h.seq` when running
+/// without Metal fence sync; with Metal fence sync installed, Cooler's `t_dst.store.rdma.write_seq` attaches
+/// GPU `fence_wait` on first bind with zero host stall) and transfers the reduced array into `sc`.
+pub fn sumAwait(sc: anytype, h: *AsyncSum) !mlx.mlx_array {
+    if (!h.active) return error.TpInvalidHandle;
+    if (h.passthrough) {
+        h.active = false;
+        return h.result;
+    }
+    if (isLost()) {
+        h.deinit();
+        return error.TpLost;
+    }
+    if (!rdma_sync_installed and h.seq > 0 and worker_thread != null) {
+        waitRdmaSeq(&rdma_queue, h.seq) catch {
+            h.deinit();
+            return error.TpLost;
+        };
+    }
+    const y = h.result;
+    // `Scope.keep` takes ownership of `y` on both success and OOM (freeing `y` on append failure),
+    // so clear `owns_result` first while still letting `h.deinit()` drain `h.seq` on error.
+    h.owns_result = false;
+    const kept = sc.keep(y) catch |e| {
+        h.deinit();
+        return e;
+    };
+    h.active = false;
+    h.result = .{};
     return kept;
 }
 
@@ -1183,6 +1352,19 @@ test "tp: dryOn sum and allGather record host asks and split passes without hard
         try t.expectEqual(@as(usize, 2), g_sh.len);
         try t.expectEqual(@as(c_int, 4), g_sh[0]);
         try t.expectEqual(@as(c_int, 128), g_sh[1]);
+
+        // AsyncSum dryOn lifecycle: pipelined sumBegin -> sumAwait + abandoned handle deinit (0 leaked stores).
+        var h1 = try sumBegin(&sc, x);
+        errdefer h1.deinit();
+        var h2 = try sumBegin(&sc, summed);
+        defer h2.deinit(); // abandoned before sumAwait: must free dry Cooler array cleanly!
+        try t.expect(!h1.passthrough and h1.active and h1.owns_result);
+        const a1 = try sumAwait(&sc, &h1);
+        const a_sh = mlx.getShape(a1);
+        try t.expectEqual(@as(usize, 2), a_sh.len);
+        try t.expectEqual(@as(c_int, 2), a_sh[0]);
+        try t.expectEqual(@as(c_int, 128), a_sh[1]);
+        try t.expect(!h1.active and !h1.owns_result);
     }
     try core.endRecording();
     ended_rec = true;
@@ -1223,12 +1405,13 @@ test "tp: H-02 link loss surfaces TpLost across all entrypoints and deinit reset
     var dummy_sc: DummyScope = .{};
     const dummy_arr: mlx.mlx_array = .{};
     try t.expectError(error.TpLost, sum(&dummy_sc, dummy_arr));
+    try t.expectError(error.TpLost, sumBegin(&dummy_sc, dummy_arr));
     try t.expectError(error.TpLost, allGather(&dummy_sc, dummy_arr));
+    try t.expectError(error.TpLost, allGatherBytes(t.allocator, "abc", 16));
 
     var buf = [_]u8{ 1, 2, 3, 4 };
     try t.expectError(error.TpLost, bcastBytes(&buf));
     try t.expectError(error.TpLost, barrier());
-    try t.expectError(error.TpLost, allGatherBytes(t.allocator, "abc", 16));
     try t.expectError(error.TpLost, lead(.end, .{}, &.{}));
     try t.expectError(error.TpLost, queue(.reset, .{ 0, 0, 0, 0 }));
     try t.expectError(error.TpLost, minU32(7));
@@ -1290,19 +1473,23 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
         try t.expectEqual(@as(u32, 2), pl.size);
         try t.expectEqual(@as(u32, 0), pl.rank);
     }
-    // Different model geometry produces a distinct M-30 startup handshake config digest.
+    // Different model geometry or residency/ledger modes produce distinct startup handshake config digests.
     var cfg2 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
     var cfg3 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 41, .hidden_size = 5120 };
     try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg3.tpConfigDigest()));
     if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
         cfg2.dsv41 = .{};
         const d_default = cfg2.tpConfigDigest();
+        const h0 = rpc.Handshake.init(0, 2, d_default);
+        // Mixed-residency TP (one rank resident, one rank streaming) fails cluster handshake so
+        // microbatch collective layout and static arena sizing stay uniform across every rank.
         cfg2.expert_resident = true;
         const d_res = cfg2.tpConfigDigest();
         try t.expect(!std.mem.eql(u8, &d_default, &d_res));
-        const h0 = rpc.Handshake.init(0, 2, d_default);
         const h1_res = rpc.Handshake.init(1, 2, d_res);
         try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
+        // Mixing ledger-backed Cooler (static_ledger != null) with off-ledger (--ds41-mlx-engine /
+        // --no-warmup) fails cluster handshake too.
         var dummy_ledger: @import("ledger.zig").Ledger = undefined;
         cfg2.static_ledger = &dummy_ledger;
         const d_ledger = cfg2.tpConfigDigest();
@@ -2055,34 +2242,270 @@ test "tp: a cancel is published, kept and dropped as one step" {
     try t.expect(leaving() and link_failure.isCancelled());
 }
 
-test "tp: allGatherBytes TP1 passthrough, oversize rejection, and coherent voted-abort retirement" {
+test "tp: AsyncSum passthrough, dryOn, pipelined 2-in-flight ordering, and abort cleanup" {
     const t = std.testing;
     defer deinit();
 
-    // 1. TP1 passthrough (empty, non-empty, and max_peer_bytes guard).
+    // 1. Passthrough when !tp.on() (TP1) — zero GPU/MLX required.
+    const DummyScope = struct {
+        keeps: usize = 0,
+        fail_keep: bool = false,
+        pub fn contiguous(_: *@This(), x: mlx.mlx_array) !mlx.mlx_array {
+            return x;
+        }
+        pub fn keep(self: *@This(), x: mlx.mlx_array) !mlx.mlx_array {
+            if (self.fail_keep) return error.OutOfMemory;
+            self.keeps += 1;
+            return x;
+        }
+    };
+    var dsc: DummyScope = .{};
+    const sentinel: mlx.mlx_array = .{ .ctx = @ptrFromInt(0x1234) };
+    var hp = try sumBegin(&dsc, sentinel);
+    try t.expect(hp.passthrough and hp.active and hp.seq == 0);
+    const out_p = try sumAwait(&dsc, &hp);
+    try t.expectEqual(sentinel.ctx, out_p.ctx);
+    try t.expect(!hp.active);
+    try t.expectEqual(@as(usize, 0), dsc.keeps);
+    // Second sumAwait on consumed handle fails cleanly; deinit is an idempotent no-op.
+    try t.expectError(error.TpInvalidHandle, sumAwait(&dsc, &hp));
+    hp.deinit();
+
+    // 2. allGatherBytes TP1 passthrough (empty, non-empty, and max_peer_bytes guard) + local_forward passthrough.
     {
         var g_empty = try allGatherBytes(t.allocator, &.{}, 0);
         defer g_empty.deinit(t.allocator);
         try t.expectEqual(@as(u32, 1), g_empty.size);
+        try t.expectEqual(@as(usize, 0), g_empty.lens[0]);
+        try t.expectEqual(@as(usize, 0), g_empty.offsets[0]);
         try t.expectEqual(@as(usize, 0), g_empty.slice(0).len);
 
         var g_nonempty = try allGatherBytes(t.allocator, "engram-shard-0", 64);
         defer g_nonempty.deinit(t.allocator);
         try t.expectEqual(@as(u32, 1), g_nonempty.size);
+        try t.expectEqual(@as(usize, 0), g_nonempty.offsets[0]);
+        try t.expectEqual(@as(usize, 14), g_nonempty.lens[0]);
         try t.expectEqualStrings("engram-shard-0", g_nonempty.slice(0));
 
         try t.expectError(error.JacclSendTooLarge, allGatherBytes(t.allocator, "engram-shard-0", 4));
     }
 
-    // 2. Voted pre-transfer aborts retire every rank coherently (`TpLost`) so a lead never sends
-    //    subsequent RPCs to a departed follower.
+    // 3. Pipelined 2-in-flight ordering + abandoned handle cleanup with mock exec_fn on rdma_queue
+    //    (pure host/CPU queue simulation, zero GPU required).
+    const PipeCtx = struct {
+        gpu_done: std.atomic.Value(u32) = .init(2),
+        rdma_done: std.atomic.Value(u32) = .init(0),
+        gate_release: std.atomic.Value(bool) = .init(false),
+        started_1: std.atomic.Value(bool) = .init(false),
+        order: [4]u64 = @splat(0),
+        order_len: std.atomic.Value(usize) = .init(0),
+
+        fn exec(ctx_ptr: ?*anyopaque, job: RdmaJob, stop: *const std.atomic.Value(bool)) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+            if (job.seq == 1) {
+                self.started_1.store(true, .release);
+                while (!self.gate_release.load(.acquire) and !stop.load(.acquire)) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+            const idx = self.order_len.fetchAdd(1, .acq_rel);
+            if (idx < self.order.len) self.order[idx] = job.seq;
+            // Write doubled bf16/u32 marker into dst so caller verifies distinct outputs.
+            if (job.count > 0) {
+                const s: [*]const u32 = @ptrCast(@alignCast(job.src_ptr));
+                const d: [*]u32 = @ptrCast(@alignCast(job.dst_ptr));
+                for (0..job.count) |i| d[i] = s[i] * 2;
+            }
+        }
+
+        fn runWorker(self: *@This()) void {
+            workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+        }
+    };
+
+    var pctx: PipeCtx = .{};
+    size = 2;
+    rank = 0;
+    rdma_seq = 0;
+    rdma_sync_installed = false;
+    rdma_queue = .{
+        .wait_timeout_ns = .init(5 * std.time.ns_per_s),
+        .rdma_done_override = &pctx.rdma_done,
+        .exec_fn = PipeCtx.exec,
+        .exec_ctx = &pctx,
+    };
+    worker_thread = try std.Thread.spawn(.{}, PipeCtx.runWorker, .{&pctx});
+
+    var src_a = [_]u32{ 10, 20, 30, 40 };
+    var dst_a = [_]u32{ 0, 0, 0, 0 };
+    var src_b = [_]u32{ 100, 200, 300, 400 };
+    var dst_b = [_]u32{ 0, 0, 0, 0 };
+
+    // Enqueue 2 jobs back-to-back while job 1 is gated -> proves 2 in flight simultaneously on rdma_queue.
+    rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_a).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_a).ptr, .count = src_a.len };
+    rdma_seq = 1;
+    rdma_queue.head.store(1, .seq_cst);
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        rdma_queue.park_mu.lockUncancelable(io);
+        rdma_queue.parked.store(0, .release);
+        rdma_queue.park_cv.signal(io);
+        rdma_queue.park_mu.unlock(io);
+    }
+    while (!pctx.started_1.load(.acquire)) std.atomic.spinLoopHint();
+
+    // Job 2 enqueued while job 1 is actively executing!
+    rdma_queue.ring[1] = .{ .seq = 2, .fence_val = 2, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_b).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_b).ptr, .count = src_b.len };
+    rdma_seq = 2;
+    rdma_queue.head.store(2, .seq_cst);
+    try t.expectEqual(@as(u64, 0), rdma_queue.tail.load(.acquire));
+
+    var h_a: AsyncSum = .{ .result = .{ .ctx = @ptrFromInt(0xaaa0) }, .seq = 1, .owns_result = false, .active = true };
+    var h_b: AsyncSum = .{ .result = .{ .ctx = @ptrFromInt(0xbbb0) }, .seq = 2, .owns_result = false, .active = true };
+
+    // Release job 1 and await both handles in order.
+    pctx.gate_release.store(true, .release);
+    const res_a = try sumAwait(&dsc, &h_a);
+    try t.expectEqual(@as(?*anyopaque, @ptrFromInt(0xaaa0)), res_a.ctx);
+    try t.expectEqualSlices(u32, &[_]u32{ 20, 40, 60, 80 }, &dst_a);
+
+    const res_b = try sumAwait(&dsc, &h_b);
+    try t.expectEqual(@as(?*anyopaque, @ptrFromInt(0xbbb0)), res_b.ctx);
+    try t.expectEqualSlices(u32, &[_]u32{ 200, 400, 600, 800 }, &dst_b);
+    try t.expectEqual(@as(usize, 2), pctx.order_len.load(.acquire));
+    try t.expectEqual(@as(u64, 1), pctx.order[0]);
+    try t.expectEqual(@as(u64, 2), pctx.order[1]);
+
+    // 4. Abandoned AsyncSum.deinit() drains its in-flight seq cleanly without deadlocking rdma_queue.
+    pctx.gpu_done.store(3, .release);
+    var dst_c = [_]u32{ 0, 0, 0, 0 };
+    rdma_queue.ring[2] = .{ .seq = 3, .fence_val = 3, .wait_gpu = true, .op = .sum, .dtype = .u32, .src_ptr = std.mem.sliceAsBytes(&src_a).ptr, .dst_ptr = std.mem.sliceAsBytes(&dst_c).ptr, .count = src_a.len };
+    rdma_seq = 3;
+    rdma_queue.head.store(3, .seq_cst);
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        rdma_queue.park_mu.lockUncancelable(io);
+        rdma_queue.parked.store(0, .release);
+        rdma_queue.park_cv.signal(io);
+        rdma_queue.park_mu.unlock(io);
+    }
+    var h_abandoned: AsyncSum = .{ .result = .{}, .seq = 3, .owns_result = false, .active = true };
+    h_abandoned.deinit();
+    try t.expect(!h_abandoned.active);
+    try t.expectEqual(@as(u64, 3), rdma_queue.tail.load(.acquire));
+    try t.expectEqualSlices(u32, &[_]u32{ 20, 40, 60, 80 }, &dst_c);
+
+    // 5. Link loss during sumAwait returns error.TpLost and marks handle inactive.
+    markLost();
+    var h_lost: AsyncSum = .{ .result = .{}, .seq = 0, .owns_result = false, .active = true };
+    try t.expectError(error.TpLost, sumAwait(&dsc, &h_lost));
+    try t.expect(!h_lost.active);
+
+    // 6. tp_sum_off passthrough even with a live configured group.
+    deinit();
     const pair: FormSpec = .{ .rank = 0, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh };
+    try testSeedLiveGroup(t.allocator, pair);
+    tp_sum_off = true;
+    var h_skip = try sumBegin(&dsc, sentinel);
+    try t.expect(h_skip.passthrough);
+    const out_skip = try sumAwait(&dsc, &h_skip);
+    try t.expectEqual(sentinel.ctx, out_skip.ctx);
+
+    // 7. local_forward passthrough for both sumBegin and allGatherBytes.
+    tp_sum_off = false;
+    const prev_lf = setLocalForward(true);
+    defer _ = setLocalForward(prev_lf);
+    var h_lf = try sumBegin(&dsc, sentinel);
+    try t.expect(h_lf.passthrough);
+    _ = try sumAwait(&dsc, &h_lf);
+    var g_lf = try allGatherBytes(t.allocator, "local-only", 32);
+    defer g_lf.deinit(t.allocator);
+    try t.expectEqual(@as(u32, 1), g_lf.size);
+    try t.expectEqualStrings("local-only", g_lf.slice(0));
+
+    // 8. sumAwait transfers ownership of `h.result` BEFORE `sc.keep(y)` so an OOM in `sc.keep`
+    //    never triggers a second free inside `h.deinit()`.
+    {
+        const FailingScope = struct {
+            freed: usize = 0,
+            pub fn keep(self: *@This(), x: mlx.mlx_array) !mlx.mlx_array {
+                _ = x;
+                self.freed += 1;
+                return error.OutOfMemory;
+            }
+        };
+        var fsc: FailingScope = .{};
+        var h_oom: AsyncSum = .{ .result = sentinel, .seq = 0, .owns_result = true, .active = true };
+        try t.expectError(error.OutOfMemory, sumAwait(&fsc, &h_oom));
+        try t.expectEqual(@as(usize, 1), fsc.freed);
+        try t.expect(!h_oom.owns_result);
+        try t.expect(!h_oom.active);
+    }
+
+    // 9. Discarding an open pass or failing an earlier Metal command with a pending RDMA job
+    //    (e.g. ordinary `sum` with `force_commit=false` under SUSHI_RDMA_CB_STRIDE=2 followed by a
+    //    failing `sumBegin` or failed `waitFor`) latches cancellation BEFORE `gpu_done`/`rdma_done`
+    //    advance so the worker makes zero transport calls and marks TP2 lost.
+    {
+        deinit();
+        try testSeedLiveGroup(t.allocator, pair);
+        const DiscardCtx = struct {
+            gpu_done: std.atomic.Value(u32) = .init(0),
+            rdma_done: std.atomic.Value(u32) = .init(0),
+            exec_calls: std.atomic.Value(usize) = .init(0),
+
+            fn exec(raw: ?*anyopaque, _: RdmaJob, _: *const std.atomic.Value(bool)) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                _ = self.exec_calls.fetchAdd(1, .monotonic);
+            }
+
+            fn runWorker(self: *@This()) void {
+                workerLoop(&rdma_queue, &self.gpu_done, &self.rdma_done);
+            }
+        };
+        var dctx: DiscardCtx = .{};
+        rdma_seq = 1;
+        rdma_queue = .{
+            .wait_timeout_ns = .init(5 * std.time.ns_per_s),
+            .exec_fn = DiscardCtx.exec,
+            .exec_ctx = &dctx,
+        };
+        worker_thread = try std.Thread.spawn(.{}, DiscardCtx.runWorker, .{&dctx});
+
+        // Ordinary `sum` job A published onto the open pass before `sumBegin` forces commit
+        // (or before an earlier flying Metal command fails in `waitFor`).
+        rdma_queue.ring[0] = .{ .seq = 1, .fence_val = 1, .wait_gpu = true };
+        rdma_queue.head.store(1, .seq_cst);
+        {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            rdma_queue.park_mu.lockUncancelable(io);
+            rdma_queue.parked.store(0, .release);
+            rdma_queue.park_cv.signal(io);
+            rdma_queue.park_mu.unlock(io);
+        }
+
+        // Open pass is discarded unrun or an earlier flying pass fails in `waitFor`:
+        // `discard_fn` (`discardRdmaPass`) runs BEFORE advancing completion fences, so the worker
+        // drains job A with zero transport calls and latches `TpLost`.
+        discardRdmaPass(&rdma_queue, 1);
+        dctx.gpu_done.store(1, .release);
+        dctx.rdma_done.store(1, .release);
+        stopWorker();
+        try t.expectEqual(@as(usize, 0), dctx.exec_calls.load(.acquire));
+        try t.expect(isLost());
+        try t.expectError(error.TpLost, sumBegin(&dsc, sentinel));
+    }
+
+    // 10. Voted pre-transfer aborts in `allGatherBytes` retire every rank coherently (`TpLost`),
+    //     so neither fixed TP nor adaptive TP leaves a live lead targeting a departed follower, and
+    //     a subsequent collective rejects immediately instead of hanging.
     for ([_]anyerror{ error.OutOfMemory, error.JacclGatherAborted, error.JacclSendTooLarge, error.JacclRecvTooLarge }) |e| {
         deinit();
         try testSeedLiveGroup(t.allocator, pair);
         try t.expectEqual(error.TpLost, allGatherBytesDisposition(e, false, true));
         try t.expect(isLost());
         try t.expectError(error.TpLost, allGatherBytes(t.allocator, "retry", 32));
+        try t.expectError(error.TpLost, sumBegin(&dsc, sentinel));
     }
     {
         deinit();

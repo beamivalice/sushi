@@ -51,6 +51,8 @@ pub const Arena = struct {
         ring: [ring_replicas]u64 = @splat(0),
         scratch: u64 = 0,
     }) = .{},
+    /// Scratch freed while an RDMA collective may still read it: a reuse waits for that collective, never the latest.
+    rdma_freed: storage.RdmaFences(RdmaFreed) = .{},
     /// Active host-ring replica and persistent bump cursor across narrow executions.
     host_replica: u32 = 0,
     host_top: u64 = 0,
@@ -78,6 +80,55 @@ pub const Arena = struct {
 
     pub fn fromHandle(h: *ArenaHandle) *Arena {
         return @ptrCast(@alignCast(h));
+    }
+};
+
+/// Arena scratch ranges (`[lo, hi)` arena offsets) whose last tenant was an RDMA source at `seq`. Overflow folds the
+/// oldest entry into `floor`, which every reuse then waits for.
+pub const RdmaFreed = struct {
+    pub const cap = 32;
+    pub const Freed = struct { lo: u64 = 0, hi: u64 = 0, seq: u64 = 0 };
+
+    ranges: [cap]Freed = @splat(.{}),
+    n: u32 = 0,
+    floor: u64 = 0,
+
+    pub fn note(self: *RdmaFreed, lo: u64, hi: u64, seq: u64) void {
+        if (self.n == cap) {
+            var oldest: usize = 0;
+            for (self.ranges[1..self.n], 1..) |r, i| if (r.seq < self.ranges[oldest].seq) {
+                oldest = i;
+            };
+            self.floor = @max(self.floor, self.ranges[oldest].seq);
+            self.n -= 1;
+            self.ranges[oldest] = self.ranges[self.n];
+        }
+        self.ranges[self.n] = .{ .lo = lo, .hi = hi, .seq = seq };
+        self.n += 1;
+    }
+
+    /// Drops ranges the RDMA worker finished with and returns the highest collective still reading `[lo, hi)`.
+    pub fn pendingOver(self: *RdmaFreed, lo: u64, hi: u64, done: u64) u64 {
+        if (self.floor <= done) self.floor = 0;
+        var need = self.floor;
+        var i: u32 = 0;
+        while (i < self.n) {
+            const r = self.ranges[i];
+            if (r.seq <= done) {
+                self.n -= 1;
+                self.ranges[i] = self.ranges[self.n];
+                continue;
+            }
+            if (r.lo < hi and lo < r.hi) need = @max(need, r.seq);
+            i += 1;
+        }
+        return need;
+    }
+
+    pub fn highest(self: *const RdmaFreed) u64 {
+        var hi = self.floor;
+        for (self.ranges[0..self.n]) |r| hi = @max(hi, r.seq);
+        return hi;
     }
 };
 
@@ -631,6 +682,9 @@ pub const Manager = struct {
         if (sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
             marks.scratch = @max(marks.scratch, sched.rdma.rdma_pending_src_rdma_seq);
         }
+        const freed = ar.rdma_freed.update();
+        if (freed.highest() > sched.rdma.gpu_waited_rdma) marks.scratch = @max(marks.scratch, freed.highest());
+        freed.* = .{};
         for (ar.live.items) |store| store.escaped = true;
         ar.escaped += @intCast(ar.live.items.len);
         ar.live.clearRetainingCapacity();
@@ -749,8 +803,10 @@ pub const Manager = struct {
             if (scratch_rdma > sched.rdma.gpu_waited_rdma) {
                 sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, scratch_rdma);
             }
-            if (gap_mark > 0 and (gap_mark >> 32) <= sched.rdma.rdma_pending_src_seq and sched.rdma.rdma_pending_src_rdma_seq > sched.rdma.gpu_waited_rdma) {
-                sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, sched.rdma.rdma_pending_src_rdma_seq);
+            const freed = ar.rdma_freed.update();
+            if (freed.n > 0 or freed.floor > 0) {
+                const reader = freed.pendingOver(at, at + place_len, RdmaState.doneCached(env.rdma_cfg));
+                if (reader > sched.rdma.gpu_waited_rdma) sched.rdma.pass_wait_rdma = @max(sched.rdma.pass_wait_rdma, reader);
             }
         }
         if (comptime builtin.is_test) if (!for_host) try guards.handOut(guard_byte, guard_hits, guard_skipped, sched, env, ar, store, place_len, after);
@@ -790,7 +846,11 @@ pub const Manager = struct {
             ar.escaped -= 1;
         } else {
             std.debug.assert(self.active_arena == ar);
-            if (!host) self.giveScratch(ar, at, len, pass_mod.markOf(store));
+            if (!host) {
+                const reader = store.rdma.get().last();
+                if (reader > RdmaState.doneCached(env.rdma_cfg)) ar.rdma_freed.update().note(at, at + len, reader);
+                self.giveScratch(ar, at, len, pass_mod.markOf(store));
+            }
             const last = ar.live.pop().?;
             if (last != store) {
                 ar.live.items[store.live_at] = last;
@@ -1066,4 +1126,141 @@ test "arena: dropping an undispatched scratch store preserves the prior tenant's
     mgr.dropArenaStore(cold, cold_orig.owner, cold_orig.at, cold_orig.len, cold_orig.host, &sched, env, &guards);
     const pin_orig = pin.origin.arena;
     mgr.dropArenaStore(pin, pin_orig.owner, pin_orig.at, pin_orig.len, pin_orig.host, &sched, env, &guards);
+}
+
+test "arena: scratch reuse waits only for the RDMA collective that read those bytes" {
+    const t = std.testing;
+    const noopTakeBack = struct {
+        fn f() void {}
+    }.f;
+    const noWait = struct {
+        fn f(_: *anyopaque, _: u64) Error!void {}
+    }.f;
+
+    var backing: [2048]u8 align(256) = @splat(0);
+    var stats: Stats = .{};
+    var refused_fill: pass_mod.RefusedFill = .{};
+    var profiler: pass_mod.KernelProfiler = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    defer retired.deinit(gpa);
+    var mapped_counters: storage.MappedCounters = .{};
+    var dev: metal.Device = undefined;
+    var gpu_done: std.atomic.Value(u32) = .init(0);
+    var rdma_done: std.atomic.Value(u32) = .init(0);
+    var rdma_tail: std.atomic.Value(u64) = .init(0);
+    var wait_ctx: u8 = 0;
+    const rdma_cfg: RdmaSync = .{
+        .gpu_done_buf = undefined,
+        .rdma_done_buf = undefined,
+        .gpu_done_ptr = &gpu_done,
+        .rdma_done_ptr = &rdma_done,
+        .rdma_done_seq = &rdma_tail,
+        .fence_wait = undefined,
+        .input_coherent = undefined,
+        .fence_update = undefined,
+        .wait_fn = noWait,
+        .ctx = &wait_ctx,
+    };
+    const env: ExecEnv = .{
+        .dev = &dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = rdma_cfg,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = noopTakeBack,
+    };
+    var sched: Scheduler = .{};
+    sched.seq = 5;
+    var guards: GuardCheck = .{};
+    var guard_hits: u64 = 0;
+    var guard_skipped: u64 = 0;
+    var why: ?[]const u8 = null;
+    const ref: Refusal = .{ .why = &why };
+
+    var mgr: Manager = .{};
+    defer {
+        if (mgr.arena) |*ar| {
+            for (ar.live.items) |st| gpa.destroy(st);
+            ar.live.deinit(gpa);
+            for (ar.spare.items) |st| gpa.destroy(st);
+            ar.spare.deinit(gpa);
+            mgr.arena = null;
+        }
+        mgr.active_arena = null;
+        mgr.region.split.deinit(gpa);
+        mgr.region.split = .{};
+    }
+    mgr.arena = .{
+        .buffer = undefined,
+        .base = &backing,
+        .layout = .{ .g = 2048, .h = 0, .replicas = ring_replicas, .alignment = 256, .guard = 0 },
+        .holders = 1,
+    };
+    var refused_wide: ?WideRefusal = null;
+    try mgr.beginRegion(.wide, null, 0, false, false, &sched, rdma_cfg, &stats, &refused_wide, ref);
+
+    const drop = struct {
+        fn run(m: *Manager, s: *Scheduler, e: ExecEnv, g: *GuardCheck, st: *Store) void {
+            const o = st.origin.arena;
+            m.dropArenaStore(st, o.owner, o.at, o.len, o.host, s, e, g);
+        }
+    }.run;
+    const take = struct {
+        fn run(m: *Manager, s: *Scheduler, e: ExecEnv, g: *GuardCheck, h: *u64, sk: *u64, rw: *?WideRefusal, r: Refusal) !*Store {
+            return m.arenaStore(256, false, false, s, e, g, null, h, sk, rw, r);
+        }
+    }.run;
+
+    // `src` [0, 256) feeds RDMA collective 1 from pass 5; `other` [256, 512) is unrelated scratch of the same pass.
+    const src = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
+    const other = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
+    pass_mod.noteArenaLevel(src, 5, 1);
+    pass_mod.noteArenaLevel(other, 5, 1);
+    src.rdma.update().read_seq = 1;
+    sched.rdma.rdma_pending_src_seq = 5;
+    sched.rdma.rdma_pending_src_rdma_seq = 1;
+    sched.seq = 6;
+
+    // 1. Reusing unrelated bytes while collective 1 is in flight arms no GPU wait.
+    drop(&mgr, &sched, env, &guards, other);
+    const reuse_other = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
+    try t.expectEqual(@as(u64, 256), reuse_other.at);
+    try t.expectEqual(@as(u64, 0), sched.rdma.pass_wait_rdma);
+
+    // 2. Reusing the source's bytes before collective 1 is done waits for exactly collective 1.
+    drop(&mgr, &sched, env, &guards, src);
+    const reuse_src = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
+    try t.expectEqual(@as(u64, 0), reuse_src.at);
+    try t.expectEqual(@as(u64, 1), sched.rdma.pass_wait_rdma);
+
+    // 3. Once the worker finished collective 1, the same bytes reuse freely.
+    sched.rdma.pass_wait_rdma = 0;
+    reuse_src.rdma.update().read_seq = 0;
+    drop(&mgr, &sched, env, &guards, reuse_src);
+    rdma_tail.store(1, .release);
+    const after_done = try take(&mgr, &sched, env, &guards, &guard_hits, &guard_skipped, &refused_wide, ref);
+    try t.expectEqual(@as(u64, 0), after_done.at);
+    try t.expectEqual(@as(u64, 0), sched.rdma.pass_wait_rdma);
+    drop(&mgr, &sched, env, &guards, after_done);
+    drop(&mgr, &sched, env, &guards, reuse_other);
+}
+
+test "arena: RdmaFreed overflow folds the oldest reader into the floor" {
+    const t = std.testing;
+    var f: RdmaFreed = .{};
+    for (0..RdmaFreed.cap) |i| f.note(i * 256, i * 256 + 256, i + 10);
+    f.note(9000, 9256, 99);
+    try t.expectEqual(@as(u64, 10), f.floor);
+    try t.expectEqual(@as(u64, 99), f.pendingOver(9000, 9256, 0));
+    try t.expectEqual(@as(u64, 10), f.pendingOver(100_000, 100_256, 0));
+    try t.expectEqual(@as(u64, 0), f.pendingOver(100_000, 100_256, 10));
+    try t.expectEqual(@as(u64, 99), f.highest());
 }

@@ -215,7 +215,7 @@ cap carries 603 B.
 Those are MLX's; on a pre-D97 Cooler load (the shape sum) a 2048-row chunk needed 2.97 / 3.06 / 3.38 GB at 2k / 225k / 1M streamed, 2.60 / 2.69 / 3.01 GB resident.
 
 On current **Sushi Cooler** ([engine-own-forward](engine-own-forward.md#load), [engine-memory-admission](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill)),
-requests bill on **`static_bill`** (`dsv41_bill.ledgerTerms`) with a load-fixed static prefill chunk (`bills.fixStaticPrefillChunk`, `perRequestPrefillChunk` = `false`, defaulting to `2048` on `< 384 GiB` Macs and widened to `8192` on `>= 384 GiB` Macs via `settings_resolve.defaultChunkMaxForMem`):
+requests bill on **`static_bill`** (`dsv41_bill.ledgerTerms`) with a load-fixed static prefill chunk (`bills.fixStaticPrefillChunk`, `perRequestPrefillChunk` = `false`, offering up to `8192` regardless of physical RAM via `dsv41_bill.ledgerWideChunkMax` / `bills_ledger.effectiveLedgerChunkMax` and letting the static memory budget pick the fitting rung):
 forwards run in the measured D97 `ArenaHost` (with `.within_wide` tail-aliasing of streamed decoder layers via
 `aliasEngineForServing` / `makeArenaWithBorrowBudget`), `restCap = 0` (`arch/cooler.zig`), `billedParkedBytes = 0`,
 and runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` layer-unwiring is skipped. In historical pre-D97 Cooler

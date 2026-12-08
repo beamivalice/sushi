@@ -452,6 +452,22 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     };
 }
 
+/// Widest default prefill chunk for Cooler static-bill loads when memory budget permits:
+/// allows `chooseLedgerPrefillChunk` to pick 8,192 on high-memory hosts while stepping down cleanly
+/// (`8192 -> 4096 -> 2048 -> 1024 -> 512`) on tighter hosts.
+pub fn ledgerWideChunkMax(config: *const model_mod.ModelConfig) ?u32 {
+    _ = config;
+    return dsv41_config.widest_chunk;
+}
+
+/// Interior SSM checkpoint capture stride for DeepSeek-V4.1 CED prefills (`SUSHI_DSV41_CED_CP_STRIDE`,
+/// default `32768`). Returns null when CED is inactive or the env disables the lift (`0`).
+pub fn cedCaptureStride(config: *const model_mod.ModelConfig) ?usize {
+    const c = config.dsv41 orelse return null;
+    const stride = dsv41_config.cedCheckpointStride(&c);
+    return if (stride > 0) stride else null;
+}
+
 pub fn forwardCapOnWith(c: *const dsv41_config.Config, engine: bool, rows: u64, seq: u64, ablated: bool) u64 {
     const plain = c.forwardCapOn(engine, rows, seq);
     if (!ablated or rows == 0) return plain;

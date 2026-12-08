@@ -1400,6 +1400,50 @@ test "prefill_driver: PrefillPriorityScan prioritizes prefix_done finishing slot
     try testing.expectEqual(@as(?usize, 5), scan_cancel.pick(false));
 }
 
+test "prefill_driver: a load without a hot cache forwards only the prompt's last token in its final span" {
+    var lm: LoadedModel = .{
+        .allocator = testing.allocator,
+        .id = "tail-test",
+        .path = "/tmp/tail-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = null,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+        .ssm_checkpoint_stride = 8192,
+    };
+    const prompt_len: usize = 37_000;
+    const arch_back: usize = 30;
+    // The chain `PrefillJob.init` reads: stride -> checkpointing -> backoff -> final span of `backoff + 1` tokens.
+    const off_stride = walkCheckpointStride(&lm);
+    try testing.expectEqual(@as(u32, 0), off_stride);
+    const off_cp = prefill_plan.shouldCheckpointSsmPrefill(off_stride, true, false);
+    try testing.expect(!off_cp);
+    try testing.expectEqual(@as(usize, 0), prefill_plan.snapshotBackoffOf(off_cp, prompt_len - 1, false, arch_back));
+
+    lm.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer {
+        lm.prefix_cache.?.deinit();
+        lm.prefix_cache = null;
+    }
+    const on_stride = walkCheckpointStride(&lm);
+    try testing.expectEqual(@as(u32, 8192), on_stride);
+    const on_cp = prefill_plan.shouldCheckpointSsmPrefill(on_stride, true, false);
+    try testing.expect(on_cp);
+    try testing.expectEqual(arch_back, prefill_plan.snapshotBackoffOf(on_cp, prompt_len - 1, false, arch_back));
+}
+
 test "prefill_driver: SlotPrefill lifecycle, gauge accounting, and prefillUnitsLeft" {
     const StubMedia = struct {
         steps: usize = 2,

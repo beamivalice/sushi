@@ -56,6 +56,13 @@ fn chunkRoom(xfm: *Trunk, ctx: *const ForwardCtx, config: *const model_mod.Model
     return room;
 }
 
+/// Effective chunk width for a single prefill step: shrinks to `cap` (`interleave_chunk`, e.g. 2048) while
+/// another stream is actively decoding (`cap > 0`), and widens back to `cur_chunk` (`8192`) immediately at
+/// the next chunk boundary once no decoder is active (`cap == 0`).
+pub fn stepChunkWidth(cur_chunk: usize, cap: usize) usize {
+    return if (cap > 0) @min(cur_chunk, cap) else cur_chunk;
+}
+
 /// A prompt's prefill as a resumable cursor: `init` reserves and plans, each `step` forwards one chunk of the prefix,
 /// and `finish` forwards the final span and hands the state to the Generator. `deinit` is idempotent and frees what
 /// the job still holds: everything before `finish` returned a Generator, its scratch after.
@@ -262,14 +269,22 @@ pub const PrefillJob = struct {
         // on stride boundaries, so a capped chunk stays compatible.
         // The stride covers the chunk and the load's hold grid (`bills.walkStrideBase`), the bills' own reading.
         const cp_stride_base: usize = @import("bills_ledger.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
-        const ssm_cp_stride: usize = if (!want_ssm_cp)
+        const raw_ssm_cp_stride: usize = if (!want_ssm_cp)
             0
         else if (arch_request != null)
             prefix_arch.requestCheckpointStride()
         else
             prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base);
+        const arch_capture_min: usize = if (want_ssm_cp and arch_request == null and (xfm.config.static_prefill_chunk != 0 or cp_stride_base >= 2048))
+            @import("bills_policy.zig").archHook("cedCaptureStride", usize, &xfm.config, .{}) orelse 0
+        else
+            0;
+        const ssm_cp_stride: usize = if (arch_capture_min > 0)
+            prefill_plan.effectiveCaptureGrid(raw_ssm_cp_stride, arch_capture_min)
+        else
+            raw_ssm_cp_stride;
         // Where a checkpoint is captured: GLM chunks on its chunk grid but keeps points only on the wider
-        // restore-point grid.
+        // restore-point grid; CED archs lift both stride and capture grid together so interior chunks skip the decoder.
         const cp_grid: usize = if (arch_request != null and want_ssm_cp) prefix_arch.requestCaptureStride() else ssm_cp_stride;
         // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the
         // scheduler after restoring a checkpoint) pass the matched prefix
@@ -578,7 +593,7 @@ pub const PrefillJob = struct {
         // chunk-locally. Boundary alignment is in ABSOLUTE position
         // (pos + offset), so the saved snapshot list is correct for
         // the full prompt, not the truncated tail.
-        const step_chunk = if (cap > 0) @min(self.cur_chunk, cap) else self.cur_chunk;
+        const step_chunk = stepChunkWidth(self.cur_chunk, cap);
         const end = if (self.arch_request != null)
             prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
@@ -1677,4 +1692,28 @@ test "PrefillJob transitions to .failed on error in step and allows idempotent d
     try testing.expectEqual(.finished, job.phase);
     job.deinit();
     try testing.expectEqual(.finished, job.phase);
+}
+
+test "prefill_job: stepChunkWidth drops to interleave_chunk beside decoders and widens back to 8192 when idle" {
+    const cur_chunk: usize = 8192;
+    const interleave: usize = 2048;
+    const loop_end: usize = 40_000;
+    const cp_grid: usize = 32768;
+
+    // 1. Idle -> 8192, decoder arrives -> 2048, decoder finishes -> immediately widens back to 8192.
+    try testing.expectEqual(@as(usize, 8192), stepChunkWidth(cur_chunk, 0));
+    try testing.expectEqual(@as(usize, 2048), stepChunkWidth(cur_chunk, interleave));
+    try testing.expectEqual(@as(usize, 8192), stepChunkWidth(cur_chunk, 0));
+
+    // Walk chunk boundaries under alternating idle/active-decoder schedule; cur_chunk stays 8192.
+    const caps = [_]usize{ 0, interleave, interleave, 0, 0 };
+    var pos: usize = 0;
+    var widths: [caps.len]usize = undefined;
+    for (caps, 0..) |cap, i| {
+        const step = stepChunkWidth(cur_chunk, cap);
+        const end = prefill_plan.chunkEndFor(true, pos, loop_end, step, true, cp_grid, 0, false);
+        widths[i] = end - pos;
+        pos = end;
+    }
+    try testing.expectEqualSlices(usize, &.{ 8192, 2048, 2048, 8192, 8192 }, &widths);
 }
