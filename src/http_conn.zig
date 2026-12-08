@@ -716,8 +716,10 @@ pub fn sendMethodNotAllowed(allocator: std.mem.Allocator, stream: *Conn, path: [
 fn sendHeadOnly(stream: *Conn, status: []const u8, content_type: []const u8, body_len: usize) !void {
     const cors = if (stream.cors_restricted) "" else "Access-Control-Allow-Origin: *\r\n";
     var hdr_buf: [512]u8 = undefined;
-    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}\r\n", .{ status, content_type, body_len, cors }) catch return error.Overflow;
+    const hdr = std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n{s}", .{ status, content_type, body_len, cors }) catch return error.Overflow;
     try stream.writeAllNoFlush(hdr);
+    if (status.len > 0 and status[0] == '2') try writeServedModelHeader(stream);
+    try stream.writeAllNoFlush("\r\n");
     stream.length_framed = true;
     try stream.flush();
 }
@@ -2189,6 +2191,34 @@ test "served model rides X-Sushi-Model on 2xx JSON/SSE/chunked responses and rej
         const raw = try rawResponseFor(&conn, sv[1], &buf);
         try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: Qwen4-35B\r\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, raw, "Access-Control-Expose-Headers:") == null);
+    }
+    // 6. HEAD 2xx response carries X-Sushi-Model (matching GET metadata), while HEAD non-2xx and unsafe bytes omit it.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.head_only = true;
+        conn.served_model = "Qwen4-35B";
+        try sendResponseFramed(&conn, "200 OK", "application/json", "{\"ok\":true}");
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model: Qwen4-35B\r\n") != null);
+        try std.testing.expect(std.mem.endsWith(u8, raw, "\r\n\r\n"));
+    }
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        conn.head_only = true;
+        conn.served_model = "Qwen4-35B";
+        try sendResponseFramed(&conn, "404 Not Found", "application/json", "{\"error\":true}");
+        var buf: [2048]u8 = undefined;
+        const raw = try rawResponseFor(&conn, sv[1], &buf);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "X-Sushi-Model:") == null);
     }
 }
 

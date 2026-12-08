@@ -1038,7 +1038,14 @@ const perfMon = {
     for (const id of ["perfFirstToken", "perfPrompt", "perfPrefill", "perfGeneration"]) this.set(id, "…");
     this.set("perfTokens", "0");
     if ($("perfTools")) {
-      const toolNames = Array.isArray(tools) ? tools.map((t) => t?.function?.name || t?.name).filter(Boolean) : [];
+      const toolNames = Array.isArray(tools)
+        ? tools
+            .map((t) => {
+              const name = t?.function?.name ?? t?.name;
+              return typeof name === "string" ? name.trim() : "";
+            })
+            .filter(Boolean)
+        : [];
       this.set("perfTools", toolNames.length ? toolNames.join(", ") : "none");
     }
     clearInterval(this.timer);

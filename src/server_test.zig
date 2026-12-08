@@ -5167,6 +5167,52 @@ test "top-level model routing: rejects duplicate keys with 400 and decodes escap
             .gemini => try t.expect(std.mem.indexOf(u8, body, "\"status\":\"NOT_FOUND\"") != null),
         }
     }
+
+    // Adversarial model-id cases: whitespace, streaming unknown models across all APIs,
+    // detokenize, Gemini countTokens / streamGenerateContent, and CRLF-injected model IDs.
+    for ([_]UnknownCase{
+        .{ .method = "POST", .path = "/v1/chat/completions", .body = "{\"model\":\"   \",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/chat/completions", .body = "{\"model\":\"totally-bogus-id\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/completions", .body = "{\"model\":\"totally-bogus-id\",\"stream\":true,\"prompt\":\"hi\"}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/messages", .body = "{\"model\":\"totally-bogus-id\",\"stream\":true,\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .anthropic },
+        .{ .method = "POST", .path = "/v1/responses", .body = "{\"model\":\"totally-bogus-id\",\"stream\":true,\"input\":\"hi\"}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1beta/models/totally-bogus-id:streamGenerateContent?alt=sse", .body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", .shape = .gemini },
+        .{ .method = "POST", .path = "/v1beta/models/totally-bogus-id:countTokens", .body = "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"hi\"}]}]}", .shape = .gemini },
+        .{ .method = "POST", .path = "/detokenize", .body = "{\"model\":\"totally-bogus-id\",\"tokens\":[1]}", .shape = .openai },
+        .{ .method = "POST", .path = "/v1/chat/completions", .body = "{\"model\":\"bad\\r\\nInjected: yes\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}", .shape = .openai },
+        .{ .method = "GET", .path = "/props?model=bad%0D%0AInjected", .body = "", .shape = .openai },
+    }) |c| {
+        const req = try std.fmt.allocPrint(t.allocator, "{s} {s} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ c.method, c.path, c.body.len, c.body });
+        defer t.allocator.free(req);
+        const response = try serveOneForTest(req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 404 Not Found\r\n"));
+        try t.expect(std.mem.indexOf(u8, response, "X-Sushi-Model:") == null);
+        try t.expect(std.mem.indexOf(u8, response, "Injected:") == null);
+        try t.expect(std.mem.indexOf(u8, response, "text/event-stream") == null);
+        const body = responseBody(response);
+        switch (c.shape) {
+            .openai => try t.expect(std.mem.indexOf(u8, body, "\"type\":\"model_not_found\"") != null),
+            .anthropic => try t.expect(std.mem.indexOf(u8, body, "\"type\":\"not_found_error\"") != null),
+            .gemini => try t.expect(std.mem.indexOf(u8, body, "\"status\":\"NOT_FOUND\"") != null),
+        }
+    }
+
+    // POST /v1/load-model must reject non-string `model` with 400 (matching /v1/unload-model),
+    // never silently fall back to loading the default model.
+    for ([_][]const u8{
+        "{\"model\":123}",
+        "{\"model\":true}",
+        "{\"model\":[]}",
+        "{\"model\":{}}",
+    }) |bad_body| {
+        const req = try std.fmt.allocPrint(t.allocator, "POST /v1/load-model HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ bad_body.len, bad_body });
+        defer t.allocator.free(req);
+        const response = try serveOneForTest(req);
+        defer t.allocator.free(response);
+        try t.expect(std.mem.startsWith(u8, response, "HTTP/1.1 400 Bad Request\r\n"));
+        try t.expect(std.mem.indexOf(u8, response, "X-Sushi-Model:") == null);
+    }
 }
 
 fn handleResponsesTurnless(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, lm: *LoadedModel) !void {

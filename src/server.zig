@@ -1472,6 +1472,7 @@ fn handleLoadModelStrict(allocator: std.mem.Allocator, stream: *http_conn.Conn, 
             .ok => |doc| {
                 parsed_body = doc;
                 if (doc.object.get("model")) |m| {
+                    if (m != .string and m != .null) return http_conn.sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "'model' must be a string", 400);
                     if (m == .string) requested_id = m.string;
                 }
                 if (doc.object.get("default")) |d| {

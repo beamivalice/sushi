@@ -239,6 +239,31 @@ assert.deepEqual(
   assert.equal(ended.run, null);
   assert.equal(ended.rate, 0);
 
+  // Adversarial edge cases: non-array sessions, subnormal time_ms overflowing one session to Infinity
+  // must not poison valid sibling sessions, NaN/negative elapsed, and negative processed < cache.
+  assert.equal(page.liveSessionPrefillRate(null), 0);
+  assert.equal(page.liveSessionPrefillRate({}), 0, 'non-array sessions object must not throw');
+  assert.equal(
+    page.liveSessionPrefillRate([
+      { phase: 'prefill', prefill: { processed: 1000, cache: 0, time_ms: 1e-320 } },
+      { phase: 'prefill', prefill: { processed: 2000, cache: 0, time_ms: 2000 } },
+    ]),
+    1000,
+    'one overflowing session must not poison valid sibling session rate',
+  );
+  assert.equal(
+    page.liveSessionPrefillRate([
+      { phase: 'prefill', prefill: { processed: NaN, cache: 0, time_ms: 1000 } },
+      { phase: 'prefill', prefill: { processed: 500, cache: 0, time_ms: -10 } },
+      { phase: 'prefill', prefill: { processed: 100, cache: 200, time_ms: 1000 } },
+    ]),
+    0,
+  );
+  const negElapsed = page.nextPrefillRun(run, [6000, 0, 2048, 1], [5000, 0, 4096, 1], 0, 7000, idx);
+  assert.equal(negElapsed.rate, 0, 'negative elapsed time resets run safely without NaN/negative rate');
+  const nanRow = page.nextPrefillRun(run, [6000, 0, 2048, 1], [NaN, 0, 4096, 1], 0, 7000, idx);
+  assert.equal(nanRow.rate, 0, 'NaN timestamp resets run safely');
+
   // Decreasing summed gauge (concurrent prefill finishes/cancels while another continues, curPre > 0):
   // must re-anchor without dividing surviving curPre by one sample tick or biasing subsequent deltas.
   let cRun = null;
