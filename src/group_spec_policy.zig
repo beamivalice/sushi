@@ -413,7 +413,19 @@ pub fn expectedAllocationRate(
     rows: []const usize,
     probs: []const []const f32,
 ) f64 {
-    if (n == 0 or n > max_rows) return 0.0;
+    return expectedAllocationRateWithDraft(cost, n, rows, probs, 0.0);
+}
+
+/// Evaluates expected batch tokens/ms for a concrete per-slot row allocation `rows[0..n]` under `cost`,
+/// including optional fixed `draft_ms` overhead in the denominator.
+pub fn expectedAllocationRateWithDraft(
+    cost: *const GroupCost,
+    n: usize,
+    rows: []const usize,
+    probs: []const []const f32,
+    draft_ms: f64,
+) f64 {
+    if (n == 0 or n > max_rows or rows.len < n or probs.len < n) return 0.0;
     var total_rows: usize = 0;
     var exp_tok: f64 = 0.0;
     for (0..n) |i| {
@@ -427,9 +439,83 @@ pub fn expectedAllocationRate(
             exp_tok += surv;
         }
     }
-    const exp_ms = cost.expectedMs(n, total_rows);
+    const extra_draft = if (std.math.isFinite(draft_ms) and draft_ms > 0.0) draft_ms else 0.0;
+    const exp_ms = cost.expectedMs(n, total_rows) + extra_draft;
     if (!std.math.isFinite(exp_ms) or exp_ms <= 0) return 0.0;
     return exp_tok / @max(exp_ms, 1e-3);
+}
+
+/// True iff `rows[0..n]` verifies at least one draft row (`sum(rows) > n`) and its expected tokens/ms
+/// including `draft_ms` strictly exceeds plain joined throughput `n / cost.plainAt(n)`.
+pub fn allocationBeatsPlainWithDraft(
+    cost: *const GroupCost,
+    n: usize,
+    rows: []const usize,
+    probs: []const []const f32,
+    draft_ms: f64,
+) bool {
+    if (n == 0 or n > max_rows or rows.len < n or probs.len < n) return false;
+    var total_rows: usize = 0;
+    for (rows[0..n]) |w| total_rows += w;
+    if (total_rows <= n) return false;
+    const base_ms = cost.plainAt(n);
+    if (!std.math.isFinite(base_ms) or base_ms <= 0.0) return true;
+    const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
+    return expectedAllocationRateWithDraft(cost, n, rows, probs, draft_ms) > plain_rate;
+}
+
+/// Pre-draft batch profitability check for streamed loads: evaluates whether drafting across `priors` / `max_d`
+/// inside an `n`-slot batch (`cap` total rows) can beat `plainAt(n)` after paying `cost.draft_ms * draft_margin`.
+/// Exact marginal-surplus equivalence: `sum(max(0, p^j - q_min)) > q_draft * draft_margin`, where
+/// `q_min = (n / plainAt(n)) * row_ms` and `q_draft = (n / plainAt(n)) * draft_ms`.
+pub fn predraftBatchProfitable(
+    cost: *const GroupCost,
+    n: usize,
+    cap: usize,
+    priors: []const f32,
+    max_d: []const usize,
+    draft_margin: f64,
+) bool {
+    const n_cand = @min(priors.len, max_d.len);
+    if (n == 0 or n > max_rows or cap <= n or n_cand == 0) return false;
+    const base_ms = cost.plainAt(n);
+    if (!std.math.isFinite(base_ms) or base_ms <= 0.0 or !std.math.isFinite(cost.row_ms) or cost.row_ms <= 0.0) return true;
+    const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
+    const q_min = plain_rate * cost.row_ms;
+    const draft_ms = if (std.math.isFinite(cost.draft_ms) and cost.draft_ms > 0.0) cost.draft_ms else 0.0;
+    const m = if (std.math.isFinite(draft_margin)) std.math.clamp(draft_margin, 0.0, 1.0) else 1.0;
+    const q_draft = plain_rate * draft_ms * m;
+
+    const m_cand = @min(n_cand, max_rows);
+    var surv: [max_rows]f64 = @splat(1.0);
+    var clamped: [max_rows]f64 = @splat(0.0);
+    var used_d: [max_rows]usize = @splat(0);
+    for (0..m_cand) |k| {
+        clamped[k] = if (std.math.isFinite(priors[k])) std.math.clamp(@as(f64, priors[k]), 0.05, 0.98) else 0.75;
+    }
+
+    const extra_cap = cap - n;
+    var extra_used: usize = 0;
+    var surplus: f64 = 0.0;
+    while (extra_used < extra_cap) {
+        var best_k: ?usize = null;
+        var best_q: f64 = q_min;
+        for (0..m_cand) |k| {
+            if (used_d[k] >= max_d[k]) continue;
+            const q = surv[k] * clamped[k];
+            if (q > best_q) {
+                best_q = q;
+                best_k = k;
+            }
+        }
+        const bk = best_k orelse break;
+        surv[bk] = best_q;
+        used_d[bk] += 1;
+        extra_used += 1;
+        surplus += best_q - q_min;
+        if (surplus > q_draft) return true;
+    }
+    return surplus > q_draft;
 }
 
 /// Globally optimal verify-width allocator for a piecewise-linear `GroupCost` with at most one row-count
@@ -542,6 +628,8 @@ pub const GroupCost = struct {
     pub const outlier_window: usize = 5;
 
     policy: CostPolicy = CostPolicy.default,
+    /// True when initialized for a streamed (non-fully-resident) load via `forLoad(policy, false)`.
+    stream_mode: bool = false,
     base_ms: f64 = CostPolicy.default.resident.base_ms,
     row_ms: f64 = CostPolicy.default.resident.row_ms,
     prior_row_ms: f64 = CostPolicy.default.resident.row_ms,
@@ -555,6 +643,8 @@ pub const GroupCost = struct {
     finish_ms: f64 = 0,
     row_samples: u32 = 0,
     plain_ms: [max_rows + 1]f64 = @splat(0),
+    /// Learned steady plain-tick SSD fill latency per concurrency `n` (streamed loads only).
+    plain_fill_ms: [max_rows + 1]f64 = @splat(0),
     /// Learned fixed latency step when `n <= cliff_rows < total_rows` (`0` when `cliff_rows == 0`).
     cliff_ms: f64 = 0,
     /// Learned marginal slope in the wide regime `total_rows > cliff_rows`.
@@ -571,6 +661,9 @@ pub const GroupCost = struct {
     wide_recent: [outlier_window]f64 = @splat(0),
     wide_recent_len: u8 = 0,
     wide_recent_idx: u8 = 0,
+    fill_recent: [outlier_window]f64 = @splat(0),
+    fill_recent_len: u8 = 0,
+    fill_recent_idx: u8 = 0,
     fill_row_ms: f64 = 0,
     fill_samples: u32 = 0,
 
@@ -578,6 +671,7 @@ pub const GroupCost = struct {
         const p = if (resident) policy.resident else policy.streamed;
         return .{
             .policy = policy,
+            .stream_mode = !resident,
             .base_ms = p.base_ms,
             .row_ms = p.row_ms,
             .prior_row_ms = p.row_ms,
@@ -589,7 +683,23 @@ pub const GroupCost = struct {
         };
     }
 
-    fn pushWindowMedian(buf: *[outlier_window]f64, len: *u8, idx: *u8, sample: f64) f64 {
+    pub fn plainReady(self: *const GroupCost, n: usize) bool {
+        return n > 0 and n <= max_rows and std.math.isFinite(self.plain_ms[n]) and self.plain_ms[n] > 0.0;
+    }
+
+    pub fn verifyReady(self: *const GroupCost) bool {
+        return self.row_samples > 0 or self.wide_samples > 0;
+    }
+
+    /// Marginal per-row acceptance breakeven `q_min = (n / plainAt(n)) * row_ms`.
+    pub fn minRowAcceptProb(self: *const GroupCost, n: usize) f64 {
+        if (n == 0 or n > max_rows) return 0.0;
+        const base = self.plainAt(n);
+        if (!std.math.isFinite(base) or base <= 0.0 or !std.math.isFinite(self.row_ms) or self.row_ms <= 0.0) return 0.0;
+        return (@as(f64, @floatFromInt(n)) / @max(base, 1e-3)) * self.row_ms;
+    }
+
+    fn pushWindowOrderStat(buf: *[outlier_window]f64, len: *u8, idx: *u8, sample: f64, lower_quartile: bool) f64 {
         buf[idx.*] = sample;
         idx.* = @intCast((@as(usize, idx.*) + 1) % outlier_window);
         if (len.* < outlier_window) len.* += 1;
@@ -605,9 +715,14 @@ pub const GroupCost = struct {
             }
             sorted[j] = key;
         }
-        // Lower-middle index `(n - 1) / 2` rejects positive right-tail SSD spike outliers for n = 2, 4
-        // and equals the exact median for n = 1, 3, 5.
-        return sorted[(n - 1) / 2];
+        // Lower-middle `(n - 1) / 2` rejects positive right-tail outliers for n = 2, 4 and equals the exact
+        // median for n = 1, 3, 5; lower-quartile `(n - 1) / 4` (2nd-smallest of 5) rejects up to 3/5 wide-row
+        // SSD fill thrash spikes while still adapting within 4 rounds on a sustained steady-fill regime shift.
+        return sorted[if (lower_quartile) (n - 1) / 4 else (n - 1) / 2];
+    }
+
+    fn pushWindowMedian(buf: *[outlier_window]f64, len: *u8, idx: *u8, sample: f64) f64 {
+        return pushWindowOrderStat(buf, len, idx, sample, false);
     }
 
     fn robustOutlierOn(self: *const GroupCost) bool {
@@ -620,26 +735,36 @@ pub const GroupCost = struct {
         return @min(sample, anchor * @max(self.outlier_cap_mult, 1.0));
     }
 
-    /// Strips transient SSD cold-miss `fill_ms` spikes above `1.5x` the learned steady-state per-row fill rate
-    /// (preserving 100% of sustained SSD fill latency on genuinely SSD-bound loads). No-op when `outlier_cap_mult <= 0`
-    /// or `fill_ms == null`.
-    fn stripExcessFill(self: *GroupCost, verify_only_ms: f64, total_rows: usize, fill_ms: ?f64) f64 {
+    /// Strips transient or wide-row non-linear SSD `fill_ms` spikes above the learned steady per-row fill rate
+    /// (with bounded additive slack instead of a `1.5x` wide-row multiplier blowup, and rolling-median filtering
+    /// so `rows=8` SSD thrash never drags `fill_row_ms` upward; preserving 100% of sustained steady fill on
+    /// genuinely SSD-bound loads). No-op when `outlier_cap_mult <= 0` or `fill_ms == null`.
+    fn stripExcessFill(self: *GroupCost, n: usize, verify_only_ms: f64, total_rows: usize, fill_ms: ?f64) f64 {
         if (!self.robustOutlierOn()) return verify_only_ms;
         const f_ms = fill_ms orelse return verify_only_ms;
         if (!std.math.isFinite(f_ms) or f_ms < 0.0 or total_rows == 0) return verify_only_ms;
         const rows_f: f64 = @floatFromInt(total_rows);
-        const f_per_row = f_ms / rows_f;
-        const excess_fill: f64 = if (self.fill_samples >= 2) blk: {
+        const f_per_row = @min(f_ms / rows_f, 20.0);
+        const excess_fill: f64 = if (self.fill_samples >= 1) blk: {
             const expected_fill = self.fill_row_ms * rows_f;
-            const allowance = @max(expected_fill * 1.5, 2.0);
-            break :blk @max(0.0, f_ms - allowance);
+            const slack = @max(0.5, @min(expected_fill * 0.15, 1.0));
+            break :blk @max(0.0, f_ms - (expected_fill + slack));
+        } else if (n > 0 and n <= max_rows and self.plain_fill_ms[n] > 0.0) blk: {
+            const n_f: f64 = @floatFromInt(n);
+            const expected_fill = self.plain_fill_ms[n] * (rows_f / n_f);
+            const slack = @max(0.5, @min(expected_fill * 0.15, 1.0));
+            break :blk @max(0.0, f_ms - (expected_fill + slack));
         } else 0.0;
+        const med_f = pushWindowOrderStat(&self.fill_recent, &self.fill_recent_len, &self.fill_recent_idx, f_per_row, true);
         self.fill_samples +|= 1;
         if (self.fill_samples == 1) {
-            self.fill_row_ms = @min(f_per_row, 20.0);
+            self.fill_row_ms = if (n > 0 and n <= max_rows and self.plain_fill_ms[n] > 0.0)
+                @min(med_f, @max(self.plain_fill_ms[n] / @as(f64, @floatFromInt(n)), 0.25))
+            else
+                med_f;
         } else {
-            const f_cap = @max(self.fill_row_ms, 1.0) * @max(self.outlier_cap_mult, 2.0);
-            const f_eff = @min(f_per_row, f_cap);
+            const f_cap = @max(self.fill_row_ms, 0.25) * @max(self.outlier_cap_mult, 2.0);
+            const f_eff = @min(med_f, f_cap);
             const f_alpha = self.stepAlpha(self.fill_samples);
             self.fill_row_ms = (1.0 - f_alpha) * self.fill_row_ms + f_alpha * f_eff;
         }
@@ -660,9 +785,20 @@ pub const GroupCost = struct {
     }
 
     pub fn observePlain(self: *GroupCost, n: usize, ms: f64) void {
+        self.observePlainWithFill(n, ms, null);
+    }
+
+    pub fn observePlainWithFill(self: *GroupCost, n: usize, ms: f64, fill_ms: ?f64) void {
+        self.observePlainWithFillOptDrift(n, ms, fill_ms, true);
+    }
+
+    pub fn observePlainWithFillOptDrift(self: *GroupCost, n: usize, ms: f64, fill_ms: ?f64, apply_drift: bool) void {
         if (!std.math.isFinite(ms) or ms <= 0 or n == 0 or n > max_rows) return;
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
         if (self.robustOutlierOn()) {
+            if (fill_ms) |f_ms| if (std.math.isFinite(f_ms) and f_ms >= 0.0) {
+                self.plain_fill_ms[n] = if (self.plain_fill_ms[n] > 0) 0.8 * self.plain_fill_ms[n] + 0.2 * f_ms else f_ms;
+            };
             // Clear stale pre-plain verify windows so the first verify probe after a plain stretch
             // immediately reflects live post-warmup latency (still protected upward by winsorization).
             self.recent_len = 0;
@@ -670,7 +806,7 @@ pub const GroupCost = struct {
             self.wide_recent_len = 0;
             self.wide_recent_idx = 0;
         }
-        if (self.plain_row_drift > 0) {
+        if (apply_drift and self.plain_row_drift > 0) {
             // Gently decay inflated `row_ms` / `wide_row_ms` downward toward the load prior during plain
             // stretches so outlier verify batches never lock out future speculative rounds indefinitely,
             // without ever inflating a fast measured slope back up toward a pessimistic prior.
@@ -718,7 +854,7 @@ pub const GroupCost = struct {
         if (self.policy.guard_sparse_verify and extra_rows < minDenseExtraRows(n)) return;
         const base_n = self.plainAt(n);
         const extra: f64 = @floatFromInt(extra_rows);
-        const adj_verify_ms = self.stripExcessFill(verify_only_ms, total_rows, fill_ms);
+        const adj_verify_ms = self.stripExcessFill(n, verify_only_ms, total_rows, fill_ms);
 
         if (self.cliff_rows > 0 and n <= self.cliff_rows and total_rows > self.cliff_rows) {
             const raw_excess = adj_verify_ms - base_n;
@@ -915,7 +1051,9 @@ pub const PendingTickObs = union(enum) {
     plain: struct {
         n: usize,
         round_draft_ms: ?f64,
+        fill_ms: ?f64 = null,
         lookup_plain: bool = false,
+        predraft_plain: bool = false,
         epoch_moved: bool,
     },
     verify: struct {
@@ -1100,6 +1238,15 @@ pub const GroupSchedState = struct {
     /// Anti-starvation probe cadence when marginal-gain pruning collapses every slot to 1 row.
     /// Matches `EpisodeGate.window_rounds` so a transient `row_ms` spike is re-probed before a 2-strike `.plain` lockout.
     pub const plain_gain_probe_interval: u32 = 8;
+    /// Concise `plain_gain` probe cadence on streamed outlier-protected loads (2 shielded ticks + tick-3 probe,
+    /// avoiding `7 * 5.4 = 37.8 ms` of wasted drafting per probe cycle).
+    pub const streamed_plain_gain_probe_interval: u32 = 3;
+    /// Per-slot calibration noise margin for streamed pre-draft slot gating (`prior < q_min * 0.85`).
+    pub const predraft_slot_margin: f64 = 0.85;
+    /// Batch-level `draft_ms` margin for streamed pre-draft batch gating.
+    pub const predraft_draft_margin: f64 = 0.85;
+    /// Periodic exploration cadence during streamed pre-draft skipping so recovering slots re-enter speculation.
+    pub const predraft_probe_interval: u32 = 10;
     /// Minimum calibrated first-draft probability worth probing during a `plain_gain` streak.
     pub const plain_gain_probe_min_prob: f32 = 0.35;
 
@@ -1112,6 +1259,16 @@ pub const GroupSchedState = struct {
     plain_gain_streak: u32 = 0,
     plain_gain_probed: bool = false,
     plain_gain_probe_lost: bool = false,
+    /// Consecutive streamed ticks where pre-draft batch gating skipped `dsv41DraftBatch`.
+    predraft_skip_streak: u32 = 0,
+    /// True on a streamed tick where periodic pre-draft exploration forced drafting despite low priors.
+    predraft_probed: bool = false,
+    /// Tick counter driving periodic per-slot exploration inside mixed streamed batches.
+    predraft_slot_probe_ticks: u32 = 0,
+    /// Per-tick transient flag: true when current tick's draft scope was zero-draft all-copy.
+    tick_all_copy: bool = false,
+    /// Per-tick transient flag: true when streamed pre-draft batch gating skipped drafting on this tick.
+    tick_predraft_skip: bool = false,
     rows_logged: bool = false,
     group_logged: bool = false,
     pending_tick_obs: ?PendingTickObs = null,
@@ -1128,6 +1285,11 @@ pub const GroupSchedState = struct {
         self.plain_gain_streak = 0;
         self.plain_gain_probed = false;
         self.plain_gain_probe_lost = false;
+        self.predraft_skip_streak = 0;
+        self.predraft_probed = false;
+        self.predraft_slot_probe_ticks = 0;
+        self.tick_all_copy = false;
+        self.tick_predraft_skip = false;
         self.rows_logged = false;
         self.group_logged = false;
         self.pending_tick_obs = null;
@@ -1137,6 +1299,74 @@ pub const GroupSchedState = struct {
         self.plain_gain_streak = 0;
         self.plain_gain_probed = false;
         self.plain_gain_probe_lost = false;
+    }
+
+    pub fn resetPredraftGate(self: *GroupSchedState) void {
+        self.predraft_skip_streak = 0;
+        self.predraft_probed = false;
+        self.predraft_slot_probe_ticks = 0;
+    }
+
+    pub fn plainGainProbeInterval(self: *const GroupSchedState) u32 {
+        return if (self.cost.stream_mode and self.cost.robustOutlierOn())
+            streamed_plain_gain_probe_interval
+        else
+            plain_gain_probe_interval;
+    }
+
+    /// True when streamed pre-draft slot/batch gating is armed (`stream_mode`, `n >= 2`, and both plain and
+    /// verify costs have been measured). Always false on full-resident models.
+    pub fn predraftGatingReady(self: *const GroupSchedState, n: usize) bool {
+        return self.cost.stream_mode and n >= 2 and self.cost.plainReady(n) and self.cost.verifyReady();
+    }
+
+    /// Evaluates streamed pre-draft batch gating before invoking the stage drafter: returns `true` to skip
+    /// drafting and run a fast pure plain tick (`0 ms` draft waste), while firing one periodic probe every
+    /// `predraft_probe_interval` skipped ticks so recovering workloads never stall in plain mode.
+    /// Always returns `false` on full-resident loads, forced ticks, or cold-start unmeasured loads.
+    pub fn shouldSkipPredraftBatch(
+        self: *GroupSchedState,
+        n: usize,
+        cap: usize,
+        priors: []const f32,
+        max_d: []const usize,
+        any_forced: bool,
+    ) bool {
+        if (any_forced or !self.predraftGatingReady(n)) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = false;
+            return false;
+        }
+        if (predraftBatchProfitable(&self.cost, n, cap, priors, max_d, predraft_draft_margin)) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = false;
+            return false;
+        }
+        // When `EpisodeGate` just exited `.plain` cooldown into a fresh retrial (`trial and window == 0`),
+        // slot priors are stale from before cooldown: probe immediately on tick 1 instead of double-locking out.
+        if (self.gates[n].trial and self.gates[n].window == 0) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = true;
+            return false;
+        }
+        self.predraft_skip_streak +|= 1;
+        if (self.predraft_skip_streak >= predraft_probe_interval) {
+            self.predraft_skip_streak = 0;
+            self.predraft_probed = true;
+            return false;
+        }
+        self.predraft_probed = false;
+        return true;
+    }
+
+    /// Per-slot minimum acceptance prior for streamed pre-draft width allocation (`q_min * 0.85`), returning
+    /// `0.0` on full-resident loads, forced ticks, cold-start loads, and periodic exploration ticks so suppressed
+    /// slots re-enter speculation when their context improves.
+    pub fn predraftSlotMinPrior(self: *GroupSchedState, n: usize, any_forced: bool) f64 {
+        if (any_forced or !self.predraftGatingReady(n) or self.predraft_probed) return 0.0;
+        self.predraft_slot_probe_ticks +%= 1;
+        if ((self.predraft_slot_probe_ticks % predraft_probe_interval) == 0) return 0.0;
+        return self.cost.minRowAcceptProb(n) * predraft_slot_margin;
     }
 
     /// Anti-starvation guard for `plain_gain` streaks: when marginal-gain pruning collapses every slot to 1 row
@@ -1176,7 +1406,7 @@ pub const GroupSchedState = struct {
             return false;
         }
         self.plain_gain_streak +|= 1;
-        if (self.plain_gain_streak < plain_gain_probe_interval) return false;
+        if (self.plain_gain_streak < self.plainGainProbeInterval()) return false;
         self.plain_gain_streak = 0;
 
         const target_extra = @min(avail, @max(@as(usize, 2), (n * 3 + 3) / 4));
@@ -1216,9 +1446,11 @@ pub const GroupSchedState = struct {
     /// earlier low-acceptance batch while keeping the calibrated `serial_ms` baseline.
     pub fn resetGateOnBatchChange(self: *GroupSchedState, n: usize, sig: u64) void {
         if (n == 0 or n > max_rows) return;
+        const batch_changed = sig != self.gates[n].batch_sig;
         const was_plain = self.gates[n].mode == .plain;
         self.gates[n].resetOnBatchChange(sig);
         if (was_plain and self.gates[n].mode != .plain) self.resetPlainGain();
+        if (batch_changed) self.resetPredraftGate();
     }
 
     /// True when `gates[n]` is in `.plain` cooldown past its 3-tick `episode_reprice` window (`3 * n` plain tokens),
@@ -1282,10 +1514,12 @@ pub const GroupSchedState = struct {
     ) void {
         const was_probe = self.plain_gain_probed;
         self.plain_gain_probed = false;
+        self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
         const prev_row_ms = self.cost.row_ms;
         const plain_ready = !self.cost.policy.require_measured_plain or self.cost.plain_ms[n] > 0;
         self.cost.observeVerifyWithFill(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms, fill_ms);
+        if (!lookup_only) self.predraft_skip_streak = 0;
         if (!was_probe) {
             self.plain_gain_streak = 0;
             self.plain_gain_probe_lost = false;
@@ -1311,6 +1545,7 @@ pub const GroupSchedState = struct {
                 gate.observeRound(round_ms, total_tokens);
                 if (gate.mode == .plain) {
                     self.resetPlainGain();
+                    self.resetPredraftGate();
                 } else if (was_probe) {
                     if (lost and plain_ready and self.cost.row_ms >= prev_row_ms - 1e-6) {
                         self.plain_gain_probe_lost = true;
@@ -1326,10 +1561,29 @@ pub const GroupSchedState = struct {
     /// and advances gate clocks via `observeLookup`, preserving `plain_gain_streak` so tick-8
     /// `maybeProbePlainGain` can fire and recover from a transient `row_ms` spike.
     pub fn observePlainLookup(self: *GroupSchedState, n: usize, ms: f64, epoch_moved: bool) void {
+        self.observePlainLookupWithFill(n, ms, null, epoch_moved);
+    }
+
+    pub fn observePlainLookupWithFill(self: *GroupSchedState, n: usize, ms: f64, fill_ms: ?f64, epoch_moved: bool) void {
+        self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
         if (!std.math.isFinite(ms) or ms <= 0) return;
-        self.cost.observePlain(n, ms);
+        self.cost.observePlainWithFill(n, ms, fill_ms);
         self.gates[n].observeLookup(@intCast(n));
+    }
+
+    /// Feeds one streamed pre-draft-skipped plain tick (`0 ms` draft spent) into `cost` (updating `plain_ms[n]`
+    /// and `plain_fill_ms[n]`, while only applying `plain_row_drift` when `q_min > 0.85` lockout territory so
+    /// low-prior prose stretches never erode a genuinely learned streamed `row_ms`) and preserves `predraft_skip_streak`
+    /// so periodic exploration probes fire on schedule.
+    pub fn observePlainPredraft(self: *GroupSchedState, n: usize, ms: f64, fill_ms: ?f64, epoch_moved: bool) void {
+        self.predraft_probed = false;
+        if (epoch_moved or n == 0 or n > max_rows) return;
+        if (!std.math.isFinite(ms) or ms <= 0) return;
+        const allow_drift = self.cost.minRowAcceptProb(n) > 0.85;
+        self.cost.observePlainWithFillOptDrift(n, ms, fill_ms, allow_drift);
+        self.gates[n].reprice_first = 0;
+        self.gates[n].since_probe +|= @intCast(n);
     }
 
     /// Feeds one plain joined tick into `cost` and `gates[n]`: counts `n` emitted tokens via `observePlainBatch`
@@ -1341,26 +1595,44 @@ pub const GroupSchedState = struct {
         round_draft_ms: ?f64,
         epoch_moved: bool,
     ) void {
+        self.observePlainWithFill(n, ms, null, round_draft_ms, epoch_moved);
+    }
+
+    pub fn observePlainWithFill(
+        self: *GroupSchedState,
+        n: usize,
+        ms: f64,
+        fill_ms: ?f64,
+        round_draft_ms: ?f64,
+        epoch_moved: bool,
+    ) void {
+        const was_predraft_probe = self.predraft_probed;
+        self.predraft_probed = false;
         if (epoch_moved or n == 0 or n > max_rows) return;
         if (!std.math.isFinite(ms) or ms <= 0) return;
-        self.cost.observePlain(n, ms);
+        self.cost.observePlainWithFill(n, ms, fill_ms);
         const gate = &self.gates[n];
         if (round_draft_ms) |draft_ms| {
             gate.reprice_first = 0;
             // While waiting for `maybeProbePlainGain` to re-probe stale `row_ms` (or on a fresh `.plain`
             // recovery `trial` before any probe has confirmed the slowdown), shield `EpisodeGate` from
             // 0-draft `plain_gain` ticks so they cannot trip `.plain` or poison the trial EMA early.
-            const shield_probe = self.plain_gain_streak > 0 and
+            // Pre-draft exploration probes bypass shielding so confirmed low-acceptance batches enter `.plain`.
+            const shield_probe = !was_predraft_probe and self.plain_gain_streak > 0 and
                 (!self.plain_gain_probe_lost or (gate.trial and gate.window == 0));
             if (!shield_probe) {
                 const round_ms = draft_ms + ms;
                 if (std.math.isFinite(draft_ms) and draft_ms >= 0 and std.math.isFinite(round_ms) and round_ms > 0) {
                     gate.observeRound(round_ms, @intCast(n));
-                    if (gate.mode == .plain) self.resetPlainGain();
+                    if (gate.mode == .plain) {
+                        self.resetPlainGain();
+                        self.resetPredraftGate();
+                    }
                 }
             }
         } else {
             self.resetPlainGain();
+            self.resetPredraftGate();
             const per_tok = ms / @as(f64, @floatFromInt(n));
             gate.observePlainBatch(per_tok, @intCast(n));
         }
@@ -1372,17 +1644,29 @@ pub const GroupSchedState = struct {
         self.pending_tick_obs = null;
         switch (obs) {
             .plain => |p| {
-                if (tick_ns == 0) return;
+                if (tick_ns == 0) {
+                    self.plain_gain_probed = false;
+                    self.predraft_probed = false;
+                    return;
+                }
                 const ms_total: f64 = @as(f64, @floatFromInt(tick_ns)) / 1e6;
                 if (p.lookup_plain) {
-                    self.observePlainLookup(p.n, ms_total, p.epoch_moved);
+                    self.observePlainLookupWithFill(p.n, ms_total, p.fill_ms, p.epoch_moved);
+                    return;
+                }
+                if (p.predraft_plain) {
+                    self.observePlainPredraft(p.n, ms_total, p.fill_ms, p.epoch_moved);
                     return;
                 }
                 if (p.round_draft_ms) |d| {
-                    if (!std.math.isFinite(d) or d < 0) return;
+                    if (!std.math.isFinite(d) or d < 0) {
+                        self.plain_gain_probed = false;
+                        self.predraft_probed = false;
+                        return;
+                    }
                 }
                 const plain_only_ms: f64 = if (p.round_draft_ms) |d| @max(0.1, ms_total - d) else ms_total;
-                self.observePlain(p.n, plain_only_ms, p.round_draft_ms, p.epoch_moved);
+                self.observePlainWithFill(p.n, plain_only_ms, p.fill_ms, p.round_draft_ms, p.epoch_moved);
             },
             .verify => |v| {
                 const post_ms: f64 = @max(0.0, @as(f64, @floatFromInt(tick_ns -| v.pre_ns)) / 1e6);
@@ -3391,4 +3675,262 @@ test "group spec policy: streamed outlier resistance prevents fwd=2112 plain_gai
         try t.expect(std.math.isFinite(gs.cost.fill_row_ms));
         try t.expect(std.math.isFinite(gs.cost.row_ms));
     }
+}
+
+test "group spec policy: Wave-4B stripExcessFill isolates rows=8 14.1ms SSD thrash and keeps row_ms ~11.8ms for rows=4..6" {
+    const t = std.testing;
+    const wave3_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{
+            .base_ms = 35.0,
+            .row_ms = 5.0,
+            .draft_ms = 5.4,
+            .cliff_rows = 16,
+            .plain_row_drift = 0.08,
+            .outlier_cap_mult = 2.0,
+        },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    // 1. Live Wave-3 DS4.1 B=3 curve:
+    //    rows=3 (plain): 63.1ms fill=3.4ms
+    //    rows=6 (+3):    98.6ms fill=4.2ms (true slope 11.83 ms/row -> q_min = 0.562)
+    //    rows=8 (+5):   139.3ms fill=14.1ms (non-linear SSD thrash!)
+    //    Even with frequent rows=8 rounds mixed in, fill_row_ms stays pinned at ~0.70 ms/row and
+    //    GroupCost.row_ms stays in [11.5, 12.2] ms/row instead of drifting up to 14-15 ms/row.
+    {
+        var cost = GroupCost.forLoad(wave3_policy, false);
+        try t.expect(cost.stream_mode);
+        cost.observePlainWithFill(3, 63.1, 3.4);
+        try t.expect(cost.plainReady(3));
+        try t.expect(!cost.verifyReady());
+        try t.expectApproxEqAbs(@as(f64, 3.4), cost.plain_fill_ms[3], 1e-9);
+
+        // Warm up steady rows=6 slope, then run a realistic mix (3x rows=6, 2x rows=8 repeating).
+        for (0..20) |_| cost.observeVerifyWithFill(3, 6, 98.6, 1.0, 5.4, 4.2);
+        try t.expect(cost.verifyReady());
+        for (0..30) |step| {
+            if (step % 5 < 3) {
+                cost.observeVerifyWithFill(3, 6, 98.6, 1.0, 5.4, 4.2);
+            } else {
+                cost.observeVerifyWithFill(3, 8, 139.3, 1.0, 5.4, 14.1);
+            }
+        }
+        try t.expectApproxEqAbs(@as(f64, 0.70), cost.fill_row_ms, 0.05);
+        try t.expect(cost.row_ms >= 11.5 and cost.row_ms <= 12.2);
+        // Profitable p=0.65 drafts at rows=6 stay approved (q_min ~ 0.56 < 0.65).
+        const q_min = cost.minRowAcceptProb(3);
+        try t.expect(q_min >= 0.54 and q_min <= 0.59);
+
+        const mins3: [3]usize = @splat(1);
+        const maxs3: [3]usize = @splat(4);
+        const p65 = [_]f32{ 0.65, 0.45, 0.35 };
+        const probs65: [3][]const f32 = @splat(&p65);
+        var out3: [3]usize = undefined;
+        allocateGroupWidthsPiecewise(&cost, 3, 16, &mins3, &maxs3, &probs65, &out3);
+        try t.expectEqual([3]usize{ 2, 2, 2 }, out3);
+    }
+
+    // 2. Cold-start rows=8 on round 1 still strips excess fill via plain_fill_ms[3] = 3.4ms.
+    {
+        var cold = GroupCost.forLoad(wave3_policy, false);
+        cold.observePlainWithFill(3, 63.1, 3.4);
+        cold.observeVerifyWithFill(3, 8, 139.3, 1.0, 5.4, 14.1);
+        // Plain-scaled baseline = 3.4 * 8 / 3 = 9.07ms + 1.0ms = 10.07ms -> strips ~4.03ms on round 1.
+        try t.expect(cold.row_ms < 7.6);
+    }
+
+    // 3. Full-resident load (`resident = true`) keeps `stream_mode == false` and ignores plain_fill_ms / stripExcessFill.
+    {
+        var res = GroupCost.forLoad(wave3_policy, true);
+        try t.expect(!res.stream_mode);
+        res.observePlainWithFill(3, 30.0, 3.4);
+        try t.expectEqual(@as(f64, 0.0), res.plain_fill_ms[3]);
+        res.observeVerifyWithFill(3, 6, 36.0, 1.0, 4.5, 14.1);
+        try t.expectEqual(@as(u32, 0), res.fill_samples);
+    }
+}
+
+test "group spec policy: Wave-4B streamed pre-draft batch/slot gating, draft_ms gate, anti-death-spiral probe, and resident parity" {
+    const t = std.testing;
+    const wave3_policy: CostPolicy = .{
+        .resident = .{ .base_ms = 24.0, .row_ms = 2.0, .draft_ms = 4.5, .cliff_rows = 0 },
+        .streamed = .{
+            .base_ms = 35.0,
+            .row_ms = 5.0,
+            .draft_ms = 5.4,
+            .cliff_rows = 16,
+            .plain_row_drift = 0.08,
+            .outlier_cap_mult = 2.0,
+        },
+        .plain_row_drift = 0.02,
+        .require_measured_plain = true,
+        .guard_sparse_verify = true,
+        .row_alpha = .{ .bounded = .{ .prior_weight = 3, .max_denom = 24 } },
+    };
+
+    // 1. Full-resident model: pre-draft gating is ALWAYS disabled and plain_gain_probe_interval stays 8.
+    {
+        var gs_res: GroupSchedState = .{};
+        gs_res.ensure(wave3_policy, true);
+        gs_res.cost.observePlain(3, 30.0);
+        gs_res.cost.observeVerify(3, 6, 36.0, 1.0, 4.5);
+        try t.expect(!gs_res.predraftGatingReady(3));
+        try t.expectEqual(GroupSchedState.plain_gain_probe_interval, gs_res.plainGainProbeInterval());
+        try t.expect(!gs_res.shouldSkipPredraftBatch(3, 16, &.{ 0.10, 0.10, 0.10 }, &.{ 5, 5, 5 }, false));
+        try t.expectEqual(@as(f64, 0.0), gs_res.predraftSlotMinPrior(3, false));
+    }
+
+    // 2. Streamed B=3: calibrated plain=63.1ms, row_ms=11.83ms, draft_ms=5.4ms -> q_min=0.562, q_draft=0.257.
+    var gs: GroupSchedState = .{};
+    gs.ensure(wave3_policy, false);
+    gs.cost.observePlainWithFill(3, 63.1, 3.4);
+    gs.gates[3].serial_ms = 63.1 / 3.0;
+    // Before first verify sample, predraft gating stays unarmed.
+    try t.expect(!gs.predraftGatingReady(3));
+    try t.expect(!gs.shouldSkipPredraftBatch(3, 16, &.{ 0.30, 0.30, 0.30 }, &.{ 5, 5, 5 }, false));
+
+    gs.cost.row_ms = 11.83;
+    gs.cost.row_samples = 8;
+    gs.cost.draft_ms = 5.4;
+    try t.expect(gs.predraftGatingReady(3));
+    try t.expectEqual(GroupSchedState.streamed_plain_gain_probe_interval, gs.plainGainProbeInterval());
+
+    // 2a. allocationBeatsPlainWithDraft: rejects unprofitable rows=4 (5.4 + 74.93 = 80.33ms for 3.65 tok = 45.4 tok/s
+    //     < plain 47.5 tok/s), approves profitable rows=6 (p=0.65..0.85), and allows zero-draft all-copy (draft_ms=0).
+    const p65 = [_]f32{ 0.65, 0.40, 0.30 };
+    const p40 = [_]f32{ 0.40, 0.30, 0.20 };
+    const p85 = [_]f32{ 0.85, 0.80, 0.75 };
+    try t.expect(!allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 1, 1 }, &.{ &p65, &p40, &p40 }, 5.4));
+    try t.expect(allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 1, 1 }, &.{ &p65, &p40, &p40 }, 0.0)); // all-copy
+    try t.expect(allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2, 2 }, &.{ &p65, &p65, &p65 }, 5.4));
+    try t.expect(allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2, 2 }, &.{ &p85, &p85, &p85 }, 5.4));
+
+    // 2b. Pre-draft batch gating skips low-prior & marginal single-slot batches for 9/10 ticks, probes on tick 10,
+    //     and unshields EpisodeGate on failed pre-draft probe.
+    const low_priors = [_]f32{ 0.42, 0.40, 0.38 };
+    const max5 = [_]usize{ 5, 5, 5 };
+    var skipped: usize = 0;
+    var probed: usize = 0;
+    for (0..GroupSchedState.predraft_probe_interval) |tick| {
+        const skip = gs.shouldSkipPredraftBatch(3, 16, &low_priors, &max5, false);
+        if (tick + 1 < GroupSchedState.predraft_probe_interval) {
+            try t.expect(skip);
+            skipped += 1;
+            // Deferred predraft_plain updates plain_ms + plain_fill_ms while preserving predraft_skip_streak.
+            gs.pending_tick_obs = .{ .plain = .{
+                .n = 3,
+                .round_draft_ms = null,
+                .fill_ms = 3.4,
+                .predraft_plain = true,
+                .epoch_moved = false,
+            } };
+            gs.completePendingTick(63_100_000);
+            try t.expectEqual(@as(u32, @intCast(tick + 1)), gs.predraft_skip_streak);
+            try t.expectApproxEqAbs(@as(f64, 11.83), gs.cost.row_ms, 1e-9);
+        } else {
+            try t.expect(!skip);
+            try t.expect(gs.predraft_probed);
+            // Periodic probe forces min_prior = 0.0 so ALL slots get drafted.
+            try t.expectEqual(@as(f64, 0.0), gs.predraftSlotMinPrior(3, false));
+            probed += 1;
+            // Failed probe bypasses shield_probe and feeds EpisodeGate immediately.
+            gs.plain_gain_streak = 1;
+            gs.observePlain(3, 63.1, 5.4, false);
+            try t.expectEqual(@as(u32, 1), gs.gates[3].window);
+            try t.expect(!gs.predraft_probed);
+        }
+    }
+    try t.expectEqual(@as(usize, GroupSchedState.predraft_probe_interval - 1), skipped);
+    try t.expectEqual(@as(usize, 1), probed);
+
+    // 2c. Marginal single-slot prior ([0.65, 0.40, 0.35]) skips drafting; profitable 3x0.65 or 1x0.85+2x0.35 drafts immediately.
+    try t.expect(gs.shouldSkipPredraftBatch(3, 16, &.{ 0.65, 0.40, 0.35 }, &max5, false));
+    try t.expect(!gs.shouldSkipPredraftBatch(3, 16, &.{ 0.65, 0.65, 0.65 }, &max5, false));
+    try t.expectEqual(@as(u32, 0), gs.predraft_skip_streak);
+    try t.expect(!gs.shouldSkipPredraftBatch(3, 16, &.{ 0.85, 0.35, 0.35 }, &max5, false));
+
+    // 2d. Batch change resets predraft_skip_streak immediately (anti-death-spiral when a new request joins).
+    _ = gs.shouldSkipPredraftBatch(3, 16, &low_priors, &max5, false);
+    try t.expectEqual(@as(u32, 1), gs.predraft_skip_streak);
+    gs.resetGateOnBatchChange(3, 0xCAFE_BABE);
+    try t.expectEqual(@as(u32, 0), gs.predraft_skip_streak);
+
+    // 2e. Periodic per-slot exploration returns 0.0 every predraft_probe_interval ticks so suppressed low-prior
+    //     slots in mixed batches re-enter speculation when their context shifts.
+    var slot_zero_probes: usize = 0;
+    for (0..GroupSchedState.predraft_probe_interval) |_| {
+        const floor = gs.predraftSlotMinPrior(3, false);
+        if (floor == 0.0) {
+            slot_zero_probes += 1;
+        } else {
+            try t.expectApproxEqAbs(gs.cost.minRowAcceptProb(3) * GroupSchedState.predraft_slot_margin, floor, 1e-9);
+        }
+    }
+    try t.expectEqual(@as(usize, 1), slot_zero_probes);
+
+    // 2f. Anti-double-lockout on EpisodeGate `.plain` -> `trial` exit: tick 1 (`trial and window == 0`) probes
+    //     immediately instead of skipping 9 more ticks on stale pre-cooldown priors, then resumes skipping at window >= 1.
+    gs.gates[3].mode = .plain;
+    gs.gates[3].plain_tokens = gs.gates[3].retrial;
+    gs.resetPredraftGate();
+    try t.expectEqual(spec_cost_gate.Action.round, gs.gates[3].next());
+    try t.expect(gs.gates[3].trial and gs.gates[3].window == 0);
+    try t.expect(!gs.shouldSkipPredraftBatch(3, 16, &low_priors, &max5, false));
+    try t.expect(gs.predraft_probed);
+    try t.expectEqual(@as(f64, 0.0), gs.predraftSlotMinPrior(3, false));
+    // Once tick 1 completes and advances `window` to 1, subsequent low-prior ticks skip normally.
+    gs.observePlainWithFill(3, 63.1, 3.4, 5.4, false);
+    try t.expectEqual(@as(u32, 1), gs.gates[3].window);
+    try t.expect(!gs.predraft_probed);
+    try t.expect(gs.shouldSkipPredraftBatch(3, 16, &low_priors, &max5, false));
+
+    // 2g. `observePlainPredraft` advances `since_probe` (preventing stale `serial_ms` over long stretches),
+    //     preserves `row_ms` when `q_min <= 0.85`, decays `row_ms` when `q_min > 0.85`, and `completePendingTick(0)`
+    //     clears stale probe flags.
+    const sp_before = gs.gates[3].since_probe;
+    gs.observePlainPredraft(3, 63.1, 3.4, false);
+    try t.expectEqual(sp_before + 3, gs.gates[3].since_probe);
+    gs.cost.row_ms = 20.0; // q_min = 3/63.1 * 20.0 = 0.95 > 0.85 lockout territory
+    gs.observePlainPredraft(3, 63.1, 3.4, false);
+    try t.expect(gs.cost.row_ms < 20.0);
+
+    gs.predraft_probed = true;
+    gs.plain_gain_probed = true;
+    gs.pending_tick_obs = .{ .plain = .{ .n = 3, .round_draft_ms = 5.4, .epoch_moved = false } };
+    gs.completePendingTick(0);
+    try t.expect(!gs.predraft_probed);
+    try t.expect(!gs.plain_gain_probed);
+
+    // 2h. Cold-start round-1 massive SSD fill spike does NOT poison `fill_row_ms` for round 2 when `plain_fill_ms[n]` is known,
+    //     while a genuinely sustained SSD-bound load still converges upward.
+    {
+        var cold = GroupCost.forLoad(wave3_policy, false);
+        cold.observePlainWithFill(3, 63.1, 3.4); // 1.133 ms/row baseline
+        cold.observeVerifyWithFill(3, 6, 63.1 + 3.0 * 11.8 + 120.0, 1.0, 5.4, 120.0);
+        try t.expect(cold.fill_row_ms <= 1.2);
+        // Second consecutive cold-miss spike is still stripped instead of escaping via poisoned `fill_row_ms = 20.0`.
+        cold.observeVerifyWithFill(3, 6, 63.1 + 3.0 * 11.8 + 120.0, 1.0, 5.4, 120.0);
+        try t.expect(cold.row_ms < 14.0);
+
+        // Genuine SSD-bound load (`plain_fill_ms[3] = 18.0` -> 6.0 ms/row) initializes at 6.0 immediately,
+        // and a 5.3x regime shift from `plain_fill_ms[3] = 3.4` to sustained `fill_ms = 36.0` still converges upward.
+        var ssd_steady = GroupCost.forLoad(wave3_policy, false);
+        ssd_steady.observePlainWithFill(3, 80.0, 18.0);
+        ssd_steady.observeVerifyWithFill(3, 6, 80.0 + 3.0 * 12.0 + 18.0, 1.0, 5.4, 36.0);
+        try t.expectApproxEqAbs(@as(f64, 6.0), ssd_steady.fill_row_ms, 1e-6);
+
+        var ssd_shift = GroupCost.forLoad(wave3_policy, false);
+        ssd_shift.observePlainWithFill(3, 63.1, 3.4);
+        for (0..45) |_| ssd_shift.observeVerifyWithFill(3, 6, 63.1 + 3.0 * 12.0 + 36.0, 1.0, 5.4, 36.0);
+        try t.expect(ssd_shift.fill_row_ms > 5.2);
+    }
+
+    // 2i. Slice-bounds and non-finite guards on `expectedAllocationRateWithDraft` / `allocationBeatsPlainWithDraft`.
+    try t.expectEqual(@as(f64, 0.0), expectedAllocationRateWithDraft(&gs.cost, 3, &.{ 2, 2 }, &.{ &p65, &p65, &p65 }, 5.4));
+    try t.expect(!allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2 }, &.{ &p65, &p65, &p65 }, 5.4));
+    try t.expect(!allocationBeatsPlainWithDraft(&gs.cost, 3, &.{ 2, 2, 2 }, &.{ &p65, &p65 }, std.math.nan(f64)));
 }
