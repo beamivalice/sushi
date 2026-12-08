@@ -21,6 +21,12 @@ pub const weights_filename = "loop_adapter_mlx.safetensors";
 
 pub const max_depth = loop_spec.max_depth;
 pub const max_cd_omega = loop_spec.max_cd_omega;
+/// Default recurrent pass count for Qwen4 (`qwen4_exp` / `qwen4_moe`) when `--loop` is enabled
+/// without an explicit `--loop-depth` or `model-settings.json` `loop_depth`.
+pub const default_depth: u32 = 2;
+/// Default LoopCD-Hidden extrapolation weight for Qwen4 when `--loop` is enabled without an
+/// explicit `--loopcd-omega` / `loop_cd_omega` and the adapter manifest leaves `loop_cd_omega == 0`.
+pub const default_cd_omega: f32 = 0.25;
 pub const baked_subdir = loop_spec.baked_subdir;
 pub const CdRef = loop_spec.CdRef;
 pub const LoopSpec = loop_spec.LoopSpec;
@@ -279,11 +285,21 @@ pub const Meta = struct {
         return @min(pass, self.num_passes - 1) - 1;
     }
 
-    /// Effective LoopCD-Hidden omega from launch/settings spec, defaulting to manifest's `loop_cd_omega` when unset.
+    /// Effective pass count for a Qwen4 loop export: explicit `--loop-depth` / `loop_depth`,
+    /// otherwise `min(num_passes, default_depth)` (`2`).
+    pub fn effectiveDepth(self: Meta, spec: LoopSpec) u32 {
+        if (spec.depth) |d| return d;
+        return @min(self.num_passes, default_depth);
+    }
+
+    /// Effective LoopCD-Hidden omega from launch/settings spec, falling back to a nonzero manifest
+    /// `loop_cd_omega`, and otherwise to `default_cd_omega` (`0.25`). Explicit `--loopcd-omega 0`
+    /// (`spec.cd_omega_given`) disables LoopCD.
     pub fn effectiveCdOmega(self: Meta, spec: LoopSpec, depth_t: usize) f32 {
         if (depth_t < 2) return 0.0;
         if (spec.cd_omega_given or spec.cd_omega != 0) return spec.cd_omega;
-        return self.loop_cd_omega;
+        if (self.loop_cd_omega != 0.0) return self.loop_cd_omega;
+        return default_cd_omega;
     }
 
     /// Effective LoopCD-Hidden reference pass from launch/settings spec, defaulting to manifest's `loop_cd_ref` when unset.
@@ -331,7 +347,7 @@ pub const Meta = struct {
     /// Runtime digest combining `digestAt(eff_depth)` with effective LoopCD settings (`eff_omega`, `eff_ref`, `loop_cd_rms_mode`).
     /// Shared by pre-load `probeLoop` and post-load `LoopRuntime` so `coolerPipelineScope` stays identical before and after load.
     pub fn runtimeDigest(self: *const Meta, spec: LoopSpec) u64 {
-        const eff_depth = spec.effectiveDepth(self.num_passes, false);
+        const eff_depth = self.effectiveDepth(spec);
         const eff_omega = self.effectiveCdOmega(spec, eff_depth);
         const eff_ref = self.effectiveCdRef(spec);
         const canon_omega: f32 = if (eff_omega == 0.0) 0.0 else eff_omega;
@@ -442,7 +458,7 @@ pub fn refusal(spec: LoopSpec, meta_opt: ?Meta, layers: usize) ?[]const u8 {
     if (layers > 0 and (mt.core_end > layers or mt.codaEnd() > layers)) {
         return "--loop: the export's core or coda runs past this model's layers";
     }
-    const eff_depth = spec.effectiveDepth(mt.num_passes, false);
+    const eff_depth = mt.effectiveDepth(spec);
     if (spec.cd_omega != 0 and eff_depth < 2) {
         return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
     }
@@ -2228,4 +2244,49 @@ test "qwen4 loop: .sushi-loop-meta.json sidecar does not interfere with readMeta
     defer loaded.deinit();
     try testing.expectEqual(@as(u32, 3), loaded.meta.num_passes);
     try testing.expectEqual(loaded.residentBytes(), est);
+}
+
+test "qwen4 loop: default depth=2 and cd_omega=0.25 with explicit flag/manifest overrides" {
+    var mt: Meta = .{
+        .sha256 = @splat(0x42),
+        .num_passes = 3,
+        .core_start = 16,
+        .core_end = 32,
+        .hc_count = 4,
+        .hidden_size = 2560,
+        .mixer_source = .core_exit,
+        .s_hat_mode = .rms_match,
+        .coda_lora_layers = 8,
+        .loop_cd_omega = 0.0,
+        .loop_cd_ref = .prev,
+        .loop_cd_rms_mode = .per_stream,
+        .dtype = .bfloat16,
+        .tensor_count = 16,
+    };
+
+    // Bare --loop defaults to depth=2 and cd_omega=0.25.
+    const bare: LoopSpec = .{ .enabled = true };
+    try testing.expectEqual(@as(u32, 2), mt.effectiveDepth(bare));
+    try testing.expectApproxEqAbs(@as(f32, 0.25), mt.effectiveCdOmega(bare, 2), 1e-6);
+    try testing.expectEqual(@as(f32, 0.0), mt.effectiveCdOmega(bare, 1));
+
+    // Runtime digest of bare --loop matches explicit --loop-depth 2 --loopcd-omega 0.25.
+    const explicit_default: LoopSpec = .{
+        .enabled = true,
+        .depth = 2,
+        .cd_omega = 0.25,
+        .cd_omega_given = true,
+    };
+    try testing.expectEqual(mt.runtimeDigest(explicit_default), mt.runtimeDigest(bare));
+
+    // Explicit overrides win: --loop-depth 3, --loop-depth 1, --loopcd-omega 0, --loopcd-omega 0.15.
+    try testing.expectEqual(@as(u32, 3), mt.effectiveDepth(.{ .enabled = true, .depth = 3 }));
+    try testing.expectEqual(@as(u32, 1), mt.effectiveDepth(.{ .enabled = true, .depth = 1 }));
+    try testing.expectEqual(@as(f32, 0.0), mt.effectiveCdOmega(.{ .enabled = true, .cd_omega = 0.0, .cd_omega_given = true }, 2));
+    try testing.expectApproxEqAbs(@as(f32, 0.15), mt.effectiveCdOmega(.{ .enabled = true, .cd_omega = 0.15, .cd_omega_given = true }, 2), 1e-6);
+
+    // Nonzero manifest loop_cd_omega outranks arch default, while explicit --loopcd-omega 0 still disables it.
+    mt.loop_cd_omega = 0.35;
+    try testing.expectApproxEqAbs(@as(f32, 0.35), mt.effectiveCdOmega(bare, 2), 1e-6);
+    try testing.expectEqual(@as(f32, 0.0), mt.effectiveCdOmega(.{ .enabled = true, .cd_omega = 0.0, .cd_omega_given = true }, 2));
 }

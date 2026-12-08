@@ -1371,7 +1371,9 @@ pub const LoopProps = struct {
     active: bool = false,
     depth: u32 = 1,
     trained_passes: u32 = 1,
+    default_depth: u32 = 0,
     cd_omega: f32 = 0,
+    default_cd_omega: f32 = 0,
     cd_ref: loop_spec.CdRef = .prev,
     exit_cos: f32 = loop_spec.default_exit_cos,
     source: model_mod.LoopConfig.Source = .default,
@@ -1457,7 +1459,9 @@ pub fn loopPropsFor(config: *const model_mod.ModelConfig) LoopProps {
         .active = config.loop.active,
         .depth = config.loop.depth,
         .trained_passes = config.loop.trained_passes,
+        .default_depth = arch_flags.defaultLoopDepth(config),
         .cd_omega = config.loop.cd_omega,
+        .default_cd_omega = arch_flags.defaultLoopCdOmega(config),
         .cd_ref = config.loop.cd_ref,
         .exit_cos = config.loop.exit_cos,
         .source = config.loop.source,
@@ -1471,6 +1475,8 @@ pub fn stubLoopPropsFor(io: std.Io, arch: []const u8, sm: *const model_discovery
         .supported = supported,
         .exit_supported = arch_flags.supportsLoopExit(&probe),
         .baked_available = if (supported) loop_spec.hasBakedAdapter(io, model_dir) else false,
+        .default_depth = arch_flags.defaultLoopDepth(&probe),
+        .default_cd_omega = arch_flags.defaultLoopCdOmega(&probe),
     };
 }
 
@@ -1481,8 +1487,8 @@ pub fn stubLoopProps(io: std.Io, arch: []const u8, model_dir: []const u8) LoopPr
 
 pub fn writeLoopPropsJson(w: *std.Io.Writer, lp: LoopProps) !void {
     try w.print(
-        "{{\"supported\":{},\"exit_supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"cd_omega\":{d},\"cd_ref\":\"{s}\",\"exit_cos\":{d},\"source\":\"{s}\"",
-        .{ lp.supported, lp.exit_supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.cd_omega, @tagName(lp.cd_ref), lp.exit_cos, @tagName(lp.source) },
+        "{{\"supported\":{},\"exit_supported\":{},\"baked_available\":{},\"active\":{},\"depth\":{d},\"trained_passes\":{d},\"default_depth\":{d},\"cd_omega\":{d},\"default_cd_omega\":{d},\"cd_ref\":\"{s}\",\"exit_cos\":{d},\"source\":\"{s}\"",
+        .{ lp.supported, lp.exit_supported, lp.baked_available, lp.active, lp.depth, lp.trained_passes, lp.default_depth, lp.cd_omega, lp.default_cd_omega, @tagName(lp.cd_ref), lp.exit_cos, @tagName(lp.source) },
     );
     if (lp.supported) {
         try w.writeAll(",\"download_repo\":");
