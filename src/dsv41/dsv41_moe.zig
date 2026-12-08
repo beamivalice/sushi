@@ -842,10 +842,11 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
             @memcpy(rode[0..ride.len], ride);
             const rode_n = ride.len + @intFromBool(pred.ctx != null);
             if (pred.ctx != null) rode[ride.len] = pred;
-            var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (pred.ctx != null) rode[0..rode_n] else null);
+            const early_submit = pred.ctx != null and !sh.spec_ride_cb;
+            var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = ctx.sharedLayer(li, expand) }, if (early_submit) rode[0..rode_n] else null);
             errdefer q.kept.deinit();
             const out = try sc.astype(q.out, ctx.act);
-            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .kept = q.kept };
+            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .early_submitted = early_submit, .kept = q.kept };
             if (pred.ctx != null) {
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
@@ -920,6 +921,9 @@ pub const SpecGate = struct {
     pub const cooldown_init: u8 = 8;
     pub const cooldown_max: u8 = 32;
     pub const resident_reset_run: u8 = 4;
+    pub const max_spec_depth: usize = 4;
+    pub const deep_streak_min: u8 = 4;
+    pub const deep_cb_stride: usize = 2;
 
     /// Bitmask of the last `window_n` settled speculative layers (bit 0 = newest; 1 = miss/rollback, 0 = hit).
     window: u16 = 0,
@@ -934,6 +938,8 @@ pub const SpecGate = struct {
     probing: bool = false,
     /// Consecutive resident layers observed while cooled down.
     resident_run: u8 = 0,
+    /// Consecutive speculative hits since forward start or the last miss.
+    hit_streak: u8 = 0,
 
     /// Pure query (side-effect-free): whether the current streamed layer may queue speculatively.
     pub fn canSpec(self: *const SpecGate, limit: usize) bool {
@@ -943,9 +949,26 @@ pub const SpecGate = struct {
         return self.cooldown == 0;
     }
 
+    /// Adaptive speculative pipeline depth (`1..max_spec_depth`):
+    /// - `.dry` mode always returns `max_spec_depth` (`4`) so D97 static-bill planning measures the exact peak.
+    /// - Cold start, cooldown, probe, or right after any miss (`hit_streak < deep_streak_min`): `1`.
+    /// - Warm hit streak (`hit_streak >= deep_streak_min`): `max_spec_depth` (`4`).
+    pub fn targetDepth(self: *const SpecGate) usize {
+        if (plan_api.session.mode == .dry) return max_spec_depth;
+        if (self.cooldown > 0 or self.probing) return 1;
+        return if (self.hit_streak >= deep_streak_min) max_spec_depth else 1;
+    }
+
+    /// Multi-layer CB coalescing stride `K` (`1` or `deep_cb_stride = 2`) for streamed speculative layers.
+    pub fn cbStride(self: *const SpecGate, max_depth: usize) usize {
+        const eff = @min(self.targetDepth(), max_depth);
+        return if (eff >= deep_cb_stride) deep_cb_stride else 1;
+    }
+
     /// Records a settled speculative layer that kept its queued output (no rollback).
     pub fn noteHit(self: *SpecGate) void {
         self.resident_run = 0;
+        self.hit_streak +|= 1;
         if (self.probing) {
             self.probing = false;
             self.next_cooldown = cooldown_init;
@@ -962,6 +985,7 @@ pub const SpecGate = struct {
     pub fn noteMiss(self: *SpecGate, limit: usize) void {
         self.rollbacks += 1;
         self.resident_run = 0;
+        self.hit_streak = 0;
         if (plan_api.session.mode == .dry or limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return;
         if (limit == 0) {
             self.cooldown = cooldown_max;
@@ -1005,6 +1029,125 @@ pub const SpecGate = struct {
         }
     }
 };
+
+/// Whether a speculative streamed layer rides the open multi-layer CB instead of committing its own CB.
+/// Only active on Cooler (`on_engine`) when `cb_stride > 1`, not the last layer of the `K`-layer batch,
+/// and the immediately following layer is also eligible to continue speculation without a drain boundary.
+pub fn shouldRideSpecCB(on_engine: bool, cb_stride: usize, batch_pos: usize, next_can_spec: bool) bool {
+    return on_engine and cb_stride > 1 and (batch_pos + 1) < cb_stride and next_can_spec;
+}
+
+/// Fixed-capacity FIFO ring (`SpecGate.max_spec_depth`) of in-flight speculative layers with LIFO rollback
+/// (`popBack`), fixed `State.spec_undo` slot-0 arbitration, and multi-layer CB batch tracking.
+pub fn SpecRing(comptime Entry: type) type {
+    return struct {
+        const Self = @This();
+        pub const cap: usize = SpecGate.max_spec_depth;
+
+        entries: [cap]Entry = undefined,
+        head: usize = 0,
+        len: usize = 0,
+        /// True while some live entry in `entries` currently owns `State.spec_undo` (fixed slot 0).
+        fixed_undo_busy: bool = false,
+        /// Count of consecutive speculative layers currently riding the open CB (`0..cb_stride-1`).
+        cb_batch_pos: usize = 0,
+
+        pub fn isEmpty(self: *const Self) bool {
+            return self.len == 0;
+        }
+
+        pub fn front(self: *Self) ?*Entry {
+            if (self.len == 0) return null;
+            return &self.entries[self.head];
+        }
+
+        pub fn frontConst(self: *const Self) ?*const Entry {
+            if (self.len == 0) return null;
+            return &self.entries[self.head];
+        }
+
+        pub fn back(self: *Self) ?*Entry {
+            if (self.len == 0) return null;
+            return &self.entries[(self.head + self.len - 1) % cap];
+        }
+
+        pub fn backConst(self: *const Self) ?*const Entry {
+            if (self.len == 0) return null;
+            return &self.entries[(self.head + self.len - 1) % cap];
+        }
+
+        pub fn atConst(self: *const Self, idx: usize) *const Entry {
+            std.debug.assert(idx < self.len);
+            return &self.entries[(self.head + idx) % cap];
+        }
+
+        /// Reserves fixed `State.spec_undo` slot 0 if free; returns true iff caller owns slot 0.
+        pub fn acquireFixedUndo(self: *Self) bool {
+            if (self.fixed_undo_busy) return false;
+            self.fixed_undo_busy = true;
+            return true;
+        }
+
+        /// Releases fixed `State.spec_undo` slot 0 when `used` is true.
+        pub fn releaseFixedUndo(self: *Self, used: bool) void {
+            if (used) self.fixed_undo_busy = false;
+        }
+
+        pub fn push(self: *Self, entry: Entry) void {
+            std.debug.assert(self.len < cap);
+            self.entries[(self.head + self.len) % cap] = entry;
+            self.len += 1;
+        }
+
+        pub fn popFront(self: *Self) ?Entry {
+            if (self.len == 0) return null;
+            const e = self.entries[self.head];
+            self.head = (self.head + 1) % cap;
+            self.len -= 1;
+            if (e.uses_fixed_undo) self.fixed_undo_busy = false;
+            if (self.len == 0) self.cb_batch_pos = 0;
+            return e;
+        }
+
+        pub fn popBack(self: *Self) ?Entry {
+            if (self.len == 0) return null;
+            self.len -= 1;
+            const e = self.entries[(self.head + self.len) % cap];
+            if (e.uses_fixed_undo) self.fixed_undo_busy = false;
+            if (self.len == 0) self.cb_batch_pos = 0;
+            return e;
+        }
+
+        /// Drops the `Undo` held by `front()` once it becomes the oldest live entry (nothing earlier can roll it back).
+        pub fn dropFrontUndo(self: *Self) void {
+            const e = self.front() orelse return;
+            if (e.uses_fixed_undo) {
+                self.fixed_undo_busy = false;
+                e.uses_fixed_undo = false;
+            }
+            e.dropUndo();
+        }
+
+        /// Marks every live entry's `idx` as submitted once the open CB commits, resetting `cb_batch_pos`.
+        pub fn markAllSubmitted(self: *Self) void {
+            for (0..self.len) |i| {
+                self.entries[(self.head + i) % cap].idx_submitted = true;
+            }
+            self.cb_batch_pos = 0;
+        }
+
+        pub fn deinit(self: *Self) void {
+            while (self.popBack()) |entry| {
+                var e = entry;
+                e.deinit();
+            }
+            self.head = 0;
+            self.len = 0;
+            self.fixed_undo_busy = false;
+            self.cb_batch_pos = 0;
+        }
+    };
+}
 
 /// Resident layers a streamed forward coalesces into one command buffer before handing it over: `12` layers per CB is
 /// one uninterrupted burst through a Loop-3 core pass instead of three, and the GPU DVFS governor ramps on a queue that
@@ -1085,8 +1228,14 @@ fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
 
 /// The host's check of an unresolved layer: null when its queued chain stands, else the layer's exact output stream.
 pub fn settleRecord(ctx: MoeCtx, u: *const Unresolved) !?A {
+    return settleRecordAt(ctx, u, u.li);
+}
+
+/// `settleRecord` aware of the highest visit index already built in the speculative pipeline (`latest_visit`):
+/// skips `issuePrefetch` when `u.pred_visit <= latest_visit` so a deep ring never prefetches into an in-flight slab.
+pub fn settleRecordAt(ctx: MoeCtx, u: *const Unresolved, latest_visit: usize) !?A {
     const hk = ctx.experts.hook;
-    if (u.pred.ctx != null) issuePrefetch(ctx, u) catch {};
+    if (u.pred.ctx != null and u.pred_visit > latest_visit) issuePrefetch(ctx, u) catch {};
     var sc = ctx.scope();
     defer sc.deinit();
     const t0 = w_mod.readStart();
@@ -1795,4 +1944,149 @@ test "dsv41 residentRidesCB: streamed Loop-3 core rides one CB and hands over at
     for (36..39) |li| try t.expect(residentRidesCB(40, 0, li));
     try t.expect(!residentRidesCB(40, 0, 39));
     try t.expect(!residentRidesCB(13, 0, 12));
+}
+
+test "dsv41 SpecGate: hit_streak, targetDepth, cbStride, and .dry peak billing" {
+    const t = std.testing;
+    const limit: usize = 3;
+    var g: SpecGate = .{};
+
+    // Cold start: depth 1, stride 1 until 4 consecutive hits.
+    try t.expectEqual(@as(u8, 0), g.hit_streak);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+
+    for (1..4) |s| {
+        g.noteHit();
+        try t.expectEqual(@as(u8, @intCast(s)), g.hit_streak);
+        try t.expectEqual(@as(usize, 1), g.targetDepth());
+        try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+    }
+
+    // 4th hit unlocks deep pipelining (D = 4, K = 2), unless capped by max_depth == 1 (PassFixed / MLX).
+    g.noteHit();
+    try t.expectEqual(@as(u8, 4), g.hit_streak);
+    try t.expectEqual(@as(usize, 4), g.targetDepth());
+    try t.expectEqual(@as(usize, 2), g.cbStride(SpecGate.max_spec_depth));
+    try t.expectEqual(@as(usize, 1), g.cbStride(1));
+
+    // Any miss resets hit_streak to 0 and immediately drops back to D = 1, K = 1.
+    g.noteMiss(limit);
+    try t.expectEqual(@as(u8, 0), g.hit_streak);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    try t.expectEqual(@as(usize, 1), g.cbStride(SpecGate.max_spec_depth));
+
+    // Cooldown and probe stay at depth 1 until 4 hits after probe recovery.
+    while (g.canSpec(limit)) g.noteMiss(limit);
+    try t.expect(!g.canSpec(limit));
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    for (0..SpecGate.cooldown_init) |_| g.noteSkipped();
+    try t.expect(g.probing);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    g.noteHit(); // probe succeeds -> streak = 1, still depth 1
+    try t.expect(!g.probing);
+    try t.expectEqual(@as(u8, 1), g.hit_streak);
+    try t.expectEqual(@as(usize, 1), g.targetDepth());
+    for (0..3) |_| g.noteHit();
+    try t.expectEqual(@as(usize, 4), g.targetDepth());
+
+    // `.dry` mode always reports max_spec_depth (4) even when cold or cooled down so D97 bills peak arena usage.
+    var cold: SpecGate = .{ .cooldown = 8 };
+    const prev_session = plan_api.session;
+    defer plan_api.session = prev_session;
+    plan_api.session.mode = .dry;
+    try t.expectEqual(SpecGate.max_spec_depth, cold.targetDepth());
+    try t.expectEqual(SpecGate.deep_cb_stride, cold.cbStride(SpecGate.max_spec_depth));
+    try t.expectEqual(@as(usize, 1), cold.cbStride(1));
+}
+
+test "dsv41 SpecRing: FIFO settle, LIFO rollback order, fixed undo arbitration, and shouldRideSpecCB" {
+    const t = std.testing;
+    const MockEntry = struct {
+        li: usize,
+        uses_fixed_undo: bool = false,
+        idx_submitted: bool = false,
+        undo_alive: bool = false,
+        deinit_log: *std.ArrayList(usize),
+        gpa: std.mem.Allocator,
+
+        pub fn dropUndo(self: *@This()) void {
+            self.undo_alive = false;
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.undo_alive = false;
+            self.deinit_log.append(self.gpa, self.li) catch unreachable;
+        }
+    };
+    const Ring = SpecRing(MockEntry);
+
+    var log_list: std.ArrayList(usize) = .empty;
+    defer log_list.deinit(t.allocator);
+
+    var ring: Ring = .{};
+    defer ring.deinit();
+
+    // Fill 4 entries: slot 0 has no undo; slot 1 claims fixed undo; slots 2 & 3 use arena slots.
+    ring.push(.{ .li = 10, .uses_fixed_undo = false, .idx_submitted = false, .undo_alive = false, .deinit_log = &log_list, .gpa = t.allocator });
+    try t.expect(!ring.fixed_undo_busy);
+
+    const f1 = ring.acquireFixedUndo();
+    try t.expect(f1);
+    try t.expect(ring.fixed_undo_busy);
+    ring.push(.{ .li = 11, .uses_fixed_undo = f1, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+    ring.markAllSubmitted();
+    try t.expect(ring.atConst(0).idx_submitted and ring.atConst(1).idx_submitted);
+
+    const f2 = ring.acquireFixedUndo();
+    try t.expect(!f2); // fixed slot 0 still held by layer 11
+    ring.push(.{ .li = 12, .uses_fixed_undo = f2, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+
+    const f3 = ring.acquireFixedUndo();
+    try t.expect(!f3);
+    ring.push(.{ .li = 13, .uses_fixed_undo = f3, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+    ring.markAllSubmitted();
+    try t.expectEqual(@as(usize, 4), ring.len);
+
+    // FIFO hit settle on layer 10 promotes layer 11 to front and releases fixed slot 0.
+    var popped = ring.popFront().?;
+    try t.expectEqual(@as(usize, 10), popped.li);
+    popped.deinit();
+    ring.dropFrontUndo();
+    try t.expect(!ring.fixed_undo_busy);
+    try t.expect(!ring.frontConst().?.undo_alive);
+    try t.expectEqual(@as(usize, 3), ring.len);
+
+    // Layer 14 wraps around circularly and re-acquires fixed slot 0 cleanly.
+    const f4 = ring.acquireFixedUndo();
+    try t.expect(f4);
+    ring.push(.{ .li = 14, .uses_fixed_undo = f4, .idx_submitted = false, .undo_alive = true, .deinit_log = &log_list, .gpa = t.allocator });
+    try t.expectEqual(@as(usize, 4), ring.len);
+
+    // Mid-ring miss on layer 11: popFront(11), then rollback remaining [12, 13, 14] in strict LIFO order (14, 13, 12).
+    var missed = ring.popFront().?;
+    try t.expectEqual(@as(usize, 11), missed.li);
+    missed.deinit();
+    log_list.clearRetainingCapacity();
+
+    var rollback_order: [4]usize = undefined;
+    var n_rb: usize = 0;
+    while (ring.popBack()) |entry| {
+        var e = entry;
+        rollback_order[n_rb] = e.li;
+        n_rb += 1;
+        e.deinit();
+    }
+    try t.expectEqualSlices(usize, &.{ 14, 13, 12 }, rollback_order[0..n_rb]);
+    try t.expectEqualSlices(usize, &.{ 14, 13, 12 }, log_list.items);
+    try t.expect(ring.isEmpty());
+    try t.expect(!ring.fixed_undo_busy);
+    try t.expectEqual(@as(usize, 0), ring.cb_batch_pos);
+
+    // `shouldRideSpecCB`: rides only on Cooler, stride > 1, before batch end, and when next layer can spec.
+    try t.expect(shouldRideSpecCB(true, 2, 0, true));
+    try t.expect(!shouldRideSpecCB(true, 2, 1, true));
+    try t.expect(!shouldRideSpecCB(true, 2, 0, false));
+    try t.expect(!shouldRideSpecCB(true, 1, 0, true));
+    try t.expect(!shouldRideSpecCB(false, 2, 0, true));
 }

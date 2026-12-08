@@ -1727,6 +1727,31 @@ pub fn setDsparkExact(m: *Model, on: bool) void {
 
 // ── single-request pass & forward ────────────────────────────────────────
 
+/// One in-flight speculative streamed layer in `Pass.spec_ring`.
+pub const SpecEntry = struct {
+    u: Unresolved,
+    /// `Undo` of this entry's layer `u.li` (taken before `u.li` ran, only when an earlier entry existed in the ring).
+    undo: ?w_mod.Undo = null,
+    /// True when `undo` owns `State.spec_undo` (fixed slot 0).
+    uses_fixed_undo: bool = false,
+    /// Logical visit index (`p.sh.visit`) when `u.li` ran (restored on replay).
+    visit: usize = 0,
+    /// True once `u.idx` has been committed in a GPU command buffer.
+    idx_submitted: bool = true,
+
+    pub fn dropUndo(self: *SpecEntry) void {
+        if (self.undo) |*un| un.deinit();
+        self.undo = null;
+    }
+
+    pub fn deinit(self: *SpecEntry) void {
+        self.u.deinit();
+        self.dropUndo();
+    }
+};
+
+pub const SpecRing = moe_mod.SpecRing(SpecEntry);
+
 /// One chunk of a request in flight: the residual streams between layers, the Engram rows and what layers hand
 /// down, over the state `st` the chunk extends. `extendSpan` runs every layer in turn; a layer-major capture
 /// holds one `Pass` per window and runs layer `li` of each before any runs `li + 1`.
@@ -1753,8 +1778,8 @@ pub const Pass = struct {
     ahead_started: bool = false,
     /// `[L]` bool, the rows inside an image span (none for text): they route by the image bias and take no Engram write.
     img: A = none,
-    /// The last layer built, when its routed chain was queued from the cache map and the host has not checked it yet.
-    unresolved: ?Unresolved = null,
+    /// In-flight speculative streamed layers (`1..4` deep on Cooler without `PassFixed`, else `1`).
+    spec_ring: SpecRing = .{},
     /// Each Engram layer's rows, read once per pass: a rebuilt layer reuses them.
     engram_rows: [cfg_mod.max_engram]A = @splat(none),
     /// Rolling-window speculative routing gate for streamed layers in this pass.
@@ -1769,7 +1794,7 @@ pub const Pass = struct {
 
     pub fn deinit(self: *Pass, gpa: std.mem.Allocator) void {
         if (self.pend_ex) |ex| ex.deinit();
-        if (self.unresolved) |*u| u.deinit();
+        self.spec_ring.deinit();
         for (self.engram_rows) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
@@ -1900,31 +1925,147 @@ pub fn adoptInitialPassFixed(m: *const Model, p: *Pass) !void {
     p.cpre_turn = 0;
 }
 
-/// Checks the pass's unresolved layer, if any, and takes its exact output where the queued chain missed.
+/// Whether layer `li` overwrites `sh.topk` or `sh.cand`, requiring any older speculative entries beyond `li - 1`
+/// to be settled first so rollback never replays a pre-index layer after `sh.topk`/`sh.cand` changed.
+pub fn writesSelection(m: *const Model, li: usize) bool {
+    return m.isIndexSource(li) or (m.cfg.cand_source >= 0 and li == @as(usize, @intCast(m.cfg.cand_source)));
+}
+
+/// Maximum in-flight speculative depth allowed for `m`: `4` on Cooler when `PassFixed` is inactive (all D97
+/// planned loads and `.dry` probes), else `1` (legacy `PassFixed` 2-slot unres ring or MLX fallback).
+pub fn maxSpecDepth(m: *const Model) usize {
+    if (m.activePassFixed() != null or !mlx.engine.isStream(m.s)) return 1;
+    return moe_mod.SpecGate.max_spec_depth;
+}
+
+/// Ensures the oldest entry in `ring` has its router picks (`idx`) committed to a GPU CB before waiting on it
+/// or queuing a resident/head pass behind it, so `waitWritten` takes `waitForKeepWarm` instead of draining.
+pub fn ensureFrontSubmitted(m: *const Model, ring: anytype) !void {
+    const f = ring.frontConst() orelse return;
+    if (!f.idx_submitted) {
+        if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
+        ring.markAllSubmitted();
+    }
+}
+
+/// Checks all unresolved speculative layers on `p` (if any), rolling back and replaying on miss until the ring is empty.
 pub fn settleLast(m: *Model, p: *Pass) !bool {
-    var u = p.unresolved orelse return false;
-    p.unresolved = null;
-    defer u.deinit();
-    const trailing = bindTrailingCoda(m, u.li);
-    defer trailing.end();
+    if (p.spec_ring.isEmpty()) return false;
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
-    const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse {
+    var any_missed = false;
+    while (!p.spec_ring.isEmpty()) {
+        if (try settleOldest(m, p, false)) any_missed = true;
+    }
+    return any_missed;
+}
+
+/// Drains `p.spec_ring` down to at most `keep` entries (preserving overlap when `keep == 1`).
+fn drainSpecRingTo(m: *Model, p: *Pass, keep: usize) !void {
+    while (p.spec_ring.len > keep) {
+        _ = try settleOldest(m, p, keep > 0);
+    }
+}
+
+/// Settles the oldest entry in `p.spec_ring` (FIFO). On hit, promotes the next entry to front and drops its `Undo`.
+/// On miss, restores every newer entry's `Undo` in reverse LIFO order, adopts exact output, and replays those layers.
+fn settleOldest(m: *Model, p: *Pass, spec_last_replay: bool) !bool {
+    if (p.spec_ring.isEmpty()) return false;
+    try ensureFrontSubmitted(m, &p.spec_ring);
+    var oldest = p.spec_ring.popFront().?;
+    var oldest_alive = true;
+    defer if (oldest_alive) oldest.deinit();
+    const trailing = bindTrailingCoda(m, oldest.u.li);
+    defer trailing.end();
+    const latest_visit: usize = if (p.spec_ring.backConst()) |b| b.visit else oldest.visit;
+    var exact = try moe_mod.settleRecordAt(m.moeCtx(), &oldest.u, latest_visit) orelse {
         p.spec_gate.noteHit();
+        p.spec_ring.dropFrontUndo();
         return false;
     };
-    p.spec_gate.noteMiss(m.route_spec_rebuilds);
-    if (m.activePassFixed()) |pf| if (p.ids.len <= NARROW_ROWS) {
-        defer _ = mlx.mlx_array_free(exact);
-        const nxt = p.x_turn ^ 1;
-        const fx = try store_mod.storeFixed(&pf.x[nxt], exact, pf.x_cap, stateStream(m));
-        w_mod.freeHandle(&p.x);
-        p.x = fx;
-        p.x_turn = nxt;
-        return true;
+    errdefer if (exact.ctx != null) {
+        _ = mlx.mlx_array_free(exact);
     };
+
+    var replay_lis: [SpecRing.cap]usize = undefined;
+    var replay_visits: [SpecRing.cap]usize = undefined;
+    var n_replay: usize = 0;
+    for (0..p.spec_ring.len) |i| {
+        const e = p.spec_ring.atConst(i);
+        replay_lis[n_replay] = e.u.li;
+        replay_visits[n_replay] = e.visit;
+        n_replay += 1;
+    }
+    // Restore Undos in strict reverse LIFO order (newest to oldest) and free discarded speculative entries.
+    while (p.spec_ring.popBack()) |entry| {
+        var e = entry;
+        defer e.deinit();
+        if (e.undo) |*un| try un.restore();
+    }
+    if (n_replay > 0) p.sh.clearUnpackedAll();
+
+    if (n_replay == 0) {
+        if (m.activePassFixed()) |pf| if (p.ids.len <= NARROW_ROWS) {
+            const ex_take = exact;
+            exact = none;
+            defer _ = mlx.mlx_array_free(ex_take);
+            const nxt = p.x_turn ^ 1;
+            const fx = try store_mod.storeFixed(&pf.x[nxt], ex_take, pf.x_cap, stateStream(m));
+            w_mod.freeHandle(&p.x);
+            p.x = fx;
+            p.x_turn = nxt;
+            oldest.deinit();
+            oldest_alive = false;
+            p.spec_gate.noteMiss(m.route_spec_rebuilds);
+            return true;
+        };
+        _ = mlx.mlx_array_free(p.x);
+        p.x = exact;
+        exact = none;
+        oldest.deinit();
+        oldest_alive = false;
+        p.spec_gate.noteMiss(m.route_spec_rebuilds);
+        return true;
+    }
+
     _ = mlx.mlx_array_free(p.x);
-    p.x = exact;
+    _ = mlx.mlx_array_free(p.cpre);
+    if (m.activePassFixed() != null and p.ids.len <= NARROW_ROWS) {
+        p.x = none;
+        p.cpre = none;
+        const ex_take = exact;
+        exact = none;
+        try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, ex_take, w_mod.handle(oldest.u.pre), stateStream(m));
+    } else {
+        p.x = exact;
+        exact = none;
+        p.cpre = w_mod.handle(oldest.u.pre);
+    }
+    // Release prior unresolved views before replaying so both `pf.unres` slots stay sole.
+    oldest.deinit();
+    oldest_alive = false;
+    p.spec_gate.noteMiss(m.route_spec_rebuilds);
+    try w_mod.submit(p.x);
+
+    for (0..n_replay) |j| {
+        const rli = replay_lis[j];
+        const is_last = (j + 1 == n_replay);
+        const on = is_last and spec_last_replay and specEligible(m, p, rli) and p.spec_gate.canSpec(m.route_spec_rebuilds);
+        p.sh.spec_on = on;
+        p.sh.spec_ride_cb = false;
+        p.sh.visit = replay_visits[j];
+        const built = try buildLayer(m, p, rli);
+        if (built.unres) |u| {
+            p.spec_ring.push(.{
+                .u = u,
+                .undo = null,
+                .uses_fixed_undo = false,
+                .visit = p.sh.visit,
+                .idx_submitted = built.committed,
+            });
+            if (built.committed) p.spec_ring.markAllSubmitted();
+        }
+    }
     return true;
 }
 
@@ -3226,7 +3367,7 @@ pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize)
 }
 
 fn microEligible(p: *const Pass) bool {
-    return projection.spans.len == 0 and p.img.ctx == null and p.st.verify == null and p.unresolved == null and p.pend_ex == null;
+    return projection.spans.len == 0 and p.img.ctx == null and p.st.verify == null and p.spec_ring.isEmpty() and p.pend_ex == null;
 }
 
 /// Returns the aligned microbatch split point `half` if `p` can execute layers `0..end_layer` with
@@ -3679,6 +3820,7 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             };
         }
         for (start..to) |li| try passLayer(m, p, li);
+        try drainSpecRingTo(m, p, 1);
         return;
     };
     const cs: usize = lp.meta.core_start;
@@ -3721,8 +3863,14 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     const early_exit_eligible = lp.earlyExitActive() and !tp.on() and p.ids.len >= 1 and p.ids.len <= loop_mod.early_exit_max_rows;
     var early_exited = false;
     for (0..lp.depth) |q| {
+        var pin_anchor: ?AnchorPin = null;
         if (q == 0 and lp.depth > 1) {
-            _ = try settleLast(m, p);
+            // Drain older prelude entries down to at most 1 (layer `cs - 1`), leaving `sh.topk`/`sh.cand` exact
+            // without a hard queue-empty drain before resident core layer `cs`.
+            try drainSpecRingTo(m, p, 1);
+            if (!p.spec_ring.isEmpty() and !moe_mod.residentLayer(m.moeCtx(), cs)) {
+                _ = try settleLast(m, p);
+            }
             if (pf_opt) |pf| {
                 anchor_x = try store_mod.pinFixedSlot(&pf.x[p.x_turn], &pf.anchor_x, p.x, pf.x_cap, s_state);
                 anchor_pre = try store_mod.pinFixedSlot(&pf.cpre[p.cpre_turn], &pf.anchor_pre, p.cpre, pf.cpre_cap, s_state);
@@ -3731,6 +3879,7 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
                 anchor_pre = w_mod.handle(p.cpre);
             }
             if (!skip_pass_sel) sel = try Selection.takeFor(m, &p.sh, .anchor);
+            if (!p.spec_ring.isEmpty()) pin_anchor = .{ .x = &anchor_x, .pf = pf_opt, .s_state = s_state };
         } else if (q > 0) {
             const e = lp.entries[lp.meta.entryOf(q) - 1];
             try w_mod.applyEntryStream(pf_opt, &p.x_turn, &p.x, anchor_x, e, m.s, s_state);
@@ -3753,10 +3902,14 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
             p.sh.loop_window = 0;
             p.sh.clearTopkWindowed();
         };
-        for (cs..ce) |li| try passLayer(m, p, li);
+        for (cs..ce) |li| try passLayerWithAnchor(m, p, li, if (li == cs) pin_anchor else null);
         // Settle core's last layer before `entryApply` / `cd_ref` capture / `loopCdHidden`; skip on the final pass
         // transitioning directly into coda with no LoopCD so coda layer `ce` overlaps route speculation cleanly.
-        if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= to) _ = try settleLast(m, p);
+        if (q + 1 < lp.depth or cd_at != null or cd_ref.ctx != null or ce >= to) {
+            _ = try settleLast(m, p);
+        } else {
+            try drainSpecRingTo(m, p, 1);
+        }
         if (q == 0 and save_coda_sel) coda_sel = try Selection.takeFor(m, &p.sh, .coda);
         if (early_exit_eligible and q >= 1 and q + 1 < lp.depth and prev_pass_x.ctx != null) {
             if (try convergedRows(p.x, prev_pass_x, lp.early_exit_cos, m.s)) {
@@ -3818,65 +3971,202 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     m.loop_pass = 0;
     bindCodaPass(m, lp);
     for (ce..to) |li| try passLayer(m, p, li);
+    // Drain older coda entries while coda weights are still bound, leaving at most the final layer for head overlap.
+    try drainSpecRingTo(m, p, 1);
+}
+
+const AnchorPin = struct {
+    x: *A,
+    pf: ?*store_mod.PassFixed,
+    s_state: S,
+
+    fn release(self: AnchorPin) void {
+        w_mod.freeHandle(self.x);
+    }
+
+    fn repin(self: AnchorPin, live_x: A, x_turn: u1) !void {
+        if (self.pf) |pf| {
+            self.x.* = try store_mod.pinFixedSlot(&pf.x[x_turn], &pf.anchor_x, live_x, pf.x_cap, self.s_state);
+        } else {
+            self.x.* = w_mod.handle(live_x);
+        }
+    }
+};
+
+fn canNextSpecSolo(m: *const Model, p: *const Pass, li: usize) bool {
+    const nxt = li + 1;
+    if (nxt >= m.cfg.layers) return false;
+    if (m.loop) |lp| {
+        if (lp.depth > 1 or lp.meta.control) {
+            if (nxt == lp.meta.core_start or nxt == lp.meta.core_end) return false;
+        }
+    }
+    if (writesSelection(m, nxt)) return false;
+    if (moe_mod.residentLayer(m.moeCtx(), nxt)) return false;
+    return specEligible(m, p, nxt);
 }
 
 /// Layer `li` over the pass's rows, evaluated, with the new state arrays. At decode widths the layer's routed chain is
-/// queued from the stream's cache map and the previous layer's is checked after this one is submitted, so the host
-/// never waits on a layer's own picks; a miss in the previous layer rebuilds this one from its exact output.
+/// queued from the stream's cache map and settled asynchronously up to `SpecGate.targetDepth()` layers later, so the
+/// host never drains the GPU between layers; a miss rolls back all newer layers in reverse LIFO order and replays exact.
 pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
+    return passLayerWithAnchor(m, p, li, null);
+}
+
+fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !void {
+    const mctx = m.moeCtx();
     const eligible = specEligible(m, p, li);
+    const is_resident = moe_mod.residentLayer(mctx, li);
     var on = eligible and p.spec_gate.canSpec(m.route_spec_rebuilds);
-    // A layer that cannot queue from the map starts from its predecessor's exact output.
-    if (p.unresolved != null and !on) _ = try settleLast(m, p);
-    if (eligible and !on) {
-        p.spec_gate.noteSkipped();
-    } else if (moe_mod.residentLayer(m.moeCtx(), li)) {
-        p.spec_gate.noteResident();
+
+    if (writesSelection(m, li) and p.spec_ring.len > 1) {
+        try drainSpecRingTo(m, p, 1);
+        on = eligible and p.spec_gate.canSpec(m.route_spec_rebuilds);
     }
-    var prior = p.unresolved;
-    p.unresolved = null;
-    defer if (prior) |*u| u.deinit();
+
+    // Resident layer following unresolved streamed layer(s): queue resident `li` speculatively behind `li - 1`
+    // without draining the GPU queue, then settle `li - 1` (rebuilding `li` and re-pinning `anchor_x` on miss).
+    if (!on and is_resident and !p.spec_ring.isEmpty()) {
+        if (p.spec_ring.len > 1) try drainSpecRingTo(m, p, 1);
+        p.spec_gate.noteResident();
+        if (p.spec_ring.isEmpty()) {
+            p.sh.spec_on = false;
+            p.sh.spec_ride_cb = false;
+            p.sh.visit = visitOf(m, p.loop_q, li);
+            if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+            _ = try buildLayer(m, p, li);
+            return;
+        }
+        try ensureFrontSubmitted(m, &p.spec_ring);
+        const use_fixed_undo = p.spec_ring.acquireFixedUndo();
+        var undo_slot_held = use_fixed_undo;
+        defer if (undo_slot_held) p.spec_ring.releaseFixedUndo(true);
+        var undo = try w_mod.Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
+        defer undo.deinit();
+        p.sh.spec_on = false;
+        p.sh.spec_ride_cb = false;
+        p.sh.visit = visitOf(m, p.loop_q, li);
+        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+        _ = try buildLayer(m, p, li);
+
+        var prior = p.spec_ring.popFront().?;
+        var prior_alive = true;
+        defer if (prior_alive) prior.deinit();
+        const trailing = bindTrailingCoda(m, prior.u.li);
+        defer trailing.end();
+        var exact = try moe_mod.settleRecordAt(m.moeCtx(), &prior.u, p.sh.visit) orelse {
+            p.spec_gate.noteHit();
+            return;
+        };
+        errdefer if (exact.ctx != null) {
+            _ = mlx.mlx_array_free(exact);
+        };
+        try undo.restore();
+        undo.deinit();
+        if (undo_slot_held) {
+            p.spec_ring.releaseFixedUndo(true);
+            undo_slot_held = false;
+        }
+        p.sh.clearUnpackedAll();
+        if (anchor_pin) |ap| ap.release();
+        _ = mlx.mlx_array_free(p.x);
+        _ = mlx.mlx_array_free(p.cpre);
+        if (m.activePassFixed() != null and p.ids.len <= NARROW_ROWS) {
+            p.x = none;
+            p.cpre = none;
+            const ex_take = exact;
+            exact = none;
+            try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, ex_take, w_mod.handle(prior.u.pre), stateStream(m));
+        } else {
+            p.x = exact;
+            exact = none;
+            p.cpre = w_mod.handle(prior.u.pre);
+        }
+        if (anchor_pin) |ap| try ap.repin(p.x, p.x_turn);
+        prior.deinit();
+        prior_alive = false;
+        p.spec_gate.noteMiss(m.route_spec_rebuilds);
+        try w_mod.submit(p.x);
+        p.sh.spec_on = false;
+        p.sh.spec_ride_cb = false;
+        _ = try buildLayer(m, p, li);
+        return;
+    }
+
+    if (!on) {
+        if (!p.spec_ring.isEmpty()) _ = try settleLast(m, p);
+        if (eligible) {
+            p.spec_gate.noteSkipped();
+        } else if (is_resident) {
+            p.spec_gate.noteResident();
+        }
+        p.sh.spec_on = false;
+        p.sh.spec_ride_cb = false;
+        p.sh.visit = visitOf(m, p.loop_q, li);
+        if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+        _ = try buildLayer(m, p, li);
+        return;
+    }
+
+    const max_depth = maxSpecDepth(m);
+    var depth = @min(p.spec_gate.targetDepth(), max_depth);
+    while (p.spec_ring.len >= SpecRing.cap or (depth > 1 and p.spec_ring.len >= depth)) {
+        _ = try settleOldest(m, p, true);
+        on = eligible and p.spec_gate.canSpec(m.route_spec_rebuilds);
+        if (!on) {
+            if (!p.spec_ring.isEmpty()) _ = try settleLast(m, p);
+            p.spec_gate.noteSkipped();
+            p.sh.spec_on = false;
+            p.sh.spec_ride_cb = false;
+            p.sh.visit = visitOf(m, p.loop_q, li);
+            if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
+            _ = try buildLayer(m, p, li);
+            return;
+        }
+        depth = @min(p.spec_gate.targetDepth(), max_depth);
+    }
+
+    const cb_stride = p.spec_gate.cbStride(max_depth);
+    const ride_cb = moe_mod.shouldRideSpecCB(mlx.engine.isStream(m.s), cb_stride, p.spec_ring.cb_batch_pos, canNextSpecSolo(m, p, li));
+
     var undo: ?w_mod.Undo = null;
-    defer if (undo) |*u| u.deinit();
-    if (prior != null) undo = try w_mod.Undo.take(&m.cfg, p.st, li, p.ids.len, m.s);
-    p.sh.spec_on = on;
+    var use_fixed_undo = false;
+    var undo_slot_held = false;
+    defer if (undo) |*un| un.deinit();
+    defer if (undo_slot_held) p.spec_ring.releaseFixedUndo(true);
+    if (!p.spec_ring.isEmpty()) {
+        use_fixed_undo = p.spec_ring.acquireFixedUndo();
+        undo_slot_held = use_fixed_undo;
+        undo = try w_mod.Undo.takeAt(&m.cfg, p.st, li, p.ids.len, m.s, use_fixed_undo);
+    }
+
+    p.sh.spec_on = true;
+    p.sh.spec_ride_cb = ride_cb;
     p.sh.visit = visitOf(m, p.loop_q, li);
     if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
-    try buildLayer(m, p, li);
-    if (prior == null) return;
-    const u = &prior.?;
-    var exact = try moe_mod.settleRecord(m.moeCtx(), u) orelse {
-        p.spec_gate.noteHit();
-        return;
-    };
-    errdefer if (exact.ctx != null) {
-        _ = mlx.mlx_array_free(exact);
-    };
-    if (p.unresolved) |*next| next.deinit();
-    p.unresolved = null;
-    try undo.?.restore();
-    p.sh.clearUnpackedAll();
-    _ = mlx.mlx_array_free(p.x);
-    _ = mlx.mlx_array_free(p.cpre);
-    if (m.activePassFixed() != null and p.ids.len <= NARROW_ROWS) {
-        p.x = none;
-        p.cpre = none;
-        const ex_take = exact;
-        exact = none;
-        try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, ex_take, w_mod.handle(u.pre), stateStream(m));
-    } else {
-        p.x = exact;
-        exact = none;
-        p.cpre = w_mod.handle(u.pre);
+    const built = try buildLayer(m, p, li);
+    p.sh.spec_ride_cb = false;
+
+    if (built.unres) |u| {
+        p.spec_ring.push(.{
+            .u = u,
+            .undo = undo,
+            .uses_fixed_undo = use_fixed_undo,
+            .visit = p.sh.visit,
+            .idx_submitted = built.committed,
+        });
+        undo = null;
+        undo_slot_held = false;
+        if (built.committed) {
+            p.spec_ring.markAllSubmitted();
+        } else {
+            p.spec_ring.cb_batch_pos += 1;
+        }
     }
-    // Release the prior layer's unresolved views before rebuilding `li` so both `pf.unres` slots stay sole.
-    u.deinit();
-    prior = null;
-    p.spec_gate.noteMiss(m.route_spec_rebuilds);
-    try w_mod.submit(p.x);
-    on = eligible and p.spec_gate.canSpec(m.route_spec_rebuilds);
-    p.sh.spec_on = on;
-    try buildLayer(m, p, li);
+
+    while (p.spec_ring.len > depth) {
+        _ = try settleOldest(m, p, true);
+    }
 }
 
 /// What a request's own rows take before layer `li`'s block: its Engram write and the DSpark targets its state keeps.
@@ -3964,7 +4254,12 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
     };
 }
 
-fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
+const BuildOut = struct {
+    unres: ?Unresolved = null,
+    committed: bool = true,
+};
+
+fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
     const gpa = m.gpa;
     if (p.tail) |t| if (li == m.ced_split.?) {
         try cedReplay(m, p, li, t);
@@ -3981,6 +4276,8 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
     const wait = (m.sync_layers or L > exl3.kernels.DECODE_ROWS_MAX) and !piped;
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
+    var new_unres: ?Unresolved = null;
+    errdefer if (new_unres) |*u| u.deinit();
     {
         var sc = m.scope();
         defer sc.deinit();
@@ -3999,22 +4296,20 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
             ex.deinit();
             p.pend_ex = null;
         }
+        new_unres = p.sh.spec;
+        p.sh.spec = null;
         if (m.activePassFixed() != null and L <= NARROW_ROWS) {
             try w_mod.adoptFixedStream(m.pass_fixed.?, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, out.x, out.pre, sc.s);
-            p.unresolved = p.sh.spec;
-            p.sh.spec = null;
-            if (p.unresolved) |*u| try w_mod.adoptFixedUnresolved(m.pass_fixed, &p.unres_turn, u, sc.s);
+            if (new_unres) |*u| try w_mod.adoptFixedUnresolved(m.pass_fixed, &p.unres_turn, u, sc.s);
         } else {
             _ = mlx.mlx_array_free(p.x);
             _ = mlx.mlx_array_free(p.cpre);
             p.x = out.x;
             p.cpre = out.pre;
             p.pend_ex = out.pend_ex;
-            p.unresolved = p.sh.spec;
-            p.sh.spec = null;
         }
     }
-    if (p.unresolved) |u| try ev.append(gpa, u.idx);
+    if (new_unres) |u| try ev.append(gpa, u.idx);
     try ev.append(gpa, p.x);
     try ev.append(gpa, p.cpre);
     if (p.pend_ex) |ex| {
@@ -4025,19 +4320,42 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
     try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
     try w_mod.appendVerifyArrays(gpa, &ev, p.st, li);
     if (m.trace) |t| try t.put("stream_{d}", .{li}, p.x);
-    if (prof(m, L)) |pf| return pf.mark(.expand, ev.items);
-    if (piped) return moe_mod.pipeSubmit(m.pipeCtx(), ev.items, p.x);
-    if (wait) return evalAll(ev.items);
+    if (prof(m, L)) |pf| {
+        try pf.mark(.expand, ev.items);
+        return .{ .unres = new_unres, .committed = true };
+    }
+    if (piped) {
+        try moe_mod.pipeSubmit(m.pipeCtx(), ev.items, p.x);
+        return .{ .unres = new_unres, .committed = true };
+    }
+    if (wait) {
+        try evalAll(ev.items);
+        return .{ .unres = new_unres, .committed = true };
+    }
     // Submit layer 0 immediately (overlaps with `extendLazy`/Engram) and flush every 4 resident layers on full-resident
     // loads; streamed loads coalesce runs of 12 consecutive resident layers (`residentRidesCB`, e.g. Loop-3 core 24..35)
     // into one CB per core pass. When `tp.on()`, `tp.sum` already commits at Attention and MoE, so skip the trailing
     // `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
+    const on_engine = mlx.engine.isStream(m.s);
     const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
     const core_end: usize = if (m.loop) |lp| lp.meta.core_end else 0;
-    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(mctx, li) and p.unresolved == null) return;
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and on_engine and moe_mod.residentLayer(mctx, li) and new_unres == null) {
+        return .{ .unres = null, .committed = false };
+    }
+    // On Cooler, skip the redundant trailing `asyncEval` when either:
+    // - `queueOpaque` already submitted `idx + pred` (`early_submitted`), so MoE(li) coalesces directly into
+    //   Undo(li+1) + Attn(li+1) + Router(li+1), OR
+    // - this speculative layer rides an open multi-layer CB (`spec_ride_cb`).
+    if (on_engine) if (new_unres) |u| {
+        if (u.early_submitted or p.sh.spec_ride_cb) {
+            try w_mod.settleEngineArrays(ev.items);
+            return .{ .unres = new_unres, .committed = u.early_submitted };
+        }
+    };
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try w_mod.asyncEval(vec);
+    return .{ .unres = new_unres, .committed = true };
 }
 
 /// The pass's logits (f32; `[1, vocab]` for the last position or `[L, vocab]` for every one; the caller frees);
@@ -4048,9 +4366,11 @@ pub fn finishPass(m: *Model, p: *Pass, want: Want) !A {
 
 fn preparePassHead(m: *Model, p: *Pass, want: Want) !A {
     const L = p.ids.len;
+    if (p.spec_ring.len > 1) try drainSpecRingTo(m, p, 1);
     // The head is queued before the host checks the last layer, so the GPU goes from that layer to the logits; a miss
     // there builds the head again from the exact stream.
-    const queued = p.unresolved != null and prof(m, L) == null;
+    const queued = !p.spec_ring.isEmpty() and prof(m, L) == null;
+    if (queued) try ensureFrontSubmitted(m, &p.spec_ring);
     var res = none;
     res = if (queued) try queuedHead(m, p, want) else none;
     errdefer if (res.ctx != null) {
