@@ -113,8 +113,28 @@ fn secondClass(b: []const u8) usize {
 }
 
 fn isStringPlain(b: []const u8) bool {
-    for (b) |c| if (c == '"' or c == '\\' or c < 0x20) return false;
-    return std.unicode.utf8ValidateSlice(b);
+    var or_bits: u8 = 0;
+    var i: usize = 0;
+    if (b.len >= 16) {
+        const V16 = @Vector(16, u8);
+        const ctrl_lim: V16 = @splat(0x20);
+        const quote: V16 = @splat('"');
+        const bslash: V16 = @splat('\\');
+        var vec_or: V16 = @splat(0);
+        while (i + 16 <= b.len) : (i += 16) {
+            const v: V16 = b[i..][0..16].*;
+            const bad = (v < ctrl_lim) | (v == quote) | (v == bslash);
+            if (@reduce(.Or, bad)) return false;
+            vec_or |= v;
+        }
+        or_bits = @reduce(.Or, vec_or);
+    }
+    while (i < b.len) : (i += 1) {
+        const c = b[i];
+        if (c == '"' or c == '\\' or c < 0x20) return false;
+        or_bits |= c;
+    }
+    return or_bits < 0x80 or std.unicode.utf8ValidateSlice(b);
 }
 
 pub const BuildError = error{OutOfMemory};
@@ -261,8 +281,31 @@ pub fn buildMask(
 /// The characters a quote-free token adds to a string body, as the grammar counts them: every byte that does not
 /// continue a UTF-8 sequence.
 fn charCount(bytes: []const u8) usize {
+    if (bytes.len < 8) {
+        var n: usize = 0;
+        for (bytes) |b| n += @intFromBool(b & 0xC0 != 0x80);
+        return n;
+    }
     var n: usize = 0;
-    for (bytes) |b| n += @intFromBool(b & 0xC0 != 0x80);
+    var rest = bytes;
+    if (rest.len >= 16) {
+        const V16 = @Vector(16, u8);
+        const mask16: V16 = @splat(0xC0);
+        const cont16: V16 = @splat(0x80);
+        while (rest.len >= 16) : (rest = rest[16..]) {
+            const v: V16 = rest[0..16].*;
+            const is_lead = (v & mask16) != cont16;
+            n += std.simd.countTrues(is_lead);
+        }
+    }
+    if (rest.len >= 8) {
+        const V8 = @Vector(8, u8);
+        const v: V8 = rest[0..8].*;
+        const is_lead = (v & @as(V8, @splat(0xC0))) != @as(V8, @splat(0x80));
+        n += std.simd.countTrues(is_lead);
+        rest = rest[8..];
+    }
+    for (rest) |b| n += @intFromBool(b & 0xC0 != 0x80);
     return n;
 }
 
@@ -584,4 +627,138 @@ test "buildMask: maxLength: 0 rejects continuation-byte tokens and agrees with b
     try testing.expect(!mask[1]);
     try testing.expect(!mask[2]);
     try testing.expect(!mask[3]);
+}
+
+fn isStringPlainScalarRef(b: []const u8) bool {
+    for (b) |c| if (c == '"' or c == '\\' or c < 0x20) return false;
+    return std.unicode.utf8ValidateSlice(b);
+}
+
+fn charCountScalarRef(bytes: []const u8) usize {
+    var n: usize = 0;
+    for (bytes) |b| n += @intFromBool(b & 0xC0 != 0x80);
+    return n;
+}
+
+test "isStringPlain: SIMD parity across lengths, UTF-8, and forbidden bytes at every lane" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var buf: [280]u8 = undefined;
+
+    // 1. Plain printable ASCII (excluding '"' and '\\').
+    for (&buf, 0..) |*c, idx| {
+        const ch: u8 = @intCast(0x20 + (idx % 0x5f));
+        c.* = if (ch == '"' or ch == '\\') 'a' else ch;
+    }
+    for (lengths) |len| {
+        try testing.expectEqual(isStringPlainScalarRef(buf[0..len]), isStringPlain(buf[0..len]));
+        try testing.expect(isStringPlain(buf[0..len]));
+    }
+
+    // 2. Non-ASCII valid UTF-8 (2/3/4-byte) must remain plain; invalid UTF-8 must be rejected.
+    const utf8_seqs = [_][]const u8{ "\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x98\x80" };
+    for (utf8_seqs) |seq| {
+        for (0..16) |lane| {
+            @memset(&buf, 'a');
+            @memcpy(buf[lane .. lane + seq.len], seq);
+            try testing.expectEqual(isStringPlainScalarRef(buf[0 .. lane + seq.len]), isStringPlain(buf[0 .. lane + seq.len]));
+            try testing.expect(isStringPlain(buf[0 .. lane + seq.len]));
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try testing.expect(isStringPlain(buf[0..33]));
+
+            @memset(&buf, 'a');
+            @memcpy(buf[16 + lane .. 16 + lane + seq.len], seq);
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..36]), isStringPlain(buf[0..36]));
+            try testing.expect(isStringPlain(buf[0..36]));
+        }
+        // Invalid continuation/truncated lead at every lane and in tail.
+        for (0..16) |lane| {
+            @memset(&buf, 'a');
+            buf[lane] = 0x80;
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try testing.expect(!isStringPlain(buf[0..33]));
+            @memset(&buf, 'a');
+            buf[16 + lane] = seq[0];
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try testing.expect(!isStringPlain(buf[0..33]));
+        }
+    }
+
+    // 3. Every forbidden byte ('"', '\\', 0x00..0x1F) at every lane offset 0..15, chunk 1, and tail.
+    var forbidden: [34]u8 = undefined;
+    for (0..0x20) |c| forbidden[c] = @intCast(c);
+    forbidden[32] = '"';
+    forbidden[33] = '\\';
+
+    for (forbidden) |bad| {
+        for (0..16) |lane| {
+            @memset(&buf, 'p');
+            buf[lane] = bad;
+            try testing.expectEqual(isStringPlainScalarRef(buf[0 .. lane + 1]), isStringPlain(buf[0 .. lane + 1]));
+            try testing.expect(!isStringPlain(buf[0 .. lane + 1]));
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..16]), isStringPlain(buf[0..16]));
+            try testing.expect(!isStringPlain(buf[0..16]));
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try testing.expect(!isStringPlain(buf[0..33]));
+
+            @memset(&buf, 'p');
+            buf[16 + lane] = bad;
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..33]), isStringPlain(buf[0..33]));
+            try testing.expect(!isStringPlain(buf[0..33]));
+        }
+        for (lengths) |len| {
+            if (len == 0) continue;
+            @memset(buf[0..len], 'q');
+            buf[len - 1] = bad;
+            try testing.expectEqual(isStringPlainScalarRef(buf[0..len]), isStringPlain(buf[0..len]));
+            try testing.expect(!isStringPlain(buf[0..len]));
+        }
+    }
+}
+
+test "charCount: SIMD parity across lengths, multi-byte UTF-8, and chunk boundaries" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+    var buf: [280]u8 = undefined;
+
+    // 1. Pure ASCII across all required lengths + every short length 0..15.
+    for (&buf, 0..) |*b, idx| b.* = @intCast('a' + (idx % 26));
+    for (0..16) |len| {
+        try testing.expectEqual(len, charCount(buf[0..len]));
+        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+    }
+    for (lengths) |len| {
+        try testing.expectEqual(len, charCount(buf[0..len]));
+        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+    }
+
+    // 2. Repeated 2/3/4-byte UTF-8 sequences across all lengths (exercises continuations across 8/16/32 boundaries).
+    const utf8_seqs = [_][]const u8{ "\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x98\x80" };
+    for (utf8_seqs) |seq| {
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const take = @min(seq.len, buf.len - pos);
+            @memcpy(buf[pos .. pos + take], seq[0..take]);
+            pos += take;
+        }
+        for (lengths) |len| {
+            try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+        }
+        // Straddle 8-byte and 16-byte boundaries at every lane offset.
+        for (0..16) |lane| {
+            @memset(&buf, 'a');
+            @memcpy(buf[lane .. lane + seq.len], seq);
+            try testing.expectEqual(charCountScalarRef(buf[0..20]), charCount(buf[0..20]));
+            try testing.expectEqual(charCountScalarRef(buf[0..33]), charCount(buf[0..33]));
+        }
+    }
+
+    // 3. All-continuation bytes and full 0x00..0xFF byte sweep across all required lengths.
+    @memset(&buf, 0x80);
+    for (lengths) |len| {
+        try testing.expectEqual(@as(usize, 0), charCount(buf[0..len]));
+        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+    }
+    for (&buf, 0..) |*b, idx| b.* = @intCast(idx & 0xFF);
+    for (lengths) |len| {
+        try testing.expectEqual(charCountScalarRef(buf[0..len]), charCount(buf[0..len]));
+    }
 }
