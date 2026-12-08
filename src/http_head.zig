@@ -27,20 +27,102 @@ fn skipEmptyLines(head: []const u8) []const u8 {
     return text;
 }
 
-fn isTchar(b: u8) bool {
-    return std.ascii.isAlphanumeric(b) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", b) != null;
-}
+const tchar_lut: [256]bool = blk: {
+    var lut: [256]bool = @splat(false);
+    for ('0'..'9' + 1) |c| lut[c] = true;
+    for ('A'..'Z' + 1) |c| lut[c] = true;
+    for ('a'..'z' + 1) |c| lut[c] = true;
+    for ("!#$%&'*+-.^_`|~") |c| lut[c] = true;
+    break :blk lut;
+};
 
 fn isToken(s: []const u8) bool {
     if (s.len == 0) return false;
-    for (s) |b| if (!isTchar(b)) return false;
+    const V = @Vector(16, u8);
+    var i: usize = 0;
+    while (i + 16 <= s.len) : (i += 16) {
+        const v: V = s[i..][0..16].*;
+        const lower = v | @as(V, @splat(0x20));
+        const is_alpha: @Vector(16, u1) = @bitCast((lower -% @as(V, @splat('a'))) < @as(V, @splat(26)));
+        const is_digit: @Vector(16, u1) = @bitCast((v -% @as(V, @splat('0'))) < @as(V, @splat(10)));
+        const is_dash: @Vector(16, u1) = @bitCast(v == @as(V, @splat('-')));
+        const is_under: @Vector(16, u1) = @bitCast(v == @as(V, @splat('_')));
+        const common: @Vector(16, bool) = @bitCast(is_alpha | is_digit | is_dash | is_under);
+        if (!@reduce(.And, common)) {
+            for (s[i..][0..16]) |b| if (!tchar_lut[b]) return false;
+        }
+    }
+    while (i < s.len) : (i += 1) if (!tchar_lut[s[i]]) return false;
     return true;
 }
 
 /// A field value's bytes: tab, space, visible ASCII and obs-text; no other control byte.
 fn isFieldValue(s: []const u8) bool {
-    for (s) |b| if (b != '\t' and (b < 0x20 or b == 0x7f)) return false;
+    const V = @Vector(16, u8);
+    const sp: V = @splat(0x20);
+    const tab: V = @splat('\t');
+    const del: V = @splat(0x7f);
+    var i: usize = 0;
+    while (i + 16 <= s.len) : (i += 16) {
+        const v: V = s[i..][0..16].*;
+        const lt_sp: @Vector(16, u1) = @bitCast(v < sp);
+        const ne_tab: @Vector(16, u1) = @bitCast(v != tab);
+        const eq_del: @Vector(16, u1) = @bitCast(v == del);
+        const bad: @Vector(16, bool) = @bitCast((lt_sp & ne_tab) | eq_del);
+        if (@reduce(.Or, bad)) return false;
+    }
+    while (i < s.len) : (i += 1) {
+        const b = s[i];
+        if (b != '\t' and (b < 0x20 or b == 0x7f)) return false;
+    }
     return true;
+}
+
+/// Request-target bytes: no space, control byte (<= 0x20), or DEL (0x7f).
+fn isTarget(s: []const u8) bool {
+    const V = @Vector(16, u8);
+    const sp: V = @splat(0x20);
+    const del: V = @splat(0x7f);
+    var i: usize = 0;
+    while (i + 16 <= s.len) : (i += 16) {
+        const v: V = s[i..][0..16].*;
+        const le_sp: @Vector(16, u1) = @bitCast(v <= sp);
+        const eq_del: @Vector(16, u1) = @bitCast(v == del);
+        const bad: @Vector(16, bool) = @bitCast(le_sp | eq_del);
+        if (@reduce(.Or, bad)) return false;
+    }
+    while (i < s.len) : (i += 1) {
+        const b = s[i];
+        if (b <= 0x20 or b == 0x7f) return false;
+    }
+    return true;
+}
+
+/// True when `head` holds any CR not immediately followed by LF, or any LF not immediately preceded by CR.
+fn hasBareCrLf(head: []const u8) bool {
+    if (head.len < 17) {
+        for (head, 0..) |b, i| switch (b) {
+            '\r' => if (i + 1 >= head.len or head[i + 1] != '\n') return true,
+            '\n' => if (i == 0 or head[i - 1] != '\r') return true,
+            else => {},
+        };
+        return false;
+    }
+    if (head[0] == '\n' or head[head.len - 1] == '\r') return true;
+    const n = head.len - 1;
+    const V = @Vector(16, u8);
+    const cr: V = @splat('\r');
+    const lf: V = @splat('\n');
+    var i: usize = 0;
+    while (i + 16 <= n) : (i += 16) {
+        const cur: V = head[i..][0..16].*;
+        const nxt: V = head[i + 1 ..][0..16].*;
+        if (@reduce(.Or, (cur == cr) != (nxt == lf))) return true;
+    }
+    while (i < n) : (i += 1) {
+        if ((head[i] == '\r') != (head[i + 1] == '\n')) return true;
+    }
+    return false;
 }
 
 pub const Error = error{
@@ -52,16 +134,12 @@ pub const Error = error{
 
 /// Checks `head` (through its blank line) whole.
 pub fn check(head: []const u8) Error!void {
-    for (head, 0..) |b, i| switch (b) {
-        '\r' => if (i + 1 >= head.len or head[i + 1] != '\n') return error.BadHead,
-        '\n' => if (i == 0 or head[i - 1] != '\r') return error.BadHead,
-        else => {},
-    };
+    if (hasBareCrLf(head)) return error.BadHead;
     const text = skipEmptyLines(head);
     const first = text[0 .. std.mem.indexOf(u8, text, "\r\n") orelse text.len];
     const line = splitLine(first);
     if (!isToken(line.method) or line.target.len == 0 or first.len != line.method.len + line.target.len + line.version.len + 2) return error.BadHead;
-    for (line.target) |b| if (b <= 0x20 or b == 0x7f) return error.BadHead;
+    if (!isTarget(line.target)) return error.BadHead;
     if (!std.mem.eql(u8, line.version, "HTTP/1.1") and !std.mem.eql(u8, line.version, "HTTP/1.0")) return error.BadHead;
     var hosts: usize = 0;
     var it = fieldLines(head);
@@ -259,4 +337,182 @@ test "http_head: the request line's method and target, whole or cut short" {
     const cut = requestLine("HEAD /health?x=qqqq");
     try std.testing.expectEqualStrings("HEAD", cut.method);
     try std.testing.expectEqualStrings("/health?x=qqqq", cut.target);
+}
+
+test "http_head: isFieldValue, isTarget, isToken, hasBareCrLf, and check match scalar reference across lanes and tails" {
+    const t = std.testing;
+    const Scalar = struct {
+        fn isFieldValueRef(s: []const u8) bool {
+            for (s) |b| if (b != '\t' and (b < 0x20 or b == 0x7f)) return false;
+            return true;
+        }
+        fn isTargetRef(s: []const u8) bool {
+            for (s) |b| if (b <= 0x20 or b == 0x7f) return false;
+            return true;
+        }
+        fn isTokenRef(s: []const u8) bool {
+            if (s.len == 0) return false;
+            for (s) |b| {
+                const ok = std.ascii.isAlphanumeric(b) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", b) != null;
+                if (!ok) return false;
+            }
+            return true;
+        }
+        fn hasBareCrLfRef(head: []const u8) bool {
+            for (head, 0..) |b, i| switch (b) {
+                '\r' => if (i + 1 >= head.len or head[i + 1] != '\n') return true,
+                '\n' => if (i == 0 or head[i - 1] != '\r') return true,
+                else => {},
+            };
+            return false;
+        }
+    };
+
+    const lengths = [_]usize{ 0, 1, 7, 15, 16, 17, 31, 32, 33, 64, 257 };
+    const probe_bytes = [_]u8{ 0x00, 0x08, '\t', '\n', '\r', 0x1f, ' ', '!', ':', 0x7e, 0x7f, 0x80, 0xc3, 0xff };
+
+    // Verify every single byte value 0..255 in both scalar and every vector lane 0..15.
+    var lane_buf: [33]u8 = undefined;
+    for (0..256) |byte_val| {
+        const b: u8 = @intCast(byte_val);
+        const one = [_]u8{b};
+        try t.expectEqual(Scalar.isFieldValueRef(&one), isFieldValue(&one));
+        try t.expectEqual(Scalar.isTargetRef(&one), isTarget(&one));
+        try t.expectEqual(Scalar.isTokenRef(&one), isToken(&one));
+
+        // Probe inside a 33-byte buffer at lanes 0..15, lane 31, and tail lane 32.
+        const positions = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 31, 32 };
+        for (positions) |pos| {
+            @memset(&lane_buf, 'A');
+            lane_buf[pos] = b;
+            try t.expectEqual(Scalar.isFieldValueRef(&lane_buf), isFieldValue(&lane_buf));
+            try t.expectEqual(Scalar.isTargetRef(&lane_buf), isTarget(&lane_buf));
+            try t.expectEqual(Scalar.isTokenRef(&lane_buf), isToken(&lane_buf));
+        }
+    }
+
+    // Length sweep with valid baseline (including obs-text 0x80..0xFF and '\t' for field values)
+    // and injected probes at every lane 0..15, last vector lane, and tail positions.
+    var buf: [257]u8 = undefined;
+    for (lengths) |len| {
+        // 1. isFieldValue: valid high bytes 0x80..0xFF + tab + printable ASCII.
+        for (0..len) |i| {
+            buf[i] = switch (i % 4) {
+                0 => '\t',
+                1 => ' ',
+                2 => @intCast(0x21 + (i % 94)),
+                else => @intCast(0x80 + (i % 128)),
+            };
+        }
+        try t.expect(isFieldValue(buf[0..len]));
+        for (probe_bytes) |pb| {
+            for (0..len) |pos| {
+                // For 257, test lanes 0..16, 30..33, 63..65, and final 17 tail bytes.
+                if (len > 64 and pos > 16 and (pos < 30 or pos > 33) and (pos < 63 or pos > 65) and pos + 17 < len) continue;
+                const saved = buf[pos];
+                buf[pos] = pb;
+                try t.expectEqual(Scalar.isFieldValueRef(buf[0..len]), isFieldValue(buf[0..len]));
+                buf[pos] = saved;
+            }
+        }
+
+        // 2. isTarget: valid visible ASCII and high bytes 0x80..0xFF.
+        for (0..len) |i| buf[i] = if (i % 5 == 0) @intCast(0x80 + (i % 128)) else @intCast(0x21 + (i % 94));
+        try t.expect(isTarget(buf[0..len]));
+        for (probe_bytes) |pb| {
+            for (0..len) |pos| {
+                if (len > 64 and pos > 16 and (pos < 30 or pos > 33) and (pos < 63 or pos > 65) and pos + 17 < len) continue;
+                const saved = buf[pos];
+                buf[pos] = pb;
+                try t.expectEqual(Scalar.isTargetRef(buf[0..len]), isTarget(buf[0..len]));
+                buf[pos] = saved;
+            }
+        }
+
+        // 3. isToken: alphanumeric + '-' + '_', plus rare tchar symbols and invalid bytes.
+        for (0..len) |i| buf[i] = if (i % 7 == 0) '-' else if (i % 11 == 0) '_' else @intCast('a' + (i % 26));
+        try t.expectEqual(Scalar.isTokenRef(buf[0..len]), isToken(buf[0..len]));
+        const token_probes = [_]u8{ 0x00, '\t', '\n', '\r', 0x1f, ' ', '!', '#', '$', '%', '&', '\'', '*', '+', '.', '^', '`', '|', '~', ':', '(', '/', 0x7f, 0x80, 0xff };
+        for (token_probes) |pb| {
+            for (0..len) |pos| {
+                if (len > 64 and pos > 16 and (pos < 30 or pos > 33) and (pos < 63 or pos > 65) and pos + 17 < len) continue;
+                const saved = buf[pos];
+                buf[pos] = pb;
+                try t.expectEqual(Scalar.isTokenRef(buf[0..len]), isToken(buf[0..len]));
+                buf[pos] = saved;
+            }
+        }
+
+        // 4. hasBareCrLf: valid CRLF pairs (including straddling 15->16 and 31->32) and bare CR/LF.
+        @memset(buf[0..len], 'x');
+        try t.expectEqual(Scalar.hasBareCrLfRef(buf[0..len]), hasBareCrLf(buf[0..len]));
+        for (0..len) |pos| {
+            if (len > 64 and pos > 17 and (pos < 30 or pos > 33) and pos + 17 < len) continue;
+            // Bare CR
+            buf[pos] = '\r';
+            try t.expectEqual(Scalar.hasBareCrLfRef(buf[0..len]), hasBareCrLf(buf[0..len]));
+            // Bare LF
+            buf[pos] = '\n';
+            try t.expectEqual(Scalar.hasBareCrLfRef(buf[0..len]), hasBareCrLf(buf[0..len]));
+            // Valid CRLF pair at (pos, pos+1)
+            if (pos + 1 < len) {
+                buf[pos] = '\r';
+                buf[pos + 1] = '\n';
+                try t.expectEqual(Scalar.hasBareCrLfRef(buf[0..len]), hasBareCrLf(buf[0..len]));
+                // Reversed LFCR
+                buf[pos] = '\n';
+                buf[pos + 1] = '\r';
+                try t.expectEqual(Scalar.hasBareCrLfRef(buf[0..len]), hasBareCrLf(buf[0..len]));
+                // Double CR before LF
+                if (pos + 2 < len) {
+                    buf[pos] = '\r';
+                    buf[pos + 1] = '\r';
+                    buf[pos + 2] = '\n';
+                    try t.expectEqual(Scalar.hasBareCrLfRef(buf[0..len]), hasBareCrLf(buf[0..len]));
+                    buf[pos + 2] = 'x';
+                }
+                buf[pos + 1] = 'x';
+            }
+            buf[pos] = 'x';
+        }
+    }
+
+    // End-to-end check() on realistic long request head with valid tabs/high-bytes and injected bad bytes.
+    const a = t.allocator;
+    const valid_head =
+        "POST /v1/chat/completions?stream=true&session=0123456789abcdef HTTP/1.1\r\n" ++
+        "Host: localhost:8080\r\n" ++
+        "X-Long-Header-Value-For-Simd: \tabcdefghijklmnopqrstuvwxyz0123456789\x80\xff\t\r\n" ++
+        "X-Short: ok\r\n\r\n";
+    try check(valid_head);
+
+    const bad_cases = [_][]const u8{
+        // Control byte in target at lane 15 of target
+        "GET /0123456789abcd\x1f/end HTTP/1.1\r\nHost: h\r\n\r\n",
+        // DEL in target at lane 15 of target
+        "GET /0123456789abcd\x7f/end HTTP/1.1\r\nHost: h\r\n\r\n",
+        // NUL in header value at lane 15 of value
+        "GET /ok HTTP/1.1\r\nX-A:0123456789abcde\x00tail\r\n\r\n",
+        // DEL in header value at lane 15 of value
+        "GET /ok HTTP/1.1\r\nX-A:0123456789abcde\x7ftail\r\n\r\n",
+        // Bare LF straddling index 15/16
+        "GET /0123456789\n HTTP/1.1\r\nHost: h\r\n\r\n",
+        // Bare CR at end
+        "GET /ok HTTP/1.1\r\nHost: h\r\n\r",
+    };
+    for (bad_cases) |bad| {
+        try t.expectError(error.BadHead, check(bad));
+    }
+
+    // Dynamic check() with valid CRLF crossing index 15->16 and 31->32.
+    var dyn: std.ArrayList(u8) = .empty;
+    defer dyn.deinit(a);
+    try dyn.appendSlice(a, "GET /1234567890 HTTP/1.1\r\n");
+    for (0..8) |k| {
+        var line_buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&line_buf, "X-Header-{d}: 0123456789abcdef\tvalue-{d}\r\n", .{ k, k });
+        try dyn.appendSlice(a, line);
+    }
+    try dyn.appendSlice(a, "\r\n");
+    try check(dyn.items);
 }

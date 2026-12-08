@@ -259,6 +259,30 @@ fn readExact(conn: Transport, buf: []u8, deadline_ms: ?i64, fallback_limit_ms: ?
     }
 }
 
+/// Applies RFC 6455 §5.3 4-byte repeating XOR masking/unmasking in place.
+fn applyMask(payload: []u8, mask_key: [4]u8) void {
+    const key32: u32 = @bitCast(mask_key);
+    var i: usize = 0;
+    if (payload.len >= 32) {
+        const m32: @Vector(32, u8) = @bitCast(@as(@Vector(8, u32), @splat(key32)));
+        while (i + 32 <= payload.len) : (i += 32) {
+            const v: @Vector(32, u8) = payload[i..][0..32].*;
+            payload[i..][0..32].* = v ^ m32;
+        }
+    }
+    if (i + 16 <= payload.len) {
+        const m16: @Vector(16, u8) = @bitCast(@as(@Vector(4, u32), @splat(key32)));
+        const v: @Vector(16, u8) = payload[i..][0..16].*;
+        payload[i..][0..16].* = v ^ m16;
+        i += 16;
+    }
+    while (i + 4 <= payload.len) : (i += 4) {
+        const v: u32 = @bitCast(payload[i..][0..4].*);
+        payload[i..][0..4].* = @bitCast(v ^ key32);
+    }
+    while (i < payload.len) : (i += 1) payload[i] ^= mask_key[i & 3];
+}
+
 /// One frame. The wait for its first byte has no limit (a socket idle between messages); once the first byte arrives,
 /// the remainder of the frame must complete within `frame_limit_ms` (total per-frame deadline when `conn` provides
 /// `nowMs`, or per-read limit on test mocks without a clock), so a frame dripped past the limit is dropped.
@@ -303,7 +327,7 @@ fn readFrame(conn: Transport, allocator: std.mem.Allocator, limit: usize, frame_
     const payload = try allocator.alloc(u8, len_usize);
     errdefer allocator.free(payload);
     if (len_usize > 0) try readExact(conn, payload, frame_deadline, frame_limit_ms);
-    for (payload, 0..) |*b, i| b.* ^= mask_key[i & 3];
+    applyMask(payload, mask_key);
 
     const ext_len: usize = if (len7 == 126) 2 else if (len7 == 127) 8 else 0;
     return .{ .opcode = opcode, .fin = fin, .payload = payload, .wire = 2 + ext_len + 4 + len_usize };
@@ -501,7 +525,7 @@ fn buildClientFrame(allocator: std.mem.Allocator, opcode: Opcode, fin: bool, pay
     try buf.appendSlice(allocator, &mask_key);
     const start = buf.items.len;
     try buf.appendSlice(allocator, payload);
-    for (buf.items[start..], 0..) |*b, i| b.* ^= mask_key[i & 3];
+    applyMask(buf.items[start..], mask_key);
     return try buf.toOwnedSlice(allocator);
 }
 
@@ -816,4 +840,62 @@ test "readFrame enforces a single per-frame deadline across dripped reads" {
     ws.frame_limit_ms = 40;
     defer ws.deinit(a);
     try testing.expectError(error.ReadStalled, ws.readMessage(a));
+}
+
+test "applyMask: bit-exact scalar parity across lengths, unaligned offsets, asymmetric keys, and round-trip" {
+    const Scalar = struct {
+        fn apply(payload: []u8, mask_key: [4]u8) void {
+            for (payload, 0..) |*b, i| b.* ^= mask_key[i & 3];
+        }
+    };
+
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 259 };
+    const keys = [_][4]u8{
+        .{ 0x01, 0x23, 0x45, 0x67 },
+        .{ 0xAA, 0xBB, 0xCC, 0xDD },
+        .{ 0xFF, 0x00, 0x80, 0x7F },
+        .{ 0x00, 0x00, 0x00, 0x00 },
+        .{ 0xDE, 0xAD, 0xBE, 0xEF },
+    };
+    const offsets = [_]usize{ 0, 1, 2, 3, 7 };
+
+    var orig_backing: [272]u8 = undefined;
+    var got_backing: [272]u8 = undefined;
+    var ref_backing: [272]u8 = undefined;
+    for (&orig_backing, 0..) |*b, idx| b.* = @truncate(idx *% 73 +% 19);
+
+    for (keys) |key| {
+        for (offsets) |off| {
+            for (lengths) |len| {
+                const orig = orig_backing[off .. off + len];
+                const got = got_backing[off .. off + len];
+                const ref = ref_backing[off .. off + len];
+                @memcpy(got, orig);
+                @memcpy(ref, orig);
+
+                applyMask(got, key);
+                Scalar.apply(ref, key);
+                try testing.expectEqualSlices(u8, ref, got);
+
+                // Applying the same mask key a second time must restore the exact original bytes.
+                applyMask(got, key);
+                try testing.expectEqualSlices(u8, orig, got);
+            }
+        }
+    }
+
+    // End-to-end framing round-trip with a 259-byte payload exercising 32B/16B/4B/1B mask paths.
+    const a = testing.allocator;
+    var payload: [259]u8 = undefined;
+    for (&payload, 0..) |*b, idx| b.* = @intCast('a' + (idx % 26));
+    const wire = try buildClientFrame(a, .text, true, &payload);
+    defer a.free(wire);
+    var mock = MockConn.init(a, wire);
+    defer mock.deinit();
+    var ws = WsConn(MockConn).init(&mock, &test_limit);
+    defer ws.deinit(a);
+    const msg = try ws.readMessage(a);
+    defer a.free(msg.payload);
+    try testing.expectEqual(Opcode.text, msg.opcode);
+    try testing.expectEqualSlices(u8, &payload, msg.payload);
 }

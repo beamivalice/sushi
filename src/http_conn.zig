@@ -642,7 +642,21 @@ pub fn closeEmbeddedListener(io: std.Io, listener: *std.Io.net.Server, client: ?
 }
 
 fn headerValueSafe(value: []const u8) bool {
-    for (value) |c| if (c < 0x20 or c == 0x7f) return false;
+    const V = @Vector(16, u8);
+    const sp: V = @splat(0x20);
+    const del: V = @splat(0x7f);
+    var i: usize = 0;
+    while (i + 16 <= value.len) : (i += 16) {
+        const v: V = value[i..][0..16].*;
+        const lt_sp: @Vector(16, u1) = @bitCast(v < sp);
+        const eq_del: @Vector(16, u1) = @bitCast(v == del);
+        const bad: @Vector(16, bool) = @bitCast(lt_sp | eq_del);
+        if (@reduce(.Or, bad)) return false;
+    }
+    while (i < value.len) : (i += 1) {
+        const c = value[i];
+        if (c < 0x20 or c == 0x7f) return false;
+    }
     return true;
 }
 
@@ -3827,4 +3841,53 @@ test "SocketWriter.drain short-circuits immediately when w.err is latched withou
     _ = std.c.shutdown(sv[0], std.posix.SHUT.WR);
     var after: [256]u8 = undefined;
     try t.expectEqual(@as(usize, 0), readAllFromPair(sv[1], &after).len);
+}
+
+test "headerValueSafe: bit-exact scalar parity across lengths, lanes, tails, tabs, and high bytes" {
+    const t = std.testing;
+    const Scalar = struct {
+        fn ref(value: []const u8) bool {
+            for (value) |c| if (c < 0x20 or c == 0x7f) return false;
+            return true;
+        }
+    };
+
+    // Exhaustive single-byte and per-lane check for all 256 byte values.
+    var lane_buf: [33]u8 = undefined;
+    for (0..256) |byte_val| {
+        const b: u8 = @intCast(byte_val);
+        const one = [_]u8{b};
+        try t.expectEqual(Scalar.ref(&one), headerValueSafe(&one));
+
+        const positions = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 31, 32 };
+        for (positions) |pos| {
+            @memset(&lane_buf, 'x');
+            lane_buf[pos] = b;
+            try t.expectEqual(Scalar.ref(&lane_buf), headerValueSafe(&lane_buf));
+        }
+    }
+
+    const lengths = [_]usize{ 0, 1, 7, 15, 16, 17, 31, 32, 33, 64, 257 };
+    // Note: '\t' (0x09) MUST be rejected by headerValueSafe (c < 0x20), unlike http_head.isFieldValue.
+    const invalid_bytes = [_]u8{ 0x00, 0x01, '\t', '\n', '\r', 0x1f, 0x7f };
+    var buf: [257]u8 = undefined;
+
+    for (lengths) |len| {
+        // Fill with valid printable ASCII + high bytes 0x80..0xFF.
+        for (0..len) |i| {
+            buf[i] = if (i % 3 == 0) @intCast(0x80 + (i % 128)) else @intCast(0x20 + (i % 95));
+        }
+        try t.expect(headerValueSafe(buf[0..len]));
+
+        for (invalid_bytes) |bad| {
+            for (0..len) |pos| {
+                if (len > 64 and pos > 16 and (pos < 30 or pos > 33) and (pos < 63 or pos > 65) and pos + 17 < len) continue;
+                const saved = buf[pos];
+                buf[pos] = bad;
+                try t.expect(!headerValueSafe(buf[0..len]));
+                try t.expectEqual(Scalar.ref(buf[0..len]), headerValueSafe(buf[0..len]));
+                buf[pos] = saved;
+            }
+        }
+    }
 }
