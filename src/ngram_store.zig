@@ -1,5 +1,6 @@
 //! BF16 safetensors n-gram embedding table store (`Bf16NgramStore`).
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("expert_io.zig");
 const engram_store = @import("engram_store.zig");
 const catalog_mod = @import("checkpoint_catalog.zig");
@@ -235,12 +236,35 @@ pub const Bf16NgramStore = struct {
 
     pub fn decodeRowBytes(self: *const Bf16NgramStore, raw: []const u8, out: []f32) !void {
         if (raw.len != @as(usize, self.dim) * 2 or out.len != self.dim) return error.InvalidNgramOutput;
-        for (0..self.dim) |j| {
-            const bits = std.mem.readInt(u16, raw[j * 2 ..][0..2], .little);
-            out[j] = @bitCast(@as(u32, bits) << 16);
-        }
+        decodeBf16Row(raw, out);
     }
 };
+
+/// Decodes `out.len` little-endian BF16 values from `bytes` (`bytes.len == out.len * 2`) into
+/// bit-exact IEEE-754 FP32 values (zero-extending each 16-bit lane and shifting left by 16 bits).
+pub fn decodeBf16Row(bytes: []const u8, out: []f32) void {
+    std.debug.assert(bytes.len == out.len * 2);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch.endian() == .little) {
+        const shift16: @Vector(16, u5) = @splat(16);
+        while (i + 16 <= out.len) : (i += 16) {
+            const raw = @as(*align(1) const @Vector(16, u16), @ptrCast(bytes[i * 2 ..][0..32])).*;
+            const bits = @as(@Vector(16, u32), raw) << shift16;
+            out[i..][0..16].* = @bitCast(bits);
+        }
+        if (i + 8 <= out.len) {
+            const shift8: @Vector(8, u5) = @splat(16);
+            const raw = @as(*align(1) const @Vector(8, u16), @ptrCast(bytes[i * 2 ..][0..16])).*;
+            const bits = @as(@Vector(8, u32), raw) << shift8;
+            out[i..][0..8].* = @bitCast(bits);
+            i += 8;
+        }
+    }
+    while (i < out.len) : (i += 1) {
+        const bits = std.mem.readInt(u16, bytes[i * 2 ..][0..2], .little);
+        out[i] = @bitCast(@as(u32, bits) << 16);
+    }
+}
 
 test "bf16 ngram store gathers rows across safetensors shards" {
     const t = std.testing;
@@ -300,4 +324,81 @@ test "ngram: a prefix-only key is not an n-gram tensor" {
     try t.expectEqualStrings("model.language_model.layers.", key.prefix);
     try t.expectEqual(@as(u16, 3), key.layer);
     try t.expectEqual(@as(u16, 2), key.shard);
+}
+
+test "ngram: vectorized bf16 decodeRowBytes matches scalar bit-for-bit across lengths, unaligned slices, and special values" {
+    const t = std.testing;
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 128, 160, 256 };
+    const specials = [_]u16{
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x3F80, // 1.0
+        0xBF80, // -1.0
+        0x0001, // min subnormal
+        0x7F7F, // max finite
+        0x7F80, // +Inf
+        0xFF80, // -Inf
+        0x7FC0, // qNaN
+        0x7F81, // sNaN
+        0xFFFF, // -NaN
+    };
+
+    // Test every required row length with both aligned and odd-address (unaligned) byte slices,
+    // plus non-16-byte-aligned f32 output slices.
+    var raw_backing: [256 * 2 + 4]u8 = undefined;
+    var out_backing: [256 + 2]f32 = undefined;
+    for (lengths) |len| {
+        const store: Bf16NgramStore = .{
+            .allocator = t.allocator,
+            .files = &.{},
+            .shards = &.{},
+            .rows_per_shard = 1,
+            .rows = 1,
+            .dim = @intCast(len),
+        };
+        for ([_]usize{ 0, 1, 3 }) |byte_align_off| {
+            const raw = raw_backing[byte_align_off .. byte_align_off + len * 2];
+            for (0..len) |j| {
+                const w: u16 = if (j < specials.len) specials[j] else @truncate(j *% 0x9E37 +% byte_align_off *% 17 +% 0x0103);
+                std.mem.writeInt(u16, raw[j * 2 ..][0..2], w, .little);
+            }
+            for ([_]usize{ 0, 1 }) |out_off| {
+                const out = out_backing[out_off .. out_off + len];
+                @memset(out, @bitCast(@as(u32, 0xDEADBEEF)));
+                try store.decodeRowBytes(raw, out);
+                for (0..len) |j| {
+                    const expected_bits: u32 = @as(u32, std.mem.readInt(u16, raw[j * 2 ..][0..2], .little)) << 16;
+                    const got_bits: u32 = @bitCast(out[j]);
+                    try t.expectEqual(expected_bits, got_bits);
+                }
+            }
+        }
+    }
+
+    // Exhaustive check across all 65,536 possible BF16 bit patterns from an odd-address byte slice.
+    const all_raw_buf = try t.allocator.alloc(u8, 65536 * 2 + 1);
+    defer t.allocator.free(all_raw_buf);
+    const all_raw = all_raw_buf[1..];
+    for (0..65536) |v| {
+        std.mem.writeInt(u16, all_raw[v * 2 ..][0..2], @intCast(v), .little);
+    }
+    const all_out = try t.allocator.alloc(f32, 65536);
+    defer t.allocator.free(all_out);
+    decodeBf16Row(all_raw, all_out);
+    for (0..65536) |v| {
+        const expected_bits: u32 = @as(u32, @intCast(v)) << 16;
+        try t.expectEqual(expected_bits, @as(u32, @bitCast(all_out[v])));
+    }
+
+    // Dimension mismatch validation stays intact.
+    const store8: Bf16NgramStore = .{
+        .allocator = t.allocator,
+        .files = &.{},
+        .shards = &.{},
+        .rows_per_shard = 1,
+        .rows = 1,
+        .dim = 8,
+    };
+    try t.expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..14], out_backing[0..8]));
+    try t.expectError(error.InvalidNgramOutput, store8.decodeRowBytes(raw_backing[0..16], out_backing[0..7]));
 }
