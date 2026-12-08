@@ -287,10 +287,12 @@ fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *
     defer scratch.deinit();
     const o = &scratch;
     const k = ci(cfg.top_k);
+    real.profile.gap(); // wo/attn_sconv + mlp depthAttend/norm de esta capa: van al `resto`
     const r = try prim.route(o, x, try need(gw.gate_w[l]), try need(gw.gate_bias[l]), k, cfg.route_scale);
     try mlx.check(mlx.mlx_array_eval(r.picks));
     const t: usize = @intCast(mlx.getShape(r.picks)[0]);
     const picks = (mlx.mlx_array_data_uint32(r.picks) orelse return error.HostRead)[0 .. t * @as(usize, @intCast(k))];
+    try real.profile.lap(3, null); // fase 3: route + eval de picks + lectura en el host
     const n_e: usize = cfg.experts;
     const pa = std.heap.page_allocator;
     const local = try pa.alloc(u32, n_e);
@@ -308,6 +310,7 @@ fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *
         }
     }
     const rb = try experts.subset(outer.s, l, uniq[0..n_uniq]);
+    try real.profile.lap(4, null); // fase 4: armar el Ragged del subconjunto (pread + subida)
     const picks_loc = try pa.alloc(u32, picks.len);
     defer pa.free(picks_loc);
     for (picks, picks_loc) |p, *dst| dst.* = local[p];
@@ -316,6 +319,7 @@ fn moeStq(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr, experts: *
     // El grafo lazy retiene los bancos de la capa hasta evaluarse; evaluar aquí libera el pack de
     // la capa anterior cuando `StqExperts` lo suelta (si no, los 137 GB quedan residentes).
     try mlx.check(mlx.mlx_array_eval(out));
+    try real.profile.lap(5, null); // fase 5: routed (kernels STQ)
     return outer.own(out);
 }
 
@@ -366,6 +370,7 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     const split_sum = 2 * kvhd + qdim + rdim + qdim + ci(cfg.heads);
     const eps = cfg.rms_norm_eps;
     if (ids.len == 0) return error.ShapeMismatch;
+    if (real.profile.on and ids.len == 1) real.profile.arm();
     const base: usize = state.pos;
     const total = base + ids.len;
 
@@ -384,6 +389,9 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
     defer srcs.deinit(allocator);
 
     for (0..cfg.n_layers) |l| {
+        // Wo/attn_sconv/mlp depthAttend/finalize de la capa anterior (y el embed del paso) no
+        // tienen fase propia: van al `resto`.
+        real.profile.gap();
         // Un grafo scratch por capa (un `Ops` guarda un número acotado de arrays); lo que la
         // siguiente capa lee (`partial`, los blocks cerrados) pasa a `o`.
         var lo = Ops{ .s = so.s };
@@ -408,6 +416,10 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
             streams[1] = try lo.rms(streams[1], try need(gw.k_input_norm[l]), eps);
             streams[2] = try lo.rms(streams[2], try need(gw.v_input_norm[l]), eps);
         }
+        if (real.profile.on and real.profile.active) {
+            for (0..n_streams) |i| try mlx.check(mlx.mlx_array_eval(streams[i]));
+        }
+        try real.profile.lap(0, null); // fase 0: depth attention + normas
 
         // kvqr: una fuente -> una proyección; tres -> k de sources.k, v de sources.v, el resto de sources.q.
         const kvqr = try need(gw.kvqr[l]);
@@ -444,9 +456,12 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
         }
         try appendHist(&lo, &state.k_hist[l], k_conv);
         try appendHist(&lo, &state.v_hist[l], v_conv);
+        try real.profile.lap(1, state.k_hist[l]); // fase 1: proyección kvqr + convs (evalua la historia)
+        try real.profile.lap(1, state.v_hist[l]);
 
         const scales: prim.Scales = .{ .q = gw.q_l2_scale[l], .k = null, .r = gw.r_l2_scale[l] };
         const attn_out = try prim.attention(&lo, attnLayer(cfg, l), q, try need(state.k_hist[l]), try need(state.v_hist[l]), r, gate, sinks, scales, try need(gw.rel_proj[l]), q_pos, kv_pos);
+        try real.profile.lap(2, attn_out); // fase 2: atención
         const aco = try prim.shortConv(&lo, try linear(&lo, attn_out, try need(gw.wo[l])), try need(gw.attn_sconv[l]), state.attn_state[l]);
         try putState(&state.attn_state[l], aco.tail);
         const attention = aco.out;
@@ -459,6 +474,9 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
         if (boundary) try srcs.append(allocator, attention);
         const mlp_raw = try prim.depthAttend(&lo, srcs.items, if (boundary) null else attention, try row(&lo, gw.mlp_queries, l, H), cfg.normalize_values);
         const mlp_in = try lo.rms(mlp_raw, try need(gw.mlp_norm[l]), eps);
+        // Sincroniza wo/attn_sconv + mlp depthAttend/norm ANTES de la fase 3, para que su GPU no
+        // se cobre en el route: el `gap` de `moeStq` los pasa al `resto`.
+        if (real.profile.on and real.profile.active) try mlx.check(mlx.mlx_array_eval(mlp_in));
         const mlp_out_moe = switch (moe) {
             .dense => try moeDense(&lo, cfg, gw, l, mlp_in),
             .stq => |ex| try moeStq(&lo, cfg, gw, l, mlp_in, ex),
@@ -475,16 +493,21 @@ pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, 
         } else {
             partial = try so.own(try Ops.share(try lo.binary(.add, partial, sum)));
         }
+        // Igual arriba: el mlp_sconv + finalize de esta capa se fuerzan aquí para que el `gap` del
+        // siguiente trozo (al `resto`) no cargue su GPU en la fase 0 de la capa siguiente.
+        if (real.profile.on and real.profile.active) try mlx.check(mlx.mlx_array_eval(partial));
     }
 
     state.pos = @intCast(total);
 
     // compute_output + final norm + lm_head + softcap + la máscara de vocabulario.
+    real.profile.gap(); // mlp_sconv + finalize de la última capa: van al `resto`
     srcs.clearRetainingCapacity();
     try srcs.appendSlice(allocator, blocks.items);
     try srcs.append(allocator, partial);
     const hidden = try so.rms(try prim.depthAttend(&so, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, eps);
     const logits = try logitHead(&so, allocator, cfg, gw, hidden);
+    try real.profile.lap(6, logits); // fase 6: salida (output query, lm_head, softcap)
     return o.own(try Ops.share(logits));
 }
 
