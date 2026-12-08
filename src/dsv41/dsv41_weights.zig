@@ -1020,6 +1020,15 @@ pub fn submitAll(xs: []const A) !void {
     try asyncEval(v);
 }
 
+/// Flushes any pending slice updates on Cooler engine arrays into the open pass without committing a CB.
+/// Only needed when `!plan_api.planned()` (under planned execution `Rows.put` and `Ring.write` land eagerly).
+pub fn settleEngineArrays(xs: []const A) !void {
+    if (plan_api.planned()) return;
+    for (xs) |a| {
+        if (a.ctx != null and mlx.engine.isOurs(a)) try mlx.engine.settleNow(a);
+    }
+}
+
 pub fn waitFree(x: A) !void {
     defer _ = mlx.mlx_array_free(x);
     try mlx.check(mlx.mlx_array_eval(x));
@@ -1170,13 +1179,13 @@ pub const Unresolved = struct {
     pred: A = none,
     pred_layer: usize = 0,
     pred_visit: usize = 0,
+    /// True when `queueOpaque` already submitted `idx` (and `ride`/`pred`) in a committed CB before MoE.
+    early_submitted: bool = false,
     kept: exl3.rate_groups.Kept = .{},
 
     pub fn deinit(self: *Unresolved) void {
         self.kept.deinit();
-        for ([_]A{ self.h, self.idx, self.wts, self.x1, self.post, self.comb, self.pre, self.pred }) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
+        for ([_]*A{ &self.h, &self.idx, &self.wts, &self.x1, &self.post, &self.comb, &self.pre, &self.pred }) |a| freeHandle(a);
     }
 };
 
@@ -1188,8 +1197,12 @@ pub const Undo = struct {
     st: *State,
     li: usize,
     fixed: bool,
+    /// True when this undo holds narrow-arena `ownedRows` copies (slots 1..3 of a deep speculative ring on Cooler),
+    /// keeping every persistent `State` buffer `sole` without allocating extra `State.spec_undo` rings.
+    arena_copy: bool = false,
     win_saved: bool = false,
     win_extra: bool = false,
+    win_copy: A = none,
     ring: mlx_pages.InPlace = .none,
     comp_used: usize,
     idx_used: usize,
@@ -1206,9 +1219,19 @@ pub const Undo = struct {
     head_dim: usize,
 
     pub fn take(c: *const Config, st: *State, li: usize, rows: usize, s: S) !Undo {
+        return takeAt(c, st, li, rows, s, true);
+    }
+
+    /// Snapshots layer `li`'s mutable state before a speculative successor runs.
+    /// - `use_fixed_slot == true`: uses `st.spec_undo` (pre-allocated slot 0) when available.
+    /// - `use_fixed_slot == false` on Cooler (`mlx.engine.isStream(s)`): copies into narrow-arena scratch tensors via
+    ///   `store_mod.ownedRows` so persistent `State` rings/pending buffers stay `sole` and free before `endNarrow()`.
+    pub fn takeAt(c: *const Config, st: *State, li: usize, rows: usize, s: S, use_fixed_slot: bool) !Undo {
         const ls = &st.layers[li];
         const v = if (st.verify) |*vv| vv else null;
-        const su_win: ?*store_mod.Ring = if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap)
+        const su_win: ?*store_mod.Ring = if (!use_fixed_slot)
+            null
+        else if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap)
             &st.spec_undo.win
         else if (st.spec_undo.win_extra.cap > 0 and st.spec_undo.win_extra.cap == ls.win.cap)
             &st.spec_undo.win_extra
@@ -1248,6 +1271,53 @@ pub const Undo = struct {
                 .s = s,
                 .ratio = r,
                 .head_dim = hd,
+            };
+        }
+        if (!use_fixed_slot and mlx.engine.isStream(s)) {
+            const win_saved = rows > 1;
+            var win_copy = none;
+            errdefer freeHandle(&win_copy);
+            if (win_saved) win_copy = try store_mod.ownedRows(ls.win.buf.array, ls.win.cap, s);
+            const kv_rows = store_mod.rowsOf(ls.pend_kv);
+            const gate_rows = store_mod.rowsOf(ls.pend_gate);
+            var pend_kv = none;
+            errdefer freeHandle(&pend_kv);
+            var pend_gate = none;
+            errdefer freeHandle(&pend_gate);
+            if (kv_rows > 0) pend_kv = try store_mod.ownedRows(ls.pend_kv, kv_rows, s);
+            if (gate_rows > 0) pend_gate = try store_mod.ownedRows(ls.pend_gate, gate_rows, s);
+            var v_kv_rows: usize = 0;
+            var v_gate_rows: usize = 0;
+            var verify_kv = none;
+            errdefer freeHandle(&verify_kv);
+            var verify_gate = none;
+            errdefer freeHandle(&verify_gate);
+            if (v) |vv| {
+                v_kv_rows = store_mod.rowsOf(vv.pend_kv[li]);
+                v_gate_rows = store_mod.rowsOf(vv.pend_gate[li]);
+                if (v_kv_rows > 0) verify_kv = try store_mod.ownedRows(vv.pend_kv[li], v_kv_rows, s);
+                if (v_gate_rows > 0) verify_gate = try store_mod.ownedRows(vv.pend_gate[li], v_gate_rows, s);
+            }
+            return .{
+                .st = st,
+                .li = li,
+                .fixed = false,
+                .arena_copy = true,
+                .win_saved = win_saved,
+                .win_copy = win_copy,
+                .comp_used = if (ls.comp) |rc| rc.used else 0,
+                .idx_used = if (ls.idx_k) |rc| rc.used else 0,
+                .pend_kv = pend_kv,
+                .pend_gate = pend_gate,
+                .verify_kv = verify_kv,
+                .verify_gate = verify_gate,
+                .pend_kv_rows = kv_rows,
+                .pend_gate_rows = gate_rows,
+                .verify_kv_rows = v_kv_rows,
+                .verify_gate_rows = v_gate_rows,
+                .s = s,
+                .ratio = c.ratios[li],
+                .head_dim = c.head_dim,
             };
         }
         return .{
@@ -1303,6 +1373,36 @@ pub const Undo = struct {
             }
             return;
         }
+        if (self.arena_copy) {
+            if (self.win_saved and self.win_copy.ctx != null) {
+                try ls.win.writeAll(self.win_copy, self.s);
+            }
+            if (self.ratio > 1) {
+                if (ls.pend_kv_buf != null) {
+                    try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, self.pend_kv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
+                } else {
+                    give(&ls.pend_kv, &self.pend_kv);
+                }
+                if (ls.pend_gate_buf != null) {
+                    try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, self.pend_gate, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
+                } else {
+                    give(&ls.pend_gate, &self.pend_gate);
+                }
+                if (self.st.verify) |*v| {
+                    if (self.st.verify_pend_kv[self.li] != null) {
+                        try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], self.verify_kv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                    } else {
+                        give(&v.pend_kv[self.li], &self.verify_kv);
+                    }
+                    if (self.st.verify_pend_gate[self.li] != null) {
+                        try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], self.verify_gate, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                    } else {
+                        give(&v.pend_gate[self.li], &self.verify_gate);
+                    }
+                }
+            }
+            return;
+        }
         if (self.ring.array.ctx != null) {
             ls.win.buf.deinit();
             ls.win.buf = self.ring;
@@ -1318,9 +1418,8 @@ pub const Undo = struct {
 
     pub fn deinit(self: *Undo) void {
         self.ring.deinit();
-        for ([_]A{ self.pend_kv, self.pend_gate, self.verify_kv, self.verify_gate }) |a| if (a.ctx != null) {
-            _ = mlx.mlx_array_free(a);
-        };
+        self.ring = .none;
+        for ([_]*A{ &self.win_copy, &self.pend_kv, &self.pend_gate, &self.verify_kv, &self.verify_gate }) |a| freeHandle(a);
     }
 };
 
@@ -1453,6 +1552,9 @@ pub const Shared = struct {
     img: A = none,
     /// The layer being built queues its routed chain from the cache map, and the record it leaves for `settleRecord`.
     spec_on: bool = false,
+    /// True when the current speculative streamed layer rides the open multi-layer CB (suppressing `queueOpaque`'s
+    /// mid-layer `submitWith` and trailing `asyncEval` until the `K`-layer CB batch flushes).
+    spec_ride_cb: bool = false,
     spec: ?Unresolved = null,
     /// The positions and group counts the layers of the pass have in common.
     index_keys: [8]IndexKey = undefined,

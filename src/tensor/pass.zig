@@ -775,6 +775,13 @@ pub const Scheduler = struct {
         self.next_out.clearRetainingCapacity();
     }
 
+    /// Whether the open pass may kick early to keep the GPU fed: always kicks when the GPU is idle (`gpu_idle`),
+    /// or during a cold-start burst ramp while fewer than 2 CBs are already flying (`burst and flying_len < 2`).
+    /// Once >= 2 CBs are in flight, coalesced multi-layer passes stay intact instead of shattering mid-pass.
+    pub fn earlyKickCondition(burst: bool, gpu_idle: bool, flying_len: usize) bool {
+        return gpu_idle or (burst and flying_len < 2);
+    }
+
     /// The open pass, begun now if none is. Work encoded while the GPU has none of ours to run is handed over early,
     /// in steps that double, so the GPU starts on a draft or a layer while the host still builds the rest of it.
     pub fn openPass(self: *Scheduler, env: ExecEnv, kernel_prof_on: bool) Error!metal.Pass {
@@ -783,7 +790,7 @@ pub const Scheduler = struct {
                 if (kernel_prof_on and self.pass_dispatches > 0) {
                     self.pass = null;
                     try self.commitPass(open, env);
-                } else if (self.pass_dispatches >= self.kick_after and (self.burst or self.gpuIdle())) {
+                } else if (self.pass_dispatches >= self.kick_after and earlyKickCondition(self.burst, self.gpuIdle(), self.flying.items.len)) {
                     self.pass = null;
                     try self.commitPass(open, env);
                     self.kick_after *|= 2;
@@ -1537,6 +1544,27 @@ test "pass Scheduler: mid-forward waitWritten with work behind keeps kick_after/
     sched.afterWait(false, true);
     try t.expectEqual(kick_first, sched.kick_after);
     try t.expect(!sched.burst);
+}
+
+test "pass Scheduler: earlyKickCondition preserves cold ramp while stopping burst shatter once >= 2 CBs fly" {
+    const t = std.testing;
+    // GPU idle always kicks regardless of burst/flying count (cold start or drained queue).
+    try t.expect(Scheduler.earlyKickCondition(false, true, 0));
+    try t.expect(Scheduler.earlyKickCondition(true, true, 0));
+    try t.expect(Scheduler.earlyKickCondition(true, true, 1));
+    try t.expect(Scheduler.earlyKickCondition(true, true, 2));
+    try t.expect(Scheduler.earlyKickCondition(true, true, 8));
+    // Cold-start burst ramp (4 -> 8) keeps kicking while fewer than 2 CBs are flying.
+    try t.expect(Scheduler.earlyKickCondition(true, false, 0));
+    try t.expect(Scheduler.earlyKickCondition(true, false, 1));
+    // Once >= 2 CBs are already flying on a busy GPU, burst must NOT shatter coalesced multi-layer CBs.
+    try t.expect(!Scheduler.earlyKickCondition(true, false, 2));
+    try t.expect(!Scheduler.earlyKickCondition(true, false, 3));
+    try t.expect(!Scheduler.earlyKickCondition(true, false, 16));
+    // Outside burst, a busy GPU never kicks early.
+    try t.expect(!Scheduler.earlyKickCondition(false, false, 0));
+    try t.expect(!Scheduler.earlyKickCondition(false, false, 1));
+    try t.expect(!Scheduler.earlyKickCondition(false, false, 2));
 }
 
 test "GPU time is the union of the command buffers' spans, and a short pause between two is idle time" {
