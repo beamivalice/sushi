@@ -284,11 +284,11 @@ fn activeLoopVisits(target: *const Trunk) u32 {
     const base = target.config.num_hidden_layers;
     if (base == 0) return 0;
     if (target.arch_state.qwen4.loop) |lp| {
-        if (lp.isActive()) return @intCast(qwen4_loop.visits(lp.meta, base, lp.depth));
+        return if (lp.isActive()) @intCast(qwen4_loop.visits(lp.meta, base, lp.depth)) else base;
     }
     const lc = target.config.loop;
-    if (lc.active and lc.depth > 1 and lc.core_end > lc.core_start) {
-        return base + (lc.depth - 1) * (lc.core_end - lc.core_start);
+    if (lc.active and lc.depth > 1 and lc.core_end > lc.core_start and lc.core_end <= base) {
+        return base +| (lc.depth - 1) *| (lc.core_end - lc.core_start);
     }
     return base;
 }
@@ -685,5 +685,20 @@ test "qwen4 loop-aware cost prior scales draft and sync by base_layers / loop_vi
         const got = qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8));
         try testing.expectApproxEqAbs(base.ev_costs.draft / ratio, got.ev_costs.draft, 1e-6);
         try testing.expectApproxEqAbs(base.ev_costs.sync / ratio, got.ev_costs.sync, 1e-6);
+
+        // Runtime loop disabled (`depth = 1`) must override `config.loop` and remain a 100% no-op.
+        var inactive_lp: @import("qwen4_loop_rt.zig").LoopRuntime = undefined;
+        inactive_lp.depth = 1;
+        xfm.arch_state.qwen4.loop = &inactive_lp;
+        try testing.expectEqual(@as(u32, 48), activeLoopVisits(&xfm));
+        try testing.expectEqual(base, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
+        xfm.arch_state.qwen4.loop = null;
+
+        // `base_layers == 0` / `loop == null` + `config.loop.active == false` are 100% no-op.
+        xfm.config.loop.active = false;
+        try testing.expectEqual(@as(u32, 48), activeLoopVisits(&xfm));
+        try testing.expectEqual(base, qwen4G17CostSurfaceForKv(&xfm, trunk_mod.KVQuantConfig.affine(8)));
+        xfm.config.num_hidden_layers = 0;
+        try testing.expectEqual(@as(u32, 0), activeLoopVisits(&xfm));
     }
 }

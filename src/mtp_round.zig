@@ -1778,6 +1778,7 @@ pub fn mtpPlainRiderFinish(self: *Generator, allocator: std.mem.Allocator, st: *
 
     const t1 = st.chain.t1;
     const stochastic = !sampler.isGreedyTemperature(self.sampling.temperature);
+    const used_prepared_corr = stochastic and st.corr.ctx != null;
     const next_pending: u32 = blk: {
         if (stochastic) {
             if (st.corr.ctx != null) {
@@ -1816,7 +1817,8 @@ pub fn mtpPlainRiderFinish(self: *Generator, allocator: std.mem.Allocator, st: *
         _ = mlx.mlx_array_free(st.verify_hidden_all);
         st.verify_hidden_all = .{ .ctx = null };
     }
-    if (stochastic and mtp_policy.mtpDrawsAtPositions(self)) {
+    // `sampleLazy` already advances `sampling.draw`; greedy and group-prepared `verifyDraws` do not.
+    if (mtp_policy.mtpDrawsAtPositions(self) and (!stochastic or used_prepared_corr)) {
         self.sampling.draw +%= 1;
     }
 
@@ -1844,6 +1846,7 @@ pub fn mtpPlainRiderFinish(self: *Generator, allocator: std.mem.Allocator, st: *
     self.trunk_stands_at = self.ctx.moe_seq_offset.*;
     self.thoughtPointTake();
     st.retained = 1;
+    st.releaseFinishedArrays();
     return DrafterStepResult{
         .tokens = tokens,
         .accepted_tokens = 0,
@@ -3118,6 +3121,37 @@ test "mtpPlainRiderFinish commits one token, refreshes hidden without touching M
     try testing.expectEqual(@as(u64, 21), gen.mtp_drafted_tokens);
     try testing.expectEqual(@as(u64, 15), gen.mtp_accepted_tokens);
     try testing.expect(gen.mtp_hist_stash == null);
+
+    // Position-drawn plain riders advance `sampling.draw` exactly once across greedy and prepared/fallback stochastic paths.
+    gen.sampling = .{ .temperature = 0, .draw_root = 1234, .draw = 10 };
+    var st_g = try mtpPlainRiderInit(&gen);
+    defer st_g.deinit(testing.allocator);
+    st_g.verify_logits = mlx.mlx_array_new_data(&logits_data, &logits_shape, 3, .float32);
+    st_g.new_hidden = mlx.mlx_array_new_data(&hidden_data, &hidden_shape, 3, .float32);
+    st_g.verify_hidden_all = mlx.mlx_array_new_data(&hidden_data, &hidden_shape, 3, .float32);
+    const res_g = (try mtpPlainRiderFinish(&gen, testing.allocator, &st_g)) orelse return error.TestUnexpectedNull;
+    defer testing.allocator.free(res_g.tokens);
+    try testing.expectEqual(@as(u64, 11), gen.sampling.draw);
+
+    gen.sampling = .{ .temperature = 0.8, .draw_root = 1234, .draw = 20 };
+    var st_prep = try mtpPlainRiderInit(&gen);
+    defer st_prep.deinit(testing.allocator);
+    st_prep.verify_logits = mlx.mlx_array_new_data(&logits_data, &logits_shape, 3, .float32);
+    const corr_tok: i32 = 1;
+    st_prep.corr = mlx.mlx_array_new_data(&corr_tok, &[_]c_int{1}, 1, .int32);
+    const res_prep = (try mtpPlainRiderFinish(&gen, testing.allocator, &st_prep)) orelse return error.TestUnexpectedNull;
+    defer testing.allocator.free(res_prep.tokens);
+    try testing.expectEqual(@as(u32, 1), gen.next_token_id);
+    try testing.expectEqual(@as(u64, 21), gen.sampling.draw);
+
+    // Fallback stochastic path (`st.corr.ctx == null`): `sampleLazy` already advances `draw`, must not double-increment.
+    gen.sampling = .{ .temperature = 0.8, .seed = 7, .draw_root = 1234, .draw = 30 };
+    var st_fb = try mtpPlainRiderInit(&gen);
+    defer st_fb.deinit(testing.allocator);
+    st_fb.verify_logits = mlx.mlx_array_new_data(&logits_data, &logits_shape, 3, .float32);
+    const res_fb = (try mtpPlainRiderFinish(&gen, testing.allocator, &st_fb)) orelse return error.TestUnexpectedNull;
+    defer testing.allocator.free(res_fb.tokens);
+    try testing.expectEqual(@as(u64, 31), gen.sampling.draw);
 }
 
 test "mtpLookupCostsFor: a lookup is the MTP round at its draft count minus the head steps, until the lookup row is measured" {

@@ -176,11 +176,17 @@ const Need = enum {
 const PlannerPrices = struct {
     slots: []const *Slot,
     geometry: group_cost_mod.GroupShape,
+    fused_plain: bool = true,
 
     fn init(slots: []const *Slot) PlannerPrices {
         var widths: [Planner.MAX_ROWS]u8 = @splat(0);
         for (slots, 0..) |slot, i| widths[i] = @intFromBool(slot.legacy_gen.?.mtp != null and slot.legacy_gen.?.mtp_cache != null);
-        return .{ .slots = slots, .geometry = plannerShape(slots, widths[0..slots.len]) };
+        const xfm = arch_handle.trunk(slots[0].model.handle.?);
+        return .{
+            .slots = slots,
+            .geometry = plannerShape(slots, widths[0..slots.len]),
+            .fused_plain = xfm.expert_stream == null,
+        };
     }
 
     fn keyFor(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8) group_cost_mod.GroupShape {
@@ -260,6 +266,7 @@ const PlannerPrices = struct {
     /// across unmeasured intermediate/ragged widths (`{2,2,2,2}`, `{3,3,2,2}`, `{0,2,2,2}`) and
     /// concurrency transitions (`c=4 -> c=3 -> c=2 -> c=1`).
     fn interpolatedPrice(self: *const PlannerPrices, widths: []const u8, plain: Planner.Price) ?Planner.Price {
+        if (!std.math.isFinite(plain.ms) or plain.ms <= 0 or !std.math.isFinite(plain.variance) or plain.variance < 0) return null;
         const key = self.keyFor(self.slots, widths);
         const d_cand = shapeSumDrafts(key);
         const w_cand = key.width();
@@ -276,6 +283,7 @@ const PlannerPrices = struct {
 
         for (table.shapes) |entry| {
             if (!Need.trusted.takes(table, entry.cell)) continue;
+            if (!std.math.isFinite(entry.cell.ms) or entry.cell.ms <= 0 or !std.math.isFinite(entry.variance) or entry.variance < 0) continue;
             if (entry.shape.width() == 0 or shapeHasColdSpecRow(entry.shape)) continue;
             if (entry.shape.kv_format != key.kv_format or entry.shape.head_format != key.head_format) continue;
             if (shapeMaxPart(entry.shape, 24) != cand_kv or shapeMaxPart(entry.shape, 32) != cand_head_kv) continue;
@@ -292,8 +300,9 @@ const PlannerPrices = struct {
                 const delta = @max(@as(f32, 0), entry.cell.ms - plain.ms);
                 const ms = plain.ms + delta * ratio * slope_guard;
                 const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
-                const mean_dev = @sqrt(entry.variance * entry.mean_weight_sq) * ratio;
+                const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
                 const upper = ms + 2 * std_dev;
+                if (!std.math.isFinite(upper)) continue;
                 if (best_same_n == null or upper > best_same_upper) {
                     best_same_upper = upper;
                     best_same_n = .{
@@ -309,6 +318,7 @@ const PlannerPrices = struct {
                 var plain_m_samples: u32 = 0;
                 for (table.shapes) |pe| {
                     if (!Need.trusted.takes(table, pe.cell)) continue;
+                    if (!std.math.isFinite(pe.cell.ms) or pe.cell.ms <= 0) continue;
                     if (pe.shape.n != entry.shape.n or pe.shape.width() != 0) continue;
                     if (pe.shape.kv_format != key.kv_format or shapeMaxPart(pe.shape, 24) != cand_kv) continue;
                     if (plain_m == null or pe.cell.ms < plain_m.?) {
@@ -321,8 +331,9 @@ const PlannerPrices = struct {
                 const delta = @max(@as(f32, 0), entry.cell.ms - pm);
                 const ms = plain.ms + delta * ratio * 1.05;
                 const std_dev = @sqrt(plain.variance) + @sqrt(entry.variance) * ratio;
-                const mean_dev = @sqrt(entry.variance * entry.mean_weight_sq) * ratio;
+                const mean_dev = @sqrt(@max(@as(f32, 0), entry.variance * entry.mean_weight_sq)) * ratio;
                 const upper = ms + 2 * std_dev;
+                if (!std.math.isFinite(upper)) continue;
                 if (best_cross_n == null or upper > best_cross_upper) {
                     best_cross_upper = upper;
                     best_cross_n = .{
@@ -358,8 +369,11 @@ const PlannerPrices = struct {
         // 1. Direct or pooled recurring measurement of the full group shape (including fused mixed shapes).
         if (self.sample(self.slots, widths, .trusted)) |direct| return direct;
         // 2. Analytical/interpolated fused estimate anchored on measured `plain(n)` + empirical per-draft cost.
-        if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted)) |plain_all| {
-            if (self.interpolatedPrice(widths, plain_all)) |interp| return interp;
+        // Mixed shapes (`zn > 0`) only use the fused model when plain riders actually fuse into verify.
+        if (zn == 0 or self.fused_plain) {
+            if (self.sample(self.slots, zero_widths[0..self.slots.len], .trusted)) |plain_all| {
+                if (self.interpolatedPrice(widths, plain_all)) |interp| return interp;
+            }
         }
         // 3. Legacy split fallback (non-fused plain + verify) when full plain(n) is not measured.
         if (zn == 0) return null;
@@ -442,7 +456,7 @@ const PlannerPrices = struct {
             widest = @max(widest, width);
             sum_drafts += width;
         }
-        const upper = plain.ms + 2 * @sqrt(plain.variance);
+        const upper = plain.ms + 2 * @sqrt(@max(@as(f32, 0), plain.variance));
         if (widest <= 2) return 2 * upper;
         // Grouped verify amortizes dense trunk weight reads across all slots; scale by average draft width.
         const avg_drafts = @as(f32, @floatFromInt(sum_drafts)) / @as(f32, @floatFromInt(@max(widths.len, 1)));
@@ -460,9 +474,9 @@ const PlannerPrices = struct {
             sum_lower += lw;
         }
         const base = @min(plain.ms, value.ms);
-        const delta = @max(value.ms - base, 0.1 * plain.ms);
+        const delta = @max(value.ms - base, @max(@as(f32, 0), 0.1 * plain.ms));
         const ratio = @as(f32, @floatFromInt(sum_target)) / @as(f32, @floatFromInt(@max(sum_lower, 1)));
-        return base + delta * ratio + 2 * @sqrt(value.variance);
+        return base + delta * ratio + 2 * @sqrt(@max(@as(f32, 0), value.variance));
     }
 };
 
@@ -476,6 +490,7 @@ const ProbeSource = enum { calibrate, recovery };
 /// insufficient acceptance history yet, or its expected tokens beat the plain baseline optimistically
 /// (so known 0%-accept rows do not step down into losing narrower probes).
 fn steppedCandidatePromising(rows: []const Planner.Row, widths: []const u8, plain: Planner.Price) bool {
+    if (rows.len == 0 or !std.math.isFinite(plain.ms) or plain.ms <= 0) return false;
     var tokens: f32 = 0;
     var any_unobserved = false;
     var speculative = false;
@@ -486,7 +501,7 @@ fn steppedCandidatePromising(rows: []const Planner.Row, widths: []const u8, plai
         }
         tokens += row.history.expected(w);
     }
-    if (!speculative) return false;
+    if (!speculative or !std.math.isFinite(tokens) or tokens <= 0) return false;
     if (any_unobserved) return true;
     const optimistic_ms = plain.ms * 1.15;
     const base_ms_per_tok = plain.ms / @as(f32, @floatFromInt(rows.len));
@@ -785,6 +800,9 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         const dec = slot.ensureDecoding();
         dec.planner_plain_transition = gen.mtp_hist_stash != null or gen.mtp_pre_draft != null or prime;
         if (gen.mtp != null) try mtp_round.mtpDetachHead(gen, slot.allocator, true);
+        gen.mtp_planner_width = null;
+        gen.mtp_planner_probe = false;
+        gen.mtp_planner_recovering = false;
         dec.mtp_plain_tick = execution.capture[row];
         plains[i] = slot;
     }
@@ -824,12 +842,23 @@ fn canFusePlainWithVerify(xfm: *const Trunk, positives: []const *Slot, plains: [
     if (positives.len == 0 or plains.len == 0) return false;
     if (positives.len + plains.len > @min(MAX_BATCH_GROUP, Planner.MAX_ROWS)) return false;
     if (!arch_state.rowVerify(&xfm.arch_state) or xfm.expert_stream != null) return false;
+    var total_rows: usize = plains.len;
+    for (positives) |slot| {
+        const gen = if (slot.legacy_gen) |*g| g else return false;
+        total_rows += 1 + @as(usize, gen.mtp_planner_width orelse 1);
+    }
+    if (sched.rowCap(&xfm.config)) |rc| {
+        if (total_rows > rc) return false;
+    }
+    if (xfm.config.num_experts > 0 and xfm.config.num_experts_per_tok > 0) {
+        if ((@as(u64, total_rows) * xfm.config.num_experts_per_tok) / xfm.config.num_experts >= 4) return false;
+    }
     for (plains) |slot| {
         const gen = if (slot.legacy_gen) |*g| g else return false;
-        if (gen.pending != null or gen.ctx.ssm_entries == null) return false;
+        if (gen.pending != null or gen.ctx.ssm_entries == null or gen.opts.logprobs) return false;
         if (arch_state.mropeOf(&gen.ctx.arch_ctx) != null or gen.ctx.vision_embeddings != null) return false;
         if (gen.ctx.capture_hidden != null or gen.ctx.capture_hidden_all != null or gen.ctx.capture_layers != null or gen.ctx.batch_slots != null) return false;
-        if (sampler.penaltyActive(slot.sampling) or slot.sampling.constraint != null) return false;
+        if (sampler.penaltyActive(slot.sampling) or sampler.penaltyActive(gen.sampling) or slot.sampling.constraint != null or gen.sampling.constraint != null) return false;
     }
     return true;
 }
@@ -959,7 +988,8 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
         for (0..n) |i| {
             const max_w = groupLookupDraftMax(cost_xfm, gens[i], chains[i].m, n, plain_riders.len, extra_slack);
             if (max_w == 0) continue;
-            if (mtp_round.mtpGroupLookupChain(gens[i], live[i].allocator, chains[i].plan, chains[i].t1, max_w) catch null) |lc| {
+            const lc_opt = mtp_round.mtpGroupLookupChain(gens[i], live[i].allocator, chains[i].plan, chains[i].t1, max_w) catch |e| return failRows(live[0..n], e);
+            if (lc_opt) |lc| {
                 const extra_used = lc.m -| chains[i].m;
                 extra_slack -|= extra_used;
                 chains[i].deinit(live[i].allocator);
@@ -1001,7 +1031,10 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     for (plain_riders) |slot| {
         const gen = &slot.legacy_gen.?;
         if (try loopGuardTick(sch, slot, gen)) continue;
-        if (try checkDispatchStop(sch, slot, gen)) continue;
+        if (try gen.checkStop()) {
+            publishMtpResult(sch, slot, gen, null);
+            continue;
+        }
         states[vn] = mtp_round.mtpPlainRiderInit(gen) catch |e| {
             slot.markError(mlx.settledErrorName(e));
             continue;
@@ -1021,6 +1054,10 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
     if (mtp_round.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
         mtp_round.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| return failRows(vlive[0..vn], e);
     } else |e| return failRows(vlive[0..vn], e);
+    var skip_observe = any_lookup;
+    for (states[0..vn], vgens[0..vn]) |st, gen| {
+        if (!st.plain_rider and gen.mtp_lookup.after_lookup) skip_observe = true;
+    }
     for (states[0..vn], vgens[0..vn], vlive[0..vn]) |*st, gen, slot| {
         if (slot.state == .errored) continue;
         if (st.plain_rider) {
@@ -1029,7 +1066,15 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot, plain_riders: []*Slot)
             mtpFinishPublish(sch, slot, gen, st);
         }
     }
-    if (!any_lookup) {
+    if (skip_observe) {
+        for (vlive[0..vn], states[0..vn]) |slot, st| {
+            if (slot.exec_phase == .decoding) {
+                slot.exec_phase.decoding.planner_price_transition = false;
+                if (st.plain_rider) slot.exec_phase.decoding.planner_plain_transition = false;
+            }
+            if (slot.legacy_gen) |*g| g.epoch_moved = false;
+        }
+    } else {
         observeGroupRound(vlive[0..vn], states[0..vn], group.len + plain_riders.len, &tick_sw, head_calls_before);
     }
 }
@@ -1063,14 +1108,18 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     const xfm = arch_handle.trunk(live[0].model.handle orelse return);
     if (live.len > group_cost_mod.MAX_GROUP_ROWS) return;
     var price_transition = false;
-    for (live) |slot| {
+    for (live, states) |slot, st| {
         const epoch_moved = if (slot.legacy_gen) |*g| g.epoch_moved else false;
         const price_tr = if (slot.decodingPhase()) |d| d.planner_price_transition else false;
-        price_transition = price_transition or price_tr or epoch_moved;
+        const plain_tr = if (st.plain_rider) (if (slot.decodingPhase()) |d| d.planner_plain_transition else false) else false;
+        price_transition = price_transition or price_tr or plain_tr or epoch_moved;
     }
     defer {
-        for (live) |slot| {
-            if (slot.exec_phase == .decoding) slot.exec_phase.decoding.planner_price_transition = false;
+        for (live, states) |slot, st| {
+            if (slot.exec_phase == .decoding) {
+                slot.exec_phase.decoding.planner_price_transition = false;
+                if (st.plain_rider) slot.exec_phase.decoding.planner_plain_transition = false;
+            }
             if (slot.legacy_gen) |*g| g.epoch_moved = false;
         }
     }
@@ -1090,12 +1139,16 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         .moe = xfm.spec.cost_trace.moe,
         .head_calls = @intCast(@min(std.math.maxInt(u16), moe_gqmv.mtp_head_row_dispatches -% head_calls_before)),
     };
+    var probe_rows: [group_cost_mod.MAX_GROUP_ROWS]*Slot = undefined;
+    var probe_n: usize = 0;
     for (live, states, 0..) |slot, st, i| {
         if (st.plain_rider) {
             const mode = group_cost_mod.GroupShape.samplingMode(false, false, false, !sampler.isGreedyTemperature(slot.legacy_gen.?.sampling.temperature));
             key.rows[i] = group_cost_mod.GroupShape.row(0, 0, 0, @intCast(xfm.spec.round_cost.bucketOf(@intCast(st.moe_seq_offset_snap))), 0, 0, mode);
             continue;
         }
+        probe_rows[probe_n] = slot;
+        probe_n += 1;
         const chain = st.chain;
         if (chain.lookup) return;
         if (chain.m > round_cost_mod.MAX_WIDTH or chain.n_drafted > round_cost_mod.MAX_WIDTH or chain.head_input_rows > round_cost_mod.MAX_WIDTH + 2) return;
@@ -1104,7 +1157,7 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         key.padding += @intCast(st.verify_len - (1 + chain.m));
     }
     const ms = @as(f32, @floatFromInt(tick_sw.read())) / @as(f32, std.time.ns_per_ms);
-    recordRound(&xfm.spec.mtp_group_cost, key, ms, emitted[0..live.len], live);
+    recordRound(&xfm.spec.mtp_group_cost, key, ms, emitted[0..live.len], probe_rows[0..probe_n]);
 }
 
 /// Folds a round's measured wall into the cost table. A probe counts here, where its sample is recorded: a round the
@@ -2134,11 +2187,54 @@ test "observeGroupRound records fused plain-rider shapes and skips lookup rounds
     observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 0), xfm.spec.mtp_group_cost.shapes[0].cell.n);
 
-    // Non-lookup fused {2, 0} round records cleanly (including a plain rider with gen.mtp == null).
+    // Plain rider with `planner_plain_transition = true` skips recording and clears the flag.
     st0.chain.lookup = false;
+    s1.ensureDecoding().planner_plain_transition = true;
+    observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.mtp_head_row_dispatches);
+    try testing.expectEqual(@as(u32, 0), xfm.spec.mtp_group_cost.shapes[0].cell.n);
+    try testing.expect(!s1.ensureDecoding().planner_plain_transition);
+
+    // Non-lookup fused {2, 0} round records cleanly (including a plain rider with gen.mtp == null)
+    // and never increments `mtp_planner_probes` on a plain rider even if `mtp_planner_probe` were set.
+    s0.legacy_gen.?.mtp_planner_probe = true;
+    s1.legacy_gen.?.mtp_planner_probe = true;
     observeGroupRound(&live, &.{ st0, st1 }, 2, &sw, moe_gqmv.mtp_head_row_dispatches);
     try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
     try testing.expectEqual(@as(u8, 2), xfm.spec.mtp_group_cost.shapes[0].shape.n);
+    try testing.expectEqual(@as(u8, 1), s0.legacy_gen.?.mtp_planner_probes);
+    try testing.expectEqual(@as(u8, 0), s1.legacy_gen.?.mtp_planner_probes);
+}
+
+test "planner math guards NaN/Inf/zero/negative inputs and respects unfused mixed pricing" {
+    var r: ProbeRows = .{};
+    r.init();
+    const active4 = r.slots[0..4];
+    var prices = r.prices(4, 2);
+    const table = &r.xfm.spec.mtp_group_cost;
+
+    for (0..3) |_| {
+        _ = table.observeShape(prices.keyFor(active4, &.{ 0, 0, 0, 0 }), 58, &.{ 1, 1, 1, 1 }, .round);
+        _ = table.observeShape(prices.keyFor(active4, &.{ 2, 2, 2, 2 }), 114, &.{ 3, 3, 3, 3 }, .round);
+    }
+
+    // Unfused mixed pricing (`fused_plain == false`): must not return fused interpolatedPrice for `{0,0,2,2}`.
+    prices.fused_plain = false;
+    try testing.expect(prices.price(&.{ 0, 0, 2, 2 }) == null);
+    // Uniform speculative shapes still interpolate when `fused_plain == false`.
+    try testing.expect(prices.price(&.{ 3, 3, 2, 2 }) != null);
+
+    // Degenerate plain prices must return null / false without NaN or div-by-zero.
+    try testing.expect(prices.interpolatedPrice(&.{ 2, 2, 2, 2 }, .{ .ms = 0, .variance = 0, .samples = 3 }) == null);
+    try testing.expect(prices.interpolatedPrice(&.{ 2, 2, 2, 2 }, .{ .ms = std.math.nan(f32), .variance = 0, .samples = 3 }) == null);
+    try testing.expect(prices.interpolatedPrice(&.{ 2, 2, 2, 2 }, .{ .ms = 58, .variance = -1, .samples = 3 }) == null);
+    const sc = PlannerPrices.scaledProbeEstimate(.{ .ms = 80, .variance = -4, .samples = 3 }, &.{ 2, 2 }, &.{ 0, 0 }, .{ .ms = 50, .variance = 0, .samples = 3 });
+    try testing.expect(std.math.isFinite(sc) and sc >= 50);
+
+    const history: Planner.History = .{};
+    const rows: [2]Planner.Row = @splat(.{ .history = &history, .cap = 4, .latency_ms = 250 });
+    try testing.expect(!steppedCandidatePromising(&rows, &.{ 2, 2 }, .{ .ms = 0, .samples = 3 }));
+    try testing.expect(!steppedCandidatePromising(&rows, &.{ 2, 2 }, .{ .ms = std.math.nan(f32), .samples = 3 }));
+    try testing.expect(!steppedCandidatePromising(&.{}, &.{}, .{ .ms = 50, .samples = 3 }));
 }
 
 test "groupLookupDraftMax honors rowCap, probe suppression, lookup_disabled, and think bounds" {
