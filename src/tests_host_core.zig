@@ -42,6 +42,7 @@ test {
     _ = @import("kld_fixture.zig");
     _ = @import("io_util.zig");
     _ = @import("folder_identity.zig");
+    _ = @import("kv_disk_types.zig");
     _ = @import("kv_disk_writer.zig");
     _ = @import("disk_write_stats.zig");
     _ = @import("prefix_vfs.zig");

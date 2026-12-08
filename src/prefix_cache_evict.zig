@@ -922,7 +922,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 const cap = media_limits.ceilingFor(e.vision_key, entry_start);
                 if (cap == 0) continue;
                 const max_shared = @min(cap, @min(e.tokens.len, prompt.len));
-                const shared = std.mem.indexOfDiff(u32, e.tokens[0..max_shared], prompt[0..max_shared]) orelse max_shared;
+                const shared = prefix_policy.commonPrefixLen(e.tokens, prompt, max_shared);
                 if (shared > reach) {
                     reach = shared;
                     own_id = e.id;

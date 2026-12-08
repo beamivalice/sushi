@@ -455,7 +455,20 @@ pub fn shedSurvivorBytes(positions: []const usize, bytes: []const u64, allowance
 /// Tokens two sequences share from the start, capped at `max`.
 pub fn commonPrefixLen(a: []const u32, b: []const u32, max: usize) usize {
     const n = @min(@min(a.len, b.len), max);
-    return std.mem.indexOfDiff(u32, a[0..n], b[0..n]) orelse n;
+    if (a.ptr == b.ptr) return n;
+    const W = 8;
+    const V = @Vector(W, u32);
+    var i: usize = 0;
+    while (i + W <= n) : (i += W) {
+        const va: V = a[i..][0..W].*;
+        const vb: V = b[i..][0..W].*;
+        const diff = va != vb;
+        if (@reduce(.Or, diff)) return i + std.simd.firstTrue(diff).?;
+    }
+    while (i < n) : (i += 1) {
+        if (a[i] != b[i]) return i;
+    }
+    return n;
 }
 
 /// What respelling asks of a tokenizer: which ids are specials, and the bytes a run of ids decodes to.
@@ -1110,6 +1123,123 @@ test "common prefix: capped at the shorter side" {
     try testing.expectEqual(@as(usize, 3), commonPrefixLen(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 9 }, 4));
     try testing.expectEqual(@as(usize, 2), commonPrefixLen(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 4 }, 2));
     try testing.expectEqual(@as(usize, 0), commonPrefixLen(&.{5}, &.{6}, 1));
+}
+
+test "common prefix: bit-exact scalar parity across lengths, asymmetry, lane offsets, and extreme u32 values" {
+    const Scalar = struct {
+        fn ref(a: []const u32, b: []const u32, max: usize) usize {
+            const n = @min(@min(a.len, b.len), max);
+            for (a[0..n], b[0..n], 0..) |x, y, i| {
+                if (x != y) return i;
+            }
+            return n;
+        }
+    };
+
+    const max_len: usize = 1025;
+    var buf_a: [max_len]u32 = undefined;
+    var buf_b: [max_len]u32 = undefined;
+    const extremes = [_]u32{ 0, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFE, 0xFFFF_FFFF };
+    for (0..max_len) |i| {
+        const v: u32 = if (i % 13 == 0) extremes[(i / 13) % extremes.len] else @truncate((i *% 2654435761) ^ 0x5A5A_A5A5);
+        buf_a[i] = v;
+        buf_b[i] = v;
+    }
+
+    const lengths = [_]usize{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 1025 };
+    for (lengths) |len| {
+        const a = buf_a[0..len];
+        const b = buf_b[0..len];
+
+        // Full match (distinct buffers and aliased slices) and various `max` caps.
+        try testing.expectEqual(Scalar.ref(a, b, len), commonPrefixLen(a, b, len));
+        try testing.expectEqual(Scalar.ref(a, a, len), commonPrefixLen(a, a, len));
+        for ([_]usize{ 0, 1, 3, 7, 8, 9, len / 2, len -| 1, len, len + 17 }) |cap| {
+            try testing.expectEqual(Scalar.ref(a, b, cap), commonPrefixLen(a, b, cap));
+            try testing.expectEqual(Scalar.ref(a, a, cap), commonPrefixLen(a, a, cap));
+        }
+
+        // Immediate mismatch at index 0.
+        if (len > 0) {
+            buf_b[0] ^= 1;
+            try testing.expectEqual(@as(usize, 0), commonPrefixLen(a, b, len));
+            try testing.expectEqual(Scalar.ref(a, b, len), commonPrefixLen(a, b, len));
+            buf_b[0] ^= 1;
+        }
+
+        // Mismatch at every position for lengths <= 64; for 1025 check every lane offset 0..7 in
+        // the first chunk, a middle chunk, the last full chunk, and the scalar tail.
+        if (len <= 64) {
+            for (0..len) |pos| {
+                buf_b[pos] ^= 1;
+                try testing.expectEqual(Scalar.ref(a, b, len), commonPrefixLen(a, b, len));
+                if (pos > 0) {
+                    try testing.expectEqual(Scalar.ref(a, b, pos), commonPrefixLen(a, b, pos));
+                }
+                buf_b[pos] ^= 1;
+            }
+        } else {
+            const chunks = [_]usize{ 0, 512, 1016 };
+            for (chunks) |base| {
+                for (0..8) |lane| {
+                    const pos = base + lane;
+                    buf_b[pos] ^= 0x8000_0000;
+                    try testing.expectEqual(Scalar.ref(a, b, len), commonPrefixLen(a, b, len));
+                    try testing.expectEqual(Scalar.ref(a, b, pos), commonPrefixLen(a, b, pos));
+                    try testing.expectEqual(Scalar.ref(a, b, pos + 1), commonPrefixLen(a, b, pos + 1));
+                    buf_b[pos] ^= 0x8000_0000;
+                }
+            }
+            // Scalar tail of length 1025 (index 1024).
+            buf_b[1024] ^= 1;
+            try testing.expectEqual(Scalar.ref(a, b, len), commonPrefixLen(a, b, len));
+            buf_b[1024] ^= 1;
+        }
+    }
+
+    // Asymmetric lengths (a.len < b.len, a.len > b.len, one empty).
+    const asym_pairs = [_][2]usize{
+        .{ 0, 0 },  .{ 0, 1 },   .{ 1, 0 },   .{ 0, 17 },    .{ 17, 0 },
+        .{ 3, 19 }, .{ 19, 3 },  .{ 7, 8 },   .{ 8, 7 },     .{ 8, 33 },
+        .{ 33, 8 }, .{ 16, 65 }, .{ 65, 16 }, .{ 31, 1025 }, .{ 1025, 31 },
+    };
+    for (asym_pairs) |pair| {
+        const a = buf_a[0..pair[0]];
+        const b = buf_b[0..pair[1]];
+        const lim = @max(pair[0], pair[1]) + 5;
+        try testing.expectEqual(Scalar.ref(a, b, lim), commonPrefixLen(a, b, lim));
+        const shorter = @min(pair[0], pair[1]);
+        if (shorter > 0) {
+            for ([_]usize{ 0, shorter / 2, shorter - 1 }) |pos| {
+                buf_b[pos] ^= 1;
+                try testing.expectEqual(Scalar.ref(a, b, lim), commonPrefixLen(a, b, lim));
+                buf_b[pos] ^= 1;
+            }
+        }
+    }
+
+    // Extreme u32 boundary values at every vector lane (0..7) and in the scalar tail (8..10).
+    const boundary_pairs = [_][2]u32{
+        .{ 0, 1 },
+        .{ 0, 0x8000_0000 },
+        .{ 0, 0xFFFF_FFFF },
+        .{ 0x7FFF_FFFF, 0x8000_0000 },
+        .{ 0x7FFF_FFFF, 0xFFFF_FFFF },
+        .{ 0x8000_0000, 0xFFFF_FFFF },
+    };
+    var ext_a: [11]u32 = undefined;
+    var ext_b: [11]u32 = undefined;
+    for (boundary_pairs) |bp| {
+        @memset(&ext_a, bp[0]);
+        @memset(&ext_b, bp[0]);
+        try testing.expectEqual(ext_a.len, commonPrefixLen(&ext_a, &ext_b, ext_a.len));
+        for (0..ext_a.len) |pos| {
+            ext_b[pos] = bp[1];
+            try testing.expectEqual(pos, commonPrefixLen(&ext_a, &ext_b, ext_a.len));
+            try testing.expectEqual(Scalar.ref(&ext_a, &ext_b, ext_a.len), commonPrefixLen(&ext_a, &ext_b, ext_a.len));
+            ext_b[pos] = bp[0];
+        }
+    }
 }
 
 const EntryStub = struct { checkout: ?usize = null, cache_key: u64 = 0, last_used: u64 };

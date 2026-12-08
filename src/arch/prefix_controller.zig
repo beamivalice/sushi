@@ -107,7 +107,7 @@ pub const FlushResult = struct {
 
 /// Length of the longest common prefix of two token sequences.
 pub fn sharedPrefixLen(a: []const u32, b: []const u32) usize {
-    return std.mem.indexOfDiff(u32, a, b) orelse @min(a.len, b.len);
+    return prefix_policy.commonPrefixLen(a, b, @min(a.len, b.len));
 }
 
 /// Deepest position a live restore may install: within the shared prefix, within `media_cap`,
