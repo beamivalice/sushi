@@ -274,6 +274,8 @@ pub const Engine = struct {
     drop_masks: []mlx.mlx_array = &.{},
     /// The pack's `expert_usage.json` counts, `[routed layer][expert id]`: ranks what `warmCache` preloads.
     warm_usage: ?expert_usage.Usage = null,
+    /// Kept scales already read from the SSD for every routed expert (`kept_scales_preloaded`).
+    kept_scales_preloaded: bool = false,
     plan: plan_mod.CachePlan,
     /// `fillStats().bytes_read` already added to `expert_stats.process`.
     read_reported: u64 = 0,
@@ -540,6 +542,10 @@ pub const Engine = struct {
             layer.spec_slots = .{ .ctx = null };
             if (layer.spec_raw.ctx != null) _ = mlx.mlx_array_free(layer.spec_raw);
             layer.spec_raw = .{ .ctx = null };
+            if (layer.spec_slots_idle.ctx != null) _ = mlx.mlx_array_free(layer.spec_slots_idle);
+            layer.spec_slots_idle = .{ .ctx = null };
+            if (layer.spec_raw_idle.ctx != null) _ = mlx.mlx_array_free(layer.spec_raw_idle);
+            layer.spec_raw_idle = .{ .ctx = null };
             if (layer.spec_pen.ctx != null) _ = mlx.mlx_array_free(layer.spec_pen);
             layer.spec_pen = .{ .ctx = null };
             if (layer.resident_map.ctx != null) _ = mlx.mlx_array_free(layer.resident_map);
@@ -629,6 +635,69 @@ pub const Engine = struct {
         @memcpy(dst, entry[at..][0..dst.len]);
         if (ci == 1) k.served += 1;
         return true;
+    }
+
+    /// Preloads every routed expert's scale vectors into `kept` once (`0.68 GB` of the streamed budget), so a streamed
+    /// decode's misses copy them from host memory instead of reading them off the SSD. Resident packs never miss, so
+    /// this is a no-op for them; an entry is kept only where the store holds each scale component on its own offset.
+    pub fn preloadKeptScales(self: *Engine) !void {
+        const k = &(self.kept orelse return);
+        if (self.kept_scales_preloaded or self.plan.resident) return;
+        const Owned = struct { bytes: []u8, entry: *?[]u8 };
+        var owners: std.ArrayList(Owned) = .empty;
+        defer owners.deinit(self.allocator);
+        var reads: std.ArrayList(io_mod.BatchRead) = .empty;
+        defer reads.deinit(self.allocator);
+        errdefer for (owners.items) |owned| {
+            self.allocator.free(owned.bytes);
+            owned.entry.* = null;
+        };
+        for (self.layers, 0..) |layer, li| {
+            if (!layer.active) continue;
+            const layer_index: u16 = @intCast(li);
+            for (0..self.geometry.experts) |e| {
+                const expert: u16 = @intCast(e);
+                if (self.isDropped(layer_index, expert)) continue;
+                if (k.at(layer_index, expert).* != null) continue;
+                var lens: [quant.component_count]usize = @splat(0);
+                var total: usize = 0;
+                var usable = true;
+                for (0..quant.component_count) |ci| {
+                    if (ci % 3 == 0) continue;
+                    const source = self.store.spanAt(layer_index, expert, ci);
+                    if (source.strided != null) {
+                        usable = false;
+                        break;
+                    }
+                    lens[ci] = @intCast(source.len);
+                    total += @intCast(source.len);
+                }
+                if (!usable or total == 0) continue;
+                const bytes = try self.allocator.alloc(u8, total);
+                owners.append(self.allocator, .{ .bytes = bytes, .entry = k.at(layer_index, expert) }) catch |err| {
+                    self.allocator.free(bytes);
+                    return err;
+                };
+                var at: usize = 0;
+                for (0..quant.component_count) |ci| {
+                    if (ci % 3 == 0) continue;
+                    const source = self.store.spanAt(layer_index, expert, ci);
+                    reads.append(self.allocator, .{ .fd = self.fds[source.file], .offset = source.offset, .dst = bytes[at..][0..lens[ci]] }) catch |err| {
+                        self.allocator.free(bytes);
+                        return err;
+                    };
+                    at += lens[ci];
+                }
+                k.at(layer_index, expert).* = bytes;
+                k.bytes += total;
+                k.read += 1;
+            }
+        }
+        if (reads.items.len != 0) {
+            const workers = if (self.io_pool) |p| p.opts.workers else FILL_WORKERS;
+            try io_mod.preadBatch(self.allocator, reads.items, workers);
+        }
+        self.kept_scales_preloaded = true;
     }
 
     /// Keeps the scales `reads` name, which have landed.
@@ -916,10 +985,7 @@ pub const Engine = struct {
             const target = self.groupedLayer(@intCast(li)) orelse self.routeLayer(@intCast(li)) orelse (if (self.cache_bias > 0 and !self.plan.resident) self.uniformLayer(@intCast(li)) else null) orelse continue;
             target.spec_fixed = true;
             if (self.cache_bias > 0 and target.spec_pen.ctx == null and target.spec_slots.ctx != null) {
-                _ = mlx.mlx_array_free(target.spec_slots);
-                target.spec_slots = .{ .ctx = null };
-                if (target.spec_raw.ctx != null) _ = mlx.mlx_array_free(target.spec_raw);
-                target.spec_raw = .{ .ctx = null };
+                target.freeSpecMaps();
             } else if (target.spec_slots.ctx != null) {
                 target.spec_dirty = true;
             }
@@ -2127,6 +2193,7 @@ pub const Engine = struct {
         if (err) |e| return e;
         if (handled) {
             try self.buildFullLayerResidentMaps();
+            try self.preloadKeptScales();
             self.warm_done_async = true;
         }
     }
@@ -2181,6 +2248,7 @@ pub const Engine = struct {
 
     pub fn warmCache(self: *Engine) !void {
         try self.awaitAsyncWarmCacheUntimed();
+        try self.preloadKeptScales();
         if (self.warm_done_async) {
             self.warm_done_async = false;
             return;
@@ -4632,6 +4700,53 @@ test "expert stream bulkFillGrouped: resident and async warm fill byte-identical
     try t.expectEqual(@as(u64, 0), streamed.fillStats().bytes_bounced);
 }
 
+test "expert stream: a streamed warm preloads every routed expert's kept scales, a resident pack's never misses so keeps none" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3Fixture(tmp.dir);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    const streamed_budget = full.plan.cache_bytes / 2;
+    full.deinit();
+    const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(source_file);
+
+    var streamed = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    defer streamed.deinit();
+    try t.expect(!streamed.plan.resident);
+    try streamed.keepScales();
+    try streamed.warmCache();
+    try t.expect(streamed.kept_scales_preloaded);
+    var want: u64 = 0;
+    for ([_]u16{ 1, 2 }) |li| {
+        for (0..4) |e| {
+            const entry = streamed.kept.?.at(li, e).* orelse {
+                try t.expect(false);
+                return;
+            };
+            var expected: usize = 0;
+            for (0..quant.component_count) |ci| {
+                if (ci % 3 == 0) continue;
+                const span = streamed.store.spanAt(li, @intCast(e), ci);
+                const got = entry[expected..][0..@intCast(span.len)];
+                const want_bytes = source_file[@intCast(span.offset)..][0..@intCast(span.len)];
+                try t.expectEqualSlices(u8, want_bytes, got);
+                expected += @intCast(span.len);
+            }
+            try t.expectEqual(expected, entry.len);
+            want += entry.len;
+        }
+    }
+    try t.expectEqual(want, streamed.kept.?.bytes);
+}
+
 test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting warmCache" {
     const t = std.testing;
     const load_clock = @import("load_clock.zig");
@@ -4648,6 +4763,8 @@ test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting wa
     var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
     const streamed_budget = full.plan.cache_bytes / 2;
     full.deinit();
+    const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(source_file);
 
     const saved = load_clock.load;
     defer load_clock.load = saved;
