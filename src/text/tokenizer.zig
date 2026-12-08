@@ -70,12 +70,19 @@ pub const PretokStyle = arch_chat.PretokStyle;
 /// byte once per call, so a scan is O(text) however many specials the vocabulary has.
 const SpecialScan = struct {
     const Cand = struct { bytes: []const u8, id: u32 };
+    /// Maximum distinct first bytes handled by the `@Vector(16, u8)` fast-path.
+    const max_vec_starts = 4;
+
     cands: []Cand,
     /// The length of the allocation `cands` is the front of.
     all_len: usize,
     /// Maximum byte length across all indexed special tokens (0 when empty).
     max_len: usize,
     bucket_start: [257]u32,
+    /// Distinct first bytes across all non-empty buckets (valid when `start_count <= max_vec_starts`).
+    start_bytes: [max_vec_starts]u8,
+    /// Distinct first-byte count in `0..max_vec_starts`, or `max_vec_starts + 1` when more exist.
+    start_count: u8,
 
     fn init(tok: *const Tokenizer, allocator: std.mem.Allocator) !SpecialScan {
         // An empty special would match everywhere and end every bucket at once: it has no place in the index.
@@ -100,13 +107,34 @@ const SpecialScan = struct {
         }.lessThan);
         // bucket_start[b]..bucket_start[b+1] = candidates whose first byte is b.
         var bucket_start: [257]u32 = @splat(0);
+        var start_bytes: [max_vec_starts]u8 = @splat(0);
+        var start_count: u8 = 0;
         var ci: usize = 0;
         for (0..256) |b| {
-            bucket_start[b] = @intCast(ci);
+            const start = ci;
+            bucket_start[b] = @intCast(start);
             while (ci < cands.len and cands[ci].bytes.len > 0 and cands[ci].bytes[0] == b) ci += 1;
+            if (ci > start) {
+                if (start_count < max_vec_starts) {
+                    start_bytes[start_count] = @intCast(b);
+                    start_count += 1;
+                } else {
+                    start_count = max_vec_starts + 1;
+                }
+            }
         }
         bucket_start[256] = @intCast(cands.len);
-        return .{ .cands = cands, .all_len = all.len, .max_len = max_len, .bucket_start = bucket_start };
+        if (start_count >= 1 and start_count <= max_vec_starts) {
+            for (start_count..max_vec_starts) |slot| start_bytes[slot] = start_bytes[0];
+        }
+        return .{
+            .cands = cands,
+            .all_len = all.len,
+            .max_len = max_len,
+            .bucket_start = bucket_start,
+            .start_bytes = start_bytes,
+            .start_count = start_count,
+        };
     }
 
     fn deinit(self: *SpecialScan, allocator: std.mem.Allocator) void {
@@ -116,6 +144,55 @@ const SpecialScan = struct {
     /// The specials that start with byte `b`, longest first.
     fn startingWith(self: *const SpecialScan, b: u8) []const Cand {
         return self.cands[self.bucket_start[b]..self.bucket_start[@as(usize, b) + 1]];
+    }
+
+    /// Returns the smallest index `pos >= from` in `bytes` where `bytes[pos]` begins at least one
+    /// indexed special token, or `null` when no candidate start byte appears in `bytes[from..]`.
+    fn findNextStart(self: *const SpecialScan, bytes: []const u8, from: usize) ?usize {
+        if (self.cands.len == 0 or from >= bytes.len) return null;
+        if (bytes.len - from >= 16) {
+            return switch (self.start_count) {
+                0 => null,
+                1 => self.findNextStartVec(1, bytes, from),
+                2 => self.findNextStartVec(2, bytes, from),
+                3 => self.findNextStartVec(3, bytes, from),
+                4 => self.findNextStartVec(4, bytes, from),
+                else => self.findNextStartScalar(bytes, from),
+            };
+        }
+        return self.findNextStartScalar(bytes, from);
+    }
+
+    fn findNextStartScalar(self: *const SpecialScan, bytes: []const u8, from: usize) ?usize {
+        var pos = from;
+        while (pos < bytes.len) : (pos += 1) {
+            if (self.startingWith(bytes[pos]).len > 0) return pos;
+        }
+        return null;
+    }
+
+    fn findNextStartVec(self: *const SpecialScan, comptime n: usize, bytes: []const u8, from: usize) ?usize {
+        const V16 = @Vector(16, u8);
+        const B16 = @Vector(16, bool);
+        const all_true: B16 = @splat(true);
+        const starts = self.start_bytes;
+        const s0: V16 = @splat(starts[0]);
+        const s1: V16 = if (n >= 2) @splat(starts[1]) else undefined;
+        const s2: V16 = if (n >= 3) @splat(starts[2]) else undefined;
+        const s3: V16 = if (n >= 4) @splat(starts[3]) else undefined;
+
+        var pos = from;
+        while (pos + 16 <= bytes.len) : (pos += 16) {
+            const v: V16 = bytes[pos..][0..16].*;
+            var hit: B16 = v == s0;
+            if (n >= 2) hit = @select(bool, hit, all_true, v == s1);
+            if (n >= 3) hit = @select(bool, hit, all_true, v == s2);
+            if (n >= 4) hit = @select(bool, hit, all_true, v == s3);
+            if (@reduce(.Or, hit)) {
+                return pos + @as(usize, std.simd.firstTrue(hit).?);
+            }
+        }
+        return self.findNextStartScalar(bytes, pos);
     }
 };
 
@@ -479,9 +556,12 @@ pub const Tokenizer = struct {
             if (max_len == 0 or byte_start +| max_len <= lcp) return true;
             const check_from = lcp -| (max_len - 1);
             const bytes = self.text.bytes;
+            if (check_from > byte_start or bytes.len == 0) return true;
+            const limit = @min(byte_start +| 1, bytes.len);
             var run = findRunIndex(self.text.runs, check_from);
             var pos = check_from;
-            while (pos <= byte_start) : (pos += 1) {
+            while (self.scan.findNextStart(bytes[0..limit], pos)) |next_pos| {
+                pos = next_pos;
                 for (self.scan.startingWith(bytes[pos])) |c| {
                     const end = pos + c.bytes.len;
                     // Candidates in each first-byte bucket are sorted longest-first.
@@ -492,6 +572,7 @@ pub const Tokenizer = struct {
                         return false;
                     }
                 }
+                pos += 1;
             }
             return true;
         }
@@ -503,8 +584,8 @@ pub const Tokenizer = struct {
         h.update(std.mem.sliceAsBytes(&counts));
         const flags = [_]u8{
             self.digit_group,
-            @intFromEnum(self.pretok_style),
-            @intFromEnum(self.word_rules),
+            @backingInt(self.pretok_style),
+            @backingInt(self.word_rules),
             @intFromBool(self.ignore_merges),
             @intFromBool(self.nfc_input),
         };
@@ -632,7 +713,8 @@ pub const Tokenizer = struct {
         var seg_run: usize = run;
         var pos: usize = start_pos;
         var seg_start: usize = start_pos;
-        while (pos < bytes.len) {
+        while (scan.findNextStart(bytes, pos)) |next_pos| {
+            pos = next_pos;
             // The longest special at `pos` that is recognised there: a longer one that is not (it straddles an
             // origin) hides neither a shorter one at the same start nor one that starts inside it.
             const found: ?SpecialScan.Cand = for (scan.startingWith(bytes[pos])) |c| {
@@ -875,12 +957,24 @@ pub const Tokenizer = struct {
         const fffd = "\xef\xbf\xbd";
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(allocator);
+        try out.ensureTotalCapacity(allocator, bytes.len);
+        const V16 = @Vector(16, u8);
+        const hi_bit: V16 = @splat(0x80);
         var i: usize = 0;
         while (i < bytes.len) {
             const b0 = bytes[i];
             if (b0 < 0x80) {
-                try out.append(allocator, b0);
-                i += 1;
+                const run_start = i;
+                while (i + 16 <= bytes.len) : (i += 16) {
+                    const v: V16 = bytes[i..][0..16].*;
+                    if (@reduce(.Max, v) >= 0x80) {
+                        i += @as(usize, std.simd.firstTrue(v >= hi_bit).?);
+                        break;
+                    }
+                } else {
+                    while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
+                }
+                try out.appendSlice(allocator, bytes[run_start..i]);
             } else if (b0 >= 0xC2 and b0 <= 0xDF) {
                 if (i + 1 < bytes.len and bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0xBF) {
                     try out.appendSlice(allocator, bytes[i .. i + 2]);
@@ -3241,4 +3335,264 @@ test "encodeSpans with NFC advances origin-run cursor monotonically across many 
     const got = try tok.encodeSpans(a, .{ .bytes = bytes.items, .origin = .template, .runs = runs.items });
     defer a.free(got);
     try testing.expectEqualSlices(u32, expected.items, got);
+}
+
+test "SpecialScan.findNextStart matches scalar reference for 0..6 distinct starts, all lanes 0..15, and tails" {
+    const a = testing.allocator;
+    const Scalar = struct {
+        fn findNext(scan: *const SpecialScan, bytes: []const u8, from: usize) ?usize {
+            var pos = from;
+            while (pos < bytes.len) : (pos += 1) {
+                if (scan.startingWith(bytes[pos]).len > 0) return pos;
+            }
+            return null;
+        }
+    };
+
+    // Distinct first-byte sets covering 0, 1, 2, 3, 4 (SIMD), and 5, 6 (scalar fallback),
+    // including 0x00 and 0xFF boundary bytes.
+    const cases = [_]struct {
+        tokens: []const []const u8,
+        expected_count: u8,
+    }{
+        .{ .tokens = &.{}, .expected_count = 0 },
+        .{ .tokens = &.{""}, .expected_count = 0 },
+        .{ .tokens = &.{ "<|a|>", "<|b|>" }, .expected_count = 1 },
+        .{ .tokens = &.{ "<|a|>", "[BOS]" }, .expected_count = 2 },
+        .{ .tokens = &.{ "<|a|>", "[BOS]", "{X}" }, .expected_count = 3 },
+        .{ .tokens = &.{ "\x00a", "<|a|>", "[BOS]", "\xffz" }, .expected_count = 4 },
+        .{ .tokens = &.{ "<|a|>", "[BOS]", "{X}", "(Y)", "#Z" }, .expected_count = 5 },
+        .{ .tokens = &.{ "<|a|>", "[BOS]", "{X}", "(Y)", "#Z", "@W" }, .expected_count = 5 },
+    };
+
+    for (cases) |c| {
+        const json =
+            \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+            \\ "model":{"type":"BPE","vocab":{"a":0},"merges":[]}}
+        ;
+        var tok = try parseTokenizerContent(testing.io, a, json);
+        defer tok.deinit();
+        for (c.tokens, 0..) |sp, idx| {
+            try tok.special_tokens.put(sp, @intCast(100 + idx));
+        }
+
+        var scan = try SpecialScan.init(&tok, a);
+        defer scan.deinit(a);
+        try testing.expectEqual(c.expected_count, scan.start_count);
+
+        // No-match buffer across lengths 0..55 (including 15, 16, 17, 31, 32, 33).
+        var buf: [55]u8 = @splat('q');
+        for ([_]usize{ 0, 1, 7, 15, 16, 17, 31, 32, 33, 55 }) |len| {
+            try testing.expectEqual(Scalar.findNext(&scan, buf[0..len], 0), scan.findNextStart(buf[0..len], 0));
+            try testing.expectEqual(@as(?usize, null), scan.findNextStart(buf[0..len], len));
+        }
+
+        // Single hit placed at EVERY offset 0..54 (covers lanes 0..15 in chunks 0/1/2, esp. lane 15, and tail 48..54).
+        for (c.tokens) |sp| {
+            if (sp.len == 0) continue;
+            const first_byte = sp[0];
+            for (0..buf.len) |hit_pos| {
+                buf[hit_pos] = first_byte;
+                // Check from=0, from=hit_pos (lane 0), and from=hit_pos+1 (past match).
+                try testing.expectEqual(Scalar.findNext(&scan, &buf, 0), scan.findNextStart(&buf, 0));
+                try testing.expectEqual(@as(?usize, hit_pos), scan.findNextStart(&buf, 0));
+                try testing.expectEqual(@as(?usize, hit_pos), scan.findNextStart(&buf, hit_pos));
+                try testing.expectEqual(@as(?usize, null), scan.findNextStart(&buf, hit_pos + 1));
+                // Also verify with a non-zero `from` that shifts `hit_pos` onto lane 15 of a chunk.
+                if (hit_pos >= 15) {
+                    const from_lane15 = hit_pos - 15;
+                    try testing.expectEqual(@as(?usize, hit_pos), scan.findNextStart(&buf, from_lane15));
+                }
+                buf[hit_pos] = 'q';
+            }
+        }
+    }
+}
+
+test "encodeSpans SIMD special scan handles lane 0..15 false positives, origin-blocked specials, and tail matches" {
+    const a = testing.allocator;
+    const Run = template_engine.Run;
+    // Small byte-level vocab containing ASCII letters, '<', '[', '>', ']', '|', 's', 'e', 'x', ' '.
+    const json =
+        \\{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false},
+        \\ "added_tokens":[
+        \\   {"id":20,"content":"<|s|>","special":true},
+        \\   {"id":21,"content":"[E]","special":true}
+        \\ ],
+        \\ "model":{"type":"BPE",
+        \\   "vocab":{"a":0,"b":1,"<":2,">":3,"|":4,"s":5,"[":6,"]":7,"E":8,"x":9,"<|s|>":20,"[E]":21},
+        \\   "merges":[]}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
+    defer tok.deinit();
+    // Block id 20 (`<|s|>`) in assistant origin while keeping id 21 (`[E]`) allowed.
+    const blocked = try a.dupe(u32, &.{20});
+    tok.assistant_blocked = blocked;
+
+    // 1. Place false-positive '<' and real '<|s|>' at every lane 0..15 and in the tail.
+    for (0..22) |lane| {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(a);
+        try bytes.appendNTimes(a, 'a', lane);
+        try bytes.append(a, '<'); // false positive at `lane` (especially lane 15!)
+        try bytes.appendSlice(a, "b<|s|>a[E]x");
+
+        const got = try tok.encodeSpans(a, .{ .bytes = bytes.items, .origin = .template });
+        defer a.free(got);
+
+        var expected: std.ArrayList(u32) = .empty;
+        defer expected.deinit(a);
+        try expected.appendNTimes(a, 0, lane);
+        try expected.appendSlice(a, &.{ 2, 1, 20, 0, 21, 9 });
+        try testing.expectEqualSlices(u32, expected.items, got);
+    }
+
+    // 2. Origin-blocked special followed immediately by valid special inside the SAME 16-byte chunk:
+    //    bytes = "a<|s|>[E]b" (len 10) + padded to 32 bytes.
+    //    `assistant` origin blocks <|s|> (20) -> literal tokens [2, 4, 5, 4, 3], then recognises [E] (21).
+    {
+        const s = "a<|s|>[E]baaaaaaaaaaaaaaaa<|s|>";
+        const runs = [_]Run{
+            .{ .end = 10, .origin = .assistant },
+            .{ .end = s.len, .origin = .template },
+        };
+        const got = try tok.encodeSpans(a, .{ .bytes = s, .origin = .template, .runs = &runs });
+        defer a.free(got);
+
+        var expected: std.ArrayList(u32) = .empty;
+        defer expected.deinit(a);
+        try expected.appendSlice(a, &.{ 0, 2, 4, 5, 4, 3, 21, 1 });
+        try expected.appendNTimes(a, 0, 16);
+        try expected.append(a, 20);
+        try testing.expectEqualSlices(u32, expected.items, got);
+    }
+
+    // 3. Input-origin run containing a special immediately followed by a template-origin special within 16 bytes.
+    {
+        const s = "<|s|><|s|>";
+        const runs = [_]Run{
+            .{ .end = 5, .origin = .input },
+            .{ .end = 10, .origin = .template },
+        };
+        const got = try tok.encodeSpans(a, .{ .bytes = s, .origin = .template, .runs = &runs });
+        defer a.free(got);
+        try testing.expectEqualSlices(u32, &.{ 2, 4, 5, 4, 3, 20 }, got);
+    }
+}
+
+test "Tokenizer.utf8ReplaceAlloc SIMD ASCII scan matches scalar reference across lengths 0..257, lane offsets, and ill-formed UTF-8" {
+    const a = testing.allocator;
+    const Scalar = struct {
+        fn ref(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+            const fffd = "\xef\xbf\xbd";
+            var out = std.ArrayList(u8).empty;
+            errdefer out.deinit(allocator);
+            var i: usize = 0;
+            while (i < bytes.len) {
+                const b0 = bytes[i];
+                if (b0 < 0x80) {
+                    try out.append(allocator, b0);
+                    i += 1;
+                } else if (b0 >= 0xC2 and b0 <= 0xDF) {
+                    if (i + 1 < bytes.len and bytes[i + 1] >= 0x80 and bytes[i + 1] <= 0xBF) {
+                        try out.appendSlice(allocator, bytes[i .. i + 2]);
+                        i += 2;
+                    } else {
+                        try out.appendSlice(allocator, fffd);
+                        i += 1;
+                    }
+                } else if (b0 >= 0xE0 and b0 <= 0xEF) {
+                    const b1_lo: u8 = if (b0 == 0xE0) 0xA0 else 0x80;
+                    const b1_hi: u8 = if (b0 == 0xED) 0x9F else 0xBF;
+                    if (i + 1 < bytes.len and bytes[i + 1] >= b1_lo and bytes[i + 1] <= b1_hi) {
+                        if (i + 2 < bytes.len and bytes[i + 2] >= 0x80 and bytes[i + 2] <= 0xBF) {
+                            try out.appendSlice(allocator, bytes[i .. i + 3]);
+                            i += 3;
+                        } else {
+                            try out.appendSlice(allocator, fffd);
+                            i += 2;
+                        }
+                    } else {
+                        try out.appendSlice(allocator, fffd);
+                        i += 1;
+                    }
+                } else if (b0 >= 0xF0 and b0 <= 0xF4) {
+                    const b1_lo: u8 = if (b0 == 0xF0) 0x90 else 0x80;
+                    const b1_hi: u8 = if (b0 == 0xF4) 0x8F else 0xBF;
+                    if (i + 1 < bytes.len and bytes[i + 1] >= b1_lo and bytes[i + 1] <= b1_hi) {
+                        if (i + 2 < bytes.len and bytes[i + 2] >= 0x80 and bytes[i + 2] <= 0xBF) {
+                            if (i + 3 < bytes.len and bytes[i + 3] >= 0x80 and bytes[i + 3] <= 0xBF) {
+                                try out.appendSlice(allocator, bytes[i .. i + 4]);
+                                i += 4;
+                            } else {
+                                try out.appendSlice(allocator, fffd);
+                                i += 3;
+                            }
+                        } else {
+                            try out.appendSlice(allocator, fffd);
+                            i += 2;
+                        }
+                    } else {
+                        try out.appendSlice(allocator, fffd);
+                        i += 1;
+                    }
+                } else {
+                    try out.appendSlice(allocator, fffd);
+                    i += 1;
+                }
+            }
+            return out.toOwnedSlice(allocator);
+        }
+    };
+
+    // 1. Pure ASCII for every length 0..257 (inclusive).
+    var ascii: [257]u8 = undefined;
+    for (&ascii, 0..) |*b, idx| b.* = @intCast(idx % 0x80);
+    for (0..ascii.len + 1) |len| {
+        const got = try Tokenizer.utf8ReplaceAlloc(a, ascii[0..len]);
+        defer a.free(got);
+        try testing.expectEqualSlices(u8, ascii[0..len], got);
+    }
+
+    // 2. Valid multi-byte UTF-8 and every ill-formed UTF-8 category placed at every lane 0..15,
+    //    straddling 16-byte boundaries (offsets 12..19), and at EOF.
+    const sequences = [_][]const u8{
+        "\xc3\xa9", // valid 2-byte (é)
+        "\xed\x95\x9c", // valid 3-byte (한)
+        "\xf0\x9f\x9a\x80", // valid 4-byte (🚀)
+        "\xc0\x80", // overlong 2-byte
+        "\xc1\xbf", // overlong 2-byte
+        "\xe0\x80\x80", // overlong 3-byte
+        "\xed\xa0\x80", // UTF-16 high surrogate
+        "\xed\xbf\xbf", // UTF-16 low surrogate
+        "\xf0\x80\x80\x80", // overlong 4-byte
+        "\xf4\x90\x80\x80", // > U+10FFFF
+        "\xf5\x80\x80\x80", // invalid 4-byte lead
+        "\xc3", // truncated 2-byte
+        "\xe2\x82", // truncated 3-byte
+        "\xf0\x9f\x9a", // truncated 4-byte
+        "\x80", // lone continuation (min)
+        "\xbf", // lone continuation (max)
+        "\xff", // invalid byte
+        "\xc3\xa9\x80\xf0\x9f\x9a\x80\xff", // mixed valid + invalid
+    };
+
+    for (sequences) |seq| {
+        // Test prefix lengths 0..33 (every lane 0..15 twice + boundary straddles) with suffix 0, 1, 16, 19.
+        for (0..34) |prefix_len| {
+            for ([_]usize{ 0, 1, 16, 19 }) |suffix_len| {
+                var input: std.ArrayList(u8) = .empty;
+                defer input.deinit(a);
+                try input.appendNTimes(a, 'x', prefix_len);
+                try input.appendSlice(a, seq);
+                try input.appendNTimes(a, 'y', suffix_len);
+
+                const expected = try Scalar.ref(a, input.items);
+                defer a.free(expected);
+                const got = try Tokenizer.utf8ReplaceAlloc(a, input.items);
+                defer a.free(got);
+                try testing.expectEqualSlices(u8, expected, got);
+            }
+        }
+    }
 }
