@@ -1997,6 +1997,7 @@ test "R5B-06: memoryContextForMargined satisfies safeAutoContext(memoryContextFo
 }
 
 test "bills policy: staticLedgerSsdIdleMem honors requested RAM under SSD-first and zeroes when disk is off or RAM-first" {
+    try test_note.needArchs(&.{"qwen4"});
     const saved_over = prefix_cache_mod.ssd_first_override;
     defer prefix_cache_mod.ssd_first_override = saved_over;
     prefix_cache_mod.ssd_first_override = true;

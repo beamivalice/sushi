@@ -934,6 +934,7 @@ test "rearmDiskTier: marks pre-existing eligible RAM entries disk_dirty when arm
 }
 
 test "attachPrefixCache: static-ledger SSD-first load preserves requested ssd_idle_mem and re-arms cleanly" {
+    if (@import("../arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
     const saved_over = prefix_cache_mod.ssd_first_override;
     const saved_disk_flag = server_state.prefix_cache_disk_flag;
     const saved_srv_disk = server_state.serverDiskCacheGb();

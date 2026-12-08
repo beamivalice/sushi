@@ -1682,7 +1682,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 // When the SSD record already captured donor checkpoints (`hot_keeps_newest`) and this turn's own
                 // live checkpoints strictly above `inherit_limit` already fill `CHECKPOINT_HOT_KEPT`, any inherited
                 // donor checkpoint would be immediately discarded by `keepNewestCheckpoints` below — skip the GPU slice.
-                if (hot_keeps_newest and eff_media_start == null) {
+                if (hot_keeps_newest and eff_media_start == null and eff_vision_key == 0 and inherit_limit <= record_text) {
                     if (eff_cps) |own| {
                         var above: usize = 0;
                         for (own) |*cp| {

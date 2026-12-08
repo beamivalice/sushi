@@ -1770,6 +1770,16 @@ pub const ForkedHeldParents = struct {
     }
 };
 
+/// Whether `commit_tokens` genuinely diverged from `entry_tokens` before held point `pos` (given
+/// media-sharing cap `share`), as opposed to being a shorter non-diverged prefix of `entry_tokens`.
+pub fn heldTipDiverged(entry_tokens: []const u32, commit_tokens: []const u32, pos: u32, share: u32) bool {
+    const common_limit = @min(@min(@as(usize, pos), entry_tokens.len), commit_tokens.len);
+    if (common_limit > share) return true;
+    if (!std.mem.eql(u32, entry_tokens[0..common_limit], commit_tokens[0..common_limit])) return true;
+    if (commit_tokens.len >= pos and pos > share) return true;
+    return false;
+}
+
 /// Whether a RAM entry's checkpoint at `pos` should be retained when keeping the newest `newest`
 /// live checkpoints plus any live checkpoint past `text_len`. `live_after` is the number of live
 /// checkpoints strictly after this index in the ascending list.
@@ -2317,6 +2327,26 @@ test "prefix policy: ForkedHeldParents prunes only higher tips on a forked paren
     try t.expect(!parents.isSupersededTip(10, 512));
     // Unrelated conversation 20 is never treated as a superseded tip.
     try t.expect(!parents.isSupersededTip(20, 1300));
+}
+
+test "prefix policy: heldTipDiverged distinguishes true forks from shorter non-diverged prefixes" {
+    const t = std.testing;
+    const unbounded = std.math.maxInt(u32);
+    const parent = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    // Shorter non-diverged prefix (len 6 < pos 8): NOT diverged, must preserve tip at 8.
+    try t.expect(!heldTipDiverged(&parent, parent[0..6], 8, unbounded));
+    // Non-diverged full continuation (len 8 >= pos 8): NOT diverged.
+    try t.expect(!heldTipDiverged(&parent, &parent, 8, unbounded));
+    // Diverged longer fork (diverges at index 4): diverged.
+    const fork_long = [_]u32{ 1, 2, 3, 4, 99, 100, 101, 102, 103 };
+    try t.expect(heldTipDiverged(&parent, &fork_long, 8, unbounded));
+    // Diverged shorter fork (e.g. stripped long thinking block, len 6 < pos 8, diverges at index 4): diverged.
+    const fork_short = [_]u32{ 1, 2, 3, 4, 99, 100 };
+    try t.expect(heldTipDiverged(&parent, &fork_short, 8, unbounded));
+    // Media divergence at share=5 when commit reaches past 5: diverged.
+    try t.expect(heldTipDiverged(&parent, parent[0..6], 8, 5));
+    // Non-diverged text-only prefix stopping at or before media share=5: NOT diverged.
+    try t.expect(!heldTipDiverged(&parent, parent[0..5], 8, 5));
 }
 
 test "prefix policy: keepNewestCheckpointEntry drops released placeholders and keeps newest live checkpoints" {
