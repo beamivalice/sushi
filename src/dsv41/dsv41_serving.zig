@@ -11,6 +11,7 @@ const dsv41_stream = @import("dsv41_stream.zig");
 const kernels = @import("dsv41_kernels.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
+const dsv41_engram = @import("dsv41_engram.zig");
 const dsv41_loop = @import("dsv41_loop.zig");
 const dsv41_lora = @import("dsv41_lora.zig");
 const dsv41_flags = @import("dsv41_flags.zig");
@@ -1108,6 +1109,65 @@ pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []
     defer mlx.engine.phase(0);
     if (planned) return @import("dsv41_plan.zig").runDraftBatch(m, reqs, t1s, widths, out_drafts);
     try dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
+}
+
+/// Non-blocking early Engram Table 0 warm-up right after grouped drafting (`dsv41DraftBatch` / copy draft):
+/// hashes the drafted token rows for every slot in the joined tick against each request's committed `st.hist`
+/// and launches an async `engram.Prefetch` on `m.engram_pool` to warm `engrams[0].table.cache` (`RowCache`)
+/// while `fillSlotBounds`, `finalizeWidths`, `beginGroupVerify`, `beginPassWith`, and Layer 0 run.
+///
+/// Prefetches ONLY Table 0 (Layer 1) so Table 1 (Layer 14) never head-of-line blocks Layer 1's `rows.engram_pf`
+/// on `m.engram_pool`'s FIFO prefetch thread. Strictly gated: returns `null` with zero I/O when `m.engram_pool == null`,
+/// in dry recording, when Table 0 lacks a `RowCache`, or when all rows are already cached (`cache.hasAll`).
+/// Trimmed draft widths stay safe because any trimmed verify prefix is a subset of the drafted tokens warmed here.
+pub fn warmJoinedEngramEarly(
+    m: *dsv41_model.Model,
+    reqs: []const *const dsv41_model.Request,
+    token_slices: []const []const u32,
+) ?*dsv41_engram.Prefetch {
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    if (plan_api.session.mode == .dry) return null;
+    const pool = m.engram_pool orelse return null;
+    if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return null;
+    if (reqs.len == 0 or reqs.len != token_slices.len) return null;
+    const hs = &(m.hash orelse return null);
+    const e0 = &m.engrams[0];
+    const cache = e0.table.cache orelse return null;
+    if (e0.wkv.stq == null) return null;
+    const cols: usize = hs.cols();
+    const n_layers: usize = hs.n_layers;
+    if (n_layers == 0 or n_layers != m.engrams.len or cols == 0 or cols > dsv41_engram.MAX_COLS) return null;
+
+    const max_warm_rows = dsv41_weights.JOINED_NARROW_ROWS;
+    var comp_buf: [max_warm_rows]u32 = undefined;
+    var row_buf: [max_warm_rows * dsv41_config.max_engram * dsv41_engram.MAX_COLS]u32 = undefined;
+    var mine_buf: [max_warm_rows * dsv41_engram.MAX_COLS]u32 = undefined;
+    var total_rows: usize = 0;
+
+    for (reqs, token_slices) |req, toks| {
+        if (toks.len == 0 or total_rows >= max_warm_rows) continue;
+        const st = &(req.state orelse continue);
+        const take = @min(toks.len, max_warm_rows - total_rows);
+        for (toks[0..take], comp_buf[0..take]) |t, *dst| dst.* = m.compressedId(t);
+        const out_rows = row_buf[0 .. take * n_layers * cols];
+        hs.rows(st.hist.items, comp_buf[0..take], out_rows);
+        for (0..take) |t| {
+            @memcpy(mine_buf[(total_rows + t) * cols ..][0..cols], out_rows[(t * n_layers) * cols ..][0..cols]);
+        }
+        total_rows += take;
+    }
+    if (total_rows == 0) return null;
+    const mine = mine_buf[0 .. total_rows * cols];
+    if (cache.hasAll(mine)) return null;
+    const tables = [_]*const dsv41_engram.Table{&e0.table};
+    return dsv41_engram.Prefetch.startWithPool(
+        pool,
+        m.gpa,
+        &tables,
+        &.{.{ .at = 0, .len = total_rows, .ids = mine }},
+        cols,
+        total_rows,
+    ) catch null;
 }
 
 /// Opens a verify snapshot on `ctx`'s request before a grouped multi-row `forwardRowsDeferred`.
@@ -2683,4 +2743,122 @@ test "dsv41 microbatch: 2-microbatch encoder pass matches unsplit output and KV 
         }
         try t.expect(faults_hit > 0);
     }
+}
+
+test "dsv41 serving: warmJoinedEngramEarly gates on pool/cache and warms RowCache for full and trimmed draft rows" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Build a tiny 2-module Engram hash + Table 0 safetensors file (FP8 codes + e8m0 scales) on disk.
+    const head_dim: u32 = 64;
+    const sdim: u32 = head_dim / 32;
+    const n_rows: u64 = 16;
+    const e_cfg: dsv41_config.Engram = .{
+        .n = 1,
+        .layers = .{ 1, 0, 0, 0 },
+        .hash_ids = .{ 1, 0, 0, 0 },
+        .rows = .{ 11, 0, 0, 0 },
+        .max_ngram = 2,
+        .vocab_size = 5,
+        .heads = 1,
+        .head_dim = head_dim,
+        .pad_id = 0,
+        .compressed_vocab = 16,
+    };
+    // Find exact prime bucket sum for vocab_size = 5, max_ngram = 2, heads = 1 -> first prime >= 5 is 5.
+    var geom = e_cfg;
+    geom.rows[0] = 5;
+    const hash = try dsv41_engram.Hash.init(geom, 0);
+    _ = n_rows;
+
+    const w_bytes: usize = @intCast(geom.rows[0] * head_dim);
+    const s_bytes: usize = @intCast(geom.rows[0] * sdim);
+    var hdr_buf: [512]u8 = undefined;
+    const hdr = try std.fmt.bufPrint(&hdr_buf, "{{\"layers.1.engram.embed.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},{d}],\"data_offsets\":[0,{d}]}},\"layers.1.engram.embed.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}}}", .{
+        geom.rows[0], head_dim, w_bytes, geom.rows[0], sdim, w_bytes, w_bytes + s_bytes,
+    });
+    const raw_file = try t.allocator.alloc(u8, 8 + hdr.len + w_bytes + s_bytes);
+    defer t.allocator.free(raw_file);
+    std.mem.writeInt(u64, raw_file[0..8], hdr.len, .little);
+    @memcpy(raw_file[8 .. 8 + hdr.len], hdr);
+    @memset(raw_file[8 + hdr.len ..][0..w_bytes], 0x38);
+    @memset(raw_file[8 + hdr.len + w_bytes ..][0..s_bytes], 127);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = raw_file });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var table = try dsv41_engram.openTable(t.allocator, dir, 1, geom.rows[0], head_dim);
+    defer table.close();
+    var row_cache = try dsv41_engram.RowCache.init(t.allocator, 64, head_dim, sdim);
+    defer row_cache.deinit();
+    table.cache = &row_cache;
+
+    var pool = try dsv41_engram.ReadPool.create(t.allocator);
+    defer pool.destroy();
+
+    var token_map = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const dummy_stq: dsv41_weights.Stq = undefined;
+    var engram_layers = [_]dsv41_weights.EngramLayer{.{
+        .layer = 1,
+        .wkv = .{ .w = .{ .ctx = null }, .stq = dummy_stq },
+        .qk = .{ .ctx = null },
+        .table = table,
+    }};
+
+    var m: dsv41_model.Model = undefined;
+    m.gpa = t.allocator;
+    m.cfg = .{
+        .layers = 2,
+        .dim = 64,
+        .vocab = 8,
+        .engram = geom,
+    };
+    m.engrams = &engram_layers;
+    m.hash = hash;
+    m.token_map = &token_map;
+    m.engram_pool = null;
+    m.decode_engram_ahead = true;
+    m.tap = null;
+    m.profile = null;
+
+    var st0: dsv41_store.State = undefined;
+    st0.hist = .empty;
+    defer st0.hist.deinit(t.allocator);
+    try st0.hist.append(t.allocator, 1);
+    var req0: dsv41_model.Request = .{ .state = st0 };
+
+    var st1: dsv41_store.State = undefined;
+    st1.hist = .empty;
+    defer st1.hist.deinit(t.allocator);
+    try st1.hist.append(t.allocator, 2);
+    var req1: dsv41_model.Request = .{ .state = st1 };
+
+    const reqs = [_]*const dsv41_model.Request{ &req0, &req1 };
+    const t0 = [_]u32{ 3, 4, 5 };
+    const t1 = [_]u32{ 6, 7 };
+    const slices = [_][]const u32{ &t0, &t1 };
+
+    // 1. Gated off when engram_pool == null.
+    try t.expect(warmJoinedEngramEarly(&m, &reqs, &slices) == null);
+
+    // 2. Launches async prefetch when engram_pool != null and RowCache misses; populates cache for full & trimmed widths.
+    m.engram_pool = pool;
+    const pf = warmJoinedEngramEarly(&m, &reqs, &slices).?;
+    {
+        const raw = try pf.take(0, 0, 0);
+        raw.deinit(t.allocator);
+    }
+    pf.finish();
+
+    // Expected hashed rows for both full drafted slices and a trimmed prefix must now hit RowCache.
+    var want_rows: [5]u32 = undefined;
+    hash.rows(req0.state.?.hist.items, &t0, want_rows[0..3]);
+    hash.rows(req1.state.?.hist.items, &t1, want_rows[3..5]);
+    try t.expect(row_cache.hasAll(&want_rows));
+    try t.expect(row_cache.hasAll(want_rows[0..2])); // trimmed prefix of req0
+
+    // 3. All rows already cached -> returns null immediately (zero redundant I/O).
+    try t.expect(warmJoinedEngramEarly(&m, &reqs, &slices) == null);
 }

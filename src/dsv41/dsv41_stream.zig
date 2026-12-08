@@ -593,6 +593,7 @@ pub const StqStream = struct {
                 if (self.settles % 4096 == 0) log.info("[expert-stream] prefetch: {d} jobs queued, {d} read {d} experts ({d} skipped for lack of credit) in {d:.1} ms, the host waited {d:.1} ms for them\n", .{ pf.jobs_queued.load(.monotonic), pf.jobs_run.load(.monotonic), pf.experts_read.load(.monotonic), pf.experts_skipped.load(.monotonic), @as(f64, @floatFromInt(pf.job_ns.load(.monotonic))) / 1e6, @as(f64, @floatFromInt(pf.host_wait_ns.load(.monotonic))) / 1e6 });
             }
             self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
+            if (self.engine.tryConfirmSpecHit(@intCast(layer), host, map)) return null;
             const p = try self.engine.prepareHost(@intCast(layer), host);
             if (expert_cache.specMatches(map, host, p.remapped, p.workspace)) {
                 var pd = p;
@@ -737,6 +738,68 @@ pub const StqStream = struct {
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
         }
         const on_engine = mlx.engine.isStream(sc.s);
+        const can_overlap = !wide and self.overlap and shared == .layer and shared.layer.expand == null and !w_mod.sharedLora(shared.layer.ly) and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer));
+        if (dry and can_overlap and plan_api.choose(@src(), bool, false)) {
+            var hit_prep = try self.engine.prepareDry(@intCast(layer), host, false);
+            defer hit_prep.deinit();
+            var miss_prep = try self.engine.prepareDry(@intCast(layer), host, true);
+            defer miss_prep.deinit();
+            const hit_slots = try self.fillSlots(gpa, hit_prep.remapped);
+            const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
+            var kept: exl3.rate_groups.Kept = .{};
+            defer kept.deinit();
+            _ = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, hit_local, wts, shared, &kept);
+            const miss_slots = try self.fillSlots(gpa, miss_prep.remapped);
+            const miss_local = try sc.ints(miss_slots, mlx.getShape(idx));
+            const bad = try scratch(u32, &self.bad, gpa, host.len);
+            const n_bad = host.len - 1;
+            for (bad[0..n_bad], 0..) |*b, bi| b.* = @intCast(bi);
+            const bounded = plan_api.bound(n_bad, host.len - 1);
+            if (kept.down.ctx != null) {
+                if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), miss_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, miss_local, miss_prep.remapped, wts, shared, kept, bad[0..bounded])) |out| {
+                    return out;
+                }
+            }
+            return try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, hit_local, wts, shared);
+        }
+        if (!dry and can_overlap) {
+            if (try self.engine.beginDecodeOverlap(@intCast(layer), host)) |ov_val| {
+                var ov = ov_val;
+                defer ov.deinit();
+                const wait_before = self.engine.layers[@intCast(layer)].stats.fill_wait_ns;
+                _ = clock.lap();
+                // Dispatch HITs + shared_expert on `gl.cache_ragged` (`layer.slabs` has zero `fill_marks`) while
+                // `FillPool` reads MISSes asynchronously into disjoint `grouped_union` slabs.
+                const hit_slots = try self.fillSlots(gpa, ov.hitSlots());
+                const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
+                var kept: exl3.rate_groups.Kept = .{};
+                defer kept.deinit();
+                const hit_out = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, hit_local, wts, shared, &kept);
+                if (kept.down.ctx != null) {
+                    if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_out);
+                }
+                var prepared = try self.engine.finishDecodeOverlap(&ov);
+                defer prepared.deinit();
+                errdefer _ = mlx.mlx_synchronize(sc.s);
+                const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
+                if (kept.down.ctx != null) {
+                    const union_slots = try self.fillSlots(gpa, prepared.remapped);
+                    const union_local = try sc.ints(union_slots, mlx.getShape(idx));
+                    if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, union_local, prepared.remapped, wts, shared, kept, ov.missPositions())) |out| {
+                        const st_now = self.engine.layers[@intCast(layer)].stats;
+                        self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
+                        return out;
+                    }
+                }
+                // Fallback if `stqRoutedRedo` declined: all hits and newly admitted misses are ready in `cache_ragged`.
+                const cache_slots = try self.fillSlots(gpa, ov.cacheSlots());
+                const cache_local = try sc.ints(cache_slots, mlx.getShape(idx));
+                const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, cache_local, wts, shared);
+                const st_now = self.engine.layers[@intCast(layer)].stats;
+                self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
+                return out;
+            }
+        }
         const staged = wide and self.overlap and (!on_engine or self.stage_on_engine);
         const ranged = wide and self.overlap and on_engine and !self.stage_on_engine;
         if (!dry) self.mlx_order_routes += @intFromBool(staged);
