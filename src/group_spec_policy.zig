@@ -617,7 +617,7 @@ pub const GroupCost = struct {
     fn winsorizeUp(self: *const GroupCost, sample: f64, ref_slope: f64) f64 {
         if (!self.robustOutlierOn()) return sample;
         const anchor = @max(@max(ref_slope, self.prior_row_ms), 0.5);
-        return @min(sample, anchor * self.outlier_cap_mult);
+        return @min(sample, anchor * @max(self.outlier_cap_mult, 1.0));
     }
 
     /// Strips transient SSD cold-miss `fill_ms` spikes above `1.5x` the learned steady-state per-row fill rate
@@ -726,11 +726,15 @@ pub const GroupCost = struct {
             var excess = raw_excess;
             var avg_slope = raw_avg_slope;
             if (self.robustOutlierOn()) {
-                const med_slope = pushWindowMedian(&self.wide_recent, &self.wide_recent_len, &self.wide_recent_idx, raw_avg_slope);
+                // Track cliff-adjusted marginal slope so varying wide batch widths (`extra`) on a real
+                // hardware kernel cliff do not get falsely clipped as outliers or truncate `cliff_ms`.
+                const raw_net_slope = std.math.clamp((raw_excess - self.cliff_ms) / extra, 0.05, 80.0);
+                const med_slope = pushWindowMedian(&self.wide_recent, &self.wide_recent_len, &self.wide_recent_idx, raw_net_slope);
                 const max_slope = self.winsorizeUp(med_slope, self.wide_row_ms);
-                if (raw_avg_slope > max_slope) {
-                    avg_slope = max_slope;
-                    excess = max_slope * extra;
+                const max_excess = self.cliff_ms + max_slope * extra;
+                if (raw_excess > max_excess) {
+                    excess = max_excess;
+                    avg_slope = std.math.clamp(excess / extra, 0.05, 80.0);
                 }
             }
             self.wide_samples +|= 1;
@@ -3253,6 +3257,28 @@ test "group spec policy: streamed outlier resistance prevents fwd=2112 plain_gai
         wide.observeVerifyWithFill(8, 32, 580.0, 1.0, 5.0, 115.0);
         try t.expect(wide.wide_row_ms <= wide_before + 0.5);
         try t.expect(wide.cliff_ms <= cliff_before + 2.0);
+    }
+
+    // 2b. Wide-regime real hardware kernel cliff (`cliff = 60ms`, `wide_row_ms = 3.0`): varying wide batch
+    //     widths (`M=32` and `M=20`) preserve exact `wide_row_ms` and `cliff_ms` without false outlier clipping,
+    //     while SSD spikes on top of the cliff are still rejected.
+    {
+        var cliff_wide = GroupCost.forLoad(streamed_policy, false);
+        cliff_wide.observePlain(8, 60.0);
+        cliff_wide.cliff_ms = 60.0;
+        cliff_wide.wide_row_ms = 3.0;
+        cliff_wide.wide_samples = 6;
+        cliff_wide.wide_slope_samples = 4;
+        cliff_wide.wide_pair_samples = 2;
+        for (0..4) |_| cliff_wide.observeVerifyWithFill(8, 32, 60.0 + 60.0 + 24.0 * 3.0, 1.0, 5.0, 12.0);
+        // Switch to narrower wide batch M=20 (extra=12): raw_avg_slope=8.0 > 5.5, but net slope is 3.0.
+        cliff_wide.observeVerifyWithFill(8, 20, 60.0 + 60.0 + 12.0 * 3.0, 1.0, 5.0, 6.0);
+        try t.expectApproxEqAbs(@as(f64, 3.0), cliff_wide.wide_row_ms, 0.15);
+        try t.expectApproxEqAbs(@as(f64, 60.0), cliff_wide.cliff_ms, 2.0);
+        // Inject a massive SSD spike on M=20: rejected without poisoning wide_row_ms or cliff_ms.
+        cliff_wide.observeVerifyWithFill(8, 20, 480.0, 1.0, 5.0, 120.0);
+        try t.expect(cliff_wide.wide_row_ms <= 3.3);
+        try t.expect(cliff_wide.cliff_ms <= 63.0);
     }
 
     // 3. Fast recovery via streamed plain_row_drift (0.08) + stale window reset on observePlain:

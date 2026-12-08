@@ -1598,6 +1598,10 @@ pub fn Runtime(comptime Traits: type) type {
                 _ = mlx.mlx_array_free(v);
             };
             const nax_ok = batchAllowsLmHeadNax(Traits.lmHeadNaxEligible(m), batch.*, total_rows);
+            const prev_stream_fwd: u64 = if (!builtin.is_test and !xfm.config.expert_resident)
+                if (xfm.expert_stream) |engine| engine.breakdown().forward else 0
+            else
+                0;
             const fwd_anchor = try Traits.forwardVerify(
                 xfm,
                 m,
@@ -1616,7 +1620,7 @@ pub fn Runtime(comptime Traits: type) type {
             const verify_fill_ms: ?f64 = if (!builtin.is_test and !xfm.config.expert_resident)
                 if (xfm.expert_stream) |engine| blk: {
                     const bd = engine.breakdown();
-                    break :blk if (bd.rows == total_rows) @as(f64, @floatFromInt(bd.fill_ns)) / 1e6 else null;
+                    break :blk if (bd.forward != prev_stream_fwd and bd.rows == total_rows) @as(f64, @floatFromInt(bd.fill_ns)) / 1e6 else null;
                 } else null
             else
                 null;
