@@ -212,6 +212,7 @@ pub const QsaHistoryResult = struct {
     bytes: u64 = 0,
     rows: u32 = 0,
     inherited: bool = false,
+    has_pooled: bool = false,
     written: u64 = 0,
     segs: []SideSeg = &.{},
     segs_inherited: u32 = 0,

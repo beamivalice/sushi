@@ -744,6 +744,10 @@ pub fn packExtraKvFromDisk(
         const total_ci = std.math.cast(c_int, total) orelse return error.DiskCacheCorruptSsm;
 
         // Materialize row-contiguous copies before reading host pointers: axis-1 slice views keep the larger source axis-0 stride.
+        // Enter the stream's engine above `mlx_vector_array_new` so direct Cooler callers outside `DiskTier.reading()`
+        // never mix MLX vectors with Cooler tensors.
+        const host = mlx.engine.enter(s);
+        defer host.end();
         const src_arrs = [6]mlx.mlx_array{ xk, xv, xks, xkb, xvs, xvb };
         var contig: [6]mlx.mlx_array = @splat(.{ .ctx = null });
         defer for (contig) |arr| if (arr.ctx != null) {
@@ -782,8 +786,6 @@ pub fn packExtraKvFromDisk(
             reorderLoopQkvHeadPos(k_buf[dp + q_pass_bytes + sb_pass_bytes ..][0..sb_pass_bytes], kb_ptr[e * sb_pass_bytes ..][0..sb_pass_bytes], 1, kv_h, pos, ng * 2, false);
             reorderLoopQkvHeadPos(v_buf[dp + q_pass_bytes + sb_pass_bytes ..][0..sb_pass_bytes], vb_ptr[e * sb_pass_bytes ..][0..sb_pass_bytes], 1, kv_h, pos, ng * 2, false);
         }
-        const host = mlx.engine.enter(s);
-        defer host.end();
         const ko = try mlx.newData(k_buf.ptr, &.{total_ci}, .uint8);
         errdefer _ = mlx.mlx_array_free(ko);
         const vo = try mlx.newData(v_buf.ptr, &.{total_ci}, .uint8);
@@ -2993,14 +2995,39 @@ fn qsaCoverTestCp(ring: c_int, blocks: c_int, rows: c_int, ratio: c_int, hd: c_i
     return cp;
 }
 
-/// Whether a QSA restore at `pos` has its whole indexer history: `cp` — the checkpoint being
-/// restored — carries the raw leftover for `pos` (the `pos % ratio` rows the next append
-/// re-pools), and `src` a pooled bank reaching `pos`. A ring sliced at another position is a
-/// miss, never a silently wrong leftover.
+/// Physical token rows held by a snapshot layer's packed loop extra-pass K/V (`conv_state`/`ssm_state`),
+/// capped by `l.qsa_rows`. Returns 0 when the layer does not carry valid loop extra-pass K/V.
+fn snapshotLoopExtraKvRows(l: *const SSMCacheEntrySnapshot) c_int {
+    if (!snapshotHasLoopExtraKv(l)) return 0;
+    if (mlx.mlx_array_dtype(l.conv_state) == .uint8 and mlx.mlx_array_ndim(l.conv_state) == 1) {
+        if (mlx.mlx_array_dtype(l.ssm_state) != .uint8 or mlx.mlx_array_ndim(l.ssm_state) != 1) return 0;
+        if (mlx.mlx_array_eval(l.conv_state) != 0 or mlx.mlx_array_eval(l.ssm_state) != 0) return 0;
+        const k_ptr = mlx.mlx_array_data_uint8(l.conv_state) orelse return 0;
+        const v_ptr = mlx.mlx_array_data_uint8(l.ssm_state) orelse return 0;
+        const lay_k = parseLoopQkvLayout(k_ptr[0..mlx.mlx_array_size(l.conv_state)]) catch return 0;
+        const lay_v = parseLoopQkvLayout(v_ptr[0..mlx.mlx_array_size(l.ssm_state)]) catch return 0;
+        if (lay_k.pos != lay_v.pos) return 0;
+        const phys = std.math.cast(c_int, lay_k.pos) orelse return 0;
+        return @min(l.qsa_rows, phys);
+    }
+    const ksh = mlx.getShape(l.conv_state);
+    const vsh = mlx.getShape(l.ssm_state);
+    if (ksh.len != 4 or vsh.len != 4 or ksh[2] != vsh[2] or ksh[2] <= 0) return 0;
+    return @min(l.qsa_rows, ksh[2]);
+}
+
+/// Whether a QSA restore at `pos` has its whole indexer history (and, when loop extra-pass K/V is
+/// present on `src`, its full extra-pass K/V prefix): `cp` — the checkpoint being restored — carries
+/// the raw leftover for `pos` (the `pos % ratio` rows the next append re-pools), and `src` a pooled
+/// bank reaching `pos`. A ring sliced at another position is a miss, never a silently wrong leftover.
 pub fn checkpointQsaCoversPos(cp: *const SSMCheckpoint, src: *const SSMCheckpoint, pos: usize) bool {
+    const p: c_int = @intCast(pos);
+    for (src.layers) |*l| {
+        if (!snapshotHasLoopExtraKv(l)) continue;
+        if (snapshotLoopExtraKvRows(l) < p) return false;
+    }
     const logical = checkpointQsaAuxRows(src);
     if (logical == 0) return true;
-    const p: c_int = @intCast(pos);
     if (logical < p) return false;
     var has_pooled = false;
     var pblocks: c_int = 0;
@@ -4065,6 +4092,77 @@ test "checkpointQsaCoversPos: a checkpoint without the leftover for pos is a mis
     var short = try qsaCoverTestCp(QSA_RING_ROWS, 8, 64, ratio, hd, s);
     defer short.deinit(t.allocator);
     try t.expect(!checkpointQsaCoversPos(&at46, &short, 46));
+}
+
+test "checkpointQsaCoversPos: enforces loop extra-pass K/V coverage for non-QSA and truncated QSA sources" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var cp_bare = try qsaCoverTestCp(0, 0, 64, 4, 8, s);
+    defer cp_bare.deinit(t.allocator);
+    cp_bare.layers[0].initialized = false;
+
+    // 1. Non-QSA loop source (`aux_state == null`, `qsa_pooled == null`, dense BF16 extra K/V covering 32 rows).
+    {
+        const layers = try t.allocator.alloc(SSMCacheEntrySnapshot, 1);
+        layers[0] = .{
+            .conv_state = mlx.mlx_array_new(),
+            .ssm_state = mlx.mlx_array_new(),
+            .initialized = false,
+            .qsa_ratio = 4,
+            .qsa_rows = 32,
+        };
+        var src: SSMCheckpoint = .{ .pos = 32, .layers = layers };
+        defer src.deinit(t.allocator);
+        try mlx.check(mlx.mlx_zeros(&layers[0].conv_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_zeros(&layers[0].ssm_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+        try t.expect(checkpointQsaCoversPos(&cp_bare, &src, 32));
+        try t.expect(!checkpointQsaCoversPos(&cp_bare, &src, 48));
+    }
+
+    // 2. QSA + loop source where `qsa_pooled` covers 64 rows but dense extra K/V is truncated to 32 rows.
+    {
+        var src = try qsaCoverTestCp(0, 16, 64, 4, 8, s);
+        defer src.deinit(t.allocator);
+        src.layers[0].initialized = false;
+        src.layers[0].conv_state = mlx.mlx_array_new();
+        src.layers[0].ssm_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&src.layers[0].conv_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+        try mlx.check(mlx.mlx_zeros(&src.layers[0].ssm_state, &[_]c_int{ 1, 2, 32, 8 }, 4, .bfloat16, s));
+        try t.expect(checkpointQsaCoversPos(&cp_bare, &src, 32));
+        try t.expect(!checkpointQsaCoversPos(&cp_bare, &src, 64));
+    }
+
+    // 3. KV8 blob extra K/V (`uint8` 1D with `LOOP_QKV_MAGIC` header) covering 32 rows rejects pos 48.
+    {
+        const e_cnt: usize = 1;
+        const kv_h: usize = 2;
+        const pos: usize = 32;
+        const hd_q: usize = 16;
+        const ng: usize = 1;
+        const total = LOOP_QKV_HDR_BYTES + e_cnt * (kv_h * pos * hd_q * 4 + 2 * kv_h * pos * ng * 2);
+        const total_ci: c_int = @intCast(total);
+        const raw = try t.allocator.alloc(u8, total);
+        defer t.allocator.free(raw);
+        @memset(raw, 0);
+        const hdr = [_]u32{ LOOP_QKV_MAGIC, e_cnt, kv_h, pos, hd_q, ng };
+        for (hdr, 0..) |hv, i| std.mem.writeInt(u32, raw[i * 4 ..][0..4], hv, .little);
+        const layers = try t.allocator.alloc(SSMCacheEntrySnapshot, 1);
+        layers[0] = .{
+            .conv_state = .{ .ctx = null },
+            .ssm_state = .{ .ctx = null },
+            .initialized = false,
+            .qsa_ratio = 4,
+            .qsa_rows = 64,
+        };
+        var src: SSMCheckpoint = .{ .pos = 64, .layers = layers };
+        defer src.deinit(t.allocator);
+        layers[0].conv_state = try mlx.newData(raw.ptr, &.{total_ci}, .uint8);
+        layers[0].ssm_state = try mlx.newData(raw.ptr, &.{total_ci}, .uint8);
+        try t.expect(checkpointQsaCoversPos(&cp_bare, &src, 32));
+        try t.expect(!checkpointQsaCoversPos(&cp_bare, &src, 48));
+    }
 }
 
 test "checkpointQsaCoversPos: a 32-row ring on the bank covers every residue at or below its pos" {

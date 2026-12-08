@@ -99,6 +99,9 @@ pub const IndexEntry = struct {
     qsa_history_bytes: u64 = 0,
     qsa_history_rows: u32 = 0,
     inherited_qsa: bool = false,
+    /// Whether `qsa.safetensors` carries a pooled QSA indexer bank (`l{i}.pooled`). False on
+    /// entries with no `qsa.safetensors` or non-QSA looped entries carrying extra-pass K/V only.
+    qsa_has_pooled: bool = false,
     /// v12: the QSA history's whole segments `q<j>.safetensors` ahead of the rows `qsa.safetensors` keeps, as
     /// `spec_segs`. Owned.
     qsa_segs: []SideSeg = &.{},
@@ -261,6 +264,7 @@ pub fn renderMeta(a: std.mem.Allocator, out: *std.ArrayList(u8), e: IndexEntry, 
             e.qsa_history_rows,
             e.inherited_qsa,
         });
+        if (!e.qsa_has_pooled) try out.appendSlice(a, ",\"pooled\":false");
         if (e.qsa_segs.len > 0) try writeSegsJson(a, out, e.qsa_segs, e.qsa_segs_inherited);
         try out.appendSlice(a, "}");
     }
@@ -403,7 +407,7 @@ pub fn parseSpecMeta(obj: std.json.ObjectMap, key: []const u8) ?SpecMeta {
 /// ends the read of the section there: the segments are listed but none is validated.
 pub const GrownMeta = struct { span: u32, bytes: []const std.json.Value, inherited: ?u32 };
 
-pub const QsaHistoryMeta = struct { bytes: u64, rows: u32, inherited: bool, segs: ?SegsMeta = null };
+pub const QsaHistoryMeta = struct { bytes: u64, rows: u32, inherited: bool, pooled: bool = true, segs: ?SegsMeta = null };
 
 /// The spec sidecar's recorded size and the two snapshots it holds; either may be null.
 pub const SpecSidecar = struct { bytes: u64, dflash: ?SpecMeta, mtp: ?SpecMeta, segs: ?SegsMeta = null };
@@ -467,7 +471,9 @@ pub fn parseManifest(obj: std.json.ObjectMap) ?Manifest {
         const bytes = jsonU64(qo, "bytes") orelse break :qh_blk;
         const rows = jsonInt(u32, qo, "rows") orelse break :qh_blk;
         const inh_v = qo.get("inherited");
-        qsa_history = .{ .bytes = bytes, .rows = rows, .inherited = inh_v != null and inh_v.? == .bool and inh_v.?.bool, .segs = parseSegs(qo) };
+        const pooled_v = qo.get("pooled");
+        const pooled = if (pooled_v) |pv| (if (pv == .bool) pv.bool else true) else true;
+        qsa_history = .{ .bytes = bytes, .rows = rows, .inherited = inh_v != null and inh_v.? == .bool and inh_v.?.bool, .pooled = pooled, .segs = parseSegs(qo) };
     }
 
     var spec: ?SpecSidecar = null;
@@ -631,6 +637,7 @@ fn fullEntry() IndexEntry {
     e.qsa_history_bytes = 10;
     e.qsa_history_rows = 5;
     e.inherited_qsa = true;
+    e.qsa_has_pooled = true;
     e.spec_bytes = 30;
     e.spec_dflash = .{ .base = 1, .step = 2, .layers = 3, .quant = kv_quant.KVQuantConfig.dense };
     var head: SpecHeadMeta = .{ .pos_base = 1, .ratio = 4, .pooled = true, .rows = 2, .mark_count = 2 };
@@ -740,6 +747,34 @@ test "manifest: what renderMeta writes parseManifest reads back" {
     try testing.expectEqual(@as(u64, 30), sp.bytes);
     try testing.expectEqual(@as(u64, 1), sp.dflash.?.base);
     try testing.expectEqualSlices(i32, &.{ 64, 128 }, sp.mtp.?.head.?.marks[0..sp.mtp.?.head.?.mark_count]);
+}
+
+test "manifest: qsa_history pooled flag defaults true on legacy manifests and round-trips false for non-QSA loop entries" {
+    var e = testEntry();
+    e.qsa_history_bytes = 256;
+    e.qsa_history_rows = 512;
+    e.qsa_has_pooled = false;
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(testing.allocator);
+    try renderMeta(testing.allocator, &out, e, 1024);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"pooled\":false") != null);
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.items, .{});
+        defer parsed.deinit();
+        const m = parseManifest(parsed.value.object) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(QsaHistoryMeta{ .bytes = 256, .rows = 512, .inherited = false, .pooled = false }, m.qsa_history.?);
+    }
+
+    e.qsa_has_pooled = true;
+    out.clearRetainingCapacity();
+    try renderMeta(testing.allocator, &out, e, 1024);
+    try testing.expect(std.mem.indexOf(u8, out.items, "\"pooled\":false") == null);
+    {
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.items, .{});
+        defer parsed.deinit();
+        const m = parseManifest(parsed.value.object) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(QsaHistoryMeta{ .bytes = 256, .rows = 512, .inherited = false, .pooled = true }, m.qsa_history.?);
+    }
 }
 
 test "manifest: a record this build cannot restore parses to null" {

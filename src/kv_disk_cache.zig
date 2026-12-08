@@ -110,6 +110,9 @@ pub const DiskTier = struct {
     /// Where a read makes and joins its arrays when the model's state is not MLX's: the stream the model's arch names
     /// as the tier is armed. Null is MLX's CPU stream.
     arrays_on: ?mlx.mlx_stream = null,
+    /// True when the loaded model requires a pooled QSA indexer bank on `qsa.safetensors`
+    /// (`prefix_arch.Traits.qsa_history_required`). Blocks bank-less loop-only `qsa.safetensors` writes.
+    qsa_history_required: bool = false,
     /// Absolute root for this model's entries (`<base>/<fingerprint>`). Owned.
     root: []u8,
     /// Byte budget across all entries. 0 = unbounded.

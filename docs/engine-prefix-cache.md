@@ -1138,9 +1138,10 @@ SSD tier (`spec.safetensors`). An adopted spec cache has ONE owner at a time (`r
   past the last segment, and an heir that links the donor's history (`linkInheritedQsa`) links its segments too. Under
   `--loop-depth >= 2`, QSA layers' loop extra-pass K/V (`splitExtraKvForDisk` -> `l{i}.xk`/`xv`/`xks`/`xkb`/`xvs`/`xvb`,
   axis `1`, `div = 1` in `qsaGrowth`) rides the same segmented `qsa` store and is sliced back to `cp.pos` on load
-  (`loadQsaHistoryFile`, `applyQsaHistoryAt`), while `encodePoint` and `checkpointFileBytes` omit the packed loop K/V
-  payload from `s<pos>.safetensors` and held points (`isLoopExtraQsaPointLayer`) instead of duplicating `[0..cp.pos)` per
-  checkpoint (`O(N^2)` SSD/held bloat). It used to be rewritten whole per commit: 80-100 MB a Qwen turn at 100k-130k tokens.
+  (`loadQsaHistoryFile`, `applyQsaHistoryAt`), while `encodePoint` (`snapshotHasLoopExtraKv`) and `checkpointFileBytes`
+  (`isLoopExtraQsaPointLayer`) omit the packed loop K/V payload from `s<pos>.safetensors` and held points instead of
+  duplicating `[0..cp.pos)` per checkpoint (`O(N^2)` SSD/held bloat), isolated under the `-loop-v2-t{T}-{digest}`
+  layout namespace. It used to be rewritten whole per commit: 80-100 MB a Qwen turn at 100k-130k tokens.
 - **A prefill write-through lends the live QSA history to its newest point** (`writeThroughHybrid`'s `live_ssm`,
   `lendQsaHistoryToLatest`, dropped before `writeThroughHybrid` returns, followed by `mlx.engine.trim()` on Cooler
   streams): because staging copies bytes synchronously and drops the borrowed view immediately, `.lend` views the live

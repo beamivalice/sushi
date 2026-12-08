@@ -1688,6 +1688,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             rows: ?*const prefix_arch.Rows,
         ) void {
             const d = if (self.disk) |*dd| dd else return;
+            if (self.qsa_history_required) d.qsa_history_required = true;
             if (text_len == 0) return;
             const tokens = all_tokens[0..text_len];
             const text = textCheckpoints(self, all_cps, text_len, all_tokens.len) orelse return;
@@ -1859,6 +1860,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
         ) void {
             const media_chain = takeCommitMeta(self).media_chain;
             const d = if (self.disk) |*dd| dd else return;
+            if (self.qsa_history_required) d.qsa_history_required = true;
             writeThroughHybridImpl(d, media_chain, kv_entries, config, prompt, has_tools, media, restored, cps, live_ssm, flush_bound, s);
         }
 
@@ -1871,6 +1873,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             // Clear any prior entry's `last_store_id` before attempting persistence so a pre-commit
             // error (e.g. OOM in `rows.persist` before `appendCommitWith`) never stamps a stale disk ID.
             d.last_store_id = null;
+            if (self.qsa_history_required) d.qsa_history_required = true;
             if (!flushPendingRecordImpl(self.allocator, &pending, d, s)) {
                 self.pending_disk = pending;
                 self.disk_dirty = true;
@@ -1901,6 +1904,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
             if (self.deferred_evicts.items.len > 0) evict.flushDeferredEvicts(self, s);
             if (!self.disk_dirty and self.pending_disk == null) return;
             const d = if (self.disk) |*dd| dd else return;
+            if (self.qsa_history_required) d.qsa_history_required = true;
             self.disk_dirty = false;
             defer releaseRingCpsToDisk(self);
             if (self.pending_disk != null) return flushPendingRecord(self, d, s);
@@ -1921,6 +1925,7 @@ pub fn Ops(comptime HotPrefixCache: type, comptime restoreMoveEnabled: fn () boo
                 flushPendingDisk(self, s);
             }
             const d = if (self.disk) |*dd| dd else return;
+            if (self.qsa_history_required) d.qsa_history_required = true;
             const is_shutdown = std.mem.eql(u8, why, "shutdown");
             const is_unload = std.mem.eql(u8, why, "unload");
             const is_evict = std.mem.eql(u8, why, "evict");

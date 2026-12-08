@@ -448,6 +448,7 @@ pub fn persistQsaHistory(
     inherited: bool,
     inherited_rows: u32,
     held_bytes: u64,
+    held_has_pooled: bool,
     prefix_rows: u32,
     s: mlx.mlx_stream,
     prev: DiskTier.SegPrev,
@@ -460,16 +461,24 @@ pub fn persistQsaHistory(
         .inherited = inherited,
         .rows = clamped_rows,
         .bytes = if (inherited) 0 else held_bytes,
+        .has_pooled = held_has_pooled,
         .segs = try self.allocator.dupe(kd.SideSeg, prev.own),
         .segs_inherited = prev.own_inherited,
     };
     const cps = cps_opt orelse return kept;
     const src = DiskTier.newestQsaCheckpoint(cps) orelse return kept;
-    if (!qwen4_qsa_state.checkpointHasQsaPooled(src) and (held_bytes > 0 or inherited)) return kept;
+    const src_has_pooled = qwen4_qsa_state.checkpointHasQsaPooled(src);
+    // Block bank-less `qsa.safetensors` writes whenever the model requires a QSA bank or the
+    // entry already holds one; non-QSA looped models (`!qsa_history_required and !held_has_pooled`)
+    // freely extend and update forked heirs with loop-only extra K/V.
+    if (!src_has_pooled and (self.qsa_history_required or held_has_pooled)) return kept;
     const rows: u32 = @intCast(DiskTier.qsaHistoryRowsOf(src));
-    // An owned bank already covering the newcomer within `prefix_rows` stays: retained checkpoints may need its extra rows.
-    if (!inherited and held_bytes > 0 and rows <= clamped_rows) return kept;
-    if (inherited and rows > 0 and rows <= clamped_rows) return kept;
+    if (rows == 0) return kept;
+    // An owned/inherited bank already covering the newcomer within `prefix_rows` stays unless we
+    // are upgrading a previously pooled-less file with a pooled QSA bank.
+    const can_keep_held = !src_has_pooled or held_has_pooled;
+    if (can_keep_held and !inherited and held_bytes > 0 and rows <= clamped_rows) return kept;
+    if (can_keep_held and inherited and rows <= clamped_rows) return kept;
     self.allocator.free(kept.segs);
     if (inherited) {
         const qpath = try std.fmt.allocPrint(self.allocator, "{s}/qsa.safetensors", .{dir_rel});
@@ -478,7 +487,15 @@ pub fn persistQsaHistory(
         self.fs.deleteFile(qpath);
     }
     const w = try writeQsaHistory(self, dir_rel, src, s, prev);
-    return .{ .bytes = w.bytes, .rows = rows, .inherited = false, .written = w.written, .segs = w.segs, .segs_inherited = w.inherited };
+    return .{
+        .bytes = w.bytes,
+        .rows = if (w.bytes > 0) rows else 0,
+        .inherited = false,
+        .has_pooled = w.bytes > 0 and src_has_pooled,
+        .written = w.written,
+        .segs = w.segs,
+        .segs_inherited = w.inherited,
+    };
 }
 
 pub fn linkInheritedQsa(self: *DiskTier, d: ChunkDonor, id: u64) bool {
@@ -2438,7 +2455,7 @@ test "M-07: cutEntryTo followed by diverged continuation preserves exact QSA row
         defer testing.allocator.free(probe_dir);
         try tier.fs.mkdirp(probe_dir);
         for ([_]bool{ false, true }) |is_inh| {
-            const res = try persistQsaHistory(&tier, probe_dir, &probe_cps, is_inh, 560, 4096, 256, s, .{ .id = 99 });
+            const res = try persistQsaHistory(&tier, probe_dir, &probe_cps, is_inh, 560, 4096, true, 256, s, .{ .id = 99 });
             defer testing.allocator.free(res.segs);
             try testing.expect(!res.inherited);
             try testing.expectEqual(@as(u32, 512), res.rows);
@@ -3311,5 +3328,317 @@ test "DiskTier: loop extra-pass QSA KV edge cases (E=2 clamped donor, bank-less 
         const got_le = try qwen4_qsa_state.ensureLoopLayerExtra(&ldst[2], testing.allocator, 1, kv_cfg);
         try qwen4_qsa_state.unpackPendingLoopExtra(&ldst[2], s);
         try expectExtraKvExact(le, got_le, 0, 256, kv_cfg, s);
+    }
+}
+
+fn fillLoopExtraNonQsaFixture(
+    live: *[3]SSMCacheEntry,
+    kv_cfg: kv_quant.KVQuantConfig,
+    extra_n: usize,
+    total_len: usize,
+    seed_scale: f32,
+    s: mlx.mlx_stream,
+) !*qwen4_qsa_state.LoopLayerExtra {
+    live[2].qsa_ratio = 4;
+    const le = try qwen4_qsa_state.ensureLoopLayerExtra(&live[2], testing.allocator, extra_n, kv_cfg);
+    le.extra_kv.?.bound(total_len);
+    for (0..le.extra_kv.?.entries.len) |ei| {
+        const pass_off: f32 = seed_scale * @as(f32, @floatFromInt(ei + 1));
+        const k_f32 = makeArange(s, &[_]c_int{ 1, 2, @intCast(total_len), 64 }, pass_off);
+        defer _ = mlx.mlx_array_free(k_f32);
+        var k_full = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(k_full);
+        try mlx.check(mlx.mlx_astype(&k_full, k_f32, .bfloat16, s));
+        const v_f32 = makeArange(s, &[_]c_int{ 1, 2, @intCast(total_len), 64 }, pass_off * 100.0);
+        defer _ = mlx.mlx_array_free(v_f32);
+        var v_full = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v_full);
+        try mlx.check(mlx.mlx_astype(&v_full, v_f32, .bfloat16, s));
+        var vw = try le.extra_kv.?.update(@intCast(ei), k_full, v_full, s, 0);
+        vw.deinit();
+    }
+    return le;
+}
+
+test "DiskTier: loop extra-pass QSA persistence guards (non-QSA multi-commit + heir, QSA bank-less new entry block, stripped appendSsmOnly)" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const ssm_cache = @import("../ssm_cache.zig");
+    const kv_cfg: kv_quant.KVQuantConfig = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+
+    // (a) Non-QSA looped model (`qsa_pooled == null`, `qsa_history_required == false`):
+    // multi-commit extension, manifest restart, and diverged heir must all extend `qsa.safetensors` and restore cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = try tmpRoot(&tmp, io, &buf);
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-loop-nonqsa", 0, 128);
+        var tier_closed = false;
+        defer if (!tier_closed) tier.deinit();
+        tier.seg_span = 256;
+        tier.ssd_first = true;
+        tier.ssm_max_per_entry = kd.SSM_DISK_MAX_PER_ENTRY;
+        tier.armTestSpace(256 << 30, 1 << 40);
+
+        const total_len: usize = 1024;
+        var cache = try KVCache.initWithConfig(testing.allocator, 3, kv_cfg);
+        defer cache.deinit();
+        try fillCache(&cache, s, 3, total_len, 64, 0.0, .bfloat16);
+        var tokens: [total_len]u32 = undefined;
+        for (&tokens, 0..) |*t, i| t.* = @intCast(i + 201);
+
+        var live = buildHybridEntries(s, 100.0, 500.0);
+        defer {
+            qwen4_qsa_state.ssmFreeQsaState(&live[2]);
+            freeHybridEntries(&live);
+        }
+        const le = try fillLoopExtraNonQsaFixture(&live, kv_cfg, 1, total_len, 1.0, s);
+
+        // Turn 1: [0..512) with loop-only checkpoints at 256 and 512 (no `qsa_pooled`, no `aux_state`).
+        var cps1 = [_]trunk_mod.SSMCheckpoint{
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 256, s, &qwen4_qsa_state.ssm_hooks),
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 512, s, &qwen4_qsa_state.ssm_hooks),
+        };
+        defer for (&cps1) |*cp| cp.deinit(testing.allocator);
+        for (&cps1) |*cp| try qwen4_qsa_state.attachLoopExtraToCheckpoint(cp, &live, s);
+        _ = try tier.appendCommit(cache.entries, 512, cache.config, tokens[0..512], false, &cps1, s);
+        try testing.expect(tier.entries.items[0].qsa_history_bytes > 0);
+        try testing.expectEqual(@as(u32, 512), tier.entries.items[0].qsa_history_rows);
+        try testing.expect(!tier.entries.items[0].qsa_has_pooled);
+
+        // Turn 2: extend [0..512) -> [0..768) with loop-only checkpoint at 768 (must NOT freeze at 512!).
+        var cps2 = [_]trunk_mod.SSMCheckpoint{
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 768, s, &qwen4_qsa_state.ssm_hooks),
+        };
+        defer cps2[0].deinit(testing.allocator);
+        try qwen4_qsa_state.attachLoopExtraToCheckpoint(&cps2[0], &live, s);
+        _ = try tier.appendCommit(cache.entries, 768, cache.config, tokens[0..768], false, &cps2, s);
+        try testing.expectEqual(@as(u32, 768), tier.entries.items[0].qsa_history_rows);
+        try testing.expect(!tier.entries.items[0].qsa_has_pooled);
+        try testing.expect(tier.entries.items[0].qsa_segs.len >= 2);
+        {
+            var rcache = try KVCache.initWithConfig(testing.allocator, 3, kv_cfg);
+            defer rcache.deinit();
+            var rdst: [3]SSMCacheEntry = .{
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+            };
+            defer {
+                qwen4_qsa_state.ssmFreeQsaState(&rdst[2]);
+                freeHybridEntries(&rdst);
+            }
+            try testing.expectEqual(@as(u32, 768), try tier.restoreIntoHybrid(&rcache, &rdst, 0, 768, s));
+            const got_le = try qwen4_qsa_state.ensureLoopLayerExtra(&rdst[2], testing.allocator, 1, kv_cfg);
+            try qwen4_qsa_state.unpackPendingLoopExtra(&rdst[2], s);
+            try expectExtraKvExact(le, got_le, 0, 768, kv_cfg, s);
+        }
+
+        // Restart tier: `qsa_has_pooled == false` must survive manifest reload so extension and forked heirs still work.
+        tier.deinit();
+        tier_closed = true;
+        var tier2 = try DiskTier.init(testing.allocator, io, base, "fp-loop-nonqsa", 0, 128);
+        defer tier2.deinit();
+        tier2.seg_span = 256;
+        tier2.ssd_first = true;
+        tier2.ssm_max_per_entry = kd.SSM_DISK_MAX_PER_ENTRY;
+        tier2.armTestSpace(256 << 30, 1 << 40);
+        try testing.expectEqual(@as(usize, 1), tier2.entries.items.len);
+        try testing.expect(!tier2.entries.items[0].qsa_has_pooled);
+
+        // Extend after restart [0..768) -> [0..1024).
+        var cps3 = [_]trunk_mod.SSMCheckpoint{
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 1024, s, &qwen4_qsa_state.ssm_hooks),
+        };
+        defer cps3[0].deinit(testing.allocator);
+        try qwen4_qsa_state.attachLoopExtraToCheckpoint(&cps3[0], &live, s);
+        _ = try tier2.appendCommit(cache.entries, 1024, cache.config, &tokens, false, &cps3, s);
+        try testing.expectEqual(@as(u32, 1024), tier2.entries.items[0].qsa_history_rows);
+        try testing.expect(!tier2.entries.items[0].qsa_has_pooled);
+
+        // Forked heir sharing [0..512) and diverging to 768 with distinct extra-pass K/V (`seed_scale = 3.0`).
+        var heir_tokens: [768]u32 = undefined;
+        @memcpy(heir_tokens[0..512], tokens[0..512]);
+        for (heir_tokens[512..], 0..) |*t, i| t.* = @intCast(i + 20_000);
+        var live_heir = buildHybridEntries(s, 300.0, 700.0);
+        defer {
+            qwen4_qsa_state.ssmFreeQsaState(&live_heir[2]);
+            freeHybridEntries(&live_heir);
+        }
+        const le_heir = try fillLoopExtraNonQsaFixture(&live_heir, kv_cfg, 1, 768, 3.0, s);
+        var heir_cps = [_]trunk_mod.SSMCheckpoint{
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live_heir, 768, s, &qwen4_qsa_state.ssm_hooks),
+        };
+        defer heir_cps[0].deinit(testing.allocator);
+        try qwen4_qsa_state.attachLoopExtraToCheckpoint(&heir_cps[0], &live_heir, s);
+        _ = try tier2.appendCommit(cache.entries, 768, cache.config, &heir_tokens, false, &heir_cps, s);
+        const heir_idx = tier2.entries.items.len - 1;
+        try testing.expect(!tier2.entries.items[heir_idx].inherited_qsa);
+        try testing.expect(!tier2.entries.items[heir_idx].qsa_has_pooled);
+        try testing.expectEqual(@as(u32, 768), tier2.entries.items[heir_idx].qsa_history_rows);
+        {
+            var hcache = try KVCache.initWithConfig(testing.allocator, 3, kv_cfg);
+            defer hcache.deinit();
+            var hdst: [3]SSMCacheEntry = .{
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+            };
+            defer {
+                qwen4_qsa_state.ssmFreeQsaState(&hdst[2]);
+                freeHybridEntries(&hdst);
+            }
+            try testing.expectEqual(@as(u32, 768), try tier2.restoreIntoHybrid(&hcache, &hdst, heir_idx, 768, s));
+            const got_le = try qwen4_qsa_state.ensureLoopLayerExtra(&hdst[2], testing.allocator, 1, kv_cfg);
+            try qwen4_qsa_state.unpackPendingLoopExtra(&hdst[2], s);
+            try expectExtraKvExact(le_heir, got_le, 0, 768, kv_cfg, s);
+        }
+    }
+
+    // (b) QSA looped model (`qsa_history_required == true`): bank-less new entry must NOT write a pooled-less
+    // `qsa.safetensors`, and a subsequent pooled commit at the same prefix must heal the entry cleanly.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = try tmpRoot(&tmp, io, &buf);
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-loop-qsa-req", 0, 128);
+        defer tier.deinit();
+        tier.qsa_history_required = true;
+        tier.seg_span = 256;
+        tier.ssd_first = true;
+        tier.ssm_max_per_entry = kd.SSM_DISK_MAX_PER_ENTRY;
+        tier.armTestSpace(256 << 30, 1 << 40);
+
+        const total_len: usize = 512;
+        var cache = try KVCache.initWithConfig(testing.allocator, 3, kv_cfg);
+        defer cache.deinit();
+        try fillCache(&cache, s, 3, total_len, 64, 0.0, .bfloat16);
+        var tokens: [total_len]u32 = undefined;
+        for (&tokens, 0..) |*t, i| t.* = @intCast(i + 301);
+
+        var live = buildHybridEntries(s, 100.0, 500.0);
+        defer {
+            qwen4_qsa_state.ssmFreeQsaState(&live[2]);
+            freeHybridEntries(&live);
+        }
+        const le = try fillLoopExtraQsaFixture(&live, kv_cfg, 1, total_len, 1.0, s);
+
+        // Bank-less grid-aligned checkpoint (`aux_state == null`, `qsa_pooled == null`, loop extra KV present).
+        var cps_bankless = [_]trunk_mod.SSMCheckpoint{
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 512, s, &qwen4_qsa_state.ssm_hooks),
+        };
+        defer cps_bankless[0].deinit(testing.allocator);
+        try qwen4_qsa_state.attachLoopExtraToCheckpoint(&cps_bankless[0], &live, s);
+        if (cps_bankless[0].layers[2].aux_state.ctx != null) {
+            _ = mlx.mlx_array_free(cps_bankless[0].layers[2].aux_state);
+            cps_bankless[0].layers[2].aux_state = .{ .ctx = null };
+        }
+        _ = try tier.appendCommit(cache.entries, 512, cache.config, &tokens, false, &cps_bankless, s);
+        const eid = tier.entries.items[0].id;
+        try testing.expectEqual(@as(u64, 0), tier.entries.items[0].qsa_history_bytes);
+        try testing.expectEqual(@as(u32, 0), tier.entries.items[0].qsa_history_rows);
+        try testing.expect(!tier.entries.items[0].qsa_has_pooled);
+        const qpath = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/qsa.safetensors", .{ tier.root, eid });
+        defer testing.allocator.free(qpath);
+        try testing.expect(tier.fs.size(qpath) == null);
+
+        // Subsequent commit on the same prefix WITH `qsa_pooled` attached must NOT be superseded; it heals `qsa.safetensors`.
+        var cps_pooled = [_]trunk_mod.SSMCheckpoint{
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 512, s, &qwen4_qsa_state.ssm_hooks),
+        };
+        defer cps_pooled[0].deinit(testing.allocator);
+        try qwen4_qsa_state.attachLoopExtraToCheckpoint(&cps_pooled[0], &live, s);
+        if (cps_pooled[0].layers[2].aux_state.ctx != null) {
+            _ = mlx.mlx_array_free(cps_pooled[0].layers[2].aux_state);
+            cps_pooled[0].layers[2].aux_state = .{ .ctx = null };
+        }
+        try qwen4_qsa_state.attachQsaHistoryToLatest(&cps_pooled, &live, s);
+        _ = try tier.appendCommit(cache.entries, 512, cache.config, &tokens, false, &cps_pooled, s);
+        try testing.expect(tier.entries.items[0].qsa_history_bytes > 0);
+        try testing.expectEqual(@as(u32, 512), tier.entries.items[0].qsa_history_rows);
+        try testing.expect(tier.entries.items[0].qsa_has_pooled);
+        try testing.expect(tier.fs.size(qpath) != null);
+        {
+            var rcache = try KVCache.initWithConfig(testing.allocator, 3, kv_cfg);
+            defer rcache.deinit();
+            var rdst: [3]SSMCacheEntry = .{
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+                .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false },
+            };
+            defer {
+                qwen4_qsa_state.ssmFreeQsaState(&rdst[2]);
+                freeHybridEntries(&rdst);
+            }
+            try testing.expectEqual(@as(u32, 512), try tier.restoreIntoHybrid(&rcache, &rdst, 0, 512, s));
+            try testing.expect(rdst[2].qsa_pooled.ctx != null);
+            const got_le = try qwen4_qsa_state.ensureLoopLayerExtra(&rdst[2], testing.allocator, 1, kv_cfg);
+            try qwen4_qsa_state.unpackPendingLoopExtra(&rdst[2], s);
+            try expectExtraKvExact(le, got_le, 0, 512, kv_cfg, s);
+        }
+    }
+
+    // (c) Budget truncation (`fit < kv_target`) setting `qsa_pooled_stripped = true` and routing into
+    // `appendSsmOnly`: even with `qsa_history_required == false` on a `qsa_history_bytes == 0` entry,
+    // `qsa_pooled_stripped` must forward into `appendSsmOnly` and block a bank-less `qsa.safetensors` write.
+    {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var buf: [512]u8 = undefined;
+        const base = try tmpRoot(&tmp, io, &buf);
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-loop-strip-ssmonly", 0, 128);
+        defer tier.deinit();
+        tier.seg_span = 256;
+        tier.ssm_max_per_entry = kd.SSM_DISK_MAX_PER_ENTRY;
+
+        const total_len: usize = 1024;
+        var cache = try KVCache.initWithConfig(testing.allocator, 3, kv_cfg);
+        defer cache.deinit();
+        try fillCache(&cache, s, 3, total_len, 64, 0.0, .bfloat16);
+        var tokens: [total_len]u32 = undefined;
+        for (&tokens, 0..) |*t, i| t.* = @intCast(i + 401);
+
+        var live = buildHybridEntries(s, 100.0, 500.0);
+        defer {
+            qwen4_qsa_state.ssmFreeQsaState(&live[2]);
+            freeHybridEntries(&live);
+        }
+        _ = try fillLoopExtraQsaFixture(&live, kv_cfg, 1, total_len, 1.0, s);
+
+        // Seed entry at kv_len = 512 with no SSM checkpoints and no `qsa.safetensors`.
+        _ = try tier.appendCommit(cache.entries, 512, cache.config, tokens[0..512], false, null, s);
+        try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+        try testing.expectEqual(@as(u64, 0), tier.entries.items[0].qsa_history_bytes);
+
+        // Prepare [cp@512 (loop-extra only, grid-aligned, no aux/pooled), cp@1024 (loop-extra + pooled)].
+        var cps_trunc = [_]trunk_mod.SSMCheckpoint{
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 512, s, &qwen4_qsa_state.ssm_hooks),
+            try ssm_cache.captureSsmCheckpointWith(testing.allocator, &live, 1024, s, &qwen4_qsa_state.ssm_hooks),
+        };
+        defer for (&cps_trunc) |*cp| cp.deinit(testing.allocator);
+        for (&cps_trunc) |*cp| try qwen4_qsa_state.attachLoopExtraToCheckpoint(cp, &live, s);
+        if (cps_trunc[0].layers[2].aux_state.ctx != null) {
+            _ = mlx.mlx_array_free(cps_trunc[0].layers[2].aux_state);
+            cps_trunc[0].layers[2].aux_state = .{ .ctx = null };
+        }
+        try qwen4_qsa_state.attachQsaHistoryToLatest(&cps_trunc, &live, s);
+
+        // Cap `max_bytes` strictly between 512-token record and 1024-token record so `fit = 512 < 1024`
+        // sets `qsa_pooled_stripped = true` and routes directly into `appendSsmOnly` for entry 0.
+        const need_512 = tier.entryBytesAt(cache.entries, 512, &cps_trunc, &.{}, 0);
+        const need_1024_top = tier.entryBytesAt(cache.entries, 1024, cps_trunc[1..2], &.{}, 0);
+        try testing.expect(need_512 < need_1024_top);
+        tier.max_bytes = need_512 + (need_1024_top - need_512) / 2;
+
+        _ = try tier.appendCommit(cache.entries, 1024, cache.config, &tokens, false, &cps_trunc, s);
+        try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+        // `appendSsmOnly` persisted checkpoint 512 while honoring `qsa_pooled_stripped` (no bank-less `qsa.safetensors`).
+        try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, 512) != null);
+        try testing.expectEqual(@as(u64, 0), tier.entries.items[0].qsa_history_bytes);
+        try testing.expectEqual(@as(u32, 0), tier.entries.items[0].qsa_history_rows);
+        try testing.expect(!tier.entries.items[0].qsa_has_pooled);
     }
 }
