@@ -44,6 +44,7 @@ pub const tests = .{
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.
 pub const host_tests = .{
+    @import("dsv41_moe.zig"),
     @import("dsv41_ablation_test.zig"),
     @import("dsv41_transfer_meta.zig"),
     @import("dsv41_tp_row.zig"),

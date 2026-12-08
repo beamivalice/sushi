@@ -905,10 +905,120 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
     return sc.astype(try sc.add(y, try sc.astype(sy, .float32)), ctx.act);
 }
 
-pub fn specCapReached(rollbacks: usize, limit: usize, li: usize) bool {
-    const cap = limit + li / 3;
-    if (plan_api.session.mode == .dry) return false;
-    return rollbacks >= cap;
+/// Per-forward speculative routing controller for streamed MoE layers.
+///
+/// Tracks actual settled outcomes over a rolling window (`window_len = 10`) instead of indexing by `li`:
+/// - Early prelude misses (up to `limit + 1 = 4` misses for default `limit = 3`) never trip speculation off.
+/// - Sustained high miss rates (`>= 50%` in the rolling window, e.g. cold cache) enter an exponential streamed-layer
+///   cooldown (`8 -> 16 -> 32`) with single-layer recovery probes, avoiding both permanent latching and every-other-layer
+///   cold-cache rollback oscillation.
+/// - Crossing a resident band (`>= 4` consecutive resident layers, e.g. Loop-3 core `24..35`) grants one fresh probe
+///   when streaming resumes (e.g. coda `36..47`).
+/// - Independent of layer index `li`, so Loop-3 core pass wraparound (`35 -> 24`) never shrinks the budget.
+pub const SpecGate = struct {
+    pub const window_len: u8 = 10;
+    pub const cooldown_init: u8 = 8;
+    pub const cooldown_max: u8 = 32;
+    pub const resident_reset_run: u8 = 4;
+
+    /// Bitmask of the last `window_n` settled speculative layers (bit 0 = newest; 1 = miss/rollback, 0 = hit).
+    window: u16 = 0,
+    window_n: u8 = 0,
+    /// Total rollbacks observed in this forward.
+    rollbacks: u32 = 0,
+    /// Streamed layers still to skip before probing speculation again (`0` = active).
+    cooldown: u8 = 0,
+    /// Next cooldown length if a probe misses (`cooldown_init`, doubling up to `cooldown_max`).
+    next_cooldown: u8 = cooldown_init,
+    /// True after a cooldown expires until the single probe layer settles.
+    probing: bool = false,
+    /// Consecutive resident layers observed while cooled down.
+    resident_run: u8 = 0,
+
+    /// Pure query (side-effect-free): whether the current streamed layer may queue speculatively.
+    pub fn canSpec(self: *const SpecGate, limit: usize) bool {
+        if (plan_api.session.mode == .dry) return true;
+        if (limit == 0) return false;
+        if (limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return true;
+        return self.cooldown == 0;
+    }
+
+    /// Records a settled speculative layer that kept its queued output (no rollback).
+    pub fn noteHit(self: *SpecGate) void {
+        self.resident_run = 0;
+        if (self.probing) {
+            self.probing = false;
+            self.next_cooldown = cooldown_init;
+            self.window = 0;
+            self.window_n = 1;
+            return;
+        }
+        const mask: u16 = (@as(u16, 1) << window_len) - 1;
+        self.window = (self.window << 1) & mask;
+        if (self.window_n < window_len) self.window_n += 1;
+    }
+
+    /// Records a settled speculative layer that missed the cache map and required an exact settle/rebuild.
+    pub fn noteMiss(self: *SpecGate, limit: usize) void {
+        self.rollbacks += 1;
+        self.resident_run = 0;
+        if (plan_api.session.mode == .dry or limit == std.math.maxInt(u32) or limit == std.math.maxInt(usize)) return;
+        if (limit == 0) {
+            self.cooldown = cooldown_max;
+            return;
+        }
+        if (self.probing) {
+            self.probing = false;
+            self.cooldown = self.next_cooldown;
+            self.next_cooldown = @min(cooldown_max, self.next_cooldown *| 2);
+            return;
+        }
+        const mask: u16 = (@as(u16, 1) << window_len) - 1;
+        self.window = ((self.window << 1) | 1) & mask;
+        if (self.window_n < window_len) self.window_n += 1;
+        const miss_cap: u8 = @intCast(@min(@as(usize, window_len), limit + 2));
+        if (self.rollbacks >= limit and @popCount(self.window) >= miss_cap) {
+            self.cooldown = self.next_cooldown;
+            self.next_cooldown = @min(cooldown_max, self.next_cooldown *| 2);
+        }
+    }
+
+    /// Advances cooldown by one skipped streamed layer; arms a single-layer probe when cooldown reaches zero.
+    pub fn noteSkipped(self: *SpecGate) void {
+        if (self.cooldown > 0) {
+            self.cooldown -= 1;
+            if (self.cooldown == 0) self.probing = true;
+        }
+    }
+
+    /// Records a resident layer (`residentLayer == true`): crossing a resident band (`>= resident_reset_run` layers)
+    /// clears stale prelude cooldown so the next streamed band (e.g. coda) gets a fresh recovery probe.
+    pub fn noteResident(self: *SpecGate) void {
+        if (self.cooldown > 0) {
+            self.resident_run +|= 1;
+            if (self.resident_run >= resident_reset_run) {
+                self.cooldown = 0;
+                self.probing = true;
+                self.next_cooldown = cooldown_init;
+                self.resident_run = 0;
+            }
+        }
+    }
+};
+
+/// Resident layers a streamed forward coalesces into one command buffer before handing it over: `12` layers per CB is
+/// one uninterrupted burst through a Loop-3 core pass instead of three, and the GPU DVFS governor ramps on a queue that
+/// never drains. Streamed loads only (a full-resident pass keeps the 4-layer stride it was tuned to), and only when the
+/// experts stream, since a resident expert layer submits no per-layer command buffer to wait on.
+pub const resident_cb_run: usize = 12;
+
+/// Whether a streamed forward's resident layer `li` rides the open command buffer instead of submitting one. A layer
+/// hands over when it ends a `resident_cb_run` run (`(li + 1) % resident_cb_run == 0`), when it finishes a loop core
+/// pass (`core_end > 0 and li + 1 == core_end`), or when it is the last layer the forward has (`li + 1 >= layers`).
+pub fn residentRidesCB(layers: usize, core_end: usize, li: usize) bool {
+    if (li + 1 >= layers) return false;
+    if (core_end > 0 and li + 1 == core_end) return false;
+    return (li + 1) % resident_cb_run != 0;
 }
 
 /// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
@@ -1559,4 +1669,130 @@ fn gate(sc: *Scope, c: *const Config, qk: A, x: A, kv: A, active: ?@import("../a
     const mag = try sc.op1(mlx.mlx_sqrt, try sc.maximum(try sc.op1(mlx.mlx_abs, dot), try sc.f(1e-6)));
     const gate_value = try sc.sigmoid(try sc.where(try sc.lt(dot, try sc.f(0)), try sc.op1(mlx.mlx_negative, mag), mag));
     return sc.astype(try sc.add(hf, try sc.mul(try sc.expand(gate_value, -1), try sc.expand(value, 1))), mlx.mlx_array_dtype(x));
+}
+
+test "dsv41 SpecGate: prelude misses never latch off, cold cache caps rollbacks, and resident bands recover coda" {
+    const t = std.testing;
+    const limit: usize = 3;
+
+    // 1. Four prelude misses in layers 0..5 never trip speculation off at all.
+    {
+        var g: SpecGate = .{};
+        for (0..4) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteMiss(limit);
+        }
+        try t.expect(g.canSpec(limit));
+        for (4..48) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteHit();
+        }
+        try t.expectEqual(@as(u32, 4), g.rollbacks);
+    }
+
+    // 2. Five prelude misses trip cooldown, then a warm mid-prelude probe recovers cleanly for the rest of the forward.
+    {
+        var g: SpecGate = .{};
+        for (0..5) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteMiss(limit);
+        }
+        try t.expect(!g.canSpec(limit));
+        for (0..SpecGate.cooldown_init) |_| {
+            try t.expect(!g.canSpec(limit));
+            g.noteSkipped();
+        }
+        // Probe layer opens and hits -> full recovery.
+        try t.expect(g.canSpec(limit));
+        g.noteHit();
+        for (0..20) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteHit();
+        }
+    }
+
+    // 3. 100% cold 48-layer forward (all streamed) backs off exponentially instead of oscillating every 2 layers.
+    {
+        var g: SpecGate = .{};
+        for (0..48) |_| {
+            if (g.canSpec(limit)) {
+                g.noteMiss(limit);
+            } else {
+                g.noteSkipped();
+            }
+        }
+        try t.expect(g.rollbacks <= 8);
+    }
+
+    // 4. Cold prelude + resident Loop-3 core (24..35) + warm coda (36..47): coda probes on layer 36 and stays on.
+    {
+        var g: SpecGate = .{};
+        for (0..24) |_| {
+            if (g.canSpec(limit)) g.noteMiss(limit) else g.noteSkipped();
+        }
+        try t.expect(!g.canSpec(limit));
+        for (24..36) |_| g.noteResident();
+        try t.expect(g.canSpec(limit));
+        for (36..48) |_| {
+            try t.expect(g.canSpec(limit));
+            g.noteHit();
+        }
+    }
+
+    // 5. Sustained 33% and 40% miss rates keep speculation on; sustained 50% miss rate trips cooldown.
+    {
+        var g33: SpecGate = .{};
+        for (0..48) |i| {
+            try t.expect(g33.canSpec(limit));
+            if (i % 3 == 0) g33.noteMiss(limit) else g33.noteHit();
+        }
+        var g40: SpecGate = .{};
+        for (0..40) |i| {
+            try t.expect(g40.canSpec(limit));
+            if (i % 5 == 0 or i % 5 == 2) g40.noteMiss(limit) else g40.noteHit();
+        }
+        var g50: SpecGate = .{};
+        var tripped = false;
+        for (0..20) |i| {
+            if (!g50.canSpec(limit)) {
+                tripped = true;
+                break;
+            }
+            if (i % 2 == 0) g50.noteMiss(limit) else g50.noteHit();
+        }
+        try t.expect(tripped);
+    }
+
+    // 6. Limit edge cases: limit == 0 disables spec; limit == maxInt(u32) never trips.
+    {
+        var g0: SpecGate = .{};
+        try t.expect(!g0.canSpec(0));
+        var gmax: SpecGate = .{};
+        for (0..32) |_| {
+            try t.expect(gmax.canSpec(std.math.maxInt(u32)));
+            gmax.noteMiss(std.math.maxInt(u32));
+        }
+        try t.expect(gmax.canSpec(std.math.maxInt(u32)));
+    }
+}
+
+test "dsv41 residentRidesCB: streamed Loop-3 core rides one CB and hands over at core_end, run end, and last layer" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 12), resident_cb_run);
+    // 48-layer Loop-3 with core 24..36: prelude 0..23 submits at 11 and 23, core 24..35 rides as one CB and submits at 35, coda 36..47 submits at 47.
+    try t.expect(residentRidesCB(48, 36, 0));
+    try t.expect(!residentRidesCB(48, 36, 11));
+    try t.expect(residentRidesCB(48, 36, 12));
+    try t.expect(!residentRidesCB(48, 36, 23));
+    for (24..35) |li| try t.expect(residentRidesCB(48, 36, li));
+    try t.expect(!residentRidesCB(48, 36, 35));
+    for (36..47) |li| try t.expect(residentRidesCB(48, 36, li));
+    try t.expect(!residentRidesCB(48, 36, 47));
+    // Non-multiple-of-12 core boundary (e.g. core 24..32): submits at layer 31 so consecutive core passes never merge into a 24+ layer CB.
+    for (24..31) |li| try t.expect(residentRidesCB(40, 32, li));
+    try t.expect(!residentRidesCB(40, 32, 31));
+    // Non-loop (core_end == 0): last layer always submits regardless of index.
+    for (36..39) |li| try t.expect(residentRidesCB(40, 0, li));
+    try t.expect(!residentRidesCB(40, 0, 39));
+    try t.expect(!residentRidesCB(13, 0, 12));
 }

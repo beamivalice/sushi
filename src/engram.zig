@@ -1591,6 +1591,17 @@ pub const Prefetch = struct {
         return self.ended.load(.acquire);
     }
 
+    /// Whether `take(at, layer, k)` can return immediately without blocking on background I/O.
+    pub fn isReady(self: *const Prefetch, at: usize, layer: usize, k: usize) bool {
+        if (self.abandoned.load(.acquire) or self.ended.load(.acquire)) return true;
+        for (self.grids) |*g| if (g.at == at) {
+            const n_spans = g.items.len / self.tables.len;
+            if (layer >= self.tables.len or k >= n_spans) return true;
+            return g.items[layer * n_spans + k].state.load(.acquire) != pending;
+        };
+        return true;
+    }
+
     fn emitSlowReadWarning(snap: DiagSnap) void {
         if (comptime builtin.is_test) if (engram_store.test_hooks.on_slow_read) |cb| cb(snap);
         log.warn("[engram] slow read: layer={d} offset={d} len={d} elapsed_ms={d} in_flight={d}\n", .{
@@ -4006,4 +4017,31 @@ test "engram: sharded exchange preserves EngramReadTimeout and OutOfMemory acros
         pf.abandoned.store(true, .release);
         try testing.expectError(error.TpLost, pf.exchangeSharded(0, 0, 0));
     }
+}
+
+test "engram Prefetch.isReady reports false only for pending items of an active prefetch" {
+    var items = [_]Prefetch.Item{
+        .{ .state = .init(Prefetch.pending) },
+        .{ .state = .init(Prefetch.done) },
+    };
+    var dummy_tbl: Table = undefined;
+    const tbls = [_]*const Table{ &dummy_tbl, &dummy_tbl };
+    var grids = [_]Prefetch.Grid{.{ .at = 7, .len = 1, .ids = &.{}, .items = &items }};
+    var pf: Prefetch = .{
+        .gpa = testing.allocator,
+        .tables = &tbls,
+        .grids = &grids,
+        .span = 1,
+        .nc = 1,
+    };
+    // Pending item returns false (take would block); done item and missing grid return true (take will not block).
+    try testing.expect(!pf.isReady(7, 0, 0));
+    try testing.expect(pf.isReady(7, 1, 0));
+    try testing.expect(pf.isReady(99, 0, 0));
+    // Once ended or abandoned, take never blocks so isReady returns true.
+    pf.ended.store(true, .release);
+    try testing.expect(pf.isReady(7, 0, 0));
+    pf.ended.store(false, .release);
+    pf.abandoned.store(true, .release);
+    try testing.expect(pf.isReady(7, 0, 0));
 }

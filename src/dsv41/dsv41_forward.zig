@@ -184,7 +184,7 @@ const JoinedRows = struct {
     x: A = none,
     pre: A = none,
     unresolved: ?Unresolved = null,
-    rollbacks: usize = 0,
+    spec_gate: moe_mod.SpecGate = .{},
     x_turn: u1 = 0,
     cpre_turn: u1 = 0,
     unres_turn: u1 = 0,
@@ -285,6 +285,9 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
         const raw_eng = if (plan_api.session.mode == .dry)
             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
         else if (rows.engram_pf) |pf| blk: {
+            // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
+            // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
+            if (mlx.engine.isStream(m.s) and !pf.isReady(0, ei, 0)) try mlx.engine.submit();
             const raw = try pf.take(0, ei, 0);
             defer raw.deinit(m.gpa);
             break :blk try e.table.dequantAs(raw, total_tokens * cols, m.act, m.s);
@@ -319,9 +322,9 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
     return try moe_mod.engramApply(sc, m.moeCtx(), e, x, rows.engram_rows[ei]);
 }
 
-/// Whether layer `li` of a joined forward queues its routed chain speculatively from the stream's cache map.
-fn specOnRows(m: *const Model, total_rows: usize, rollbacks: usize, li: usize) bool {
-    if (projection.any() or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX or moe_mod.specCapReached(rollbacks, m.route_spec_rebuilds, li)) return false;
+/// Whether layer `li` of a joined forward is statically eligible to queue its routed chain speculatively.
+fn specEligibleRows(m: *const Model, total_rows: usize, li: usize) bool {
+    if (projection.any() or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX) return false;
     if (m.trace != null or m.profile != null or m.tap != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -340,7 +343,11 @@ fn settleLastRows(m: *Model, rows: *JoinedRows) !bool {
     defer trailing.end();
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
-    const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
+    const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse {
+        rows.spec_gate.noteHit();
+        return false;
+    };
+    rows.spec_gate.noteMiss(m.route_spec_rebuilds);
     if (m.activePassFixed()) |pf| {
         defer _ = mlx.mlx_array_free(exact);
         const nxt = rows.x_turn ^ 1;
@@ -622,8 +629,14 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
 /// Layer `li` of a joined forward with overlapped route speculation (`passLayer` over all joined requests): submits
 /// layer `li` before settling layer `li - 1`'s streamed cache map, rolling back every pass's layer-`li` state on miss.
 fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows, total_rows: usize) !void {
-    var on = specOnRows(m, total_rows, rows.rollbacks, li);
+    const eligible = specEligibleRows(m, total_rows, li);
+    var on = eligible and rows.spec_gate.canSpec(m.route_spec_rebuilds);
     if (rows.unresolved != null and !on) _ = try settleLastRows(m, rows);
+    if (eligible and !on) {
+        rows.spec_gate.noteSkipped();
+    } else if (moe_mod.residentLayer(m.moeCtx(), li)) {
+        rows.spec_gate.noteResident();
+    }
     var prior = rows.unresolved;
     rows.unresolved = null;
     defer if (prior) |*u| u.deinit();
@@ -642,7 +655,10 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
     try buildLayerRows(m, ps, joined, li, rows);
     if (prior == null) return;
     const u = &prior.?;
-    var exact = try moe_mod.settleRecord(m.moeCtx(), u) orelse return;
+    var exact = try moe_mod.settleRecord(m.moeCtx(), u) orelse {
+        rows.spec_gate.noteHit();
+        return;
+    };
     errdefer if (exact.ctx != null) {
         _ = mlx.mlx_array_free(exact);
     };
@@ -663,9 +679,9 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
     // Release the prior layer's unresolved views before rebuilding `li` so both `pf.unres` slots stay sole.
     u.deinit();
     prior = null;
-    rows.rollbacks += 1;
+    rows.spec_gate.noteMiss(m.route_spec_rebuilds);
     try w_mod.submit(rows.x);
-    on = specOnRows(m, total_rows, rows.rollbacks, li);
+    on = eligible and rows.spec_gate.canSpec(m.route_spec_rebuilds);
     joined.spec_on = on;
     try buildLayerRows(m, ps, joined, li, rows);
 }
@@ -725,7 +741,13 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         joined.spec = null;
     }
     if (rows.unresolved) |u| try ev.append(gpa, u.idx);
-    if (li > 0 and (tp.on() or (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(m.moeCtx(), li) and rows.unresolved == null) return;
+    // A run of consecutive resident layers (Loop-3 core `24..35` under `layerResident`) goes out as one command buffer,
+    // so the GPU gets one long uninterrupted burst per core pass instead of three fences through it. Streamed loads
+    // only (`residentRidesCB`): a full-resident pass keeps the 4-layer stride it was tuned to, and under TP the
+    // collective commits each layer.
+    const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
+    const core_end: usize = if (m.loop) |lp| lp.meta.core_end else 0;
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(m.moeCtx(), li) and rows.unresolved == null) return;
     try ev.append(gpa, rows.x);
     try ev.append(gpa, rows.pre);
     for (ps) |*p| {

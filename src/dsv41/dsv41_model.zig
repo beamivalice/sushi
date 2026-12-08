@@ -1757,8 +1757,8 @@ pub const Pass = struct {
     unresolved: ?Unresolved = null,
     /// Each Engram layer's rows, read once per pass: a rebuilt layer reuses them.
     engram_rows: [cfg_mod.max_engram]A = @splat(none),
-    /// Layers this pass rebuilt after a pick missed the map: past `Model.route_spec_rebuilds` it waits for every layer's picks.
-    rollbacks: u32 = 0,
+    /// Rolling-window speculative routing gate for streamed layers in this pass.
+    spec_gate: moe_mod.SpecGate = .{},
     x_turn: u1 = 0,
     cpre_turn: u1 = 0,
     unres_turn: u1 = 0,
@@ -1874,9 +1874,9 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
     return .{ .st = st, .ids = ids, .p0 = p0, .span = span, .rows = rows, .x = x, .cpre = cpre, .sh = try Shared.init(gpa, (L + span - 1) / span), .img = img };
 }
 
-/// Whether layer `li` of the pass queues its routed chain from the stream's cache map.
-fn specOn(m: *const Model, p: *const Pass, li: usize) bool {
-    if (p.st.ablation != null or !m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows or moe_mod.specCapReached(p.rollbacks, m.route_spec_rebuilds, li)) return false;
+/// Whether layer `li` of the pass is statically eligible to queue its routed chain from the stream's cache map.
+fn specEligible(m: *const Model, p: *const Pass, li: usize) bool {
+    if (p.st.ablation != null or !m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows) return false;
     if (m.trace != null or m.profile != null or p.tail != null or p.img.ctx != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -1909,7 +1909,11 @@ pub fn settleLast(m: *Model, p: *Pass) !bool {
     defer trailing.end();
     w_mod.settle_site = .settle_last;
     defer w_mod.settle_site = .settle;
-    const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse return false;
+    const exact = try moe_mod.settleRecord(m.moeCtx(), &u) orelse {
+        p.spec_gate.noteHit();
+        return false;
+    };
+    p.spec_gate.noteMiss(m.route_spec_rebuilds);
     if (m.activePassFixed()) |pf| if (p.ids.len <= NARROW_ROWS) {
         defer _ = mlx.mlx_array_free(exact);
         const nxt = p.x_turn ^ 1;
@@ -3248,6 +3252,9 @@ pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize
         defer raw.deinit(m.gpa);
         return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
     }
+    // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
+    // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
+    if (mlx.engine.isStream(m.s) and !pf.isReady(p.p0, ei, 0)) try mlx.engine.submit();
     const raw = try pf.take(p.p0, ei, 0);
     defer raw.deinit(m.gpa);
     return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
@@ -3817,9 +3824,15 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
 /// queued from the stream's cache map and the previous layer's is checked after this one is submitted, so the host
 /// never waits on a layer's own picks; a miss in the previous layer rebuilds this one from its exact output.
 pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
-    var on = specOn(m, p, li);
+    const eligible = specEligible(m, p, li);
+    var on = eligible and p.spec_gate.canSpec(m.route_spec_rebuilds);
     // A layer that cannot queue from the map starts from its predecessor's exact output.
     if (p.unresolved != null and !on) _ = try settleLast(m, p);
+    if (eligible and !on) {
+        p.spec_gate.noteSkipped();
+    } else if (moe_mod.residentLayer(m.moeCtx(), li)) {
+        p.spec_gate.noteResident();
+    }
     var prior = p.unresolved;
     p.unresolved = null;
     defer if (prior) |*u| u.deinit();
@@ -3832,7 +3845,10 @@ pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
     try buildLayer(m, p, li);
     if (prior == null) return;
     const u = &prior.?;
-    var exact = try moe_mod.settleRecord(m.moeCtx(), u) orelse return;
+    var exact = try moe_mod.settleRecord(m.moeCtx(), u) orelse {
+        p.spec_gate.noteHit();
+        return;
+    };
     errdefer if (exact.ctx != null) {
         _ = mlx.mlx_array_free(exact);
     };
@@ -3856,9 +3872,9 @@ pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
     // Release the prior layer's unresolved views before rebuilding `li` so both `pf.unres` slots stay sole.
     u.deinit();
     prior = null;
-    p.rollbacks += 1;
+    p.spec_gate.noteMiss(m.route_spec_rebuilds);
     try w_mod.submit(p.x);
-    on = specOn(m, p, li);
+    on = eligible and p.spec_gate.canSpec(m.route_spec_rebuilds);
     p.sh.spec_on = on;
     try buildLayer(m, p, li);
 }
@@ -3889,6 +3905,8 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
                     defer raw.deinit(gpa);
                     break :blk try e.table.dequantAs(raw, mine.len, m.act, m.s);
                 }
+                // Hand off the open GPU pass before reading Engram table rows from SSD so GPU work overlaps disk I/O.
+                if (mlx.engine.isStream(m.s)) try mlx.engine.submit();
                 break :blk try e.table.gatherAs(gpa, mine, m.act, m.s); // [L * cols, head_dim]
             };
             if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS and pf.engram_rows[ei] != null) {
@@ -4010,10 +4028,13 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
     if (prof(m, L)) |pf| return pf.mark(.expand, ev.items);
     if (piped) return moe_mod.pipeSubmit(m.pipeCtx(), ev.items, p.x);
     if (wait) return evalAll(ev.items);
-    // Submit layer 0 immediately (overlaps with `extendLazy`/Engram) and flush every 4 resident layers so the GPU stays
-    // fed without per-layer CB split overhead or 20-layer tail stalls. When `tp.on()`, `tp.sum` already commits at
-    // Attention and MoE, so skip the trailing `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
-    if (li > 0 and (tp.on() or (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(mctx, li) and p.unresolved == null) return;
+    // Submit layer 0 immediately (overlaps with `extendLazy`/Engram) and flush every 4 resident layers on full-resident
+    // loads; streamed loads coalesce runs of 12 consecutive resident layers (`residentRidesCB`, e.g. Loop-3 core 24..35)
+    // into one CB per core pass. When `tp.on()`, `tp.sum` already commits at Attention and MoE, so skip the trailing
+    // `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
+    const streamed = moe_mod.streamsExperts(&m.experts) and !tp.on();
+    const core_end: usize = if (m.loop) |lp| lp.meta.core_end else 0;
+    if (li > 0 and (tp.on() or if (streamed) moe_mod.residentRidesCB(m.cfg.layers, core_end, li) else (li & 3) != 3) and mlx.engine.isStream(m.s) and moe_mod.residentLayer(mctx, li) and p.unresolved == null) return;
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try w_mod.asyncEval(vec);
