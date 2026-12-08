@@ -1416,6 +1416,146 @@ async function main() {
       await posted.context.close();
     }
 
+    {
+      // Widescreen (>= 1100px) Left/Right split-pane layout: empty inspector quick-pick, side-by-side panes with
+      // aligned composers and zero page double-scroll, draggable/keyboard resizer persisted in localStorage,
+      // collapse to full width, Split toggle reopen, and narrow (< 1100px) vertical stacked fallback.
+      const srv = makeServer();
+      const baseHandle = srv.handle;
+      const splitSrv = {
+        async handle(route) {
+          const url = new URL(route.request().url());
+          if (url.pathname === '/api/board/workers') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                coordinator_online: true,
+                workers: [
+                  { worker_id: 'w1', name: 'alice', flavor: 'sushi', state: 'running', turns: 4, tool_calls: 6, prompt_tokens: 40000, cached_tokens: 36000 },
+                  { worker_id: 'w2', name: 'bob', flavor: 'sushi', state: 'idle', turns: 2, tool_calls: 1 },
+                ],
+              }),
+            });
+          }
+          if (url.pathname === '/api/board/workers/w1/log') {
+            return route.fulfill({
+              status: 200,
+              contentType: 'application/json',
+              body: JSON.stringify({
+                worker_id: 'w1',
+                name: 'alice',
+                state: 'running',
+                turns: 4,
+                tool_calls: 6,
+                head: 1,
+                counts: { lifecycle: 1, thinking: 0, assistant: 0, tool: 0, board: 0, usage: 0 },
+                entries: [{ seq: 1, ts_ms: Date.now(), turn: 4, category: 'lifecycle', kind: 'turn_start', summary: 'turn 4 started' }],
+              }),
+            });
+          }
+          return baseHandle(route);
+        },
+      };
+
+      const wide = await open(browser, splitSrv, '/board', { viewport: { width: 1600, height: 960 } });
+      await wide.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      await wide.page.waitForSelector('#boardInspectorEmpty:not([hidden])');
+      assert.equal(await wide.page.getAttribute('#boardSplitToggle', 'aria-pressed'), 'true', 'split toggle reflects open right pane');
+      assert.equal(await wide.page.isVisible('#boardSplitResizer'), true, 'resizer handle visible in widescreen split');
+      assert.equal(await wide.page.textContent('#boardInspectorQuickPick'), 'Inspect @alice', 'quick-pick targets first running worker');
+
+      const emptyGeom = await wide.page.evaluate(() => {
+        const feed = document.getElementById('boardFeedCard').getBoundingClientRect();
+        const empty = document.getElementById('boardInspectorEmpty').getBoundingClientRect();
+        return { feed, empty };
+      });
+      assert.ok(emptyGeom.feed.right < emptyGeom.empty.left, 'empty inspector sits to the right of Messages on widescreen');
+      assert.ok(Math.abs(emptyGeom.feed.top - emptyGeom.empty.top) <= 1, 'Messages and empty inspector align at top');
+
+      // Quick-pick opens worker live stream side-by-side right next to Messages.
+      await wide.page.click('#boardInspectorQuickPick');
+      await wide.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      await wide.page.waitForSelector('#boardLogList .board-log-entry');
+      assert.equal(await wide.page.isHidden('#boardInspectorEmpty'), true, 'empty inspector hides once worker stream opens');
+
+      const splitGeom = await wide.page.evaluate(() => {
+        const panel = document.getElementById('boardPanel');
+        const feed = document.getElementById('boardFeedCard').getBoundingClientRect();
+        const drawer = document.getElementById('boardLogDrawer').getBoundingClientRect();
+        const feedComp = document.getElementById('boardComposer').getBoundingClientRect();
+        const sessComp = document.getElementById('boardSessionComposer').getBoundingClientRect();
+        return {
+          scrollH: panel.scrollHeight,
+          clientH: panel.clientHeight,
+          feed,
+          drawer,
+          feedCompTop: feedComp.top,
+          sessCompTop: sessComp.top,
+        };
+      });
+      assert.ok(splitGeom.feed.right < splitGeom.drawer.left, 'worker stream sits to the right of Messages on widescreen');
+      assert.ok(Math.abs(splitGeom.feed.top - splitGeom.drawer.top) <= 1, 'Messages and worker stream share top edge');
+      assert.ok(Math.abs(splitGeom.feed.height - splitGeom.drawer.height) <= 1, 'Messages and worker stream share full workspace height');
+      assert.ok(Math.abs(splitGeom.feedCompTop - splitGeom.sessCompTop) <= 2, 'left and right pinned composers align horizontally');
+      assert.equal(splitGeom.scrollH, splitGeom.clientH, 'widescreen split fills viewport without outer panel double-scroll');
+
+      // Keyboard resizer adjusts split %, persists in localStorage, and double-click resets to 52%.
+      const widthBeforeResize = splitGeom.feed.width;
+      await wide.page.focus('#boardSplitResizer');
+      await wide.page.keyboard.press('ArrowRight');
+      await wide.page.keyboard.press('ArrowRight');
+      await wide.page.keyboard.press('ArrowRight');
+      const afterResize = await wide.page.evaluate(() => ({
+        width: document.getElementById('boardFeedCard').getBoundingClientRect().width,
+        stored: localStorage.getItem('sushi-board-split-pct'),
+        now: document.getElementById('boardSplitResizer').getAttribute('aria-valuenow'),
+      }));
+      assert.ok(afterResize.width > widthBeforeResize + 20, 'ArrowRight widens Messages pane');
+      assert.equal(afterResize.stored, '58', 'split ratio persists in localStorage');
+      assert.equal(afterResize.now, '58', 'separator aria-valuenow updates');
+      await wide.page.dblclick('#boardSplitResizer');
+      assert.equal(await wide.page.evaluate(() => localStorage.getItem('sushi-board-split-pct')), '52', 'double-click resets split to default');
+
+      // Closing right pane smoothly lets Messages expand to full workspace width; Split toggle reopens it.
+      await wide.page.click('#boardLogClose');
+      assert.equal(await wide.page.isHidden('#boardLogDrawer'), true, 'Close hides worker stream');
+      assert.equal(await wide.page.isHidden('#boardInspectorEmpty'), true, 'Close keeps empty inspector collapsed');
+      assert.equal(await wide.page.isHidden('#boardSplitResizer'), true, 'Close hides resizer');
+      assert.equal(await wide.page.getAttribute('#boardSplitToggle', 'aria-pressed'), 'false', 'Split toggle reflects collapsed state');
+      const fullWidth = await wide.page.evaluate(() => ({
+        feedW: document.getElementById('boardFeedCard').getBoundingClientRect().width,
+        wsW: document.getElementById('boardWorkspace').getBoundingClientRect().width,
+      }));
+      assert.ok(Math.abs(fullWidth.feedW - fullWidth.wsW) <= 1, 'collapsed split lets Messages use 100% workspace width');
+
+      await wide.page.click('#boardSplitToggle');
+      await wide.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      assert.equal(await wide.page.textContent('#boardLogTitle'), '@alice', 'Split toggle reopens previously inspected worker');
+      assert.deepEqual(wide.errors, [], 'no uncaught errors in widescreen split flow');
+      await wide.context.close();
+
+      // Narrow (< 1100px) fallback stacks vertically without resizer or empty inspector.
+      const narrow = await open(browser, splitSrv, '/board', { viewport: { width: 900, height: 900 } });
+      await narrow.page.waitForSelector('#boardWorkers .board-worker[data-worker-id="w1"]');
+      assert.equal(await narrow.page.isVisible('#boardInspectorEmpty'), false, 'empty inspector stays hidden on narrow viewports');
+      assert.equal(await narrow.page.isVisible('#boardSplitToggle'), false, 'Split toggle hides on narrow viewports');
+      await narrow.page.click('#boardWorkers .board-worker[data-worker-id="w1"] .board-worker-pick');
+      await narrow.page.waitForSelector('#boardLogDrawer:not([hidden])');
+      const narrowGeom = await narrow.page.evaluate(() => ({
+        scrollW: document.documentElement.scrollWidth,
+        resizerVis: getComputedStyle(document.getElementById('boardSplitResizer')).display !== 'none',
+        feed: document.getElementById('boardFeedCard').getBoundingClientRect(),
+        drawer: document.getElementById('boardLogDrawer').getBoundingClientRect(),
+      }));
+      assert.equal(narrowGeom.scrollW, 900, 'narrow board has zero horizontal overflow');
+      assert.equal(narrowGeom.resizerVis, false, 'resizer hidden on narrow stacked layout');
+      assert.ok(narrowGeom.drawer.bottom <= narrowGeom.feed.top + 1, 'narrow fallback stacks worker stream above Messages');
+      assert.ok(Math.abs(narrowGeom.drawer.width - narrowGeom.feed.width) <= 1, 'stacked cards share full width');
+      assert.deepEqual(narrow.errors, [], 'no uncaught errors in narrow fallback flow');
+      await narrow.context.close();
+    }
+
     console.log('Web UI shell: passed');
   } finally {
     await browser.close();

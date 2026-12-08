@@ -9,6 +9,10 @@
   const LOG_LIMIT = 200;
   const MAX_DOM_MESSAGES = 500;
   const MAX_DOM_LOG_ENTRIES = 500;
+  const SPLIT_STORAGE_KEY = "sushi-board-split-pct";
+  const SPLIT_DEFAULT_PCT = 52;
+  const SPLIT_MIN_PCT = 30;
+  const SPLIT_MAX_PCT = 70;
   const LOG_CATEGORIES = [
     { id: "all", label: "All" },
     { id: "thinking", label: "Thinking" },
@@ -44,9 +48,111 @@
   let logFetchingGen = null;
   let coordOnline = null;
   let coordMentioned = false;
+  let lastWorkers = [];
+  let lastWorkerId = null;
+  let inspectorCollapsed = false;
+  let forceEmptyOpen = false;
+  let splitPct = SPLIT_DEFAULT_PCT;
 
   const panel = () => q("boardPanel");
   const isVisible = () => active && document.visibilityState === "visible";
+
+  function clampSplitPct(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return SPLIT_DEFAULT_PCT;
+    return Math.round(Math.min(SPLIT_MAX_PCT, Math.max(SPLIT_MIN_PCT, n)) * 10) / 10;
+  }
+
+  function loadSplitPct() {
+    try {
+      const raw = localStorage.getItem(SPLIT_STORAGE_KEY);
+      if (raw !== null && raw !== "") return clampSplitPct(raw);
+    } catch {}
+    return SPLIT_DEFAULT_PCT;
+  }
+
+  function isNearBottom(node, threshold = 64) {
+    return !!node && node.scrollHeight - node.scrollTop - node.clientHeight < threshold;
+  }
+
+  function applySplitPct(pct, { persist = false } = {}) {
+    const feed = q("boardFeed");
+    const sessBody = q("boardSessionBody");
+    const feedPinned = isNearBottom(feed);
+    const sessPinned = isNearBottom(sessBody);
+    splitPct = clampSplitPct(pct);
+    const workspace = q("boardWorkspace");
+    if (workspace) workspace.style.setProperty("--board-split", `${splitPct}%`);
+    const resizer = q("boardSplitResizer");
+    if (resizer) resizer.setAttribute("aria-valuenow", String(Math.round(splitPct)));
+    if (feed && feedPinned) feed.scrollTop = feed.scrollHeight;
+    if (sessBody && sessPinned) sessBody.scrollTop = sessBody.scrollHeight;
+    if (persist) {
+      try { localStorage.setItem(SPLIT_STORAGE_KEY, String(splitPct)); } catch {}
+    }
+  }
+
+  function pickDefaultWorker() {
+    if (!lastWorkers.length) return null;
+    if (lastWorkerId) {
+      const prev = lastWorkers.find((w) => String(w.worker_id || w.name || "") === lastWorkerId);
+      if (prev) return prev;
+    }
+    return (
+      lastWorkers.find((w) => String(w.state || "") === "running") ||
+      lastWorkers.find((w) => String(w.state || "") !== "exited") ||
+      lastWorkers[0]
+    );
+  }
+
+  function syncSplitState() {
+    const drawer = q("boardLogDrawer");
+    const emptyPane = q("boardInspectorEmpty");
+    const resizer = q("boardSplitResizer");
+    const workspace = q("boardWorkspace");
+    const toggleBtn = q("boardSplitToggle");
+    const drawerOpen = !!(drawer && !drawer.hidden);
+    const showEmpty = !drawerOpen && ((lastWorkers.length > 0 && !inspectorCollapsed) || forceEmptyOpen);
+
+    if (emptyPane) {
+      emptyPane.hidden = !showEmpty;
+      if (showEmpty) {
+        const candidate = pickDefaultWorker();
+        const titleNode = q("boardInspectorEmptyTitle");
+        const subNode = q("boardInspectorEmptySub");
+        const pickBtn = q("boardInspectorQuickPick");
+        if (candidate) {
+          const name = String(candidate.name || candidate.worker_id || "worker");
+          if (titleNode) titleNode.textContent = "Select a worker to inspect its live stream";
+          if (subNode) subNode.textContent = "Click any worker pill above to watch live tool calls, thinking, and steer directly.";
+          if (pickBtn) {
+            pickBtn.textContent = `Inspect @${name}`;
+            pickBtn.hidden = false;
+          }
+        } else {
+          if (titleNode) titleNode.textContent = "No active workers yet";
+          if (subNode) subNode.textContent = "Once workers spawn via MCP, click any worker pill above to inspect its live stream here.";
+          if (pickBtn) pickBtn.hidden = true;
+        }
+      }
+    }
+
+    const splitOpen = drawerOpen || showEmpty;
+    const feed = q("boardFeed");
+    const sessBody = q("boardSessionBody");
+    const wasSplit = workspace ? workspace.classList.contains("is-split") : false;
+    const feedPinned = wasSplit !== splitOpen && isNearBottom(feed);
+    const sessPinned = wasSplit !== splitOpen && isNearBottom(sessBody);
+    if (workspace) workspace.classList.toggle("is-split", splitOpen);
+    if (resizer) resizer.hidden = !splitOpen;
+    if (feed && feedPinned) feed.scrollTop = feed.scrollHeight;
+    if (sessBody && sessPinned) sessBody.scrollTop = sessBody.scrollHeight;
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-pressed", splitOpen ? "true" : "false");
+      toggleBtn.classList.toggle("active", splitOpen);
+      toggleBtn.title = splitOpen ? "Collapse worker stream split pane" : "Open side-by-side worker stream pane";
+    }
+  }
 
   function setStatus(tone, label) {
     const dot = q("boardStatusDot");
@@ -284,6 +390,7 @@
     const countNode = q("boardWorkerCount");
     if (!strip) return;
     const list = Array.isArray(workers) ? workers : [];
+    lastWorkers = list;
     const liveCount = list.filter((w) => w.state !== "exited").length;
     if (countNode) countNode.textContent = list.length ? `${liveCount} active · ${list.length} total` : "0 workers";
 
@@ -295,6 +402,7 @@
     if (!list.length) {
       strip.appendChild(el("span", "board-workers-empty", "No active native workers. Mention @name once workers are spawned via MCP."));
       restoreWorkerFocus(focusRef);
+      syncSplitState();
       return;
     }
 
@@ -405,6 +513,7 @@
     }
 
     restoreWorkerFocus(focusRef);
+    syncSplitState();
   }
 
   function updateWorkerLogActive() {
@@ -939,7 +1048,11 @@
     const list = q("boardLogList");
     if (list) list.replaceChildren();
     renderSessionLive(null);
+    inspectorCollapsed = false;
+    forceEmptyOpen = false;
+    lastWorkerId = wid;
     drawer.hidden = false;
+    syncSplitState();
     updateWorkerLogActive();
     startLogPoll({ reset: true });
   }
@@ -949,9 +1062,12 @@
     logWorker = null;
     logHead = 0;
     logSeenSeqs.clear();
+    inspectorCollapsed = true;
+    forceEmptyOpen = false;
     const drawer = q("boardLogDrawer");
     if (drawer) drawer.hidden = true;
     renderSessionLive(null);
+    syncSplitState();
     updateWorkerLogActive();
   }
 
@@ -1440,6 +1556,103 @@
     q("navSettings")?.click();
   });
   q("boardLogClose")?.addEventListener("click", () => closeLogDrawer());
+  q("boardInspectorEmptyClose")?.addEventListener("click", () => {
+    inspectorCollapsed = true;
+    forceEmptyOpen = false;
+    syncSplitState();
+  });
+  q("boardInspectorQuickPick")?.addEventListener("click", () => {
+    const candidate = pickDefaultWorker();
+    if (!candidate) return;
+    const name = String(candidate.name || candidate.worker_id || "worker");
+    const wid = String(candidate.worker_id || name);
+    const lp = typeof candidate.log_path === "string" ? candidate.log_path : "";
+    const state = String(candidate.state || "");
+    openLogDrawer(wid, name, lp, state, candidate);
+  });
+  q("boardSplitToggle")?.addEventListener("click", () => {
+    const drawer = q("boardLogDrawer");
+    const emptyPane = q("boardInspectorEmpty");
+    const drawerOpen = !!(drawer && !drawer.hidden);
+    const emptyOpen = !!(emptyPane && !emptyPane.hidden);
+    if (drawerOpen) {
+      closeLogDrawer();
+      return;
+    }
+    if (emptyOpen) {
+      inspectorCollapsed = true;
+      forceEmptyOpen = false;
+      syncSplitState();
+      return;
+    }
+    inspectorCollapsed = false;
+    const candidate = pickDefaultWorker();
+    if (candidate) {
+      const name = String(candidate.name || candidate.worker_id || "worker");
+      const wid = String(candidate.worker_id || name);
+      const lp = typeof candidate.log_path === "string" ? candidate.log_path : "";
+      const state = String(candidate.state || "");
+      openLogDrawer(wid, name, lp, state, candidate);
+    } else {
+      forceEmptyOpen = true;
+      syncSplitState();
+    }
+  });
+  (() => {
+    const resizer = q("boardSplitResizer");
+    const workspace = q("boardWorkspace");
+    if (!resizer || !workspace) return;
+    let dragging = false;
+    const pctFromClientX = (clientX) => {
+      const rect = workspace.getBoundingClientRect();
+      if (rect.width <= 0) return splitPct;
+      return ((clientX - rect.left) / rect.width) * 100;
+    };
+    const finishDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      resizer.classList.remove("dragging");
+      document.body.classList.remove("board-resizing");
+      applySplitPct(splitPct, { persist: true });
+    };
+    resizer.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      dragging = true;
+      resizer.classList.add("dragging");
+      document.body.classList.add("board-resizing");
+      try { resizer.setPointerCapture(e.pointerId); } catch {}
+      applySplitPct(pctFromClientX(e.clientX), { persist: false });
+    });
+    resizer.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      applySplitPct(pctFromClientX(e.clientX), { persist: false });
+    });
+    resizer.addEventListener("pointerup", finishDrag);
+    resizer.addEventListener("pointercancel", finishDrag);
+    resizer.addEventListener("lostpointercapture", finishDrag);
+    resizer.addEventListener("dblclick", () => applySplitPct(SPLIT_DEFAULT_PCT, { persist: true }));
+    resizer.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        applySplitPct(splitPct - 2, { persist: true });
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        applySplitPct(splitPct + 2, { persist: true });
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        applySplitPct(SPLIT_MIN_PCT, { persist: true });
+      } else if (e.key === "End") {
+        e.preventDefault();
+        applySplitPct(SPLIT_MAX_PCT, { persist: true });
+      } else if (e.key === "Enter" || e.key === "0") {
+        e.preventDefault();
+        applySplitPct(SPLIT_DEFAULT_PCT, { persist: true });
+      }
+    });
+  })();
+  applySplitPct(loadSplitPct(), { persist: false });
+  syncSplitState();
   q("boardSessionStop")?.addEventListener("click", () => {
     if (logWorker) stopWorkerTurn(logWorker.wid, logWorker.name);
   });
