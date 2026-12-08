@@ -18,3 +18,8 @@ terms yet.
 
 `zig build test -Dmodel=inkling2` (the `inkling2` domain, root `src/tests_inkling2.zig`) runs `arch.zig`'s tests;
 the oracle and the chat face run in the host tier (`zig build test-host -Dtest-filter=nkling`).
+
+## Herramienta offline
+
+Generador offline (prompt crudo, greedy): `zig build -Dinkling2-generate=true` produce `zig-out/bin/sushi`, que se
+corre como `sushi <model_dir> <pack_dir> <max_new> <prompt...>` (`src/inkling2/inkling2_cli.zig`).
