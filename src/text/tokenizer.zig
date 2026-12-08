@@ -407,14 +407,19 @@ pub const Tokenizer = struct {
 
     /// Ids of `segment`, text with no recognised special in it: a function of its bytes alone, so the cache
     /// answers for any segment it has seen.
-    fn appendSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), segment: []const u8) !void {
+    fn appendSegment(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        out: *std.ArrayList(u32),
+        segment: []const u8,
+    ) !void {
         const cache = if (segment.len >= segment_cache_mod.min_segment) self.segment_cache else null;
         if (cache) |c| if (try c.appendIds(allocator, out, segment)) return;
-        const ids = try self.encodeByteLevel(allocator, segment);
-        defer allocator.free(ids);
-        try out.appendSlice(allocator, ids);
+        const start = out.items.len;
+        try self.encodeByteLevelWithScratch(allocator, scratch, segment, out);
         // A segment the cache could not keep (no memory) is encoded again next time; the prompt is right either way.
-        if (cache) |c| c.put(segment, ids) catch {};
+        if (cache) |c| c.put(segment, out.items[start..]) catch {};
     }
 
     /// Builds the special-token matcher every encode reads.
@@ -709,6 +714,8 @@ pub const Tokenizer = struct {
         boundaries: ?*std.ArrayList(prompt_tok_cache_mod.Boundary),
     ) !void {
         const bytes = text.bytes;
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
         var run: usize = findRunIndex(text.runs, start_pos);
         var seg_run: usize = run;
         var pos: usize = start_pos;
@@ -726,7 +733,7 @@ pub const Tokenizer = struct {
                 continue;
             };
             const end = pos + m.bytes.len;
-            if (pos > seg_start) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, pos);
+            if (pos > seg_start) try self.appendSpanSegment(allocator, &scratch, result, text, &seg_run, seg_start, pos);
             try result.append(allocator, m.id);
             if (boundaries) |b_list| {
                 if (end <= std.math.maxInt(u32) and result.items.len <= std.math.maxInt(u32)) {
@@ -740,14 +747,23 @@ pub const Tokenizer = struct {
             pos = end;
             seg_start = pos;
         }
-        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, result, text, &seg_run, seg_start, bytes.len);
+        if (seg_start < bytes.len) try self.appendSpanSegment(allocator, &scratch, result, text, &seg_run, seg_start, bytes.len);
     }
 
     /// `text`'s bytes `from..to` as one segment, each request-origin run of it in NFC when the tokenizer declares it.
     /// `seg_run` is a monotonic cursor into `text.runs` that advances with `from..to`.
-    fn appendSpanSegment(self: *const Tokenizer, allocator: std.mem.Allocator, out: *std.ArrayList(u32), text: template_engine.Str, seg_run: *usize, from: usize, to: usize) !void {
+    fn appendSpanSegment(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        out: *std.ArrayList(u32),
+        text: template_engine.Str,
+        seg_run: *usize,
+        from: usize,
+        to: usize,
+    ) !void {
         const segment = text.bytes[from..to];
-        if (!self.nfc_input) return self.appendSegment(allocator, out, segment);
+        if (!self.nfc_input) return self.appendSegment(allocator, scratch, out, segment);
         var composed = std.ArrayList(u8).empty;
         defer composed.deinit(allocator);
         var changed = false;
@@ -768,7 +784,7 @@ pub const Tokenizer = struct {
             try composed.appendSlice(allocator, normal orelse piece);
             at = end;
         }
-        try self.appendSegment(allocator, out, if (changed) composed.items else segment);
+        try self.appendSegment(allocator, scratch, out, if (changed) composed.items else segment);
     }
 
     /// The one origin of `text`'s bytes `from..to`, null when they straddle two. `run` is a cursor that only moves
@@ -821,37 +837,50 @@ pub const Tokenizer = struct {
     }
 
     fn encodeByteLevel(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
-        // Pre-tokenize using GPT-2 regex pattern (hand-coded state machine)
-        // The words are slices of `text`.
-        var words = std.ArrayList([]const u8).empty;
-        defer words.deinit(allocator);
-        if (self.pretok_style == .gpt2) {
-            try gpt2PreTokenizeRules(allocator, text, self.digit_group, self.word_rules, &words);
-        } else try arch_chat.preTokenize(self.pretok_style, allocator, text, &words);
-
-        // For each word: map bytes to unicode chars, then BPE merge, then look up vocab
-        var all_ids = std.ArrayList(u32).empty;
+        var all_ids: std.ArrayList(u32) = .empty;
         errdefer all_ids.deinit(allocator);
-
-        for (words.items) |word| {
-            // Map each byte to its unicode character
-            var unicode_str = std.ArrayList(u8).empty;
-            defer unicode_str.deinit(allocator);
-
-            for (word) |byte| {
-                const cp = self.byte_to_unicode[byte];
-                var utf8_buf: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
-                try unicode_str.appendSlice(allocator, utf8_buf[0..len]);
-            }
-
-            // BPE merge on the unicode string
-            const ids = try self.bpeMerge(allocator, unicode_str.items);
-            defer allocator.free(ids);
-            try all_ids.appendSlice(allocator, ids);
-        }
-
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        try self.encodeByteLevelWithScratch(allocator, &scratch, text, &all_ids);
         return all_ids.toOwnedSlice(allocator);
+    }
+
+    fn encodeByteLevelWithScratch(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        text: []const u8,
+        all_ids: *std.ArrayList(u32),
+    ) !void {
+        if (text.len == 0) return;
+
+        // Pre-tokenize using GPT-2 regex pattern (hand-coded state machine).
+        // The words are slices of `text` and are cleared on return so `scratch.words`
+        // never retains pointers past `text`'s lifetime.
+        scratch.words.clearRetainingCapacity();
+        defer scratch.words.clearRetainingCapacity();
+        if (self.pretok_style == .gpt2) {
+            try gpt2PreTokenizeRules(allocator, text, self.digit_group, self.word_rules, &scratch.words);
+        } else try arch_chat.preTokenize(self.pretok_style, allocator, text, &scratch.words);
+
+        // Pre-size output conservatively: each pre-token produces at least one token ID.
+        try all_ids.ensureUnusedCapacity(allocator, scratch.words.items.len);
+
+        // For each word: map bytes to unicode chars via comptime LUT, then BPE merge directly into `all_ids`.
+        for (scratch.words.items) |word| {
+            scratch.unicode_str.clearRetainingCapacity();
+            try scratch.unicode_str.ensureTotalCapacity(allocator, word.len * 2);
+            const dst = scratch.unicode_str.allocatedSlice();
+            var out_len: usize = 0;
+            for (word) |byte| {
+                const entry = byte_to_utf8[byte];
+                dst[out_len..][0..2].* = entry.buf;
+                out_len += entry.len;
+            }
+            scratch.unicode_str.items.len = out_len;
+
+            try self.bpeMergeInto(allocator, scratch, scratch.unicode_str.items, all_ids);
+        }
     }
 
     /// Whether `id` is an added token: one the encoder writes only for its own text, never inside a text segment.
@@ -1096,6 +1125,23 @@ pub const Tokenizer = struct {
 
     const BpeHeap = std.PriorityQueue(BpeCand, void, BpeCand.order);
 
+    /// Reusable per-encode scratch buffers for byte-level pre-tokenization and BPE merging.
+    /// Shared across words (and across segments in `encodeSpansRange`) so each encode pays
+    /// O(1) steady-state allocations instead of per-word heap round-trips.
+    const BpeScratch = struct {
+        words: std.ArrayList([]const u8) = .empty,
+        unicode_str: std.ArrayList(u8) = .empty,
+        nodes: std.ArrayList(BpeNode) = .empty,
+        heap: BpeHeap = .initContext({}),
+
+        fn deinit(self: *BpeScratch, allocator: std.mem.Allocator) void {
+            self.words.deinit(allocator);
+            self.unicode_str.deinit(allocator);
+            self.nodes.deinit(allocator);
+            self.heap.deinit(allocator);
+        }
+    };
+
     fn bpePushCand(self: *const Tokenizer, allocator: std.mem.Allocator, heap: *BpeHeap, nodes: []const BpeNode, input: []const u8, l: u32, r: u32) !void {
         const pair = MergePair{
             .left = input[nodes[l].start..nodes[l].end],
@@ -1108,22 +1154,29 @@ pub const Tokenizer = struct {
 
     /// Greedy BPE: repeatedly merge the lowest-ranked adjacent pair
     /// (leftmost on ties) until no pair has a rank. Heap + linked-list, O(n log n).
-    fn bpeMerge(self: *const Tokenizer, allocator: std.mem.Allocator, input: []const u8) ![]u32 {
+    /// Reuses `scratch.nodes` and `scratch.heap` across words (`input` may alias
+    /// `scratch.unicode_str.items`) and appends merged token IDs directly into `out`.
+    fn bpeMergeInto(
+        self: *const Tokenizer,
+        allocator: std.mem.Allocator,
+        scratch: *BpeScratch,
+        input: []const u8,
+        out: *std.ArrayList(u32),
+    ) !void {
         if (self.ignore_merges) if (self.vocab.get(input)) |id| {
-            const out = try allocator.alloc(u32, 1);
-            out[0] = id;
-            return out;
+            try out.append(allocator, id);
+            return;
         };
         // Split into individual UTF-8 characters.
-        var nodes: std.ArrayList(BpeNode) = .empty;
-        defer nodes.deinit(allocator);
+        scratch.nodes.clearRetainingCapacity();
+        try scratch.nodes.ensureTotalCapacity(allocator, input.len);
 
         var idx: usize = 0;
         while (idx < input.len) {
             const char_len = std.unicode.utf8ByteSequenceLength(input[idx]) catch 1;
             const end = @min(idx + char_len, input.len);
-            const i: i32 = @intCast(nodes.items.len);
-            try nodes.append(allocator, .{
+            const i: i32 = @intCast(scratch.nodes.items.len);
+            scratch.nodes.appendAssumeCapacity(.{
                 .start = @intCast(idx),
                 .end = @intCast(end),
                 .prev = i - 1,
@@ -1133,54 +1186,56 @@ pub const Tokenizer = struct {
             idx = end;
         }
 
-        var heap: BpeHeap = .initContext({});
-        defer heap.deinit(allocator);
+        if (scratch.nodes.items.len > 1) {
+            scratch.heap.clearRetainingCapacity();
+            for (0..scratch.nodes.items.len - 1) |j| {
+                try self.bpePushCand(allocator, &scratch.heap, scratch.nodes.items, input, @intCast(j), @intCast(j + 1));
+            }
 
-        if (nodes.items.len > 1) {
-            for (0..nodes.items.len - 1) |j| {
-                try self.bpePushCand(allocator, &heap, nodes.items, input, @intCast(j), @intCast(j + 1));
+            while (scratch.heap.pop()) |c| {
+                const ns = scratch.nodes.items;
+                if (ns[c.left].ver != c.lver or ns[c.right].ver != c.rver) continue;
+
+                // Merge right into left: extend range, unlink right, invalidate
+                // every candidate that referenced either node's old content.
+                ns[c.left].end = ns[c.right].end;
+                ns[c.left].ver += 1;
+                ns[c.right].ver += 1;
+                ns[c.left].next = ns[c.right].next;
+                if (ns[c.right].next >= 0) ns[@intCast(ns[c.right].next)].prev = @intCast(c.left);
+
+                if (ns[c.left].prev >= 0) try self.bpePushCand(allocator, &scratch.heap, ns, input, @intCast(ns[c.left].prev), c.left);
+                if (ns[c.left].next >= 0) try self.bpePushCand(allocator, &scratch.heap, ns, input, c.left, @intCast(ns[c.left].next));
             }
         }
 
-        while (heap.pop()) |c| {
-            const ns = nodes.items;
-            if (ns[c.left].ver != c.lver or ns[c.right].ver != c.rver) continue;
-
-            // Merge right into left: extend range, unlink right, invalidate
-            // every candidate that referenced either node's old content.
-            ns[c.left].end = ns[c.right].end;
-            ns[c.left].ver += 1;
-            ns[c.right].ver += 1;
-            ns[c.left].next = ns[c.right].next;
-            if (ns[c.right].next >= 0) ns[@intCast(ns[c.right].next)].prev = @intCast(c.left);
-
-            if (ns[c.left].prev >= 0) try self.bpePushCand(allocator, &heap, ns, input, @intCast(ns[c.left].prev), c.left);
-            if (ns[c.left].next >= 0) try self.bpePushCand(allocator, &heap, ns, input, c.left, @intCast(ns[c.left].next));
-        }
-
         // Map surviving symbols to vocab IDs.
-        var ids: std.ArrayList(u32) = .empty;
-        errdefer ids.deinit(allocator);
-
-        var cur: i32 = if (nodes.items.len > 0) 0 else -1;
-        while (cur >= 0) : (cur = nodes.items[@intCast(cur)].next) {
-            const n = nodes.items[@intCast(cur)];
+        var cur: i32 = if (scratch.nodes.items.len > 0) 0 else -1;
+        while (cur >= 0) : (cur = scratch.nodes.items[@intCast(cur)].next) {
+            const n = scratch.nodes.items[@intCast(cur)];
             const sym = input[n.start..n.end];
             if (self.vocab.get(sym)) |id| {
-                try ids.append(allocator, id);
+                try out.append(allocator, id);
             } else {
                 // Unknown token — try to encode individual bytes
                 for (sym) |byte| {
-                    var utf8_buf: [4]u8 = undefined;
-                    const cp = self.byte_to_unicode[byte];
-                    const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
-                    if (self.vocab.get(utf8_buf[0..len])) |id| {
-                        try ids.append(allocator, id);
+                    const entry = byte_to_utf8[byte];
+                    if (self.vocab.get(entry.slice())) |id| {
+                        try out.append(allocator, id);
                     }
                 }
             }
         }
+    }
 
+    /// Greedy BPE: repeatedly merge the lowest-ranked adjacent pair
+    /// (leftmost on ties) until no pair has a rank. Heap + linked-list, O(n log n).
+    fn bpeMerge(self: *const Tokenizer, allocator: std.mem.Allocator, input: []const u8) ![]u32 {
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        var ids: std.ArrayList(u32) = .empty;
+        errdefer ids.deinit(allocator);
+        try self.bpeMergeInto(allocator, &scratch, input, &ids);
         return ids.toOwnedSlice(allocator);
     }
 };
@@ -1483,6 +1538,35 @@ fn buildBytesToUnicode() [256]u21 {
     }
     return table;
 }
+
+/// Pre-encoded UTF-8 sequence for one GPT-2 byte-to-unicode mapping entry.
+/// Every codepoint from `buildBytesToUnicode()` is <= U+0143, so its UTF-8
+/// encoding is always 1 or 2 bytes (`len` fits in `u2`).
+const ByteUtf8 = struct {
+    buf: [2]u8,
+    len: u2,
+
+    inline fn slice(self: *const ByteUtf8) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
+/// Comptime GPT-2 byte -> UTF-8 lookup table built directly from `buildBytesToUnicode()`.
+const byte_to_utf8: [256]ByteUtf8 = blk: {
+    @setEvalBranchQuota(4000);
+    const cp_table = buildBytesToUnicode();
+    var table: [256]ByteUtf8 = undefined;
+    for (0..256) |b| {
+        var tmp: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp_table[b], &tmp) catch unreachable;
+        if (n != 1 and n != 2) @compileError("GPT-2 byte_to_unicode codepoint must encode to 1 or 2 UTF-8 bytes");
+        table[b] = .{
+            .buf = .{ tmp[0], if (n == 2) tmp[1] else 0 },
+            .len = @intCast(n),
+        };
+    }
+    break :blk table;
+};
 
 /// Parse tokenizer.json (falling back to tokenizer-compat/tokenizer.json for checkpoints such as Qwen4
 /// that keep a fast BPE tokenizer in a compatibility subdirectory) and return a Tokenizer.
@@ -3594,5 +3678,233 @@ test "Tokenizer.utf8ReplaceAlloc SIMD ASCII scan matches scalar reference across
                 try testing.expectEqualSlices(u8, expected, got);
             }
         }
+    }
+}
+
+test "byte_to_utf8 comptime LUT matches buildBytesToUnicode for all 256 bytes" {
+    const cp_table = buildBytesToUnicode();
+    for (0..256) |b| {
+        var expected_buf: [4]u8 = undefined;
+        const expected_len = try std.unicode.utf8Encode(cp_table[b], &expected_buf);
+        try testing.expect(expected_len == 1 or expected_len == 2);
+        const entry = byte_to_utf8[b];
+        try testing.expectEqual(@as(usize, entry.len), expected_len);
+        try testing.expectEqualSlices(u8, expected_buf[0..expected_len], entry.slice());
+        if (entry.len == 1) try testing.expectEqual(@as(u8, 0), entry.buf[1]);
+    }
+}
+
+test "encodeByteLevel scratch reuse: bit-exact parity and dramatically lower allocation count" {
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        alloc_count: usize = 0,
+        remap_count: usize = 0,
+        free_count: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_count += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remap_count += 1;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.free_count += 1;
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const NaiveRef = struct {
+        fn encodeByteLevel(tok: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8) ![]u32 {
+            var words = std.ArrayList([]const u8).empty;
+            defer words.deinit(allocator);
+            try gpt2PreTokenizeRules(allocator, text, tok.digit_group, tok.word_rules, &words);
+
+            var all_ids = std.ArrayList(u32).empty;
+            errdefer all_ids.deinit(allocator);
+
+            for (words.items) |word| {
+                var unicode_str = std.ArrayList(u8).empty;
+                defer unicode_str.deinit(allocator);
+                for (word) |byte| {
+                    const cp = tok.byte_to_unicode[byte];
+                    var utf8_buf: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(cp, &utf8_buf) catch 1;
+                    try unicode_str.appendSlice(allocator, utf8_buf[0..len]);
+                }
+                const ids = try tok.bpeMerge(allocator, unicode_str.items);
+                defer allocator.free(ids);
+                try all_ids.appendSlice(allocator, ids);
+            }
+            return all_ids.toOwnedSlice(allocator);
+        }
+    };
+
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tok = try byteTokenizerForTests(a, arena, &.{ "<|im_start|>", "<|im_end|>" });
+    defer deinitTestTokenizer(&tok);
+
+    const g = "\u{0120}";
+    const merge_pairs = [_][2][]const u8{
+        .{ "h", "e" },
+        .{ "l", "l" },
+        .{ "he", "ll" },
+        .{ "hell", "o" },
+        .{ g, "h" },
+        .{ g ++ "h", "e" },
+        .{ g ++ "he", "ll" },
+        .{ g ++ "hell", "o" },
+        .{ "t", "h" },
+        .{ "th", "e" },
+        .{ g, "t" },
+        .{ g ++ "t", "h" },
+        .{ g ++ "th", "e" },
+        .{ "i", "n" },
+        .{ "in", "g" },
+        .{ "c", "o" },
+        .{ "co", "n" },
+        .{ "con", "s" },
+        .{ "cons", "t" },
+        .{ g, g },
+    };
+    var next_id: u32 = 300;
+    for (merge_pairs, 0..) |mp, rank| {
+        const l = try arena.dupe(u8, mp[0]);
+        const r = try arena.dupe(u8, mp[1]);
+        const merged = try std.mem.concat(arena, u8, &.{ l, r });
+        if (!tok.vocab.contains(merged)) {
+            try tok.vocab.put(merged, next_id);
+            try tok.id_to_token.put(next_id, merged);
+            next_id += 1;
+        }
+        try tok.merge_ranks.put(.{ .left = l, .right = r }, @intCast(rank));
+    }
+    // Add a whole-word vocab entry unreachable by merges to exercise `ignore_merges = true`.
+    const whole_word = try arena.dupe(u8, g ++ "world");
+    try tok.vocab.put(whole_word, next_id);
+    try tok.id_to_token.put(next_id, whole_word);
+
+    // 1. Empty input: exact parity and zero heap allocations.
+    {
+        var counter = CountingAllocator{ .child = a };
+        const got = try tok.encodeByteLevel(counter.allocator(), "");
+        defer counter.allocator().free(got);
+        try testing.expectEqual(@as(usize, 0), got.len);
+        try testing.expectEqual(@as(usize, 0), counter.alloc_count);
+    }
+
+    // 2. Single word, repeated words, and multi-KB prose/code/UTF-8 prompts.
+    var multi_kb: std.ArrayList(u8) = .empty;
+    defer multi_kb.deinit(a);
+    const sample_chunk =
+        \\The quick brown fox jumps over the lazy dog; hello world!
+        \\const value: usize = 123456; // café naïve résumé 日本語 🚀
+        \\fn encode(text: []const u8) ![]u32 { return testing_hello(text); }
+        \\
+    ;
+    while (multi_kb.items.len < 8192) {
+        try multi_kb.appendSlice(a, sample_chunk);
+    }
+
+    var repeated: std.ArrayList(u8) = .empty;
+    defer repeated.deinit(a);
+    for (0..300) |_| try repeated.appendSlice(a, " hello world");
+
+    const cases = [_][]const u8{
+        "hello",
+        repeated.items,
+        multi_kb.items,
+    };
+
+    for ([_]bool{ false, true }) |ignore_merges| {
+        tok.ignore_merges = ignore_merges;
+        for (cases) |input| {
+            var ref_counter = CountingAllocator{ .child = a };
+            const expected = try NaiveRef.encodeByteLevel(&tok, ref_counter.allocator(), input);
+            defer ref_counter.allocator().free(expected);
+
+            var opt_counter = CountingAllocator{ .child = a };
+            const got = try tok.encodeByteLevel(opt_counter.allocator(), input);
+            defer opt_counter.allocator().free(got);
+
+            try testing.expectEqualSlices(u32, expected, got);
+
+            // On multi-KB inputs, scratch reuse eliminates >95% of allocations.
+            if (input.len >= 4096) {
+                try testing.expect(ref_counter.alloc_count > 1000);
+                try testing.expect(opt_counter.alloc_count * 20 < ref_counter.alloc_count);
+            }
+        }
+    }
+    tok.ignore_merges = false;
+
+    // 3. Multi-segment `encode` with special tokens shares scratch across segments too.
+    {
+        var chat_prompt: std.ArrayList(u8) = .empty;
+        defer chat_prompt.deinit(a);
+        for (0..32) |_| {
+            try chat_prompt.appendSlice(a, "<|im_start|>user\n");
+            try chat_prompt.appendSlice(a, sample_chunk);
+            try chat_prompt.appendSlice(a, "<|im_end|>\n");
+        }
+        var counter = CountingAllocator{ .child = a };
+        const ids = try tok.encode(counter.allocator(), chat_prompt.items);
+        const allocs_before_free = counter.alloc_count;
+        counter.allocator().free(ids);
+        try testing.expectEqual(allocs_before_free, counter.free_count);
+        // 32 segments (~1,500+ words) should require only O(log N) total allocations.
+        try testing.expect(allocs_before_free <= 64);
+    }
+
+    // 4. Unknown-byte fallback inside `bpeMergeInto`: missing vocab symbol falls back via `byte_to_utf8`.
+    {
+        var vocab = std.StringHashMap(u32).init(a);
+        defer vocab.deinit();
+        try vocab.put("a", 1);
+        // Put the UTF-8 byte-mapped form of 0xC3 and 0xA9 (UTF-8 bytes of 'é'),
+        // while omitting 'é' itself so `bpeMergeInto` executes the byte fallback.
+        try vocab.put(byte_to_utf8[0xC3].slice(), 201);
+        try vocab.put(byte_to_utf8[0xA9].slice(), 202);
+
+        var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(a);
+        defer merge_ranks.deinit();
+        var id_to_token = std.AutoHashMap(u32, []const u8).init(a);
+        defer id_to_token.deinit();
+        var special_tokens = std.StringHashMap(u32).init(a);
+        defer special_tokens.deinit();
+
+        var unk_tok = makeBpeTestTokenizer(a, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+        defer unk_tok.unicode_to_byte.deinit();
+
+        const ids = try unk_tok.bpeMerge(a, "a\xc3\xa9");
+        defer a.free(ids);
+        try testing.expectEqualSlices(u32, &[_]u32{ 1, 201, 202 }, ids);
     }
 }
