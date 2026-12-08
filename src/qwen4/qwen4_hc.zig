@@ -478,18 +478,19 @@ pub fn addVerifyPle(self: *Trunk, row: anytype, pw: *const PleWeights, layer: us
 
 pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]HcRead {
     if (self.arch_state.qwen4.model == null or self.config.hc_count != 4 or self.config.hidden_size != 2560 or rows.len < 2 or rows.len > @as(usize, @intCast(hcFusedMaxRows(self.s)))) return null;
-    const width = rows[0].seq;
     const has_pending = rows[0].pending != null;
     var inputs: [@intCast(HC_FUSED_MAX_ROWS)]mlx.mlx_array = undefined;
+    var widths: [@intCast(HC_FUSED_MAX_ROWS)]c_int = undefined;
     var pending: [@intCast(HC_FUSED_MAX_ROWS)]HcPending = undefined;
     for (rows, 0..) |row, i| {
-        if (row.seq != width or (row.pending != null) != has_pending) return null;
+        if (row.seq < 1 or (row.pending != null) != has_pending) return null;
         inputs[i] = row.h;
+        widths[i] = row.seq;
         if (row.pending) |p| pending[i] = p;
     }
     const qp = fusedQuant(self, w) orelse return null;
     if (qp.bits != 8 or qp.group_size != 64) return null;
-    const joined = (try hcReadJoined(self.allocator, self.s, inputs[0..rows.len], w.*, width, self.config.rms_norm_eps, if (has_pending) pending[0..rows.len] else null)) orelse return null;
+    const joined = (try hcReadJoinedWidths(self.allocator, self.s, inputs[0..rows.len], w.*, widths[0..rows.len], self.config.rms_norm_eps, if (has_pending) pending[0..rows.len] else null)) orelse return null;
     defer self.allocator.free(joined);
     errdefer for (joined) |value| inline for (.{ "mixed", "inj", "stream" }) |name| {
         if (@field(value, name).ctx != null) _ = mlx.mlx_array_free(@field(value, name));
@@ -2278,15 +2279,26 @@ pub fn hcReadPreparedWidth(s: mlx.mlx_stream, x: mlx.mlx_array, w: HcWeights, wi
 
 pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, width: c_int, eps: f32, pending: ?[]const HcPending) !?[]HcFusedOut {
     const max_rows = hcFusedMaxRows(s);
-    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len > @as(usize, @intCast(max_rows)) or width < 1) return null;
-    const total = @as(c_int, @intCast(inputs.len)) * width;
-    if (total > max_rows or w.inject_flat.ctx == null) return null;
-    for (inputs) |input| {
-        if (input.ctx == null or mlx.mlx_array_dtype(input) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(input), &.{ 1, width, 10240 })) return null;
+    if (inputs.len < 2 or inputs.len > @as(usize, @intCast(max_rows)) or width < 1) return null;
+    var widths: [@intCast(HC_FUSED_MAX_ROWS)]c_int = @splat(width);
+    return hcReadJoinedWidths(a, s, inputs, w, widths[0..inputs.len], eps, pending);
+}
+
+/// Variable-width joined hyper-connection read across `inputs[0..N]` (`widths[i] >= 1`,
+/// `sum(widths) <= hcFusedMaxRows(s)`): runs ONE fused kernel over all slots (supporting mixed
+/// plain `seq=1` + verify `seq=2..9` batches up to 32 rows on Cooler) and slices each slot back.
+pub fn hcReadJoinedWidths(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx.mlx_array, w: HcWeights, widths: []const c_int, eps: f32, pending: ?[]const HcPending) !?[]HcFusedOut {
+    const max_rows = hcFusedMaxRows(s);
+    if (!mlx.streamIsGpu(s) or !verifySharedHardware() or inputs.len < 2 or inputs.len != widths.len or inputs.len > @as(usize, @intCast(max_rows))) return null;
+    if (w.inject_flat.ctx == null) return null;
+    var total: c_int = 0;
+    for (inputs, widths) |input, width| {
+        if (width < 1 or width > max_rows - total or input.ctx == null or mlx.mlx_array_dtype(input) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(input), &.{ 1, width, 10240 })) return null;
+        total += width;
     }
     if (pending) |values| {
         if (values.len != inputs.len) return null;
-        for (values) |p| {
+        for (values, widths) |p, width| {
             if (p.out.ctx == null or p.inj.ctx == null or mlx.mlx_array_dtype(p.out) != .bfloat16 or mlx.mlx_array_dtype(p.inj) != .bfloat16 or
                 !std.mem.eql(c_int, mlx.getShape(p.out), &.{ 1, width, 2560 }) or !std.mem.eql(c_int, mlx.getShape(p.inj), &.{ 1, width, 4, 1 })) return null;
         }
@@ -2320,7 +2332,7 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
         joined_pending = .{ .out = out, .inj = try Join.array(s, injs[0..values.len]) };
     }
     // On the engine of our own the prepared closure declines; the fused read takes every request's rows in one launch.
-    const full = (try hcReadPreparedWidth(s, joined, w, total, eps, joined_pending, qwen4_common.MLX_JOINED_MAX_ROWS)) orelse
+    const full = (try hcReadPreparedWidth(s, joined, w, total, eps, joined_pending, max_rows)) orelse
         (try hcReadFused(s, joined, 1, total, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, eps, 4, 2560, 8, 64, joined_pending)) orelse return null;
     defer inline for (.{ "mixed", "inj", "stream" }) |name| {
         if (@field(full, name).ctx != null) _ = mlx.mlx_array_free(@field(full, name));
@@ -2333,19 +2345,23 @@ pub fn hcReadJoined(a: std.mem.Allocator, s: mlx.mlx_stream, inputs: []const mlx
         };
         a.free(result);
     }
-    for (result, 0..) |*r, i| inline for (.{ "mixed", "inj", "stream" }) |name| {
-        const value = @field(full, name);
-        if (value.ctx != null) {
-            const shape = mlx.getShape(value);
-            var start: [4]c_int = @splat(0);
-            var end: [4]c_int = @splat(1);
-            @memcpy(end[0..shape.len], shape);
-            start[1] = @as(c_int, @intCast(i)) * width;
-            end[1] = start[1] + width;
-            @field(r, name) = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_slice(&@field(r, name), value, &start, shape.len, &end, shape.len, &[_]c_int{ 1, 1, 1, 1 }, shape.len, s));
+    var off: c_int = 0;
+    for (result, widths) |*r, width| {
+        inline for (.{ "mixed", "inj", "stream" }) |name| {
+            const value = @field(full, name);
+            if (value.ctx != null) {
+                const shape = mlx.getShape(value);
+                var start: [4]c_int = @splat(0);
+                var end: [4]c_int = @splat(1);
+                @memcpy(end[0..shape.len], shape);
+                start[1] = off;
+                end[1] = off + width;
+                @field(r, name) = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&@field(r, name), value, &start, shape.len, &end, shape.len, &[_]c_int{ 1, 1, 1, 1 }, shape.len, s));
+            }
         }
-    };
+        off += width;
+    }
     return result;
 }
 
@@ -3760,6 +3776,48 @@ test "qwen4 hc: Cooler joined read scales to 32 total rows (8x4) bit-identically
                 const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.MlxArrayDataNull;
                 const n = mlx.mlx_array_size(wv);
                 try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
+            }
+        }
+
+        // 1b. Variable-width mixed plain (`seq=1`) + verify (`seq=7`, `4`, `6`, total=18 > 16) matches per-slot `hcReadFused` bit-for-bit.
+        const mix_widths = [_]c_int{ 1, 7, 4, 6 };
+        var mix_inputs: [mix_widths.len]mlx.mlx_array = undefined;
+        var mix_pending: [mix_widths.len]HcPending = undefined;
+        for (&mix_inputs, &mix_pending, mix_widths) |*x, *p, mw| {
+            x.* = try Make.bf16(a, &owned, rnd, s, &.{ 1, mw, 10240 }, 1);
+            p.* = .{
+                .out = try Make.bf16(a, &owned, rnd, s, &.{ 1, mw, 2560 }, 1),
+                .inj = try Make.bf16(a, &owned, rnd, s, &.{ 1, mw, 4, 1 }, 1),
+            };
+        }
+        for ([_]bool{ false, true }) |with_pend| {
+            const joined_mix = (try hcReadJoinedWidths(a, s, &mix_inputs, w, &mix_widths, 1e-6, if (with_pend) &mix_pending else null)) orelse return error.JoinedReadMixedDeclined;
+            defer {
+                for (joined_mix) |r| inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    if (@field(r, name).ctx != null) _ = mlx.mlx_array_free(@field(r, name));
+                };
+                a.free(joined_mix);
+            }
+            for (mix_widths, 0..) |mw, idx| {
+                const want = (try hcReadFused(s, mix_inputs[idx], 1, mw, w.norm_w, w.down_w, w.down_s, w.down_b, w.up_w, w.up_s, w.up_b, w.inject_flat, 1e-6, 4, 2560, 8, 64, if (with_pend) mix_pending[idx] else null)) orelse return error.HcFusedDeclined;
+                defer inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    if (@field(want, name).ctx != null) _ = mlx.mlx_array_free(@field(want, name));
+                };
+                inline for (.{ "mixed", "inj", "stream" }) |name| {
+                    const wv = @field(want, name);
+                    if (wv.ctx != null) {
+                        const gv = @field(joined_mix[idx], name);
+                        var gc = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(gc);
+                        try mlx.check(mlx.mlx_contiguous(&gc, gv, false, s));
+                        try mlx.check(mlx.mlx_array_eval(wv));
+                        try mlx.check(mlx.mlx_array_eval(gc));
+                        const wb = mlx.mlx_array_data_bfloat16(wv) orelse return error.MlxArrayDataNull;
+                        const gb = mlx.mlx_array_data_bfloat16(gc) orelse return error.MlxArrayDataNull;
+                        const n = mlx.mlx_array_size(wv);
+                        try testing.expectEqualSlices(u16, wb[0..n], gb[0..n]);
+                    }
+                }
             }
         }
     }

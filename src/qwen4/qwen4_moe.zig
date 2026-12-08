@@ -4,6 +4,7 @@
 
 const sushi_exl3 = @import("sushi_exl3");
 const mlx = @import("../mlx.zig");
+const loop_ops = @import("../tensor/loop_ops.zig");
 const trunk_mod = @import("../trunk.zig");
 const qwen4_common = @import("qwen4_common.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
@@ -111,16 +112,32 @@ fn moeMlpWithLoraMode(
     if (!has_shared_lora) return routed_out;
     defer _ = mlx.mlx_array_free(routed_out);
 
-    var sg = try self.qmatmul(x, &mw.shared_gate);
-    defer _ = mlx.mlx_array_free(sg);
-    var su = try self.qmatmul(x, &mw.shared_up);
-    defer _ = mlx.mlx_array_free(su);
-    try qwen4_common.applyStackedMidUpInto(self.s, &sg, mid, l.shared_gate);
-    try qwen4_common.applyStackedMidUpInto(self.s, &su, mid, l.shared_up);
+    const joined_was = if (verify_rows) sushi_exl3.trunk.joinedRows(true) else false;
+    defer if (verify_rows) {
+        _ = sushi_exl3.trunk.joinedRows(joined_was);
+    };
 
-    const act = try self.swiglu(sg, su);
+    const stacked = try self.stackedPair(x, mw.shared_gate_up_stack);
+    var shared_pair: [2]mlx.mlx_array = undefined;
+    const use_shared = stacked == null and !verify_rows;
+    if (use_shared) try self.qmatmulShared(x, &.{ &mw.shared_gate, &mw.shared_up }, &shared_pair);
+    const sg = if (stacked) |pair| pair[0] else if (use_shared) shared_pair[0] else if (verify_rows and mw.shared_gate == .trellis)
+        try self.qmatmulJoinedTrellis(x, &mw.shared_gate)
+    else
+        try self.qmatmul(x, &mw.shared_gate);
+    defer _ = mlx.mlx_array_free(sg);
+    const su = if (stacked) |pair| pair[1] else if (use_shared) shared_pair[1] else if (verify_rows and mw.shared_up == .trellis)
+        try self.qmatmulJoinedTrellis(x, &mw.shared_up)
+    else
+        try self.qmatmul(x, &mw.shared_up);
+    defer _ = mlx.mlx_array_free(su);
+
+    const act = try applySharedGateUpSwiglu(self, sg, su, mid, l);
     defer _ = mlx.mlx_array_free(act);
-    var sd = try self.qmatmul(act, &mw.shared_down);
+    var sd = if (verify_rows and mw.shared_down == .trellis)
+        try self.qmatmulJoinedTrellis(act, &mw.shared_down)
+    else
+        try self.qmatmul(act, &mw.shared_down);
     defer _ = mlx.mlx_array_free(sd);
     try qwen4_common.applyStandaloneLoraInto(self.s, &sd, act, l.shared_down);
 
@@ -133,6 +150,197 @@ fn moeMlpWithLoraMode(
     errdefer _ = mlx.mlx_array_free(sum);
     try mlx.check(mlx.mlx_add(&sum, routed_out, sd, self.s));
     return sum;
+}
+
+/// Fuses shared-expert `gate_proj` + `up_proj` LoRA up-projections and SwiGLU into ONE Metal
+/// dispatch (`loop_ops.loraUpPairSwigluStacked` / `loop_ops.loraUpPairSwiglu`), replacing
+/// `applyStackedMidUpInto(sg)` + `applyStackedMidUpInto(su)` + `swiglu(sg, su)`.
+pub fn applySharedGateUpSwiglu(
+    self: *Trunk,
+    sg: mlx.mlx_array,
+    su: mlx.mlx_array,
+    mid: mlx.mlx_array,
+    l: *const qwen4_common.LayerLoraGpu,
+) !mlx.mlx_array {
+    const has_g = l.shared_gate.present();
+    const has_u = l.shared_up.present();
+    if (!has_g and !has_u) return self.swiglu(sg, su);
+
+    const dt = mlx.mlx_array_dtype(sg);
+    if (dt != mlx.mlx_array_dtype(su) or (dt != .bfloat16 and dt != .float16 and dt != .float32)) {
+        var sg_copy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sg_copy);
+        try mlx.check(mlx.mlx_array_set(&sg_copy, sg));
+        var su_copy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(su_copy);
+        try mlx.check(mlx.mlx_array_set(&su_copy, su));
+        try qwen4_common.applyStackedMidUpInto(self.s, &sg_copy, mid, l.shared_gate);
+        try qwen4_common.applyStackedMidUpInto(self.s, &su_copy, mid, l.shared_up);
+        return self.swiglu(sg_copy, su_copy);
+    }
+
+    const sh = mlx.getShape(sg);
+    const orig_ndim = sh.len;
+    if (orig_ndim < 2 or orig_ndim > 3) return error.TensorShape;
+    var orig_shape: [3]c_int = @splat(0);
+    for (sh, 0..) |d, i| orig_shape[i] = d;
+    const rows: c_int = if (orig_ndim == 3) orig_shape[0] * orig_shape[1] else orig_shape[0];
+    const out_dim: c_int = orig_shape[orig_ndim - 1];
+
+    var sg2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sg2);
+    var su2 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(su2);
+    if (orig_ndim == 3) {
+        try mlx.check(mlx.mlx_reshape(&sg2, sg, &[_]c_int{ rows, out_dim }, 2, self.s));
+        try mlx.check(mlx.mlx_reshape(&su2, su, &[_]c_int{ rows, out_dim }, 2, self.s));
+    } else {
+        try mlx.check(mlx.mlx_array_set(&sg2, sg));
+        try mlx.check(mlx.mlx_array_set(&su2, su));
+    }
+
+    if (mid.ctx == null) return error.TensorShape;
+    const msh = mlx.getShape(mid);
+    if (msh.len != 2 or msh[0] != rows) return error.TensorShape;
+    const act2: mlx.mlx_array = blk: {
+        if (has_g and has_u) {
+            const rg = l.shared_gate.rank;
+            const ru = l.shared_up.rank;
+            if (l.shared_gate.r_off < 0 or l.shared_up.r_off < 0 or
+                rg > msh[1] - l.shared_gate.r_off or ru > msh[1] - l.shared_up.r_off)
+            {
+                return error.TensorShape;
+            }
+            if (l.shared_gate.r_off == 0 and l.shared_up.r_off == rg and msh[1] == rg + ru) {
+                break :blk try loop_ops.loraUpPairSwigluStacked(
+                    self.s,
+                    sg2,
+                    su2,
+                    mid,
+                    @intCast(rg),
+                    l.shared_gate.b,
+                    l.shared_up.b,
+                    1.0,
+                    1.0,
+                    .sushi,
+                    .sushi,
+                    0.0,
+                    dt,
+                );
+            }
+            if (l.shared_up.r_off == l.shared_gate.r_off + rg) {
+                var mid_gu = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(mid_gu);
+                try mlx.check(mlx.mlx_slice(
+                    &mid_gu,
+                    mid,
+                    &[_]c_int{ 0, l.shared_gate.r_off },
+                    2,
+                    &[_]c_int{ rows, l.shared_gate.r_off + rg + ru },
+                    2,
+                    &[_]c_int{ 1, 1 },
+                    2,
+                    self.s,
+                ));
+                break :blk try loop_ops.loraUpPairSwigluStacked(
+                    self.s,
+                    sg2,
+                    su2,
+                    mid_gu,
+                    @intCast(rg),
+                    l.shared_gate.b,
+                    l.shared_up.b,
+                    1.0,
+                    1.0,
+                    .sushi,
+                    .sushi,
+                    0.0,
+                    dt,
+                );
+            }
+            var mid_g = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mid_g);
+            try mlx.check(mlx.mlx_slice(
+                &mid_g,
+                mid,
+                &[_]c_int{ 0, l.shared_gate.r_off },
+                2,
+                &[_]c_int{ rows, l.shared_gate.r_off + rg },
+                2,
+                &[_]c_int{ 1, 1 },
+                2,
+                self.s,
+            ));
+            var mid_u = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(mid_u);
+            try mlx.check(mlx.mlx_slice(
+                &mid_u,
+                mid,
+                &[_]c_int{ 0, l.shared_up.r_off },
+                2,
+                &[_]c_int{ rows, l.shared_up.r_off + ru },
+                2,
+                &[_]c_int{ 1, 1 },
+                2,
+                self.s,
+            ));
+            break :blk try loop_ops.loraUpPairSwiglu(
+                self.s,
+                sg2,
+                su2,
+                mid_g,
+                mid_u,
+                l.shared_gate.b,
+                l.shared_up.b,
+                1.0,
+                1.0,
+                .sushi,
+                .sushi,
+                0.0,
+                dt,
+            );
+        }
+        const active_pair = if (has_g) l.shared_gate else l.shared_up;
+        if (active_pair.r_off < 0 or active_pair.rank > msh[1] - active_pair.r_off) return error.TensorShape;
+        var mid_one = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(mid_one);
+        if (active_pair.r_off == 0 and active_pair.rank == msh[1]) {
+            try mlx.check(mlx.mlx_array_set(&mid_one, mid));
+        } else {
+            try mlx.check(mlx.mlx_slice(
+                &mid_one,
+                mid,
+                &[_]c_int{ 0, active_pair.r_off },
+                2,
+                &[_]c_int{ rows, active_pair.r_off + active_pair.rank },
+                2,
+                &[_]c_int{ 1, 1 },
+                2,
+                self.s,
+            ));
+        }
+        break :blk try loop_ops.loraUpPairSwiglu(
+            self.s,
+            sg2,
+            su2,
+            mid_one,
+            mid_one,
+            active_pair.b,
+            active_pair.b,
+            if (has_g) 1.0 else 0.0,
+            if (has_u) 1.0 else 0.0,
+            .sushi,
+            .sushi,
+            0.0,
+            dt,
+        );
+    };
+    if (orig_ndim == 2) return act2;
+    defer _ = mlx.mlx_array_free(act2);
+    var out3 = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out3);
+    try mlx.check(mlx.mlx_reshape(&out3, act2, &orig_shape, 3, self.s));
+    return out3;
 }
 
 /// Joined decode/verify row MoE with optional loop LoRAs.

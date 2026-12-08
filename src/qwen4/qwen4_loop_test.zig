@@ -2218,3 +2218,438 @@ test "qwen4 loop checkpoint: lend/commit QSA history preserves captured core-GDN
         try testing.expect(@abs(got_s[32] - 202.0) < 1e-3);
     }
 }
+
+test "qwen4_moe: fused loraUpPairSwigluStacked / loraUpPairSwiglu matches unfused shared-expert LoRA across stacked, zero-slice, single-sided, and non-adjacent layouts" {
+    const qwen4_common = @import("qwen4_common.zig");
+    const qwen4_moe = @import("qwen4_moe.zig");
+
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer arch_handle.engineHoldEnd();
+
+    const a = testing.allocator;
+    const s = mlx.engine.stream();
+    const wp = mlx.engine.widePhase();
+    defer wp.end();
+
+    const D: c_int = 64;
+    const SH: c_int = 128;
+    const r_g: c_int = 4;
+    const r_u: c_int = 4;
+    const r_m: c_int = 4;
+
+    var rng = std.Random.SplitMix64.init(0x5E4E_D001);
+    const makeBf16 = struct {
+        fn f(al: std.mem.Allocator, st: mlx.mlx_stream, r: *std.Random.SplitMix64, shape: []const c_int, scale: f32) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try al.alloc(f32, n);
+            defer al.free(buf);
+            for (buf) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(r, scale)));
+            return makeArrFromF32(st, buf, shape, .bfloat16);
+        }
+    }.f;
+
+    const sg_w = try makeBf16(a, s, &rng, &.{ D, SH }, 0.1);
+    defer _ = mlx.mlx_array_free(sg_w);
+    const su_w = try makeBf16(a, s, &rng, &.{ D, SH }, 0.1);
+    defer _ = mlx.mlx_array_free(su_w);
+
+    const a_full = try makeBf16(a, s, &rng, &.{ r_m + r_g + r_u, D }, 0.08);
+    defer _ = mlx.mlx_array_free(a_full);
+    const a_gu = try makeBf16(a, s, &rng, &.{ r_g + r_u, D }, 0.08);
+    defer _ = mlx.mlx_array_free(a_gu);
+    const b_g = try makeBf16(a, s, &rng, &.{ r_g, SH }, 0.08);
+    defer _ = mlx.mlx_array_free(b_g);
+    const b_u = try makeBf16(a, s, &rng, &.{ r_u, SH }, 0.08);
+    defer _ = mlx.mlx_array_free(b_u);
+
+    var tr = test_support.testTrunk("qwen4_exp");
+    tr.allocator = a;
+    tr.s = s;
+    tr.config.hidden_size = @intCast(D);
+    tr.config.shared_expert_intermediate_size = @intCast(SH);
+
+    const Case = enum { stacked_with_router_off, zero_slice_coda, gate_only, up_only, non_adjacent };
+    const prev_st = qwen4_common.qwen4_standin_override;
+    defer qwen4_common.qwen4_standin_override = prev_st;
+    qwen4_common.qwen4_standin_override = .{};
+
+    // Test direct `applySharedGateUpSwiglu` parity against unfused `applyStackedMidUpInto(sg) + applyStackedMidUpInto(su) + swiglu(sg, su)`
+    // across decode (`L=1`), verify (`L=8`), and joined 24-row (`L=24`) shapes.
+    for ([_]c_int{ 1, 8, 24 }) |seq| {
+        const x = try makeBf16(a, s, &rng, &.{ 1, seq, D }, 0.75);
+        defer _ = mlx.mlx_array_free(x);
+        var sg = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sg);
+        try mlx.check(mlx.mlx_matmul(&sg, x, sg_w, s));
+        var su = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(su);
+        try mlx.check(mlx.mlx_matmul(&su, x, su_w, s));
+
+        for ([_]Case{ .stacked_with_router_off, .zero_slice_coda, .gate_only, .up_only, .non_adjacent }) |c| {
+            var lora: qwen4_common.LayerLoraGpu = .{};
+            switch (c) {
+                .stacked_with_router_off => {
+                    lora.moe_in_a_t = a_full;
+                    lora.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = r_m };
+                    lora.shared_up = .{ .b = b_u, .rank = r_u, .r_off = r_m + r_g };
+                },
+                .zero_slice_coda => {
+                    lora.moe_in_a_t = a_gu;
+                    lora.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = 0 };
+                    lora.shared_up = .{ .b = b_u, .rank = r_u, .r_off = r_g };
+                },
+                .gate_only => {
+                    lora.moe_in_a_t = a_gu;
+                    lora.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = 0 };
+                },
+                .up_only => {
+                    lora.moe_in_a_t = a_gu;
+                    lora.shared_up = .{ .b = b_u, .rank = r_u, .r_off = r_g };
+                },
+                .non_adjacent => {
+                    lora.moe_in_a_t = a_full;
+                    lora.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = 0 };
+                    lora.shared_up = .{ .b = b_u, .rank = r_u, .r_off = r_m + r_g };
+                },
+            }
+            const mid = try qwen4_common.computeStackedMid(s, x, lora.moe_in_a_t);
+            defer _ = mlx.mlx_array_free(mid);
+
+            // Reference unfused path: `applyStackedMidUpInto(sg)` + `applyStackedMidUpInto(su)` + `swiglu(sg, su)`.
+            var ref_sg = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_sg);
+            try mlx.check(mlx.mlx_array_set(&ref_sg, sg));
+            var ref_su = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ref_su);
+            try mlx.check(mlx.mlx_array_set(&ref_su, su));
+            try qwen4_common.applyStackedMidUpInto(s, &ref_sg, mid, lora.shared_gate);
+            try qwen4_common.applyStackedMidUpInto(s, &ref_su, mid, lora.shared_up);
+            const ref_act = try tr.swiglu(ref_sg, ref_su);
+            defer _ = mlx.mlx_array_free(ref_act);
+
+            const got_act = try qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid, &lora);
+            defer _ = mlx.mlx_array_free(got_act);
+
+            const ref_f = try readF32Owned(a, ref_act, s);
+            defer a.free(ref_f);
+            const got_f = try readF32Owned(a, got_act, s);
+            defer a.free(got_f);
+            try testing.expect(maxAbsDiff(ref_f, got_f) < 1e-2);
+        }
+
+        // Negative or out-of-bounds LoRA rank offsets and null `mid` must fail with `error.TensorShape` (never wrap).
+        const mid_gu = try qwen4_common.computeStackedMid(s, x, a_gu);
+        defer _ = mlx.mlx_array_free(mid_gu);
+        var bad_neg: qwen4_common.LayerLoraGpu = .{};
+        bad_neg.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = -1 };
+        bad_neg.shared_up = .{ .b = b_u, .rank = r_u, .r_off = r_g };
+        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_neg));
+
+        var bad_oob: qwen4_common.LayerLoraGpu = .{};
+        bad_oob.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = r_g + 1 };
+        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, mid_gu, &bad_oob));
+
+        var ok_pair: qwen4_common.LayerLoraGpu = .{};
+        ok_pair.shared_gate = .{ .b = b_g, .rank = r_g, .r_off = 0 };
+        try testing.expectError(error.TensorShape, qwen4_moe.applySharedGateUpSwiglu(&tr, sg, su, .{ .ctx = null }, &ok_pair));
+    }
+}
+
+test "qwen4 loop: direct-dest applyEntryIntoPrev & applyLoopCdInto (global + per_stream) are bit-exact and 0-B in-place, and batched verify rows match solo across mixed seq=1+7, 17..32 rows, and mixed thinking masks (QWEN4_STQ_TINY)" {
+    const qwen4_common = @import("qwen4_common.zig");
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+
+            const prompt_len: usize = @min(ids.len, 12);
+            const prompt = try a.alloc(i32, prompt_len);
+            defer a.free(prompt);
+            for (prompt, ids[0..prompt_len]) |*d, t| d.* = @intCast(t);
+
+            var geom: qwen4_loop.Geometry = undefined;
+            {
+                var probe: contract.Load = undefined;
+                try probe.prepare(Q, dir, true);
+                geom = geomOfConfig(&probe.config);
+                probe.config.deinit(a);
+            }
+
+            // Build L3 adapter matching Qwen3.8-Flash-Next production config (`num_passes=3`, `cd_omega=0.15`,
+            // `coda_lora_layers=2`, full LoRAs on core+coda), plus a v4 `per_stream` adapter for `*Into` checks.
+            const v3_dir = try writeSyntheticAdapterDir(a, tmp.dir, "l3_v3", geom, .{
+                .seed = 0x38F1_0001,
+                .num_passes = 3,
+                .core_start = 3,
+                .core_end = 6,
+                .mixer_layers = &.{ 3, 4, 5 },
+                .mixer_source = .core_exit,
+                .s_hat_mode = .mul_ref_rms,
+                .coda_lora_layers = 2,
+                .cd_omega = 0.15,
+                .cd_ref = .prev,
+                .cd_rms_mode = .global,
+                .wdt = .bfloat16,
+            });
+            defer a.free(v3_dir);
+
+            const v4_dir = try writeSyntheticAdapterDir(a, tmp.dir, "l3_v4_f16", geom, .{
+                .seed = 0x38F1_0002,
+                .num_passes = 3,
+                .core_start = 3,
+                .core_end = 6,
+                .mixer_layers = &.{ 3, 5 },
+                .mixer_source = .layer_tap,
+                .s_hat_mode = .rms_match,
+                .coda_lora_layers = 2,
+                .cd_omega = 0.15,
+                .cd_ref = .first,
+                .cd_rms_mode = .per_stream,
+                .delta_rms_match = true,
+                .sushi_compat = true,
+                .wdt = .float16,
+            });
+            defer a.free(v4_dir);
+
+            // 1. Direct-dest `applyEntryIntoPrev` + `applyLoopCdInto` bit-exact parity & 0-B in-place check
+            //    on both v3 (`.global` RMS, BF16) and v4 (`.per_stream` RMS, F16 cross-dtype + 0 late PSOs).
+            for ([_][]const u8{ v3_dir, v4_dir }) |adir| {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = adir, .depth = 3 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                var closed = false;
+                defer if (!closed) {
+                    _ = ld.close();
+                };
+
+                const late_before = tensor_core.pipelines_late;
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                {
+                    const wp = mlx.engine.widePhase();
+                    defer wp.end();
+                    const lp = ld.xfm.arch_state.qwen4.loop.?;
+                    const hc: usize = geom.hc_count;
+                    const d: usize = geom.hidden_size;
+                    const rows: usize = 6;
+                    var rng = std.Random.SplitMix64.init(0x1117_0001);
+                    const a_buf = try a.alloc(f32, rows * hc * d);
+                    defer a.free(a_buf);
+                    const p_buf = try a.alloc(f32, rows * hc * d);
+                    defer a.free(p_buf);
+                    for (a_buf) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+                    for (p_buf) |*v| v.* = f32FromBf16(bf16FromF32(nextUnit(&rng, 1.0)));
+
+                    const sh = [_]c_int{ 1, @intCast(rows), @intCast(hc * d) };
+                    const anc = try makeArrFromF32(ld.xfm.s, a_buf, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(anc);
+                    const prv = try makeArrFromF32(ld.xfm.s, p_buf, &sh, .bfloat16);
+                    defer _ = mlx.mlx_array_free(prv);
+
+                    // `applyEntryIntoPrev` on sole-owned buffer must preserve store key (0-B in-place) and match `applyEntry` bit-for-bit.
+                    const ref_e = try lp.applyEntry(ld.xfm.s, anc, prv, 2);
+                    defer _ = mlx.mlx_array_free(ref_e);
+                    var dst_e = try makeArrFromF32(ld.xfm.s, p_buf, &sh, .bfloat16);
+                    defer if (dst_e.ctx != null) {
+                        _ = mlx.mlx_array_free(dst_e);
+                    };
+                    const e_key_before = mlx.engine.storeKey(dst_e);
+                    try lp.applyEntryIntoPrev(ld.xfm.s, anc, &dst_e, 2);
+                    try testing.expectEqual(e_key_before, mlx.engine.storeKey(dst_e));
+                    try testing.expectEqual(try readBf16BitsHash(ref_e, ld.xfm.s), try readBf16BitsHash(dst_e, ld.xfm.s));
+
+                    // `applyLoopCdInto` on sole-owned buffer must preserve store key (0-B in-place) and match `applyLoopCd` bit-for-bit
+                    // across both `.global` and `.per_stream` modes with mixed `thinking_mask`.
+                    const mask: u32 = 0b010101;
+                    const ref_cd = try lp.applyLoopCd(ld.xfm.s, anc, prv, mask);
+                    defer _ = mlx.mlx_array_free(ref_cd);
+                    var dst_cd = try makeArrFromF32(ld.xfm.s, a_buf, &sh, .bfloat16);
+                    defer if (dst_cd.ctx != null) {
+                        _ = mlx.mlx_array_free(dst_cd);
+                    };
+                    const cd_key_before = mlx.engine.storeKey(dst_cd);
+                    try lp.applyLoopCdInto(ld.xfm.s, &dst_cd, prv, mask);
+                    try testing.expectEqual(cd_key_before, mlx.engine.storeKey(dst_cd));
+                    try testing.expectEqual(try readBf16BitsHash(ref_cd, ld.xfm.s), try readBf16BitsHash(dst_cd, ld.xfm.s));
+                }
+
+                // Also run a decode step on the F16 cross-dtype adapter to verify fused `loraUpPairSwiglu` had 0 late PSOs!
+                const sl = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                defer sl.deinit(a);
+                sl.ctx.enable_thinking = true;
+                sl.ctx.skip_lm_head = true;
+                _ = mlx.mlx_array_free(try sl.forward(ld.xfm, prompt));
+                sl.ctx.skip_lm_head = false;
+                const d_out = try sl.forward(ld.xfm, &.{prompt[0]});
+                _ = mlx.mlx_array_free(d_out);
+
+                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                closed = true;
+                try testing.expectEqual(@as(u64, 0), ld.close());
+            }
+
+            // 2. Batched `forwardQwen4VerifyRows` with L3 `omega=0.15`:
+            //    - Scenario A: mixed `seq = 1, 7, 4, 5` (total = 17 > 16!) with mixed `enable_thinking = { true, false, true, false }`
+            //    - Scenario B: wide `seq = 8, 8, 8, 8` (total = 32 = full Cooler joined ceiling!) with mixed `enable_thinking`
+            //    Both must match independent solo `forwardQwen4With` runs AND engage joined projections with 0 late pipelines!
+            {
+                var ld: contract.Load = undefined;
+                try ld.prepare(Q, dir, true);
+                ld.config.loop.spec = .{ .dir = v3_dir, .depth = 3 };
+                ld.config.loop.source = .flag;
+                try ld.loadServed(dir);
+                var closed = false;
+                defer if (!closed) {
+                    _ = ld.close();
+                };
+
+                const late_before = tensor_core.pipelines_late;
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+
+                const Scenario = struct {
+                    widths: []const usize,
+                    thinking: []const bool,
+                };
+                const scenarios = [_]Scenario{
+                    .{ .widths = &.{ 1, 7, 2, 4 }, .thinking = &.{ true, false, true, false } },
+                    .{ .widths = &.{ 1, 7, 4, 5 }, .thinking = &.{ true, false, true, false } },
+                    .{ .widths = &.{ 6, 6, 6, 6 }, .thinking = &.{ false, true, false, true } },
+                    .{ .widths = &.{ 8, 8, 8, 8 }, .thinking = &.{ false, true, false, true } },
+                };
+
+                for (scenarios, 0..) |sc, sc_idx| {
+                    const n_slots = sc.widths.len;
+                    var solo_slots: [4]*Slot = undefined;
+                    var batch_slots: [4]*Slot = undefined;
+                    var inited: usize = 0;
+                    defer for (0..inited) |i| {
+                        solo_slots[i].deinit(a);
+                        batch_slots[i].deinit(a);
+                    };
+
+                    var solo_logits: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+                    defer for (solo_logits[0..n_slots]) |v| if (v.ctx != null) {
+                        _ = mlx.mlx_array_free(v);
+                    };
+                    var tok_rows: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+                    defer for (tok_rows[0..n_slots]) |v| if (v.ctx != null) {
+                        _ = mlx.mlx_array_free(v);
+                    };
+                    var ctxs: [4]*trunk_mod.ForwardCtx = undefined;
+
+                    for (0..n_slots) |i| {
+                        solo_slots[i] = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        batch_slots[i] = try Slot.initWith(a, ld.xfm.config.num_hidden_layers, ld.xfm.cache.config);
+                        inited += 1;
+
+                        solo_slots[i].ctx.enable_thinking = sc.thinking[i];
+                        batch_slots[i].ctx.enable_thinking = sc.thinking[i];
+                        solo_slots[i].ctx.skip_lm_head = true;
+                        batch_slots[i].ctx.skip_lm_head = true;
+                        _ = mlx.mlx_array_free(try solo_slots[i].forward(ld.xfm, prompt));
+                        _ = mlx.mlx_array_free(try batch_slots[i].forward(ld.xfm, prompt));
+                        solo_slots[i].ctx.skip_lm_head = false;
+                        batch_slots[i].ctx.skip_lm_head = false;
+
+                        var verify_toks: [9]i32 = undefined;
+                        for (0..sc.widths[i]) |t| {
+                            verify_toks[t] = prompt[(i + t + sc_idx) % prompt_len];
+                        }
+                        solo_slots[i].ctx.capture_ssm_seq = sc.widths[i] >= 2;
+                        solo_slots[i].ctx.arch_ctx.qwen4.verify_rows = true;
+                        solo_logits[i] = try solo_slots[i].forward(ld.xfm, verify_toks[0..sc.widths[i]]);
+
+                        const tok_shape = [_]c_int{ 1, @intCast(sc.widths[i]) };
+                        tok_rows[i] = try @import("../generate.zig").idsArray(ld.xfm, @ptrCast(verify_toks[0..sc.widths[i]].ptr), &tok_shape);
+                        batch_slots[i].bindPass(sc.widths[i]);
+                        ctxs[i] = &batch_slots[i].ctx;
+                    }
+
+                    var total_rows: usize = 0;
+                    for (sc.widths) |w| total_rows += w;
+                    const want_eligible = (total_rows * ld.xfm.config.num_experts_per_tok) / ld.xfm.config.num_experts < 4;
+                    try testing.expectEqual(want_eligible, qwen4_forward.qwen4VerifyRowsEligible(ld.xfm, tok_rows[0..n_slots], ctxs[0..n_slots]));
+
+                    const gdn_before = qwen4_common.mtp_verify_gdn_rows_calls;
+                    const attn_before = qwen4_common.mtp_verify_attn_rows_calls;
+                    const lm_before = qwen4_common.mtp_verify_lmhead_rows_calls;
+
+                    var out_logits: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+                    var out_last: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+                    var out_all: [4]mlx.mlx_array = @splat(.{ .ctx = null });
+                    defer {
+                        for (0..n_slots) |i| {
+                            if (out_logits[i].ctx != null) _ = mlx.mlx_array_free(out_logits[i]);
+                            if (out_last[i].ctx != null) _ = mlx.mlx_array_free(out_last[i]);
+                            if (out_all[i].ctx != null) _ = mlx.mlx_array_free(out_all[i]);
+                        }
+                        if (ld.xfm.spec.verify_joined_logits.ctx != null) {
+                            _ = mlx.mlx_array_free(ld.xfm.spec.verify_joined_logits);
+                            ld.xfm.spec.verify_joined_logits = .{ .ctx = null };
+                        }
+                    }
+
+                    try qwen4_forward.forwardQwen4VerifyRows(
+                        ld.xfm,
+                        tok_rows[0..n_slots],
+                        ctxs[0..n_slots],
+                        out_logits[0..n_slots],
+                        out_last[0..n_slots],
+                        out_all[0..n_slots],
+                    );
+
+                    // Joined GDN, Attention, and lm_head projections MUST all engage for both mixed `seq=1+7` (17 rows) and `4x8` (32 rows)!
+                    try testing.expect(qwen4_common.mtp_verify_gdn_rows_calls > gdn_before);
+                    try testing.expect(qwen4_common.mtp_verify_attn_rows_calls > attn_before);
+                    try testing.expect(qwen4_common.mtp_verify_lmhead_rows_calls > lm_before);
+
+                    // For `total <= 16` (BF16 joined arm): MUST match solo BIT-FOR-BIT across mixed `seq=1+7` and mixed thinking masks!
+                    // For `total in 17..32` (`projectRowsI8` INT8 activation quant + prefill-arm MoE):
+                    //   - `width <= 7` (`total=17, 24`): `cos > 0.995` and `maxAbsDiff < 0.15` on every slot;
+                    //   - `width == 8` (`total=32`, solo also crosses `affine_int8.MIN_M=8`): `cos > 0.95` and finite on every slot.
+                    for (0..n_slots) |i| {
+                        if (total_rows <= 16) {
+                            try testing.expectEqual(try readBf16BitsHash(solo_logits[i], ld.xfm.s), try readBf16BitsHash(out_logits[i], ld.xfm.s));
+                        } else {
+                            const sf = try readF32Owned(a, solo_logits[i], ld.xfm.s);
+                            defer a.free(sf);
+                            const bf = try readF32Owned(a, out_logits[i], ld.xfm.s);
+                            defer a.free(bf);
+                            const d = maxAbsDiff(sf, bf);
+                            var dot: f64 = 0;
+                            var ns: f64 = 0;
+                            var nb: f64 = 0;
+                            for (sf, bf) |sv, bv| {
+                                try testing.expect(std.math.isFinite(bv));
+                                dot += @as(f64, sv) * @as(f64, bv);
+                                ns += @as(f64, sv) * @as(f64, sv);
+                                nb += @as(f64, bv) * @as(f64, bv);
+                            }
+                            const cos = dot / (@sqrt(ns) * @sqrt(nb));
+                            if (sc.widths[i] <= 7) {
+                                try testing.expect(cos > 0.995 and d < 0.15);
+                            } else {
+                                try testing.expect(cos > 0.95);
+                            }
+                        }
+                    }
+                }
+
+                try testing.expectEqual(late_before, tensor_core.pipelines_late);
+                closed = true;
+                try testing.expectEqual(@as(u64, 0), ld.close());
+            }
+        }
+    }.run);
+}
