@@ -1167,7 +1167,7 @@ test "reply_stream: Bug #3a surface_budget never overshoots in split_think, post
 
 test "reply_stream: constrained Delivery routes payload and captures delivered reasoning" {
     const a = testing.allocator;
-    var proto = rp_mod.Protocol{ .kind = .bare_think, .closer_atomic = 3 };
+    var proto = rp_mod.Protocol{ .closer_atomic = 3 };
     try testing.expect(proto.setCloser("</think>"));
     var rs = ReplyStream.init(.{
         .reading = .text,
@@ -1548,7 +1548,7 @@ test "reply_stream: Finding #4 leadingWhitespaceGap preserves exact whitespace s
 
 test "reply_stream: Finding #5 has_tools with constrained_proto does not double-emit" {
     const a = testing.allocator;
-    var proto = rp_mod.Protocol{ .kind = .bare_think, .closer_atomic = 3 };
+    var proto = rp_mod.Protocol{ .closer_atomic = 3 };
     try testing.expect(proto.setCloser("</think>"));
     var rs = ReplyStream.init(.{
         .reading = .text,

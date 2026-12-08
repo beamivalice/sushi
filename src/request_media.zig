@@ -787,6 +787,7 @@ pub fn responsesMediaRefusal(pi: *const responses_mod.ParsedInput) ?MediaFault {
 
 /// `responses.ImageUrlDecoder`: decode into `list`, or say why not.
 pub fn decodeImageUrlInto(allocator: std.mem.Allocator, list: *std.ArrayList(chat_mod.ImageData), url: []const u8, vp: chat_mod.VisionPreproc) ?[]const u8 {
+    if (!arch_media.servesMode(vp.mode)) return "image_url is not supported by this model";
     return appendImageUrlContentWithReason(allocator, list, url, .auto, vp);
 }
 
@@ -1139,7 +1140,7 @@ fn placeMedia(
         if (!treat_as_video) {
             const im = images[next_image];
             next_image += 1;
-            // A gridless image (an arch that decodes the whole image itself) has no per-image row count here.
+            // A gridless (fixed-square) tower has no per-image row count here.
             if (im.grid_h == 0) return error.MediaLayoutUnsupported;
             if (try archExpandImage(allocator, &out, &items, config, tokenizer, im, t)) |rows| {
                 rows_total += rows;
@@ -1737,7 +1738,7 @@ fn parseImageUrlContentResult(allocator: std.mem.Allocator, url: []const u8, vp:
         // A retired client-side preprocessing format: float32 CHW pixels with no
         // patch grid and no recoverable source image. No served processor takes
         // it, so the block is refused by name rather than handed to an encoder.
-        log.warn("Dropping x-mlx-pixels image: {s} needs server-side preprocessing (send the encoded image instead)\n", .{@tagName(vp.mode)});
+        log.warn("Dropping x-mlx-pixels image: {s} takes no preprocessed pixels (send the encoded image instead)\n", .{@tagName(vp.mode)});
         allocator.free(raw_buf);
         return .unreadable;
     }
@@ -1926,6 +1927,10 @@ pub const RequestMedia = struct {
     pub fn addImageWithDetail(self: *RequestMedia, slot: usize, url: ?[]const u8, detail: chat_mod.ImageDetail, vp: chat_mod.VisionPreproc, pos: WirePos) bool {
         self.n_images += 1;
         if (self.n_images > chat_mod.MAX_REQUEST_IMAGES or self.fault != null) return false;
+        if (!arch_media.servesMode(vp.mode)) {
+            self.fault = MediaFault.init(false, "{s}[{d}]: image_url is not supported by this model", .{ pos.list, pos.index });
+            return false;
+        }
         const u = url orelse {
             self.fault = imageDecodeFault(pos, "the part carries no image URL or base64 data");
             return false;
@@ -2275,6 +2280,8 @@ fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8) ?DecodedRgb
 }
 
 fn decodeImageToPixels(allocator: std.mem.Allocator, encoded: []const u8, vp: chat_mod.VisionPreproc) ?chat_mod.ImageData {
+    // No enabled arch serves this processor: refuse before spending the decode.
+    if (!arch_media.servesMode(vp.mode)) return null;
     if (archDecodeTilePayload(allocator, encoded, vp)) |tile| return tile;
 
     const src = decodeRgbOwned(allocator, encoded) orelse return null;

@@ -997,7 +997,7 @@ fn grammarRun(
     var sc: SchemaConstraint = undefined;
     try sc.initFromValue(a, parsed.value, tb);
     defer sc.deinit();
-    var proto = rp_mod.Protocol{ .kind = .bare_think };
+    var proto = rp_mod.Protocol{};
     var candidates = [_]u32{closer orelse 0};
     if (closer != null) {
         try testing.expect(proto.setCloser(rp_mod.BARE_THINK_CLOSER));

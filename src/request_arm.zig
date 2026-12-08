@@ -356,14 +356,6 @@ pub fn resolveReasoningProtocol(
         proto.specials[proto.special_len] = .{ .id = id, .text = closer.text };
         proto.special_len += 1;
     }
-    for ([_][]const u8{
-        "<|channel>", "<channel|>",
-    }) |text| {
-        if (tok.specialTokenId(text)) |id| {
-            proto.specials[proto.special_len] = .{ .id = id, .text = text };
-            proto.special_len += 1;
-        }
-    }
     return true;
 }
 

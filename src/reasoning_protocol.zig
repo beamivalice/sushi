@@ -67,7 +67,7 @@ fn isJsonWhitespaceRun(bytes: []const u8) bool {
     return true;
 }
 
-pub const BARE_THINK_OPENER = " thinking";
+pub const BARE_THINK_OPENER = "<think>";
 pub const BARE_THINK_CLOSER = "</think>";
 
 pub const Header = struct {

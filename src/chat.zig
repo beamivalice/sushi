@@ -28,9 +28,8 @@ pub const ImageData = struct {
     pixels: []const u8, // merge-order patches [N*1536*4] for a patch-grid tower.
     width: u32,
     height: u32,
-    // Full patch grid (h=resized_H/patch, w=resized_W/patch). 0 ⇒ the arch
-    // decodes the whole image itself (`arch.media.decodeImage`). When >0,
-    // `pixels` holds the processor's merge-order pixel_values.
+    // Full patch grid (h=resized_H/patch, w=resized_W/patch): `pixels` holds the
+    // processor's merge-order pixel_values. Every served processor plans one.
     grid_h: u32 = 0,
     grid_w: u32 = 0,
     /// `pixels` is still the encoded file (JPEG/PNG/WebP) and `width`/`height`/`grid_*` are the plan the
