@@ -2020,6 +2020,23 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             self.mtp_trace.add(.commit, ph.read());
             ph.reset();
         }
+        // Release dead tensors from the completed round before pre-drafting the next round so
+        // fixed-ring banks (`glue_f32_vocab`, `draft_tok_fixed`, `glue_i32`, `hidden_all_fixed`, etc.)
+        // are never double-occupied by old+new chains simultaneously.
+        verify_argmax.deinit();
+        if (accept_p_vec.ctx != null) {
+            _ = mlx.mlx_array_free(accept_p_vec);
+            accept_p_vec = .{ .ctx = null };
+        }
+        if (accept_q_vec.ctx != null) {
+            _ = mlx.mlx_array_free(accept_q_vec);
+            accept_q_vec = .{ .ctx = null };
+        }
+        if (corr_batch.ctx != null) {
+            _ = mlx.mlx_array_free(corr_batch);
+            corr_batch = .{ .ctx = null };
+        }
+        st.releaseFinishedArrays();
         try mtpMaybePreDraft(self, allocator);
         if (tracing) {
             self.mtp_trace.add(.predraft, ph.read());
@@ -2140,6 +2157,21 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         self.mtp_trace.add(.commit, ph.read());
         ph.reset();
     }
+    // Release dead tensors from the completed round before pre-drafting the next round.
+    verify_argmax.deinit();
+    if (accept_p_vec.ctx != null) {
+        _ = mlx.mlx_array_free(accept_p_vec);
+        accept_p_vec = .{ .ctx = null };
+    }
+    if (accept_q_vec.ctx != null) {
+        _ = mlx.mlx_array_free(accept_q_vec);
+        accept_q_vec = .{ .ctx = null };
+    }
+    if (corr_batch.ctx != null) {
+        _ = mlx.mlx_array_free(corr_batch);
+        corr_batch = .{ .ctx = null };
+    }
+    st.releaseFinishedArrays();
     try mtpMaybePreDraft(self, allocator);
     if (tracing) {
         self.mtp_trace.add(.predraft, ph.read());
@@ -2237,16 +2269,38 @@ pub const MtpRoundState = struct {
     accept_q: mlx.mlx_array = .{ .ctx = null },
     corr: mlx.mlx_array = .{ .ctx = null },
 
+    /// Frees all GPU array handles owned by this completed round (idempotent) while keeping host
+    /// allocations, scalar metadata, and rollback anchors intact for `deinit`.
+    pub fn releaseFinishedArrays(self: *MtpRoundState) void {
+        self.chain.releaseArrays();
+        if (self.verify_input.ctx != null) {
+            _ = mlx.mlx_array_free(self.verify_input);
+            self.verify_input = .{ .ctx = null };
+        }
+        self.verify_argmax.deinit();
+        if (self.verify_logits.ctx != null) {
+            _ = mlx.mlx_array_free(self.verify_logits);
+            self.verify_logits = .{ .ctx = null };
+        }
+        if (self.group_logits.ctx != null) {
+            _ = mlx.mlx_array_free(self.group_logits);
+            self.group_logits = .{ .ctx = null };
+        }
+        self.releasePreparedAccept();
+        if (self.new_hidden.ctx != null) {
+            _ = mlx.mlx_array_free(self.new_hidden);
+            self.new_hidden = .{ .ctx = null };
+        }
+        if (self.verify_hidden_all.ctx != null) {
+            _ = mlx.mlx_array_free(self.verify_hidden_all);
+            self.verify_hidden_all = .{ .ctx = null };
+        }
+    }
+
     pub fn deinit(self: *MtpRoundState, allocator: std.mem.Allocator) void {
+        self.releaseFinishedArrays();
         self.chain.deinit(allocator);
         if (self.kv_snap) |*snap| snap.deinit();
-        _ = mlx.mlx_array_free(self.verify_input);
-        self.verify_argmax.deinit();
-        if (self.verify_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_logits);
-        if (self.group_logits.ctx != null) _ = mlx.mlx_array_free(self.group_logits);
-        self.releasePreparedAccept();
-        if (self.new_hidden.ctx != null) _ = mlx.mlx_array_free(self.new_hidden);
-        if (self.verify_hidden_all.ctx != null) _ = mlx.mlx_array_free(self.verify_hidden_all);
         if (self.verify_ctx) |ctx| {
             if (ctx.ssm_entries) |entries| for (entries) |*entry| trunk.ssmFreeSpecCapture(entry);
         }
@@ -3059,4 +3113,82 @@ test "retained position: a padded row can never take the full-accept arm" {
     try testing.expect(!mtpFullAccept(1, 2, 3));
     try testing.expect(!mtpFullAccept(0, 2, 3));
     try testing.expectEqual(@as(u32, 1), mtpRetained(0));
+}
+
+test "MtpRoundState.releaseFinishedArrays frees all GPU handles idempotently before pre-drafting" {
+    const a = testing.allocator;
+    const drafts = try a.alloc(u32, 2);
+    const confs = try a.alloc(mlx.mlx_array, 1);
+    const qps = try a.alloc(mlx.mlx_array, 2);
+    confs[0] = mlx.mlx_array_new_float(0.5);
+    qps[0] = mlx.mlx_array_new_float(0.25);
+    qps[1] = mlx.mlx_array_new_float(0.75);
+
+    var chain = MtpPreDraft{
+        .plan = .{ .m_lo = 1, .m_hi = 2, .tau_ln = -1.0, .width_trial = true },
+        .off0 = 4,
+        .t1 = 10,
+        .t1_arr = mlx.mlx_array_new_int(10),
+        .drafts = drafts,
+        .draft_arrs = undefined,
+        .n_drafted = 2,
+        .conf_arrs = confs,
+        .n_conf = 1,
+        .q_probs = qps,
+        .n_qp = 2,
+        .h_chain = mlx.mlx_array_new_float(1.0),
+        .m = 2,
+        .lookup = true,
+    };
+    chain.draft_arrs[0] = mlx.mlx_array_new_int(11);
+    chain.draft_arrs[1] = mlx.mlx_array_new_int(12);
+
+    var st = MtpRoundState{
+        .chain = chain,
+        .tracing = false,
+        .ph = undefined,
+        .round_watch = undefined,
+        .kv_step_snap = 0,
+        .kv_snap = null,
+        .moe_seq_offset_snap = 0,
+        .verify_input = mlx.mlx_array_new_int(10),
+        .verify_len = 3,
+        .verify_argmax = .{ .arr = mlx.mlx_array_new_int(11) },
+        .verify_logits = mlx.mlx_array_new_float(2.0),
+        .new_hidden = mlx.mlx_array_new_float(3.0),
+        .verify_hidden_all = mlx.mlx_array_new_float(4.0),
+        .group_logits = mlx.mlx_array_new_float(5.0),
+        .accept_p = mlx.mlx_array_new_float(0.9),
+        .accept_q = mlx.mlx_array_new_float(0.8),
+        .corr = mlx.mlx_array_new_int(12),
+    };
+    defer st.deinit(a);
+
+    st.releaseFinishedArrays();
+    try testing.expect(st.chain.t1_arr.ctx == null);
+    try testing.expectEqual(@as(u32, 2), st.chain.n_drafted);
+    try testing.expect(st.chain.draft_arrs[0].ctx == null);
+    try testing.expect(st.chain.draft_arrs[1].ctx == null);
+    try testing.expectEqual(@as(u32, 1), st.chain.n_conf);
+    try testing.expect(st.chain.conf_arrs.?[0].ctx == null);
+    try testing.expectEqual(@as(u32, 2), st.chain.n_qp);
+    try testing.expect(st.chain.q_probs.?[0].ctx == null);
+    try testing.expect(st.chain.q_probs.?[1].ctx == null);
+    try testing.expect(st.chain.h_chain == null);
+    try testing.expect(st.verify_input.ctx == null);
+    try testing.expect(!st.verify_argmax.present());
+    try testing.expect(st.verify_logits.ctx == null);
+    try testing.expect(st.new_hidden.ctx == null);
+    try testing.expect(st.verify_hidden_all.ctx == null);
+    try testing.expect(st.group_logits.ctx == null);
+    try testing.expect(st.accept_p.ctx == null);
+    try testing.expect(st.accept_q.ctx == null);
+    try testing.expect(st.corr.ctx == null);
+    // Scalar metadata needed after pre-draft remains intact.
+    try testing.expect(st.chain.lookup);
+    try testing.expect(st.chain.plan.width_trial);
+    try testing.expectEqual(@as(u32, 2), st.chain.m);
+
+    // Calling releaseFinishedArrays a second time before deinit must be a safe no-op.
+    st.releaseFinishedArrays();
 }

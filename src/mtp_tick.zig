@@ -1588,6 +1588,80 @@ test "observeGroupRound skips mtp_group_cost on the first tick after an epoch mo
     try testing.expectEqual(@as(u8, 1), slot.legacy_gen.?.mtp_planner_probes);
 }
 
+test "observeGroupRound preserves GroupShape head/base width after st.releaseFinishedArrays()" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("dsv41")) return error.SkipZigTest;
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.state = .decoding;
+    slot.ensureDecoding().planner_price_transition = false;
+
+    var gen: Generator = undefined;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp = generate_mod.MtpHeadRef.of("dsv41", undefined);
+    gen.sampling = .{ .temperature = 0 };
+    gen.mtp_planner_probe = true;
+    gen.mtp_planner_recovering = false;
+    gen.mtp_planner_probes = 0;
+    slot.legacy_gen = gen;
+
+    const drafts = try testing.allocator.alloc(u32, 2);
+    var chain = spec_types.MtpPreDraft{
+        .plan = .{ .m_lo = 2, .m_hi = 2, .tau_ln = 0, .width_trial = false },
+        .off0 = 100,
+        .head_input_rows = 2,
+        .t1 = 7,
+        .t1_arr = mlx.mlx_array_new_int(7),
+        .drafts = drafts,
+        .draft_arrs = undefined,
+        .n_drafted = 2,
+        .conf_arrs = null,
+        .n_conf = 0,
+        .q_probs = null,
+        .n_qp = 0,
+        .h_chain = mlx.mlx_array_new_float(1.0),
+        .m = 2,
+    };
+    chain.draft_arrs[0] = mlx.mlx_array_new_int(8);
+    chain.draft_arrs[1] = mlx.mlx_array_new_int(9);
+
+    var st = mtp_round.MtpRoundState{
+        .chain = chain,
+        .tracing = false,
+        .ph = undefined,
+        .round_watch = undefined,
+        .kv_step_snap = 0,
+        .kv_snap = null,
+        .moe_seq_offset_snap = 100,
+        .verify_input = mlx.mlx_array_new_int(7),
+        .verify_len = 3,
+        .retained = 2,
+    };
+    defer st.deinit(testing.allocator);
+
+    // Mirrors `runBatchedMtpHeadTick`: `mtpRoundFinish` releases finished arrays BEFORE `observeGroupRound` runs.
+    st.releaseFinishedArrays();
+
+    var sw = io_util.Stopwatch.init(testing.io);
+    while (sw.read() == 0) {}
+    var live = [_]*Slot{&slot};
+    const states = [_]mtp_round.MtpRoundState{st};
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+
+    try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
+    const recorded_row = xfm.spec.mtp_group_cost.shapes[0].shape.rows[0];
+    const kv_bucket: u8 = @intCast(xfm.spec.round_cost.bucketOf(100));
+    const expected_row = group_cost_mod.GroupShape.row(2, 2, 2, kv_bucket, kv_bucket, 2, group_cost_mod.GroupShape.samplingMode(slot.legacy_gen.?.mtp.?.canRerankDrafts(), false, false, false));
+    try testing.expectEqual(expected_row, recorded_row);
+}
+
 test "loop recovery: a loop inside an open think block closes the thought once" {
     const OPEN: u32 = 10;
     const CLOSE: u32 = 11;

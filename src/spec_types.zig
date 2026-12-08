@@ -401,19 +401,55 @@ pub const MtpPreDraft = struct {
     /// build, and no MTP statistics are fed.
     lookup: bool = false,
 
-    pub fn deinit(self: *MtpPreDraft, allocator: std.mem.Allocator) void {
-        _ = mlx.mlx_array_free(self.t1_arr);
-        for (self.draft_arrs[0..self.n_drafted]) |arr| _ = mlx.mlx_array_free(arr);
+    /// Frees all GPU array handles held by this draft chain (idempotent), leaving host slices and
+    /// metadata (`n_drafted`, `n_conf`, `n_qp`, `plan`, `m`, `lookup`) intact for post-round stats,
+    /// `observeGroupRound`, and `deinit`. Called before cross-round pre-drafting so dead round
+    /// tensors (`q_probs`, `draft_arrs`, `conf_arrs`, `t1_arr`, `h_chain`) do not pin fixed-ring
+    /// slots while the next round's chain is built.
+    pub fn releaseArrays(self: *MtpPreDraft) void {
+        if (self.t1_arr.ctx != null) {
+            _ = mlx.mlx_array_free(self.t1_arr);
+            self.t1_arr = .{ .ctx = null };
+        }
+        for (self.draft_arrs[0..self.n_drafted]) |*arr| {
+            if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
+            arr.* = .{ .ctx = null };
+        }
         if (self.conf_arrs) |slots| {
-            for (slots[0..self.n_conf]) |arr| _ = mlx.mlx_array_free(arr);
-            allocator.free(slots);
+            for (slots[0..self.n_conf]) |*arr| {
+                if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
+                arr.* = .{ .ctx = null };
+            }
         }
         if (self.q_probs) |slots| {
-            for (slots[0..self.n_qp]) |arr| _ = mlx.mlx_array_free(arr);
-            allocator.free(slots);
+            for (slots[0..self.n_qp]) |*arr| {
+                if (arr.ctx != null) _ = mlx.mlx_array_free(arr.*);
+                arr.* = .{ .ctx = null };
+            }
         }
-        if (self.h_chain) |h| _ = mlx.mlx_array_free(h);
-        allocator.free(self.drafts);
+        if (self.h_chain) |h| {
+            _ = mlx.mlx_array_free(h);
+            self.h_chain = null;
+        }
+    }
+
+    pub fn deinit(self: *MtpPreDraft, allocator: std.mem.Allocator) void {
+        self.releaseArrays();
+        self.n_drafted = 0;
+        if (self.conf_arrs) |slots| {
+            allocator.free(slots);
+            self.conf_arrs = null;
+            self.n_conf = 0;
+        }
+        if (self.q_probs) |slots| {
+            allocator.free(slots);
+            self.q_probs = null;
+            self.n_qp = 0;
+        }
+        if (self.drafts.len != 0) {
+            allocator.free(self.drafts);
+            self.drafts = &.{};
+        }
     }
 };
 

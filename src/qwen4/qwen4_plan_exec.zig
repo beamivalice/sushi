@@ -579,6 +579,86 @@ pub fn keepInFixed(blocks: *[2]?Arr, turn_ptr: *u1, arr: *Arr, min_cap: c_int, s
     };
 }
 
+fn keepInFixedMatrix(
+    comptime cols: usize,
+    comptime Turn: type,
+    rows: *[MAX_BATCH_ROWS][cols]?Arr,
+    turns: *[MAX_BATCH_ROWS]Turn,
+    preferred_row: usize,
+    arr: *Arr,
+    s: mlx.mlx_stream,
+) !void {
+    if (arr.ctx == null) return;
+    if (!mlx.engine.isStream(s) or !mlx.engine.isOurs(arr.*)) return;
+    const n = std.math.cast(c_int, mlx.mlx_array_size(arr.*)) orelse return error.TensorShape;
+    const dt = mlx.mlx_array_dtype(arr.*);
+    const sealed = core.poolGate() != .open;
+    const start_row = preferred_row % MAX_BATCH_ROWS;
+
+    // Pass 1: reuse any sole pre-allocated slot across all rows (starting at `preferred_row` so
+    // batched MTP row `i` hits its own row in O(1) while concurrent solo MTP rows spill cleanly
+    // across all pre-allocated `mtp_rows` without ever touching a closed pool).
+    for (0..MAX_BATCH_ROWS) |row_off| {
+        const ri = (start_row + row_off) % MAX_BATCH_ROWS;
+        const first: usize = @as(usize, turns[ri]) % cols;
+        for (0..cols) |col_off| {
+            const ci = (first + col_off) % cols;
+            const b = rows[ri][ci] orelse continue;
+            if (sealed) {
+                const bsh = mlx.getShape(b);
+                if (mlx.mlx_array_dtype(b) != dt or bsh.len != 2 or bsh[1] != 1 or bsh[0] < n) continue;
+            }
+            if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
+                turns[ri] = @intCast((ci + 1) % cols);
+                const cur_cap = @max(mlx.getShape(b)[0], @max(@as(c_int, 1), n));
+                const fixed = try fixed_ring.storeFixed(&rows[ri][ci], arr.*, cur_cap, s);
+                _ = mlx.mlx_array_free(arr.*);
+                arr.* = fixed;
+                return;
+            }
+        }
+    }
+
+    // Pass 2: under an open pool only (dry probes / unsealed tests), populate the first `null`
+    // slot starting at `preferred_row`. Sealed pools strictly refuse `null` slots.
+    if (core.poolGate() == .open) {
+        for (0..MAX_BATCH_ROWS) |row_off| {
+            const ri = (start_row + row_off) % MAX_BATCH_ROWS;
+            const first: usize = @as(usize, turns[ri]) % cols;
+            for (0..cols) |col_off| {
+                const ci = (first + col_off) % cols;
+                if (rows[ri][ci] == null) {
+                    turns[ri] = @intCast((ci + 1) % cols);
+                    const fixed = try fixed_ring.storeFixed(&rows[ri][ci], arr.*, @max(@as(c_int, 1), n), s);
+                    _ = mlx.mlx_array_free(arr.*);
+                    arr.* = fixed;
+                    return;
+                }
+            }
+        }
+    }
+
+    return error.Qwen4FixedBlocksHeld;
+}
+
+/// Copies a live MTP stream tensor into a sole slot of `p.mtp_stream_fixed`, preferring `preferred_row`
+/// and spilling across all pre-allocated MTP rows so concurrent solo MTP slots never contend on row 0 alone.
+pub fn keepMtpStream(p: *Plans, preferred_row: usize, arr: *Arr, s: mlx.mlx_stream) !void {
+    return keepInFixedMatrix(mtp_stream_slots, usize, &p.mtp_stream_fixed, &p.mtp_stream_turn, preferred_row, arr, s);
+}
+
+/// Copies a live MTP rerank-mixed tensor into a sole slot of `p.mtp_mixed_fixed`, preferring `preferred_row`
+/// and spilling across all pre-allocated MTP rows.
+pub fn keepMtpMixed(p: *Plans, preferred_row: usize, arr: *Arr, s: mlx.mlx_stream) !void {
+    return keepInFixedMatrix(4, usize, &p.mtp_mixed_fixed, &p.mtp_mixed_turn, preferred_row, arr, s);
+}
+
+/// Copies a live MTP logits tensor into a sole slot of `p.mtp_logits_fixed`, preferring `preferred_row`
+/// and spilling across all pre-allocated MTP rows.
+pub fn keepMtpLogits(p: *Plans, preferred_row: usize, arr: *Arr, s: mlx.mlx_stream) !void {
+    return keepInFixedMatrix(2, u1, &p.mtp_logits_fixed, &p.mtp_logits_turn, preferred_row, arr, s);
+}
+
 /// Copies a live transient tensor into a single pre-allocated fixed ring slot so it outlives `endWide`.
 pub fn keepInFixedOne(slot: *?Arr, arr: *Arr, min_cap: c_int, s: mlx.mlx_stream) !void {
     return fixed_ring.keepOne(slot, arr, min_cap, s);

@@ -323,6 +323,7 @@ pub fn forwardQwen4VerifyRows(
     errdefer qwen4_plan.abortExec(&ex);
     var generation = self.fwd_gen;
     var completed: usize = 0;
+    errdefer self.releaseJoinedVerifyLogits();
     errdefer for (0..completed) |i| {
         _ = mlx.mlx_array_free(out_logits[i]);
         _ = mlx.mlx_array_free(out_last[i]);
@@ -586,6 +587,8 @@ pub fn forwardQwen4VerifyRows(
             } else try verifyLmHeadProjection(self.s, joined, self.head.w, self.head.s, self.head.b, lmhead_widths[0..initialized]);
             if (joined_logits_opt) |logits_raw| {
                 var logits = logits_raw;
+                // Release any prior joined verify handle BEFORE picking a sole `verify_joined_fixed` slot.
+                self.releaseJoinedVerifyLogits();
                 if (ex.plans) |p| {
                     errdefer _ = mlx.mlx_array_free(logits);
                     try qwen4_plan.keepInFixed(&p.verify_joined_fixed, &p.verify_joined_turn, &logits, 1, self.s);

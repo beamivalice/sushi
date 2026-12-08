@@ -1216,11 +1216,13 @@ pub fn adopt(t: *Tensor, from: *Tensor) void {
 
 /// Whether no one else reads `store`'s bytes, so that a write into them changes nothing another holder sees.
 pub fn sole(store: *const Store) Error!bool {
+    if (store.refs != 1) takeBack();
     return storage.sole(store);
 }
 
 /// Like `sole`, allowing `extra_refs` caller-owned alias handles on `store`.
 pub fn soleWith(store: *const Store, extra_refs: u32) Error!bool {
+    if (store.refs != 1 + extra_refs) takeBack();
     return storage.soleWith(store, extra_refs);
 }
 

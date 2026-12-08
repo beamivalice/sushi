@@ -894,7 +894,7 @@ pub fn qwen4MtpForwardBatched(
                 var stream_keep = h_parts[i];
                 h_parts[i] = .{ .ctx = null };
                 errdefer _ = mlx.mlx_array_free(stream_keep);
-                if (ex.plans) |p| try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[i], &p.mtp_stream_turn[i], &stream_keep, 1, self.s);
+                if (ex.plans) |p| try qwen4_plan.keepMtpStream(p, i, &stream_keep, self.s);
                 buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_keep };
                 buf.built = i + 1;
             }
@@ -948,8 +948,8 @@ pub fn qwen4MtpForwardBatched(
                     errdefer _ = mlx.mlx_array_free(mixed_i);
                     try mlx.check(mlx.mlx_slice(&mixed_i, mix.mixed, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, mlx.getShape(mix.mixed)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
                     if (ex.plans) |p| {
-                        try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[i], &p.mtp_stream_turn[i], &stream_i, 1, self.s);
-                        try qwen4_plan.keepInFixedSlice(&p.mtp_mixed_fixed[i], &p.mtp_mixed_turn[i], &mixed_i, 1, self.s);
+                        try qwen4_plan.keepMtpStream(p, i, &stream_i, self.s);
+                        try qwen4_plan.keepMtpMixed(p, i, &mixed_i, self.s);
                     }
                     buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i, .mixed = mixed_i };
                 } else {
@@ -957,8 +957,8 @@ pub fn qwen4MtpForwardBatched(
                     errdefer _ = mlx.mlx_array_free(logits);
                     try mlx.check(mlx.mlx_slice(&logits, logits_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, lsh[lsh.len - 1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
                     if (ex.plans) |p| {
-                        try qwen4_plan.keepInFixed(&p.mtp_logits_fixed[i], &p.mtp_logits_turn[i], &logits, 1, self.s);
-                        try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[i], &p.mtp_stream_turn[i], &stream_i, 1, self.s);
+                        try qwen4_plan.keepMtpLogits(p, i, &logits, self.s);
+                        try qwen4_plan.keepMtpStream(p, i, &stream_i, self.s);
                     }
                     buf.items[i] = .{ .logits = logits, .stream = stream_i };
                 }
@@ -1117,7 +1117,7 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
             } else {
                 try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
                 if (ex.plans) |p| {
-                    try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[slot_idx], &p.mtp_stream_turn[slot_idx], &h, 1, self.s);
+                    try qwen4_plan.keepMtpStream(p, slot_idx, &h, self.s);
                 }
             }
             break :blk .{ .logits = .{ .ctx = null }, .stream = h };
@@ -1170,8 +1170,8 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
             var mixed_keep = mix.mixed;
             errdefer _ = mlx.mlx_array_free(mixed_keep);
             if (ex.plans) |p| {
-                try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[slot_idx], &p.mtp_stream_turn[slot_idx], &h, 1, self.s);
-                try qwen4_plan.keepInFixedSlice(&p.mtp_mixed_fixed[slot_idx], &p.mtp_mixed_turn[slot_idx], &mixed_keep, 1, self.s);
+                try qwen4_plan.keepMtpStream(p, slot_idx, &h, self.s);
+                try qwen4_plan.keepMtpMixed(p, slot_idx, &mixed_keep, self.s);
             }
             break :blk .{ .logits = .{ .ctx = null }, .stream = h, .mixed = mixed_keep };
         }
@@ -1179,8 +1179,8 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         var logits = try self.lmHeadProject(mix.mixed, false);
         errdefer _ = mlx.mlx_array_free(logits);
         if (ex.plans) |p| {
-            try qwen4_plan.keepInFixed(&p.mtp_logits_fixed[slot_idx], &p.mtp_logits_turn[slot_idx], &logits, 1, self.s);
-            try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[slot_idx], &p.mtp_stream_turn[slot_idx], &h, 1, self.s);
+            try qwen4_plan.keepMtpLogits(p, slot_idx, &logits, self.s);
+            try qwen4_plan.keepMtpStream(p, slot_idx, &h, self.s);
         }
         break :blk .{ .logits = logits, .stream = h };
     };

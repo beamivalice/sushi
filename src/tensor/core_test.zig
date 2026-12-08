@@ -1210,6 +1210,28 @@ test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped re
     try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(pooled))));
 }
 
+test "core: sole drains lend_queue after MLX drops a lent twin" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const vals = [_]f32{ 1, 2, 3, 4 };
+    const pooled = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
+    defer core.release(pooled);
+    try t.expect(try core.sole(pooled.store));
+
+    const lent = try core.lend(pooled);
+    {
+        var holder = mlx.raw.mlx_array_new();
+        defer _ = mlx.raw.mlx_array_free(holder);
+        try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
+        try t.expect(!(try core.sole(pooled.store)));
+    }
+    // Dropping both MLX handles queues the store return on `lend_queue` (refs stays 2 until drained).
+    _ = mlx.raw.mlx_array_free(pooled.twin);
+    pooled.twin = .{};
+    // `core.sole` must drain `lend_queue` and observe `refs == 1` immediately without an explicit trim/sync.
+    try t.expect(try core.sole(pooled.store));
+}
+
 test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappedSlice PR154 guards, and offset lend" {
     const t = std.testing;
     try mlx.requireGpu();
