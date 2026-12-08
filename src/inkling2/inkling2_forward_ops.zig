@@ -162,6 +162,78 @@ fn need(a: ?Arr) !Arr {
     return a orelse error.ShapeMismatch;
 }
 
+/// Decodificación incremental: por capa, las k/v YA convolucionadas `[pos, kvhd]` (una historia por
+/// capa, `null` antes del primer trozo) y las colas de conv `[K-1, D]` (`k_state`, `v_state`,
+/// `attn_state`, `mlp_state`; `null` al inicio equivalen a `prev = null`). Los arrays son handles
+/// propios (creados con `Ops.share`), ajenos al `Ops` de los pesos: sobreviven entre llamadas y
+/// `deinit` los libera. `pos` es la posición absoluta del próximo token.
+pub const GpuState = struct {
+    pos: u32,
+    k_hist: []?Arr,
+    v_hist: []?Arr,
+    k_state: []?Arr,
+    v_state: []?Arr,
+    attn_state: []?Arr,
+    mlp_state: []?Arr,
+
+    /// Estado vacío listo para el primer trozo: `pos = 0`, historias y colas `null` (las conv
+    /// rellenan el inicio con ceros, igual que `prev = null` en el oráculo).
+    pub fn initState(allocator: std.mem.Allocator, cfg: Config) !GpuState {
+        const n = cfg.n_layers;
+        if (n == 0 or cfg.local.len < n or cfg.n_layers_per_block == 0) return error.ShapeMismatch;
+        var s = GpuState{
+            .pos = 0,
+            .k_hist = try allocator.alloc(?Arr, n),
+            .v_hist = try allocator.alloc(?Arr, n),
+            .k_state = try allocator.alloc(?Arr, n),
+            .v_state = try allocator.alloc(?Arr, n),
+            .attn_state = try allocator.alloc(?Arr, n),
+            .mlp_state = try allocator.alloc(?Arr, n),
+        };
+        errdefer s.deinit(allocator);
+        @memset(s.k_hist, null);
+        @memset(s.v_hist, null);
+        @memset(s.k_state, null);
+        @memset(s.v_state, null);
+        @memset(s.attn_state, null);
+        @memset(s.mlp_state, null);
+        return s;
+    }
+
+    pub fn deinit(self: *GpuState, allocator: std.mem.Allocator) void {
+        const lists = [_][]?Arr{ self.k_hist, self.v_hist, self.k_state, self.v_state, self.attn_state, self.mlp_state };
+        for (lists) |list| {
+            for (list) |opt| {
+                if (opt) |a| {
+                    _ = mlx.mlx_array_free(a);
+                }
+            }
+            allocator.free(list);
+        }
+    }
+};
+
+/// Guarda `x` como nueva cola del slot, liberando la anterior. `x` pertenece al `Ops` que lo creó;
+/// el slot queda con un handle propio.
+fn putState(slot: *?Arr, x: Arr) !void {
+    if (slot.*) |old| _ = mlx.mlx_array_free(old);
+    slot.* = try Ops.share(x);
+}
+
+/// Concatena `x` a la historia del slot (`[old, x]` por el eje 0) y reemplaza el handle; la primera
+/// vez que `x` mismo pasa a ser la historia.
+fn appendHist(o: *Ops, slot: *?Arr, x: Arr) !void {
+    const old = slot.*;
+    if (old) |prev| {
+        const parts = [_]Arr{ prev, x };
+        const merged = try o.concat(&parts, 0);
+        slot.* = try Ops.share(merged);
+        _ = mlx.mlx_array_free(prev);
+    } else {
+        slot.* = try Ops.share(x);
+    }
+}
+
 /// The dense MoE of `step` (route, each picked expert's softcapped SwiGLU, weighted sum) as ops: every expert runs on
 /// every row and a `[T, E]` weight matrix (the router's weights at the picked experts, zero elsewhere) combines them.
 fn moeDense(outer: *Ops, cfg: Config, gw: GpuWeights, l: usize, x: Arr) !Arr {
@@ -215,9 +287,27 @@ fn attnLayer(cfg: Config, l: usize) ref_attn.Layer {
     };
 }
 
-/// `ref_model.forward` on the GPU: logits `[T, vocab]` f32 (the softcap applied, ids `>= unpadded_vocab` at -inf),
-/// positions `0..T-1`, no cache.
-pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, ids: []const u32) !Arr {
+/// Logits `[T, vocab]` desde `hidden [T, H]`: lm_head, softcap y máscara de vocabulario (-inf en
+/// `>= unpadded_vocab`). El resultado es un handle propio del `Ops`: lo libera su `deinit`.
+fn logitHead(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, hidden: Arr) !Arr {
+    const c = cfg.logit_softcap;
+    const raw = try linear(o, hidden, gw.lm_head);
+    const capped = try o.binary(.mul, try o.scalar(c, .float32), try raw1(o, mlx.mlx_tanh, try o.binary(.mul, raw, try o.scalar(1.0 / c, .float32))));
+    const mask = try allocator.alloc(f32, cfg.vocab);
+    defer allocator.free(mask);
+    for (mask, 0..) |*m, v| m.* = if (v >= cfg.unpadded_vocab) -std.math.inf(f32) else 0;
+    const mask_arr = try o.own(try mlx.newData(mask.ptr, &.{ 1, ci(cfg.vocab) }, .float32));
+    return o.binary(.add, capped, mask_arr);
+}
+
+/// Decode incremental, igual que `ref_model.step`: procesa `ids` a continuación de `state.pos`.
+/// q usa las posiciones absolutas `pos..pos+T-1`, kv `0..pos+T-1`; las convs de k/v reciben la
+/// cola guardada como `prev` y guardan la nueva, y `attention` ve las k/v de TODA la historia.
+/// Devuelve logits `[T, vocab]` (pertenecen a `o`) y deja `state` listo para el siguiente trozo;
+/// si falla a mitad, `state` puede quedar parcialmente actualizado: no reutilizar.
+pub fn step(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, state: *GpuState, ids: []const u32) !Arr {
+    var so = Ops{ .s = o.s };
+    defer so.deinit();
     const T = ci(ids.len);
     const H = ci(cfg.hidden);
     const K = ci(cfg.sconv_kernel);
@@ -227,21 +317,27 @@ pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeight
     const split_sum = 2 * kvhd + qdim + rdim + qdim + ci(cfg.heads);
     const eps = cfg.rms_norm_eps;
     if (ids.len == 0) return error.ShapeMismatch;
-    const positions = try allocator.alloc(u32, ids.len);
-    defer allocator.free(positions);
-    for (positions, 0..) |*p, i| p.* = @intCast(i);
+    const base: usize = state.pos;
+    const total = base + ids.len;
 
-    const id_arr = try o.own(try mlx.newData(ids.ptr, &.{T}, .uint32));
-    var partial = try o.rms(try o.take(gw.embed, id_arr, 0), gw.embed_norm, eps);
+    const q_pos = try allocator.alloc(u32, ids.len);
+    defer allocator.free(q_pos);
+    for (q_pos, 0..) |*p, i| p.* = @intCast(base + i);
+    const kv_pos = try allocator.alloc(u32, total);
+    defer allocator.free(kv_pos);
+    for (kv_pos, 0..) |*p, i| p.* = @intCast(i);
+
+    const id_arr = try so.own(try mlx.newData(ids.ptr, &.{T}, .uint32));
+    var partial = try so.rms(try so.take(gw.embed, id_arr, 0), gw.embed_norm, eps);
     var blocks: std.ArrayList(Arr) = .empty;
     defer blocks.deinit(allocator);
     var srcs: std.ArrayList(Arr) = .empty;
     defer srcs.deinit(allocator);
 
     for (0..cfg.n_layers) |l| {
-        // One scratch graph per layer (an `Ops` holds a bounded number of arrays); what the next layer reads
-        // (`partial`, the closed blocks) moves to `o`.
-        var lo = Ops{ .s = o.s };
+        // Un grafo scratch por capa (un `Ops` guarda un número acotado de arrays); lo que la
+        // siguiente capa lee (`partial`, los blocks cerrados) pasa a `o`.
+        var lo = Ops{ .s = so.s };
         defer lo.deinit();
         const is_local = cfg.local[l];
         const n_streams: usize = if (is_local) 1 else 3;
@@ -264,7 +360,7 @@ pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeight
             streams[2] = try lo.rms(streams[2], try need(gw.v_input_norm[l]), eps);
         }
 
-        // kvqr: one source -> one projection; three -> k from sources.k, v from sources.v, the rest from sources.q.
+        // kvqr: una fuente -> una proyección; tres -> k de sources.k, v de sources.v, el resto de sources.q.
         const kvqr = try need(gw.kvqr[l]);
         const pq = try linear(&lo, streams[0], kvqr);
         const pk = if (is_local) pq else try linear(&lo, streams[1], kvqr);
@@ -276,22 +372,35 @@ pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeight
         const gate = try lo.slice(pq, 1, 2 * kvhd + qdim + rdim, 2 * kvhd + 2 * qdim + rdim);
         const sinks = try lo.slice(pq, 1, 2 * kvhd + 2 * qdim + rdim, split_sum);
 
-        // k/v convs: static on a local layer; dynamic on a global one, taps = weight_proj . its input stream.
+        // k/v convs con la cola guardada como `prev`; la cola nueva vive en `state`.
         var k_conv: Arr = undefined;
         var v_conv: Arr = undefined;
         if (is_local) {
-            k_conv = (try prim.shortConv(&lo, kc, try need(gw.k_sconv_static[l]), null)).out;
-            v_conv = (try prim.shortConv(&lo, vc, try need(gw.v_sconv_static[l]), null)).out;
+            const ko = try prim.shortConv(&lo, kc, try need(gw.k_sconv_static[l]), state.k_state[l]);
+            k_conv = ko.out;
+            try putState(&state.k_state[l], ko.tail);
+            const vo = try prim.shortConv(&lo, vc, try need(gw.v_sconv_static[l]), state.v_state[l]);
+            v_conv = vo.out;
+            try putState(&state.v_state[l], vo.tail);
         } else {
             const kvh = ci(cfg.kv_heads);
             const taps_k = try lo.reshape(try linear(&lo, streams[1], try need(gw.k_sconv_proj[l])), &.{ T, kvh, K });
             const taps_v = try lo.reshape(try linear(&lo, streams[2], try need(gw.v_sconv_proj[l])), &.{ T, kvh, K });
-            k_conv = (try prim.dynamicConv(&lo, kc, kvh, taps_k, try need(gw.k_sconv_static[l]), null)).out;
-            v_conv = (try prim.dynamicConv(&lo, vc, kvh, taps_v, try need(gw.v_sconv_static[l]), null)).out;
+            const ko = try prim.dynamicConv(&lo, kc, kvh, taps_k, try need(gw.k_sconv_static[l]), state.k_state[l]);
+            k_conv = ko.out;
+            try putState(&state.k_state[l], ko.tail);
+            const vo = try prim.dynamicConv(&lo, vc, kvh, taps_v, try need(gw.v_sconv_static[l]), state.v_state[l]);
+            v_conv = vo.out;
+            try putState(&state.v_state[l], vo.tail);
         }
+        try appendHist(&lo, &state.k_hist[l], k_conv);
+        try appendHist(&lo, &state.v_hist[l], v_conv);
+
         const scales: prim.Scales = .{ .q = gw.q_l2_scale[l], .k = null, .r = gw.r_l2_scale[l] };
-        const attn_out = try prim.attention(&lo, attnLayer(cfg, l), q, k_conv, v_conv, r, gate, sinks, scales, try need(gw.rel_proj[l]), positions, positions);
-        const attention = (try prim.shortConv(&lo, try linear(&lo, attn_out, try need(gw.wo[l])), try need(gw.attn_sconv[l]), null)).out;
+        const attn_out = try prim.attention(&lo, attnLayer(cfg, l), q, try need(state.k_hist[l]), try need(state.v_hist[l]), r, gate, sinks, scales, try need(gw.rel_proj[l]), q_pos, kv_pos);
+        const aco = try prim.shortConv(&lo, try linear(&lo, attn_out, try need(gw.wo[l])), try need(gw.attn_sconv[l]), state.attn_state[l]);
+        try putState(&state.attn_state[l], aco.tail);
+        const attention = aco.out;
 
         // mlp_input + mlp_norm.
         const boundary = l % cfg.n_layers_per_block == 0;
@@ -301,31 +410,37 @@ pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeight
         if (boundary) try srcs.append(allocator, attention);
         const mlp_raw = try prim.depthAttend(&lo, srcs.items, if (boundary) null else attention, try row(&lo, gw.mlp_queries, l, H), cfg.normalize_values);
         const mlp_in = try lo.rms(mlp_raw, try need(gw.mlp_norm[l]), eps);
-        const mlp_out = (try prim.shortConv(&lo, try moeDense(&lo, cfg, gw, l, mlp_in), try need(gw.mlp_sconv[l]), null)).out;
+        const mco = try prim.shortConv(&lo, try moeDense(&lo, cfg, gw, l, mlp_in), try need(gw.mlp_sconv[l]), state.mlp_state[l]);
+        try putState(&state.mlp_state[l], mco.tail);
+        const mlp_out = mco.out;
 
         // finalize_layer.
         const sum = try lo.binary(.add, attention, mlp_out);
         if (boundary) {
             try blocks.append(allocator, partial);
-            partial = try o.own(try Ops.share(sum));
+            partial = try so.own(try Ops.share(sum));
         } else {
-            partial = try o.own(try Ops.share(try lo.binary(.add, partial, sum)));
+            partial = try so.own(try Ops.share(try lo.binary(.add, partial, sum)));
         }
     }
 
-    // compute_output + final norm + lm_head + softcap + the vocab mask.
+    state.pos = @intCast(total);
+
+    // compute_output + final norm + lm_head + softcap + la máscara de vocabulario.
     srcs.clearRetainingCapacity();
     try srcs.appendSlice(allocator, blocks.items);
     try srcs.append(allocator, partial);
-    const hidden = try o.rms(try prim.depthAttend(o, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, eps);
-    const raw = try linear(o, hidden, gw.lm_head);
-    const c = cfg.logit_softcap;
-    const capped = try o.binary(.mul, try o.scalar(c, .float32), try raw1(o, mlx.mlx_tanh, try o.binary(.mul, raw, try o.scalar(1.0 / c, .float32))));
-    const mask = try allocator.alloc(f32, cfg.vocab);
-    defer allocator.free(mask);
-    for (mask, 0..) |*m, v| m.* = if (v >= cfg.unpadded_vocab) -std.math.inf(f32) else 0;
-    const mask_arr = try o.own(try mlx.newData(mask.ptr, &.{ 1, ci(cfg.vocab) }, .float32));
-    return o.binary(.add, capped, mask_arr);
+    const hidden = try so.rms(try prim.depthAttend(&so, srcs.items, null, gw.output_query, cfg.normalize_values), gw.final_norm, eps);
+    const logits = try logitHead(&so, allocator, cfg, gw, hidden);
+    return o.own(try Ops.share(logits));
+}
+
+/// `ref_model.forward` on the GPU: logits `[T, vocab]` f32 (the softcap applied, ids `>= unpadded_vocab` at -inf),
+/// positions `0..T-1`, no cache. One path: `GpuState.initState` + a single `step`, like the oracle.
+pub fn forward(o: *Ops, allocator: std.mem.Allocator, cfg: Config, gw: GpuWeights, ids: []const u32) !Arr {
+    var state = try GpuState.initState(allocator, cfg);
+    defer state.deinit(allocator);
+    return step(o, allocator, cfg, gw, &state, ids);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -372,4 +487,62 @@ test "inkling2_forward_ops: 6 tokens match ref_model.forward" {
 
 test "inkling2_forward_ops: 10 tokens, past the sliding window and the rel extent, match ref_model.forward" {
     try checkAgainstOracle(&.{ 1, 4, 9, 16, 25, 2, 7, 14, 21, 28 });
+}
+
+/// Decodifica `ids` en trozos de `chunks` (la suma debe dar `ids.len`) con `step` y compara cada
+/// trozo contra las filas correspondientes de `ref_model.forward` de toda la secuencia (1e-3).
+fn checkDecodeAgainstOracle(ids: []const u32, chunks: []const usize) !void {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const cfg = ref_model.tiny;
+    var total: usize = 0;
+    for (chunks) |c| total += c;
+    if (total != ids.len) return error.ShapeMismatch;
+
+    const w = try ref_model.randomWeights(a, cfg, 1);
+    defer w.deinit(a);
+    const want = try a.alloc(f32, ids.len * cfg.vocab);
+    defer a.free(want);
+    try ref_model.forward(a, cfg, w, ids, want);
+
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var o = Ops{ .s = s };
+    defer o.deinit();
+    const gw = try upload(&o, a, cfg, w);
+    defer gw.deinit(a);
+
+    var state = try GpuState.initState(a, cfg);
+    defer state.deinit(a);
+    var off: usize = 0;
+    for (chunks) |c| {
+        const chunk = ids[off..][0..c];
+        const logits = try step(&o, a, cfg, gw, &state, chunk);
+        try mlx.check(mlx.mlx_array_eval(logits));
+        const got = (mlx.mlx_array_data_float32(logits) orelse return error.HostRead)[0 .. c * cfg.vocab];
+        var max_err: f32 = 0;
+        for (want[off * cfg.vocab ..][0 .. c * cfg.vocab], got, 0..) |wv, gv, i| {
+            if (i % cfg.vocab >= cfg.unpadded_vocab) {
+                try testing.expect(std.math.isNegativeInf(wv) and std.math.isNegativeInf(gv));
+                continue;
+            }
+            max_err = @max(max_err, @abs(wv - gv));
+        }
+        if (max_err >= 1e-3) std.debug.print("inkling2 forward_ops decode: chunk {d} @ {d}, max |logit err| {d}\n", .{ c, off, max_err });
+        try testing.expect(max_err < 1e-3);
+        off += c;
+    }
+    try testing.expectEqual(@as(u32, @intCast(ids.len)), state.pos);
+}
+
+test "inkling2_forward_ops: decode de 1 en 1 sobre 6 tokens == ref_model.forward" {
+    try checkDecodeAgainstOracle(&.{ 3, 17, 5, 29, 0, 11 }, &.{ 1, 1, 1, 1, 1, 1 });
+}
+
+test "inkling2_forward_ops: decode de trozos 2, 1, 3 sobre 6 tokens == ref_model.forward" {
+    try checkDecodeAgainstOracle(&.{ 3, 17, 5, 29, 0, 11 }, &.{ 2, 1, 3 });
+}
+
+test "inkling2_forward_ops: decode de 1 en 1 sobre 10 tokens (ventana local y rel_extent) == ref_model.forward" {
+    try checkDecodeAgainstOracle(&.{ 1, 4, 9, 16, 25, 2, 7, 14, 21, 28 }, &.{ 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 });
 }
