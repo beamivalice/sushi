@@ -864,8 +864,8 @@ pub const DENSE_I8_DECODE_SOURCE: [:0]const u8 =
 /// Tiling of the decode-once dense INT8 GEMM: `sgm x sgn` simdgroups, each owning `rps` rows (16 or 32) x 32 columns.
 /// A 32-row SG runs its two 16-row `16x32x32` MMAs one after the other (`cT[16]` live, B reloaded from L1), which keeps
 /// the accumulators at ~56 GPRs a lane.
-/// Floats of padding on an `ep_tg` row, so one SG's fragment writes do not share banks.
-const ep_pad: u32 = 4;
+/// Halfs of padding on an `ep_tg` row (`128 + 8 = 136`, 16-byte aligned), so one SG's fragment writes do not share banks.
+const ep_pad_half: u32 = 8;
 
 pub const DenseI8Tile = struct {
     sgm: u32,
@@ -991,60 +991,53 @@ pub fn denseI8FastSource(comptime t: DenseI8Tile) [:0]const u8 {
     );
 }
 
-/// `denseI8FastSource` plus the fused `H128 * svh` epilogue in f32 (`BN == 128`): the accumulators go through a
-/// threadgroup tile of `EPR` rows at a time, each row's Walsh-Hadamard butterfly runs in one SG.
+/// `denseI8FastSource` plus the fused `half`-rounded `H128 * svh` epilogue (`BN == 128`, `BM <= 32`): the
+/// accumulators round to `half4` through a `[BM][136]` threadgroup tile (matching `nax_i8_store16` + `FINISH_SOURCE`),
+/// then each row's Walsh-Hadamard butterfly runs in one SG.
 pub fn denseI8FastFusedSource(comptime t: DenseI8Tile) [:0]const u8 {
     if (t.bn() != 128) @compileError("fused dense INT8 epilogue needs BN == 128");
-    const epr: u32 = if (t.bm() <= 32) t.bm() else 16;
+    if (t.bm() > 32) @compileError("fused dense INT8 epilogue needs BM <= 32");
     const defs = std.fmt.comptimePrint(
-        \\constexpr uint EPR = {d}u;
-        \\threadgroup float ep_tg[EPR][{d}];
+        \\threadgroup half ep_tg[BM][{d}];
         \\
-    , .{ epr, 128 + ep_pad });
+    , .{128 + ep_pad_half});
     return denseI8FastBody(t, defs ++
         \\const float sc = 0.08838834764831845f;
         \\const float4 sh = float4(*(const device half4 *)(svh + (size_t)grp * (size_t)ODIM + output_base + (size_t)lane * 4u));
         \\const uint out_stride = (ROW_MAJOR_OUT != 0) ? (groups * uint(ODIM)) : uint(ODIM);
         \\const uint col_base = ((ROW_MAJOR_OUT != 0) ? (grp * uint(ODIM)) : 0u) + output_base + lane * 4u;
         \\using Out4 = vec<OutT, 4>;
-        \\constexpr uint NPASS = BM / EPR;
-        \\for (uint m_pass = 0u; m_pass < NPASS; m_pass++) {
-        \\  if (active) {
+        \\if (active) {
+        \\  #pragma clang loop unroll(full)
+        \\  for (uint h = 0u; h < NP; h++) {
+        \\    const uint rb = (sg_m * NP + h) * 16u;
+        \\    const uint half_live = (nlive > 16u * h) ? min(16u, nlive - 16u * h) : 0u;
+        \\    const bool l0 = uint(origin.y) < half_live;
+        \\    const bool l1 = uint(origin.y) + 8u < half_live;
         \\    #pragma clang loop unroll(full)
-        \\    for (uint h = 0u; h < NP; h++) {
-        \\      const uint blk = sg_m * NP + h;
-        \\      if (blk / (EPR / 16u) != m_pass) continue;
-        \\      const uint rb = (blk % (EPR / 16u)) * 16u;
-        \\      const uint half_live = (nlive > 16u * h) ? min(16u, nlive - 16u * h) : 0u;
-        \\      const bool l0 = uint(origin.y) < half_live;
-        \\      const bool l1 = uint(origin.y) + 8u < half_live;
-        \\      #pragma clang loop unroll(full)
-        \\      for (uint ct = 0u; ct < 2u; ct++) {
-        \\        const uint col = sg_n * 32u + ct * 16u + uint(origin.x);
-        \\        const uint aoff = h * 16u + ct * 8u;
-        \\        if (l0) *(threadgroup float4 *)&ep_tg[rb + uint(origin.y)][col] = float4(half4(float4(acc[aoff], acc[aoff + 1u], acc[aoff + 2u], acc[aoff + 3u]) * sw_f32));
-        \\        if (l1) *(threadgroup float4 *)&ep_tg[rb + uint(origin.y) + 8u][col] = float4(half4(float4(acc[aoff + 4u], acc[aoff + 5u], acc[aoff + 6u], acc[aoff + 7u]) * sw_f32));
-        \\      }
+        \\    for (uint ct = 0u; ct < 2u; ct++) {
+        \\      const uint col = sg_n * 32u + ct * 16u + uint(origin.x);
+        \\      const uint aoff = h * 16u + ct * 8u;
+        \\      if (l0) *(threadgroup half4 *)&ep_tg[rb + uint(origin.y)][col] = half4(float4(acc[aoff], acc[aoff + 1u], acc[aoff + 2u], acc[aoff + 3u]) * sw_f32);
+        \\      if (l1) *(threadgroup half4 *)&ep_tg[rb + uint(origin.y) + 8u][col] = half4(float4(acc[aoff + 4u], acc[aoff + 5u], acc[aoff + 6u], acc[aoff + 7u]) * sw_f32);
         \\    }
         \\  }
-        \\  threadgroup_barrier(mem_flags::mem_threadgroup);
-        \\  const uint row_base_m = row_in_grp + m_pass * EPR;
-        \\  if (row_base_m < rows) {
-        \\    const uint m_live = min(EPR, rows - row_base_m);
-        \\    for (uint r = sg; r < m_live; r += NSG) {
-        \\      float4 v = *(const threadgroup float4 *)&ep_tg[r][lane * 4u];
-        \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
-        \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-        \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-        \\        const float4 p = simd_shuffle_xor(v, bit);
-        \\        const bool lower = (lane & bit) == 0u;
-        \\        v = lower ? (v + p) : (p - v);
-        \\      }
-        \\      const uint out_row = (ROW_MAJOR_OUT != 0) ? (row_base_m + r) : (grp * rows + row_base_m + r);
-        \\      *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        \\if (row_in_grp < rows) {
+        \\  const uint m_live = min(BM, rows - row_in_grp);
+        \\  for (uint r = sg; r < m_live; r += NSG) {
+        \\    float4 v = float4(*(const threadgroup half4 *)&ep_tg[r][lane * 4u]);
+        \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+        \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+        \\    for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+        \\      const float4 p = simd_shuffle_xor(v, bit);
+        \\      const bool lower = (lane & bit) == 0u;
+        \\      v = lower ? (v + p) : (p - v);
         \\    }
+        \\    const uint out_row = (ROW_MAJOR_OUT != 0) ? (row_in_grp + r) : (grp * rows + row_in_grp + r);
+        \\    *(device Out4 *)(y + (size_t)out_row * (size_t)out_stride + col_base) = Out4((v * sc) * sh);
         \\  }
-        \\  if (m_pass + 1u < NPASS) threadgroup_barrier(mem_flags::mem_threadgroup);
         \\}
     );
 }

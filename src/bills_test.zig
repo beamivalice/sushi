@@ -1311,24 +1311,35 @@ test "a trellis trunk's prefill bill carries one decoded bank pair from the deco
     var stq = plain;
     stq.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
     const min: u64 = @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS);
+    const min_i8: u64 = @intCast(sushi_exl3.kernels.DENSE_I8_FAST_MIN_ROWS);
     defer sushi_exl3.trunk_gemm.can_serve_for_test = null;
     const was_i8 = sushi_exl3.kernels.int8_prefill_force;
     defer sushi_exl3.kernels.int8_prefill_force = was_i8;
+    const was_fast = sushi_exl3.kernels.dense_i8_fast_force;
+    defer sushi_exl3.kernels.dense_i8_fast_force = was_fast;
     // Non-128-aligned trunk (`num_key_value_heads = 3, head_dim = 192 -> 576`) keeps decoded scratch even with NAX INT8 on.
     {
         const nax = sushi_exl3.device.forceMatrix(true);
         defer nax.end();
         sushi_exl3.trunk_gemm.can_serve_for_test = true;
         sushi_exl3.kernels.int8_prefill_force = true;
+        sushi_exl3.kernels.dense_i8_fast_force = true;
         try t.expectEqual(sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES, bills_mlx.trunkDecodeScratchBytes(&stq, 4096));
-        // A 128-aligned trunk drops decoded scratch when NAX + INT8 are active.
+        // A 128-aligned trunk bills `DECODED_SCRATCH_BYTES` from `DENSE_I8_FAST_MIN_ROWS` (32) when decode-once INT8 is active,
+        // and drops to 0 below 32 or when `dense_i8_fast` is off (zero-scratch on-the-fly INT8).
         var aligned = fixtures.mimoV2FlashBillConfig();
         aligned.trunk_quant = sushi_exl3.format.Decode.tabled(.spec1, .w15);
+        try t.expectEqual(sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES, bills_mlx.trunkDecodeScratchBytes(&aligned, 4096));
+        try t.expectEqual(sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES, bills_mlx.trunkDecodeScratchBytes(&aligned, min_i8));
+        try t.expectEqual(@as(u64, 0), bills_mlx.trunkDecodeScratchBytes(&aligned, min_i8 - 1));
+        sushi_exl3.kernels.dense_i8_fast_force = false;
         try t.expectEqual(@as(u64, 0), bills_mlx.trunkDecodeScratchBytes(&aligned, 4096));
-        // Without NAX matrix units, even a 128-aligned trunk keeps its FP16 decoded scratch bill.
+        sushi_exl3.kernels.dense_i8_fast_force = true;
+        // Without NAX matrix units, even a 128-aligned trunk keeps its FP16 decoded scratch bill (from DECODED_MIN_ROWS).
         const no_nax = sushi_exl3.device.forceMatrix(false);
         defer no_nax.end();
         try t.expectEqual(sushi_exl3.trunk_gemm.DECODED_SCRATCH_BYTES, bills_mlx.trunkDecodeScratchBytes(&aligned, 4096));
+        try t.expectEqual(@as(u64, 0), bills_mlx.trunkDecodeScratchBytes(&aligned, min - 1));
     }
     sushi_exl3.kernels.int8_prefill_force = false;
     // A GPU without the NAX GEMM never decodes the weight, so its bill holds none.

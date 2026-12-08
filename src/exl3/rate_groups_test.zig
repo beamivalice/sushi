@@ -1620,8 +1620,7 @@ fn sharedPrefillCase(s: mlx.mlx_stream, f: *const Fixture, se: rg.SharedExpert) 
     defer _ = mlx.mlx_array_free(xb);
     const prev_df = kernels.dense_i8_fast_force;
     defer kernels.dense_i8_fast_force = prev_df;
-    // Separate uses fused FP32-H128 under dense_i8_fast while fused rides FP16-inner H128; check bit-exact with it off,
-    // then verify tight relRms parity with the default fast path on.
+    // Verify bit-exact parity with dense_i8_fast disabled (on-the-fly INT8), then with the default decode-once path.
     kernels.dense_i8_fast_force = false;
     kernels.setDecodeParams(dec);
     const want = try rg.moePrefillClampedSharedSeparate(s, xb, &f.rb, f.slots, f.scores, f.topk(), limit, se);
@@ -4818,6 +4817,7 @@ fn int8PrefillArmsCase(s: mlx.mlx_stream, f: *const Fixture, rb: *const rg.Ragge
 test "exl3 rate groups: INT8 routed prefill's vectorized prep/mid and BN=64 GEMM are byte-identical to the strided prep/mid and BN=32 GEMM, and f16 and INT8 gate/up GEMMs to themselves in either grid order, whole and as a tile slice, over normal, pre-scaled, subnormal and zero blocks" {
     const t = std.testing;
     if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
     const prev_eng = mlx.engine.enabled;
     defer mlx.engine.enabled = prev_eng;
     mlx.engine.enabled = true;

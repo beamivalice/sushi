@@ -869,7 +869,7 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     const cases = [_]Case{
         .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .i8_shapes = 18_890_752, .attn_wins_streamed = true },
         .{ .c = &tiny, .rows = 2048, .shapes = 48_119_808, .i8_shapes = 48_119_808 },
-        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216, .i8_shapes = 182_681_600 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216, .i8_shapes = 180_207_616 },
         .{ .c = &rel_stq, .rows = 363, .shapes = 249_626_624, .i8_shapes = 245_055_488 },
         .{ .c = &rel_stq, .rows = 2048, .shapes = 1_325_875_200, .i8_shapes = 1_307_017_216 },
         .{ .c = &rel_stq, .rows = 4096, .shapes = 2_650_472_448, .i8_shapes = 2_612_740_096 },

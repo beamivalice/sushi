@@ -34,9 +34,9 @@ var kernel_slots: kernel_src.KernelSlots = kernel_src.no_kernels;
 
 pub const kernel_name = "sushi_exl3_resident_gemm_i8_pm_bn64";
 
-/// Whether the BN=64 kernel can run this GEMM: a whole number of 64-column threadgroups over a tile-major bank.
+/// Whether the BN=64 kernel can run this GEMM: NAX active, a whole number of 64-column threadgroups over a tile-major bank.
 pub fn serves(tiles: kernels.TileView, order: kernels.TileOrder) bool {
-    return order == .tile_major and @rem(tiles.ot * 16, BN) == 0 and @rem(tiles.ot_lo, 4) == 0;
+    return kernels.gemmNaxOn() and order == .tile_major and @rem(tiles.ot * 16, BN) == 0 and @rem(tiles.ot_lo, 4) == 0;
 }
 
 /// One GEMM of `x` (int8 rows with their per-128 scales) against the expert trellises named by `eids`, over the window
@@ -58,7 +58,7 @@ pub fn gemmSorted(
     const sh = mlx.getShape(x);
     const ss = mlx.getShape(xs);
     if (ts.len != 4 or sh.len != 2 or ss.len != 2 or !tiles.fits(ts[1], ts[2]) or sh[1] != tiles.it * 16 or sh[0] <= 0 or
-        mlx.mlx_array_dtype(trellis) != .uint16 or mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(xs) != .float32 or
+        @rem(tiles.it, 8) != 0 or mlx.mlx_array_dtype(trellis) != .uint16 or mlx.mlx_array_dtype(x) != .int8 or mlx.mlx_array_dtype(xs) != .float32 or
         ss[0] != sh[0] or ss[1] != @divExact(tiles.it, 8) or !kernels.gemmNaxOn() or tab.nwin <= 0 or win <= 0 or
         win > kernels.GEMM_I8_WINDOW_MAX_ROWS or !serves(tiles, .tile_major)) return error.BadExl3Shape;
     const rate = try kernels.packedRate(ts[3]);
@@ -91,5 +91,6 @@ pub fn gemmSorted(
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    kernels.noteNaxI8Dispatch(rate.n);
     return out;
 }
