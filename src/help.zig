@@ -380,10 +380,20 @@ const shared =
     \\  --api-key-strict    Require the key from loopback too (localhost is
     \\                        exempt by default). For embedders that want
     \\                        "only the key holder drives inference" on a
-    \\                        shared machine. No effect without --api-key.
+    \\                        shared machine. No effect without --api-key
+    \\                        or --admin-key.
     \\  --api-key-env <VAR> Read the key from environment variable VAR
     \\                        instead of argv (the process table is
     \\                        world-readable). An unset or empty VAR exits
+    \\                        with an error rather than start open.
+    \\  --admin-key <token> Require this key on admin, settings, model-control,
+    \\                        and download routes from non-loopback peers
+    \\                        while keeping inference keyless (unless
+    \\                        --api-key is also set). Also unlocks remote
+    \\                        downloads. An empty key is refused.
+    \\  --admin-key-env <VAR>
+    \\                      Read the admin key from environment variable VAR
+    \\                        instead of argv. An unset or empty VAR exits
     \\                        with an error rather than start open.
     \\  --log-level <lvl>   Log level: error, warn, info, debug (default: info)
     \\  --log-file <path>   Persist the server log ("off" disables).

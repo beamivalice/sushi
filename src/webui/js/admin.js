@@ -2058,7 +2058,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     clearTimeout(D.timer);
     const viewing = A.view === "downloads", near = () => viewing || (A.view === "models" && !!D.data?.jobs.some(isActive));
     if (document.hidden && near()) { D.timer = setTimeout(refreshDownloads, 5000); return; }
-    const read = await D.store.read(() => apiText(force ? "/v1/downloads?refresh=1" : viewing ? "/v1/downloads" : "/v1/downloads?background=1"));
+    const read = await D.store.read(() => apiText(force ? "/v1/downloads?refresh=1" : viewing ? "/v1/downloads" : "/v1/downloads?background=1", { silentAuth: !viewing }));
     if (!read.stale && !read.error) {
       // A finished download is a new model: the Models tab and the chat's list hear of it now.
       if (read.changed) landed(read.value.jobs.filter((j) => j.phase === "done" && !read.previous?.jobs.some((o) => o.repo === j.repo && o.phase === "done")));
@@ -2077,6 +2077,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   window.sushiAdmin = {
     refresh,
+    refreshDownloads: () => { if (A.view === "downloads") return refreshDownloads(); },
     shows: (id) => A.view === "models" && A.sel === id,
     show(view) {
       const sub = view === "downloads" ? "available" : "installed", panel = q("modelsPanel");

@@ -16,8 +16,9 @@ pub const launch_value_flags = [_][]const u8{
     "--model",             "--port",                 "--host",               "--tool",              "--edit",
     "--prompt",            "-p",                     "--max-tokens",         "--temp",              "--top-p",
     "--top-k",             "--ctx-size",             "--config-overrides",   "--timeout",           "--drafter",
-    "--api-key",           "--api-key-env",          "--drafter-min-depth",  "--drafter-max-depth", "--mtp-min-depth",
-    "--mtp-max-depth",     "--max-mtp-ctx",          "--log-level",          "--log-file",          "--parent-pid",
+    "--api-key",           "--api-key-env",          "--admin-key",          "--admin-key-env",     "--drafter-min-depth",
+    "--drafter-max-depth", "--mtp-min-depth",        "--mtp-max-depth",      "--max-mtp-ctx",       "--log-level",
+    "--log-file",          "--parent-pid",
     "--rank",              "--world-size",           "--tp-coord",           "--ibv-devices",       "--prefix-cache-mem",
     "--prefix-cache-disk", "--preserve-thinking",    "--ssm-checkpoint-max", "--wired-margin-gib",  "--expert-pick-tolerance",
     "--expert-cache-bias", "--prefill-decode-share", "--max-concurrent",     "--model-dir",         "--max-resident-models",
@@ -128,5 +129,7 @@ test "flag value: --think is listed in launch_value_flags" {
     try t.expect(isLaunchValueFlag("--think"));
     try t.expect(isLaunchValueFlag("--loop-depth"));
     try t.expect(isLaunchValueFlag("--loop-exit-cos"));
+    try t.expect(isLaunchValueFlag("--admin-key"));
+    try t.expect(isLaunchValueFlag("--admin-key-env"));
     try t.expect(!isLaunchValueFlag("--no-such-flag"));
 }

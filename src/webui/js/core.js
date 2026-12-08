@@ -145,15 +145,25 @@ function dropStore(key) {
    API + key
    ------------------------------------------------------------ */
 let apiKey = readStore("sushi-api-key") || "";
+let keyOverlayPath = null;
+const apiPathOnly = (path) => String(path).split("?")[0];
 async function api(path, options = {}) {
-  const headers = new Headers(options.headers ?? {}), sent = apiKey;
+  const { silentAuth = false, ...fetchOptions } = options;
+  const headers = new Headers(fetchOptions.headers ?? {}), sent = apiKey;
   if (sent) headers.set("Authorization", `Bearer ${sent}`);
   // "omit": the server's 401 carries a Basic challenge that would open the browser's own login box.
-  const response = await fetch(path, { ...options, headers, credentials: "omit", cache: "no-store" });
+  const response = await fetch(path, { ...fetchOptions, headers, credentials: "omit", cache: "no-store" });
   // A 401 judges the key the request carried: when a key was entered since, it says nothing about the new one.
-  if (response.status === 401) { if (sent === apiKey) showKeyOverlay(apiKey ? "That key was not accepted. Check it and try again." : ""); }
+  if (response.status === 401) {
+    if (!silentAuth && sent === apiKey) {
+      keyOverlayPath = apiPathOnly(path);
+      showKeyOverlay(apiKey ? "That key was not accepted. Check it and try again." : "");
+    }
+  }
   // The server answered a request: whatever it asked for, it asks no more (it restarted without --api-key, or the key was taken).
-  else if (response.ok) hideKeyOverlay();
+  // Under --admin-key only, keyless polls (/v1/models, /props, /metrics.json) still answer 200 while an admin route
+  // awaits the admin key, so only an ok answer on the route that triggered the overlay dismisses it.
+  else if (response.ok && (keyOverlayPath === null || apiPathOnly(path) === keyOverlayPath)) hideKeyOverlay();
   return response;
 }
 async function apiJson(path, options = {}) {
@@ -162,8 +172,8 @@ async function apiJson(path, options = {}) {
   return response.json();
 }
 // A GET's body; a failed answer throws `${status} ${body}`, which `adminErrorText` words.
-async function apiText(path) {
-  const response = await api(path);
+async function apiText(path, options = {}) {
+  const response = await api(path, options);
   const body = await response.text();
   if (!response.ok) throw new Error(`${response.status} ${body}`);
   return body;
@@ -179,6 +189,7 @@ function showKeyOverlay(error) {
   $("keyInput").focus();
 }
 function hideKeyOverlay() {
+  keyOverlayPath = null;
   $("keyOverlay").hidden = true;
   $("appShell").inert = false;
 }
@@ -197,6 +208,7 @@ $("keyForm").addEventListener("submit", async (event) => {
   hideKeyOverlay();
   renderForgetKey();
   window.sushiAdmin?.refresh();
+  window.sushiAdmin?.refreshDownloads?.();
   window.sushiBoard?.refresh();
   await refreshModels();
   loadVersion();
