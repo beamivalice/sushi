@@ -998,6 +998,7 @@ pub const Engine = struct {
         const layer = &self.layers[layer_index];
         if (!layer.active) return false;
         self.prefetchWait(layer_index);
+        if (fill_marks.live.load(.acquire) != 0) return false;
         if (layer.borrowed or (self.warm_cache_only and !self.plan.resident)) return false;
         const gl = layer.grouped orelse return false;
         if (layer.slabs.len != quant.component_count) return false;
@@ -1396,6 +1397,11 @@ pub const Engine = struct {
         const n = quant.component_count;
         const count: usize = gl.groups.count;
         if (layer.slabs.len != n or self.grouped_union.len != n) return null;
+        for (layer.slabs) |op| {
+            const slab = op.slab orelse return null;
+            const st = slab.stateOf();
+            if (st != .free and st != .reclaimable) return null;
+        }
 
         // Read-only pre-partition: bail out cleanly before mutating any cache when 0 misses, 0 hits,
         // dropped/out-of-range picks, or any rate group would overflow into `use_union`.
@@ -3455,9 +3461,10 @@ pub const Engine = struct {
         var misses: u64 = 0;
         for (resolutions[0..count]) |resolution| misses += resolution.misses;
 
-        // Defer slab fill-locks and `fill_marks` until a miss or union spill actually writes slab bytes,
-        // so 0-miss non-speculative routes skip all `PageSlab.mu` locks and `fill_marks` traffic too.
-        if (use_union or misses > 0) {
+        // Defer slab fill-locks and `fill_marks` until a miss, union spill, or active fill mark requires them,
+        // so steady-state 0-miss non-speculative routes skip all `PageSlab.mu` locks and `fill_marks` traffic
+        // while still rejecting currently `.filling` slabs with `error.SlabFilling`.
+        if (use_union or misses > 0 or fill_marks.live.load(.acquire) != 0) {
             const read_set = if (use_union) self.grouped_union else layer.slabs;
             const read_set_idx = try txn.beginSlabs(read_set, .all);
             const cache_set_idx: ?usize = if (use_union) try txn.beginSlabs(layer.slabs, .all) else null;
@@ -7133,7 +7140,28 @@ test "expert stream: tryConfirmSpecHit and prepareGrouped zero-miss route skip f
     try t.expectEqual(@as(usize, 0), eng.pendingReaders());
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
-    // 4. Borrowed layer returns false from tryConfirmSpecHit.
+    // 4. Active `.filling` slab causes tryConfirmSpecHit to bail out (no stat/tick mutation) and
+    //    0-miss prepareHost to return error.SlabFilling with zero extra CacheSnapshots.
+    {
+        const stats_pre = layer.stats;
+        const tick_pre = gl.caches[0].tick;
+        const snaps_pre = eng.cache_snapshots;
+        const slab = layer.slabs[0].slab.?;
+        _ = try slab.tryBeginFill();
+        defer {
+            _ = slab.publish() catch {};
+            slab.retire() catch {};
+        }
+        try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &map));
+        try t.expectEqual(stats_pre.groups, layer.stats.groups);
+        try t.expectEqual(tick_pre, gl.caches[0].tick);
+        try t.expectError(error.SlabFilling, eng.prepareHost(1, &.{ 1, 3 }));
+        try t.expectEqual(snaps_pre, eng.cache_snapshots);
+        try t.expectEqual(tick_pre, gl.caches[0].tick);
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 5. Borrowed layer returns false from tryConfirmSpecHit.
     _ = try eng.borrowLayer(1);
     try t.expect(!eng.tryConfirmSpecHit(1, &.{ 1, 3 }, &map));
 }
@@ -7161,9 +7189,9 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 3 })) == null);
     try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1, 2 })) == null);
 
-    // Partial hit+miss route {0 (HIT in g0), 3 (MISS in g1)}:
+    // Partial hit+miss route with duplicate hits and misses {0 (HIT g0), 3 (MISS g1), 0 (HIT g0), 3 (MISS g1)}:
     {
-        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 3 })).?;
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 3, 0, 3 })).?;
         defer ov.deinit();
 
         // CRITICAL INVARIANT: grouped_union is marked filling, while layer.slabs has ZERO fill_marks (ReadsFillingSlab-safe!).
@@ -7171,14 +7199,18 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         for (eng.grouped_union) |op| try t.expect(snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
         for (layer.slabs) |op| try t.expect(!snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
 
-        // Miss position 1 uses hit slot 0 in hitSlots() (never a victim slot!) and is listed in missPositions().
-        try t.expectEqualSlices(u32, &.{1}, ov.missPositions());
+        // Both miss positions (1 and 3) use hit slot 0 in hitSlots() (never a victim slot!) and appear in missPositions().
+        try t.expectEqualSlices(u32, &.{ 1, 3 }, ov.missPositions());
         try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[1]);
+        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[2]);
+        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[3]);
 
         var prepared = try eng.finishDecodeOverlap(&ov);
         defer prepared.deinit();
         try t.expect(prepared.workspace);
         try t.expectEqual(&gl.union_ragged, prepared.ragged.?);
+        try t.expectEqual(prepared.remapped[0], prepared.remapped[2]);
+        try t.expectEqual(prepared.remapped[1], prepared.remapped[3]);
         try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
         // Verify missed expert 3 landed byte-exact in both grouped_union and admitted layer.slabs, and cache is ready.
@@ -7200,6 +7232,18 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         );
     }
     eng.drainPendingReaders();
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // Filling slab in layer.slabs causes beginDecodeOverlap to return null cleanly without mutating caches.
+    {
+        const slab = layer.slabs[0].slab.?;
+        _ = try slab.tryBeginFill();
+        defer {
+            _ = slab.publish() catch {};
+            slab.retire() catch {};
+        }
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+    }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
     // Abort before finishDecodeOverlap: joins background task, clears all fill_marks, and restores GroupCache.

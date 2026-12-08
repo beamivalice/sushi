@@ -766,21 +766,21 @@ pub const StqStream = struct {
             if (try self.engine.beginDecodeOverlap(@intCast(layer), host)) |ov_val| {
                 var ov = ov_val;
                 defer ov.deinit();
+                errdefer _ = mlx.mlx_synchronize(sc.s);
                 const wait_before = self.engine.layers[@intCast(layer)].stats.fill_wait_ns;
                 _ = clock.lap();
                 // Dispatch HITs + shared_expert on `gl.cache_ragged` (`layer.slabs` has zero `fill_marks`) while
-                // `FillPool` reads MISSes asynchronously into disjoint `grouped_union` slabs.
+                // `FillPool` reads MISSes asynchronously into disjoint `grouped_union` slabs. Always submit the
+                // open pass before `finishDecodeOverlap` touches `layer.slabs` so no unsubmitted read can collide
+                // with `beginSlabs(layer.slabs, .all)`.
                 const hit_slots = try self.fillSlots(gpa, ov.hitSlots());
                 const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
                 var kept: exl3.rate_groups.Kept = .{};
                 defer kept.deinit();
                 const hit_out = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, hit_local, wts, shared, &kept);
-                if (kept.down.ctx != null) {
-                    if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_out);
-                }
+                if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_out);
                 var prepared = try self.engine.finishDecodeOverlap(&ov);
                 defer prepared.deinit();
-                errdefer _ = mlx.mlx_synchronize(sc.s);
                 const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
                 if (kept.down.ctx != null) {
                     const union_slots = try self.fillSlots(gpa, prepared.remapped);
