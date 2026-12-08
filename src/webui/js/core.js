@@ -286,12 +286,28 @@ class Store {
     return { mine, stale: false, changed, error, previous, value: this.value };
   }
 }
+const LAST_LOADED_KEY = "sushi-last-loaded";
 const modelStore = {
   store: new Store(), online: null, error: "", view: "chat", timer: null,
-  subs: new Set(), pending: new Map(), failed: new Map(),
+  subs: new Set(), pending: new Map(), failed: new Map(), seenReady: null, lastLoadedId: null,
   get list() { return this.store.value?.data ?? []; },
   get answered() { return this.store.value !== null; },
   byId(id) { return this.list.find((model) => model.id === id); },
+  lastLoaded() { return readStore(LAST_LOADED_KEY) || this.lastLoadedId || ""; },
+  rememberLoaded(id) {
+    if (!id) return false;
+    const prev = this.lastLoaded();
+    this.lastLoadedId = writeStore(LAST_LOADED_KEY, id) ? null : id;
+    return prev !== id;
+  },
+  // The model the server last reported loaded, remembered by this browser; shared by Chat and Models when nothing is loaded.
+  noteLoaded(list) {
+    const ready = list.filter((m) => (m.state ? m.state === "ready" || m.state === "loading" : !!m.loaded)).map((m) => m.id);
+    const prev = this.lastLoaded();
+    const fresh = this.seenReady ? ready.filter((id) => !this.seenReady.includes(id)) : ready.includes(prev) ? [] : ready.slice(0, 1);
+    this.seenReady = ready;
+    return fresh.length ? this.rememberLoaded(fresh.at(-1)) : false;
+  },
   subscribe(fn) { this.subs.add(fn); return () => this.subs.delete(fn); },
   emit() { for (const fn of this.subs) fn(this); },
   async refresh() {
@@ -311,6 +327,7 @@ const modelStore = {
     if (this.online === false && online) for (const [id, note] of this.failed) if (note.seq < read.mine && this.failed.delete(id)) changed = true;
     this.online = online;
     if (forgetAnsweredLoads(this.failed, this.list, read.mine)) changed = true;
+    if (this.answered && !read.error && this.noteLoaded(this.list)) changed = true;
     if (changed) this.emit();
     this.schedule();
   },
@@ -346,6 +363,7 @@ const modelStore = {
       this.failed.set(id, { message, seq: this.store.seq });
       if (!window.sushiAdmin?.shows(id)) toast(`${verbs[1]} failed: ${message}`, "err", { stay: true });
     }
+    if (done && kind !== "unload") this.rememberLoaded(id);
     this.pending.delete(id);
     // A reload empties the model's cache without changing who is loaded, and a load or unload changes what the models
     // run with: the models, their settings and the chat's cache meter are read again.

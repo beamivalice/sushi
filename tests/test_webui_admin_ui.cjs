@@ -2914,6 +2914,59 @@ async function main() {
       assert.equal(await page.$eval(row('ssd_budget_gb'), (n) => n.classList.contains('dirty')), false, 'row must not stay dirty after removeSaved');
       assert.equal(await page.$eval('.savebar', (n) => n.hidden), true, 'savebar closes cleanly after removeSaved clears refused');
     });
+    const groupLabels = (page) => page.evaluate(() => [...document.querySelectorAll('#modelsList .group-l')].map((n) => n.textContent));
+    await scenario('with no model loaded, the last-loaded model pins to the top row under Last loaded and auto-selects on wide screens', {
+      path: '/models',
+      open: { storage: { 'sushi-last-loaded': 'Qwen-A' } },
+      setup: (s) => { for (const m of s.state.models) { m.state = 'unloaded'; m.bytes_resident = 0; } },
+    }, async ({ page }) => {
+      await page.waitForSelector('#modelsList .row[data-id="Qwen-A"]');
+      assert.deepEqual(await groupLabels(page), ['Last loaded', 'On disk']);
+      assert.deepEqual(await listIds(page), ['Qwen-A', 'Broke-D', 'Deep-C', 'GLM-B']);
+      assert.equal(await page.evaluate(() => document.querySelector('#modelsList .row.selected')?.dataset.id), 'Qwen-A', 'wide screen auto-selects the last-loaded top row');
+      assert.equal(await page.textContent('#modelsDetail h2'), 'Qwen-A');
+
+      // Loading GLM-B switches the top section to Loaded and remembers GLM-B as the most recently loaded model.
+      await page.click('#modelsList .row[data-id="GLM-B"] button');
+      await page.waitForSelector('#modelsList .row[data-id="GLM-B"] .dot.ok');
+      assert.deepEqual(await groupLabels(page), ['Loaded', 'On disk']);
+      assert.deepEqual(await listIds(page), ['GLM-B', 'Broke-D', 'Deep-C', 'Qwen-A']);
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-last-loaded')), 'GLM-B');
+
+      // Unloading GLM-B keeps it pinned at the top row under Last loaded.
+      await page.click('#modelsList .row[data-id="GLM-B"] .main');
+      await page.waitForSelector('.d-actions button:text-is("Unload")');
+      await page.click('.d-actions button:text-is("Unload")');
+      await page.waitForFunction(() => [...document.querySelectorAll('#modelsList .group-l')].map((n) => n.textContent).join('|') === 'Last loaded|On disk');
+      assert.deepEqual(await listIds(page), ['GLM-B', 'Broke-D', 'Deep-C', 'Qwen-A']);
+    });
+    await scenario('with no model loaded and no last-loaded history, the models list stays alphabetical with no section headers', {
+      path: '/models',
+      setup: (s) => { for (const m of s.state.models) { m.state = 'unloaded'; m.bytes_resident = 0; } },
+    }, async ({ page }) => {
+      await page.waitForSelector('#modelsList .row[data-id="Broke-D"]');
+      assert.deepEqual(await groupLabels(page), []);
+      assert.deepEqual(await listIds(page), ['Broke-D', 'Deep-C', 'GLM-B', 'Qwen-A']);
+    });
+    await scenario('reloading one of two loaded models makes it the most recent last-loaded top row once unloaded', {
+      path: '/models#Qwen-A',
+      open: { storage: { 'sushi-last-loaded': 'GLM-B' } },
+      setup: (s) => {
+        s.state.models[0].state = 'ready'; s.state.models[0].bytes_resident = 40 * GiB;
+        s.state.models[1].state = 'ready'; s.state.models[1].bytes_resident = 61 * GiB;
+      },
+    }, async ({ page, server }) => {
+      await page.waitForSelector('.d-actions button:text-is("Unload")');
+      // Trigger a Reload via modelStore.act to verify reload updates last-loaded even when both stay ready.
+      await page.evaluate(() => modelStore.act('Qwen-A', 'reload'));
+      await settle(page, 500);
+      assert.equal(await page.evaluate(() => localStorage.getItem('sushi-last-loaded')), 'Qwen-A');
+      // Unload both on the server and refresh.
+      for (const m of server.state.models) { m.state = 'unloaded'; m.bytes_resident = 0; }
+      await page.evaluate(() => modelStore.refresh());
+      await page.waitForFunction(() => [...document.querySelectorAll('#modelsList .group-l')].map((n) => n.textContent).join('|') === 'Last loaded|On disk');
+      assert.deepEqual(await listIds(page), ['Qwen-A', 'Broke-D', 'Deep-C', 'GLM-B']);
+    });
     if (failures.length) throw new Error(`${failures.length} admin scenario(s) failed:\n  ${failures.join('\n  ')}`);
     console.log('Web UI admin views (browser): passed');
   } finally {
