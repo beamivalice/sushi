@@ -780,6 +780,7 @@ pub fn windowTable(groups: usize, rows: usize, win: c_int) !kernels.WindowTable 
 fn runStrip(words: []const u16, suh: []const u16, sv_f32: []const f32, out: usize, n: u32, dec: exl3.Decode, dst: []f32, b_start: usize, b_end: usize) void {
     var tile: [exl3.TILE_VALUES]u16 = undefined;
     var col: [exl3.HAD_DIM]f32 = undefined;
+    var cols8: [exl3.HAD_DIM]exl3.HadVec8 = undefined;
     const ot = out / 16;
     const tk_end = b_end / 16;
     var tk = b_start / 16;
@@ -792,11 +793,19 @@ fn runStrip(words: []const u16, suh: []const u16, sv_f32: []const f32, out: usiz
         }
     }
     var b: usize = b_start;
-    while (b < b_end) : (b += exl3.HAD_DIM) for (0..out) |j| {
-        for (&col, 0..) |*v, i| v.* = dst[(b + i) * out + j];
-        exl3.hadamard128(col[0..exl3.HAD_DIM]);
-        for (col, 0..) |v, i| dst[(b + i) * out + j] = v;
-    };
+    while (b < b_end) : (b += exl3.HAD_DIM) {
+        var j: usize = 0;
+        while (j + exl3.had_lanes8 <= out) : (j += exl3.had_lanes8) {
+            for (0..exl3.HAD_DIM) |r| cols8[r] = dst[(b + r) * out + j ..][0..exl3.had_lanes8].*;
+            exl3.hadamard128Cols8(&cols8);
+            for (0..exl3.HAD_DIM) |r| dst[(b + r) * out + j ..][0..exl3.had_lanes8].* = cols8[r];
+        }
+        while (j < out) : (j += 1) {
+            for (&col, 0..) |*v2, i| v2.* = dst[(b + i) * out + j];
+            exl3.hadamard128(col[0..exl3.HAD_DIM]);
+            for (col, 0..) |v2, i| dst[(b + i) * out + j] = v2;
+        }
+    }
     for (b_start..b_end) |i| {
         const row = dst[i * out ..][0..out];
         var o: usize = 0;

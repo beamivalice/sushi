@@ -731,8 +731,14 @@ fn encodeF32ToDtype(allocator: std.mem.Allocator, dtype: OutDtype, src: []const 
             return out;
         },
         .bf16 => {
+            const halves = try allocator.alloc(u16, src.len);
+            defer allocator.free(halves);
+            pack.bf16FromF32Slice(src, halves);
+            if (comptime @import("builtin").cpu.arch.endian() == .big) {
+                for (halves) |*h| h.* = @byteSwap(h.*);
+            }
             const out = try allocator.alloc(u8, src.len * 2);
-            for (src, 0..) |v, i| std.mem.writeInt(u16, out[i * 2 ..][0..2], pack.bf16FromF32(v), .little);
+            @memcpy(out, std.mem.sliceAsBytes(halves));
             return out;
         },
         .f16 => {

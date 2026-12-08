@@ -25,6 +25,9 @@ const source = @import("source.zig");
 const st = @import("safetensors.zig");
 const stages_mod = @import("stages.zig");
 
+const lanes = 8;
+const Lanes = @Vector(lanes, f64);
+
 const dsv_cfg = host.dsv41_config;
 const dsv_model = host.dsv41_model;
 const dsv_loop = dsv_model.loop_mod;
@@ -93,11 +96,22 @@ pub fn addLoraDelta(w: []f32, a_mat: []const f32, b_mat: []const f32, in: usize,
     for (0..in) |i| {
         const a_row = a_mat[i * rank ..][0..rank];
         const w_row = w[i * out ..][0..out];
-        for (0..out) |j| {
-            var acc: f64 = 0;
+        var j: usize = 0;
+        while (j + lanes <= out) : (j += lanes) {
+            var acc: Lanes = @splat(0);
             for (0..rank) |k| {
-                acc += @as(f64, a_row[k]) * @as(f64, b_mat[k * out + j]);
+                const av: Lanes = @splat(@as(f64, a_row[k]));
+                const bv: Lanes = @floatCast(@as(@Vector(lanes, f32), b_mat[k * out + j ..][0..lanes].*));
+                acc += av * bv;
             }
+            const wv: Lanes = @floatCast(@as(@Vector(lanes, f32), w_row[j..][0..lanes].*));
+            const res: Lanes = wv + @as(Lanes, @splat(sc)) * acc;
+            const narrow: @Vector(lanes, f32) = @floatCast(res);
+            w_row[j..][0..lanes].* = narrow;
+        }
+        while (j < out) : (j += 1) {
+            var acc: f64 = 0;
+            for (0..rank) |k| acc += @as(f64, a_row[k]) * @as(f64, b_mat[k * out + j]);
             w_row[j] = @floatCast(@as(f64, w_row[j]) + sc * acc);
         }
     }
@@ -954,4 +968,80 @@ test "loop fold: normalizeGramF64ToF32 enforces min_rows, normalizes by rows, an
     try testing.expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_nan, 64, 64));
     const bad_inf = [_]f64{ 1.0, std.math.inf(f64), 2.0, 3.0 };
     try testing.expectError(error.FoldGramNonFinite, normalizeGramF64ToF32(a, &bad_inf, 64, 64));
+}
+
+test "loop_fold: the eight-lane LoRA delta equals the per-column loop bit for bit" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(101);
+    const r = prng.random();
+    const cases = [_][3]usize{
+        .{ 0, 0, 0 },   .{ 1, 1, 1 },   .{ 2, 3, 7 },   .{ 3, 7, 8 },   .{ 7, 8, 15 },
+        .{ 8, 15, 16 }, .{ 15, 16, 17 }, .{ 16, 17, 31 }, .{ 17, 31, 32 }, .{ 31, 32, 33 },
+        .{ 33, 63, 64 }, .{ 64, 127, 128 }, .{ 128, 129, 255 }, .{ 256, 384, 512 },
+    };
+    for (cases) |c| {
+        const in = c[0];
+        const rank = c[1];
+        const out = c[2];
+        const want = try t.allocator.alloc(f32, in * out);
+        defer t.allocator.free(want);
+        const got = try t.allocator.alloc(f32, in * out);
+        defer t.allocator.free(got);
+        const am = try t.allocator.alloc(f32, in * rank);
+        defer t.allocator.free(am);
+        const bm = try t.allocator.alloc(f32, rank * out);
+        defer t.allocator.free(bm);
+        for (want) |*v| v.* = r.floatNorm(f32);
+        @memcpy(got, want);
+        for (am) |*v| v.* = r.floatNorm(f32);
+        for (bm) |*v| v.* = r.floatNorm(f32);
+        addLoraDeltaScalar(want, am, bm, in, rank, out, 0.37);
+        addLoraDelta(got, am, bm, in, rank, out, 0.37);
+        for (want, got) |x, y| try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+test "loop_fold: the eight-lane LoRA delta keeps NaN, Inf, subnormals and signed zeros" {
+    const t = std.testing;
+    const in = 17;
+    const rank = 9;
+    const out = 33;
+    const want = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(want);
+    const got = try t.allocator.alloc(f32, in * out);
+    defer t.allocator.free(got);
+    const am = try t.allocator.alloc(f32, in * rank);
+    defer t.allocator.free(am);
+    const bm = try t.allocator.alloc(f32, rank * out);
+    defer t.allocator.free(bm);
+    const specials = [_]f32{
+        0.0,               -0.0,              std.math.floatMin(f32), std.math.floatTrueMin(f32),
+        1e-38,             -1e-38,            std.math.floatMax(f32), -std.math.floatMax(f32),
+        std.math.inf(f32), -std.math.inf(f32), std.math.nan(f32),     1.0,
+        -1.0,              0.5,               -0.5,                   3.0,
+    };
+    for (want, 0..) |*v, i| v.* = specials[i % specials.len];
+    @memcpy(got, want);
+    for (am, 0..) |*v, i| v.* = specials[(i + 4) % specials.len];
+    for (bm, 0..) |*v, i| v.* = specials[(i + 11) % specials.len];
+    addLoraDeltaScalar(want, am, bm, in, rank, out, 0.37);
+    addLoraDelta(got, am, bm, in, rank, out, 0.37);
+    for (want, got) |x, y| {
+        if (std.math.isNan(x) and std.math.isNan(y)) continue;
+        try t.expectEqual(@as(u32, @bitCast(x)), @as(u32, @bitCast(y)));
+    }
+}
+
+/// The per-column scalar form `addLoraDelta` replaced, kept here as the reference.
+fn addLoraDeltaScalar(w: []f32, a_mat: []const f32, b_mat: []const f32, in: usize, rank: usize, out: usize, scale: f32) void {
+    const sc: f64 = scale;
+    for (0..in) |i| {
+        const a_row = a_mat[i * rank ..][0..rank];
+        const w_row = w[i * out ..][0..out];
+        for (0..out) |j| {
+            var acc: f64 = 0;
+            for (0..rank) |k| acc += @as(f64, a_row[k]) * @as(f64, b_mat[k * out + j]);
+            w_row[j] = @floatCast(@as(f64, w_row[j]) + sc * acc);
+        }
+    }
 }
