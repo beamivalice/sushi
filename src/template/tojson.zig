@@ -227,7 +227,136 @@ fn writeKey(m: *value.Meter, w: *std.ArrayList(u8), gpa: Allocator, k: Value, en
     }
 }
 
+fn writeUnicodeEscape(w: *std.ArrayList(u8), gpa: Allocator, code_unit: u16) error{OutOfMemory}!void {
+    @setRuntimeSafety(true);
+    const hex = "0123456789abcdef";
+    const buf = [6]u8{
+        '\\',
+        'u',
+        hex[(code_unit >> 12) & 0xF],
+        hex[(code_unit >> 8) & 0xF],
+        hex[(code_unit >> 4) & 0xF],
+        hex[code_unit & 0xF],
+    };
+    try w.appendSlice(gpa, &buf);
+}
+
+fn writeStringImpl(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, comptime ensure_ascii: bool) error{OutOfMemory}!void {
+    @setRuntimeSafety(true);
+    try w.ensureUnusedCapacity(gpa, std.math.add(usize, s.len, 2) catch return error.OutOfMemory);
+    try w.append(gpa, '"');
+
+    const V16 = @Vector(16, u8);
+    const B16 = @Vector(16, bool);
+    const all_true: B16 = @splat(true);
+    const v_space: V16 = @splat(0x20);
+    const v_ascii_span: V16 = @splat(0x5F); // 0x7F - 0x20: (v -% 0x20) >= 0x5F iff v < 0x20 or v >= 0x7F
+    const v_quote: V16 = @splat('"');
+    const v_bslash: V16 = @splat('\\');
+
+    var i: usize = 0;
+    while (i < s.len) {
+        const run_start = i;
+        while (i + 16 <= s.len) {
+            const v: V16 = s[i..][0..16].*;
+            const range_esc: B16 = if (ensure_ascii)
+                (v -% v_space) >= v_ascii_span
+            else
+                v < v_space;
+            const esc: B16 = @select(
+                bool,
+                range_esc,
+                all_true,
+                @select(bool, v == v_quote, all_true, v == v_bslash),
+            );
+            if (std.simd.firstTrue(esc)) |lane| {
+                i += @as(usize, lane);
+                break;
+            }
+            i += 16;
+        } else {
+            while (i < s.len) : (i += 1) {
+                const c = s[i];
+                const is_esc = if (ensure_ascii)
+                    (c < 0x20 or c >= 0x7F or c == '"' or c == '\\')
+                else
+                    (c < 0x20 or c == '"' or c == '\\');
+                if (is_esc) break;
+            }
+        }
+        if (i > run_start) {
+            try w.appendSlice(gpa, s[run_start..i]);
+        }
+        if (i == s.len) break;
+
+        const c = s[i];
+        if (ensure_ascii and c >= 0x80) {
+            const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            const end = @min(s.len, i + len);
+            const cp = utf8_seq.decode(s[i..end]) orelse 0xFFFD;
+            if (cp >= 0x10000) {
+                const v = cp - 0x10000;
+                try writeUnicodeEscape(w, gpa, @intCast(0xD800 + (v >> 10)));
+                try writeUnicodeEscape(w, gpa, @intCast(0xDC00 + (v & 0x3FF)));
+            } else {
+                try writeUnicodeEscape(w, gpa, @intCast(cp));
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+        switch (c) {
+            '"' => try w.appendSlice(gpa, "\\\""),
+            '\\' => try w.appendSlice(gpa, "\\\\"),
+            '\n' => try w.appendSlice(gpa, "\\n"),
+            '\r' => try w.appendSlice(gpa, "\\r"),
+            '\t' => try w.appendSlice(gpa, "\\t"),
+            0x7F => if (ensure_ascii) try w.appendSlice(gpa, "\\u007f") else unreachable,
+            0x08 => try w.appendSlice(gpa, "\\b"),
+            0x0C => try w.appendSlice(gpa, "\\f"),
+            0...0x07, 0x0B, 0x0E...0x1F => try writeUnicodeEscape(w, gpa, c),
+            else => unreachable,
+        }
+    }
+    try w.append(gpa, '"');
+}
+
 fn writeString(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, ensure_ascii: bool) error{OutOfMemory}!void {
+    @setRuntimeSafety(true);
+    if (ensure_ascii) {
+        return writeStringImpl(w, gpa, s, true);
+    } else {
+        return writeStringImpl(w, gpa, s, false);
+    }
+}
+
+const testing = std.testing;
+
+test "template tojson: a float prints as Python's repr" {
+    const cases = [_]struct { f: f64, want: []const u8 }{
+        .{ .f = 1.0, .want = "1.0" },
+        .{ .f = -0.0, .want = "-0.0" },
+        .{ .f = 0.1, .want = "0.1" },
+        .{ .f = 1e-05, .want = "1e-05" },
+        .{ .f = 0.0001, .want = "0.0001" },
+        .{ .f = 100000.0, .want = "100000.0" },
+        .{ .f = 1e16, .want = "1e+16" },
+        .{ .f = 1e15, .want = "1000000000000000.0" },
+        .{ .f = 3.141592653589793, .want = "3.141592653589793" },
+        .{ .f = 5e-324, .want = "5e-324" },
+        .{ .f = 1.7976931348623157e308, .want = "1.7976931348623157e+308" },
+        .{ .f = 1.2345678901234568e+29, .want = "1.2345678901234568e+29" },
+        .{ .f = 2.5e-8, .want = "2.5e-08" },
+    };
+    for (cases) |c| {
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(testing.allocator);
+        try writeFloatRepr(&out, testing.allocator, c.f);
+        try testing.expectEqualStrings(c.want, out.items);
+    }
+}
+
+fn writeStringScalarRef(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, ensure_ascii: bool) error{OutOfMemory}!void {
     @setRuntimeSafety(true);
     try w.append(gpa, '"');
     var i: usize = 0;
@@ -265,28 +394,128 @@ fn writeString(w: *std.ArrayList(u8), gpa: Allocator, s: []const u8, ensure_asci
     try w.append(gpa, '"');
 }
 
-const testing = std.testing;
+fn expectWriteStringParity(s: []const u8, ensure_ascii: bool) !void {
+    @setRuntimeSafety(true);
+    var ref_out = std.ArrayList(u8).empty;
+    defer ref_out.deinit(testing.allocator);
+    try writeStringScalarRef(&ref_out, testing.allocator, s, ensure_ascii);
 
-test "template tojson: a float prints as Python's repr" {
-    const cases = [_]struct { f: f64, want: []const u8 }{
-        .{ .f = 1.0, .want = "1.0" },
-        .{ .f = -0.0, .want = "-0.0" },
-        .{ .f = 0.1, .want = "0.1" },
-        .{ .f = 1e-05, .want = "1e-05" },
-        .{ .f = 0.0001, .want = "0.0001" },
-        .{ .f = 100000.0, .want = "100000.0" },
-        .{ .f = 1e16, .want = "1e+16" },
-        .{ .f = 1e15, .want = "1000000000000000.0" },
-        .{ .f = 3.141592653589793, .want = "3.141592653589793" },
-        .{ .f = 5e-324, .want = "5e-324" },
-        .{ .f = 1.7976931348623157e308, .want = "1.7976931348623157e+308" },
-        .{ .f = 1.2345678901234568e+29, .want = "1.2345678901234568e+29" },
-        .{ .f = 2.5e-8, .want = "2.5e-08" },
-    };
-    for (cases) |c| {
-        var out = std.ArrayList(u8).empty;
-        defer out.deinit(testing.allocator);
-        try writeFloatRepr(&out, testing.allocator, c.f);
-        try testing.expectEqualStrings(c.want, out.items);
+    var got_out = std.ArrayList(u8).empty;
+    defer got_out.deinit(testing.allocator);
+    try writeString(&got_out, testing.allocator, s, ensure_ascii);
+
+    try testing.expectEqualSlices(u8, ref_out.items, got_out.items);
+}
+
+test "template tojson: vectorized writeString matches scalar reference across boundary lengths" {
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 33, 64, 257 };
+
+    var plain_buf: [257]u8 = undefined;
+    for (&plain_buf, 0..) |*b, idx| {
+        const cand: u8 = @intCast(0x20 + (idx % 0x5F));
+        b.* = if (cand == '"' or cand == '\\') 'A' else cand;
     }
+
+    var dense_buf: [257]u8 = undefined;
+    const dense_pat = "\"\\\n\r\t\x08\x0c\x00\x1f\x7fa";
+    for (&dense_buf, 0..) |*b, idx| {
+        b.* = dense_pat[idx % dense_pat.len];
+    }
+
+    for ([_]bool{ false, true }) |ensure_ascii| {
+        for (lengths) |len| {
+            try expectWriteStringParity(plain_buf[0..len], ensure_ascii);
+            try expectWriteStringParity(dense_buf[0..len], ensure_ascii);
+        }
+    }
+}
+
+test "template tojson: vectorized writeString matches scalar reference for every special byte at every lane and tail" {
+    const specials = [_]u8{ '"', '\\', '\n', '\r', '\t', 0x08, 0x0C, 0x00, 0x1F, 0x7F };
+
+    for ([_]bool{ false, true }) |ensure_ascii| {
+        for (specials) |sp| {
+            for (0..16) |lane| {
+                var buf32: [32]u8 = @splat('x');
+                buf32[lane] = sp;
+                try expectWriteStringParity(&buf32, ensure_ascii);
+
+                var buf32_hi: [32]u8 = @splat('y');
+                buf32_hi[16 + lane] = sp;
+                try expectWriteStringParity(&buf32_hi, ensure_ascii);
+            }
+            for (1..16) |tail_len| {
+                var buf: [31]u8 = @splat('z');
+                for (0..tail_len) |tpos| {
+                    @memset(buf[0 .. 16 + tail_len], 'z');
+                    buf[16 + tpos] = sp;
+                    try expectWriteStringParity(buf[0 .. 16 + tail_len], ensure_ascii);
+                }
+            }
+        }
+
+        var all_bytes: [256]u8 = undefined;
+        for (&all_bytes, 0..) |*b, idx| {
+            b.* = @intCast(idx);
+            try expectWriteStringParity(all_bytes[idx .. idx + 1], ensure_ascii);
+        }
+        try expectWriteStringParity(&all_bytes, ensure_ascii);
+    }
+}
+
+test "template tojson: vectorized writeString matches scalar reference for UTF-8 and surrogate pairs at every lane and tail" {
+    const sequences = [_][]const u8{
+        // Valid 2, 3, and 4-byte UTF-8 (including U+1F600 emoji surrogate pair).
+        "\xC3\xA9",
+        "\xE4\xB8\xAD",
+        "\xF0\x9F\x98\x80",
+        // Invalid UTF-8 sequences: lone continuation, overlong, surrogate, out-of-range, truncated 2/3/4-byte, 0xFF.
+        "\x80",
+        "\xC0\xAF",
+        "\xED\xA0\x80",
+        "\xF4\x90\x80\x80",
+        "\xC3",
+        "\xE4\xB8",
+        "\xF0\x9F\x98",
+        "\xFF",
+    };
+
+    for ([_]bool{ false, true }) |ensure_ascii| {
+        for (sequences) |seq| {
+            // Place at every lane 0..15 (especially lane 15 straddling into chunk 1) and in chunk 1 / tail.
+            for (0..16) |lane| {
+                var buf: [48]u8 = @splat('a');
+                @memcpy(buf[lane..][0..seq.len], seq);
+                try expectWriteStringParity(&buf, ensure_ascii);
+                try expectWriteStringParity(buf[0 .. lane + seq.len], ensure_ascii);
+
+                var buf_hi: [48]u8 = @splat('b');
+                @memcpy(buf_hi[16 + lane ..][0..seq.len], seq);
+                try expectWriteStringParity(&buf_hi, ensure_ascii);
+                try expectWriteStringParity(buf_hi[0 .. 16 + lane + seq.len], ensure_ascii);
+            }
+            // Place in the < 16-byte tail after a full 16-byte chunk.
+            for (1..16) |tail_len| {
+                var buf: [36]u8 = @splat('c');
+                const start = 16 + tail_len - 1;
+                @memcpy(buf[start..][0..seq.len], seq);
+                try expectWriteStringParity(buf[0 .. start + seq.len], ensure_ascii);
+            }
+        }
+    }
+
+    // Verify exact UTF-16 surrogate pair encoding for U+1F600 and 0x7F handling.
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(testing.allocator);
+    try writeString(&out, testing.allocator, "0123456789abcde\xF0\x9F\x98\x80\x7F", true);
+    try testing.expectEqualStrings("\"0123456789abcde\\ud83d\\ude00\\u007f\"", out.items);
+
+    out.clearRetainingCapacity();
+    try writeString(&out, testing.allocator, "0123456789abcde\xF0\x9F\x98\x80\x7F", false);
+    try testing.expectEqualStrings("\"0123456789abcde\xF0\x9F\x98\x80\x7F\"", out.items);
+
+    // ensure_ascii=false still escapes a quote even after a truncated UTF-8 lead byte.
+    out.clearRetainingCapacity();
+    try writeString(&out, testing.allocator, "0123456789abcde\xC3\"", false);
+    try testing.expectEqualStrings("\"0123456789abcde\xC3\\\"\"", out.items);
 }
