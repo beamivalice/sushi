@@ -106,6 +106,10 @@ pub fn run(
     var stop_gate = stop_seq_mod.Gate{ .stops = rs.cfg.stop_sequences };
     defer stop_gate.deinit(allocator);
     var reply_dec: reply_tags.ReplyDecoder = .{ .reading = rs.cfg.reading };
+    var raw_buf: std.ArrayList(u8) = .empty;
+    defer raw_buf.deinit(allocator);
+    var tok_buf: std.ArrayList(u8) = .empty;
+    defer tok_buf.deinit(allocator);
     var stopped = false;
     var tail_flush = false;
     var reply_over = false;
@@ -174,18 +178,16 @@ pub fn run(
             client_gone = true;
             break;
         }
-        const token_text = if (reply_over)
-            try allocator.alloc(u8, 0)
+        const token_text: []const u8 = if (reply_over)
+            ""
         else if (tail_flush)
-            try stop_gate.finishWith(allocator, reply_dec.flush())
+            try stop_gate.finishWithInto(allocator, reply_dec.flush(), &tok_buf)
         else blk: {
-            const raw_decoded = try reply_dec.decode(allocator, cfg.tok, token_id);
-            defer allocator.free(raw_decoded);
+            const raw_decoded = try reply_dec.decodeInto(allocator, cfg.tok, token_id, &raw_buf);
             const span = if (ts.slot) |s| s.constraintPayloadStart() else null;
             rs.noteToken(raw_decoded.len, span);
-            break :blk try stop_gate.push(allocator, raw_decoded);
+            break :blk try stop_gate.pushInto(allocator, raw_decoded, &tok_buf);
         };
-        defer allocator.free(token_text);
 
         stopped = stop_gate.matched != null;
         if (stopped) {
@@ -964,5 +966,120 @@ test "H1-01: mid-stream and tail emitEvents write failures classify as client_di
         var sink = FailingSink{ .fail_on_call = 1, .fail_err = error.OutOfMemory };
         try testing.expectError(error.OutOfMemory, run(a, &conn, &sub.ts, &rs, .{ .request_id = 103, .tok = &tok, .sch = &sch }, &sink));
         try testing.expect(!sub.slot.cancelled.load(.acquire));
+    }
+}
+
+test "StreamPump.run: O(1) steady-state allocations over 1,000 streamed tokens with and without stop sequences" {
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        alloc_count: usize = 0,
+        remap_count: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_count += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remap_count += 1;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const CountingSink = struct {
+        content_bytes: usize = 0,
+        reasoning_bytes: usize = 0,
+        fn emitEvents(self: *@This(), evs: []const reply_stream.Event) !void {
+            for (evs) |ev| switch (ev) {
+                .reasoning_delta => |d| self.reasoning_bytes += d.len,
+                .content_delta => |d| self.content_bytes += d.len,
+                else => {},
+            };
+        }
+    };
+
+    // Exercise 1,000 tokens with think block, split 4-byte UTF-8, partial stop prefix "ST" + non-match "X",
+    // and both empty and active stop sequences.
+    const stop_sets = [_][]const []const u8{
+        &.{},
+        &.{ "STOP", "\n\nUser:" },
+    };
+    const body = [_]u32{ 'a', 'b', 'c', 0xF0, 0x9F, 0x8E, 0x89, 'S', 'T', 'X' };
+
+    for (stop_sets) |stops| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+
+        var ts = StreamingTokenStream{ .mode = .regular, .eos_token_ids = &.{} };
+        defer ts.deinit(a);
+        try ts.pending_buf.append(a, open_id);
+        for ("plan") |ch| try ts.pending_buf.append(a, ch);
+        try ts.pending_buf.append(a, close_id);
+        for (0..1000) |i| try ts.pending_buf.append(a, body[i % body.len]);
+
+        var counter = CountingAllocator{ .child = a };
+        var rs = ReplyStream.init(.{
+            .reading = .token,
+            .prompt_opened_think = false,
+            .stop_sequences = stops,
+        });
+        defer rs.deinit(counter.allocator());
+
+        var sink = CountingSink{};
+        var pr = try run(counter.allocator(), &conn, &ts, &rs, .{ .request_id = 200, .tok = &tok, .sch = &sch }, &sink);
+        defer pr.deinit(counter.allocator());
+
+        try testing.expect(!pr.client_gone);
+        try testing.expect(!pr.stopped);
+        try testing.expectEqual(@as(usize, 4), sink.reasoning_bytes);
+        try testing.expectEqual(@as(usize, 1000), sink.content_bytes);
+        // Must be O(1) warmup allocations, far below O(N) per-token allocations.
+        try testing.expect(counter.alloc_count + counter.remap_count < 32);
     }
 }

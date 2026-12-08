@@ -197,8 +197,15 @@ pub const Gate = struct {
         return self.held.items.len > 0 or self.carry_len > 0;
     }
 
-    /// Feed one token's decoded bytes; the result is the text safe to deliver now (caller frees).
-    pub fn push(self: *Gate, allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+    /// Feed one token's decoded bytes into `out` (reusing its capacity), returning the slice safe to deliver now.
+    /// In the common no-stop, clean-UTF-8 case, returns `text` directly with zero copies and zero allocations;
+    /// callers must not mutate `text` before consuming the returned slice.
+    pub fn pushInto(self: *Gate, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(u8)) ![]const u8 {
+        if (self.stops.len == 0 and self.carry_len == 0 and self.held.items.len == 0 and utf8TrailingIncomplete(text) == 0) {
+            out.clearRetainingCapacity();
+            self.released += text.len;
+            return text;
+        }
         try self.held.appendSlice(allocator, self.carry[0..self.carry_len]);
         self.carry_len = 0;
         try self.held.appendSlice(allocator, text);
@@ -206,7 +213,16 @@ pub const Gate = struct {
         @memcpy(self.carry[0..tail], self.held.items[self.held.items.len - tail ..]);
         self.carry_len = @intCast(tail);
         self.held.shrinkRetainingCapacity(self.held.items.len - tail);
-        return self.release(allocator, false);
+        return self.releaseInto(allocator, false, out);
+    }
+
+    /// Feed one token's decoded bytes; the result is the text safe to deliver now (caller frees).
+    pub fn push(self: *Gate, allocator: std.mem.Allocator, text: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        const piece = try self.pushInto(allocator, text, &out);
+        if (out.items.len == 0 and piece.len > 0) return allocator.dupe(u8, piece);
+        return out.toOwnedSlice(allocator);
     }
 
     /// The generation ended: resolve what is held (a stop that completed, else the plain tail) with
@@ -215,28 +231,42 @@ pub const Gate = struct {
         return self.finishWith(allocator, "");
     }
 
-    /// `finish`, appending any trailing plain bytes a streaming decoder held (`reply_tags.ReplyDecoder.flush`).
-    pub fn finishWith(self: *Gate, allocator: std.mem.Allocator, extra: []const u8) ![]u8 {
+    /// `finish`, appending any trailing plain bytes a streaming decoder held (`reply_tags.ReplyDecoder.flush`),
+    /// writing released bytes into `out` (reusing its capacity) and returning `out.items`.
+    pub fn finishWithInto(self: *Gate, allocator: std.mem.Allocator, extra: []const u8, out: *std.ArrayList(u8)) ![]const u8 {
         try self.held.appendSlice(allocator, self.carry[0..self.carry_len]);
         self.carry_len = 0;
         try self.held.appendSlice(allocator, extra);
-        return self.release(allocator, true);
+        return self.releaseInto(allocator, true, out);
     }
 
-    fn release(self: *Gate, allocator: std.mem.Allocator, final: bool) ![]u8 {
+    /// `finish`, appending any trailing plain bytes a streaming decoder held (`reply_tags.ReplyDecoder.flush`).
+    pub fn finishWith(self: *Gate, allocator: std.mem.Allocator, extra: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        _ = try self.finishWithInto(allocator, extra, &out);
+        return out.toOwnedSlice(allocator);
+    }
+
+    fn releaseInto(self: *Gate, allocator: std.mem.Allocator, final: bool, out: *std.ArrayList(u8)) ![]const u8 {
+        out.clearRetainingCapacity();
         const buf = self.held.items;
         const wait_from = if (final) buf.len else pendingStart(buf, self.stops);
         var n = wait_from;
+        var matched_stop: ?[]const u8 = null;
         // A completed stop waits for a held prefix that starts EARLIER: it could still complete as the earlier match.
         if (earliest(buf, self.stops)) |hit| if (hit.index <= wait_from) {
             n = hit.index;
+            matched_stop = hit.stop;
+        };
+        try out.appendSlice(allocator, buf[0..n]);
+        if (matched_stop) |stop| {
             if (self.matched == null) {
                 var line: [160]u8 = undefined;
-                log.info("{s}\n", .{matchLine(&line, hit.stop)});
+                log.info("{s}\n", .{matchLine(&line, stop)});
             }
-            self.matched = hit.stop;
-        };
-        const out = try allocator.dupe(u8, buf[0..n]);
+            self.matched = stop;
+        }
         self.released += n;
         if (self.matched != null) {
             self.held.clearRetainingCapacity();
@@ -244,7 +274,7 @@ pub const Gate = struct {
             std.mem.copyForwards(u8, buf[0 .. buf.len - n], buf[n..]);
             self.held.shrinkRetainingCapacity(buf.len - n);
         }
-        return out;
+        return out.items;
     }
 };
 
@@ -511,5 +541,250 @@ test "streaming reply decode matches whole decodeReply on split tag_lead UTF-8 b
             try streamed.appendSlice(a, tail);
         }
         try std.testing.expectEqualStrings(whole, streamed.items);
+    }
+}
+
+test "Gate.pushInto and finishWithInto: bit-exact parity with push and finishWith plus zero-copy fast path" {
+    const a = std.testing.allocator;
+    const lead = reply_tags.Reading.call_token.lead();
+
+    const Case = struct {
+        fragments: []const []const u8,
+        stops: []const []const u8,
+        extra: []const u8 = "",
+    };
+
+    const cases = [_]Case{
+        // No stops, clean ASCII (fast path)
+        .{ .fragments = &.{ "hello", " ", "world", "!" }, .stops = &.{} },
+        // No stops, split 4-byte UTF-8 emoji across tokens + clean ASCII before and after
+        .{ .fragments = &.{ "hi ", "\xF0\x9F", "\x8E\x89", " clean" }, .stops = &.{} },
+        // No stops, incomplete UTF-8 at EOF flushed via finishWithInto
+        .{ .fragments = &.{ "tail", "\xE2\x82" }, .stops = &.{}, .extra = "\xAC" },
+        // Active stop: partial prefix held then matched
+        .{ .fragments = &.{ "alpha", "ST", "OP", "beta" }, .stops = &.{"STOP"} },
+        // Active stop: partial prefix held then diverged (non-match release), then trailing partial flushed
+        .{ .fragments = &.{ "a", "ST", "X", "b", "ST", "O" }, .stops = &.{"STOP"} },
+        // Overlapping stops where shorter waits for earlier longer prefix
+        .{ .fragments = &.{ "x", "A", "B", "C", "D", "y" }, .stops = &.{ "ABCD", "BC" } },
+        .{ .fragments = &.{ "x", "A", "B", "C", "X", "y" }, .stops = &.{ "ABCD", "BC" } },
+        // Structural tag lead across stop boundary
+        .{ .fragments = &.{ "plan\n", lead, "</think>", "answer" }, .stops = &.{"\n</think>"} },
+        // Empty stop list with structural tag lead (fast path must still preserve lead)
+        .{ .fragments = &.{ "a", lead, "<think>", "b" }, .stops = &.{} },
+    };
+
+    for (cases) |c| {
+        var g_alloc = Gate{ .stops = c.stops };
+        defer g_alloc.deinit(a);
+        var g_into = Gate{ .stops = c.stops };
+        defer g_into.deinit(a);
+
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(a);
+        var acc_alloc: std.ArrayList(u8) = .empty;
+        defer acc_alloc.deinit(a);
+        var acc_into: std.ArrayList(u8) = .empty;
+        defer acc_into.deinit(a);
+
+        for (c.fragments) |frag| {
+            const p_alloc = try g_alloc.push(a, frag);
+            defer a.free(p_alloc);
+            const p_into = try g_into.pushInto(a, frag, &out_buf);
+
+            try std.testing.expectEqualStrings(p_alloc, p_into);
+            try std.testing.expectEqual(g_alloc.released, g_into.released);
+            try std.testing.expectEqual(g_alloc.hasHeld(), g_into.hasHeld());
+            try std.testing.expectEqual(g_alloc.matched != null, g_into.matched != null);
+            if (g_alloc.matched) |m| try std.testing.expectEqualStrings(m, g_into.matched.?);
+
+            try acc_alloc.appendSlice(a, p_alloc);
+            try acc_into.appendSlice(a, p_into);
+            if (g_alloc.matched != null) break;
+        }
+        if (g_alloc.matched == null and (g_alloc.hasHeld() or c.extra.len > 0)) {
+            const f_alloc = try g_alloc.finishWith(a, c.extra);
+            defer a.free(f_alloc);
+            const f_into = try g_into.finishWithInto(a, c.extra, &out_buf);
+            try std.testing.expectEqualStrings(f_alloc, f_into);
+            try std.testing.expectEqual(g_alloc.released, g_into.released);
+            try acc_alloc.appendSlice(a, f_alloc);
+            try acc_into.appendSlice(a, f_into);
+        }
+        try std.testing.expectEqualStrings(acc_alloc.items, acc_into.items);
+    }
+
+    // Verify zero-copy fast-path returns the exact input slice pointer without touching `out` or `held`.
+    {
+        var g = Gate{ .stops = &.{} };
+        defer g.deinit(a);
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(a);
+        const tok = "hello UTF-8 \xF0\x9F\x8E\x89";
+        const got = try g.pushInto(a, tok, &out_buf);
+        try std.testing.expectEqual(tok.ptr, got.ptr);
+        try std.testing.expectEqual(tok.len, got.len);
+        try std.testing.expectEqual(tok.len, g.released);
+        try std.testing.expectEqual(@as(usize, 0), out_buf.capacity);
+        try std.testing.expectEqual(@as(usize, 0), g.held.capacity);
+    }
+}
+
+test "ReplyDecoder.decodeInto + Gate.pushInto: O(1) allocations over 1,000 streamed tokens vs O(N) before" {
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        alloc_count: usize = 0,
+        remap_count: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_count += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remap_count += 1;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const a = std.testing.allocator;
+    const tokenizer_mod = @import("text/tokenizer.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    // Pattern includes special tokens, ASCII, split UTF-8, and partial stop prefixes ("ST" then "X").
+    const pattern = [_]u32{ open_id, 'a', 'b', 'c', 0xF0, 0x9F, 0x8E, 0x89, 'S', 'T', 'X', close_id };
+
+    const stop_sets = [_][]const []const u8{
+        &.{},
+        &.{ "STOP", "\n\nUser:" },
+    };
+
+    for (stop_sets) |stops| {
+        // Baseline: allocating decode + push scales linearly (O(N) heap allocations across 1,000 tokens;
+        // held UTF-8 carry / stop-prefix tokens return empty slices without allocating).
+        var baseline_counter = CountingAllocator{ .child = a };
+        {
+            const ca = baseline_counter.allocator();
+            var dec: reply_tags.ReplyDecoder = .{ .reading = .call_token };
+            var gate = Gate{ .stops = stops };
+            defer gate.deinit(ca);
+            for (0..1000) |i| {
+                const raw = try dec.decode(ca, &tok, pattern[i % pattern.len]);
+                defer ca.free(raw);
+                const piece = try gate.push(ca, raw);
+                defer ca.free(piece);
+            }
+        }
+        try std.testing.expect(baseline_counter.alloc_count >= 1500);
+
+        // Optimized: decodeInto + pushInto does O(1) warmup allocations and 0 steady-state allocations over 1,000 tokens.
+        var opt_counter = CountingAllocator{ .child = a };
+        {
+            const ca = opt_counter.allocator();
+            var dec: reply_tags.ReplyDecoder = .{ .reading = .call_token };
+            var gate = Gate{ .stops = stops };
+            defer gate.deinit(ca);
+            var raw_buf: std.ArrayList(u8) = .empty;
+            defer raw_buf.deinit(ca);
+            var tok_buf: std.ArrayList(u8) = .empty;
+            defer tok_buf.deinit(ca);
+
+            // Warmup: one full pattern.
+            for (pattern) |id| {
+                const raw = try dec.decodeInto(ca, &tok, id, &raw_buf);
+                _ = try gate.pushInto(ca, raw, &tok_buf);
+            }
+            const after_warmup = opt_counter.alloc_count + opt_counter.remap_count;
+            try std.testing.expect(after_warmup <= 8);
+
+            // 1,000 steady-state tokens: strictly 0 allocations.
+            var delivered: usize = 0;
+            for (0..1000) |i| {
+                const raw = try dec.decodeInto(ca, &tok, pattern[i % pattern.len], &raw_buf);
+                const piece = try gate.pushInto(ca, raw, &tok_buf);
+                delivered += piece.len;
+            }
+            if (gate.hasHeld() or dec.hasHeld()) {
+                const tail = try gate.finishWithInto(ca, dec.flush(), &tok_buf);
+                delivered += tail.len;
+            }
+            try std.testing.expect(delivered > 0);
+            try std.testing.expectEqual(after_warmup, opt_counter.alloc_count + opt_counter.remap_count);
+        }
+    }
+
+    // Pure ASCII 1,000 tokens without stops: baseline allocates >= 2,000 times (decode + push per token),
+    // while decodeInto + pushInto warms raw_buf once (<= 2 allocs) and performs 0 steady-state allocs.
+    {
+        var base_ascii = CountingAllocator{ .child = a };
+        {
+            const ca = base_ascii.allocator();
+            var dec: reply_tags.ReplyDecoder = .{ .reading = .text };
+            var gate = Gate{ .stops = &.{} };
+            defer gate.deinit(ca);
+            for (0..1000) |i| {
+                const raw = try dec.decode(ca, &tok, @intCast('a' + (i % 26)));
+                defer ca.free(raw);
+                const piece = try gate.push(ca, raw);
+                defer ca.free(piece);
+            }
+        }
+        try std.testing.expect(base_ascii.alloc_count >= 2000);
+
+        var opt_ascii = CountingAllocator{ .child = a };
+        {
+            const ca = opt_ascii.allocator();
+            var dec: reply_tags.ReplyDecoder = .{ .reading = .text };
+            var gate = Gate{ .stops = &.{} };
+            defer gate.deinit(ca);
+            var raw_buf: std.ArrayList(u8) = .empty;
+            defer raw_buf.deinit(ca);
+            var tok_buf: std.ArrayList(u8) = .empty;
+            defer tok_buf.deinit(ca);
+
+            _ = try gate.pushInto(ca, try dec.decodeInto(ca, &tok, 'a', &raw_buf), &tok_buf);
+            const after_warmup = opt_ascii.alloc_count + opt_ascii.remap_count;
+            try std.testing.expect(after_warmup <= 2);
+
+            var delivered: usize = 0;
+            for (0..1000) |i| {
+                const raw = try dec.decodeInto(ca, &tok, @intCast('a' + (i % 26)), &raw_buf);
+                const piece = try gate.pushInto(ca, raw, &tok_buf);
+                delivered += piece.len;
+            }
+            try std.testing.expectEqual(@as(usize, 1000), delivered);
+            try std.testing.expectEqual(after_warmup, opt_ascii.alloc_count + opt_ascii.remap_count);
+            try std.testing.expectEqual(@as(usize, 0), tok_buf.capacity);
+            try std.testing.expectEqual(@as(usize, 0), gate.held.capacity);
+        }
     }
 }

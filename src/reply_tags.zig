@@ -408,48 +408,67 @@ pub const ReplyDecoder = struct {
         return .{ .flush_end = flush_end, .token_from = flush_end, .token_to = out.items.len };
     }
 
-    pub fn decode(self: *ReplyDecoder, allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32) ![]u8 {
-        if (self.reading == .text) return tok.decode(allocator, &.{id});
+    /// Single-token counterpart to `decode` that reuses caller-owned `out` (cleared via `clearRetainingCapacity`),
+    /// avoiding per-token heap allocations once warmed. Returned slice borrows `out` until the next `out` mutation.
+    pub fn decodeInto(
+        self: *ReplyDecoder,
+        allocator: std.mem.Allocator,
+        tok: *const Tokenizer,
+        token_id: u32,
+        out: *std.ArrayList(u8),
+    ) ![]const u8 {
+        out.clearRetainingCapacity();
+        if (self.reading == .text) {
+            try tok.decodeAppend(allocator, token_id, out);
+            return out.items;
+        }
         const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
-        if (markedSpelling(tok, self.reading, think, id)) |spelling| {
+        if (markedSpelling(tok, self.reading, think, token_id)) |spelling| {
             const n = self.carry_len;
-            const out = try allocator.alloc(u8, n + tag_lead.len + spelling.len);
-            @memcpy(out[0..n], self.carry[0..n]);
-            self.carry_len = 0;
-            @memcpy(out[n..][0..tag_lead.len], tag_lead);
-            @memcpy(out[n + tag_lead.len ..], spelling);
-            return out;
+            try out.ensureUnusedCapacity(allocator, n + tag_lead.len + spelling.len);
+            if (n > 0) {
+                out.appendSliceAssumeCapacity(self.carry[0..n]);
+                self.carry_len = 0;
+            }
+            out.appendSliceAssumeCapacity(tag_lead);
+            out.appendSliceAssumeCapacity(spelling);
+            return out.items;
         }
-        const raw = try tok.decode(allocator, &.{id});
-        defer allocator.free(raw);
-        if (self.carry_len == 0 and std.mem.indexOfScalar(u8, raw, tag_lead[0]) == null) {
-            return allocator.dupe(u8, raw);
+        if (self.carry_len > 0) {
+            try out.appendSlice(allocator, self.carry[0..self.carry_len]);
         }
-        var combined = std.ArrayList(u8).empty;
-        defer combined.deinit(allocator);
-        try combined.ensureTotalCapacity(allocator, self.carry_len + raw.len);
-        combined.appendSliceAssumeCapacity(self.carry[0..self.carry_len]);
-        combined.appendSliceAssumeCapacity(raw);
+        try tok.decodeAppend(allocator, token_id, out);
         self.carry_len = 0;
 
-        var out = std.ArrayList(u8).empty;
-        errdefer out.deinit(allocator);
+        if (std.mem.indexOfScalar(u8, out.items, tag_lead[0]) == null) {
+            return out.items;
+        }
+        // `tag_lead` (U+FDD1) and U+FFFD are both 3 UTF-8 bytes, so sanitization is strictly in-place.
+        comptime std.debug.assert(tag_lead.len == "\u{fffd}".len);
         var from: usize = 0;
-        while (std.mem.indexOfPos(u8, combined.items, from, tag_lead)) |at| {
-            try out.appendSlice(allocator, combined.items[from..at]);
-            try out.appendSlice(allocator, "\u{fffd}");
+        while (std.mem.indexOfPos(u8, out.items, from, tag_lead)) |at| {
+            @memcpy(out.items[at..][0..tag_lead.len], "\u{fffd}");
             from = at + tag_lead.len;
         }
-        const tail = combined.items[from..];
+        const tail = out.items[from..];
         const hold: usize = if (std.mem.endsWith(u8, tail, tag_lead[0..2]))
             2
         else if (std.mem.endsWith(u8, tail, tag_lead[0..1]))
             1
         else
             0;
-        try out.appendSlice(allocator, tail[0 .. tail.len - hold]);
-        @memcpy(self.carry[0..hold], tail[tail.len - hold ..]);
-        self.carry_len = @intCast(hold);
+        if (hold > 0) {
+            @memcpy(self.carry[0..hold], tail[tail.len - hold ..]);
+            self.carry_len = @intCast(hold);
+            out.shrinkRetainingCapacity(out.items.len - hold);
+        }
+        return out.items;
+    }
+
+    pub fn decode(self: *ReplyDecoder, allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(allocator);
+        _ = try self.decodeInto(allocator, tok, id, &out);
         return out.toOwnedSlice(allocator);
     }
 };
@@ -758,4 +777,155 @@ test "partialTagTailLen: a chunk's trailing partial opener or closer prefix is h
     // An empty tag in the list holds nothing (and never underflows).
     try testing.expectEqual(@as(usize, 0), partialTagTailLen("x", &.{""}));
     try testing.expectEqual(@as(usize, 1), partialTagTailLen("a <", &.{ "", "<think>" }));
+}
+
+test "ReplyDecoder.decodeInto: bit-exact parity with decode and decodeReply across readings, UTF-8, and tag_lead splits" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    const addPlainToken = struct {
+        fn run(t: *Tokenizer, arena: std.mem.Allocator, id: u32, raw_bytes: []const u8) !void {
+            var enc = std.ArrayList(u8).empty;
+            defer enc.deinit(arena);
+            for (raw_bytes) |b| {
+                var buf: [4]u8 = undefined;
+                const n = try std.unicode.utf8Encode(t.byte_to_unicode[b], &buf);
+                try enc.appendSlice(arena, buf[0..n]);
+            }
+            try t.id_to_token.put(id, try arena.dupe(u8, enc.items));
+        }
+    }.run;
+
+    const whole_lead_id: u32 = 300;
+    const mixed_lead_id: u32 = 301;
+    const multi_word_id: u32 = 302;
+    try addPlainToken(&tok, arena_state.allocator(), whole_lead_id, "\u{fdd1}");
+    try addPlainToken(&tok, arena_state.allocator(), mixed_lead_id, "pre\u{fdd1}mid\u{fdd1}\xEF\xB7");
+    try addPlainToken(&tok, arena_state.allocator(), multi_word_id, "hello world!");
+
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+
+    const seq = [_]u32{
+        open_id, 'p', 'l', 'a', 'n',
+        0xF0, 0x9F, 0x8E, 0x89, // 4-byte emoji split across tokens
+        0xEF, 0xB7, 0x91, // split tag_lead -> U+FFFD
+        0xEF, 0xB7, 0x90, // U+FDD0 (shares 2-byte prefix with tag_lead)
+        0xEF, 0xEF, 0xB7, 0x91, // stray 0xEF followed by split tag_lead
+        whole_lead_id, mixed_lead_id, 0x91, // carried 0xEF 0xB7 completed by 0x91
+        0xEF,          0xB7,    close_id, // partial carry flushed before special token
+        multi_word_id, call_id, 'o',
+        'k',
+        0xEF, 0xB7, // trailing carry flushed at EOF
+    };
+
+    for ([_]Reading{ .text, .token, .call_token, .dsml }) |reading| {
+        const whole = try decodeReply(a, &tok, reading, &seq);
+        defer a.free(whole);
+
+        var dec_alloc: ReplyDecoder = .{ .reading = reading };
+        var dec_into: ReplyDecoder = .{ .reading = reading };
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        var all_alloc: std.ArrayList(u8) = .empty;
+        defer all_alloc.deinit(a);
+        var all_into: std.ArrayList(u8) = .empty;
+        defer all_into.deinit(a);
+
+        for (seq) |id| {
+            const a_piece = try dec_alloc.decode(a, &tok, id);
+            defer a.free(a_piece);
+            const i_piece = try dec_into.decodeInto(a, &tok, id, &buf);
+            // Every single token's emitted bytes and carry state must be bit-exact.
+            try testing.expectEqualStrings(a_piece, i_piece);
+            try testing.expectEqual(dec_alloc.hasHeld(), dec_into.hasHeld());
+            try all_alloc.appendSlice(a, a_piece);
+            try all_into.appendSlice(a, i_piece);
+        }
+        try all_alloc.appendSlice(a, dec_alloc.flush());
+        try all_into.appendSlice(a, dec_into.flush());
+
+        try testing.expectEqualStrings(whole, all_alloc.items);
+        try testing.expectEqualStrings(whole, all_into.items);
+    }
+}
+
+test "ReplyDecoder.decodeInto: zero steady-state allocations over 1,000 tokens" {
+    const CountingAllocator = struct {
+        child: std.mem.Allocator,
+        alloc_count: usize = 0,
+        remap_count: usize = 0,
+
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.alloc_count += 1;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.remap_count += 1;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+
+    const pattern = [_]u32{ open_id, 'h', 'e', 'l', 'l', 'o', 0xEF, 0xB7, 0x91, close_id, 'w', 'o', 'r', 'l', 'd', call_id };
+
+    for ([_]Reading{ .text, .call_token }) |reading| {
+        var counter = CountingAllocator{ .child = a };
+        const ca = counter.allocator();
+
+        var dec: ReplyDecoder = .{ .reading = reading };
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(ca);
+
+        // Warmup pass over one full pattern so `buf` reaches steady-state capacity.
+        for (pattern) |id| _ = try dec.decodeInto(ca, &tok, id, &buf);
+        const allocs_after_warmup = counter.alloc_count + counter.remap_count;
+        try testing.expect(allocs_after_warmup <= 4);
+
+        // 1,000 steady-state tokens must perform 0 heap allocations.
+        var total_bytes: usize = 0;
+        for (0..1000) |i| {
+            const piece = try dec.decodeInto(ca, &tok, pattern[i % pattern.len], &buf);
+            total_bytes += piece.len;
+        }
+        try testing.expect(total_bytes > 0);
+        try testing.expectEqual(allocs_after_warmup, counter.alloc_count + counter.remap_count);
+    }
 }
