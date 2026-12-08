@@ -448,6 +448,89 @@ fn snapshotOptionalSpecs(arrays_on: ?mlx.mlx_stream, dflash: ?DflashCommit, mtp:
 
 /// The `last_used` of the oldest session RAM keeps whatever the allowance: the `session_floor`th most recently used.
 pub fn keptFromEntries(entries: []const Entry, session_floor: u32) u64 {
+    return keptFromTimes(Entry, entries, session_floor);
+}
+
+/// `keptFromEntries` over any entry carrying `last_used`: `session_floor` passes, each the largest
+/// `last_used` strictly below the previous pass's bound, 8 lanes at a time.
+fn keptFromTimes(comptime E: type, entries: []const E, session_floor: u32) u64 {
+    var bound: u64 = std.math.maxInt(u64);
+    for (0..@max(session_floor, 1)) |_| {
+        var best: u64 = 0;
+        var found = false;
+        var i: usize = 0;
+        while (i + 8 <= entries.len) : (i += 8) {
+            const v: @Vector(8, u64) = .{
+                entries[i].last_used,     entries[i + 1].last_used,
+                entries[i + 2].last_used, entries[i + 3].last_used,
+                entries[i + 4].last_used, entries[i + 5].last_used,
+                entries[i + 6].last_used, entries[i + 7].last_used,
+            };
+            const below = v < @as(@Vector(8, u64), @splat(bound));
+            if (!@reduce(.Or, below)) continue;
+            const cand = @select(u64, below, v, @as(@Vector(8, u64), @splat(0)));
+            const block_max: u64 = @reduce(.Max, cand);
+            if (!found or block_max > best) {
+                best = block_max;
+                found = true;
+            }
+        }
+        while (i < entries.len) : (i += 1) {
+            const x = entries[i].last_used;
+            if (x < bound and (!found or x > best)) {
+                best = x;
+                found = true;
+            }
+        }
+        if (!found) break;
+        bound = best;
+    }
+    return bound;
+}
+
+/// Least-recently-used idle entry (never a session RAM keeps, `keptFrom`; never a vision entry).
+pub fn oldestIdleIndexIn(entries: []const Entry, keep_from: u64, durable_only: bool) ?usize {
+    return oldestIdleIndexInAny(Entry, entries, keep_from, durable_only);
+}
+
+/// `oldestIdleIndexIn` over any entry carrying `last_used`, `vision_key`, `checkout` and
+/// `spill_durable`: ineligible lanes become `maxInt(u64)`, so only an eligible lane can win, and
+/// `@ctz` of the lowest hit reproduces the scalar's first-index-wins rule.
+fn oldestIdleIndexInAny(comptime E: type, entries: []const E, keep_from: u64, durable_only: bool) ?usize {
+    var best: ?usize = null;
+    var best_used: u64 = std.math.maxInt(u64);
+    var i: usize = 0;
+    while (i + 8 <= entries.len) : (i += 8) {
+        var used: @Vector(8, u64) = undefined;
+        inline for (0..8) |k| {
+            const e = entries[i + k];
+            const eligible = e.last_used < keep_from and e.vision_key == 0 and
+                e.checkout == null and (!durable_only or e.spill_durable);
+            used[k] = if (eligible) e.last_used else std.math.maxInt(u64);
+        }
+        const block_min: u64 = @reduce(.Min, used);
+        if (block_min < best_used) {
+            const hit = used == @as(@Vector(8, u64), @splat(block_min));
+            best_used = block_min;
+            best = i + @ctz(@as(u8, @bitCast(hit)));
+        }
+    }
+    while (i < entries.len) : (i += 1) {
+        const e = entries[i];
+        if (e.last_used >= keep_from) continue;
+        if (e.vision_key != 0) continue;
+        if (e.checkout != null) continue;
+        if (durable_only and !e.spill_durable) continue;
+        if (e.last_used < best_used) {
+            best_used = e.last_used;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/// The scalar `keptFromEntries` the vector scan must reproduce, over the same stub.
+fn keptFromTimesScalar(comptime E: type, entries: []const E, session_floor: u32) u64 {
     var bound: u64 = std.math.maxInt(u64);
     for (0..@max(session_floor, 1)) |_| {
         var next: ?u64 = null;
@@ -459,8 +542,8 @@ pub fn keptFromEntries(entries: []const Entry, session_floor: u32) u64 {
     return bound;
 }
 
-/// Least-recently-used idle entry (never a session RAM keeps, `keptFrom`; never a vision entry).
-pub fn oldestIdleIndexIn(entries: []const Entry, keep_from: u64, durable_only: bool) ?usize {
+/// The scalar `oldestIdleIndexIn` the vector scan must reproduce, over the same stub.
+fn oldestIdleIndexInScalar(comptime E: type, entries: []const E, keep_from: u64, durable_only: bool) ?usize {
     var best: ?usize = null;
     var best_used: u64 = std.math.maxInt(u64);
     for (entries, 0..) |*e, i| {
@@ -474,6 +557,92 @@ pub fn oldestIdleIndexIn(entries: []const Entry, keep_from: u64, durable_only: b
         }
     }
     return best;
+}
+
+const ScanStub = struct {
+    last_used: u64 = 0,
+    vision_key: u64 = 0,
+    checkout: ?u8 = null,
+    spill_durable: bool = false,
+};
+
+test "keptFromEntries: the 8-lane bound scan matches the scalar over edge lengths and every shape" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x6b1d_0f32);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const entries = try a.alloc(ScanStub, n);
+        defer a.free(entries);
+        for (0..6) |shape| {
+            for (entries, 0..) |*e, i| {
+                e.last_used = switch (shape) {
+                    0 => 0, // every value 0: the first pass finds 0, the second finds nothing
+                    1 => std.math.maxInt(u64), // every value max
+                    2 => i, // strictly ascending
+                    3 => n - i, // strictly descending
+                    4 => if (i < n / 2) 1 else 2, // two distinct values
+                    else => rnd.uintLessThan(u64, 1000),
+                };
+            }
+            for ([_]u32{ 0, 1, 2, 3, 7, 64, 1000 }) |floor| {
+                try t.expectEqual(keptFromTimesScalar(ScanStub, entries, floor), keptFromTimes(ScanStub, entries, floor));
+            }
+        }
+    }
+}
+
+test "keptFromEntries: a floor past the entry count holds the oldest time, never maxInt" {
+    const entries = [_]ScanStub{ .{ .last_used = 9 }, .{ .last_used = 4 }, .{ .last_used = 6 } };
+    try std.testing.expectEqual(@as(u64, 9), keptFromTimes(ScanStub, &entries, 1));
+    try std.testing.expectEqual(@as(u64, 6), keptFromTimes(ScanStub, &entries, 2));
+    try std.testing.expectEqual(@as(u64, 4), keptFromTimes(ScanStub, &entries, 3));
+    try std.testing.expectEqual(@as(u64, 4), keptFromTimes(ScanStub, &entries, 99));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), keptFromTimes(ScanStub, entries[0..0], 1));
+}
+
+test "oldestIdleIndexIn: the 8-lane min scan matches the scalar over edge lengths and every shape" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x1d1e_5ca7);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const entries = try a.alloc(ScanStub, n);
+        defer a.free(entries);
+        for (0..6) |shape| {
+            for (entries, 0..) |*e, i| {
+                e.* = switch (shape) {
+                    // every lane eligible, ascending times
+                    0 => .{ .last_used = i },
+                    // every lane eligible and tied: the first index must win
+                    1 => .{ .last_used = 5 },
+                    // a third are vision entries, a third checked out
+                    2 => .{ .last_used = i, .vision_key = if (i % 3 == 0) 7 else 0, .checkout = if (i % 3 == 1) @as(u8, 1) else null },
+                    // durable_only splits the list
+                    3 => .{ .last_used = i, .spill_durable = i % 2 == 0 },
+                    // nothing eligible
+                    4 => .{ .last_used = 100 + i },
+                    // random eligibility and times
+                    else => .{
+                        .last_used = rnd.uintLessThan(u64, 8),
+                        .vision_key = if (rnd.boolean()) 7 else 0,
+                        .checkout = if (rnd.boolean()) @as(u8, 1) else null,
+                        .spill_durable = rnd.boolean(),
+                    },
+                };
+            }
+            for ([_]u64{ 0, 1, 5, 100, std.math.maxInt(u64) }) |keep| {
+                for ([_]bool{ false, true }) |durable| {
+                    try t.expectEqual(
+                        oldestIdleIndexInScalar(ScanStub, entries, keep, durable),
+                        oldestIdleIndexInAny(ScanStub, entries, keep, durable),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// The resident entry whose checkpoints a commit of `tokens` may inherit.

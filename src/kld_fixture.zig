@@ -23,22 +23,18 @@ pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore 
     var teacher_max = -std.math.inf(f64);
     var candidate_max = -std.math.inf(f64);
     var candidate_top: usize = 0;
-    var dot: f64 = 0;
-    var teacher_norm_sq: f64 = 0;
-    var candidate_norm_sq: f64 = 0;
     for (teacher, 0..) |value, i| {
-        const teacher_value = @as(f64, value);
-        const candidate_value = @as(f64, model[i]);
-        if (!std.math.isFinite(teacher_value) or !std.math.isFinite(candidate_value)) return error.NonFinite;
+        if (!std.math.isFinite(value) or !std.math.isFinite(model[i])) return error.NonFinite;
         if (value > teacher_max) teacher_max = value;
         if (model[i] > candidate_max) {
             candidate_max = model[i];
             candidate_top = i;
         }
-        dot += teacher_value * candidate_value;
-        teacher_norm_sq += teacher_value * teacher_value;
-        candidate_norm_sq += candidate_value * candidate_value;
     }
+    const acc = dotAndNorms(teacher, model);
+    const dot = acc.dot;
+    const teacher_norm_sq = acc.teacher_norm_sq;
+    const candidate_norm_sq = acc.candidate_norm_sq;
     if (!std.math.isFinite(dot) or !std.math.isFinite(teacher_norm_sq) or !std.math.isFinite(candidate_norm_sq)) return error.NonFinite;
     if (teacher_norm_sq == 0 or candidate_norm_sq == 0) return error.ZeroNorm;
     const cosine_similarity = dot / (@sqrt(teacher_norm_sq) * @sqrt(candidate_norm_sq));
@@ -66,14 +62,70 @@ pub fn scoreRow(teacher: []const f32, model: []const f32, token: u32) !RowScore 
     };
 }
 
-pub fn rowNll(row: []const f32, chosen: u32) f64 {
-    var max = -std.math.inf(f64);
-    for (row) |v| {
-        if (v > max) max = v;
+/// The raw-logit cosine's three accumulators. Four `@Vector(2, f64)` accumulators hide the FMA
+/// latency of a 128-bit NEON register; the sums are reassociated, so the result is within a few ULP
+/// of the scalar's (never a different sign, never a different finiteness class).
+const DotNorms = struct { dot: f64, teacher_norm_sq: f64, candidate_norm_sq: f64 };
+
+fn dotAndNorms(teacher: []const f32, model: []const f32) DotNorms {
+    const F = @Vector(2, f64);
+    const unroll = 4;
+    const step = 2 * unroll;
+    var dot: [unroll]F = @splat(@as(F, @splat(0)));
+    var tn: [unroll]F = @splat(@as(F, @splat(0)));
+    var cn: [unroll]F = @splat(@as(F, @splat(0)));
+    var i: usize = 0;
+    while (i + step <= teacher.len) : (i += step) {
+        inline for (0..unroll) |u| {
+            const t: F = @floatCast(@as(@Vector(2, f32), teacher[i + u * 2 ..][0..2].*));
+            const c: F = @floatCast(@as(@Vector(2, f32), model[i + u * 2 ..][0..2].*));
+            dot[u] += t * c;
+            tn[u] += t * t;
+            cn[u] += c * c;
+        }
     }
+    var d: F = @splat(0);
+    var a: F = @splat(0);
+    var b: F = @splat(0);
+    inline for (0..unroll) |u| {
+        d += dot[u];
+        a += tn[u];
+        b += cn[u];
+    }
+    var out = DotNorms{ .dot = d[0] + d[1], .teacher_norm_sq = a[0] + a[1], .candidate_norm_sq = b[0] + b[1] };
+    while (i < teacher.len) : (i += 1) {
+        const t: f64 = @floatCast(teacher[i]);
+        const c: f64 = @floatCast(model[i]);
+        out.dot += t * c;
+        out.teacher_norm_sq += t * t;
+        out.candidate_norm_sq += c * c;
+    }
+    return out;
+}
+
+pub fn rowNll(row: []const f32, chosen: u32) f64 {
+    const max = rowMax(row);
     var sum: f64 = 0;
     for (row) |v| sum += @exp(@as(f64, v) - max);
     return max + @log(sum) - @as(f64, row[chosen]);
+}
+
+/// The largest value of a logits row, 8 lanes at a time. `@max` is order-independent and f32->f64 is
+/// exact, so the f64 result is the scalar's; a NaN lane never wins, exactly as `v > max` never does.
+fn rowMax(row: []const f32) f64 {
+    const F = @Vector(8, f32);
+    var acc: F = @splat(-std.math.inf(f32));
+    var i: usize = 0;
+    while (i + 8 <= row.len) : (i += 8) {
+        const v: F = row[i..][0..8].*;
+        acc = @select(f32, v > acc, v, acc);
+    }
+    var m: f32 = -std.math.inf(f32);
+    inline for (0..8) |l| m = @max(m, acc[l]);
+    while (i < row.len) : (i += 1) {
+        if (row[i] > m) m = row[i];
+    }
+    return @floatCast(m);
 }
 
 /// The token row `step` is scored against: the forced continuation's, else the greedy one.
@@ -81,16 +133,42 @@ pub fn pickToken(force: ?[]const u32, step: usize, row: []const f32) u32 {
     return if (force) |f| f[step] else argmaxOf(row);
 }
 
+/// The first index of the row's maximum, ties to the lowest index. A NaN row keeps index 0, exactly
+/// as the scalar does (`v > NaN` is false everywhere).
 pub fn argmaxOf(row: []const f32) u32 {
-    var best: usize = 0;
-    var best_v = -std.math.inf(f64);
-    for (row, 0..) |v, i| {
-        if (v > best_v) {
-            best_v = v;
-            best = i;
+    if (row.len == 0) return 0;
+    const F = @Vector(8, f32);
+    const I = @Vector(8, u32);
+    var best_v: F = @splat(-std.math.inf(f32));
+    var best_i: I = @splat(0);
+    var lane_base: I = std.simd.iota(u32, 8);
+    var i: usize = 0;
+    while (i + 8 <= row.len) : (i += 8) {
+        const v: F = row[i..][0..8].*;
+        const gt = v > best_v; // NaN -> false, exactly like the scalar
+        best_i = @select(u32, gt, lane_base, best_i);
+        best_v = @select(f32, gt, v, best_v);
+        lane_base += @splat(@as(u32, 8));
+    }
+    // Each lane already holds its own first index, so (value desc, index asc) is the global first argmax.
+    var out: u32 = best_i[0];
+    var out_v: f32 = best_v[0];
+    inline for (1..8) |l| {
+        const lv = best_v[l];
+        const li = best_i[l];
+        if (lv > out_v or (lv == out_v and li < out)) {
+            out_v = lv;
+            out = li;
         }
     }
-    return @intCast(best);
+    while (i < row.len) : (i += 1) {
+        const v = row[i];
+        if (v > out_v or (v == out_v and @as(u32, @intCast(i)) < out)) {
+            out_v = v;
+            out = @intCast(i);
+        }
+    }
+    return out;
 }
 
 /// `ids` set: the prompt is these token ids as given (no template, no tokenizer). `force` set (needs `ids`): capture
@@ -834,6 +912,121 @@ test "kld fixture: scoreRow reports raw-logit cosine for identical, orthogonal, 
     const reverse = try scoreRow(&teacher, &opposite, 0);
     try testing.expectApproxEqAbs(@as(f64, -1), reverse.cosine_similarity, 1e-12);
     try testing.expectApproxEqAbs(@as(f64, 2), reverse.cosine_loss, 1e-12);
+}
+
+/// The scalar argmax `argmaxOf` must reproduce.
+fn argmaxOfScalar(row: []const f32) u32 {
+    var best: usize = 0;
+    var best_v = -std.math.inf(f64);
+    for (row, 0..) |v, i| {
+        if (v > best_v) {
+            best_v = v;
+            best = i;
+        }
+    }
+    return @intCast(best);
+}
+
+test "kld fixture: argmaxOf's 8-lane scan matches the scalar over edge lengths, ties and NaN rows" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    var prng = std.Random.DefaultPrng.init(0x4a2c_1f09);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..6) |kind| {
+            for (row) |*x| {
+                x.* = switch (kind) {
+                    0 => rnd.floatNorm(f32) * 2.5,
+                    1 => 1.25, // every lane ties: index 0 must win
+                    2 => -1.0,
+                    3 => std.math.nan(f32), // a NaN row keeps index 0
+                    4 => @floatFromInt(rnd.intRangeAtMost(i32, -2, 2)),
+                    else => rnd.floatNorm(f32) * 0.001,
+                };
+            }
+            if (kind == 2 and n > 0) row[n - 1] = 7.5;
+            if (kind == 3 and n > 2) row[2] = 1.0;
+            try testing.expectEqual(argmaxOfScalar(row), argmaxOf(row));
+        }
+    }
+}
+
+test "kld fixture: rowMax's 8-lane scan matches the scalar and never lets a NaN lane win" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127 };
+    for (lens) |n| {
+        const row = try a.alloc(f32, n);
+        defer a.free(row);
+        for (0..5) |kind| {
+            for (row, 0..) |*x, i| {
+                x.* = switch (kind) {
+                    0 => @floatFromInt(@as(i32, @intCast(i)) - 3),
+                    1 => std.math.nan(f32),
+                    2 => -std.math.inf(f32),
+                    3 => if (i % 2 == 0) 1.5 else -2.5,
+                    else => 0.0,
+                };
+            }
+            var want: f64 = -std.math.inf(f64);
+            for (row) |v| {
+                if (v > want) want = v;
+            }
+            try testing.expectEqual(want, rowMax(row));
+        }
+    }
+}
+
+test "kld fixture: dotAndNorms is within a few ULP of the scalar accumulators over edge lengths" {
+    const a = testing.allocator;
+    const lens = [_]usize{ 0, 1, 2, 3, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 127, 1024 };
+    var prng = std.Random.DefaultPrng.init(0x9d31_7c02);
+    const rnd = prng.random();
+    for (lens) |n| {
+        const teacher = try a.alloc(f32, n);
+        defer a.free(teacher);
+        const model = try a.alloc(f32, n);
+        defer a.free(model);
+        for (0..4) |kind| {
+            for (teacher, model) |*tv, *mv| {
+                tv.* = switch (kind) {
+                    0 => rnd.floatNorm(f32) * 2.5,
+                    1 => @floatFromInt(rnd.intRangeAtMost(i32, -3, 3)),
+                    2 => 1.25,
+                    else => rnd.floatNorm(f32) * 0.001,
+                };
+                mv.* = switch (kind) {
+                    0 => rnd.floatNorm(f32) * 2.5,
+                    1 => @floatFromInt(rnd.intRangeAtMost(i32, -3, 3)),
+                    2 => -1.0,
+                    else => rnd.floatNorm(f32) * 0.001,
+                };
+            }
+            var want = DotNorms{ .dot = 0, .teacher_norm_sq = 0, .candidate_norm_sq = 0 };
+            for (teacher, model) |tv, mv| {
+                const t: f64 = @floatCast(tv);
+                const c: f64 = @floatCast(mv);
+                want.dot += t * c;
+                want.teacher_norm_sq += t * t;
+                want.candidate_norm_sq += c * c;
+            }
+            const got = dotAndNorms(teacher, model);
+            // Reassociation only: a few ULP, never a different sign or finiteness class.
+            for ([_]struct { a: f64, b: f64 }{
+                .{ .a = want.dot, .b = got.dot },
+                .{ .a = want.teacher_norm_sq, .b = got.teacher_norm_sq },
+                .{ .a = want.candidate_norm_sq, .b = got.candidate_norm_sq },
+            }) |pair| {
+                const scale = @max(@abs(pair.a), @abs(pair.b));
+                if (scale == 0) {
+                    try testing.expectEqual(pair.a, pair.b);
+                } else {
+                    try testing.expect(@abs(pair.a - pair.b) <= scale * 1e-13);
+                }
+            }
+        }
+    }
 }
 
 test "kld fixture: scoreRow rejects nonfinite and zero-norm cosine rows" {

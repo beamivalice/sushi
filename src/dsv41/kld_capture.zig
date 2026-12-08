@@ -922,13 +922,10 @@ const Run = struct {
         try mlx.check(mlx.mlx_astype(&wide, logits, .float32, self.m.s));
         try mlx.check(mlx.mlx_array_eval(wide));
         @memcpy(self.row, (mlx.mlx_array_data_float32(wide) orelse return error.MlxArrayDataNull)[0..self.row.len]);
-        var nonzero = false;
-        for (self.row) |v| {
-            if (!std.math.isFinite(v)) return error.NonfiniteDsv41Logits;
-            nonzero = nonzero or v != 0;
-        }
-        if (!nonzero) return error.Dsv41ZeroNormLogits;
-        const chosen = util.greedy(self.row);
+        const scan = util.rowScan(self.row);
+        if (!scan.finite) return error.NonfiniteDsv41Logits;
+        if (!scan.nonzero) return error.Dsv41ZeroNormLogits;
+        const chosen = scan.chosen;
         const p = self.prompts[w];
         var writer = try fixture_mod.PromptWriter.begin(self.a, self.io, self.staging, w, p.id);
         defer writer.deinit();
