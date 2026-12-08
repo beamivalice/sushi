@@ -797,7 +797,7 @@ fn handleGeminiStreaming(
         const thoughts_tokens: u32 = @intCast(
             generation_stream.reasoningTokens(allocator, tok, reading, prompt_opened_think, pr.generated_ids.items, rs.delivered_reasoning.items) catch 0,
         );
-        const end_chunk = try gemini.formatChunk(allocator, .{
+        try sink.emitFormattedChunk(.{
             .finish_reason = gemini.finishReason(finish_reason),
             .usage = .{
                 .prompt_tokens = pr.prompt_tokens,
@@ -807,8 +807,6 @@ fn handleGeminiStreaming(
             },
             .model_version = model_name,
         });
-        defer allocator.free(end_chunk);
-        try sink.emitRawChunk(end_chunk);
 
         if (alt_mode == .json_array) {
             try sink.finishJsonArray();
@@ -864,23 +862,31 @@ const GeminiSink = struct {
         return true;
     }
 
+    fn emitFormattedChunk(self: *GeminiSink, spec: gemini.ChunkSpec) !void {
+        var stack_buf: [4096]u8 = undefined;
+        var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, self.allocator);
+        var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+        defer out.deinit();
+        gemini.writeChunk(&out.writer, self.allocator, spec) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        try self.emitRawChunk(out.written());
+    }
+
     pub fn emitEvents(self: *GeminiSink, evs: []const reply_stream.Event) !void {
         for (evs) |ev| switch (ev) {
             .reasoning_delta => |d| if (self.include_thoughts and d.len > 0) {
-                const chunk = try gemini.formatChunk(self.allocator, .{
+                try self.emitFormattedChunk(.{
                     .thought_text = d,
                     .model_version = self.model_version,
                 });
-                defer self.allocator.free(chunk);
-                try self.emitRawChunk(chunk);
             },
             .content_delta => |d| if (d.len > 0) {
-                const chunk = try gemini.formatChunk(self.allocator, .{
+                try self.emitFormattedChunk(.{
                     .text = d,
                     .model_version = self.model_version,
                 });
-                defer self.allocator.free(chunk);
-                try self.emitRawChunk(chunk);
             },
             // Gemini emits complete functionCall parts at settlement; never emit SSE `:`
             // comment lines because Google's `genai` SDK rejects them as invalid chunks.
@@ -1840,4 +1846,62 @@ test "gemini_api rejects toolConfig mode=ANY with no tools declared" {
         defer testing.allocator.free(raw);
         try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 400 Bad Request\r\n"));
     }
+}
+
+test "GeminiSink.emitEvents: zero heap allocations on normal tokens, bit-exact wire parity, and >4 KiB heap fallback" {
+    const a = testing.allocator;
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+
+    const special = "hi \"q\"\\b\n\r\t\x00\x1b héllo \u{4e2d}\u{6587} \u{1F600}";
+    var rbuf: [8192]u8 = undefined;
+
+    // 1. Normal reasoning and content deltas must perform 0 heap allocations.
+    var zero_sink: GeminiSink = .{
+        .allocator = testing.failing_allocator,
+        .stream = &wire.conn,
+        .include_thoughts = true,
+        .alt_mode = .sse,
+        .model_version = "org/local-model",
+    };
+    defer zero_sink.deinit();
+
+    try zero_sink.emitEvents(&.{.{ .reasoning_delta = special }});
+    const raw_r = wire.read(&rbuf);
+    const want_r_json = try gemini.formatChunk(a, .{ .thought_text = special, .model_version = "org/local-model" });
+    defer a.free(want_r_json);
+    const want_r = try std.fmt.allocPrint(a, "data: {s}\n\n", .{want_r_json});
+    defer a.free(want_r);
+    try testing.expectEqualStrings(want_r, raw_r);
+
+    try zero_sink.emitEvents(&.{.{ .content_delta = special }});
+    const raw_c = wire.read(&rbuf);
+    const want_c_json = try gemini.formatChunk(a, .{ .text = special, .model_version = "org/local-model" });
+    defer a.free(want_c_json);
+    const want_c = try std.fmt.allocPrint(a, "data: {s}\n\n", .{want_c_json});
+    defer a.free(want_c);
+    try testing.expectEqualStrings(want_c, raw_c);
+
+    // 2. Payload > 4 KiB triggers heap fallback cleanly with zero leaks and bit-exact wire parity.
+    var big: [5000]u8 = @splat('D');
+    big[0] = '"';
+    big[2500] = '\n';
+    big[4999] = '\\';
+    var heap_sink: GeminiSink = .{
+        .allocator = a,
+        .stream = &wire.conn,
+        .include_thoughts = true,
+        .alt_mode = .sse,
+        .model_version = "org/local-model",
+    };
+    defer heap_sink.deinit();
+
+    try heap_sink.emitEvents(&.{.{ .content_delta = &big }});
+    const raw_big = wire.read(&rbuf);
+    const want_big_json = try gemini.formatChunk(a, .{ .text = &big, .model_version = "org/local-model" });
+    defer a.free(want_big_json);
+    const want_big = try std.fmt.allocPrint(a, "data: {s}\n\n", .{want_big_json});
+    defer a.free(want_big);
+    try testing.expectEqualStrings(want_big, raw_big);
 }

@@ -1300,54 +1300,79 @@ fn endCutToolUse(stream: *Conn, progress: *const tool_progress.Progress, tool_bl
 }
 
 fn sendToolUseStart(allocator: std.mem.Allocator, stream: *Conn, index: u32, id: []const u8, name: []const u8) !void {
-    const esc_name = try json_text.jsonEscape(allocator, name);
-    defer allocator.free(esc_name);
-    const start = try std.fmt.allocPrint(allocator,
-        \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"{s}","name":{s},"input":{{}}}}}}
-    , .{ index, id, esc_name });
-    defer allocator.free(start);
-    try http_conn.sendAnthropicEvent(stream, "content_block_start", start);
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    (struct {
+        fn write(w: *std.Io.Writer, scratch: std.mem.Allocator, idx: u32, call_id: []const u8, call_name: []const u8) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+            try w.print(
+                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"tool_use","id":"{s}","name":
+            , .{ idx, call_id });
+            try json_text.writeGenerated(w, scratch, call_name);
+            try w.writeAll(",\"input\":{}}}");
+        }
+    }).write(&out.writer, allocator, index, id, name) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try http_conn.sendAnthropicEvent(stream, "content_block_start", out.written());
+}
+
+fn writeAnthropicBlockDelta(
+    w: *std.Io.Writer,
+    scratch: std.mem.Allocator,
+    index: u32,
+    comptime delta_type: []const u8,
+    comptime field_name: []const u8,
+    value: []const u8,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    try w.print(
+        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"{s}","{s}":
+    , .{ index, delta_type, field_name });
+    try json_text.writeGenerated(w, scratch, value);
+    try w.writeAll("}}");
+}
+
+fn sendAnthropicBlockDelta(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    index: u32,
+    comptime delta_type: []const u8,
+    comptime field_name: []const u8,
+    value: []const u8,
+) !void {
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    writeAnthropicBlockDelta(&out.writer, allocator, index, delta_type, field_name, value) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try http_conn.sendAnthropicEvent(stream, "content_block_delta", out.written());
 }
 
 /// An `input_json_delta` carrying `json` (empty: nothing added to the input).
 fn sendInputJsonDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, json: []const u8) !void {
-    const esc = try json_text.jsonEscape(allocator, json);
-    defer allocator.free(esc);
-    const delta = try std.fmt.allocPrint(allocator,
-        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"input_json_delta","partial_json":"{s}"}}}}
-    , .{ index, esc[1 .. esc.len - 1] });
-    defer allocator.free(delta);
-    try http_conn.sendAnthropicEvent(stream, "content_block_delta", delta);
+    try sendAnthropicBlockDelta(allocator, stream, index, "input_json_delta", "partial_json", json);
 }
 
 fn sendBlockStop(allocator: std.mem.Allocator, stream: *Conn, index: u32) !void {
-    const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index});
-    defer allocator.free(stop);
+    _ = allocator;
+    var buf: [64]u8 = undefined;
+    const stop = std.fmt.bufPrint(&buf, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index}) catch unreachable;
     try http_conn.sendAnthropicEvent(stream, "content_block_stop", stop);
 }
 
 /// Emit a text_delta event for Anthropic streaming.
 fn emitAnthropicTextDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, text: []const u8) !void {
-    const esc = try json_text.jsonEscape(allocator, text);
-    defer allocator.free(esc);
-    const inner = esc[1 .. esc.len - 1];
-    const data = try std.fmt.allocPrint(allocator,
-        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"text_delta","text":"{s}"}}}}
-    , .{ index, inner });
-    defer allocator.free(data);
-    try http_conn.sendAnthropicEvent(stream, "content_block_delta", data);
+    try sendAnthropicBlockDelta(allocator, stream, index, "text_delta", "text", text);
 }
 
 /// Emit a thinking_delta event for Anthropic streaming.
 fn emitAnthropicThinkingDelta(allocator: std.mem.Allocator, stream: *Conn, index: u32, thinking: []const u8) !void {
-    const esc = try json_text.jsonEscape(allocator, thinking);
-    defer allocator.free(esc);
-    const inner = esc[1 .. esc.len - 1];
-    const data = try std.fmt.allocPrint(allocator,
-        \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"thinking_delta","thinking":"{s}"}}}}
-    , .{ index, inner });
-    defer allocator.free(data);
-    try http_conn.sendAnthropicEvent(stream, "content_block_delta", data);
+    try sendAnthropicBlockDelta(allocator, stream, index, "thinking_delta", "thinking", thinking);
 }
 
 /// A streamed thinking block opens at its first delta, so a thought that
@@ -1360,21 +1385,23 @@ fn emitAnthropicThinkingOpening(allocator: std.mem.Allocator, stream: *Conn, ind
 
 /// Close a thinking block with a fake signature and content_block_stop.
 fn openAnthropicThinkingBlock(allocator: std.mem.Allocator, stream: *Conn, block_index: u32) !void {
-    const sd = try std.fmt.allocPrint(allocator,
+    _ = allocator;
+    var buf: [128]u8 = undefined;
+    const sd = std.fmt.bufPrint(&buf,
         \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
-    , .{block_index});
-    defer allocator.free(sd);
+    , .{block_index}) catch unreachable;
     try http_conn.sendAnthropicEvent(stream, "content_block_start", sd);
 }
 
 fn closeAnthropicThinkingBlock(allocator: std.mem.Allocator, stream: *Conn, index: u32) !void {
-    const sig = try std.fmt.allocPrint(allocator,
+    _ = allocator;
+    var sig_buf: [128]u8 = undefined;
+    const sig = std.fmt.bufPrint(&sig_buf,
         \\{{"type":"content_block_delta","index":{d},"delta":{{"type":"signature_delta","signature":"sushi-local"}}}}
-    , .{index});
-    defer allocator.free(sig);
+    , .{index}) catch unreachable;
     try http_conn.sendAnthropicEvent(stream, "content_block_delta", sig);
-    const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index});
-    defer allocator.free(stop);
+    var stop_buf: [64]u8 = undefined;
+    const stop = std.fmt.bufPrint(&stop_buf, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index}) catch unreachable;
     try http_conn.sendAnthropicEvent(stream, "content_block_stop", stop);
 }
 
@@ -1383,9 +1410,7 @@ fn closeAnthropicBlock(allocator: std.mem.Allocator, stream: *Conn, index: *u32,
     if (thinking_open.*) {
         try closeAnthropicThinkingBlock(allocator, stream, index.*);
     } else if (text_open.*) {
-        const stop = try std.fmt.allocPrint(allocator, "{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index.*});
-        defer allocator.free(stop);
-        try http_conn.sendAnthropicEvent(stream, "content_block_stop", stop);
+        try sendBlockStop(allocator, stream, index.*);
     } else return;
     text_open.* = false;
     thinking_open.* = false;
@@ -1395,10 +1420,10 @@ fn closeAnthropicBlock(allocator: std.mem.Allocator, stream: *Conn, index: *u32,
 /// Visible text, in the open text block or a new one.
 fn emitAnthropicText(allocator: std.mem.Allocator, stream: *Conn, index: u32, text_open: *bool, text: []const u8) !void {
     if (!text_open.*) {
-        const sd = try std.fmt.allocPrint(allocator,
+        var buf: [128]u8 = undefined;
+        const sd = std.fmt.bufPrint(&buf,
             \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-        , .{index});
-        defer allocator.free(sd);
+        , .{index}) catch unreachable;
         try http_conn.sendAnthropicEvent(stream, "content_block_start", sd);
         text_open.* = true;
     }
@@ -3354,4 +3379,84 @@ test "R3A-06: handleAnthropicMessages checkMtpAllowed returns Anthropic error en
     defer resp.deinit();
     const top_type = resp.value.object.get("type") orelse return error.MissingAnthropicTypeField;
     try std.testing.expectEqualStrings("error", top_type.string);
+}
+
+test "Anthropic SSE delta emitters: zero heap allocations on normal tokens, bit-exact wire format, and >4 KiB heap fallback" {
+    const a = std.testing.allocator;
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+
+    const special = "hi \"q\"\\b\n\r\t\x00\x1b héllo \u{4e2d}\u{6587} \u{1F600}";
+    const esc_special = try json_text.jsonEscape(a, special);
+    defer a.free(esc_special);
+
+    var rbuf: [8192]u8 = undefined;
+    var block_index: u32 = 0;
+    var text_open = false;
+    var thinking_open = false;
+
+    // 1. Thinking + text + input_json deltas + block open/close must perform 0 heap allocations.
+    try emitAnthropicThinkingAfterText(std.testing.failing_allocator, &wire.conn, &block_index, &text_open, &thinking_open, special);
+    const raw_think = wire.read(&rbuf);
+    const want_think = try std.fmt.allocPrint(a,
+        \\event: content_block_start
+        \\data: {{"type":"content_block_start","index":0,"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
+        \\
+        \\event: content_block_delta
+        \\data: {{"type":"content_block_delta","index":0,"delta":{{"type":"thinking_delta","thinking":{s}}}}}
+        \\
+        \\
+    , .{esc_special});
+    defer a.free(want_think);
+    try std.testing.expectEqualStrings(want_think, raw_think);
+
+    try emitAnthropicTextClosingThink(std.testing.failing_allocator, &wire.conn, &block_index, &text_open, &thinking_open, special);
+    const raw_text = wire.read(&rbuf);
+    const want_text = try std.fmt.allocPrint(a,
+        \\event: content_block_delta
+        \\data: {{"type":"content_block_delta","index":0,"delta":{{"type":"signature_delta","signature":"sushi-local"}}}}
+        \\
+        \\event: content_block_stop
+        \\data: {{"type":"content_block_stop","index":0}}
+        \\
+        \\event: content_block_start
+        \\data: {{"type":"content_block_start","index":1,"content_block":{{"type":"text","text":""}}}}
+        \\
+        \\event: content_block_delta
+        \\data: {{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":{s}}}}}
+        \\
+        \\
+    , .{esc_special});
+    defer a.free(want_text);
+    try std.testing.expectEqualStrings(want_text, raw_text);
+
+    try sendInputJsonDelta(std.testing.failing_allocator, &wire.conn, 2, special);
+    const raw_json = wire.read(&rbuf);
+    const want_json = try std.fmt.allocPrint(a,
+        \\event: content_block_delta
+        \\data: {{"type":"content_block_delta","index":2,"delta":{{"type":"input_json_delta","partial_json":{s}}}}}
+        \\
+        \\
+    , .{esc_special});
+    defer a.free(want_json);
+    try std.testing.expectEqualStrings(want_json, raw_json);
+
+    // 2. Payload > 4 KiB triggers heap fallback cleanly with zero leaks and bit-exact wire output.
+    var big: [5000]u8 = @splat('B');
+    big[0] = '"';
+    big[2500] = '\n';
+    big[4999] = '\\';
+    const esc_big = try json_text.jsonEscape(a, &big);
+    defer a.free(esc_big);
+    try emitAnthropicTextDelta(a, &wire.conn, 1, &big);
+    const raw_big = wire.read(&rbuf);
+    const want_big = try std.fmt.allocPrint(a,
+        \\event: content_block_delta
+        \\data: {{"type":"content_block_delta","index":1,"delta":{{"type":"text_delta","text":{s}}}}}
+        \\
+        \\
+    , .{esc_big});
+    defer a.free(want_big);
+    try std.testing.expectEqualStrings(want_big, raw_big);
 }

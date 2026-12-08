@@ -927,6 +927,74 @@ const Finish = struct {
     declined_field: ?[]const u8 = null,
 };
 
+fn writeSSEChunk(
+    w: *std.Io.Writer,
+    scratch: std.mem.Allocator,
+    chat_id: i64,
+    created: i64,
+    model_name: []const u8,
+    delta: DeltaFields,
+    finish: ?Finish,
+    usage_json: ?[]const u8,
+    timings_json: ?[]const u8,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    try w.print(
+        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"delta":{{
+    , .{ chat_id, created, model_name });
+
+    var need_comma = false;
+    if (delta.role) |role| {
+        try w.writeAll("\"role\":\"");
+        try w.writeAll(role);
+        try w.writeByte('"');
+        need_comma = true;
+    }
+
+    if (delta.content) |content| {
+        if (need_comma) try w.writeByte(',');
+        try w.writeAll("\"content\":");
+        try json_text.writeGenerated(w, scratch, content);
+        need_comma = true;
+    }
+
+    if (delta.reasoning_content) |reasoning| {
+        if (need_comma) try w.writeByte(',');
+        try w.writeAll("\"reasoning_content\":");
+        try json_text.writeGenerated(w, scratch, reasoning);
+        need_comma = true;
+    }
+
+    if (delta.tool_calls_json) |tc_json| {
+        if (need_comma) try w.writeByte(',');
+        try w.writeAll("\"tool_calls\":");
+        try w.writeAll(tc_json);
+    }
+
+    // finish_reason always carries finish_details beside it.
+    try w.writeAll("},\"finish_reason\":");
+    if (finish) |f| {
+        if (f.reason.len + 2 <= 64) {
+            try w.writeByte('"');
+            try w.writeAll(f.reason);
+            try w.writeByte('"');
+        } else {
+            try w.writeAll("null");
+        }
+        const fd_str = f.declined_field orelse request_arm.finishDetailsField(f.reason, f.details);
+        try w.writeAll(fd_str);
+    } else {
+        try w.writeAll("null");
+    }
+
+    try w.writeAll("}],\"usage\":");
+    try w.writeAll(usage_json orelse "null");
+    if (timings_json) |t| {
+        try w.writeAll(",\"timings\":");
+        try w.writeAll(t);
+    }
+    try w.writeByte('}');
+}
+
 fn sendSSEChunk(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -937,69 +1005,24 @@ fn sendSSEChunk(
     usage_json: ?[]const u8,
     timings_json: ?[]const u8,
 ) !void {
-    var delta_buf = std.ArrayList(u8).empty;
-    defer delta_buf.deinit(allocator);
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
 
-    try delta_buf.appendSlice(allocator, "{");
-    var need_comma = false;
+    writeSSEChunk(&out.writer, allocator, chat_id, nowSecs(stream.io), model_name, delta, finish, usage_json, timings_json) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
 
-    if (delta.role) |role| {
-        try delta_buf.appendSlice(allocator, "\"role\":\"");
-        try delta_buf.appendSlice(allocator, role);
-        try delta_buf.appendSlice(allocator, "\"");
-        need_comma = true;
-    }
-
-    if (delta.content) |content| {
-        if (need_comma) try delta_buf.appendSlice(allocator, ",");
-        try delta_buf.appendSlice(allocator, "\"content\":");
-        const escaped = try json_text.jsonEscape(allocator, content);
-        defer allocator.free(escaped);
-        try delta_buf.appendSlice(allocator, escaped);
-        need_comma = true;
-    }
-
-    if (delta.reasoning_content) |reasoning| {
-        if (need_comma) try delta_buf.appendSlice(allocator, ",");
-        try delta_buf.appendSlice(allocator, "\"reasoning_content\":");
-        const escaped_r = try json_text.jsonEscape(allocator, reasoning);
-        defer allocator.free(escaped_r);
-        try delta_buf.appendSlice(allocator, escaped_r);
-        need_comma = true;
-    }
-
-    if (delta.tool_calls_json) |tc_json| {
-        if (need_comma) try delta_buf.appendSlice(allocator, ",");
-        try delta_buf.appendSlice(allocator, "\"tool_calls\":");
-        try delta_buf.appendSlice(allocator, tc_json);
-    }
-
-    try delta_buf.appendSlice(allocator, "}");
-
-    var fr_buf: [64]u8 = undefined;
-    const fr_str = if (finish) |f|
-        std.fmt.bufPrint(&fr_buf, "\"{s}\"", .{f.reason}) catch "null"
+    const chunk = out.written();
+    const shipped_opt: ?[]u8 = if (finish != null and stream.effort_notice_json != null)
+        try request_policy.withEffortNoticeJson(allocator, chunk, stream.effort_notice_json)
     else
-        "null";
-    const fd_str = if (finish) |f| (f.declined_field orelse request_arm.finishDetailsField(f.reason, f.details)) else "";
+        null;
+    defer if (shipped_opt) |s| allocator.free(s);
+    const shipped = shipped_opt orelse chunk;
 
-    const usage_str = if (usage_json) |u| u else "null";
-
-    var timings_tail_buf = std.ArrayList(u8).empty;
-    defer timings_tail_buf.deinit(allocator);
-    if (timings_json) |t| {
-        try timings_tail_buf.appendSlice(allocator, ",\"timings\":");
-        try timings_tail_buf.appendSlice(allocator, t);
-    }
-
-    // finish_reason always carries finish_details beside it.
-    const chunk = try std.fmt.allocPrint(allocator,
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"delta":{s},"finish_reason":{s}{s}}}],"usage":{s}{s}}}
-    , .{ chat_id, nowSecs(stream.io), model_name, delta_buf.items, fr_str, fd_str, usage_str, timings_tail_buf.items });
-    defer allocator.free(chunk);
-
-    const shipped = if (finish != null) try request_policy.withEffortNoticeJson(allocator, chunk, stream.effort_notice_json) else try allocator.dupe(u8, chunk);
-    defer allocator.free(shipped);
     http.logHttpSseData(shipped);
     try stream.writeAllNoFlush("data: ");
     try stream.writeAllNoFlush(shipped);
@@ -1017,10 +1040,15 @@ fn sendSSEProgressChunk(
     processed: u64,
     time_ms: u64,
 ) !void {
-    const chunk = try std.fmt.allocPrint(allocator,
+    var stack_buf: [1024]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+
+    out.writer.print(
         \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[{{"index":0,"delta":{{"role":"assistant","content":null}},"finish_reason":null}}],"usage":null,"prompt_progress":{{"total":{d},"cache":{d},"processed":{d},"time_ms":{d}}}}}
-    , .{ chat_id, nowSecs(stream.io), model_name, total, cache, processed, time_ms });
-    defer allocator.free(chunk);
+    , .{ chat_id, nowSecs(stream.io), model_name, total, cache, processed, time_ms }) catch return error.OutOfMemory;
+    const chunk = out.written();
     http.logHttpSseData(chunk);
     try stream.writeAllNoFlush("data: ");
     try stream.writeAllNoFlush(chunk);
@@ -1038,18 +1066,31 @@ fn sendSSEUsageChunk(
     usage_json: []const u8,
     timings_json: ?[]const u8,
 ) !void {
-    var timings_tail_buf = std.ArrayList(u8).empty;
-    defer timings_tail_buf.deinit(allocator);
-    if (timings_json) |t| {
-        try timings_tail_buf.appendSlice(allocator, ",\"timings\":");
-        try timings_tail_buf.appendSlice(allocator, t);
-    }
-    const chunk = try std.fmt.allocPrint(allocator,
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[],"usage":{s}{s}}}
-    , .{ chat_id, nowSecs(stream.io), model_name, usage_json, timings_tail_buf.items });
-    defer allocator.free(chunk);
-    const shipped = try request_policy.withEffortNoticeJson(allocator, chunk, stream.effort_notice_json);
-    defer allocator.free(shipped);
+    var stack_buf: [2048]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+
+    (struct {
+        fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, usage: []const u8, timings: ?[]const u8) std.Io.Writer.Error!void {
+            try w.print(
+                \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"sushi","choices":[],"usage":{s}
+            , .{ id, created, model, usage });
+            if (timings) |t| {
+                try w.writeAll(",\"timings\":");
+                try w.writeAll(t);
+            }
+            try w.writeByte('}');
+        }
+    }).write(&out.writer, chat_id, nowSecs(stream.io), model_name, usage_json, timings_json) catch return error.OutOfMemory;
+
+    const chunk = out.written();
+    const shipped_opt: ?[]u8 = if (stream.effort_notice_json != null)
+        try request_policy.withEffortNoticeJson(allocator, chunk, stream.effort_notice_json)
+    else
+        null;
+    defer if (shipped_opt) |s| allocator.free(s);
+    const shipped = shipped_opt orelse chunk;
 
     http.logHttpSseData(shipped);
     try stream.writeAllNoFlush("data: ");
@@ -2008,4 +2049,56 @@ test "issue #659: handleChatCompletions reports servedModelId in body and X-Sush
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"model\":\"Qwen4-35B-A3B-Sushi-STQ-4bpw\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, raw, "\"model\":\"sushi\"") == null);
     }
+}
+
+test "sendSSEChunk and sendSSEProgressChunk: zero heap allocations on normal tokens, bit-exact wire format, and >4 KiB heap fallback" {
+    const a = std.testing.allocator;
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+
+    // 1. Normal token chunks (content, reasoning, role+content, tool_calls, progress) must perform 0 heap allocations.
+    const special = "hi \"q\"\\b\n\r\t\x00\x1b héllo \u{4e2d}\u{6587} \u{1F600}";
+    try sendSSEChunk(std.testing.failing_allocator, &wire.conn, 42, "m/test", .{ .role = null, .content = special }, null, null, null);
+    var rbuf: [8192]u8 = undefined;
+    const raw_content = wire.read(&rbuf);
+    try std.testing.expect(std.mem.startsWith(u8, raw_content, "data: {\"id\":\"chatcmpl-42\",\"object\":\"chat.completion.chunk\",\"created\":"));
+    try std.testing.expect(std.mem.endsWith(u8, raw_content, "\n\n"));
+    const json_content = raw_content["data: ".len .. raw_content.len - 2];
+    const esc_special = try json_text.jsonEscape(a, special);
+    defer a.free(esc_special);
+    const want_delta = try std.fmt.allocPrint(a, "\"delta\":{{\"content\":{s}}},\"finish_reason\":null", .{esc_special});
+    defer a.free(want_delta);
+    try std.testing.expect(std.mem.indexOf(u8, json_content, want_delta) != null);
+    var parsed_c = try std.json.parseFromSlice(std.json.Value, a, json_content, .{});
+    defer parsed_c.deinit();
+    try std.testing.expectEqualStrings(special, parsed_c.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string);
+
+    try sendSSEChunk(std.testing.failing_allocator, &wire.conn, 42, "m/test", .{ .role = null, .content = null, .reasoning_content = special }, null, null, null);
+    const raw_reason = wire.read(&rbuf);
+    const json_reason = raw_reason["data: ".len .. raw_reason.len - 2];
+    var parsed_r = try std.json.parseFromSlice(std.json.Value, a, json_reason, .{});
+    defer parsed_r.deinit();
+    try std.testing.expectEqualStrings(special, parsed_r.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("reasoning_content").?.string);
+
+    try sendSSEChunk(std.testing.failing_allocator, &wire.conn, 42, "m/test", .{ .role = "assistant", .content = "" }, null, null, null);
+    const raw_role = wire.read(&rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, raw_role, "\"delta\":{\"role\":\"assistant\",\"content\":\"\"}") != null);
+
+    try sendSSEProgressChunk(std.testing.failing_allocator, &wire.conn, 42, "m/test", 100, 50, 75, 12);
+    const raw_prog = wire.read(&rbuf);
+    try std.testing.expect(std.mem.indexOf(u8, raw_prog, "\"prompt_progress\":{\"total\":100,\"cache\":50,\"processed\":75,\"time_ms\":12}") != null);
+
+    // 2. Payload > 4 KiB triggers heap fallback cleanly with zero leaks and exact JSON parity.
+    var big: [5000]u8 = @splat('A');
+    big[0] = '"';
+    big[2500] = '\n';
+    big[4999] = '\\';
+    try sendSSEChunk(a, &wire.conn, 42, "m/test", .{ .role = null, .content = &big }, null, null, null);
+    const raw_big = wire.read(&rbuf);
+    try std.testing.expect(std.mem.startsWith(u8, raw_big, "data: "));
+    try std.testing.expect(std.mem.endsWith(u8, raw_big, "\n\n"));
+    var parsed_big = try std.json.parseFromSlice(std.json.Value, a, raw_big["data: ".len .. raw_big.len - 2], .{});
+    defer parsed_big.deinit();
+    try std.testing.expectEqualStrings(&big, parsed_big.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string);
 }

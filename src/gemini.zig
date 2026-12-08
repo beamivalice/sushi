@@ -1452,31 +1452,28 @@ pub const ChunkSpec = struct {
     always_include_content: bool = false,
 };
 
-fn appendUsageMetadata(allocator: std.mem.Allocator, out: *std.ArrayList(u8), u: UsageMetadata) !void {
+fn writeUsageMetadata(w: *std.Io.Writer, u: UsageMetadata) std.Io.Writer.Error!void {
     const cached = @min(u.cached_tokens, u.prompt_tokens);
     const thoughts = u.clampedThoughtsTokens();
     const candidates = u.candidatesTokens();
     const total = u.totalTokens();
-    var num_buf: [32]u8 = undefined;
 
-    try out.appendSlice(allocator, "\"usageMetadata\":{\"promptTokenCount\":");
-    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{u.prompt_tokens}) catch unreachable);
+    try w.print("\"usageMetadata\":{{\"promptTokenCount\":{d}", .{u.prompt_tokens});
     if (cached > 0) {
-        try out.appendSlice(allocator, ",\"cachedContentTokenCount\":");
-        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{cached}) catch unreachable);
+        try w.print(",\"cachedContentTokenCount\":{d}", .{cached});
     }
-    try out.appendSlice(allocator, ",\"candidatesTokenCount\":");
-    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{candidates}) catch unreachable);
+    try w.print(",\"candidatesTokenCount\":{d}", .{candidates});
     if (thoughts > 0) {
-        try out.appendSlice(allocator, ",\"thoughtsTokenCount\":");
-        try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{thoughts}) catch unreachable);
+        try w.print(",\"thoughtsTokenCount\":{d}", .{thoughts});
     }
-    try out.appendSlice(allocator, ",\"totalTokenCount\":");
-    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{total}) catch unreachable);
-    try out.append(allocator, '}');
+    try w.print(",\"totalTokenCount\":{d}}}", .{total});
 }
 
-fn appendFunctionCallArgs(allocator: std.mem.Allocator, out: *std.ArrayList(u8), raw_args: []const u8) !void {
+fn writeFunctionCallArgs(
+    w: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    raw_args: []const u8,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
     const trimmed = std.mem.trim(u8, raw_args, " \t\r\n");
     if (trimmed.len >= 2 and trimmed[0] == '{') {
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{
@@ -1485,86 +1482,97 @@ fn appendFunctionCallArgs(allocator: std.mem.Allocator, out: *std.ArrayList(u8),
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                try out.appendSlice(allocator, "{}");
+                try w.writeAll("{}");
                 return;
             },
         };
         defer parsed.deinit();
         switch (parsed.value) {
             .object => {
-                try json_text.appendValue(allocator, out, parsed.value);
+                const text = try std.json.Stringify.valueAlloc(allocator, parsed.value, .{});
+                defer allocator.free(text);
+                try w.writeAll(text);
                 return;
             },
             else => {},
         }
     }
-    try out.appendSlice(allocator, "{}");
+    try w.writeAll("{}");
 }
 
-/// Format a Gemini streaming chunk (or non-streaming response when `always_include_content` is set).
-pub fn formatChunk(allocator: std.mem.Allocator, spec: ChunkSpec) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
+/// Write a Gemini streaming chunk (or non-streaming response when `always_include_content` is set)
+/// directly into `w` with no intermediate escape buffers. `allocator` is used only when stripping
+/// an internal reply tag lead or parsing `tool_calls` JSON arguments.
+pub fn writeChunk(
+    w: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    spec: ChunkSpec,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
     const has_thought = if (spec.thought_text) |t| t.len > 0 else false;
     const has_text = if (spec.text) |t| t.len > 0 else false;
     const has_calls = spec.tool_calls.len > 0;
     const emit_content = spec.always_include_content or has_thought or has_text or has_calls;
 
-    try out.appendSlice(allocator, "{\"candidates\":[{\"index\":0");
+    try w.writeAll("{\"candidates\":[{\"index\":0");
     if (emit_content) {
-        try out.appendSlice(allocator, ",\"content\":{\"role\":\"model\",\"parts\":[");
+        try w.writeAll(",\"content\":{\"role\":\"model\",\"parts\":[");
         var part_count: usize = 0;
         if (has_thought) {
-            const esc = try json_text.jsonEscape(allocator, spec.thought_text.?);
-            defer allocator.free(esc);
-            try out.appendSlice(allocator, "{\"thought\":true,\"text\":");
-            try out.appendSlice(allocator, esc);
-            try out.append(allocator, '}');
+            try w.writeAll("{\"thought\":true,\"text\":");
+            try json_text.writeGenerated(w, allocator, spec.thought_text.?);
+            try w.writeByte('}');
             part_count += 1;
         }
         if (has_text) {
-            if (part_count > 0) try out.append(allocator, ',');
-            const esc = try json_text.jsonEscape(allocator, spec.text.?);
-            defer allocator.free(esc);
-            try out.appendSlice(allocator, "{\"text\":");
-            try out.appendSlice(allocator, esc);
-            try out.append(allocator, '}');
+            if (part_count > 0) try w.writeByte(',');
+            try w.writeAll("{\"text\":");
+            try json_text.writeGenerated(w, allocator, spec.text.?);
+            try w.writeByte('}');
             part_count += 1;
         }
         for (spec.tool_calls) |tc| {
-            if (part_count > 0) try out.append(allocator, ',');
-            try out.appendSlice(allocator, "{\"functionCall\":{");
+            if (part_count > 0) try w.writeByte(',');
+            try w.writeAll("{\"functionCall\":{");
             if (tc.id.len > 0) {
-                try out.appendSlice(allocator, "\"id\":");
-                try json_text.appendJsonString(allocator, &out, tc.id);
-                try out.append(allocator, ',');
+                try w.writeAll("\"id\":");
+                try json_text.write(w, tc.id);
+                try w.writeByte(',');
             }
-            try out.appendSlice(allocator, "\"name\":");
-            try json_text.appendJsonString(allocator, &out, tc.name);
-            try out.appendSlice(allocator, ",\"args\":");
-            try appendFunctionCallArgs(allocator, &out, tc.arguments);
-            try out.appendSlice(allocator, "}}");
+            try w.writeAll("\"name\":");
+            try json_text.write(w, tc.name);
+            try w.writeAll(",\"args\":");
+            try writeFunctionCallArgs(w, allocator, tc.arguments);
+            try w.writeAll("}}");
             part_count += 1;
         }
-        try out.appendSlice(allocator, "]}");
+        try w.writeAll("]}");
     }
     if (spec.finish_reason) |fr| {
-        try out.appendSlice(allocator, ",\"finishReason\":");
-        try json_text.appendJsonString(allocator, &out, fr);
+        try w.writeAll(",\"finishReason\":");
+        try json_text.write(w, fr);
     }
-    try out.appendSlice(allocator, "}]");
+    try w.writeAll("}]");
 
     if (spec.usage) |u| {
-        try out.append(allocator, ',');
-        try appendUsageMetadata(allocator, &out, u);
+        try w.writeByte(',');
+        try writeUsageMetadata(w, u);
     }
     if (spec.model_version) |mv| {
-        try out.appendSlice(allocator, ",\"modelVersion\":");
-        try json_text.appendJsonString(allocator, &out, mv);
+        try w.writeAll(",\"modelVersion\":");
+        try json_text.write(w, mv);
     }
-    try out.append(allocator, '}');
-    return out.toOwnedSlice(allocator);
+    try w.writeByte('}');
+}
+
+/// Format a Gemini streaming chunk (or non-streaming response when `always_include_content` is set).
+pub fn formatChunk(allocator: std.mem.Allocator, spec: ChunkSpec) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    writeChunk(&out.writer, allocator, spec) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
 }
 
 pub fn formatNonStreamingResponse(
@@ -2392,12 +2400,12 @@ test "formatChunk preserves last value for duplicate functionCall arg keys, prop
         dup_chunk,
     );
 
-    // OOM inside appendFunctionCallArgs propagates error.OutOfMemory rather than collapsing to `{}`.
+    // OOM inside writeFunctionCallArgs propagates error.OutOfMemory rather than collapsing to `{}`.
     {
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(a);
+        var out: std.Io.Writer.Allocating = .init(a);
+        defer out.deinit();
         var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-        try testing.expectError(error.OutOfMemory, appendFunctionCallArgs(failing.allocator(), &out, "{\"k\":\"v\"}"));
+        try testing.expectError(error.OutOfMemory, writeFunctionCallArgs(&out.writer, failing.allocator(), "{\"k\":\"v\"}"));
     }
 
     // thoughts_tokens > completion_tokens clamps thoughtsTokenCount to preserve exact sum identity.
@@ -2495,4 +2503,48 @@ test "appendNormalizedGeminiSchema merges nullable into array type lists and dro
     try testing.expect(std.mem.indexOf(u8, tj, "\"a\":{\"type\":[\"string\",\"null\"]}") != null);
     try testing.expect(std.mem.indexOf(u8, tj, "\"b\":{\"type\":[\"string\",\"integer\",\"null\"]}") != null);
     try testing.expect(std.mem.indexOf(u8, tj, "\"c\":{\"type\":[\"string\",\"null\"]}") != null);
+}
+
+test "writeChunk: zero heap allocations on normal text/thought deltas and bit-exact parity with formatChunk including >4 KiB fallback" {
+    const a = testing.allocator;
+    const special = "hi \"q\"\\b\n\r\t\x00\x1b héllo \u{4e2d}\u{6587} \u{1F600}";
+
+    const specs = [_]ChunkSpec{
+        .{ .thought_text = special, .model_version = "org/model" },
+        .{ .text = special, .model_version = "org/model" },
+        .{ .thought_text = special, .text = special, .finish_reason = "STOP", .usage = .{
+            .prompt_tokens = 12,
+            .cached_tokens = 4,
+            .completion_tokens = 8,
+            .thoughts_tokens = 3,
+        }, .model_version = "org/model" },
+    };
+
+    for (specs) |spec| {
+        const expected = try formatChunk(a, spec);
+        defer a.free(expected);
+
+        var stack_buf: [4096]u8 = undefined;
+        var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, testing.failing_allocator);
+        var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+        defer out.deinit();
+
+        try writeChunk(&out.writer, testing.failing_allocator, spec);
+        try testing.expectEqualStrings(expected, out.written());
+    }
+
+    var big: [5000]u8 = @splat('G');
+    big[0] = '"';
+    big[2500] = '\n';
+    big[4999] = '\\';
+    const big_spec: ChunkSpec = .{ .text = &big, .model_version = "org/model" };
+    const expected_big = try formatChunk(a, big_spec);
+    defer a.free(expected_big);
+
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, a);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    try writeChunk(&out.writer, a, big_spec);
+    try testing.expectEqualStrings(expected_big, out.written());
 }

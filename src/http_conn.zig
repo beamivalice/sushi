@@ -865,14 +865,26 @@ pub fn sendResponsesEvent(
             break;
         }
     }
-    var buf = std.ArrayList(u8).empty;
-    defer buf.deinit(allocator);
-    try buf.appendSlice(allocator, payload[0 .. payload.len - 1]);
-    if (has_fields) try buf.append(allocator, ',');
-    try buf.appendSlice(allocator, "\"sequence_number\":");
-    try buf.appendSlice(allocator, num_str);
-    try buf.append(allocator, '}');
-    try sendAnthropicEvent(stream, event_name, buf.items);
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    const tmp = bfa.allocator();
+    const field = "\"sequence_number\":";
+    const needed = payload.len - 1 + @as(usize, if (has_fields) 1 else 0) + field.len + num_str.len + 1;
+    const out = try tmp.alloc(u8, needed);
+    defer tmp.free(out);
+    var pos: usize = 0;
+    @memcpy(out[pos..][0 .. payload.len - 1], payload[0 .. payload.len - 1]);
+    pos += payload.len - 1;
+    if (has_fields) {
+        out[pos] = ',';
+        pos += 1;
+    }
+    @memcpy(out[pos..][0..field.len], field);
+    pos += field.len;
+    @memcpy(out[pos..][0..num_str.len], num_str);
+    pos += num_str.len;
+    out[pos] = '}';
+    try sendAnthropicEvent(stream, event_name, out);
 }
 
 pub fn readAllFromPair(fd: std.posix.fd_t, buf: []u8) []u8 {

@@ -1964,6 +1964,43 @@ const ResponsesSink = struct {
     }
 };
 
+fn writeResponsesDeltaPayload(
+    w: *std.Io.Writer,
+    scratch: std.mem.Allocator,
+    comptime event_type: []const u8,
+    item_id: []const u8,
+    output_index: u32,
+    comptime mid_fields: []const u8,
+    delta_text: []const u8,
+) (std.Io.Writer.Error || std.mem.Allocator.Error)!void {
+    try w.writeAll("{\"type\":\"" ++ event_type ++ "\",\"item_id\":");
+    try json_text.writeGenerated(w, scratch, item_id);
+    try w.print(",\"output_index\":{d}" ++ mid_fields ++ ",\"delta\":", .{output_index});
+    try json_text.writeGenerated(w, scratch, delta_text);
+    try w.writeByte('}');
+}
+
+fn sendResponsesDeltaEvent(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq: *u64,
+    comptime event_type: []const u8,
+    item_id: []const u8,
+    output_index: u32,
+    comptime mid_fields: []const u8,
+    delta_text: []const u8,
+) !void {
+    var stack_buf: [4096]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+    writeResponsesDeltaPayload(&out.writer, allocator, event_type, item_id, output_index, mid_fields, delta_text) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try http_conn.sendResponsesEvent(allocator, stream, seq, event_type, out.written());
+}
+
 /// Emit a single reasoning_summary_text.delta event with the given chunk.
 fn emitResponsesReasoningDelta(
     allocator: std.mem.Allocator,
@@ -1974,15 +2011,16 @@ fn emitResponsesReasoningDelta(
     delta_text: []const u8,
 ) !void {
     if (delta_text.len == 0) return;
-    const esc_id = try json_text.jsonEscape(allocator, item_id);
-    defer allocator.free(esc_id);
-    const esc_delta = try json_text.jsonEscape(allocator, delta_text);
-    defer allocator.free(esc_delta);
-    const delta = try std.fmt.allocPrint(allocator,
-        \\{{"type":"response.reasoning_summary_text.delta","item_id":{s},"output_index":{d},"summary_index":0,"delta":{s}}}
-    , .{ esc_id, output_index, esc_delta });
-    defer allocator.free(delta);
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.reasoning_summary_text.delta", delta);
+    try sendResponsesDeltaEvent(
+        allocator,
+        stream,
+        seq,
+        "response.reasoning_summary_text.delta",
+        item_id,
+        output_index,
+        ",\"summary_index\":0",
+        delta_text,
+    );
 }
 
 /// Emit reasoning_summary_text.done + reasoning_summary_part.done + output_item.done.
@@ -2071,15 +2109,16 @@ fn emitResponsesFunctionCallAdded(allocator: std.mem.Allocator, stream: *Conn, s
 /// A `function_call_arguments.delta` of the item (empty: nothing added to its arguments, which a client still counts
 /// as an event).
 fn emitResponsesFunctionCallDelta(allocator: std.mem.Allocator, stream: *Conn, seq: *u64, output_index: u32, fc_id: []const u8, delta_text: []const u8) !void {
-    const esc_id = try json_text.jsonEscape(allocator, fc_id);
-    defer allocator.free(esc_id);
-    const esc_delta = try json_text.jsonEscape(allocator, delta_text);
-    defer allocator.free(esc_delta);
-    const delta = try std.fmt.allocPrint(allocator,
-        \\{{"type":"response.function_call_arguments.delta","item_id":{s},"output_index":{d},"delta":{s}}}
-    , .{ esc_id, output_index, esc_delta });
-    defer allocator.free(delta);
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.function_call_arguments.delta", delta);
+    try sendResponsesDeltaEvent(
+        allocator,
+        stream,
+        seq,
+        "response.function_call_arguments.delta",
+        fc_id,
+        output_index,
+        "",
+        delta_text,
+    );
 }
 
 /// What an opened function_call item still owes: its arguments as one delta, then `.done` and `output_item.done`.
@@ -2136,15 +2175,16 @@ fn emitResponsesMessageDelta(
     delta_text: []const u8,
 ) !void {
     if (delta_text.len == 0) return;
-    const esc_id = try json_text.jsonEscape(allocator, item_id);
-    defer allocator.free(esc_id);
-    const esc_delta = try json_text.jsonEscape(allocator, delta_text);
-    defer allocator.free(esc_delta);
-    const delta = try std.fmt.allocPrint(allocator,
-        \\{{"type":"response.output_text.delta","item_id":{s},"output_index":{d},"content_index":0,"delta":{s}}}
-    , .{ esc_id, output_index, esc_delta });
-    defer allocator.free(delta);
-    try http_conn.sendResponsesEvent(allocator, stream, seq, "response.output_text.delta", delta);
+    try sendResponsesDeltaEvent(
+        allocator,
+        stream,
+        seq,
+        "response.output_text.delta",
+        item_id,
+        output_index,
+        ",\"content_index\":0",
+        delta_text,
+    );
 }
 
 /// Emit output_text.done + content_part.done + output_item.done.
@@ -5589,4 +5629,70 @@ test "WS /v1/responses exits immediately with code=null and zero follow-up write
             try t.expect(std.mem.indexOf(u8, wire_buf.items, "\"type\":\"response.created\"") != null);
         }
     }
+}
+
+test "Responses SSE delta emitters: zero heap allocations on normal tokens, bit-exact wire format, and >4 KiB heap fallback" {
+    const a = std.testing.allocator;
+    var wire: http_conn.TestWire = undefined;
+    try wire.init();
+    defer wire.deinit();
+
+    const special = "hi \"q\"\\b\n\r\t\x00\x1b héllo \u{4e2d}\u{6587} \u{1F600}";
+    const esc_special = try json_text.jsonEscape(a, special);
+    defer a.free(esc_special);
+
+    var rbuf: [8192]u8 = undefined;
+    var seq: u64 = 10;
+
+    // 1. Reasoning, message, and function-call deltas (including http_conn.sendResponsesEvent) must do 0 heap allocations.
+    try emitResponsesReasoningDelta(std.testing.failing_allocator, &wire.conn, &seq, 0, "rs_1", special);
+    const raw_r = wire.read(&rbuf);
+    const want_r = try std.fmt.allocPrint(a,
+        \\event: response.reasoning_summary_text.delta
+        \\data: {{"type":"response.reasoning_summary_text.delta","item_id":"rs_1","output_index":0,"summary_index":0,"delta":{s},"sequence_number":10}}
+        \\
+        \\
+    , .{esc_special});
+    defer a.free(want_r);
+    try std.testing.expectEqualStrings(want_r, raw_r);
+
+    try emitResponsesMessageDelta(std.testing.failing_allocator, &wire.conn, &seq, 1, "msg_1", special);
+    const raw_m = wire.read(&rbuf);
+    const want_m = try std.fmt.allocPrint(a,
+        \\event: response.output_text.delta
+        \\data: {{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":{s},"sequence_number":11}}
+        \\
+        \\
+    , .{esc_special});
+    defer a.free(want_m);
+    try std.testing.expectEqualStrings(want_m, raw_m);
+
+    try emitResponsesFunctionCallDelta(std.testing.failing_allocator, &wire.conn, &seq, 2, "fc_1", special);
+    const raw_f = wire.read(&rbuf);
+    const want_f = try std.fmt.allocPrint(a,
+        \\event: response.function_call_arguments.delta
+        \\data: {{"type":"response.function_call_arguments.delta","item_id":"fc_1","output_index":2,"delta":{s},"sequence_number":12}}
+        \\
+        \\
+    , .{esc_special});
+    defer a.free(want_f);
+    try std.testing.expectEqualStrings(want_f, raw_f);
+
+    // 2. Payload > 4 KiB triggers heap fallback cleanly in both delta formatter and sendResponsesEvent with zero leaks.
+    var big: [5000]u8 = @splat('C');
+    big[0] = '"';
+    big[2500] = '\n';
+    big[4999] = '\\';
+    const esc_big = try json_text.jsonEscape(a, &big);
+    defer a.free(esc_big);
+    try emitResponsesMessageDelta(a, &wire.conn, &seq, 1, "msg_1", &big);
+    const raw_big = wire.read(&rbuf);
+    const want_big = try std.fmt.allocPrint(a,
+        \\event: response.output_text.delta
+        \\data: {{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":{s},"sequence_number":13}}
+        \\
+        \\
+    , .{esc_big});
+    defer a.free(want_big);
+    try std.testing.expectEqualStrings(want_big, raw_big);
 }
