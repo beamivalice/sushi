@@ -371,6 +371,8 @@ pub const Model = struct {
     /// Layers a pass may rebuild, plus a third of the layers built so far, before it stops queueing: a cold pool misses
     /// on most layers, and each miss costs the successor's work twice.
     route_spec_rebuilds: u32 = 3,
+    /// Cross-forward speculative routing regime persisted across decode ticks (streamed loads only; zero GPU memory).
+    spec_history: moe_mod.SpecHistory = .{},
     /// CED: the decoder's first layer (`Config.cedSplit`); null where the layout has none (and in tests, the full
     /// forward a CED prefill's encoder state is checked against).
     ced_split: ?usize = null,
@@ -1649,7 +1651,11 @@ pub fn resetState(m: *Model) void {
     m.dropAhead();
     if (at.*) |*st| st.deinit();
     at.* = null;
-    if (m.bound) |r| r.rows_base = 0;
+    if (m.bound) |r| {
+        r.rows_base = 0;
+    } else if (moe_mod.streamsExperts(&m.experts)) {
+        m.spec_history.reset();
+    }
 }
 
 /// From here `m`'s ops go to the engine of our own, and an MLX stream among them is refused by name. Returns the
@@ -1896,7 +1902,18 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
         const made: []const A = if (img.ctx != null) &.{ x, cpre, img } else &.{ x, cpre };
         try if (moe_mod.pipeOn(m.moeCtx(), L)) w_mod.submitAll(made) else evalAll(made);
     }
-    return .{ .st = st, .ids = ids, .p0 = p0, .span = span, .rows = rows, .x = x, .cpre = cpre, .sh = try Shared.init(gpa, (L + span - 1) / span), .img = img };
+    return .{
+        .st = st,
+        .ids = ids,
+        .p0 = p0,
+        .span = span,
+        .rows = rows,
+        .x = x,
+        .cpre = cpre,
+        .sh = try Shared.init(gpa, (L + span - 1) / span),
+        .img = img,
+        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
+    };
 }
 
 /// Whether layer `li` of the pass is statically eligible to queue its routed chain from the stream's cache map.
@@ -4379,6 +4396,9 @@ fn preparePassHead(m: *Model, p: *Pass, want: Want) !A {
     if (try settleLast(m, p) and queued) {
         _ = mlx.mlx_array_free(res);
         res = none;
+    }
+    if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+        m.spec_history.record(&p.spec_gate);
     }
     try advancePass(m, p);
     return res;

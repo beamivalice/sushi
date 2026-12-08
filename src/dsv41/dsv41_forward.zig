@@ -88,7 +88,9 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     }
     var joined = try Shared.init(gpa, 1);
     defer joined.deinit(gpa);
-    var rows: JoinedRows = .{};
+    var rows: JoinedRows = .{
+        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
+    };
     defer rows.deinit();
     prefetchJoinedEngram(m, passes, &rows, total_rows);
     try runLayersRows(m, passes, segs, &joined, &rows, total_rows);
@@ -110,6 +112,9 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
             try w_mod.submit(spec_out);
         }
         const missed = try settleLastRows(m, passes, &joined, &rows, total_rows);
+        if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+            m.spec_history.record(&rows.spec_gate);
+        }
         if (missed and queued) w_mod.freeHandle(&spec_out);
         var sc = m.scope();
         defer sc.deinit();
@@ -134,6 +139,9 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         return sc.out(out);
     }
     _ = try settleLastRows(m, passes, &joined, &rows, total_rows);
+    if (plan_api.session.mode != .dry and moe_mod.streamsExperts(&m.experts)) {
+        m.spec_history.record(&rows.spec_gate);
+    }
     try rows.split(m, passes);
     const heads = try gpa.alloc(A, n);
     defer gpa.free(heads);
@@ -1082,7 +1090,17 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     try dsv41_model.flushMain(m, st);
     const hist0 = st.hist.items.len;
     errdefer st.hist.shrinkRetainingCapacity(hist0);
-    var pass: Pass = .{ .st = st, .ids = host, .p0 = st.n, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
+    var pass: Pass = .{
+        .st = st,
+        .ids = host,
+        .p0 = st.n,
+        .span = SPAN,
+        .rows = &.{},
+        .x = none,
+        .cpre = none,
+        .sh = try Shared.init(m.gpa, 1),
+        .spec_gate = if (moe_mod.streamsExperts(&m.experts)) m.spec_history.seed() else .{},
+    };
     defer pass.deinit(m.gpa);
     {
         var sc = m.scope();
