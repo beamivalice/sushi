@@ -65,6 +65,25 @@ pub const load = struct {
         saved_pack_dir = try allocator.dupe(u8, pack);
         return model_weights.Weights.init(allocator);
     }
+
+    /// What our own load keeps resident: the trunk that `inkling2_load.loadTrunk` reads from `model.llm.*` —
+    /// embeddings, per-layer attention/KVQR/sconv/gate tensors, norms and the head, none of the routed experts
+    /// (those stream from the STQ pack) — measured at ~16 GB for Inkling-2-Small, plus a ~3 GB margin for the
+    /// one-layer expert cache the STQ streaming warms beside it. Inkling-2 has no MTP drafter, so `mtp_on`
+    /// adds nothing.
+    pub fn residentLoadBytes(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        model_dir: []const u8,
+        config: *const Config,
+        load_vision: bool,
+        mtp_on: bool,
+    ) !?u64 {
+        _ = .{ io, allocator, model_dir, config, load_vision, mtp_on };
+        const trunk_bytes: u64 = 16 << 30; // ~16 GB tronco medido (no-expertos de model.llm.*)
+        const expert_cache_margin: u64 = 3 << 30; // ~3 GB cache de expertos de una capa
+        return trunk_bytes + expert_cache_margin;
+    }
 };
 
 pub const State = struct {
