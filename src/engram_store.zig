@@ -317,9 +317,20 @@ pub fn cacheBytes(e: Geometry) u64 {
 /// and avoiding redundant per-hit/per-insert copies.
 pub const RowCache = struct {
     pub const WAYS = 8;
+    const VecU32 = @Vector(WAYS, u32);
     pub const EMPTY = std.math.maxInt(u32);
     pub const DOORKEEPER_MIN_BITS: u64 = 1024;
     pub const DOORKEEPER_MAX_BITS: u64 = 64 << 20;
+
+    comptime {
+        std.debug.assert(WAYS == 8);
+    }
+
+    const SetProbe = union(enum) {
+        present,
+        empty: usize,
+        full,
+    };
 
     gpa: std.mem.Allocator,
     mu: std.Io.Mutex = .init,
@@ -423,8 +434,32 @@ pub const RowCache = struct {
     fn find(self: *const RowCache, id: u32) ?usize {
         if (id == EMPTY) return null;
         const base = self.set(id);
-        for (self.keys[base..][0..WAYS], base..) |k, slot| if (k == id) return slot;
-        return null;
+        const kv: VecU32 = self.keys[base..][0..WAYS].*;
+        const eq = kv == @as(VecU32, @splat(id));
+        return if (std.simd.firstTrue(eq)) |lane| base + @as(usize, lane) else null;
+    }
+
+    /// Probes all `WAYS` keys in the set at `base` in one `@Vector(WAYS, u32)` load.
+    /// Caller guarantees `id != EMPTY`. Returns `.present` if `id` is already cached,
+    /// `.empty` with the lowest-index `EMPTY` slot if one exists, or `.full` otherwise.
+    fn probeSet(self: *const RowCache, base: usize, id: u32) SetProbe {
+        std.debug.assert(id != EMPTY);
+        const kv: VecU32 = self.keys[base..][0..WAYS].*;
+        if (@reduce(.Or, kv == @as(VecU32, @splat(id)))) return .present;
+        if (std.simd.firstTrue(kv == @as(VecU32, @splat(EMPTY)))) |lane| {
+            return .{ .empty = base + @as(usize, lane) };
+        }
+        return .full;
+    }
+
+    /// Returns the lowest-index slot in `base..base + WAYS` whose age is furthest behind `self.tick`
+    /// under wrapping `u32` arithmetic (matching strict `>` tie-breaking).
+    fn oldestVictim(self: *const RowCache, base: usize) usize {
+        const av: VecU32 = self.ages[base..][0..WAYS].*;
+        const dist = @as(VecU32, @splat(self.tick)) -% av;
+        const max_d = @reduce(.Max, dist);
+        const lane = std.simd.firstTrue(dist == @as(VecU32, @splat(max_d))).?;
+        return base + @as(usize, lane);
     }
 
     fn bump(self: *RowCache, slot: usize) void {
@@ -640,24 +675,18 @@ pub const RowCache = struct {
     }
 
     fn insertPairLocked(self: *RowCache, id: u32, w_src: []const u8, s_src: []const u8) void {
-        if (id == EMPTY or self.find(id) != null) return;
+        if (id == EMPTY) return;
         const base = self.set(id);
-        var empty_slot: ?usize = null;
-        var victim = base;
-        // Ages wrap with the tick: the oldest is the one furthest behind it.
-        for (base..base + WAYS) |j| {
-            if (self.keys[j] == EMPTY) {
-                empty_slot = j;
-                break;
-            }
-            if (self.tick -% self.ages[j] > self.tick -% self.ages[victim]) victim = j;
-        }
-        const slot = empty_slot orelse blk: {
-            if (!self.doorkeeperTestAndSet(id)) {
-                self.admit_rejects += 1;
-                return;
-            }
-            break :blk victim;
+        const slot = switch (self.probeSet(base, id)) {
+            .present => return,
+            .empty => |s| s,
+            .full => blk: {
+                if (!self.doorkeeperTestAndSet(id)) {
+                    self.admit_rejects += 1;
+                    return;
+                }
+                break :blk self.oldestVictim(base);
+            },
         };
         self.keys[slot] = id;
         self.bump(slot);
@@ -702,24 +731,15 @@ pub const RowCache = struct {
                     const si = id % p.nsets;
                     if (si % nparts != part) continue;
                     const base = si * WAYS;
-                    var empty_slot: ?usize = null;
-                    var exists = false;
-                    for (base..base + WAYS) |j| {
-                        const k = p.cache.keys[j];
-                        if (k == id) {
-                            exists = true;
-                            break;
-                        }
-                        if (k == EMPTY and empty_slot == null) empty_slot = j;
-                    }
-                    if (exists) continue;
-                    if (empty_slot) |slot| {
-                        p.cache.keys[slot] = id;
-                        p.cache.ages[slot] = p.base_tick +% @as(u32, @truncate(step));
-                        if (wl > 0) @memcpy(p.cache.w[slot * wl ..][0..wl], p.w[i * wl ..][0..wl]);
-                        if (sl > 0) @memcpy(p.cache.s[slot * sl ..][0..sl], p.s[i * sl ..][0..sl]);
-                    } else {
-                        local_full = true;
+                    switch (p.cache.probeSet(base, id)) {
+                        .present => continue,
+                        .empty => |slot| {
+                            p.cache.keys[slot] = id;
+                            p.cache.ages[slot] = p.base_tick +% @as(u32, @truncate(step));
+                            if (wl > 0) @memcpy(p.cache.w[slot * wl ..][0..wl], p.w[i * wl ..][0..wl]);
+                            if (sl > 0) @memcpy(p.cache.s[slot * sl ..][0..sl], p.s[i * sl ..][0..sl]);
+                        },
+                        .full => local_full = true,
                     }
                 }
                 if (local_full) p.any_full.store(true, .monotonic);
@@ -1593,3 +1613,297 @@ pub const TestHooks = struct {
     on_fcntl_nocache: ?*const fn (fd: c_int, enable: bool) void = null,
 };
 pub var test_hooks: TestHooks = .{};
+
+test "engram_store RowCache.find: bit-exact scalar parity across all 8 ways, misses, partial sets, and EMPTY sentinel" {
+    const testing = std.testing;
+    const Scalar = struct {
+        fn find(cache: *const RowCache, id: u32) ?usize {
+            if (id == RowCache.EMPTY) return null;
+            const base = cache.set(id);
+            for (cache.keys[base..][0..RowCache.WAYS], base..) |k, slot| {
+                if (k == id) return slot;
+            }
+            return null;
+        }
+    };
+
+    const nsets: usize = 4;
+    var cache = try RowCache.init(testing.allocator, nsets * RowCache.WAYS, 0, 0);
+    defer cache.deinit();
+
+    // All-empty cache: every id misses, and EMPTY is rejected.
+    try testing.expectEqual(@as(?usize, null), cache.find(RowCache.EMPTY));
+    for (0..nsets) |s| {
+        const probe_id: u32 = @intCast(s);
+        try testing.expectEqual(Scalar.find(&cache, probe_id), cache.find(probe_id));
+        try testing.expectEqual(@as(?usize, null), cache.find(probe_id));
+    }
+
+    // For every set: single-slot hit at each way 0..7 in a partially empty set, then full set hits/misses.
+    for (0..nsets) |s| {
+        const base = s * RowCache.WAYS;
+        const miss_id: u32 = @intCast(1000 * nsets + s);
+
+        // Single occupied slot at every way 0..7.
+        for (0..RowCache.WAYS) |way| {
+            @memset(cache.keys[base..][0..RowCache.WAYS], RowCache.EMPTY);
+            const id: u32 = @intCast((way + 1) * nsets + s);
+            cache.keys[base + way] = id;
+            try testing.expectEqual(@as(?usize, base + way), cache.find(id));
+            try testing.expectEqual(Scalar.find(&cache, id), cache.find(id));
+            try testing.expectEqual(@as(?usize, null), cache.find(miss_id));
+            try testing.expectEqual(@as(?usize, null), cache.find(RowCache.EMPTY));
+        }
+
+        // Partially empty set with non-contiguous holes (EMPTY at lanes 0, 2, 5).
+        @memset(cache.keys[base..][0..RowCache.WAYS], RowCache.EMPTY);
+        const populated = [_]usize{ 1, 3, 4, 6, 7 };
+        for (populated) |way| {
+            cache.keys[base + way] = @intCast((way + 10) * nsets + s);
+        }
+        for (populated) |way| {
+            const id: u32 = @intCast((way + 10) * nsets + s);
+            try testing.expectEqual(@as(?usize, base + way), cache.find(id));
+            try testing.expectEqual(Scalar.find(&cache, id), cache.find(id));
+        }
+        try testing.expectEqual(@as(?usize, null), cache.find(miss_id));
+        try testing.expectEqual(@as(?usize, null), cache.find(RowCache.EMPTY));
+
+        // Full set: hit at every way 0..7, miss on absent id, EMPTY rejected.
+        for (0..RowCache.WAYS) |way| {
+            cache.keys[base + way] = @intCast((way + 50) * nsets + s);
+        }
+        for (0..RowCache.WAYS) |way| {
+            const id: u32 = @intCast((way + 50) * nsets + s);
+            try testing.expectEqual(@as(?usize, base + way), cache.find(id));
+            try testing.expectEqual(Scalar.find(&cache, id), cache.find(id));
+        }
+        try testing.expectEqual(@as(?usize, null), cache.find(miss_id));
+        try testing.expectEqual(@as(?usize, null), cache.find(RowCache.EMPTY));
+    }
+}
+
+test "engram_store RowCache probeSet and oldestVictim: bit-exact scalar parity across empty lanes, LRU ties, and tick wrap-around" {
+    const testing = std.testing;
+    const Scalar = struct {
+        fn probeSet(cache: *const RowCache, base: usize, id: u32) RowCache.SetProbe {
+            var empty_slot: ?usize = null;
+            for (base..base + RowCache.WAYS) |j| {
+                const k = cache.keys[j];
+                if (k == id) return .present;
+                if (k == RowCache.EMPTY and empty_slot == null) empty_slot = j;
+            }
+            return if (empty_slot) |s| .{ .empty = s } else .full;
+        }
+
+        fn oldestVictim(cache: *const RowCache, base: usize) usize {
+            var victim = base;
+            for (base..base + RowCache.WAYS) |j| {
+                if (cache.tick -% cache.ages[j] > cache.tick -% cache.ages[victim]) victim = j;
+            }
+            return victim;
+        }
+    };
+
+    const nsets: usize = 4;
+    var cache = try RowCache.init(testing.allocator, nsets * RowCache.WAYS, 0, 0);
+    defer cache.deinit();
+
+    // 1. Exhaustive EMPTY bitmask coverage (all 256 subsets of 8 lanes) across multiple sets:
+    //    verifies single EMPTY at every way 0..7, multiple EMPTYs pick lowest index,
+    //    full set returns .full, and .present wins even when an EMPTY precedes the matching id.
+    for (0..nsets) |s| {
+        const base = s * RowCache.WAYS;
+        const absent_id: u32 = @intCast(900 * nsets + s);
+        for (0..256) |mask| {
+            for (0..RowCache.WAYS) |way| {
+                const is_empty = ((mask >> @intCast(way)) & 1) != 0;
+                cache.keys[base + way] = if (is_empty) RowCache.EMPTY else @intCast((way + 1) * nsets + s);
+            }
+            const expected_absent = Scalar.probeSet(&cache, base, absent_id);
+            const actual_absent = cache.probeSet(base, absent_id);
+            try testing.expectEqual(expected_absent, actual_absent);
+            if (mask == 0) {
+                try testing.expectEqual(RowCache.SetProbe.full, actual_absent);
+            } else {
+                const lowest_empty: usize = @ctz(@as(u8, @intCast(mask)));
+                try testing.expectEqual(RowCache.SetProbe{ .empty = base + lowest_empty }, actual_absent);
+            }
+            for (0..RowCache.WAYS) |way| {
+                const k = cache.keys[base + way];
+                if (k == RowCache.EMPTY) continue;
+                try testing.expectEqual(Scalar.probeSet(&cache, base, k), cache.probeSet(base, k));
+                try testing.expectEqual(RowCache.SetProbe.present, cache.probeSet(base, k));
+            }
+        }
+    }
+
+    // 2. Full set with unique oldest at every way 0..7 across non-zero set bases.
+    for (0..nsets) |s| {
+        const base = s * RowCache.WAYS;
+        cache.tick = 1000;
+        for (0..RowCache.WAYS) |oldest_way| {
+            for (0..RowCache.WAYS) |way| {
+                cache.ages[base + way] = 950 + @as(u32, @intCast(way));
+            }
+            cache.ages[base + oldest_way] = 100;
+            try testing.expectEqual(base + oldest_way, cache.oldestVictim(base));
+            try testing.expectEqual(Scalar.oldestVictim(&cache, base), cache.oldestVictim(base));
+        }
+    }
+
+    // 3. Ties for oldest: all equal, every pair (a, b), and multi-way ties (must pick lowest index).
+    const tie_base = 2 * RowCache.WAYS;
+    cache.tick = 500;
+    @memset(cache.ages[tie_base..][0..RowCache.WAYS], 400);
+    try testing.expectEqual(tie_base, cache.oldestVictim(tie_base));
+    try testing.expectEqual(Scalar.oldestVictim(&cache, tie_base), cache.oldestVictim(tie_base));
+
+    for (0..RowCache.WAYS) |a| {
+        for (a + 1..RowCache.WAYS) |b| {
+            @memset(cache.ages[tie_base..][0..RowCache.WAYS], 499);
+            cache.ages[tie_base + a] = 10;
+            cache.ages[tie_base + b] = 10;
+            try testing.expectEqual(tie_base + a, cache.oldestVictim(tie_base));
+            try testing.expectEqual(Scalar.oldestVictim(&cache, tie_base), cache.oldestVictim(tie_base));
+        }
+    }
+    @memset(cache.ages[tie_base..][0..RowCache.WAYS], 499);
+    cache.ages[tie_base + 2] = 7;
+    cache.ages[tie_base + 5] = 7;
+    cache.ages[tie_base + 7] = 7;
+    try testing.expectEqual(tie_base + 2, cache.oldestVictim(tie_base));
+    try testing.expectEqual(Scalar.oldestVictim(&cache, tie_base), cache.oldestVictim(tie_base));
+
+    // 4. Wrap-around tick edge cases: tick = 5 with ages spanning 0xFFFF_FFFE, 0xFFFF_FFFF, 0, 1, 5.
+    const wrap_base = 3 * RowCache.WAYS;
+    cache.tick = 5;
+    const wrap_ages = [RowCache.WAYS]u32{ 5, 1, 0, 0xFFFF_FFFF, 0xFFFF_FFFE, 4, 3, 2 };
+    for (0..RowCache.WAYS) |rot| {
+        for (0..RowCache.WAYS) |way| {
+            cache.ages[wrap_base + way] = wrap_ages[(way + rot) % RowCache.WAYS];
+        }
+        // Oldest is 0xFFFF_FFFE (distance 5 -% 0xFFFF_FFFE = 7).
+        const expected_lane = (4 + RowCache.WAYS - rot) % RowCache.WAYS;
+        try testing.expectEqual(wrap_base + expected_lane, cache.oldestVictim(wrap_base));
+        try testing.expectEqual(Scalar.oldestVictim(&cache, wrap_base), cache.oldestVictim(wrap_base));
+    }
+    // Tie across wrap-around boundary at 0xFFFF_FFFE.
+    cache.ages[wrap_base..][0..RowCache.WAYS].* = .{ 5, 0xFFFF_FFFF, 0xFFFF_FFFE, 0, 1, 0xFFFF_FFFE, 5, 0 };
+    try testing.expectEqual(wrap_base + 2, cache.oldestVictim(wrap_base));
+    try testing.expectEqual(Scalar.oldestVictim(&cache, wrap_base), cache.oldestVictim(wrap_base));
+
+    // Extreme boundary ticks: 0, 5 (with age 6 -> dist 0xFFFF_FFFF), and maxInt(u32).
+    const extreme_cases = [_]struct { tick: u32, ages: [RowCache.WAYS]u32 }{
+        .{ .tick = 5, .ages = .{ 5, 1, 0, 0xFFFF_FFFF, 0xFFFF_FFFE, 6, 6, 4 } },
+        .{ .tick = 0, .ages = .{ 0, 0xFFFF_FFFF, 0x8000_0000, 0x7FFF_FFFF, 1, 1, 2, 0 } },
+        .{ .tick = std.math.maxInt(u32), .ages = .{ std.math.maxInt(u32), 0x8000_0000, 0, 0, 1, 0xFFFF_FFFE, 0x7FFF_FFFF, 5 } },
+    };
+    for (extreme_cases) |tc| {
+        cache.tick = tc.tick;
+        cache.ages[wrap_base..][0..RowCache.WAYS].* = tc.ages;
+        try testing.expectEqual(Scalar.oldestVictim(&cache, wrap_base), cache.oldestVictim(wrap_base));
+    }
+
+    // 5. Deterministic PRNG stress across 2,000 random sets (including forced ties and extreme ticks).
+    var rng = std.Random.DefaultPrng.init(0x5A17_C0DE_1234_5678);
+    const rand = rng.random();
+    for (0..2000) |iter| {
+        const base = (iter % nsets) * RowCache.WAYS;
+        cache.tick = switch (iter % 5) {
+            0 => 0,
+            1 => 5,
+            2 => std.math.maxInt(u32),
+            else => rand.int(u32),
+        };
+        for (0..RowCache.WAYS) |way| cache.ages[base + way] = rand.int(u32);
+        if (iter % 3 == 0) {
+            // Force a tie between two random lanes.
+            const a = rand.uintLessThan(usize, RowCache.WAYS);
+            const b = rand.uintLessThan(usize, RowCache.WAYS);
+            cache.ages[base + b] = cache.ages[base + a];
+        }
+        try testing.expectEqual(Scalar.oldestVictim(&cache, base), cache.oldestVictim(base));
+    }
+}
+
+test "engram_store RowCache insertPairLocked and parallel insert preserve exact empty-fill, tie-break, and wrap-around eviction" {
+    const testing = std.testing;
+    const wl: u32 = 4;
+
+    // 1. Single-set end-to-end test: cold fills in lane order 0..7, duplicate no-op, EMPTY no-op,
+    //    doorkeeper rejection on 1st sighting, and LRU victim eviction across u32 tick wrap-around.
+    var cache = try RowCache.init(testing.allocator, RowCache.WAYS, wl, 0);
+    defer cache.deinit();
+    cache.tick = std.math.maxInt(u32) - 3; // wraps during initial 8 fills!
+
+    // Cold fills populate lanes 0..7 in exact ascending order.
+    for (0..RowCache.WAYS) |way| {
+        var payload: [wl]u8 = undefined;
+        std.mem.writeInt(u32, &payload, @intCast(100 + way), .little);
+        cache.insertRawLocked(@intCast(10 + way), &payload);
+        try testing.expectEqual(@as(?usize, way), cache.find(@intCast(10 + way)));
+    }
+    // Duplicate and EMPTY inserts are no-ops.
+    const saved_tick = cache.tick;
+    const dup_payload = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF };
+    cache.insertRawLocked(10, &dup_payload);
+    cache.insertRawLocked(RowCache.EMPTY, &dup_payload);
+    try testing.expectEqual(saved_tick, cache.tick);
+
+    // Manually set a wrap-around tie at lanes 3 and 6 (oldest = 0xFFFF_FFFE with tick = 5).
+    cache.tick = 5;
+    cache.ages[0..RowCache.WAYS].* = .{ 5, 1, 0, 0xFFFF_FFFE, 0xFFFF_FFFF, 4, 0xFFFF_FFFE, 2 };
+
+    const newcomer: u32 = 99;
+    const newcomer_payload = [_]u8{ 0xDE, 0xAD, 0xBE, 0xEF };
+    // 1st sighting on full set: rejected by doorkeeper; lane 3 untouched.
+    cache.insertRawLocked(newcomer, &newcomer_payload);
+    try testing.expectEqual(@as(?usize, null), cache.find(newcomer));
+    try testing.expectEqual(@as(u64, 1), cache.admit_rejects);
+    try testing.expectEqual(@as(?usize, 3), cache.find(13));
+
+    // 2nd sighting on full set: admitted into lowest-index tied oldest lane (3), not lane 6.
+    cache.insertRawLocked(newcomer, &newcomer_payload);
+    try testing.expectEqual(@as(?usize, 3), cache.find(newcomer));
+    try testing.expectEqual(@as(?usize, null), cache.find(13));
+    try testing.expectEqual(@as(?usize, 6), cache.find(16));
+    try testing.expectEqualSlices(u8, &newcomer_payload, cache.lookupRawLocked(newcomer).?);
+
+    // 2. Wide multi-part `insert` (exercises vectorized `Par.run` path across HOST_PART_ROWS*2 misses).
+    const wide_sets: usize = 16;
+    var wide_cache = try RowCache.init(testing.allocator, wide_sets * RowCache.WAYS, wl, 0);
+    defer wide_cache.deinit();
+    const n_wide: usize = HOST_PART_ROWS * 2;
+    const ids = try testing.allocator.alloc(u32, n_wide);
+    defer testing.allocator.free(ids);
+    const missed = try testing.allocator.alloc(u32, n_wide);
+    defer testing.allocator.free(missed);
+    const w = try testing.allocator.alloc(u8, n_wide * wl);
+    defer testing.allocator.free(w);
+
+    for (0..n_wide) |i| {
+        // Cycle through 160 distinct ids (> 128 cache slots) plus occasional EMPTY sentinels
+        // so both empty-slot fills, duplicates, EMPTY skips, and full-set serial fallback run.
+        const id: u32 = if (i % 97 == 0) RowCache.EMPTY else @intCast(i % 160);
+        ids[i] = id;
+        missed[i] = @intCast(i);
+        std.mem.writeInt(u32, w[i * wl ..][0..wl], id, .little);
+    }
+    wide_cache.insert(ids, missed, w, &.{});
+
+    // Every occupied slot must hold a valid non-EMPTY key whose payload matches its id,
+    // and no set may contain duplicate keys.
+    for (0..wide_sets) |s| {
+        const base = s * RowCache.WAYS;
+        for (0..RowCache.WAYS) |a| {
+            const ka = wide_cache.keys[base + a];
+            try testing.expect(ka != RowCache.EMPTY);
+            try testing.expectEqual(@as(?usize, base + a), wide_cache.find(ka));
+            try testing.expectEqual(ka, std.mem.readInt(u32, wide_cache.w[(base + a) * wl ..][0..wl], .little));
+            for (a + 1..RowCache.WAYS) |b| {
+                try testing.expect(ka != wide_cache.keys[base + b]);
+            }
+        }
+    }
+}
