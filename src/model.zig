@@ -1228,6 +1228,8 @@ pub const ModelConfig = struct {
                     d.vocab,
                     d.dspark.block,
                     d.dspark.n_targets,
+                    @intFromBool(self.expert_resident),
+                    @intFromBool(self.static_ledger != null),
                 };
                 for (df) |v| h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, v)));
             }

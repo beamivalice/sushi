@@ -20,6 +20,7 @@ pub const AxisSlice = slice_plan.AxisSlice;
 pub const Rule = slice_plan.Rule;
 pub const grainRange = slice_plan.grainRange;
 pub const validateGrain = slice_plan.validateGrain;
+pub const GatheredBytes = jaccl.GatheredBytes;
 pub const Op = rpc.Op;
 pub const Book = rpc.Book;
 pub const Header = rpc.Header;
@@ -835,6 +836,8 @@ fn isTransportError(err: anyerror) bool {
         error.JacclPeerFailed,
         error.JacclCancelled,
         error.JacclWcError,
+        error.JacclRecvTooLarge,
+        error.JacclSendTooLarge,
         error.JacclPollFailed,
         error.JacclQpErrorState,
         error.JacclPostSendFailed,
@@ -991,6 +994,36 @@ pub fn allGather(sc: anytype, x: mlx.mlx_array) !mlx.mlx_array {
     return collective(false, sc, x);
 }
 
+fn allGatherBytesDisposition(err: anyerror, failed_or_cancelled: bool, voted_abort: bool) anyerror {
+    if (failed_or_cancelled or voted_abort) {
+        // Retire the group coherently on every rank: a follower forward returning any error exits
+        // its RPC loop (fixed TP shutdown / adaptive TP quarantine), so marking every rank lost
+        // guarantees both symmetric link health and zero lead RPCs targeting a departed follower.
+        markLost();
+        return error.TpLost;
+    }
+    return failTransport(err);
+}
+
+/// Variable-length byte `allGather` across all ranks (`[0 .. size - 1]`), rejecting any rank payload above
+/// `max_peer_bytes` before allocating. When `!tp.on()` (or TP1), returns an owned copy of `local` at rank 0.
+pub fn allGatherBytes(gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize) !GatheredBytes {
+    if (isLost()) return error.TpLost;
+    if (!configured() or !on()) {
+        if (local.len > max_peer_bytes) return error.JacclSendTooLarge;
+        const copy: []u8 = if (local.len > 0) try gpa.dupe(u8, local) else &.{};
+        var lens: [jaccl.MAX_PEERS]usize = @splat(0);
+        lens[0] = local.len;
+        return .{ .data = copy, .offsets = @splat(0), .lens = lens, .size = 1 };
+    }
+    try waitWorkerIdle();
+    const g = &(grp orelse return error.TpNotInitialized);
+    var voted_abort = false;
+    return g.allGatherBytesChecked(gpa, local, max_peer_bytes, &voted_abort) catch |e| {
+        return allGatherBytesDisposition(e, g.isFailedOrCancelled(), voted_abort);
+    };
+}
+
 pub fn bcastBytes(buf: []u8) !void {
     if (isLost()) return error.TpLost;
     if (!configured() or buf.len == 0) return;
@@ -1007,6 +1040,7 @@ pub fn barrier() !void {
 }
 
 pub fn minU32(val: u32) !u32 {
+    if (core.dryOn()) return val;
     if (isLost()) return error.TpLost;
     if (!configured()) return val;
     try waitWorkerIdle();
@@ -1020,6 +1054,7 @@ pub fn minU32(val: u32) !u32 {
 }
 
 pub fn minUsize(val: usize) !usize {
+    if (core.dryOn()) return val;
     if (isLost()) return error.TpLost;
     if (!configured()) return val;
     try waitWorkerIdle();
@@ -1193,6 +1228,7 @@ test "tp: H-02 link loss surfaces TpLost across all entrypoints and deinit reset
     var buf = [_]u8{ 1, 2, 3, 4 };
     try t.expectError(error.TpLost, bcastBytes(&buf));
     try t.expectError(error.TpLost, barrier());
+    try t.expectError(error.TpLost, allGatherBytes(t.allocator, "abc", 16));
     try t.expectError(error.TpLost, lead(.end, .{}, &.{}));
     try t.expectError(error.TpLost, queue(.reset, .{ 0, 0, 0, 0 }));
     try t.expectError(error.TpLost, minU32(7));
@@ -1258,6 +1294,23 @@ test "tp: M-89 peekRankSize, validateConfig, and ModelConfig.tpSlicePlan fail lo
     var cfg2 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 40, .hidden_size = 5120 };
     var cfg3 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .num_hidden_layers = 41, .hidden_size = 5120 };
     try t.expect(!std.mem.eql(u8, &cfg2.tpConfigDigest(), &cfg3.tpConfigDigest()));
+    if (comptime @hasField(@import("arch/config.zig").Tag, "dsv41")) {
+        cfg2.dsv41 = .{};
+        const d_default = cfg2.tpConfigDigest();
+        cfg2.expert_resident = true;
+        const d_res = cfg2.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_default, &d_res));
+        const h0 = rpc.Handshake.init(0, 2, d_default);
+        const h1_res = rpc.Handshake.init(1, 2, d_res);
+        try t.expectError(error.SushiTpConfigMismatch, h0.verifyCluster(&(h0.encode() ++ h1_res.encode())));
+        var dummy_ledger: @import("ledger.zig").Ledger = undefined;
+        cfg2.static_ledger = &dummy_ledger;
+        const d_ledger = cfg2.tpConfigDigest();
+        try t.expect(!std.mem.eql(u8, &d_res, &d_ledger));
+        const h0_res = rpc.Handshake.init(0, 2, d_res);
+        const h1_ledger = rpc.Handshake.init(1, 2, d_ledger);
+        try t.expectError(error.SushiTpConfigMismatch, h0_res.verifyCluster(&(h0_res.encode() ++ h1_ledger.encode())));
+    }
 }
 
 test "tp: M-27 waitRdmaSeq monotonic timeout latches TpLost, wakes parked worker, and unblocks rdma_done fence" {
@@ -2000,4 +2053,41 @@ test "tp: a cancel is published, kept and dropped as one step" {
     thread.join();
     try t.expect(held and !early);
     try t.expect(leaving() and link_failure.isCancelled());
+}
+
+test "tp: allGatherBytes TP1 passthrough, oversize rejection, and coherent voted-abort retirement" {
+    const t = std.testing;
+    defer deinit();
+
+    // 1. TP1 passthrough (empty, non-empty, and max_peer_bytes guard).
+    {
+        var g_empty = try allGatherBytes(t.allocator, &.{}, 0);
+        defer g_empty.deinit(t.allocator);
+        try t.expectEqual(@as(u32, 1), g_empty.size);
+        try t.expectEqual(@as(usize, 0), g_empty.slice(0).len);
+
+        var g_nonempty = try allGatherBytes(t.allocator, "engram-shard-0", 64);
+        defer g_nonempty.deinit(t.allocator);
+        try t.expectEqual(@as(u32, 1), g_nonempty.size);
+        try t.expectEqualStrings("engram-shard-0", g_nonempty.slice(0));
+
+        try t.expectError(error.JacclSendTooLarge, allGatherBytes(t.allocator, "engram-shard-0", 4));
+    }
+
+    // 2. Voted pre-transfer aborts retire every rank coherently (`TpLost`) so a lead never sends
+    //    subsequent RPCs to a departed follower.
+    const pair: FormSpec = .{ .rank = 0, .world_size = 2, .coordinator = test_dead_coordinator, .ibv_devices = test_pair_mesh };
+    for ([_]anyerror{ error.OutOfMemory, error.JacclGatherAborted, error.JacclSendTooLarge, error.JacclRecvTooLarge }) |e| {
+        deinit();
+        try testSeedLiveGroup(t.allocator, pair);
+        try t.expectEqual(error.TpLost, allGatherBytesDisposition(e, false, true));
+        try t.expect(isLost());
+        try t.expectError(error.TpLost, allGatherBytes(t.allocator, "retry", 32));
+    }
+    {
+        deinit();
+        try testSeedLiveGroup(t.allocator, pair);
+        try t.expectEqual(error.TpLost, allGatherBytesDisposition(error.JacclCollectiveTimeout, false, false));
+        try t.expect(isLost());
+    }
 }
